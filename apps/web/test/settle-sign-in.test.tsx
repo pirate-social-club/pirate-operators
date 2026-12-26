@@ -5,12 +5,16 @@
 //     committed community and account, or reuses a pre-sign-in video read.
 //  2. Skipping the second refresh aborts or duplicates a delayed /api/capabilities
 //     read, or blocks sign-in on a failed initial /api/capabilities retry.
-//  3. A same-origin community switch, missing communityId, mismatched session
-//     account, or slow-chain waiting state skips the full refresh.
+//  3. A same-origin community switch, missing communityId, or slow-chain
+//     waiting state skips the full refresh.
 //  4. A 401 session check after verify closes silently instead of failing.
 //  5. A V4 public-results second prompt keeps a stale CSRF token after a
 //     second verify replaces the cookie, fails to recover session 2 on the
 //     final refresh, or drops session 1 on decline or a failed second verify.
+//  6. A session read returning another account (such as a second tab signing in
+//     with another account) reports "Signed in", remembers the signing address,
+//     or opens a pending lesson instead of showing the real account and a short
+//     notice.
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { browser } from "./support/song-post.tsx";
 
@@ -22,7 +26,21 @@ const AUTHOR = "0x" + "3".repeat(64);
 const AUTHOR_B = "0x" + "6".repeat(64);
 const WALLET_A = ("0x" + "4".repeat(40)) as `0x${string}`;
 const WALLET_B = ("0x" + "5".repeat(40)) as `0x${string}`;
-const STUDY_POST_ID = "0x" + "7".repeat(64);
+const SONG_ID = "0x" + "7".repeat(64);
+const SAMPLE_SONG = {
+  manifest: {
+    schema: "pirate.community-post/3",
+    postId: SONG_ID,
+    authorId: AUTHOR,
+    title: "Harbor Song",
+    language: "en",
+    rating: "general",
+  },
+  audioUrl: "/fixture-audio/harbor-song.mp3",
+  postUrl: `/#song-${SONG_ID}`,
+  transactionHash: "0x" + "8".repeat(64),
+  lyricsText: "Hold the line across the harbor",
+};
 const CONFIG = "/.well-known/pirate-client.json";
 
 type SessionReply =
@@ -89,7 +107,11 @@ let server: {
   communityName: string;
   publicVideo: boolean;
   rewards: boolean;
-  studySong?: boolean;
+  study: boolean;
+  membership: boolean;
+  posts: readonly unknown[];
+  profiles: Record<string, string>;
+  activeAuthor: string;
   capabilitiesQueue: CapabilitiesReply[];
   defaultCapabilities: CapabilitiesReply;
   sessionQueue: SessionReply[];
@@ -102,6 +124,7 @@ let server: {
   verifySignals: (AbortSignal | null | undefined)[];
   verifyGate?: () => Promise<void> | undefined;
   publicResultsOnCalls: number;
+  joinPostCalls: number;
   challengeCount: number;
   logoutCsrf: string[];
   onVerify?: () => void;
@@ -128,30 +151,11 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
       ...(server.publicVideo ? { publicVideo: true } : {}),
     });
   }
-  const studyPosts = () =>
-    server.studySong
-      ? [
-          {
-            manifest: {
-              schema: "pirate.community-post/3",
-              postId: STUDY_POST_ID,
-              authorId: AUTHOR,
-              title: "Harbor Song",
-              language: "en",
-              rating: "general",
-            },
-            audioUrl: "/fixture.mp3",
-            postUrl: `/#song-${STUDY_POST_ID}`,
-            transactionHash: "0x" + "8".repeat(64),
-            lyricsText: "Meet me by the harbor",
-          },
-        ]
-      : [];
   if (url.pathname === "/api/public/community") {
     return Response.json({
       communityId: server.communityId,
       name: server.communityName,
-      posts: studyPosts(),
+      posts: server.posts,
       livePosts: [],
     });
   }
@@ -166,7 +170,7 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
     return Response.json({
       schema: "pirate.community-feed/1",
       communityId: server.communityId,
-      posts: studyPosts(),
+      posts: server.posts,
       livePosts: [],
     });
   }
@@ -185,8 +189,8 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
       creatorConnection: false,
       upload: true,
       publication: true,
-      membership: false,
-      study: server.studySong ?? false,
+      membership: server.membership,
+      study: server.study,
       rewards: reply.rewards ?? server.rewards,
       ...(reply.waiting ? { waiting: true } : {}),
       policyVersion: "pirate-owner-catalog/2026-11-13/1",
@@ -201,12 +205,13 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
       return Response.json({ error: "session_error" }, { status: reply });
     }
     if (reply.gate) await reply.gate;
+    server.activeAuthor = reply.authorId ?? AUTHOR;
     return Response.json({
       authenticated: true,
       ...(reply.communityId === null
         ? {}
         : { communityId: reply.communityId ?? server.communityId }),
-      authorId: reply.authorId ?? AUTHOR,
+      authorId: server.activeAuthor,
       mossAddress: reply.mossAddress ?? WALLET_A,
       csrf: reply.csrf ?? "csrf-1",
       creator: null,
@@ -224,9 +229,9 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
       profile: {
         schema: "pirate.community-profile/1",
         communityId: server.communityId,
-        authorId: AUTHOR,
+        authorId: server.activeAuthor,
         revision: 0,
-        displayName: null,
+        displayName: server.profiles[server.activeAuthor] ?? null,
         bio: null,
         avatarRef: null,
         coverRef: null,
@@ -264,6 +269,25 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
     server.publicResultsOnCalls++;
     return Response.json({ ok: true });
   }
+  if (url.pathname === "/api/community/join") {
+    const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+    if (method === "POST") {
+      server.joinPostCalls++;
+      return Response.json({
+        schema: "pirate.community-join/1",
+        ownerScope: "fixture-owner-scope",
+        revision: 2,
+        state: "accepted",
+        receipt: { joinId: "fixture-join", acceptedAtMs: 1000 },
+      });
+    }
+    return Response.json({
+      schema: "pirate.community-join/1",
+      ownerScope: "fixture-owner-scope",
+      revision: 1,
+      state: "not_joined",
+    });
+  }
   if (url.pathname === "/api/logout") {
     const headers = new Headers(init?.headers);
     server.logoutCsrf.push(headers.get("x-csrf-token") ?? "");
@@ -281,6 +305,11 @@ async function open(
     communityName: "Harbor Collective",
     publicVideo: false,
     rewards: false,
+    study: false,
+    membership: false,
+    posts: [],
+    profiles: {},
+    activeAuthor: AUTHOR,
     capabilitiesQueue: [],
     defaultCapabilities: {},
     sessionQueue: [401],
@@ -291,6 +320,7 @@ async function open(
     verifyQueue: [],
     verifySignals: [],
     publicResultsOnCalls: 0,
+    joinPostCalls: 0,
     challengeCount: 0,
     logoutCsrf: [],
     ...set,
@@ -334,8 +364,8 @@ afterEach(() => {
   dispose = undefined;
   Reflect.deleteProperty(navigator, "locks");
   vi.unstubAllGlobals();
-  history.replaceState(null, "", "/");
   document.body.replaceChildren();
+  history.replaceState(null, "", "/");
 });
 
 test("matching Web2 sign-in skips redundant refresh, clears earlyVideos, and reads offers once", async () => {
@@ -426,16 +456,287 @@ test("missing communityId falls back to full refresh", async () => {
   expect(times("/api/session")).toBe(3);
 });
 
-test("mismatched session address falls back to full refresh", async () => {
-  await open({
-    sessionQueue: [401, { communityId: COMMUNITY_A, mossAddress: WALLET_B }],
-    defaultSession: { communityId: COMMUNITY_A, mossAddress: WALLET_B },
-  });
+// Adapted from the earlier test that checked fallback to full refresh with
+// "Signed in": returning another account from /api/session must never finish as
+// a silent account swap. signInOnce stops on the mismatch without remembering
+// the signing address, without calling public-results/on for the other account,
+// and without showing "Signed in", leaving the real signed-in account visible
+// alongside a short notice.
+test("mismatched session address stops without Signed in, remembering, or extra refresh", async () => {
+  await open(
+    {
+      profiles: { [AUTHOR]: "Account A", [AUTHOR_B]: "Account B" },
+      sessionQueue: [
+        401,
+        {
+          communityId: COMMUNITY_A,
+          authorId: AUTHOR_B,
+          mossAddress: WALLET_B,
+          csrf: "csrf-b",
+          publicResults: "off",
+        },
+      ],
+      defaultSession: {
+        communityId: COMMUNITY_A,
+        authorId: AUTHOR_B,
+        mossAddress: WALLET_B,
+        csrf: "csrf-b",
+        publicResults: "off",
+      },
+    },
+    "/#/settings",
+  );
   (await until(() => button("Sign in"))).click();
-  await until(() => bodyText().includes("Signed in") && !button("Sign in"));
-  expect(times(CONFIG)).toBe(2);
-  expect(times("/api/public/community")).toBe(2);
+  await until(
+    () =>
+      bodyText().includes("Another account is signed in.") &&
+      bodyText().includes("Account B") &&
+      Boolean(button("Sign out")),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  expect(document.querySelector("[data-sign-in-state]")).toBeNull();
+  expect(bodyText()).not.toContain("Signed in");
+  expect(localStorage.getItem("last-sign-in")).toBeNull();
+  expect(server.publicResultsOnCalls).toBe(0);
+  expect(times(CONFIG)).toBe(1);
+  expect(times("/api/public/community")).toBe(1);
+  expect(times("/api/session")).toBe(2);
+
+  button("Sign out")!.click();
+  await until(() => server.logoutCsrf.length === 1);
+  expect(server.logoutCsrf).toEqual(["csrf-b"]);
+});
+
+test("second tab signing in to another account during Study sign-in does not open a lesson or remember the signing address", async () => {
+  let releaseVerifySession!: () => void;
+  await open(
+    {
+      study: true,
+      posts: [SAMPLE_SONG],
+      profiles: { [AUTHOR]: "Account A", [AUTHOR_B]: "Account B" },
+      sessionQueue: [
+        401,
+        {
+          communityId: COMMUNITY_A,
+          authorId: AUTHOR_B,
+          mossAddress: WALLET_B,
+          csrf: "csrf-b",
+          gate: new Promise<void>((resolve) => {
+            releaseVerifySession = resolve;
+          }),
+        },
+      ],
+      defaultSession: {
+        communityId: COMMUNITY_A,
+        authorId: AUTHOR_B,
+        mossAddress: WALLET_B,
+        csrf: "csrf-b",
+      },
+    },
+    `/#song-${SONG_ID}`,
+  );
+  await until(() => Boolean(button("Sign in")));
+  const studyLink = await until(() =>
+    [...document.querySelectorAll("a")].find(
+      (node) => node.textContent?.trim() === "Study",
+    ),
+  );
+  studyLink.click();
+  // Tab 1 verified WALLET_A and is waiting on /api/session while a second tab signs in as WALLET_B.
+  await until(() => times("/api/session") === 2);
+  localStorage.setItem("last-sign-in", WALLET_B.toLowerCase());
+  releaseVerifySession();
+
+  await until(
+    () =>
+      bodyText().includes("Another account is signed in.") &&
+      bodyText().includes("Account B"),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  expect(document.querySelector("[data-sign-in-state]")).toBeNull();
+  expect(bodyText()).not.toContain("Signed in");
+  expect(localStorage.getItem("last-sign-in")).toBe(WALLET_B.toLowerCase());
+  expect(location.search).toBe("");
+  expect(location.hash).toBe(`#song-${SONG_ID}`);
+  expect(document.querySelector(".live-study-overlay")).toBeNull();
+  expect(asked.some((path) => path.startsWith("/api/study/"))).toBe(false);
+});
+
+test("second tab replacing the session before final refresh stops with the real account and Arabic notice under ?lang=ar", async () => {
+  let releaseFinalSession!: () => void;
+  await open(
+    {
+      study: true,
+      posts: [SAMPLE_SONG],
+      profiles: { [AUTHOR]: "Account A", [AUTHOR_B]: "Account B" },
+      sessionQueue: [
+        401,
+        // Post-verify session matches WALLET_A with pending publicResults so settleSignIn runs refresh().
+        {
+          communityId: COMMUNITY_A,
+          authorId: AUTHOR,
+          mossAddress: WALLET_A,
+          csrf: "csrf-a",
+          publicResults: "pending",
+        },
+        // Before refresh() reads /api/session, a second tab signs in as WALLET_B.
+        {
+          communityId: COMMUNITY_A,
+          authorId: AUTHOR_B,
+          mossAddress: WALLET_B,
+          csrf: "csrf-b",
+          publicResults: "on",
+          gate: new Promise<void>((resolve) => {
+            releaseFinalSession = resolve;
+          }),
+        },
+      ],
+      defaultSession: {
+        communityId: COMMUNITY_A,
+        authorId: AUTHOR_B,
+        mossAddress: WALLET_B,
+        csrf: "csrf-b",
+        publicResults: "on",
+      },
+    },
+    `/?lang=ar#song-${SONG_ID}`,
+  );
+  await until(() => Boolean(button("Sign in")));
+  const studyLink = await until(() =>
+    [...document.querySelectorAll("a")].find(
+      (node) => node.textContent?.trim() === "Study",
+    ),
+  );
+  studyLink.click();
+  await until(() => times("/api/session") === 3);
+  expect(localStorage.getItem("last-sign-in")).toBeNull();
+  releaseFinalSession();
+
+  await until(
+    () =>
+      bodyText().includes("تم تسجيل الدخول بحساب آخر.") &&
+      bodyText().includes("Account B"),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  expect(document.querySelector("[data-sign-in-state]")).toBeNull();
+  expect(bodyText()).not.toContain("Signed in");
+  expect(bodyText()).not.toContain("Another account is signed in.");
+  expect(localStorage.getItem("last-sign-in")).toBeNull();
+  expect(location.search).toBe("?lang=ar");
+  expect(location.hash).toBe(`#song-${SONG_ID}`);
+  expect(document.querySelector(".live-study-overlay")).toBeNull();
+  expect(asked.some((path) => path.startsWith("/api/study/"))).toBe(false);
+});
+
+test("second tab replacing the session on Study deep-link sign-in closes the lesson instead of opening it for the other account", async () => {
+  await open(
+    {
+      study: true,
+      posts: [SAMPLE_SONG],
+      profiles: { [AUTHOR]: "Account A", [AUTHOR_B]: "Account B" },
+      sessionQueue: [
+        401,
+        {
+          communityId: COMMUNITY_A,
+          authorId: AUTHOR_B,
+          mossAddress: WALLET_B,
+          csrf: "csrf-b",
+        },
+      ],
+      defaultSession: {
+        communityId: COMMUNITY_A,
+        authorId: AUTHOR_B,
+        mossAddress: WALLET_B,
+        csrf: "csrf-b",
+      },
+    },
+    `/?study=${SONG_ID}`,
+  );
+  (await until(() => button("Sign in to study"))).click();
+  await until(
+    () =>
+      bodyText().includes("Another account is signed in.") &&
+      bodyText().includes("Account B"),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  expect(document.querySelector("[data-sign-in-state]")).toBeNull();
+  expect(bodyText()).not.toContain("Signed in");
+  expect(localStorage.getItem("last-sign-in")).toBeNull();
+  expect(location.search).toBe("");
+  expect(document.querySelector(".live-study-overlay")).toBeNull();
+  expect(asked.some((path) => path.startsWith("/api/study/"))).toBe(false);
+});
+
+test("V4 second verify stops on mismatched session address without running a third refresh", async () => {
+  await open(
+    {
+      profiles: { [AUTHOR]: "Account A", [AUTHOR_B]: "Account B" },
+      sessionQueue: [
+        401,
+        { communityId: COMMUNITY_A, authorId: AUTHOR, mossAddress: WALLET_A, csrf: "csrf-1", publicResults: "off" },
+        { communityId: COMMUNITY_A, authorId: AUTHOR_B, mossAddress: WALLET_B, csrf: "csrf-b", publicResults: "on" },
+      ],
+      defaultSession: {
+        communityId: COMMUNITY_A,
+        authorId: AUTHOR_B,
+        mossAddress: WALLET_B,
+        csrf: "csrf-b",
+        publicResults: "on",
+      },
+    },
+    "/#/settings",
+  );
+  (await until(() => button("Sign in"))).click();
+  await until(
+    () =>
+      bodyText().includes("Another account is signed in.") &&
+      bodyText().includes("Account B") &&
+      Boolean(button("Sign out")),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  expect(document.querySelector("[data-sign-in-state]")).toBeNull();
+  expect(bodyText()).not.toContain("Signed in");
+  expect(localStorage.getItem("last-sign-in")).toBeNull();
+  expect(times("/api/auth/verify")).toBe(2);
+  expect(times(CONFIG)).toBe(1);
   expect(times("/api/session")).toBe(3);
+
+  button("Sign out")!.click();
+  await until(() => server.logoutCsrf.length === 1);
+  expect(server.logoutCsrf).toEqual(["csrf-b"]);
+});
+
+test("Join sign-in stops without posting /api/community/join for the other account", async () => {
+  await open(
+    {
+      membership: true,
+      sessionQueue: [
+        401,
+        { communityId: COMMUNITY_A, authorId: AUTHOR_B, mossAddress: WALLET_B, csrf: "csrf-b" },
+      ],
+      defaultSession: {
+        communityId: COMMUNITY_A,
+        authorId: AUTHOR_B,
+        mossAddress: WALLET_B,
+        csrf: "csrf-b",
+      },
+    },
+    "/#/community",
+  );
+  (await until(() => button("Join"))).click();
+  await until(() => bodyText().includes("Another account is signed in."));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  expect(document.querySelector("[data-sign-in-state]")).toBeNull();
+  expect(bodyText()).not.toContain("Signed in");
+  expect(localStorage.getItem("last-sign-in")).toBeNull();
+  expect(times("/api/auth/verify")).toBe(1);
+  expect(server.joinPostCalls).toBe(0);
 });
 
 test("401 on /api/session after verify still shows failed sign-in sheet", async () => {
@@ -893,13 +1194,14 @@ test("going back while a sign-in request is pending still signs in, keeps the sh
   let releaseChallenge!: () => void;
   await open(
     {
-      studySong: true,
+      study: true,
+      posts: [SAMPLE_SONG],
       challengeGate: () =>
         new Promise<void>((resolve) => {
           releaseChallenge = resolve;
         }),
     },
-    `/#song-${STUDY_POST_ID}`,
+    `/#song-${SONG_ID}`,
   );
   const studyLink = await until(() =>
     [...document.querySelectorAll<HTMLAnchorElement>("a")].find(

@@ -70,7 +70,7 @@ import { createLearningActionState } from "./learning-action-owner.ts";
 import { PracticeOpening } from "./practice-opening.tsx";
 import { practiceReadSignal, readBudgetMs } from "./practice-read.ts";
 import { CHAIN_WAIT_MS, chainWaitWords, waitsForChain } from "./chain-wait.ts";
-import { wordsAttrs } from "../live-status-locale.ts";
+import { liveStatusLocale, wordsAttrs } from "../live-status-locale.ts";
 import { ShownError } from "../ui/readable-error.ts";
 import { holdWallet, WalletBusyError } from "../wallet/wallet-lock.ts";
 import { StudyAuthRequiredState, StudyRouteLoadingState } from "../study/presentation/studying-route-states.tsx";
@@ -1197,7 +1197,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setSession(next);
     if (!next) forgetEarlyReads();
     if (next) {
-      rememberSession(next.mossAddress);
+      if (!settling()) rememberSession(next.mossAddress);
       setSessionEnded(false);
     } else if (before && confirmedAnonymous) sessionLost();
     setSessionStatus(ready ? "ready" : "unavailable");
@@ -1698,6 +1698,16 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       setSignInSheet(sheet);
     }
   }
+  class SignInAccountChangedError extends Error {
+    constructor() {
+      super("Another account is signed in.");
+      this.name = "SignInAccountChangedError";
+    }
+  }
+  const otherAccountSignedIn = () =>
+    liveStatusLocale() === "ar"
+      ? "تم تسجيل الدخول بحساب آخر."
+      : "Another account is signed in.";
   /** Sends one sign-in request with a 20 s limit and cancels it if the attempt ends. */
   function postSignIn<T>(
     attempt: number,
@@ -1754,6 +1764,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     mega: Awaited<ReturnType<typeof moss>>,
     attempt: number,
     known?: `0x${string}`,
+    onVerified?: (address: string) => void,
   ) {
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     setSignInSheet(null);
@@ -1792,6 +1803,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         signature: signed.signature,
       }), onWait);
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
+    onVerified?.(account.address);
     // Only the session here: the page (and any Study link) opens once, after
     // the permission below is settled.
     const minAppliedRead = sessionRead + 1;
@@ -1799,8 +1811,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const chainRecoveriesAtRead = chainRecoveries;
     await signInGuard.awaitActive(attempt, refreshSession({ keep: false }));
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
-    if (!session()) throw new Error("Couldn’t sign in. Try again.");
-    rememberSignIn(account.address);
+    const current = session();
+    if (!current) throw new Error("Couldn’t sign in. Try again.");
+    if (current.mossAddress.toLowerCase() !== account.address.toLowerCase()) {
+      throw new SignInAccountChangedError();
+    }
     return {
       address: account.address,
       minAppliedRead,
@@ -1859,6 +1874,17 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         pendingSignInLearning = undefined;
         return;
       }
+      if (failure instanceof SignInAccountChangedError) {
+        joinIntent++;
+        pendingSignInLearning = undefined;
+        if (learningRoute()) closeStudy();
+        signInGuard.cancel();
+        setSettling(false);
+        membership.sync();
+        setSignInSheet(null);
+        toast.error(otherAccountSignedIn());
+        return;
+      }
       signInGuard.cancel();
       setSettling(false);
       membership.sync();
@@ -1889,6 +1915,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     // withdrawal and sign the same text once more. If that check is still
     // unavailable, stay signed in; signing in again later completes it.
     const current = session();
+    let signedAddress: string = firstAttempt.address;
     let declined = false;
     let secondAttempt = false;
     if (current?.publicResults === "off") {
@@ -1906,9 +1933,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       if (cleared) {
         setSignInSheet(null);
         try {
-          await holdWallet("shared", () => signInOnce(mega, attempt, known));
+          await holdWallet("shared", () =>
+            signInOnce(mega, attempt, known, (address) => {
+              signedAddress = address;
+            }),
+          );
         } catch (error) {
           if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
+          if (error instanceof SignInAccountChangedError) throw error;
           declined = error instanceof SignInCancelledByUser;
         }
       }
@@ -1925,7 +1957,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       verified !== null &&
       verified.publicResults !== "off" &&
       verified.publicResults !== "pending" &&
-      verified.mossAddress.toLowerCase() === firstAttempt.address.toLowerCase() &&
+      verified.mossAddress.toLowerCase() === signedAddress.toLowerCase() &&
       shownBoot !== null &&
       verified.communityId === shownBoot.communityId &&
       shownFeed !== null &&
@@ -1953,9 +1985,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       await signInGuard.awaitActive(attempt, refresh());
     }
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
-    if (!session()) {
+    const settled = session();
+    if (!settled) {
       throw new Error("Couldn’t sign in. Try again.");
     }
+    if (settled.mossAddress.toLowerCase() !== signedAddress.toLowerCase()) {
+      throw new SignInAccountChangedError();
+    }
+    rememberSignIn(signedAddress);
     setSignInSheet(null);
     toast.success("Signed in");
   }
