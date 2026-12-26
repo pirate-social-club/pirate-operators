@@ -6,6 +6,7 @@ import { flush } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
 import type { CommunitySessionView } from "../src/api-contract.ts";
 import { LiveBroadcastMount } from "../src/live/live-broadcast-mount.tsx";
+import { waitOver } from "../src/live/live-checkout.ts";
 import { LivePaymentPage } from "../src/live/live-payment-status.tsx";
 
 const payer = "0x" + "2".repeat(40);
@@ -141,6 +142,7 @@ function stubWallet(opts: {
     chain: opts.chain ?? "0x64",
     code: opts.code !== undefined ? opts.code : "0x",
     hangCode: opts.hangCode ?? false,
+    codeWait: undefined as (() => Promise<unknown>) | undefined,
     sends: [] as unknown[],
   };
   vi.stubGlobal("ethereum", {
@@ -153,6 +155,7 @@ function stubWallet(opts: {
         case "eth_chainId": return state.chain;
         case "eth_getCode":
           if (state.hangCode) return new Promise(() => {});
+          if (state.codeWait) return state.codeWait();
           return state.code;
         case "eth_call": return "0x" + ((params![0] as { data: string }).data.startsWith("0xc81e25ab")
           ? word(0n).repeat(6) : word(total));
@@ -172,11 +175,11 @@ function stubWallet(opts: {
 }
 
 test.each([
-  ["/", "This wallet is set to a smart account", "Switch that off or use another wallet.", "Use another wallet", "Check again", false],
-  ["/?lang=ar", "هذه المحفظة مضبوطة كحساب ذكي", "أوقف هذا الخيار أو استخدم محفظة أخرى.", "استخدام محفظة أخرى", "تحقق مرة أخرى", true],
+  ["/", "This wallet is set to a smart account", "Switch that off or use another wallet.", "Use another wallet", "Check again", "Checking your wallet", false],
+  ["/?lang=ar", "هذه المحفظة مضبوطة كحساب ذكي", "أوقف هذا الخيار أو استخدم محفظة أخرى.", "استخدام محفظة أخرى", "تحقق مرة أخرى", "جارٍ التحقق من محفظتك", true],
 ] as const)(
   "EIP-7702 smart account is told before reserving (%s), offers Use another wallet, and never says Wrong wallet",
-  async (url, expectedTitle, expectedDetail, otherLabel, checkLabel, arabic) => {
+  async (url, expectedTitle, expectedDetail, otherLabel, checkLabel, checkingLabel, arabic) => {
     history.replaceState(null, "", url);
     location.hash = inviteRoute;
     const wallet = stubWallet({ code: delegatedCode });
@@ -193,6 +196,17 @@ test.each([
     }
     await ui.click(otherLabel);
     expect(otherWallet).toHaveBeenCalledTimes(1);
+
+    // Check again shows that it is looking while the wallet answers, then returns to smart-account if still delegated.
+    let resolveProbe!: (value: unknown) => void;
+    wallet.codeWait = () => new Promise(resolve => { resolveProbe = resolve; });
+    await ui.click(checkLabel);
+    await appears(() => ui.line() === checkingLabel, "Check again shows checking state");
+    expect(ui.button(checkLabel)).toBeUndefined();
+    expect(ui.button(otherLabel)?.disabled).toBe(false);
+    resolveProbe(delegatedCode);
+    await appears(() => ui.line() === expectedTitle + " / " + expectedDetail, "returns to smart account when still delegated");
+    wallet.codeWait = undefined;
 
     // Turning smart-account mode off lets Check again return to Reserve.
     wallet.code = "0x";
@@ -284,12 +298,17 @@ test.each([
     history.replaceState(null, "", url);
     location.hash = paymentRoute;
     stubWallet();
+    const fixedNow = Date.UTC(2026, 11, 26, 14, 0, 0);
+    const heldUntilMs = fixedNow + 30 * 60_000;
     const ui = mountView(
       () => <LivePaymentPage route={paymentRoute} community={community} session={session} signIn={() => {}} leave={() => {}} />,
-      { [confirmPath]: [[200, { handle, chainId: 100, phase: "other_purchase", tx: otherTxHash }]] },
+      { [confirmPath]: [[200, { handle, chainId: 100, phase: "other_purchase", tx: otherTxHash, heldUntilMs }]] },
+      fixedNow + 600_000,
+      fixedNow,
     );
     await appears(() => ui.line().startsWith(expectedTitle), "other purchase shown");
     expect(ui.line()).toContain(expectedPart);
+    expect(ui.line()).toContain(waitOver(heldUntilMs, arabic ? "ar" : "en"));
     expect(ui.text()).not.toContain("Couldn’t check");
     expect(ui.button("Pay")).toBeUndefined();
     expect(ui.details()).toEqual(["https://gnosisscan.io/tx/" + otherTxHash]);

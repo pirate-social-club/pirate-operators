@@ -539,7 +539,7 @@ export function LiveOrder(props: {
       return {
         mark: "failed",
         title: clockWords.otherPurchase,
-        detail: message(clockWords, detailKey, { time: waitOver(until) }),
+        detail: message(clockWords, detailKey, { time: waitOver(until, locale) }),
         button: { label: clockWords.done, press: () => props.leave() },
       };
     }
@@ -566,7 +566,7 @@ export function LiveOrder(props: {
       return {
         mark: "failed",
         title: clockWords.paymentFailed,
-        detail: message(clockWords, detailKey, { time: waitOver(until) }),
+        detail: message(clockWords, detailKey, { time: waitOver(until, locale) }),
         button: { label: clockWords.done, press: () => props.leave() },
       };
     }
@@ -667,6 +667,7 @@ export function LivePaymentPage(props: {
   const [settling, setSettling] = createSignal(false);
   const [earlierUntil, setEarlierUntil] = createSignal<number>();
   const [smartAccountFromServer, setSmartAccountFromServer] = createSignal(false);
+  const [checkingSmartAccount, setCheckingSmartAccount] = createSignal(false);
   const canReserve = (state: Reserving) => state === "ready" || state === "settling" || state === "unconfirmed" ||
     state === "full" || state === "held" || state === "earlier" || state === "unknown" || state === "failed" ||
     (state === "smart-account" && smartAccountFromServer());
@@ -794,6 +795,7 @@ export function LivePaymentPage(props: {
       case "earlier": return retry({ mark: "recoverable", title: "An earlier payment may still arrive",
         detail: "Nothing is reserved. " + tryAfter(earlierUntil()) });
       case "smart-account": {
+        if (checkingSmartAccount()) return { mark: "waiting", title: clockWords.checkingWallet };
         const fromServer = smartAccountFromServer();
         const heldByClock = fromServer && wrongClock;
         return {
@@ -805,8 +807,12 @@ export function LivePaymentPage(props: {
             ...(heldByClock ? {} : {
               press: () => {
                 if (fromServer) { void reserve(); return; }
+                if (checkingSmartAccount()) return;
+                setCheckingSmartAccount(true);
                 void browserAccountCode().then(code => {
-                  if (!lifetime.signal.aborted && code !== "smart") setReserving("ready");
+                  if (lifetime.signal.aborted) return;
+                  setCheckingSmartAccount(false);
+                  if (code !== "smart") setReserving("ready");
                 });
               },
             }),

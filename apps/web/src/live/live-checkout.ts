@@ -1,4 +1,5 @@
 import type { LiveSetupView } from "../../../../packages/community/live.ts";
+import type { LocaleCode } from "../locale.ts";
 import {
   rememberDeadline,
   remainingDurationMs,
@@ -90,8 +91,9 @@ export const smartAccount = (error: unknown) =>
 export const otherPurchaseError = (error: unknown) =>
   error instanceof CheckoutUnavailable && error.code === "live_other_purchase";
 /** The first full minute after that wait. */
-export const waitOver = (untilMs: number) => new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit" })
-  .format(Math.ceil(untilMs / 60_000) * 60_000);
+export const waitOver = (untilMs: number, locale: LocaleCode = "en") =>
+  new Intl.DateTimeFormat(locale === "ar" ? "ar" : "en-GB", { hour: "2-digit", minute: "2-digit" })
+    .format(Math.ceil(untilMs / 60_000) * 60_000);
 export const tryAfter = (untilMs?: number) => untilMs ? "Try again after " + waitOver(untilMs) + "." : "Try again in a few minutes.";
 /** The server cannot say whether it has room. The next try may tell. */
 export const diskUnknown = (error: unknown) =>

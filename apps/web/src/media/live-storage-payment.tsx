@@ -88,7 +88,7 @@ const problems = {
 /** An approval nobody could follow to its end. It is not known to have failed. */
 export const approvalUnknown: PayProblem = { ...unsure("Couldn’t check the approval", "Check your wallet."), sent: true };
 /** The order could not be read, so an earlier request may exist. */
-const unread = unsure("Couldn’t check this payment", "Check it before you pay.");
+const unread: PayProblem = { ...unsure("Couldn’t check this payment", "Check it before you pay."), sent: true };
 
 type Spend = "approve" | "buy";
 export type PayStep =
@@ -245,10 +245,12 @@ export function createStoragePayer(props: PayProps) {
         message => { if (message) setStep({ kind: "working", on: "price", asked: sent }); });
     } catch (error) {
       if (lifetime.signal.aborted) return;
-      if (!refused(error)) problem(stillSettling(error) ? problems.settling : problems.unavailable);
+      if (!refused(error)) problem(stillSettling(error) ? problems.settling
+        : before.kind === "problem" && before.about === unread ? unread : problems.unavailable);
       return;
     }
     if (await known(order) || lifetime.signal.aborted) return;
+    if (props.clockOff?.()) { looking(); return; }
     const provider = selectedWallet();
     if (!provider || typeof provider.request !== "function") { problem(problems.no_wallet); return; }
     setStep({ kind: "working", on: asked ? "connect" : undefined });

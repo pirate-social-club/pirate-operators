@@ -590,6 +590,115 @@ test("wrong clock disables non-sent retry buttons with a warning and still allow
   sentLifetime.abort();
 });
 
+test("wrong clock never blocks Check again on an unread review, recovers a sent payment, and never opens the wallet otherwise", async () => {
+  const serverStart = Date.UTC(2026, 11, 26, 12, 0, 0);
+  vi.useFakeTimers({
+    now: serverStart + 45_000,
+    toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+  });
+  const monoStart = performance.now();
+  const serverNow = () => serverStart + Math.round(performance.now() - monoStart);
+  const json = (body: unknown, status = 200) =>
+    Response.json(body, { status, headers: { date: new Date(serverNow()).toUTCString() } });
+  let reviewFail = true;
+  let reviewCalls = 0;
+  let sentCalls = 0;
+  let walletRequested = false;
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const path = new URL(String(input), location.origin).pathname;
+      const now = serverNow();
+      const expiresAtMs = serverStart + 600_000;
+      if (path === "/api/public/live-payment/" + handle)
+        return json({
+          funding: {
+            method: "contract", network: "Gnosis", community, amountDisplay: "6.0744323762749440 xBZZ",
+            contractAddress: postage, expiresAtMs, expiresInMs: Math.max(0, expiresAtMs - now),
+            phase: "review", transactions: [],
+          },
+        });
+      if (path === "/api/live/payment-review/" + handle) {
+        reviewCalls++;
+        if (reviewFail) return json({ error: "live_payment_unavailable" }, 503);
+        return json({
+          handle, chainId: 100,
+          funding: {
+            method: "contract", network: "Gnosis", community, amountDisplay: "6.0744323762749440 xBZZ",
+            contractAddress: postage, expiresAtMs, expiresInMs: Math.max(0, expiresAtMs - now),
+            phase: "review", transactions: [], review: reviewTerms,
+          },
+        });
+      }
+      if (path === "/api/live/payment-confirmation/" + handle)
+        return json({ handle, chainId: 100, phase: "waiting" });
+      if (path === "/api/live/payment-progress/" + handle + "/sent") {
+        sentCalls++;
+        return json({ recorded: true });
+      }
+      throw new Error("unexpected request " + path);
+    }),
+  );
+  vi.stubGlobal("ethereum", {
+    on() {},
+    removeListener() {},
+    async request({ method }: { method: string }) {
+      if (method === "eth_accounts") return [payer];
+      if (method === "eth_chainId") return "0x64";
+      if (method === "eth_getCode") return "0x";
+      if (method === "eth_getTransactionReceipt") return null;
+      if (method === "eth_requestAccounts") {
+        walletRequested = true;
+        return [payer];
+      }
+      throw new Error("unexpected wallet request " + method);
+    },
+  });
+
+  const current = () => "fixture-csrf";
+  // Case 1: Nothing was sent; Check again still re-reads review without opening the wallet while clock stays wrong.
+  const firstLifetime = new AbortController();
+  const firstClient = liveCheckout(current, firstLifetime.signal, true);
+  const firstPage = mount(() => (
+    <LiveOrder handle={handle} community={community} client={firstClient} payer={payer} current={current} leave={() => {}} />
+  ));
+  await firstPage.see(() => firstPage.text().includes("Couldn’t check this payment"), "unread shown on 503");
+  expect(firstClient.clock.clockOff()).toBe(true);
+  expect(firstPage.button("Check again")?.disabled).toBe(false);
+  reviewFail = false;
+  const reviewsBefore = reviewCalls;
+  firstPage.button("Check again")!.click();
+  await firstPage.see(() => reviewCalls > reviewsBefore && firstPage.button("Pay")?.disabled === true,
+    "returns to disabled Pay without opening wallet");
+  expect(walletRequested).toBe(false);
+  firstLifetime.abort();
+  dispose?.();
+  dispose = undefined;
+  document.body.replaceChildren();
+
+  // Case 2: A purchase was sent locally before reload; Check again recovers and reports /sent despite wrong clock.
+  const bytes = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(orderId + ":" + payer)),
+  );
+  const slot =
+    "pirate.live-payment.v1." + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  localStorage.setItem(slot, "buy:" + purchase);
+  reviewFail = true;
+  const secondLifetime = new AbortController();
+  const secondClient = liveCheckout(current, secondLifetime.signal, true);
+  const secondPage = mount(() => (
+    <LiveOrder handle={handle} community={community} client={secondClient} payer={payer} current={current} leave={() => {}} />
+  ));
+  await secondPage.see(() => secondPage.text().includes("Couldn’t check this payment"), "unread shown before recovery");
+  expect(secondPage.button("Check again")?.disabled).toBe(false);
+  reviewFail = false;
+  secondPage.button("Check again")!.click();
+  await secondPage.see(() => sentCalls === 1 && secondPage.text().includes("Checking your payment"),
+    "recovers sent payment and reports /sent on wrong clock");
+  secondLifetime.abort();
+});
+
 test("fixing a wrong clock never offers payment a second time after one was sent", async () => {
   const serverStart = Date.UTC(2026, 11, 26, 12, 0, 0);
   vi.useFakeTimers({

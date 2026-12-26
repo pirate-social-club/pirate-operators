@@ -171,7 +171,7 @@ function PaidLiveHost(props: HostProps) {
   });
   const heldNotice = () => {
     const until = heldUntil();
-    return until ? message(words, "earlierPayment", { time: waitOver(until.untilMs) }) : "";
+    return until ? message(words, "earlierPayment", { time: waitOver(until.untilMs, locale) }) : "";
   };
   let creation: { title: string; requestId: string } | undefined;
   onCleanup(() => lifetime.abort());
