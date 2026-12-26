@@ -79,6 +79,9 @@ except m.Stop as stop: print(json.dumps(stop.report))`, program, choices, base, 
   assert.equal(damagedOther.copyRelease, "damaged");
   assert.equal(damagedOther.thisRelease, "4".repeat(40));
   assert.deepEqual(await readdir(join(opened, "keys")), ["a"], "another release keeps the opened copy");
+  const primary = await setup(good, { terminal: true, reply: { primary: { name: "site.hns-test" } } });
+  assert.equal(primary.error, "hns_primary_trust_unavailable");
+  assert.deepEqual(await readdir(join(opened, "keys")), ["a"], "a primary stays unplaced");
   const done = await setup(good, {
     terminal: true,
     sourceHead: "4".repeat(40),
