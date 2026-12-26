@@ -52,6 +52,7 @@ import { communityFetch, type CommunityDependencies, type CommunityEnv } from ".
 import { liveOrders } from "../services/community-live-evidence.ts";
 import { createSwarmLiveTransport, publicationConfiguration } from "../services/community-live-swarm.ts";
 import { firstSong } from "../services/first-song-profile.ts";
+import { LOST_LIVE } from "../services/return-hold-file.ts";
 import { returnReleaseApi } from "../services/return-hold.ts";
 import { communityRuntime } from "./community-runtime.ts";
 import { configuration, publisher } from "./fixtures/release-admission.ts";
@@ -441,17 +442,40 @@ test("a site that returns with a new writer can be upgraded and takes a new paid
   const live = { paidOwner: "0x" + "8".repeat(40), hostWallet: host.address, copySha256: "c".repeat(64) };
   settleCommunity(second, now + 2, live);
   settleCommunity(second, now + 3, live);
-  const restored = openSqliteD1(second);
-  t.after(() => restored.close());
-  const again = await site(undefined, { owner: live.paidOwner, now: now + 3,
-    community: { db: restored as unknown as D1Database, media: s.community.media, dispose: async () => undefined } });
-  const signedIn = await again.member();
-  again.env.UPGRADE_HOLD = { fetch: async () => Response.json({ schema: "pirate.community-return-hold/1",
-    copySha256: live.copySha256, returnId: "d".repeat(64) }) } as unknown as Fetcher;
+  const readCopy = async (path: string, copySha256: string, at: number) => {
+    const restored = openSqliteD1(path);
+    t.after(() => restored.close());
+    const again = await site(undefined, { owner: live.paidOwner, now: at,
+      community: { db: restored as unknown as D1Database, media: s.community.media, dispose: async () => undefined } });
+    const signedIn = await again.member();
+    again.env.UPGRADE_HOLD = { fetch: async () => Response.json({ schema: "pirate.community-return-hold/1",
+      copySha256, returnId: "d".repeat(64) }) } as unknown as Fetcher;
+    return { restored, orders: await view(again, signedIn) };
+  };
   const payer = wallet.address.toLowerCase();
-  assert.deepEqual(await view(again, signedIn), [
+  const { restored, orders } = await readCopy(second, live.copySha256, now + 3);
+  assert.deepEqual(orders, [
     { payer, paid: true }, { payer, paid: true }, { payer: stranger.address, paid: false },
   ]);
+
+  // The first return could not establish closure. A later copy proves it for
+  // just one of the payer's orders. A retry without that proof cannot undo it.
+  const nonce = await restored.prepare("SELECT nonce FROM live_paid_orders WHERE setup_id=?").bind(open.id).first<string>("nonce");
+  assert.ok(nonce);
+  const notices = async (db: typeof restored) => (await db.prepare("SELECT key,value FROM karaoke_state WHERE key GLOB ? ORDER BY key")
+    .bind(LOST_LIVE + "*").all<{ key: string; value: string }>()).results.map(({ key, value }) => ({ key, notice: JSON.parse(value) }));
+  const expected = (await notices(restored)).map(({ key, notice }) =>
+    ({ key, notice: key === LOST_LIVE + nonce ? { ...notice, closed: true } : notice }));
+  let source = restored;
+  for (const [index, proof] of [[nonce], []].entries()) {
+    const path = join(base, `later-${index}.sqlite`), copySha256 = (index ? "f" : "e").repeat(64);
+    await source.prepare("VACUUM INTO ?").bind(path).run();
+    settleCommunity(path, now + 4 + index, { ...live, copySha256, closed: proof });
+    const after = await readCopy(path, copySha256, now + 4 + index);
+    source = after.restored;
+    assert.deepEqual(after.orders, [{ payer, paid: true }, { payer: stranger.address, paid: false }]);
+    assert.deepEqual(await notices(after.restored), expected);
+  }
 });
 
 test("a payer signs in beside the host and can only reserve, review and confirm one Live", { timeout: 180_000 }, async t => {
