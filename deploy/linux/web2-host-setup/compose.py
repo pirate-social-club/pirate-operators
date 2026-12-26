@@ -1,4 +1,5 @@
 """Steps that make the server's keys, install the release and compose its files."""
+import errno
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ from web2_host_setup_base import ID, Stop, require
 from web2_host_setup_choices import hns_name
 from web2_host_setup_writer import WriterSteps
 
+CLEANUP_TAG = "user.pirate.return-cleanup"
 ADMISSION_LIMIT = 131072  # As the service reads it.
 SLOWEST_DISK = 4 * 1024 ** 2  # Bytes in a second that a server must manage while it places a copy.
 
@@ -64,6 +66,7 @@ class ComposeSteps(WriterSteps):
             self.writer_ready()
         typed = self.h.ask(CONFIRM)
         self.h.own(opened)
+        original = opened.lstat()
         size = 0
         for folder, names, files in os.walk(opened):
             for name in [*names, *files]:
@@ -110,7 +113,9 @@ class ComposeSteps(WriterSteps):
                 "thisRelease": warn["thisRelease"],
                 **({k: warn[k] for k in ("copyReleaseSha256", "thisReleaseSha256") if k in warn}),
             }), flush=True)
-        return {**done, "chosen": self.c.get("hnsHostname"), "opened": dict(self.c["returning"])}
+        cleanup = {"directory": [original.st_dev, original.st_ino, original.st_uid],
+                   "changed": original.st_ctime_ns, "tag": os.urandom(16).hex()}
+        return {**done, "chosen": self.c.get("hnsHostname"), "opened": dict(self.c["returning"]), "cleanup": cleanup}
 
     def placement(self, result):
         """Check both a fresh answer before saving it and a resumed step before deleting the copy."""
@@ -145,23 +150,72 @@ class ComposeSteps(WriterSteps):
                           "next": " ".join(said) or "The community had no Handshake or .eth name."}), flush=True)
 
     def remove_opened(self):
-        """A later delivery can reuse the same folder while setup is paused."""
+        """Only the placed directory may move out of the receiver's way. Never delete at the delivery path."""
         opened = self.opened_folder()
-        placed = self.done["returned"].get("opened")
+        result = self.done["returned"]
+        placed, cleanup = result.get("opened"), result.get("cleanup")
         if opened is None and placed is None:
             return  # An older record without a directory can resume only after cleanup.
         require(placed == self.c["returning"], "choices_changed")
-        if opened is None:
+        if cleanup is None:
+            require(opened is None, "community_return_other_copy")
+            return
+        tag = cleanup["tag"]
+        require(isinstance(tag, str) and re.fullmatch("[0-9a-f]{32}", tag), "community_return_other_copy")
+        source = Path(placed["directory"])
+        pending = ".return-cleanup-" + tag
+        try:
+            parent = os.open(source.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            require(opened is None, "community_return_other_copy")
             return
         try:
-            fd = os.open(opened / "copy-sha256", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with open(fd, "rb") as marker:
-                require(stat.S_ISREG(os.fstat(fd).st_mode), "community_return_other_copy")
-                digest = placed["copySha256"].encode()
-                require(marker.read(66) in (digest, digest + b"\n"), "community_return_other_copy")
-        except OSError:
+            try:
+                os.stat(pending, dir_fd=parent, follow_symlinks=False)
+                require(opened is None, "community_return_other_copy")
+            except FileNotFoundError:
+                if opened is None:
+                    return
+            info = os.fstat(parent)
+            require(source.parent.resolve() == source.parent and info.st_uid == os.geteuid()
+                    and not info.st_mode & 0o022, "return_folder_unsafe")
+            if opened is not None:
+                self.check_cleanup(parent, source.name, cleanup, placed["copySha256"], moving=True)
+                os.rename(source.name, pending, src_dir_fd=parent, dst_dir_fd=parent)
+            # A second delivery during the pause leaves both trees for the operator.
+            require(self.opened_folder() is None, "community_return_other_copy")
+            self.check_cleanup(parent, pending, cleanup, placed["copySha256"], moving=False)
+            shutil.rmtree(pending, dir_fd=parent)
+        except OSError as error:
+            if error.errno == errno.ENOTSUP:
+                raise Stop("return_cleanup_unavailable", next="Cleanup needs a filesystem with user extended attributes.")
             raise Stop("community_return_other_copy")
-        shutil.rmtree(opened)
+        finally:
+            os.close(parent)
+
+    def check_cleanup(self, parent, name, cleanup, digest, moving):
+        folder = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            info = os.fstat(folder)
+            require([info.st_dev, info.st_ino, info.st_uid] == cleanup["directory"]
+                    and info.st_uid in (ID, os.geteuid()) and not info.st_mode & 0o077, "community_return_other_copy")
+            try:
+                fd = os.open("copy-sha256", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+            except FileNotFoundError:
+                require(not moving, "community_return_other_copy")
+            else:
+                with open(fd, "rb") as marker:
+                    file = os.fstat(fd)
+                    require(stat.S_ISREG(file.st_mode) and file.st_nlink == 1, "community_return_other_copy")
+                    require(marker.read(66) in (digest.encode(), digest.encode() + b"\n"), "community_return_other_copy")
+            # The tag survives unlinking every child, but not removal and reuse of the inode.
+            # A stop after tagging and before rename changes ctime, so verify the tag on either path.
+            tag = cleanup["tag"].encode()
+            if moving and info.st_ctime_ns == cleanup["changed"]:
+                os.setxattr(folder, CLEANUP_TAG, tag)
+            require(os.getxattr(folder, CLEANUP_TAG) == tag, "community_return_other_copy")
+        finally:
+            os.close(folder)
 
     def permit_return(self):
         return self.node("web2-host-compose-cli.ts", "--action", "return-permit", "--request", self.request("return-permit", {
