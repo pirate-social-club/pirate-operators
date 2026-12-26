@@ -44,6 +44,12 @@ const opening = ["/.well-known/pirate-client.json", "/api/public/community", "/a
 
 for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "early"], [alternate, "entry"]] as const) {
   test(`built member page, ${service === site ? "default" : "separate"} service, ${first} first`, async ({ page }) => {
+    const start = Date.now();
+    const manifest = JSON.parse(await readFile("dist/live/.vite/manifest.json", "utf8")) as Record<string, { file: string; imports?: string[] }>;
+    for (const item of Object.values(manifest)) {
+      if (/^app\/assets\/(early-reads|index)-.*\.js$/.test(item.file))
+        console.log("startup", item.file, item.imports?.map((name) => manifest[name]?.file) ?? []);
+    }
     const html = await readFile("dist/live/index.html", "utf8");
     const requests: string[] = [], assets: string[] = [], ranges: string[] = [];
     const context = page.context();
@@ -289,6 +295,24 @@ for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "e
       expect(requests).not.toContain(artwork);
       expect(staticReads).toEqual([]);
       await expect(audio).toHaveAttribute("crossorigin", "anonymous");
+      page.on("console", (message) => {
+        if (message.text().startsWith("profile input")) console.log(Date.now() - start, message.text());
+      });
+      await authorLink.evaluate((link) => {
+        for (const type of ["focusin", "mousedown", "mouseup", "auxclick", "click"]) {
+          document.addEventListener(type, (event) => {
+            const target = event.target as Element;
+            const mouse = event instanceof MouseEvent ? event : null;
+            const hit = mouse && document.elementFromPoint(mouse.clientX, mouse.clientY);
+            queueMicrotask(() => console.log("profile input", JSON.stringify({
+              type, button: mouse?.button, trusted: event.isTrusted, prevented: event.defaultPrevented,
+              target: target.tagName, author: link.contains(target), hit: hit?.tagName,
+              focus: document.activeElement?.tagName, connected: link.isConnected,
+              menu: !!document.querySelector('[role="menu"]'), dialog: !!document.querySelector('[role="dialog"]'),
+            })));
+          }, true);
+        }
+      });
       await page.getByRole("button", { name: "Post options" }).click();
       const download = page.waitForEvent("download");
       await page.getByRole("menuitem", { name: "Publication receipt" }).click();
@@ -298,7 +322,9 @@ for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "e
     expect(page.context().pages().map((tab) => tab.url())).toEqual([site + "/#song-" + catalogPostId]);
 
     if (service !== site) {
+      console.log("before middle click", Date.now() - start);
       await direct("/#profile-" + catalogAuthorId, profileUnavailable, authorLink);
+      console.log("after profile tab", Date.now() - start);
       await authorLink.click();
       await expect(page).toHaveURL(site + "/#profile-" + catalogAuthorId);
       await unavailable(page, profileUnavailable);
