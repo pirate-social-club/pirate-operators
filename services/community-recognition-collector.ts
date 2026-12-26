@@ -1,3 +1,4 @@
+import { HttpRequestError, TimeoutError } from "viem";
 import { canonical, CommunityError, hashJson, insist, integer, object } from "../packages/community/common.ts";
 import type { CatalogPublicationPorts } from "../packages/community/catalog-publication.ts";
 import { authorizeCanonicalRequest, canonicalPath, readCanonicalBytes } from "../packages/recognition/canonical-protocol.ts";
@@ -51,7 +52,8 @@ export async function runRecognitionCollector(ports: CatalogPublicationPorts, se
     try {
       config = await interruptible(signal, () => ports.currentConfiguration());
     } catch (error) {
-      if (beforeDispatch && !signal.aborted && (error instanceof TypeError ||
+      if (beforeDispatch && !signal.aborted && (error instanceof TypeError || error instanceof TimeoutError ||
+          error instanceof HttpRequestError && [408, 429, 500, 502, 503, 504].includes(error.status ?? 0) ||
           error instanceof DOMException && error.name === "TimeoutError" ||
           error instanceof CommunityError && ([408, 429, 502, 504].includes(error.status) ||
             error.status === 503 && error.code === "community_authority_unavailable"))) return;
