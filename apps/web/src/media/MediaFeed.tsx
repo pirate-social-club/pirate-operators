@@ -864,11 +864,14 @@ export function MediaFeed(props: {
           onEndReached={(fromSwipe) => {
             if (reading() !== "failed" || (fromSwipe && cursor !== undefined)) void read();
           }}
-          onActivePostChange={(id) => {
+          onActivePostChange={(id, row) => {
             setActive(id);
             setBegun(hasFrame(id) ? id : undefined);
             if (index(id) >= 0) props.onVideo?.(id);
             if (!choice?.restoring) return;
+            // FeedScroll reports zero before scrolling to a remembered row.
+            // Zero is final when the opening clip is gone or Live comes first.
+            if (row === 0 && place(openOn()) > 0) return;
             if (choice.id !== id) return cancelChoice();
             const { resume } = choice;
             choice.restoring = false;
