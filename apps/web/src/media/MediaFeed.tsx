@@ -450,6 +450,7 @@ export function MediaFeed(props: {
         const one = got[0];
         if (!earlyLink || !one || gone || readGen !== generation || feedDone) return;
         placed = one;
+        seen.add(one.id);
         unlinked = false;
         linkSeen = true;
         setItems([one]);
@@ -492,10 +493,8 @@ export function MediaFeed(props: {
       }
     }
     busy = false;
-    let rest: readonly MediaFeedItem[] = [];
     if (placed) {
-      rest = found.filter(({ id }) => id !== placed!.id);
-      if (rest.length) setItems((before) => [...before, ...rest]);
+      if (found.length) setItems((before) => [...before, ...found]);
     } else {
       const next = linked ? [linked, ...found.filter(({ id }) => id !== linked.id)] : found;
       setItems((before) => (reset ? next : [...before, ...next]));
@@ -504,8 +503,6 @@ export function MediaFeed(props: {
     setReading(end);
     if (first && asked && end !== "failed" && cursor !== undefined)
       props.kept?.keep(asked, { items: found, cursor });
-    if (placed && !rest.length && end !== "failed" && cursor !== null)
-      void read();
   }
   /** The linked video, or nothing if it cannot be watched: then this says so,
    * and the others are there. Any other failure is thrown. */

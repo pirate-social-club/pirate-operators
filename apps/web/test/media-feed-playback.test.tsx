@@ -1336,3 +1336,19 @@ test("a shared video stays playing when the feed list fails, Try again appends t
   );
   expect(backIds).toEqual([item5.id, item1.id, item2.id]);
 });
+
+test("a shared video stops after five empty pages until the viewer asks for more", async () => {
+  const video = makeItem(5);
+  let reads = 0;
+  const { host } = mountFeed({
+    linked: async () => ({ version: MEDIA_VERSION, items: [video], cursor: null }),
+    feed: async () => {
+      await Promise.resolve();
+      return { version: MEDIA_VERSION, items: [], cursor: String(++reads) };
+    },
+  }, { linked: video.id });
+  await settle();
+  expect(reads).toBe(5);
+  expect(host.querySelectorAll("[data-media-post]")).toHaveLength(1);
+  expect(host.textContent).toContain("Load more");
+});

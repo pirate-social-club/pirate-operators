@@ -142,6 +142,8 @@ let server: {
   verifySignals: (AbortSignal | null | undefined)[];
   verifyGate?: () => Promise<void> | undefined;
   publicResultsOnCalls: number;
+  stallAfterVerify?: string;
+  stalledSignal?: AbortSignal | null;
   joinPostCalls: number;
   challengeCount: number;
   logoutCsrf: string[];
@@ -156,6 +158,10 @@ let dispose: (() => void) | undefined;
 async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const url = new URL(input instanceof Request ? input.url : String(input), location.href);
   asked.push(url.pathname);
+  if (server.stallAfterVerify === url.pathname && server.verifySignals.length) {
+    server.stalledSignal = init?.signal;
+    return new Promise<Response>(() => {});
+  }
   if (url.pathname === CONFIG) {
     return Response.json({
       schema: "pirate.community-client-config/1",
@@ -173,7 +179,7 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
     return Response.json({
       communityId: server.communityId,
       name: server.communityName,
-      posts: server.posts,
+      posts: server.stallAfterVerify === "/api/feed" ? undefined : server.posts,
       livePosts: [],
     });
   }
@@ -1832,12 +1838,15 @@ test("two hung post-verify /api/session reads fall back to the closable failed s
   const secondHung = new Promise<void>((resolve) => {
     releaseSecond = resolve;
   });
+  let recover!: () => void;
+  const checking = new Promise<void>((resolve) => { recover = resolve; });
+  localStorage.setItem("last-sign-in", "signed-out");
   await open({
     sessionQueue: [
       401,
       { gate: firstHung },
       { gate: secondHung },
-      { communityId: COMMUNITY_A, mossAddress: WALLET_A, publicResults: "unavailable" },
+      { gate: checking, mossAddress: WALLET_A, publicResults: "unavailable" },
     ],
   });
   const signIn = await until(() => button("Sign in"));
@@ -1870,10 +1879,77 @@ test("two hung post-verify /api/session reads fall back to the closable failed s
   button("Try again")!.click();
   await vi.advanceTimersByTimeAsync(50);
   expect(times("/api/session")).toBe(4);
+  expect(document.querySelector('[data-sign-in-state="working"]')).not.toBeNull();
+  expect(server.sessionSignals[3]?.aborted).toBe(false);
+  recover();
+  await vi.advanceTimersByTimeAsync(50);
+  expect(localStorage.getItem("last-sign-in")).toBe(WALLET_A);
+  expect(bodyText()).toContain("Signed in");
   expect(wallet.signMessageCalls).toBe(1);
   expect(document.querySelector("[data-sign-in-state]")).toBeNull();
   expect(button("Sign in")).toBeUndefined();
 
   releaseFirst();
   releaseSecond();
+});
+
+test.each([CONFIG, "/api/public/community", "/api/feed", "/api/learning/public-results/on"])(
+  "a stalled %s after verification cannot hold the sign-in sheet open",
+  async (path) => {
+    await open({
+      stallAfterVerify: path,
+      sessionQueue: [401, { publicResults: path.endsWith("/on") ? "off" : "pending" }],
+    });
+    const signIn = await until(() => button("Sign in"));
+    vi.useFakeTimers();
+    signIn.click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(document.querySelector('[data-sign-in-state="working"]')).not.toBeNull();
+    expect(server.stalledSignal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(server.stalledSignal?.aborted).toBe(true);
+    expect(document.querySelector("[data-sign-in-state]")).toBeNull();
+    expect(bodyText()).toContain("Signed in");
+    expect(wallet.signMessageCalls).toBe(1);
+  },
+);
+
+test.each([WALLET_A, WALLET_B])("Try again checks the verified account before clearing a withdrawal for %s", async (address) => {
+  const gate = new Promise<void>(() => {});
+  await open({ sessionQueue: [401, { gate }, { gate }, { mossAddress: address, publicResults: "off" }] });
+  const signIn = await until(() => button("Sign in"));
+  vi.useFakeTimers();
+  signIn.click();
+  await vi.advanceTimersByTimeAsync(40_050);
+  button("Try again")!.click();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(document.querySelector("[data-sign-in-state]")).toBeNull();
+  if (address === WALLET_B) {
+    expect(bodyText()).toContain("Another account is signed in.");
+    expect(bodyText()).not.toContain("Signed in");
+    expect(server.publicResultsOnCalls).toBe(0);
+    expect(wallet.signMessageCalls).toBe(1);
+  } else {
+    expect(bodyText()).toContain("Signed in");
+    expect(server.publicResultsOnCalls).toBe(1);
+    expect(wallet.signMessageCalls).toBe(2);
+    expect(times(CONFIG)).toBe(2);
+  }
+});
+
+test("a second verification with two session timeouts waits for Try again before any further reads", async () => {
+  const gate = new Promise<void>(() => {});
+  await open({ sessionQueue: [401, { publicResults: "off" }, { gate }, { gate }, { publicResults: "on" }] });
+  const signIn = await until(() => button("Sign in"));
+  vi.useFakeTimers();
+  signIn.click();
+  await vi.advanceTimersByTimeAsync(40_050);
+  expect(times("/api/session")).toBe(4);
+  expect(document.querySelector('[data-sign-in-state="failed"]')).not.toBeNull();
+  button("Try again")!.click();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(bodyText()).toContain("Signed in");
+  expect(wallet.signMessageCalls).toBe(2);
+  expect(server.publicResultsOnCalls).toBe(1);
+  expect(times(CONFIG)).toBe(2);
 });

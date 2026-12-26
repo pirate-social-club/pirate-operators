@@ -1781,7 +1781,8 @@ test(
       () => "",
       async (input, init) => {
         publicCalls.push(String(input));
-        return hangUntilAbort(init?.signal);
+        // A prefetched response may never settle, even after abort.
+        return String(input) === "/api/media/feed" ? new Promise<Response>(() => {}) : hangUntilAbort(init?.signal);
       },
       { timeoutMs: 50 },
     );

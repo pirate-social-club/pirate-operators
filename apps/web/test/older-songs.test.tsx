@@ -40,7 +40,7 @@ let all: number[], pages: string[], failing: boolean, signedIn: boolean, operato
 let withdrawVideos: number | "fail", withdrawReads: number;
 /** Videos by the time of the songs around them, newest first, two on a page. */
 let clips: number[], clipPages: string[], refuseClips: string | undefined;
-let videoHome: boolean, studyEnabled: boolean, lookedUpSongs: string[];
+let videoHome: boolean, studyEnabled: boolean, studyDisabled: boolean, lookedUpSongs: string[];
 let clipSongPostId: ((at: number) => string | undefined) | undefined;
 const clipId = (at: number) => `00000000-0000-4000-8000-${String(at * 10).padStart(12, "0")}`;
 let dispose: (() => void) | undefined, host: HTMLElement;
@@ -82,7 +82,7 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
     lookedUpSongs.push(oneSong[1]!);
     const found = all.find((n) => postId(n) === oneSong[1]);
     return found !== undefined
-      ? Response.json(song(found))
+      ? Response.json({ ...song(found), ...(studyDisabled ? { practice: { study: false } } : {}) })
       : Response.json({ error: "not_found" }, { status: 404 });
   }
   if (url.pathname === "/api/public/authors") {
@@ -155,7 +155,7 @@ beforeEach(() => {
   clipPages = [];
   refuseClips = undefined;
   videoHome = false;
-  studyEnabled = false;
+  studyEnabled = studyDisabled = false;
   lookedUpSongs = [];
   clipSongPostId = undefined;
   failing = signedIn = operator = false;
@@ -458,7 +458,7 @@ test("the author's page reads on by itself", async () => {
   await soon(() => expect(asked).toEqual([null, "2", "4"]));
 });
 
-test("an older video on Home shows practice buttons without pre-fetching and looks up its one song on tap", async () => {
+function prepareVideoHome() {
   vi.stubGlobal("matchMedia", (query: string) => ({
     matches: false,
     media: query,
@@ -471,6 +471,10 @@ test("an older video on Home shows practice buttons without pre-fetching and loo
 
   videoHome = true;
   studyEnabled = true;
+}
+
+test("an older video on Home shows practice buttons without pre-fetching and looks up its one song on tap", async () => {
+  prepareVideoHome();
   clips = [2, 1];
   clipSongPostId = (at) => postId(at);
   await open("/#/");
@@ -511,4 +515,52 @@ test("an older video on Home shows practice buttons without pre-fetching and loo
     expect(lookedUpSongs).toEqual([postId(1)]);
     expect(new URL(location.href).searchParams.get("study")).toBe(postId(1));
   });
+});
+
+test.each(["study", "karaoke", "study-disabled"])("an unavailable older song explains a %s tap and removes unavailable actions", async (action) => {
+  prepareVideoHome();
+  clips = [1];
+  clipSongPostId = () => postId(1);
+  await open("/#/");
+  const control = (type: string) =>
+    host.querySelector<HTMLButtonElement>(`[data-media-post="${clipId(1)}"] button[data-feed-action="${type}"]`);
+  await soon(() => expect(control("study")).toBeTruthy());
+  studyDisabled = action === "study-disabled";
+  if (!studyDisabled) all = all.filter((n) => n !== 1);
+  control(studyDisabled ? "study" : action)!.click();
+  await soon(() => {
+    expect(document.body.textContent).toContain(studyDisabled ? "Not available here." : "This song isn’t here.");
+    expect(control("study")).toBeNull();
+    expect(Boolean(control("karaoke"))).toBe(studyDisabled);
+  });
+  expect(lookedUpSongs).toEqual([postId(1)]);
+  expect(location.search).toBe("");
+});
+
+test("a stalled Home prefetch is aborted and can be retried without replacing the shared video", async () => {
+  prepareVideoHome();
+  clips = [1];
+  clipSongPostId = (at) => postId(at);
+  let requests = 0;
+  let early: AbortSignal | null | undefined;
+  vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+    if (input === "/api/media/feed" && ++requests === 1) {
+      early = init?.signal;
+      return new Promise<Response>(() => {});
+    }
+    return answer(input, init);
+  });
+  await open(`/#video-${clipId(1)}`);
+  const shared = () => host.querySelector(`[data-media-post="${clipId(1)}"] video`);
+  await soon(() => expect(shared()).toBeTruthy());
+  const original = shared();
+  expect(early?.aborted).toBe(false);
+  await soon(() => expect(host.textContent).toContain("Couldn’t load more."));
+  expect(early?.aborted).toBe(true);
+  expect(requests).toBe(1);
+  clips = [1, 2];
+  tab("Try again").click();
+  await soon(() => expect(host.querySelector(`[data-media-post="${clipId(2)}"]`)).toBeTruthy());
+  expect(shared()).toBe(original);
+  expect(requests).toBe(2);
 });
