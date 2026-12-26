@@ -1,3 +1,4 @@
+import { memberFetch, publicService } from "../../live/member-service.ts";
 import type {
   OwnerProfile,
   PublicProfile,
@@ -51,7 +52,9 @@ const media = (value: unknown) => {
       path.includes("#"))
   )
     fail();
-  return path;
+  // Relative images and their retries would go to the static host. Keep
+  // the existing fallbacks until profile images have an anonymous transport.
+  return publicService ? null : path;
 };
 export function decodeProfile(
   value: unknown,
@@ -125,7 +128,7 @@ export function createProfileClient(
   ) => {
     let response: Response;
     try {
-      response = await fetcher(path, {
+      response = await memberFetch(path, {
         method: body ? "PUT" : "GET",
         signal,
         cache: "no-store",
@@ -137,7 +140,7 @@ export function createProfileClient(
             : {}),
         },
         ...(body ? { body: JSON.stringify(body) } : {}),
-      });
+      }, fetcher);
     } catch (error) {
       if (signal.aborted) throw error;
       throw new ProfileRequestError(0, "profile_outcome_unknown");

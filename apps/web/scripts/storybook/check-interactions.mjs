@@ -65,6 +65,8 @@ const checks = [
   ["community-screens-song-detail--visitor", 390],
   ["community-screens-song-detail--join-check", 1280],
   ["community-flows-sign-in--unavailable", 390],
+  ["community-flows-video-post--keep-then-discard", 390],
+  ["community-flows-video-post--keep-then-discard", 390, undefined, undefined, "ar"],
   ["community-flows-song-composer--cover-from-audio-file", 390],
   ["community-flows-song-composer--own-cover", 1440],
   ["wallet-screens-portfolio--claim-failure-retry", 390],
@@ -290,9 +292,9 @@ let browser;
 try {
   const origin = "http://127.0.0.1:" + server.httpServer.address().port;
   browser = await chromium.launch();
-  for (const [id, width, trigger, avatar] of checks) {
+  for (const [id, width, trigger, avatar, lang] of checks) {
     const page = await browser.newPage({ viewport: { width, height: width === 390 ? 844 : 900 } });
-    const label = avatar ? id + " " + avatar.theme : id;
+    const label = avatar ? id + " " + avatar.theme : lang ? id + " " + lang : id;
     page.on("pageerror", (error) => failures.push(label + ": " + error.message));
     await page.addInitScript(installAuditChannel);
     await page.route("**/*", (route) => new URL(route.request().url()).origin === origin
@@ -301,6 +303,7 @@ try {
       const url = new URL("/iframe.html?viewMode=story&id=" + id, origin);
       const theme = avatar?.theme ?? (id.startsWith("live-flows-broadcast--mobile-") ? "light" : undefined);
       if (theme) url.searchParams.set("globals", "theme:" + theme);
+      if (lang) url.searchParams.set("lang", lang);
       await page.goto(url.href);
       const done = await page.waitForFunction((storyId) => {
         const { events, phases } = window.__PIRATE_STORY_AUDIT__;

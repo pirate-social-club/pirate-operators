@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { publicId } from "../packages/community/common.ts";
 import { loadJob } from "../packages/community/publication-store.ts";
+import { runCommunityJob } from "../services/community-jobs.ts";
 import { signRecognitionRequest } from "../packages/recognition/authorization.ts";
 import { reservationId } from "../packages/recognition/intent.ts";
 import { ENOUGH_HEADER, ENOUGH_IDENTIFIED } from "../packages/recognition/reservation-receipt.ts";
@@ -56,6 +57,52 @@ test("a song that is not ready in time is still answered with not yet, and nothi
   assert.equal(questions(f), before + 1);
   assert.equal(f.responses.at(-1)!.status, 202);
   assert.equal(f.counts.lookups, lookups);
+});
+
+// A held answer already spent the polling interval. A slow error may look
+// similar but cannot earn the earlier wake. No extra provider work in either case.
+test("only a long, verified pending catalog answer shortens the next wait", { timeout: 120000 }, async (t) => {
+  const f = await reservationFixture();
+  t.after(f.dispose);
+  const song = await indexing(f), { ports } = song.app.f;
+  const original = ports.catalog!.transport!;
+  let now = Date.now(), waited = 0, fail = false, questionsSent = 0;
+  const measured = {
+    ...ports, clock: { now: () => now },
+    catalog: { ...ports.catalog!, transport: async (request: Request) => {
+      assert.equal(new URL(request.url).pathname, statusPath);
+      questionsSent++;
+      const response = await original(request);
+      assert.equal(response.status, 202);
+      now += waited;
+      return fail ? new Response(null, { status: 503 }) : response;
+    } },
+  };
+  const sent: { revision?: number; delay?: number }[] = [];
+  const jobs = { async send(message: { jobId: string; revision?: number }, options?: QueueSendOptions) {
+    assert.equal(message.jobId, song.jobId);
+    sent.push({ revision: message.revision, delay: options?.delaySeconds });
+  } };
+  const before = { ...f.counts };
+  for (const [delay, refused, expected] of [[0, false, 5], [8000, true, 5], [8000, false, 1]] as const) {
+    waited = delay;
+    fail = refused;
+    const job = await loadJob(ports.db, song.jobId);
+    const previous = sent.length;
+    assert.equal(await runCommunityJob(measured, jobs, song.jobId, job.revision), "uncertain");
+    assert.equal(sent.length, previous + 1);
+    assert.deepEqual(sent.at(-1), { revision: job.revision + 1, delay: expected });
+    await runCommunityJob(measured, jobs, song.jobId, job.revision);
+    assert.equal(sent.length, previous + 1, "duplicate delivery leaves one wake");
+    assert.equal(questionsSent, previous + 1, "one question per new revision");
+    assert.deepEqual(f.counts, before);
+    now += expected * 1000;
+  }
+  f.flags.indexing = false;
+  for (let n = 0; n < 4 && f.wakes.length; n++) await f.deliverShared();
+  await song.app.deliver(song.jobId);
+  assert.equal((await loadJob(ports.db, song.jobId)).phase, "pin_audio");
+  assert.deepEqual([f.counts.uploads, f.counts.identifies], [1, 2]);
 });
 
 test("a permission that ends while the question is held never yields ready", { timeout: 120000 }, async (t) => {

@@ -23,8 +23,8 @@ export function RewardPaymentPanel(props: {
   /** Looked for without an answer for a while. */
   unconfirmed: boolean;
   onCheckAgain: () => void;
-  /** The wallet step reached the service, and its end is not known here. */
-  onReplyLost: () => void;
+  outdated: boolean;
+  onDispatchEnd: () => void;
   data: RewardsData;
   /** The heading of the recorded payments, for what leads there. */
   heading?: (element: HTMLElement) => void;
@@ -51,16 +51,32 @@ export function RewardPaymentPanel(props: {
           );
         },
       );
-      await props.data.operation(`/payments/${payment.paymentId}/outcome`, {
-        attemptId,
-        ...result,
-      });
+      // The wallet may already have paid. Bound only the report and let the
+      // page read the recorded payment again, even if the transport stays open.
+      const report = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          props.data.operation(`/payments/${payment.paymentId}/outcome`, {
+            attemptId,
+            ...result,
+          }, report.signal),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              resolve();
+              report.abort();
+            }, 15_000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
     } catch (error) {
       keepReview = error instanceof RewardWalletAccountError;
-      if (dispatched) props.onReplyLost();
       throw error;
     } finally {
-      if (!keepReview) props.onSelect(null);
+      if (dispatched) props.onDispatchEnd();
+      if (dispatched || !keepReview) props.onSelect(null);
     }
   }
   const active = (p: RewardPayment) =>
@@ -198,7 +214,7 @@ export function RewardPaymentPanel(props: {
                 <Show when={active(payment) && isOldPaymentId(payment.guardNonce)}>
                   <Type as="p">{OLD_PAYMENT_MESSAGE}</Type>
                 </Show>
-                <Show when={active(payment)}>
+                <Show when={active(payment) && !props.outdated}>
                   <Button
                     variant="outline"
                     disabled={props.busy}

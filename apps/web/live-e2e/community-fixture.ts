@@ -57,7 +57,7 @@ interface Release {
     { slot: string; state: string; sha256: string; byteLength: number }
   >;
 }
-function wav() {
+export function wav() {
   const samples = 16000,
     bytes = Buffer.alloc(44 + samples * 2);
   bytes.write("RIFF", 0);

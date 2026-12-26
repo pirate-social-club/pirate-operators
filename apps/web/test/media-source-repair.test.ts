@@ -1774,6 +1774,24 @@ test(
       "DELETE /api/media/media-fixture?unless=held",
       "DELETE /api/media/media-fixture?unless=held",
     ]);
+
+    // Public feed and linked reads are bounded by timeoutMs and do not double-fire in client.ts.
+    const publicCalls: string[] = [];
+    const publicClient = mediaClient(
+      () => "",
+      async (input, init) => {
+        publicCalls.push(String(input));
+        // A prefetched response may never settle, even after abort.
+        return String(input) === "/api/media/feed" ? new Promise<Response>(() => {}) : hangUntilAbort(init?.signal);
+      },
+      { timeoutMs: 50 },
+    );
+    await assert.rejects(() => publicClient.feed(), { name: "TimeoutError" });
+    await assert.rejects(() => publicClient.linked("video-1"), { name: "TimeoutError" });
+    assert.deepEqual(publicCalls, [
+      "/api/media/feed",
+      "/api/media/feed?video=video-1",
+    ]);
   },
 );
 

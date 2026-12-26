@@ -1,5 +1,6 @@
 // Story-only doubles extracted from exact c7cb8783 video-authoring.stories.tsx.
 // They simulate device timing; they establish no physical-device acceptance.
+import type { VideoComposerPorts } from "../../src/media/video-flow.ts";
 import type { GuideAudio } from "../../src/media/reference/src/features/posts/video-submission/video-composer-media.ts";
 import {
   VideoCaptureError,
@@ -142,5 +143,36 @@ export function captureDouble(
         for (const track of stream.getTracks()) track.stop();
       },
     };
+  };
+}
+
+/** Simulate a complete take without depending on a browser encoder. */
+export function recordedDevice(): VideoComposerPorts["device"] {
+  return {
+    createGuideAudio: () => storyGuide(),
+    openPreview: async () => canvasStream(),
+    startCapture: async (input) => {
+      const stream = input.stream ?? canvasStream();
+      return {
+        stream,
+        captureOriginMs: performance.now(),
+        stop: async () =>
+          new File([new Uint8Array(8)], "recorded-take.mp4", {
+            type: "video/mp4",
+          }),
+        cancel: async () => {
+          for (const track of stream.getTracks()) track.stop();
+        },
+      };
+    },
+    alignTake: async (file, requestedMs) => ({
+      file,
+      trimmedMs: 0,
+      requestedMs,
+      aligned: true,
+    }),
+    inspectFile: async (file) => file,
+    // A take covers the whole part of the song (15 s) and a little more, or Post stays off.
+    measureDuration: async () => 15_100,
   };
 }

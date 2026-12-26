@@ -36,6 +36,9 @@ import { reportPostTiming, StageTimes, timingCode } from "./post-timing.ts";
 // across the whole job so that it stays bounded after a restart.
 const EARLY_CATALOG_SECONDS = 5;
 const EARLY_CATALOG_PARKS = 12;
+// A status read can already spend eight seconds waiting for the recording.
+// Only a verified pending reply can shorten the pause after a long read.
+const LONG_CATALOG_READ_MS = 8_000;
 const CATALOG_POLL_SECONDS = 15;
 // One entry per status-only check of the same original operation. Once these
 // are used up, the minute cron decides.
@@ -79,6 +82,7 @@ export function nextJobWakeDelay(
   errorCode: string | null,
   leased = true,
   priorParks = 0,
+  longCatalogRead = false,
 ): number | null {
   if (!leased) return null;
   if (isPublicationStep(nextPhase)) {
@@ -89,9 +93,9 @@ export function nextJobWakeDelay(
     errorCode === "catalog_pending" &&
     (previousPhase === "catalog_reserve" || previousPhase === "catalog_confirm")
   ) {
-    return priorParks < EARLY_CATALOG_PARKS
-      ? EARLY_CATALOG_SECONDS
-      : CATALOG_POLL_SECONDS;
+    if (priorParks >= EARLY_CATALOG_PARKS) return CATALOG_POLL_SECONDS;
+    if (previousPhase === "catalog_reserve" && longCatalogRead) return 1;
+    return EARLY_CATALOG_SECONDS;
   }
   return null;
 }
@@ -415,6 +419,7 @@ async function runLeasedJob(
       timed("validate", operation.step, () => original.validate(operation, result, job)),
   };
   let leasedJob: PublicationJob | null = null;
+  let longCatalogRead = false;
   let committedTransition = false;
   let submitted: string | null = null;
   let receiptBinding: string | undefined;
@@ -623,6 +628,8 @@ async function runLeasedJob(
     async reconcile(operation, job) {
       requireOriginal(operation);
       requireOriginalPin(operation, job);
+      const reading = operation.step === "catalog_reserve";
+      const started = reading ? (ports.clock?.now() ?? Date.now()) : 0;
       let result: Awaited<ReturnType<PublicationDriver["reconcile"]>>;
       try {
         result = await baseDriver.reconcile(operation, job);
@@ -636,6 +643,10 @@ async function runLeasedJob(
         return { kind: "unknown" };
       }
       if (result.kind === "unknown") {
+        // The driver verifies the status reply before returning unknown.
+        // Transport failures and invalid answers throw and keep the usual wait.
+        if (reading)
+          longCatalogRead = (ports.clock?.now() ?? Date.now()) - started >= LONG_CATALOG_READ_MS;
         recordPinStatusCheck(operation, job);
         recordReceiptCheck(operation, job);
       }
@@ -834,7 +845,7 @@ async function runLeasedJob(
     ? RECEIPT_CHECK_SECONDS[receiptChecks - 1]!
     : pinStatusCheck
       ? PIN_STATUS_CHECK_SECONDS[recordedPinCheck.checks - 1]!
-      : nextJobWakeDelay(activeJob.phase, phase, errorCode, true, priorParks);
+      : nextJobWakeDelay(activeJob.phase, phase, errorCode, true, priorParks, longCatalogRead);
   if (delaySeconds === null) return phase;
   const wake = { jobId: id, revision: writtenRevision };
   if (phase !== "uncertain") {
