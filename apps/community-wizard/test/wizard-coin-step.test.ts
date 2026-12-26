@@ -732,7 +732,7 @@ test("server coin adapter validates payloads strictly, bounds silent reads to ti
         owner: OWNER_B,
       }),
     (err: { code?: string; status?: number }) =>
-      err.code === "invalid_json" && err.status === 400,
+      err.code === "invalid_fields" && err.status === 400,
   );
   await assert.rejects(
     () => coinSetup.act("coin-funds", { dollars: 50, what: "add" }),
@@ -753,7 +753,7 @@ test("server coin adapter validates payloads strictly, bounds silent reads to ti
         owner: OWNER_B,
       }),
     (err: { code?: string; status?: number }) =>
-      err.code === "invalid_json" && err.status === 400,
+      err.code === "invalid_fields" && err.status === 400,
   );
 
   // Store real JPEG via coin-keep and verify GET /api/web2/coin-picture/<hash>

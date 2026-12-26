@@ -5,7 +5,7 @@
 import { randomUUID } from "node:crypto";
 import { lstat, open, readFile, rename, unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { decodeFunctionData, type Address, type Hex } from "viem";
+import { decodeFunctionData, keccak256, toHex, type Address, type Hex } from "viem";
 import {
   CommunityError,
   exact,
@@ -227,6 +227,9 @@ export function verifyPreparedLaunchIdentity(
 ): void {
   const expectedOwner = expected.owner.toLowerCase();
   const expectedCommunity = expected.communityId.toLowerCase();
+  // packages/community-coin/coin.ts hashes storage.communityId via
+  // keccak256(toHex(id)) when passing `community` to CoinStarter.start.
+  const expectedStartCommunity = keccak256(toHex(expectedCommunity)).toLowerCase();
   if (typeof prepared.owner === "string") {
     insist(prepared.owner.toLowerCase() === expectedOwner, "wrong_wallet", 409);
   }
@@ -241,14 +244,14 @@ export function verifyPreparedLaunchIdentity(
   let matchedStart = false;
   for (const call of prepared.calls) {
     if (call.to.toLowerCase() !== starter) continue;
-    let decoded: ReturnType<typeof decodeFunctionData>;
+    let decoded: { functionName: string; args?: readonly unknown[] };
     try {
       decoded = decodeFunctionData({ abi: starterAbi, data: call.data });
     } catch {
       continue;
     }
     if (decoded.functionName !== "start") continue;
-    const arg = (decoded.args as readonly unknown[] | undefined)?.[0] as
+    const arg = decoded.args?.[0] as
       | { owner?: unknown; community?: unknown; attempt?: unknown }
       | undefined;
     insist(
@@ -261,7 +264,7 @@ export function verifyPreparedLaunchIdentity(
     );
     insist(arg.owner.toLowerCase() === expectedOwner, "wrong_wallet", 409);
     insist(
-      arg.community.toLowerCase() === expectedCommunity,
+      arg.community.toLowerCase() === expectedStartCommunity,
       "community_mismatch",
       400,
     );
