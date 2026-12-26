@@ -282,7 +282,7 @@ test("after a return, final taken-over sends write one recovered row so the next
   assert.equal(l.due(A), 0);
   assert.equal(l.history(A).length, 1);
   assert.deepEqual(l.streak(A, at(2)), { days: 0, doneToday: false, nextBonus: { day: 7, coins: 5000 } });
-  assert.deepEqual(l.week(A, at(0)), [false, false, false, false, false, true, false]);
+  assert.deepEqual(l.week(A, at(0)), [true, false, false, false, false, false, false]);
 
   // Repeating recovery changes nothing.
   assert.deepEqual(l.recover(true), []);

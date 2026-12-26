@@ -190,7 +190,7 @@ export class Ledger {
   /** Rows written once after a return from an older copy where final chain
    * payments exceeded what the copy knew was earned. */
   recovered(member = ""): { member: string; coins: number }[] {
-    return this.#all<{ member: string; coins: number }>("select member, coins from recovered where (?1 = '' or member = ?1) order by member", member);
+    return this.#all<{ member: string; coins: number }>("select member, coins from recovered where (?1 = '' or member = ?1) order by member", member).map((r) => ({ member: r.member, coins: r.coins }));
   }
   /** Members whose final chain payments exceed recorded earnings plus any
    * one-time recovery row. */
@@ -203,7 +203,7 @@ export class Ledger {
         union all
         select member, coins from recovered ${only}
       ) group by member) d on d.member = s.member
-      where s.n > coalesce(d.n, 0) order by s.member`, member);
+      where s.n > coalesce(d.n, 0) order by s.member`, member).map((r) => ({ member: r.member, excess: r.excess }));
   }
   /** After a return from an older copy, once taken-over sends are final, writes
    * one "recovered" row per overpaid member with the exact difference so due is
