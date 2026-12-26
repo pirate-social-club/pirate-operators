@@ -1829,6 +1829,34 @@ test("a hung post-verify /api/session on a signed-out browser times out after 20
   releaseHung();
 });
 
+test("Escape during a session retry discards Study even if the verified account arrives late", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  await open({
+    study: true,
+    posts: [SAMPLE_SONG],
+    sessionQueue: [401, 503, { gate, mossAddress: WALLET_A }],
+  }, `/#song-${SONG_ID}`);
+  await until(() => button("Sign in"));
+  const study = await until(() => [...document.querySelectorAll("a")].find(
+    (node) => node.textContent?.trim() === "Study",
+  ));
+  study.click();
+  (await until(() => button("Try again"))).click();
+  await until(() => times("/api/session") === 3);
+  vi.useFakeTimers();
+  pressEscape(document.querySelector('[role="dialog"]')!);
+  await vi.advanceTimersByTimeAsync(100);
+  expect.soft(document.querySelector("[data-sign-in-state]") === null).toBe(true);
+  release();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(button("Sign in")?.disabled).toBe(false);
+  expect(localStorage.getItem("last-sign-in")).toBeNull();
+  expect(location.search).toBe("");
+  expect(location.hash).toBe(`#song-${SONG_ID}`);
+  expect(wallet.signMessageCalls).toBe(1);
+});
+
 test("two hung post-verify /api/session reads fall back to the closable failed sheet and Try again signs in without a new signature", async () => {
   let releaseFirst!: () => void;
   let releaseSecond!: () => void;

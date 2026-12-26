@@ -267,6 +267,39 @@ test("a payment is followed although the reply to the wallet step was lost", asy
   expect(page.sign).toHaveBeenCalledTimes(1);
 });
 
+test("a stalled outcome and failed refresh cannot offer the prepared payment again", async () => {
+  const page = await mount({ state: "prepared", everDispatched: false, attempts: [] });
+  let release!: () => void;
+  page.holdOutcome(new Promise<void>((resolve) => { release = resolve; }));
+  page.sign.mockImplementation(async (_payment, _action, _attempt, dispatch: () => Promise<unknown>) => {
+    await dispatch();
+    return { outcome: "approved", hash: `0x${"ab".repeat(32)}` };
+  });
+  await page.press("Review payment");
+  await page.press("Approve in wallet");
+  page.connection(false);
+  await pass(16_000);
+  expect(page.outcomeSignal()?.aborted).toBe(true);
+  expect(page.text()).not.toMatch(/Review payment|Review retry|Approve in wallet/);
+  page.connection(true);
+  await pass(10_000);
+  expect(page.text()).toContain("Review retry");
+  release();
+  await pass(0);
+  expect(page.sign).toHaveBeenCalledTimes(1);
+});
+
+test("confirmation closes an open retry review without another approval", async () => {
+  const page = await mount({});
+  await page.press("Review retry");
+  expect(page.text()).toContain("Approve in wallet");
+  page.now("confirmed");
+  await pass(10_000);
+  expect(page.text()).toContain("Confirmed transaction:");
+  expect(page.text()).not.toContain("Approve in wallet");
+  expect(page.sign).not.toHaveBeenCalled();
+});
+
 test("a stalled outcome leads to checking that payment, even if the response arrives after confirmation", async () => {
   const page = await mount({ state: "prepared", everDispatched: false, attempts: [] });
   let release!: () => void;

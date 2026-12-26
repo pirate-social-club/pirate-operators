@@ -522,6 +522,38 @@ test("an older video on Home shows practice buttons without pre-fetching and loo
   });
 });
 
+test("a later Karaoke tap on Home supersedes queued Study before the older song arrives", async () => {
+  prepareVideoHome();
+  signedIn = true;
+  clips = [10, 1];
+  clipSongPostId = (at) => postId(at);
+  let releaseSession!: () => void, releaseSong!: () => void;
+  const session = new Promise<void>((resolve) => { releaseSession = resolve; });
+  const older = new Promise<void>((resolve) => { releaseSong = resolve; });
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(input instanceof Request ? input.url : String(input), location.href).pathname;
+    if (path === "/api/session") await session;
+    const response = await answer(input, init);
+    if (path === `/api/public/posts/${postId(1)}`) await older;
+    return response;
+  });
+  await open("/#/");
+  const action = (at: number, type: string) =>
+    host.querySelector<HTMLButtonElement>(`[data-media-post="${clipId(at)}"] button[data-feed-action="${type}"]`);
+  await soon(() => {
+    expect(action(10, "study")).toBeTruthy();
+    expect(action(1, "karaoke")).toBeTruthy();
+  });
+  action(10, "study")!.click();
+  action(1, "karaoke")!.click();
+  await soon(() => expect(lookedUpSongs).toEqual([postId(1)]));
+  releaseSession();
+  await quiet();
+  expect(location.search).toBe("");
+  releaseSong();
+  await soon(() => expect(new URL(location.href).searchParams.get("sing")).toBe(postId(1)));
+});
+
 test.each(["study", "karaoke", "study-disabled"])("an unavailable older song explains a %s tap and removes unavailable actions", async (action) => {
   prepareVideoHome();
   clips = [1];
