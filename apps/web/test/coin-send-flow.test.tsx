@@ -1144,6 +1144,14 @@ test("Rule 14 replaced shows winning payment instead of didn't move; Rule 11 del
   const storage = makeMemoryStorage();
   let mode: "slow_delivery" | "race_replaced" = "slow_delivery";
   let statusCount = 0;
+  let releasePoll2 = () => {};
+  let releasePoll3 = () => {};
+  const poll2Gate = new Promise<void>((resolve) => {
+    releasePoll2 = resolve;
+  });
+  const poll3Gate = new Promise<void>((resolve) => {
+    releasePoll3 = resolve;
+  });
 
   const host = mount(() => (
     <MemberWallet
@@ -1173,6 +1181,7 @@ test("Rule 14 replaced shows winning payment instead of didn't move; Rule 11 del
             return Response.json({ error: "try_again" }, { status: 503 });
           }
           if (statusCount === 2) {
+            await poll2Gate;
             // Rule 9: stale older block 204 (< 210) MUST be ignored (no false Not sent!).
             return Response.json(
               makeStatus({
@@ -1187,6 +1196,7 @@ test("Rule 14 replaced shows winning payment instead of didn't move; Rule 11 del
               }),
             );
           }
+          await poll3Gate;
           // Rule 14: newer block 212 reports winning payment replaced this press!
           return Response.json(
             makeStatus({
@@ -1217,7 +1227,7 @@ test("Rule 14 replaced shows winning payment instead of didn't move; Rule 11 del
         return new Response("not found", { status: 404 });
       }}
       coinSendApprover={async () => {}}
-      coinSendPollMs={20}
+      coinSendPollMs={15}
       coinSendStorage={storage}
       csrf="csrf-token"
     />
@@ -1242,17 +1252,26 @@ test("Rule 14 replaced shows winning payment instead of didn't move; Rule 11 del
   );
   expect((dialog.querySelectorAll("input")[1] as HTMLInputElement).value).toBe("2000");
 
-  // Now submit 2,000 -> outage flips Checking to "Still checking", stale block 204 ignored, block 212 shows winning payment!
+  // Submit 2,000 -> Poll 1 (503 outage) switches copy to "Still checking" (no 2-minute promise).
   mode = "race_replaced";
   findButton(dialog, "Next")!.click();
   await flushUi();
   findButton(dialog, "Send 2,000 $HARBOR")!.click();
-  await new Promise((r) => setTimeout(r, 35));
+  await new Promise((r) => setTimeout(r, 25));
   await flushUi();
   expect(dialog.textContent).toContain("Still checking. You can close this.");
   expect(dialog.textContent).not.toContain("Takes up to 2 minutes");
 
-  await new Promise((r) => setTimeout(r, 60));
+  // Release Poll 2 (stale older block 204 reporting not_sent) -> MUST be ignored!
+  releasePoll2();
+  await new Promise((r) => setTimeout(r, 30));
+  await flushUi();
+  expect(dialog.textContent).toContain("Still checking. You can close this.");
+  expect(dialog.textContent).not.toContain("Not sent");
+
+  // Release Poll 3 (block 212 replaced) -> shows winning payment as Sent earlier!
+  releasePoll3();
+  await new Promise((r) => setTimeout(r, 30));
   await flushUi();
   expect(dialog.textContent).toContain("Sent earlier");
   expect(dialog.textContent).toContain("5,000 $HARBOR to 0x9b4e…a912");

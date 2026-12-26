@@ -750,15 +750,15 @@ async function createServiceFixture(
     assert.equal(confirmed.live, true);
   };
 
-  const markPalmChecked = (member: Address, wallet: Address) => {
-    const db = new DatabaseSync(coinDbPath(wizard, "test"));
-    try {
-      db.prepare(
-        "insert or replace into checked (member, wallet, subject_hash, at) values (?, ?, ?, ?)",
-      ).run(member.toLowerCase(), wallet.toLowerCase(), keccak256(toHex(member)), world.clock);
-    } finally {
-      db.close();
-    }
+  const markPalmChecked = async (member: Address, wallet: Address) => {
+    const res = await post("/v1/member/palm", {
+      communityId: COMMUNITY_ID,
+      member,
+      wallet,
+      subjectHash: keccak256(toHex(member)),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.scanned, true);
   };
 
   const earnDay = async (member: Address, day: number) => {
@@ -1531,8 +1531,8 @@ test("Host service: zero send tables in SQLite, Rule 11 slow delivery returns 50
   assert.equal(beforePalm.body.error, "palm_scan_needed");
 
   // Mark both wallets palm-checked.
-  host.markPalmChecked(MEMBER_1, WALLET_1);
-  host.markPalmChecked(MEMBER_2, WALLET_2);
+  await host.markPalmChecked(MEMBER_1, WALLET_1);
+  await host.markPalmChecked(MEMBER_2, WALLET_2);
 
   // DECISION.md (04:28 UTC) #1: /v1/member/view returns oneAtATime + pool, and
   // /v1/coin-send/press refuses coin, OneAtATime, pool, rewards, self, zero,
@@ -1547,14 +1547,16 @@ test("Host service: zero send tables in SQLite, Rule 11 slow delivery returns 50
   assert.equal(memberView.body.coin.oneAtATime, ONE_AT_A_TIME_TESTNET_ADDRESS);
   assert.equal(memberView.body.coin.pool, POOL_ADDR);
 
-  const sampleRecipient = "0x7a3f00000000000000000000000000000000c21d" as Address;
+  const sampleRecipient = "0xabcdef0123456789abcdef0123456789abcdef01" as Address;
   const validChecksum = getAddress(sampleRecipient);
   const badChecksum =
     validChecksum.slice(0, 2) +
-    (validChecksum[2] === "7" ? "7" : validChecksum[2]!) +
-    validChecksum.slice(3).replace(/[a-fA-F]/, (ch) =>
+    validChecksum.slice(2).replace(/[a-fA-F]/, (ch) =>
       ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase(),
     );
+  assert.ok(
+    /[a-f]/.test(badChecksum.slice(2)) && /[A-F]/.test(badChecksum.slice(2)),
+  );
   for (const forbidden of [
     COIN_ADDR,
     ONE_AT_A_TIME_TESTNET_ADDRESS,
