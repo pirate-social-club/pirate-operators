@@ -1,4 +1,4 @@
-import { HttpRequestError, TimeoutError } from "viem";
+import { CallExecutionError, ContractFunctionExecutionError, HttpRequestError, TimeoutError } from "viem";
 import { canonical, CommunityError, hashJson, insist, integer, object } from "../packages/community/common.ts";
 import type { CatalogPublicationPorts } from "../packages/community/catalog-publication.ts";
 import { authorizeCanonicalRequest, canonicalPath, readCanonicalBytes } from "../packages/recognition/canonical-protocol.ts";
@@ -41,6 +41,21 @@ async function interruptible<T>(signal: AbortSignal, start: () => Promise<T>) {
   }
 }
 
+function temporaryConfigurationRead(error: unknown) {
+  if (error instanceof CommunityError) return [408, 429, 502, 504].includes(error.status) ||
+    error.status === 503 && error.code === "community_authority_unavailable";
+  if (error instanceof TypeError || error instanceof DOMException && error.name === "TimeoutError") return true;
+
+  // readContract wraps the call, which can itself wrap the transport.
+  // Stop at the HTTP result. A deeper cause cannot override a refusal.
+  if (error instanceof ContractFunctionExecutionError) error = error.cause;
+  if (error instanceof CallExecutionError) error = error.cause;
+  if (error instanceof TimeoutError) return true;
+  if (!(error instanceof HttpRequestError)) return false;
+  if (error.status !== undefined) return [408, 429, 500, 502, 503, 504].includes(error.status);
+  return error.headers === undefined && error.cause instanceof TypeError && error.cause.cause === undefined;
+}
+
 // Supervised separately from publication leases. No startup registration.
 // Three collectors leave a reader available even with both audio slots busy.
 export async function runRecognitionCollector(ports: CatalogPublicationPorts, selection: CollectorSelection,
@@ -52,11 +67,7 @@ export async function runRecognitionCollector(ports: CatalogPublicationPorts, se
     try {
       config = await interruptible(signal, () => ports.currentConfiguration());
     } catch (error) {
-      if (beforeDispatch && !signal.aborted && (error instanceof TypeError || error instanceof TimeoutError ||
-          error instanceof HttpRequestError && [408, 429, 500, 502, 503, 504].includes(error.status ?? 0) ||
-          error instanceof DOMException && error.name === "TimeoutError" ||
-          error instanceof CommunityError && ([408, 429, 502, 504].includes(error.status) ||
-            error.status === 503 && error.code === "community_authority_unavailable"))) return;
+      if (beforeDispatch && !signal.aborted && temporaryConfigurationRead(error)) return;
       throw error;
     }
     checkCollector(selection, config);
