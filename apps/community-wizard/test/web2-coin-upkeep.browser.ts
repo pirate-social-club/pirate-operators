@@ -255,3 +255,28 @@ test("Arabic coin upkeep error stays in Arabic (not English server correction), 
     await backupCoin.close();
   }
 });
+
+test("returned site without coin files stays quiet on both Settings and Coin detail page during a chain outage", async ({ page }) => {
+  const quiet = baseUpkeep({
+    status: "not-set-up",
+    hasLocalState: false,
+    coin: null,
+    returnCheck: "chain-unreachable",
+    creationBlocked: true,
+    lastDelivery: null,
+  });
+  const w = await openWizard(page, liveView({ returned: true, coinUpkeep: quiet }));
+  try {
+    await openSettings(page);
+    const row = settingsRow(page, "Coin");
+    await expect(row).toContainText("Not set up");
+    await row.click();
+    await expect(page.getByRole("heading", { level: 1, name: "Coin", exact: true })).toBeVisible();
+    await expect(page.getByText("No coin is set up on this server yet.", { exact: false })).toBeVisible();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Check chain" })).toHaveCount(0);
+    expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
+  } finally {
+    await w.close();
+  }
+});

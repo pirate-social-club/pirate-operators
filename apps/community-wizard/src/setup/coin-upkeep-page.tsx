@@ -73,6 +73,10 @@ export function CoinUpkeepPage(props: CoinUpkeepPageProps) {
     return t("statusActive");
   };
 
+  const quietUnselectedReturn = () =>
+    props.coin.returnCheck === "chain-unreachable" &&
+    props.coin.hasLocalState === false;
+
   const leadLine = () => {
     const c = props.coin;
     if (c.status === "key-missing") {
@@ -81,7 +85,7 @@ export function CoinUpkeepPage(props: CoinUpkeepPageProps) {
     if (c.returnCheck === "coin-found-key-matches") {
       return t("keyMatchesOnReturnLine", { symbol: symbolLabel() });
     }
-    if (c.returnCheck === "chain-unreachable") {
+    if (c.returnCheck === "chain-unreachable" && !quietUnselectedReturn()) {
       return t("returnUnreachableLine");
     }
     if (c.status === "unknown") {
@@ -111,7 +115,7 @@ export function CoinUpkeepPage(props: CoinUpkeepPageProps) {
     if (props.coin.status === "key-missing") {
       return t("keyMissingLine", { symbol: symbolLabel() });
     }
-    if (props.coin.returnCheck === "chain-unreachable") {
+    if (props.coin.returnCheck === "chain-unreachable" && !quietUnselectedReturn()) {
       return t("returnUnreachableLine");
     }
     if (props.coin.available && props.coin.status === "live" && props.coin.copyNeededAfterLaunch) {
@@ -144,7 +148,7 @@ export function CoinUpkeepPage(props: CoinUpkeepPageProps) {
   const showReturnCheckButton = () =>
     Boolean(
       props.onCheckReturn &&
-        (props.coin.returnCheck === "chain-unreachable" ||
+        ((props.coin.returnCheck === "chain-unreachable" && !quietUnselectedReturn()) ||
           props.coin.returnCheck === "coin-found-key-matches"),
     );
   const disabled = () => Boolean(props.busy || props.reconciling);

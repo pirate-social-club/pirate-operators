@@ -6,15 +6,17 @@
 // - A non-returned site with no coin files on disk asks nothing of the coin
 //   service or chain.
 // - On a returned site with no coin files on disk, looks at the chain at most
-//   once per start completely apart from the coin service, and places no
-//   Settings warning about an unselected coin when the chain is unreachable.
+//   once per start completely apart from the coin service (remembering a failed
+//   look too), and places no Settings or detail warning about an unselected coin
+//   when the chain is unreachable.
 // - Enforces update, restore, and return-in-progress disk holds (never
 //   return-hold.ts) and operator delivery pause/resume without materializing
 //   storage on coin-free sites.
 // - Flags when a live coin has not yet been included in a complete backup copy.
-// - After a return with local non-live coin files (bare key, draft, or attempt),
-//   checks the chain and compares the local signer key against on-chain
-//   rewards.signer() before declaring the key missing.
+// - On a returned site with local non-live coin files (bare key, draft, or
+//   attempt), retries a failed chain look with ordinary spacing (once a minute)
+//   and compares the local signer key against on-chain rewards.signer() before
+//   declaring the key missing.
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Address } from "viem";
@@ -30,6 +32,10 @@ import { RETURN_GUARD } from "../../../deploy/linux/maintenance-guard.ts";
 
 /** Hard ceiling for any coin service or chain upkeep read beside the Wizard. */
 export const COIN_UPKEEP_READ_LIMIT_MS = 3_000;
+
+/** Ordinary spacing between automatic retries of a failed return chain look
+ * on a site that has local coin files (matches web2-posting-wallet.ts). */
+export const COIN_RETURN_RETRY_EVERY_MS = 60_000;
 
 /** Matches services/upgrade-hold.ts and deploy/linux/community-coin-storage.ts. */
 const OLD_VERSION_UPGRADE_PHASES = new Set([
@@ -135,6 +141,11 @@ export interface Web2CoinUpkeepInputs {
   checkReturnedCoinLaunch?: () => Promise<Web2CoinReturnedFound | null>;
   /** Maximum time any coin upkeep read may take; capped at 3 s. */
   readLimitMs?: number;
+  /** Minimum interval before retrying a failed return chain look when local coin
+   * files exist; defaults to 60 s. */
+  returnRetryEveryMs?: number;
+  /** Clock used for retry spacing; defaults to Date.now. */
+  now?: () => number;
 }
 
 function isEnoent(error: unknown): boolean {
@@ -295,11 +306,18 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
       COIN_UPKEEP_READ_LIMIT_MS,
     ),
   );
+  const retryEveryMs = Math.max(
+    0,
+    input.returnRetryEveryMs ?? COIN_RETURN_RETRY_EVERY_MS,
+  );
+  const now = input.now ?? Date.now;
   let cached: Web2CoinUpkeepView = unknownView();
   let returnCheck: Web2CoinReturnCheck = "not-applicable";
   let foundOnChain: Web2CoinReturnedFound | null = null;
-  /** At most one automatic chain discovery per start on a returned site. */
-  let returnChainLooked = false;
+  /** True once a returned-site chain look produced a definitive answer. */
+  let returnChainSettled = false;
+  /** Timestamp of the last failed chain look (non-null means a look failed). */
+  let returnChainFailedAt: number | null = null;
   let inFlight: Promise<Web2CoinUpkeepView> | null = null;
 
   const remaining = (deadline: number) => Math.max(0, deadline - Date.now());
@@ -326,10 +344,11 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
     raw: Web2CoinView,
     deadline: number,
   ): Promise<Web2CoinView> {
-    returnChainLooked = true;
     if (!input.checkReturnedCoinLaunch) {
       returnCheck = "chain-unreachable";
       foundOnChain = null;
+      returnChainSettled = false;
+      returnChainFailedAt = now();
       return raw;
     }
     try {
@@ -341,6 +360,8 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
       if (!found) {
         returnCheck = "confirmed-absent";
         foundOnChain = null;
+        returnChainSettled = true;
+        returnChainFailedAt = null;
         return raw;
       }
       // Compare any signer key already present in the returned copy against the
@@ -360,19 +381,27 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
           if (updated.available && updated.status === "live") {
             returnCheck = "not-applicable";
             foundOnChain = null;
+            returnChainSettled = true;
+            returnChainFailedAt = null;
             return updated;
           }
         }
         returnCheck = "coin-found-key-matches";
         foundOnChain = found;
+        returnChainSettled = true;
+        returnChainFailedAt = null;
         return raw;
       }
       returnCheck = "coin-found-key-missing";
       foundOnChain = found;
+      returnChainSettled = true;
+      returnChainFailedAt = null;
       return raw;
     } catch {
       returnCheck = "chain-unreachable";
       foundOnChain = null;
+      returnChainSettled = false;
+      returnChainFailedAt = now();
       return raw;
     }
   }
@@ -404,9 +433,16 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
     let creationBlocked = false;
 
     // After a return, check EVERY non-live state against the chain (no files,
-    // bare key, draft, or attempt), at most once per start unless forced.
+    // bare key, draft, or attempt). Remember a failed look ONLY on a site
+    // without coin files; when local coin files exist, retry a failed look with
+    // ordinary spacing until the chain settles or a check is forced.
     if (input.returned && raw.status !== "live") {
-      if (forceReturnRecheck || !returnChainLooked) {
+      const neverLooked = !returnChainSettled && returnChainFailedAt === null;
+      const retryFailedWithLocalState =
+        hasLocalState &&
+        returnCheck === "chain-unreachable" &&
+        (returnChainFailedAt === null || now() - returnChainFailedAt >= retryEveryMs);
+      if (forceReturnRecheck || neverLooked || retryFailedWithLocalState) {
         raw = await inspectReturnedNonLive(raw, deadline);
       }
       if (raw.status === "live") {

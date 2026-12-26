@@ -333,13 +333,19 @@ test("after a return, EVERY non-live state checks the chain and compares any exi
   assert.equal(viewWrongKey.returnCheck, "coin-found-key-missing");
 
   // 6. Chain does not answer on a returned site WITH local coin state -> explicit
-  //    "unknown" state and Check chain warning, nothing created until chain answers.
+  //    "unknown" state and Check chain warning, nothing created until chain answers,
+  //    and retries automatically with ordinary spacing (once a minute) instead of
+  //    caching the failed look permanently.
   let chainUp = false;
+  let draftChainCalls = 0;
+  let clock = 1_000_000;
   const dblSilentChain = coinDouble({ status: "not-finished", signerAddress: SIGNER });
   const upkeepSilentChain = createWeb2CoinUpkeep({
     coin: dblSilentChain.port,
     returned: true,
+    now: () => clock,
     checkReturnedCoinLaunch: async () => {
+      draftChainCalls++;
       if (!chainUp) throw new Error("timeout");
       return null;
     },
@@ -348,18 +354,42 @@ test("after a return, EVERY non-live state checks the chain and compares any exi
   assert.equal(viewSilentChain.status, "unknown");
   assert.equal(viewSilentChain.returnCheck, "chain-unreachable");
   assert.equal(viewSilentChain.creationBlocked, true);
+  assert.equal(draftChainCalls, 1);
   assert.deepEqual(coinUpkeepValue(viewSilentChain, false), { text: "Check chain", warning: true });
+
+  // Inside the 60 s retry spacing window, refresh does not hammer the chain.
+  clock += 30_000;
+  const stillWaiting = await upkeepSilentChain.refresh();
+  assert.equal(draftChainCalls, 1);
+  assert.equal(stillWaiting.returnCheck, "chain-unreachable");
+
+  // Once the spacing window passes, a returned site WITH local coin files retries automatically.
+  clock += 30_000;
+  const retriedStillDown = await upkeepSilentChain.refresh();
+  assert.equal(draftChainCalls, 2);
+  assert.equal(retriedStillDown.returnCheck, "chain-unreachable");
+
+  // Explicit creation guard still rejects while the chain is unreachable.
   await assert.rejects(
     upkeepSilentChain.assertCreationAllowed(),
     (e: unknown) => e instanceof CommunityError && e.code === "no_connection",
   );
+  assert.equal(draftChainCalls, 3);
 
+  // When the chain recovers and spacing passes, an automatic refresh settles it without manual restart.
   chainUp = true;
-  const checked = await upkeepSilentChain.checkReturnLaunch();
-  assert.equal(checked.returnCheck, "confirmed-absent");
-  assert.equal(checked.foundOnChain, null);
-  assert.equal(upkeepSilentChain.snapshot().status, "not-finished");
-  assert.equal(upkeepSilentChain.snapshot().creationBlocked, false);
+  clock += 60_000;
+  const settledOnRetry = await upkeepSilentChain.refresh();
+  assert.equal(draftChainCalls, 4);
+  assert.equal(settledOnRetry.returnCheck, "confirmed-absent");
+  assert.equal(settledOnRetry.foundOnChain, null);
+  assert.equal(settledOnRetry.status, "not-finished");
+  assert.equal(settledOnRetry.creationBlocked, false);
+
+  // Once settled, subsequent automatic refreshes do not query the chain again.
+  clock += 120_000;
+  await upkeepSilentChain.refresh();
+  assert.equal(draftChainCalls, 4);
   await upkeepSilentChain.assertCreationAllowed();
 });
 
@@ -375,14 +405,16 @@ test("returned site without coin files looks at the chain once per start apart f
   };
 
   // 1. Chain outage on a returned site without coin files: coin service is NEVER called,
-  //    chain is checked only ONCE per start, creation stays blocked, and Settings shows
-  //    "Not set up" with NO warning about a coin nobody chose.
+  //    failed look is remembered for the whole start (even past retry spacing), creation
+  //    stays blocked, and Settings shows "Not set up" with NO warning about a coin nobody chose.
   let outageChainCalls = 0;
+  let outageClock = 1_000_000;
   const hungService = coinDouble();
   hungService.setReadHangs(true);
   const upkeepOutage = createWeb2CoinUpkeep({
     coin: hungService.port,
     returned: true,
+    now: () => outageClock,
     hasCoinStateOnDisk: async () => false,
     checkReturnedCoinLaunch: async () => {
       outageChainCalls++;
@@ -391,9 +423,10 @@ test("returned site without coin files looks at the chain once per start apart f
     readLimitMs: 120,
   });
   const firstOutage = await upkeepOutage.refresh();
+  outageClock += 120_000;
   const secondOutage = await upkeepOutage.refresh();
   assert.equal(hungService.counts().readCalls, 0, "must stay completely apart from the coin service");
-  assert.equal(outageChainCalls, 1, "one look at the chain per start is enough");
+  assert.equal(outageChainCalls, 1, "failed look is remembered on a site without coin files");
   assert.equal(firstOutage.returnCheck, "chain-unreachable");
   assert.equal(secondOutage.returnCheck, "chain-unreachable");
   assert.equal(firstOutage.hasLocalState, false);
