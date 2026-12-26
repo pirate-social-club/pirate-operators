@@ -519,7 +519,7 @@ test("Home defers off-Home chunks until the first video moves, then prefetches C
   await page.evaluate(() => {
     location.hash = "#/community";
   });
-  await expect(page.locator("[data-community-post]")).toHaveCount(1);
+  await expect(page.locator(`[data-community-post="${POST_ID}"]`)).toBeVisible();
   expect(
     site.requests.filter((path) => path.includes("community-feed-page-")),
   ).toHaveLength(communityBeforeTap);
@@ -593,7 +593,7 @@ for (const network of [
     await page.evaluate(() => {
       location.hash = "#/community";
     });
-    await expect(page.locator("[data-community-post]")).toHaveCount(1);
+    await expect(page.locator(`[data-community-post="${POST_ID}"]`)).toBeVisible();
     expect(
       site.requests.some((path) => path.includes("community-feed-page-")),
     ).toBe(true);
@@ -618,7 +618,7 @@ test("playing song continues uninterrupted without disappearing or restarting ac
   });
 
   await page.goto(`${site.origin}/#/community`);
-  await expect(page.locator("[data-community-post]")).toHaveCount(1);
+  await expect(page.locator(`[data-community-post="${POST_ID}"]`)).toBeVisible();
 
   await page.getByRole("button", { name: `Play ${SONG_TITLE}`, exact: true }).click();
   const audio = page.getByLabel(`Audio for ${SONG_TITLE}`, { exact: true });
@@ -636,7 +636,7 @@ test("playing song continues uninterrupted without disappearing or restarting ac
 
   // Navigate to lazy Song detail page.
   await page
-    .locator("[data-community-post]")
+    .locator(`[data-community-post="${POST_ID}"]`)
     .getByRole("link", { name: SONG_TITLE, exact: true })
     .click();
   await expect(page.locator('[data-public-post-state="content"]')).toBeVisible();
@@ -686,7 +686,7 @@ test("playing song continues uninterrupted without disappearing or restarting ac
   await page.evaluate(() => {
     location.hash = "#/community";
   });
-  await expect(page.locator("[data-community-post]")).toHaveCount(1);
+  await expect(page.locator(`[data-community-post="${POST_ID}"]`)).toBeVisible();
   await expect(
     page.getByRole("button", { name: `Pause ${SONG_TITLE}`, exact: true }),
   ).toBeVisible();
@@ -717,7 +717,7 @@ test("shared stale-tab recovery handles a gone chunk once for every new boundary
       heading: "Community could not be loaded",
       escape: "Go home",
       verify: async (page: Page) => {
-        await expect(page.locator("[data-community-post]")).toHaveCount(1);
+        await expect(page.locator(`[data-community-post="${POST_ID}"]`)).toBeVisible();
       },
     },
     {

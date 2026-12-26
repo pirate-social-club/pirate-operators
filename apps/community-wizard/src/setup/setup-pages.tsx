@@ -13,7 +13,6 @@ import {
   SetupKeyForm,
   SetupRow,
   SetupShell,
-  isArabic,
 } from "./setup-shell.tsx";
 
 interface FieldPageProps {
