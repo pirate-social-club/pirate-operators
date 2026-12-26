@@ -1143,6 +1143,54 @@ test("a refused post after another tab's leaves nothing of that tab's video to s
   );
   assert.equal(lane.current, null);
   assert.ok(seen.every((record) => record === null));
+  assert.equal(store.value()?.intent.requestId, other.intent.requestId);
+  assert.equal(await store.value()?.file.text(), "fixture recording bytes");
+});
+
+test("a replacement keeps the last video until the new recording is saved", async (t) => {
+  for (const failure of ["no consent", "wrong community", "bad segment", "failed save", "none"])
+    await t.test(failure, async () => {
+      const old = await seed(null, "queued");
+      const writes: string[] = [];
+      const store = memory(old, async (next) => {
+        if (!writes.length) assert.equal(await store.value()?.file.text(), "fixture recording bytes");
+        writes.push(await next.file.text());
+        if (failure === "failed save") throw new Error("Storage full");
+      });
+      const sent: string[] = [];
+      const lane = make(store, async (url, init) => {
+        if (init?.method === "POST") {
+          sent.push((await store.value()?.file.text())!);
+          return Response.json(status("uploading", { id: "media-next" }));
+        }
+        if (String(url).includes("/capability")) return Response.json({
+          version: "pirate.community-media/1",
+          publicPosting: { allowed: true, reason: "fixture" },
+          privateReview: { allowed: false, reason: "fixture" },
+        });
+        return Response.json(status("ready"));
+      });
+      const post = lane.begin({
+        file: new File(["next recording"], "next.mp4", { type: "video/mp4" }),
+        rating: "general",
+        song: failure === "wrong community" ? { ...old.song, communityId: "another" } : old.song,
+        startSample: 0,
+        durationSamples: failure === "bad segment" ? 1 : 480000,
+        publicConsent: failure !== "no consent",
+      });
+      if (failure === "none") {
+        await post;
+        assert.deepEqual(sent, ["next recording"]);
+        assert.equal(lane.current?.status?.id, "media-next");
+        return;
+      }
+      await assert.rejects(post, failure === "no consent" ? MediaHttpError :
+        failure === "failed save" ? /Storage full/ : /segment is unavailable/);
+      assert.equal(lane.current, null);
+      assert.deepEqual(sent, []);
+      assert.equal(store.value()?.intent.requestId, old.intent.requestId);
+      assert.equal(await store.value()?.file.text(), "fixture recording bytes");
+    });
 });
 
 // The account is not told that it may not post when the song or the community is why.
