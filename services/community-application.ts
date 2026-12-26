@@ -4610,9 +4610,10 @@ export async function communityScheduled(
         "community_configuration_changed",
         503,
       );
+      const scheduledPorts = ports;
       const coinReceipts: CoinReceiptHooks | undefined = isCommunityCoinActive(
         env,
-        ports,
+        scheduledPorts,
       )
         ? {
             enabled: true,
@@ -4621,7 +4622,7 @@ export async function communityScheduled(
                 env,
                 config.communityId,
                 source,
-                (ports.now ?? Date.now)(),
+                (scheduledPorts.now ?? Date.now)(),
               ),
           }
         : undefined;

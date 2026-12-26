@@ -382,10 +382,11 @@ function makeConfigAndDeployment(): {
   config: LegacyCommunityConfig;
   deployment: HistoricalCommunityDeploymentProfile;
 } {
-  const zeroAddr = "0x0000000000000000000000000000000000000000" as Address;
   const addr1 = ("0x" + "71".repeat(20)) as Address;
   const addr2 = ("0x" + "72".repeat(20)) as Address;
   const addr3 = ("0x" + "73".repeat(20)) as Address;
+  const addr4 = ("0x" + "74".repeat(20)) as Address;
+  const addr5 = ("0x" + "75".repeat(20)) as Address;
   const hash1 = ("0x" + "81".repeat(32)) as Hex;
   const config: LegacyCommunityConfig = {
     schema: "pirate.community-config/1",
@@ -398,8 +399,8 @@ function makeConfigAndDeployment(): {
     postsContract: addr3,
     controller: OWNER,
     publisher: OWNER,
-    operatorPayments: zeroAddr,
-    learningRecords: zeroAddr,
+    operatorPayments: addr4,
+    learningRecords: addr5,
     app: {
       label: "community",
       tokenGeneration: "0",
