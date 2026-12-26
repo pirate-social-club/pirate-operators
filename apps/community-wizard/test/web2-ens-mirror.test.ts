@@ -10,7 +10,13 @@ import { identity } from "multiformats/hashes/identity";
 import { sha256 } from "multiformats/hashes/sha2";
 import { encodeAbiParameters, encodeFunctionResult, parseAbi, type Hex } from "viem";
 import { filebasePinLs, filebaseUnresolved } from "../../../test/fixtures/filebase-pin-ls.ts";
-import { CommunityError } from "../../../packages/community/common.ts";
+import { wizardInputs } from "../../../test/fixtures/web2-wizard-inputs.ts";
+import { enrollmentTypedData, planDocument, policyHash } from "../../../packages/community/hosted-enrollment.ts";
+import { checkedHostedPreparation } from "../../../packages/community-setup/hosted-enrollment-client.ts";
+import { createWeb2Journal, web2Wire } from "../server/web2-journal.ts";
+import { prepareWeb2WizardRegistration } from "../server/web2-publishing-setup.ts";
+import { createWeb2Setup } from "../server/web2-setup.ts";
+import { CommunityError, hashText } from "../../../packages/community/common.ts";
 import { directoryInstanceId } from "../../../packages/community/shared-identity.ts";
 import { directoryV3Build } from "../../../packages/community/web2-directory.ts";
 import {
@@ -2428,6 +2434,7 @@ async function waitingPage(t: test.TestContext, create = false, firstFailure?: "
   const journalPath = join(directory, "web2-ens-mirror-original.json");
   const journal = () => readFile(journalPath, "utf8");
   const remote = {
+    publishReply: undefined as (() => Response) | undefined,
     proposal: firstFailure === "unpublished", interrupt: false, interrupted: false,
     absentKey: undefined as string | undefined, onPinCheck: () => {},
     target: null as string | null, listed: [a, b], now: 1_765_000_000, key: !create,
@@ -2480,6 +2487,7 @@ async function waitingPage(t: test.TestContext, create = false, firstFailure?: "
         const root = arg.slice(6);
         writes.push(root);
         await remote.onWrite(root);
+        if (remote.publishReply) return remote.publishReply();
         remote.target = root;
         return Response.json({ Name: remote.wrongReply ? fx.otherIpnsKey : fx.ipnsKey, Value: arg });
       }
@@ -2537,7 +2545,7 @@ async function waitingPage(t: test.TestContext, create = false, firstFailure?: "
   assert.deepEqual(writes, firstFailure === "unpublished" ? [] : [a]);
   remote.now += IPNS_REFRESH_INTERVAL_SECONDS;
   reads.length = 0;
-  return { fx, a, b, open, publish, writes, reads, remote, first, second, page, journal, journalPath,
+  return { directory, fx, a, b, open, publish, writes, reads, remote, first, second, page, journal, journalPath,
     policy: (body: Web2RuntimeBindingPolicy) => signRecord(body, trust, privateKey) };
 }
 
@@ -2787,6 +2795,188 @@ const uncertainTargets = [
   () => Response.json({ Message: "IPNS record not found", Type: "error" }, { status: 404 }),
   () => Response.json({ Path: null }), () => Response.json({ Path: "/ipfs/invalid" }),
 ];
+
+// The installed Wizard must not forget a contradictory reply, promote a
+// timeout to success, adopt an ambiguous target or reuse a prior confirmation.
+// Seed only the running community. Reopen both journals for each owner action.
+async function installedWizard(t: test.TestContext, create = false) {
+  const fixture = await waitingPage(t, create, "unpublished");
+  const { first, remote, open, directory } = fixture;
+  remote.proposal = false;
+  const inputs = await wizardInputs();
+  const { policy, configuration, deployment: template } = inputs;
+  const clock = () => remote.now;
+  const request = { name: "Test community", origin: CANONICAL_ORIGIN,
+    controller: ("0x" + "4".repeat(40)) as Hex, publisher: ("0x" + "12".repeat(20)) as Hex };
+  const { plan, deployment } = await prepareWeb2WizardRegistration(
+    policy, configuration, template, request, COMMUNITY_KEY, INSTALLATION_ID);
+  const store = await createWeb2Journal(directory, policy, INSTALLATION_ID, clock);
+  const enrollmentId = hashText("hosted-enrollment:" + plan.commitment);
+  const expiresAt = clock() + policy.challengeSeconds;
+  const schema = "pirate.hosted-enrollment/1";
+  const typedData = web2Wire(enrollmentTypedData({ schema, id: enrollmentId, plan, expiresAt,
+    inviteId: null, allowanceId: null, policyHash: policyHash(policy), noticeSha256: policy.noticeSha256 }));
+  const prepared = checkedHostedPreparation({ schema, enrollmentId, expiresAt, typedData }, plan, policy, clock());
+  Object.assign(store.journal, { request, plan: web2Wire(planDocument(plan)), deployment, prepared,
+    controllerSignature: "0x01", phase: "running" });
+  const identity = { planId: "web2-" + enrollmentId.slice(2), planDigest: "1".repeat(64), installationId: INSTALLATION_ID };
+  await store.save({ ...store.journal, installDraft: store.enrollmentDraft(),
+    installPlan: { ...identity, binding: { planId: identity.planId, generation: 1, durableScope: "2".repeat(64),
+      releaseArtifactDigest: COMMUNITY_ID, releaseSourceDigest: enrollmentId, targetDigest: "3".repeat(64),
+      hostFingerprint: "offline" },
+      summary: { ...request, communityId: COMMUNITY_ID, registrationTransaction: null,
+        verifiedListing: false, namesEnabled: false, learningEnabled: false, danceEnabled: false } },
+    observation: { ...identity, state: "running" } });
+
+  async function restart(installed = first) {
+    const ensMirror = await open(installed, null);
+    const wizard = await createWeb2Setup(directory, { ...inputs, hostInstallationId: INSTALLATION_ID, clock, ensMirror });
+    t.after(() => wizard.settled());
+    const publish = async (changes: object = {}) => {
+      const result = await wizard.send("ens-publish", {
+        revision: wizard.snapshot().revision, confirmPublish: true, expectedEns: installed.admission.ensConfig.ens,
+        expectedRootCid: installed.admission.receipt.rootCid, expectedCarSha256: installed.admission.receipt.carSha256,
+        ...changes,
+      });
+      assert.ok(result.outcome?.action === "ens-publish");
+      return result.outcome.state;
+    };
+    return { wizard, publish, renew: () => ensMirror.renewIfDue() };
+  }
+  return { ...fixture, restart };
+}
+
+test("same-key publish reply naming C instead of A permanently disqualifies B after restart", async t => {
+  const { a, b, first, fx, open, publish, remote, writes, reads } = await waitingPage(t, false, "unpublished");
+  remote.publishReply = () => Response.json({ Name: fx.ipnsKey, Value: "/ipfs/" + fx.activeMirrorCid });
+  assert.equal((await publish(await open(first), first)).state, "unavailable");
+  assert.deepEqual(reads, [b, b]);
+  remote.publishReply = undefined;
+  remote.target = b;
+  remote.now += IPNS_REFRESH_INTERVAL_SECONDS;
+  const reopened = await open(first);
+  assert.deepEqual(await reopened.renewIfDue(), { outcome: "skipped", reason: "not_published" });
+  const retry = await publish(reopened, first);
+  assert.deepEqual(writes, [a], "a contradictory reply must survive restart with B visible");
+  assert.equal(retry.state, "unavailable");
+});
+
+for (const failure of ["not applied", "lost reply", "third reply", "third read", "malformed reply"] as const) {
+  test(`installed Wizard requires fresh owner confirmation after ${failure}`, async t => {
+    const { a, b, fx, restart, remote, writes, reads, journal } = await installedWizard(t);
+    const conflict = failure === "third reply" || failure === "third read";
+    if (failure === "third reply" || failure === "malformed reply") {
+      remote.publishReply = () => Response.json({ Name: fx.ipnsKey,
+        Value: "/ipfs/" + fx.activeMirrorCid + (conflict ? "" : "/extra") });
+    } else {
+      remote.onWrite = async root => {
+        if (failure === "lost reply") remote.target = root;
+        throw new Error("timeout");
+      };
+    }
+    assert.equal(await (await restart()).publish(), "unavailable");
+    assert.deepEqual(writes, [a]);
+    assert.deepEqual(reads, [b, b], "verify the retained target before import and dispatch");
+    remote.publishReply = undefined;
+    remote.onWrite = async () => {};
+    remote.now += IPNS_REFRESH_INTERVAL_SECONDS;
+    if (failure === "third read") {
+      remote.target = fx.activeMirrorCid;
+      assert.equal(await (await restart()).publish(), "unavailable");
+    }
+    if (conflict) {
+      remote.target = b;
+      const held = await restart();
+      assert.deepEqual(await held.renew(), { outcome: "skipped", reason: "not_published" });
+      assert.equal(await held.publish(), "unavailable");
+      remote.target = a;
+    }
+    const retry = await restart();
+    assert.equal(retry.wizard.snapshot().ensMirror?.published, null);
+    assert.deepEqual(await retry.renew(), { outcome: "skipped", reason: "not_published" });
+    await retry.wizard.send("ens-refresh", {});
+    await assert.rejects(retry.publish({ confirmPublish: false }), /confirmation_required/);
+    await assert.rejects(retry.publish({ expectedRootCid: b }), /receipt_changed/);
+    assert.deepEqual(writes, [a]);
+    assert.equal(JSON.parse(await journal()).published, null);
+    reads.length = 0;
+    const target = failure === "lost reply" || conflict ? a : b;
+    assert.equal(await retry.publish(), "published");
+    assert.deepEqual(reads, [target, target, a]);
+    assert.deepEqual(writes, [a, a]);
+    assert.equal((await restart()).wizard.snapshot().ensMirror?.published?.ipns, fx.ipnsKey);
+  });
+}
+
+test("installed Wizard refuses uncertain reads and changes of key, policy, name, app or archive", async t => {
+  const { a, b, fx, first, restart, remote, policy, page, writes, journal } = await installedWizard(t);
+  const bad = [...uncertainTargets, () => Response.json({}), () => Response.json({ Path: "/ipfs/" + b + "/extra" })];
+  for (const reply of bad) {
+    remote.resolve = reply;
+    assert.equal(await (await restart()).publish(), "unavailable");
+    assert.deepEqual(writes, []);
+    assert.equal(JSON.parse(await journal()).pendingWrite, undefined);
+  }
+  remote.resolve = undefined;
+  remote.onWrite = async () => { throw new Error("timeout"); };
+  assert.equal(await (await restart()).publish(), "unavailable");
+  remote.onWrite = async () => {};
+  const held = await journal();
+  for (const reply of bad) {
+    remote.resolve = reply;
+    assert.equal(await (await restart()).publish(), "unavailable");
+  }
+  remote.resolve = undefined;
+  remote.keyId = fx.otherIpnsKey;
+  assert.equal(await (await restart()).publish(), "unavailable");
+  remote.keyId = fx.ipnsKey;
+  const config = first.admission.ensConfig;
+  for (const changed of [
+    { ...first, policy: policy({ ...first.policy.body, generation: 3 }) },
+    await page(a, "renamed", { ensConfig: { ...config, ens: "other-test.eth" } }),
+    await page(a, "other-key", { ensConfig: { ...config, expectedIpns: fx.otherIpnsKey } }),
+    await page(a, "different", { receipt: { ...fx.receipt, sourceCommit: "d".repeat(40) } }),
+  ]) await assert.rejects((await restart(changed)).publish(), /verify_published_admission/);
+  await writeFile(first.admission.carFile, "damaged");
+  await assert.rejects((await restart()).publish(), /verify_published_admission/);
+  await writeFile(first.admission.carFile, first.car);
+  assert.equal(await journal(), held);
+  assert.deepEqual(writes, [a]);
+  assert.equal(await (await restart()).publish(), "published");
+});
+
+test("installed Wizard never grants a legacy reservation a new starting point", async t => {
+  const { restart, a, fx, remote, writes, journal, journalPath } = await installedWizard(t);
+  await restart();
+  const legacy = { ...JSON.parse(await journal()), ens: "community-test.eth",
+    pendingWrite: { ipns: fx.ipnsKey, rootCid: a, startedAt: remote.now } };
+  await writeFile(journalPath, JSON.stringify(legacy));
+  assert.equal(await (await restart()).publish(), "unavailable");
+  assert.deepEqual(JSON.parse(await journal()), legacy);
+  assert.deepEqual(writes, []);
+  remote.target = a;
+  assert.equal(await (await restart()).publish(), "published");
+  assert.deepEqual(writes, [a]);
+});
+
+test("installed Wizard can create a key once but cannot infer absence on retry", async t => {
+  const { restart, a, b, fx, remote, writes, journal } = await installedWizard(t, true);
+  remote.onWrite = async () => { throw new Error("timeout"); };
+  assert.equal(await (await restart()).publish(), "unavailable");
+  assert.equal(JSON.parse(await journal()).createdIpns, fx.ipnsKey);
+  remote.onWrite = async () => {};
+  for (const reply of [...uncertainTargets, () => Response.json({ Path: "/ipfs/" + b })]) {
+    remote.resolve = reply;
+    const reopened = await restart();
+    assert.equal(await reopened.publish(), "unavailable");
+    assert.deepEqual(await reopened.renew(), { outcome: "skipped", reason: "not_published" });
+    assert.deepEqual(writes, [a]);
+  }
+  remote.resolve = undefined;
+  remote.target = a;
+  assert.equal(await (await restart()).publish(), "published");
+  assert.deepEqual(writes, [a, a]);
+});
 
 test("first reservation rejects ambiguous initial observations even after key creation", async t => {
   const { first, open, publish, remote, writes, journal, fx } = await waitingPage(t, true, "unpublished");
