@@ -234,7 +234,7 @@ async function setup(t: TestContext, content = bytes, token = "offline-fixture")
 }
 
 /** The site of `f` comes back from its copy on a new server, without its tokens. */
-async function comeBack(t: TestContext, f: Awaited<ReturnType<typeof setup>>, replaced: boolean) {
+async function comeBack(t: TestContext, f: Awaited<ReturnType<typeof setup>>, replaced: boolean, { includeKept = true } = {}) {
   const root = dirname(dirname(dirname(f.journalPath))), at = (...path: string[]) => join(root, "return", ...path);
   for (const path of ["opened/state/wizard/community-pin-journal", "opened/state/wizard/web2-configuration-pins", "opened/keys", "opened/setup/public",
     "state/maintenance", "state/data", "state/plans", "state/wizard", "state/service", "keys", "setup/public"])
@@ -243,14 +243,14 @@ async function comeBack(t: TestContext, f: Awaited<ReturnType<typeof setup>>, re
   await backup(live, journal);
   live.close();
   const [kept, gone] = await Promise.all(["kept", "gone"].map(async (name) => preparePin(new TextEncoder().encode(name), "application/json")));
-  f.provider.kept = [kept!.uri.slice(7)];
+  f.provider.kept = includeKept ? [kept!.uri.slice(7)] : [];
   f.provider.elsewhere = gone!.uri.slice(7);
   const copied = new DatabaseSync(journal);
   copied.exec("PRAGMA journal_mode=DELETE"); // As the copy does.
   const stored = (id: string, pin: typeof kept) => copied.prepare("INSERT OR IGNORE INTO funded_pins VALUES(?,'r','g',?,'confirmed',NULL,NULL,1)").run(id, JSON.stringify(pin));
   stored("gone", gone);
   copied.exec("INSERT OR IGNORE INTO video_pin_removals VALUES('gone',1)");
-  if (!replaced) stored("kept", kept);
+  if (!replaced && includeKept) stored("kept", kept);
   copied.close();
   if (replaced) {
     const setupPins = new DatabaseSync(at("opened/state/wizard/web2-configuration-pins/configuration-pins.sqlite"));
@@ -331,6 +331,99 @@ for (const mixed of [false, true])
     assert.deepEqual(await (await run(true)).json(), { removed: true });
     assert.deepEqual([f.provider.removals, f.provider.retained], [1, false]);
   });
+
+// A rotated pair and another account can present the same bucket name and
+// the same surviving pin. Only the fixture knows where the video still lives.
+const fixtureBucket = (pair: string, bucket = "community-files") =>
+  Buffer.from(`fixture-${pair}:unused:${bucket}`).toString("base64");
+
+test("rotation still works when the original site removed the video after the copy", async (t) => {
+  const f = await setup(t, bytes, fixtureBucket("initial"));
+  assert.equal((await f.run()).status, 200);
+  const returned = await comeBack(t, f, false);
+  const rotated = fixtureBucket("next");
+  assert.equal((await save(f.vault, rotated, 1)).state, "saved");
+  f.provider.accepted = rotated;
+  assert.deepEqual(await (await f.run(post, true)).json(), { removed: true });
+  assert.deepEqual([f.provider.retained, f.provider.removals], [false, 1]);
+
+  assert.equal((await save(returned.vault, rotated, null)).state, "saved");
+  assert.deepEqual(await (await returned.run(true)).json(), { removed: true });
+  assert.deepEqual([f.provider.retained, f.provider.removals], [false, 1]);
+});
+
+function secondBucket(f: Awaited<ReturnType<typeof setup>>, candidate: string) {
+  return async (request: Request) => {
+    if (request.headers.get("authorization") !== "Bearer " + candidate) return f.send(request);
+    const url = new URL(request.url);
+    assert.equal(url.pathname, "/api/v0/pin/ls");
+    return filebasePinLs(url, f.provider.kept);
+  };
+}
+
+for (const bucket of ["other-files", "community-files"])
+  test(`a second account sharing one root in ${bucket} cannot take over on either return`, async (t) => {
+    const f = await setup(t, bytes, fixtureBucket("initial"));
+    assert.equal((await f.run()).status, 200);
+    const candidate = fixtureBucket("next", bucket);
+    const send = secondBucket(f, candidate);
+    let journalPath = f.journalPath;
+    for (const pair of ["replacement", "again"]) {
+      const returned = await comeBack(t, { ...f, journalPath, send }, false);
+      assert.ok(f.provider.kept.length === 1 && f.provider.kept[0] !== cid);
+      assert.notEqual((await save(returned.vault, candidate, null)).state, "saved");
+      assert.notEqual((await save(returned.vault, candidate, null, true)).state, "saved");
+      assert.equal(await returned.vault.activeGeneration(), null);
+      assert.deepEqual([f.provider.retained, f.provider.removals], [true, 0]);
+
+      f.provider.accepted = fixtureBucket(pair);
+      assert.equal((await save(returned.vault, f.provider.accepted, null)).state, "saved");
+      if (pair === "replacement") {
+        await returned.pins.close();
+        journalPath = join(returned.stateRoot, "community-pin-journal/pin-journal.sqlite");
+      } else {
+        assert.deepEqual(await (await returned.run(true)).json(), { removed: true });
+        assert.deepEqual(await (await returned.run(true)).json(), { removed: true });
+        assert.deepEqual([f.provider.removals, f.provider.retained], [1, false]);
+      }
+    }
+  });
+
+// A held root must not hide an unanswered lookup in the same batch, even
+// when the owner has offered to give up the old bucket.
+test("an unavailable video lookup leaves a shared-root return open for correction", async (t) => {
+  const f = await setup(t, bytes, fixtureBucket("initial"));
+  assert.equal((await f.run()).status, 200);
+  let unavailable = true;
+  const send = async (request: Request) =>
+    unavailable && new URL(request.url).searchParams.get("arg") === cid
+      ? new Response(null, { status: 503 })
+      : f.send(request);
+  const { vault, run } = await comeBack(t, { ...f, send }, false);
+  for (const gone of [false, true]) {
+    assert.deepEqual(await save(vault, f.provider.accepted, null, gone), { state: "unavailable" });
+    assert.equal(await vault.activeGeneration(), null);
+  }
+  unavailable = false;
+  assert.equal((await save(vault, f.provider.accepted, null)).state, "saved");
+  assert.deepEqual(await (await run(true)).json(), { removed: true });
+  assert.deepEqual([f.provider.removals, f.provider.retained], [1, false]);
+});
+
+// The only generation is 1 and an attempted removal excludes its only root
+// from the sample. Treating that copy as a fresh site accepts any bucket.
+test("a return with no sampled roots must not reassign an open removal", async (t) => {
+  const f = await setup(t);
+  assert.equal((await f.run()).status, 200);
+  f.provider.remove = () => Response.json({}, { status: 503 });
+  await assert.rejects(f.run(post, true), /video_unpin_pending/);
+  assert.equal(f.provider.retained, true);
+  const candidate = fixtureBucket("next", "other-files");
+  const { vault } = await comeBack(t, { ...f, send: secondBucket(f, candidate) }, false, { includeKept: false });
+  assert.notEqual((await save(vault, candidate, null)).state, "saved");
+  assert.equal(await vault.activeGeneration(), null);
+  assert.equal(f.provider.retained, true);
+});
 
 // Ways to fail: the word of the owner is taken although the token sees the files; the
 // new token gets the number of an old one, so the new bucket is asked to remove an old
