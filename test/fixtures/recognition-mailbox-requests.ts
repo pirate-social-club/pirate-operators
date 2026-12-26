@@ -5,7 +5,7 @@ import type { TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { build } from "esbuild";
 import { generateKeyPairSync } from "node:crypto";
-import { Miniflare, Response as MiniflareResponse } from "miniflare";
+import { Miniflare, Response as MiniflareResponse, type Request as MiniflareRequest } from "miniflare";
 import { signRecord } from "../../deploy/linux/installed-records.ts";
 import { collectorProof, collectorUrl, proofHeader, recognitionMailboxTransport, type CollectorSelection } from "../../packages/recognition/collector-channel.ts";
 import { canonical, hashJson } from "../../packages/community/common.ts";
@@ -53,7 +53,7 @@ export async function workerMailbox(t: TestContext, service: ReservationFixture,
       SERVICE_CONFIGURATION_TRUST_JSON: JSON.stringify(trust), CONTROL: control,
       LEASE_MS: String(lease),
     },
-    serviceBindings: { CURRENT: async request =>
+    serviceBindings: { CURRENT: async (request: MiniflareRequest) =>
       MiniflareResponse.json(await service.collectorConfiguration(new URL(request.url).pathname.slice(1))) },
   });
   let runtime = start();
