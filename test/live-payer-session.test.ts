@@ -226,7 +226,12 @@ test("nobody is asked to pay for another order while an earlier payment may stil
   assert.deepEqual(await s.read(await second.reserve(stranger), 409), held(ends + 10 * minute));
   // The host also keeps the invitation that nobody has used yet.
   const unused = { title: "Evening", reservationPath: second.path };
-  assert.deepEqual(await waiting(), { setupId: null, invitation: unused, heldUntilMs: ends + 10 * minute });
+  assert.deepEqual(await waiting(), {
+    setupId: null,
+    invitation: unused,
+    heldUntilMs: ends + 10 * minute,
+    heldForMs: 10 * minute,
+  });
   // It is confirmed there after all. The wait counts from the first report.
   s.clock.now = ends + minute;
   for (let again = 0; again < 2; again++) {

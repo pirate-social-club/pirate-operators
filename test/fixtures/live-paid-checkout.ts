@@ -584,9 +584,12 @@ export async function checkPaidOrders(
       expiresAtMs: expires,
     };
   };
-  async function call(path: string, member?: Login, method = "GET", body?: BodyInit, terms = quote, asPayer = false): Promise<Response> {
+  async function call(
+    path: string, member?: Login, method = "GET", body?: BodyInit, terms = quote, asPayer = false,
+    extraHeaders?: Record<string, string>,
+  ): Promise<Response> {
     const session = member && await onPayerLink(path, member, (link, sent) => call(link, undefined, "POST", sent));
-    const headers = new Headers();
+    const headers = new Headers(extraHeaders);
     if (path.endsWith("/go-live") || path.startsWith("/api/live/broadcast/")) headers.set("x-live-capture", capture);
     if (path.startsWith("/api/live/payer/")) headers.set("origin", host.origin);
     if (asPayer) headers.set("x-live-payer", "1");
@@ -762,8 +765,10 @@ export async function checkPaidOrders(
       contractAddress: "0x45a1502382541cd610cc9068e88727426b696293",
       community,
       expiresAtMs: expires,
+      expiresInMs: expires - now,
     };
     assert.deepEqual(await payment.json(), { funding: { ...terms, phase: "review", transactions: [] } });
+    assert.ok(payment.headers.get("date"), "public payment response carries server Date header");
     const hostView = await (await call("/api/session", host)).json() as Record<string, unknown>;
     assert.equal(hostView.liveHost, true);
     assert.equal(hostView.livePaid, true);
@@ -792,10 +797,22 @@ export async function checkPaidOrders(
         ...(phase === "waiting" ? {} : { tx, validUntilMs: now + 60_000 }),
       });
     };
+    const checkWithDurations = async (who: Login, phase: string) => {
+      const response = await call(confirm, who, "POST", undefined, quote, false, { "x-live-durations": "1" });
+      assert.ok(response.headers.get("date"), "confirmation carries server Date header");
+      const reply = await privateReply(response);
+      assert.deepEqual(reply, {
+        handle,
+        chainId: 100,
+        phase,
+        ...(phase === "waiting" ? {} : { tx, validUntilMs: now + 60_000, validForMs: 60_000 }),
+      });
+    };
     await check(host, "waiting");
     assert.equal((await post(go, host)).status, 409);
     finalized = 19;
     await check(sponsor, "confirming");
+    await checkWithDurations(sponsor, "confirming");
     assert.equal((await rows())[0]!.tx, null);
     finalized = 20;
     await check(host, "preparing");
@@ -822,6 +839,7 @@ export async function checkPaidOrders(
     assert.deepEqual(await (await call(sponsorUrl)).json(), {
       funding: {
         ...terms,
+        expiresInMs: 0,
         phase: "preparing",
         transactions: [{ kind: "purchase", href: "https://gnosisscan.io/tx/" + tx }],
       },

@@ -1618,6 +1618,7 @@ async function communityFetchBusiness(
     security = headers(env),
     reply = (value: unknown, status = 200) => {
       if (publicCors) security.set("access-control-allow-origin", "*");
+      security.set("date", new Date((ports.now ?? Date.now)()).toUTCString());
       security.set("server-timing", timing.header());
       return Response.json(value, { status, headers: security });
     };
@@ -2622,6 +2623,7 @@ async function communityFetchBusiness(
         mossAddress: session.wallet,
         csrf: session.csrf_token,
         expiresAt: session.expires_at,
+        expiresInMs: Math.max(0, session.expires_at - (ports.now ?? Date.now)()),
         creator: creator
           ? { evmAddress: creator.evm_address, verifiedAt: creator.verified_at }
           : null,

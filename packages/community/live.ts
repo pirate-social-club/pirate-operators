@@ -93,6 +93,8 @@ export type PublicLiveBroadcastView = Pick<LiveBroadcastView,
   "schema" | "communityId" | "postId" | "slug" | "postPath" | "title" |
   "state" | "interrupted" | "replayPending" | "endReason" | "startedAtMs" | "endedAtMs" | "replayUntilMs" | "playlistPath"
 > & {
+  /** Milliseconds left before an ended replay expires, measured on the server. */
+  readonly replayRemainingMs?: number;
   readonly reportUrl?: string;
   /** Who is live. One from before hosts were recorded names nobody. */
   readonly authorId?: string;

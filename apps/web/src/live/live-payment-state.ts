@@ -219,6 +219,7 @@ export function paymentView({ purchase, last, inFlight, quote }: PaymentState) {
     checking: inFlight !== undefined,
     answered: result !== undefined,
     heldUntilMs: result?.heldUntilMs,
+    heldUntilMono: result?.heldUntilMono,
     sent: purchase.kind !== "none",
     lost,
     /** Looking has gone on without the service finding it. */

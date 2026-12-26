@@ -166,7 +166,7 @@ export async function reservedPaymentLink(db: D1Database, owner: string, binding
   return { handle, link, payer: stored.quote.payer };
 }
 
-function paymentTerms(quote: Order, expires: number, plan: ReturnType<typeof request>) {
+function paymentTerms(quote: Order, expires: number, plan: ReturnType<typeof request>, nowMs: number) {
   return {
     method: "contract",
     network: "Gnosis",
@@ -174,6 +174,7 @@ function paymentTerms(quote: Order, expires: number, plan: ReturnType<typeof req
     amountDisplay: plan.xBZZ + " xBZZ",
     contractAddress: plan.buy.to,
     expiresAtMs: expires,
+    expiresInMs: Math.max(0, expires - nowMs),
   };
 }
 
@@ -203,7 +204,7 @@ export async function publicLivePayment(
     );
   }
   return {
-    ...paymentTerms(quote, expires, plan),
+    ...paymentTerms(quote, expires, plan, now),
     phase: tx !== null ? (await released?.(tx) ? "released" : "preparing") : now >= expires ? "expired" : "review",
     transactions: tx === null ? [] : [{ kind: "purchase", href: "https://gnosisscan.io/tx/" + tx }],
   };
@@ -226,11 +227,13 @@ export async function payerLiveReview(
     return null;
   const { quote, expires } = stored;
   if (canOffer && !(await canOffer(link, quote))) return null;
+  const at = now();
+  if (!(at < expires)) return null;
   const plan = request(quote),
     { approve, buy } = plan;
   const { community, owner, order, perChunk, total, depth, bucketDepth } = quote;
   return {
-    ...paymentTerms(quote, expires, plan),
+    ...paymentTerms(quote, expires, plan, at),
     phase: "review",
     transactions: [],
     review: {

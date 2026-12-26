@@ -15,6 +15,7 @@ import type {
 import { earlyRead } from "./early-read.ts";
 import { recheckSessionOn401 } from "./session-recheck.ts";
 import { liveStatusLocale } from "../live-status-locale.ts";
+import { parseHttpDate, rememberDeadline, remainingDurationMs } from "../media/live-site-time.ts";
 import { ShownError } from "../ui/readable-error.ts";
 import { chainWaitCode, chainWaitWords } from "./chain-wait.ts";
 import {
@@ -99,7 +100,14 @@ export async function get<T>(
       error.error,
     );
   }
-  return response.json() as Promise<T>;
+  const receivedAt = performance.now();
+  const body = (await response.json()) as T;
+  if (path === "/api/session" && body && typeof body === "object") {
+    const view = body as unknown as Partial<CommunitySessionView>;
+    const remaining = remainingDurationMs(view.expiresInMs, view.expiresAt, parseHttpDate(response.headers?.get("date") ?? null));
+    if (remaining !== undefined) rememberDeadline(body, receivedAt + remaining);
+  }
+  return body;
 }
 /** Rounded down, so that the time it names is always accepted. */
 function longest(ms: number) {

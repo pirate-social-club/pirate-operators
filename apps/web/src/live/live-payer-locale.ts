@@ -30,6 +30,7 @@ const en = {
   choose: "Choose the account",
   chooseDetail: "Switch to it in your wallet, then sign in.",
   signIn: "Sign in",
+  clockWrong: "Set your device clock to the right time before paying.",
 } as const;
 type Key = keyof typeof en;
 
@@ -61,6 +62,7 @@ const ar: MessageCatalog<Key> = {
   choose: "اختر الحساب",
   chooseDetail: "انتقل إليه في محفظتك، ثم سجّل الدخول.",
   signIn: "تسجيل الدخول",
+  clockWrong: "اضبط ساعة جهازك على الوقت الصحيح قبل الدفع.",
 };
 
 export const livePayerCatalog = (locale: LocaleCode): MessageCatalog<Key> => locale === "ar" ? ar : en;

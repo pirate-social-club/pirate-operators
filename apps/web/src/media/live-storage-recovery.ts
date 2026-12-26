@@ -3,7 +3,7 @@ import { approvalGone, createLiveStorageWallet, type WalletOptions, type WalletR
 
 type Action = "approve" | "buy";
 type Intent = Action | "check" | "connect" | "settle";
-type Checked = { action: Action; before: string | null; validUntilMs: number };
+type Checked = { action: Action; before: string | null; validUntilMono: number };
 
 // Origins share a browser lock. Only submission attempts are persisted, never authority.
 export interface RecoveryBrowser {
@@ -72,15 +72,15 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
   });
 
   async function withReader<T>(
-    deadline: number,
+    deadlineMono: number,
     work: (read: (method: string, params?: unknown[]) => Promise<unknown>) => Promise<T>,
   ): Promise<T> {
     const timer = new AbortController();
     const active = AbortSignal.any([signal, timer.signal]);
-    const timeout = setTimeout(() => timer.abort(), Math.max(0, deadline - Date.now()));
+    const timeout = setTimeout(() => timer.abort(), Math.max(0, deadlineMono - performance.now()));
     function guard() {
       active.throwIfAborted();
-      if (options.current() !== true || options.visible() !== true || Date.now() >= deadline)
+      if (options.current() !== true || options.visible() !== true || performance.now() >= deadlineMono)
         throw Error("stale");
     }
     async function read(method: string, params: unknown[] = []) {
@@ -147,7 +147,7 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
    */
   async function purchaseReplaced(hash: string, store: RecoveryBrowser["localStorage"], key: string) {
     try {
-      return await withReader(Date.now() + 15_000, async (read) => {
+      return await withReader(performance.now() + 15_000, async (read) => {
         const number = (value: unknown) => {
           if (typeof value !== "string" || !/^0x[0-9a-f]{1,16}$/i.test(value)) throw Error("number");
           return BigInt(value);
@@ -163,7 +163,7 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
         if (await read("eth_chainId") !== "0x64" ||
             number(await read("eth_getTransactionCount", [payer, "finalized"])) <= BigInt(own)) return false;
         return await read("eth_getTransactionReceipt", [hash]) === null &&
-          await undecided("buy", Date.now() + 15_000) === undefined;
+          await undecided("buy", performance.now() + 15_000) === undefined;
       });
     } catch { return false; }
   }
@@ -205,7 +205,7 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
         const store = browser ? browser.localStorage : window.localStorage;
         const before = store.getItem(key);
         if (before !== null && /^buy:0x(?!0{64}$)[a-f0-9]{64}$/.test(before)) {
-          return await connectForReceipt(Date.now() + 60_000);
+          return await connectForReceipt(performance.now() + 60_000);
         }
         return await wallet.connect();
       }
@@ -224,19 +224,19 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
           if (hash === "?") {
             // The mark stays until the next request replaces it, so every
             // check and every spend reads the chain again.
-            const open = await undecided(action, previous?.validUntilMs ?? Date.now() + 15_000);
+            const open = await undecided(action, previous?.validUntilMono ?? performance.now() + 15_000);
             if (open) return open;
           } else if (action === "buy") {
             // The receipt is for display. Only the service may accept payment.
             // Never remove this marker, even for a reverted or missing receipt.
             if (intent !== "check") return { state: "check_required" };
-            let result = await receiptBlock(hash, Date.now() + 15_000, action);
+            let result = await receiptBlock(hash, performance.now() + 15_000, action);
             if (result?.state === "pending" && await purchaseReplaced(hash, store, key))
               result = { state: "purchase_failed", hash };
             // Another request for this order may have bought it, which makes this
             // one revert. It failed only once the chain shows no purchase.
             if (result?.state === "purchase_failed") {
-              const open = await undecided(action, Date.now() + 15_000);
+              const open = await undecided(action, performance.now() + 15_000);
               if (open) return open;
             }
             if (!result || store.getItem(key) !== before) return { state: "unavailable" };
@@ -250,23 +250,23 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
           const result = await wallet.check();
           if (result.state !== "estimate") return result;
           if (approval && !localApproval) {
-            const block = await receiptBlock(approval, result.validUntilMs);
+            const block = await receiptBlock(approval, result.validUntilMono);
             // The exact amount is allowed, so a faster approval took its place.
             if (block && !(block.state === "pending" && result.action === "buy")) {
-              return block.state === "pending" && await withReader(result.validUntilMs, read => gone(approval, read))
+              return block.state === "pending" && await withReader(result.validUntilMono, read => gone(approval, read))
                 ? { state: "approval_replaced" } : block;
             }
           }
           if (approval && result.action !== "buy") return { state: "allowance" };
           if (store.getItem(key) !== before) return { state: "unavailable" };
-          checked = { action: result.action, before, validUntilMs: result.validUntilMs };
+          checked = { action: result.action, before, validUntilMono: result.validUntilMono };
           return result;
         }
 
         if (!previous || previous.action !== intent || previous.before !== before ||
             (approval && intent !== "buy")) return { state: "check_required" };
         if (approval && !localApproval) {
-          const block = await receiptBlock(approval, previous.validUntilMs);
+          const block = await receiptBlock(approval, previous.validUntilMono);
           // The controller reads the exact allowance again before it sends.
           if (block && block.state !== "pending") return block;
         }
@@ -278,7 +278,7 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
         reserve = () => {
           reserve = undefined;
           try {
-            const stale = () => signal.aborted || Date.now() >= previous.validUntilMs ||
+            const stale = () => signal.aborted || performance.now() >= previous.validUntilMono ||
               options.current() !== true || options.visible() !== true;
             if (stale()) throw Error("stale");
             replace(store, key, before, marker);

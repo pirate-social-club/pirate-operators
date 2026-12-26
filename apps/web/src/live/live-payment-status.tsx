@@ -8,10 +8,11 @@ import {
   Modal, ModalContent, ModalTitle,
 } from "../design-system.ts";
 import { type ErrorStateTone, resolveStatusGlyphKind, StatusGlyph } from "../ui/error-state.tsx";
-import { liveStatusLocale, liveStatusLocaleAttrs, type LocaleCode } from "../live-status-locale.ts";
+import { liveStatusLocale, liveStatusLocaleAttrs, wordsAttrs, type LocaleCode } from "../live-status-locale.ts";
 import { livePayerCatalog } from "./live-payer-locale.ts";
 import { message } from "../locale.ts";
 import { checkUntilAnswered, type Checking } from "../../../../packages/page/check-until-answered.ts";
+import { deadlineFrom, serverClock, type ServerClock } from "../media/live-site-time.ts";
 import {
   approvalUnknown, createStoragePayer, roundedUp, storagePrice, transactionHref, type StoragePayer,
 } from "../media/live-storage-payment.tsx";
@@ -112,13 +113,13 @@ export function PayFrame(props: {
     class="flex flex-1 flex-col items-center justify-center gap-4 text-center">
     <Show when={!screen().amount} fallback={<>
       <p class="text-[40px] font-semibold leading-[48px] tabular-nums">{screen().title}</p>
-      <p class="text-muted-foreground">{detail()}</p>
+      <p {...wordsAttrs(detail() ?? "")} class="text-muted-foreground">{detail()}</p>
     </>}>
       <Show when={screen().mark}>
         {mark => <StatusGlyph kind={resolveStatusGlyphKind(mark())!} size="page" />}
       </Show>
       <h2 class="text-xl font-semibold">{screen().title}</h2>
-      <Show when={detail()}><p class="text-muted-foreground">{detail()}</p></Show>
+      <Show when={detail()}><p {...wordsAttrs(detail() ?? "")} class="text-muted-foreground">{detail()}</p></Show>
     </Show>
   </div>;
   const acts = () => !!screen().button || !!screen().rows || extra.toArray().some(Boolean);
@@ -184,6 +185,36 @@ const time = (at: number, day: boolean) => new Intl.DateTimeFormat("en-GB", {
   hour: "2-digit", minute: "2-digit", ...(day ? { day: "numeric", month: "short" } : {}),
 }).format(at);
 
+/** Reactive check of whether the device clock is > 30 s away from the server's,
+ * using only the `Date` headers already received and local timers/visibility. */
+export function createClockOff(clock: ServerClock, active: () => boolean) {
+  const [off, setOff] = createSignal(clock.clockOff());
+  const check = () => setOff(clock.clockOff());
+  onCleanup(clock.subscribe(check));
+  createEffect(active, watching => {
+    if (!watching) return;
+    check();
+    const onShow = () => check();
+    document.addEventListener("visibilitychange", onShow);
+    window.addEventListener("focus", onShow);
+    return () => {
+      document.removeEventListener("visibilitychange", onShow);
+      window.removeEventListener("focus", onShow);
+    };
+  });
+  createEffect(() => active() && off(), waiting => {
+    if (!waiting) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = () => {
+      check();
+      if (clock.clockOff()) timer = setTimeout(poll, 1_000);
+    };
+    timer = setTimeout(poll, 1_000);
+    return () => clearTimeout(timer);
+  });
+  return () => active() && off();
+}
+
 export function LiveOrder(props: {
   handle: string; community: string; client: LiveCheckout;
   payer?: string; current: () => string; signIn?: () => void;
@@ -233,23 +264,33 @@ export function LiveOrder(props: {
   });
   onCleanup(() => { stopped = true; stopChecking(); clearTimeout(expires); clearTimeout(quoteTimer); });
 
-  function watchQuote(deadline: number) {
+  function watchQuote(deadlineMono: number) {
     if (stopped) return;
-    const remaining = deadline - Date.now();
+    const remaining = deadlineMono - performance.now();
     if (remaining <= 0) send({ type: "quoteExpired" });
-    else quoteTimer = setTimeout(() => watchQuote(deadline), Math.min(remaining, 2_147_483_647));
+    else quoteTimer = setTimeout(() => watchQuote(deadlineMono), Math.min(remaining, 2_147_483_647));
   }
   async function read() {
     try {
       const value = await props.client.status(props.handle, props.community);
       if (stopped) return;
       setOrder({ value, payment: initialPayment(value.view) });
-      if (value.view.phase === "review") watchQuote(value.funding.expiresAtMs);
+      if (value.view.phase === "review") {
+        const deadlineMono = deadlineFrom(value.funding, value.funding.expiresInMs, value.funding.expiresAtMs);
+        if (deadlineMono !== undefined) watchQuote(deadlineMono);
+      }
     } catch (error) {
       if (!stopped) setOrder(networkUnconfirmed(error) ? "unconfirmed" : "failed");
     }
   }
   onSettled(() => { void read(); });
+
+  const locale = liveStatusLocale();
+  const clockWords = livePayerCatalog(locale);
+  /** This page knows itself what became of a request it made. */
+  const [openedHere, setOpenedHere] = createSignal(false);
+  /** A payment was sent from another browser or tab. It has not arrived yet. */
+  const sentElsewhere = () => view()?.reported === "sent";
 
   // One payer for one order and account, whatever its status becomes. The host's
   // page pays nothing: it asks for no order to sign and reads no wallet.
@@ -265,6 +306,7 @@ export function LiveOrder(props: {
         return props.client.progress(order, step, signal);
       } },
       canPay: () => !!view()?.canPay,
+      clockOff: () => clockOff(),
       async look() {
         stopChecking();
         try { if (!await confirm(false, view()?.recorded)) return false; }
@@ -284,6 +326,15 @@ export function LiveOrder(props: {
       },
     }));
   });
+  const held = () => {
+    const step = payer()?.step();
+    return step?.kind === "working" && (step.on === "wallet" || step.on === "connect");
+  };
+  const beforePayment = () => {
+    const current = view();
+    return !!current && current.open && !current.sent && !sentElsewhere() && !held() && (!!props.payer || !!props.share);
+  };
+  const clockOff = createClockOff(props.client.clock, beforePayment);
   function retry() {
     if (order() !== "failed" && order() !== "unconfirmed") return;
     setOrder("loading");
@@ -291,10 +342,6 @@ export function LiveOrder(props: {
   }
   /** One look by the service. It reads the chain and never starts a payment. */
   const [second, setSecond] = createSignal<Observation["second"]>();
-  // This page knows itself what became of a request it made.
-  const [openedHere, setOpenedHere] = createSignal(false);
-  /** A payment was sent from another browser or tab. It has not arrived yet. */
-  const sentElsewhere = () => view()?.reported === "sent";
   async function confirm(automatic: boolean, known: string | undefined) {
     const controller = new AbortController();
     const { signal } = controller;
@@ -313,8 +360,10 @@ export function LiveOrder(props: {
       if (result.phase === "ready") setSecond(result.second);
       if (result.phase === "released") props.released?.();
       else if (result.phase === "ready") {
-        expires = setTimeout(() => send({ type: "stale", result }),
-          Math.max(0, result.validUntilMs! - Date.now()));
+        const left = result.validUntilMono !== undefined
+          ? result.validUntilMono - performance.now()
+          : result.validUntilMs! - Date.now();
+        expires = setTimeout(() => send({ type: "stale", result }), Math.max(0, left));
       }
       return result;
     } catch (failure) {
@@ -375,7 +424,9 @@ export function LiveOrder(props: {
 
   function openCamera() {
     const checked = view()?.ready;
-    if (checked?.tx && checked.validUntilMs && checked.validUntilMs > Date.now()) {
+    if (checked?.tx && (checked.validUntilMono !== undefined
+      ? checked.validUntilMono > performance.now()
+      : !!(checked.validUntilMs && checked.validUntilMs > Date.now()))) {
       props.current();
       props.ready?.(checked.tx);
     } else if (checked) send({ type: "stale", result: checked });
@@ -409,9 +460,11 @@ export function LiveOrder(props: {
   /** While nothing was sent: who pays, then the two steps of paying it. */
   function payScreen(current: StoragePayer, value: Public): Screen {
     const step = current.step(), amount = storagePrice(value.funding.amountDisplay) + " xBZZ";
+    const wrongClock = clockOff();
+    const clockLine = wrongClock ? clockWords.clockWrong : undefined;
     switch (step.kind) {
-      case "looking": return step.again ? { mark: "waiting", title: "Checking your payment", detail: youCanLeave } : price(value, { label: "Pay" });
-      case "ready": return price(value, { label: "Pay", press: () => void current.pay() });
+      case "looking": return step.again ? { mark: "waiting", title: "Checking your payment", detail: youCanLeave } : price(value, { label: "Pay" }, undefined, undefined, clockLine);
+      case "ready": return price(value, wrongClock ? { label: "Pay" } : { label: "Pay", press: () => void current.pay() }, undefined, undefined, clockLine);
       case "elsewhere": return notFound({ label: "Check again", press: current.again });
       case "working":
         if (step.on === "payment") return { mark: "waiting", title: "Checking your payment", detail: youCanLeave };
@@ -419,24 +472,26 @@ export function LiveOrder(props: {
         if (step.on) return { mark: "waiting", title: "Confirm in your wallet", detail: step.on === "wallet" ? amount : undefined };
         return price(value, { label: "Pay" });
       case "offer": {
-        const press = () => void current.spend(step.action);
+        const press = wrongClock ? undefined : () => void current.spend(step.action);
         if (step.replaces !== undefined) return {
           mark: "recoverable", title: "Change the approved amount",
-          detail: "Your wallet allows " + roundedUp(step.replaces, 16) + " xBZZ now.",
+          detail: clockLine ?? "Your wallet allows " + roundedUp(step.replaces, 16) + " xBZZ now.",
           button: { label: "Approve " + amount, press },
         };
         const buy = step.action === "buy";
         return price(value, { label: (buy ? "Pay " : "Approve ") + amount, press },
-          "About " + roundedUp(step.feeWei, 18) + " xDAI", (buy ? "2" : "1") + " of 2");
+          "About " + roundedUp(step.feeWei, 18) + " xDAI", (buy ? "2" : "1") + " of 2", clockLine);
       }
       case "approval": return step.stopped
         ? { mark: "uncertain", title: approvalUnknown.title, detail: approvalUnknown.detail,
           button: { label: "Check again", press: current.checkApproval } }
         : { mark: "waiting", title: "Approving", detail: "Waiting for it to confirm." };
       case "problem": {
-        const { title, detail, button, unsure } = step.about;
-        return { mark: unsure ? "uncertain" : "recoverable", title, detail,
-          button: button === "Done" ? done : { label: button, press: current.again } };
+        const { title, detail, button, unsure, sent } = step.about;
+        const heldByClock = wrongClock && button !== "Done" && !sent;
+        return { mark: unsure ? "uncertain" : "recoverable", title,
+          detail: heldByClock ? clockWords.clockWrong : detail,
+          button: button === "Done" ? done : heldByClock ? { label: button } : { label: button, press: current.again } };
       }
     }
   }
@@ -446,11 +501,14 @@ export function LiveOrder(props: {
   const screen = (value: Public): Screen => {
     const now = view()!, current = payer();
     const waitsUntil = now.heldUntilMs ?? 0;
+    const heldStill = now.heldUntilMono !== undefined
+      ? now.heldUntilMono > performance.now()
+      : waitsUntil > (props.client.clock.serverNow() ?? Date.now());
     // Once this price is over the host reads here from when there can be another.
-    const said: Screen = props.share && !now.open && !now.sent && waitsUntil > Date.now()
+    const said: Screen = props.share && !now.open && !now.sent && heldStill
       ? { ...now.message, detail: message(livePayerCatalog("en"), "earlierPayment", { time: waitOver(waitsUntil) }) }
       // The payer needs another link, and the host cannot make one before then.
-      : !props.share && now.over ? { ...now.message, detail: waitsUntil > Date.now()
+      : !props.share && now.over ? { ...now.message, detail: heldStill
         ? message(livePayerCatalog("en"), "priceOverUntil", { time: waitOver(waitsUntil) }) : livePayerCatalog("en").priceOver }
       : now.message;
     if (now.refused === "not_found") return notFound(again);
@@ -472,12 +530,20 @@ export function LiveOrder(props: {
     // A request that is open in the wallet stays in view when the price runs out.
     if (current && !now.sent && (now.open || current.step().kind === "working")) return payScreen(current, value);
     // The host's account cannot pay, so signing in here would lead nowhere.
-    if (now.open) return price(value, !props.share && props.signIn ? { label: "Sign in to pay", press: props.signIn } : undefined);
+    if (now.open) return price(
+      value,
+      !props.share && props.signIn ? { label: "Sign in to pay", press: props.signIn } : undefined,
+      undefined,
+      undefined,
+      props.share && clockOff() ? clockWords.clockWrong : undefined,
+    );
     if (now.failed) {
       // The service knows how long a payment may still arrive. Until it has
       // answered, the end of the price would be too early a promise.
       const until = Math.max(waitsUntil, value.funding.expiresAtMs);
-      const after = !now.answered ? " later" : until > Date.now() ? " after " + waitOver(until) : "";
+      const quoteMono = deadlineFrom(value.funding, value.funding.expiresInMs, value.funding.expiresAtMs);
+      const stillWaiting = heldStill || (quoteMono !== undefined && quoteMono > performance.now());
+      const after = !now.answered ? " later" : stillWaiting ? " after " + waitOver(until) : "";
       return { mark: "failed", title: "Payment failed",
         detail: (props.share ? "Set up a new stream" : "Ask the host for a new link") + after + ".", button: done };
     }
@@ -521,10 +587,6 @@ export function LiveOrder(props: {
     return !now?.sent && !now?.recorded && (now?.refused === "not_found" || (!!now?.open &&
       (step?.kind === "elsewhere" || (step?.kind === "problem" && step.about.title === "Wrong account"))));
   };
-  const held = () => {
-    const step = payer()?.step();
-    return step?.kind === "working" && (step.on === "wallet" || step.on === "connect");
-  };
   return <Show when={loaded()?.value} keyed fallback={
     <PayFrame onClose={props.leave} screen={order() === "unconfirmed" ? { ...unconfirmed, button: { label: "Try again", press: retry } } : order() === "failed"
       ? { mark: "recoverable", title: "Couldn’t load this payment", detail: "Check the link.", button: { label: "Try again", press: retry } }
@@ -534,7 +596,9 @@ export function LiveOrder(props: {
       <Show when={shares()}>
         <Show when={props.share?.warning && !screen(value).amount}><p class="text-center text-muted-foreground">{props.share?.warning}</p></Show>
         <Show when={hasWallet() && !screen(value).button}>
-          <PayHere route="live-payment" handle={props.handle} label="Pay" />
+          <Show when={!clockOff()} fallback={<Button class="w-full" size="lg" disabled>Pay</Button>}>
+            <PayHere route="live-payment" handle={props.handle} label="Pay" />
+          </Show>
         </Show>
         <CopyLink route="live-payment" handle={props.handle} variant="secondary" />
       </Show>
@@ -550,6 +614,7 @@ const shortAddress = (address: string) => address.slice(0, 6) + "…" + address.
 export function LivePaymentPage(props: {
   route: string; community: string; session: Pick<CommunitySessionView, "mossAddress" | "csrf"> | null;
   title?: string;
+  clock?: ServerClock;
   signIn: () => void; otherWallet?: () => void; leave: () => void;
 }) {
   const route = props.route;
@@ -561,13 +626,19 @@ export function LivePaymentPage(props: {
     return session.csrf;
   };
   onCleanup(() => lifetime.abort());
-  const client = liveCheckout(current, lifetime.signal, true);
+  const clock = props.clock ?? serverClock();
+  const client = liveCheckout(current, lifetime.signal, true, clock);
   const handle = route.split("/").at(-1)!;
   const invited = route.startsWith("#/live-invite/");
+  const locale = liveStatusLocale();
+  const clockWords = livePayerCatalog(locale);
   type Reserving = "opening" | "ready" | "waiting" | "reserved" | "settling" | "unconfirmed" | "full" | "unknown" | "held" | "earlier" | "failed" | "stuck" | "unopened" | "signed-out";
+  const canReserve = (state: Reserving) => state === "ready" || state === "settling" || state === "unconfirmed" ||
+    state === "full" || state === "held" || state === "earlier" || state === "unknown" || state === "failed";
   const [reserving, setReserving] = createSignal<Reserving>(invited && session ? "opening" : "ready");
   const [settling, setSettling] = createSignal(false);
   const [earlierUntil, setEarlierUntil] = createSignal<number>();
+  const clockOff = createClockOff(clock, () => invited && !!session && canReserve(reserving()));
   /** From the invitation to the price of the order this wallet reserved. */
   async function goOn(otherwise: "unopened" | "stuck") {
     try {
@@ -585,7 +656,7 @@ export function LivePaymentPage(props: {
   // Whoever opens the one link again finds the order they reserved with it.
   onSettled(() => { if (untrack(reserving) === "opening") void goOn("unopened"); });
   async function reserve() {
-    if (reserving() === "waiting") return;
+    if (reserving() === "waiting" || clockOff() || clock.clockOff()) return;
     setReserving("waiting");
     try {
       await whileSettling(() => client.reserve(handle), lifetime.signal, message => setSettling(!!message));
@@ -602,10 +673,19 @@ export function LivePaymentPage(props: {
     const line = "Reserve with the account that pays.";
     // Whoever comes back may have reserved and paid already. Only the sign-in tells.
     if (!session) return { title: "Sign in to open this link", detail: "Use the wallet that pays.", button: { label: "Sign in", press: props.signIn } };
-    const press = () => void reserve();
+    const wrongClock = clockOff();
+    const press = wrongClock ? undefined : () => void reserve();
+    const retry = (base: Screen): Screen => wrongClock
+      ? { ...base, detail: clockWords.clockWrong, button: { label: "Try again" } }
+      : { ...base, button: { label: "Try again", press } };
     const rows = [...streamRow(props.title), ["Wallet", shortAddress(session.mossAddress)] as const];
     switch (reserving()) {
-      case "ready": return { title: "Reserve storage", detail: line, rows, button: { label: "Reserve", press } };
+      case "ready": return {
+        title: "Reserve storage",
+        detail: wrongClock ? clockWords.clockWrong : line,
+        rows,
+        button: { label: "Reserve", press },
+      };
       case "waiting": return { title: "Reserve storage", detail: line, rows, button: { label: "Reserve" } };
       case "opening": return { mark: "waiting", title: "Opening this link" };
       case "reserved": return { mark: "waiting", title: "Opening this payment" };
@@ -615,19 +695,14 @@ export function LivePaymentPage(props: {
         button: { label: "Sign in", press: props.signIn } };
       case "stuck": return { mark: "recoverable", title: "Couldn’t open this payment", detail: "It’s reserved. Nothing was paid.",
         button: { label: "Try again", press: () => { setReserving("reserved"); void goOn("stuck"); } } };
-      case "settling": return { mark: "recoverable", title: "Couldn’t get the price", detail: "Try again in a few minutes.",
-        button: { label: "Try again", press } };
-      case "unconfirmed": return { ...unconfirmed, button: { label: "Try again", press } };
-      case "full": return { mark: "recoverable", title: "No room for a live", detail: "Nothing is reserved. Ask the host to make room.",
-        button: { label: "Try again", press } };
-      case "held": return { mark: "recoverable", title: "Live is on hold", detail: "Nothing is reserved. The owner has to start it again.",
-        button: { label: "Try again", press } };
-      case "earlier": return { mark: "recoverable", title: "An earlier payment may still arrive",
-        detail: "Nothing is reserved. " + tryAfter(earlierUntil()), button: { label: "Try again", press } };
-      case "unknown": return { mark: "recoverable", title: "Storage isn’t ready", detail: "Nothing is reserved. Try again in a few minutes.",
-        button: { label: "Try again", press } };
-      case "failed": return { mark: "uncertain", title: "Couldn’t reserve", detail: "Ask the host before trying again.",
-        button: { label: "Try again", press } };
+      case "settling": return retry({ mark: "recoverable", title: "Couldn’t get the price", detail: "Try again in a few minutes." });
+      case "unconfirmed": return retry(unconfirmed);
+      case "full": return retry({ mark: "recoverable", title: "No room for a live", detail: "Nothing is reserved. Ask the host to make room." });
+      case "held": return retry({ mark: "recoverable", title: "Live is on hold", detail: "Nothing is reserved. The owner has to start it again." });
+      case "earlier": return retry({ mark: "recoverable", title: "An earlier payment may still arrive",
+        detail: "Nothing is reserved. " + tryAfter(earlierUntil()) });
+      case "unknown": return retry({ mark: "recoverable", title: "Storage isn’t ready", detail: "Nothing is reserved. Try again in a few minutes." });
+      case "failed": return retry({ mark: "uncertain", title: "Couldn’t reserve", detail: "Ask the host before trying again." });
     }
   };
   return <Show when={invited} fallback={

@@ -94,6 +94,8 @@ export type PayStep =
 interface PayProps {
   /** Nothing was sent and the price still holds. */
   canPay: () => boolean;
+  /** True when the device clock is too far from the server clock to pay yet. */
+  clockOff?: () => boolean;
   /** Looks for an earlier payment. False when the order may no longer be paid. */
   look: () => Promise<boolean>;
   submitted: (tx?: string, sent?: boolean) => void;
@@ -156,7 +158,7 @@ export function createStoragePayer(props: PayProps) {
         try { return !own.signal.aborted && !lifetime.signal.aborted && !!props.current() && selectedWallet() === provider; }
         catch { return false; }
       },
-      canSubmit: () => props.canPay(), signal: own.signal,
+      canSubmit: () => props.canPay() && !props.clockOff?.(), signal: own.signal,
       opening: signal => props.client.progress(props.handle, "opened", signal),
       sent: () => void report(),
     });
@@ -221,6 +223,7 @@ export function createStoragePayer(props: PayProps) {
     const sent = (before.kind === "problem" && before.about.sent) ||
       (!!reviewed && await askedBefore(reviewed.funding.review!.order, props.payer));
     if (lifetime.signal.aborted) return;
+    if (!sent && props.clockOff?.()) return;
     settled({ kind: "working", on: sent ? "payment" : undefined });
     // A payment made elsewhere counts, so the service is asked first.
     if (!await props.look()) { looking(); return; }
@@ -340,7 +343,7 @@ export function createStoragePayer(props: PayProps) {
 
   const spend = (action: Spend) => alone(async () => {
     const offered = step();
-    if (!attempt || offered.kind !== "offer" || offered.action !== action || !props.canPay()) return;
+    if (!attempt || offered.kind !== "offer" || offered.action !== action || !props.canPay() || props.clockOff?.()) return;
     const { wallet } = attempt;
     setStep({ kind: "working", on: "wallet" });
     const result = await wallet[action]();
@@ -361,7 +364,7 @@ export function createStoragePayer(props: PayProps) {
       case "estimate": {
         settled({ kind: "offer", action: result.action, feeWei: result.feeWei, replaces: result.replaces });
         // The fee stays current without a press. This only reads.
-        renewal = setTimeout(() => void renew(), Math.max(0, result.validUntilMs - Date.now()));
+        renewal = setTimeout(() => void renew(), Math.max(0, result.validUntilMono - performance.now()));
         return;
       }
       case "purchase_mined": case "purchase_failed":

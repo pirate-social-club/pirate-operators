@@ -173,7 +173,9 @@ test("one lock covers approval and purchase, and a crash leaves a durable block"
 });
 
 test("a wallet prompt outliving its estimate can settle before the quote expires", async t => {
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const timerStart = Date.now();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: timerStart });
+  t.mock.method(performance, "now", () => Date.now() - timerStart);
   const { tab, state, sends, records } = fixture();
   const wallet = tab();
   estimate(await wallet.check(), "approve");
@@ -198,7 +200,9 @@ test("a wallet prompt outliving its estimate can settle before the quote expires
 });
 
 test("a wallet rejection after estimate expiry releases only this approval attempt", async t => {
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const timerStart = Date.now();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: timerStart });
+  t.mock.method(performance, "now", () => Date.now() - timerStart);
   const { tab, state, sends, records } = fixture();
   const wallet = tab();
   estimate(await wallet.check(), "approve");
@@ -213,7 +217,9 @@ test("a wallet rejection after estimate expiry releases only this approval attem
 });
 
 test("an approval left by an expired order is replaced once for the next order", async t => {
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const timerStart = Date.now();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: timerStart });
+  t.mock.method(performance, "now", () => Date.now() - timerStart);
   const { tab, state, data, records } = fixture();
   const original = review(), first = tab(original);
   await first.check();
@@ -462,7 +468,9 @@ test("a stored purchase receipt is checked and never authorizes another purchase
 });
 
 test("connect for a stored purchase allows 60 s for wallet unlock before and after quote expiry", async t => {
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const timerStart = Date.now();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: timerStart });
+  t.mock.method(performance, "now", () => Date.now() - timerStart);
   const { tab, state, records, sends } = fixture();
   records.set(slot, "buy:" + purchase);
   const delayedConnect = (delayMs: number) => {
@@ -613,7 +621,9 @@ for (const reload of [false, true])
   });
 
 test("an approval cancelled in the wallet ends the wait and is never sent again", async t => {
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const timerStart = Date.now();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: timerStart });
+  t.mock.method(performance, "now", () => Date.now() - timerStart);
   for (const reload of [false, true]) {
     const { tab, state, sends } = fixture();
     const long = review();

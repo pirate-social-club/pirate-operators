@@ -1,4 +1,5 @@
 import { LIVE_LAST_MOMENT_MS } from "../../../../packages/community/live.ts";
+import { deadlineFrom } from "./live-site-time.ts";
 import { sponsorReview, type MountedFunding } from "./live-storage-review.ts";
 
 // Only the selected direct provider. No discovery, transport or session access.
@@ -30,7 +31,11 @@ export interface WalletOptions {
 
 type Action = "approve" | "buy";
 // "replaces" is the nonzero allowance that an approval would change to the exact total.
-type Estimate = { state: "estimate"; action: Action; feeWei: bigint; validUntilMs: number; replaces?: bigint };
+type Estimate = {
+  state: "estimate"; action: Action; feeWei: bigint;
+  validUntilMs: number; validForMs: number; validUntilMono: number;
+  replaces?: bigint;
+};
 type Submission = { state: "pending" | "unknown"; action: Action; hash?: string };
 type Block = "cancelled" | "hidden" | "stale" | "expired" | "changed" | "check_required" |
   "account" | "chain" | "not_eoa" | "token_balance" | "allowance" | "gas_balance" |
@@ -59,7 +64,9 @@ function project({ handle, chainId, funding }: WalletOrder, payer: string) {
   if (!requests || typeof requests.perChunk !== "string" || BigInt(requests.total) >= (1n << 256n))
     throw new Stop("changed");
   const { community, amountDisplay, expiresAtMs } = funding;
-  return { requests, expiresAtMs, key: JSON.stringify([handle, community, amountDisplay, expiresAtMs, requests]) };
+  const expiresMono = deadlineFrom(funding, funding.expiresInMs, funding.expiresAtMs);
+  if (expiresMono === undefined) throw new Stop("changed");
+  return { requests, expiresAtMs, expiresMono, key: JSON.stringify([handle, community, amountDisplay, expiresAtMs, requests]) };
 }
 
 function quantity(value: unknown) {
@@ -93,8 +100,8 @@ export function approvalGone(payer: string) {
       if (error instanceof Stop && error.state !== "unavailable") throw error;
     }
     if (!gone) since = undefined;
-    else since ??= Date.now();
-    return since !== undefined && Date.now() - since >= GONE_MS;
+    else since ??= performance.now();
+    return since !== undefined && performance.now() - since >= GONE_MS;
   };
 }
 
@@ -134,18 +141,18 @@ export function createLiveStorageWallet(options: WalletOptions) {
     if (busy) return { state: "busy" };
     if (locked) return { ...locked };
     if (!pin) return { state: invalid };
-    const { requests, expiresAtMs, key } = pin;
+    const { requests, key } = pin;
     const previous = estimate;
     estimate = undefined;
     const action = intent === "check" || intent === "connect" ? undefined : intent;
     if (action && previous?.action !== action) return { state: "check_required" };
     busy = true;
     // Nothing new begins in the last moments. A request already open goes on.
-    const last = intent === "connect" ? expiresAtMs : expiresAtMs - LIVE_LAST_MOMENT_MS;
-    const deadline = Math.min(last, action && previous ? previous.validUntilMs : Date.now() + 60000);
+    const lastMono = () => intent === "connect" ? pin!.expiresMono : pin!.expiresMono - LIVE_LAST_MOMENT_MS;
+    const deadlineMono = Math.min(lastMono(), action && previous ? previous.validUntilMono : performance.now() + 60000);
     const timer = new AbortController();
     const active = AbortSignal.any([signal, timer.signal]);
-    let timeout = setTimeout(() => timer.abort(), Math.max(0, deadline - Date.now()));
+    let timeout = setTimeout(() => timer.abort(), Math.max(0, deadlineMono - performance.now()));
 
     let dispatched = false;
 
@@ -156,9 +163,10 @@ export function createLiveStorageWallet(options: WalletOptions) {
       // Verification can pause spending during preflight. Once the wallet
       // has the request, keep listening for its reply.
       if (action && !dispatched && options.canSubmit?.() === false) throw new Stop("check_required");
-      if (Date.now() >= expiresAtMs) throw new Stop("expired");
-      if (!dispatched && Date.now() >= last) throw new Stop("ending");
-      if (timer.signal.aborted || (!dispatched && Date.now() >= deadline))
+      const nowMono = performance.now();
+      if (nowMono >= pin!.expiresMono) throw new Stop("expired");
+      if (!dispatched && nowMono >= lastMono()) throw new Stop("ending");
+      if (timer.signal.aborted || (!dispatched && nowMono >= deadlineMono))
         throw new Stop(action ? "check_required" : "unavailable");
     }
 
@@ -199,8 +207,10 @@ export function createLiveStorageWallet(options: WalletOptions) {
     async function refresh() {
       const fresh = await service(() => readCurrent(active));
       try {
-        if (project(fresh, payer).key !== key) throw new Stop("changed");
-      } catch { throw new Stop("changed"); }
+        const next = project(fresh, payer);
+        if (next.key !== key) throw new Stop("changed");
+        pin = next;
+      } catch (error) { throw error instanceof Stop && error.state === "expired" ? error : new Stop("changed"); }
     }
 
     function rpc(method: string, params: readonly unknown[] = []) {
@@ -209,7 +219,7 @@ export function createLiveStorageWallet(options: WalletOptions) {
           // The estimate authorizes opening the wallet. Once it is open, keep
           // listening for the decision until the quote or the session ends.
           clearTimeout(timeout);
-          timeout = setTimeout(() => timer.abort(), Math.max(0, expiresAtMs - Date.now()));
+          timeout = setTimeout(() => timer.abort(), Math.max(0, pin!.expiresMono - performance.now()));
           dispatched = true;
         }
         try {
@@ -288,8 +298,13 @@ export function createLiveStorageWallet(options: WalletOptions) {
       if (available < feeWei) throw new Stop("gas_balance");
       guard();
       if (!action) {
-        estimate = { state: "estimate", action: next, feeWei, validUntilMs: deadline,
-          ...(replaces === undefined ? {} : { replaces }) };
+        const effectiveDeadline = Math.min(lastMono(), deadlineMono);
+        const validForMs = Math.max(0, Math.round(effectiveDeadline - performance.now()));
+        estimate = {
+          state: "estimate", action: next, feeWei,
+          validUntilMs: Date.now() + validForMs, validForMs, validUntilMono: effectiveDeadline,
+          ...(replaces === undefined ? {} : { replaces }),
+        };
         return { ...estimate };
       }
       // The displayed fee is an estimate. The click checks the current cost

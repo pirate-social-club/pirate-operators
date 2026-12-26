@@ -738,9 +738,11 @@ function hostView(row: StoredLiveBroadcast) {
       hostCapture.failedAtMs !== undefined } : {}),
   };
 }
-function publicBroadcast(row: StoredLiveBroadcast, reportUrl?: string): PublicLiveBroadcastView {
+function publicBroadcast(row: StoredLiveBroadcast, reportUrl?: string, nowMs = Date.now()): PublicLiveBroadcastView {
   const { schema, communityId, postId, slug, postPath, title, state, startedAtMs, endedAtMs, replayUntilMs, playlistPath } = row;
-  return { schema, communityId, postId, slug, postPath, title, state, startedAtMs, endedAtMs, replayUntilMs, playlistPath,
+  return { schema, communityId, postId, slug, postPath, title, state, startedAtMs, endedAtMs, replayUntilMs,
+    replayRemainingMs: publicExpiryReply(row, nowMs) ? 0 : Math.max(0, replayUntilMs - nowMs),
+    playlistPath,
     ...publicReport(reportUrl), ...(row.authorId ? { authorId: row.authorId } : {}),
     interrupted: hostView(row).interrupted, endReason: row.endReason, replayPending: row.replayPending,
     // An interrupted live has no sound for another reason.
@@ -954,9 +956,21 @@ export async function communityLiveApi(
     const heldUntilMs = "tx" in result ? undefined : await heldAfter(env, link, now()).catch(() => undefined);
     // Any browser of this payer learns that the wallet was already asked.
     const reported = phase === "waiting" ? await reportedStep(env, link).catch(() => undefined) : undefined;
+    // Older pages check exact top-level key counts on this response, so only
+    // include relative durations when the page opts in.
+    const wantsDurations = request.headers.get("x-live-durations") === "1";
+    const at = now();
     const body = "tx" in result
-      ? { handle, chainId: 100, phase, tx: result.tx, validUntilMs: result.validUntilMs, ...(second ? { second } : {}) }
-      : { handle, chainId: 100, phase, ...(heldUntilMs ? { heldUntilMs } : {}), ...(reported ? { reported } : {}) };
+      ? {
+          handle, chainId: 100, phase, tx: result.tx, validUntilMs: result.validUntilMs,
+          ...(wantsDurations ? { validForMs: Math.max(0, result.validUntilMs - at) } : {}),
+          ...(second ? { second } : {}),
+        }
+      : {
+          handle, chainId: 100, phase,
+          ...(heldUntilMs ? { heldUntilMs, ...(wantsDurations ? { heldForMs: Math.max(0, heldUntilMs - at) } : {}) } : {}),
+          ...(reported ? { reported } : {}),
+        };
     const response = reply(body);
     response.headers.set("cache-control", "private, no-store");
     return response;
@@ -1088,13 +1102,18 @@ export async function communityLiveApi(
       : await waitingInvitation(env, context.communityId, session.account_id, host, owner)
         .catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
     // Why the next price has to wait, and how long.
+    const heldAt = now();
     const heldUntilMs = setupId || shareRead ? undefined : (await openedPayments(env, {
       communityId: context.communityId, accountId: session.account_id, hostWallet: host, owner,
-    }, now()).catch(() => { throw new CommunityError("live_payment_unavailable", 503); })).heldUntilMs;
+    }, heldAt).catch(() => { throw new CommunityError("live_payment_unavailable", 503); })).heldUntilMs;
     let payload: {
-      setupId: string | null; invitation?: { title: string; reservationPath: string }; heldUntilMs?: number;
+      setupId: string | null; invitation?: { title: string; reservationPath: string }; heldUntilMs?: number; heldForMs?: number;
     } | { sponsorUrl: string } =
-      { setupId, ...(invitation ? { invitation } : {}), ...(heldUntilMs ? { heldUntilMs } : {}) };
+      {
+        setupId,
+        ...(invitation ? { invitation } : {}),
+        ...(heldUntilMs ? { heldUntilMs, heldForMs: Math.max(0, heldUntilMs - heldAt) } : {}),
+      };
     if (shareRead) {
       insist(setupId && setupId === shareRead[1], "live_payment_not_found", 404);
       // Only recover a previously issued handle. Never mint a pointer on GET.
@@ -1164,7 +1183,7 @@ export async function communityLiveApi(
     insist(request.method === "GET", "method_not_allowed", 405);
     const stored = await findLiveBroadcastBySlug(env.DB, env.MEDIA, context.communityId, publicLiveSlug[1]!);
     insist(stored && stored.slug === publicLiveSlug[1], "live_broadcast_not_found", 404);
-    return reply({ broadcast: publicBroadcast(stored, env.PUBLIC_REPORT_URL) });
+    return reply({ broadcast: publicBroadcast(stored, env.PUBLIC_REPORT_URL, nowMs) });
   }
 
   if (publicLive) {
@@ -1175,7 +1194,7 @@ export async function communityLiveApi(
     if (legacyStored) await adoptLegacyBroadcast(env.DB, legacyStored);
     const stored = visibleAuthority?.broadcast ?? legacyStored;
     insist(stored && stored.postId === postId, "live_broadcast_not_found", 404);
-    if (!publicLive[2]) return reply({ broadcast: publicBroadcast(stored, env.PUBLIC_REPORT_URL) });
+    if (!publicLive[2]) return reply({ broadcast: publicBroadcast(stored, env.PUBLIC_REPORT_URL, nowMs) });
     const path = publicLive[2]!;
     const refusal = publicFileRefusal(stored, path, nowMs);
     if (refusal) throw refusal;

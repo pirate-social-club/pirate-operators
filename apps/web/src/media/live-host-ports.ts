@@ -1,8 +1,9 @@
 import { liveClient } from "./live-client.ts";
+import type { ServerClock } from "./live-site-time.ts";
 import type { LiveBroadcastPorts } from "./live-broadcast.tsx";
 
 /** Browser camera, same-origin Live API and capture for the host flow. */
-export function browserLivePorts(csrf: () => string): LiveBroadcastPorts {
+export function browserLivePorts(csrf: () => string, clock?: ServerClock): LiveBroadcastPorts {
   return {
     openPreview: (options) =>
       navigator.mediaDevices.getUserMedia({
@@ -22,7 +23,7 @@ export function browserLivePorts(csrf: () => string): LiveBroadcastPorts {
         }
         throw failure;
       }),
-    ...liveClient(csrf),
+    ...liveClient(csrf, fetch, clock),
     checkCapture: async (stream) => {
       // Browsers may cache a rejected module import for this document.
       const { checkLiveCapture } = await import("./live-capture.ts").catch(() => {

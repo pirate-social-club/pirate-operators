@@ -337,8 +337,10 @@ test("hidden or obsolete reviews and cancellation interrupt pending work", async
 });
 
 test("expiry applies both to the local estimate and the underlying quote", async t => {
-  let now = Date.now();
+  const start = Date.now();
+  let now = start;
   t.mock.method(Date, "now", () => now);
+  t.mock.method(performance, "now", () => now - start);
   const { wallet, state, sends } = fixture();
   const estimate = await wallet.check();
   assert.ok(estimate.state === "estimate");
@@ -353,8 +355,10 @@ test("expiry applies both to the local estimate and the underlying quote", async
 });
 
 test("the last seconds of a price open no wallet, and one already open is still heard", async t => {
-  let now = Date.now();
+  const start = Date.now();
+  let now = start;
   t.mock.method(Date, "now", () => now);
+  t.mock.method(performance, "now", () => now - start);
   const { wallet, state, sends } = fixture();
   state.allowance = total;
   const ends = state.fresh.funding.expiresAtMs;
@@ -368,6 +372,26 @@ test("the last seconds of a price open no wallet, and one already open is still 
   await wallet.check();
   state.onCall = c => { if (c.method === "eth_sendTransaction") now = ends - 1_000; };
   assert.deepEqual(await wallet.buy(), { state: "pending", action: "buy", hash: purchaseHash });
+});
+
+test("a device clock one day ahead does not expire a quote with expiresInMs", async t => {
+  let mono = 1_000;
+  const serverNow = Date.now();
+  t.mock.method(Date, "now", () => serverNow + 86_400_000);
+  t.mock.method(performance, "now", () => mono);
+  const reviewed = order();
+  reviewed.funding.expiresAtMs = serverNow + 120_000;
+  reviewed.funding.expiresInMs = 120_000;
+  const { wallet, state } = fixture(reviewed);
+  state.allowance = total;
+  const est = await wallet.check();
+  assert.equal(est.state, "estimate");
+  mono += 89_000;
+  state.fresh.funding.expiresInMs = 31_000;
+  assert.equal((await wallet.check()).state, "estimate");
+  mono += 1_000;
+  state.fresh.funding.expiresInMs = 30_000;
+  assert.equal((await wallet.buy()).state, "ending");
 });
 
 test("late wallet drift prevents dispatch", async () => {
