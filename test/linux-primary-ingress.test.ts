@@ -19,6 +19,7 @@ import {
 import { canonicalDigest } from "../deploy/linux/installed-records.ts";
 import { requirePrimaryResume } from "../deploy/linux/web2-service.ts";
 import { selectHostTls } from "../deploy/linux/web2-host-compose.ts";
+import { lowPortNamespace } from "./fixtures/low-port-namespace.ts";
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 
 const h = {
@@ -35,6 +36,13 @@ const base = {
 };
 const primary = { ...base, tls: { kind: "hns-primary", entrance: h } };
 const communityId = "0x" + "42".repeat(32);
+
+test("composed primary TLS waits for this listener's readback across an interrupted start", { timeout: 45000 }, async t => {
+  const run = await lowPortNamespace(t, 30000);
+  if (!run) return t.skip("this host does not allow a private network namespace");
+  assert.deepEqual(await run(80, join(import.meta.dirname, "fixtures/primary-ingress-low-ports.ts")),
+    ["interrupted", "released"]);
+});
 
 // Run the primary's request guards, without TLS or a real application, in
 // the pinned daemon. 127.0.0.2 represents a peer other than the verifier.
