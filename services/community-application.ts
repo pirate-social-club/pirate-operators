@@ -1,3 +1,4 @@
+import { supportsOrdinarySignIn } from "../packages/community/ordinary-sign-in.ts";
 import { freeOutdatedNonce } from "./outdated-publisher-nonce.ts";
 import { earlierQuicknetPublisher, requireQuicknetAuthority } from "./quicknet-offchain-authority.ts";
 import { publicReport } from "../packages/community/public-report.ts";
@@ -1857,6 +1858,7 @@ async function communityFetchBusiness(
         return response;
       }
     }
+    const signInAvailable = () => !web2 || supportsOrdinarySignIn(context.origin);
     // Owner-only publishing has no creator connection; its service is never
     // contacted for status or capabilities under that policy.
     const creatorAvailable = async (known?: CommunityConfig) => {
@@ -2441,7 +2443,7 @@ async function communityFetchBusiness(
         firstSong: publicReady.ready ? "ready" : "not_ready",
         firstSongRefreshing: publicReady.refreshing,
         firstSongCheck: publicReady.check,
-        signIn: "available",
+        signIn: signInAvailable() ? "available" : "unavailable",
         creatorConnection: creatorHealth ? "available" : "unavailable",
         ...(danceOwnerContextExpiresAt !== undefined &&
         Number.isSafeInteger(danceOwnerContextExpiresAt)
@@ -3276,7 +3278,7 @@ async function communityFetchBusiness(
         study: web2 ? privateStudy : studyAvailable(env, config),
         ...(privateStudy ? {studyRuntime:"private-v5" as const} : {}),
         schema: "pirate.community-capabilities/1",
-        signIn: true,
+        signIn: signInAvailable(),
         ...((!web2 && env.KARAOKE_SERVICE_MODE === "internal") || privateKaraoke
           ? { learningServiceMode: "internal" as const }
           : {}),

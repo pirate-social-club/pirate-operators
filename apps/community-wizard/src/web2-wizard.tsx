@@ -187,7 +187,7 @@ const walletError = (code: string) =>
     code,
   );
 
-export function Web2Wizard(props: { opening: Web2Snapshot }) {
+export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean }) {
   const api = createWeb2WizardClient();
   const [snapshot, setRawSnapshot] = createSignal<Web2Snapshot>();
   const [sessionAnchor, setSessionAnchor] = createSignal<SessionCountdownAnchor | null>(null);
@@ -230,7 +230,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const page = shownPage();
     return !page || (page.page === "approve" && page.kind === held.step) ? held : null;
   };
-  const [screen, setScreen] = createSignal<Screen | null>(null);
+  const [screen, setScreen] = createSignal<Screen | null>(props.editDomain ? "addresses" : null);
   const [storageDetour, setStorageDetour] = createSignal(false);
   const [speechDetour, setSpeechDetour] = createSignal(false);
   const [domainDraft, setDomainDraft] = createSignal("");
@@ -466,7 +466,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       if (!continuation() && stopsBeforeWallet(e)) {
         // Try again reads fresh state, and idle lets that start a new check.
         setSigningPreflight("idle");
-        setFailure(stoppedFailureFromError(e));
+        setFailure(stoppedFailureFromError(e, dns()?.serverHostname));
         return;
       }
       setSigningPreflight("unavailable");
@@ -529,7 +529,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         }
         return false;
       }
-      const stopped = stoppedFailureFromError(e);
+      const stopped = stoppedFailureFromError(e, dns()?.serverHostname);
       if (storageAction && !stopped.detail && isWeb2TransportError(e)) {
         stopped.detail = "Storage didn’t answer in time. Try again, or change the storage key.";
       }
@@ -2534,9 +2534,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           <Match when={failure()?.kind === "stopped"}>
             {(() => {
               const f = () => failure() as Extract<Failure, { kind: "stopped" }>;
-              const changeStorage = () => {
+              const secondaryAction = () => {
                 const current = f();
                 const code = current.code;
+                if (code === "web2_sign_in_origin_unsupported") {
+                  // After a reload there may be only a DNS proof left. Back is navigation only.
+                  if (continuation() || view()?.phase !== "empty" || busy() || view()?.busy ||
+                      !dnsVerified() || dns()?.serverHostname !== null) return undefined;
+                  return { label: "Back", onClick: () => go("addresses") };
+                }
                 if (media() === null) return undefined;
                 if (!current.storageAction && (!continuation() || !code || !STORAGE_STOPPED_CODES.has(code))) return undefined;
                 return {
@@ -2558,7 +2564,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
               };
               return (
                 <div data-reason={f().message}>
-                  <StatusPage code={f().code} detail={f().detail} kind="stopped" onAction={tryAgain} secondaryAction={changeStorage()} />
+                  <StatusPage code={f().code} detail={f().detail} kind="stopped" onAction={tryAgain} secondaryAction={secondaryAction()} />
                 </div>
               );
             })()}

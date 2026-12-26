@@ -3,6 +3,7 @@
  * Zero side effects on import. Runs read-only checks across lifetimes,
  * signing helper, enrollment endpoint, Wizard providers, RPC, and DNS,
  * emitting one unified table and one exit code without echoing secrets. */
+import { supportsOrdinarySignIn } from "../../packages/community/ordinary-sign-in.ts";
 import { resolve4, resolve6 } from "node:dns/promises";
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
@@ -345,12 +346,19 @@ export async function evaluateProvisioningInputsPreflight(
     checkDns(bundle, hostCfg, bp, resolveDns),
   ]);
 
+  // A DNS probe can name a different host. Check the exact application URI
+  // from the binding policy whenever one is supplied.
+  const hostname = asStr(bundle.dns?.hostname)?.toLowerCase().replace(/\.$/, "");
+  const origin = bp?.origin ?? (hostname && "https://" + hostname);
   const rows: ProvisioningPreflightRow[] = [
     ...ltReport.windows.map((w) => mkRow("lifetimes", w.name, w.status, fmtWindowDetail(w))),
     mkRow("lifetimes", "max_safe_block_age_seconds", ltReport.maxSafeBlockAge.status, ltReport.maxSafeBlockAge.detail),
     ...ltReport.exemptions.map((e) => mkRow("lifetimes", e.name, e.status, e.detail)),
     ...signingRows, ...enrollRows, ...wizardRows, ...rpcRows, ...dnsRows,
   ];
+  if (origin !== undefined) rows.push(typeof origin === "string" && supportsOrdinarySignIn(origin)
+    ? mkRow("dns", "ordinary_sign_in", "PASS", "The community origin supports ordinary sign-in")
+    : mkRow("dns", "ordinary_sign_in", "REFUSE_MISMATCH", "Members cannot sign in at this community origin"));
   const refusals = rows.filter((r) => r.status.startsWith("REFUSE_")), waiting = rows.filter((r) => r.status === "WAITING");
   const ok = refusals.length === 0 && waiting.length === 0;
   return { ok, exitCode: ok ? 0 : 1, evaluatedAtIso: new Date(initialNowMs).toISOString(), rows, refusals, waiting };

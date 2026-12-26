@@ -76,7 +76,8 @@ export function isStaleSafeObserveError(error: unknown): boolean {
 export function stopsBeforeWallet(error: unknown): boolean {
   const code = safeErrorCode((error as { code?: unknown } | null)?.code);
   if (httpStatus(error) === 409)
-    return code === "unregistered_state_writer" || Boolean(code?.startsWith("web2_activation_"));
+    return code === "unregistered_state_writer" || code === "web2_sign_in_origin_unsupported" ||
+      Boolean(code?.startsWith("web2_activation_"));
   return httpStatus(error) === 503 && code === "web2_state_writer_check_unavailable";
 }
 
@@ -123,14 +124,18 @@ export interface StoppedFailureBase {
   detail?: string;
 }
 
+const PINNED_DOMAIN_DETAIL = "Members can’t sign in at this domain. Ask the administrator to change the domain configured for this server.";
+
 /** Converts a thrown step error into a stopped-screen failure while keeping
  * only validated runner error codes and bounded correction text. */
-export function stoppedFailureFromError(error: unknown): StoppedFailureBase {
+export function stoppedFailureFromError(error: unknown, serverHostname?: string | null): StoppedFailureBase {
   const fromRunner = typeof httpStatus(error) === "number";
   const code = fromRunner
     ? safeErrorCode((error as { code?: unknown }).code)
     : undefined;
-  const correction = fromRunner && error instanceof Error ? safeStoppedDetail(error.message) : undefined;
+  const correction = code === "web2_sign_in_origin_unsupported" && serverHostname
+    ? PINNED_DOMAIN_DETAIL
+    : fromRunner && error instanceof Error ? safeStoppedDetail(error.message) : undefined;
   // The saved-install screen uses its own short message below.
   const detail = code === "web2_installation_start_timeout" ? undefined : correction;
   return {
@@ -192,6 +197,7 @@ const AR_OWNER_STOPPED: Record<string, string> = {
   web2_original_authorization_changed: "حُفظت موافقتك بالفعل. أعد تحميل الصفحة.",
   web2_revision_changed: "تواصل الإعداد في نافذة أخرى. أعد تحميل الصفحة.",
   web2_verified_domain_selected: "تم التحقّق من نطاق في نافذة أخرى. راجعه في النطاقات.",
+  web2_sign_in_origin_unsupported: "لا يمكن للأعضاء تسجيل الدخول عبر هذا النطاق. اختر نطاقاً آخر أو اسأل المسؤول.",
   web2_community_address_invalid: "تحقّق من كتابة الاسم في النطاقات.",
   web2_name_verification_invalid: "تعذّر تأكيد تحكّم هذه المحفظة في الاسم. تحقّق من المحفظة ثم حاول مرة أخرى.",
   web2_origin_already_reserved: "هذا الاسم محجوز بالفعل. اختر اسماً آخر في النطاقات.",
@@ -258,9 +264,11 @@ export function stoppedStatusPresentation(input: {
           ? AR_BUCKET_FULL
           : code === "community_return_other_release"
             ? arabicOtherRelease(raw)
-            : raw === "Waiting for network confirmation."
-              ? AR_WAITING_NETWORK
-              : AR_OWNER_STOPPED[code]) ??
+            : code === "web2_sign_in_origin_unsupported" && raw === PINNED_DOMAIN_DETAIL
+              ? "لا يمكن للأعضاء تسجيل الدخول عبر هذا النطاق. اطلب من المسؤول تغيير النطاق المُعدّ لهذا الخادم."
+              : raw === "Waiting for network confirmation."
+                ? AR_WAITING_NETWORK
+                : AR_OWNER_STOPPED[code]) ??
         serverStoppedMessage(code, true);
     } else {
       detail =
