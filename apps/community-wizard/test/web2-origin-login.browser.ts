@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,12 +15,20 @@ const unsupported = "site.hns-test";
 
 // Recreate an older Wizard's unsigned journal using the real plan and a
 // simulated registrar. Current selection refuses this domain before saving.
-async function reopen(interrupted: boolean, after: (cleanup: () => Promise<void>) => void) {
+async function reopen(phase: "empty" | "prepared" | "unknown", after: (cleanup: () => Promise<void>) => void, pinned = false) {
   const f = await walletSwitchFixture({ after });
-  const { policy, configuration, deployment, hostInstallationId, transport, clock } = f.inputs;
   const path = join(f.directory, "web2-dns-original.json");
   await writeFile(path, (await readFile(path, "utf8")).replaceAll(hostname, unsupported));
-  const dns = await createWeb2DnsSetup({ directory: f.directory });
+  const dns = await createWeb2DnsSetup({ directory: f.directory, ...(pinned ? { hostname: unsupported } : {}) });
+  if (phase !== "empty") await saveRequest(f, phase === "unknown");
+  const setup = await f.open({
+    dns, installation: { ...f.inputs.installation!, stateWriterConflicts: async () => [] },
+  });
+  return { setup, url: (await f.serve(setup, dist)) + "/?setup=linux-web2", read: f.read };
+}
+
+async function saveRequest(f: Awaited<ReturnType<typeof walletSwitchFixture>>, interrupted: boolean) {
+  const { policy, configuration, deployment, hostInstallationId, transport, clock } = f.inputs;
   const { journal, save } = await createWeb2Journal(f.directory, policy, hostInstallationId, clock!);
   const request = {
     name: journal.identity!.name, origin: "https://" + unsupported,
@@ -35,17 +43,64 @@ async function reopen(interrupted: boolean, after: (cleanup: () => Promise<void>
   else journal.prepared = await createHostedEnrollmentClient(policy, transport, clock).prepare(prepared.plan);
   journal.revision++;
   await save();
-  const setup = await f.open({
-    dns, installation: { ...f.inputs.installation!, stateWriterConflicts: async () => [] },
+}
+
+async function correctAfterReload(page: Page, f: Awaited<ReturnType<typeof reopen>>) {
+  const saved = await f.read();
+  const proof = f.setup.snapshot().dns;
+  expect(saved.request).toBeNull();
+  expect(proof?.verifiedHostname).toBe(unsupported);
+  const posts: string[] = [];
+  page.on("request", (r) => { if (r.method() === "POST") posts.push(new URL(r.url()).pathname); });
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  await page.reload();
+  await expect(page.locator('[data-error-code="web2_sign_in_origin_unsupported"]')).toBeVisible();
+  await expect(button("Connect wallet")).toHaveCount(0);
+  await expect(button("Approve")).toHaveCount(0);
+  await expect(button("Back")).toBeVisible();
+  await button("Back").click();
+  await expect(page.getByRole("heading", { name: "Domains", exact: true })).toBeVisible();
+  await button("Change domain " + unsupported).click();
+  await expect(page.getByLabel("Domain")).toHaveValue(unsupported);
+  expect(f.setup.snapshot().dns).toEqual(proof);
+  expect(posts).toEqual(["/api/web2/signing-preflight"]);
+  await page.getByLabel("Domain").fill(hostname);
+  await button("Continue").click();
+  await expect(page.getByRole("heading", { name: "Connect your domain" })).toBeVisible();
+  expect(f.setup.snapshot().dns?.selection?.hostname).toBe(hostname);
+  expect(f.setup.snapshot().dns?.control).toBe("pending");
+  expect(f.setup.snapshot().dns?.challenge?.value).not.toBe(proof?.challenge?.value);
+  expect(await f.read()).toEqual(saved);
+  expect(posts).toEqual(["/api/web2/signing-preflight", "/api/web2/dns-select"]);
+}
+
+for (const pinned of [false, true]) {
+  test(`before preparation a verified incompatible domain ${pinned ? "needs administrator correction" : "can be changed on reload"}`, async ({ page }) => {
+    const cleanups: Array<() => Promise<void>> = [];
+    try {
+      const f = await reopen("empty", (cleanup) => cleanups.unshift(cleanup), pinned);
+      const original = await f.read();
+      const proof = f.setup.snapshot().dns;
+      await page.goto(f.url);
+      const refusal = page.locator('[data-error-code="web2_sign_in_origin_unsupported"]');
+      await expect(refusal).toBeVisible();
+      if (!pinned) return await correctAfterReload(page, f);
+      await page.reload();
+      await expect(refusal).toContainText("Ask the administrator to change the domain configured for this server.");
+      await expect(page.getByRole("button", { name: /^(Back|Connect wallet|Approve)$/ })).toHaveCount(0);
+      expect(f.setup.snapshot().dns).toEqual(proof);
+      expect(await f.read()).toEqual(original);
+    } finally {
+      for (const cleanup of cleanups) await cleanup();
+    }
   });
-  return { setup, url: (await f.serve(setup, dist)) + "/?setup=linux-web2", read: f.read };
 }
 
 for (const interrupted of [false, true]) {
   test(`an incompatible saved domain ${interrupted ? "keeps uncertain preparation" : "can go back before approval"}`, async ({ page }) => {
     const cleanups: Array<() => Promise<void>> = [];
     try {
-      const f = await reopen(interrupted, (cleanup) => cleanups.unshift(cleanup));
+      const f = await reopen(interrupted ? "unknown" : "prepared", (cleanup) => cleanups.unshift(cleanup));
       const original = await f.read();
       const proof = f.setup.snapshot().dns;
       expect(f.setup.snapshot().walletChangeAvailable).toBe(!interrupted);
@@ -78,6 +133,7 @@ for (const interrupted of [false, true]) {
       expect((await f.read()).revision).toBe(original.revision + 1);
       expect(posts).toEqual(["/api/web2/signing-preflight", "/api/web2/selection-clear",
         "/api/web2/signing-preflight", "/api/web2/selection-clear"]);
+      await correctAfterReload(page, f);
     } finally {
       for (const cleanup of cleanups) await cleanup();
     }
