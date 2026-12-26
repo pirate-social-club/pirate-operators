@@ -935,6 +935,7 @@ export async function launchWeb2LocalInstallation(
       runtime: { close: closeSetup },
       shutdownService: () =>
         (serviceStop ??= (async () => {
+          coin?.beginShutdown();
           const steps: Record<string, number> = {};
           const step = async (name: string, close: () => unknown) => {
             const began = performance.now();
@@ -964,6 +965,7 @@ export async function launchWeb2LocalInstallation(
   } catch (error) {
     secret.fill(0);
     const cleanup = async () => {
+      coin?.beginShutdown();
       await ensMirror?.close();
       await installation.shutdownService();
       if (error instanceof PairedOperatorStartupFailure) await error.close();
