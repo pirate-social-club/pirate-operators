@@ -59,15 +59,19 @@ export function FeedVideoPlayer(props: Props) {
     autoRetried = true;
     loadVideo(untrack(() => props.videoUrl));
   }
+  const onPageShow = (event: PageTransitionEvent) => {
+    // Initial pageshow can arrive after the first load has already failed.
+    if (event.persisted) autoRetry();
+  };
   const onVisible = () => {
     if (document.visibilityState === "visible") autoRetry();
   };
   window.addEventListener("online", autoRetry);
-  window.addEventListener("pageshow", autoRetry);
+  window.addEventListener("pageshow", onPageShow);
   document.addEventListener("visibilitychange", onVisible);
   onCleanup(() => {
     window.removeEventListener("online", autoRetry);
-    window.removeEventListener("pageshow", autoRetry);
+    window.removeEventListener("pageshow", onPageShow);
     document.removeEventListener("visibilitychange", onVisible);
     cancel();
     // Out of the page alone, it would go on downloading. Later in this turn,
