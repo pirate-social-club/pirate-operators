@@ -165,6 +165,35 @@ export async function checkReturnRelease(
   return { ok: true, copyRelease, ...(copyReleaseState ? { copyReleaseState } : {}), thisRelease };
 }
 
+/** Check the issuer, both originals and this host without authorizing a replacement. */
+async function checkedReturnPlans(input: Pick<Parameters<typeof replaceReturnedPlan>[0],
+  "db" | "permit" | "plan" | "hostFingerprint" | "kept">) {
+  const { permit } = input;
+  const plan = await web2NativeOriginal(input.plan);
+  const old = await web2NativeOriginal(input.kept.original);
+  verifyRecord(permit, plan.trust);
+  const { body } = plan.record;
+  const digest = nativeDigest(plan), json = nativeCanonical(plan);
+  assert(permit.body.schema === "pirate.web2-community-return/1" &&
+    permit.body.installationId === body.installationId &&
+    permit.body.durableScope === body.durableScope &&
+    permit.body.communityId === body.draft.enrollment.communityId &&
+    permit.body.originalDigest === input.kept.digest &&
+    permit.body.originalDigest === nativeDigest(old), "community_return_permit_changed");
+  assert(permit.body.hostFingerprint === input.hostFingerprint &&
+    body.hostFingerprint === input.hostFingerprint, "community_return_other_machine");
+  assert(identity(plan) === identity(old) && [null, registration(plan)].includes(registration(old)), "community_return_other_community");
+
+  const stored = await readReturnedPlan(input.db);
+  return { plan, old, digest, json, stored };
+}
+
+export async function committedReturnPlan(input: Parameters<typeof checkedReturnPlans>[0]) {
+  const { plan, digest, json, stored } = await checkedReturnPlans(input);
+  assert(stored.digest === digest && stored.original === json && stored.upgrade === null, "community_return_plan_changed");
+  return plan;
+}
+
 /** Put the plan that the owner just signed in the place of the old machine's.
  * Everything that names the old plan changes in one transaction, which itself
  * requires the old plan. A second run finds the new one and changes nothing. */
@@ -189,22 +218,7 @@ export async function replaceReturnedPlan(input: {
   assertApproved(plan: Web2NativeOriginal): Promise<void>;
 }): Promise<{ digest: string; replaced: boolean; releaseWarning?: ReturnReleaseWarning }> {
   const { db, permit, migrationPlan } = input;
-  const plan = await web2NativeOriginal(input.plan);
-  const old = await web2NativeOriginal(input.kept.original);
-  verifyRecord(permit, plan.trust);
-  const { body } = plan.record;
-  const digest = nativeDigest(plan), json = nativeCanonical(plan);
-  assert(permit.body.schema === "pirate.web2-community-return/1" &&
-    permit.body.installationId === body.installationId &&
-    permit.body.durableScope === body.durableScope &&
-    permit.body.communityId === body.draft.enrollment.communityId &&
-    permit.body.originalDigest === input.kept.digest &&
-    permit.body.originalDigest === nativeDigest(old), "community_return_permit_changed");
-  assert(permit.body.hostFingerprint === input.hostFingerprint &&
-    body.hostFingerprint === input.hostFingerprint, "community_return_other_machine");
-  assert(identity(plan) === identity(old) && [null, registration(plan)].includes(registration(old)), "community_return_other_community");
-
-  const stored = await readReturnedPlan(db);
+  const { plan, old, digest, json, stored } = await checkedReturnPlans(input);
   if (stored.digest === digest) {
     assert(stored.original === json && stored.upgrade === null, "community_return_plan_changed");
     return { digest, replaced: false };
