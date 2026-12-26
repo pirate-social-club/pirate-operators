@@ -985,9 +985,12 @@ for (const [screen, viewport] of Object.entries(screens)) {
         });
       }
       const remove = async (n: number) => {
-        const more = post(page, n).getByRole("button", { name: "More options" }).filter({ visible: true });
-        await more.click();
-        if (screen === "phone") await expect(more).toHaveAttribute("aria-expanded", "true");
+        await post(page, n).getByRole("button", { name: "More options" }).filter({ visible: true }).click();
+        if (screen === "phone") {
+          // The modal sheet hides the feed from role queries while open.
+          const trigger = post(page, n).locator('[data-media-more="phone"] button');
+          await expect(trigger).toHaveAttribute("aria-expanded", "true");
+        }
         await page.locator('[data-media-more-row="revoke"]').filter({ visible: true }).click();
         await page.getByRole("dialog").getByRole("button", { name: "Confirm removal", exact: true }).click();
         await expect(page.getByRole("dialog")).toBeHidden();
