@@ -55,7 +55,7 @@ export function CoinSendFlow(props: CoinSendFlowProps) {
           checkingSlow={props.controller.checkingSlow()}
           earlier={props.controller.earlier()}
           locale={props.locale}
-          notSentAmount={props.controller.notSentAmount()}
+          notSentOriginal={props.controller.notSentOriginal()}
           notSentMessage={props.controller.notSentMessage() || undefined}
           notice={props.controller.notice()}
           onAmountChange={props.controller.setAmount}

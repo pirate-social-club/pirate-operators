@@ -217,7 +217,14 @@ export interface CoinDeliverResponse {
   } | null;
 }
 
-export type CoinSendReportedState = "checking" | "sent" | "not_sent" | "replaced";
+type Receipt = Exclude<CoinSendPaymentSnapshot, { status: "checking" }>;
+export type RemoteObservation =
+  | { readonly kind: "ready" | "none" | "checking"; readonly what: string;
+      readonly prior?: Receipt; readonly finalized: boolean }
+  | { readonly kind: "unseen"; readonly payment: Receipt; readonly finalized: boolean;
+      readonly acknowledged: boolean };
+
+export type CoinSendReportedState = CoinSendPressOutcome["status"];
 
 export interface StoredCoinPress {
   readonly what: string;
@@ -228,15 +235,19 @@ export interface StoredCoinPress {
   readonly calls: readonly CoinSendCall[];
   readonly reported: CoinSendReportedState;
   readonly noticePending?: boolean;
-  readonly replacement?: string;
+  readonly payment?: Receipt;
   readonly finalized?: boolean;
-  readonly acknowledged?: boolean;
+  readonly checking?: boolean;
+  readonly block?: string;
 }
 
 export interface StoredCoinSendState {
   readonly seen: string;
   readonly maxBlock: string;
   readonly presses: Readonly<Record<string, StoredCoinPress>>;
+  readonly remote?: RemoteObservation;
+  // Only in the fallback while a final dismissal has not reached shared storage.
+  readonly retired?: Readonly<Record<string, StoredCoinPress>>;
 }
 
 export interface CoinSendStorageLike {
@@ -616,6 +627,40 @@ function validCalls(raw: unknown): CoinSendCall[] {
   return out;
 }
 
+function storedReceipt(raw: unknown): Receipt | undefined {
+  if (!raw || typeof raw !== "object") return;
+  const r = raw as Receipt;
+  if (typeof r.what !== "string" || !BYTES32_RE.test(r.what) ||
+      typeof r.blockNumber !== "string" || !DIGITS_RE.test(r.blockNumber) ||
+      typeof r.finalized !== "boolean" ||
+      !(r.txHash === null || (typeof r.txHash === "string" && BYTES32_RE.test(r.txHash)))) return;
+  const { what, blockNumber, txHash, at } = r;
+  if (r.status === "unclear" && r.finalized && (at === null || Number.isSafeInteger(at))) {
+    return { status: "unclear", what, blockNumber, txHash, at, finalized: true };
+  }
+  if (r.status === "sent" && txHash && at !== null && Number.isSafeInteger(at) &&
+      typeof r.to === "string" && ADDRESS_RE.test(r.to) && Number.isSafeInteger(r.amount) && r.amount > 0 &&
+      typeof r.before === "string" && BYTES32_RE.test(r.before) && Number.isSafeInteger(r.until)) {
+    return { status: "sent", what, blockNumber, txHash, at, finalized: r.finalized,
+      to: r.to.toLowerCase(), amount: r.amount, before: r.before, until: r.until };
+  }
+}
+
+function storedRemote(raw: unknown): RemoteObservation | undefined {
+  if (!raw || typeof raw !== "object") return;
+  const r = raw as RemoteObservation;
+  if (r.kind === "unseen") {
+    const payment = storedReceipt(r.payment);
+    if (payment) return { kind: "unseen", payment, finalized: payment.finalized,
+      acknowledged: r.acknowledged === true };
+  } else if ((r.kind === "ready" || r.kind === "checking" || r.kind === "none") &&
+      typeof r.what === "string" && BYTES32_RE.test(r.what)) {
+    const prior = storedReceipt(r.prior);
+    return { kind: r.kind, what: r.what, finalized: r.finalized === true,
+      prior: prior?.what === r.what ? prior : undefined };
+  }
+}
+
 function validStoredPress(raw: unknown): StoredCoinPress | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
@@ -634,6 +679,7 @@ function validStoredPress(raw: unknown): StoredCoinPress | null {
     r.amount < 1 ||
     (r.reported !== "checking" &&
       r.reported !== "sent" &&
+      r.reported !== "unclear" &&
       r.reported !== "not_sent" &&
       r.reported !== "replaced")
   ) {
@@ -647,11 +693,14 @@ function validStoredPress(raw: unknown): StoredCoinPress | null {
     amount: r.amount,
     calls: validCalls(r.calls),
     reported: r.reported,
-    ...(r.noticePending === true ? { noticePending: true } : {}),
-    ...(typeof r.replacement === "string" && BYTES32_RE.test(r.replacement)
-      ? { replacement: r.replacement.toLowerCase() } : {}),
-    ...(r.finalized === true ? { finalized: true } : {}),
-    ...(r.acknowledged === true ? { acknowledged: true } : {}),
+    // Older positive records used acknowledged. Older failures with no
+    // pending flag were already dismissed.
+    noticePending: r.noticePending === true || (!r.payment &&
+      (r.reported === "sent" || r.reported === "unclear") && r.acknowledged !== true),
+    payment: storedReceipt(r.payment),
+    finalized: r.finalized === true,
+    checking: r.checking === true,
+    block: typeof r.block === "string" && DIGITS_RE.test(r.block) ? r.block : undefined,
   };
 }
 
@@ -703,59 +752,132 @@ function parseStoredCoinSend(raw: string | null | undefined): StoredCoinSendStat
         }
       }
       if (active) presses[active.what] = {
-        ...active, acknowledged: active.reported === "sent" && seen === active.what,
+        ...active, noticePending: active.reported === "sent" && seen !== active.what,
       };
     }
-    return { seen, maxBlock, presses };
+    const retired: Record<string, StoredCoinPress> = {};
+    if (parsed.retired && typeof parsed.retired === "object") {
+      for (const value of Object.values(parsed.retired)) {
+        const valid = validStoredPress(value);
+        if (valid?.finalized && !valid.noticePending) retired[valid.what] = valid;
+      }
+    }
+    return { seen, maxBlock, presses, remote: storedRemote(parsed.remote),
+      retired: Object.keys(retired).length ? retired : undefined };
   } catch {
     return empty;
   }
 }
 
-export function sameCoinSendResult(a: StoredCoinPress, b: StoredCoinPress) {
-  return a.what === b.what && a.reported === b.reported && a.replacement === b.replacement;
+// Compare the evidence the member acted on. A new height or finality
+// confirmation alone is not a different receipt.
+export function sameReceipt(a?: Receipt, b?: Receipt) {
+  if (!a || !b) return a === b;
+  if (a.what !== b.what || a.txHash !== b.txHash) return false;
+  if (a.status === "unclear") return b.status === "unclear" && a.blockNumber === b.blockNumber;
+  return b.status === "sent" && a.to === b.to && a.amount === b.amount &&
+    a.before === b.before && a.until === b.until && a.at === b.at;
 }
 
-// Replay only this tab's unsaved changes. A record removed by another tab
-// stays removed, and newer shared observations win concurrent edits.
+export function sameRemote(a?: RemoteObservation, b?: RemoteObservation) {
+  if (!a || !b) return a === b;
+  if (a.kind === "unseen") return b.kind === "unseen" && sameReceipt(a.payment, b.payment);
+  return b.kind !== "unseen" && b.kind === a.kind && a.what === b.what &&
+    (a.kind !== "none" || sameReceipt(a.prior, b.prior));
+}
+
+export function sameCoinSendResult(a: StoredCoinPress, b: StoredCoinPress) {
+  return a.what === b.what && a.to === b.to && a.amount === b.amount &&
+    a.before === b.before && a.until === b.until && a.reported === b.reported &&
+    sameReceipt(a.payment, b.payment);
+}
+
+export function observeCoinPress(press: StoredCoinPress, out: CoinSendPressOutcome, block: string) {
+  if (!out || out.what !== press.what || typeof out.finalized !== "boolean") return;
+  if (out.status === "checking") return { ...press, checking: true };
+  if (out.status === "not_sent" && out.lastHash !== press.before) return;
+  if (press.finalized && !out.finalized) return;
+  if (out.status !== "sent" && out.status !== "unclear" &&
+      out.status !== "replaced" && out.status !== "not_sent") return;
+  const receipt = out.status === "replaced" ? out.replacedBy : out.status === "not_sent" ? undefined : out;
+  const payment = storedReceipt(receipt);
+  if (receipt && receipt.status !== "none" && !payment) return;
+  if (out.status === "replaced" && (!receipt || out.lastHash !== (payment?.what ?? ZERO_HASH))) return;
+  if (out.status === "sent" && (out.to.toLowerCase() !== press.to || out.amount !== press.amount ||
+      out.before !== press.before || out.until !== press.until)) return;
+  const next = { ...press, reported: out.status, payment, block, finalized: out.finalized, checking: false };
+  const legacySent = press.reported === "sent" && !press.payment && out.status === "sent";
+  return { ...next, noticePending: press.noticePending || !(legacySent || sameCoinSendResult(press, next)) };
+}
+
+export function observeRemote(head: CoinSendHeadSnapshot, state: StoredCoinSendState): RemoteObservation {
+  const { remote, seen: what } = state;
+  const last = remote?.kind === "unseen" ? remote.payment : remote?.prior;
+  const prior = last?.what === what ? last : undefined;
+  if (head.kind === "unseen") {
+    const payment = storedReceipt(head.payment);
+    if (payment) return { kind: "unseen", payment, finalized: payment.finalized,
+      acknowledged: remote?.kind === "unseen" && remote.acknowledged && sameReceipt(payment, prior) };
+  }
+  if (head.kind === "none") return { kind: "none", what, prior, finalized: head.finalized };
+  if (head.kind === "ready") return { kind: "ready", what, prior, finalized: true };
+  return { kind: "checking", what, prior, finalized: false };
+}
+
+// Keep final decisions available to the three-way merge until a write succeeds.
+// They no longer consume a request slot or authorize another retry.
+function retireDecisions(state: StoredCoinSendState) {
+  const presses = { ...state.presses };
+  const retired = { ...state.retired };
+  for (const press of Object.values(presses)) {
+    if (press.finalized && !press.noticePending && !press.checking) {
+      retired[press.what] = press;
+      delete presses[press.what];
+    }
+  }
+  return { ...state, presses, retired: Object.keys(retired).length ? retired : undefined };
+}
+
 function recoverCoinSend(base: StoredCoinSendState, local: StoredCoinSendState, shared: StoredCoinSendState) {
   const presses = { ...shared.presses };
-  const sharedNewer = BigInt(shared.maxBlock) > BigInt(local.maxBlock);
+  const localNewer = BigInt(local.maxBlock) > BigInt(shared.maxBlock);
+  let remote = localNewer || !shared.remote ? local.remote : shared.remote;
   let seen = shared.seen === base.seen ? local.seen : shared.seen;
-  for (const what of new Set([...Object.keys(base.presses), ...Object.keys(local.presses)])) {
+  if (seen !== shared.seen && !sameRemote(local.remote, remote)) seen = shared.seen;
+
+  for (const pending of Object.values({ ...local.retired, ...local.presses })) {
+    const { what } = pending;
     const prior = base.presses[what];
-    const pending = local.presses[what];
     const current = shared.presses[what];
-    if (JSON.stringify(prior) === JSON.stringify(pending)) continue;
-    // A later block can confirm the same result. Replay only the local
-    // dismissal against that record, keeping the shared finality and calls.
-    const observed = pending ?? (prior?.finalized ? prior : undefined);
-    if (current && observed && sameCoinSendResult(current, observed)) {
-      const dismissed = current.noticePending && !pending?.noticePending;
-      const acknowledged = observed.reported === "sent" && (!pending || pending.acknowledged);
-      if (dismissed || acknowledged) {
-        if (current.finalized || observed.finalized) delete presses[what];
-        else presses[what] = dismissed ? { ...current, noticePending: false }
-          : { ...current, acknowledged: true };
-        continue;
-      }
-    }
-    const changed = JSON.stringify(current) !== JSON.stringify(prior);
-    const preferShared = current && (sharedNewer ||
-      (changed && (current.finalized || current.acknowledged || shared.maxBlock === local.maxBlock)));
-    if ((prior && !current) || preferShared) {
-      // A discarded result cannot advance the acknowledged head either.
-      if (local.seen === what || local.seen === observed?.replacement || base.seen === what) seen = shared.seen;
+    if (!current && !prior) {
+      presses[what] = pending;
       continue;
     }
-    if (pending) presses[what] = pending;
-    else delete presses[what];
+    if (prior && JSON.stringify(prior) === JSON.stringify(pending)) continue;
+    const newer = current && BigInt(pending.block ?? "0") > BigInt(current.block ?? "0");
+    if (current && sameCoinSendResult(current, pending)) {
+      // Either tab may have confirmed the result, or dismissed it. Neither
+      // operation cancels the other. Checking suspends actions independently.
+      presses[what] = { ...(newer ? pending : current),
+        checking: localNewer ? pending.checking : current.checking,
+        finalized: current.finalized || pending.finalized,
+        noticePending: current.noticePending && pending.noticePending };
+    } else if (current && newer && !current.finalized) {
+      presses[what] = { ...pending, checking: localNewer ? pending.checking : current.checking };
+    } else if (local.seen === what || local.seen === pending.payment?.what || base.seen === what) {
+      // The shared result changed or the press retired. A discarded decision
+      // must not advance (or rewind) the account acknowledgement.
+      seen = shared.seen;
+    }
   }
-  return JSON.stringify({
-    seen,
-    maxBlock: sharedNewer ? shared.maxBlock : local.maxBlock,
-    presses,
-  });
+  if (remote?.kind === "unseen") {
+    const accepted = [shared.remote, local.remote].some((r) =>
+      r?.kind === "unseen" && r.acknowledged && sameRemote(r, remote));
+    remote = { ...remote, acknowledged: accepted && seen === remote.payment.what };
+  }
+  return JSON.stringify(retireDecisions({
+    seen, remote, maxBlock: localNewer ? local.maxBlock : shared.maxBlock, presses,
+  }));
 }
 
 export function coinSendStorage(
@@ -790,8 +912,9 @@ export function coinSendStorage(
     setItem(key, value) {
       if (storage && !unreadable.has(key)) {
         try {
-          storage.setItem(key, value);
-          lastRead.set(key, value);
+          const durable = JSON.stringify({ ...JSON.parse(value), retired: undefined });
+          storage.setItem(key, durable);
+          lastRead.set(key, durable);
           fallback.delete(key);
           onChange?.();
           return;
@@ -818,7 +941,7 @@ export async function updateStoredCoinSend(
     const current = readStoredCoinSend(wallet, coin, storage);
     const next = update(current);
     if (next && (storage.hasPendingWrite?.(key) || JSON.stringify(next) !== JSON.stringify(current))) {
-      storage.setItem(key, JSON.stringify(next));
+      storage.setItem(key, JSON.stringify(retireDecisions(next)));
     }
   };
   if (typeof navigator !== "undefined" && navigator.locks) {
@@ -838,10 +961,10 @@ export function hasUnresolvedCoinSends(
   coinAddress: string,
   storage: CoinSendStorageLike | null = defaultStorage(),
 ): boolean {
-  return (
-    Object.keys(readStoredCoinSend(wallet, coinAddress, storage).presses)
-      .length > 0
-  );
+  const { presses, remote, seen } = readStoredCoinSend(wallet, coinAddress, storage);
+  return Object.keys(presses).length > 0 ||
+    (remote?.kind === "unseen" && !remote.acknowledged) ||
+    (remote?.kind === "none" && seen !== ZERO_HASH);
 }
 
 async function postCoinJson<T>(input: {

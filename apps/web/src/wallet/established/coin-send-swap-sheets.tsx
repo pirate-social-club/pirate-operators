@@ -55,10 +55,11 @@ export interface CoinSendEarlierProps {
   readonly amount: number;
   readonly to: string;
   readonly timeLabel: string;
-  readonly original?: ReplacedSend;
+  readonly original?: OriginalSend;
 }
 
-interface ReplacedSend {
+interface OriginalSend {
+  readonly reported?: string;
   readonly what: string;
   readonly amount: number;
   readonly to: string;
@@ -70,7 +71,7 @@ export interface CoinSendSettledProps {
 }
 
 export interface CoinSendUnclearProps {
-  readonly original?: ReplacedSend;
+  readonly original?: OriginalSend;
   readonly txHash: string | null;
   readonly blockNumber?: string;
 }
@@ -90,6 +91,7 @@ export interface CoinSendSheetProps {
   readonly earlier?: CoinSendEarlierProps | null;
   readonly settled?: CoinSendSettledProps | null;
   readonly unclear?: CoinSendUnclearProps | null;
+  readonly notSentOriginal?: OriginalSend;
   readonly notSentAmount?: number;
   readonly notSentMessage?: string;
   readonly checkingSlow?: boolean;
@@ -158,9 +160,9 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
   const selectedToken = createMemo(
     () => props.tokens.find((token) => token.id === selectedId()) ?? props.tokens[0]!,
   );
-  const correction = (original: ReplacedSend) => (
+  const originalSend = (original: OriginalSend) => (
     <p class="text-center text-sm text-muted-foreground">
-      {t("replacedSend", {
+      {t(original.reported === "replaced" ? "replacedSend" : "sendReference", {
         amount: formatWholeCoins(original.amount),
         symbol: selectedToken().symbol,
         to: shortAddress(original.to),
@@ -290,7 +292,7 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
                     title={t("sentEarlier")}
                     tone="done"
                   />
-                  <Show when={prev().original} keyed>{correction}</Show>
+                  <Show when={prev().original} keyed>{originalSend}</Show>
                   <div class="flex flex-col gap-3">
                     <Button
                       class="w-full"
@@ -639,7 +641,7 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
                     props.notSentMessage ||
                     t("notSentLine", {
                       amount: formatWholeCoins(
-                        props.notSentAmount || typedAmount(),
+                        props.notSentOriginal?.amount || props.notSentAmount || typedAmount(),
                       ),
                       symbol: selectedToken().symbol,
                     })
@@ -648,6 +650,7 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
                   title={t("notSent")}
                   tone="recoverable"
                 />
+                <Show when={props.notSentOriginal} keyed>{originalSend}</Show>
                 <div class="flex flex-col gap-3">
                   <Button
                     class="w-full"
@@ -693,7 +696,7 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
                     title={t("unclearSend")}
                     tone="recoverable"
                   />
-                  <Show when={item().original} keyed>{correction}</Show>
+                  <Show when={item().original} keyed>{originalSend}</Show>
                   <div class="flex flex-col gap-3">
                     <Button
                       class="w-full"
