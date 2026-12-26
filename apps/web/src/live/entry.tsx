@@ -1190,16 +1190,17 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       (!opening() && !before && sessionStatus() !== "ready"
         ? readBudgetMs
         : undefined);
-    const readOnce = async (): Promise<"ok" | "timeout"> => {
+    const readOnce = async (): Promise<
+      | { readonly kind: "ok"; readonly session: CommunitySessionView | null }
+      | { readonly kind: "timeout" }
+    > => {
       if (opening() && timeoutMs === undefined) {
         const result = await get<CommunitySessionView>("/api/session", firstRead);
-        if (result?.authenticated === true) next = result;
-        return "ok";
+        return { kind: "ok", session: result?.authenticated === true ? result : null };
       }
       if (budget === undefined) {
         const result = await get<CommunitySessionView>("/api/session");
-        if (result?.authenticated === true) next = result;
-        return "ok";
+        return { kind: "ok", session: result?.authenticated === true ? result : null };
       }
       const limit = new AbortController();
       let timedOut = false;
@@ -1230,11 +1231,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       pending.catch(() => undefined);
       try {
         const result = await Promise.race([pending, stopped]);
-        if (result?.authenticated === true) next = result;
-        return "ok";
+        return { kind: "ok", session: result?.authenticated === true ? result : null };
       } catch (failure) {
-        if (!limit.signal.aborted) limit.abort();
-        if (timedOut && !signal?.aborted) return "timeout";
+        if (timedOut && !signal?.aborted) return { kind: "timeout" };
         throw failure;
       } finally {
         clearTimeout(timer);
@@ -1244,14 +1243,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     try {
       let outcome = await readOnce();
       if (
-        outcome === "timeout" &&
+        outcome.kind === "timeout" &&
         retryOnTimeout &&
         request === sessionRead &&
         !signal?.aborted
       ) {
         outcome = await readOnce();
       }
-      if (outcome === "timeout") unread = true;
+      if (outcome.kind === "timeout") unread = true;
+      else next = outcome.session;
     } catch (failure) {
       if (signal?.aborted) return;
       const status = failure instanceof CommunityRequestError ? failure.status : 0;
