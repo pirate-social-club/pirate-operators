@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { keccak256, zeroHash, type Address, type Hex, type PublicClient } from "viem";
 import { hashText } from "../packages/community/common.ts";
 import {
@@ -55,7 +56,8 @@ function match(request: Request): Reply {
 }
 
 function fixture(options: {
-  read?: (request: Request) => Reply | undefined;
+  read?: (request: Request) => Reply | undefined | Promise<Reply>;
+  observeParent?: () => Promise<HnsParentObservationLike>;
   observeHns?: DirectoryRecheckRunnerOptions["observeHns"];
   authorization?: CreateHnsControlObserverOptions["readNamespaceAuthorization"];
   both?: boolean; unadmitted?: boolean; moved?: boolean; reorg?: boolean;
@@ -113,7 +115,7 @@ function fixture(options: {
   const parents: string[] = [];
   const source = {
     async readIndependent(request: Request) { requests.push(request); return options.read?.(request); },
-    async observeParent(tld: string) { parents.push(tld); return parent; },
+    async observeParent(tld: string) { parents.push(tld); return options.observeParent?.() ?? parent; },
     async readNamespaceAuthorization(input: typeof authorizations[number]) {
       authorizations.push(input);
       return options.authorization ? options.authorization(input) : auth;
@@ -173,6 +175,35 @@ test("runner rechecks two bound attachments once, skips the next tick and reject
   assert.deepEqual(fx.stateStore.entries().map(s => s.consecutiveUnavailable), [1, 0]);
   assert.deepEqual(fx.writes, []);
 });
+
+for (const [parentMs, receiptMs, observedMs, expected] of [
+  [3000, 100, 2000, "deferred_unavailable"],
+  [100, 3000, 2000, "rechecked_ok"],
+  [100, 3000, 3001, "deferred_unavailable"],
+  [3000, 100, 100, "rechecked_ok"],
+  [10_000, 100, 100, "deferred_unavailable"],
+] as const) {
+  test(`runner checks reply time at receipt (parent +${parentMs}, reply +${receiptMs}, observed +${observedMs})`, async t => {
+    const start = Date.now();
+    let now = start;
+    t.mock.method(Date, "now", () => now);
+    async function finishAt(ms: number) {
+      // Let the first read and its promise handlers finish before advancing the clock.
+      if (ms > Math.min(parentMs, receiptMs)) await setImmediate();
+      now = start + ms;
+    }
+    const fx = fixture({
+      async observeParent() { await finishAt(parentMs); return parent; },
+      async read(request) {
+        await finishAt(receiptMs);
+        return { request, observedAtMs: start + observedMs, parent };
+      },
+    });
+    const track = (await fx.runner.runOnce()).results[0]!.hns;
+    assert.equal(track.action, expected);
+    assert.deepEqual(fx.writes, []);
+  });
+}
 
 test("runner defers missing, stale, mismatched or disputed evidence even with auto-revoke", async () => {
   const failures: Record<string, (request: Request) => Reply | undefined> = {
