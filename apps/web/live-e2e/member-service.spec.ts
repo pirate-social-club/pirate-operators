@@ -10,6 +10,8 @@ const alternate = "https://192.0.2.44";
 const videoId = "00000000-0000-4000-8000-000000000001";
 const playback = `/api/media/${videoId}/playback`;
 const detail = "/api/public/posts/" + catalogPostId;
+const otherId = "0x" + "de".repeat(32);
+const otherDetail = "/api/public/posts/" + otherId;
 const opening = ["/.well-known/pirate-client.json", "/api/public/community", "/api/capabilities/opening", "/api/media/feed"];
 
 for (const [service, first] of [[site, "early"], [alternate, "early"], [alternate, "entry"]] as const) {
@@ -18,6 +20,9 @@ for (const [service, first] of [[site, "early"], [alternate, "early"], [alternat
     const requests: string[] = [], assets: string[] = [], ranges: string[] = [];
     const held = latch();
     const waiting = latch();
+    const releaseSong = latch();
+    const staticReads: string[] = [];
+    let otherReads = 0;
     const tone = wav();
     const clip = await readFile("node_modules/@pirate/web-solid-ui/src/patterns/engagement/vertical-feed/fixtures/clip-1.mp4");
     await page.route("**/*", async (route) => {
@@ -41,6 +46,10 @@ for (const [service, first] of [[site, "early"], [alternate, "early"], [alternat
       requests.push(path);
       expect(request.method()).toBe("GET");
       expect(request.isNavigationRequest()).toBe(false);
+      if (service !== site && origin === site) {
+        staticReads.push(path);
+        return route.fulfill({ status: 404, contentType: "text/plain", body: "File not found" });
+      }
       expect(origin).toBe(service);
       const headers = await request.allHeaders();
       if (service !== site) {
@@ -62,11 +71,22 @@ for (const [service, first] of [[site, "early"], [alternate, "early"], [alternat
           items: [{ id: videoId, songPostId: catalogPostId, songKey: catalogPostId, songRevision: 1,
             title: "Clip", readyAt: 1, durationMs: 4000, playbackUrl: playback }],
         });
-      if (path === detail)
+      if (path === "/api/public/live/" + catalogPostId)
+        return json({ error: "live_broadcast_not_found" }, 404);
+      if (path === "/api/public/live/" + otherId)
+        return json({ broadcast: { postId: otherId, state: "ended", replayPending: true, title: "Replay" } });
+      if (path === otherDetail) {
+        if (++otherReads === 1 && service !== site)
+          return route.fulfill({ status: 404, headers: cors, contentType: "text/plain", body: "File not found" });
+        return json({ error: "public_song_not_found" }, 404);
+      }
+      if (path === detail) {
+        await releaseSong.promise;
         return json({
           manifest: { schema: "pirate.community-post/3", postId: catalogPostId, authorId: catalogAuthorId, title: "Tone", language: "en", rating: "general" },
           audioUrl: catalogAudioPath, postUrl: "/#song-" + catalogPostId, transactionHash: "0x" + "5".repeat(64),
         });
+      }
       if (path === detail + "/proof") return json({ postId: catalogPostId });
       if (path === catalogAudioPath || path === playback) {
         const bytes = path === playback ? clip : tone;
@@ -101,8 +121,18 @@ for (const [service, first] of [[site, "early"], [alternate, "early"], [alternat
     if (service !== site) await expect(video).toHaveAttribute("crossorigin", "anonymous");
     await expect.poll(() => ranges).toContain(playback);
     await page.evaluate((id) => { location.hash = "song-" + id; }, catalogPostId);
+    try {
+      await expect.poll(() => requests).toContain(detail);
+      if (service === site) {
+        await expect.poll(() => requests).toContain("/api/public/live/" + catalogPostId);
+      } else {
+        await expect(page.getByRole("status", { name: "Loading post" })).toBeVisible();
+        expect(staticReads).toEqual([]);
+      }
+    } finally {
+      releaseSong.resolve();
+    }
     await page.getByRole("button", { name: "Play Tone", exact: true }).click();
-    expect(requests).toContain(detail);
     const audio = page.getByLabel("Audio for Tone", { exact: true });
     await expect.poll(() => audio.evaluate((el: HTMLAudioElement) => el.currentTime)).toBeGreaterThan(0);
     expect(ranges).toContain(catalogAudioPath);
@@ -115,5 +145,19 @@ for (const [service, first] of [[site, "early"], [alternate, "early"], [alternat
       expect(requests).toContain(detail + "/proof");
     }
     expect(page.context().pages().map((tab) => tab.url())).toEqual([site + "/#song-" + catalogPostId]);
+
+    await page.evaluate((id) => { location.hash = "song-" + id; }, otherId);
+    if (service === site) {
+      await expect(page.getByRole("heading", { name: "Preparing the replay" })).toBeVisible();
+    } else {
+      await expect(page.getByRole("heading", { name: "Couldn’t load this post" })).toBeVisible();
+      const retry = page.getByRole("button", { name: "Try again", exact: true });
+      await retry.click();
+      await expect(page.getByRole("heading", { name: "This post is gone" })).toBeVisible();
+      await expect(retry).toHaveCount(0);
+      expect(otherReads).toBe(2);
+      expect(staticReads).toEqual([]);
+      expect(requests.filter((path) => path.startsWith("/api/public/live/"))).toEqual([]);
+    }
   });
 }

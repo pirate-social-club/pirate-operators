@@ -334,7 +334,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const [studyLesson, setStudyLesson] = createSignal<string | undefined>();
   /** A link to a broadcast, or to a song older than the feed lists. If it is a
    * song, it joins the feed and this lets it go. */
-  const liveWatchPostId = createMemo(() => {
+  const unlistedPostId = createMemo(() => {
     const postId = fragment().startsWith("#song-") ? fragment().slice(6) : "";
     const known = feed()?.posts;
     return /^0x[0-9a-f]{64}$/.test(postId) && known &&
@@ -342,6 +342,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       ? postId
       : undefined;
   });
+  // Live watch polls the page origin. A file host can only show the public song.
+  const liveWatchPostId = () => publicService ? undefined : unlistedPostId();
+  const listedBroadcast = (postId: string) =>
+    feed()?.livePosts?.some((post) => post.postId === postId);
   /** The song a link asks for, until the server has said whether it exists. */
   const [songLookup, setSongLookup] = createSignal<
     { postId: string; state: "reading" | "failed" } | undefined
@@ -475,11 +479,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   });
   onCleanup(() => { setRestrictedSessionCheck(null); setSessionRecheck(null); setAccountRestricted(false); sessionRead++; bootGeneration++; capabilitiesRead++; danceAuthority.dispose(); });
   createEffect(
-    () => ({ postId: liveWatchPostId(), currentFeed: feed() }),
-    ({ postId, currentFeed }) => {
+    () => {
+      const postId = unlistedPostId();
+      return { postId, broadcast: postId && listedBroadcast(postId) };
+    },
+    ({ postId, broadcast }) => {
       if (!postId) setSongLookup(undefined);
-      else if (!currentFeed?.livePosts?.some((post) => post.postId === postId))
-        lookUpSong(postId);
+      else if (!broadcast) lookUpSong(postId);
     },
   );
   const learningRoute = createMemo(() => {
@@ -920,6 +926,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       song = await get<unknown>(`/api/public/posts/${postId}`, { timeoutMs: 20_000 });
     } catch (failure) {
       if (!(failure instanceof CommunityRequestError && failure.status === 404)) throw failure;
+      // A generic file or gateway 404 is not a song lookup result.
+      if (publicService && failure.code !== "public_song_not_found") throw failure;
       notSongs.add(postId);
       return;
     }
@@ -956,6 +964,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const linkedSong = () => {
     const lookup = songLookup();
     return lookup && { state: lookup.state, retry: () => lookUpSong(lookup.postId, true) };
+  };
+  const publicLinkedSong = () => {
+    const postId = publicService && unlistedPostId();
+    if (!postId) return;
+    if (listedBroadcast(postId)) return { state: "failed" as const };
+    if (songLookup()?.postId === postId) return linkedSong();
+    // A new fragment can render before its lookup effect runs.
+    return notSongs.has(postId) ? undefined : { state: "reading" as const };
   };
   function withOlderSongs({ older: _, ...shown }: CommunityFeed): CommunityFeed {
     const next = olderSongs.next();
@@ -3234,7 +3250,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       busy={busy() || settling()}
       // Also while the community could not load: the sheet then says so.
       canSignIn={(gate().kind === "failed" ? signInPossible() : signInAvailable()) &&
-        !liveWatchPostId() && !pageAsksToSignIn()}
+        !unlistedPostId() && !pageAsksToSignIn()}
       couldNotLoad={gate().kind === "failed"}
       accountHandle={accountHandle()}
       accountAvatarSrc={accountAvatarSrc()}
@@ -3549,6 +3565,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               projectPosts={projectPosts}
               onSongsEnd={loadOlderSongs}
               liveWatch={liveWatchPostId() !== undefined}
+              linkedSong={publicLinkedSong()}
               session={session()}
               sessionPending={!sessionReady()}
               sessionEnded={sessionEnded()}

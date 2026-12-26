@@ -275,8 +275,8 @@ export function SongPage(
       communityName={props.name}
       post={cardPost()}
       language={post()?.manifest.language}
-      loading={!props.feed && !props.error}
-      error={!props.feed && props.error}
+      loading={props.linkedSong?.state === "reading" || (!props.feed && !props.error)}
+      error={props.linkedSong?.state === "failed" || (!props.feed && props.error)}
       activities={songActivities()}
       earnActivities={songEarn()}
       menuActions={
@@ -306,7 +306,7 @@ export function SongPage(
       }
       onBack={props.goBack}
       onOpenCommunity={() => props.onNavigate("/#/community")}
-      onRetry={props.onRefresh}
+      onRetry={props.linkedSong ? props.linkedSong.retry : props.onRefresh}
       extraContent={
         <>
           <Show when={props.integrations?.songOperator && songEdit()}>
