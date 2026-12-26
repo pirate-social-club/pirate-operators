@@ -59,6 +59,10 @@ export function composedPractice(policy: Web2RuntimeBindingPolicy, placed: { lea
   return composed;
 }
 
+export function copyReleaseFrom(file: string) {
+  return { migrationPlan: async (): Promise<ReturnMigrationPlan> => JSON.parse(await readFile(file, "utf8")) };
+}
+
 const FOLDERS = ["data", "plans", "admission", "wizard", "inputs", "service"];
 
 /** Returns the policy that setup makes on the new server. It names the new
@@ -97,6 +101,7 @@ export async function returnToNewServer(site: {
   const { privateKey, publicKey } = await createKey(join(root, "copy-key")), copy = join(root, "a.copy"), opened = join(root, "opened");
   const recipient = readPublicKey(await readFile(publicKey));
   const written = async (out: Writable) => (await writeCommunityCopy({ site: policy.installationId, publicKey: recipient,
+    ...copyReleaseFrom(policy.graph.migrationPlanFile),
     out, state: lost("state"), keys: lost("keys"), setup: lost("setup"), steps: Buffer.from("{}"), about: site.about,
     policy: { keys: [], tokens: [] }, readSpace: async () => ({ device: 1, free: 2 ** 50 }) })).notComplete;
   // Ways to fail: one digit of a record changed on the disk, the site would not start or could not post after
