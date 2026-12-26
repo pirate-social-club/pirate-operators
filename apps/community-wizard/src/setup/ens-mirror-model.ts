@@ -67,6 +67,7 @@ export function ensMirrorIsConnected(view: Web2EnsMirrorView): boolean {
     view.ens &&
       view.published &&
       !view.publishedStale &&
+      !view.targetIssue &&
       view.checkedListener &&
       view.published.rootCid === view.checkedListener.rootCid &&
       view.check?.outcome === "found" &&
@@ -77,7 +78,7 @@ export function ensMirrorIsConnected(view: Web2EnsMirrorView): boolean {
 /** One failure is often over at the next try, minutes later. */
 export function ensRenewalNeedsOwner(view: Web2EnsMirrorView): boolean {
   return Boolean(
-    view.published && (view.publishedStale || view.renewalOverdue || (view.renewal?.consecutiveFailures ?? 0) >= 3),
+    view.published && (view.targetIssue || view.publishedStale || view.renewalOverdue || (view.renewal?.consecutiveFailures ?? 0) >= 3),
   );
 }
 
@@ -85,6 +86,19 @@ export function ensRenewalNeedsOwner(view: Web2EnsMirrorView): boolean {
  * page offers what fixes it. */
 export function ensRenewalAlert(view: Web2EnsMirrorView): string | undefined {
   if (!view.published) return undefined;
+  if (view.targetIssue) {
+    const issue = {
+      previous: "The name points to the previous page.",
+      destination: "The new page is visible, but publication is unconfirmed.",
+      other: "The name points to an unexpected page. Check the target before publishing.",
+      unavailable: "Couldn’t verify the current page. Check again.",
+      unconfirmed: "Couldn’t confirm the update. Check again.",
+    }[view.targetIssue];
+    const retry = view.targetIssue === "previous" || view.targetIssue === "destination"
+      ? " Choose Publish update to confirm the new page." : "";
+    return issue + retry + " Renewal is paused. Last confirmed publication was " +
+      new Date(view.published.publishedAt * 1000).toUTCString() + ".";
+  }
   const code = view.renewal?.lastErrorCode;
   const reason =
     code === "ens_mirror_publish_unavailable"
@@ -134,7 +148,9 @@ export function ensPageState(view: Web2EnsMirrorView | null | undefined): EnsPag
         : undefined;
   const attention = ensRenewalNeedsOwner(view);
   // Publishing the same page again renews it at once.
-  const due = !view.published || attention || view.published.rootCid !== page?.rootCid;
+  const due = view.targetIssue
+    ? view.targetIssue === "previous" || view.targetIssue === "destination"
+    : !view.published || attention || view.published.rootCid !== page?.rootCid;
   const renewal = ensRenewalAlert(view);
   const renewalCode = view.published && view.renewal?.lastErrorCode;
   return {
@@ -178,6 +194,9 @@ export function ensRefusal(code?: string | null): EnsBlocked | undefined {
     case "media_storage_unavailable":
     case "media_storage_credential_missing":
       return "storage-missing";
+    case "ens_mirror_list_both_pages":
+      return "update-pending";
+    case "ens_mirror_verify_published_admission":
     case "ens_mirror_car_unavailable":
     case "ens_mirror_car_digest_mismatch":
     case "ens_mirror_receipt_changed":
