@@ -63,19 +63,57 @@ function matches(song: RecordData, title: string, artist: string) {
 function flatten(node: unknown, depth = 0): string {
   if (depth > 12) return "";
   if (typeof node === "string") return node;
+  if (Array.isArray(node)) return node.map(child => flatten(child, depth + 1)).join(" ");
   const { children, tag } = record(node);
   if (tag === "a" || tag === "blockquote" || tag === "img") return "";
   return Array.isArray(children) ? children.map(child => flatten(child, depth + 1)).join(" ") : "";
 }
 
-// These questions ask what a source mentions, without turning an interpretation
-// into a claim about the artist's intent or quoting the annotated fragment.
-const topics = [
-  ["instrument", ["Saxophone", "Trumpet", "Violin", "Cello", "Flute", "Piano", "Clarinet", "Harmonica", "Guitar", "Banjo", "Harp"]],
-  ["literary device", ["Metaphor", "Simile", "Alliteration", "Personification", "Hyperbole", "Onomatopoeia", "Oxymoron", "Double entendre"]],
-  ["production technique", ["Sampling", "Overdubbing", "Pitch shifting", "Vocal layering", "Sidechain compression", "Double tracking"]],
-  ["sport", ["Baseball", "Basketball", "Boxing", "Soccer", "Tennis", "Cricket", "Hockey", "Golf"]],
-] as const;
+// The annotation selects a topic. Original clues make each question playable
+// without opening the source or reproducing annotated lines or comments.
+const topics: [string, Record<string, string>][] = [
+  ["instrument", {
+    Saxophone: "has a single reed and a conical brass body",
+    Trumpet: "typically has three valves and a mouthpiece the player buzzes into",
+    Violin: "is the smallest, highest member of the standard orchestral string section",
+    Cello: "is usually bowed while resting on a floor spike between the player’s knees",
+    Flute: "is played by blowing across a hole while holding it sideways",
+    Piano: "has keys that trigger hammers to strike strings",
+    Clarinet: "has a single reed and a mostly cylindrical bore",
+    Harmonica: "uses reeds that sound as you breathe in and out through small holes",
+    Guitar: "typically has six strings stretched along a fretted neck",
+    Banjo: "has strings stretched over a drum-like head",
+    Harp: "has a triangular frame with a separate string for each note",
+  }],
+  ["literary device", {
+    Metaphor: "describes one thing as another to draw a comparison",
+    Simile: "compares two things using words such as “like” or “as”",
+    Alliteration: "repeats the opening consonant sounds of nearby words",
+    Personification: "gives human traits to something nonhuman",
+    Hyperbole: "uses deliberate exaggeration for emphasis",
+    Onomatopoeia: "uses words that imitate sounds",
+    Oxymoron: "pairs apparently contradictory terms",
+    "Double entendre": "gives a phrase two possible meanings, often with one left implicit",
+  }],
+  ["production technique", {
+    Sampling: "reuses part of an existing sound recording in a new track",
+    Overdubbing: "adds a new performance to a previously recorded track",
+    "Pitch shifting": "raises or lowers the notes in a recording",
+    "Vocal layering": "stacks several vocal parts to build a fuller sound",
+    "Sidechain compression": "uses one signal to control the volume reduction on another",
+    "Double tracking": "records the same part twice to thicken its sound",
+  }],
+  ["sport", {
+    Baseball: "uses a diamond with four bases",
+    Basketball: "awards three points for a shot from beyond the arc",
+    Boxing: "takes place in a ring and can end in a knockout",
+    Soccer: "uses a penalty spot in front of each goal",
+    Tennis: "uses the score “deuce” at forty all",
+    Cricket: "has a batter defending a wicket made of three stumps",
+    Hockey: "uses a puck when played on ice",
+    Golf: "calls a score of one under par on a hole a birdie",
+  }],
+];
 
 function shuffled<T>(values: readonly T[]) {
   const items = [...values];
@@ -105,14 +143,15 @@ function annotated(songId: number, refs: RecordData[]) {
     });
   }).sort((a, b) => Number(b.verified) - Number(a.verified) || b.votes - a.votes);
   const result: TriviaQuestion[] = [];
-  for (const [topic, labels] of topics) {
+  for (const [topic, clues] of topics) {
+    const labels = Object.keys(clues);
     const mentioned = (s: typeof sources[number], label: string) => s.text.includes(" " + label.toLowerCase() + " ");
     const other = labels.filter(label => !sources.some(s => mentioned(s, label)));
     if (other.length < 3) continue;
     const source = sources.find(s => labels.some(label => mentioned(s, label)));
     const correct = source && labels.find(label => mentioned(source, label));
     if (source && correct)
-      result.push(question(`Which ${topic} does the linked Genius annotation mention?`, correct, other, source.referentId));
+      result.push(question(`Which ${topic} in the Genius annotation ${clues[correct]}?`, correct, other, source.referentId));
   }
   return result;
 }

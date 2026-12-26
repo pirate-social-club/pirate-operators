@@ -28,12 +28,10 @@ export function GeniusPage(props: {
         line={{
           before: "Create an API client in ",
           link: { label: "Genius", href: "https://genius.com/api-clients" },
-          after: " and generate a client access token. Paste the token here, not the client ID or secret.",
+          after: " and choose Generate Access Token. Paste only the client access token here.",
         }}
         label="Genius client access token"
-        note={error() ?? (props.connected
-          ? "Disconnecting stops new quizzes. Existing quizzes stay on their song pages."
-          : "Optional. After a song is public, your server sends its title and artist to Genius to make a quiz.")}
+        note={error()}
         value={value()}
         onInput={v => { setValue(v); setError(undefined); }}
         onBack={props.busy ? undefined : props.onBack}
@@ -44,6 +42,11 @@ export function GeniusPage(props: {
           ? { label: "Disconnect", onClick: () => void submit(null) }
           : { label: "Skip", onClick: props.onBack }}
       />
+      <p class="text-sm leading-5 text-muted-foreground">
+        {props.connected
+          ? "Disconnecting stops new quizzes. Existing quizzes stay on their song pages."
+          : "Optional. After a song is public, your server sends its title and artist to Genius to make a quiz."}
+      </p>
     </SetupShell>
   );
 }

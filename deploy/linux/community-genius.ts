@@ -13,8 +13,8 @@ export interface GeniusView {
   generation: number;
 }
 export type GeniusOutcome =
-  | { action: "genius-save"; state: "saved" | "declined" | "unavailable" }
-  | { action: "genius-disconnect"; state: "disconnected" };
+  | { action: "genius-save"; state: "token-saved" | "declined" | "unavailable" }
+  | { action: "genius-disconnect"; state: "token-removed" };
 
 interface Credential {
   generation: number;
@@ -77,7 +77,7 @@ export async function openCommunityGenius(input: Pick<CommunityPackageSpeech, "c
     // Wizard actions are serialized. Recheck the foreground lease after I/O.
     await lease.assertHeld();
     await replacePrivateFile(directory, name, JSON.stringify({ generation, sealed }));
-    return action === "genius-save" ? { action, state: "saved" } : { action, state: "disconnected" };
+    return action === "genius-save" ? { action, state: "token-saved" } : { action, state: "token-removed" };
   }
 
   async function serve(request: Request) {

@@ -8,7 +8,9 @@ test("optional song trivia opens from Speech and returns without exposing the sa
   process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
   const f = await hostedWizardFixture({
     preVerifySpeech: false, preVerifyDns: true,
-    genius: async () => Response.json({ meta: { status: 200 }, response: { hits: [] } }),
+    genius: async request => request.headers.get("authorization") === "Bearer fixture-client-token"
+      ? Response.json({ meta: { status: 200 }, response: { hits: [] } })
+      : new Response(null, { status: 401 }),
   });
   try {
     f.filebase.accepted.set("fixture-storage", 3);
@@ -22,7 +24,13 @@ test("optional song trivia opens from Speech and returns without exposing the sa
     await page.getByRole("button", { name: "Skip", exact: true }).click();
     await open.click();
     await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.getByText(/After a song is public/)).toBeVisible();
+    await expect(page.getByRole("alert").filter({ hasText: "After a song is public" })).toHaveCount(0);
     await page.screenshot({ path: info.outputPath("genius-setup.png"), fullPage: true });
+    await field.fill("declined-token");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByRole("alert").filter({ hasText: "Genius declined" })).toBeVisible();
+    await expect(field).toHaveValue("");
     await field.fill("fixture-client-token");
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByRole("button", { name: "Manage song trivia" })).toBeVisible();

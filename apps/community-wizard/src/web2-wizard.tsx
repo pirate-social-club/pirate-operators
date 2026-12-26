@@ -349,7 +349,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
         : await send("genius-save", { token, generation });
       setSnapshot(snap);
       const outcome = snap.view.outcome;
-      if (outcome?.action === "genius-disconnect" || (outcome?.action === "genius-save" && outcome.state === "saved"))
+      if (outcome?.action === "genius-disconnect" || (outcome?.action === "genius-save" && outcome.state === "token-saved"))
         return;
       return outcome?.action === "genius-save" && outcome.state === "declined"
         ? "Genius declined that token. Copy the client access token again."

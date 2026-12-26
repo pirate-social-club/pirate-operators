@@ -63,9 +63,9 @@ function Quiz(props: { data: SongTrivia }) {
               class={cn(
                 "min-h-12 rounded-xl border px-4 py-3 text-start text-sm font-medium focus-visible:outline-2 focus-visible:outline-ring",
                 answered() && index() === current().answer
-                  ? "border-success text-success"
+                  ? "border-success bg-success/14 text-success"
                   : answered() && index() === answers()[at()]
-                    ? "border-destructive text-destructive-text"
+                    ? "border-destructive bg-destructive/15 text-destructive-text"
                     : "border-border-soft enabled:hover:bg-muted",
               )}
               disabled={answered()}
@@ -74,7 +74,7 @@ function Quiz(props: { data: SongTrivia }) {
                 setAnswers(previous => previous.length > at() ? previous : [...previous, selected]);
               }}
             >
-              {choice()}
+              {choice}
             </button>
           )}
         </For>

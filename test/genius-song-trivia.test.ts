@@ -77,7 +77,7 @@ function provider() {
             { verified: true, body: { plain: "The recording includes a saxophone solo during the instrumental break." } },
           ] },
           { id: 22, song_id: 4, annotations: [
-            { votes_total: 20, body: { dom: { tag: "p", children: ["The annotation explains the ", { tag: "em", children: ["metaphor"] }, " used throughout the chorus."] } } },
+            { votes_total: 20, body: { dom: [{ tag: "p", children: ["The annotation explains the ", { tag: "em", children: ["metaphor"] }, " used throughout the chorus."] }] } },
           ] },
         ] });
       return new Response(null, { status: 404 });
@@ -94,6 +94,7 @@ test("paired setup checks the token before replacing it and never reads it back"
   assert.notEqual((await f.raw("POST", "/api/web2/genius-save", body, { pair: false })).status, 200);
   assert.equal(p.requests.length, 0);
   const saved = await f.send("genius-save", body);
+  assert.deepEqual(saved.outcome, { action: "genius-save", state: "token-saved" });
   assert.deepEqual(saved.genius, { connected: true, generation: 1 });
   assert.equal(JSON.stringify(saved).includes(token), false);
   const stored = await readFile(join(f.directory, "community-genius", "credential.json"), "utf8");
@@ -151,6 +152,8 @@ test("published song gets one sourced quiz through maintenance, hidden after an 
   assert.ok(answers.includes("It samples another track"));
   assert.ok(answers.includes("Saxophone"));
   assert.ok(answers.includes("Metaphor"));
+  assert.match(quiz.questions.find(q => q.referentId === 22)!.prompt, /describes one thing as another/);
+  assert.equal(response.headers.get("access-control-allow-origin"), "*");
   for (const q of quiz.questions) {
     assert.equal(q.choices.length, 4);
     assert.equal(new Set(q.choices).size, 4);
