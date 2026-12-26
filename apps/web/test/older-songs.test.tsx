@@ -40,7 +40,7 @@ let all: number[], pages: string[], failing: boolean, signedIn: boolean, operato
 let withdrawVideos: number | "fail", withdrawReads: number;
 /** Videos by the time of the songs around them, newest first, two on a page. */
 let clips: number[], clipPages: string[], refuseClips: string | undefined;
-let videoHome: boolean, studyEnabled: boolean, studyDisabled: boolean, lookedUpSongs: string[];
+let broadcast: boolean, videoHome: boolean, studyEnabled: boolean, studyDisabled: boolean, lookedUpSongs: string[];
 let clipSongPostId: ((at: number) => string | undefined) | undefined;
 const clipId = (at: number) => `00000000-0000-4000-8000-${String(at * 10).padStart(12, "0")}`;
 let dispose: (() => void) | undefined, host: HTMLElement;
@@ -64,7 +64,12 @@ const scroll = (near: boolean) => { for (const end of [...ends]) end.tell(near);
 
 async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const url = new URL(input instanceof Request ? input.url : String(input), location.href);
-  const feed = { communityId: id, name: "Harbor Collective", posts: all.slice(0, first).map(song), livePosts: [],
+  const feed = { communityId: id, name: "Harbor Collective", posts: all.slice(0, first).map(song),
+    livePosts: broadcast ? [{
+      schema: "pirate.community-live-post/1", postId: postId(50), authorId: author,
+      slug: "harbor-set-aaaa", title: "Harbor set", state: "live", postUrl: "/posts/harbor-set-aaaa/",
+      startedAtMs: Date.now() - 1000, replayUntilMs: Date.now() + 86400000,
+    }] : [],
     ...(all.length > first ? { older: postId(all[first - 1]!) } : {}) };
   const withdrawn = /^\/api\/operator\/songs\/(0x[0-9a-f]{64})\/withdraw$/.exec(url.pathname);
   if (withdrawn) {
@@ -158,7 +163,7 @@ beforeEach(() => {
   clips = [];
   clipPages = [];
   refuseClips = undefined;
-  videoHome = false;
+  broadcast = videoHome = false;
   studyEnabled = studyDisabled = false;
   lookedUpSongs = [];
   clipSongPostId = undefined;
@@ -522,41 +527,80 @@ test("an older video on Home shows practice buttons without pre-fetching and loo
   });
 });
 
-test.each(["study", "karaoke", "newer tap"])("a delayed Home action follows the active clip and latest choice (%s)", async (choice) => {
+test.each([
+  "study", "karaoke", "newer tap", "same clip", "removal",
+  "broadcast", "broadcast and return", "broadcast and tap again",
+])("a delayed Home action follows the active clip and latest choice (%s)", async (choice) => {
   prepareVideoHome();
   signedIn = true;
+  operator = choice === "removal";
+  broadcast = choice.startsWith("broadcast");
   clips = [1, 10];
   clipSongPostId = (at) => postId(at);
   let release!: () => void;
   const older = new Promise<void>((resolve) => { release = resolve; });
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-    const response = await answer(input, init);
     const path = new URL(input instanceof Request ? input.url : String(input), location.href).pathname;
+    if (path === `/api/media/${clipId(1)}/revoke` && init?.method === "POST") {
+      clips = [10];
+      return new Response(null, { status: 204 });
+    }
+    const response = await answer(input, init);
     if (path === `/api/public/posts/${postId(1)}`) await older;
     return response;
   });
   await open("/#/");
-  const action = (kind: string) =>
-    host.querySelector<HTMLButtonElement>(`[data-media-post="${clipId(1)}"] button[data-feed-action="${kind}"]`);
+  const clip = (at: number) => host.querySelector<HTMLElement>(`[data-media-post="${clipId(at)}"]`);
+  const action = (kind: string) => clip(1)?.querySelector<HTMLButtonElement>(`button[data-feed-action="${kind}"]`);
+  const playing = (at: number) => clip(at)?.querySelector('[aria-label="Pause video"]');
   await soon(() => expect(action("study")).toBeTruthy());
+  const region = host.querySelector<HTMLElement>('[role="region"][aria-label="Videos"]')!;
+  Object.defineProperty(region, "clientHeight", { value: 800 });
+  const swipe = (row: number) => {
+    region.scrollTop = row * 800;
+    region.dispatchEvent(new Event("scroll"));
+  };
+  if (broadcast) {
+    await soon(() => expect(host.querySelector('[aria-label="Live Harbor set"]')).toBeTruthy());
+    swipe(1);
+  }
+  await soon(() => expect(playing(1)).toBeTruthy());
   action(choice === "karaoke" ? "karaoke" : "study")!.click();
   await soon(() => expect(lookedUpSongs).toEqual([postId(1)]));
-  if (choice === "newer tap") {
-    action("karaoke")!.click();
-  } else {
-    const region = host.querySelector<HTMLElement>('[role="region"][aria-label="Videos"]')!;
-    Object.defineProperty(region, "clientHeight", { value: 800 });
-    region.scrollTop = 800;
-    region.dispatchEvent(new Event("scroll"));
-    await soon(() => expect(host.querySelector(`[data-media-post="${clipId(10)}"] video`)).toBeTruthy());
+  if (choice === "newer tap" || choice === "broadcast and return") action("karaoke")!.click();
+  if (broadcast) {
+    swipe(0);
+    await soon(() => expect(clip(1)?.querySelector('[aria-label="Play video"]')).toBeTruthy());
+    if (choice !== "broadcast") {
+      swipe(1);
+      await soon(() => expect(playing(1)).toBeTruthy());
+      if (choice === "broadcast and tap again") action("karaoke")!.click();
+    }
+  } else if (choice === "removal") {
+    clip(1)!.querySelector<HTMLButtonElement>('[data-media-more="phone"] button')!.click();
+    const remove = () => document.querySelector<HTMLButtonElement>('[data-media-more-row="revoke"]');
+    await soon(() => expect(remove()).toBeTruthy());
+    remove()!.click();
+    const confirm = () => [...document.querySelectorAll("button")].find((button) => button.textContent?.trim() === "Confirm removal");
+    await soon(() => expect(confirm()).toBeTruthy());
+    confirm()!.click();
+    await soon(() => expect(clip(1)).toBeNull());
+    await soon(() => expect(playing(10)).toBeTruthy());
+  } else if (choice === "study" || choice === "karaoke") {
+    swipe(1);
+    await soon(() => expect(playing(10)).toBeTruthy());
   }
   release();
-  if (choice === "newer tap") {
+  if (choice === "newer tap" || choice === "broadcast and tap again") {
     await soon(() => expect(new URL(location.href).searchParams.get("sing")).toBe(postId(1)));
+  } else if (choice === "same clip") {
+    await soon(() => expect(new URL(location.href).searchParams.get("study")).toBe(postId(1)));
   } else {
     await quiet();
     expect(location.search).toBe("");
-    expect(host.querySelector(`[data-media-post="${clipId(10)}"] video`)).toBeTruthy();
+    if (choice === "broadcast") expect(host.querySelector('[aria-label="Live Harbor set"]')).toBeTruthy();
+    else if (choice === "broadcast and return") expect(playing(1)).toBeTruthy();
+    else expect(host.querySelector(`[data-media-post="${clipId(10)}"] video`)).toBeTruthy();
   }
   expect(lookedUpSongs).toEqual([postId(1)]);
 });
