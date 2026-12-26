@@ -303,6 +303,8 @@ const screens = {
   desktop: { width: 1280, height: 900 },
 };
 
+const removalTest = test.extend({ trace: "retain-on-failure" });
+
 for (const [screen, viewport] of Object.entries(screens)) {
   test.describe(screen, () => {
     test.use({ viewport });
@@ -965,13 +967,27 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await plays(page, 6).toBe(true);
     });
 
-    test("removing another video keeps the linked one, and removing that one is not called missing", async ({ page }) => {
+    removalTest("removing another video keeps the linked one, and removing that one is not called missing", async ({ page }) => {
       const wallet = `0x${"a".repeat(40)}`;
       await using site = await home({
         signedIn: true, sessionWallet: wallet, controller: wallet, capabilities: { publicVideo: true },
       });
+      if (screen === "phone") {
+        // Record the browser's click in the trace even if the sheet never opens.
+        await page.addInitScript(() => {
+          const postId = (el?: Element) => el?.closest("[data-media-post]")?.getAttribute("data-media-post");
+          document.addEventListener("click", (event) => {
+            const more = event.target instanceof Element && event.target.closest('[data-media-more="phone"] button');
+            if (!more) return;
+            const playing = [...document.querySelectorAll("video")].find((video) => !video.paused);
+            console.debug("More click", postId(more), "playing", postId(playing));
+          }, true);
+        });
+      }
       const remove = async (n: number) => {
-        await post(page, n).getByRole("button", { name: "More options" }).filter({ visible: true }).click();
+        const more = post(page, n).getByRole("button", { name: "More options" }).filter({ visible: true });
+        await more.click();
+        if (screen === "phone") await expect(more).toHaveAttribute("aria-expanded", "true");
         await page.locator('[data-media-more-row="revoke"]').filter({ visible: true }).click();
         await page.getByRole("dialog").getByRole("button", { name: "Confirm removal", exact: true }).click();
         await expect(page.getByRole("dialog")).toBeHidden();
