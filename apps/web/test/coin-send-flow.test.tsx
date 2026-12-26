@@ -897,6 +897,7 @@ test("Rule 2 + denied storage: another tab writing storage cannot change open Re
   // Part A: frozen shown immune to cross-tab storage writes.
   const sharedStorage = makeMemoryStorage();
   const pressBodies: Record<string, unknown>[] = [];
+  const approve = vi.fn<CoinSendApprover>(async () => {});
   const hostA = mount(() => (
     <MemberWallet
       address={ADDRESS}
@@ -913,7 +914,7 @@ test("Rule 2 + denied storage: another tab writing storage cannot change open Re
         }
         return new Response("not found", { status: 404 });
       }}
-      coinSendApprover={async () => {}}
+      coinSendApprover={approve}
       coinSendStorage={sharedStorage}
       csrf="csrf-token"
     />
@@ -930,7 +931,8 @@ test("Rule 2 + denied storage: another tab writing storage cannot change open Re
   findButton(dialogA, "Next")!.click();
   await flushUi();
 
-  // Another tab mutates localStorage while Tab A is on Review!
+  // Change storage while the frozen request is in flight.
+  findButton(dialogA, "Send 5,000 $HARBOR")!.click();
   sharedStorage.setItem(
     `pirate.coin-send.v3:${ADDRESS}:${COIN_ADDR}`,
     JSON.stringify({
@@ -940,10 +942,11 @@ test("Rule 2 + denied storage: another tab writing storage cannot change open Re
     }),
   );
 
-  findButton(dialogA, "Send 5,000 $HARBOR")!.click();
   await flushUi();
   // Tab A MUST still send its own frozen shown (ZERO_HASH), NOT WHAT_0!
   expect(pressBodies[0]?.shown).toBe(ZERO_HASH);
+  expect(approve).not.toHaveBeenCalled();
+  expect(sheet("review")).toBeNull();
   disposers.splice(0).forEach((d) => d());
   document.body.replaceChildren();
 
@@ -2259,6 +2262,7 @@ test.each(["poll", "Cancel", "Try again"])("a remote head returning after provis
   let phase = 0;
   const status: typeof fetch = async () => Response.json(makeStatus({
     blockNumber: String(201 + phase), lastHash: phase === 1 ? ZERO_HASH : WHAT_1,
+    results: phase === 0 ? {} : { [WHAT_1]: phase === 1 ? missing : provisional },
     head: phase === 0 ? { kind: "unseen", payment: provisional }
       : phase === 1 ? { kind: "none", finalized: false } : { kind: "ready" },
   }));
@@ -2448,5 +2452,181 @@ test("a new remote receipt blocks a retry even when the final original is alread
   await clickSendAction(sheet("details"), "Next");
   expect(sheet("review")).toBeNull();
   expect(sheet("earlier").textContent).toContain("9,000");
+  expect(a.approver).not.toHaveBeenCalled();
+});
+
+test("ten final corrections cannot starve a recovered eleventh press or hide its win", async () => {
+  vi.useFakeTimers();
+  const storage = makeMemoryStorage();
+  const originals = Array.from({ length: 10 }, (_, i) => ({
+    ...firstPress, what: "0x" + String(i + 1).padStart(64, "0"), amount: i + 1, reported: "not_sent",
+  }));
+  storage.setItem(sendKey, JSON.stringify({ seen: ZERO_HASH, maxBlock: "200",
+    presses: Object.fromEntries([...originals, firstPress].map((p) => [p.what, p])) }));
+  const batches: string[][] = [];
+  const tab = await openTab(storage, async (_, init) => {
+    const body = JSON.parse(String(init?.body));
+    const ids: string[] = (body.presses ?? []).map(({ what }: { what: string }) => what);
+    batches.push(ids);
+    return Response.json(makeStatus({
+      blockNumber: "202", lastHash: WHAT_1,
+      head: body.shown === WHAT_1 ? { kind: "ready" } : { kind: "unseen", payment: went },
+      results: Object.fromEntries(ids.map((what) => [what, what === WHAT_1 ? went : {
+        what, status: "replaced", finalized: true, lastHash: WHAT_1, replacedBy: went,
+      }])),
+    }));
+  });
+  expect(sheet("details")).toBeNull();
+  await tick(2_010);
+  expect(new Set(batches.flat())).toEqual(new Set([...originals, firstPress].map((p) => p.what)));
+  expect(sheet("sent").textContent).toContain("5,000");
+  await clickSendAction(sheet("sent"), "New send");
+  const remaining = new Set(originals.map((p) => p.what));
+  while (remaining.size) {
+    expect(sheet("details")).toBeNull();
+    const panel = sheet("earlier");
+    expect(panel.textContent).toContain("5,000");
+    const original = tab.controller.earlier()?.original;
+    expect(remaining.delete(original!.what)).toBe(true);
+    expect(panel.textContent).toContain(`${original!.amount} $HARBOR to 0x7a3f…c21d`);
+    await clickSendAction(panel, "New send");
+  }
+  expect(batches.every((ids) => ids.length <= 10)).toBe(true);
+  expect(savedSend(storage)).toMatchObject({ seen: WHAT_1, presses: {} });
+  expect(sheet("details")).toBeTruthy();
+  expect(tab.approver).not.toHaveBeenCalled();
+});
+
+const remoteWarning = {
+  status: "unclear" as const, what: WHAT_1, finalized: true as const,
+  blockNumber: "201", txHash: null, at: null,
+};
+
+test.each(["gone", "warning", "final", "missing", "prepare"])(
+  "a matching remote head stays under observation through an unchanged poll until %s", async (end) => {
+    vi.useFakeTimers();
+    const storage = makeMemoryStorage();
+    let reads = 0;
+    const tab = await openTab(storage, async (path, init) => {
+      const body = JSON.parse(String(init?.body));
+      const asked = body.presses?.some((p: { what: string }) => p.what === WHAT_1);
+      if (path === "/api/coin/send/press") {
+        if (!asked) return Response.json(makePrepared(body, "203"));
+        return Response.json({ ...makeStatus({ blockNumber: "203", lastHash: WHAT_1,
+          results: { [WHAT_1]: remoteWarning } }), head: undefined, kind: "prior_went", payment: remoteWarning });
+      }
+      const height = String(200 + ++reads);
+      if (reads === 1) return Response.json(makeStatus({ blockNumber: height, lastHash: WHAT_1,
+        head: { kind: "unseen", payment: provisional } }));
+      if (reads > 2 && end === "gone") return Response.json(makeStatus({ blockNumber: height,
+        head: { kind: "none", finalized: true }, results: asked ? { [WHAT_1]: absent } : {} }));
+      const result = reads === 2 ? provisional : end === "warning" ? remoteWarning : went;
+      return Response.json(makeStatus({ blockNumber: height, lastHash: WHAT_1,
+        results: asked && !(end === "missing" && reads > 2) ? { [WHAT_1]: result } : {} }));
+    });
+    await clickSendAction(sheet("earlier"), "New send");
+    await tick(2_010);
+    expect(sheet("details")).toBeTruthy();
+    expect(savedSend(storage).remote?.finalized).toBe(false);
+    if (end === "prepare") await sendFive();
+    else await tick(2_010);
+    if (end === "gone") expect(sheet("not-sent").textContent).toContain("5,000");
+    else if (end === "missing") expect(sheet("checking")).toBeTruthy();
+    else if (end === "final") {
+      expect(savedSend(storage).remote?.finalized).toBe(true);
+      await tick(4_010);
+      expect(reads).toBe(3);
+      expect(sheet("details")).toBeTruthy();
+    } else {
+      expect(sheet("unclear").textContent).toContain("Block 201");
+      tab.controller.close();
+      await tab.controller.openSend();
+      await tick();
+      expect(sheet("unclear")).toBeTruthy();
+      await clickSendAction(sheet("unclear"), "New send");
+      expect(sheet("details")).toBeTruthy();
+    }
+    expect(tab.approver).not.toHaveBeenCalled();
+  },
+);
+
+test.each(["same", "warning"])("a recovered remote decision after a ready poll meets a newer %s receipt", async (end) => {
+  vi.useFakeTimers();
+  const { shared, flaky, block } = interruptedWrites();
+  shared.map.clear();
+  let height = 201;
+  const shown: string[] = [];
+  const status: typeof fetch = async (_, init) => {
+    const body = JSON.parse(String(init?.body));
+    shown.push(body.shown);
+    const payment = height < 203 ? provisional : end === "same" ? went : remoteWarning;
+    return Response.json(makeStatus({ blockNumber: String(height), lastHash: WHAT_1,
+      head: body.shown === WHAT_1 ? { kind: "ready" } : { kind: "unseen", payment },
+      results: body.presses ? { [WHAT_1]: payment } : {} }));
+  };
+  const a = await openTab(flaky, status);
+  block(true);
+  await clickSendAction(sheet("earlier"), "New send");
+  height++;
+  await tick(2_010);
+  expect(shown.at(-1)).toBe(WHAT_1);
+  a.controller.close();
+  height++;
+  const b = await openTab(shared, status);
+  expect(savedSend(shared).seen).toBe(ZERO_HASH);
+  b.controller.close();
+  block(false);
+  height++;
+  await a.controller.openSend();
+  await tick();
+  const expected = end === "same" ? WHAT_1 : ZERO_HASH;
+  expect(shown.at(-1)).toBe(expected);
+  expect(savedSend(shared).seen).toBe(expected);
+  expect(sheet("earlier")).toBeNull();
+  expect(sheet(end === "same" ? "details" : "unclear")).toBeTruthy();
+  expect(a.approver).not.toHaveBeenCalled();
+});
+
+test.each(["before submit", "in flight"])("ordinary Review expires when another tab dismisses a reversal %s", async (timing) => {
+  vi.useFakeTimers();
+  const storage = makeMemoryStorage();
+  const presses: string[] = [];
+  let vanish = false;
+  let finish!: (response: Response) => void;
+  const delayed = new Promise<Response>((resolve) => { finish = resolve; });
+  const status: typeof fetch = async (path, init) => {
+    const body = JSON.parse(String(init?.body));
+    if (path === "/api/coin/send/press") {
+      presses.push(body.shown);
+      return delayed;
+    }
+    return Response.json(makeStatus(!vanish
+      ? { blockNumber: "201", lastHash: WHAT_1, head: { kind: "unseen", payment: provisional } }
+      : body.shown === WHAT_1 ? { blockNumber: "202", head: { kind: "none", finalized: true },
+        results: body.presses ? { [WHAT_1]: absent } : {} }
+      : { blockNumber: "203" }));
+  };
+  const a = await openTab(storage, status);
+  await clickSendAction(sheet("earlier"), "New send");
+  a.controller.setTo(RECIPIENT);
+  a.controller.setAmount("5000");
+  await a.controller.goToReview();
+  await tick();
+  const send = findButton(sheet("review"), "Send 5,000 $HARBOR")!;
+  if (timing === "in flight") {
+    send.click();
+    await tick();
+  }
+  vanish = true;
+  await openTab(storage, status);
+  await clickSendAction(sheet("not-sent"), "Cancel");
+  expect(savedSend(storage).seen).toBe(ZERO_HASH);
+  if (timing === "before submit") send.click();
+  finish(Response.json({ ...makeStatus({ blockNumber: "203" }), head: undefined, kind: "none", finalized: true }));
+  await tick();
+  expect(presses).toEqual(timing === "before submit" ? [] : [WHAT_1]);
+  expect(sheet("review")).toBeNull();
+  expect([...sheet("details").querySelectorAll("input")].map((input) => input.value)).toEqual(["", ""]);
+  expect(savedSend(storage).seen).toBe(ZERO_HASH);
   expect(a.approver).not.toHaveBeenCalled();
 });
