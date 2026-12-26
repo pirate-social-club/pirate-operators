@@ -56,12 +56,43 @@ trust path and served community and song. Check that a stale or invalid
 binding fails closed. No Handshake gateway or signed route is established by
 the builder, a synthetic host, a reservation or the ENS check.
 
-For each path, confirm anonymous reads and playback, then click through at
-top level to the verified HTTPS app. Expect `/#/` or `/#song-<postId>` with
-no mirror query, login proof or session transfer. With third-party cookies
-blocked, verify the same community and song, wallet, sign-in, Study and
-posting on that app after restart. Record failures separately. Keep each
-unqualified name mode disabled.
+For each path, confirm anonymous reads and playback, then follow the listener
+links at top level with third-party cookies blocked. Check the displayed host
+and community ID, the selected song or profile, and the existing session on
+the app. Check wallet sign-in, Study and posting there after restart. Record
+failures separately. Keep each unqualified name mode disabled.
+
+## Listener links to the app
+
+The listener offers links to the app only after its current public read
+matches the installed community ID and HTTPS origin. During loading, on
+failure, during retry and on the missing-page document it offers no sign-in.
+A listener without an installed ID still allows public playback.
+
+The destination is the configured origin at `/`. The query contains exactly
+one `listenerCommunity` (the configured lowercase `0x` plus 64 hex digits)
+and one `listenerOrigin` (the configured HTTPS origin, URL-encoded, including
+any non-default port). The fragment follows the query and is `#/`,
+`#song-<postId>` or `#profile-<authorId>`. Older songs and songs the listener
+cannot render keep their song ID. No gateway query, account, grant, login
+proof or session is copied. Media and publication receipts keep their own URLs.
+
+The app uses the pair only for comparison. It checks the actual origin and
+the site's public bootstrap and community on arrival and again on Sign in,
+before opening the wallet. Either parameter requires both. A malformed,
+duplicate, incomplete, unreadable or conflicting result blocks sign-in.
+Check the link and try again. Retry keeps the route and never signs in by
+itself. If browser activation expires, tap Sign in again. Direct visits
+without either parameter keep their usual behavior.
+
+This catches accidental changes between cooperating clients. It cannot
+authenticate a community independently. Public answers can be cached by the
+service, and the site can change after a check. A gateway can change the
+link, and a destination controls its own code and answers. An old listener
+or a redirect removing both parameters looks like a direct visit. An old
+app may ignore the pair. Check the receiving app before publishing new links
+and test both mixed-version directions. Existing sessions, admission checks,
+server authorization and requests already sent remain independent of the link.
 
 ## Optional ENS mirror host setup
 

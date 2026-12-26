@@ -190,14 +190,23 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
   });
 
   const songPostId = createMemo(() => activeSongPostId(hash()));
-  const signInHref = createMemo(() =>
-    canonicalCommunityHref(canonicalOrigin, notFoundPage ? "" : hash()),
-  );
-
   const snapshot = createMemo(() => {
     const current = state();
     return current.kind === "ready" ? current.snapshot : undefined;
   });
+  // Only the installed pair may cross with a validated route. An unpinned
+  // listener can still play songs here, without sending anyone to the app.
+  const appHref = (route: string) => {
+    const id = props.config.expectedCommunityId;
+    if (!id || !snapshot()) return undefined;
+    const url = new URL(canonicalOrigin);
+    url.searchParams.set("listenerCommunity", id);
+    url.searchParams.set("listenerOrigin", canonicalOrigin);
+    url.hash = new URL(route).hash;
+    return url.href;
+  };
+  const signInHref = () => appHref(canonicalCommunityHref(canonicalOrigin, hash()));
+  const homeHref = () => appHref(canonicalCommunityHref(canonicalOrigin));
   const authors = createMemo(
     () =>
       new Map(
@@ -273,9 +282,13 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
   const ListenerSong = (props: { song: PublicSongView; detail?: boolean }) => {
     const manifest = () => props.song.manifest;
     const author = () => authors().get(manifest().authorId);
+    const profileHref = () => {
+      const route = author()?.profileHref;
+      return route && appHref(route);
+    };
     const artist = () => props.song.artist?.trim() || undefined;
     const name = () => author()?.displayName?.trim() || "Unknown author";
-    const href = () => canonicalSongHref(canonicalOrigin, manifest().postId);
+    const href = () => appHref(canonicalSongHref(canonicalOrigin, manifest().postId));
     const readPlayback = async () =>
       canonicalPlaybackAccess(
         canonicalOrigin,
@@ -295,7 +308,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
               displayName={name()}
               size="xs"
             />
-            <Show when={author()?.profileHref} fallback={name()}>
+            <Show when={profileHref()} fallback={name()}>
               {(link) => (
                 <a
                   class="relative z-10 truncate hover:underline"
@@ -318,7 +331,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
         <SongContentFrame
           title={manifest().title}
           artist={artist()}
-          titleHref={href()}
+          titleHref={href() ?? `#song-${manifest().postId}`}
           nativeNavigation
           detail={props.detail}
           artworkSrc={props.song.artworkUrl}
@@ -358,14 +371,16 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
             </Errored>
           </div>
         </SongContentFrame>
-        <a
-          class={`${buttonVariants({ size: props.detail ? "default" : "sm", variant: "secondary" })} relative z-10 max-w-full ${props.detail ? "h-11 w-full" : "w-fit"}`}
-          data-action="open-canonical-song"
-          href={href()}
-          rel="external"
-        >
-          <span class="truncate">Open on {host}</span>
-        </a>
+        <Show when={href()}>
+          <a
+            class={`${buttonVariants({ size: props.detail ? "default" : "sm", variant: "secondary" })} relative z-10 max-w-full ${props.detail ? "h-11 w-full" : "w-fit"}`}
+            data-action="open-canonical-song"
+            href={href()}
+            rel="external"
+          >
+            <span class="truncate">Open on {host}</span>
+          </a>
+        </Show>
         <Show when={props.detail && props.song.lyricsText}>
           {(lyrics) => (
             <Type as="p" variant="body" class="whitespace-pre-wrap break-words">
@@ -433,14 +448,16 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
           >
             Public mirror
           </span>
-          <a
-            class="min-w-0 text-end font-medium break-all text-foreground underline underline-offset-4"
-            data-action="sign-in"
-            href={signInHref()}
-            rel="external"
-          >
-            Sign in on {host}
-          </a>
+          <Show when={signInHref()}>
+            <a
+              class="min-w-0 text-end font-medium break-all text-foreground underline underline-offset-4"
+              data-action="sign-in"
+              href={signInHref()}
+              rel="external"
+            >
+              Sign in on {host}
+            </a>
+          </Show>
         </div>
       </header>
 
@@ -465,14 +482,6 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
                     href="/#/"
                   >
                     Back to community feed
-                  </a>
-                  <a
-                    class={buttonVariants({ variant: "outline" })}
-                    data-action="open-canonical-home"
-                    href={canonicalCommunityHref(canonicalOrigin)}
-                    rel="external"
-                  >
-                    Open {host}
                   </a>
                 </div>
               </CardContent>
@@ -536,14 +545,16 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
                       song ? (
                         <ListenerSong song={song} />
                       ) : (
-                        <a
-                          class="block border-b border-border-soft py-5 text-sm break-words underline underline-offset-4"
-                          data-action="open-canonical-home"
-                          href={canonicalCommunityHref(canonicalOrigin)}
-                          rel="external"
-                        >
-                          More songs on {host}
-                        </a>
+                        <Show when={homeHref()}>
+                          <a
+                            class="block border-b border-border-soft py-5 text-sm break-words underline underline-offset-4"
+                            data-action="open-canonical-home"
+                            href={homeHref()}
+                            rel="external"
+                          >
+                            More songs on {host}
+                          </a>
+                        </Show>
                       )
                     }
                   </For>
@@ -622,14 +633,16 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
                         <Type as="h1" variant="h2">
                           Not available here
                         </Type>
-                        <a
-                          class={buttonVariants({ variant: "secondary" })}
-                          data-action="open-canonical-song"
-                          href={signInHref()}
-                          rel="external"
-                        >
-                          <span class="truncate">Open on {host}</span>
-                        </a>
+                        <Show when={signInHref()}>
+                          <a
+                            class={buttonVariants({ variant: "secondary" })}
+                            data-action="open-canonical-song"
+                            href={signInHref()}
+                            rel="external"
+                          >
+                            <span class="truncate">Open on {host}</span>
+                          </a>
+                        </Show>
                       </Show>
                     </CardContent>
                   </Card>

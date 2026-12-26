@@ -447,6 +447,66 @@ test.each([
   expectNoWallet();
 });
 
+test("a failed fresh read and a late answer cannot resume sign-in or override retry", async () => {
+  await open({}, `/?${listenerQuery()}#/community`);
+  const signIn = await until(() => button("Sign in"));
+  let release!: () => void;
+  const late = new Promise<void>((resolve) => { release = resolve; });
+  const requests: RequestInit[] = [];
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), location.href).pathname;
+    if (path === CONFIG || path === "/api/public/community") {
+      requests.push(init!);
+      if (path === CONFIG) await late;
+      else return new Response(null, { status: 503 });
+    }
+    return answer(input, init);
+  });
+  signIn.click();
+  const retry = await until(() => button("Try again"));
+  expect(requests).toHaveLength(2);
+  for (const request of requests) {
+    expect(request).toMatchObject({ credentials: "omit", cache: "no-store", redirect: "error" });
+    expect(request.signal).toBeDefined();
+  }
+  expect(button("Sign in")).toBeUndefined();
+  expectNoWallet();
+  vi.stubGlobal("fetch", answer);
+  server.sessionQueue.push(401);
+  retry.click();
+  await until(() => button("Sign in"));
+  release();
+  await until(() => times(CONFIG) === 3);
+  expectNoWallet();
+});
+
+test("a conflicting session after verification cannot finish a listener sign-in", async () => {
+  await open({ sessionQueue: [401, { communityId: COMMUNITY_B }] }, `/?${listenerQuery()}#/community`);
+  (await until(() => button("Sign in"))).click();
+  await until(() => button("Try again") || bodyText().includes("Signed in"));
+  expect(bodyText()).toContain("Check the link");
+  expect(bodyText()).not.toContain("Signed in");
+  expect(times("/api/auth/verify")).toBe(1);
+});
+
+test("expired activation leaves the wallet closed until a fresh listener sign-in tap", async () => {
+  const activation = { isActive: false };
+  Object.defineProperty(navigator, "userActivation", { configurable: true, value: activation });
+  try {
+    await open({}, `/?${listenerQuery()}#/community`);
+    (await until(() => button("Sign in"))).click();
+    await until(() => bodyText().includes("Tap Sign in again"));
+    expectNoWallet();
+    activation.isActive = true;
+    button("Sign in")!.click();
+    await until(() => bodyText().includes("Signed in"));
+    expect(times(CONFIG)).toBe(3);
+    expect(wallet.signMessageCalls).toBe(1);
+  } finally {
+    Reflect.deleteProperty(navigator, "userActivation");
+  }
+});
+
 test("matching listener sign-in checks both public answers twice and signs once", async () => {
   await open({}, `/?${listenerQuery()}#/community`);
   (await until(() => button("Sign in"))).click();
