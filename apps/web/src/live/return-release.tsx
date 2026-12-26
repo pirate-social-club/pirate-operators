@@ -9,6 +9,7 @@ import {
   ModalTitle,
   Type,
 } from "../design-system.ts";
+import { liveStatusLocale, liveStatusLocaleAttrs } from "../live-status-locale.ts";
 import { CommunityRequestError, get, post } from "./api.ts";
 
 type Work = "broadcasts" | "payouts" | "drawings";
@@ -22,7 +23,7 @@ interface Returned {
   /** The copy had Rewards, and this server has not switched it on yet. */
   rewardsOff?: true;
   /** Reserved with a storage writer that was lost with the old server. */
-  lostLives?: { payer: string; paid: boolean }[];
+  lostLives?: { payer: string; paid: boolean; orderRef: string }[];
 }
 const path = "/api/operator/return";
 const words: Record<Work, { name: string; start: string; before: string }> = {
@@ -46,6 +47,8 @@ const words: Record<Work, { name: string; start: string; before: string }> = {
 /** What a community that came back from a copy holds until its owner starts it.
  * Mounted for the owner only. The server decides who the owner is. */
 export function ReturnRelease(props: { csrf: string }) {
+  const locale = liveStatusLocale(), ar = locale === "ar";
+  const purchase = ar ? "المعاملة" : "Transaction", reservation = ar ? "الحجز" : "Reservation";
   const [view, setView] = createSignal<Returned | null>(null),
     [unread, setUnread] = createSignal(false),
     [asked, setAsked] = createSignal<Work | null>(null),
@@ -142,18 +145,37 @@ export function ReturnRelease(props: { csrf: string }) {
               </div>
             )}
           </For>
-          <Show when={view()?.lostLives?.length}>
-            <Type class="text-muted-foreground">
-              This list can include Live orders from earlier returns. Check your records.
-              Don’t ask anyone to pay again.
-            </Type>
-          </Show>
+        </section>
+      </Show>
+      <Show when={view()?.lostLives?.length}>
+        <section
+          aria-label={ar ? "طلبات البث المباشر" : "Live orders"}
+          {...liveStatusLocaleAttrs(locale)}
+          class="flex min-w-0 flex-col gap-3 py-3 text-muted-foreground"
+        >
+          <Type>
+            {ar
+              ? "قد تشمل القائمة طلبات بث مباشر من عمليات استعادة سابقة. راجع سجلاتك. لا تطلب من أحد الدفع مرة أخرى."
+              : "This list can include Live orders from earlier returns. Check your records. Don’t ask anyone to pay again."}
+          </Type>
           <For each={view()?.lostLives ?? []}>
             {(live) => (
-              <Type class="text-muted-foreground break-words">
-                {live.paid
-                  ? `A Live that ${live.payer} paid for can’t start any more. Its storage belonged to the old server, and this site can’t give the payment back. Its old links ask nobody to pay again.`
-                  : `A Live that ${live.payer} reserved can’t start any more. The copy doesn’t confirm whether they paid. Its old links ask nobody to pay.`}
+              <Type as="p">
+                <span class="block">
+                  {live.paid ? purchase : reservation}{" "}
+                  <bdi dir="ltr" class="break-all">{live.orderRef}</bdi>
+                </span>
+                {ar
+                  ? live.paid ? "لم يعد بالإمكان بدء البث الذي دفع تكلفته " : "لم يعد بالإمكان بدء البث الذي حجزه "
+                  : "A Live that "}
+                <bdi dir="ltr" class="break-all">{live.payer}</bdi>
+                {ar
+                  ? live.paid
+                    ? ". كان التخزين على الخادم السابق، ولا يمكن لهذا الموقع رد المبلغ. لن تطلب الروابط القديمة الدفع مرة أخرى."
+                    : ". لا تؤكد النسخة ما إذا تم الدفع. لن تطلب الروابط القديمة أي دفع."
+                  : live.paid
+                    ? " paid for can’t start any more. Its storage belonged to the old server, and this site can’t give the payment back. Its old links ask nobody to pay again."
+                    : " reserved can’t start any more. The copy doesn’t confirm whether they paid. Its old links ask nobody to pay."}
               </Type>
             )}
           </For>
