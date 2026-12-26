@@ -21,12 +21,13 @@ import { base36 } from "multiformats/bases/base36";
 import { CID } from "multiformats/cid";
 import { identity } from "multiformats/hashes/identity";
 import { sha256 } from "multiformats/hashes/sha2";
+import type { EnsMirrorRenewalTickResult } from "../apps/community-wizard/server/web2-ens-mirror.ts";
 import { filebasePinLs } from "./fixtures/filebase-pin-ls.ts";
 import type { OperationLease } from "../deploy/linux/backend-state.ts";
-import { hash } from "../deploy/linux/backend-state.ts";
-import { signRecord } from "../deploy/linux/installed-records.ts";
+import { acquireOperation, hash, processIdentity } from "../deploy/linux/backend-state.ts";
+import { canonicalDigest, signRecord } from "../deploy/linux/installed-records.ts";
 import { issueWeb2EnsMirrorAdmission } from "../deploy/linux/web2-ens-mirror-admission-issuer.ts";
-import { openProductionWeb2EnsMirror, openWeb2EnsMirrorOrDisable } from "../deploy/linux/web2-ens-mirror.ts";
+import { openInstalledCommunityEnsMirror, openProductionWeb2EnsMirror, openWeb2EnsMirrorOrDisable } from "../deploy/linux/web2-ens-mirror.ts";
 import { runHostCompose } from "../deploy/linux/web2-host-compose-cli.ts";
 import { initWeb2HostIssuer } from "../deploy/linux/web2-host-issuer.ts";
 import { createHostIdentities, createRedirectLeaf, redirectRecords } from "../deploy/linux/web2-host-keys.ts";
@@ -199,6 +200,153 @@ test("the mirror list and the signed admission reach the host file, and unusable
   assert.equal(identities.communityId, signed.body.receipt.expectedCommunityId);
 });
 
+function syntheticProvider(rootCid: string, older: string) {
+  const calls: string[] = [];
+  let target = "/ipfs/" + older, pinned = false;
+  // A synthetic provider. Any other address, including the ENS RPC, fails.
+  const fetcher: typeof fetch = async input => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    assert.equal(url.origin, "https://rpc.filebase.io", "unexpected request to " + url.origin);
+    const call = url.pathname.replace("/api/v0/", "");
+    calls.push(call);
+    if (call === "key/list") return Response.json({ Keys: [{ Name: keyLabel, Id: ipns }] });
+    if (call === "pin/ls") return filebasePinLs(url, pinned ? [rootCid] : []);
+    if (call === "dag/import") {
+      pinned = true;
+      return new Response(JSON.stringify({ Root: { Cid: { "/": rootCid }, PinErrorMsg: "" } }) + "\n");
+    }
+    if (call === "name/resolve") return Response.json({ Path: target });
+    assert.equal(call, "name/publish");
+    assert.equal(url.searchParams.get("key"), keyLabel);
+    target = url.searchParams.get("arg")!;
+    return Response.json({ Name: ipns, Value: target });
+  };
+  return { fetcher, calls, target: () => target };
+}
+
+// Losing the signed policy at the installed boundary leaves no pin. A stale
+// admission, different publisher or unproved predecessor must never reach IPNS.
+async function installedPage(t: TestContext) {
+  const { at, compose, admit, issuer, identities, rootCid } = await site(t);
+  const admissionFile = await admit("installed.json", { ens });
+  const { provision } = await compose({ mirrors: [rootCid] }, { ensMirrorAdmissionFile: admissionFile });
+  const body = provision.bindingPolicyBody as Web2RuntimeBindingPolicy;
+  const key = await readFile(at("keys/issuer/issuer-ed25519.pkcs8.der"));
+  const sign = (policy: Web2RuntimeBindingPolicy) => signRecord(policy, issuer.trust, key);
+  const policy = sign(body);
+  const self = await processIdentity(process.pid);
+  assert(self);
+  const lease = await acquireOperation(at("state/plans"), "ens-open", installationId, {}, self.pidNamespace);
+  const { fetcher, calls, target } = syntheticProvider(rootCid, await cid("older"));
+  const selection = { communityId: identities.communityId, origin };
+  const journal = () => readFile(at("state/wizard/ens-mirror/web2-ens-mirror-original.json"), "utf8");
+  let now = 1_797_900_000;
+  async function open(signed = policy, file = admissionFile) {
+    const tick = Promise.withResolvers<EnsMirrorRenewalTickResult>();
+    const mirror = await openInstalledCommunityEnsMirror(provision.directories.wizardDirectory,
+      { policy: signed, trust: issuer.trust, lease }, {
+        admissionFile: file, canonicalIngress: { port: 443, caFile: provision.tls.canonicalIngressCaFile },
+        fetcher, clock: () => now, renewal: { onTick: tick.resolve },
+        clientBootstrapTransport: async () => Response.json({ schema: "pirate.community-client-config/1",
+          canonicalOrigin: origin, communityId: identities.communityId, mirrors: extractConfiguredMirrors(signed.body.graph) }),
+      });
+    assert(mirror);
+    return {
+      ...mirror,
+      async startup() {
+        mirror.start();
+        try { return await tick.promise; } finally { await mirror.close(); }
+      },
+      publish: (expectedRootCid = rootCid, expectedCarSha256 = hash("invented archive")) =>
+        mirror.setup.act("ens-publish", { confirmPublish: true, expectedEns: ens, expectedRootCid, expectedCarSha256 }, selection),
+    };
+  }
+  await mkdir(at("state/wizard/ens-mirror"), { mode: 0o700 });
+  await writeFile(at("state/wizard/ens-mirror/filebase-ipns.token"), "invented-token", { mode: 0o600 });
+  return { at, issuer, body, policy, sign, admissionFile, open, calls, target, selection, rootCid, journal,
+    day: () => { now += 86_400; } };
+}
+
+test("installed ENS publication pins the signed page and the reopened scheduler renews only that page", async t => {
+  const f = await installedPage(t);
+  assert.deepEqual(await (await f.open()).startup(), { outcome: "skipped", reason: "not_published" });
+  const first = await f.open();
+  assert.equal((await first.setup.read(f.selection)).published, null);
+  assert.deepEqual(f.calls, []);
+  assert.equal((await first.publish()).state, "published");
+  await first.close();
+  assert.equal(f.target(), "/ipfs/" + f.rootCid);
+  const identity = canonicalDigest({ trust: f.issuer.trust, installationId, origin, publisherCustody: f.body.publisherCustody });
+  const pin = canonicalDigest({ identity, ensMirrorAdmissionSha256: hash(await readFile(f.admissionFile)), ipns });
+  assert.equal(JSON.parse(await f.journal()).publicationPin, pin);
+  f.day();
+  f.calls.length = 0;
+  const renewed = await (await f.open(f.sign({ ...f.body, generation: 2 }))).startup();
+  assert.equal(renewed.outcome, "renewed");
+  assert.equal(f.calls.filter(call => call === "name/publish").length, 1);
+  assert.equal(f.target(), "/ipfs/" + f.rootCid);
+  const saved = JSON.parse(await f.journal());
+  assert.equal(saved.publicationPin, pin);
+  assert.equal(saved.published.publishedAt, 1_797_900_000 + 86_400);
+});
+
+test("installed ENS rejects replaced admission bytes and a changed policy before provider access", async t => {
+  const f = await installedPage(t);
+  const { ensMirrorAdmissionSha256, ...unbound } = f.body;
+  assert(ensMirrorAdmissionSha256);
+  const missing = await f.open(f.sign(unbound));
+  await assert.rejects(missing.publish(), /ens_mirror_verify_published_admission/);
+  await missing.close();
+  const first = await f.open();
+  const original = await readFile(f.admissionFile, "utf8");
+  await writeFile(f.admissionFile, original + " ");
+  await assert.rejects(first.publish(), /web2_ens_mirror_admission_digest_mismatch/);
+  await rm(f.admissionFile);
+  await assert.rejects(first.publish(), { code: "ENOENT" });
+  await writeFile(f.admissionFile, original, { mode: 0o600 });
+  f.policy.body.generation++;
+  await assert.rejects(first.publish(), /ens_mirror_verify_published_admission/);
+  await first.close();
+  assert.deepEqual(f.calls, []);
+  assert.equal(JSON.parse(await f.journal()).published, null);
+});
+
+test("installed ENS refuses publisher drift and a second page without retained installation evidence", async t => {
+  const f = await installedPage(t);
+  const first = await f.open();
+  assert.equal((await first.publish()).state, "published");
+  await first.close();
+  f.day();
+  f.calls.length = 0;
+  const saved = await f.journal();
+  const changed = f.sign({ ...f.body, publisherCustody: { ...f.body.publisherCustody!, generation: 2 } });
+  const refuse = async (policy: typeof changed, file: string, rootCid: string, digest: string) => {
+    const owner = await f.open(policy, file);
+    await assert.rejects(owner.publish(rootCid, digest), /ens_mirror_verify_published_admission/);
+    await owner.close();
+    assert.deepEqual(await (await f.open(policy, file)).startup(), { outcome: "skipped", reason: "admission_invalid" });
+    assert.deepEqual(f.calls, []);
+    assert.equal(await f.journal(), saved);
+  };
+  await refuse(changed, f.admissionFile, f.rootCid, hash("invented archive"));
+
+  // Both pages are listed and the first files still exist. The installed
+  // policy alone cannot designate them as the approved predecessor.
+  const second = await cid("second"), car = "second archive";
+  const carFile = f.at("keys/ens/second.car"), file = f.at("keys/ens/second.json");
+  await writeFile(carFile, car, { mode: 0o600 });
+  const receiptFile = f.at("receipt.json");
+  const receipt = JSON.parse(await readFile(receiptFile, "utf8"));
+  await writeFile(receiptFile, JSON.stringify({ ...receipt, rootCid: second, carSha256: hash(car) }));
+  await issueWeb2EnsMirrorAdmission({ issuerDir: f.at("keys/issuer"), installationId, canonicalOrigin: origin,
+    receiptFile, carFile, ensConfig: { rpcUrl, keyLabel, expectedIpns: ipns, allowCreate: false, ens }, outFile: file });
+  const next = structuredClone(f.body);
+  next.generation++;
+  next.ensMirrorAdmissionSha256 = hash(await readFile(file));
+  next.graph.applicationBindings.find(b => b.name === "COMMUNITY_MIRRORS_JSON")!.text = JSON.stringify([f.rootCid, second]);
+  await refuse(f.sign(next), file, second, hash(car));
+});
+
 test("the first signed policy renews an existing IPNS key from day one with no Ethereum request", async t => {
   const { at, compose, admit, issuer, identities, rootCid } = await site(t);
   const older = await cid("older"), admissionFile = await admit("admission.json");
@@ -211,26 +359,8 @@ test("the first signed policy renews an existing IPNS key from day one with no E
     const { provision } = await compose({ mirrors: [older, rootCid] }, { ensMirrorAdmissionFile: admissionFile });
     const policy = provision.bindingPolicyBody as Web2RuntimeBindingPolicy;
     if (!mirrors.includes(rootCid)) policy.graph.applicationBindings.find(b => b.name === "COMMUNITY_MIRRORS_JSON")!.text = JSON.stringify(mirrors);
-    const calls: string[] = [];
-    let now = start, target = "/ipfs/" + older, pinned = false;
-    // A synthetic provider. Any other address, including the ENS RPC, fails.
-    const fetcher: typeof fetch = async input => {
-      const url = new URL(input instanceof Request ? input.url : input);
-      assert.equal(url.origin, "https://rpc.filebase.io", "unexpected request to " + url.origin);
-      const call = url.pathname.replace("/api/v0/", "");
-      calls.push(call);
-      if (call === "key/list") return Response.json({ Keys: [{ Name: keyLabel, Id: ipns }] });
-      if (call === "pin/ls") return filebasePinLs(url, pinned ? [rootCid] : []);
-      if (call === "dag/import") {
-        pinned = true;
-        return new Response(JSON.stringify({ Root: { Cid: { "/": rootCid }, PinErrorMsg: "" } }) + "\n");
-      }
-      if (call === "name/resolve") return Response.json({ Path: target });
-      assert.equal(call, "name/publish");
-      assert.equal(url.searchParams.get("key"), keyLabel);
-      target = url.searchParams.get("arg")!;
-      return Response.json({ Name: ipns, Value: target });
-    };
+    let now = start;
+    const { fetcher, calls, target } = syntheticProvider(rootCid, older);
     const mirror = await openProductionWeb2EnsMirror({
       wizardDirectory: provision.directories.wizardDirectory, admissionFile: provision.ensMirrorAdmissionFile!, trust: issuer.trust,
       installationId, bindingPolicy: policy, canonicalIngress: { port: 443, caFile: provision.tls.canonicalIngressCaFile },
@@ -240,7 +370,7 @@ test("the first signed policy renews an existing IPNS key from day one with no E
         communityId: identities.communityId, mirrors: extractConfiguredMirrors(policy.graph) }),
     });
     const selection = { communityId: identities.communityId, origin };
-    return { mirror: mirror!, calls, selection, target: () => target, later: (seconds: number) => { now += seconds; } };
+    return { mirror: mirror!, calls, selection, target, later: (seconds: number) => { now += seconds; } };
   }
 
   // Setup installs no token and publishes nothing by itself.
