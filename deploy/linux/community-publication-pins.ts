@@ -27,7 +27,7 @@ import {
 } from "../../packages/community/ipfs.ts";
 import { holdsPin } from "../../packages/community/pin-missing.ts";
 import { ipfsUri } from "../../packages/community/manifest-core.ts";
-import { pinBucket, pinBucketSchema, recordPinBucket, type CommunityMediaStorage } from "./community-media-storage.ts";
+import { goneSchema, pinBucketSchema, recordPinBucket, type CommunityMediaStorage } from "./community-media-storage.ts";
 import {
   ownerReleaseFetch,
   type OwnerReleaseService,
@@ -79,9 +79,7 @@ CREATE TABLE IF NOT EXISTS pin_adds_sent (
 CREATE TABLE IF NOT EXISTS pin_returned_doubt (
   operation_id TEXT PRIMARY KEY
 );
-CREATE TABLE IF NOT EXISTS pin_buckets_gone (
-  through INTEGER PRIMARY KEY CHECK(through>0), noted_at INTEGER NOT NULL
-);
+${goneSchema}
 CREATE TABLE IF NOT EXISTS pin_storage_waits (
   operation_id TEXT PRIMARY KEY,
   at INTEGER NOT NULL,
@@ -235,6 +233,7 @@ export async function openCommunityPinExecutor(
       input.installationId,
     );
     await bucketsGone(db as unknown as D1Database, input);
+    await input.vault.learnBuckets(db, "pin_credentials");
   } catch (error) {
     db.close();
     throw error;
@@ -772,7 +771,7 @@ export async function openCommunityPinExecutor(
                 RETURNING operation_id`,
                   )
                   .bind(operationId),
-                db.prepare(recordPinBucket).bind(generation, pinBucket(token)),
+                db.prepare(recordPinBucket).bind(generation, await input.vault.journalBucket(generation, token)),
               ]);
               if (rows[2]!.results.length !== 1) return false;
               insist(

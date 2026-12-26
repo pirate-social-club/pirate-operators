@@ -170,18 +170,21 @@ export async function removeRoot(
   cid: string,
   confirmed: boolean,
   send: IpfsTransport,
+  shared = false,
 ) {
+  if (shared && !input.vault.isReturning()) return;
   if (generation <= (await bucketsGone(db, input)).through) {
     await db.prepare("INSERT INTO pin_removals_impossible VALUES(?) ON CONFLICT DO NOTHING").bind(id).run();
     return;
   }
   await input.vault.useToken(async (token) => {
+    let copied = false;
     if (input.vault.isReturning()) {
       const recorded = await db.prepare("SELECT bucket FROM pin_bucket_names WHERE generation=?")
         .bind(generation).first<string>("bucket");
-      input.vault.verifyRemovalBucket(generation, token, recorded);
+      copied = input.vault.verifyRemovalBucket(generation, token, recorded);
     }
-    await removeStoredRoot(db, id, cid, confirmed, token, send, input.now);
+    if (!shared) await removeStoredRoot(db, id, cid, confirmed, token, send, copied, input.now);
   }, await input.vault.removalGeneration(generation));
 }
 
@@ -192,6 +195,7 @@ async function removeStoredRoot(
   confirmed: boolean,
   token: string,
   send: IpfsTransport,
+  copied: boolean,
   now: () => number = Date.now,
 ) {
   const ask = (verb: "ls" | "rm") =>
@@ -242,9 +246,10 @@ async function removeStoredRoot(
     return true;
   };
   if (!(await isRetained())) {
-    // An unobserved add can still land after a negative lookup.
+    // A copied attempt belongs to the lost installation. A namesake after
+    // bucket deletion could return the same miss, even for a confirmed pin.
     insist(
-      confirmed || attempted,
+      !copied && (confirmed || attempted),
       "video_pin_outcome_unknown",
       503,
     );
@@ -266,6 +271,7 @@ async function removeStoredRoot(
   await db.prepare("INSERT INTO pin_removals_unanswered VALUES(?,?) ON CONFLICT(operation_id) DO UPDATE SET sent_at=excluded.sent_at")
     .bind(id, now()).run();
   const result = await answer("rm", await ask("rm"));
+  insist(!copied || result, "video_pin_outcome_unknown", 503);
   await (earlier === null
     ? db.prepare("DELETE FROM pin_removals_unanswered WHERE operation_id=?").bind(id)
     : db.prepare("UPDATE pin_removals_unanswered SET sent_at=? WHERE operation_id=?").bind(earlier, id)).run();
@@ -444,21 +450,19 @@ export function videoPins(
             other.result_json !== null ||
             pinRefusalStatus(other.provider_receipt_json) === null,
         );
-        if (!shared) {
-          insist(row.generation, "community_pin_generation_unknown", 409);
-          let settled = row.state === "confirmed";
-          if (!settled) {
-            // The removal above lets no add start any more, so one that was sent
-            // is at least this old. The time of the add itself is not known: its
-            // record can be made long before it is sent.
-            const now = (input.now ?? Date.now)();
-            await db.prepare("INSERT INTO video_pin_removals_unconfirmed VALUES(?,?) ON CONFLICT DO NOTHING").bind(id, now).run();
-            const since = await db.prepare("SELECT since FROM video_pin_removals_unconfirmed WHERE operation_id=?")
-              .bind(id).first<number>("since");
-            settled = since !== null && since < now - LATE_ADD_MS;
-          }
-          await removeRoot(db, input, row.generation, id, uri.slice(7), settled, send);
+        insist(row.generation, "community_pin_generation_unknown", 409);
+        let settled = row.state === "confirmed";
+        if (!shared && !settled) {
+          // The removal above lets no add start any more, so one that was sent
+          // is at least this old. The time of the add itself is not known: its
+          // record can be made long before it is sent.
+          const now = (input.now ?? Date.now)();
+          await db.prepare("INSERT INTO video_pin_removals_unconfirmed VALUES(?,?) ON CONFLICT DO NOTHING").bind(id, now).run();
+          const since = await db.prepare("SELECT since FROM video_pin_removals_unconfirmed WHERE operation_id=?")
+            .bind(id).first<number>("since");
+          settled = since !== null && since < now - LATE_ADD_MS;
         }
+        await removeRoot(db, input, row.generation, id, uri.slice(7), settled, send, shared);
       }
       await db
         .prepare(

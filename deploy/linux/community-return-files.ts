@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { hash, privateDirectory, syncDirectory } from "./backend-state.ts";
 import { DATABASES, RENEWED, type CopyRoot } from "./community-copy-files.ts";
+import { dbGoneThrough } from "./community-media-bootstrap.ts";
 import { isBucketName, RETURNED_TOKENS, type ReturnedTokens } from "./community-media-storage.ts";
 import { RETURN_GUARD } from "./maintenance-guard.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
@@ -93,7 +94,8 @@ function returnedTokens(state: string, names: string[]): ReturnedTokens | undefi
   const hasTable = (db: DatabaseSync, name: string) =>
     !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
 
-  let gone = 0, highest = 0, incomplete = false;
+  const gone = dbGoneThrough(join(state, "wizard"));
+  let highest = 0, incomplete = false, unnamed = false;
   const buckets = new Set<string>();
   // The first saved credential stands in for every surviving generation.
   // A name from one journal cannot fill a gap in the other.
@@ -125,7 +127,10 @@ function returnedTokens(state: string, names: string[]): ReturnedTokens | undefi
       if (generation <= gone) continue;
       const recorded = evidence?.all(generation) ?? [];
       const name = recorded[0]?.bucket;
-      if (recorded.length === 1 && isBucketName(name)) buckets.add(name);
+      // A missing observation is compatible with older software. A stored
+      // null may be a conflict and cannot be repaired by a returning token.
+      if (!recorded.length) unnamed = true;
+      else if (recorded.length === 1 && isBucketName(name)) buckets.add(name);
       else incomplete = true;
     }
   }
@@ -143,11 +148,6 @@ function returnedTokens(state: string, names: string[]): ReturnedTokens | undefi
   if (names.includes(pinJournalPath)) {
     const db = new DatabaseSync(join(state, pinJournalPath), { readOnly: true });
     try {
-      if (hasTable(db, "pin_buckets_gone")) {
-        gone = Number(
-          db.prepare("SELECT COALESCE(max(through), 0) AS gone FROM pin_buckets_gone").get()!.gone ?? 0,
-        );
-      }
       generations(db, "pin_credentials");
       if (hasTable(db, "funded_pins")) {
         const kept = hasTable(db, "video_pin_removals")
@@ -250,7 +250,10 @@ function returnedTokens(state: string, names: string[]): ReturnedTokens | undefi
     schema: "pirate.community-media-returned-tokens/1",
     last: highest > 1 ? highest : 0,
     roots: [...roots],
-    ...(!incomplete && buckets.size === 1 && bucket ? { bucket } : {}),
+    ...(incomplete || buckets.size > 1 ? { blocked: true } : {
+      ...(bucket ? { bucket } : {}),
+      ...(unnamed ? { unverified: true } : {}),
+    }),
     ...(empty ? { empty: true } : {}),
   };
 }

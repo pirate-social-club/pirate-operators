@@ -13,7 +13,7 @@ import {
 import { holdsPin } from "../../packages/community/pin-missing.ts";
 import { openSqliteD1 } from "./d1-sqlite.ts";
 import { privateDirectory, type OperationLease } from "./backend-state.ts";
-import { pinBucket, pinBucketSchema, recordPinBucket, type CommunityMediaStorage } from "./community-media-storage.ts";
+import { pinBucketSchema, recordPinBucket, type CommunityMediaStorage } from "./community-media-storage.ts";
 import { waitForKeyService } from "./managed-key-channel.ts";
 import { pinRefusalStatus } from "./pin-refusal.ts";
 
@@ -74,6 +74,7 @@ export async function openWeb2ConfigurationPins(input: {
     for (const statement of SCHEMA.split(";").map((part) => part.trim()).filter(Boolean)) await db.exec(statement);
     await db.prepare("INSERT INTO setup_pin_installation VALUES(1,?) ON CONFLICT DO NOTHING").bind(input.installationId).run();
     assert.equal(await db.prepare("SELECT installation_id FROM setup_pin_installation WHERE id=1").first("installation_id"), input.installationId);
+    await input.vault.learnBuckets(db, "setup_pins");
   } catch (error) {
     db.close();
     throw error;
@@ -83,8 +84,8 @@ export async function openWeb2ConfigurationPins(input: {
   let closed = false;
   const load = async (operationId: Hex) =>
     db.prepare("SELECT * FROM setup_pins WHERE operation_id=?").bind(operationId).first<SetupPinRow>();
-  const remember = (generation: number, token: string) =>
-    db.prepare(recordPinBucket).bind(generation, pinBucket(token)).run();
+  const remember = async (generation: number, token: string) =>
+    db.prepare(recordPinBucket).bind(generation, await input.vault.journalBucket(generation, token, true)).run();
   const api = {
     async pin(value: { operationId: Hex; uri: string; bytes: Uint8Array; sha256: Hex; checkBeforeAdd?: boolean }) {
       await input.lease.assertHeld();
@@ -211,7 +212,7 @@ export async function openWeb2ConfigurationPins(input: {
           db.prepare(
             "UPDATE setup_pins SET state='running',generation=?,provider_receipt_json=NULL WHERE operation_id=? AND state='prepared' RETURNING operation_id",
           ).bind(generation, value.operationId),
-          db.prepare(recordPinBucket).bind(generation, pinBucket(token)),
+          db.prepare(recordPinBucket).bind(used, await input.vault.journalBucket(used, token, true)),
         ]);
         insist(rows[0]!.results.length === 1, "web2_configuration_pin_dispatch_changed", 409);
         claimed = true;

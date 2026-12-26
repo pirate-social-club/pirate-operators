@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   createCommunityMediaStorage,
+  goneSchema,
   type CommunityMediaStorage,
 } from "./community-media-storage.ts";
 import { privateDirectory, type OperationLease } from "./backend-state.ts";
@@ -23,25 +24,51 @@ function openRemovals(root: string) {
   } finally { db.close(); }
 }
 
-function dbGoneThrough(root: string): number {
-  const file = join(root, "community-pin-journal", "pin-journal.sqlite");
-  if (!existsSync(file)) return 0;
-  const db = new DatabaseSync(file, { readOnly: true });
-  try {
-    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pin_buckets_gone'").get()) return 0;
-    return Number(db.prepare("SELECT COALESCE(max(through), 0) AS gone FROM pin_buckets_gone").get()!.gone ?? 0);
-  } finally { db.close(); }
+const pinJournals = ["community-pin-journal/pin-journal.sqlite", "web2-configuration-pins/configuration-pins.sqlite"];
+
+// Old placement could omit returned-tokens.json for number one. Be careful
+// with existing rows only. An empty placed site can still start normally.
+function ambiguousFirstGeneration(root: string) {
+  if (!existsSync(join(root, "../returned/placed.json"))) return false;
+  for (const path of pinJournals) {
+    const file = join(root, path);
+    if (!existsSync(file)) continue;
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      const table = path === pinJournals[0] ? "pin_credentials" : "setup_pins";
+      if (!db.prepare(`PRAGMA table_info(${table})`).all().some(col => col.name === "generation")) continue;
+      if (!db.prepare(`SELECT 1 FROM ${table} WHERE generation=1 LIMIT 1`).get()) continue;
+      if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pin_bucket_names'").get() ||
+          !db.prepare("SELECT 1 FROM pin_bucket_names WHERE generation=1 AND bucket IS NOT NULL").get()) return true;
+    } finally { db.close(); }
+  }
+  return false;
+}
+
+export function dbGoneThrough(root: string): number {
+  let through = 0;
+  for (const path of pinJournals) {
+    const file = join(root, path);
+    if (!existsSync(file)) continue;
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pin_buckets_gone'").get())
+        through = Math.max(through, Number(db.prepare("SELECT COALESCE(max(through), 0) AS gone FROM pin_buckets_gone").get()!.gone));
+    } finally { db.close(); }
+  }
+  return through;
 }
 
 /** Whether this server has stored (or may have stored) any community media or
  * configuration file in its current bucket. Definite 4xx refusals never stored
  * anything, and files from a bucket that was given up do not count. */
-function hasStoredFiles(root: string, vaultGoneThrough = 0): boolean {
+function hasStoredFiles(root: string, vaultGoneThrough = 0, mediaOnly = false): boolean {
   const gone = Math.max(vaultGoneThrough, dbGoneThrough(root));
   for (const [rel, table] of [
     ["community-pin-journal/pin-journal.sqlite", "funded_pins"],
     ["web2-configuration-pins/configuration-pins.sqlite", "setup_pins"],
   ] as const) {
+    if (mediaOnly && table === "setup_pins") continue;
     const file = join(root, rel);
     if (!existsSync(file)) continue;
     const db = new DatabaseSync(file, { readOnly: true });
@@ -55,7 +82,7 @@ function hasStoredFiles(root: string, vaultGoneThrough = 0): boolean {
         if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pin_credentials'").get()) continue;
         rows = db
           .prepare(
-            `SELECT f.${receipt} AS provider_receipt_json, f.${result} AS result_json
+            `SELECT ${receipt} AS provider_receipt_json, ${result} AS result_json
              FROM funded_pins f
              LEFT JOIN pin_credentials c ON c.operation_id = f.operation_id
              WHERE f.state<>'prepared' AND COALESCE(c.generation, 0) > ?`,
@@ -118,7 +145,21 @@ export async function openCommunityMediaVault(input: {
     keyGeneration: input.keyGeneration,
     installationId: input.installationId,
     openRemovals: () => openRemovals(root),
-    hasStoredFiles: (goneThrough) => hasStoredFiles(root, goneThrough),
+    ambiguousFirstGeneration: () => ambiguousFirstGeneration(root),
+    hasStoredFiles: (goneThrough, mediaOnly) => hasStoredFiles(root, goneThrough, mediaOnly),
+    // The vault is excluded from copies. Do not wait for a post or a restart
+    // to carry this decision into the next copy.
+    noteAbandonment(through) {
+      const file = pinJournals.map(path => join(root, path)).find(path => existsSync(path));
+      if (!file) return;
+      const db = new DatabaseSync(file);
+      try {
+        db.exec("PRAGMA busy_timeout=5000");
+        db.exec(goneSchema);
+        db.prepare("INSERT INTO pin_buckets_gone(through,noted_at) VALUES(?,?) ON CONFLICT DO NOTHING")
+          .run(through, input.now ? input.now() * 1000 : Date.now());
+      } finally { db.close(); }
+    },
     ...(input.send ? { send: input.send } : {}),
     ...(input.now ? { now: input.now } : {}),
   });

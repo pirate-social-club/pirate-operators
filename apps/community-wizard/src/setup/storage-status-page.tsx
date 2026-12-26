@@ -1,7 +1,7 @@
 // The live community's Filebase storage, opened from Settings: the saved
 // observation, a check through POST /api/web2/storage-check, and the existing
 // storage detour to replace the key. No secret value is shown.
-import { Show } from "solid-js";
+import { For, Show } from "solid-js";
 import { Button } from "../design-system.ts";
 import type { StorageDeclineReason, Web2MediaStorageView } from "../../server/web2-storage-setup.ts";
 import { isArabic, SetupAlert, SetupErrorCode, SetupHeading, SetupShell } from "./setup-shell.tsx";
@@ -34,6 +34,10 @@ export function StorageStatusPage(props: StorageStatusPageProps) {
         onBack={props.onBack}
         title="Storage"
       />
+      <Show when={props.media.pendingRemovals?.length}>
+        <SetupAlert>These files may still be stored. Check the original bucket.</SetupAlert>
+        <ul class="break-all"><For each={props.media.pendingRemovals}>{uri => <li>{uri}</li>}</For></ul>
+      </Show>
       {/* A failed check does not take back that the key was refused. */}
       <Show when={refused() && props.error}>{(error) => <SetupAlert>{error().message}</SetupAlert>}</Show>
       <Show when={props.error?.code}>{(code) => <SetupErrorCode code={code()} />}</Show>

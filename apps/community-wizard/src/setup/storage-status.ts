@@ -56,6 +56,16 @@ export function storageRowStatus(
       canCheck: true,
     };
   }
+  if (media.unverified || media.pendingRemovals?.length) {
+    return {
+      connected: true,
+      warning: true,
+      detail: media.unverified
+        ? "Storage works, but the original bucket is unverified. If you chose the wrong bucket, use Replace key before posting. Old removals may still be open."
+        : "Storage works, but some file removals are unconfirmed.",
+      canCheck: true,
+    };
+  }
   return {
     connected: true,
     warning: false,

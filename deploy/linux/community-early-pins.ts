@@ -131,19 +131,17 @@ export async function removeSongPin(
         other.result_json !== null ||
         pinRefusalStatus(other.provider_receipt_json) === null,
     );
-    if (!shared) {
-      insist(row.generation, "community_pin_generation_unknown", 409);
-      let settled = row.state === "confirmed";
-      if (!settled) {
-        // Counted from here, as for videos. The file's own record can be made
-        // long before the file is sent.
-        const now = (input.now ?? Date.now)();
-        await db.prepare("INSERT INTO video_pin_removals_unconfirmed VALUES(?,?) ON CONFLICT DO NOTHING").bind(id, now).run();
-        const since = await db.prepare("SELECT since FROM video_pin_removals_unconfirmed WHERE operation_id=?").bind(id).first<number>("since");
-        settled = since !== null && since < now - LATE_ADD_MS;
-      }
-      await removeRoot(db, input, row.generation, id, uri.slice(7), settled, send);
+    insist(row.generation, "community_pin_generation_unknown", 409);
+    let settled = row.state === "confirmed";
+    if (!shared && !settled) {
+      // Counted from here, as for videos. The file's own record can be made
+      // long before the file is sent.
+      const now = (input.now ?? Date.now)();
+      await db.prepare("INSERT INTO video_pin_removals_unconfirmed VALUES(?,?) ON CONFLICT DO NOTHING").bind(id, now).run();
+      const since = await db.prepare("SELECT since FROM video_pin_removals_unconfirmed WHERE operation_id=?").bind(id).first<number>("since");
+      settled = since !== null && since < now - LATE_ADD_MS;
     }
+    await removeRoot(db, input, row.generation, id, uri.slice(7), settled, send, shared);
   }
   await db.prepare("UPDATE video_pin_removals SET completed=1 WHERE operation_id=?").bind(id).run();
   return removalReply(db, id);
