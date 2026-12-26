@@ -1056,6 +1056,10 @@ test(
       song: clipSong,
     });
     t.after(f.close);
+    // web2FirstSongFixture turns on 1 s interval mining when `song` is set;
+    // this test advances blocks explicitly via mineOneBlock and checks exact
+    // safe-block and RPC budgets, so return Anvil to on-demand automining.
+    await f.chain.rpc("evm_setAutomine", [true]);
     const { env, db } = f.application;
     const owner = await f.login();
     const { submissionId } = await f.publish(owner);
