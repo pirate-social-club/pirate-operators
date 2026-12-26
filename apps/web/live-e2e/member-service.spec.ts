@@ -42,8 +42,27 @@ async function unavailable(tab: Page, heading: string) {
 
 const opening = ["/.well-known/pirate-client.json", "/api/public/community", "/api/capabilities/opening", "/api/media/feed"];
 
+test.use({ trace: "retain-on-failure" });
+
 for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "early"], [alternate, "entry"]] as const) {
   test(`built member page, ${service === site ? "default" : "separate"} service, ${first} first`, async ({ page }) => {
+    const started = performance.now();
+    const mark = (step: string) => {
+      if (service !== site) console.log(`[profile ${first} +${Math.round(performance.now() - started)}ms] ${step}`);
+    };
+    if (service !== site) {
+      // Observe the actual target without changing focus, cancelling the event or retrying the click.
+      page.on("console", (message) => {
+        if (message.text().startsWith("profile auxclick ")) mark(message.text());
+      });
+      await page.addInitScript((expected) => {
+        document.addEventListener("auxclick", (event) => {
+          const target = event.target instanceof Element ? event.target.closest("a") : null;
+          const matches = target?.getAttribute("href") === expected;
+          console.debug(`profile auxclick button=${event.button} trusted=${event.isTrusted} expectedLink=${matches}`);
+        }, { capture: true, passive: true });
+      }, "/#profile-" + catalogAuthorId);
+    }
     const html = await readFile("dist/live/index.html", "utf8");
     const requests: string[] = [], assets: string[] = [], ranges: string[] = [];
     const context = page.context();
@@ -181,8 +200,10 @@ for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "e
       held = latch();
       waiting = latch();
       configRead = latch();
+      if (link) mark("begin middle click");
       const tab = link ? await Promise.all([
-        context.waitForEvent("page"), link.click({ button: "middle" }),
+        context.waitForEvent("page").then((opened) => { mark("page created"); return opened; }),
+        link.click({ button: "middle" }).then(() => mark("middle click completed")),
       ]).then(([opened]) => opened) : await context.newPage();
       try {
         if (!link) await tab.goto(site + path, { waitUntil: "commit" });
@@ -192,6 +213,7 @@ for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "e
         else await expect(tab).toHaveTitle("Member fixture");
       } finally {
         held.resolve();
+        if (link) mark("released held script");
       }
       await tab.waitForLoadState("load");
       await expect(tab).toHaveURL(site + path);
@@ -206,6 +228,7 @@ for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "e
       await tab.close();
     }
 
+    mark("open Home");
     await page.goto(site, { waitUntil: "commit" });
     try {
       await waiting.promise;
@@ -248,11 +271,13 @@ for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "e
     if (service !== site) await expect(video).toHaveAttribute("crossorigin", "anonymous");
     await expect.poll(() => ranges).toContain(playback);
     if (service !== site) {
+      mark("video range requested");
       await authorButton.click();
       await expect(page).toHaveURL(site + "/#profile-" + videoAuthor.authorId);
       await unavailable(page, profileUnavailable);
       await page.goBack();
       await expect(authorButton).toBeVisible();
+      mark("returned from video profile");
     }
     await page.evaluate((id) => { location.hash = "song-" + id; }, catalogPostId);
     try {
@@ -298,7 +323,9 @@ for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "e
       const receipt = await download;
       expect(receipt.suggestedFilename()).toMatch(/\.json$/);
       expect(await receipt.failure()).toBeNull();
+      mark("receipt completed");
       await expect(page.getByRole("menu")).toHaveCount(0);
+      mark("menu closed");
       expect(requests).toContain(detail + "/proof");
     }
     expect(page.context().pages().map((tab) => tab.url())).toEqual([site + "/#song-" + catalogPostId]);
