@@ -15,10 +15,13 @@ import { copyWriter, readPublicKey } from "../deploy/linux/community-copy-format
 import { clearCopyWork, writeCommunityCopy } from "../deploy/linux/community-copy.ts";
 import { LAST_COMPLETE_COPY, readBackupCopy } from "../deploy/linux/community-copy-status.ts";
 import { damagedTogether, type CopiedSite } from "../deploy/linux/community-copy-checks.ts";
+import { copiedNames, returnedRedirect } from "../deploy/linux/community-return-names.ts";
+import { placeHostReturn } from "../deploy/linux/web2-host-return.ts";
+import { requireCanonicalTrust } from "../deploy/linux/shared-ingress.ts";
 import { policyFiles } from "../deploy/linux/community-copy-files.ts";
 import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
 import { renderFullNativeConfig } from "../deploy/linux/full-native-config.ts";
-import { copyPlan, copyRelease, manifest, changes } from "./fixtures/community-copy-plan.ts";
+import { copyPlan, copyRelease, manifest, copyChecks, recordSchema } from "./fixtures/community-copy-plan.ts";
 import { canonicalDigest, signRecord } from "../deploy/linux/installed-records.ts";
 import { hostEnsName } from "../deploy/linux/web2-host-ens-name.ts";
 import { prepareHostEns } from "../deploy/linux/web2-host-ens-setup.ts";
@@ -149,14 +152,16 @@ const INSTALLATION = await (async () => {
   const sql = [
     "CREATE TABLE native_application_original(singleton INTEGER PRIMARY KEY,original_digest TEXT NOT NULL,original_json TEXT NOT NULL)",
     "CREATE TABLE application_identity(id INTEGER PRIMARY KEY)",
-    "CREATE TABLE native_business_bindings(kind TEXT)",
+    // Keep the digest check independent of foreign keys so either failure can be detected alone.
+    "CREATE TABLE native_business_bindings(kind TEXT NOT NULL,record_id TEXT PRIMARY KEY,original_digest TEXT NOT NULL)",
+    `INSERT INTO native_business_bindings VALUES('media','first',${sqlString(originalDigest)})`,
     "CREATE TABLE _pirate_linux_migrations(ordinal INTEGER,name TEXT,sha256 TEXT)",
-    "CREATE TABLE _pirate_web2_schema(singleton INTEGER PRIMARY KEY,manifest_sha256 TEXT NOT NULL)",
+    "CREATE TABLE _pirate_web2_schema(singleton INTEGER PRIMARY KEY,manifest_sha256 TEXT NOT NULL,schema_json TEXT NOT NULL)",
     "CREATE TRIGGER native_original_no_update BEFORE UPDATE ON native_application_original BEGIN SELECT RAISE(ABORT,'native_original_immutable'); END",
     "CREATE TRIGGER native_business_no_update BEFORE UPDATE ON native_business_bindings BEGIN SELECT RAISE(ABORT,'native_business_binding_immutable'); END",
     `INSERT INTO native_application_original VALUES(1,${sqlString(originalDigest)},${sqlString(originalJson)})`,
     ...copyPlan.migrations.map(({ name, sha256 }, i) => `INSERT INTO _pirate_linux_migrations VALUES(${i + 1},'${name}','${sha256}')`),
-    `INSERT INTO _pirate_web2_schema VALUES(1,'${manifest}')`,
+    `INSERT INTO _pirate_web2_schema VALUES(1,'${manifest}','[]')`, recordSchema,
   ];
   return { originalDigest, originalJson, upgradeDigest, upgradeJson, releaseSha256, sql };
 })();
@@ -191,7 +196,8 @@ const site = (state: string) => new Miniflare({
           env.DB.prepare("INSERT INTO debits(credit) SELECT id FROM credits WHERE id NOT IN (SELECT credit FROM debits)")]);
         await env.DB.batch(["CREATE TABLE community_sessions(session_hash TEXT PRIMARY KEY, csrf_token TEXT)",
           "CREATE TABLE login_challenges(challenge_id TEXT PRIMARY KEY, message TEXT)",
-          "INSERT INTO community_sessions VALUES('one','${MARKER}')", "INSERT INTO login_challenges VALUES('one','${MARKER}')"].map(sql => env.DB.prepare(sql)));
+          "INSERT INTO community_sessions VALUES('one','${MARKER}')", "INSERT INTO login_challenges VALUES('one','${MARKER}')",
+          ${JSON.stringify(recordSchema)}].map(sql => env.DB.prepare(sql)));
         if (url.searchParams.has("empty")) return new Response("done");
         const upload = await env.MEDIA.createMultipartUpload("large"), part = new Uint8Array(5 * 1024 ** 2).fill(7);
         await upload.complete([await upload.uploadPart(1, part), await upload.uploadPart(2, new Uint8Array(1000).fill(8))]);
@@ -389,6 +395,107 @@ async function copyAndOpen(folder: string, readSpace: () => Promise<{ device: nu
   return { opened, done };
 }
 const roomy = async () => ({ device: 1, free: 2 ** 50 });
+
+// An unused pair must not replace the signed primary. Moving the copy must keep
+// the name and pins, even though setup cannot install a primary yet.
+async function primarySite(t: TestContext) {
+  const folder = await realpath(await mkdtemp(join(tmpdir(), "community-copy-")));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const name = "site.hns-test", origin = "https://" + name, issuer = siteIssuer();
+  const { trust } = JSON.parse(issuer["keys/issuer/issuer-public.json"]);
+  const backend = "state/service/service-secrets/backend.json";
+  const sign = (body: object) => JSON.stringify({ bindingPolicy: signRecord(body, trust, issuer["keys/issuer/issuer-ed25519.pkcs8.der"]) });
+  await put(folder, { ...KEPT, ...issuer, "state/data/db/.keep": "", "plan.json": JSON.stringify(copyPlan),
+    "setup/public/identities.json": JSON.stringify({ ...JSON.parse(IDENTITIES), hostname: name }) });
+  const db = new DatabaseSync(join(folder, "state/data/db/one.sqlite"));
+  db.exec(INSTALLATION.sql.join(";\n"));
+  db.close();
+  const page = "redirects/" + name;
+  for (const path of ["redirect", page]) await mkdir(join(folder, "keys", path), { recursive: true, mode: 0o700 });
+  const unused = await createRedirectLeaf(join(folder, "keys/redirect"), name);
+  const leaf = await createRedirectLeaf(join(folder, "keys", page), name);
+  const entrance = { ...leaf, allowedSpkiSha256: [...unused.allowedSpkiSha256, ...leaf.allowedSpkiSha256] };
+  const ingress = {
+    schema: "pirate.linux-public-ingress/1", origin, upstreamServerName: name, upstream: "https://127.0.0.1:43443",
+    upstreamCaFile: "/config/root", upstreamCaSha256: "0".repeat(64), executable: "/tools/caddy", executableSha256: "1".repeat(64),
+    configurationFile: "/config/Caddyfile", dataDirectory: "/state/caddy", httpPort: 80, httpsPort: 443,
+    tls: { kind: "hns-primary", entrance },
+  };
+  const policy = { installationId: SITE, origin, graph: {}, ingress } as unknown as Web2RuntimeBindingPolicy;
+  await put(folder, { [backend]: sign(policy) });
+  const copy = async () => copyAndOpen(folder, roomy, policyFiles(policy), await mkdtemp(join(folder, "try-")));
+  return { folder, policy, name, entrance, unused, page, copy, backend, sign };
+}
+
+test("primary Handshake copy refuses an unavailable or substituted identity", async t => {
+  const { copy, folder, entrance, unused } = await primarySite(t);
+  await writeFile(entrance.tlsCertFile, await readFile(unused.tlsCertFile));
+  await writeFile(entrance.tlsKeyFile, await readFile(unused.tlsKeyFile));
+  await assert.rejects(copy(), /hns_primary_identity_unavailable/);
+  await rm(entrance.tlsKeyFile);
+  await assert.rejects(copy(), /hns_primary_identity_unavailable/);
+  assert.equal(existsSync(join(folder, "state", LAST_COMPLETE_COPY)), false);
+});
+
+test("primary Handshake return preserves only the checked identity at a new address before placement", async t => {
+  const { copy, folder, policy, name, entrance, page, backend, sign, unused } = await primarySite(t);
+  const { opened, done } = await copy();
+  assert.deepEqual(done.notComplete, []);
+  const copySha256 = "a".repeat(64), target = join(folder, "new"), serverIpv4 = "203.0.113.10";
+  await put(opened, { "copy-sha256": copySha256 });
+  const place = (hostname = name, hnsHostname?: string) => placeHostReturn({
+    opened, copySha256, hostname, hnsHostname, serverIpv4, oldServer: JSON.parse(PROVISION).dns.serverIpv4,
+    state: join(target, "state"), keys: join(target, "keys"), setup: join(target, "setup"), migrationPlan: join(folder, "plan.json"),
+  }, { addresses: async () => assert.fail("no lookup before refusal") });
+  const { tlsCertSha256, allowedSpkiSha256 } = entrance;
+  const names = await copiedNames(opened);
+  assert.deepEqual(names.hns, { name, folder: page, primary: { tlsCertSha256, allowedSpkiSha256 } });
+  assert.deepEqual(await place(), { primary: { name, tlsCertSha256, allowedSpkiSha256, records: [
+    name + ". A " + serverIpv4, ...allowedSpkiSha256.map(pin => "_443._tcp." + name + ". TLSA 3 1 1 " + pin),
+  ] } });
+  assert.throws(() => requireCanonicalTrust(policy.ingress), /hns_primary_trust_unavailable/);
+  await assert.rejects(returnedRedirect(join(target, "keys"), names.hns!, serverIpv4), /hns_primary_not_redirect/);
+  await assert.rejects(place(HOSTNAME), /community_return_other_hostname/);
+  await assert.rejects(place(name, name), /hns_primary_not_redirect/);
+  await assert.rejects(place(name, "other.hns-test"), /hns_primary_not_redirect/);
+  for (const change of [{ origin: "https://" + HOSTNAME }, { ingress: { ...policy.ingress, hnsRedirect: unused } }]) {
+    const conflicting = { ...policy, ...change };
+    await put(opened, { [backend]: sign(conflicting) });
+    await assert.rejects(place(), /hns_primary_selection_invalid/);
+    assert.throws(() => policyFiles(conflicting), /hns_primary_selection_invalid/);
+  }
+  await put(opened, { [backend]: sign(policy) });
+  const pair = join(opened, "keys", page);
+  await writeFile(join(pair, "leaf.key"), await readFile(unused.tlsKeyFile));
+  await assert.rejects(place(), /hns_primary_identity_unavailable/);
+  await writeFile(join(pair, "leaf.pem"), await readFile(unused.tlsCertFile));
+  await assert.rejects(place(), /hns_primary_identity_unavailable/);
+  await rm(join(pair, "leaf.key"));
+  await assert.rejects(place(), /hns_primary_identity_unavailable/);
+  assert.equal(existsSync(target), false);
+  assert.equal(existsSync(join(pair, "leaf.key")), false);
+});
+
+test("primary Handshake controls keep plain and recoverable redirect copies distinct", async t => {
+  const { folder, backend, sign, entrance, name, page } = await primarySite(t);
+  const read = async (ingress: object) => {
+    const body = { installationId: SITE, origin: "https://" + HOSTNAME, graph: {}, ingress };
+    await put(folder, { [backend]: sign(body) });
+    const policy = policyFiles(body as Web2RuntimeBindingPolicy);
+    const { opened, done } = await copyAndOpen(folder, roomy, policy, await mkdtemp(join(folder, "try-")));
+    return { hns: (await copiedNames(opened)).hns, missing: done.notComplete };
+  };
+  assert.deepEqual(await read({}), { hns: null, missing: [] });
+  const redirect = { hnsRedirect: { ...entrance, allowedSpkiSha256: entrance.allowedSpkiSha256.slice(1) } };
+  assert.deepEqual(await read(redirect), { hns: { name, folder: page }, missing: [] });
+  await rm(entrance.tlsKeyFile);
+  const { hns, missing } = await read(redirect);
+  assert.deepEqual(hns, { name, folder: null });
+  assert.equal(missing[0]?.object, "keys/" + page + "/leaf.key");
+  const recovered = await returnedRedirect(join(folder, "keys"), hns!, "203.0.113.10");
+  assert.equal(recovered.newKey, true);
+  assert.notDeepEqual(recovered.redirect.tls.allowedSpkiSha256, redirect.hnsRedirect.allowedSpkiSha256);
+});
 
 /** One row is missing from its index. Only the full check of SQLite sees that. */
 async function damagedDatabase(file: string) {
@@ -640,7 +747,7 @@ test("no copy without the community's own database, a key that setup made or a r
     CREATE TABLE media_stems(object_key TEXT,state TEXT);
     CREATE TABLE community_media(state TEXT,purpose TEXT,expires_at INTEGER,ready_at INTEGER,body TEXT);
     CREATE TABLE live_broadcasts(community_id TEXT,broadcast_id TEXT,admission_state TEXT,broadcast_json TEXT);
-    CREATE TABLE live_swarm_publication_events(community_id TEXT,broadcast_id TEXT,sequence INTEGER,path TEXT)`);
+    CREATE TABLE live_swarm_publication_events(community_id TEXT,broadcast_id TEXT,sequence INTEGER,path TEXT); ${recordSchema}`);
   const video = (state: string, ready: number, body: object, purpose = "public-feed", expires = 9e15) =>
     `INSERT INTO community_media VALUES('${state}','${purpose}',${expires},${ready},'${JSON.stringify(body)}');`;
   const live = (id: string, state: string, body: object) => `INSERT INTO live_broadcasts VALUES('c','${id}','${state}','${JSON.stringify(body)}');
@@ -705,7 +812,7 @@ async function smallSite(t: TestContext) {
 // program already fails the one above at another place.
 test("an index that the site has made anew and filled does not hide the songs that are gone", async t => {
   const { folder, database, notComplete } = await smallSite(t);
-  await database("state/data/db/one.sqlite", "CREATE TABLE media_submissions(object_key TEXT,upload_state TEXT); INSERT INTO media_submissions VALUES('song/a','sealed')");
+  await database("state/data/db/one.sqlite", `CREATE TABLE media_submissions(object_key TEXT,upload_state TEXT); INSERT INTO media_submissions VALUES('song/a','sealed'); ${recordSchema}`);
   await database("state/data/objects/miniflare-R2BucketObject/index.sqlite",
     "CREATE TABLE _mf_objects(blob_id TEXT,key TEXT,size INTEGER,etag TEXT); INSERT INTO _mf_objects(blob_id,key,size) VALUES('0b','public-checked-state/v1/c.json',2)");
   await put(folder, { "state/data/objects/media/blobs/0b": "{}" });
@@ -957,7 +1064,7 @@ test("a paid Live that has not begun needs its setup in the copy", async t => {
     admission_state,broadcast_json,created_at_ms,updated_at_ms) VALUES('c','${id}','${id}','a','${id}','${id}','${state}','{}',1,1);`;
   await database(one, ["CREATE TABLE setup_schema(version INTEGER);", ...await Promise.all(["0011_manual_rewards.sql", "0029_live.sql",
     "0031_live_paid_orders.sql"].map(migration)), "PRAGMA foreign_keys=OFF;", order("waiting", true), order("failed", true), order("done", true),
-    order("unpaid", false), broadcast("failed", "unpublished"), broadcast("done", "ended")].join("\n"));
+    order("unpaid", false), broadcast("failed", "unpublished"), broadcast("done", "ended"), recordSchema].join("\n"));
   const index = "state/data/objects/miniflare-R2BucketObject/index.sqlite", keys = ["failed", "waiting"].map(id => `live/c/setup/${id}.json`);
   await database(index, "CREATE TABLE _mf_objects(blob_id TEXT,key TEXT,size INTEGER,etag TEXT)");
   assert.deepEqual((await notComplete()).map(row => row.object).sort(), keys);
@@ -984,7 +1091,7 @@ test("a copy names a missing song cover or profile picture, and ignores replaced
 
   await database(one, [
     "DROP TABLE application_identity;",
-    ...await Promise.all(["0001_setup.sql", "0002_first_song.sql", "0008_karaoke.sql", "0019_community_profiles.sql"].map(migration)),
+    ...await Promise.all(["0001_setup.sql", "0002_first_song.sql", "0008_karaoke.sql", "0019_community_profiles.sql"].map(migration)), recordSchema + ";",
     `INSERT INTO application_identity(id,community_id,community_origin) VALUES(1,'${communityId}','${origin}');`,
     `INSERT INTO community_accounts(account_id,author_id,created_at) VALUES('acct-owner','${ownerAuthor}',1),('acct-member','${memberAuthor}',1);`,
     `INSERT INTO credential_bindings(binding_id,account_id,namespace,network,subject,created_at) VALUES('bind-owner','acct-owner','moss',6343,'${ownerWallet}',1),('bind-member','acct-member','moss',6343,'${memberWallet}',1);`,
@@ -1157,7 +1264,7 @@ test("a copy names a missing song cover or profile picture, and ignores replaced
   const onlyProfile = await smallSite(t);
   await onlyProfile.database(one, [
     "DROP TABLE application_identity;",
-    ...await Promise.all(["0001_setup.sql", "0002_first_song.sql", "0019_community_profiles.sql"].map(migration)),
+    ...await Promise.all(["0001_setup.sql", "0002_first_song.sql", "0019_community_profiles.sql"].map(migration)), recordSchema + ";",
     `INSERT INTO community_accounts(account_id,author_id,created_at) VALUES('acct-owner','${ownerAuthor}',1);`,
     `INSERT INTO community_profiles(community_id,account_id,revision,avatar_ref,cover_ref) VALUES('${communityId}','acct-owner',1,'${second.profile.avatarRef}',NULL);`,
   ].join("\n"));
@@ -1418,8 +1525,8 @@ test("a writer without a release plan keeps the database but records no success"
 
 // Both the person pulling a copy and the daily command must keep the incomplete file,
 // name the database on opening it, and leave the last complete copy alone.
-for (const scheduled of [false, true])
-test(`${scheduled ? "scheduled" : "manual"} copies require the installed migration ledger and manifest`, { timeout: 120_000 }, async t => {
+for (const scheduled of [false, true]) for (const [check, changes] of copyChecks)
+test(`${scheduled ? "scheduled" : "manual"} copies ${check}`, { timeout: 120_000 }, async t => {
   const { folder } = await smallSite(t);
   const one = "state/data/db/one.sqlite", path = join(folder, one), original = await readFile(path);
   const marker = join(folder, "state", LAST_COMPLETE_COPY);
@@ -1435,9 +1542,12 @@ exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${f
     await writeFile(path, original);
     const db = new DatabaseSync(path);
     try {
-      db.exec("CREATE TABLE recovery(value TEXT); INSERT INTO recovery VALUES('kept')");
+      db.exec(`CREATE TABLE recovery(value TEXT,binding TEXT REFERENCES native_business_bindings(record_id));
+        CREATE INDEX recovery_value ON recovery(value);
+        INSERT INTO recovery VALUES('kept','first'); ${recordSchema}`);
       if (change) db.exec(change);
     } finally { db.close(); }
+    const before = await readFile(path);
     const prior = change ? await readFile(marker) : undefined;
     const place = await mkdtemp(join(folder, "copies-"));
     let result: Record<string, unknown>;
@@ -1458,8 +1568,16 @@ exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${f
     const report = await openCopy({ copy: result.copy, privateKeyFile: privateKey, folder: opened });
     assert.deepEqual(report.notComplete, result.notComplete, label);
     const retained = new DatabaseSync(join(opened, one), { readOnly: true });
-    try { assert.equal(retained.prepare("SELECT value FROM recovery").get()?.value, "kept", label); }
-    finally { retained.close(); }
+    try {
+      assert.equal(retained.prepare("SELECT value FROM recovery").get()?.value, "kept", label);
+      assert.deepEqual(await readFile(path), before, label);
+      const source = new DatabaseSync(path, { readOnly: true });
+      try {
+        for (const query of ["SELECT sql FROM sqlite_schema WHERE name='recovery_value'",
+          "SELECT * FROM native_business_bindings ORDER BY record_id", "SELECT * FROM recovery", "PRAGMA foreign_key_check"])
+          assert.deepEqual(retained.prepare(query).all(), source.prepare(query).all(), label);
+      } finally { source.close(); }
+    } finally { retained.close(); }
     if (change) {
       assert.deepEqual(await readFile(marker), prior, label);
       assert(existsSync(good), label);
@@ -1504,6 +1622,7 @@ test("a copy without the record of the installation is not called complete and n
     const { folder, notComplete } = await smallSite(t);
     const db = new DatabaseSync(join(folder, one));
     change(db);
+    db.exec(recordSchema); // Isolate each missing installation fact from schema drift.
     db.close();
     assert.deepEqual(await notComplete(), [{ object: one, reason }], label);
     assert.equal(existsSync(join(folder, "state", LAST_COMPLETE_COPY)), false, label);
@@ -1515,6 +1634,7 @@ test("a copy without the record of the installation is not called complete and n
   db.exec("CREATE TABLE _pirate_web2_active_release(singleton INTEGER PRIMARY KEY,original_digest TEXT,generation INTEGER,upgrade_digest TEXT,release_sha256 TEXT,upgrade_json TEXT)");
   db.prepare("INSERT INTO _pirate_web2_active_release VALUES(1,?,2,?,?,?)")
     .run(INSTALLATION.originalDigest, INSTALLATION.upgradeDigest, INSTALLATION.releaseSha256, INSTALLATION.upgradeJson);
+  db.exec(recordSchema);
   db.close();
   assert.deepEqual(await notComplete(), []);
   const status = await readBackupCopy(join(folder, "state"));

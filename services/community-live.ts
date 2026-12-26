@@ -1280,7 +1280,8 @@ export async function communityLiveApi(
     insist(stored && stored.postId === postId, "live_broadcast_not_found", 404);
     if (!publicLive[2]) return reply({ broadcast: publicBroadcast(stored, env.PUBLIC_REPORT_URL, nowMs) });
     const path = publicLive[2]!;
-    const refusal = publicFileRefusal(stored, path, nowMs);
+    const privateRead = "LIVE_PRIVATE_WRITER" in env;
+    const refusal = publicFileRefusal(stored, path, privateRead ? now() : nowMs);
     if (refusal) throw refusal;
     const headers = publicFileHeaders(path);
     const playbackTransport = broadcastTransport(stored, configuredTransport);
@@ -1289,6 +1290,14 @@ export async function communityLiveApi(
         ? await playbackTransport.readPlaylist(stored)
         : await playbackTransport.readMedia(stored, path);
       insist(bytes, "live_media_not_found", 404);
+      if (privateRead) {
+        // Independent reads skip the shared playlist's final visibility check.
+        const current = (await visibleBroadcastAuthority(env.DB, context.communityId, "post_id", postId))?.broadcast;
+        insist(current && current.id === stored.id && current.communityId === context.communityId &&
+          current.postId === postId && current.mediaTransport === "swarm", "live_broadcast_not_found", 404);
+        const refused = publicFileRefusal(current, path, now());
+        if (refused) throw refused;
+      }
       const bodyBytes = new Uint8Array(bytes.byteLength);
       bodyBytes.set(bytes);
       return new Response(request.method === "HEAD" ? null : bodyBytes, { headers });

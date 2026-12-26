@@ -21,6 +21,7 @@ import {
   directoryV3Abi, directoryV3Build, parseWeb2ProfileDocument,
   type Web2DirectoryProfile,
 } from "../packages/community/web2-directory.ts";
+import { createHnsAttachmentRecheck, type HnsObservationSource } from "./directory-hns-observation.ts";
 
 export { buildDirectoryRecheckConfig } from "../packages/community/directory-verification-recheck.ts";
 export const DIRECTORY_RECHECK_CONFIG_SCHEMA = "pirate.directory-recheck-config/1";
@@ -257,6 +258,7 @@ export interface DirectoryRecheckRunnerOptions {
   readonly writers: Readonly<{ web2?: Web2VerifierWritePort; hns?: HnsVerifierWritePort }>;
   readonly stateStore?: RecheckStateStore;
   readonly observeHns?: (context: HnsProbeContext) => Promise<HnsControlProbeResult>;
+  readonly hnsObservationSource?: HnsObservationSource;
   readonly fetchImpl?: typeof fetch;
   readonly onTick?: (report: RecheckTickReport) => void;
   readonly onError?: (error: unknown) => void;
@@ -276,13 +278,19 @@ export class DirectoryVerificationRecheckRunner {
 
   async runOnce(input: { force?: boolean } = {}): Promise<RecheckTickReport> {
     await verifyConfiguredVerifierRoles(this.options.client, this.options.config, this.options.writers);
+    const { client, config, observeHns, hnsObservationSource } = this.options;
+    insist(!(observeHns && hnsObservationSource), "conflicting_hns_observers");
+    const recheckAttachment = hnsObservationSource && config.verifiers.hnsSignerAddress
+      ? createHnsAttachmentRecheck(client, config.verifiers.hnsSignerAddress, hnsObservationSource)
+      : undefined;
     const targets: CommunityRecheckTarget[] = this.options.config.communities.map((item) => ({
       profile: item.profile,
       ...(item.web2 ? { web2: item.web2 } : {}),
       ...(item.hns ? {
         hns: {
           ...item.hns,
-          observeHns: this.options.observeHns ??
+          recheckAttachment,
+          observeHns: observeHns ??
             (async () => ({ kind: "unavailable" as const, reason: "hns_observer_unconfigured" })),
         },
       } : {}),

@@ -4,7 +4,8 @@
 // Private writer selection and recovery filtering adapted from v26.
 import { invalidPaidWriter, readPaidLiveBatch } from "./community-live-writer.ts";
 import { captureExpired, segmentTiming, LIVE_GRACE_MS, LIVE_SILENCE_MS, type HostCapture } from "./community-live-health.ts";
-import { Bee, FeedIndex, PrivateKey, Topic, type FeedWriter } from "@ethersphere/bee-js";
+import { bindPrivateWriter, privateBee, type PrivateLiveWriter, type BoundPrivateWriter } from "./live-private-writer.ts";
+import { Bee, FeedIndex, PrivateKey, Topic, type FeedWriter, type Reference } from "@ethersphere/bee-js";
 import { CommunityError } from "../packages/community/common.ts";
 import { LIVE_BROADCAST_VERSION, type LiveBroadcastView, type LivePublicationView } from "../packages/community/live.ts";
 import type { LiveMediaTransport, LivePublicationJournalEvent, LiveTransportUpload } from "./community-live-transport.ts";
@@ -18,6 +19,7 @@ export interface SwarmLiveConfig {
 }
 type PaidPublicationConfig = Omit<SwarmLiveConfig, "postageBatchId"> & {
   readonly paidOwner: string;
+  readonly privateWriter?: BoundPrivateWriter;
   readonly hostWallet: string;
 };
 type PublicationConfig = SwarmLiveConfig | PaidPublicationConfig;
@@ -52,7 +54,10 @@ interface EventRow {
   confirmedAtMs?: number;
   error?: string;
 }
-type LiveFeedWriter = Pick<FeedWriter, "downloadPayload" | "uploadPayload">;
+interface LiveFeedWriter {
+  downloadPayload(options?: { index: FeedIndex }): ReturnType<FeedWriter["downloadPayload"]>;
+  uploadPayload(batch: string, payload: string, options: { index: FeedIndex }): Promise<{ reference: Reference }>;
+}
 interface Runtime {
   prepaidChecked?: boolean;
   active: Map<number, Promise<void>>;
@@ -340,6 +345,7 @@ export interface SwarmConfigEnvironment {
   LIVE_SWARM_NODE_AUTH_TOKEN?: string;
 }
 export interface LiveConfigEnvironment extends SwarmConfigEnvironment {
+  LIVE_PRIVATE_WRITER?: PrivateLiveWriter;
   LIVE_HOST_WALLET?: string;
   LIVE_PAID_OWNER?: string;
   LIVE_PAID_RPC_A?: string;
@@ -347,7 +353,7 @@ export interface LiveConfigEnvironment extends SwarmConfigEnvironment {
 }
 // Even one partial payment setting disallows the fixed-batch path.
 export function paidLiveSelected(env: LiveConfigEnvironment): boolean {
-  return "LIVE_PAID_OWNER" in env || "LIVE_PAID_RPC_A" in env || "LIVE_PAID_RPC_B" in env;
+  return "LIVE_PRIVATE_WRITER" in env || "LIVE_PAID_OWNER" in env || "LIVE_PAID_RPC_A" in env || "LIVE_PAID_RPC_B" in env;
 }
 export type LiveConfigKey =
   | "LIVE_HOST_WALLET"
@@ -526,9 +532,17 @@ export function publicationConfiguration(env: LiveConfigEnvironment): Publicatio
   if (state.status !== "incomplete" || state.invalid.length || state.missing.length !== 1 ||
       state.missing[0] !== "LIVE_SWARM_POSTAGE_BATCH_ID") return null;
   const token = env.LIVE_SWARM_NODE_AUTH_TOKEN?.trim();
-  return { paidOwner, hostWallet, nodeUrl: env.LIVE_SWARM_NODE_URL!.trim(),
+  const config = { paidOwner, hostWallet, nodeUrl: env.LIVE_SWARM_NODE_URL!.trim(),
     gatewayUrl: env.LIVE_SWARM_GATEWAY_URL!.trim(), feedPrivateKey: env.LIVE_SWARM_FEED_PRIVATE_KEY!.trim(),
     ...(token ? { nodeAuthToken: token } : {}) };
+  if (!("LIVE_PRIVATE_WRITER" in env)) return config;
+  try {
+    const feedOwner = parseFeedPrivateKey(config.feedPrivateKey)!.publicKey().address().toHex();
+    const privateWriter = bindPrivateWriter(env.LIVE_PRIVATE_WRITER, { paidOwner, hostWallet, nodeUrl: config.nodeUrl, feedOwner });
+    return { ...config, privateWriter };
+  } catch {
+    return null;
+  }
 }
 
 // A paid writer has no fixed batch. Match its private construction snapshot
@@ -544,7 +558,8 @@ export function livePaidWriterMatches(
       owner !== env.LIVE_PAID_OWNER || active.config.paidOwner !== owner) return false;
   const selected = publicationConfiguration(env);
   if (!selected || !("paidOwner" in selected)) return false;
-  const { hostWallet, nodeUrl, gatewayUrl, feedPrivateKey, nodeAuthToken } = active.config;
+  const { hostWallet, nodeUrl, gatewayUrl, feedPrivateKey, nodeAuthToken, privateWriter } = active.config;
+  if (privateWriter?.binding !== selected.privateWriter?.binding || (privateWriter && !privateWriter.current())) return false;
   return hostWallet === selected.hostWallet && nodeUrl === selected.nodeUrl &&
     gatewayUrl === selected.gatewayUrl && feedPrivateKey === selected.feedPrivateKey &&
     nodeAuthToken === selected.nodeAuthToken;
@@ -571,6 +586,8 @@ async function readPublication(db: D1Database, broadcast: LiveBroadcastView): Pr
 export async function publicPlaylistVersion(
   env: LiveConfigEnvironment & { DB: D1Database }, broadcast: LiveBroadcastView,
 ): Promise<string | null> {
+  // A shared read cannot carry the identity of a private binding across requests.
+  if ("LIVE_PRIVATE_WRITER" in env) return null;
   const config = publicationConfiguration(env);
   const key = config && parseFeedPrivateKey(config.feedPrivateKey);
   if (!config || !key) return null;
@@ -611,6 +628,21 @@ export function createSwarmLiveTransport(
     ...(nodeAuthHeaders ? { headers: nodeAuthHeaders } : {}),
   });
   const owner = key.publicKey().address().toHex();
+  const route = "privateWriter" in config ? config.privateWriter : undefined;
+  if ("privateWriter" in config && (!route || !route.current() || !("paidOwner" in config) ||
+      route.binding.nodeUrl !== config.nodeUrl || route.binding.feedOwner !== owner ||
+      route.binding.hostWallet !== config.hostWallet || route.binding.paidOwner !== config.paidOwner)) invalidPaidWriter();
+  const local = route && privateBee(bee, key, route, nodeAuthHeaders);
+  function checkSite(broadcast: LiveBroadcastView) {
+    if (route && (route.communityId !== broadcast.communityId || !route.current())) invalidPaidWriter();
+  }
+  function readObject(reference: string, signal: AbortSignal) {
+    const url = `${config.nodeUrl.replace(/\/+$/, "")}/bzz/${reference}/`;
+    const init = { redirect: "manual" as const, signal, ...(nodeAuthHeaders ? { headers: nodeAuthHeaders } : {}) };
+    if (!route) return fetch(url, init);
+    if (!/^[0-9a-f]{64}$/.test(reference)) invalidPaidWriter();
+    return route.fetch(url, init);
+  }
   const runtimes = new Map<string, Runtime>();
   let closed = false;
   const runtimeFor = (broadcast: LiveBroadcastView) => {
@@ -627,6 +659,7 @@ export function createSwarmLiveTransport(
   // A fixed writer can never pick up an admitted paid row, even if passed
   // the public view. Check once per legacy runtime, including cold takeover.
   async function checkPublication(broadcast: LiveBroadcastView) {
+    checkSite(broadcast);
     if (closed) throw new Error(LEASE_LOST);
     if ("paidOwner" in config) {
       await readPaidLiveBatch(db, broadcast, config);
@@ -645,6 +678,7 @@ export function createSwarmLiveTransport(
     }
   }
   async function postageFor(broadcast: LiveBroadcastView) {
+    checkSite(broadcast);
     const batch = "paidOwner" in config
       ? await readPaidLiveBatch(db, broadcast, config) : config.postageBatchId;
     if (closed) throw new Error(LEASE_LOST);
@@ -652,6 +686,7 @@ export function createSwarmLiveTransport(
   }
   const publication = (broadcast: LiveBroadcastView) => readPublication(db, broadcast);
   async function ensurePublication(broadcast: LiveBroadcastView, readOnly = false): Promise<PublicationRow> {
+    checkSite(broadcast);
     const now = Date.now(), topic = await topicFor(broadcast), gatewayUrl = config.gatewayUrl.replace(/\/+$/, "");
     if (!readOnly) await db.prepare(
       `INSERT OR IGNORE INTO live_swarm_publications
@@ -859,18 +894,23 @@ export function createSwarmLiveTransport(
   }
   // A request slice already limits its own calls. Everything else, including
   // scheduled recovery, gets a fresh limit for each call.
+  function feedWriter(row: PublicationRow, signal: AbortSignal): LiveFeedWriter {
+    const topic = new Topic(row.feedTopic);
+    return local ? local.feed(topic, signal) : bee.feed.makeWriter(topic, key, { signal });
+  }
   function writerFor(row: PublicationRow, runtime?: Runtime): LiveFeedWriter {
-    const writer = (request?: { signal: AbortSignal }) => bee.feed.makeWriter(new Topic(row.feedTopic), key, request);
     const request = runtime && requestIO(runtime);
-    if (request) return writer(request);
+    if (request) return feedWriter(row, request.signal);
     return {
-      downloadPayload: (options) => within(FEED_CALL_MS, async signal => writer({ signal }).downloadPayload(options)),
+      downloadPayload: (options) => within(FEED_CALL_MS, async signal => feedWriter(row, signal).downloadPayload(options)),
       uploadPayload: (batch, payload, options) =>
-        within(FEED_CALL_MS, async signal => writer({ signal }).uploadPayload(batch, payload, options)),
+        within(FEED_CALL_MS, async signal => feedWriter(row, signal).uploadPayload(batch, payload, options)),
     };
   }
   function uploadFile(limitMs: number, batch: string, bytes: Uint8Array, name: string, contentType: string, runtime?: Runtime) {
-    const upload = (request: { signal: AbortSignal }) => bee.file.upload(batch, bytes, name, { contentType }, request);
+    const upload = (request: { signal: AbortSignal }) => local
+      ? local.uploadFile(batch, bytes, name, contentType, request.signal)
+      : bee.file.upload(batch, bytes, name, { contentType }, request);
     const request = runtime && requestIO(runtime);
     return request ? upload(request) : within(limitMs, async signal => upload({ signal }));
   }
@@ -986,7 +1026,7 @@ export function createSwarmLiveTransport(
       // missing chunk. Scheduled recovery has no request limit and can wait.
       const timeout = AbortSignal.timeout(runtime.slice ? VIEWER_READ_TIMEOUT_MS : 15_000);
       const signal = runtime.slice ? AbortSignal.any([runtime.slice.signal, timeout]) : timeout;
-      const writer = bee.feed.makeWriter(new Topic(state.feedTopic), key, { signal });
+      const writer = feedWriter(state, signal);
       const result = await payloadState(writer, feedIndex, payloadSha256);
       if (result === "conflict") return;
       if (result === "match") return confirm();
@@ -1518,6 +1558,7 @@ export function createSwarmLiveTransport(
     return runtime.pumpPromise;
   }
   function feedReader(state: PublicationRow, signal: AbortSignal) {
+    if (local) return local.feed(new Topic(state.feedTopic), signal);
     return bee.feed.makeReader(new Topic(state.feedTopic), key.publicKey().address(), { signal });
   }
   /** The playlist in a feed payload, or in the file it names. The signed feed authenticates the
@@ -1528,11 +1569,7 @@ export function createSwarmLiveTransport(
     const decoded = JSON.parse(text);
     if (decoded?.schema !== PLAYLIST_REFERENCE_SCHEMA || typeof decoded.reference !== "string") return null;
     const reference = validHex(decoded.reference, 64, "invalid_swarm_playlist_reference");
-    const response = await fetch(`${config.nodeUrl.replace(/\/+$/, "")}/bzz/${reference}/`, {
-      redirect: "manual",
-      signal: signal(),
-      ...(nodeAuthHeaders ? { headers: nodeAuthHeaders } : {}),
-    });
+    const response = await readObject(reference, signal());
     if (response.status !== 200 || response.redirected) {
       await response.body?.cancel().catch(() => undefined);
       return null;
@@ -2654,15 +2691,12 @@ export function createSwarmLiveTransport(
       }
     },
     async readMedia(broadcast, path) {
+      checkSite(broadcast);
       const rows = await events(broadcast);
       const row = [...rows].reverse().find((event) => event.kind === "media" && event.path === path && event.reference);
       if (!row?.reference) return null;
       try {
-        const response = await fetch(`${config.nodeUrl.replace(/\/+$/, "")}/bzz/${row.reference}/`, {
-          redirect: "manual",
-          signal: AbortSignal.timeout(VIEWER_READ_TIMEOUT_MS),
-          ...(nodeAuthHeaders ? { headers: nodeAuthHeaders } : {}),
-        });
+        const response = await readObject(row.reference, AbortSignal.timeout(VIEWER_READ_TIMEOUT_MS));
         if (response.status === 200 && !response.redirected) return new Uint8Array(await response.arrayBuffer());
       } catch {
         // A transport or body timeout does not invalidate a published reference.

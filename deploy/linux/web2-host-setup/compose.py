@@ -62,6 +62,9 @@ class ComposeSteps(WriterSteps):
                               "Delete it with the command in deleteCopy. Then send the copy to an empty server and run setup there with the "
                               "release that it came from. Upgrade when the community is back.",
                        deleteCopy=f"sudo rm -rf -- {shlex.quote(str(opened))}")
+        if "primary" in done:
+            raise Stop("hns_primary_trust_unavailable",
+                       next="Setup cannot install a primary Handshake name yet. Nothing was placed. The opened copy was kept.")
         if "otherName" in done:
             raise Stop("return_other_name", old=done["otherName"], chosen=self.c["hnsHostname"],
                        next="The community had another Handshake name than the choices file says. Nothing is in place yet. "

@@ -11,14 +11,15 @@ import { createHash, createPrivateKey, createPublicKey, type Hash, type KeyObjec
 import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
 import type { D1Database } from "@cloudflare/workers-types";
-import { AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
+import { primaryFolder, type policyFiles, AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { damagedTogether, ENS_ADMISSION, READ_ALONE, reads, TOGETHER, type CopiedSite } from "./community-copy-checks.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { recordCompleteCopy } from "./community-copy-status.ts";
 import { sqliteD1 } from "./d1-sqlite.ts";
 import { madeByRelease, type ReturnMigrationPlan } from "./community-return-plan.ts";
 import { returnedJournal } from "./community-return-files.ts";
-import { privateDirectory } from "./backend-state.ts";
+import { hash, privateDirectory } from "./backend-state.ts";
+import { verifiedPrimaryIdentity } from "./shared-ingress.ts";
 import { accountAddress, certificateFits, type HostIdentities } from "./web2-host-keys.ts";
 import { nativeCanonical, nativeDigest } from "../../packages/community/native-business-binding.ts";
 import { web2NativeOriginal, web2NativeUpgrade } from "../../packages/community/web2-native-business-binding.ts";
@@ -213,7 +214,7 @@ function notIndexed(application: string, index: Set<string>, now: number) {
 type InstalledPlan = () => Promise<ReturnMigrationPlan>;
 
 /** What a return reads from the community's database: the signed installation record,
- * the active upgrade record when present, the schema ledgers and both immutability triggers. */
+ * the active upgrade record when present, the release, schema, bindings, triggers and foreign keys. */
 async function installationRecordWhole(application: string, migrationPlan?: InstalledPlan) {
   const db = new DatabaseSync(application, { readOnly: true });
   try {
@@ -238,7 +239,13 @@ async function installationRecordWhole(application: string, migrationPlan?: Inst
     // Check the snapshot a return would receive. An unreadable release still leaves a recovery copy.
     const plan = await migrationPlan?.();
     if (!plan?.migrations.length || !await madeByRelease(sqliteD1(db) as unknown as D1Database, plan)) return false;
-    return ["native_original_no_update", "native_business_no_update"].every(name => has("trigger", name));
+    if (!["native_original_no_update", "native_business_no_update"].every(name => has("trigger", name))) return false;
+    // Compare every object. Unlike the return transaction, this read has no temporary guard to exclude.
+    return db.prepare(`SELECT 1 FROM _pirate_web2_schema WHERE singleton=1 AND schema_json=(
+      SELECT json_group_array(json_array(type,name,tbl_name,sql))
+      FROM (SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name,tbl_name))`).get() !== undefined &&
+      db.prepare("SELECT 1 FROM native_business_bindings WHERE original_digest IS NOT ?").get(original.original_digest) === undefined &&
+      db.prepare("PRAGMA foreign_key_check").get() === undefined;
   } catch { return false; } finally { db.close(); }
 }
 
@@ -295,7 +302,7 @@ export async function writeCommunityCopy(input: {
   /** The installation's folders. community-copy-files.ts names what is taken. */
   state: string; keys: string; setup: string;
   /** Files at paths that only the signed policy names, and the wallet of the drawing key. */
-  policy: { keys: string[]; tokens: string[]; drawing?: { key: string; wallet: string }; handshake?: { name: string; key: string; certificate: string } };
+  policy: ReturnType<typeof policyFiles>;
   /** Without it the files that must fit the site's configuration are only read by themselves. */
   about?: CopiedSite;
   /** Without the installed release's plan a copy can only be incomplete. */
@@ -307,6 +314,14 @@ export async function writeCommunityCopy(input: {
   const { state, keys, setup } = input, work = join(state, copyWork());
   await privateDirectory(state);
   await privateDirectory(keys);
+  const { primary, handshake, drawing } = input.policy;
+  let primaryHost: HostIdentities | undefined;
+  if (primary) {
+    primaryHost = await hostIdentities(setup);
+    primaryFolder(primary, keys);
+    await verifiedPrimaryIdentity(primary);
+    assert(primaryHost.hostname === primary.hnsHostname, "hns_primary_selection_invalid");
+  }
   await clearCopyWork(state);
   await refuseUnfinished(state);
   const tokens = new Set(input.policy.tokens), removed: { path: string; reason: string }[] = [];
@@ -352,13 +367,13 @@ export async function writeCommunityCopy(input: {
   }
   await scan();
   await room();
-  const identities = await hostIdentities(setup), { addresses } = identities;
+  const identities = primaryHost ?? await hostIdentities(setup), { addresses } = identities;
 
   const writer = copyWriter(input.out, input.site, input.publicKey);
   let count = 0;
-  const { handshake, drawing } = input.policy;
   /** Names and paths of keys that are compared with another file, and their bytes as they went into the copy. */
-  const compared = new Set([...TOGETHER, ISSUER_KEY, ISSUER_PUBLIC, REGISTRATION, handshake?.key, handshake?.certificate]), bytes = new Map<string | undefined, Buffer>();
+  const compared = new Set([...TOGETHER, ISSUER_KEY, ISSUER_PUBLIC, REGISTRATION, handshake?.key, handshake?.certificate,
+    primary?.tlsKeyFile, primary?.tlsCertFile]), bytes = new Map<string | undefined, Buffer>();
   let attended = false;
   const unread = new Set<string>();
   const add = (name: string, file: FileHandle, hash?: Hash) => reading(file, async (length, content) => {
@@ -468,6 +483,12 @@ export async function writeCommunityCopy(input: {
       await writer.file(STEPS, input.steps.length, [input.steps]); count++;
       for (const row of files) await addFile(row.name, row.path);
       checkIssuer(bytes.get(ISSUER_KEY), bytes.get(ISSUER_PUBLIC));
+      if (primary) {
+        // These bytes can change after the first check. Never finish a copy with a different pair.
+        const pem = bytes.get(primary.tlsCertFile);
+        assert(pem && hash(pem) === primary.tlsCertSha256 && certificateFits(bytes.get(primary.tlsKeyFile), pem),
+          "hns_primary_identity_unavailable");
+      }
       for (const [number, row] of databases.entries()) {
         const copy = join(work, String(number));
         await add(row.name, await openSource(copy));

@@ -51,7 +51,7 @@ function beeFixture() {
     beforeChunk: async (): Promise<Response|void> => {},
     beforeFeed: async (): Promise<Response|void> => {},
     beforeObject: async (): Promise<Response|void> => {},
-    unexpected: 0, badBatch: 0, active: 0, peak: 0, exactReads: 0, searches: 0, hideChunks:false,
+    external: 0, unexpected: 0, badBatch: 0, active: 0, peak: 0, exactReads: 0, searches: 0, hideChunks:false,
   };
   const missing = () => Response.json({ message:"not found", code:404 }, {status:404});
   const send: typeof fetch = async (resource, init) => {
@@ -141,6 +141,7 @@ function beeFixture() {
 let active: ReturnType<typeof beeFixture> | undefined;
 const denyOutsideFixture: typeof fetch = (...args) => {
   if (!active) throw new Error("no Bee fixture");
+  active.control.external++;
   return active.send(...args);
 };
 async function start(t: TestContext, beforePut?: (key:string)=>Promise<void>, observe: (db:D1Database)=>D1Database = db=>db) {
@@ -223,9 +224,9 @@ async function start(t: TestContext, beforePut?: (key:string)=>Promise<void>, ob
   assert.equal(setup.status,201);
   binding.setupId=(await setup.json() as {setup:{id:string}}).setup.id;
   const paidAdmission=await checkedPurchase(receipt,binding,Date.now);
-  const go=(epoch=capture)=>communityLiveApi(new Request(context.origin+"/api/live/setup/"+binding.setupId+"/go-live",{
+  const go=(epoch=capture,port=worker())=>communityLiveApi(new Request(context.origin+"/api/live/setup/"+binding.setupId+"/go-live",{
     method:"POST",headers:{...headers,"x-live-capture":epoch},
-  }),env,context,reply,authority(worker()),Date.now,receipt);
+  }),env,context,reply,authority(port),Date.now,receipt);
   const created=await go();
   assert.ok(created);
   assert.equal(created.status,201);
@@ -290,7 +291,8 @@ async function start(t: TestContext, beforePut?: (key:string)=>Promise<void>, ob
   }
   assert.equal((await state()).admission,"preparing");
   const { withInstalledPaidLive } = await import("../services/live-paid-runtime.ts");
-  function installed(rejectRegistration=false){
+  function installed(rejectRegistration=false, fetchImpl: Parameters<typeof withInstalledPaidLive>[4] =
+    async()=>{throw new Error("unexpected issuer read");}){
     type Installed=Parameters<typeof withInstalledPaidLive>;
     const jobs:Promise<unknown>[]=[];
     const ctx={ waitUntil(p:Promise<unknown>) {
@@ -302,17 +304,21 @@ async function start(t: TestContext, beforePut?: (key:string)=>Promise<void>, ob
     const requestEnv={...env,LIVE_PAID_RPC_A:"https://rpc-a.invalid",LIVE_PAID_RPC_B:"https://rpc-b.invalid",
       LIVE_WAIT_UNTIL:(p:Promise<unknown>)=>ctx.waitUntil(p)};
     const ports=withInstalledPaidLive("/api/live/broadcast/"+id+"/file/",requestEnv as unknown as Installed[1],
-      {} as Installed[2],()=>({} as ReturnType<Installed[3]>),async()=>{throw new Error("unexpected issuer read");});
+      {deployment:{schema:"pirate.community-deployment/2",origin:context.origin,
+        directoryProfile:{communityId:context.communityId,installationId:word("installation")}}} as unknown as Installed[2],
+      ()=>({} as ReturnType<Installed[3]>),fetchImpl);
     const writer=ports.releaseRuntime?.({} as Parameters<Installed[3]>[0]).liveTransport;
     assert.ok(writer);
     close.push(()=>writer.close());
-    return {writer,jobs};
+    return {writer,jobs,quote:()=>ports.liveOrderQuote!({...binding,owner,payer})};
   }
   async function recoverScheduled(){
     const cold=createSwarmLiveTransport(db,media,config,{recoverOnStart:false,releaseRecoveredLease:true});
     try { await cold.recover(); } finally { cold.close(); }
   }
-  return {config,go,recoverScheduled,installed,route,bee,db,media,view,scope,capture,transport,worker,put,play,state,journal,drain,gate,interrupt};
+  const viewer=(path:string,port:typeof transport,method="GET",clock=Date.now)=>communityLiveApi(
+    new Request(context.origin+"/api/public/live/"+view.postId+"/"+path,{method}),env,context,reply,authority(port),clock);
+  return {env,viewer,config,go,recoverScheduled,installed,route,bee,db,media,view,scope,capture,transport,worker,put,play,state,journal,drain,gate,interrupt};
 }
 const errorCode = (code:string) => (error:unknown) => (error as {code?:string})?.code===code;
 const uri = (content:string) => origin+"/bzz/"+sha(bytes(content))+"/";
@@ -928,6 +934,194 @@ test("paid interruption: a missing timing on a crossed segment never fabricates 
   assert.equal((await f.state()).current.replayPending,true);
   assert.deepEqual(f.bee.history,[render(manifest(1))]);
 });
+
+// A selected private writer could silently use ordinary fetch for the issuer,
+// a Bee SDK operation or a direct read. A replaced binding must not inherit
+// queued work. A lost SOC acknowledgement must not cause a second POST.
+async function privateCaller(f:Fixture) {
+  const { PrivateKey } = await import("@ethersphere/bee-js");
+  const scope={origin:"https://community.invalid",communityId:f.view.communityId,
+    installationId:word("installation"),generation:"writer-1"};
+  const calls:string[]=[], outside:string[]=[];
+  const binding={...scope,nodeUrl:origin,paidOwner:owner,hostWallet,
+    feedOwner:new PrivateKey(f.config.feedPrivateKey).publicKey().address().toHex(),
+    async fetch(request:Request) {
+      const url=new URL(request.url);
+      assert.equal(url.origin,origin);
+      assert.equal(request.redirect,"manual");
+      for(const header of ["origin","cookie","x-csrf-token","x-live-capture"])
+        assert.equal(request.headers.has(header),false);
+      calls.push(request.method+" "+url.pathname);
+      if(url.pathname==="/pirate-writer/bindings-check" || request.method==="GET" &&
+          !/^\/(feeds|chunks|bzz)\//.test(url.pathname)) return new Response(null,{status:503});
+      return f.bee.send(request);
+    }};
+  const site={current:binding as typeof binding|undefined};
+  const selection={...scope,current:()=>site.current};
+  Object.assign(f.env,{LIVE_PRIVATE_WRITER:selection});
+  const open=()=>f.installed(false,async url=>{
+    outside.push(new URL(url).origin);
+    return new Response(null,{status:503});
+  });
+  return {site,binding,selection,calls,outside,open};
+}
+
+test("private Live checks writer health and durable bindings separately from both chain readers",async t=>{
+  const f=await start(t), p=await privateCaller(f);
+  await assert.rejects(p.open().quote(),errorCode("live_disk_unknown"));
+  assert.deepEqual(p.calls.sort(),["GET /addresses","GET /chainstate","GET /health","GET /peers",
+    "GET /readiness","POST /pirate-writer/bindings-check"]);
+  assert.deepEqual([...new Set(p.outside)].sort(),["https://rpc-a.invalid","https://rpc-b.invalid"]);
+});
+
+test("private Live rejects absent, mismatched, replaced and external writers before publication",async t=>{
+  const f=await start(t), p=await privateCaller(f);
+  const {writer}=p.open();
+  await assert.rejects(f.go(f.capture,f.transport),errorCode("live_purchase_required"));
+  for(const change of [{generation:"writer-2"},{installationId:word("other")},{communityId:word("other")},
+    {origin:"https://other.invalid"},{nodeUrl:"https://other.invalid"},{paidOwner:payer},
+    {hostWallet:payer},{feedOwner:"0".repeat(40)}]) {
+    p.site.current={...p.binding,...change};
+    assert.throws(p.open,errorCode("live_paid_writer_invalid"));
+  }
+  p.site.current=undefined;
+  assert.throws(p.open,errorCode("live_paid_writer_invalid"));
+  await assert.rejects(f.go(f.capture,writer),errorCode("live_purchase_required"));
+  p.site.current={...p.binding};
+  await assert.rejects(f.put("init.m4s","init.m4s",writer),errorCode("live_purchase_required"));
+  p.site.current=p.binding;
+  const {swarmConfiguration}=await import("../services/community-live-swarm.ts");
+  const {LIVE_PAID_OWNER:_,...fixed}=f.env;
+  assert.equal(swarmConfiguration({...fixed,LIVE_SWARM_POSTAGE_BATCH_ID:batch.slice(2)}),null);
+  p.selection.installationId=word("other");
+  p.site.current.installationId=p.selection.installationId;
+  assert.throws(p.open,errorCode("live_paid_writer_invalid"));
+  assert.deepEqual(p.calls,[]);
+  assert.equal(f.bee.control.external,0);
+  assert.equal((await f.journal()).length,0);
+});
+
+test("private Live publishes once through Bee and reads verified pointers and media under the stored gateway",async t=>{
+  const f=await start(t), p=await privateCaller(f);
+  const gateway="https://playback.invalid";
+  f.env.LIVE_SWARM_GATEWAY_URL=gateway;
+  const open=p.open();
+  assert.equal((await f.go(f.capture,open.writer))?.status,200);
+  await assert.rejects(f.viewer("live.m3u8",open.writer),errorCode("live_broadcast_not_found"));
+  assert.equal(p.calls.length,0);
+  const upload=async(path:string,body=path)=>{
+    const {writer,jobs}=p.open();
+    await f.put(path,body,writer);
+    await Promise.all(jobs);
+  };
+  await upload("init.m4s");
+  await upload(segment(1));
+  const source=manifest(1).replace("#EXTINF","#"+"p".repeat(3900)+"\n#EXTINF");
+  const expected=render(source).replaceAll(origin,gateway);
+  f.bee.control.soc=async(_signal,commit)=>{await commit();throw new TypeError("fixture lost reply");};
+  await upload("live.m3u8",source);
+  const {writer}=p.open();
+  await writer.drain(f.view);
+  assert.equal((await f.state()).admission,"live");
+  assert.deepEqual(f.bee.history,[expected]);
+  assert.equal(await (await f.viewer("live.m3u8",writer))?.text(),expected);
+  assert.equal(await (await f.viewer(segment(1),writer))?.text(),segment(1));
+  const journal=await writer.journal!(f.view);
+  assert.equal(journal.gatewayUrl,gateway);
+  assert.equal(journal.events.at(-1)?.feedIndex,index(0));
+  assert.equal(journal.events.at(-1)?.status,"confirmed");
+  assert.deepEqual({...await leaseState(f)},{owner:null,expires:0});
+  assert.equal(p.calls.filter(c=>c==="POST /bzz").length,3);
+  assert.equal(p.calls.filter(c=>c.startsWith("POST /soc/")).length,1);
+  assert.ok(p.calls.includes("GET /feeds/"+journal.feedOwner+"/"+journal.feedTopic));
+  assert.ok(p.calls.some(c=>c.startsWith("GET /chunks/")));
+  assert.ok(p.calls.includes("GET /bzz/"+sha(bytes(expected))+"/"));
+  assert.ok(p.calls.includes("GET /bzz/"+digest(1)+"/"));
+  assert.equal(f.bee.control.external,0);
+  assert.deepEqual(p.outside,[]);
+});
+
+test("private Live retries an explicit refusal but keeps a redirected POST outstanding until readback",async t=>{
+  const f=await start(t), p=await privateCaller(f);
+  for(const path of ["init.m4s",segment(1)]) {
+    const {writer,jobs}=p.open();
+    await f.put(path,path,writer);
+    await Promise.all(jobs);
+  }
+  let sent=0;
+  f.bee.control.soc=async(_signal,commit)=>{
+    if(++sent===1) return new Response(null,{status:503});
+    await commit();
+    f.bee.control.hideChunks=true;
+    return Response.redirect("https://other.invalid",307);
+  };
+  const request=p.open();
+  await f.put("live.m3u8",manifest(1),request.writer);
+  await Promise.all(request.jobs);
+  assert.equal(sent,2);
+  assert.equal(f.bee.wire[0],f.bee.wire[1]);
+  const pending=(await snapshots(f)).at(-1)!;
+  assert.equal(pending.status,"uploading");
+  assert.equal(pending.feedIndex,index(0));
+  assert.equal(pending.attempts,2);
+  assert.equal((await f.state()).admission,"preparing");
+  f.bee.control.hideChunks=false;
+  await p.open().writer.drain(f.view);
+  assert.equal((await snapshots(f)).at(-1)?.status,"confirmed");
+  assert.equal(sent,2);
+  assert.equal(f.bee.control.external,0);
+});
+
+// The private path reads each response independently. Hold the actual Bee
+// reads open while the public decision changes, including for bodyless HEAD.
+for(const [change,code,status] of [
+  ["visible",null,200],["expired","live_replay_expired",410],
+  ["unpublished","live_broadcast_not_found",404],["replaced","live_broadcast_not_found",404],
+  ["pending","live_replay_pending",503],
+] as const) {
+  test("private Live delayed playlist and media GET and HEAD when replay is "+change,async t=>{
+    const f=await start(t);
+    await f.put("init.m4s");
+    await f.put(segment(1));
+    await f.play(1);
+    await f.drain();
+    await f.play(1,true);
+    await f.drain();
+    const expected=render(manifest(1,true));
+    await replay(f,expected);
+    const {current}=await f.state();
+    const p=await privateCaller(f), hold=f.gate();
+    Object.assign(f.env,{LIVE_WAIT_UNTIL:(job:Promise<unknown>)=>{void job.catch(()=>{});}});
+    let now=current.replayUntilMs-1, reads=0;
+    f.bee.control.beforeChunk=f.bee.control.beforeObject=async()=>{reads++;await hold.promise;};
+    const waiting=Promise.allSettled(["live.m3u8",segment(1)].flatMap(path=>
+      ["GET","HEAD"].map(method=>f.viewer(path,p.open().writer,method,()=>now))));
+    try {
+      await until(()=>reads===4);
+      if(change==="expired") now=current.replayUntilMs;
+      if(change==="unpublished" || change==="replaced" || change==="pending") {
+        const row={...current,...(change==="replaced"?{id:crypto.randomUUID()}:{}),
+          ...(change==="pending"?{replayPending:true}:{})};
+        await f.db.prepare("UPDATE live_broadcasts SET broadcast_id=?,broadcast_json=?,admission_state=? "+
+          "WHERE community_id=? AND broadcast_id=?")
+          .bind(row.id,JSON.stringify(row),change==="unpublished"?"unpublished":"ended",...f.scope).run();
+      }
+    } finally { hold.release(); }
+    const results=await waiting;
+    if(code) {
+      assert.deepEqual(results.map(r=>r.status==="rejected"?[r.reason.status,r.reason.code]:r.value?.status),
+        Array(4).fill([status,code]));
+    } else {
+      const bodies=[];
+      for(const result of results) {
+        assert.equal(result.status,"fulfilled");
+        assert.equal(result.value?.status,status);
+        bodies.push(await result.value?.text());
+      }
+      assert.deepEqual(bodies,[expected,"",segment(1),""]);
+    }
+  });
+}
 
 test("paid pointer: immutable playlist POST before SOC, exact pointer and corrupted gateway refusal",async t=>{
   const f=await start(t);
