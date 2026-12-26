@@ -1,6 +1,5 @@
-// Behavioral references: the earlier enrichment pipeline's Genius search,
-// trivia-utils DOM handling and generate-trivia source checks. This path
-// selects facts locally. It never sends annotations to another provider.
+// Private draft fixture for checking the transport. Only existing annotations
+// for a supplied Genius song ID can yield questions.
 import { randomInt } from "node:crypto";
 import { readBoundedStream } from "../../packages/community/ipfs.ts";
 import type { SongTrivia, TriviaQuestion } from "../../packages/community/song-trivia.ts";
@@ -52,11 +51,9 @@ const normalized = (s: unknown) => typeof s === "string"
       .replace(/['’]/gu, "").replace(/[^\p{L}\p{N}\p{M}]+/gu, " ").trim()
   : "";
 // Keep live, remix, acoustic and translated editions distinct.
-const clean = (s: string) => s.replace(/\s*(?:[-–—]|\()\s*(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?\)?$/iu, "")
-  .replace(/\s*[(\[](?:feat\.?|ft\.?|featuring)\s+[^)\]]+[)\]]$/iu, "").trim();
 function matches(song: RecordData, title: string, artist: string) {
   if (!id(song.id) || typeof song.title !== "string" || !normalized(title) || !normalized(artist)) return false;
-  if (normalized(clean(song.title)) !== normalized(title)) return false;
+  if (normalized(song.title) !== normalized(title)) return false;
   return [record(song.primary_artist).name, song.artist_names].some(name => normalized(name) === normalized(artist));
 }
 
@@ -123,15 +120,15 @@ function shuffled<T>(values: readonly T[]) {
   }
   return items;
 }
-function question(prompt: string, answer: string, others: readonly string[], referentId?: number): TriviaQuestion {
+function question(prompt: string, answer: string, others: readonly string[], referentId: number): TriviaQuestion {
   const choices = shuffled([answer, ...shuffled(others).slice(0, 3)]);
-  return { prompt, choices, answer: choices.indexOf(answer), ...(referentId ? { referentId } : {}) };
+  return { prompt, choices, answer: choices.indexOf(answer), referentId };
 }
 
 function annotated(songId: number, refs: RecordData[]) {
   const sources = refs.flatMap(ref => {
-    if (!id(ref.id) || (ref.song_id != null && ref.song_id !== songId) ||
-        (record(ref.annotatable).id != null && record(ref.annotatable).id !== songId)) return [];
+    const ownerId = record(ref.annotatable).id;
+    if (!id(ref.id) || (ref.song_id ?? ownerId) !== songId || (ownerId != null && ownerId !== songId)) return [];
     const referentId = ref.id;
     return rows(ref.annotations).flatMap(note => {
       const verified = note.verified === true || ref.classification === "verified";
@@ -156,15 +153,11 @@ function annotated(songId: number, refs: RecordData[]) {
   return result;
 }
 
-export async function generateGeniusTrivia(token: string, send: GeniusTransport, rawTitle: string, artist: string): Promise<SongTrivia | null> {
-  const get = client(token, send), title = clean(rawTitle);
-  if (!normalized(title) || !normalized(artist)) return null;
-  const search = await get("/search", { q: title + " " + artist });
-  if (!Array.isArray(search.hits)) throw Error("genius_search_unavailable");
-  const ids = new Set(rows(search.hits).filter(hit => hit.type === "song").map(hit => record(hit.result))
-    .filter(song => matches(song, title, artist)).map(song => song.id));
-  const [songId] = ids;
-  if (ids.size !== 1 || !id(songId)) return null;
+export async function generateGeniusTrivia(
+  token: string, send: GeniusTransport, songId: number, title: string, artist: string,
+): Promise<SongTrivia | null> {
+  if (!id(songId) || !normalized(title) || !normalized(artist)) return null;
+  const get = client(token, send);
   const song = record((await get("/songs/" + songId)).song);
   if (song.id !== songId || !matches(song, title, artist)) return null;
   const refs: RecordData[] = [];
@@ -175,43 +168,5 @@ export async function generateGeniusTrivia(token: string, send: GeniusTransport,
     if (data.next_page !== page + 1 && data.referents.length < 50) break;
   }
   const questions = annotated(songId, refs);
-  // Use only directions explicitly present in the data. A song sampled by
-  // another recording need not itself contain a sample.
-  const relationships = new Map([
-    ["samples", "It samples another track"],
-    ["interpolates", "It interpolates another track"],
-    ["cover_of", "It covers another song"],
-    ["remix_of", "It remixes another track"],
-    ["references", "It references another song"],
-  ]);
-  const present = new Set<string>(), absent = new Set<string>();
-  for (const link of rows(song.song_relationships)) {
-    const type = link.relationship_type ?? link.type;
-    const label = typeof type === "string" && relationships.get(type);
-    if (!label || !Array.isArray(link.songs)) continue;
-    if (!link.songs.length) absent.add(label);
-    else if (rows(link.songs).some(item => id(item.id) && item.id !== songId)) present.add(label);
-  }
-  const other = [...absent].filter(label => !present.has(label));
-  if (present.size && other.length >= 3)
-    questions.push(question("Which connection to another recording does Genius list?", [...present][0]!, other));
-  const date = record(song.release_date_components);
-  const iso = typeof song.release_date === "string" ? /^(\d{4})(?:-(\d{2})-\d{2})?$/.exec(song.release_date) : null;
-  const year = date.year ?? Number(iso?.[1]);
-  const month = date.month ?? Number(iso?.[2]);
-  if (id(year) && year >= 1850 && year <= new Date().getUTCFullYear()) {
-    const near = [-5, -4, -3, -2, -1, 1, 2, 3, 4, 5].map(n => year + n).filter(y => y <= new Date().getUTCFullYear());
-    questions.push(question("What release year does Genius list for this song?", String(year), near.map(String)));
-  }
-  const producers = rows(song.producer_artists);
-  if (producers.length && producers.every(p => id(p.id))) {
-    const count = new Set(producers.map(p => p.id)).size;
-    const alternatives = Array.from({ length: 6 }, (_, i) => Math.max(1, count - 3) + i).filter(n => n !== count);
-    questions.push(question("How many producers does Genius credit on this track?", String(count), alternatives.map(String)));
-  }
-  if (questions.length < 3 && id(month) && month <= 12) {
-    const months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-    questions.push(question("Which release month does Genius list?", months[month - 1]!, months.filter((_, i) => i !== month - 1)));
-  }
   return questions.length ? { songId, questions: questions.slice(0, 5) } : null;
 }

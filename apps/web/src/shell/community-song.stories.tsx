@@ -398,12 +398,16 @@ const questions = [
   },
 ];
 
-function TriviaSong(props: { single?: boolean; owner?: boolean; initial?: AnnotationCheck; hidden?: boolean; failure?: "check" | "add" | "hide" }) {
-  const [manage, setManage] = createSignal(!!props.initial || !!props.hidden || !!props.failure);
+const exampleQuote = {
+  quoteId: "preview", songId: 41, title: "Last train", artist: "Harbor Lights", maxCents: 2, passages: 2, maxQuestions: 2,
+};
+
+function TriviaSong(props: { unlinked?: boolean; single?: boolean; owner?: boolean; initial?: AnnotationCheck; hidden?: boolean; failure?: "check" | "add" | "hide" }) {
+  const [manage, setManage] = createSignal(!!props.unlinked || !!props.initial || !!props.hidden || !!props.failure);
   const [hidden, setHidden] = createSignal(!!props.hidden);
   const [added, setAdded] = createSignal(false);
   const [source, setSource] = createSignal<number>();
-  const none = () => props.initial === "no-source";
+  const none = () => !added() && (!!props.unlinked || props.initial === "no-source");
   return (
     <SongPostStoryFrame
       communityName="Harbor Collective"
@@ -425,7 +429,7 @@ function TriviaSong(props: { single?: boolean; owner?: boolean; initial?: Annota
         <Show when={manage()} fallback={
           <Show when={!hidden() && !none()}>
             <SongTriviaQuiz
-              data={{ songId: 1, questions: props.single && !added() ? questions.slice(0, 1) : questions }}
+              data={{ songId: 41, questions: props.single && !added() ? questions.slice(0, 1) : questions }}
               onSource={index => setSource(index)}
             />
             <Show when={source() !== undefined}>
@@ -439,17 +443,23 @@ function TriviaSong(props: { single?: boolean; owner?: boolean; initial?: Annota
         }>
           <SongTriviaControls
             initial={props.initial}
+            initialSource={props.initial === "no-source" ? "42" : undefined}
             hasQuiz={!none()}
             hidden={hidden()}
-            onCheck={async () => {
+            onCheck={async reference => {
               if (props.failure === "check") throw new Error("Fixture offline");
-              return none() ? "no-source" : added() ? "unchanged" : { maxCents: 2 };
+              if (reference === "42") return "no-source";
+              if (reference === "43") return "unsuitable";
+              if (reference && reference !== "41" && reference !== "https://genius.com/Harbor-lights-last-train-lyrics")
+                return "unresolved";
+              return added() ? "unchanged" : exampleQuote;
             }}
             onHide={async value => {
               if (props.failure === "hide") throw new Error("Fixture offline");
               setHidden(value);
             }}
-            onAdd={async () => {
+            onAdd={async quote => {
+              if (quote.quoteId !== exampleQuote.quoteId || quote.songId !== 41) throw new Error("Invalid preview quote");
               if (props.failure === "add") throw new Error("Fixture offline");
               setAdded(true);
             }}
@@ -462,9 +472,59 @@ function TriviaSong(props: { single?: boolean; owner?: boolean; initial?: Annota
 }
 
 export const Trivia: Story = { render: () => <TriviaSong /> };
+export const TriviaSource: Story = { render: () => <TriviaSong owner unlinked /> };
+export const TriviaManualSource: Story = {
+  render: () => <TriviaSong owner unlinked />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    const field = await page.findByRole("textbox", { name: "Genius song URL or ID" });
+    const check = () => page.getByRole("button", { name: "Check source" });
+    const create = () => page.queryByRole("button", { name: "Create quiz" });
+    await expect(check()).toBeDisabled();
+    for (const invalid of ["0", "https://genius.com.example/Last-train-lyrics", "https://genius.com/artists/41"]) {
+      await userEvent.clear(field);
+      await userEvent.type(field, invalid);
+      await userEvent.click(check());
+      await expect(await page.findByRole("alert")).toHaveTextContent("Enter a Genius song URL or numeric song ID.");
+      await expect(create()).toBeNull();
+    }
+    await userEvent.clear(field);
+    await userEvent.type(field, "https://genius.com/songs/42?ref=share");
+    await expect(page.queryByText("No annotations on Genius yet.")).toBeNull();
+    await userEvent.click(check());
+    await expect(await page.findByText("No annotations on Genius yet.")).toBeVisible();
+    await expect(create()).toBeNull();
+    await userEvent.clear(field);
+    await userEvent.type(field, "43{Enter}");
+    await expect(await page.findByText("No suitable annotations for a quiz.")).toBeVisible();
+    await expect(create()).toBeNull();
+    await userEvent.clear(field);
+    await userEvent.type(field, "410{Enter}");
+    await expect(await page.findByText(/Couldn’t verify this recording/)).toBeVisible();
+    await expect(create()).toBeNull();
+    await userEvent.clear(field);
+    await userEvent.type(field, "https://genius.com/Harbor-lights-last-train-lyrics#note");
+    await expect(create()).toBeNull();
+    await userEvent.click(check());
+    await expect(await page.findByText(/Last train · Harbor Lights · ID 41/)).toBeVisible();
+    await expect(await page.findByText(/costs up to \$0.02/)).toBeVisible();
+    await expect(create()).toBeEnabled();
+    await userEvent.clear(field);
+    await expect(create()).toBeNull();
+    await userEvent.type(field, "41{Enter}");
+    await userEvent.click(await page.findByRole("button", { name: "Cancel" }));
+    await expect(create()).toBeNull();
+    await userEvent.click(check());
+    await userEvent.click(await page.findByRole("button", { name: "Create quiz" }));
+    await expect(await page.findByText("Quiz created.")).toBeVisible();
+    await userEvent.click(page.getByText("Done"));
+    await expect(await page.findByText("Why does the narrator keep the ticket?")).toBeVisible();
+  },
+};
+
 export const TriviaNoAnnotations: Story = { render: () => <TriviaSong owner initial="no-source" /> };
 export const TriviaUnchanged: Story = { render: () => <TriviaSong owner initial="unchanged" /> };
-export const TriviaNewAnnotations: Story = { render: () => <TriviaSong owner single initial={{ maxCents: 2 }} /> };
+export const TriviaNewAnnotations: Story = { render: () => <TriviaSong owner single initial={exampleQuote} /> };
 
 export const TriviaAnswers: Story = {
   render: () => <TriviaSong />,

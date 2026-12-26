@@ -87,7 +87,10 @@ export async function openCommunityGenius(input: Pick<CommunityPackageSpeech, "c
       if (path === "/status" && request.method === "POST") return Response.json(await read());
       if (path !== "/generate" || request.method !== "POST") return new Response(null, { status: 404 });
       const body = object(await request.json());
-      exact(body, ["title", "artist", "generation"]);
+      exact(body, ["title", "artist", "generation", "songId"]);
+      const { songId } = body;
+      if (typeof songId !== "number" || !Number.isSafeInteger(songId) || songId <= 0)
+        return new Response(null, { status: 400 });
       const title = text(body.title, 200), artist = text(body.artist, 200);
       const { generation, sealed } = await load();
       if (!sealed || body.generation !== generation) return new Response(null, { status: 204 });
@@ -98,7 +101,7 @@ export async function openCommunityGenius(input: Pick<CommunityPackageSpeech, "c
         return Buffer.concat([decipher.update(Buffer.from(sealed.ciphertext, "base64url")), decipher.final()]);
       });
       try {
-        const quiz = await generateGeniusTrivia(token.toString("utf8"), send, title, artist);
+        const quiz = await generateGeniusTrivia(token.toString("utf8"), send, songId, title, artist);
         return quiz && (await read()).generation === generation
           ? Response.json(quiz) : new Response(null, { status: 204 });
       } finally {

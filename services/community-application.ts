@@ -228,7 +228,7 @@ import { attended, type PublicResultStore } from "./public-result-store.ts";
 import { watchChain } from "./public-chain-watch.ts";
 import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
 import { keptSongProofs, type KeptSongProofs } from "./kept-song-proof.ts";
-import { prepareTrivia, queueTrivia, readTrivia, type GeniusService } from "./song-trivia.ts";
+import { prepareTrivia, readTrivia, type GeniusService } from "./song-trivia.ts";
 import { publicSongAudio, type ProvedSongAudio } from "./public-song-audio.ts";
 import { songAhead } from "./song-ahead.ts";
 import { openLessonHeader, openLessonReading } from "./open-lesson-first.ts";
@@ -4768,8 +4768,6 @@ export async function communityQueue(
   }
   if (publishedJobs.length && config)
     await Promise.all([
-      env.COMMUNITY_GENIUS_SERVICE && queueTrivia(env.DB, env.COMMUNITY_GENIUS_SERVICE, config.communityId, publishedJobs)
-        .catch(() => console.warn("song_trivia_queue_unavailable")),
       enableWeb2Dance(env, deployment, ports, config, provided, publishedJobs),
       alignWeb2Karaoke(env, deployment, ports, config).catch((error: unknown) => {
         console.warn(

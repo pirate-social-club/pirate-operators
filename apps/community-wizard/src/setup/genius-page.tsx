@@ -45,7 +45,7 @@ export function GeniusPage(props: {
       <p class="text-sm leading-5 text-muted-foreground">
         {props.connected
           ? "Disconnecting stops new quizzes. Existing quizzes stay on their song pages."
-          : "Optional. After a song is public, your server sends its title and artist to Genius to make a quiz."}
+          : "Optional. Connecting a token never adds a song or annotation to Genius. Posting a song does not start a quiz."}
       </p>
     </SetupShell>
   );

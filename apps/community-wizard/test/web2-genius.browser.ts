@@ -24,8 +24,8 @@ test("optional song trivia opens from Speech and returns without exposing the sa
     await page.getByRole("button", { name: "Skip", exact: true }).click();
     await open.click();
     await page.setViewportSize({ width: 390, height: 844 });
-    await expect(page.getByText(/After a song is public/)).toBeVisible();
-    await expect(page.getByRole("alert").filter({ hasText: "After a song is public" })).toHaveCount(0);
+    await expect(page.getByText(/Posting a song does not start a quiz/)).toBeVisible();
+    await expect(page.getByRole("alert").filter({ hasText: "Posting a song does not start a quiz" })).toHaveCount(0);
     await page.screenshot({ path: info.outputPath("genius-setup.png"), fullPage: true });
     await field.fill("declined-token");
     await page.getByRole("button", { name: "Save", exact: true }).click();

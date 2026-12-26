@@ -60,7 +60,7 @@ export function SpeechPage(props: SpeechPageProps) {
           <section class="flex flex-wrap items-center justify-between gap-3 border-t border-border-soft pt-5">
             <div class="flex min-w-0 flex-1 flex-col gap-1">
               <h2 class="font-medium">Genius</h2>
-              <p class="text-sm text-muted-foreground">{trivia().connected ? "Connected" : "Optional quizzes for new songs"}</p>
+              <p class="text-sm text-muted-foreground">{trivia().connected ? "Connected" : "Optional song quizzes"}</p>
             </div>
             <Button type="button" variant="outline" disabled={props.busy} onClick={() => trivia().open()}>
               {trivia().connected ? "Manage song trivia" : "Set up song trivia"}

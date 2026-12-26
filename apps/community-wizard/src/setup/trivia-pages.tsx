@@ -200,7 +200,7 @@ export function TriviaSetup(props: TriviaSetupProps) {
             count={connected ? "Connections" : first() ? "Song trivia · 1 of 2" : "Song trivia · 2 of 2"}
             onBack={back}
             line={returning() ? "Your client access token is connected." : first()
-              ? { before: "Create an API client on ", link: { label: "Genius", href: "https://genius.com/api-clients" }, after: ", then copy its client access token." }
+              ? { before: "Create an API client on ", link: { label: "Genius", href: "https://genius.com/api-clients" }, after: ", then copy its client access token. You choose each song separately by URL or ID." }
               : checked() ? "Choose the model that writes your questions."
               : { before: "Create a key on ", link: { label: "OpenRouter", href: keys }, after: " with at least $1 available for trivia." }}
           />
@@ -263,7 +263,7 @@ export function TriviaSetup(props: TriviaSetupProps) {
                     <Show when={limit() && limit()! >= 10000}>
                       <p role="status" class="text-sm text-destructive-text">Check your daily limit of {dollars(limit()!)} before saving.</p>
                     </Show>
-                    <p class="text-sm text-muted-foreground">Only new songs get a quiz.</p>
+                    <p class="text-sm text-muted-foreground">Create quizzes manually with a Genius song URL or ID. Only existing annotations are used.</p>
                   </Show>
                 </>
               )}

@@ -131,22 +131,51 @@ function QuizRound(props: QuizProps) {
   );
 }
 
-export type AnnotationCheck =
-  | "no-source" | "unchanged" | "daily-limit" | "depleted" | "declined" | "full"
-  | { maxCents: number };
+interface TriviaQuote {
+  quoteId: string;
+  songId: number;
+  title: string;
+  artist: string;
+  passages: number;
+  maxQuestions: number;
+  maxCents: number;
+}
 
-/** Shown only from the owner's song menu. Looking for new sources is separate
- * from authorizing a paid update, and visibility changes are independent. */
+export type AnnotationCheck =
+  | "no-source" | "unsuitable" | "unresolved" | "unchanged" | "daily-limit" | "depleted" | "declined" | "full"
+  | TriviaQuote;
+
+// Local format check only. The host must resolve the exact recording via the
+// Genius API. Never fetch a pasted URL or infer an ID from digits in a slug.
+function songReference(input: string): string | undefined {
+  const value = input.trim();
+  const id = /^(?:https:\/\/(?:www\.)?genius\.com\/songs\/([1-9]\d*)\/?(?:[?#].*)?|([1-9]\d*))$/i.exec(value);
+  const digits = id?.[1] ?? id?.[2];
+  if (digits && Number.isSafeInteger(Number(digits))) return digits;
+  const slug = /^https:\/\/(?:www\.)?genius\.com\/([^/?#\s]+-lyrics)\/?(?:[?#].*)?$/i.exec(value)?.[1];
+  if (!slug) return;
+  try {
+    const decoded = decodeURIComponent(slug);
+    if (/^[\p{L}\p{N}][\p{L}\p{N}\p{M}'’.-]*-lyrics$/iu.test(decoded)) return "https://genius.com/" + decoded;
+  } catch {
+    // An incomplete escape is an invalid song URL.
+  }
+}
+
+/** A blank source is allowed during posting. Only Check source reads Genius.
+ * Create quiz and Add questions confirm one specific quote. */
 export function SongTriviaControls(props: {
   initial?: AnnotationCheck;
+  initialSource?: string;
   hasQuiz: boolean;
   hidden: boolean;
-  onCheck: () => Promise<AnnotationCheck>;
+  onCheck: (reference?: string) => Promise<AnnotationCheck>;
   onHide: (hidden: boolean) => Promise<void>;
-  onAdd: (maxCents: number) => Promise<void>;
+  onAdd: (quote: TriviaQuote) => Promise<void>;
   onDone: () => void;
 }) {
-  const [result, setResult] = createSignal<AnnotationCheck | "added" | undefined>(props.initial);
+  const [source, setSource] = createSignal(props.initialSource ?? "");
+  const [result, setResult] = createSignal<AnnotationCheck | "created" | "added" | undefined>(props.initial);
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
   const offer = () => {
@@ -155,20 +184,35 @@ export function SongTriviaControls(props: {
   };
   const [adding, setAdding] = createSignal(false);
   const message = () => {
-    if (adding()) return "Adding questions…";
+    if (adding()) return "Preparing questions…";
     if (result() === "daily-limit") return "The daily limit has been reached.";
     if (result() === "depleted") return "Out of credit. Open Song trivia in Management.";
     if (result() === "declined") return "OpenRouter declined the key. Check Community setup.";
     if (result() === "full") return "This quiz is already full.";
     if (result() === "added") return "Questions added.";
+    if (result() === "created") return "Quiz created.";
     if (result() === "no-source") return "No annotations on Genius yet.";
+    if (result() === "unsuitable") return "No suitable annotations for a quiz.";
+    if (result() === "unresolved") return "Couldn’t verify this recording. Check the Genius song ID.";
     if (result() === "unchanged") return "No new annotations found.";
-    if (offer()) return "New annotations found. Adding questions costs up to " + dollars(offer()!.maxCents) + ".";
-    return "Check Genius for changes without using credits.";
+    const quote = offer();
+    if (quote) return (props.hasQuiz ? "New annotations found. Adding questions" : "Creating the quiz")
+      + " costs up to " + dollars(quote.maxCents) + ".";
+    return props.hasQuiz
+      ? "Check Genius for changes without using credits."
+      : "Only existing annotations are used. Checking is free and changes nothing on Genius.";
   };
   let pending = false;
   async function act(action: "hide" | "check" | "add") {
     if (pending || (props.hidden && action !== "hide")) return;
+    const existing = props.hasQuiz;
+    const quote = offer();
+    if (action === "check" && quote) return;
+    const reference = existing ? undefined : songReference(source());
+    if (action === "check" && !existing && !reference) {
+      setError("Enter a Genius song URL or numeric song ID.");
+      return;
+    }
     pending = true;
     setBusy(true);
     setError("");
@@ -176,15 +220,17 @@ export function SongTriviaControls(props: {
       if (action === "hide") {
         await props.onHide(!props.hidden);
         setResult(undefined);
-      } else if (action === "check") setResult(await props.onCheck());
-      else if (offer()) {
+      } else if (action === "check") {
+        setResult(undefined);
+        setResult(await props.onCheck(reference));
+      } else if (quote) {
         setAdding(true);
-        await props.onAdd(offer()!.maxCents);
-        setResult("added");
+        await props.onAdd(quote);
+        setResult(existing ? "added" : "created");
       }
     } catch {
       if (action === "add") setResult(undefined);
-      setError(action === "add" ? "Couldn’t confirm the update. Check for updates again." : "Couldn’t finish. Try again.");
+      setError(action === "add" ? "Couldn’t confirm the update. Check the source again." : "Couldn’t finish. Try again.");
     } finally {
       setAdding(false);
       pending = false;
@@ -195,30 +241,60 @@ export function SongTriviaControls(props: {
     <section aria-label="Manage trivia" class="mt-3 flex flex-col gap-4 border-t border-border-soft pt-4">
       <div class="flex items-center justify-between gap-3">
         <h2 class="text-lg font-semibold">Manage trivia</h2>
-        <Button variant="ghost" size="sm" onClick={props.onDone} disabled={busy()}>Done</Button>
+        <Button type="button" variant="ghost" size="sm" onClick={props.onDone} disabled={busy()}>Done</Button>
       </div>
+      <Show when={!props.hasQuiz && !props.hidden}>
+        <label class="flex min-w-0 flex-col gap-2 text-sm font-medium">
+          Genius song URL or ID
+          <input class="min-h-11 w-full rounded-xl border border-border bg-background px-3 text-base"
+            dir="ltr" autocomplete="off" placeholder="https://genius.com/… or 123456" maxlength={1024}
+            disabled={busy()} value={source()}
+            onInput={event => {
+              setResult(undefined);
+              setError("");
+              setSource(event.currentTarget.value);
+            }}
+            onKeyDown={event => {
+              if (event.key !== "Enter" || event.isComposing) return;
+              event.preventDefault();
+              if (!event.repeat && source().trim()) void act("check");
+            }} />
+        </label>
+      </Show>
       <div role="status" class="text-muted-foreground">
-        <Show when={props.hidden}><p>Trivia is hidden from listeners.</p></Show>
-        <Show when={!props.hidden}><p>{message()}</p></Show>
+        <Show when={props.hidden} fallback={
+          <>
+            <Show when={offer()} keyed>
+              {quote => (
+                <div class="mb-2 rounded-xl bg-card p-3 text-sm">
+                  <p dir="auto" class="break-words font-semibold text-foreground">{quote.title} · {quote.artist} · ID {quote.songId}</p>
+                  <p>{quote.passages} eligible {quote.passages === 1 ? "passage" : "passages"}. Up to {quote.maxQuestions} {quote.maxQuestions === 1 ? "question" : "questions"}</p>
+                </div>
+              )}
+            </Show>
+            <p>{message()}</p>
+          </>
+        }><p>Trivia is hidden from listeners.</p></Show>
       </div>
       <Show when={error()}><p role="alert" class="text-destructive-text">{error()}</p></Show>
       <div class="flex flex-wrap gap-2">
         <Show when={!props.hidden && result() !== "full"}>
           <Show when={offer()} fallback={
-            <Button size="sm" variant="outline" disabled={busy()} onClick={() => void act("check")}>
-              Check for updates
+            <Button type="button" size="sm" variant="outline" disabled={busy() || (!props.hasQuiz && !source().trim())}
+              onClick={() => void act("check")}>
+              {props.hasQuiz ? "Check for updates" : "Check source"}
             </Button>
           }>
             <div class="flex w-full flex-wrap justify-between gap-3">
-              <Button variant="outline" disabled={busy()} onClick={() => setResult(undefined)}>Cancel</Button>
-              <Button class="ms-auto" loading={adding()} disabled={busy()} onClick={() => void act("add")}>
-                Add questions
+              <Button type="button" variant="outline" disabled={busy()} onClick={() => setResult(undefined)}>Cancel</Button>
+              <Button type="button" class="ms-auto" loading={adding()} disabled={busy()} onClick={() => void act("add")}>
+                {props.hasQuiz ? "Add questions" : "Create quiz"}
               </Button>
             </div>
           </Show>
         </Show>
         <Show when={props.hasQuiz}>
-          <Button variant="ghost" size="sm" disabled={busy()} onClick={() => void act("hide")}>
+          <Button type="button" variant="ghost" size="sm" disabled={busy()} onClick={() => void act("hide")}>
             {props.hidden ? "Show trivia" : "Hide trivia"}
           </Button>
         </Show>

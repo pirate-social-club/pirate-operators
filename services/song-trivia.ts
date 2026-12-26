@@ -7,11 +7,16 @@ export interface GeniusService {
   fetch(request: Request): Promise<Response>;
 }
 
-// Separate ranges keep each tick proportional to outstanding work, even
-// after a community has accumulated years of finished quizzes.
-const pendingPrefix = (community: string) => "waitingTrivia:" + community + ":";
-const settledPrefix = (community: string) => "songTrivia:" + community + ":";
-interface Pending {
+// Earlier draft rows came from automatic matches. Never process or show them.
+const pendingPrefix = (community: string) => "requestedTrivia:" + community + ":";
+const settledPrefix = (community: string) => "requestedQuiz:" + community + ":";
+interface TriviaRequest {
+  jobId: string;
+  songId: number;
+  title: string;
+  artist: string;
+}
+interface Pending extends TriviaRequest {
   state: "waiting";
   generation: number;
   attempts: number;
@@ -33,20 +38,21 @@ function call(service: GeniusService, path: "status" | "generate", body?: object
   }));
 }
 
-// Publication is already acknowledged. Only check local configuration here.
-// As with song corrections, use the existing installed key/value table.
-export async function queueTrivia(db: D1Database, service: GeniusService, community: string, jobs: readonly string[]) {
+// Private prototype boundary. Only an explicitly confirmed song may enter
+// this queue. The Storybook action has no live write route yet.
+export async function requestTrivia(db: D1Database, service: GeniusService, community: string, request: TriviaRequest) {
+  if (!Number.isSafeInteger(request.songId) || request.songId <= 0) return;
   const status = await call(service, "status");
   if (!status.ok) return;
   const { connected, generation } = await status.json() as { connected: boolean; generation: number };
   if (connected !== true || !Number.isSafeInteger(generation) || generation <= 0) return;
-  const pending: Pending = { state: "waiting", generation, attempts: 0, due: 0 };
-  await db.batch(jobs.map(job => db.prepare(
+  const pending: Pending = { ...request, state: "waiting", generation, attempts: 0, due: 0 };
+  await db.prepare(
     `INSERT OR IGNORE INTO karaoke_state(key,value)
      SELECT ?||m.post_id,? FROM publication_jobs j JOIN media_submissions m ON m.submission_id=j.submission_id
      WHERE j.job_id=? AND j.phase='published'
        AND NOT EXISTS (SELECT 1 FROM karaoke_state WHERE key=?||m.post_id)`,
-  ).bind(pendingPrefix(community), JSON.stringify(pending), job, settledPrefix(community))));
+  ).bind(pendingPrefix(community), JSON.stringify(pending), request.jobId, settledPrefix(community)).run();
 }
 
 async function visible(db: D1Database, config: CommunityConfig, reads: PublicReadPorts, postId: string) {
@@ -79,14 +85,14 @@ export async function prepareTrivia(db: D1Database, service: GeniusService, conf
     const song = await visible(db, config, reads, postId);
     // The chain index can lag a newly confirmed publication.
     if (song === null) throw Error("song_proof_pending");
-    if (song && job.attempts < 4) {
+    if (song && song.title === job.title && song.artist === job.artist && job.attempts < 4) {
       const response = await call(service, "generate", {
-        generation: job.generation, title: song.title, artist: song.artist,
+        generation: job.generation, songId: job.songId, title: song.title, artist: song.artist,
       });
       if (response.status !== 204) {
         if (!response.ok) throw Error("genius_unavailable");
         const quiz: unknown = await response.json();
-        if (!validTrivia(quiz)) throw Error("genius_quiz_invalid");
+        if (!validTrivia(quiz) || quiz.songId !== job.songId || !quiz.questions.every(q => q.referentId)) throw Error("genius_quiz_invalid");
         result = { state: "ready", ...song, quiz };
       }
     }
@@ -105,7 +111,7 @@ export async function readTrivia(db: D1Database, config: CommunityConfig, reads:
   if (row.state === "skipped") return null;
   const song = await visible(db, config, reads, postId);
   if (!song) return null;
-  if (row.state === "waiting") return "waiting";
+  if (row.state === "waiting") return song.title === row.title && song.artist === row.artist ? "waiting" : null;
   return row.transactionHash === song.transactionHash && row.title === song.title && row.artist === song.artist &&
     validTrivia(row.quiz) ? row.quiz : null;
 }
