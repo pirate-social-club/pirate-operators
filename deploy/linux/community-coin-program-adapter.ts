@@ -3,7 +3,9 @@ import {
   erc20Abi,
   formatEther,
   formatUnits,
+  isAddress,
   parseUnits,
+  zeroAddress,
   type Address,
   type Hex,
   type WalletClient,
@@ -27,6 +29,7 @@ import {
   assertCoinNetworkAllowed,
   resolveCoinNetwork,
   rewardsAbi,
+  starterAbi,
   TEST_CHAIN_ID,
   type Network,
 } from "../../packages/community-coin/network.ts";
@@ -445,6 +448,8 @@ export function createCoinProgramAdapter(
   const estimateFn = createCoinEstimator(net, chain);
   const sendChain =
     options.sendChain ?? createViemCoinSendChain(chain.read, net.chainId);
+  let cachedPoolRewards: Address | null = null;
+  let cachedPoolAddress: Address | null = null;
 
   return {
     sendChain,
@@ -617,6 +622,35 @@ export function createCoinProgramAdapter(
         abi: rewardsAbi,
         functionName: "paused",
       })) as boolean;
+    },
+
+    async coinPoolAddress() {
+      const c = community.coin();
+      if (c?.state !== "live") return null;
+      const rewards = c.rewards.toLowerCase() as Address;
+      if (cachedPoolRewards === rewards && cachedPoolAddress) {
+        return cachedPoolAddress;
+      }
+      try {
+        const raw = await chain.read.readContract({
+          address: c.starter,
+          abi: starterAbi,
+          functionName: "market",
+          args: [c.rewards],
+        });
+        if (
+          typeof raw === "string" &&
+          isAddress(raw, { strict: false }) &&
+          raw.toLowerCase() !== zeroAddress
+        ) {
+          cachedPoolRewards = rewards;
+          cachedPoolAddress = raw.toLowerCase() as Address;
+          return cachedPoolAddress;
+        }
+      } catch {
+        // Pool lookup degrades cleanly when unavailable.
+      }
+      return null;
     },
 
     deliver: (member) => community.deliver(member),

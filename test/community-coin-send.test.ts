@@ -36,10 +36,12 @@ import {
   decodeFunctionData,
   encodeFunctionData,
   erc20Abi,
+  getAddress,
   http,
   keccak256,
   parseEther,
   toHex,
+  zeroAddress,
   zeroHash,
   type Abi,
   type Address,
@@ -103,6 +105,7 @@ const COMMUNITY_ID = directoryInstanceId(TEST_CHAIN_ID, COMMUNITY_KEY);
 const LINE = coinSendLine(COMMUNITY_ID);
 const COIN_ADDR = "0x0000000000000000000000000000000000000101" as Address;
 const REWARDS_ADDR = "0x0000000000000000000000000000000000000102" as Address;
+const POOL_ADDR = "0x0000000000000000000000000000000000000103" as Address;
 const STARTER_ADDR = networks.test.starters[0]!;
 const OWNER_ADDR = "0x0000000000000000000000000000000000000050" as Address;
 const MEMBER_1 = "0x00000000000000000000000000000000000000a1" as Address;
@@ -501,6 +504,7 @@ class PretendSendWorld {
       if (this.rpcFails) throw new Error("HTTP request failed");
       if (functionName === "paused") return this.onChainPausedFlag;
       if (functionName === "signer") return OWNER_ADDR;
+      if (functionName === "market") return POOL_ADDR;
       return 0n;
     },
     getContractEvents: async () => [],
@@ -1520,6 +1524,72 @@ test("Host service: zero send tables in SQLite, Rule 11 slow delivery returns 50
   // Mark both wallets palm-checked.
   host.markPalmChecked(MEMBER_1, WALLET_1);
   host.markPalmChecked(MEMBER_2, WALLET_2);
+
+  // DECISION.md (04:28 UTC) #1: /v1/member/view returns oneAtATime + pool, and
+  // /v1/coin-send/press refuses coin, OneAtATime, pool, rewards, self, zero,
+  // and wrong mixed-case EIP-55 checksum while accepting all-lower, all-upper,
+  // and valid EIP-55 mixed-case addresses!
+  const memberView = await host.post("/v1/member/view", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: WALLET_1,
+  });
+  assert.equal(memberView.status, 200);
+  assert.equal(memberView.body.coin.oneAtATime, ONE_AT_A_TIME_TESTNET_ADDRESS);
+  assert.equal(memberView.body.coin.pool, POOL_ADDR);
+
+  const sampleRecipient = "0x7a3f00000000000000000000000000000000c21d" as Address;
+  const validChecksum = getAddress(sampleRecipient);
+  const badChecksum =
+    validChecksum.slice(0, 2) +
+    (validChecksum[2] === "7" ? "7" : validChecksum[2]!) +
+    validChecksum.slice(3).replace(/[a-fA-F]/, (ch) =>
+      ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase(),
+    );
+  for (const forbidden of [
+    COIN_ADDR,
+    ONE_AT_A_TIME_TESTNET_ADDRESS,
+    POOL_ADDR,
+    REWARDS_ADDR,
+    WALLET_1,
+    MEMBER_1,
+    zeroAddress,
+    badChecksum,
+  ]) {
+    const refused = await host.post("/v1/coin-send/press", {
+      communityId: COMMUNITY_ID,
+      member: MEMBER_1,
+      wallet: WALLET_1,
+      to: forbidden,
+      amount: 100,
+      shown: zeroHash,
+      nonce: "0x0000000000cf",
+    });
+    assert.equal(
+      refused.status,
+      400,
+      `receiver ${forbidden} must be refused with 400`,
+    );
+    assert.equal(refused.body.error, "address_invalid");
+  }
+  // All-uppercase and valid EIP-55 mixed-case are accepted as-is!
+  for (const allowedTo of [
+    `0x${sampleRecipient.slice(2).toUpperCase()}`,
+    validChecksum,
+  ]) {
+    const okCase = await host.post("/v1/coin-send/press", {
+      communityId: COMMUNITY_ID,
+      member: MEMBER_2,
+      wallet: WALLET_2,
+      to: allowedTo,
+      amount: 10,
+      shown: zeroHash,
+      nonce: "0x0000000000ce",
+    });
+    assert.equal(okCase.status, 200, `receiver ${allowedTo} should succeed`);
+    assert.equal(okCase.body.kind, "prepared");
+    assert.equal(okCase.body.to, sampleRecipient);
+  }
 
   // Rule 11: hold Member 1's delivery past sendDeliveryTimeoutMs (60 ms).
   let releaseDelivery = () => {};

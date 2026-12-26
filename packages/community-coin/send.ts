@@ -9,7 +9,7 @@ import {
   encodeAbiParameters,
   encodeFunctionData,
   erc20Abi,
-  isAddress,
+  getAddress,
   keccak256,
   pad,
   stringToHex,
@@ -123,6 +123,8 @@ export interface CoinSendConfig {
   readonly contract: Address;
   readonly coin: Address;
   readonly chain: CoinSendChain;
+  /** Additional contract addresses refused as recipients (e.g. rewards, pool). */
+  readonly refusedRecipients?: readonly Address[];
   readonly clock?: () => number;
   /** Override for tests simulating pruned finalized history. */
   readonly prunedFinalBlocks?: bigint;
@@ -284,13 +286,54 @@ function normalizeMember(value: string): Address {
   return value as Address;
 }
 
-function normalizeAddress(value: string, code = "address_invalid"): Address {
-  if (typeof value !== "string" || !isAddress(value)) {
+const HEX_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+
+/** Validates a 0x address with 40 hex digits. All-lowercase and all-uppercase
+ * are accepted as-is; mixed-case must match its EIP-55 checksum. Rejects zero. */
+export function normalizeCoinSendAddress(
+  value: unknown,
+  code = "address_invalid",
+): Address {
+  if (typeof value !== "string") {
     throw new CoinSendError(code, 400);
   }
-  const lower = value.toLowerCase() as Address;
+  const trimmed = value.trim();
+  if (!HEX_ADDRESS_RE.test(trimmed)) {
+    throw new CoinSendError(code, 400);
+  }
+  const digits = trimmed.slice(2);
+  const lower = trimmed.toLowerCase() as Address;
+  if (/[a-f]/.test(digits) && /[A-F]/.test(digits)) {
+    if (getAddress(lower) !== trimmed) {
+      throw new CoinSendError(code, 400);
+    }
+  }
   if (lower === zeroAddress) throw new CoinSendError(code, 400);
   return lower;
+}
+
+function normalizeAddress(value: string, code = "address_invalid"): Address {
+  return normalizeCoinSendAddress(value, code);
+}
+
+function buildRefusedRecipientSet(
+  config: Pick<CoinSendConfig, "contract" | "coin" | "refusedRecipients">,
+  member: Address,
+  wallet: Address,
+): Set<string> {
+  const refused = new Set<string>([
+    zeroAddress,
+    member.toLowerCase(),
+    wallet.toLowerCase(),
+    config.coin.toLowerCase(),
+    config.contract.toLowerCase(),
+  ]);
+  if (config.refusedRecipients) {
+    for (const addr of config.refusedRecipients) {
+      if (addr) refused.add(addr.toLowerCase());
+    }
+  }
+  return refused;
 }
 
 function normalizeBytes32(value: string, code: string): Hex {
@@ -820,7 +863,7 @@ export function createViemCoinSendChain(
 
 function validatePriorWhats(
   raw: readonly CoinSendPriorEntry[] | undefined,
-  wallet: Address,
+  refusedRecipients: ReadonlySet<string>,
 ): CoinSendPriorEntry[] {
   if (!raw || raw.length === 0) return [];
   if (raw.length > COIN_SEND_MAX_PRIOR_WHATS) {
@@ -832,7 +875,7 @@ function validatePriorWhats(
     const what = normalizeBytes32(item.what, "invalid_json");
     if (what === zeroHash) throw new CoinSendError("invalid_json", 400);
     const to = normalizeAddress(item.to);
-    if (to === wallet) throw new CoinSendError("address_invalid", 400);
+    if (refusedRecipients.has(to)) throw new CoinSendError("address_invalid", 400);
     if (!Number.isSafeInteger(item.amount) || item.amount < 1) {
       throw new CoinSendError("amount_invalid", 400);
     }
@@ -984,13 +1027,18 @@ export async function checkCoinSend(
 ): Promise<CoinSendCheckResponse> {
   onlyTest(config.chainId);
   onlyTest(config.chain.chainId);
-  normalizeMember(input.member);
+  const member = normalizeMember(input.member);
   const wallet = normalizeAddress(input.wallet);
   const contract = normalizeAddress(config.contract);
   const coin = normalizeAddress(config.coin);
   const line = coinSendLine(config.communityId);
   const shown = normalizeBytes32(input.shown, "seen_invalid");
-  const priorWhats = validatePriorWhats(input.priorWhats, wallet);
+  const refusedRecipients = buildRefusedRecipientSet(
+    { contract, coin, refusedRecipients: config.refusedRecipients },
+    member,
+    wallet,
+  );
+  const priorWhats = validatePriorWhats(input.priorWhats, refusedRecipients);
   const prunedFinalBlocks =
     config.prunedFinalBlocks ?? COIN_SEND_PRUNED_FINAL_BLOCKS;
 
@@ -1015,7 +1063,7 @@ export async function checkCoinSend(
     const what = normalizeBytes32(input.check.what, "invalid_json");
     const before = normalizeBytes32(input.check.before, "invalid_json");
     const to = normalizeAddress(input.check.to);
-    if (to === wallet) throw new CoinSendError("address_invalid", 400);
+    if (refusedRecipients.has(to)) throw new CoinSendError("address_invalid", 400);
     const amount = input.check.amount;
     if (!Number.isSafeInteger(amount) || amount < 1) {
       throw new CoinSendError("amount_invalid", 400);
@@ -1455,17 +1503,22 @@ export async function prepareCoinSend(
   onlyTest(config.chain.chainId);
   const member = normalizeMember(input.member);
   const wallet = normalizeAddress(input.wallet);
+  const contract = normalizeAddress(config.contract);
+  const coin = normalizeAddress(config.coin);
+  const refusedRecipients = buildRefusedRecipientSet(
+    { contract, coin, refusedRecipients: config.refusedRecipients },
+    member,
+    wallet,
+  );
   const to = normalizeAddress(input.to);
-  if (to === wallet) throw new CoinSendError("address_invalid", 400);
+  if (refusedRecipients.has(to)) throw new CoinSendError("address_invalid", 400);
   if (!Number.isSafeInteger(input.amount) || input.amount < 1) {
     throw new CoinSendError("amount_invalid", 400);
   }
-  const contract = normalizeAddress(config.contract);
-  const coin = normalizeAddress(config.coin);
   const line = coinSendLine(config.communityId);
   const shown = normalizeBytes32(input.shown, "seen_invalid");
   const nonce = normalizeCoinSendNonce(input.nonce);
-  const priorWhats = validatePriorWhats(input.priorWhats, wallet);
+  const priorWhats = validatePriorWhats(input.priorWhats, refusedRecipients);
   const clock = config.clock ?? (() => Math.floor(Date.now() / 1000));
   const prunedFinalBlocks =
     config.prunedFinalBlocks ?? COIN_SEND_PRUNED_FINAL_BLOCKS;

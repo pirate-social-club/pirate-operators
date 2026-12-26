@@ -25,7 +25,7 @@ import type { LocaleCode } from "../../locale.ts";
 import { formatWholeCoins } from "../../ui/coin-format.ts";
 import { ErrorState } from "../../ui/error-state.tsx";
 import {
-  isValidCoinRecipient,
+  checkCoinRecipient,
   parseWholeCoinSendAmount,
 } from "../coin-send-model.ts";
 import { coinWalletMessage, type CoinWalletKey } from "./coin-wallet-locale.ts";
@@ -90,6 +90,7 @@ export interface CoinSendSheetProps {
   /** Daily transfer cap or wallet-ready amount for the community coin; when below available, shown under Amount. */
   readonly readyToday?: number;
   readonly readyReason?: "ok" | "daily_cap" | "empty" | "paused";
+  readonly refusedRecipients?: readonly (string | null | undefined)[];
   readonly senderAddress?: string;
   readonly forceMobile?: boolean;
   readonly locale?: LocaleCode;
@@ -166,15 +167,22 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
     controlled() && typedAmount() > selectedToken().available;
   const sender = () =>
     props.senderAddress ?? "0xfa170000000000000000000000000000000014b1";
-  const recipientInvalid = () =>
-    controlled() &&
-    to().trim().length > 0 &&
-    !isValidCoinRecipient(to(), sender());
+  const recipientCheck = () =>
+    checkCoinRecipient(to(), sender(), props.refusedRecipients);
+  const recipientError = () => {
+    if (!controlled()) return "";
+    const result = recipientCheck();
+    if (result.ok || result.reason === "empty") return "";
+    if (result.reason === "checksum") return t("checkAddress");
+    if (result.reason === "refused") return t("recipientNotAllowed");
+    return t("invalidRecipient");
+  };
+  const recipientInvalid = () => recipientError().length > 0;
   const nextDisabled = () => {
     if (overDailyLimit()) return true;
     if (!controlled()) return false;
     return (
-      !isValidCoinRecipient(to(), sender()) ||
+      !recipientCheck().ok ||
       typedAmount() < 1 ||
       overAvailable()
     );
@@ -367,7 +375,7 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
 
                 <Show when={recipientInvalid()}>
                   <p class="-mt-2 text-sm leading-5 text-destructive-text" role="alert">
-                    {t("invalidRecipient")}
+                    {recipientError()}
                   </p>
                 </Show>
 
@@ -406,7 +414,8 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
                       {selectedToken().symbol}
                     </span>
                     <button
-                      class="shrink-0 rounded-md bg-secondary px-2.5 py-1 text-sm font-medium text-foreground hover:bg-secondary/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      class="shrink-0 rounded-md bg-secondary px-2.5 py-1 text-sm font-medium text-foreground hover:bg-secondary/80 disabled:pointer-events-none disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      disabled={maxMovable() < 1}
                       onClick={fillMax}
                       type="button"
                     >
@@ -426,14 +435,17 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
                     )}
                     role={overDailyLimit() ? "alert" : undefined}
                   >
-                    {props.readyReason === "paused" ||
-                    props.readyReason === "empty"
-                      ? t("readyNow", {
+                    {props.readyReason === "paused"
+                      ? t("readyPaused", {
                           amount: formatWholeCoins(props.readyToday!),
                         })
-                      : t("readyToday", {
-                          amount: formatWholeCoins(props.readyToday!),
-                        })}
+                      : props.readyReason === "empty"
+                        ? t("readyEmpty", {
+                            amount: formatWholeCoins(props.readyToday!),
+                          })
+                        : t("readyToday", {
+                            amount: formatWholeCoins(props.readyToday!),
+                          })}
                   </p>
                 </Show>
 

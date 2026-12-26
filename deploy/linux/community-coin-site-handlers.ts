@@ -10,6 +10,7 @@ import { LEAST_SWAP as COIN_LEAST_SWAP } from "../../packages/community-coin/coi
 import { dayOf as coinDayOf } from "../../packages/community-coin/days.ts";
 import type { Activity } from "../../packages/community-coin/ledger.ts";
 import type { CoinNetworkName } from "../../packages/community-coin/network.ts";
+import { resolveOneAtATimeAddress } from "../../packages/community-coin/send-abi.ts";
 import {
   nextDeliveryDueAt,
   type createCoinDeliveryController,
@@ -149,6 +150,7 @@ export interface CoinSiteHandlersInputs {
   deliverRateLimit?: MemberRateLimit;
   coinSend?: CoinSendController;
   coinPalm?: CoinPalmController;
+  oneAtATimeAddress?: Address;
   prepareStandaloneSend?: (
     token: "usdm" | "eth",
     to: Address,
@@ -408,6 +410,14 @@ export function createCommunityCoinSiteDispatcher(
           };
         }
 
+        const oneAtATime = resolveOneAtATimeAddress(
+          input.network,
+          input.chainId,
+          input.oneAtATimeAddress ?? program.oneAtATimeAddress,
+        );
+        const pool =
+          (await program.coinPoolAddress?.().catch(() => null)) ?? null;
+
         return Response.json(
           {
             live: true,
@@ -415,6 +425,8 @@ export function createCommunityCoinSiteDispatcher(
             chainId: input.chainId,
             coin: {
               ...summary,
+              oneAtATime,
+              pool,
               paused: chainData ? chainData.onChainPaused : null,
               deliveryPaused: meta.deliveryPaused,
             },

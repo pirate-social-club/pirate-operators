@@ -4,6 +4,7 @@ import { Show } from "solid-js";
 import type { LocaleCode } from "../locale.ts";
 import { coinPictureUrl, formatWholeCoins } from "../ui/coin-format.ts";
 import type { CoinSendController } from "./coin-send-controller.ts";
+import { refusedCoinRecipientsForWallet } from "./coin-send-model.ts";
 import type { LiveCoinWalletData } from "./coin-wallet-model.ts";
 import {
   CoinSendSheet,
@@ -71,6 +72,7 @@ export function CoinSendFlow(props: CoinSendFlowProps) {
           onUnclearNewSend={props.controller.markUnclearSeenAndNewSend}
           readyReason={props.wallet.ready?.reason}
           readyToday={readyToday()}
+          refusedRecipients={refusedCoinRecipientsForWallet(props.wallet)}
           senderAddress={props.walletAddress}
           settled={props.controller.settled()}
           step={sheetStep()}

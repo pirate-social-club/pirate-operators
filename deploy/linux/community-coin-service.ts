@@ -302,6 +302,9 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
       : {}),
     coinSend: sendController,
     coinPalm: palmController,
+    ...(input.oneAtATimeAddress
+      ? { oneAtATimeAddress: input.oneAtATimeAddress }
+      : {}),
     ...(input.prepareStandaloneSend
       ? { prepareStandaloneSend: input.prepareStandaloneSend }
       : {}),

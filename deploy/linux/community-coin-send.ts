@@ -2,7 +2,7 @@
 // sending (SIMPLER.md rules 1 to 17). Keeps no send table, no queue, and no
 // periodic timer — only delivery of earned coins (with a short time limit) and
 // per-member request rate limits. Only the community's own coin; never ETH, USDm, or Swap.
-import { isAddress, zeroAddress, zeroHash, type Address, type Hex } from "viem";
+import { zeroAddress, zeroHash, type Address, type Hex } from "viem";
 import {
   CommunityError,
   exact,
@@ -15,6 +15,7 @@ import {
   COIN_SEND_MAX_PRIOR_WHATS,
   CoinSendError,
   checkCoinSend,
+  normalizeCoinSendAddress,
   normalizeCoinSendNonce,
   prepareCoinSend,
   type CoinSendCheckTarget,
@@ -55,12 +56,7 @@ function requireMember(value: unknown): Address {
 }
 
 function normalizeAddress(value: unknown, code = "address_invalid"): Address {
-  if (typeof value !== "string" || !isAddress(value)) {
-    throw new CommunityError(code, 400);
-  }
-  const lower = value.toLowerCase() as Address;
-  if (lower === zeroAddress) throw new CommunityError(code, 400);
-  return lower;
+  return normalizeCoinSendAddress(value, code);
 }
 
 function requireBytes32(value: unknown, code: string): Hex {
@@ -175,7 +171,7 @@ export function createCoinSendController(
     "coin_send_rate_limited",
   );
 
-  function sendConfigOf(program: CoinProgramPort) {
+  async function sendConfigOf(program: CoinProgramPort) {
     const coin = program.coin();
     if (coin?.state !== "live") {
       throw new CommunityError("coin_not_live", 409);
@@ -189,12 +185,20 @@ export function createCoinSendController(
       input.chainId,
       input.oneAtATimeAddress ?? program.oneAtATimeAddress,
     );
+    const pool = (await program.coinPoolAddress?.().catch(() => null)) ?? null;
+    const refusedRecipients: Address[] = [
+      coin.coin.toLowerCase() as Address,
+      coin.rewards.toLowerCase() as Address,
+      contract.toLowerCase() as Address,
+      ...(pool ? [pool.toLowerCase() as Address] : []),
+    ];
     return {
       chainId: input.chainId,
       communityId,
       contract,
       coin: coin.coin.toLowerCase() as Address,
       chain: sendChain,
+      refusedRecipients,
       clock: input.clock,
       ...(input.prunedFinalBlocks !== undefined
         ? { prunedFinalBlocks: input.prunedFinalBlocks }
@@ -236,7 +240,7 @@ export function createCoinSendController(
           throw new CommunityError("coin_not_live", 409);
         }
         const { storage, program } = session;
-        const config = sendConfigOf(program);
+        const config = await sendConfigOf(program);
 
         const result = await prepareCoinSend(
           config,
@@ -335,7 +339,7 @@ export function createCoinSendController(
         if (!session || session.program.coin()?.state !== "live") {
           throw new CommunityError("coin_not_live", 409);
         }
-        const config = sendConfigOf(session.program);
+        const config = await sendConfigOf(session.program);
 
         const view = await checkCoinSend(config, {
           member,

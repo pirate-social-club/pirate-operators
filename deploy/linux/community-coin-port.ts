@@ -119,6 +119,8 @@ export interface CoinProgramPort {
   memberChainView(member: string, wallet: Address): Promise<CoinMemberChainView>;
   onChainCoinBalance(wallet: Address): Promise<number>;
   onChainPaused(): Promise<boolean>;
+  /** Returns the coin's Uniswap V3 pool address from CoinStarter.market(rewards), cached per launch. */
+  coinPoolAddress?(): Promise<Address | null>;
   deliver(member: string): Promise<boolean>;
   deliverAll(): Promise<{ failed: string[]; waiting: string[] }>;
   settle(): Promise<{

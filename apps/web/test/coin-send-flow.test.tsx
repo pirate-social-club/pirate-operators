@@ -5,6 +5,7 @@
 // block guard, Rule 17 10-retry cap + pruning, coin-scoped Very palm scan
 // apart from Rewards, Arabic RTL, and zero MOSS opening without a double.
 import { render, type JSX } from "@solidjs/web";
+import { getAddress, zeroAddress } from "viem";
 import { afterEach, expect, test, vi } from "vitest";
 import type {
   CoinWalletResponse,
@@ -23,6 +24,7 @@ import { MemberWallet } from "../src/wallet/member-wallet.tsx";
 const ADDRESS = "0xfa170000000000000000000000000000000014b1";
 const COIN_ADDR = "0x0000000000000000000000000000000000000101";
 const REWARDS_ADDR = "0x0000000000000000000000000000000000000102";
+const POOL_ADDR = "0x0000000000000000000000000000000000000103";
 const CONTRACT_ADDR = "0x9e3ae9b3ab4ad142add0ad05d3a44cd715e7c830";
 const RECIPIENT = "0x7a3f00000000000000000000000000000000c21d";
 const RECIPIENT_2 = "0x9b4e00000000000000000000000000000000a912";
@@ -95,6 +97,8 @@ function makeWallet(
     coin: {
       address: COIN_ADDR,
       rewards: REWARDS_ADDR,
+      oneAtATime: CONTRACT_ADDR,
+      pool: POOL_ADDR,
       name: "Harbor Lights",
       symbol: "HARBOR",
       pictureHash: PICTURE_HASH,
@@ -1228,8 +1232,8 @@ test("Rule 14 replaced shows winning payment instead of didn't move; Rule 11 del
   findButton(host, "Send")!.click();
   await flushUi();
   const dialog = document.body.querySelector('[role="dialog"]')!;
-  // Paused reason shows "2,000 $HARBOR ready now.", NOT "More arrive tomorrow."
-  expect(dialog.textContent).toContain("2,000 $HARBOR ready now.");
+  // Paused reason shows true paused words, NOT "More arrive tomorrow."
+  expect(dialog.textContent).toContain("2,000 ready now. Coin delivery is paused.");
   expect(dialog.textContent).not.toContain("More arrive tomorrow");
 
   // Rule 11: try sending 5,000 -> 503 delivery_slow offers 2,000 already in wallet!
@@ -1241,7 +1245,9 @@ test("Rule 14 replaced shows winning payment instead of didn't move; Rule 11 del
   await flushUi();
   findButton(dialog, "Send 5,000 $HARBOR")!.click();
   await flushUi();
-  expect(dialog.textContent).toContain("2,000 $HARBOR in your wallet now");
+  expect(dialog.textContent).toContain(
+    "Delivery is taking longer. 2,000 $HARBOR in your wallet now.",
+  );
   expect((dialog.querySelectorAll("input")[1] as HTMLInputElement).value).toBe("2000");
 
   // Now submit 2,000 -> outage flips Checking to "Still checking", stale block 204 ignored, block 212 shows winning payment!
@@ -1331,7 +1337,7 @@ test("Rule 17 10-retry cap blocks eleventh before finality and unlocks once fina
   // All 10 unfinalized -> refuses 11th and shows waiting message.
   findButton(dialog, "Next")!.click();
   await flushUi();
-  expect(dialog.textContent).toContain("Wait for earlier tries to finish");
+  expect(dialog.textContent).toContain("Wait for earlier checks to finish.");
   expect(dialog.querySelector('[data-coin-send-state="review"]')).toBeNull();
 
   // First entry finalizes -> pruned via finalizedNotSent -> Next opens Review!
@@ -1353,4 +1359,160 @@ test("Rule 17 10-retry cap blocks eleventh before finality and unlocks once fina
   findButton(dialog2, "Try again")!.click();
   await flushUi();
   expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storage).seen).toBe(ZERO_HASH);
+});
+
+test("DECISION.md (04:28 UTC) #1 & #2: refuses coin, OneAtATime, pool, rewards, self, zero, and wrong EIP-55 checksum before review; accepts all-lower/all-upper; true words for daily_cap, paused, empty (EN & AR)", async () => {
+  const checksummed = getAddress(RECIPIENT);
+  const badChecksum = checksummed.replace(/[a-fA-F]/, (ch) =>
+    ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase(),
+  );
+  const allCaps = `0x${RECIPIENT.slice(2).toUpperCase()}`;
+
+  const storage = makeMemoryStorage();
+  const host = mount(() => (
+    <MemberWallet
+      address={ADDRESS}
+      coin={liveCoin}
+      coinFetcher={async (input) => {
+        const url = String(input);
+        if (url === "/api/coin/wallet") {
+          return Response.json(
+            makeWallet({
+              ready: { coins: 0, moreTomorrow: false, reason: "empty" },
+            }),
+          );
+        }
+        if (url === "/api/coin/transfers") return Response.json({ transfers: [] });
+        if (url === "/api/coin/send/status") return Response.json(makeStatus());
+        return new Response("not found", { status: 404 });
+      }}
+      coinSendApprover={async () => {}}
+      coinSendStorage={storage}
+      csrf="csrf-token"
+    />
+  ));
+  await flushUi();
+  await openCoinDetail(host);
+  findButton(host, "Send")!.click();
+  await flushUi();
+
+  const dialog = document.body.querySelector('[role="dialog"]')!;
+  // Empty supply shows honest empty text (never "More arrive tomorrow") and disables Max!
+  expect(dialog.textContent).toContain(
+    "0 ready now. The community’s coin supply is empty.",
+  );
+  expect(dialog.textContent).not.toContain("More arrive tomorrow");
+  expect(findButton(dialog, "Max")?.disabled).toBe(true);
+  disposers.splice(0).forEach((d) => d());
+  document.body.replaceChildren();
+
+  // Check recipient refusal & checksum validation before Review on an openable wallet.
+  const host2 = mount(() => (
+    <MemberWallet
+      address={ADDRESS}
+      coin={liveCoin}
+      coinFetcher={async (input) => {
+        const url = String(input);
+        if (url === "/api/coin/wallet") {
+          return Response.json(
+            makeWallet({
+              ready: { coins: 2_000, moreTomorrow: true, reason: "daily_cap" },
+            }),
+          );
+        }
+        if (url === "/api/coin/transfers") return Response.json({ transfers: [] });
+        if (url === "/api/coin/send/status") return Response.json(makeStatus());
+        return new Response("not found", { status: 404 });
+      }}
+      coinSendApprover={async () => {}}
+      coinSendStorage={makeMemoryStorage()}
+      csrf="csrf-token"
+    />
+  ));
+  await flushUi();
+  await openCoinDetail(host2);
+  findButton(host2, "Send")!.click();
+  await flushUi();
+  const dialog2 = document.body.querySelector('[role="dialog"]')!;
+  expect(dialog2.textContent).toContain("2,000 ready today. More arrive tomorrow.");
+
+  const [toInput, amountInput] = [...dialog2.querySelectorAll("input")] as [
+    HTMLInputElement,
+    HTMLInputElement,
+  ];
+  setInputValue(amountInput, "100");
+
+  // Wrong mixed-case EIP-55 checksum -> "Check this address." and Next disabled!
+  setInputValue(toInput, badChecksum);
+  await flushUi();
+  expect(dialog2.textContent).toContain("Check this address.");
+  expect(findButton(dialog2, "Next")?.disabled).toBe(true);
+
+  // Every forbidden contract/address refused before Review!
+  for (const forbidden of [
+    COIN_ADDR,
+    CONTRACT_ADDR,
+    POOL_ADDR,
+    REWARDS_ADDR,
+    ADDRESS,
+    zeroAddress,
+  ]) {
+    setInputValue(toInput, forbidden);
+    await flushUi();
+    expect(dialog2.textContent).toContain("Can’t send to this address.");
+    expect(findButton(dialog2, "Next")?.disabled).toBe(true);
+  }
+
+  // All lowercase, all uppercase, and valid EIP-55 mixed-case are accepted!
+  for (const valid of [RECIPIENT, allCaps, checksummed]) {
+    setInputValue(toInput, valid);
+    await flushUi();
+    expect(findButton(dialog2, "Next")?.disabled).toBe(false);
+  }
+  disposers.splice(0).forEach((d) => d());
+  document.body.replaceChildren();
+
+  // Arabic paused & empty true words + Arabic checksum message
+  for (const [reason, expectedAr] of [
+    ["paused", "\u20682,000\u2069 جاهزة الآن. تسليم العملات متوقّف مؤقّتاً."],
+    ["empty", "\u20682,000\u2069 جاهزة الآن. رصيد العملات لدى المجتمع فارغ."],
+  ] as const) {
+    const hostAr = mount(() => (
+      <MemberWallet
+        address={ADDRESS}
+        coin={liveCoin}
+        coinFetcher={async (input) => {
+          const url = String(input);
+          if (url === "/api/coin/wallet") {
+            return Response.json(
+              makeWallet({
+                ready: { coins: 2_000, moreTomorrow: false, reason },
+              }),
+            );
+          }
+          if (url === "/api/coin/transfers") return Response.json({ transfers: [] });
+          if (url === "/api/coin/send/status") return Response.json(makeStatus());
+          return new Response("not found", { status: 404 });
+        }}
+        coinSendApprover={async () => {}}
+        coinSendStorage={makeMemoryStorage()}
+        csrf="csrf-token"
+        locale="ar"
+      />
+    ));
+    await flushUi();
+    await openCoinDetail(hostAr);
+    findButton(hostAr, "إرسال")!.click();
+    await flushUi();
+    const dialogAr = document.body.querySelector('[role="dialog"]')!;
+    expect(dialogAr.textContent).toContain(expectedAr);
+    expect(dialogAr.textContent).not.toContain("والمزيد يصل غداً");
+
+    const toInputAr = dialogAr.querySelectorAll("input")[0] as HTMLInputElement;
+    setInputValue(toInputAr, badChecksum);
+    await flushUi();
+    expect(dialogAr.textContent).toContain("تحقّق من هذا العنوان.");
+    disposers.splice(0).forEach((d) => d());
+    document.body.replaceChildren();
+  }
 });

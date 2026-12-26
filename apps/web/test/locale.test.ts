@@ -150,7 +150,7 @@ test("live status locale switches to Arabic only for explicit ?lang=ar", () => {
   );
   assert.equal(
     coinWalletMessage("ar", "checkingSendStill"),
-    "ما زال التحقّق جارياً. يمكنك إغلاق هذه النافذة.",
+    "لا يزال التحقّق جارياً. يمكنك إغلاق هذه النافذة.",
   );
   assert.equal(
     coinWalletMessage("en", "unclearBlockLine", { block: "155" }),
@@ -169,19 +169,43 @@ test("live status locale switches to Arabic only for explicit ?lang=ar", () => {
     "لم يكتمل إرسالك السابق.",
   );
   assert.equal(
-    coinWalletMessage("en", "readyNow", { amount: "2,000", symbol: "HARBOR" }),
-    "2,000 $HARBOR ready now.",
+    coinWalletMessage("en", "checkAddress"),
+    "Check this address.",
   );
   assert.equal(
-    coinWalletMessage("ar", "readyNow", { amount: "2,000", symbol: "HARBOR" }),
-    "\u20682,000 $HARBOR\u2069 جاهزة الآن.",
+    coinWalletMessage("ar", "checkAddress"),
+    "تحقّق من هذا العنوان.",
+  );
+  assert.equal(
+    coinWalletMessage("en", "recipientNotAllowed"),
+    "Can’t send to this address.",
+  );
+  assert.equal(
+    coinWalletMessage("ar", "recipientNotAllowed"),
+    "لا يمكن الإرسال إلى هذا العنوان.",
+  );
+  assert.equal(
+    coinWalletMessage("en", "readyPaused", { amount: "2,000" }),
+    "2,000 ready now. Coin delivery is paused.",
+  );
+  assert.equal(
+    coinWalletMessage("ar", "readyPaused", { amount: "2,000" }),
+    "\u20682,000\u2069 جاهزة الآن. تسليم العملات متوقّف مؤقّتاً.",
+  );
+  assert.equal(
+    coinWalletMessage("en", "readyEmpty", { amount: "2,000" }),
+    "2,000 ready now. The community’s coin supply is empty.",
+  );
+  assert.equal(
+    coinWalletMessage("ar", "readyEmpty", { amount: "2,000" }),
+    "\u20682,000\u2069 جاهزة الآن. رصيد العملات لدى المجتمع فارغ.",
   );
   assert.equal(
     coinWalletMessage("en", "sendDeliverySlowWithCoins", {
       amount: "2,000",
       symbol: "HARBOR",
     }),
-    "Bringing your earned coins is taking longer. You can send up to 2,000 $HARBOR in your wallet now.",
+    "Delivery is taking longer. 2,000 $HARBOR in your wallet now.",
   );
   assert.ok(
     coinWalletMessage("ar", "sendDeliverySlowWithCoins", {
@@ -191,7 +215,10 @@ test("live status locale switches to Arabic only for explicit ?lang=ar", () => {
   );
   assert.ok(coinWalletMessage("en", "sendDeliverySlow").length > 0);
   assert.ok(coinWalletMessage("ar", "sendDeliverySlow").length > 0);
-  assert.ok(coinWalletMessage("en", "sendWaitPriorFinal").length > 0);
+  assert.equal(
+    coinWalletMessage("en", "sendWaitPriorFinal"),
+    "Wait for earlier checks to finish.",
+  );
   assert.ok(coinWalletMessage("ar", "sendWaitPriorFinal").length > 0);
   assert.equal(coinWeekDays("en").length, 7);
   assert.equal(coinWeekDays("ar").length, 7);

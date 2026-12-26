@@ -23,6 +23,7 @@ import {
   parseWholeCoinSendAmount,
   postCoinSendPress,
   readStoredCoinSend,
+  refusedCoinRecipientsForWallet,
   writeStoredCoinSend,
   type CoinSendApprover,
   type CoinSendPaymentSnapshot,
@@ -138,6 +139,7 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
   const pollMs = () => options.pollIntervalMs ?? DEFAULT_POLL_MS;
   const coinAddress = () => options.wallet()?.coin.address ?? "";
   const coinSymbol = () => options.wallet()?.coin.symbol ?? "";
+  const refusedRecipients = () => refusedCoinRecipientsForWallet(options.wallet());
 
   function ensureHydrated() {
     const addr = options.address().toLowerCase();
@@ -827,7 +829,10 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
     setNotice("");
     const recipient = to().trim();
     const wholeAmount = parseWholeCoinSendAmount(amount());
-    if (!isValidCoinRecipient(recipient, options.address()) || wholeAmount < 1) {
+    if (
+      !isValidCoinRecipient(recipient, options.address(), refusedRecipients()) ||
+      wholeAmount < 1
+    ) {
       return;
     }
     if (memPriorNotSent.length >= MAX_PRIOR_NOT_SENT) {
@@ -879,7 +884,10 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
     ensureHydrated();
     const recipient = to().trim();
     const wholeAmount = parseWholeCoinSendAmount(amount());
-    if (!isValidCoinRecipient(recipient, options.address()) || wholeAmount < 1) {
+    if (
+      !isValidCoinRecipient(recipient, options.address(), refusedRecipients()) ||
+      wholeAmount < 1
+    ) {
       setStep("details");
       return;
     }

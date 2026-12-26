@@ -2,6 +2,7 @@
 // stateless community coin OneAtATime sending (SIMPLER.md rules 1 to 17)
 // and coin-scoped Very palm verification.
 // Only the community's own coin; ETH, USDm, and Swap stay off here.
+import { getAddress } from "viem";
 import type { VerificationIntent } from "../../../../packages/rewards/contracts.ts";
 import type { LocaleCode } from "../locale.ts";
 import { coinWalletMessage } from "./established/coin-wallet-locale.ts";
@@ -9,6 +10,8 @@ import { coinWalletMessage } from "./established/coin-wallet-locale.ts";
 export const ZERO_HASH =
   "0x0000000000000000000000000000000000000000000000000000000000000000";
 export const MAX_PRIOR_NOT_SENT = 10;
+const TESTNET_ONE_AT_A_TIME_ADDRESS =
+  "0x9e3ae9b3ab4ad142add0ad05d3a44cd715e7c830";
 
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
@@ -218,13 +221,74 @@ export function shortCoinAddress(address: string): string {
     : `${address.slice(0, 6)}…${address.slice(-4)}`;
 }
 
-export function isValidCoinRecipient(raw: string, senderAddress: string): boolean {
+export type CoinRecipientCheck =
+  | { readonly ok: true; readonly address: string }
+  | {
+      readonly ok: false;
+      readonly reason: "empty" | "format" | "checksum" | "refused";
+    };
+
+/** Computes the protocol contract addresses refused as coin Send recipients:
+ * the coin's own contract, OneAtATime, the rewards contract, and the pool. */
+export function refusedCoinRecipientsForWallet(
+  wallet: {
+    readonly chainId?: number;
+    readonly coin: {
+      readonly address: string;
+      readonly rewards: string;
+      readonly oneAtATime?: string;
+      readonly pool?: string | null;
+    };
+  } | null,
+): readonly string[] {
+  if (!wallet) return [];
+  const out = [wallet.coin.address, wallet.coin.rewards];
+  if (wallet.coin.oneAtATime) {
+    out.push(wallet.coin.oneAtATime);
+  } else if (wallet.chainId === 6343) {
+    out.push(TESTNET_ONE_AT_A_TIME_ADDRESS);
+  }
+  if (wallet.coin.pool) out.push(wallet.coin.pool);
+  return out;
+}
+
+/** Validates a coin Send recipient before review:
+ * - All lowercase or all uppercase hex is accepted as-is; mixed case must match
+ *   its EIP-55 checksum ("Check this address").
+ * - Refuses zero address, sender's own address, coin contract, OneAtATime,
+ *   rewards contract, and pool address. */
+export function checkCoinRecipient(
+  raw: string,
+  senderAddress: string,
+  refusedRecipients: readonly (string | null | undefined)[] = [],
+): CoinRecipientCheck {
   const trimmed = raw.trim();
-  if (!ADDRESS_RE.test(trimmed)) return false;
+  if (trimmed.length === 0) return { ok: false, reason: "empty" };
+  if (!ADDRESS_RE.test(trimmed)) return { ok: false, reason: "format" };
+  const digits = trimmed.slice(2);
   const lower = trimmed.toLowerCase();
-  if (lower === ZERO_ADDRESS) return false;
-  if (lower === senderAddress.toLowerCase()) return false;
-  return true;
+  if (/[a-f]/.test(digits) && /[A-F]/.test(digits)) {
+    if (getAddress(lower) !== trimmed) {
+      return { ok: false, reason: "checksum" };
+    }
+  }
+  if (lower === ZERO_ADDRESS || lower === senderAddress.toLowerCase()) {
+    return { ok: false, reason: "refused" };
+  }
+  for (const addr of refusedRecipients) {
+    if (addr && addr.toLowerCase() === lower) {
+      return { ok: false, reason: "refused" };
+    }
+  }
+  return { ok: true, address: lower };
+}
+
+export function isValidCoinRecipient(
+  raw: string,
+  senderAddress: string,
+  refusedRecipients?: readonly (string | null | undefined)[],
+): boolean {
+  return checkCoinRecipient(raw, senderAddress, refusedRecipients).ok;
 }
 
 export function parseWholeCoinSendAmount(raw: string): number {
