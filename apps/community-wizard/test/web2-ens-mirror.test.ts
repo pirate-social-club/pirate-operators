@@ -2392,7 +2392,7 @@ test("origin mirror admission verifier marks its loopback client-config probe wi
 // Offline failures to cover: authorizing the installed root instead of the
 // published one, stale or missing policy pins, identity drift, unresolved or
 // changed pointers, and writes crossing a timeout, failed save or restart.
-async function waitingPage(t: test.TestContext, create = false) {
+async function waitingPage(t: test.TestContext, create = false, loseFirstReply = false) {
   const directory = await mkdtemp(join(tmpdir(), "ens-wait-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const fx = await makeFixtureArtifacts();
@@ -2506,7 +2506,16 @@ async function waitingPage(t: test.TestContext, create = false) {
       confirmPublish: true, expectedEns: ens, expectedRootCid: target.admission.receipt.rootCid,
       expectedCarSha256: target.admission.receipt.carSha256,
     }, fx.selection);
-  assert.equal((await publish(await open(first), first)).state, "published");
+  if (loseFirstReply) {
+    remote.onWrite = async root => {
+      remote.target = root;
+      throw new Error("lost first reply");
+    };
+    assert.equal((await publish(await open(first), first)).state, "unavailable");
+    remote.onWrite = async () => {};
+  } else {
+    assert.equal((await publish(await open(first), first)).state, "published");
+  }
   assert.deepEqual(writes, [a]);
   remote.now += IPNS_REFRESH_INTERVAL_SECONDS;
   reads.length = 0;
@@ -2604,6 +2613,57 @@ test("waiting renewal checks both policy pins, saved identity and the retained a
 });
 
 const hold = "ens_mirror_write_unconfirmed_check_provider";
+// A first write may land without a reply. A retry must neither overwrite a
+// different target nor infer success from resolution or create another key.
+for (const create of [false, true]) {
+  test(`lost first Publish on a ${create ? "new" : "reused"} key requires the exact target on retry`, async t => {
+    const { a, b, first, remote, journal, open, publish, writes, reads } = await waitingPage(t, create, true);
+    const lost = JSON.parse(await journal());
+    assert.equal(lost.published, null);
+    assert.equal(lost.publicationPin, undefined);
+    assert.equal(lost.pendingWrite.rootCid, a);
+    assert.equal(remote.target, a);
+    for (const target of [b, null]) {
+      remote.target = target;
+      const retry = await open(first);
+      const result = await publish(retry, first);
+      assert.deepEqual(writes, [a], "retry must not overwrite a changed or unresolved target");
+      assert.equal(result.state, "unavailable");
+      assert.equal(reads.at(-1), target ?? "unresolved");
+      assert.deepEqual(JSON.parse(await journal()), lost);
+    }
+    // A missing pin must not trigger an archive import over a changed target.
+    remote.pins.delete(a);
+    remote.target = b;
+    assert.equal((await publish(await open(first), first)).state, "unavailable");
+    assert.deepEqual(writes, [a]);
+    assert.deepEqual(remote.imports, []);
+    remote.pins.add(a);
+    remote.target = a;
+    assert.deepEqual(await (await open(first)).renewIfDue(), { outcome: "skipped", reason: "not_published" });
+    assert.equal((await publish(await open(first), first)).state, "published");
+    assert.deepEqual(writes, [a, a]);
+    assert.deepEqual(JSON.parse(await journal()).pendingWrite, { ...lost.pendingWrite, refreshed: true });
+    assert.equal((await (await open(first)).renewIfDue()).outcome, "not_due");
+  });
+}
+
+// Even before a switch has a reservation, the source can change during preflight.
+test("a conflicting first switch preflight holds the source when it returns before restart", async t => {
+  const { a, fx, first, remote, open, publish, writes, journal } = await waitingPage(t);
+  remote.target = fx.activeMirrorCid;
+  assert.equal((await publish(await open())).state, "unavailable");
+  const held = JSON.parse(await journal());
+  assert.equal(held.transition, undefined);
+  assert.equal(held.targetConflict, true);
+  remote.target = a;
+  assert.deepEqual(await (await open()).renewIfDue(), { outcome: "skipped", reason: hold });
+  await assert.rejects(publish(await open()), new RegExp(hold));
+  assert.deepEqual(writes, [a]);
+  assert.equal((await publish(await open(first), first)).state, "published");
+  assert.deepEqual(writes, [a, a]);
+});
+
 for (const failure of ["lost reply", "lost save"] as const) {
   test(`a switch with a ${failure} cannot revert to the old page after restart`, async (t) => {
     const { a, b, open, publish, writes, remote, journal, fx, first, second, policy } = await waitingPage(t);

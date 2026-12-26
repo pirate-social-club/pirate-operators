@@ -203,6 +203,7 @@ test("the mirror list and the signed admission reach the host file, and unusable
 function syntheticProvider(rootCid: string, older: string) {
   const calls: string[] = [];
   let target = "/ipfs/" + older, pinned = false, loseReply = false;
+  const fault = { unresolved: false, changeAfterWrite: false };
   // A synthetic provider. Any other address, including the ENS RPC, fails.
   const fetcher: typeof fetch = async input => {
     const url = new URL(input instanceof Request ? input.url : input);
@@ -215,7 +216,9 @@ function syntheticProvider(rootCid: string, older: string) {
       pinned = true;
       return new Response(JSON.stringify({ Root: { Cid: { "/": rootCid }, PinErrorMsg: "" } }) + "\n");
     }
-    if (call === "name/resolve") return Response.json({ Path: target });
+    if (call === "name/resolve") return fault.unresolved
+      ? Response.json({ Type: "error", Message: "could not resolve name" }, { status: 500 })
+      : Response.json({ Path: target });
     assert.equal(call, "name/publish");
     assert.equal(url.searchParams.get("key"), keyLabel);
     target = url.searchParams.get("arg")!;
@@ -223,10 +226,12 @@ function syntheticProvider(rootCid: string, older: string) {
       loseReply = false;
       throw new Error("lost publish reply");
     }
-    return Response.json({ Name: ipns, Value: target });
+    const reply = Response.json({ Name: ipns, Value: target });
+    if (fault.changeAfterWrite) target = "/ipfs/" + older;
+    return reply;
   };
   return { fetcher, calls, target: () => target, dropReply: () => { loseReply = true; },
-    changeTarget: () => { target = "/ipfs/" + older; } };
+    fault, changeTarget: () => { target = "/ipfs/" + older; }, restore: () => { target = "/ipfs/" + rootCid; } };
 }
 
 // Losing the signed policy at the installed boundary leaves no pin. A stale
@@ -242,7 +247,7 @@ async function installedPage(t: TestContext) {
   const self = await processIdentity(process.pid);
   assert(self);
   const lease = await acquireOperation(at("state/plans"), "ens-open", installationId, {}, self.pidNamespace);
-  const { fetcher, calls, target, dropReply, changeTarget } = syntheticProvider(rootCid, await cid("older"));
+  const { fetcher, calls, target, dropReply, changeTarget, restore, fault } = syntheticProvider(rootCid, await cid("older"));
   const selection = { communityId: identities.communityId, origin };
   const path = at("state/wizard/ens-mirror/web2-ens-mirror-original.json");
   const journal = () => readFile(path, "utf8");
@@ -276,7 +281,7 @@ async function installedPage(t: TestContext) {
   await mkdir(at("state/wizard/ens-mirror"), { mode: 0o700 });
   await writeFile(at("state/wizard/ens-mirror/filebase-ipns.token"), "invented-token", { mode: 0o600 });
   return { at, issuer, body, policy, sign, admissionFile, open, calls, target, selection, rootCid, journal,
-    tryOpen, seed, dropReply, changeTarget, day: () => { now += 86_400; } };
+    tryOpen, seed, dropReply, changeTarget, restore, fault, day: () => { now += 86_400; } };
 }
 
 test("installed ENS publication pins the signed page and the reopened scheduler renews only that page", async t => {
@@ -304,7 +309,7 @@ test("installed ENS publication pins the signed page and the reopened scheduler 
 
 // A timeout can leave a durable reservation. Neither successful path may
 // make the next startup unreadable, forget the write or invent switch authority.
-async function lostInstalledReply(t: TestContext, pinned: boolean) {
+async function publishedInstalledPage(t: TestContext, pinned: boolean) {
   const f = await installedPage(t);
   const first = await f.open();
   assert.equal((await first.publish()).state, "published");
@@ -318,6 +323,11 @@ async function lostInstalledReply(t: TestContext, pinned: boolean) {
     await f.seed(original);
   }
   f.day();
+  return { f, original };
+}
+
+async function lostInstalledReply(t: TestContext, pinned: boolean) {
+  const { f, original } = await publishedInstalledPage(t, pinned);
   const owner = await f.open();
   f.calls.length = 0;
   f.dropReply();
@@ -369,9 +379,7 @@ test("installed ENS refuses invalid pending history and holds a legacy write on 
   assert.equal(f.calls.length, 0);
   await f.seed(lost);
   f.changeTarget();
-  const owner = await f.open();
-  assert.equal((await owner.publish()).state, "unavailable");
-  await owner.close();
+  // The scheduler sees this conflict first, independently of owner Publish.
   assert.equal((await (await f.open()).startup()).outcome, "failed");
   assert.ok(f.calls.includes("name/resolve"));
   assert.ok(!f.calls.includes("name/publish"));
@@ -379,6 +387,72 @@ test("installed ENS refuses invalid pending history and holds a legacy write on 
   assert.equal(held.targetConflict, true);
   assert.deepEqual(held.pendingWrite, lost.pendingWrite);
   assert.deepEqual(held.published, lost.published);
+});
+
+// A conflict seen only by Publish must outlast the outage. Checking again
+// while the target is still wrong could mask a missing owner hold.
+for (const stage of ["preflight", "readback"]) {
+  test(`installed ENS holds a legacy Publish ${stage} conflict before any scheduler observation`, async t => {
+    const { f, lost } = await lostInstalledReply(t, false);
+    if (stage === "preflight") f.changeTarget();
+    else f.fault.changeAfterWrite = true;
+    const owner = await f.open();
+    assert.equal((await owner.publish()).state, "unavailable");
+    await owner.close();
+    assert.ok(f.calls.includes("name/resolve"));
+    assert.equal(f.calls.filter(call => call === "name/publish").length, stage === "preflight" ? 0 : 1);
+    const held = JSON.parse(await f.journal());
+    assert.deepEqual(held.pendingWrite, lost.pendingWrite);
+    assert.deepEqual(held.published, lost.published);
+    assert.equal(held.targetConflict, true);
+    f.fault.changeAfterWrite = false;
+    f.restore();
+    f.day();
+    f.calls.length = 0;
+    assert.deepEqual(await (await f.open()).startup(), { outcome: "skipped", reason: "ens_mirror_write_unconfirmed_check_provider" });
+    assert.ok(!f.calls.includes("name/publish"));
+    assert.deepEqual(JSON.parse(await f.journal()), held);
+    const retry = await f.open();
+    assert.equal((await retry.publish()).state, "published");
+    await retry.close();
+    assert.equal(f.calls.filter(call => call === "name/publish").length, 1);
+    const confirmed = JSON.parse(await f.journal());
+    assert.equal(confirmed.targetConflict, undefined);
+    assert.equal(confirmed.publicationPin, undefined);
+    assert.deepEqual(confirmed.pendingWrite, lost.pendingWrite);
+    assert.equal((await (await f.open()).startup()).outcome, "not_due");
+  });
+}
+
+// A lost scheduled reply on a legacy page must not permit another write
+// after backoff without a positive read of the original target.
+test("installed ENS guards an unresolved legacy renewal after a lost scheduled reply", async t => {
+  const { f, original } = await publishedInstalledPage(t, false);
+  f.calls.length = 0;
+  f.dropReply();
+  assert.equal((await (await f.open()).startup()).outcome, "failed");
+  assert.equal(f.calls.filter(call => call === "name/publish").length, 1);
+  const lost = JSON.parse(await f.journal());
+  assert.deepEqual(lost.published, original.published);
+  f.day();
+  f.fault.unresolved = true;
+  f.calls.length = 0;
+  const retry = await (await f.open()).startup();
+  assert.ok(f.calls.includes("name/resolve"));
+  assert.ok(!f.calls.includes("name/publish"), "unresolved retry must not publish");
+  assert.equal(retry.outcome, "failed");
+  assert.deepEqual(lost.pendingWrite, { ipns, rootCid: f.rootCid, startedAt: original.published.publishedAt + 86_400 });
+  const failed = JSON.parse(await f.journal());
+  assert.deepEqual(failed.pendingWrite, lost.pendingWrite);
+  assert.deepEqual(failed.published, original.published);
+  f.day();
+  f.fault.unresolved = false;
+  assert.equal((await (await f.open()).startup()).outcome, "renewed");
+  assert.equal(f.calls.filter(call => call === "name/publish").length, 1);
+  const saved = JSON.parse(await f.journal());
+  assert.deepEqual(saved.pendingWrite, lost.pendingWrite);
+  assert.equal(saved.publicationPin, undefined);
+  assert.equal((await (await f.open()).startup()).outcome, "not_due");
 });
 
 test("installed ENS rejects replaced admission bytes and a changed policy before provider access", async t => {
