@@ -2027,7 +2027,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   function startFreshSignIn() {
     return run(async () => {
-      pendingSignInLearning = undefined;
+      clearPendingLearning();
       await signIn();
     });
   }
