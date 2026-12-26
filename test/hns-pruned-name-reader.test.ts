@@ -1,5 +1,5 @@
 // Opt in by naming this file in draft.yml on a disposable hosted runner.
-// Preload the isolated image from harness/hns-mixed-delegation-regtest.ts.
+// Use the local image ID produced by harness/ci/pruned-hsd/stage.sh.
 // The offline lane cannot pull it. Missing inputs must fail an explicit trial.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -9,7 +9,6 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { readTrustedHsdAnchor, type HnsTrustedNodeConfig } from "../deploy/linux/hns-custody-gather.ts";
 
-const packaging = "pirate-hsd-regtest:hns-import-plan";
 const root = "exampletld";
 const selected = process.env.RUN === "lane-tests.mjs run root" && !!process.env.GITHUB_STEP_SUMMARY;
 const budget = 20 * 60_000;
@@ -119,8 +118,9 @@ test("pruned HSD keeps committed name reads across restart", {
   deadline = Date.now() + budget;
   assert.ok(Object.values(networkInterfaces()).flat().every((entry) => entry?.internal),
     "requires an offline runner namespace");
-  const image = docker(["image", "ls", "--no-trunc", "--format", "{{.ID}}", packaging]);
-  assert.match(image, /^sha256:[a-f0-9]{64}$/, `missing preloaded ${packaging} (HSD 8.0.0), no pull allowed`);
+  const image = process.env.PIRATE_HSD_REGTEST_IMAGE ?? "";
+  assert.match(image, /^sha256:[0-9a-f]{64}$/, "missing pinned HSD 8.0.0 image ID");
+  assert.equal(docker(["image", "inspect", "--format", "{{.Id}}", image]), image);
   const { version, first, keep, interval } = JSON.parse(docker([
     "run", "--rm", "--network=none", "--pull=never", "--entrypoint=node", image, "-e", `
       const net = require("hsd/lib/protocol/networks").regtest;

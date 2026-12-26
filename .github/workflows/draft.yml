@@ -186,6 +186,18 @@ jobs:
       - name: Install pinned Caddy for real HTTPS ingress tests
         if: steps.near.outputs.root == 'true'
         run: harness/ci/install-caddy.sh
+      - name: Stage the pinned HSD regtest image for the isolated pruning case
+        if: >-
+          github.event_name == 'workflow_dispatch' && inputs.lane == 'pruned-name-reader-20261227' &&
+          inputs.tests == 'test/hns-pruned-name-reader.test.ts' && inputs.machines == '1' &&
+          inputs.repeat == '1' && steps.near.outputs.root == 'true'
+        timeout-minutes: 15
+        env:
+          LANE: ${{ inputs.lane }}
+          TESTS: ${{ inputs.tests }}
+          MACHINE: ${{ matrix.machine }}
+          REPEAT: ${{ inputs.repeat }}
+        run: bash harness/ci/pruned-hsd/stage.sh
       - name: Run the chosen root tests without external networking
         if: steps.near.outputs.root == 'true'
         env:
@@ -193,7 +205,7 @@ jobs:
           TEST_SHARD: 1/1
           RUN: ${{ inputs.lane && 'lane-tests.mjs run root' || 'draft-tests.mjs run' }}
         run: |
-          sudo --preserve-env=PATH,HOME,TEST_SHARD,RUN,GITHUB_STEP_SUMMARY,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
+          sudo --preserve-env=PATH,HOME,TEST_SHARD,RUN,GITHUB_STEP_SUMMARY,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256,PIRATE_HSD_REGTEST_IMAGE unshare --net bash -c '
             set -euo pipefail
             ip link set lo up
             TMPDIR="$(mktemp -d)"
