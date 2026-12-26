@@ -26,7 +26,7 @@ import {
   DeferredFeatureBoundary,
   restoreFocus,
 } from "../ui/deferred-feature-boundary.tsx";
-import { fragmentNavigationHref, type AppView } from "../shell/routing.ts";
+import { fragmentNavigationHref, listenerHref, type AppView } from "../shell/routing.ts";
 import { loadOnce } from "./load-once.ts";
 
 const loadMobileNavDrawer = loadOnce(() => import("./mobile-nav-drawer.tsx"));
@@ -168,6 +168,7 @@ export function CommunityAppShell(props: {
       ? (safeAccountHandle(props.accountHandle) ??
         safeAccountHandle(props.accountSeed))
       : undefined;
+  const communityHref = listenerHref("/#/community");
   const knownCommunities = (): readonly NavigationCommunity[] =>
     props.communities?.length
       ? props.communities
@@ -176,26 +177,26 @@ export function CommunityAppShell(props: {
             {
               communityId: props.communityId || "current",
               displayName: props.name,
-              href: "/#/community",
+              href: communityHref,
               avatarSrc: props.communityAvatarSrc,
             },
           ]
         : [];
   const items = (): SidebarItem[] => [
-    { id: "home", label: "For You", href: "/#/", iconKind: "home" },
-    { id: "songs", label: "Your songs", href: "/#/songs", iconKind: "songs" },
-    { id: "wallet", label: "Wallet", href: "/wallet", iconKind: "wallet" },
+    { id: "home", label: "For You", href: listenerHref("/#/"), iconKind: "home" },
+    { id: "songs", label: "Your songs", href: listenerHref("/#/songs"), iconKind: "songs" },
+    { id: "wallet", label: "Wallet", href: listenerHref("/wallet"), iconKind: "wallet" },
     {
       id: "notifications",
       label: "Notifications",
-      href: "/#/notifications",
+      href: listenerHref("/#/notifications"),
       iconKind: "notifications",
       unread: props.notificationsUnread,
     },
     {
       id: "profile",
       label: "Profile",
-      href: "/#/account",
+      href: listenerHref("/#/account"),
       iconKind: "profile",
     },
     ...(props.storeComingSoon
@@ -241,7 +242,7 @@ export function CommunityAppShell(props: {
       communities={knownCommunities()}
       currentPath={
         props.view === "community" || props.view === "song"
-          ? "/#/community"
+          ? communityHref
           : undefined
       }
       navigationScope={{
@@ -250,7 +251,7 @@ export function CommunityAppShell(props: {
           communityId: props.communityId,
           displayName: props.name,
           avatarSrc: props.communityAvatarSrc,
-          href: "/#/community",
+          href: communityHref,
         },
       }}
       signInAction={
@@ -366,13 +367,13 @@ export function CommunityAppShell(props: {
                     communityId: props.communityId,
                     displayName: props.name,
                     avatarSrc: props.communityAvatarSrc,
-                    href: "/#/community",
+                    href: communityHref,
                   },
                 }}
                 currentPath={
                   props.view === "community" ||
                   (props.view === "home" && !props.fullScreen)
-                    ? "/#/community"
+                    ? communityHref
                     : undefined
                 }
                 onNavigate={go}

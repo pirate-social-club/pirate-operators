@@ -17,6 +17,7 @@ import {
   SongOperatorDialog,
   type SongOperatorAction,
 } from "./song-operator-dialog.tsx";
+import { listenerHref } from "./routing.ts";
 import { songPageText } from "./song-page-locale.ts";
 
 /** "1 in 2", in lowest terms. Nothing from 99 in 100: "999999 in 1000000" helps nobody. */
@@ -393,7 +394,7 @@ export function SongPage(
           >
             <a
               class={buttonVariants({ variant: "secondary", class: "md:hidden" })}
-              href="/wallet"
+              href={listenerHref("/wallet")}
             >
               Wallet
             </a>

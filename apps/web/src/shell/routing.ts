@@ -104,6 +104,24 @@ export function listenerCommunity(url: URL): string | null | undefined {
   return ids[0];
 }
 
+export const isWalletPage = (pathname: string) =>
+  ["/wallet", "/verify/very", "/operator/rewards"].includes(pathname);
+
+/** Build the actual link before a browser can open it in a new tab. Carry
+ * only the comparison, never the old page's claim or other query data. */
+export function listenerHref(href: string, current?: URL): string {
+  if (!current && typeof location === "undefined") return href;
+  current ??= new URL(location.href);
+  const id = listenerCommunity(current);
+  if (id === undefined) return href;
+  const target = new URL(href, current);
+  if (target.origin !== current.origin) return href;
+  target.searchParams.set("listenerCommunity", id ?? "");
+  if (id) target.searchParams.set("listenerOrigin", current.origin);
+  else target.searchParams.delete("listenerOrigin");
+  return target.href;
+}
+
 /** Internal fragment destinations retain public URL context. This never grants
  * account authority; session/cookie guards remain independent of query data. */
 export function fragmentNavigationHref(href: string, current?: URL): string {
@@ -115,16 +133,8 @@ export function fragmentNavigationHref(href: string, current?: URL): string {
     return href;
   }
   if (target.origin !== current.origin) return href;
-  // The wallet has its own document and sign-in. Keep just the comparison
-  // across that boundary. A broken pair stays broken without copying its data.
-  if ((current.pathname === "/" && target.pathname === "/wallet") ||
-      (current.pathname === "/wallet" && target.pathname === "/")) {
-    const id = listenerCommunity(current);
-    if (id === undefined) return href;
-    target.searchParams.set("listenerCommunity", id ?? "");
-    if (id) target.searchParams.set("listenerOrigin", current.origin);
-    return target.href;
-  }
+  if (isWalletPage(target.pathname) || (isWalletPage(current.pathname) && target.pathname === "/"))
+    return listenerHref(href, current);
   if (
     target.pathname !== current.pathname ||
     !(

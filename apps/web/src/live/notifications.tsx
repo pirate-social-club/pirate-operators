@@ -12,7 +12,7 @@ import {
   type NotificationsView,
 } from "../shell/notifications-content.tsx";
 import { compactRelativeTime } from "../shell/reference/relative-time.ts";
-import { danceUrl } from "../shell/routing.ts";
+import { danceUrl, listenerHref } from "../shell/routing.ts";
 import { POST_ROOM_LOW } from "../../../../packages/community-media/room.ts";
 import { CommunityRequestError, get } from "./api.ts";
 import { isAccountRestricted, restrictedVideoFailedText } from "./account-restricted.ts";
@@ -215,14 +215,14 @@ export function LiveNotifications(props: {
       unread,
     };
     const firstWeek = firstWeekNoticeRow(item, shared, liveStatusLocale());
-    if (firstWeek) return firstWeek;
+    if (firstWeek) return firstWeek.href ? { ...firstWeek, href: listenerHref(firstWeek.href) } : firstWeek;
     if (item.kind === "claim_ready")
       return {
         ...shared,
         tone: "won",
         text: `You won ${formatUnits(BigInt(item.amountAtomic), item.tokenDecimals)} test USDm`,
         // Never /wallet?claim=, which claims as it loads.
-        href: "/wallet",
+        href: listenerHref("/wallet"),
       };
     if (item.kind === "site_job_failing" && item.job === "media_space" && item.reason === "post_room_low")
       return { ...shared, tone: "problem", text: notices.post_room_low };

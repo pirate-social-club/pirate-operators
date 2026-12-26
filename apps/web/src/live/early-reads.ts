@@ -53,7 +53,8 @@ if (!page.pirateEarlyReads) {
   ask("/api/session");
   // Listener arrivals make their own bounded, anonymous reads without redirects.
   const params = location.search ? new URLSearchParams(location.search) : null;
-  if (!params?.has("listenerCommunity") && !params?.has("listenerOrigin")) {
+  const fromListener = params?.has("listenerCommunity") || params?.has("listenerOrigin");
+  if (!fromListener) {
     ask("/.well-known/pirate-client.json");
     ask("/api/public/community");
   }
@@ -64,13 +65,16 @@ if (!page.pirateEarlyReads) {
     ask("/api/profile/owner");
     fetchCode("dance");
   } else if (pathname === "/wallet") {
-    // Fails where there are none, and then the page decides for itself.
-    const rewards = settings.then(async (response) => {
-      const said = (await response.clone().json()) as { rewardsPage?: unknown } | null;
-      if (!response.ok || said?.rewardsPage !== true) throw new Error("no_rewards");
-    });
-    ask("/api/rewards/wallet", rewards);
-    ask("/api/rewards/credits?limit=100", rewards);
+    // A marked wallet waits for comparison before reading private data.
+    if (!fromListener) {
+      // Fails where there are none, and then the page decides for itself.
+      const rewards = settings.then(async (response) => {
+        const said = (await response.clone().json()) as { rewardsPage?: unknown } | null;
+        if (!response.ok || said?.rewardsPage !== true) throw new Error("no_rewards");
+      });
+      ask("/api/rewards/wallet", rewards);
+      ask("/api/rewards/credits?limit=100", rewards);
+    }
     fetchCode("wallet");
   } else if (pathname === "/") {
     const hasActivity =

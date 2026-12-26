@@ -80,9 +80,13 @@ proof or session is copied. Media and publication receipts keep their own URLs.
 The app uses the pair only for comparison. It checks the actual origin and
 the site's public bootstrap and community on arrival and again on Sign in,
 before opening the wallet. The comparison stays with internal fragment
-navigation and the link to and from `/wallet`. Either parameter requires
-both. A malformed, duplicate, incomplete, unreadable or conflicting result
-blocks sign-in.
+navigation and wallet links, including a new tab or another tap on Wallet.
+Losing access clears claim and resume data but keeps the comparison on
+the page and its sign-in link. Either parameter requires both. A malformed,
+duplicate, incomplete, unreadable or conflicting result blocks sign-in.
+On retry the public page can load while sign-in waits for the current
+session answer. A marked wallet waits for the comparison and session
+before reading private rewards or showing controls.
 Check the link and try again. Retry keeps the route and never signs in by
 itself. If browser activation expires, tap Sign in again. Direct visits
 without either parameter keep their usual behavior.

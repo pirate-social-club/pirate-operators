@@ -1,6 +1,7 @@
 // The addresses that belong to a member's wallet rather than to the community.
 import type { JSX } from "@solidjs/web";
 import { createMemo, lazy, Show } from "solid-js";
+import { listenerHref } from "../shell/routing.ts";
 import { Type } from "../design-system.ts";
 import { DeferredFeatureBoundary } from "../ui/deferred-feature-boundary.tsx";
 import { loadOnce } from "./load-once.ts";
@@ -17,9 +18,6 @@ const LazyRewardOperator = lazy(() => import("./reward-operator.tsx"), {
 const LazyMemberWallet = lazy(() => import("../wallet/member-wallet.tsx"), {
   export: "MemberWallet",
 });
-
-export const isWalletPage = (pathname: string) =>
-  ["/wallet", "/verify/very", "/operator/rewards"].includes(pathname);
 
 export interface WalletPageProps {
   readonly pathname: string;
@@ -98,7 +96,7 @@ export function WalletPage(props: WalletPageProps) {
               asMain
               loadingFallback={<Loading />}
               exitLabel={operator() ? "Back to wallet" : "Back to community"}
-              exitHref={operator() ? "/wallet" : "/"}
+              exitHref={listenerHref(operator() ? "/wallet" : "/")}
               class="live-main"
             >
               <Show
@@ -111,7 +109,7 @@ export function WalletPage(props: WalletPageProps) {
                     <div class="px-4 py-6 md:py-8">
                       <LazyRewardWallet
                         csrf={session}
-                        onExit={() => location.assign("/")}
+                        onExit={() => location.assign(listenerHref("/"))}
                         checkSession={props.checkSession}
                         accountInDoubt={props.accountInDoubt}
                       />
@@ -120,7 +118,7 @@ export function WalletPage(props: WalletPageProps) {
                 >
                   <LazyRewardOperator
                     csrf={session}
-                    onExit={() => location.assign("/wallet")}
+                    onExit={() => location.assign(listenerHref("/wallet"))}
                   />
                 </Show>
               </Show>

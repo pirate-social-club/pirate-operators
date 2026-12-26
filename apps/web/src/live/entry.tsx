@@ -36,7 +36,7 @@ import { forgetNotOpen, watchForOpening } from "./open-watch.ts";
 import { asksWhichAccount, forgetSignIn, rememberSession, rememberSignIn } from "./last-sign-in.ts";
 import type { SignInSheetState } from "./sign-in-sheet.tsx";
 import { loadOnce } from "./load-once.ts";
-import { isWalletPage, loadRewardWallet, WalletPage } from "./wallet-page.tsx";
+import { loadRewardWallet, WalletPage } from "./wallet-page.tsx";
 import {
   createSignInAttemptGuard,
   SignInCancelledByUser,
@@ -104,6 +104,7 @@ import {
   activityUrl,
   withoutActivity,
   fragmentNavigationHref,
+  isWalletPage,
   listenerCommunity,
   danceRoute,
   danceUrl,
@@ -543,12 +544,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     session: settling() ? null : session(),
     songs: feed()?.posts ?? [],
   });
+  // Boot can finish while the current refresh still waits for its session.
+  // An earlier guest answer must not let a tap discard that session.
+  const listenerMatches = () => !!expectedCommunity && boot()?.communityId === expectedCommunity &&
+    !bootPending() && !publicRefreshing() && !error() && committedGen === bootGeneration;
   // Until /api/session answers, the visitor may already be signed in, and
   // starting sign-in would discard that answer. Capabilities may still load.
   // Only the community's own no takes the button away: a failed read of what it
   // offers is no answer, and without a button there is no way on.
-  const listenerMatches = () => !!expectedCommunity && boot()?.communityId === expectedCommunity &&
-    !bootPending() && !error() && committedGen === bootGeneration;
   const signInPossible = () => (!fromListener || listenerMatches()) &&
     sessionReady() && capabilities()?.signIn !== false;
   const signInAvailable = () => Boolean(boot()) && signInPossible();
@@ -1674,6 +1677,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setError(false);
     setLoadError(null);
     if (!capabilities()) setCapabilitiesReady(false);
+    if (fromListener && !session()) setSessionStatus("pending");
     const sessionTask = refreshSession();
     void refreshCapabilities(gen);
     if (!capabilities()) void readOpeningCapabilities(gen);
@@ -2265,8 +2269,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       // The ordinary wallet can open without the community. A listener link
       // needs the same failure and retry screen as the rest of the app.
       route: fromListener && walletPage && error() ? "other" : gateRoute(),
-      // An order is drawn only once sign-in has settled.
-      session: settling() && gateRoute() === "order" ? "pending" : sessionStatus(),
+      // Even an existing session must wait for a marked wallet's comparison.
+      session: (fromListener && walletPage && !listenerMatches()) ||
+        (settling() && gateRoute() === "order") ? "pending" : sessionStatus(),
       signedIn: !!viewer(),
     }));
   const showsPage = () => gate().kind === "page";
@@ -3635,7 +3640,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               onManage={reviewsDances() ? () => openDance({ kind: "queue" }) : undefined}
               manageCount={dancesToReview()}
               onRewards={boot() && !settling() && session()?.rewardsOperator === true
-                ? () => location.assign("/operator/rewards")
+                ? () => navigateInApp("/operator/rewards")
                 : undefined}
               integrations={{
                 ...props.integrations,
