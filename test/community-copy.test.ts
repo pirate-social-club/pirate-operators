@@ -15,6 +15,9 @@ import { copyWriter, readPublicKey } from "../deploy/linux/community-copy-format
 import { clearCopyWork, writeCommunityCopy } from "../deploy/linux/community-copy.ts";
 import { LAST_COMPLETE_COPY, readBackupCopy } from "../deploy/linux/community-copy-status.ts";
 import { damagedTogether, type CopiedSite } from "../deploy/linux/community-copy-checks.ts";
+import { copiedNames, returnedRedirect } from "../deploy/linux/community-return-names.ts";
+import { placeHostReturn } from "../deploy/linux/web2-host-return.ts";
+import { requireCanonicalTrust } from "../deploy/linux/shared-ingress.ts";
 import { policyFiles } from "../deploy/linux/community-copy-files.ts";
 import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
 import { renderFullNativeConfig } from "../deploy/linux/full-native-config.ts";
@@ -392,6 +395,107 @@ async function copyAndOpen(folder: string, readSpace: () => Promise<{ device: nu
   return { opened, done };
 }
 const roomy = async () => ({ device: 1, free: 2 ** 50 });
+
+// An unused pair must not replace the signed primary. Moving the copy must keep
+// the name and pins, even though setup cannot install a primary yet.
+async function primarySite(t: TestContext) {
+  const folder = await realpath(await mkdtemp(join(tmpdir(), "community-copy-")));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const name = "site.hns-test", origin = "https://" + name, issuer = siteIssuer();
+  const { trust } = JSON.parse(issuer["keys/issuer/issuer-public.json"]);
+  const backend = "state/service/service-secrets/backend.json";
+  const sign = (body: object) => JSON.stringify({ bindingPolicy: signRecord(body, trust, issuer["keys/issuer/issuer-ed25519.pkcs8.der"]) });
+  await put(folder, { ...KEPT, ...issuer, "state/data/db/.keep": "", "plan.json": JSON.stringify(copyPlan),
+    "setup/public/identities.json": JSON.stringify({ ...JSON.parse(IDENTITIES), hostname: name }) });
+  const db = new DatabaseSync(join(folder, "state/data/db/one.sqlite"));
+  db.exec(INSTALLATION.sql.join(";\n"));
+  db.close();
+  const page = "redirects/" + name;
+  for (const path of ["redirect", page]) await mkdir(join(folder, "keys", path), { recursive: true, mode: 0o700 });
+  const unused = await createRedirectLeaf(join(folder, "keys/redirect"), name);
+  const leaf = await createRedirectLeaf(join(folder, "keys", page), name);
+  const entrance = { ...leaf, allowedSpkiSha256: [...unused.allowedSpkiSha256, ...leaf.allowedSpkiSha256] };
+  const ingress = {
+    schema: "pirate.linux-public-ingress/1", origin, upstreamServerName: name, upstream: "https://127.0.0.1:43443",
+    upstreamCaFile: "/config/root", upstreamCaSha256: "0".repeat(64), executable: "/tools/caddy", executableSha256: "1".repeat(64),
+    configurationFile: "/config/Caddyfile", dataDirectory: "/state/caddy", httpPort: 80, httpsPort: 443,
+    tls: { kind: "hns-primary", entrance },
+  };
+  const policy = { installationId: SITE, origin, graph: {}, ingress } as unknown as Web2RuntimeBindingPolicy;
+  await put(folder, { [backend]: sign(policy) });
+  const copy = async () => copyAndOpen(folder, roomy, policyFiles(policy), await mkdtemp(join(folder, "try-")));
+  return { folder, policy, name, entrance, unused, page, copy, backend, sign };
+}
+
+test("primary Handshake copy refuses an unavailable or substituted identity", async t => {
+  const { copy, folder, entrance, unused } = await primarySite(t);
+  await writeFile(entrance.tlsCertFile, await readFile(unused.tlsCertFile));
+  await writeFile(entrance.tlsKeyFile, await readFile(unused.tlsKeyFile));
+  await assert.rejects(copy(), /hns_primary_identity_unavailable/);
+  await rm(entrance.tlsKeyFile);
+  await assert.rejects(copy(), /hns_primary_identity_unavailable/);
+  assert.equal(existsSync(join(folder, "state", LAST_COMPLETE_COPY)), false);
+});
+
+test("primary Handshake return preserves only the checked identity at a new address before placement", async t => {
+  const { copy, folder, policy, name, entrance, page, backend, sign, unused } = await primarySite(t);
+  const { opened, done } = await copy();
+  assert.deepEqual(done.notComplete, []);
+  const copySha256 = "a".repeat(64), target = join(folder, "new"), serverIpv4 = "203.0.113.10";
+  await put(opened, { "copy-sha256": copySha256 });
+  const place = (hostname = name, hnsHostname?: string) => placeHostReturn({
+    opened, copySha256, hostname, hnsHostname, serverIpv4, oldServer: JSON.parse(PROVISION).dns.serverIpv4,
+    state: join(target, "state"), keys: join(target, "keys"), setup: join(target, "setup"), migrationPlan: join(folder, "plan.json"),
+  }, { addresses: async () => assert.fail("no lookup before refusal") });
+  const { tlsCertSha256, allowedSpkiSha256 } = entrance;
+  const names = await copiedNames(opened);
+  assert.deepEqual(names.hns, { name, folder: page, primary: { tlsCertSha256, allowedSpkiSha256 } });
+  assert.deepEqual(await place(), { primary: { name, tlsCertSha256, allowedSpkiSha256, records: [
+    name + ". A " + serverIpv4, ...allowedSpkiSha256.map(pin => "_443._tcp." + name + ". TLSA 3 1 1 " + pin),
+  ] } });
+  assert.throws(() => requireCanonicalTrust(policy.ingress), /hns_primary_trust_unavailable/);
+  await assert.rejects(returnedRedirect(join(target, "keys"), names.hns!, serverIpv4), /hns_primary_not_redirect/);
+  await assert.rejects(place(HOSTNAME), /community_return_other_hostname/);
+  await assert.rejects(place(name, name), /hns_primary_not_redirect/);
+  await assert.rejects(place(name, "other.hns-test"), /hns_primary_not_redirect/);
+  for (const change of [{ origin: "https://" + HOSTNAME }, { ingress: { ...policy.ingress, hnsRedirect: unused } }]) {
+    const conflicting = { ...policy, ...change };
+    await put(opened, { [backend]: sign(conflicting) });
+    await assert.rejects(place(), /hns_primary_selection_invalid/);
+    assert.throws(() => policyFiles(conflicting), /hns_primary_selection_invalid/);
+  }
+  await put(opened, { [backend]: sign(policy) });
+  const pair = join(opened, "keys", page);
+  await writeFile(join(pair, "leaf.key"), await readFile(unused.tlsKeyFile));
+  await assert.rejects(place(), /hns_primary_identity_unavailable/);
+  await writeFile(join(pair, "leaf.pem"), await readFile(unused.tlsCertFile));
+  await assert.rejects(place(), /hns_primary_identity_unavailable/);
+  await rm(join(pair, "leaf.key"));
+  await assert.rejects(place(), /hns_primary_identity_unavailable/);
+  assert.equal(existsSync(target), false);
+  assert.equal(existsSync(join(pair, "leaf.key")), false);
+});
+
+test("primary Handshake controls keep plain and recoverable redirect copies distinct", async t => {
+  const { folder, backend, sign, entrance, name, page } = await primarySite(t);
+  const read = async (ingress: object) => {
+    const body = { installationId: SITE, origin: "https://" + HOSTNAME, graph: {}, ingress };
+    await put(folder, { [backend]: sign(body) });
+    const policy = policyFiles(body as Web2RuntimeBindingPolicy);
+    const { opened, done } = await copyAndOpen(folder, roomy, policy, await mkdtemp(join(folder, "try-")));
+    return { hns: (await copiedNames(opened)).hns, missing: done.notComplete };
+  };
+  assert.deepEqual(await read({}), { hns: null, missing: [] });
+  const redirect = { hnsRedirect: { ...entrance, allowedSpkiSha256: entrance.allowedSpkiSha256.slice(1) } };
+  assert.deepEqual(await read(redirect), { hns: { name, folder: page }, missing: [] });
+  await rm(entrance.tlsKeyFile);
+  const { hns, missing } = await read(redirect);
+  assert.deepEqual(hns, { name, folder: null });
+  assert.equal(missing[0]?.object, "keys/" + page + "/leaf.key");
+  const recovered = await returnedRedirect(join(folder, "keys"), hns!, "203.0.113.10");
+  assert.equal(recovered.newKey, true);
+  assert.notDeepEqual(recovered.redirect.tls.allowedSpkiSha256, redirect.hnsRedirect.allowedSpkiSha256);
+});
 
 /** One row is missing from its index. Only the full check of SQLite sees that. */
 async function damagedDatabase(file: string) {
