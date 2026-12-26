@@ -2393,7 +2393,8 @@ async function waitingPage(t: test.TestContext, create = false) {
   const ens = "community-test.eth", keyLabel = "community-listener";
   const publisherCustody = { keyReference: "fixture", generation: 1, publisher: "0x" + "12".repeat(20) };
   async function page(rootCid: string, label: string, changes: Partial<Web2EnsMirrorAdmission> = {}) {
-    const car = rootCid === a ? fx.car : new TextEncoder().encode("prior-mirror-v0");
+    const car = rootCid === a ? fx.car :
+      new TextEncoder().encode(rootCid === b ? "prior-mirror-v0" : "active-mirror-v0");
     const carFile = join(directory, label + ".car");
     await writeFile(carFile, car, { mode: 0o600 });
     const admission: Web2EnsMirrorAdmission = {
@@ -2443,7 +2444,7 @@ async function waitingPage(t: test.TestContext, create = false) {
         remote.key = true;
         return Response.json({ Name: keyLabel, Id: fx.ipnsKey });
       case "/api/v0/pin/ls":
-        return filebasePinLs(url, [a, b]);
+        return filebasePinLs(url, [a, b, fx.activeMirrorCid]);
       case "/api/v0/name/resolve":
         if (arg !== "/ipns/" + fx.ipnsKey || url.searchParams.get("nocache") !== "true") break;
         reads.push(remote.target ?? "unresolved");
@@ -2749,3 +2750,74 @@ for (const late of [false, true]) {
     assert.deepEqual(writes, [a, b, b]);
   });
 }
+
+test("after a confirmed switch the next waiting page keeps B renewable and requires B before switching to C", async (t) => {
+  const { a, b, fx, open, page, publish, remote, second, writes } = await waitingPage(t);
+  const c = fx.activeMirrorCid, third = await page(c, "c");
+  assert.equal((await publish(await open())).state, "published");
+  remote.now += IPNS_REFRESH_INTERVAL_SECONDS;
+  remote.listed = [b, c];
+  const changed = await open(third, await page(b, "changed-b"));
+  assert.notEqual((await changed.renewIfDue()).outcome, "renewed");
+  await assert.rejects(publish(changed, third));
+  remote.listed = [b];
+  const waiting = await open(third, second);
+  assert.equal((await waiting.renewIfDue()).outcome, "renewed");
+  assert.equal((await waiting.read(fx.selection)).published?.rootCid, b);
+  await assert.rejects(publish(waiting, third), /list_both_pages/);
+  assert.deepEqual(writes, [a, b, b]);
+  remote.listed = [b, c];
+  assert.equal((await publish(await open(third, second), third)).state, "published");
+  const reopened = await open(third, second);
+  assert.equal((await reopened.read(fx.selection)).published?.rootCid, c);
+  assert.equal((await reopened.renewIfDue()).outcome, "not_due");
+  assert.deepEqual(writes, [a, b, b, c]);
+});
+
+test("a lost C holds B across restart and permits only explicit C for B or C", async (t) => {
+  const { a, b, fx, open, page, publish, remote, second, writes } = await waitingPage(t);
+  const c = fx.activeMirrorCid, third = await page(c, "c");
+  assert.equal((await publish(await open())).state, "published");
+  remote.listed = [a, b, c];
+  remote.onWrite = async () => { throw new Error("timeout"); };
+  await assert.rejects(publish(await open(third, second), third), new RegExp(hold));
+  assert.deepEqual(writes, [a, b, c]);
+  remote.onWrite = async () => {};
+  remote.now += IPNS_REFRESH_INTERVAL_SECONDS;
+  for (const target of [b, c, a]) {
+    remote.target = target;
+    const next = await open(third, second);
+    assert.deepEqual(await next.renewIfDue(), { outcome: "skipped", reason: hold });
+    assert.equal((await next.read(fx.selection)).published?.rootCid, b);
+    await assert.rejects(publish(await open()), new RegExp(hold));
+    if (target === a) await assert.rejects(publish(next, third), new RegExp(hold));
+    assert.deepEqual(writes, [a, b, c]);
+  }
+  remote.target = c;
+  assert.equal((await publish(await open(third, second), third)).state, "published");
+  remote.target = a;
+  const late = await open(third, second);
+  assert.equal((await late.renewIfDue()).outcome, "skipped");
+  await assert.rejects(publish(late, third), new RegExp(hold));
+  assert.deepEqual(writes, [a, b, c, c]);
+});
+
+test("a late A while C waits stops the switch until the owner confirms B again", async (t) => {
+  const { a, b, fx, open, page, publish, remote, second, writes } = await waitingPage(t);
+  const c = fx.activeMirrorCid, third = await page(c, "c");
+  assert.equal((await publish(await open())).state, "published");
+  remote.listed = [a, b, c];
+  const waiting = await open(third, second);
+  remote.target = a;
+  assert.equal((await waiting.renewIfDue()).outcome, "skipped");
+  const alert = ensPageState(await waiting.read(fx.selection));
+  assert.equal(alert?.attention, true);
+  assert.match(alert?.renewal ?? "", /previous page/);
+  assert.equal(alert?.publishInput, undefined);
+  remote.target = b;
+  await assert.rejects(publish(await open(third, second), third), new RegExp(hold));
+  assert.deepEqual(writes, [a, b]);
+  assert.equal((await publish(await open())).state, "published");
+  assert.equal((await publish(await open(third, second), third)).state, "published");
+  assert.deepEqual(writes, [a, b, b, c]);
+});
