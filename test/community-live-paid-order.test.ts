@@ -316,8 +316,8 @@ async function start(t: TestContext, beforePut?: (key:string)=>Promise<void>, ob
     const cold=createSwarmLiveTransport(db,media,config,{recoverOnStart:false,releaseRecoveredLease:true});
     try { await cold.recover(); } finally { cold.close(); }
   }
-  const viewer=(path:string,port:typeof transport)=>communityLiveApi(
-    new Request(context.origin+"/api/public/live/"+view.postId+"/"+path),env,context,reply,authority(port));
+  const viewer=(path:string,port:typeof transport,method="GET",clock=Date.now)=>communityLiveApi(
+    new Request(context.origin+"/api/public/live/"+view.postId+"/"+path,{method}),env,context,reply,authority(port),clock);
   return {env,viewer,config,go,recoverScheduled,installed,route,bee,db,media,view,scope,capture,transport,worker,put,play,state,journal,drain,gate,interrupt};
 }
 const errorCode = (code:string) => (error:unknown) => (error as {code?:string})?.code===code;
@@ -1071,6 +1071,57 @@ test("private Live retries an explicit refusal but keeps a redirected POST outst
   assert.equal(sent,2);
   assert.equal(f.bee.control.external,0);
 });
+
+// The private path reads each response independently. Hold the actual Bee
+// reads open while the public decision changes, including for bodyless HEAD.
+for(const [change,code,status] of [
+  ["visible",null,200],["expired","live_replay_expired",410],
+  ["unpublished","live_broadcast_not_found",404],["replaced","live_broadcast_not_found",404],
+  ["pending","live_replay_pending",503],
+] as const) {
+  test("private Live delayed playlist and media GET and HEAD when replay is "+change,async t=>{
+    const f=await start(t);
+    await f.put("init.m4s");
+    await f.put(segment(1));
+    await f.play(1);
+    await f.drain();
+    await f.play(1,true);
+    await f.drain();
+    const expected=render(manifest(1,true));
+    await replay(f,expected);
+    const {current}=await f.state();
+    const p=await privateCaller(f), hold=f.gate();
+    Object.assign(f.env,{LIVE_WAIT_UNTIL:(job:Promise<unknown>)=>{void job.catch(()=>{});}});
+    let now=current.replayUntilMs-1, reads=0;
+    f.bee.control.beforeChunk=f.bee.control.beforeObject=async()=>{reads++;await hold.promise;};
+    const waiting=Promise.allSettled(["live.m3u8",segment(1)].flatMap(path=>
+      ["GET","HEAD"].map(method=>f.viewer(path,p.open().writer,method,()=>now))));
+    try {
+      await until(()=>reads===4);
+      if(change==="expired") now=current.replayUntilMs;
+      if(change==="unpublished" || change==="replaced" || change==="pending") {
+        const row={...current,...(change==="replaced"?{id:crypto.randomUUID()}:{}),
+          ...(change==="pending"?{replayPending:true}:{})};
+        await f.db.prepare("UPDATE live_broadcasts SET broadcast_id=?,broadcast_json=?,admission_state=? "+
+          "WHERE community_id=? AND broadcast_id=?")
+          .bind(row.id,JSON.stringify(row),change==="unpublished"?"unpublished":"ended",...f.scope).run();
+      }
+    } finally { hold.release(); }
+    const results=await waiting;
+    if(code) {
+      assert.deepEqual(results.map(r=>r.status==="rejected"?[r.reason.status,r.reason.code]:r.value?.status),
+        Array(4).fill([status,code]));
+    } else {
+      const bodies=[];
+      for(const result of results) {
+        assert.equal(result.status,"fulfilled");
+        assert.equal(result.value?.status,status);
+        bodies.push(await result.value?.text());
+      }
+      assert.deepEqual(bodies,[expected,"",segment(1),""]);
+    }
+  });
+}
 
 test("paid pointer: immutable playlist POST before SOC, exact pointer and corrupted gateway refusal",async t=>{
   const f=await start(t);
