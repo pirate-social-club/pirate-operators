@@ -1,17 +1,19 @@
 import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import { networkInterfaces } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { D1Database } from "@cloudflare/workers-types";
 import { createPublicClient, http, type Address } from "viem";
 import { createJSON, privateDirectory } from "./backend-state.ts";
 import { copiedReleaseNote, placeCommunityReturn, returnedHost } from "./community-return-files.ts";
-import { returnedDatabase, type ReturnedSite } from "./community-return-finish.ts";
-import { copiedLearning, copiedNames, copiedSpeechUnits, returnedRedirect } from "./community-return-names.ts";
+import { replacePrivate, returnedDatabase, type ReturnedSite } from "./community-return-finish.ts";
+import { copiedLearning, copiedNames, copiedSpeechUnits, returnedEnsPublication, returnedRedirect } from "./community-return-names.ts";
 import { otherSites, type OtherSite } from "./community-return-other-site.ts";
 import { checkReturnRelease, readReturnedPlan, type CommunityReturn, type ReturnMigrationPlan } from "./community-return-plan.ts";
 import { openSqliteD1 } from "./d1-sqlite.ts";
 import { canonicalDigest, readPrivateJSON, readPrivateText, signRecord, verifyRecord, type SignedRecord } from "./installed-records.ts";
+import { RETURN_GUARD } from "./maintenance-guard.ts";
+import type { Web2HostProvisionConfig } from "./web2-host-provision.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
 import { readWeb2HostIssuerPublic, withIssuerKey } from "./web2-host-issuer.ts";
 
@@ -112,8 +114,8 @@ async function drawingAddress(keys: string) {
 /** Allows exactly this copy to come back on exactly this machine. */
 export async function permitHostReturn(input: { state: string; plans: string; issuerDir: string; provision: string }) {
   const placed = await readPrivateJSON<{ copySha256: string }>(join(input.state, "returned/placed.json"), LIMIT);
-  const { bindingPolicyBody: policy } = await readPrivateJSON<{ bindingPolicyBody: { installationId: string; hostFingerprint: string;
-    graph: { durableScope: string } } }>(input.provision, LIMIT);
+  const provision = await readPrivateJSON<Web2HostProvisionConfig>(input.provision, LIMIT);
+  const policy = provision.bindingPolicyBody;
   const db = openSqliteD1(await returnedDatabase(join(input.state, "data/db")));
   let plan;
   try { plan = await readReturnedPlan(db as unknown as D1Database); } finally { db.close(); }
@@ -131,5 +133,18 @@ export async function permitHostReturn(input: { state: string; plans: string; is
   else await withIssuerKey(input.issuerDir, issuer, async (key) => {
     await createJSON(input.plans, "web2-return", signRecord(body, issuer.trust, key));
   });
+  if (provision.ensMirrorAdmissionFile) {
+    // A missing or unproved mirror must not prevent the rest of the site
+    // coming back. Never rewrite an unverified or subsequently changed pin.
+    const change = await returnedEnsPublication(input.state, dirname(input.issuerDir), issuer.trust, body, provision)
+      .catch(() => undefined);
+    if (change) {
+      assert.deepEqual(await readPrivateJSON(join(input.state, "maintenance/maintenance-guard.json")),
+        { schema: RETURN_GUARD, copySha256: body.copySha256 }, "community_return_guard_changed");
+      await privateDirectory(dirname(change.file));
+      assert(await readPrivateText(change.file, 65_536) === change.original, "web2_ens_mirror_original_changed");
+      await replacePrivate(change.file, change.updated);
+    }
+  }
   return { copySha256: body.copySha256, originalDigest: body.originalDigest, hostFingerprint: body.hostFingerprint };
 }

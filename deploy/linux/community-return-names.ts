@@ -1,15 +1,24 @@
 import assert from "node:assert/strict";
 import { X509Certificate } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { savedEnsMirror } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
+import { canonical, object } from "../../packages/community/common.ts";
 import { hash } from "./backend-state.ts";
+import type { CommunityReturn } from "./community-return-plan.ts";
 import { spkiSha256OfCertificate } from "./hns-redirect-entrance.ts";
-import { readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
-import { readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
-import { certificateFits, createRedirectLeaf, hostRedirect, redirectRecords } from "./web2-host-keys.ts";
+import { canonicalDigest, readPrivateJSON, readPrivateText, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
+import type { Web2BootstrapRelease } from "./installed-release.ts";
+import { readAdmittedCar, readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
+import { siteKeyLabel } from "./web2-host-ens-name.ts";
+import { hostEnsFolder } from "./web2-host-ens-setup.ts";
 import { readWeb2HostIssuerPublic } from "./web2-host-issuer.ts";
+import { certificateFits, createRedirectLeaf, hostRedirect, redirectRecords } from "./web2-host-keys.ts";
+import type { Web2HostProvisionConfig } from "./web2-host-provision.ts";
 import { policySpeechUnits } from "./web2-maintenance-transition.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+import { extractConfiguredMirrors } from "./web2-state-preserving-upgrade.ts";
 
 /** The names of the lost site, from the policy that its host signed. An upgrade can
  * have added one, so no file of setup is asked. The public records of each name hold
@@ -127,4 +136,77 @@ export async function returnedRedirect(keys: string, { name, folder }: NonNullab
   }
   const tls = folder ? await createRedirectLeaf(join(keys, folder), name) : await hostRedirect(redirects, name);
   return { name, newKey: !folder, redirect: { tls, records: redirectRecords(tls, serverIpv4) } };
+}
+
+/** Setup has signed the return, but has not started the service. Only a settled
+ * creation can become an explicit key here. On any missing proof leave the
+ * original pin in force. The installed Wizard still requires exact equality. */
+export async function returnedEnsPublication(state: string, keys: string, trust: TrustAnchor,
+  permit: CommunityReturn, provision: Web2HostProvisionConfig) {
+  const file = join(state, "wizard/ens-mirror/web2-ens-mirror-original.json");
+  const original = await readPrivateText(file, 65_536), raw = object(JSON.parse(original));
+  const saved = savedEnsMirror(raw), { published, publicationPin, createdIpns, ens } = saved;
+  if (!published || !publicationPin || !ens || createdIpns !== published.ipns ||
+    !Number.isSafeInteger(saved.revision + 1) || saved.pendingWrite || saved.targetConflict || saved.transition) return;
+  const { installationId, communityId, durableScope } = permit, { ipns } = published;
+  const returned = join(state, "returned"), limit = 16 * 1024 ** 2;
+  const old = await readPrivateJSON<{ bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy>; ensMirrorAdmissionFile: string }>(
+    join(returned, "state/service/service-secrets/backend.json"), limit);
+  const prior = verifyRecord(old.bindingPolicy, trust);
+  const current = verifyRecord(await readPrivateJSON<SignedRecord<Web2RuntimeBindingPolicy>>(
+    join(keys, "signed/binding-policy.json"), limit), trust);
+  const { origin, publisherCustody } = current;
+  assert(current.hostFingerprint === permit.hostFingerprint && isDeepStrictEqual(current, provision.bindingPolicyBody));
+  assert(publisherCustody?.keyReference && publisherCustody.publisher && Number.isSafeInteger(publisherCustody.generation) && publisherCustody.generation > 0);
+  assert(saved.canonicalOrigin === origin && saved.communityId === communityId);
+  const identity = canonicalDigest({ trust, installationId, origin, publisherCustody });
+  const pin = (ensMirrorAdmissionSha256: string) => canonicalDigest({ identity, ensMirrorAdmissionSha256, ipns });
+  assert(prior.ensMirrorAdmissionSha256 && pin(prior.ensMirrorAdmissionSha256) === publicationPin);
+  assert(current.ensMirrorAdmissionSha256);
+  if (current.ensMirrorAdmissionSha256 === prior.ensMirrorAdmissionSha256) return;
+
+  const installed = await readPrivateJSON<{ release: SignedRecord<Web2BootstrapRelease> }>(
+    join(returned, "state/service/web2-local-installation.json"), limit);
+  const release = verifyRecord(installed.release, trust);
+  const bootstrap = verifyRecord(await readPrivateJSON<SignedRecord<Web2BootstrapRelease>>(
+    join(keys, "signed/bootstrap.json"), limit), trust);
+  assert(release.schema === "pirate.linux-web2-bootstrap-release/1" && bootstrap.schema === release.schema &&
+    release.sourceHead === bootstrap.sourceHead && bootstrap.sourceHead === published.sourceCommit &&
+    release.artifactDigest === bootstrap.artifactDigest && release.sourceDigest === bootstrap.sourceDigest &&
+    bootstrap.artifactDigest === "0x" + canonicalDigest(bootstrap.files));
+  for (const policy of [prior, current]) {
+    assert(policy.schema === "pirate.web2-runtime-binding-policy/1" && policy.installationId === installationId &&
+      policy.origin === origin && policy.graph.installationId === installationId && policy.graph.durableScope === durableScope &&
+      policy.preassignedCommunityKey === current.preassignedCommunityKey && isDeepStrictEqual(policy.publisherCustody, publisherCustody) &&
+      policy.bootstrapArtifactDigest === bootstrap.artifactDigest && policy.bootstrapSourceDigest === bootstrap.sourceDigest &&
+      extractConfiguredMirrors(policy.graph).includes(published.rootCid));
+  }
+
+  // Read the old archive only below the placed copy, never at an absolute
+  // location supplied by the copy. Both paths must be exactly setup's own.
+  async function page(path: string, expectedSha256: string, copied: boolean) {
+    const folder = basename(dirname(path));
+    assert(/^[0-9a-f]{16}$/.test(folder) && path === join(keys, "ens", folder, "admission.json"));
+    const directory = copied ? join(returned, "keys/ens", folder) : dirname(path);
+    const admissionFile = join(directory, "admission.json");
+    const admission = await readSignedWeb2EnsMirrorAdmission({ admissionFile, optional: false, trust,
+      installationId, canonicalOrigin: origin, expectedSha256 });
+    assert(admission && admission.receipt.expectedCommunityId === communityId &&
+      admission.ensConfig.ens === ens && admission.ensConfig.keyLabel === siteKeyLabel(installationId) &&
+      folder === hostEnsFolder(admission.ensConfig, origin, communityId, bootstrap) &&
+      admission.carFile === join(dirname(path), "page/car/site.car"));
+    // Reject even a valid signature repackaged outside the setup issuer.
+    const { signature } = await readPrivateJSON<SignedRecord<unknown>>(admissionFile, 131_072);
+    assert(hash(canonical({ schema: "pirate.local-signed-record/1", keyId: trust.keyId, body: admission, signature }) + "\n") === expectedSha256);
+    await readAdmittedCar({ receipt: admission.receipt, carFile: join(directory, "page/car/site.car") });
+    return admission;
+  }
+  assert(provision.ensMirrorAdmissionFile);
+  const first = await page(old.ensMirrorAdmissionFile, prior.ensMirrorAdmissionSha256, true);
+  const next = await page(provision.ensMirrorAdmissionFile, current.ensMirrorAdmissionSha256, false);
+  assert(first.ensConfig.allowCreate && !first.ensConfig.expectedIpns &&
+    isDeepStrictEqual(next.ensConfig, { ...first.ensConfig, allowCreate: false, expectedIpns: ipns }) &&
+    isDeepStrictEqual(first.receipt, next.receipt) && first.receipt.rootCid === published.rootCid &&
+    first.receipt.carSha256 === published.carSha256 && first.receipt.sourceCommit === published.sourceCommit);
+  return { file, original, updated: { ...raw, revision: saved.revision + 1, publicationPin: pin(current.ensMirrorAdmissionSha256) } };
 }

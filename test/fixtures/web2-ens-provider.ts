@@ -11,14 +11,14 @@ export function syntheticProvider(rootCid: string, older: string, label = keyLab
   let hasKey = !create;
   const calls: string[] = [];
   let target = "/ipfs/" + older, pinned = false, loseReply = false, apply = true;
-  const fault = { unresolved: false, changeAfterWrite: false, targetOnImport: "" };
+  const fault = { missingKey: false, unresolved: false, changeAfterWrite: false, targetOnImport: "" };
   // A synthetic provider. Any other address, including the ENS RPC, fails.
   const fetcher: typeof fetch = async input => {
     const url = new URL(input instanceof Request ? input.url : input);
     assert.equal(url.origin, "https://rpc.filebase.io", "unexpected request to " + url.origin);
     const call = url.pathname.replace("/api/v0/", "");
     calls.push(call);
-    if (call === "key/list") return Response.json({ Keys: hasKey ? [{ Name: label, Id: ipns }] : [] });
+    if (call === "key/list") return Response.json({ Keys: hasKey && !fault.missingKey ? [{ Name: label, Id: ipns }] : [] });
     if (call === "key/gen") {
       assert(!hasKey);
       assert.equal(url.searchParams.get("arg"), label);
