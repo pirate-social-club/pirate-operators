@@ -94,7 +94,7 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
   validate(value: T): void;
   signal?: AbortSignal;
   platform?: BrowserStoragePlatform;
-}): ScopedStorage<T> {
+}): ScopedStorage<T> & { revision(): number | null } {
   const platform = options.platform ?? browserStoragePlatform();
   if (!platform.indexedDB || !platform.locks?.request)
     throw new Error("Safe browser storage is unavailable.");
@@ -251,6 +251,7 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
           }
         },
       ),
+    revision: () => revision,
     load: read,
     save: (value) => write(value),
     remove: () => write(null),
@@ -297,6 +298,7 @@ export function createBrowserMediaStorage(
   });
   return {
     exclusive: store.exclusive,
+    revision: store.revision,
     remove: store.remove,
     async load() {
       const value = await store.load();

@@ -96,6 +96,11 @@ export function openSqliteD1(file: string): SqliteD1 {
   db.exec("PRAGMA journal_mode=WAL");
   db.exec("PRAGMA foreign_keys=ON");
   db.exec("PRAGMA busy_timeout=5000");
+  return sqliteD1(db);
+}
+
+/** Adapt an already open database without changing its journal mode or access. */
+export function sqliteD1(db: DatabaseSync): SqliteD1 {
   const client: SqliteD1 = {
     withSession(constraint) {
       assert.equal(constraint, "first-primary");

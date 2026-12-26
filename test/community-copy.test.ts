@@ -18,7 +18,8 @@ import { damagedTogether, type CopiedSite } from "../deploy/linux/community-copy
 import { policyFiles } from "../deploy/linux/community-copy-files.ts";
 import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
 import { renderFullNativeConfig } from "../deploy/linux/full-native-config.ts";
-import { signRecord } from "../deploy/linux/installed-records.ts";
+import { copyPlan, copyRelease, manifest, changes } from "./fixtures/community-copy-plan.ts";
+import { canonicalDigest, signRecord } from "../deploy/linux/installed-records.ts";
 import { hostEnsName } from "../deploy/linux/web2-host-ens-name.ts";
 import { prepareHostEns } from "../deploy/linux/web2-host-ens-setup.ts";
 import { createHostIdentities, createRedirectLeaf } from "../deploy/linux/web2-host-keys.ts";
@@ -154,8 +155,8 @@ const INSTALLATION = await (async () => {
     "CREATE TRIGGER native_original_no_update BEFORE UPDATE ON native_application_original BEGIN SELECT RAISE(ABORT,'native_original_immutable'); END",
     "CREATE TRIGGER native_business_no_update BEFORE UPDATE ON native_business_bindings BEGIN SELECT RAISE(ABORT,'native_business_binding_immutable'); END",
     `INSERT INTO native_application_original VALUES(1,${sqlString(originalDigest)},${sqlString(originalJson)})`,
-    `INSERT INTO _pirate_linux_migrations VALUES(1,'0001_setup.sql','${"1".repeat(64)}')`,
-    `INSERT INTO _pirate_web2_schema VALUES(1,'${"2".repeat(64)}')`,
+    ...copyPlan.migrations.map(({ name, sha256 }, i) => `INSERT INTO _pirate_linux_migrations VALUES(${i + 1},'${name}','${sha256}')`),
+    `INSERT INTO _pirate_web2_schema VALUES(1,'${manifest}')`,
   ];
   return { originalDigest, originalJson, upgradeDigest, upgradeJson, releaseSha256, sql };
 })();
@@ -382,7 +383,7 @@ async function copyAndOpen(folder: string, readSpace: () => Promise<{ device: nu
   const { privateKey, publicKey } = await createKey(join(place, "copy-key")), copy = join(place, "a.copy"), opened = join(place, "opened");
   const done = await writeCommunityCopy({ site: SITE, publicKey: readPublicKey(await readFile(publicKey)), out: createWriteStream(copy),
     state: join(folder, "state"), keys: join(folder, "keys"), setup: join(folder, "setup"), steps: Buffer.from("{}"),
-    policy, readSpace, ...(about ? { about } : {}) });
+    ...copyRelease, policy, readSpace, ...(about ? { about } : {}) });
   const { notComplete, leftOut } = await openCopy({ copy, privateKeyFile: privateKey, folder: opened });
   assert.deepEqual({ notComplete, leftOut }, { notComplete: done.notComplete, leftOut: done.leftOut });
   return { opened, done };
@@ -592,7 +593,7 @@ test("no copy without the community's own database, a key that setup made or a r
     const { publicKey } = await createKey(join(place, "key"));
     return writeCommunityCopy({ site: SITE, publicKey: readPublicKey(await readFile(publicKey)), out: createWriteStream(join(place, "a.copy")),
       state: join(folder, "state"), keys: join(folder, "keys"), setup: join(folder, "setup"), steps: Buffer.from("{}"),
-      policy: { keys: [], tokens: [] }, readSpace: roomy });
+      ...copyRelease, policy: { keys: [], tokens: [] }, readSpace: roomy });
   };
   const refused = (code: string, detail: unknown) => assert.rejects(attempt(), (error: Error & { detail?: unknown }) => {
     assert.deepEqual([error.message, error.detail], [code, detail]);
@@ -1266,10 +1267,15 @@ test("the server's script finds the installation, takes its lock and works as th
   const spki = anchor.export({ format: "der", type: "spki" }), pkcs8 = signer.export({ format: "der", type: "pkcs8" });
   const trust = { keyId: "sha256:" + createHash("sha256").update(spki).digest("hex"), spki: spki.toString("base64") };
   const signed = (body: unknown) => signRecord(body, trust, pkcs8), issuer = siteIssuer();
+  const planFile = join(release, "migration-plan.json"), planBytes = JSON.stringify(copyPlan);
+  const files = { "migration-plan.json": createHash("sha256").update(planBytes).digest("hex") };
+  const artifactDigest = "0x" + canonicalDigest(files), sourceDigest = "0x" + "a".repeat(64);
   await put(folder, {
-    "state/service/web2-local-installation.json": JSON.stringify({ trust, release: signed({ root: release }) }),
+    "state/service/web2-local-installation.json": JSON.stringify({ trust, release: signed({
+      schema: "pirate.linux-web2-bootstrap-release/1", root: release, files, artifactDigest, sourceDigest }) }),
     "state/service/service-secrets/backend.json": JSON.stringify({ bindingPolicy: signed({ installationId: SITE, origin: "https://" + HOSTNAME,
-      target: { stateRoot: state }, graph: { stateRoots: { database: join(state, "data/db") }, secretBindings: [
+      bootstrapArtifactDigest: artifactDigest, bootstrapSourceDigest: sourceDigest,
+      target: { stateRoot: state }, graph: { releaseRoot: release, migrationPlanFile: planFile, stateRoots: { database: join(state, "data/db") }, secretBindings: [
         { name: "COMMUNITY_PUBLISHER_PRIVATE_KEY", path: join(state, "inputs/publisher.hex") }] },
       live: { enabled: true, feedKeyFile: join(state, "inputs/feed.key"), nodeAuthTokenFile: join(state, "inputs/writer.txt") } }) }),
     "state/inputs/feed.key": "feed-key", "state/inputs/writer.txt": MARKER,
@@ -1308,6 +1314,7 @@ test("the server's script finds the installation, takes its lock and works as th
   await symlink(process.execPath, join(release, "toolchain/node"));
   await symlink(join(root, "apps/community-wizard/node_modules/tsx/dist"), join(release, "toolchain/node_modules/tsx/dist"));
   await mkdir(join(release, "source"));
+  await writeFile(planFile, planBytes, { mode: 0o444 });
   await mkdir(join(folder, "units"));
   const unit = join(folder, "units", `pirate-web2-${SITE}.service`);
   const unitText = (name: string) => (
@@ -1345,6 +1352,22 @@ exec unshare --mount bash -ec '
     "state/data/objects/lost+found": "not a folder of the site", "state/data/objects/other": "not a folder of the site",
     "state/inputs/writer.txt": "token", "setup/attended": "work of setup, with the owner's link", "setup/lock": "made again",
     "setup/tools-k3_x9ab2": "downloaded release", "setup/tmpk3_x9ab2": "work of a setup that was stopped" });
+  // Even equivalent JSON fails if its bytes differ from the signed inventory.
+  const marker = join(state, LAST_COMPLETE_COPY), before = await readFile(marker);
+  for (const body of [undefined, planBytes + " ", "{"]) {
+    await rm(planFile, { force: true });
+    if (body) await writeFile(planFile, body, { mode: 0o444 });
+    const result = await pull({ server: "fixture", site: SITE, publicKeyFile: publicKey, folder: await mkdtemp(join(folder, "proof-")), ssh });
+    assert.deepEqual((result.notComplete as { object: string }[]).map(row => row.object), ["state/data/db/community.sqlite"]);
+    assert.deepEqual(await readFile(marker), before);
+    assert(typeof result.copy === "string");
+    const recovered = result.copy + ".opened";
+    const report = await openCopy({ copy: result.copy, privateKeyFile: privateKey, folder: recovered });
+    assert.deepEqual(report.notComplete, result.notComplete);
+    assert(existsSync(join(recovered, "state/data/db/community.sqlite")));
+  }
+  await rm(planFile);
+  await writeFile(planFile, planBytes, { mode: 0o444 });
   const unreadable = await stat(join(folder, "setup", SITE, "tmpk3_x9ab2"));
   assert.deepEqual([unreadable.uid, unreadable.mode & 0o777], [0, 0o700]);
 
@@ -1377,6 +1400,76 @@ exec unshare --mount bash -ec '
   const lock = join(folder, "setup", SITE, "lock");
   const held = execFileSync("bash", ["-c", `exec 9<"$1"; flock -n 9; (sleep 30) >/dev/null 2>&1 & echo $!`, "-", lock], { encoding: "utf8" }).trim();
   try { await assert.rejects(run(), /setup_or_upgrade_running/); } finally { process.kill(Number(held)); }
+});
+
+test("a writer without a release plan keeps the database but records no success", async t => {
+  const { folder } = await smallSite(t), one = "state/data/db/one.sqlite";
+  const { privateKey, publicKey } = await createKey(join(folder, "recipient"));
+  const copy = join(folder, "a.copy"), opened = join(folder, "opened");
+  const done = await writeCommunityCopy({ site: SITE, publicKey: readPublicKey(await readFile(publicKey)), out: createWriteStream(copy),
+    state: join(folder, "state"), keys: join(folder, "keys"), setup: join(folder, "setup"), steps: Buffer.from("{}"),
+    policy: { keys: [], tokens: [] }, readSpace: roomy });
+  assert.deepEqual(done.notComplete.map(row => row.object), [one]);
+  assert.equal(existsSync(join(folder, "state", LAST_COMPLETE_COPY)), false);
+  const report = await openCopy({ copy, privateKeyFile: privateKey, folder: opened });
+  assert.deepEqual(report.notComplete, done.notComplete);
+  assert(existsSync(join(opened, one)));
+});
+
+// Both the person pulling a copy and the daily command must keep the incomplete file,
+// name the database on opening it, and leave the last complete copy alone.
+for (const scheduled of [false, true])
+test(`${scheduled ? "scheduled" : "manual"} copies require the installed migration ledger and manifest`, { timeout: 120_000 }, async t => {
+  const { folder } = await smallSite(t);
+  const one = "state/data/db/one.sqlite", path = join(folder, one), original = await readFile(path);
+  const marker = join(folder, "state", LAST_COMPLETE_COPY);
+  const { privateKey, publicKey } = await createKey(join(folder, "recipient"));
+  const ssh = join(folder, "pull-local");
+  await writeFile(ssh, `#!/bin/bash
+cat >/dev/null
+set -- \${@: -1}
+exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${folder}" "$6" "$7"
+`, { mode: 0o700 });
+  let good = "", goodBytes: Buffer;
+  for (const [label, change] of changes) {
+    await writeFile(path, original);
+    const db = new DatabaseSync(path);
+    try {
+      db.exec("CREATE TABLE recovery(value TEXT); INSERT INTO recovery VALUES('kept')");
+      if (change) db.exec(change);
+    } finally { db.close(); }
+    const prior = change ? await readFile(marker) : undefined;
+    const place = await mkdtemp(join(folder, "copies-"));
+    let result: Record<string, unknown>;
+    if (scheduled) {
+      const { log, error } = console, output: string[] = [], errors: string[] = [];
+      console.log = text => { output.push(text); };
+      console.error = text => { errors.push(text); };
+      try {
+        assert.equal(await runCopyCommand(["pull", "--server", "fixture", "--site", SITE,
+          "--public-key", publicKey, "--to", place], ssh), change ? 3 : 0, label);
+      } finally { console.log = log; console.error = error; }
+      result = JSON.parse(output[0]!);
+      assert.deepEqual(errors.map(line => JSON.parse(line)), change ? [{ error: "copy_not_complete", notComplete: result.notComplete }] : []);
+    } else result = await pull({ server: "fixture", site: SITE, publicKeyFile: publicKey, folder: place, ssh });
+    assert(Array.isArray(result.notComplete) && typeof result.copy === "string");
+    assert.deepEqual(result.notComplete.map((row: { object: string }) => row.object), change ? [one] : [], label);
+    const opened = join(place, "opened");
+    const report = await openCopy({ copy: result.copy, privateKeyFile: privateKey, folder: opened });
+    assert.deepEqual(report.notComplete, result.notComplete, label);
+    const retained = new DatabaseSync(join(opened, one), { readOnly: true });
+    try { assert.equal(retained.prepare("SELECT value FROM recovery").get()?.value, "kept", label); }
+    finally { retained.close(); }
+    if (change) {
+      assert.deepEqual(await readFile(marker), prior, label);
+      assert(existsSync(good), label);
+      assert.deepEqual(await readFile(good), goodBytes!, label);
+    } else {
+      good = result.copy;
+      goodBytes = await readFile(good);
+      assert.equal(JSON.parse(await readFile(marker, "utf8")).createdAt, result.createdAt);
+    }
+  }
 });
 
 // Ways to fail: a copy whose database lacks the installation record, active upgrade row,
