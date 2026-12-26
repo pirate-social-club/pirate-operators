@@ -794,6 +794,13 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     };
   }
 
+  // Keep the original timeout. Only a pinned publication can release the
+  // hold on switching pages, even after a successful same-page refresh.
+  function afterRefresh(prior: PersistedEnsMirrorJournal["pendingWrite"], rootCid: string, publicationPin?: string) {
+    if (prior?.rootCid !== rootCid) return undefined;
+    return publicationPin ? { ...prior, refreshed: true as const } : prior;
+  }
+
   function blocked(rootCid: string): boolean {
     if (state.targetConflict && rootCid !== state.published?.rootCid) return true;
     if (state.transition?.pending) return rootCid !== state.transition.to;
@@ -1048,16 +1055,17 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
         }
 
         const publishedAt = clock();
+        // A legacy publication has no evidence excluding an earlier write.
+        const publicationPin = previous && !state.publicationPin ? undefined : pin?.(publishedIpns);
         const next: PersistedEnsMirrorJournal = {
           ...state,
           revision: state.revision + 1,
           communityId: verifiedSelection.communityId,
           canonicalOrigin: verifiedSelection.origin,
-          pendingWrite: priorWrite?.rootCid === publishedRootCid ? { ...priorWrite, refreshed: true } : undefined,
+          pendingWrite: afterRefresh(priorWrite, publishedRootCid, publicationPin),
           transition: state.transition && { ...state.transition, pending: false },
           targetConflict: undefined,
-          // A legacy publication has no evidence excluding an earlier write.
-          publicationPin: previous && !state.publicationPin ? undefined : pin?.(publishedIpns),
+          publicationPin,
           published: {
             ipns: publishedIpns,
             rootCid: publishedRootCid,
@@ -1359,7 +1367,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
       const next: PersistedEnsMirrorJournal = {
         ...state,
         revision: state.revision + 1,
-        pendingWrite: priorWrite && { ...priorWrite, refreshed: true },
+        pendingWrite: afterRefresh(priorWrite, republishedRootCid, state.publicationPin),
         published: {
           ...state.published,
           publishedAt,

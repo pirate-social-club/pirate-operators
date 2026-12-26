@@ -366,7 +366,7 @@ test("installed ENS refuses invalid pending history and holds a legacy write on 
     await f.seed({ ...lost, pendingWrite: { ...lost.pendingWrite, ...change } });
     assert.equal(await f.tryOpen(), undefined);
   }
-  assert.deepEqual(f.calls, []);
+  assert.equal(f.calls.length, 0);
   await f.seed(lost);
   f.changeTarget();
   const owner = await f.open();
