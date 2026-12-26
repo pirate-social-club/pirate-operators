@@ -8,8 +8,8 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createWriteStream } from "node:fs";
-import { chmod, cp, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createWriteStream, existsSync } from "node:fs";
+import { chmod, cp, lstat, mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
@@ -24,7 +24,7 @@ import { permitHostReturn, placeHostReturn } from "../deploy/linux/web2-host-ret
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { createWeb2Journal } from "../apps/community-wizard/server/web2-journal.ts";
 import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
-import { returnedDatabase } from "../deploy/linux/community-return-finish.ts";
+import { returnedDatabase, type ReturnedSite } from "../deploy/linux/community-return-finish.ts";
 import { createKey, openCopy } from "../harness/community-copy.ts";
 import { OLD_LARGEST_LIMITS } from "./fixtures/old-publishing-limits.ts";
 import { createBranchBInstallation } from "./fixtures/web2-branch-b-installation.ts";
@@ -120,7 +120,8 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
     await mkdir(path, { mode: 0o700 });
   }
 
-  t.after(await nobodyAnswers());
+  let retryLookup: ((query: Buffer) => boolean) | undefined;
+  t.after(await nobodyAnswers((query) => retryLookup?.(query) ?? false));
 
   // Setup on the new machine.
   for (const path of ["data", "plans", "service", "keys", "setup/public", "maintenance"]) await mkdir(join(root, path), { recursive: true, mode: 0o700 });
@@ -166,8 +167,94 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
   assert.equal((await f.docker.readState()).containers.length, 0);
   assert.equal((await readdir(dirs.plan)).includes("web2-start-intent.json"), false);
   await port.checkRegisteredApproval!(selection, await f.approve(plan.binding));
+  // Stop after the batch commits, while the real guard is still in place.
+  const hold = join(dirs.plan, RETURN_HOLD), guard = join(dirs.maintenance, "maintenance-guard.json");
+  const guardBytes = await readFile(guard), { counts } = await f.docker.readState(), sends = f.hosted.state.sendCount;
+  const stillStopped = async () => {
+    assert.deepEqual(await readFile(guard), guardBytes);
+    await assert.rejects(assertStartAllowed(dirs.maintenance), /deployment_in_maintenance/);
+    await assert.rejects(lstat(join(dirs.plan, "web2-start-intent.json")), { code: "ENOENT" });
+    const state = await f.docker.readState();
+    assert.equal(state.containers.length, 0);
+    assert.deepEqual(state.counts, counts);
+    assert.equal(f.hosted.state.sendCount, sends);
+  };
+  await mkdir(hold, { mode: 0o700 });
+  await assert.rejects(port.apply(selection), { code: "EISDIR" });
+  await stillStopped();
+  const keptPlan = await readFile(join(root, "returned/plan.json"), "utf8");
+  const file = await returnedDatabase(dirs.database);
+  const committedPlan = () => {
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      const row = db.prepare("SELECT original_digest,original_json FROM native_application_original WHERE singleton=1").get()!;
+      assert.equal(canonicalDigest(JSON.parse(String(row.original_json)).record.body), selection.planDigest);
+      assert.notEqual(row.original_digest, JSON.parse(keptPlan).digest);
+      assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='_pirate_web2_active_release'").get(), undefined);
+      assert.equal(db.prepare("SELECT 1 FROM native_business_bindings WHERE original_digest<>?").get(row.original_digest!), undefined);
+      // Replaying the replacement drops and recreates triggers even for identical rows.
+      return { digest: row.original_digest, schema: db.prepare("PRAGMA schema_version").get() };
+    } finally { db.close(); }
+  };
+  const committed = committedPlan(), settled = await f.storedRows();
+  await rmdir(hold);
+  t.diagnostic("replacement committed with the original guard intact and no start");
+
+  // The first discovery must finish before the account reads. Never count UDP
+  // packets as checks. Refuse the next lookup only after all real counts match.
+  const expected = Object.values((site as ReturnedSite).accounts);
+  const pending = new Map(expected.map(({ address, transactions }) => [address.toLowerCase(), transactions]));
+  assert(pending.size > 0);
+  const labels = f.originHost.split(".").map((label) => Buffer.from([label.length, ...Buffer.from(label)]));
+  const name = Buffer.concat([...labels, Buffer.of(0)]);
+  const initial = new Set<number>(), refused = new Set<number>();
+  const readCount = f.hosted.client.getTransactionCount;
+  const spy = t.mock.method(f.hosted.client, "getTransactionCount", async (request: Parameters<typeof readCount>[0]) => {
+    const value = await readCount(request);
+    const address = request.address.toLowerCase();
+    if (initial.has(1) && initial.has(28) && pending.get(address) === value) pending.delete(address);
+    return value;
+  });
+  retryLookup = (query) => {
+    const end = 12 + name.length;
+    if (query.length < end + 4 || !query.subarray(12, end).equals(name)) return false;
+    const type = query.readUInt16BE(end);
+    if (type !== 1 && type !== 28) return false;
+    if (pending.size) { initial.add(type); return false; }
+    if (!existsSync(guard)) return false;
+    refused.add(type);
+    return true;
+  };
+  const outcome = await port.apply(selection).then((result) => result.state, (error: unknown) => {
+    if (!(error instanceof Error)) throw error;
+    return error;
+  });
+  retryLookup = undefined;
+  spy.mock.restore();
+  const unread = outcome instanceof Error && outcome.message === "community_return_address_unread";
+  const afterRetry = await f.docker.readState();
+  t.diagnostic(`retry first families=${initial.size}, unmatched accounts=${pending.size}, refused families=${refused.size}, ` +
+    `guard=${existsSync(guard)}, intent=${existsSync(join(dirs.plan, "web2-start-intent.json"))}, ` +
+    `starts=${afterRetry.counts.start - counts.start}, address unread=${unread}`);
+  if (outcome instanceof Error && !unread) throw outcome;
+  assert.equal(pending.size, 0, "first discovery and account reads did not finish");
+  assert(refused.size > 0, "retry skipped fresh discovery after the initial checks");
+  assert(unread, "expected community_return_address_unread");
+  await stillStopped();
+  assert.deepEqual(committedPlan(), committed);
+  assert(await readFile(join(root, "returned/plan.json"), "utf8") === keptPlan, "saved plan changed");
+  assert(JSON.stringify(await f.storedRows()) === JSON.stringify(settled), "retry changed settled rows");
+  const retryHold = existsSync(hold) ? await readFile(hold) : undefined;
+
   const observation = await port.apply(selection);
+  if (retryHold) assert.deepEqual(await readFile(hold), retryHold);
   assert.equal(observation.state, "running");
+  const recovered = await f.docker.readState();
+  assert.equal(recovered.counts.create, counts.create + 1);
+  assert.equal(recovered.counts.start, counts.start + 1);
+  const intent = JSON.parse(await readFile(join(dirs.plan, "web2-start-intent.json"), "utf8"));
+  assert.deepEqual({ planId: intent.planId, planDigest: intent.planDigest }, selection);
+  assert.equal(f.hosted.state.sendCount, sends);
   assert.equal(await runningGrant(), signedGrant);
 
   // Everyone who was signed in signs in again; what they had is there.

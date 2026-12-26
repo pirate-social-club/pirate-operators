@@ -68,12 +68,15 @@ async function returnedDrawings(store: RewardStore): Promise<ReturnedDrawing[]> 
   return drawings.sort((a, b) => a.offerId < b.offerId ? -1 : 1);
 }
 
-/** Paid Lives that this return ended, because their storage belonged to another writer. */
-async function lostLives(db: D1Database, hold: ReturnHold) {
-  const { results } = await db.withSession("first-primary").prepare(`SELECT value FROM karaoke_state
-    WHERE key>=? AND key<? AND json_extract(value,'$.copySha256')=?
-      AND NOT COALESCE(json_extract(value,'$.closed'),0) ORDER BY key`)
-    .bind(LOST_LIVE, LOST_LIVE.slice(0, -1) + ";", hold.copySha256).all<{ value: string }>();
+/** Each lost order keeps the digest of its first return. Its unique nonce
+ * links the notice to the community even after another copy. */
+async function lostLives(db: D1Database, communityId: string) {
+  const session = db.withSession("first-primary");
+  if (!await session.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='live_paid_orders'").first()) return [];
+  const { results } = await session.prepare(`SELECT k.value FROM live_paid_orders o
+    JOIN karaoke_state k ON k.key=?||o.nonce
+    WHERE o.community_id=? AND NOT COALESCE(json_extract(k.value,'$.closed'),0) ORDER BY k.key`)
+    .bind(LOST_LIVE, communityId).all<{ value: string }>();
   return results.map((row) => {
     const { payer, paid } = JSON.parse(row.value) as LostLive;
     return { payer, paid };
@@ -127,6 +130,6 @@ export async function returnReleaseApi(request: Request, env: Held, ports: {
   }
   const held: HeldWork[] = [];
   for (const work of HELD_WORK) if (!await released(env.DB, hold, work)) held.push(work);
-  const lives = await lostLives(env.DB, hold), lost = lives.length ? { lostLives: lives } : {};
+  const lives = await lostLives(env.DB, context.communityId), lost = lives.length ? { lostLives: lives } : {};
   return held.includes("drawings") ? { held, drawings, ...(rewardsOff && { rewardsOff }), ...lost } : { held, drawings: [], ...lost };
 }

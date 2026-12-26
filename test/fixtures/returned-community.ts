@@ -25,10 +25,10 @@ import { createKey, openCopy } from "../../harness/community-copy.ts";
 import { directoryInstanceId } from "../../packages/community/shared-identity.ts";
 
 /** Nobody has the site's hostname now. The service asks the system's resolver. */
-export async function nobodyAnswers() {
+export async function nobodyAnswers(refuse?: (query: Buffer) => boolean) {
   const server = createSocket("udp4", (query, from) => {
     const answer = Buffer.from(query);
-    answer.writeUInt16BE(0x8183, 2); // No such name.
+    answer.writeUInt16BE(refuse?.(query) ? 0x8185 : 0x8183, 2); // REFUSED or no such name.
     server.send(answer, from.port, from.address);
   });
   server.bind(0, "127.0.0.1");
