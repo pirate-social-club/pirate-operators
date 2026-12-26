@@ -21,6 +21,7 @@ import { hnsEntranceTlsFrom, type HnsRedirectTls } from "./hns-redirect-entrance
 import { canonicalDigest } from "./installed-records.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
 import { publicIngressFrom, type PublicIngress } from "./public-ingress.ts";
+import { requireCanonicalTrust } from "./shared-ingress.ts";
 import type { Web2HostAgentConfig } from "./web2-host-agent.ts";
 import { hostEnsMirror, hostMirrors, type HostEnsMirror } from "./web2-host-ens-mirror.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
@@ -239,7 +240,7 @@ const hostGraph = (facts: HostFacts, release: string) => ({
   installationId: facts.installationId, releaseRoot: release, schemaPath: join(release, "workerd.capnp"),
   migrationPlanFile: join(release, "migration-plan.json"), listenAddress: "0.0.0.0:8443",
 });
-const hostUpstream = (facts: HostFacts) => "https://127.0.0.1:" + facts.ports.upstream;
+const hostUpstream = (port: number) => "https://127.0.0.1:" + port;
 
 /** Only what the shipment receiver reads, so import can run before the services
  * exist. It is never signed. The receiver checks the final file again. */
@@ -251,7 +252,7 @@ export async function composeLayout(facts: HostFacts, bootstrap: Web2BootstrapRe
     bindingPolicyBody: {
       schema: "pirate.web2-runtime-binding-policy/1", generation: 1, installationId,
       bootstrapArtifactDigest: bootstrap.artifactDigest, bootstrapSourceDigest: bootstrap.sourceDigest,
-      bindingDirectory: paths.plans, nativeRuntimeDirectory: paths.runtime, ingress: { upstream: hostUpstream(facts) },
+      bindingDirectory: paths.plans, nativeRuntimeDirectory: paths.runtime, ingress: { upstream: hostUpstream(facts.ports.upstream) },
       graph: { ...hostGraph(facts, bootstrap.root), stateRoots: { configuration: paths.plans } },
       target: await hostTarget(facts, bootstrap),
     },
@@ -264,14 +265,37 @@ export function selectHostTls(facts: Pick<HostFacts, "primary" | "redirect" | "w
   return { kind: "hns-primary", entrance: hnsEntranceTlsFrom(facts.primary) };
 }
 
+type HostIngressFacts = Pick<HostFacts, "schema" | "hostname" | "features" | "primary" | "redirect" | "writer" | "serverIpv4"> & {
+  paths: Pick<HostFacts["paths"], "state" | "caddy">;
+  ports: Pick<HostFacts["ports"], "upstream">;
+};
+
+/** Describe the listener. Only setup can admit it into the binding policy. */
+export async function composeHostIngress(facts: HostIngressFacts, identities: Pick<HostIdentities, "hostname" | "upstreamCaSha256">) {
+  const { paths, hostname } = facts;
+  insist(facts.schema === "pirate.web2-host-facts/1" && identities.hostname === hostname, "host_setup_facts_invalid");
+  const tls = selectHostTls(facts);
+  assert(tls.kind !== "hns-primary" || !facts.features.includes("live"), "hns_primary_live_refused");
+  const at = (...parts: string[]) => join(paths.state, ...parts);
+  return publicIngressFrom({
+    schema: "pirate.linux-public-ingress/1", origin: "https://" + hostname, upstream: hostUpstream(facts.ports.upstream),
+    upstreamServerName: hostname, upstreamCaFile: at("inputs", "upstream-ca.crt"), upstreamCaSha256: identities.upstreamCaSha256,
+    executable: paths.caddy, executableSha256: await fileDigest(paths.caddy), configurationFile: at("Caddyfile"),
+    dataDirectory: at("ingress-data"), httpPort: 80, httpsPort: 443,
+    tls,
+    ...(facts.redirect ? { hnsRedirect: facts.redirect } : {}),
+    ...(facts.writer ? { writer: { writerHost: facts.writer.writerHost, gatewayHost: facts.writer.gatewayHost,
+      siteNetwork: facts.writer.siteNetwork, siteIpv4: facts.serverIpv4 } } : {}),
+  });
+}
+
 export async function composeHost(input: {
   facts: HostFacts; services: unknown; identities: HostIdentities; issuer: HostIssuer;
   bootstrap: Web2BootstrapRelease; now: number;
 }): Promise<HostFiles> {
   const { facts, identities, issuer, bootstrap } = input;
   // Do not accept a manual route or certificate from a live setup file.
-  const tls = selectHostTls(facts);
-  assert(tls.kind !== "hns-primary", "hns_primary_trust_unavailable");
+  assert(!Object.hasOwn(facts, "primary"), "hns_primary_trust_unavailable");
   const { paths, ports, installationId, hostname } = facts;
   insist(facts.schema === "pirate.web2-host-facts/1" && identities.hostname === hostname, "host_setup_facts_invalid");
   refusePlaceholders(input.services);
@@ -386,16 +410,8 @@ export async function composeHost(input: {
     application: { role: "application", module: "application.mjs", sha256: bootstrap.files["application.mjs"],
       source: applicationSource, sourceSha256: bootstrap.files["source/" + applicationSource] },
   };
-  const ingress = publicIngressFrom({
-    schema: "pirate.linux-public-ingress/1", origin, upstream: hostUpstream(facts),
-    upstreamServerName: hostname, upstreamCaFile: input_("upstream-ca.crt"), upstreamCaSha256: identities.upstreamCaSha256,
-    executable: paths.caddy, executableSha256: await fileDigest(paths.caddy), configurationFile: at("Caddyfile"),
-    dataDirectory: at("ingress-data"), httpPort: 80, httpsPort: 443,
-    tls,
-    ...(facts.redirect ? { hnsRedirect: facts.redirect } : {}),
-    ...(facts.writer ? { writer: { writerHost: facts.writer.writerHost, gatewayHost: facts.writer.gatewayHost,
-      siteNetwork: facts.writer.siteNetwork, siteIpv4: facts.serverIpv4 } } : {}),
-  });
+  const ingress = await composeHostIngress(facts, identities);
+  requireCanonicalTrust(ingress);
   const machineId = (await readFile("/etc/machine-id", "utf8")).trim();
   insist(/^[a-f0-9]{32}$/.test(machineId), "host_setup_machine_id_invalid");
   const scope = identities.durableScope;

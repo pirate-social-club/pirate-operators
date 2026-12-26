@@ -213,11 +213,12 @@ export function publicIngressFrom(value: unknown): PublicIngress {
 // The primary has five pinned inputs on descriptors 3..7. Each new launch
 // also gets its own empty directory on 8. Only the two local readbacks may
 // reach the app before this child's authority and served identity agree.
-// Compare the path literally like the app. Caddy's path() ignores case.
+// Match the escaped path before any query, like the app's URL.pathname.
+// Caddy's path() folds case and its uri.path placeholder decodes escapes.
 const primaryWait = [
   "  @starting expression `!file({'root': '/proc/self/fd/8', 'try_files': ['ready']})" +
     " && !(remote_ip('127.0.0.1') && method('GET')" +
-    " && {http.request.uri.path} in ['/.well-known/pirate-client.json', '/.well-known/pirate-community.json'])`",
+    " && {http.request.orig_uri}.matches('^/[.]well-known/pirate-(client|community)[.]json([?]|$)'))`",
   "  handle @starting {",
   "    respond 503",
   "  }",

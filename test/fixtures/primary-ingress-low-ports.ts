@@ -31,7 +31,7 @@ try {
   const primary = await sharedLeaf(f.root, "DNS:" + hostname, hostname);
   const ca = await readFile(primary.tlsCertFile);
   const facts = {
-    schema: "pirate.web2-host-facts/1" as const, hostname, primary, features: [],
+    schema: "pirate.web2-host-facts/1" as const, hostname, primary, features: [], serverIpv4: "127.0.0.1",
     paths: { state, caddy: f.ingress.executable }, ports: { upstream: Number(new URL(f.ingress.upstream).port) },
   };
   const identities = { hostname, upstreamCaSha256: f.ingress.upstreamCaSha256 };
