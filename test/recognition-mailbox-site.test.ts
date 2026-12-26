@@ -1,0 +1,126 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { Effect } from "effect";
+import { canonical, hashJson } from "../packages/community/common.ts";
+import { publicationStep } from "../packages/community/publication.ts";
+import { loadJob, resumeUncertainJob } from "../packages/community/publication-store.ts";
+import type { CanonicalWireRequest } from "../packages/recognition/canonical-protocol.ts";
+import { originalOperationId, reservationId } from "../packages/recognition/intent.ts";
+import { runRecognitionCollector } from "../services/community-recognition-collector.ts";
+import { firstSongDriver } from "../services/first-song-driver.ts";
+import { workerMailbox } from "./fixtures/recognition-mailbox-requests.ts";
+import { song } from "./fixtures/recognition-songs.ts";
+import { rows } from "./recognition-reservation-helpers.ts";
+
+test("the Worker consumes a scoped publisher challenge once, even across restart", { timeout: 60_000 }, async t => {
+  const f = await song(t, { secondCommunity: true, named: true });
+  const worker = await workerMailbox(t, f.service, f);
+  const wire = await worker.signAudio();
+  const raw = worker.raw;
+  assert.equal((await raw("/open", { "content-type": "application/json" }, canonical(wire))).status, 403);
+  assert.equal((await raw("/collect", {})).status, 403);
+  const proof = await worker.proof("/collect");
+  assert.equal((await raw("/cancel/" + hashJson(wire), proof)).status, 403);
+  const replay = await Promise.all([raw("/collect", proof), raw("/collect", proof)]);
+  assert.deepEqual(replay.map(r => r.status).sort(), [204, 403]);
+  await worker.reopen();
+  assert.equal((await raw("/collect", proof)).status, 403);
+  for (const role of ["prior", "other", "stale", "recognition"] as const)
+    assert.equal((await worker.site(f, 0, role).post("/collect")).status, 403);
+  const pending = await worker.proof("/collect");
+  const current = f.host.configuration;
+  f.host.changeConfiguration({ ...current, publisher: f.service.apps[1]!.f.configuration.publisher });
+  assert.equal((await raw("/collect", pending)).status, 403);
+  f.host.changeConfiguration(current);
+  await worker.reopen("tampered");
+  assert.equal((await raw("/collect", pending)).status, 403);
+  await worker.reopen("disabled");
+  assert.equal((await raw("/collect", pending)).status, 503);
+  assert.equal(f.offline.mock.callCount(), 0);
+});
+
+test("a named site collects beside its open reserve and settles once after both collectors restart", { timeout: 120_000 }, async t => {
+  const f = await song(t, { named: true });
+  const { host, jobId, intent, service } = f;
+  const db = host.community.db, central = (table: string) => rows(service.db, "shared_recognition_" + table);
+  const step = () => Effect.runPromise(publicationStep(db, jobId, firstSongDriver(host.ports)));
+  const worker = await workerMailbox(t, service, f, 2_000);
+  const id = reservationId(intent), operation = originalOperationId(id);
+  service.communityOverrides.set(intent.communityId, worker.client);
+  const seen = new Map<string, CanonicalWireRequest>();
+  const generations: number[] = [];
+  const authorizations: CanonicalWireRequest[] = [];
+  function collect(drop?: "read" | "authorize") {
+    const stopped = new AbortController();
+    const lost = Promise.withResolvers<CanonicalWireRequest>();
+    const done = runRecognitionCollector(host.ports.catalog!, worker.selection, async request => {
+      const route = new URL(request.url).pathname.split("/");
+      if (route[4] === "answer") {
+        const wire = seen.get(route[5]!)!;
+        if (wire.payload.action === "authorize") authorizations.push(wire);
+        if (wire.payload.action === drop) {
+          lost.resolve(wire);
+          stopped.abort();
+          throw stopped.signal.reason;
+        }
+      }
+      const result = await worker.send(request);
+      if (route[4] === "collect" && result.status === 200) {
+        const { wire, generation } = await result.clone().json() as { wire: CanonicalWireRequest; generation: number };
+        seen.set(hashJson(wire), wire);
+        if (wire.payload.action === "read") generations.push(generation);
+      }
+      return result;
+    }, stopped.signal);
+    return {
+      async stop() { stopped.abort(); await done; },
+      watch<T>(task: Promise<T>) {
+        return Promise.race([task, done.then<never>(() => { throw Error("collector exited early"); })]);
+      },
+      lost: lost.promise,
+    };
+  }
+  let site = collect("read");
+  try {
+    service.flags.loseReserveAck = true;
+    const reserve = step();
+    const opening = await Promise.race([site.lost, reserve.then<never>(() => assert.fail("reserve returned before collection"))]);
+    await site.stop();
+    assert.deepEqual(opening.body, { jobId });
+    assert.equal((await loadJob(db, jobId)).phase, "catalog_reserve");
+    assert.equal(service.responses.length, 0);
+    assert.deepEqual(await central("reservations"), []);
+    site = collect("authorize");
+    assert.equal(await site.watch(reserve), "uncertain");
+    assert.deepEqual(generations.slice(0, 2), [1, 2]);
+    assert.equal(service.responses[0]!.status, 202);
+    const interrupted = service.runShared(id);
+    const lost = await Promise.race([site.lost, interrupted.then<never>(() => assert.fail("authorization missing"))]);
+    await site.stop();
+    assert.deepEqual((await rows(db, "spending_reservations")).map(r => [r.reservation_id, r.amount, r.status]),
+      [[operation, "1", "reserved"]]);
+    assert.deepEqual(await central("original_calls"), []);
+    assert.equal((await worker.cancel(lost)).status, 204);
+    await interrupted;
+    await worker.reopen();
+    service.restart();
+    assert.equal((await worker.ask(lost)).status, 409);
+    site = collect();
+    await site.watch(service.runShared(id));
+    assert.notEqual(authorizations[1]!.payload.nonce, lost.payload.nonce);
+    assert.deepEqual(authorizations[1]!.body, lost.body);
+    for (let i = 0; i < 16 && service.wakes.length; i++) await site.watch(service.deliverShared());
+    await resumeUncertainJob(db, jobId, host.session.account_id);
+    assert.equal(await site.watch(step()), "pin_audio");
+    assert.deepEqual((await rows(db, "spending_reservations")).filter(r => r.asset === "recognition_requests")
+      .map(r => [r.reservation_id, r.request_hash, r.amount, r.status, r.actual]),
+      [[operation, hashJson(intent), "1", "settled", "1"]]);
+    assert.deepEqual((await central("original_calls")).map(r => [r.operation_id, r.state]), [[operation, "received"]]);
+    assert.equal((await central("quota_charges")).filter(r => r.operation_id === operation).length, 2);
+    assert.equal(host.posts.broadcasts(), 0);
+    assert.equal(f.offline.mock.callCount(), 0);
+    t.diagnostic(JSON.stringify({ generations, questions: seen.size, settled: 1, ...service.counts }));
+  } finally {
+    await site.stop();
+  }
+});
