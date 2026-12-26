@@ -1,3 +1,4 @@
+import { supportsOrdinarySignIn } from "../../../packages/community/ordinary-sign-in.ts";
 import { open, rename } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -191,6 +192,7 @@ export async function createWeb2DnsSetup(input: {
     const hostname = normalizeHostname(body.hostname);
     insist(hostname !== null, "hostname_invalid", 400);
     insist(!input.hostname || hostname === input.hostname, "web2_dns_hostname_not_this_server", 409);
+    insist(supportsOrdinarySignIn("https://" + hostname), "web2_sign_in_origin_unsupported", 409);
     const changed = state.selection?.hostname !== hostname;
     // The in-memory state is published only after persistence succeeds: a
     // failed write must never leave the running wizard displaying state the

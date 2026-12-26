@@ -1,6 +1,6 @@
 import type { D1Database } from "@cloudflare/workers-types";
 import { captureNativeBusiness } from "./native-business-binding.ts";
-import { createSiweMessage } from "viem/siwe";
+import { ordinarySignInMessage } from "./ordinary-sign-in.ts";
 import { getAddress, hashMessage, isAddress, type Address, type Hex } from "viem";
 import {
   cookie,
@@ -171,18 +171,7 @@ export async function loginChallenge(
       return { id, kind: "sign-in-v4" as const, message };
     }
   }
-  const message = createSiweMessage({
-    address: address as Address,
-    chainId: 6343,
-    domain: new URL(origin).host,
-    uri: origin,
-    version: "1",
-    nonce: token(),
-    issuedAt: new Date(time),
-    expirationTime: new Date(time + 300_000),
-    statement:
-      "Sign in to this community. This does not join, create a creator wallet or authorize spending.",
-  });
+  const message = ordinarySignInMessage(origin, address as Address, token(), time);
   await db
     .prepare(
       "INSERT INTO login_challenges(challenge_id,community_id,community_origin,subject,message,expires_at) VALUES(?,?,?,?,?,?)",

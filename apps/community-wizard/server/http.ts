@@ -430,6 +430,7 @@ const otherReleaseMessage = (details?: Readonly<Record<string, unknown>>) => {
   return `This server runs release ${current}, not the lost server’s ${copy}. Nothing changed. Stop and ask the administrator.`;
 };
 const web2Corrections: Record<string,string> = {
+  web2_sign_in_origin_unsupported: "Members can’t sign in at this domain. Choose another domain or ask the administrator.",
   web2_signed_home_required: "This server doesn’t match its signed installation. Ask the administrator.",
   web2_storage_check_required: "Check the saved Filebase key, or replace it.",
   community_storage_access_unconfirmed: "Couldn’t check Filebase storage. Try again, or change the storage key.",

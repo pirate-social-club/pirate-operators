@@ -34,30 +34,38 @@ function awaitsOwnerApproval(view: Web2WizardView) {
  * only once. */
 export function CheckedWeb2Wizard() {
   const api = createWeb2WizardClient();
-  const [opening, setOpening] = createSignal<Web2Snapshot>();
+  const [opening, setOpening] = createSignal<{ snapshot: Web2Snapshot; editDomain: boolean }>();
+  const [clearable, setClearable] = createSignal<Web2Snapshot>();
   const [waiting, setWaiting] = createSignal(false);
   const [failure, setFailure] = createSignal<Failure | null>(null);
-  async function check() {
+  async function check(clear?: Web2Snapshot) {
     setFailure(null);
-    let read = false;
+    setClearable(undefined);
+    let current: Web2Snapshot | undefined;
     try {
-      let current = await api.state();
-      read = true;
+      // Send the revision that offered Back. Never retry a clear on fresh state.
+      current = clear ? await api.send("selection-clear", {}, clear) : await api.state();
       if (awaitsOwnerApproval(current.view))
         current = await api.send("signing-preflight", { openerOrigin: window.location.origin }, current);
-      setOpening(current);
+      setOpening({ snapshot: current, editDomain: Boolean(clear) });
     } catch (error) {
-      if (read && isStaleSafeObserveError(error)) {
+      if (current && isStaleSafeObserveError(error)) {
         setWaiting(true);
         window.setTimeout(() => void check(), ACTIVATION_OBSERVE_MS);
         return;
       }
       setWaiting(false);
+      // A corrected server can still have an unsigned request for the old domain.
+      const hostname = current?.view.dns?.serverHostname;
+      const pinned = hostname && current?.view.selection?.origin === "https://" + hostname ? hostname : null;
+      const stopped = stoppedFailureFromError(error, pinned);
+      if (stopped.code === "web2_sign_in_origin_unsupported" && !pinned && current?.view.walletChangeAvailable === true)
+        setClearable(current);
       setFailure(
         isWeb2SessionEnded(error)
           ? { kind: "session-ended" }
-          : read
-            ? stoppedFailureFromError(error)
+          : current || clear
+            ? stopped
             : { kind: "connection-lost" },
       );
     }
@@ -86,13 +94,14 @@ export function CheckedWeb2Wizard() {
                 code={stopped()?.code}
                 detail={stopped()?.detail}
                 onAction={() => (stopped() ? void check() : window.location.reload())}
+                secondaryAction={clearable() ? { label: "Back", onClick: () => void check(clearable()) } : undefined}
               />
             )}
           </Show>
         </div>
       }
     >
-      {(snapshot) => <Web2Wizard opening={snapshot()} />}
+      {(opened) => <Web2Wizard opening={opened().snapshot} editDomain={opened().editDomain} />}
     </Show>
   );
 }
