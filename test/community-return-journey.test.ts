@@ -6,6 +6,12 @@
  * upgrade cannot be opened any more; the old machine's records work; a grant that
  * was signed with the largest limits of an older release is refused or rewritten. */
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { EventEmitter } from "node:events";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { isIPv4 } from "node:net";
+import tls from "node:tls";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createWriteStream, existsSync } from "node:fs";
@@ -36,7 +42,16 @@ import { runOperatorCli } from "./fixtures/web2-upgrade-installation.ts";
 const run = promisify(execFile);
 const sha = (character: string) => character.repeat(64);
 
-test("an upgraded community comes back from its copy on a new machine", { timeout: 600_000 }, async (t) => {
+// An interruption may lose the last discovery, replay settlement or create twice.
+// Each case starts from a separate real copy, including the original guarded retry.
+const cases = (["before-intent", "before-start"] as const).flatMap((cut) =>
+  (["unread", "old-site", "absent"] as const).map((answer) => ({ cut, answer })));
+for (const { scenario, destroyed } of [
+  ...[undefined, ...cases].map((scenario) => ({ scenario, destroyed: false })),
+  { scenario: undefined, destroyed: true },
+])
+test(destroyed ? "a destroyed host with an unreachable former address allows placement and one start" : scenario ? `return after guard removal / ${scenario.cut} / ${scenario.answer}` :
+  "an upgraded community comes back from its copy on a new machine", { timeout: 600_000 }, async (t) => {
   const f = await createBranchBInstallation(t, { limits: OLD_LARGEST_LIMITS }), { root, dirs } = f;
   /** The grant that the running site is started with. Its text is written out here
    * as it was signed, so a changed field, number or digest shows. */
@@ -123,6 +138,26 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
   let retryLookup: ((query: Buffer) => boolean) | undefined;
   t.after(await nobodyAnswers((query) => retryLookup?.(query) ?? false));
 
+  // The operator already confirmed destruction. An unreachable former address
+  // can otherwise block placement even when both name lookups succeeded.
+  let unreachable = 0;
+  if (destroyed) {
+    const { connect } = tls;
+    const offline = new Proxy(connect, { apply(target, self, args) {
+      const options = args[0];
+      if (options?.host !== "127.0.0.4" || options.port !== 443 || options.servername !== f.originHost)
+        return Reflect.apply(target, self, args);
+      unreachable++;
+      if (unreachable === 1) t.diagnostic("former address reports EHOSTUNREACH during placement");
+      const socket = Object.assign(new EventEmitter(), { destroy() {} });
+      queueMicrotask(() => socket.emit("error", Object.assign(Error("unreachable"), { code: "EHOSTUNREACH" })));
+      return socket;
+    } });
+    Object.assign(tls, { connect: offline });
+    syncBuiltinESMExports();
+    t.after(() => { Object.assign(tls, { connect }); syncBuiltinESMExports(); });
+  }
+
   // Setup on the new machine.
   for (const path of ["data", "plans", "service", "keys", "setup/public", "maintenance"]) await mkdir(join(root, path), { recursive: true, mode: 0o700 });
   await chmod(join(root, "setup"), 0o755); // As setup makes it. community-return-server.test.ts has its real owners.
@@ -133,6 +168,7 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
     hostname: f.originHost, serverIpv4: "127.0.0.9", oldServer: "127.0.0.4",
     migrationPlan: f.gen5PolicyBody.graph.migrationPlanFile });
   assert("placed" in placed);
+  if (destroyed) assert(unreachable > 0, "setup skipped the former address");
   const gen5 = composedPractice(f.gen5PolicyBody, placed), body: Web2RuntimeBindingPolicy = { ...gen5, generation: 1,
     target: { ...gen5.target, daemonId: docker.daemonId },
     hostFingerprint: canonicalDigest({ machineId: (await readFile("/etc/machine-id", "utf8")).trim(), daemonId: docker.daemonId,
@@ -246,7 +282,162 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
   assert(JSON.stringify(await f.storedRows()) === JSON.stringify(settled), "retry changed settled rows");
   const retryHold = existsSync(hold) ? await readFile(hold) : undefined;
 
-  const observation = await port.apply(selection);
+  const resumeAfterCut = async ({ cut, answer }: typeof cases[number]) => {
+    const intentFile = join(dirs.plan, "web2-start-intent.json"), baseline = join(root, "returned/site.json");
+    const siteBytes = await readFile(baseline), saved: ReturnedSite = JSON.parse(siteBytes.toString());
+    assert.equal(saved.hostname, f.originHost);
+    assert.equal(saved.old.length, 1);
+    assert(isIPv4(saved.old[0]!) && saved.old[0]!.startsWith("127.") && !saved.own.includes(saved.old[0]!));
+    const created = cut === "before-start", interruption = Error(cut);
+    let stage: "cut" | "fault" | "clean" = "cut";
+    const families = new Set<number>(), matched = new Set<string>();
+    const effects: string[] = [], early: string[] = [];
+    let probes = 0, refusedAAAA = false, settlements = 0;
+    const complete = () => families.has(1) && families.has(28) && probes > 0 &&
+      expected.every(({ address }) => matched.has(address.toLowerCase()));
+    let atStart: ReturnType<typeof committedPlan> | undefined;
+    const effect = (what: string) => {
+      effects.push(what);
+      if (what === "start") atStart = committedPlan();
+      if (stage === "clean" && !complete()) early.push(what);
+    };
+    const { link } = fs, { spawn } = childProcess, { connect } = tls, { exec } = DatabaseSync.prototype;
+    const reread = t.mock.method(f.hosted.client, "getTransactionCount", async (request: Parameters<typeof readCount>[0]) => {
+      const value = await readCount(request), key = request.address.toLowerCase();
+      if (probes && families.has(1) && families.has(28) &&
+          expected.some(({ address, transactions }) => address.toLowerCase() === key && transactions === value)) matched.add(key);
+      return value;
+    });
+    try {
+      // Fail just before the intent becomes visible, or after a real create
+      // and inspect, just before spawning the disposable start command.
+      const linkIntent: typeof link = async (from, to) => {
+        if (to === intentFile) {
+          if (stage === "cut" && !created) throw interruption;
+          effect("intent");
+        }
+        return link(from, to);
+      };
+      const observedSpawn = new Proxy(spawn, { apply(target, self, args) {
+        const [command, argv] = args;
+        if (command === f.docker.docker && Array.isArray(argv) && argv[4] === "container" &&
+            (argv[5] === "create" || argv[5] === "start")) {
+          if (stage === "cut" && created && argv[5] === "start") throw interruption;
+          effect(argv[5]);
+        }
+        return Reflect.apply(target, self, args);
+      } });
+      // A real, unconditional session purge also detects a no-op settlement
+      // replay. Calibrate against the guarded apply before trusting this count.
+      DatabaseSync.prototype.exec = function (sql) {
+        if (sql === "DELETE FROM community_sessions") settlements++;
+        return exec.call(this, sql);
+      };
+      const observedConnect = new Proxy(connect, { apply(target, self, args) {
+        const options = args[0];
+        if (options?.host === saved.old[0] && options.port === 443 && options.servername === saved.hostname) {
+          probes++;
+          if (stage !== "cut") {
+            // A different certificate gives a definite negative control without
+            // treating a timeout as absence. Keep the real hostname comparison.
+            const san = stage === "fault" && answer === "old-site" ? saved.hostname : "unrelated.invalid";
+            const peer = Object.assign(new EventEmitter(), { destroy() {},
+              getPeerCertificate: () => ({ subjectaltname: "DNS:" + san }) });
+            queueMicrotask(() => peer.emit("secureConnect"));
+            return peer;
+          }
+        }
+        return Reflect.apply(target, self, args);
+      } });
+      Object.assign(fs, { link: linkIntent });
+      Object.assign(childProcess, { spawn: observedSpawn });
+      Object.assign(tls, { connect: observedConnect });
+      syncBuiltinESMExports();
+      await assert.rejects(port.apply(selection), (error: unknown) => error === interruption);
+      await assert.rejects(lstat(guard), { code: "ENOENT" });
+      const held = await readFile(hold), stopped = await f.docker.readState();
+      assert.equal(JSON.parse(held.toString()).copySha256, sha("a"));
+      assert.deepEqual(effects, created ? ["intent", "create"] : []);
+      assert.deepEqual(stopped.counts, { ...counts, create: counts.create + Number(created) });
+      assert.equal(stopped.containers.length, Number(created));
+      const prior = created ? await readFile(intentFile) : undefined;
+      if (prior) {
+        const { planId, planDigest } = JSON.parse(prior.toString());
+        assert.deepEqual({ planId, planDigest }, selection);
+        const { Status, Running, Pid, StartedAt } = stopped.containers[0]!.State;
+        assert.deepEqual([Status, Running, Pid, StartedAt], ["created", false, 0, ""]);
+      }
+      t.diagnostic(`cut=${cut} guard absent, created=${stopped.containers.length}, starts=${stopped.counts.start - counts.start}`);
+      assert.equal(settlements, 1, "guarded settlement witness missing or repeated");
+      const unchanged = async () => {
+        if (prior) assert.deepEqual(await readFile(intentFile), prior);
+        else await assert.rejects(lstat(intentFile), { code: "ENOENT" });
+        assert.deepEqual(await readFile(hold), held);
+        assert.deepEqual(await readFile(baseline), siteBytes);
+        assert(await readFile(join(root, "returned/plan.json"), "utf8") === keptPlan);
+        assert.deepEqual(committedPlan(), committed);
+        assert(JSON.stringify(await f.storedRows()) === JSON.stringify(settled), "post-cut settlement changed");
+        assert.equal(settlements, 1);
+        assert.equal(f.hosted.state.sendCount, sends);
+        const state = await f.docker.readState();
+        assert.deepEqual(state.counts, stopped.counts);
+        assert.deepEqual(state.containers.map(({ Id, State }) => [Id, State]), stopped.containers.map(({ Id, State }) => [Id, State]));
+      };
+      await unchanged();
+      const begin = (next: "fault" | "clean") => {
+        stage = next;
+        families.clear();
+        matched.clear();
+        probes = effects.length = 0;
+        retryLookup = (query) => {
+          const end = 12 + name.length;
+          if (query.length < end + 4 || !query.subarray(12, end).equals(name)) return false;
+          const type = query.readUInt16BE(end);
+          if (type === 1 || type === 28) families.add(type);
+          if (next !== "fault" || answer !== "unread" || type !== 28) return false;
+          refusedAAAA = true;
+          return true;
+        };
+      };
+      if (answer !== "absent") {
+        begin("fault");
+        const result = await port.apply(selection).then((value) => value.state, (error: unknown) => error);
+        t.diagnostic(`fault families=${families.size} probes=${probes} effects=${effects.join(",")} settlements=${settlements}`);
+        if (!(result instanceof Error)) assert.fail("discovery did not block resume");
+        assert.equal(result.message, answer === "unread" ? "community_return_address_unread" : "community_return_old_site_answers");
+        if (answer === "unread") assert(refusedAAAA && families.has(1));
+        else assert(families.has(1) && families.has(28) && probes > 0);
+        assert.deepEqual(effects, []);
+        await unchanged();
+      }
+      begin("clean");
+      const running = await port.apply(selection);
+      t.diagnostic(`clean families=${families.size} probes=${probes} accounts=${matched.size} effects=${effects.join(",")} settlements=${settlements}`);
+      assert.deepEqual(effects, created ? ["start"] : ["intent", "create", "start"]);
+      assert.deepEqual(atStart, committed);
+      assert.deepEqual(early, [], "effects preceded fresh discovery and matching account reads");
+      assert.equal(settlements, 1);
+      assert.deepEqual(await readFile(hold), held);
+      assert.deepEqual(await readFile(baseline), siteBytes);
+      assert(await readFile(join(root, "returned/plan.json"), "utf8") === keptPlan);
+      if (prior) {
+        assert.deepEqual(await readFile(intentFile), prior);
+        assert.equal((await f.docker.readState()).containers[0]!.Id, stopped.containers[0]!.Id);
+      }
+      return running;
+    } finally {
+      retryLookup = undefined;
+      reread.mock.restore();
+      DatabaseSync.prototype.exec = exec;
+      Object.assign(fs, { link });
+      Object.assign(childProcess, { spawn });
+      Object.assign(tls, { connect });
+      syncBuiltinESMExports();
+    }
+  };
+  const beforeStart = unreachable;
+  const observation = scenario ? await resumeAfterCut(scenario) : await port.apply(selection);
+  if (destroyed) assert(unreachable > beforeStart, "first start skipped the former address");
   if (retryHold) assert.deepEqual(await readFile(hold), retryHold);
   assert.equal(observation.state, "running");
   const recovered = await f.docker.readState();
