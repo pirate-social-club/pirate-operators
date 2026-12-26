@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chain } from "../harness/chain.ts";
@@ -11,9 +13,22 @@ import {
 } from "../harness/compile-community.ts";
 import { deploymentJournal } from "../harness/megaeth/deployment-journal.ts";
 import { verifyDeployment } from "../harness/megaeth/verify-community.ts";
+import { mineAfterInclusion } from "./fixtures/anvil-confirmation.ts";
+
+async function freePort() {
+  const listener = createServer();
+  listener.listen(0, "127.0.0.1");
+  await once(listener, "listening");
+  const address = listener.address();
+  assert.ok(address && typeof address !== "string");
+  const closed = once(listener, "close");
+  listener.close();
+  await closed;
+  return address.port;
+}
 
 test("a locally signed deployment resumes after persistence or broadcast without a second contract", async () => {
-  const evm = await chain(18845),
+  const evm = await chain(await freePort()),
     directory = await mkdtemp(join(tmpdir(), "pirate-deployment-journal-"));
   const limits = {
     chainId: 31337 as const,
@@ -26,9 +41,25 @@ test("a locally signed deployment resumes after persistence or broadcast without
     contract: artifact.bytecode,
   };
   const operator = accounts[0]!;
-  const mine = async () => {
-    await evm.rpc("evm_mine", []);
+  // Anvil can answer eth_sendRawTransaction before automining the block, so
+  // wait for inclusion before mining a confirmation successor.
+  const waitForInclusion = async (hash: string) => {
+    const signal = AbortSignal.timeout(5_000);
+    for (;;) {
+      signal.throwIfAborted();
+      const receipt = (await evm.rpc("eth_getTransactionReceipt", [hash])) as {
+        transactionHash: string;
+        status: string;
+      } | null;
+      if (receipt) {
+        assert.equal(receipt.transactionHash, hash);
+        assert.equal(receipt.status, "0x1");
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
   };
+  const mineConfirmation = (hash: string) => mineAfterInclusion([hash], evm.rpc);
   try {
     let journal = await deploymentJournal(
       directory,
@@ -85,7 +116,7 @@ test("a locally signed deployment resumes after persistence or broadcast without
         { data: artifact.bytecode, gas: 100000n },
         async (phase) => {
           if (phase === "broadcast") {
-            await mine();
+            await mineConfirmation(captured.hash);
             throw new Error("fixture termination after broadcast");
           }
         },
@@ -144,6 +175,8 @@ test("a locally signed deployment resumes after persistence or broadcast without
       ),
       /fixture interruption at one confirmation/,
     );
+    const oneConfirmation = journal.snapshot().transactions.one_confirmation!;
+    await waitForInclusion(oneConfirmation.hash);
     await journal.close();
     journal = await deploymentJournal(
       directory,
@@ -165,7 +198,7 @@ test("a locally signed deployment resumes after persistence or broadcast without
       false,
       "a recovered one-confirmation receipt must wait",
     );
-    await mine();
+    await mineConfirmation(oneConfirmation.hash);
     await recovering;
     await assert.rejects(
       deploymentJournal(directory, profile, evm.publicClient, operator, limits),
