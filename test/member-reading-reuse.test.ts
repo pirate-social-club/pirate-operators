@@ -43,6 +43,8 @@ test("members read on a configuration proved a moment ago, and write only on a n
       refreshes = [];
     };
 
+  // The time left for a sign-in runs down between two readings; all else stays.
+  const still = (text: string) => text.replace(/"expiresInMs":\d+/, '"expiresInMs":0');
   const plain = new Map<string, string>();
   for (const path of reads) {
     const answer = await read(path);
@@ -57,7 +59,7 @@ test("members read on a configuration proved a moment ago, and write only on a n
     await warm();
     for (const path of reads) {
       const answer = await read(path);
-      assert.deepEqual([answer.status, answer.text, answer.proofs], [200, plain.get(path), 0], path);
+      assert.deepEqual([answer.status, still(answer.text), answer.proofs], [200, still(plain.get(path)!), 0], path);
     }
   });
 

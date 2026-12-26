@@ -118,12 +118,19 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
   const [discardAction, setDiscardAction] = createSignal<"back" | "exit" | null>(null);
   let leaving = false;
   const recordedTake = () => !leaving && file() !== null && recorded() && !record();
-  createEffect(recordedTake, (held) => {
-    if (!held) setDiscardAction(null);
-  });
+  createEffect(
+    () => recordedTake() && !busy(),
+    (canAsk) => {
+      if (!canAsk) setDiscardAction(null);
+    },
+  );
   createEffect(recordedTake, (held) => (held ? holdTab() : undefined));
   createEffect(recordedTake, (held) =>
-    held ? holdLive(() => setDiscardAction("exit"), recordedTake) : undefined,
+    held
+      ? holdLive(() => {
+          if (!busy()) setDiscardAction("exit");
+        }, recordedTake)
+      : undefined,
   );
   createEffect(
     () => captureStatus() === "recording",
@@ -676,9 +683,13 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
                   setDiscardAction(null);
                   if (action === "exit") {
                     leaving = true;
-                    if (songSheetOpen()) send({ type: "BACK_FROM_SONG" });
-                    dropFile();
-                    props.onExit();
+                    try {
+                      if (songSheetOpen()) send({ type: "BACK_FROM_SONG" });
+                      dropFile();
+                      props.onExit();
+                    } finally {
+                      leaving = false;
+                    }
                   } else {
                     dropFile();
                   }

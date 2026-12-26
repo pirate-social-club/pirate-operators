@@ -383,7 +383,7 @@ export function DanceReviewPage(props: {
       journey.send({type:"REVIEW_ERROR",error});
       setNotice(
         !expired() || retainedConfirmed()
-          ? "Couldn’t finish. Try again."
+          ? "Still private. Try again."
           : "That didn’t work. Try again.",
       );
     } finally {

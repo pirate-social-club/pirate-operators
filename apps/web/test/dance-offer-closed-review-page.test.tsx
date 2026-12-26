@@ -322,7 +322,7 @@ test("submit 409 dance_offer_closed durably settles, and Done proves failure the
     () =>
       Boolean(
         host.textContent?.includes(
-          "Couldn’t finish. Try again.",
+          "Still private. Try again.",
         ),
       ),
     "Done retry notice",

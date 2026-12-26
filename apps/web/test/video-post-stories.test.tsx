@@ -19,7 +19,7 @@ import { createCommunityVideoPorts } from "../src/media/community-video-ports.ts
 import type { MediaAttempt } from "../src/media/media-attempt.ts";
 import type { VideoComposerPorts } from "../src/media/video-flow.ts";
 import meta, * as stories from "../src/media/video-post.stories.tsx";
-import { storyGuide } from "./media-reference/story-doubles.ts";
+import { canvasStream, captureDouble, storyGuide } from "./media-reference/story-doubles.ts";
 
 const disposers: (() => void)[] = [];
 const HEADINGS: Record<string, string> = {
@@ -770,6 +770,78 @@ test("mobile composer preview and Use each issue one proof via readMobileSong an
   expect(fallbackGuide).not.toHaveBeenCalled();
 }, 20_000);
 
+const RECORDED_SONG = { postId: "0x" + "3".repeat(64), title: "Midnight Waves" };
+const RECORDED_COMMUNITY = { id: "0x" + "2".repeat(64), name: "Harbor Collective" };
+
+/** Phone ports whose capture session and take alignment work in jsdom without WebCodecs. */
+function jsdomPhonePorts(
+  overrides: Partial<VideoComposerPorts> = {},
+): VideoComposerPorts {
+  return {
+    storage: {
+      exclusive: (work) => work(),
+      load: async () => null,
+      save: async () => {},
+      remove: async () => {},
+    },
+    songPicker: async () => ({ nextCursor: null, songs: [] }),
+    songReader: async () => ({
+      ...RECORDED_SONG,
+      audioUrl: "blob:song",
+      readBytes: async () => new Blob([new Uint8Array(8)]),
+    }),
+    songPreflight: async (request) => ({
+      state: "ready",
+      song_post_id: request.body.song_post_id,
+      audio_revision: 1,
+      canonical_duration_samples: 214 * 48_000,
+      interval_policy: {
+        policy_revision: 1,
+        sample_rate_hz: 48_000,
+        min_clip_duration_samples: 3 * 48_000,
+        max_clip_duration_samples: 15 * 48_000,
+      },
+      interval: request.body.interval ? { accepted: true } : null,
+    }),
+    prepareGuideSource: async () => ({
+      url: "blob:song",
+      blob: new Blob([new Uint8Array(8)]),
+      release: () => {},
+    }),
+    resolveSong: async () => {
+      throw new Error("unused");
+    },
+    device: {
+      createGuideAudio: () => storyGuide(),
+      openPreview: async () => canvasStream(),
+      startCapture: async (input) => {
+        const stream = input.stream ?? canvasStream();
+        return {
+          stream,
+          captureOriginMs: performance.now(),
+          stop: async () =>
+            new File([new Uint8Array(8)], "recorded-take.mp4", {
+              type: "video/mp4",
+            }),
+          cancel: async () => {
+            for (const track of stream.getTracks()) track.stop();
+          },
+        };
+      },
+      alignTake: async (file, requestedMs) => ({
+        file,
+        trimmedMs: 0,
+        requestedMs,
+        aligned: true,
+      }),
+      inspectFile: async (file) => file,
+      // A take covers the whole part of the song (15 s) and a little more, or Post stays off.
+      measureDuration: async () => 15_100,
+    },
+    ...overrides,
+  };
+}
+
 test("Back and browser navigation confirm before discarding a recorded video in English and Arabic", async () => {
   const findButton = (root: ParentNode, label: string) =>
     [...root.querySelectorAll("button")].find(
@@ -788,18 +860,36 @@ test("Back and browser navigation confirm before discarding a recorded video in 
     await waitButton(host, "Back to capture");
     await waitButton(host, "Post");
   };
+  const mountPhone = (onExit: () => void = () => {}) => {
+    const el = document.createElement("div");
+    document.body.append(el);
+    const dispose = render(() => (
+      <CommunityPostComposer
+        open
+        onOpenChange={(open) => {
+          if (!open) onExit();
+        }}
+        community={RECORDED_COMMUNITY}
+        accountId="22222222-2222-4222-8222-222222222222"
+        client={mediaClient(() => "csrf-1", async () => {
+          throw new Error("unused");
+        })}
+        video={jsdomPhonePorts()}
+        initialMode="video"
+        initialVideo={{
+          song: { postId: RECORDED_SONG.postId, communityId: RECORDED_COMMUNITY.id },
+        }}
+      />
+    ), el);
+    disposers.push(dispose);
+    return { el, dispose };
+  };
 
   // English: UI Back and browser Back (askBeforeLeaving) keep the take until Discard.
-  const recordingStory = stories.Recording as {
-    beforeEach: () => () => void;
-    render: () => ReturnType<typeof document.createElement>;
-  };
+  const recordingStory = stories.Recording as { beforeEach: () => () => void };
   const restorePhone = recordingStory.beforeEach();
   disposers.push(restorePhone);
-  const host = document.createElement("div");
-  document.body.append(host);
-  const disposeEn = render(() => recordingStory.render(), host);
-  disposers.push(disposeEn);
+  const { el: host, dispose: disposeEn } = mountPhone();
 
   await recordIntoReview(host);
   expect(liveHolds()).toBe(true);
@@ -848,10 +938,10 @@ test("Back and browser navigation confirm before discarding a recorded video in 
   const originalHref = location.href;
   history.replaceState(null, "", "/?lang=ar");
   try {
-    const arHost = document.createElement("div");
-    document.body.append(arHost);
-    const disposeAr = render(() => recordingStory.render(), arHost);
-    disposers.push(disposeAr);
+    let exits = 0;
+    const { el: arHost, dispose: disposeAr } = mountPhone(() => {
+      exits += 1;
+    });
 
     await recordIntoReview(arHost);
     expect(liveHolds()).toBe(true);
@@ -879,9 +969,136 @@ test("Back and browser navigation confirm before discarding a recorded video in 
     }, { timeout: 5_000 });
     await userEvent.click(findButton(arExitDialog, "تجاهل")!);
     await vi.waitFor(() => expect(liveHolds()).toBe(false), { timeout: 5_000 });
+    expect(exits).toBe(1);
     disposeAr();
     arHost.remove();
   } finally {
     history.replaceState(null, "", originalHref);
   }
+}, 25_000);
+
+test("Back while posting opens nothing, and an upload after a failed recording is never asked about", async () => {
+  const findButton = (root: ParentNode, label: string) =>
+    [...root.querySelectorAll("button")].find(
+      (b) => b.getAttribute("aria-label") === label || b.textContent?.trim() === label,
+    );
+  const waitButton = (root: ParentNode, label: string) =>
+    vi.waitFor(() => {
+      const found = findButton(root, label);
+      expect(found, `button ${label}`).toBeTruthy();
+      return found!;
+    }, { timeout: 5_000 });
+
+  const recordingStory = stories.Recording as { beforeEach: () => () => void };
+  const restorePhone = recordingStory.beforeEach();
+  disposers.push(restorePhone);
+
+  // 1. Back (UI or browser navigation) while posting never opens "Discard this video?".
+  let resolving = false;
+  let releaseResolve!: () => void;
+  const resolveHold = new Promise<never>((_resolve, reject) => {
+    releaseResolve = () => reject(new Error("aborted"));
+  });
+  resolveHold.catch(() => undefined);
+  const postHost = document.createElement("div");
+  document.body.append(postHost);
+  const disposePost = render(() => (
+    <CommunityPostComposer
+      open
+      onOpenChange={() => {}}
+      community={RECORDED_COMMUNITY}
+      accountId="22222222-2222-4222-8222-222222222222"
+      client={mediaClient(() => "csrf-1", async () => {
+        throw new Error("unused");
+      })}
+      video={jsdomPhonePorts({
+        resolveSong: async (_selection, signal) => {
+          resolving = true;
+          signal.addEventListener("abort", () => releaseResolve(), { once: true });
+          return resolveHold;
+        },
+      })}
+      initialMode="video"
+      initialVideo={{
+        song: { postId: RECORDED_SONG.postId, communityId: RECORDED_COMMUNITY.id },
+      }}
+    />
+  ), postHost);
+  disposers.push(disposePost);
+
+  await userEvent.click(await waitButton(postHost, "Next"));
+  await userEvent.click(await waitButton(postHost, "Start recording"));
+  await userEvent.click(await waitButton(postHost, "Stop recording"));
+  await waitButton(postHost, "Back to capture");
+  await userEvent.click(await waitButton(postHost, "Post"));
+  await vi.waitFor(() => expect(resolving).toBe(true), { timeout: 5_000 });
+
+  await userEvent.click(await waitButton(postHost, "Back to capture"));
+  expect(document.querySelector('[role="dialog"][aria-label="Discard this video?"]')).toBeNull();
+  expect(askBeforeLeaving()).toBe(true);
+  expect(document.querySelector('[role="dialog"][aria-label="Discard this video?"]')).toBeNull();
+  releaseResolve();
+  disposePost();
+  postHost.remove();
+
+  // 2. An uploaded file after a failed recording is never asked about during inspection or review.
+  let inspecting = false;
+  let releaseInspect!: (file: File) => void;
+  const uploadHost = document.createElement("div");
+  document.body.append(uploadHost);
+  const disposeUpload = render(() => (
+    <CommunityPostComposer
+      open
+      onOpenChange={() => {}}
+      community={RECORDED_COMMUNITY}
+      accountId="22222222-2222-4222-8222-222222222222"
+      client={mediaClient(() => "csrf-1", async () => {
+        throw new Error("unused");
+      })}
+      video={jsdomPhonePorts({
+        device: {
+          createGuideAudio: () => storyGuide(),
+          openPreview: async () => canvasStream(),
+          startCapture: captureDouble({ encoderFailsAfterMs: 10 }),
+          inspectFile: async (file) => {
+            inspecting = true;
+            return new Promise<File>((resolve) => {
+              releaseInspect = () => resolve(file);
+            });
+          },
+          measureDuration: async () => 12_000,
+        },
+      })}
+      initialMode="video"
+      initialVideo={{
+        song: { postId: RECORDED_SONG.postId, communityId: RECORDED_COMMUNITY.id },
+      }}
+    />
+  ), uploadHost);
+  disposers.push(disposeUpload);
+
+  await userEvent.click(await waitButton(uploadHost, "Next"));
+  await userEvent.click(await waitButton(uploadHost, "Start recording"));
+  await waitButton(uploadHost, "Upload a video");
+  expect(uploadHost.textContent).toContain("Recording stopped");
+
+  const chosen = new File([new Uint8Array(8)], "upload.mp4", { type: "video/mp4" });
+  await userEvent.upload(
+    uploadHost.querySelector<HTMLInputElement>('input[type="file"]')!,
+    chosen,
+  );
+  await vi.waitFor(() => expect(inspecting).toBe(true), { timeout: 5_000 });
+  expect(liveHolds()).toBe(false);
+  expect(askBeforeLeaving()).toBe(false);
+  expect(document.querySelector('[role="dialog"][aria-label="Discard this video?"]')).toBeNull();
+
+  releaseInspect(chosen);
+  await waitButton(uploadHost, "Post");
+  expect(liveHolds()).toBe(false);
+  expect(askBeforeLeaving()).toBe(false);
+  await userEvent.click(await waitButton(uploadHost, "Back to capture"));
+  await waitButton(uploadHost, "Start recording");
+  expect(document.querySelector('[role="dialog"][aria-label="Discard this video?"]')).toBeNull();
+  disposeUpload();
+  uploadHost.remove();
 }, 25_000);
