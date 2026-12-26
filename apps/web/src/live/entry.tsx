@@ -2947,6 +2947,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           onSignIn={() => void startFreshSignIn()}
           checkSession={recheckWalletSession}
           accountInDoubt={accountInDoubt()}
+          coin={shownCapabilities()?.coin ?? null}
         />
       </Show>
       <Show when={practiceOpen() && chainWaiting() && !error() && !canShow()}>

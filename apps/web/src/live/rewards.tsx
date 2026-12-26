@@ -9,6 +9,9 @@ import {
   walletStatusMessage,
   type WalletStatusKey,
 } from "../wallet/wallet-status-locale.ts";
+import { createCoinWalletController } from "../wallet/coin-wallet-controller.ts";
+import { CoinWalletSubviews } from "../wallet/coin-wallet-subviews.tsx";
+import { coinWalletMessage } from "../wallet/established/coin-wallet-locale.ts";
 import { WalletHub } from "../wallet/established/wallet-hub.tsx";
 import { WalletReceiveSheet } from "../wallet/established/wallet-receive-sheet.tsx";
 import { WalletWinnings } from "../wallet/established/wallet-winnings.tsx";
@@ -48,6 +51,22 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
       ? walletPortfolioView(wallet.view()!, wallet.credits(), props.identity)
       : null,
   );
+  const coinCtrl = createCoinWalletController({
+    coin: () => props.coin,
+    address: () => presentation()?.wallet.address ?? null,
+    locale: () => wallet.locale,
+    fetcher: props.coinFetcher,
+  });
+  const showingCoinHub = () =>
+    coinCtrl.active() && (coinCtrl.presentation() !== null || coinCtrl.failed());
+  const coinTokensEmptyMessage = () =>
+    coinCtrl.failed() || coinCtrl.presentation()?.chainUnavailable
+      ? coinWalletMessage(wallet.locale, "balancesUnavailable")
+      : coinWalletMessage(wallet.locale, "noTokensYet");
+  const showingCoinSubview = () =>
+    coinCtrl.subview() !== "hub" &&
+    !wallet.intent() &&
+    !wallet.promptCreditId();
   const claimData = {
     async credits() {
       return { items: wallet.credits() };
@@ -122,18 +141,61 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
       </Show>
       <Show when={presentation()}>
         {(current) => (
-          <>
+          <Show
+            when={!showingCoinSubview()}
+            fallback={
+              <CoinWalletSubviews
+                accountInDoubt={props.accountInDoubt}
+                beforeOpen={props.checkSession}
+                chainSections={current().sections}
+                controller={coinCtrl}
+                walletAddress={current().wallet.address}
+              />
+            }
+          >
             <WalletHub
               variant="pilot"
               walletLabel={current().wallet.displayName}
               walletAddress={current().wallet.address}
               assetsUnavailable={wallet.busy()}
-              totalBalanceUsd={current().balance}
+              locale={coinCtrl.active() ? wallet.locale : undefined}
+              totalBalanceUsd={
+                coinCtrl.active()
+                  ? (coinCtrl.presentation()?.totalUsd ?? current().balance)
+                  : current().balance
+              }
               showChangeWalletAction={false}
-              walletActionsPending={wallet.busy() || wallet.claiming()}
+              walletActionsPending={
+                wallet.busy() ||
+                wallet.claiming() ||
+                (coinCtrl.active() && coinCtrl.loading())
+              }
               beforeOpen={props.checkSession}
               accountInDoubt={props.accountInDoubt}
-              onRefresh={() => void wallet.run(wallet.refresh)}
+              onRefresh={() => {
+                void wallet.run(wallet.refresh);
+                if (coinCtrl.active()) coinCtrl.refresh();
+              }}
+              tokenRows={
+                showingCoinHub()
+                  ? (coinCtrl.presentation()?.tokens ?? [])
+                  : undefined
+              }
+              activityItems={
+                showingCoinHub()
+                  ? (coinCtrl.presentation()?.hubActivity ?? [])
+                  : undefined
+              }
+              tokensEmptyMessage={
+                showingCoinHub() ? coinTokensEmptyMessage() : undefined
+              }
+              onSelectToken={
+                showingCoinHub()
+                  ? (token) => {
+                      if (token.kind === "coin") coinCtrl.openCoinDetail();
+                    }
+                  : undefined
+              }
               chainSections={current().sections}
               renderReceiveSheet={(controls) => (
                 <WalletReceiveSheet
@@ -151,7 +213,10 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
                       view={wallet.view()!}
                       adapter={props.sendAdapter}
                       send={props.send}
-                      onConfirmed={wallet.refreshAfterSend}
+                      onConfirmed={async () => {
+                        await wallet.refreshAfterSend();
+                        if (coinCtrl.active()) coinCtrl.refresh();
+                      }}
                       onClose={() => controls.onOpenChange(false)}
                     />
                   </Show>
@@ -180,7 +245,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
               onResumeConsumed={wallet.consumeResume}
               navigate={verifyFromReturn}
             />
-          </>
+          </Show>
         )}
       </Show>
       <Show

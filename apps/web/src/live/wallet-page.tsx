@@ -1,6 +1,7 @@
 // The addresses that belong to a member's wallet rather than to the community.
 import type { JSX } from "@solidjs/web";
 import { createMemo, lazy, Show } from "solid-js";
+import type { CommunityCoinCapability } from "../api-contract.ts";
 import { Type } from "../design-system.ts";
 import { DeferredFeatureBoundary } from "../ui/deferred-feature-boundary.tsx";
 import { loadOnce } from "./load-once.ts";
@@ -37,6 +38,7 @@ export interface WalletPageProps {
   readonly onSignIn: () => void;
   readonly checkSession?: () => Promise<void>;
   readonly accountInDoubt?: boolean;
+  readonly coin?: CommunityCoinCapability | null;
 }
 
 /** Holds the page still while its answer, or its code, is on the way. */
@@ -103,7 +105,14 @@ export function WalletPage(props: WalletPageProps) {
             >
               <Show
                 when={rewards()}
-                fallback={<LazyMemberWallet address={props.session?.mossAddress ?? ""} checkSession={props.checkSession} accountInDoubt={props.accountInDoubt} />}
+                fallback={
+                  <LazyMemberWallet
+                    address={props.session?.mossAddress ?? ""}
+                    checkSession={props.checkSession}
+                    accountInDoubt={props.accountInDoubt}
+                    coin={props.coin}
+                  />
+                }
               >
                 <Show
                   when={operator()}
@@ -114,6 +123,7 @@ export function WalletPage(props: WalletPageProps) {
                         onExit={() => location.assign("/")}
                         checkSession={props.checkSession}
                         accountInDoubt={props.accountInDoubt}
+                        coin={props.coin}
                       />
                     </div>
                   }

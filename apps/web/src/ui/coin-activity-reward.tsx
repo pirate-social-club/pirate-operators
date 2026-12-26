@@ -183,7 +183,9 @@ export function ActivityCoinsScreen(props: ActivityCoinsScreenProps) {
   const imageSrc = () =>
     props.coinImageSrc === undefined ? harborCoinUrl : props.coinImageSrc;
   const [imageFailed, setImageFailed] = createSignal(false);
-  createEffect(imageSrc, () => setImageFailed(false));
+  createEffect(imageSrc, () => {
+    setImageFailed(false);
+  });
   const monogram = () => props.symbol.trim().slice(0, 1).toUpperCase() || "$";
 
   return (
@@ -204,7 +206,7 @@ export function ActivityCoinsScreen(props: ActivityCoinsScreenProps) {
         <div class="mx-auto flex w-full max-w-md flex-1 flex-col items-center justify-center gap-5 px-4 py-10 text-center sm:px-6">
           <span class="grid size-24 shrink-0 place-items-center overflow-hidden rounded-full border border-border-soft bg-warning/15 text-warning">
             <Show
-              when={imageSrc() && !imageFailed()}
+              when={!imageFailed() ? imageSrc() : null}
               fallback={
                 <span aria-hidden="true" class="text-3xl font-bold leading-none">
                   {monogram()}

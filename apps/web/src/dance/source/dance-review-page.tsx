@@ -286,7 +286,6 @@ export function DanceReviewPage(props: {
     if (!view || view.result.kind !== "review") return null;
     if (
       view.result.review.localDenied ||
-      view.result.state === "withdrawn" ||
       view.result.state === "withdrawal_pending" ||
       view.result.state === "expired"
     ) {
