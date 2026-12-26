@@ -27,6 +27,10 @@ export interface Web2MediaStorageView {
   configurationMissing?: boolean;
   /** True on a returned site before the first storage key has been saved. */
   returning?: true;
+  recoveryBlocked?: true;
+  needsResave?: true;
+  unverified?: true;
+  pendingRemovals?: string[];
 }
 
 /** The typed result of a storage action, part of the public view contract.
@@ -47,11 +51,16 @@ export function createWeb2StorageSetup(input: {
 }) {
   async function read(): Promise<Web2MediaStorageView | null> {
     if (!input.storage) return null;
-    const status = await input.storage.status();
-    if (!status) return input.storage.isReturning() ? { state: "empty", returning: true } : { state: "empty" };
+    const status = await input.storage.status(true);
+    if (!status) return input.storage.isReturning()
+      ? { state: "empty", returning: true, ...(input.storage.recoveryBlocked() ? { recoveryBlocked: true } : {}) }
+      : { state: "empty" };
     return {
       state: "saved",
       generation: status.generation,
+      ...(status.needsResave ? { needsResave: true } : {}),
+      ...(status.unverified ? { unverified: true } : {}),
+      ...(status.pendingRemovals ? { pendingRemovals: status.pendingRemovals } : {}),
       savedAt: status.savedAt,
       ...(status.check.pinCount === undefined
         ? {}

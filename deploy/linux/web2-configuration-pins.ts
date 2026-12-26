@@ -13,11 +13,12 @@ import {
 import { holdsPin } from "../../packages/community/pin-missing.ts";
 import { openSqliteD1 } from "./d1-sqlite.ts";
 import { privateDirectory, type OperationLease } from "./backend-state.ts";
-import type { CommunityMediaStorage } from "./community-media-storage.ts";
+import { pinBucketSchema, recordPinBucket, type CommunityMediaStorage } from "./community-media-storage.ts";
 import { waitForKeyService } from "./managed-key-channel.ts";
 import { pinRefusalStatus } from "./pin-refusal.ts";
 
 const SCHEMA = `
+${pinBucketSchema}
 CREATE TABLE IF NOT EXISTS setup_pin_installation (
   id INTEGER PRIMARY KEY CHECK(id=1), installation_id TEXT NOT NULL
 );
@@ -73,6 +74,7 @@ export async function openWeb2ConfigurationPins(input: {
     for (const statement of SCHEMA.split(";").map((part) => part.trim()).filter(Boolean)) await db.exec(statement);
     await db.prepare("INSERT INTO setup_pin_installation VALUES(1,?) ON CONFLICT DO NOTHING").bind(input.installationId).run();
     assert.equal(await db.prepare("SELECT installation_id FROM setup_pin_installation WHERE id=1").first("installation_id"), input.installationId);
+    await input.vault.learnBuckets(db, "setup_pins");
   } catch (error) {
     db.close();
     throw error;
@@ -82,6 +84,8 @@ export async function openWeb2ConfigurationPins(input: {
   let closed = false;
   const load = async (operationId: Hex) =>
     db.prepare("SELECT * FROM setup_pins WHERE operation_id=?").bind(operationId).first<SetupPinRow>();
+  const remember = async (generation: number, token: string) =>
+    db.prepare(recordPinBucket).bind(generation, await input.vault.journalBucket(generation, token, true)).run();
   const api = {
     async pin(value: { operationId: Hex; uri: string; bytes: Uint8Array; sha256: Hex; checkBeforeAdd?: boolean }) {
       await input.lease.assertHeld();
@@ -108,8 +112,12 @@ export async function openWeb2ConfigurationPins(input: {
         "web2_configuration_pin_original_changed",
         409,
       );
-      const probe = (gen: number) => waitForKeyService(
-        () => input.vault.useToken((token) => holdsPin(intent.uri.slice(7), token, send), gen),
+      const probe = (gen: number, rebind = false) => waitForKeyService(
+        () => input.vault.useToken(async (token) => {
+          const found = await holdsPin(intent.uri.slice(7), token, send);
+          if (rebind && found === "held") await remember(gen, token);
+          return found;
+        }, gen),
         () => false,
       );
       const reset = async (fromState: SetupPinRow["state"], fromGeneration: number) => {
@@ -127,7 +135,7 @@ export async function openWeb2ConfigurationPins(input: {
         const active = await input.vault.activeGeneration();
         insist(active !== null, "community_storage_access_unconfirmed", 503);
         if (row.generation !== active) {
-          const found = await probe(active);
+          const found = await probe(active, true);
           insist(found !== "unavailable", "community_storage_access_unconfirmed", 503);
           if (found === "held") {
             await db.prepare(
@@ -171,7 +179,7 @@ export async function openWeb2ConfigurationPins(input: {
       if (row.state === "prepared" && (value.checkBeforeAdd || existedPrepared)) {
         const active = await input.vault.activeGeneration();
         insist(active !== null, "community_storage_access_unconfirmed", 503);
-        const found = await probe(active);
+        const found = await probe(active, true);
         insist(found !== "unavailable", "community_storage_access_unconfirmed", 503);
         if (found === "held") {
           let pin: Awaited<ReturnType<typeof reconcilePin>>;
@@ -199,11 +207,12 @@ export async function openWeb2ConfigurationPins(input: {
         insist(active?.observation.outcome === "ok", "community_storage_access_unconfirmed", 503);
         generation = active.generation;
       }
-      const claim = async () => {
+      const claim = async (token: string) => {
         const rows = await db.batch([
           db.prepare(
             "UPDATE setup_pins SET state='running',generation=?,provider_receipt_json=NULL WHERE operation_id=? AND state='prepared' RETURNING operation_id",
           ).bind(generation, value.operationId),
+          db.prepare(recordPinBucket).bind(used, await input.vault.journalBucket(used, token, true)),
         ]);
         insist(rows[0]!.results.length === 1, "web2_configuration_pin_dispatch_changed", 409);
         claimed = true;
@@ -215,7 +224,7 @@ export async function openWeb2ConfigurationPins(input: {
       try {
         const pin = await waitForKeyService(() => input.vault.useToken(async (token) => {
           if (firstDispatch) {
-            await claim();
+            await claim(token);
             return await addPin(intent, value.bytes, token, async (receipt) => {
               addStatus = receipt.status;
               const thin = canonical({
@@ -309,6 +318,7 @@ export async function openWeb2ConfigurationPins(input: {
       await input.lease.assertHeld();
       assert(!closed, "web2_configuration_pin_closed");
       insist(Number.isSafeInteger(generation) && generation > 0, "web2_configuration_pin_generation_missing", 503);
+      if (entries.length) await input.vault.useToken((token) => remember(generation, token), generation);
       for (const entry of entries) {
         bytes32(entry.operationId);
         const existing = await load(entry.operationId);

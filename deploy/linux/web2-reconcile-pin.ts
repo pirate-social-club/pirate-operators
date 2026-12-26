@@ -163,6 +163,8 @@ const actions = {
   absent: "Check the original post and role. Do not submit another purchase.",
   prepared:
     "No dispatch recorded. Leave the original request with its publisher.",
+  refused:
+    "Storage refused this purchase. Preserve the holds and leave retry or withdrawal to the publisher.",
   withdrawn: "Leave the existing removal workflow in control.",
   shared_root:
     "Another purchase uses this root. Preserve the holds for review.",

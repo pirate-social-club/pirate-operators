@@ -140,6 +140,7 @@ export async function hostedWizardFixture(
     speech?: boolean;
     /** The site came back from its copy, with these files in its old bucket. */
     returnedRoots?: string[];
+    returnedBucket?: string;
     /** False where the test drives speech verification itself; defaults to
      * matching preVerifyDns so enrollment tests start from the honest precondition. */
     preVerifySpeech?: boolean;
@@ -477,7 +478,7 @@ export async function hostedWizardFixture(
         await mkdir(join(directory, name), { mode: 0o700 });
       if (options.returnedRoots)
         await writeFile(join(directory, "media-vault", "returned-tokens.json"),
-          JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: 0, roots: options.returnedRoots }), { mode: 0o600 });
+          JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: options.returnedBucket ? 1 : 0, bucket: options.returnedBucket, roots: options.returnedRoots }), { mode: 0o600 });
       const mediaFrame = await processIdentity(process.pid);
       assert(mediaFrame);
       const mediaLease = await acquireOperation(
@@ -965,7 +966,9 @@ export async function hostedWizardFixture(
           keyRef: "community-media",
           keyGeneration: 1,
           installationId: hostInstallationId,
-          openRemovals: () => (options.returnedRoots ?? []).map((root) => "ipfs://" + root),
+          // This fixture has no posts on the replacement.
+          hasStoredFiles: () => false,
+          openRemovals: () => options.returnedBucket ? [] : (options.returnedRoots ?? []).map((root) => "ipfs://" + root),
           send: filebaseTransport,
         });
         inputs.speechCredential?.dispose();

@@ -38,6 +38,7 @@ import {
   type PublicClient,
 } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { storageRowStatus } from "../apps/community-wizard/src/setup/storage-status.ts";
 import { createWizardServer } from "../apps/community-wizard/server/http.ts";
 import { createWeb2DnsSetup } from "../apps/community-wizard/server/web2-dns-setup.ts";
 import { createWeb2Setup, type Web2ActionView } from "../apps/community-wizard/server/web2-setup.ts";
@@ -836,6 +837,137 @@ async function createSetupHarness(t: TestContext) {
   };
 }
 
+// An older marker used zero for generation one. A surviving first document
+// must not cause the Wizard to skip the missing second one after a restore.
+test("a named setup-only return repairs just the missing document before posting", { timeout: 60_000 }, async (t) => {
+  const f = await createSetupHarness(t);
+  await f.reachRev2Prepared();
+  const directory = join(f.root, "wizard/community-media-vault");
+  const roots = [f.rev1.uri.slice(7), f.rev2.uri.slice(7)];
+  assert.ok(f.bucket1.pins.delete(roots[1]!));
+  const before = f.filebase.adds;
+  await rm(directory, { recursive: true });
+  await mkdir(directory, { mode: 0o700 });
+  await writeFile(join(directory, "returned-tokens.json"), JSON.stringify({
+    schema: "pirate.community-media-returned-tokens/1", last: 0, bucket: "community-a", roots,
+  }), { mode: 0o600 });
+  await f.reopenStorageAndSetup();
+  const save: Web2ActionView = await f.send("storage-save", {
+    token: TOKEN_1, requestId: "d4".repeat(16), baseGeneration: null,
+  });
+  assert.equal(save.outcome?.state, "saved");
+  assert.deepEqual(roots.map(root => f.filebase.has(TOKEN_1, root)), [true, true]);
+  assert.equal(f.filebase.adds, before + 1);
+  await f.reopenStorageAndSetup();
+  for (const doc of [f.rev1, f.rev2])
+    assert.equal((await f.pins.journal(doc.operationId))?.generation, 2);
+  assert.equal(f.filebase.adds, before + 1);
+  assert.equal(f.filebase.removals, 0);
+});
+
+// A site may already have saved its key under the copied number. Check
+// must not bless the stale confirmations or bypass the required save.
+test("a reopened zero marker requires Replace key and repairs setup on save", async t => {
+  const f = await createSetupHarness(t);
+  await f.reachRev2Prepared();
+  const roots = [f.rev1.uri.slice(7), f.rev2.uri.slice(7)];
+  assert.ok(f.bucket1.pins.delete(roots[1]!));
+  const before = f.filebase.adds;
+  await writeFile(join(f.root, "wizard/community-media-vault/returned-tokens.json"), JSON.stringify({
+    schema: "pirate.community-media-returned-tokens/1", last: 0, roots,
+  }), { mode: 0o600 });
+  await f.reopenStorageAndSetup();
+  const view = f.setup.snapshot().mediaStorage!;
+  assert.equal(view.generation, 1);
+  const status = storageRowStatus(view);
+  assert.equal(status.connected, false);
+  assert.match(status.detail, /Replace key/);
+  const check: Web2ActionView = await f.send("storage-check");
+  assert.notEqual(check.outcome?.state, "ok");
+  assert.equal(f.filebase.adds, before);
+  const saved = await f.send("storage-save", { token: TOKEN_1, requestId: "d5".repeat(16), baseGeneration: 1 });
+  assert.equal(saved.mediaStorage?.generation, 2);
+  await f.reopenStorageAndSetup();
+  assert.equal(storageRowStatus(f.setup.snapshot().mediaStorage!).connected, true);
+  for (const doc of [f.rev1, f.rev2]) {
+    assert.equal((await f.pins.journal(doc.operationId))?.generation, 2);
+    assert.ok(f.filebase.has(TOKEN_1, doc.uri.slice(7)));
+  }
+  assert.equal(f.filebase.adds, before + 1);
+  assert.equal(f.filebase.removals, 0);
+});
+
+test("a reopened zero marker with no surviving setup samples accepts only the identical key", async t => {
+  const f = await createSetupHarness(t);
+  await f.reachRev2Prepared();
+  const roots = [f.rev1.uri.slice(7), f.rev2.uri.slice(7)];
+  for (const root of roots) assert.ok(f.bucket1.pins.delete(root));
+  const before = f.filebase.adds;
+  await writeFile(join(f.root, "wizard/community-media-vault/returned-tokens.json"), JSON.stringify({
+    schema: "pirate.community-media-returned-tokens/1", last: 0, roots,
+  }), { mode: 0o600 });
+  await f.reopenStorageAndSetup();
+  assert.equal(storageRowStatus(f.setup.snapshot().mediaStorage!).connected, false);
+  f.filebase.key(TOKEN_1B, TOKEN_1);
+  const other: Web2ActionView = await f.send("storage-save", { token: TOKEN_1B, requestId: "d6".repeat(16), baseGeneration: 1 });
+  assert.equal(other.outcome?.state, "other-bucket");
+  assert.equal(await f.vault.activeGeneration(), 1);
+  assert.equal(f.filebase.adds, before);
+  const saved: Web2ActionView = await f.send("storage-save", { token: TOKEN_1, requestId: "d7".repeat(16), baseGeneration: 1 });
+  assert.equal(saved.outcome?.state, "saved");
+  assert.equal(saved.mediaStorage?.generation, 2);
+  await f.reopenStorageAndSetup();
+  assert.equal(storageRowStatus(f.setup.snapshot().mediaStorage!).connected, true);
+  for (const doc of [f.rev1, f.rev2]) {
+    assert.equal((await f.pins.journal(doc.operationId))?.generation, 2);
+    assert.ok(f.filebase.has(TOKEN_1, doc.uri.slice(7)));
+  }
+  assert.equal(f.filebase.adds, before + 2);
+  assert.equal(f.filebase.removals, 0);
+});
+
+// A provisional choice may repin setup documents. That must not lock the
+// Wizard to the wrong bucket or make the next copy trust its name.
+test("Replace key corrects a legacy return after configuration repair and restart", { timeout: 60_000 }, async (t) => {
+  const f = await createSetupHarness(t);
+  await f.reachRev2Prepared();
+  const wizard = join(f.root, "wizard"), directory = join(wizard, "community-media-vault");
+  const file = join(wizard, "web2-configuration-pins/configuration-pins.sqlite");
+  const db = new DatabaseSync(file);
+  db.exec("DROP TABLE pin_bucket_names");
+  db.close();
+  await rm(directory, { recursive: true });
+  await mkdir(directory, { mode: 0o700 });
+  const root = f.rev1.uri.slice(7);
+  await writeFile(join(directory, "returned-tokens.json"), JSON.stringify({
+    schema: "pirate.community-media-returned-tokens/1", last: 0, roots: [root],
+  }), { mode: 0o600 });
+  await f.reopenStorageAndSetup();
+  f.filebase.key(TOKEN_RET_2);
+  f.filebase.seed(TOKEN_RET_2, root, f.bucket1.pins.get(root)!);
+  const choose = (token: string, id: string, baseGeneration: number | null) =>
+    f.send("storage-save", { token, requestId: id.repeat(16), baseGeneration });
+  const saved = await choose(TOKEN_RET_2, "d1", null);
+  assert.equal(saved.mediaStorage?.generation, 2);
+  assert.equal((await f.pins.journal(f.rev2.operationId))?.generation, 2);
+  await f.reopenStorageAndSetup();
+  const status = storageRowStatus(f.setup.snapshot().mediaStorage!);
+  assert.equal(status.warning, true);
+  assert.match(status.detail, /Replace key/);
+  const copy = new DatabaseSync(file, { readOnly: true });
+  try { assert.equal(copy.prepare("SELECT count(*) AS n FROM pin_bucket_names").get()!.n, 0); }
+  finally { copy.close(); }
+  f.filebase.key(TOKEN_RET_FULL);
+  const refused: Web2ActionView = await choose(TOKEN_RET_FULL, "d2", 2);
+  assert.equal(refused.outcome?.state, "other-bucket");
+  assert.equal(await f.vault.activeGeneration(), 2);
+  const corrected = await choose(TOKEN_1, "d3", 2);
+  assert.equal(corrected.mediaStorage?.generation, 3);
+  assert.equal(corrected.mediaStorage?.unverified, true);
+  assert.equal((await f.pins.journal(f.rev2.operationId))?.generation, 3);
+  assert.equal(f.filebase.removals, 0);
+});
+
 test("Point 1: saving a new storage key during setup, on a running site, and on a returned site puts missing configuration files into the active bucket without duplicates or deletions", { timeout: 60_000 }, async (t) => {
   const f = await createSetupHarness(t);
 
@@ -898,7 +1030,7 @@ test("Point 1: saving a new storage key during setup, on a running site, and on 
   await mkdir(join(returned.root, "wizard", "community-media-vault"), { mode: 0o700 });
   await writeFile(
     join(returned.root, "wizard", "community-media-vault", "returned-tokens.json"),
-    JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: 2, roots: [retRev1Cid, retRev2Cid, postCid] }),
+    JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: 2, bucket: "returned-b2", roots: [retRev1Cid, retRev2Cid, postCid] }),
     { mode: 0o600 },
   );
   await returned.reopenStorageAndSetup();
@@ -921,12 +1053,15 @@ test("Point 1: saving a new storage key during setup, on a running site, and on 
   await mkdir(join(returnedGone.root, "wizard", "community-media-vault"), { mode: 0o700 });
   await writeFile(
     join(returnedGone.root, "wizard", "community-media-vault", "returned-tokens.json"),
-    JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: 0, roots: [g1Cid] }),
+    JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: 0, bucket: "community-a", roots: [g1Cid] }),
     { mode: 0o600 },
   );
   await returnedGone.reopenStorageAndSetup();
   returnedGone.filebase.key(TOKEN_RET_2);
   await returnedGone.send("storage-save", { token: TOKEN_RET_2, requestId: "55".repeat(16), baseGeneration: null, oldStorageGone: true });
+  const setupCopy = new DatabaseSync(join(returnedGone.root, "wizard/web2-configuration-pins/configuration-pins.sqlite"), { readOnly: true });
+  try { assert.equal(setupCopy.prepare("SELECT max(through) AS gone FROM pin_buckets_gone").get()!.gone, 1); }
+  finally { setupCopy.close(); }
   assert.equal(returnedGone.filebase.has(TOKEN_RET_2, g1Cid), true);
   assert.equal(returnedGone.filebase.has(TOKEN_RET_2, g2Cid), true);
   returnedGone.filebase.key(TOKEN_RET_3);
@@ -1666,7 +1801,7 @@ test("Review 1: replacement key becomes active only after both configuration fil
   await mkdir(join(ret.root, "wizard", "community-media-vault"), { mode: 0o700 });
   await writeFile(
     join(ret.root, "wizard", "community-media-vault", "returned-tokens.json"),
-    JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: 0, roots: [r1Cid] }),
+    JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: 0, bucket: "community-a", roots: [r1Cid] }),
     { mode: 0o600 },
   );
   await ret.reopenStorageAndSetup();
@@ -1770,10 +1905,16 @@ test("Review 3: returned bucket verification samples setup and media files acros
     const newestVideo2 = await preparePin(new TextEncoder().encode("newest-video-2"), "video/mp4");
     const newestManifest2 = await preparePin(new TextEncoder().encode('{"video":2}'), "application/json");
 
+    const name = mode === "after-gone" ? "bucket-live" : mode === "no-media" ? "bucket-configs" : "bucket-a";
+    const bindNames = (db: DatabaseSync) => {
+      db.exec("CREATE TABLE pin_bucket_names(generation INTEGER PRIMARY KEY, bucket TEXT)");
+      db.prepare("INSERT INTO pin_bucket_names VALUES(1,?),(2,?)").run(mode === "after-gone" ? "bucket-gone" : name, name);
+    };
     const setupDb = new DatabaseSync(join(dir, "opened/state/wizard/web2-configuration-pins/configuration-pins.sqlite"));
     setupDb.exec("CREATE TABLE setup_pins(operation_id TEXT, uri TEXT, generation INTEGER, state TEXT, created_at INTEGER)");
     setupDb.prepare("INSERT INTO setup_pins VALUES(?,?,?,?,?)").run("rev1", rev1.uri, 1, "confirmed", 10);
     setupDb.prepare("INSERT INTO setup_pins VALUES(?,?,?,?,?)").run("rev2", rev2.uri, 2, "confirmed", 20);
+    bindNames(setupDb);
     setupDb.close();
 
     if (mode !== "no-media") {
@@ -1797,6 +1938,7 @@ test("Review 3: returned bucket verification samples setup and media files acros
       if (mode === "after-gone") {
         pinDb.prepare("INSERT INTO pin_buckets_gone VALUES(?,?)").run(1, 15);
       }
+      bindNames(pinDb);
       pinDb.close();
     }
     await writeFile(
@@ -1887,10 +2029,10 @@ test("Review 3: returned bucket verification samples setup and media files acros
   assert.ok(roots.has(withMedia.rev2Cid), "setup files must be sampled alongside media");
   assert.ok(roots.has(withMedia.songCid), "oldest song must be sampled alongside newest videos");
   assert.ok(roots.has(withMedia.newestManifest2Cid), "newest media must still be sampled");
-  withMedia.filebase.key("bucket-A");
-  withMedia.filebase.seed("bucket-A", withMedia.rev1Cid, new TextEncoder().encode('{"rev":1}'));
-  withMedia.filebase.seed("bucket-A", withMedia.rev2Cid, new TextEncoder().encode('{"rev":2}'));
-  withMedia.filebase.seed("bucket-A", withMedia.songCid, new TextEncoder().encode("song-audio-bytes"));
+  withMedia.filebase.key(fbKey("rotated", "bucket-a"));
+  withMedia.filebase.seed(fbKey("rotated", "bucket-a"), withMedia.rev1Cid, new TextEncoder().encode('{"rev":1}'));
+  withMedia.filebase.seed(fbKey("rotated", "bucket-a"), withMedia.rev2Cid, new TextEncoder().encode('{"rev":2}'));
+  withMedia.filebase.seed(fbKey("rotated", "bucket-a"), withMedia.songCid, new TextEncoder().encode("song-audio-bytes"));
   // Newest two videos (vid1/man1/vid2/man2) were removed after the copy, so bucket-A no longer holds them.
   withMedia.filebase.key("bucket-empty");
 
@@ -1899,7 +2041,7 @@ test("Review 3: returned bucket verification samples setup and media files acros
     { state: "other-bucket" },
     "another bucket with none of the site's files must be refused",
   );
-  const okA = await withMedia.vault.checkAndSave({ requestId: "b2".repeat(16), token: "bucket-A", baseGeneration: null });
+  const okA = await withMedia.vault.checkAndSave({ requestId: "b2".repeat(16), token: fbKey("rotated", "bucket-a"), baseGeneration: null });
   assert.equal(okA.state, "saved", "the real bucket must pass even when the two newest videos were removed since the copy");
 
   // After a prior bucket (gen 1) was given up, neither gen 1 funded_pins nor gen 1 setup_pins enter roots.
@@ -1912,15 +2054,15 @@ test("Review 3: returned bucket verification samples setup and media files acros
   afterGone.filebase.key("bucket-gone");
   afterGone.filebase.seed("bucket-gone", afterGone.rev1Cid, new TextEncoder().encode('{"rev":1}'));
   afterGone.filebase.seed("bucket-gone", afterGone.songCid, new TextEncoder().encode("song-audio-bytes"));
-  afterGone.filebase.key("bucket-live");
-  afterGone.filebase.seed("bucket-live", afterGone.rev2Cid, new TextEncoder().encode('{"rev":2}'));
+  afterGone.filebase.key(fbKey("rotated", "bucket-live"));
+  afterGone.filebase.seed(fbKey("rotated", "bucket-live"), afterGone.rev2Cid, new TextEncoder().encode('{"rev":2}'));
   assert.deepEqual(
     await afterGone.vault.checkAndSave({ requestId: "b5".repeat(16), token: "bucket-gone", baseGeneration: null }),
     { state: "other-bucket" },
     "a given-up bucket must not match through old setup or media pins",
   );
   assert.equal(
-    (await afterGone.vault.checkAndSave({ requestId: "b6".repeat(16), token: "bucket-live", baseGeneration: null })).state,
+    (await afterGone.vault.checkAndSave({ requestId: "b6".repeat(16), token: fbKey("rotated", "bucket-live"), baseGeneration: null })).state,
     "saved",
   );
 
@@ -1928,13 +2070,13 @@ test("Review 3: returned bucket verification samples setup and media files acros
   const noMedia = await makeReturnVault("no-media");
   assert.deepEqual(new Set(noMedia.returnedTokens.roots), new Set([noMedia.rev1Cid, noMedia.rev2Cid]));
   noMedia.filebase.key("bucket-empty");
-  noMedia.filebase.key("bucket-configs");
-  noMedia.filebase.seed("bucket-configs", noMedia.rev1Cid, new TextEncoder().encode('{"rev":1}'));
+  noMedia.filebase.key(fbKey("rotated", "bucket-configs"));
+  noMedia.filebase.seed(fbKey("rotated", "bucket-configs"), noMedia.rev1Cid, new TextEncoder().encode('{"rev":1}'));
   assert.deepEqual(
     await noMedia.vault.checkAndSave({ requestId: "b3".repeat(16), token: "bucket-empty", baseGeneration: null }),
     { state: "other-bucket" },
   );
-  const okConfigs = await noMedia.vault.checkAndSave({ requestId: "b4".repeat(16), token: "bucket-configs", baseGeneration: null });
+  const okConfigs = await noMedia.vault.checkAndSave({ requestId: "b4".repeat(16), token: fbKey("rotated", "bucket-configs"), baseGeneration: null });
   assert.equal(okConfigs.state, "saved");
 });
 

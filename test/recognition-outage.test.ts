@@ -79,7 +79,7 @@ test("a song goes on by itself after an outage of three hours", { timeout: 120_0
 test("a song that gets no usable answer for a day ends, and nothing more is sent for it", { timeout: 120_000 }, async () => {
   const s = await stallFixture({ windowSeconds: DAYS });
   try {
-    outage(s);
+    const restore = outage(s);
     const song = await s.song();
     await s.f.runShared(song.id);
     const charges = await s.read("quota_charges");
@@ -94,6 +94,31 @@ test("a song that gets no usable answer for a day ends, and nothing more is sent
     assert.equal(s.sent.identifies, asked);
     assert.deepEqual(await s.read("quota_charges"), charges);
     assert.deepEqual(await s.read("recordings"), []);
+    await creatorIsTold(s, song);
+    assert.deepEqual(await s.read("publications"), []);
+    assert.equal(s.sent.uploads, 0);
+
+    restore();
+    const again = await s.song();
+    assert.deepEqual(again.audio, song.audio);
+    assert.notEqual(again.id, song.id);
+    assert.equal((await drive(s.f, again.jobId)).phase, "published");
+    const published = await s.read("publications");
+    assert.deepEqual(published.map(row => row.state), ["active"]);
+    assert.equal(s.sent.uploads, 1);
+
+    // A late no-match for the first lookup must never admit the ended attempt.
+    const store = new ReservationStore(s.f.db, s.f.profile.namespace);
+    const body = JSON.stringify({ status: { code: 1001 } });
+    const before = { ...s.sent };
+    await store.received(song.id, originalOperationId(song.id), {
+      status: 200, contentType: "application/json", requestId: null, body, bodySha256: hashText(body),
+    }, s.now());
+    await s.f.runShared(song.id);
+    await creatorIsTold(s, song);
+    assert.equal((await s.reservation(song.id)).state, "held");
+    assert.deepEqual(s.sent, before);
+    assert.deepEqual(await s.read("publications"), published);
   } finally { await s.f.dispose(); }
 });
 

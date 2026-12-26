@@ -21,6 +21,16 @@ export function storageRowStatus(
       canCheck: false,
     };
   }
+  if (media.needsResave) {
+    return {
+      connected: false,
+      warning: true,
+      detail: arabic
+        ? "استخدم استبدال المفتاح لحفظ مفتاح المخزن الأصلي مرة أخرى قبل النشر."
+        : "Posting is paused. Use Replace key to save the original bucket’s key again.",
+      canCheck: false,
+    };
+  }
   const outcome = media.observation?.outcome;
   if (outcome === "declined" || (outcome === "unavailable" && reason === "plan-full")) {
     const detail =
@@ -56,6 +66,16 @@ export function storageRowStatus(
       canCheck: true,
     };
   }
+  if (media.unverified || media.pendingRemovals?.length) {
+    return {
+      connected: true,
+      warning: true,
+      detail: media.unverified
+        ? "Storage works, but the original bucket is unverified. If you chose the wrong bucket, use Replace key before posting. Old removals may still be open."
+        : "Storage works, but some file removals are unconfirmed.",
+      canCheck: true,
+    };
+  }
   return {
     connected: true,
     warning: false,
@@ -66,6 +86,7 @@ export function storageRowStatus(
 
 /** One short line naming the present storage state after a conflict in another window. */
 export function storageCurrentStatusLine(media: Web2MediaStorageView, arabic = false): string {
+  if (media.needsResave) return storageRowStatus(media, undefined, arabic).detail;
   if (!arabic) return `Current storage: ${storageRowStatus(media).detail}`;
   if (media.state !== "saved") return "التخزين الحالي: غير متّصل";
   if (media.observation?.outcome === "declined") return "التخزين الحالي: رفض Filebase المفتاح.";

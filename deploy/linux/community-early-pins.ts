@@ -10,7 +10,7 @@ import type { CommunityPinExecutorInputs } from "./community-publication-pins.ts
 import {
   bucketsGone,
   LATE_ADD_MS,
-  removalImpossible,
+  removalReply,
   removeRoot,
 } from "./community-video-pins.ts";
 import { pinRefusalStatus } from "./pin-refusal.ts";
@@ -120,33 +120,8 @@ export async function removeSongPin(
     row.result_json === null &&
     pinRefusalStatus(row.provider_receipt_json) !== null;
   if (!done && row && row.state !== "prepared" && !definitelyUnstored) {
-    const uri = ipfsUri(row.uri);
-    // The same recording may belong to another song or video that stays.
-    const { results: others } = await db.prepare(
-      `SELECT f.provider_receipt_json,f.result_json FROM funded_pins f WHERE f.operation_id<>? AND f.state<>'prepared' AND json_extract(f.intent_json,'$.uri')=?
-       AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=f.operation_id)`,
-    ).bind(id, uri).all<{ provider_receipt_json: string | null; result_json: string | null }>();
-    const shared = others.some(
-      (other) =>
-        other.result_json !== null ||
-        pinRefusalStatus(other.provider_receipt_json) === null,
-    );
-    if (!shared) {
-      insist(row.generation, "community_pin_generation_unknown", 409);
-      let settled = row.state === "confirmed";
-      if (!settled) {
-        // Counted from here, as for videos. The file's own record can be made
-        // long before the file is sent.
-        const now = (input.now ?? Date.now)();
-        await db.prepare("INSERT INTO video_pin_removals_unconfirmed VALUES(?,?) ON CONFLICT DO NOTHING").bind(id, now).run();
-        const since = await db.prepare("SELECT since FROM video_pin_removals_unconfirmed WHERE operation_id=?").bind(id).first<number>("since");
-        settled = since !== null && since < now - LATE_ADD_MS;
-      }
-      if (row.generation <= (await bucketsGone(db, input)).through) await removalImpossible(db, id);
-      else await input.vault.useToken((token) => removeRoot(db, id, uri.slice(7), settled, token, send, input.now),
-        await input.vault.removalGeneration(row.generation));
-    }
+    await removeRoot(db, input, row.generation, id, ipfsUri(row.uri), row.state === "confirmed", send);
   }
   await db.prepare("UPDATE video_pin_removals SET completed=1 WHERE operation_id=?").bind(id).run();
-  return Response.json({ removed: true }, { headers: { "cache-control": "no-store" } });
+  return removalReply(db, id);
 }

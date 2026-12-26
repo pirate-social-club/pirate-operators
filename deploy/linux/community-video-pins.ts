@@ -86,9 +86,12 @@ export async function bucketsGone(db: D1Database, input: Pick<CommunityPinExecut
   return { through: noted?.through ?? 0, notedAt: noted?.noted_at ?? 0, here: here > 0 && here === noted?.through };
 }
 
-/** Ends the removal of a file whose bucket is gone. Nobody can remove it there. */
-export const removalImpossible = (db: D1Database, id: string) =>
-  db.prepare("INSERT INTO pin_removals_impossible VALUES(?) ON CONFLICT DO NOTHING").bind(id).run();
+/** A terminal request can mean the owner gave up the bucket. Preserve that distinction on replay. */
+export async function removalReply(db: D1Database, id: string) {
+  const impossible = await db.prepare("SELECT 1 FROM pin_removals_impossible WHERE operation_id=?").bind(id).first();
+  return Response.json(impossible ? { removed: false, impossible: true } : { removed: true },
+    { headers: { "cache-control": "no-store" } });
+}
 
 /** Returns an operation whose saved receipt proves a definite 4xx refusal
  * (non-empty body, other than 408) back to prepared once REFUSAL_PAUSE_MS has
@@ -161,11 +164,58 @@ export async function freeRefusedPin(
 /** Also removes the files of songs, under the same records. */
 export async function removeRoot(
   db: D1Database,
+  input: CommunityPinExecutorInputs,
+  generation: number | null,
+  id: string,
+  uri: string,
+  confirmed: boolean,
+  send: IpfsTransport,
+) {
+  insist(generation, "community_pin_generation_unknown", 409);
+  const { through } = await bucketsGone(db, input);
+  if (generation <= through) {
+    await db.prepare("INSERT INTO pin_removals_impossible VALUES(?) ON CONFLICT DO NOTHING").bind(id).run();
+    return;
+  }
+  // Only a surviving use can keep this copy pinned. Keep every historical
+  // row and exclude only references known to belong to a given-up bucket.
+  const { results: others } = await db.prepare(
+    `SELECT f.provider_receipt_json,f.result_json FROM funded_pins f
+     WHERE f.operation_id<>? AND f.state<>'prepared' AND json_extract(f.intent_json,'$.uri')=?
+       AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=f.operation_id)
+       AND NOT EXISTS(SELECT 1 FROM pin_credentials c WHERE c.operation_id=f.operation_id AND c.generation<=?)`,
+  ).bind(id, uri, through).all<{ provider_receipt_json: string | null; result_json: string | null }>();
+  const shared = others.some(other => other.result_json !== null || pinRefusalStatus(other.provider_receipt_json) === null);
+  if (shared && !input.vault.isReturning()) return;
+  let settled = confirmed;
+  if (!shared && !settled) {
+    // No add can start after the removal was recorded. Its own preparation
+    // time could have been long before it was actually sent.
+    const now = (input.now ?? Date.now)();
+    await db.prepare("INSERT INTO video_pin_removals_unconfirmed VALUES(?,?) ON CONFLICT DO NOTHING").bind(id, now).run();
+    const since = await db.prepare("SELECT since FROM video_pin_removals_unconfirmed WHERE operation_id=?")
+      .bind(id).first<number>("since");
+    settled = since !== null && since < now - LATE_ADD_MS;
+  }
+  await input.vault.useToken(async (token) => {
+    let copied = false;
+    if (input.vault.isReturning()) {
+      const recorded = await db.prepare("SELECT bucket FROM pin_bucket_names WHERE generation=?")
+        .bind(generation).first<string>("bucket");
+      copied = input.vault.verifyRemovalBucket(generation, token, recorded);
+    }
+    if (!shared) await removeStoredRoot(db, id, uri.slice(7), settled, token, send, copied, input.now);
+  }, await input.vault.removalGeneration(generation));
+}
+
+async function removeStoredRoot(
+  db: D1Database,
   id: string,
   cid: string,
   confirmed: boolean,
   token: string,
   send: IpfsTransport,
+  copied: boolean,
   now: () => number = Date.now,
 ) {
   const ask = (verb: "ls" | "rm") =>
@@ -216,9 +266,10 @@ export async function removeRoot(
     return true;
   };
   if (!(await isRetained())) {
-    // An unobserved add can still land after a negative lookup.
+    // A copied attempt belongs to the lost installation. A namesake after
+    // bucket deletion could return the same miss, even for a confirmed pin.
     insist(
-      confirmed || attempted,
+      !copied && (confirmed || attempted),
       "video_pin_outcome_unknown",
       503,
     );
@@ -240,6 +291,7 @@ export async function removeRoot(
   await db.prepare("INSERT INTO pin_removals_unanswered VALUES(?,?) ON CONFLICT(operation_id) DO UPDATE SET sent_at=excluded.sent_at")
     .bind(id, now()).run();
   const result = await answer("rm", await ask("rm"));
+  insist(!copied || result, "video_pin_outcome_unknown", 503);
   await (earlier === null
     ? db.prepare("DELETE FROM pin_removals_unanswered WHERE operation_id=?").bind(id)
     : db.prepare("UPDATE pin_removals_unanswered SET sent_at=? WHERE operation_id=?").bind(earlier, id)).run();
@@ -398,54 +450,13 @@ export function videoPins(
         )
         .bind(id)
         .run();
-      if ((await removed())?.completed) return Response.json({ removed: true });
+      if ((await removed())?.completed) return removalReply(db, id);
       const definitelyUnstored =
         row !== null &&
         row.result_json === null &&
         pinRefusalStatus(row.provider_receipt_json) !== null;
       if (row && row.state !== "prepared" && !definitelyUnstored) {
-        const uri = ipfsUri(intent.uri);
-        const { results: others } = await db
-          .prepare(
-            `SELECT f.provider_receipt_json,f.result_json FROM funded_pins f
-          WHERE f.operation_id<>? AND f.state<>'prepared' AND json_extract(f.intent_json,'$.uri')=?
-          AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=f.operation_id)`,
-          )
-          .bind(id, uri)
-          .all<{ provider_receipt_json: string | null; result_json: string | null }>();
-        const shared = others.some(
-          (other) =>
-            other.result_json !== null ||
-            pinRefusalStatus(other.provider_receipt_json) === null,
-        );
-        if (!shared) {
-          insist(row.generation, "community_pin_generation_unknown", 409);
-          let settled = row.state === "confirmed";
-          if (!settled) {
-            // The removal above lets no add start any more, so one that was sent
-            // is at least this old. The time of the add itself is not known: its
-            // record can be made long before it is sent.
-            const now = (input.now ?? Date.now)();
-            await db.prepare("INSERT INTO video_pin_removals_unconfirmed VALUES(?,?) ON CONFLICT DO NOTHING").bind(id, now).run();
-            const since = await db.prepare("SELECT since FROM video_pin_removals_unconfirmed WHERE operation_id=?")
-              .bind(id).first<number>("since");
-            settled = since !== null && since < now - LATE_ADD_MS;
-          }
-          if (row.generation <= (await bucketsGone(db, input)).through) await removalImpossible(db, id);
-          else await input.vault.useToken(
-            (token) =>
-              removeRoot(
-                db,
-                id,
-                uri.slice(7),
-                settled,
-                token,
-                send,
-                input.now,
-              ),
-            await input.vault.removalGeneration(row.generation),
-          );
-        }
+        await removeRoot(db, input, row.generation, id, ipfsUri(intent.uri), row.state === "confirmed", send);
       }
       await db
         .prepare(
@@ -453,7 +464,7 @@ export function videoPins(
         )
         .bind(id)
         .run();
-      return Response.json({ removed: true });
+      return removalReply(db, id);
     }
     insist(
       message.action === "pin" && !(await removed()),

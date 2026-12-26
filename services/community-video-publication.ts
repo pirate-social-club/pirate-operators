@@ -136,11 +136,13 @@ async function changePin(
   const body = (await response.json()) as {
     retained?: PinIntent;
     removed?: boolean;
+    impossible?: boolean;
   };
+  if (!bytes && body.removed === false && body.impossible === true) return intent.uri;
   insist(
     bytes
       ? body.retained && canonical(body.retained) === canonical(intent)
-      : body.removed === true,
+      : body.removed === true && body.impossible === undefined,
     "video_pin_unverified",
     503,
   );
@@ -614,16 +616,42 @@ export function videoRemoved({ videoPost: journal }: MediaRecord) {
   return !!journal.removed && (!mayHaveSent || !!journal.hide || !!journal.hiddenBefore || !!create.revertedHash);
 }
 
+interface PinCleanup {
+  settled: boolean;
+  notRemoved: string[];
+}
+
+// The post is closed only after both pin operations have terminal replies.
+// Keep the addresses separately when storage explicitly reports abandonment.
+async function finishRemoval(
+  service: CommunityMedia,
+  record: MediaRecord,
+  journal: VideoJournal,
+  files: PinCleanup,
+) {
+  insist(files.settled, "video_unpin_pending", 503);
+  const saved = await service.ports.repository.save(record, {
+    videoPost: {
+      ...journal,
+      removed: true,
+      ...(files.notRemoved.length ? { pinsNotRemoved: files.notRemoved } : {}),
+    },
+  });
+  if (files.notRemoved.length)
+    console.warn(JSON.stringify({ event: "video_pins_not_removed", mediaId: record.id, uris: files.notRemoved }));
+  return saved;
+}
+
 export async function removeVideo(
   service: CommunityMedia,
   record: MediaRecord,
 ) {
-  const files = { removed: false };
+  const files: PinCleanup = { settled: false, notRemoved: [] };
   try {
     return await hideVideo(service, record, files);
   } catch (error) {
     if (!(error instanceof CommunityError && error.code === "video_already_hidden")) throw error;
-    insist(files.removed, "video_unpin_pending", 503);
+    insist(files.settled, "video_unpin_pending", 503);
   }
   // The removal went out from another copy of this site. Once a safe block has
   // it, nothing more is signed.
@@ -635,12 +663,10 @@ export async function removeVideo(
       args: [config.communityId, journal.postId], blockTag: "safe",
     });
   insist(terminal(current) && revision >= 2n, "video_transaction_pending", 503);
-  return service.ports.repository.save(current, {
-    videoPost: { ...journal, removed: true, hiddenBefore: true },
-  });
+  return finishRemoval(service, current, { ...journal, hiddenBefore: true }, files);
 }
 
-async function hideVideo(service: CommunityMedia, record: MediaRecord, files: { removed: boolean }) {
+async function hideVideo(service: CommunityMedia, record: MediaRecord, files: PinCleanup) {
   const { repository, video } = service.ports;
   let journal = record.videoPost;
   if (!journal) return record;
@@ -658,7 +684,9 @@ async function hideVideo(service: CommunityMedia, record: MediaRecord, files: { 
     changePin(service, posting, journal, "video", journal.video),
     changePin(service, posting, journal, "manifest", journal.manifest),
   ]);
-  files.removed = removals.every((result) => result.status === "fulfilled");
+  files.settled = removals.every((result) => result.status === "fulfilled");
+  for (const result of removals)
+    if (result.status === "fulfilled" && result.value) files.notRemoved.push(result.value);
   await finishCreateReplacement(record, posting);
   if (!journal.transactionHash && create) {
     const op = operation(create);
@@ -711,14 +739,14 @@ async function hideVideo(service: CommunityMedia, record: MediaRecord, files: { 
         record,
         operation(record.videoPost!.hide!),
         posting,
-        (hidden, bytes) =>
-          changePin(service, posting, record.videoPost!, "hidden", hidden, bytes),
+        async (hidden, bytes) => {
+          await changePin(service, posting, record.videoPost!, "hidden", hidden, bytes);
+        },
       );
       record = replaced.record;
       if (replaced.transactionHash) {
-        insist(files.removed, "video_unpin_pending", 503);
         const { hideOutdated: _, ...finished } = record.videoPost!;
-        return repository.save(record, { videoPost: { ...finished, removed: true } });
+        return finishRemoval(service, record, finished, files);
       }
       mayReplace = false;
       await finishHideRetirement(record, posting);
@@ -744,8 +772,7 @@ async function hideVideo(service: CommunityMedia, record: MediaRecord, files: { 
     }
     journal = record.videoPost!;
   }
-  insist(files.removed, "video_unpin_pending", 503);
-  return repository.save(record, { videoPost: { ...journal, removed: true } });
+  return finishRemoval(service, record, journal, files);
 }
 
 /** When a video that was just restored or not confirmed may be tried again. */

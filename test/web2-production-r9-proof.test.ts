@@ -351,7 +351,7 @@ test("a setup file of a bucket that is gone is stored in the new one, also after
   await rename(tokens, tokens + "-lost");
   await mkdir(tokens, { mode: 0o700 });
   await writeFile(join(tokens, "returned-tokens.json"), JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: 0,
-    roots: [first.uri.slice(7)] }), { mode: 0o600 });
+    bucket: "community-old", roots: [first.uri.slice(7)] }), { mode: 0o600 });
   const { vault, pins } = await open();
   t.after(() => vault.dispose());
   t.after(() => pins.close());

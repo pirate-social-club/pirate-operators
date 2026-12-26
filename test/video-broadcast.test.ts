@@ -215,6 +215,71 @@ for (const action of ["withdraw", "revoke"] as const) {
   );
 }
 
+// An explicit abandonment can finish a pin request, but cannot stand
+// in for a confirmed hide, a successful local erase, or a lost reply.
+test("impossible pin cleanup releases quota only after hide and local erasure", async (t) => {
+  const f = await setup(t);
+  const id = await f.queue("abandoned_video");
+  f.ports.receiptPause = async () => f.posts.mine();
+  await f.service.process(id);
+  const ready = await f.repository.get(id);
+  assert.equal(ready.state, "ready");
+  f.ports.receiptPause = async () => {};
+  f.ports.quota.perAccount = 1;
+  const video = f.service.ports.video!, pin = video.pin;
+  let uncertain = true, requests = 0;
+  video.pin = async req => {
+    const data = await req.clone().arrayBuffer();
+    const offset = 4 + new DataView(data).getUint32(0);
+    const { message } = JSON.parse(new TextDecoder().decode(data.slice(4, offset)));
+    if (message.action !== "remove") return pin(req);
+    requests++;
+    if (uncertain && message.intent.uri === ready.videoPost!.video.uri)
+      return Response.json({ removed: false });
+    return Response.json({ removed: false, impossible: true });
+  };
+  const warnings: string[] = [];
+  t.mock.method(console, "warn", (message: string) => warnings.push(message));
+  const blocked = async () => {
+    assert.equal((await f.repository.get(id)).erasePending, true);
+    await assert.rejects(f.queue("still_blocked"), /media_capacity_full/);
+  };
+  await f.service.withdraw(id, actor);
+  await blocked();
+  f.posts.mine();
+  await f.service.recover();
+  assert.deepEqual((await f.logs()).map(log => log.args.revision), [1n, 2n]);
+  await blocked();
+  uncertain = false;
+  const bucket = f.ports.bucket;
+  let failed = false;
+  f.ports.bucket = new Proxy(bucket, {
+    get(target, property) {
+      if (property === "delete") return async () => { failed = true; throw Error("disk busy"); };
+      const value = Reflect.get(target, property);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  await f.service.recover();
+  assert.ok(failed);
+  await blocked();
+  f.ports.bucket = bucket;
+  const settled = requests;
+  for (let pass = 0; pass < 2; pass++) {
+    await new CommunityMedia(f.service.ports).recover();
+    const row = await f.repository.get(id);
+    assert.equal(row.erasePending, false);
+    assert.equal(row.renditionKey, undefined);
+    assert.equal(await f.media.head(ready.renditionKey!), null);
+    assert.partialDeepStrictEqual(row.videoPost, { pinsNotRemoved: [ready.videoPost!.video.uri, ready.videoPost!.manifest.uri] });
+    assert.equal(requests, settled);
+    assert.equal(f.posts.broadcasts(), 2);
+  }
+  assert.ok(warnings.some(line => line.includes("video_pins_not_removed") && line.includes(ready.videoPost!.video.uri)));
+  assert.ok(f.pins.has(ready.videoPost!.video.uri));
+  await f.queue("quota_released");
+});
+
 test("a video mined just after its send is ready in the run that sent it", async (t) => {
   const f = await setup(t);
   const id = await f.queue("mined_at_once");

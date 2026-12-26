@@ -446,7 +446,9 @@ export function StoragePage(
                       after: ", then copy its key from Access Keys.",
                     }
               }
-              note={props.error && !inField() ? storageErrorText(props.error) : undefined}
+              note={props.media?.recoveryBlocked
+                ? "This copy has incomplete or conflicting storage records. Check the original records before restoring storage."
+                : props.error && !inField() ? storageErrorText(props.error) : undefined}
               onAction={props.onContinue}
               onBack={props.onBack}
               onInput={(value) => {

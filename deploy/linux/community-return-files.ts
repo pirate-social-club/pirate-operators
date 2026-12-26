@@ -7,7 +7,9 @@ import { DatabaseSync } from "node:sqlite";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { hash, privateDirectory, syncDirectory } from "./backend-state.ts";
 import { DATABASES, RENEWED, type CopyRoot } from "./community-copy-files.ts";
-import { RETURNED_TOKENS, type ReturnedTokens } from "./community-media-storage.ts";
+import { dbGoneThrough } from "./community-media-bootstrap.ts";
+import { isBucketName, RETURNED_TOKENS, type ReturnedTokens } from "./community-media-storage.ts";
+import { pinRefusalStatus } from "./pin-refusal.ts";
 import { RETURN_GUARD } from "./maintenance-guard.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
 
@@ -77,18 +79,15 @@ export function returnedHost(raw: string): OldHost {
   return { dns, rpcTransportUrl };
 }
 
-/** Each names the Filebase token of a file by its number. */
-const PINS = { "wizard/community-pin-journal/pin-journal.sqlite": "pin_credentials",
-  "wizard/web2-configuration-pins/configuration-pins.sqlite": "setup_pins" };
 /** How many confirmed files across kinds and ages a returned site asks the
  * first token for before deciding the token belongs to another bucket. */
 const RETURN_ROOT_SAMPLE_LIMIT = 12;
 
 /** Files that the lost site had stored, for the first token of this server to
  * find. Samples setup's files plus the oldest and newest confirmed media
- * across kinds (excluding completed/attempted removals and given-up buckets),
- * so removing the newest videos since the copy never causes a false refusal. */
-function storedRoots(state: string, names: string[]) {
+ * across kinds, excluding completed or attempted removals and abandoned buckets.
+ * Check the name even for generations that supplied no eligible samples. */
+function returnedTokens(state: string, names: string[]): ReturnedTokens | undefined {
   const pinJournalPath = "wizard/community-pin-journal/pin-journal.sqlite";
   const setupPinsPath = "wizard/web2-configuration-pins/configuration-pins.sqlite";
   const cid = (uri: unknown) =>
@@ -96,7 +95,57 @@ function storedRoots(state: string, names: string[]) {
   const hasTable = (db: DatabaseSync, name: string) =>
     !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
 
-  let gone = 0;
+  const gone = dbGoneThrough(join(state, "wizard"));
+  let highest = 0, incomplete = false, unnamed = false;
+  const buckets = new Set<string>();
+  // The first saved credential stands in for every surviving generation.
+  // A name from one journal cannot fill a gap in the other.
+  function generations(db: DatabaseSync, table: "pin_credentials" | "setup_pins") {
+    const setup = table === "setup_pins";
+    const hasGeneration = hasTable(db, table) &&
+      db.prepare(`PRAGMA table_info(${table})`).all().some((column) => column.name === "generation");
+    if (!setup && hasTable(db, "funded_pins")) {
+      const unbound = hasGeneration ? "AND NOT EXISTS (SELECT 1 FROM pin_credentials c WHERE c.operation_id=f.operation_id)" : "";
+      const completed = hasTable(db, "video_pin_removals")
+        ? "AND NOT EXISTS (SELECT 1 FROM video_pin_removals r WHERE r.operation_id=f.operation_id AND r.completed=1)" : "";
+      if (db.prepare(`SELECT 1 FROM funded_pins f WHERE state<>'prepared' ${unbound} ${completed} LIMIT 1`).get())
+        incomplete = true;
+    }
+    if (!hasGeneration) {
+      if (setup && db.prepare("SELECT 1 FROM setup_pins WHERE state<>'prepared' LIMIT 1").get()) incomplete = true;
+      return;
+    }
+    const evidence = hasTable(db, "pin_bucket_names")
+      ? db.prepare("SELECT bucket FROM pin_bucket_names WHERE generation=?") : undefined;
+    // Count every binding, even during the refusal pause. A definite
+    // refusal stored nothing, but another operation at that number can
+    // still constrain the bucket. Older journals keep every binding.
+    const columns = new Set(db.prepare("PRAGMA table_info(funded_pins)").all().map(col => col.name));
+    const receipts = !setup && columns.has("provider_receipt_json") && columns.has("result_json");
+    const filter = setup ? " WHERE state<>'prepared' OR generation IS NOT NULL" : "";
+    const rows = db.prepare(receipts
+      ? `SELECT DISTINCT c.generation,
+          CASE WHEN f.state IN ('running','uncertain') AND f.result_json IS NULL
+            THEN f.provider_receipt_json END AS refusal
+         FROM pin_credentials c
+         LEFT JOIN funded_pins f ON f.operation_id=c.operation_id`
+      : `SELECT DISTINCT generation, NULL AS refusal FROM ${table}${filter}`);
+    for (const { generation, refusal } of rows.iterate()) {
+      if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 1) {
+        incomplete = true;
+        continue;
+      }
+      highest = Math.max(highest, generation);
+      if (generation <= gone || (typeof refusal === "string" && pinRefusalStatus(refusal) !== null)) continue;
+      const recorded = evidence?.all(generation) ?? [];
+      const name = recorded[0]?.bucket;
+      // A missing observation is compatible with older software. A stored
+      // null may be a conflict and cannot be repaired by a returning token.
+      if (!recorded.length) unnamed = true;
+      else if (recorded.length === 1 && isBucketName(name)) buckets.add(name);
+      else incomplete = true;
+    }
+  }
   const setupNewest: string[] = [];
   const setupOldest: string[] = [];
   const audioOldest: string[] = [];
@@ -111,11 +160,7 @@ function storedRoots(state: string, names: string[]) {
   if (names.includes(pinJournalPath)) {
     const db = new DatabaseSync(join(state, pinJournalPath), { readOnly: true });
     try {
-      if (hasTable(db, "pin_buckets_gone")) {
-        gone = Number(
-          db.prepare("SELECT COALESCE(max(through), 0) AS gone FROM pin_buckets_gone").get()!.gone ?? 0,
-        );
-      }
+      generations(db, "pin_credentials");
       if (hasTable(db, "funded_pins")) {
         const kept = hasTable(db, "video_pin_removals")
           ? hasTable(db, "video_pin_removal_attempts")
@@ -154,6 +199,7 @@ function storedRoots(state: string, names: string[]) {
     const db = new DatabaseSync(join(state, setupPinsPath), { readOnly: true });
     try {
       if (hasTable(db, "setup_pins")) {
+        generations(db, "setup_pins");
         const cols = new Set(
           (db.prepare("PRAGMA table_info(setup_pins)").all() as Array<{ name: string }>).map((c) => c.name),
         );
@@ -206,23 +252,22 @@ function storedRoots(state: string, names: string[]) {
       if (roots.size >= RETURN_ROOT_SAMPLE_LIMIT) break;
     }
   }
-  return [...roots];
-}
-/** The highest token number in the copy. The tokens are not in it, and a new
- * server counts from 1 again, so an old number would name nothing or another token. */
-function lastToken(state: string, names: string[]) {
-  let last = 0;
-  for (const [path, table] of Object.entries(PINS)) if (names.includes(path)) {
-    const db = new DatabaseSync(join(state, path), { readOnly: true });
-    try {
-      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table))
-        last = Math.max(last, Number(db.prepare(`SELECT max(generation) AS last FROM ${table}`).get()!.last ?? 0));
-      // The token after a bucket that was given up may not have stored a file yet.
-      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pin_buckets_gone'").get())
-        last = Math.max(last, Number(db.prepare("SELECT max(through)+1 AS last FROM pin_buckets_gone").get()!.last ?? 0));
-    } finally { db.close(); }
-  }
-  return last;
+  // Keep numbering past an abandoned bucket even when its replacement has
+  // no pins yet. In contrast, a live generation without samples stays locked.
+  if (!highest && !gone && !incomplete && !roots.size) return undefined;
+  const empty = gone > 0 && highest <= gone && !incomplete && !roots.size;
+  if (gone) highest = Math.max(highest, gone + 1);
+  const [bucket] = buckets;
+  return {
+    schema: "pirate.community-media-returned-tokens/1",
+    last: highest,
+    roots: [...roots],
+    ...(incomplete || buckets.size > 1 ? { blocked: true } : {
+      ...(bucket ? { bucket } : {}),
+      ...(unnamed ? { unverified: true } : {}),
+    }),
+    ...(empty ? { empty: true } : {}),
+  };
 }
 
 /** These come back changed. */
@@ -361,12 +406,10 @@ export async function placeCommunityReturn(input: {
     written[root].push(target);
     count++;
   }
-  // With only one token ever, the first one of this server has its number already.
-  const highest = lastToken(join(opened, "state"), names.state), last = highest > 1 ? highest : 0;
-  const roots = storedRoots(join(opened, "state"), names.state);
-  if (last || roots.length) {
+  const tokens = returnedTokens(join(opened, "state"), names.state);
+  if (tokens) {
     const target = join(input.state, "wizard/community-media-vault", RETURNED_TOKENS);
-    await write(target, { text: JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last, roots } satisfies ReturnedTokens) });
+    await write(target, { text: JSON.stringify(tokens) });
     written.state.push(target);
   }
   // The old token is revoked and is not in the copy. The storage node gets a new one.

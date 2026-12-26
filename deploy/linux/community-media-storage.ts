@@ -15,6 +15,7 @@ import {
 } from "../../packages/community/ipfs.ts";
 import { holdsPin } from "../../packages/community/pin-missing.ts";
 import { insist } from "../../packages/community/common.ts";
+import type { SqliteD1 } from "./d1-sqlite.ts";
 import type { createManagedKeyClient } from "./managed-key-channel.ts";
 
 /** Community-owned media credential custody. The paired VPS holds the
@@ -39,10 +40,16 @@ export interface CommunityMediaStorageInputs {
   /** Files that were to be removed and are not known to be gone. */
   openRemovals?: () => string[];
   /** Whether this site has already stored files in its current bucket. */
-  hasStoredFiles?: (goneThrough: number) => boolean;
+  hasStoredFiles?: (goneThrough: number, mediaOnly?: boolean) => boolean;
+  noteAbandonment?: (through: number) => void;
+  ambiguousFirstGeneration?: () => boolean;
   now?: () => number;
 }
 export interface CommunityMediaGeneration {
+  /** The local key shares a number with copied pins. Save again before use. */
+  needsResave?: true;
+  unverified?: true;
+  pendingRemovals?: string[];
   generation: number;
   savedAt: number;
   /** Without a count and a digest if the bucket holds too many files to read. */
@@ -92,8 +99,23 @@ const counted = (check: { pinCount?: number; responseSha256?: string }) =>
 function bucketOf(token: string) {
   const text = Buffer.from(token, "base64").toString("latin1");
   if (Buffer.from(text, "latin1").toString("base64").replace(/=+$/, "") !== token.replace(/=+$/, "")) return undefined;
-  return /^[!-9;-~]+:[!-9;-~]+:([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])$/.exec(text)?.[1];
+  const name = /^[!-9;-~]+:[!-9;-~]+:([^:]+)$/.exec(text)?.[1];
+  return isBucketName(name) ? name : undefined;
 }
+export const goneSchema = `CREATE TABLE IF NOT EXISTS pin_buckets_gone (
+  through INTEGER PRIMARY KEY CHECK(through>0), noted_at INTEGER NOT NULL
+);`;
+/** No row for an unknown name. A null records contradictory observations
+ * and must survive subsequent starts and observations. */
+export const pinBucketSchema = `CREATE TABLE IF NOT EXISTS pin_bucket_names (
+  generation INTEGER PRIMARY KEY CHECK(generation>0), bucket TEXT
+);`;
+export const recordPinBucket = `INSERT INTO pin_bucket_names(generation,bucket)
+  SELECT generation,bucket FROM (SELECT ? AS generation, ? AS bucket) WHERE bucket IS NOT NULL
+  ON CONFLICT(generation) DO UPDATE SET bucket=NULL WHERE bucket IS NOT excluded.bucket`;
+export const isBucketName = (value: unknown): value is string =>
+  typeof value === "string" && /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(value);
+
 export type StorageDeclineReason = "plan-full" | "bucket-refused";
 /** Any 4xx refusal other than 408 (timeout) and 429 (rate limit) means
  * Filebase answered and refused the key, bucket or plan, never that
@@ -120,14 +142,22 @@ const UNAVAILABLE_RECHECK_INTERVAL_MS = 60_000;
 const fileName = (generation: number) =>
   evidenceId(CREDENTIAL_ID) + "-" + generation + ".json";
 /** Written by a return. The pin journals came back with token numbers up to
- * `last`, and the tokens themselves did not. `last` is 0 if the only number was
- * 1, which the first token here gets again. `roots` are files that the lost
+ * `last`, and the tokens themselves did not. Older placements wrote zero
+ * for generation one and could reuse it. `roots` are files that the lost
  * site had stored: the first token must see one of them. */
 export const RETURNED_TOKENS = "returned-tokens.json";
 export interface ReturnedTokens {
   schema: "pirate.community-media-returned-tokens/1";
   last: number;
   roots?: string[];
+  /** Unusable generation data or contradictory observations. */
+  blocked?: true;
+  /** One or more generations lacked a name, even if others agree. */
+  unverified?: true;
+  /** All observed names agree. This does not identify an account. */
+  bucket?: string;
+  /** Only a numbering boundary remains after a previous abandonment. */
+  empty?: true;
 }
 const observationName = (sequence: number) =>
   evidenceId(CREDENTIAL_ID) + "-observation-" + sequence + ".json";
@@ -161,7 +191,11 @@ export async function createCommunityMediaStorage(
   const returned = await readPrivateJSON<ReturnedTokens>(
     join(input.directory, RETURNED_TOKENS),
   ).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return undefined;
+    if (error.code === "ENOENT") {
+      if (input.ambiguousFirstGeneration?.())
+        return { schema: "pirate.community-media-returned-tokens/1", last: 0, unverified: true } as ReturnedTokens;
+      return undefined;
+    }
     throw error;
   });
   assert(
@@ -169,13 +203,19 @@ export async function createCommunityMediaStorage(
       (returned.schema === "pirate.community-media-returned-tokens/1" &&
         Number.isSafeInteger(returned.last) &&
         returned.last >= 0 &&
+        (returned.bucket === undefined || isBucketName(returned.bucket)) &&
+        (returned.blocked === undefined || returned.blocked === true) &&
+        (returned.unverified === undefined || returned.unverified === true) &&
         (returned.roots === undefined ||
           (Array.isArray(returned.roots) &&
             returned.roots.every((root) => typeof root === "string" && /^[A-Za-z0-9]+$/.test(root))))),
     "community_media_returned_tokens_invalid",
   );
   const lost = returned?.last ?? 0,
-    lostRoots = returned?.roots ?? [];
+    lostThrough = returned ? Math.max(lost, 1) : 0,
+    lostRoots = returned?.roots ?? [],
+    original = returned?.bucket,
+    provisional = lostRoots.length > 0 && !original && !returned?.blocked;
   /** Settled for good by the first token of this server. */
   let gone: number | undefined;
   const aad = (generation: number) =>
@@ -247,8 +287,12 @@ export async function createCommunityMediaStorage(
   async function metadata(
     record: CipherRecord,
   ): Promise<CommunityMediaGeneration> {
-    const observation = await latestObservation(record.generation);
+    // A passing probe proves access, but cannot separate new writes from
+    // copied pins under the same number. Keep the number for Replace key.
+    const needsResave = record.generation <= lostThrough;
+    const observation = needsResave ? null : await latestObservation(record.generation);
     return {
+      ...(needsResave ? { needsResave: true } : {}),
       generation: record.generation,
       savedAt: record.savedAt,
       check: structuredClone(record.check),
@@ -261,7 +305,7 @@ export async function createCommunityMediaStorage(
               : { pinCount: observation.pinCount }),
           }
         : {
-            outcome: "ok",
+            outcome: needsResave ? "unavailable" : "ok",
             checkedAt: record.check.checkedAt,
             ...(record.check.pinCount === undefined
               ? {}
@@ -300,6 +344,9 @@ export async function createCommunityMediaStorage(
       () => {},
     );
     return run;
+  }
+  function noteAbandonment(record: CipherRecord) {
+    if (record.oldBucketGone) input.noteAbandonment?.(record.generation - 1);
   }
   async function probeGeneration(generation: number) {
     return api.useToken(async (token) => {
@@ -366,8 +413,10 @@ export async function createCommunityMediaStorage(
       const activeGeneration = list.length ? list[list.length - 1]! : null;
       if (activeGeneration !== null) {
         const record = await load(activeGeneration);
-        if (record.requestId === requestId)
+        if (record.requestId === requestId) {
+          noteAbandonment(record);
           return { state: "saved", generation: activeGeneration, recovered: true, ...leftBehind(record) };
+        }
       }
       insist(
         baseGeneration === activeGeneration,
@@ -381,13 +430,24 @@ export async function createCommunityMediaStorage(
         const reason = declinedReason(outcome.status);
         return reason ? { state: "declined", reason } : { state: "unavailable" };
       }
-      // A running site that has stored files stays in one bucket: same-bucket key
-      // rotation works, another bucket is refused before anything is written.
+      // Setup repairs its documents after every save. They must not lock in
+      // a guess. Once new media is dispatched, ordinary rotation rules apply.
+      // A local record under a lost number means an earlier release could
+      // have dispatched new media under that same number. Protect both uses.
+      const copiedThrough = list.length ? Math.min(lostThrough, list[0]! - 1) : lostThrough;
+      const canCorrect = () => input.hasStoredFiles?.(copiedThrough, true) === false;
+      let correcting = false;
       if (activeGeneration !== null) {
         let stored = false;
         let currentBucket: string | undefined;
         try {
-          stored = Boolean(input.hasStoredFiles?.(await api.goneThrough()));
+          const through = await api.goneThrough();
+          // Only an exact resave can separate a reused first generation
+          // without proving a replacement bucket. Keep old pins unverified.
+          const resaving = activeGeneration === 1 && lostThrough === 1 &&
+            await api.useToken(async current => current === token);
+          correcting = !resaving && provisional && !through && canCorrect();
+          stored = !resaving && !correcting && Boolean(input.hasStoredFiles?.(through));
           if (stored) {
             currentBucket = await api.useToken(async (current) => bucketOf(current), activeGeneration);
           }
@@ -399,10 +459,18 @@ export async function createCommunityMediaStorage(
           if (bucketOf(token) !== currentBucket) return { state: "other-bucket", bucket: currentBucket };
         }
       }
-      // The first token after a return stands in for the lost ones for good. One
-      // of another bucket would never find their files, and could not be corrected.
+      // Recheck a correction against the copied roots before staging any files.
+      if (returned?.blocked) return { state: "unavailable", unreadable: true };
       let oldBucketGone: CipherRecord["oldBucketGone"];
-      if (!list.length && lostRoots.length) {
+      if (!list.length && !lostRoots.length) {
+        // Legacy returns could omit the marker altogether for generation one.
+        // An attempted removal can exclude the only file from the sample.
+        const emptyReplacement = returned?.empty === true && lost > 1 && returned.bucket === undefined;
+        if ((returned && !emptyReplacement) || input.hasStoredFiles?.(0))
+          return { state: "unavailable", unreadable: true };
+      }
+      if ((!list.length || correcting) && lostRoots.length) {
+        if (returned?.empty !== undefined) return { state: "unavailable", unreadable: true };
         let seen = false;
         for (let at = 0; at < lostRoots.length; at += RETURN_CHECK_BATCH_SIZE) {
           const results = await Promise.all(
@@ -410,17 +478,22 @@ export async function createCommunityMediaStorage(
               .slice(at, at + RETURN_CHECK_BATCH_SIZE)
               .map((root) => holdsPin(root, token, send)),
           );
+          if (results.includes("unavailable")) return { state: "unavailable" };
           if (results.includes("held")) {
             seen = true;
             break;
           }
-          if (results.includes("unavailable")) return { state: "unavailable" };
         }
-        if (!seen && !oldStorageGone) return { state: "other-bucket" };
+        const candidate = bucketOf(token);
+        // Shared content alone cannot identify a bucket. Giving up the old
+        // one requires a definite miss for every sample and allocates a new number.
+        if ((original && (!candidate || (seen && candidate !== original))) || (!seen && !oldStorageGone))
+          return { state: "other-bucket" };
         if (!seen) oldBucketGone = { notRemoved: input.openRemovals?.() ?? [] };
       }
-      // Then no number of the lost site may name this token, also not number 1.
-      const generation = (list[list.length - 1] ?? (oldBucketGone ? Math.max(lost, 1) : lost)) + 1;
+      // Even a verified setup-only copy must recheck its documents on
+      // the first save. No new dispatch may reuse a copied number.
+      const generation = (activeGeneration ?? lostThrough) + 1;
       if (beforeCommit && activeGeneration !== null) {
         await beforeCommit({ token, generation });
       }
@@ -452,12 +525,16 @@ export async function createCommunityMediaStorage(
               },
               ...(oldBucketGone ? { oldBucketGone } : {}),
             };
+            // Staging can take time. A new media claim in the meantime
+            // means that switching this bucket could strand that file.
+            if (correcting) insist(canCorrect(), "media_storage_generation_changed", 409);
             await immutableRecord(
               input.directory,
               evidenceId(CREDENTIAL_ID) + "-" + generation,
               record,
               input.lease,
             );
+            noteAbandonment(record);
           },
         );
       } finally {
@@ -474,16 +551,25 @@ export async function createCommunityMediaStorage(
       assert(!disposed);
       await input.lease.assertHeld();
       const record = await active();
-      if (record?.requestId === requestId)
+      if (record?.requestId === requestId) {
+        noteAbandonment(record);
         return { state: "saved", generation: record.generation, ...leftBehind(record) };
+      }
       return { state: "not-saved" };
     },
     /** Secret-free state for wizard display and refresh recovery. */
-    async status(): Promise<CommunityMediaGeneration | null> {
+    async status(includeRecovery = false): Promise<CommunityMediaGeneration | null> {
       assert(!disposed);
       await input.lease.assertHeld();
       const record = await active();
-      return record ? await metadata(record) : null;
+      if (!record) return null;
+      const status = await metadata(record);
+      if (includeRecovery && returned && !(await api.goneThrough())) {
+        if (provisional || returned.unverified) status.unverified = true;
+        const pending = input.openRemovals?.();
+        if (pending?.length) status.pendingRemovals = pending;
+      }
+      return status;
     },
     /** The highest token number whose bucket is gone for good, or 0. */
     async goneThrough(): Promise<number> {
@@ -497,6 +583,39 @@ export async function createCommunityMediaStorage(
     isReturning(): boolean {
       assert(!disposed);
       return returned !== undefined;
+    },
+    recoveryBlocked() {
+      return Boolean(returned?.blocked || (returned && !lostRoots.length && !returned.empty));
+    },
+    /** Never attribute a substituted token to a lost number, including the
+     * generation-one alias. Repaired setup documents can still move while
+     * correcting a provisional choice, so they cannot establish its name. */
+    async journalBucket(generation: number, token: string, setup = false) {
+      if (generation <= lostThrough || (setup && provisional && !(await api.goneThrough()))) return null;
+      return bucketOf(token) ?? null;
+    },
+    /** Only look up numbers for which this machine still has its own record.
+     * A missing local key or opaque token must leave no name behind. */
+    async learnBuckets(db: SqliteD1, table: "pin_credentials" | "setup_pins") {
+      const { results } = await db.prepare(`SELECT DISTINCT generation FROM ${table}
+        WHERE generation>? AND generation NOT IN (SELECT generation FROM pin_bucket_names)`)
+        .bind(lostThrough).all<{ generation: number }>();
+      if (!results.length) return;
+      const retained = new Set(await generations());
+      for (const { generation } of results) {
+        if (!retained.has(generation)) continue;
+        const name = await api.useToken(async token => api.journalBucket(generation, token, table === "setup_pins"),
+          generation).catch(() => null);
+        if (name) await db.prepare(recordPinBucket).bind(generation, name).run();
+      }
+    },
+    /** Older versions could save a token on a shared root alone. Such a
+     * return cannot vouch for a missing file, even after another rotation. */
+    verifyRemovalBucket(generation: number, token: string, recorded: string | null) {
+      if (generation > lostThrough) return false;
+      insist(!returned?.blocked && original && original === recorded && original === bucketOf(token) && lostRoots.length > 0,
+        "video_pin_outcome_unknown", 503);
+      return true;
     },
     /** The token that removes a file stored with an older one. Filebase can end that
      * one when it is replaced, so it is the newest that names the same bucket. The
@@ -516,10 +635,10 @@ export async function createCommunityMediaStorage(
       assert(!disposed);
       await input.lease.assertHeld();
       insist(generation === undefined || generation > (await api.goneThrough()), "media_storage_bucket_gone", 409);
-      // The first token of this server stands in for all that the lost one had.
+      // A corrected choice must replace the provisional one for old lookups.
       const number =
-        generation !== undefined && generation <= lost
-          ? ((await generations())[0] ?? null)
+        generation !== undefined && generation <= lostThrough
+          ? (provisional ? undefined : ((await generations())[0] ?? null))
           : generation;
       const record =
         number === undefined ? await active() : number && (await load(number));
@@ -560,6 +679,7 @@ export async function createCommunityMediaStorage(
       await input.lease.assertHeld();
       const record = await active();
       if (!record) return { state: "missing" };
+      if (record.generation <= lostThrough) return { state: "unavailable" };
       const outcome = await probeGeneration(record.generation);
       // The observation is durable: after a restart the display still knows
       // the stored credential was declined or unverifiable, rather than
@@ -605,7 +725,7 @@ export async function createCommunityMediaStorage(
       const record = await active();
       if (!record) return { status: null };
       const current = await metadata(record);
-      if (current.observation.outcome !== "unavailable") {
+      if (current.needsResave || current.observation.outcome !== "unavailable") {
         return { status: current };
       }
       const generation = record.generation;

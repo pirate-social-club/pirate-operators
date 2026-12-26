@@ -183,9 +183,81 @@ test("after a second return the files of a song from the first bucket are asked 
   await f.replaceStorage({ last: 2 });
   for (let n = 0; n < 4; n++) await communityScheduled(f.application.env).catch(() => {});
   assert.deepEqual(await pins(f, jobId), steps.map((step) => [step, "failed"]));
+  assert.equal((await f.application.db.prepare(
+    "SELECT count(*) AS n FROM external_operations WHERE job_id=? AND error_code='early_pin_removal_impossible'",
+  ).bind(jobId).first<number>("n")), 3);
   assert.deepEqual(f.pinJournal((journal) => ({ ...journal.prepare(
     `SELECT count(*) AS removed,count(i.operation_id) AS impossible FROM video_pin_removals r
      LEFT JOIN pin_removals_impossible i ON i.operation_id=r.operation_id WHERE r.completed=1`).get() })), { removed: 3, impossible: 3 });
+});
+
+// A copy may still have an abandoned song's confirmed audio row. Only
+// another surviving reference should protect a new upload of the same bytes.
+for (const shared of [false, true])
+  test(`an abandoned recording after two returns ${shared ? "has another live use" : "cannot retain new audio"}`, { timeout: 240_000 }, async (t) => {
+    const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
+    t.after(f.close);
+    t.mock.method(console, "warn", () => {});
+    const owner = await f.login();
+    await f.replaceStorage();
+    const { jobId } = await identifiedSong(f, owner);
+    await deliver(f, jobId);
+    assert.deepEqual(await pins(f, jobId), steps.map(step => [step, "confirmed"]));
+    const audio = f.sentPins().find(pin => pin.type === "audio/mpeg")!.uri;
+    const cid = audio.slice(7);
+    assert.ok(f.chain.contents.has(cid));
+    // Reproduce the historical rows in the copy, keeping the actual new
+    // song, its dispatch and its withdrawal on the installed service.
+    f.pinJournal(db => {
+      const copy = db.prepare(`INSERT INTO funded_pins SELECT ?,request_hash,grant_hash,intent_json,state,
+        provider_receipt_json,result_json,created_at FROM funded_pins WHERE json_extract(intent_json,'$.uri')=? LIMIT 1`);
+      for (const generation of shared ? [1, 2] : [1]) {
+        const id = "other-song-" + generation;
+        assert.equal(copy.run(id, audio).changes, 1);
+        db.prepare("INSERT INTO pin_credentials VALUES(?,?)").run(id, generation);
+      }
+    });
+    await f.replaceStorage({ last: 2 });
+    let deletes = 0;
+    f.pinner.transport = async (req, send) => {
+      const url = new URL(req.url);
+      if (url.pathname.endsWith("/rm") && url.searchParams.get("arg") === cid) deletes++;
+      return send(req);
+    };
+    await f.cancelRecognition(jobId);
+    assert.equal((await deliver(f, jobId)).phase, "failed");
+    for (let pass = 0; pass < 2; pass++) {
+      await communityScheduled(f.application.env);
+      assert.deepEqual(await pins(f, jobId), steps.map(step => [step, "failed"]));
+      assert.deepEqual([f.chain.contents.has(cid), deletes], [shared, shared ? 0 : 1]);
+      assert.equal(f.pinJournal(db => db.prepare("SELECT state FROM funded_pins WHERE operation_id='other-song-1'").get()?.state), "confirmed");
+      await f.restartLocalPinner!();
+    }
+  });
+
+// A held setup or song file lets service resume. Neither it nor a miss can
+// settle a withdrawal from a generation with no original bucket evidence.
+test("early song removals stay open on a legacy return across restart", { timeout: 240_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
+  t.after(f.close);
+  t.mock.method(console, "warn", () => {});
+  const owner = await f.login(), { jobId } = await identifiedSong(f, owner);
+  await deliver(f, jobId);
+  assert.deepEqual(await pins(f, jobId), steps.map((step) => [step, "confirmed"]));
+  f.pinJournal(db => db.exec("DROP TABLE pin_bucket_names"));
+  await f.replaceStorage({ last: 1, legacy: true });
+  const roots = f.sentPins().map(pin => pin.uri.slice(7));
+  assert.equal(roots.length, 3);
+  f.chain.contents.delete(roots[0]!);
+  await f.cancelRecognition(jobId);
+  assert.equal((await deliver(f, jobId)).phase, "failed");
+  for (let pass = 0; pass < 2; pass++) {
+    await communityScheduled(f.application.env).catch(() => {});
+    assert.equal(f.pinJournal(db => db.prepare("SELECT count(*) AS n FROM video_pin_removals WHERE completed=0").get()!.n), 3);
+    assert.deepEqual(roots.map(root => f.chain.contents.has(root)), [false, true, true]);
+    assert.deepEqual(await pins(f, jobId), steps.map((step) => [step, "confirmed"]));
+    await f.restartLocalPinner!();
+  }
 });
 
 test("a song the recognition service gives up ends on the site and takes its early files back", { timeout: 240_000 }, async (t) => {

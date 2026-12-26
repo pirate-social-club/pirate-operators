@@ -98,7 +98,9 @@ test("a community that comes back is installed before its permission is put in f
 // speech and storage vaults empty, prior Telegram bot disconnected on install):
 // speech key -> install plan approval -> slow start observe -> publishing ->
 // activities -> storage key -> Telegram bot -> live.
-test("a returned community completes setup on the page alone from speech through storage and Telegram", async ({
+for (const legacy of [false, true])
+test(legacy ? "a legacy return keeps unconfirmed removals visible through correction and reload"
+  : "a returned community completes setup on the page alone from speech through storage and Telegram", async ({
   page,
   context,
 }) => {
@@ -112,6 +114,7 @@ test("a returned community completes setup on the page alone from speech through
     signingOrigin,
     scriptedInstallation: true,
     returnedRoots: ["bafybeig" + "0".repeat(40)],
+    ...(legacy ? {} : { returnedBucket: "community-files" }),
     returned: true,
     observeStart: async () => {
       if (!returningApply) return "running";
@@ -219,7 +222,8 @@ test("a returned community completes setup on the page alone from speech through
     const button = (name: string) => page.getByRole("button", { name, exact: true });
     const speechKey = "sk_return_speech_fresh";
     const wrongStorage = "token-return-wrong-bucket";
-    const rightStorage = "token-return-same-bucket";
+    const rightStorage = legacy ? "token-return-same-bucket" : Buffer.from("fixture:unused:community-files").toString("base64");
+    const correction = Buffer.from("corrected:unused:community-files").toString("base64");
     f.elevenlabs.accepted.add(speechKey);
     f.filebase.accepted.set(wrongStorage, 0).set(rightStorage, 3);
 
@@ -259,12 +263,37 @@ test("a returned community completes setup on the page alone from speech through
     await button("Save").click();
 
     // 5. Community is live; reload stays live and Settings shows all three reconnected.
-    await expect(heading("Your community is live")).toBeVisible({ timeout: 15_000 });
-    await page.reload();
-    await expect(heading("Your community is live")).toBeVisible();
-    await openSettings(page);
+    if (legacy) {
+      const warning = async () => {
+        await expect(heading("Storage")).toBeVisible();
+        await expect(page.locator("body")).toContainText("the original bucket is unverified");
+        await expect(page.getByText("ipfs://bafybeig" + "0".repeat(40), { exact: true })).toBeVisible();
+      };
+      await expect(heading("Settings")).toBeVisible({ timeout: 15_000 });
+      await expect(settingsRow(page, "Storage")).toContainText("Needs attention");
+      await settingsRow(page, "Storage").click();
+      await warning();
+      await button("Back").click();
+      await expect(heading("Settings")).toBeVisible();
+      await page.reload();
+      await expect(settingsRow(page, "Storage")).toContainText("Needs attention");
+      await settingsRow(page, "Storage").click();
+      await warning();
+      await button("Replace key").click();
+      f.filebase.accepted.set(correction, 4);
+      await page.getByLabel("Filebase key").fill(correction);
+      await button("Save").click();
+      await warning();
+      expect((await f.state()).mediaStorage).toMatchObject({ pinCount: 4, generation: 3, unverified: true });
+      await button("Back").click();
+    } else {
+      await expect(heading("Your community is live")).toBeVisible({ timeout: 15_000 });
+      await page.reload();
+      await expect(heading("Your community is live")).toBeVisible();
+      await openSettings(page);
+    }
     await expect(settingsRow(page, "ElevenLabs")).toContainText("Connected");
-    await expect(settingsRow(page, "Storage")).toContainText("Connected");
+    await expect(settingsRow(page, "Storage")).toContainText(legacy ? "Needs attention" : "Connected");
     await expect(settingsRow(page, "Telegram")).toContainText(bot2.username);
 
     // 6. A deliberate Telegram disconnect on the running returned site stays live on reload.
@@ -272,7 +301,8 @@ test("a returned community completes setup on the page alone from speech through
     await button("Disconnect").click();
     await expect(heading("Settings")).toBeVisible();
     await page.reload();
-    await expect(heading("Your community is live")).toBeVisible();
+    await expect(heading(legacy ? "Settings" : "Your community is live")).toBeVisible();
+    if (legacy) await expect(settingsRow(page, "Storage")).toContainText("Needs attention");
 
     expect(signedTypes).toEqual(["InstallationPlan"]);
     expect(f.broadcasts()).toBe(broadcastsBefore);
@@ -286,6 +316,7 @@ test("a returned community completes setup on the page alone from speech through
       "storage-save",
       "storage-save",
       "telegram-connect",
+      ...(legacy ? ["storage-save"] : []),
       "telegram-disconnect",
     ]);
     const leaked = [
@@ -293,7 +324,7 @@ test("a returned community completes setup on the page alone from speech through
       await page.evaluate(() => JSON.stringify([{ ...sessionStorage }, { ...localStorage }])),
       JSON.stringify(await f.state()),
     ].join("\n");
-    for (const secret of [speechKey, wrongStorage, rightStorage, bot1.token, bot2.token])
+    for (const secret of [speechKey, wrongStorage, rightStorage, correction, bot1.token, bot2.token])
       expect(leaked.includes(secret)).toBe(false);
   } finally {
     await page.unrouteAll({ behavior: "ignoreErrors" });
