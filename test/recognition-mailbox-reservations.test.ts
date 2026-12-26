@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import test from "node:test";
-import { setImmediate } from "node:timers/promises";
+import test, { type TestContext } from "node:test";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { Effect } from "effect";
 import { catalogObligation } from "../packages/community/catalog-outbox.ts";
 import { hashJson } from "../packages/community/common.ts";
@@ -8,27 +8,30 @@ import { publicationStep } from "../packages/community/publication.ts";
 import { loadJob, resumeUncertainJob } from "../packages/community/publication-store.ts";
 import type { CanonicalWireRequest } from "../packages/recognition/canonical-protocol.ts";
 import { canonicalCommunityClient } from "../packages/recognition/canonical-transport.ts";
-import { originalOperationId, reservationId } from "../packages/recognition/intent.ts";
+import { acceptedIntent, originalOperationId, reservationId } from "../packages/recognition/intent.ts";
 import { verifyReservation } from "../packages/recognition/reservation-receipt.ts";
 import { communityCanonicalFetch } from "../services/community-canonical.ts";
 import { firstSongDriver } from "../services/first-song-driver.ts";
 import { recognitionMailbox } from "./fixtures/recognition-mailbox.ts";
-import { sealSong, song } from "./fixtures/recognition-songs.ts";
+import { workerMailbox } from "./fixtures/recognition-mailbox-requests.ts";
+import { fullRecording, sealSong, song } from "./fixtures/recognition-songs.ts";
 import { rows } from "./recognition-reservation-helpers.ts";
 
 type Fixture = Awaited<ReturnType<typeof song>>;
-type Delivery = { wire: CanonicalWireRequest; response: Response; answer(reply: Response): boolean };
+type Delivery = {
+  wire: CanonicalWireRequest;
+  response: Response;
+  answer(reply: Response): boolean | Promise<boolean>;
+  interrupt?(): Promise<void>;
+};
 
-// The site polls even while a lease, a handler or an earlier answer is waiting.
-// A restart drops all waiters. Only the ordinary databases and queue survive.
-function collectSite({ service, host, inputs }: Fixture, channel: symbol) {
+function memoryChannel({ service, host, inputs }: Fixture) {
+  const channel = Symbol("authenticated site");
   const mailbox = recognitionMailbox(host.configuration, channel);
-  const failed = Promise.withResolvers<never>();
-  const holds = new Map<string, (delivery: Delivery) => void>();
   service.communityOverrides.set(host.configuration.communityId, canonicalCommunityClient({
     ...inputs, transport: mailbox.transport,
   }));
-  async function poll() {
+  async function next() {
     const question = mailbox.collect(channel);
     if (!question) return;
     const wire = await question.request.clone().json() as CanonicalWireRequest;
@@ -37,16 +40,74 @@ function collectSite({ service, host, inputs }: Fixture, channel: symbol) {
     const response = await communityCanonicalFetch(question.request, host.ports.catalog!);
     assert.equal(response.status, 200, `site refused ${wire.payload.action}`);
     const answer = (reply: Response) => question.answer(channel, reply);
-    const hold = holds.get(wire.payload.action);
-    if (hold) {
-      holds.delete(wire.payload.action);
-      hold({ wire, response, answer });
-    } else assert.ok(answer(response));
+    return { wire, response, answer };
   }
-  const timer = setInterval(() => { void poll().catch(failed.reject); }, 2);
+  return { next, close: () => mailbox.close() };
+}
+
+type WorkerMailbox = Awaited<ReturnType<typeof workerMailbox>>;
+
+// The test harness selects an admitted synthetic origin locally. No remote
+// peer authentication is implied by access to these Miniflare requests.
+function workerChannel(worker: WorkerMailbox, streamed = new Set<string>()) {
+  async function next() {
+    const claim = await worker.poll();
+    if (!claim) return;
+    const { wire } = claim;
+    const response = await worker.produce(claim);
+    const answer = async (reply: Response) => {
+      if (wire.payload.action !== "audio") {
+        const status = await worker.answer(claim, reply);
+        if (status === 409) return false;
+        assert.equal(status, 204);
+        return true;
+      }
+      const source = acceptedIntent(wire.body.source);
+      const before = worker.starts.answers;
+      const result = await worker.upload(claim, reply);
+      assert.equal(result.status, 200);
+      assert.equal(worker.starts.answers - before, 1);
+      const { offset, peak } = await result.json() as { offset: number; peak: number };
+      assert.equal(offset, source.audioBytes);
+      assert.ok(peak > 0 && peak <= 65_536);
+      streamed.add(source.jobId);
+      return true;
+    };
+    const interrupt = async () => {
+      const prefix = new Uint8Array(await response.arrayBuffer()).slice(0, 65_536);
+      assert.equal((await worker.upload(claim, response, prefix)).status, 409);
+      assert.partialDeepStrictEqual(await worker.progress(claim), { active: 0, sent: 65_536, uploading: false });
+      assert.equal((await worker.ask(wire)).status, 409);
+    };
+    return { wire, response, answer, interrupt };
+  }
+  return { next };
+}
+
+// Keep collecting independently of the site job lease and held answers.
+function collectSite(channel: { next(): Promise<Delivery | undefined>; close?(): void }) {
+  const failed = Promise.withResolvers<never>();
+  const holds = new Map<string, (delivery: Delivery) => void>();
+  let stopped = false;
+  async function poll() {
+    while (!stopped) {
+      const delivery = await channel.next();
+      if (!delivery) {
+        await delay(10);
+        continue;
+      }
+      const action = delivery.wire.payload.action;
+      const hold = holds.get(action);
+      if (hold) {
+        holds.delete(action);
+        hold(delivery);
+      } else assert.ok(await delivery.answer(delivery.response));
+    }
+  }
+  const polling = poll().catch(failed.reject);
   return {
-    stop() { clearInterval(timer); mailbox.close(); },
-    hold(action: "read" | "authorize", run: Promise<unknown>) {
+    async stop() { stopped = true; channel.close?.(); await polling; },
+    hold(action: "read" | "audio" | "authorize", run: Promise<unknown>) {
       const next = Promise.withResolvers<Delivery>();
       holds.set(action, next.resolve);
       return Promise.race([next.promise, failed.promise, run.then<never>(() => {
@@ -57,7 +118,12 @@ function collectSite({ service, host, inputs }: Fixture, channel: symbol) {
   };
 }
 
-test("two open reserves collect in reverse order and a lost allowance answer recovers once", async (t) => {
+test("two open reserves collect in reverse order and a lost allowance answer recovers once", t => twoSongs(t, false));
+
+test("Worker requests recover two open reserves after truncated audio and lost replies", { timeout: 120_000 },
+  t => twoSongs(t, true));
+
+async function twoSongs(t: TestContext, acrossRequests: boolean) {
   // Explicit simulated provider. One commercial match, then the fixture's
   // ordinary no-match, upload and verification for the other recording.
   let matches = 0;
@@ -71,13 +137,15 @@ test("two open reserves collect in reverse order and a lost allowance answer rec
     },
   }) });
   const { service, host, offline } = a;
-  const b = await sealSong(host, true);
+  const b = await sealSong(host, true, acrossRequests ? fullRecording() : undefined);
   assert.notEqual(a.intent.audioSha256, b.intent.audioSha256);
   const db = host.community.db;
   const step = (id: string) => Effect.runPromise(publicationStep(db, id, firstSongDriver(host.ports)));
   const central = (table: string) => rows(service.db, "shared_recognition_" + table);
-  const channel = Symbol("authenticated site");
-  let site = collectSite(a, channel);
+  const worker = acrossRequests ? await workerMailbox(t, service, a) : undefined;
+  const streamed = new Set<string>();
+  const start = () => collectSite(worker ? workerChannel(worker, streamed) : memoryChannel(a));
+  let site = start();
   const first = step(a.jobId);
   let second: ReturnType<typeof step> | undefined;
   try {
@@ -91,12 +159,12 @@ test("two open reserves collect in reverse order and a lost allowance answer rec
     assert.deepEqual(service.requests.map(r => new URL(r.url).pathname), ["/v1/reservations", "/v1/reservations"]);
     assert.equal(service.responses.length, 0);
     assert.deepEqual(await central("reservations"), []);
-    assert.equal(opening.answer(overlapping.response), false);
+    assert.equal(await opening.answer(overlapping.response.clone()), false);
     service.flags.loseReserveAck = true;
-    assert.ok(overlapping.answer(overlapping.response));
+    assert.ok(await overlapping.answer(overlapping.response));
     assert.equal(await second, "uncertain");
     assert.deepEqual((await central("reservations")).map(r => r.job_id), [b.jobId]);
-    assert.ok(opening.answer(opening.response));
+    assert.ok(await opening.answer(opening.response));
     assert.equal(await first, "uncertain");
     assert.deepEqual(service.responses.map(r => r.status), [202, 202]);
     for (const [i, { intent }] of [a, b].entries()) {
@@ -113,6 +181,18 @@ test("two open reserves collect in reverse order and a lost allowance answer rec
     assert.deepEqual((await central("reservations")).map(r => [r.job_id, r.state]), [[b.jobId, "queued"], [a.jobId, "queued"]]);
 
     const id = reservationId(b.intent), operation = originalOperationId(id);
+    if (worker) {
+      const partial = service.runShared(id);
+      const audio = await site.hold("audio", partial);
+      assert.deepEqual(audio.wire.body.source, b.intent);
+      assert.ok(audio.interrupt);
+      await audio.interrupt();
+      await site.watch(partial);
+      assert.deepEqual(await central("original_calls"), []);
+      assert.deepEqual(await rows(db, "spending_reservations"), []);
+      assert.equal((await central("quota_charges")).length, 2);
+      assert.equal(matches, 0);
+    }
     const interrupted = service.runShared(id);
     const lost = await site.hold("authorize", interrupted);
     assert.equal(lost.wire.body.operationId, operation);
@@ -121,21 +201,26 @@ test("two open reserves collect in reverse order and a lost allowance answer rec
       [[operation, hashJson(b.intent), "1", "reserved"]]);
     const charges = await central("quota_charges");
     assert.equal(charges.length, 2);
-    site.stop();
+    await site.stop();
+    if (worker) assert.equal((await worker.cancel(lost.wire)).status, 204);
     await interrupted;
+    if (worker) {
+      await worker.reopen();
+      assert.equal((await worker.ask(lost.wire)).status, 409);
+    }
     service.restart();
-    site = collectSite(a, channel);
+    site = start();
     const retry = service.runShared(id);
     const fresh = await site.hold("authorize", retry);
     assert.notEqual(fresh.wire.payload.nonce, lost.wire.payload.nonce);
     assert.deepEqual(fresh.wire.body, lost.wire.body);
-    assert.equal(lost.answer(lost.response), false);
-    assert.equal(fresh.answer(lost.response), false);
+    assert.equal(await lost.answer(lost.response.clone()), false);
+    assert.equal(await fresh.answer(lost.response), false);
     assert.deepEqual(await rows(db, "spending_reservations"), reserved);
     assert.deepEqual(await central("quota_charges"), charges);
     assert.deepEqual(await central("original_calls"), []);
     assert.equal(matches, 0);
-    assert.ok(fresh.answer(fresh.response));
+    assert.ok(await fresh.answer(fresh.response));
     await site.watch(retry);
     assert.equal(matches, 1);
     assert.deepEqual(await central("quota_charges"), charges);
@@ -185,11 +270,44 @@ test("two open reserves collect in reverse order and a lost allowance answer rec
     }
     assert.equal((await central("quota_charges")).filter(r => String(r.scope).endsWith(":original")).length, 4);
     assert.equal((await central("quota_charges")).filter(r => String(r.scope).endsWith(":effects")).length, 4);
+    if (worker) {
+      assert.deepEqual(streamed, new Set([a.jobId, b.jobId]));
+      t.diagnostic(JSON.stringify({ ...worker.starts, originalCalls: calls.length, matches, ...service.counts }));
+    }
     assert.equal(host.posts.broadcasts(), 0);
     assert.equal(offline.mock.callCount(), 0);
   } finally {
-    site.stop();
+    await site.stop();
     await Promise.allSettled([first, second]);
+  }
+}
+
+test("Recognition refuses an invalid Worker reply before reservation or billing", { timeout: 60_000 }, async t => {
+  const f = await song(t);
+  const { service, host, jobId } = f;
+  const worker = await workerMailbox(t, service, f);
+  const site = collectSite(workerChannel(worker));
+  const db = host.community.db;
+  try {
+    const reserve = Effect.runPromise(publicationStep(db, jobId, firstSongDriver(host.ports)));
+    const opening = await site.hold("read", reserve);
+    const header = "x-pirate-canonical-receipt";
+    const signed = JSON.parse(opening.response.headers.get(header)!);
+    opening.response.headers.set(header, JSON.stringify({ ...signed, signature: "0x" }));
+    assert.ok(await opening.answer(opening.response));
+    assert.equal(await reserve, "uncertain");
+    assert.equal(service.responses.length, 1);
+    assert.equal(service.responses[0]!.status, 403);
+    assert.equal(JSON.parse(service.responses[0]!.body).error, "canonical_signature_invalid");
+    assert.equal((await catalogObligation(db, jobId)).state, "pending");
+    assert.deepEqual(await rows(db, "spending_reservations"), []);
+    for (const table of ["reservations", "quota_charges", "original_calls"])
+      assert.deepEqual(await rows(service.db, "shared_recognition_" + table), []);
+    assert.deepEqual(service.wakes, []);
+    assert.deepEqual(service.counts, { identifies: 0, uploads: 0, deletes: 0, lookups: 0 });
+    assert.equal(f.offline.mock.callCount(), 0);
+  } finally {
+    await site.stop();
   }
 });
 
