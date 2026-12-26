@@ -124,14 +124,18 @@ export interface StoppedFailureBase {
   detail?: string;
 }
 
+const PINNED_DOMAIN_DETAIL = "Members can’t sign in at this domain. Ask the administrator to change the domain configured for this server.";
+
 /** Converts a thrown step error into a stopped-screen failure while keeping
  * only validated runner error codes and bounded correction text. */
-export function stoppedFailureFromError(error: unknown): StoppedFailureBase {
+export function stoppedFailureFromError(error: unknown, serverHostname?: string | null): StoppedFailureBase {
   const fromRunner = typeof httpStatus(error) === "number";
   const code = fromRunner
     ? safeErrorCode((error as { code?: unknown }).code)
     : undefined;
-  const correction = fromRunner && error instanceof Error ? safeStoppedDetail(error.message) : undefined;
+  const correction = code === "web2_sign_in_origin_unsupported" && serverHostname
+    ? PINNED_DOMAIN_DETAIL
+    : fromRunner && error instanceof Error ? safeStoppedDetail(error.message) : undefined;
   // The saved-install screen uses its own short message below.
   const detail = code === "web2_installation_start_timeout" ? undefined : correction;
   return {
@@ -260,9 +264,11 @@ export function stoppedStatusPresentation(input: {
           ? AR_BUCKET_FULL
           : code === "community_return_other_release"
             ? arabicOtherRelease(raw)
-            : raw === "Waiting for network confirmation."
-              ? AR_WAITING_NETWORK
-              : AR_OWNER_STOPPED[code]) ??
+            : code === "web2_sign_in_origin_unsupported" && raw === PINNED_DOMAIN_DETAIL
+              ? "لا يمكن للأعضاء تسجيل الدخول عبر هذا النطاق. اطلب من المسؤول تغيير النطاق المُعدّ لهذا الخادم."
+              : raw === "Waiting for network confirmation."
+                ? AR_WAITING_NETWORK
+                : AR_OWNER_STOPPED[code]) ??
         serverStoppedMessage(code, true);
     } else {
       detail =

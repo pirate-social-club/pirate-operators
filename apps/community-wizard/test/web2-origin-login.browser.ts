@@ -74,11 +74,11 @@ async function correctAfterReload(page: Page, f: Awaited<ReturnType<typeof reope
   expect(posts).toEqual(["/api/web2/signing-preflight", "/api/web2/dns-select"]);
 }
 
-for (const pinned of [false, true]) {
-  test(`before preparation a verified incompatible domain ${pinned ? "needs administrator correction" : "can be changed on reload"}`, async ({ page }) => {
+for (const [phase, pinned] of [["empty", false], ["empty", true], ["prepared", true]] as const) {
+  test(`a verified incompatible domain (${phase}) ${pinned ? "needs administrator correction" : "can be changed on reload"}`, async ({ page }) => {
     const cleanups: Array<() => Promise<void>> = [];
     try {
-      const f = await reopen("empty", (cleanup) => cleanups.unshift(cleanup), pinned);
+      const f = await reopen(phase, (cleanup) => cleanups.unshift(cleanup), pinned);
       const original = await f.read();
       const proof = f.setup.snapshot().dns;
       await page.goto(f.url);

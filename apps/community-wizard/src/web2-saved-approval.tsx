@@ -55,8 +55,11 @@ export function CheckedWeb2Wizard() {
         return;
       }
       setWaiting(false);
-      const stopped = stoppedFailureFromError(error);
-      if (stopped.code === "web2_sign_in_origin_unsupported" && current?.view.walletChangeAvailable === true)
+      // A corrected server can still have an unsigned request for the old domain.
+      const hostname = current?.view.dns?.serverHostname;
+      const pinned = hostname && current?.view.selection?.origin === "https://" + hostname ? hostname : null;
+      const stopped = stoppedFailureFromError(error, pinned);
+      if (stopped.code === "web2_sign_in_origin_unsupported" && !pinned && current?.view.walletChangeAvailable === true)
         setClearable(current);
       setFailure(
         isWeb2SessionEnded(error)
