@@ -5234,8 +5234,8 @@ test("installed coin start survives first socket bind failure and retries with 1
     assert.equal(attempts, 1);
 
     while (opened.socketPath === null && elapsed < 250_000) {
-      t.mock.timers.tick(500);
       elapsed += 500;
+      t.mock.timers.tick(500);
       await new Promise((resolve) => setImmediate(resolve));
     }
     assert.equal(opened.socketPath, communityCoinSocket(readbackKey));
