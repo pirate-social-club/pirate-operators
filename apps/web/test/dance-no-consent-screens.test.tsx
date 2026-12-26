@@ -4,6 +4,10 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { DanceOwnerReviewSurface } from "../src/dance/reference-owner-surface.tsx";
 import { DanceSongPage } from "../src/dance/source/dance-song-page.tsx";
 import { createDanceRecorder } from "../src/dance/source/dance-recorder.ts";
+import { createDancePreparationController } from "../src/dance/source/dance-preparation-controller.ts";
+import { createDanceRecordingController } from "../src/dance/source/dance-recording.ts";
+import { VideoCaptureError } from "../src/dance/source/platform/capture-failure.ts";
+import { simulatedTerminalJourney, terminalSignal } from "./dance-terminal-recovery-fixtures.ts";
 import {
   captureFixture,
   consent,
@@ -59,32 +63,44 @@ async function press(host: HTMLElement, label: string) {
   button.click();
 }
 
-test("tapping Do this dance opens the camera directly without a terms step while still sending catalog consent fields", async () => {
-  const f = simulatedSource();
-  Object.assign(f.c, captureFixture(Date.now()));
-  f.setStatus(mediaFixture(f.c));
-  f.setReview(reviewFixture(f.c));
+// Mount the normal song page with the real client and command journal.
+// HTTP, the account, storage, camera, guide and encoder are simulated.
+async function openDance(
+  scenario: "fresh" | "denied" | "saved" | "uncertain" = "fresh",
+  openCamera?: () => Promise<MediaStream>,
+) {
+  const journey = simulatedTerminalJourney();
+  const ports = journey.select(scope);
   const recordings = simulatedRecordingStorage();
-  const capturedConsents: unknown[] = [];
-  const originalPrepareCapture = f.client.prepareCapture!;
-  f.client.prepareCapture = async (
-    targetKey,
-    songKey,
-    offerId,
-    referenceId,
-    acceptedConsent,
-  ) => {
-    capturedConsents.push(acceptedConsent);
-    return originalPrepareCapture(
-      targetKey,
-      songKey,
-      offerId,
-      referenceId,
-      acceptedConsent,
-    );
-  };
-
-  let cameraOpened = 0;
+  const capture = journey.cA;
+  Object.assign(capture, captureFixture(Date.now()));
+  journey.clock(capture.reservedAtMs + 1);
+  if (scenario === "saved" || scenario === "uncertain") {
+    const preparation = createDancePreparationController(ports);
+    if (scenario === "uncertain") {
+      journey.transport.captureMode = "lost_before_acceptance";
+      await expect(preparation.start(consent.termsHash, terminalSignal())).rejects.toThrow(/response_unknown/);
+      journey.transport.captureMode = "accepted";
+    } else {
+      const ready = await preparation.start(consent.termsHash, terminalSignal());
+      if (ready.kind !== "capture_ready") throw Error("expected existing capture");
+      await createDanceRecordingController({ ...ports, storage: recordings.storage }).retain(
+        ready,
+        {
+          sessionId: capture.captureId,
+          termsHash: capture.termsHash,
+          durationMs: capture.durationSamples / 48,
+          file: new File(["saved take"], "take.mp4", { type: "video/mp4" }),
+        },
+        terminalSignal(),
+      );
+    }
+  }
+  const prepared = vi.fn(ports.client.prepareCapture!);
+  ports.client.prepareCapture = prepared;
+  let cameraOpened = 0, takes = 0;
+  let account = scope;
+  // SAFETY: the stand-in has no tracks and never reads frames.
   const fakeStream = { getTracks: () => [] } as unknown as MediaStream;
   const recorder: typeof createDanceRecorder = (options) =>
     createDanceRecorder({
@@ -96,7 +112,12 @@ test("tapping Do this dance opens the camera directly without a terms step while
       }),
       openCamera: async () => {
         cameraOpened++;
-        return fakeStream;
+        if (scenario === "denied") throw new VideoCaptureError("camera_denied", "Denied");
+        return openCamera ? openCamera() : fakeStream;
+      },
+      capture: () => {
+        takes++;
+        throw new VideoCaptureError("interrupted", "Simulated interruption");
       },
       prepareGuide: async ({ context }) => ({
         sessionId: context.session.session_id,
@@ -116,9 +137,9 @@ test("tapping Do this dance opens the camera directly without a terms step while
           communityId={scope.communityId}
           songKey={scope.songKey}
           recorder={recorder}
-          playback={f.ports.playback}
+          playback={ports.playback}
           account={{
-            current: () => scope,
+            current: () => account,
             load: async () => scope,
             subscribe: () => () => {},
           }}
@@ -128,7 +149,7 @@ test("tapping Do this dance opens the camera directly without a terms step while
                 {
                   ...scope,
                   title: "Fixture song",
-                  durationMs: f.c.durationSamples / 48,
+                  durationMs: capture.durationSamples / 48,
                   playback: "ready",
                   recordingAllowed: true,
                 },
@@ -140,7 +161,7 @@ test("tapping Do this dance opens the camera directly without a terms step while
             latest: async () => null,
           }}
           source={(selected, terms, current) => ({
-            ...f.ports,
+            ...ports,
             scope: selected,
             consent: terms,
             currentScope: current,
@@ -157,25 +178,44 @@ test("tapping Do this dance opens the camera directly without a terms step while
   await press(host, "Open Dance 1 · 8.013 s");
   await press(host, "Do this dance");
 
-  await vi.waitFor(
-    () => {
-      expect(
-        host.querySelector('video[aria-label="Camera preview"]'),
-      ).not.toBeNull();
-      expect(
-        [...host.querySelectorAll("button")].some(
-          (node) => node.getAttribute("aria-label") === "Record",
-        ),
-      ).toBe(true);
-    },
-    { timeout: 5000 },
-  );
+  const camera = async () => {
+    await vi.waitFor(() => {
+      expect(host.querySelector('video[aria-label="Camera preview"]')).not.toBeNull();
+      expect(host.querySelector('button[aria-label="Record"]')).not.toBeNull();
+    }, { timeout: 5000 });
+    expect(cameraOpened).toBe(1);
+  };
+  return {
+    host, camera, prepared, recordings, capture,
+    opened: () => cameraOpened,
+    takes: () => takes,
+    changeSession: () => { account = { ...scope, sessionKey: "replacement" }; },
+    requests: () => journey.requests.filter(r => r.path.endsWith("/captures")).map(r => r.body),
+  };
+}
 
-  expect(cameraOpened).toBe(1);
+test("Do this dance opens the camera directly and a double Record tap accepts the displayed terms once", async () => {
+  const page = await openDance();
+  const { host, prepared } = page;
+  await page.camera();
   expect(host.querySelector('[aria-label="Captured Dance terms"]')).toBeNull();
   expect(host.textContent).not.toContain("Before you record");
   expect(host.textContent).not.toContain("Accept and continue");
-  expect(capturedConsents).toEqual([
+  expect.soft(host.querySelector("[data-dance-recorder]")?.textContent).toContain(consent.text);
+  expect.soft(prepared).not.toHaveBeenCalled();
+  expect.soft(page.requests()).toHaveLength(0);
+  const record = host.querySelector<HTMLButtonElement>('button[aria-label="Record"]')!;
+  record.click();
+  record.click();
+  await vi.waitFor(() => expect(page.takes()).toBe(1));
+  expect(page.requests()).toHaveLength(1);
+  const body = JSON.parse(page.requests()[0]!);
+  expect(body).toMatchObject({
+    songKey: scope.songKey, referenceId: scope.reference!.id, offerId: scope.offerId,
+  });
+  expect(page.capture.consent?.receiptId).toBe(body.commandId);
+  expect(body.consent).toEqual(prepared.mock.calls[0]![4]);
+  expect(prepared.mock.calls.map(call => call[4])).toEqual([
     {
       accepted: true,
       version: consent.version,
@@ -183,6 +223,72 @@ test("tapping Do this dance opens the camera directly without a terms step while
       publicityPolicyHash: consent.publicityPolicyHash,
     },
   ]);
+});
+
+test("camera denial and retry never accept the terms", async () => {
+  const page = await openDance("denied");
+  await vi.waitFor(() => expect(page.host.textContent).toContain("Camera is off"));
+  await press(page.host, "Try again");
+  await vi.waitFor(() => expect(page.opened()).toBe(2));
+  expect.soft(page.requests()).toHaveLength(0);
+  expect(page.prepared).not.toHaveBeenCalled();
+});
+
+test("closing the camera without a take leaves no acceptance", async () => {
+  const page = await openDance();
+  await page.camera();
+  await press(page.host, "Close video capture");
+  await vi.waitFor(() => expect(page.host.querySelector("[data-dance-recorder]")).toBeNull());
+  expect.soft(page.requests()).toHaveLength(0);
+  expect(page.prepared).not.toHaveBeenCalled();
+});
+
+test("leaving during camera setup stops a late stream without acceptance", async () => {
+  let opened!: (stream: MediaStream) => void;
+  const pending = new Promise<MediaStream>(resolve => { opened = resolve; });
+  const page = await openDance("fresh", () => pending);
+  await vi.waitFor(() => expect(page.opened()).toBe(1));
+  disposers.splice(0).forEach(dispose => dispose());
+  const stop = vi.fn();
+  // SAFETY: only the stop callback is exercised.
+  opened({ getTracks: () => [{ stop }] } as unknown as MediaStream);
+  await vi.waitFor(() => expect(stop).toHaveBeenCalled());
+  expect.soft(page.requests()).toHaveLength(0);
+  expect(page.prepared).not.toHaveBeenCalled();
+});
+
+test("a stale Record tap after a session change authorizes nothing", async () => {
+  const page = await openDance();
+  await page.camera();
+  page.changeSession();
+  await press(page.host, "Record");
+  await vi.waitFor(() => expect(page.host.querySelector('video[aria-label="Camera preview"]')).toBeNull());
+  expect(page.takes()).toBe(0);
+  expect.soft(page.requests()).toHaveLength(0);
+  expect(page.prepared).not.toHaveBeenCalled();
+});
+
+test("a saved take reopens for upload with its original receipt and no new agreement", async () => {
+  const page = await openDance("saved");
+  await vi.waitFor(() => expect(page.host.textContent).toContain("Resume upload"));
+  expect(page.opened()).toBe(0);
+  expect(page.prepared).not.toHaveBeenCalled();
+  expect(page.requests()).toHaveLength(1);
+  const saved = page.recordings.records.get(page.capture.captureId)!;
+  expect(JSON.parse(saved.metadataJson).consentReceiptId).toBe(JSON.parse(page.requests()[0]!).commandId);
+});
+
+test("an uncertain capture waits for explicit retry and replays the same bytes", async () => {
+  const page = await openDance("uncertain");
+  await vi.waitFor(() => expect(page.host.textContent).toContain("Connection lost"));
+  const [original] = page.requests();
+  expect(original).toBeTruthy();
+  expect(page.requests()).toHaveLength(1);
+  expect(page.opened()).toBe(0);
+  await press(page.host, "Try again");
+  await page.camera();
+  expect(page.requests()).toEqual([original, original]);
+  expect(page.prepared).not.toHaveBeenCalled();
 });
 
 // The right to post comes with the full answer, after the page has opened. Ways
