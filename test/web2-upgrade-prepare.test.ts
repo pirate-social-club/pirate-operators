@@ -85,8 +85,10 @@ import {
 import { startHostedAnvil } from "./fixtures/hosted-anvil.ts";
 import { availablePorts } from "./fixtures/linux-web2-installation.ts";
 import { pairBrowser } from "./fixtures/wizard-pairing.ts";
+import { firstPublish, installEnsPage } from "./fixtures/web2-upgrade-ens.ts";
 import { shipRelease } from "./fixtures/web2-synthetic-shipment.ts";
 import {
+  QUALIFIED_MIRROR_CID,
   FIRST_RELEASE_SCHEMA,
   GEN1_SOURCE_HEAD,
   GEN2_SOURCE_HEAD,
@@ -475,6 +477,7 @@ interface SyntheticFixtureOptions {
   restartDeadlineAt?: number;
   appendMigration?: boolean | "live";
   includeSpeechInBackend?: boolean;
+  retainedEns?: boolean;
   ensMirrorAdmissionFile?: unknown;
   gzipArchive?: boolean;
   candidateLegacy17Key?: boolean;
@@ -760,6 +763,10 @@ async function createSyntheticFixture(
       checkPeerSha256: "a".repeat(64), identityManifestSha256: "b".repeat(64),
     };
   }
+  const ensMirrorAdmissionFile = opts.retainedEns
+    ? await installEnsPage(root, priorPolicyBody, hostIssuer.trust, hostIssuer.privateKey,
+        COMMUNITY_ID, GEN1_SOURCE_HEAD, QUALIFIED_MIRROR_CID)
+    : opts.ensMirrorAdmissionFile;
   const signedPriorPolicy = signRecord(
     priorPolicyBody,
     hostIssuer.trust,
@@ -1130,8 +1137,7 @@ async function createSyntheticFixture(
     wizardDirectory: wizardDir,
     media: { keyRef: "media-key-1", keyGeneration: 1 },
     ...(includeSpeech ? { speech: { keyRef: "speech-key-1", keyGeneration: 1 } } : {}),
-    ...(Object.hasOwn(opts, "ensMirrorAdmissionFile")
-      ? { ensMirrorAdmissionFile: opts.ensMirrorAdmissionFile } : {}),
+    ...(opts.retainedEns || Object.hasOwn(opts, "ensMirrorAdmissionFile") ? { ensMirrorAdmissionFile } : {}),
     dns: { serverIpv4: "1.1.1.1" },
     canonicalIngress: { port: opts.publicPorts ? 443 : 19443, caFile: upstreamCaFile },
     wizard: {
@@ -2689,6 +2695,57 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
       /web2_prepare_build_inputs_digest_mismatch/,
     );
     await writePrivateFile(fx.pairedBuild.buildInputsFile, origInputs);
+  });
+
+  // A site update may advance generation while preserving the signed page.
+  for (const applied of [false, true, "conflict"] as const) it(`retained ENS first Publish before preparation (${applied === "conflict" ? applied : applied ? "A visible" : "not applied"})`, async t => {
+    const fx = await createSyntheticFixture({ retainedEns: true, listener: { prior: true, candidate: "listed" } });
+    t.after(() => fx.cleanup());
+    const prepare = () => prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME });
+    const page = await firstPublish(join(fx.serviceDir, "service-secrets/backend.json"), COMMUNITY_ID, QUALIFIED_MIRROR_CID, applied);
+    const prepared = await prepare();
+    assert.equal(prepared.targetGeneration, 2);
+    const request = await readPrivateJSON<Web2UpgradeSigningRequest>(prepared.outputPaths.signingRequestFile);
+    const successor = signRecord(request.successorPolicyBody, fx.hostIssuer.trust, fx.hostIssuer.privateKey);
+    await page.checkHeld();
+    if (applied === "conflict") {
+      assert.equal(await page.publish(successor), "unavailable");
+      assert.equal(page.writes(), 0);
+      assert.equal(await page.journal(), page.saved);
+    } else {
+      assert.equal(await page.publish(successor), "published");
+      assert.equal(page.writes(), 2);
+    }
+  });
+
+  it("retained ENS first Publish after preparation needs unchanged custody and a readable journal", async t => {
+    const fx = await createSyntheticFixture({ retainedEns: true, listener: { prior: true, candidate: "listed" } });
+    t.after(() => fx.cleanup());
+    const prepare = () => prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME });
+    const fresh = await prepare();
+    await assert.rejects(lstat(join(fx.root, "wizard-data/ens-mirror")), { code: "ENOENT" });
+    const request = await readPrivateJSON<Web2UpgradeSigningRequest>(fresh.outputPaths.signingRequestFile);
+    assert.equal(request.successorPolicyBody.ensMirrorAdmissionSha256, fx.priorPolicyBody.ensMirrorAdmissionSha256);
+    const page = await firstPublish(join(fx.serviceDir, "service-secrets/backend.json"), COMMUNITY_ID, QUALIFIED_MIRROR_CID, true);
+    const body = request.successorPolicyBody;
+    const changed = signRecord({ ...body, publisherCustody: { ...body.publisherCustody!, generation: body.publisherCustody!.generation + 1 } },
+      fx.hostIssuer.trust, fx.hostIssuer.privateKey);
+    await assert.rejects(page.publish(changed), /ens_mirror_verify_published_admission/);
+    await writePrivateFile(fx.configFile, JSON.stringify({ ...fx.config, outputs: { outputDirectory: join(fx.root, "second") } }));
+    const broken = JSON.parse(page.saved);
+    broken.pendingWrite.first.pin = "bad";
+    await writeFile(page.path, JSON.stringify(broken));
+    await assert.rejects(prepare(), /web2_upgrade_ens_journal_invalid/);
+    await rename(page.path, page.path + ".broken");
+    await symlink(page.path + ".missing", page.path);
+    await assert.rejects(prepare(), /web2_upgrade_ens_journal_invalid/);
+    await rename(page.path + ".broken", page.path);
+    await writeFile(page.path, page.saved);
+    await page.resolve();
+    await page.loseRenewal();
+    const renewal = await page.journal();
+    assert.equal((await prepare()).targetGeneration, 2);
+    assert.equal(await page.journal(), renewal);
   });
 
   it("upgrades a site to its first release with the ENS page and counts every page file", async (t) => {
