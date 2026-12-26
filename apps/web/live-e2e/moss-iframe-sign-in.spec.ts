@@ -1066,3 +1066,94 @@ test("a stalled MOSS handshake shows Safari/Chrome advice with Copy link after 8
     await srv.close();
   }
 });
+
+test("after handshake succeeds, a hidden MOSS connect shows opening-slow after 8 s, Cancel frees Sign in and wallet locks, and a delayed wallet showing at 9 s clears the sheet and signs in", async ({
+  page,
+}) => {
+  test.setTimeout(60_000);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const state: FixtureState = {
+    signedIn: false,
+    challengeIds: [],
+    verifiedChallengeIds: [],
+    publicResultsOnCalls: 0,
+  };
+  const srv = await startLiveFixture(state);
+  const penpalSrc = await readFile(PENPAL_PATH, "utf8");
+  await page.route("https://account.megaeth.com/**", async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname === "/penpal.mjs") {
+      return route.fulfill({
+        contentType: "application/javascript",
+        body: penpalSrc,
+      });
+    }
+    // First connect hangs without calling app.show(); second connect delays 9 s
+    // so opening-slow appears and then clears as soon as real app.show() runs.
+    return route.fulfill({
+      contentType: "text/html",
+      body: interactiveMossIframeHtml().replace(
+        "if (remembered && (!request?.address || request.address.toLowerCase() === remembered.toLowerCase()))",
+        `window.__pirateConnectCount = (window.__pirateConnectCount || 0) + 1;
+            if (window.__pirateConnectCount === 1) return await new Promise(() => {});
+            if (window.__pirateConnectCount === 2) await new Promise((r) => setTimeout(r, 9000));
+            if (remembered && (!request?.address || request.address.toLowerCase() === remembered.toLowerCase()))`,
+      ),
+    });
+  });
+
+  try {
+    await page.goto(`${srv.origin}/#/community`, { waitUntil: "domcontentloaded" });
+    const signInButton = page
+      .getByRole("button", { name: "Sign in", exact: true })
+      .first();
+    await expect(signInButton).toBeVisible();
+    await signInButton.click();
+
+    // Handshake finishes and sheet closes while connect runs with the iframe hidden.
+    await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+    await expect.poll(() =>
+      page.evaluate(() => {
+        const el = document.querySelector<HTMLIFrameElement>(
+          'iframe[src^="https://account.megaeth.com"]',
+        );
+        return el ? el.style.display : null;
+      }),
+    ).toBe("none");
+
+    const slow = page.locator('[data-sign-in-state="opening-slow"]');
+    await expect(slow).toBeVisible({ timeout: 12_000 });
+    await expect(slow).toContainText("Safari or Chrome");
+    await expect(page.getByRole("button", { name: "Copy link", exact: true })).toBeVisible();
+
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+    await expect(signInButton).toBeEnabled();
+
+    // No shared wallet lock stayed held after Cancel.
+    const lockFree = await page.evaluate(() =>
+      navigator.locks.request(
+        "pirate.wallet-account/1",
+        { mode: "exclusive", ifAvailable: true },
+        (lock) => Boolean(lock),
+      ),
+    );
+    expect(lockFree).toBe(true);
+
+    // Second Sign in: stays hidden past 8 s so opening-slow appears, then real
+    // app.show() at 9 s clears opening-slow immediately so the wallet prompt works.
+    await signInButton.click();
+    await expect(slow).toBeVisible({ timeout: 12_000 });
+    await expect(page.locator("[data-sign-in-state]")).toHaveCount(0, {
+      timeout: 5_000,
+    });
+    await clickMossButton(page, "#moss-connect");
+    await clickMossButton(page, "#moss-sign");
+    await expect(
+      page.getByRole("status").filter({ hasText: "Signed in" }),
+    ).toBeVisible({ timeout: 10_000 });
+    expect(state.verifiedChallengeIds).toEqual(["challenge-1"]);
+  } finally {
+    await srv.close();
+  }
+});

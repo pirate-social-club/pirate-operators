@@ -40,6 +40,7 @@ import {
   createSignInAttemptGuard,
   SignInCancelledByUser,
 } from "./sign-in-attempt.ts";
+import { watchHiddenMossFrame } from "./moss-frame-watch.ts";
 import type { ComposerUnavailableState } from "../media/community-host.tsx";
 import {
   DeferredFeatureBoundary,
@@ -1688,8 +1689,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       throw new WalletOpenError(failure);
     }
   }
-  /** Keeps a cancellable waiting sheet while reaching the wallet, adding
-   * browser advice after 8 s without cutting a slow sign-in. */
+  /** Keeps a cancellable waiting sheet while reaching the wallet and reading
+   * its status, adding browser advice after 8 s without cutting a slow sign-in. */
   async function reachWallet(attempt: number) {
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     setSignInSheet("opening");
@@ -1699,9 +1700,42 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       }
     }, WALLET_OPEN_SLOW_MS);
     try {
-      return await walletStep(attempt, moss());
+      const mega = await walletStep(attempt, moss());
+      const status = await walletStep(
+        attempt,
+        Promise.resolve().then(() => mega.status()),
+      );
+      return { mega, status };
     } finally {
       clearTimeout(slowTimer);
+    }
+  }
+  /** Runs an interactive wallet prompt (disconnect, connect, signMessage) with
+   * our sheet hidden so MOSS owns pointer events once visible, surfacing
+   * "opening-slow" only if the MOSS iframe stays hidden for 8 s in a row. */
+  async function walletPrompt<T>(attempt: number, task: () => Promise<T>): Promise<T> {
+    if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
+    setSignInSheet(null);
+    const stopWatch = watchHiddenMossFrame({
+      delayMs: WALLET_OPEN_SLOW_MS,
+      onHiddenTooLong: () => {
+        if (signInGuard.isActive(attempt) && signInSheet() === null) {
+          setSignInSheet("opening-slow");
+        }
+      },
+      onVisible: () => {
+        if (signInGuard.isActive(attempt) && signInSheet() === "opening-slow") {
+          setSignInSheet(null);
+        }
+      },
+    });
+    try {
+      return await walletStep(attempt, Promise.resolve().then(task));
+    } finally {
+      stopWatch();
+      if (signInGuard.isActive(attempt) && signInSheet() === "opening-slow") {
+        setSignInSheet(null);
+      }
     }
   }
   /**
@@ -1710,8 +1744,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
    * here last, or someone signed out, name it first and offer another.
    * Otherwise, and for anyone new here, nothing is asked.
    */
-  async function accountForSignIn(mega: Awaited<ReturnType<typeof moss>>, attempt: number) {
-    const known = await walletStep(attempt, Promise.resolve().then(() => mega.status()));
+  async function accountForSignIn(
+    mega: Awaited<ReturnType<typeof moss>>,
+    known: Awaited<ReturnType<Awaited<ReturnType<typeof moss>>["status"]>>,
+    attempt: number,
+  ) {
     if (known.status !== "connected" || !known.address) return undefined;
     if (!asksWhichAccount(known.address)) return known.address;
     setKnownAccount(known.address);
@@ -1722,9 +1759,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     );
     setSignInSheet(null);
     if (keep) return known.address;
-    const ended = await walletStep(
-      attempt,
-      holdWallet("shared", () => mega.disconnect()),
+    const ended = await holdWallet("shared", () =>
+      walletPrompt(attempt, () => mega.disconnect()),
     );
     if (ended.status !== "disconnected") throw new SignInCancelledByUser();
     return undefined;
@@ -1818,9 +1854,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     onVerified?: (address: string) => void,
   ) {
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
-    setSignInSheet(null);
-    const account = await walletStep(
-      attempt,
+    const account = await walletPrompt(attempt, () =>
       known ? mega.connect({ address: known }) : mega.connect(),
     );
     if (account?.status === "cancelled") throw new SignInCancelledByUser();
@@ -1838,9 +1872,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       onWait,
     );
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
-    setSignInSheet(null);
-    const signed = await walletStep(
-      attempt,
+    const signed = await walletPrompt(attempt, () =>
       mega.signMessage(challenge.message),
     );
     if (signed.status === "cancelled") throw new SignInCancelledByUser();
@@ -1959,8 +1991,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
   }
   async function settleSignIn(attempt: number) {
-    const mega = await reachWallet(attempt);
-    const known = await accountForSignIn(mega, attempt);
+    const { mega, status } = await reachWallet(attempt);
+    const known = await accountForSignIn(mega, status, attempt);
     const firstAttempt = await holdWallet("shared", () => signInOnce(mega, attempt, known));
     // Results are always public. A session still reads "off" when an old
     // withdrawal is on record, or when a slow check meant this sign-in was not
