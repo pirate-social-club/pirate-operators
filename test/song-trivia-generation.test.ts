@@ -83,6 +83,25 @@ test("one batch produces independently verified, playable questions with no priv
   assert.equal(previewTrivia({ songId: 7, notes: [next], existing: [...existing, ...existing, existing[0]] }).maxQuestions, 0);
 });
 
+test("a writer overshoot keeps valid siblings and cannot increase the quoted solver count", async () => {
+  let calls = 0;
+  const result = await generateTrivia(source, async request => {
+    ++calls;
+    assert.equal(request.response_format.json_schema.schema.additionalProperties, false);
+    if (request.stage === "write") {
+      const wire = request.response_format.json_schema.schema as { properties: { questions: { items: { additionalProperties: boolean } } } };
+      assert.equal(wire.properties.questions.items.additionalProperties, false);
+      return { questions: [first, second, first] };
+    }
+    const { choices, note } = JSON.parse(request.messages[1].content);
+    const a = note === ticket.text;
+    return { answer: "ABCD"[choices.indexOf(a ? first.choices[0] : second.choices[1])], reason: "ok",
+      evidence: a ? first.evidence : second.evidence, explanation: a ? explanation : "The radio is a backup for the phones." };
+  });
+  assert.equal(result.accepted.length, 2);
+  assert.equal(calls, 3);
+});
+
 test("line breaks in evidence and short, closely matched choices preserve a usable question", async () => {
   const text = "  " + ticket.text.replace("it makes", "it\r\n\tmakes") + "  ";
   const choices = ["To imagine returning home", "To seek a cash refund", "To recall a first trip", "To prove a past trip"];
@@ -140,7 +159,7 @@ test("reject ambiguous, unsupported, leaked or disagreeing answers without retry
 });
 
 test("a lone community result never starts an initial quiz, an empty or broken writer stops, and errors propagate once", async () => {
-  for (const reply of [{ questions: [] }, { questions: [second] }, { questions: [first, second, first] }, null]) {
+  for (const reply of [{ questions: [] }, { questions: [second] }, { questions: Array(13).fill(first) }, null]) {
     const result = await generateTrivia(source, async request => {
       assert.equal(request.stage, "write");
       return reply;

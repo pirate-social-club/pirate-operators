@@ -170,7 +170,7 @@ export async function generateTrivia(batch: TriviaBatch, complete: Completion): 
     notes: pool.map(({ note }) => ({ id: note.annotationId, text: note.text })),
   };
   const response = await complete(completionRequest("write", payload, maxQuestions));
-  const envelope = z.strictObject({ questions: z.array(z.unknown()).max(pool.length) }).safeParse(response);
+  const envelope = z.strictObject({ questions: z.array(z.unknown()).max(12) }).safeParse(response);
   if (!envelope.success) return { accepted, rejected };
 
   const candidates: { q: Draft; note: Annotation; source: Revision }[] = [];
