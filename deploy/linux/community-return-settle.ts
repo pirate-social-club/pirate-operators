@@ -54,6 +54,12 @@ export function settleCommunity(file: string, now = Date.now(), live?: PaidLiveN
           AND (o.tx IS NOT NULL OR o.expires_ms>:now) AND NOT EXISTS(SELECT 1 FROM live_broadcasts b
             WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id AND b.admission_state IN ('live','ended'))`)
         .run({ key: LOST_LIVE, copy: live.copySha256, now, owner: live.paidOwner, host: live.hostWallet, closed: JSON.stringify(live.closed ?? []) });
+      // A later copy can prove closure even when the order no longer qualifies
+      // for a new notice. Keep the first return's details and never reopen it.
+      if (live?.closed?.length && has(db, "live_paid_orders")) db.prepare(`UPDATE karaoke_state
+        SET value=json_set(value,'$.closed',json('true'))
+        WHERE key IN (SELECT :key||value FROM json_each(:closed)) AND NOT COALESCE(json_extract(value,'$.closed'),0)`)
+        .run({ key: LOST_LIVE, closed: JSON.stringify(live.closed) });
       broadcasts = (db.prepare(`UPDATE live_broadcasts SET admission_state='ended',revision=revision+1,updated_at_ms=:now,
         broadcast_json=json_set(json_remove(broadcast_json,'$.replayPending'),'$.state','ended',
           '$.endedAtMs',COALESCE(json_extract(broadcast_json,'$.endedAtMs'),:now),'$.updatedAtMs',:now,'$.replayLostAtMs',:now)
