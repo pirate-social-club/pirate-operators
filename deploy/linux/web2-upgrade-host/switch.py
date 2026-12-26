@@ -1,6 +1,8 @@
 """The part of an upgrade with downtime."""
 from base import Stop, require, say
 
+PRIOR = ("priorActive", "priorAgentActive", "priorEnabled", "priorContainerRunning", "priorDown")
+
 
 class Switch:
     """The part with downtime. Every effect is a call on `h`, so the offline
@@ -18,7 +20,7 @@ class Switch:
         """`begins` is called when nothing may stop this any more."""
         self.h, self.p, self.begins = h, plan, begins
         self.web, self.agent = plan["web"], plan["agent"]
-        self.down, self.armed = False, False
+        self.down, self.armed, self.prior = False, False, None
 
     def run(self):
         """Exit 1 promises that the old site still runs. Once this or an earlier
@@ -32,7 +34,10 @@ class Switch:
         if failure.reason in ("upgrade_superseded", "upgrade_generation_outdated"):
             raise failure
         stage = self.h.stage()
-        if failure.status == 1 and (self.down or self.h.done.get("stopped") or stage not in ("ready", "rolled_back")):
+        if failure.status == 1 and (
+            self.down or self.h.done.get("stopped") or stage not in ("ready", "rolled_back")
+            or not self.units_as_before()
+        ):
             failure.status = 5
         if failure.status == 1 and (self.armed or stage != "ready" or self.h.done.get("stopped") or getattr(self.h, "continuing", False)):
             self.h.disarm()  # Only our own boot unit, never a prior forward release's.
@@ -48,6 +53,7 @@ class Switch:
         self.h.check_docker()  # Neither release can start with another client.
         if stage != "ready" or self.h.done.get("stopped"):
             self.begins()  # An earlier run has stopped the site.
+            self.armed = True
         if stage == "ready":
             self.check_approval()
             self.begins()
@@ -98,10 +104,7 @@ class Switch:
             self.h.check_live()  # Last, because a live can begin at any moment.
         except Stop:
             if self.h.done.get("stopped"):
-                self.settle("old", allow_down=not self.h.done.get("priorActive", True))  # An earlier run was cut while it stopped the site.
-                for key in ("priorActive", "priorContainerRunning", "priorDown"):
-                    self.h.done.pop(key, None)
-                self.h.save("stopped", False)
+                self.reopen()  # An earlier run was cut while it stopped the site.
             raise
 
     def mark(self, stage):
@@ -113,10 +116,16 @@ class Switch:
             require(self.h.read_unit(unit) == self.p["old"][unit], "installed_unit_changed", unit=unit)
         if not self.h.done.get("stopped"):
             active = self.h.active(self.web)
+            agent_active = self.h.active(self.agent)
+            enabled = {unit: self.h.enabled(unit) for unit in (self.agent, self.web)}
             container_running = self.h.drawing_container_running()
             down = not active or not self.h.site_up()
             if not active or down or "priorActive" in self.h.done:
                 self.h.save("priorActive", active)
+            if not agent_active or "priorAgentActive" in self.h.done:
+                self.h.save("priorAgentActive", agent_active)
+            if not all(enabled.values()) or "priorEnabled" in self.h.done:
+                self.h.save("priorEnabled", enabled)
             if not container_running or not active or down or "priorContainerRunning" in self.h.done:
                 self.h.save("priorContainerRunning", container_running)
             if down or self.h.done.get("priorDown"):
@@ -125,12 +134,15 @@ class Switch:
         self.down = True
         if self.h.done.get("priorContainerRunning") is False and self.h.drawing_container_running():
             self.h.save("priorContainerRunning", True)
+        if self.h.done.get("priorAgentActive") is False and self.h.active(self.agent):
+            self.h.save("priorAgentActive", True)
         if self.h.active(self.web):
             if self.h.done.get("priorActive") is False:
                 self.h.save("priorActive", True)
                 if self.h.done.get("priorDown") and self.h.site_up():
                     self.h.save("priorDown", False)
             self.h.terminate(self.web)
+        self.prior = self.expected_units()
         left = self.h.leftovers()
         if left:
             # The old service reclaims its own stale lock. The upgrade does not.
@@ -143,14 +155,44 @@ class Switch:
             raise
         self.disable()
 
+    def was_active(self, unit):
+        return bool(self.h.done.get("priorActive" if unit == self.web else "priorAgentActive", True))
+
+    def was_enabled(self, unit):
+        saved = self.h.done.get("priorEnabled")
+        return True if not isinstance(saved, dict) else bool(saved.get(unit, True))
+
+    def expected_units(self):
+        return {unit: (self.was_enabled(unit), self.was_active(unit)) for unit in (self.agent, self.web)}
+
+    def units_as_before(self):
+        if self.prior is None:
+            return True
+        try:
+            return all(
+                bool(self.h.enabled(unit)) == enabled and bool(self.h.active(unit)) == active
+                for unit, (enabled, active) in self.prior.items()
+            )
+        except (Stop, OSError, ValueError, KeyError):
+            return False
+
     def reopen(self, **facts):
         """The old site again. Nothing of it has changed."""
-        if self.h.done.get("priorActive", True):
-            self.h.systemctl("reset-failed", self.web)
-            self.h.systemctl("start", self.web)
-            require(self.h.active(self.web), "unit_not_running", 5, unit=self.web, **facts)
+        self.prior = self.expected_units()
+        enabled = [unit for unit, (want_enabled, _) in self.prior.items() if want_enabled]
+        for unit in enabled:
+            self.h.systemctl("enable", unit)
+        if enabled:
+            self.h.sync_enablement()
+        for unit in enabled:
+            require(self.h.enabled(unit), "unit_not_enabled", 5, unit=unit, **facts)
+        for unit, (_, want_active) in self.prior.items():
+            if want_active and not self.h.active(unit):
+                self.h.systemctl("reset-failed", unit)
+                self.h.systemctl("start", unit)
+                require(self.h.active(unit), "unit_not_running", 5, unit=unit, **facts)
         self.down = False
-        for key in ("priorActive", "priorContainerRunning", "priorDown"):
+        for key in PRIOR:
             self.h.done.pop(key, None)
         self.h.save("stopped", False)
 

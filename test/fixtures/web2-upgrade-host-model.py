@@ -1060,6 +1060,8 @@ class Upgrade(unittest.TestCase):
         self.assertIn("Repeat the command when it has ended", whole.said)
         self.assertTrue(whole.owner_approved())
         self.ends(whole, 1)
+        whole.restart()
+        self.ends(whole, 1)
         whole.late = whole.live = None
         self.assertEqual(command(whole), 0)  # The approval still holds.
         self.ends(whole, 2)
@@ -1076,6 +1078,158 @@ class Upgrade(unittest.TestCase):
                     s.cut = None
                     nobody(s)
                     self.ends(s, 1)
+
+    def test_a_cut_after_disable_followed_by_a_refusal_keeps_both_units_as_before(self):
+        whole = Server()
+        self.assertEqual(command(whole), 0)
+        first_disable = whole.trace.index("disable " + WEB) + 1
+        second_disable = whole.trace.index("disable " + AGENT) + 1
+
+        def refuse_live_in_hold(server):
+            looks = [0]
+            def check_live():
+                looks[0] += 1
+                if looks[0] >= 2:
+                    server.live = "web2_live_capture_active"
+                return Server.check_live(server)
+            server.check_live = check_live
+            return looks
+
+        # 1. Cut after first and second disable, with or without a reboot before the
+        #    repeat, then refused by a running Live in hold(), then server restart.
+        for label, cut_at, disabled_on in (("first_disable", first_disable, {AGENT}),
+                                           ("second_disable", second_disable, set())):
+            for reboot_first in (False, True):
+                with self.subTest(cut=label, reboot_first=reboot_first):
+                    s = Server(cut=cut_at, after=True)
+                    with self.assertRaises(Cut):
+                        command(s)
+                    self.assertEqual((s.stage(), s.done.get("stopped"), s.armed, s.on), ("ready", True, True, disabled_on))
+                    s.cut = None
+                    if reboot_first:
+                        s.restart()
+                        self.assertNotIn(WEB, s.running)
+                        if cut_at == second_disable:
+                            self.assertEqual(s.running, {})
+                    looks = refuse_live_in_hold(s)
+                    flags = ("--continue",) if reboot_first else ()
+                    self.assertEqual(command(s, *flags), 1)
+                    self.assertEqual(looks[0], 2)
+                    self.assertIn("live_work_unfinished", s.said)
+                    self.assertFalse(s.done.get("stopped"))
+                    self.assertTrue(s.owner_approved())
+                    self.ends(s, 1)
+                    s.restart()
+                    self.ends(s, 1)
+                    s.live = None
+                    del s.check_live
+                    self.assertEqual(command(s), 0)
+                    self.ends(s, 2)
+
+        # 2. Operator repeat (without --continue) after second disable cut when
+        #    check_approval() itself refuses still restores both units and disarms.
+        s_chk = Server(cut=second_disable, after=True)
+        with self.assertRaises(Cut):
+            command(s_chk)
+        s_chk.cut = None
+        s_chk.live = "web2_live_capture_active"
+        self.assertEqual(command(s_chk), 1)
+        self.assertFalse(s_chk.done.get("stopped"))
+        self.ends(s_chk, 1)
+        s_chk.restart()
+        self.ends(s_chk, 1)
+
+        # 3. As long as either unit fails to return as before, the run exits 5 and
+        #    keeps its own boot unit armed.
+        for fail_kind in ("enable_error", "agent_stays_disabled", "web_stays_disabled", "agent_wont_start", "dropped_after_reopen"):
+            with self.subTest(reopen_failure=fail_kind):
+                s = Server(cut=second_disable, after=True)
+                with self.assertRaises(Cut):
+                    command(s)
+                s.cut = None
+                if fail_kind == "agent_wont_start":
+                    s.restart()
+                    s.broken.add("agent-1")
+                refuse_live_in_hold(s)
+                real_systemctl = s.systemctl
+                real_save = s.save
+                if fail_kind == "enable_error":
+                    def broken_enable(action, unit=None):
+                        if action == "enable" and unit == WEB:
+                            raise base.Stop("command_failed", command="systemctl")
+                        return real_systemctl(action, unit)
+                    s.systemctl = broken_enable
+                elif fail_kind in ("agent_stays_disabled", "web_stays_disabled"):
+                    stuck = AGENT if fail_kind == "agent_stays_disabled" else WEB
+                    def noop_enable(action, unit=None):
+                        if action == "enable" and unit == stuck:
+                            return
+                        return real_systemctl(action, unit)
+                    s.systemctl = noop_enable
+                elif fail_kind == "dropped_after_reopen":
+                    def drop_after_clear(name, value):
+                        real_save(name, value)
+                        if name == "stopped" and value is False:
+                            s.on.discard(WEB)
+                    s.save = drop_after_clear
+                self.assertEqual(command(s), 5)
+                self.assertTrue(s.armed)
+                if fail_kind != "dropped_after_reopen":
+                    self.assertTrue(s.done.get("stopped"))
+                if fail_kind in ("agent_stays_disabled", "web_stays_disabled"):
+                    self.assertIn("unit_not_enabled", s.said)
+                # Once unblocked, a repeat finishes cleanly.
+                for attr in ("systemctl", "save", "check_live"):
+                    if attr in s.__dict__:
+                        delattr(s, attr)
+                s.broken.clear()
+                s.live = None
+                self.assertEqual(command(s, "--continue"), 0)
+                self.ends(s, 2)
+
+        # 4. A unit that had been off (inactive and/or disabled) before stays off.
+        class DownOwner(Owner):
+            def all(self, ask=False, speech_units=None): pass
+
+        def run_down(server, *flags):
+            out = io.StringIO()
+            with (mock.patch.object(host, "Host", lambda *_: server), mock.patch.object(owner, "Approved", DownOwner),
+                  mock.patch.object(cli.signal, "signal"), mock.patch.object(clean, "clean", lambda *_: True),
+                  mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
+                code = cli.upgrade(Path("/srv/release"), "0" * 64, set(flags), "site")
+            server.said = out.getvalue()
+            return code
+
+        for label, prior_running, prior_on in (
+            ("web_inactive_enabled", {AGENT: "agent-1"}, {AGENT, WEB}),
+            ("web_inactive_disabled", {AGENT: "agent-1"}, {AGENT}),
+            ("agent_inactive_disabled", {WEB: "web-1"}, {WEB}),
+        ):
+            with self.subTest(prior_off=label):
+                probe = Server()
+                probe.running = dict(prior_running)
+                probe.on = set(prior_on)
+                if WEB not in prior_running:
+                    probe.lock = None
+                self.assertEqual(run_down(probe), 0)
+                cut_at = probe.trace.index("disable " + AGENT) + 1
+                s = Server(cut=cut_at, after=True)
+                s.running = dict(prior_running)
+                s.on = set(prior_on)
+                if WEB not in prior_running:
+                    s.lock = None
+                with self.assertRaises(Cut):
+                    run_down(s)
+                s.cut = None
+                s.restart()
+                self.assertEqual((s.running, s.on), ({}, set()))
+                looks = refuse_live_in_hold(s)
+                self.assertEqual(run_down(s, "--continue"), 1)
+                self.assertEqual(looks[0], 2)
+                self.assertEqual((s.armed, s.done.get("stopped"), s.on, s.running), (False, False, prior_on, prior_running))
+                if WEB not in prior_on:
+                    s.restart()
+                    self.assertEqual((s.on, s.running), (prior_on, prior_running))
 
     def test_an_old_service_that_keeps_its_lock_starts_again(self):
         s = Server()
