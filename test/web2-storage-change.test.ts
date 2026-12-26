@@ -969,6 +969,9 @@ test("Point 1: saving a new storage key during setup, on a running site, and on 
   await returnedGone.reopenStorageAndSetup();
   returnedGone.filebase.key(TOKEN_RET_2);
   await returnedGone.send("storage-save", { token: TOKEN_RET_2, requestId: "55".repeat(16), baseGeneration: null, oldStorageGone: true });
+  const setupCopy = new DatabaseSync(join(returnedGone.root, "wizard/web2-configuration-pins/configuration-pins.sqlite"), { readOnly: true });
+  try { assert.equal(setupCopy.prepare("SELECT max(through) AS gone FROM pin_buckets_gone").get()!.gone, 1); }
+  finally { setupCopy.close(); }
   assert.equal(returnedGone.filebase.has(TOKEN_RET_2, g1Cid), true);
   assert.equal(returnedGone.filebase.has(TOKEN_RET_2, g2Cid), true);
   returnedGone.filebase.key(TOKEN_RET_3);

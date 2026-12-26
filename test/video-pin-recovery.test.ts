@@ -462,6 +462,7 @@ test("backfill never substitutes the active name for a different retained genera
   assert.deepEqual(db.prepare("SELECT bucket FROM pin_bucket_names ORDER BY generation").all().map(row => row.bucket),
     ["other-files", "community-files"]);
   const ret = await comeBack(t, f, false);
+  assert.equal((await createWeb2StorageSetup({ storage: ret.vault }).read())?.recoveryBlocked, true);
   for (const gone of [false, true])
     assert.deepEqual(await save(ret.vault, f.provider.accepted, null, gone), { state: "unavailable", unreadable: true });
 });
@@ -515,6 +516,19 @@ test("a legacy return with an opaque original resumes posting and protects the n
   assert.equal((await save(ret.vault, otherKey, 2)).state, "other-bucket");
   assert.deepEqual(await (await ret.pins.video(await request(second, true), config, f.grant, async () => {})).json(), { removed: true });
   assert.equal(f.provider.removals, 1);
+});
+
+// A second reference can spare a provider delete, but cannot settle a
+// withdrawal from an unverified generation.
+test("a shared video on a legacy return still has an open removal", async (t) => {
+  const f = await setup(t, bytes, fixtureBucket("original"));
+  assert.equal((await f.run()).status, 200);
+  assert.equal((await f.run(second)).status, 200);
+  const ret = await comeBack(t, f, false, { edit(db) { db.exec("DROP TABLE pin_bucket_names"); } });
+  assert.equal((await save(ret.vault, f.provider.accepted, null)).state, "saved");
+  await assert.rejects(ret.run(true), /video_pin_outcome_unknown/);
+  assert.deepEqual((await createWeb2StorageSetup({ storage: ret.vault }).read())?.pendingRemovals, [intent.uri]);
+  assert.equal(f.provider.removals, 0);
 });
 
 test("one missing name cannot erase setup evidence or verify a video in another generation", async (t) => {
