@@ -28,6 +28,7 @@ export interface Web2MediaStorageView {
   /** True on a returned site before the first storage key has been saved. */
   returning?: true;
   recoveryBlocked?: true;
+  needsResave?: true;
   unverified?: true;
   pendingRemovals?: string[];
 }
@@ -57,6 +58,7 @@ export function createWeb2StorageSetup(input: {
     return {
       state: "saved",
       generation: status.generation,
+      ...(status.needsResave ? { needsResave: true } : {}),
       ...(status.unverified ? { unverified: true } : {}),
       ...(status.pendingRemovals ? { pendingRemovals: status.pendingRemovals } : {}),
       savedAt: status.savedAt,

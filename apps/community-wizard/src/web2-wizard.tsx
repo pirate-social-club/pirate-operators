@@ -334,6 +334,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
   };
   const storageReady = () =>
     media()?.state === "saved" &&
+    !media()?.needsResave &&
     media()?.observation?.outcome !== "declined" &&
     !media()?.configurationMissing;
   const speech = () => view()?.speechCredential;
@@ -1129,7 +1130,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     setStorageError(undefined);
     const entered = retrySave ? retrySave.token : token().trim();
     if (!entered) {
-      if (mustEnter) {
+      if (mustEnter || media()?.needsResave) {
         setStorageError("empty");
         return;
       }
@@ -1677,7 +1678,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     storageError() ??
     (media()?.observation?.outcome === "declined"
       ? "rejected"
-      : media()?.state === "saved" && media()?.observation?.outcome === "unavailable"
+      : media()?.state === "saved" && !media()?.needsResave && media()?.observation?.outcome === "unavailable"
         ? "saved-unchecked"
         : media()?.state === "saved" && media()?.configurationMissing
           ? "missing-config"

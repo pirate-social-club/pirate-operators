@@ -289,7 +289,10 @@ export async function repairWeb2ConfigurationPins(input: {
 
   // An "unavailable" observation means nobody knew whether Filebase was up;
   // probe once on startup even when configuration pins are already confirmed.
-  await input.vault.recheckIfUnavailable();
+  // Replace key stages these documents under the new number. A probe
+  // cannot make the overlapping generation safe for a startup repair.
+  if ((await input.vault.recheckIfUnavailable()).status?.needsResave)
+    return { checked: 0, repaired: 0 };
 
   const originalPlanState = await loadOriginalPlan(input);
   const rev1 = await buildRev1(input.wizardDirectory, originalPlanState);

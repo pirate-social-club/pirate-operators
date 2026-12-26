@@ -46,6 +46,8 @@ export interface CommunityMediaStorageInputs {
   now?: () => number;
 }
 export interface CommunityMediaGeneration {
+  /** The local key shares a number with copied pins. Save again before use. */
+  needsResave?: true;
   unverified?: true;
   pendingRemovals?: string[];
   generation: number;
@@ -285,8 +287,12 @@ export async function createCommunityMediaStorage(
   async function metadata(
     record: CipherRecord,
   ): Promise<CommunityMediaGeneration> {
-    const observation = await latestObservation(record.generation);
+    // A passing probe proves access, but cannot separate new writes from
+    // copied pins under the same number. Keep the number for Replace key.
+    const needsResave = record.generation <= lostThrough;
+    const observation = needsResave ? null : await latestObservation(record.generation);
     return {
+      ...(needsResave ? { needsResave: true } : {}),
       generation: record.generation,
       savedAt: record.savedAt,
       check: structuredClone(record.check),
@@ -299,7 +305,7 @@ export async function createCommunityMediaStorage(
               : { pinCount: observation.pinCount }),
           }
         : {
-            outcome: "ok",
+            outcome: needsResave ? "unavailable" : "ok",
             checkedAt: record.check.checkedAt,
             ...(record.check.pinCount === undefined
               ? {}
@@ -669,6 +675,7 @@ export async function createCommunityMediaStorage(
       await input.lease.assertHeld();
       const record = await active();
       if (!record) return { state: "missing" };
+      if (record.generation <= lostThrough) return { state: "unavailable" };
       const outcome = await probeGeneration(record.generation);
       // The observation is durable: after a restart the display still knows
       // the stored credential was declined or unverifiable, rather than
@@ -714,7 +721,7 @@ export async function createCommunityMediaStorage(
       const record = await active();
       if (!record) return { status: null };
       const current = await metadata(record);
-      if (current.observation.outcome !== "unavailable") {
+      if (current.needsResave || current.observation.outcome !== "unavailable") {
         return { status: current };
       }
       const generation = record.generation;
