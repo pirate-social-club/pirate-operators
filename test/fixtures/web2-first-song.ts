@@ -740,7 +740,7 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
         const directory = host.root + "/community-media-vault";
         await rename(directory, directory + "-lost" + (again?.last ?? ""));
         await mkdir(directory, { mode: 0o700 });
-        await writeFile(directory + "/returned-tokens.json", JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: again?.last ?? 0, roots: [again ? [...c.contents.keys()][0] : "bafyold"] }), { mode: 0o600 });
+        await writeFile(directory + "/returned-tokens.json", JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: again?.last ?? 0, bucket: "community-bucket", roots: [again ? [...c.contents.keys()][0] : "bafyold"] }), { mode: 0o600 });
         vault = await openVault();
         token = storageKey();
         tokens.add(token);

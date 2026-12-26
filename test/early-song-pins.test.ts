@@ -183,6 +183,9 @@ test("after a second return the files of a song from the first bucket are asked 
   await f.replaceStorage({ last: 2 });
   for (let n = 0; n < 4; n++) await communityScheduled(f.application.env).catch(() => {});
   assert.deepEqual(await pins(f, jobId), steps.map((step) => [step, "failed"]));
+  assert.equal((await f.application.db.prepare(
+    "SELECT count(*) AS n FROM external_operations WHERE job_id=? AND error_code='early_pin_removal_impossible'",
+  ).bind(jobId).first<number>("n")), 3);
   assert.deepEqual(f.pinJournal((journal) => ({ ...journal.prepare(
     `SELECT count(*) AS removed,count(i.operation_id) AS impossible FROM video_pin_removals r
      LEFT JOIN pin_removals_impossible i ON i.operation_id=r.operation_id WHERE r.completed=1`).get() })), { removed: 3, impossible: 3 });

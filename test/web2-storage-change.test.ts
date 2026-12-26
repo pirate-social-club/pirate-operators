@@ -898,7 +898,7 @@ test("Point 1: saving a new storage key during setup, on a running site, and on 
   await mkdir(join(returned.root, "wizard", "community-media-vault"), { mode: 0o700 });
   await writeFile(
     join(returned.root, "wizard", "community-media-vault", "returned-tokens.json"),
-    JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: 2, roots: [retRev1Cid, retRev2Cid, postCid] }),
+    JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: 2, bucket: "returned-b2", roots: [retRev1Cid, retRev2Cid, postCid] }),
     { mode: 0o600 },
   );
   await returned.reopenStorageAndSetup();
@@ -921,7 +921,7 @@ test("Point 1: saving a new storage key during setup, on a running site, and on 
   await mkdir(join(returnedGone.root, "wizard", "community-media-vault"), { mode: 0o700 });
   await writeFile(
     join(returnedGone.root, "wizard", "community-media-vault", "returned-tokens.json"),
-    JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: 0, roots: [g1Cid] }),
+    JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: 0, bucket: "community-a", roots: [g1Cid] }),
     { mode: 0o600 },
   );
   await returnedGone.reopenStorageAndSetup();
@@ -1666,7 +1666,7 @@ test("Review 1: replacement key becomes active only after both configuration fil
   await mkdir(join(ret.root, "wizard", "community-media-vault"), { mode: 0o700 });
   await writeFile(
     join(ret.root, "wizard", "community-media-vault", "returned-tokens.json"),
-    JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: 0, roots: [r1Cid] }),
+    JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: 0, bucket: "community-a", roots: [r1Cid] }),
     { mode: 0o600 },
   );
   await ret.reopenStorageAndSetup();
@@ -1770,10 +1770,16 @@ test("Review 3: returned bucket verification samples setup and media files acros
     const newestVideo2 = await preparePin(new TextEncoder().encode("newest-video-2"), "video/mp4");
     const newestManifest2 = await preparePin(new TextEncoder().encode('{"video":2}'), "application/json");
 
+    const name = mode === "after-gone" ? "bucket-live" : mode === "no-media" ? "bucket-configs" : "bucket-a";
+    const bindNames = (db: DatabaseSync) => {
+      db.exec("CREATE TABLE pin_bucket_names(generation INTEGER PRIMARY KEY, bucket TEXT)");
+      db.prepare("INSERT INTO pin_bucket_names VALUES(1,?),(2,?)").run(mode === "after-gone" ? "bucket-gone" : name, name);
+    };
     const setupDb = new DatabaseSync(join(dir, "opened/state/wizard/web2-configuration-pins/configuration-pins.sqlite"));
     setupDb.exec("CREATE TABLE setup_pins(operation_id TEXT, uri TEXT, generation INTEGER, state TEXT, created_at INTEGER)");
     setupDb.prepare("INSERT INTO setup_pins VALUES(?,?,?,?,?)").run("rev1", rev1.uri, 1, "confirmed", 10);
     setupDb.prepare("INSERT INTO setup_pins VALUES(?,?,?,?,?)").run("rev2", rev2.uri, 2, "confirmed", 20);
+    bindNames(setupDb);
     setupDb.close();
 
     if (mode !== "no-media") {
@@ -1797,6 +1803,7 @@ test("Review 3: returned bucket verification samples setup and media files acros
       if (mode === "after-gone") {
         pinDb.prepare("INSERT INTO pin_buckets_gone VALUES(?,?)").run(1, 15);
       }
+      bindNames(pinDb);
       pinDb.close();
     }
     await writeFile(
@@ -1887,10 +1894,10 @@ test("Review 3: returned bucket verification samples setup and media files acros
   assert.ok(roots.has(withMedia.rev2Cid), "setup files must be sampled alongside media");
   assert.ok(roots.has(withMedia.songCid), "oldest song must be sampled alongside newest videos");
   assert.ok(roots.has(withMedia.newestManifest2Cid), "newest media must still be sampled");
-  withMedia.filebase.key("bucket-A");
-  withMedia.filebase.seed("bucket-A", withMedia.rev1Cid, new TextEncoder().encode('{"rev":1}'));
-  withMedia.filebase.seed("bucket-A", withMedia.rev2Cid, new TextEncoder().encode('{"rev":2}'));
-  withMedia.filebase.seed("bucket-A", withMedia.songCid, new TextEncoder().encode("song-audio-bytes"));
+  withMedia.filebase.key(fbKey("rotated", "bucket-a"));
+  withMedia.filebase.seed(fbKey("rotated", "bucket-a"), withMedia.rev1Cid, new TextEncoder().encode('{"rev":1}'));
+  withMedia.filebase.seed(fbKey("rotated", "bucket-a"), withMedia.rev2Cid, new TextEncoder().encode('{"rev":2}'));
+  withMedia.filebase.seed(fbKey("rotated", "bucket-a"), withMedia.songCid, new TextEncoder().encode("song-audio-bytes"));
   // Newest two videos (vid1/man1/vid2/man2) were removed after the copy, so bucket-A no longer holds them.
   withMedia.filebase.key("bucket-empty");
 
@@ -1899,7 +1906,7 @@ test("Review 3: returned bucket verification samples setup and media files acros
     { state: "other-bucket" },
     "another bucket with none of the site's files must be refused",
   );
-  const okA = await withMedia.vault.checkAndSave({ requestId: "b2".repeat(16), token: "bucket-A", baseGeneration: null });
+  const okA = await withMedia.vault.checkAndSave({ requestId: "b2".repeat(16), token: fbKey("rotated", "bucket-a"), baseGeneration: null });
   assert.equal(okA.state, "saved", "the real bucket must pass even when the two newest videos were removed since the copy");
 
   // After a prior bucket (gen 1) was given up, neither gen 1 funded_pins nor gen 1 setup_pins enter roots.
@@ -1912,15 +1919,15 @@ test("Review 3: returned bucket verification samples setup and media files acros
   afterGone.filebase.key("bucket-gone");
   afterGone.filebase.seed("bucket-gone", afterGone.rev1Cid, new TextEncoder().encode('{"rev":1}'));
   afterGone.filebase.seed("bucket-gone", afterGone.songCid, new TextEncoder().encode("song-audio-bytes"));
-  afterGone.filebase.key("bucket-live");
-  afterGone.filebase.seed("bucket-live", afterGone.rev2Cid, new TextEncoder().encode('{"rev":2}'));
+  afterGone.filebase.key(fbKey("rotated", "bucket-live"));
+  afterGone.filebase.seed(fbKey("rotated", "bucket-live"), afterGone.rev2Cid, new TextEncoder().encode('{"rev":2}'));
   assert.deepEqual(
     await afterGone.vault.checkAndSave({ requestId: "b5".repeat(16), token: "bucket-gone", baseGeneration: null }),
     { state: "other-bucket" },
     "a given-up bucket must not match through old setup or media pins",
   );
   assert.equal(
-    (await afterGone.vault.checkAndSave({ requestId: "b6".repeat(16), token: "bucket-live", baseGeneration: null })).state,
+    (await afterGone.vault.checkAndSave({ requestId: "b6".repeat(16), token: fbKey("rotated", "bucket-live"), baseGeneration: null })).state,
     "saved",
   );
 
@@ -1928,13 +1935,13 @@ test("Review 3: returned bucket verification samples setup and media files acros
   const noMedia = await makeReturnVault("no-media");
   assert.deepEqual(new Set(noMedia.returnedTokens.roots), new Set([noMedia.rev1Cid, noMedia.rev2Cid]));
   noMedia.filebase.key("bucket-empty");
-  noMedia.filebase.key("bucket-configs");
-  noMedia.filebase.seed("bucket-configs", noMedia.rev1Cid, new TextEncoder().encode('{"rev":1}'));
+  noMedia.filebase.key(fbKey("rotated", "bucket-configs"));
+  noMedia.filebase.seed(fbKey("rotated", "bucket-configs"), noMedia.rev1Cid, new TextEncoder().encode('{"rev":1}'));
   assert.deepEqual(
     await noMedia.vault.checkAndSave({ requestId: "b3".repeat(16), token: "bucket-empty", baseGeneration: null }),
     { state: "other-bucket" },
   );
-  const okConfigs = await noMedia.vault.checkAndSave({ requestId: "b4".repeat(16), token: "bucket-configs", baseGeneration: null });
+  const okConfigs = await noMedia.vault.checkAndSave({ requestId: "b4".repeat(16), token: fbKey("rotated", "bucket-configs"), baseGeneration: null });
   assert.equal(okConfigs.state, "saved");
 });
 

@@ -4871,7 +4871,7 @@ test(
         const mediaTokens = join(wizardStateDir, "community-media-vault");
         await mkdir(mediaTokens, { recursive: true, mode: 0o700 });
         await writeFile(join(mediaTokens, "returned-tokens.json"), JSON.stringify({ schema: "pirate.community-media-returned-tokens/1",
-          last: 0, roots: configurations.slice(0, 1) }), { mode: 0o600 });
+          last: 0, bucket: "original-bucket", roots: configurations.slice(0, 1) }), { mode: 0o600 });
         const filebase = filebaseBuckets(ipfsDocs);
         const newStorage = await openCommunityMediaVault({ stateRoot: wizardStateDir, lease: newLease, channel: newClient,
           keyRef: "community-media", keyGeneration: 1, installationId, send: filebase.send });
