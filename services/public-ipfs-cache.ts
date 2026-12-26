@@ -44,7 +44,7 @@ const within = (now: number, from: number, until: number) =>
 export function hasSharedBucketDownload(bucket: R2Bucket, key: string): boolean {
   const slot = downloadsByBucket.get(bucket)?.get(key);
   return Boolean(
-    slot && !slot.done && within(Date.now(), slot.startedAtMs, slot.deadlineMs),
+    slot && !slot.done && (slot.finishing || within(Date.now(), slot.startedAtMs, slot.deadlineMs)),
   );
 }
 
@@ -146,7 +146,9 @@ export async function shareBucketDownload<T>(input: {
 
   for (;;) {
     const slot = slots.get(key) as DownloadSlot<T> | undefined;
-    if (!slot || slot.done || !within(now, slot.startedAtMs, slot.deadlineMs)) {
+    if (!slot || slot.done) break;
+    if (!within(now, slot.startedAtMs, slot.deadlineMs)) {
+      if (slot.finishing) throw new CommunityError("public_ipfs_unavailable", 503);
       break;
     }
     slot.waiters++;
@@ -154,7 +156,11 @@ export async function shareBucketDownload<T>(input: {
       for (;;) {
         if (slot.result) return slot.result.value;
         if (slot.error) throw slot.error.value;
-        if (slot.done || !within(now, slot.startedAtMs, slot.deadlineMs)) break;
+        if (slot.done) break;
+        if (!within(now, slot.startedAtMs, slot.deadlineMs)) {
+          if (slot.finishing) throw new CommunityError("public_ipfs_unavailable", 503);
+          break;
+        }
         if (!slot.finishing && now >= viewerDeadlineMs) {
           throw new CommunityError("public_ipfs_unavailable", 503);
         }
@@ -171,7 +177,7 @@ export async function shareBucketDownload<T>(input: {
   }
 
   for (const [id, slot] of slots) {
-    if (slot.done || !within(now, slot.startedAtMs, slot.deadlineMs)) {
+    if (slot.done || (!slot.finishing && !within(now, slot.startedAtMs, slot.deadlineMs))) {
       slots.delete(id);
     }
   }
@@ -260,7 +266,26 @@ export async function shareBucketDownload<T>(input: {
       throw error;
     });
   input.waitUntil?.(running.catch(() => undefined));
-  return running;
+  if (!input.after) return running;
+  return new Promise<T>((resolve, reject) => {
+    let settled = false, waitTimer: ReturnType<typeof setTimeout> | undefined;
+    const done = (ok: boolean, out: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(waitTimer);
+      ok ? resolve(out as T) : reject(out);
+    };
+    running.then((value) => done(true, value), (error) => done(false, error));
+    const poll = () => {
+      if (settled) return;
+      const current = Date.now();
+      if (own.finishing && !within(current, own.startedAtMs, own.deadlineMs))
+        return done(false, new CommunityError("public_ipfs_unavailable", 503));
+      waitTimer = setTimeout(poll, Math.min(Math.max(1, own.finishing ? own.deadlineMs - current : DOWNLOAD_LOOK_MS), DOWNLOAD_LOOK_MS));
+      (waitTimer as { unref?: () => void }).unref?.();
+    };
+    poll();
+  });
 }
 
 export async function verifyPublicIpfsBytes(
@@ -397,19 +422,23 @@ export async function fetchCachedPublicIpfs(
     return fetchPublicIpfs(uri, expectedSha256, maximum, send, cache, deadline);
   }
   const key = `${publicIpfsCacheKey(uri, expectedSha256)}\n${maximum}`;
+  const cacheLabel = cache?.label ?? "r2:verified-public-content";
+  const readOnly: PublicIpfsCache | undefined = cache && {
+    ...(cache.label !== undefined ? { label: cache.label } : {}),
+    read: (u, d, m) => cache.read(u, d, m),
+    write: async () => {},
+  };
   return shareBucketDownload({
     bucket,
     key,
     budgetMs: options?.budgetMs ?? DOWNLOAD_SHARE_BUDGET_MS,
     waitUntil: options?.waitUntil,
     read: (budgetMs, signal) =>
-      fetchPublicIpfs(
-        uri,
-        expectedSha256,
-        maximum,
-        abortableTransport(send, signal),
-        cache,
-        Date.now() + budgetMs,
-      ),
+      fetchPublicIpfs(uri, expectedSha256, maximum, abortableTransport(send, signal), readOnly, Date.now() + budgetMs),
+    after: cache
+      ? async ({ bytes, gateway }) => {
+          if (gateway !== cacheLabel) try { await cache.write(uri, expectedSha256, bytes); } catch {}
+        }
+      : undefined,
   });
 }

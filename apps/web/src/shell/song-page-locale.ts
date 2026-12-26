@@ -8,6 +8,7 @@ const en = {
   report: "Report",
   linkCopied: "Link copied",
   copyFailed: "Couldn’t copy the link.",
+  oneWallet: "Use one wallet; a second wallet can’t claim another share.",
 } as const;
 type Key = keyof typeof en;
 
@@ -17,6 +18,7 @@ const ar: MessageCatalog<Key> = {
   report: "إبلاغ",
   linkCopied: "تم نسخ الرابط",
   copyFailed: "تعذّر نسخ الرابط.\u200f",
+  oneWallet: "استخدم محفظة واحدة؛ لا يمكن لمحفظة ثانية المطالبة بحصة أخرى.",
 };
 
 export const songPageCatalog = (locale: LocaleCode): MessageCatalog<Key> =>

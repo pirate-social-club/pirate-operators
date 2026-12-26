@@ -530,6 +530,7 @@ const web2Corrections: Record<string,string> = {
   web2_waiting_network_confirmation: "Waiting for network confirmation.",
   web2_controller_not_selected: "This server is set up for a different wallet. Connect that wallet to continue.",
   web2_wallet_change_unavailable: "The wallet can’t be changed anymore. Continue with the wallet you connected.",
+  web2_handshake_unavailable: "This site has no Handshake name configured.",
 };
 async function asset(res: ServerResponse, path: string, type: string) {
   const contents = await readFile(path);

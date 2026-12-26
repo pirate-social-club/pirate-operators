@@ -25,6 +25,7 @@ import type { VideoHead } from "../packages/community-media/video-post.ts";
 import { studySourceLines } from "../packages/study/public-source.ts";
 import { songChangeKey, songChanges } from "./song-changes.ts";
 import { songPosts } from "./song-posts.ts";
+import { decodeRefusal } from "./public-chain-watch.ts";
 import {
   isRegistrationAnchorFallbackAllowed,
   postsIndexProfile,
@@ -151,7 +152,7 @@ export async function syncPublicSongs(
       history,
       config,
       ports.transport,
-    );
+    ).catch(decodeRefusal("invalid_post_manifest"));
   };
   let scan = await sync();
   // No saved place was still on the chain: read again from the registration.
@@ -282,7 +283,9 @@ async function publicSongsAt(
     );
   }
   const indexed = (id?: string) =>
-    indexedPublicPosts(db, ports.client, ports.profile, history, config, head, id);
+    indexedPublicPosts(db, ports.client, ports.profile, history, config, head, id).catch(
+      decodeRefusal("invalid_post_manifest"),
+    );
   // One lookup for each song. A list in post-index.ts would change the bytes of
   // a hosted Worker, which managed-configuration-delivery.ts pins.
   const chosen = async (ids: readonly string[]) => {

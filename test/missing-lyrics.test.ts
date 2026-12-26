@@ -75,7 +75,7 @@ function mountedBot(f: Fixture) {
   const person = { id: chat, is_bot: false },
     place = { date: Math.floor(Date.now() / 1000), chat: { id: chat, type: "private" } };
   /** What the bot sends for one update. */
-  const deliver = async (body: object) => {
+  const deliver = async (body: object, expected = 1): Promise<Sent[]> => {
     const start = sent.length,
       reply = await f.application.fetch("/api/telegram/webhook", {
         method: "POST",
@@ -83,22 +83,30 @@ function mountedBot(f: Fixture) {
         body: JSON.stringify({ update_id: ++update, ...body }),
       });
     assert.equal(reply.status, 200, await reply.clone().text());
-    for (let run = 0; run < 10 && sent.length === start; run++) {
+    for (let seen = start, run = 0; run < 10 && sent.length < start + expected; run++) {
       await object.alarm();
+      if (sent.length > seen) {
+        seen = sent.length;
+        run = -1;
+      }
       await new Promise((done) => setTimeout(done, 20));
     }
-    assert.equal(sent.length, start + 1, JSON.stringify(sent.slice(start)));
-    return sent[start]!;
+    assert.equal(sent.length, start + expected, JSON.stringify(sent.slice(start)));
+    return sent.slice(start);
   };
-  return {
-    close: journal.close,
-    say: (text: string) => deliver({ message: { ...place, message_id: update, from: person, text } }),
-    press: (on: Sent, button: Button) => deliver({
+  const message = (text: string) => ({ message: { ...place, message_id: update, from: person, text } }),
+    callback = (on: Sent, button: Button) => ({
       callback_query: {
         id: `press-${update}`, from: person, data: button.callback_data,
         message: { ...place, message_id: on.message, from: { id: Number(bot.botId), is_bot: true } },
       },
-    }),
+    });
+  return {
+    close: journal.close,
+    say: async (text: string): Promise<Sent> => (await deliver(message(text)))[0]!,
+    sayMany: (text: string, expected: number) => deliver(message(text), expected),
+    press: async (on: Sent, button: Button): Promise<Sent> => (await deliver(callback(on, button)))[0]!,
+    pressMany: (on: Sent, button: Button, expected: number) => deliver(callback(on, button), expected),
   };
 }
 
@@ -294,11 +302,39 @@ test("one missing lyrics file stops nothing, and the bot still knows a song behi
     const withdrawn = await operator.write(`/api/operator/songs/${older}/withdraw`, "POST", "{}",
       { "content-type": "application/json" });
     assert.equal(withdrawn.status, 200);
-    const answers = [await bot.press(listed.list, listed.buttons[1]!)];
-    for (const command of ["/website", "/download"]) answers.push(await bot.say(command));
-    for (const answer of answers)
-      assert.deepEqual([answer.method, answer.text, answer.buttons],
-        ["sendMessage", "Learning is unavailable right now. Your progress is saved.", []]);
+    const oldButton = listed.buttons[1]!;
+    assert.equal(oldButton.text, "Corrected title");
+    assert.ok(oldButton.callback_data);
+    const checkWithdrawn = async (answers: Sent[]) => {
+      assert.equal(answers.length, 2, JSON.stringify(answers));
+      const [notice, list] = answers as [Sent, Sent];
+      assert.deepEqual(
+        [notice.method, notice.text, notice.buttons],
+        ["sendMessage", "This song is no longer available.", []],
+      );
+      assert.equal(list.method, "sendMessage");
+      assert.equal(list.text, "No songs are ready yet.");
+      assert.deepEqual(list.buttons.map((button) => button.text), ["More songs"]);
+      const more = list.buttons[0]!;
+      assert.ok(more.callback_data);
+      const rest = await bot.press(list, more);
+      assert.equal(rest.method, "editMessageText");
+      assert.equal(rest.message, list.message);
+      assert.equal(rest.text, "Songs\n\nActual Web2 first song");
+      assert.deepEqual(rest.buttons.map((button) => button.text), ["Actual Web2 first song", "Previous songs"]);
+      for (const page of [list, rest]) {
+        assert.equal(page.text.includes("Corrected title"), false, page.text);
+        assert.equal(
+          page.buttons.some((button) =>
+            button.text === "Corrected title" || button.callback_data === oldButton.callback_data),
+          false,
+          JSON.stringify(page.buttons),
+        );
+      }
+    };
+    await checkWithdrawn(await bot.pressMany(listed.list, oldButton, 2));
+    for (const command of ["/website", "/download"])
+      await checkWithdrawn(await bot.sayMany(command, 2));
     await noRewards();
   });
 });

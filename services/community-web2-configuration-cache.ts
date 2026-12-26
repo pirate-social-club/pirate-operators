@@ -1,5 +1,6 @@
 import type { PublicClient } from "viem";
 import { canonical, insist } from "../packages/community/common.ts";
+import { decodeRefusal } from "./public-chain-watch.ts";
 import { ensureCommunityIdentity } from "../packages/community/accounts.ts";
 import type { IpfsTransport, PublicIpfsCache } from "../packages/community/ipfs.ts";
 import type { Web2DirectoryProfile } from "../packages/community/web2-directory.ts";
@@ -33,7 +34,7 @@ export async function readAndCacheWeb2Configuration(input: {
     input.transport,
     input.cache,
     input.checkpoints,
-  );
+  ).catch(decodeRefusal("invalid_directory_configuration"));
   const young = read.eligibility.status === "available";
   insist(
     young || (await input.slowAllowed?.()),

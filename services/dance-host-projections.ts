@@ -1,5 +1,6 @@
 import { hashMessage, type Address, type PublicClient } from "viem";
 import { bytes32, canonical, exact, hashJson, hashText, insist, object } from "../packages/community/common.ts";
+import { decodeRefusal } from "./public-chain-watch.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { fetchPublicIpfs } from "../packages/community/ipfs.ts";
 import { indexedPublicPosts, type IndexedPost } from "../packages/community/post-index.ts";
@@ -284,7 +285,9 @@ export class DanceHostProjectionWriter {
       } };
       };
     } });
-    const records = await indexedPublicPosts(pinned, reads.client, reads.profile, history, config, head, selected.postId);
+    const records = await indexedPublicPosts(pinned, reads.client, reads.profile, history, config, head, selected.postId).catch(
+      decodeRefusal("invalid_post_manifest"),
+    );
     const post = records[0]?.post;
     insist(records.length === 1 && post && records[0].transactionHash === row.transaction_hash &&
       records[0].blockNumber === row.block_number && canonical(post) === canonical(JSON.parse(row.manifest_json)) &&

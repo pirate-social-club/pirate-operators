@@ -46,6 +46,7 @@ let dispose: () => void;
 afterEach(() => {
   dispose?.();
   document.body.replaceChildren();
+  history.replaceState(null, "", "/");
   vi.unstubAllGlobals();
 });
 
@@ -205,6 +206,9 @@ test("cancel preserves video without posting, and double-clicking confirm sends 
   const confirm = await findButton("Confirm removal");
   expect(document.body.textContent).toContain("Harbor Signal");
   expect(document.body.textContent).toMatch(/disappear|no longer/i);
+  expect(document.body.textContent).toContain(
+    "The public record and independent copies may remain.",
+  );
   (await findButton("Cancel")).click();
   await vi.waitFor(() => expect(buttons("Confirm removal")).toHaveLength(0));
   expect(state.revokes).toHaveLength(0);
@@ -368,4 +372,19 @@ test("leaving the page ends its list request and what its videos were loading", 
   } finally {
     load.mockRestore();
   }
+});
+
+test("removal confirmation shows the public-record sentence in Arabic with RTL direction on ?lang=ar", async () => {
+  history.replaceState(null, "", "/?lang=ar");
+  const { askToRemove, findButton } = mountSection();
+  await askToRemove(0);
+  const confirm = await findButton("تأكيد الإزالة");
+  expect(confirm.getAttribute("lang")).toBe("ar");
+  expect(confirm.getAttribute("dir")).toBe("rtl");
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog?.getAttribute("dir")).toBe("rtl");
+  expect(dialog?.textContent).toContain("Harbor Signal");
+  expect(dialog?.textContent).toContain("قد يبقى السجل العام والنسخ المستقلة.");
+  const arabic = dialog?.querySelector('[lang="ar"][dir="rtl"]');
+  expect(arabic).not.toBeNull();
 });
