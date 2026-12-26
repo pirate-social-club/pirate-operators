@@ -1,6 +1,7 @@
 // Zero-dependency DNS wire query client (EDNS0 DO=1, canonical RDATA for RFC 4034
 // DNSSEC RRSIG verification) and authenticated hsd JSON-RPC parent observer.
 import { randomInt } from "node:crypto";
+import { lookup } from "node:dns/promises";
 import dgram from "node:dgram";
 import { createConnection, isIP } from "node:net";
 import type { DsRecord, ParentChainObservation } from "./hns-ds-lifecycle.ts";
@@ -99,6 +100,7 @@ function readDnsName(buf: Uint8Array, startOffset: number): { name: string; next
   let jumped = false;
   let endOffset = startOffset;
   let steps = 0;
+  let wireLength = 0;
   while (true) {
     if (++steps > 128 || offset >= buf.length) throw new Error("malformed DNS name pointer");
     const len = buf[offset]!;
@@ -111,9 +113,14 @@ function readDnsName(buf: Uint8Array, startOffset: number): { name: string; next
       continue;
     }
     if (len === 0) {
+      wireLength += 1;
+      if (wireLength > 255) throw new Error("DNS name exceeds 255 bytes");
       if (!jumped) endOffset = offset + 1;
       break;
     }
+    if (len > 63) throw new Error(`invalid DNS label length ${len}`);
+    wireLength += 1 + len;
+    if (wireLength > 255) throw new Error("DNS name exceeds 255 bytes");
     if (offset + 1 + len > buf.length) throw new Error("truncated DNS label");
     labels.push(new TextDecoder().decode(buf.subarray(offset + 1, offset + 1 + len)));
     offset += 1 + len;
@@ -203,12 +210,13 @@ function decodeRecordValue(buf: Uint8Array, type: number, rdataOffset: number, r
   }
 }
 
-function parseDnsResponse(buf: Uint8Array, expectedId: number): DnsQueryResult {
+export function parseDnsResponse(buf: Uint8Array, expectedId: number): DnsQueryResult {
   if (buf.length < 12) throw new Error("truncated DNS header");
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   const id = view.getUint16(0);
   if (id !== expectedId) throw new Error(`DNS response ID mismatch: ${id} != ${expectedId}`);
   const flags = view.getUint16(2);
+  if ((flags & 0x8000) === 0) throw new Error("DNS packet is not a response (QR=0)");
   const qdcount = view.getUint16(4);
   const ancount = view.getUint16(6);
   const nscount = view.getUint16(8);
@@ -216,6 +224,7 @@ function parseDnsResponse(buf: Uint8Array, expectedId: number): DnsQueryResult {
   let offset = 12;
   for (let i = 0; i < qdcount; i++) {
     const q = readDnsName(buf, offset);
+    if (q.nextOffset + 4 > buf.length) throw new Error("truncated DNS question");
     offset = q.nextOffset + 4;
   }
   const readSection = (count: number): ParsedDnsRecord[] => {
@@ -223,10 +232,12 @@ function parseDnsResponse(buf: Uint8Array, expectedId: number): DnsQueryResult {
     for (let i = 0; i < count; i++) {
       const owner = readDnsName(buf, offset);
       offset = owner.nextOffset;
+      if (offset + 10 > buf.length) throw new Error("truncated DNS record header");
       const type = view.getUint16(offset);
       const ttl = view.getUint32(offset + 4);
       const rdlength = view.getUint16(offset + 8);
       const rdataOffset = offset + 10;
+      if (rdataOffset + rdlength > buf.length) throw new Error("truncated DNS record RDATA");
       const rdata = buf.slice(rdataOffset, rdataOffset + rdlength);
       offset = rdataOffset + rdlength;
       if (type === DNS_TYPE_CODES.OPT) continue;
@@ -296,22 +307,96 @@ function buildDnsQueryPacket(options: {
   return { id, packet };
 }
 
+/** Canonicalize an IPv4 or IPv6 literal (including long IPv6 forms), or return null if not an IP. */
+export function canonicalizeIpAddress(host: string): { address: string; family: 4 | 6 } | null {
+  const trimmed = host.trim();
+  if (!trimmed) return null;
+  const percent = trimmed.indexOf("%");
+  if (percent !== -1) {
+    const ipPart = trimmed.slice(0, percent);
+    const zone = trimmed.slice(percent + 1);
+    if (isIP(ipPart) !== 6 || !/^[a-zA-Z0-9_.-]+$/.test(zone)) return null;
+    return { address: `${new URL(`http://[${ipPart}]`).hostname.slice(1, -1)}%${zone}`, family: 6 };
+  }
+  const family = isIP(trimmed);
+  if (family === 4) {
+    return { address: new URL(`http://${trimmed}`).hostname, family: 4 };
+  }
+  if (family === 6) {
+    return { address: new URL(`http://[${trimmed}]`).hostname.slice(1, -1), family: 6 };
+  }
+  return null;
+}
+
+/** True when host is a syntactically valid DNS hostname (labels <= 63, wire length <= 255). */
+export function isValidDnsHostname(host: string): boolean {
+  const trimmed = host.trim();
+  if (!trimmed || trimmed.includes(":") || trimmed.includes("[") || trimmed.includes("]")) return false;
+  const withoutTrailingDot = trimmed.endsWith(".") ? trimmed.slice(0, -1) : trimmed;
+  if (!withoutTrailingDot) return false;
+  const labels = withoutTrailingDot.split(".");
+  let wireLength = 1;
+  for (const label of labels) {
+    if (label.length < 1 || label.length > 63) return false;
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label)) return false;
+    wireLength += 1 + label.length;
+    if (wireLength > 255) return false;
+  }
+  // Refuse all-numeric final labels (e.g. malformed dotted quads like 999.999.999.999).
+  return !/^\d+$/.test(labels[labels.length - 1]!);
+}
+
+function assertValidDnsPort(port: number): void {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid DNS port: ${port}`);
+  }
+}
+
+async function resolveDnsTarget(
+  host: string,
+): Promise<{ sendAddress: string; canonicalAddress: string; family: 4 | 6 }> {
+  const trimmed = host.trim();
+  if (!trimmed) throw new Error("DNS resolver host is empty");
+  const ip = canonicalizeIpAddress(trimmed);
+  if (ip) {
+    return { sendAddress: trimmed, canonicalAddress: ip.address, family: ip.family };
+  }
+  if (!isValidDnsHostname(trimmed)) {
+    throw new Error(`Invalid DNS resolver host: ${host}`);
+  }
+  if (trimmed.toLowerCase() === "localhost" || trimmed.toLowerCase() === "localhost.") {
+    return { sendAddress: "127.0.0.1", canonicalAddress: "127.0.0.1", family: 4 };
+  }
+  const resolved = await lookup(trimmed);
+  const resolvedIp = canonicalizeIpAddress(resolved.address);
+  if (!resolvedIp) {
+    throw new Error(`Resolved DNS host is not an IP address: ${resolved.address}`);
+  }
+  return {
+    sendAddress: resolved.address,
+    canonicalAddress: resolvedIp.address,
+    family: resolvedIp.family,
+  };
+}
+
 /** Send one UDP DNS query with EDNS0 DO=1 (DNSSEC OK) and parse the full wire response. */
-export function queryDnsUdp(options: DnsWireQueryOptions): Promise<DnsQueryResult> {
+export async function queryDnsUdp(options: DnsWireQueryOptions): Promise<DnsQueryResult> {
   const { host, port, name, type, rd = true, dnssecOk = true, timeoutMs = 4000 } = options;
+  assertValidDnsPort(port);
+  const target = await resolveDnsTarget(host);
   const { id, packet } = buildDnsQueryPacket({ name, type, rd, dnssecOk });
 
   return new Promise((resolve, reject) => {
-    const address = host === "localhost" ? "127.0.0.1" : host;
-    const socket = dgram.createSocket(isIP(address) === 6 ? "udp6" : "udp4");
+    const socket = dgram.createSocket(target.family === 6 ? "udp6" : "udp4");
     const errors: string[] = [];
     const timer = setTimeout(() => {
       socket.close();
       const detail = errors.length > 0 ? ` (parse errors: ${errors.join("; ")})` : "";
-      reject(new Error(`DNS UDP timeout querying ${name} ${type} at ${address}:${port}${detail}`));
+      reject(new Error(`DNS UDP timeout querying ${name} ${type} at ${target.canonicalAddress}:${port}${detail}`));
     }, timeoutMs);
     socket.on("message", (msg, rinfo) => {
-      if (rinfo.address !== address || rinfo.port !== port) return;
+      const sender = canonicalizeIpAddress(rinfo.address);
+      if (!sender || sender.address !== target.canonicalAddress || rinfo.port !== port) return;
       try {
         const parsed = parseDnsResponse(new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength), id);
         clearTimeout(timer);
@@ -326,21 +411,22 @@ export function queryDnsUdp(options: DnsWireQueryOptions): Promise<DnsQueryResul
       socket.close();
       reject(err);
     });
-    socket.send(packet, port, address);
+    socket.send(packet, port, target.sendAddress);
   });
 }
 
 /** Send one RFC 1035 Section 4.2.2 2-byte-framed TCP DNS query with EDNS0 DO=1 and parse the full wire response. */
-export function queryDnsTcp(options: DnsWireQueryOptions): Promise<DnsQueryResult> {
+export async function queryDnsTcp(options: DnsWireQueryOptions): Promise<DnsQueryResult> {
   const { host, port, name, type, rd = true, dnssecOk = true, timeoutMs = 4000 } = options;
+  assertValidDnsPort(port);
+  const target = await resolveDnsTarget(host);
   const { id, packet } = buildDnsQueryPacket({ name, type, rd, dnssecOk });
   const framed = new Uint8Array(2 + packet.length);
   new DataView(framed.buffer).setUint16(0, packet.length);
   framed.set(packet, 2);
 
   return new Promise((resolve, reject) => {
-    const address = host === "localhost" ? "127.0.0.1" : host;
-    const socket = createConnection({ host: address, port });
+    const socket = createConnection({ host: target.sendAddress, port, family: target.family });
     let settled = false;
     let received: Buffer = Buffer.alloc(0);
 
@@ -354,7 +440,7 @@ export function queryDnsTcp(options: DnsWireQueryOptions): Promise<DnsQueryResul
     };
 
     const timer = setTimeout(() => {
-      finish(new Error(`DNS TCP timeout querying ${name} ${type} at ${address}:${port}`));
+      finish(new Error(`DNS TCP timeout querying ${name} ${type} at ${target.canonicalAddress}:${port}`));
     }, timeoutMs);
 
     socket.on("connect", () => {
@@ -382,7 +468,7 @@ export function queryDnsTcp(options: DnsWireQueryOptions): Promise<DnsQueryResul
     });
     socket.on("close", () => {
       if (!settled) {
-        finish(new Error(`DNS TCP connection closed before full response querying ${name} ${type} at ${address}:${port}`));
+        finish(new Error(`DNS TCP connection closed before full response querying ${name} ${type} at ${target.canonicalAddress}:${port}`));
       }
     });
   });

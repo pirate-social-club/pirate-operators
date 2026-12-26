@@ -74,6 +74,7 @@ import type {
 } from "./web2-handshake-records.ts";
 import {
   checkHandshakeRecords,
+  validateHandshakeResolver,
   type HandshakeDnsResolver,
 } from "./web2-handshake-check.ts";
 import type { CommunityMediaStorage } from "../../../deploy/linux/community-media-storage.ts";
@@ -435,6 +436,10 @@ export async function createWeb2Setup(
   const requiredController =
     input.controller === undefined ? undefined : inputAddress(input.controller, "controller");
   const signingOrigin=input.signingOrigin === undefined ? null : httpsOrigin(input.signingOrigin);
+  const handshakeResolver =
+    input.handshakeResolver === undefined
+      ? undefined
+      : validateHandshakeResolver(input.handshakeResolver);
   const ports = ownHostedOriginPorts(input.hostedOrigin);
   const store =
     await createWeb2Journal(
@@ -680,7 +685,7 @@ export async function createWeb2Setup(
     return {
       ...name,
       ...(redirectRunning === undefined ? {} : { redirectRunning }),
-      ...(input.handshakeResolver ? { checkAvailable: true } : {}),
+      ...(handshakeResolver ? { checkAvailable: true } : {}),
       ...(handshakeCheckCache ? { check: structuredClone(handshakeCheckCache) } : {}),
     };
   }
@@ -2103,7 +2108,7 @@ export async function createWeb2Setup(
     busy = true;
     let result: Web2HandshakeCheckResult;
     try {
-      result = await checkHandshakeRecords(input.handshake, input.handshakeResolver, clock);
+      result = await checkHandshakeRecords(input.handshake, handshakeResolver, clock);
       handshakeCheckCache = result;
     } finally {
       busy = false;

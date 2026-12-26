@@ -2,10 +2,15 @@
  * Queries an explicitly configured Handshake-capable DNS resolver over wire
  * UDP/TCP (never an unconfigured ICANN stub resolver) for the exact A and TLSA
  * records the server expects, plus conflicting AAAA, CNAME and extra A/TLSA
- * records. Fails closed as "unavailable" on any transport failure, truncation
- * failure or non-definitive RCODE, and never claims a tick it has not seen. */
+ * records. Only recursive DNS responses (QR=1, RA=1) count, DNSSEC AD=1 is
+ * required to mark a record matched (otherwise it stays unconfirmed without a
+ * tick), absent records without conflicting values are "not-found", and any
+ * transport, truncation, malformed-RR or non-definitive RCODE error fails
+ * closed as "unavailable". */
 import {
   DNS_TYPE_CODES,
+  canonicalizeIpAddress,
+  isValidDnsHostname,
   queryDnsTcp,
   queryDnsUdp,
   type DnsQueryResult,
@@ -14,6 +19,7 @@ import {
   type ParsedTlsa,
   type QueryDnsType,
 } from "../../../packages/community-names/hns-regtest-dns.ts";
+import { encodeName } from "../../../packages/community-names/v4-codec.ts";
 import type {
   Web2HandshakeCheckResult,
   Web2HandshakeCheckedRecord,
@@ -32,6 +38,42 @@ const DEFAULT_TIMEOUT_MS = 4_000;
 
 const stripDot = (name: string) => name.trim().toLowerCase().replace(/\.+$/, "");
 const fqdn = (name: string) => `${stripDot(name)}.`;
+
+/** Validate a configured Handshake resolver at startup so malformed hosts or
+ * ports are refused immediately rather than silently timing out on Check. */
+export function validateHandshakeResolver(resolver: HandshakeDnsResolver): HandshakeDnsResolver {
+  if (!resolver || typeof resolver !== "object") {
+    throw new Error("Handshake DNS resolver must be an object");
+  }
+  const host = typeof resolver.host === "string" ? resolver.host.trim() : "";
+  if (!host || (!canonicalizeIpAddress(host) && !isValidDnsHostname(host))) {
+    throw new Error(`Invalid Handshake DNS resolver host: ${String(resolver.host)}`);
+  }
+  if (!Number.isInteger(resolver.port) || resolver.port < 1 || resolver.port > 65535) {
+    throw new Error(`Invalid Handshake DNS resolver port: ${String(resolver.port)}`);
+  }
+  if (
+    resolver.timeoutMs !== undefined &&
+    (typeof resolver.timeoutMs !== "number" ||
+      !Number.isFinite(resolver.timeoutMs) ||
+      resolver.timeoutMs <= 0)
+  ) {
+    throw new Error(`Invalid Handshake DNS resolver timeout: ${String(resolver.timeoutMs)}`);
+  }
+  return {
+    ...resolver,
+    host,
+  };
+}
+
+function isValidWireName(name: string): boolean {
+  try {
+    encodeName(name.toLowerCase());
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function isParsedTlsa(value: unknown): value is ParsedTlsa {
   if (typeof value !== "object" || value === null) return false;
@@ -79,7 +121,8 @@ async function queryPublicZone(
   } catch {
     return null;
   }
-  if (response.tc) return null;
+  // Only recursive responses (RA=1) with no remaining truncation count.
+  if (response.tc || !response.ra) return null;
   if (response.rcode !== "NOERROR" && response.rcode !== "NXDOMAIN") return null;
   return response;
 }
@@ -108,9 +151,16 @@ export async function checkHandshakeRecords(
   if (!resolver || expected.records.length === 0) {
     return { state: "unavailable", checkedAt };
   }
+  let validResolver: HandshakeDnsResolver;
+  try {
+    validResolver = validateHandshakeResolver(resolver);
+  } catch {
+    return { state: "unavailable", checkedAt };
+  }
   const hostname = stripDot(expected.hostname);
   if (!hostname) return { state: "unavailable", checkedAt };
   const hostnameFqdn = fqdn(hostname);
+  if (!isValidWireName(hostnameFqdn)) return { state: "unavailable", checkedAt };
 
   const tlsaOwners = [...new Set(
     expected.records
@@ -118,12 +168,15 @@ export async function checkHandshakeRecords(
       .map((record) => stripDot(record.at))
       .filter(Boolean),
   )];
+  if (tlsaOwners.some((owner) => !isValidWireName(fqdn(owner)))) {
+    return { state: "unavailable", checkedAt };
+  }
 
   const [aRes, aaaaRes, cnameRes, ...tlsaResponses] = await Promise.all([
-    queryPublicZone(resolver, hostnameFqdn, "A"),
-    queryPublicZone(resolver, hostnameFqdn, "AAAA"),
-    queryPublicZone(resolver, hostnameFqdn, "CNAME"),
-    ...tlsaOwners.map((owner) => queryPublicZone(resolver, fqdn(owner), "TLSA")),
+    queryPublicZone(validResolver, hostnameFqdn, "A"),
+    queryPublicZone(validResolver, hostnameFqdn, "AAAA"),
+    queryPublicZone(validResolver, hostnameFqdn, "CNAME"),
+    ...tlsaOwners.map((owner) => queryPublicZone(validResolver, fqdn(owner), "TLSA")),
   ]);
 
   if (!aRes || !aaaaRes || !cnameRes || tlsaResponses.some((res) => !res)) {
@@ -163,20 +216,21 @@ export async function checkHandshakeRecords(
   ]);
 
   const observedTlsaByOwner = new Map<string, Set<string>>();
+  const tlsaResponseByOwner = new Map<string, DnsQueryResult>();
   const observedTlsaCnames = new Map<string, Set<string>>();
   for (let i = 0; i < tlsaOwners.length; i++) {
     const owner = tlsaOwners[i]!;
     const ownerFqdn = fqdn(owner);
     const res = tlsaResponses[i]!;
+    tlsaResponseByOwner.set(owner, res);
     const values = new Set<string>();
     const cnames = new Set<string>();
     if (res.rcode === "NOERROR") {
       for (const record of res.answers) {
-        if (
-          record.type === DNS_TYPE_CODES.TLSA &&
-          record.name.toLowerCase() === ownerFqdn &&
-          isParsedTlsa(record.decoded)
-        ) {
+        if (record.type === DNS_TYPE_CODES.TLSA && record.name.toLowerCase() === ownerFqdn) {
+          if (!isParsedTlsa(record.decoded)) {
+            return { state: "unavailable", checkedAt };
+          }
           values.add(formatTlsa(record.decoded));
         }
       }
@@ -186,16 +240,42 @@ export async function checkHandshakeRecords(
     if (cnames.size > 0) observedTlsaCnames.set(owner, cnames);
   }
 
+  const expectedA = new Set(
+    expected.records
+      .filter((record) => record.type === "A" && stripDot(record.at) === hostname)
+      .map((record) => record.value.trim()),
+  );
+  const unexpectedA = [...observedA].filter((ip) => !expectedA.has(ip)).sort();
+
+  const unexpectedTlsaByOwner = new Map<string, string[]>();
+  for (const owner of tlsaOwners) {
+    const expectedForOwner = new Set(
+      expected.records
+        .filter((record) => record.type === "TLSA" && stripDot(record.at) === owner)
+        .map((record) => normalizeTlsaValue(record.value)),
+    );
+    const unexpectedForOwner = [...(observedTlsaByOwner.get(owner) ?? [])]
+      .filter((val) => !expectedForOwner.has(val))
+      .sort();
+    unexpectedTlsaByOwner.set(owner, unexpectedForOwner);
+  }
+
   const checked: Web2HandshakeCheckedRecord[] = expected.records.map((record) => {
     if (record.type === "A") {
-      const matched =
-        stripDot(record.at) === hostname && observedA.has(record.value.trim());
-      return { ...record, status: matched ? "matched" : "mismatch" };
+      const present = stripDot(record.at) === hostname && observedA.has(record.value.trim());
+      if (present) {
+        return { ...record, status: aRes.ad ? "matched" : "unconfirmed" };
+      }
+      return { ...record, status: unexpectedA.length > 0 ? "mismatch" : "not-found" };
     }
     const owner = stripDot(record.at);
-    const matched =
-      observedTlsaByOwner.get(owner)?.has(normalizeTlsaValue(record.value)) ?? false;
-    return { ...record, status: matched ? "matched" : "mismatch" };
+    const tlsaRes = tlsaResponseByOwner.get(owner);
+    const present = observedTlsaByOwner.get(owner)?.has(normalizeTlsaValue(record.value)) ?? false;
+    if (present) {
+      return { ...record, status: tlsaRes?.ad ? "matched" : "unconfirmed" };
+    }
+    const unexpected = unexpectedTlsaByOwner.get(owner) ?? [];
+    return { ...record, status: unexpected.length > 0 ? "mismatch" : "not-found" };
   });
 
   // Conflicting CNAME and AAAA records at the entrance hostname must be removed.
@@ -211,41 +291,28 @@ export async function checkHandshakeRecords(
     checked.push({ type: "AAAA", at: expected.hostname, value: ipv6, status: "remove" });
   }
 
-  // Extra A records that remain alongside expected ones (or exceed unmatched slots).
-  const expectedA = new Set(
-    expected.records
-      .filter((record) => record.type === "A" && stripDot(record.at) === hostname)
-      .map((record) => record.value.trim()),
-  );
-  const unmatchedExpectedA = checked.filter(
+  // Extra A records that remain alongside expected ones (or exceed mismatched slots).
+  const mismatchA = checked.filter(
     (record) => record.type === "A" && record.status === "mismatch",
   ).length;
-  const unexpectedA = [...observedA].filter((ip) => !expectedA.has(ip)).sort();
-  if (unexpectedA.length > 0 && (unmatchedExpectedA === 0 || unexpectedA.length > unmatchedExpectedA)) {
+  if (unexpectedA.length > 0 && (mismatchA === 0 || unexpectedA.length > mismatchA)) {
     for (const ip of unexpectedA) {
       checked.push({ type: "A", at: expected.hostname, value: ip, status: "remove" });
     }
   }
 
-  // Extra TLSA records per owner that remain alongside expected ones (or exceed unmatched slots).
+  // Extra TLSA records per owner that remain alongside expected ones (or exceed mismatched slots).
   for (const owner of tlsaOwners) {
-    const expectedForOwner = new Set(
-      expected.records
-        .filter((record) => record.type === "TLSA" && stripDot(record.at) === owner)
-        .map((record) => normalizeTlsaValue(record.value)),
-    );
-    const unmatchedForOwner = checked.filter(
+    const mismatchForOwner = checked.filter(
       (record) =>
         record.type === "TLSA" &&
         stripDot(record.at) === owner &&
         record.status === "mismatch",
     ).length;
-    const unexpectedForOwner = [...(observedTlsaByOwner.get(owner) ?? [])]
-      .filter((val) => !expectedForOwner.has(val))
-      .sort();
+    const unexpectedForOwner = unexpectedTlsaByOwner.get(owner) ?? [];
     if (
       unexpectedForOwner.length > 0 &&
-      (unmatchedForOwner === 0 || unexpectedForOwner.length > unmatchedForOwner)
+      (mismatchForOwner === 0 || unexpectedForOwner.length > mismatchForOwner)
     ) {
       for (const val of unexpectedForOwner) {
         checked.push({ type: "TLSA", at: owner, value: val, status: "remove" });
@@ -253,9 +320,23 @@ export async function checkHandshakeRecords(
     }
   }
 
-  const allMatched = checked.length > 0 && checked.every((record) => record.status === "matched");
+  const hasWrong = checked.some(
+    (record) => record.status === "mismatch" || record.status === "remove",
+  );
+  const hasNotFound = checked.some((record) => record.status === "not-found");
+  const hasUnconfirmed = checked.some((record) => record.status === "unconfirmed");
+  const negativeAuthenticated = aaaaRes.ad && cnameRes.ad;
+
+  const state = hasWrong
+    ? "wrong"
+    : hasNotFound
+      ? "not-found"
+      : hasUnconfirmed || !negativeAuthenticated
+        ? "unconfirmed"
+        : "matched";
+
   return {
-    state: allMatched ? "matched" : "wrong",
+    state,
     checkedAt,
     records: checked,
   };

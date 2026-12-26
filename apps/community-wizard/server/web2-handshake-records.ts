@@ -8,7 +8,18 @@ export interface Web2HandshakeRecords {
   records: { type: "A" | "TLSA"; at: string; value: string }[];
 }
 
-export type Web2HandshakeRecordStatus = "matched" | "mismatch" | "remove";
+export type Web2HandshakeRecordStatus =
+  | "matched"
+  | "unconfirmed"
+  | "not-found"
+  | "mismatch"
+  | "remove";
+
+export type Web2HandshakeCheckState =
+  | "matched"
+  | "unconfirmed"
+  | "not-found"
+  | "wrong";
 
 export interface Web2HandshakeCheckedRecord {
   type: "A" | "TLSA" | "AAAA" | "CNAME";
@@ -19,7 +30,7 @@ export interface Web2HandshakeCheckedRecord {
 
 export type Web2HandshakeCheckResult =
   | {
-      state: "matched" | "wrong";
+      state: Web2HandshakeCheckState;
       checkedAt: number;
       records: Web2HandshakeCheckedRecord[];
     }
@@ -31,7 +42,7 @@ export type Web2HandshakeCheckResult =
 export type Web2HandshakeOutcome =
   | {
       action: "handshake-check";
-      state: "matched" | "wrong";
+      state: Web2HandshakeCheckState;
       checkedAt: number;
       records: Web2HandshakeCheckedRecord[];
     }
