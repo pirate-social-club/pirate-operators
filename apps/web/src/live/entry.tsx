@@ -3204,7 +3204,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               // Swiping away from a pending practice choice leaves the URL unchanged.
               if (lastVideo && lastVideo.id !== id) clearPendingLearning();
               lastVideo = { id, linked: linkedVideo(fragment()) };
-            }
+            }}
             moreBelowHeader={!session() && signInAvailable()}
             moderation={videoModeration()}
             onRevoked={onVideoRemoved}
