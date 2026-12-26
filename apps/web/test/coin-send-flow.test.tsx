@@ -20,6 +20,8 @@ import {
   type CoinSendStatusResponse,
   type CoinSendStorageLike,
 } from "../src/wallet/coin-send-model.ts";
+import { createCoinSendController } from "../src/wallet/coin-send-controller.ts";
+import { CoinSendFlow } from "../src/wallet/coin-send-flow.tsx";
 import { MemberWallet } from "../src/wallet/member-wallet.tsx";
 
 const ADDRESS = "0xfa170000000000000000000000000000000014b1";
@@ -51,6 +53,7 @@ const disposers: (() => void)[] = [];
 afterEach(() => {
   disposers.splice(0).forEach((dispose) => dispose());
   document.body.replaceChildren();
+  vi.useRealTimers();
 });
 
 function mount(ui: () => JSX.Element) {
@@ -1688,4 +1691,231 @@ test.each(["pool", "scan"])("an unavailable %s stops approval and explains the w
     await vi.waitFor(() => expect(document.body.textContent).toContain("Next scan in 537 seconds."));
   }
   expect(approval).not.toHaveBeenCalled();
+});
+
+// Each mount has its own controller and live sheet, as in two separate tabs.
+function mountSendTab(storage: CoinSendStorageLike, fetcher: typeof fetch) {
+  const wallet = makeWallet();
+  const approver = vi.fn<CoinSendApprover>(async () => {});
+  let controller!: ReturnType<typeof createCoinSendController>;
+  mount(() => {
+    controller = createCoinSendController({
+      wallet: () => wallet, address: () => ADDRESS, csrf: () => "csrf-token",
+      locale: () => "en", onRefreshWallet: () => {}, storage, fetcher, approver,
+      pollIntervalMs: 2_000,
+    });
+    return <CoinSendFlow controller={controller} wallet={wallet} walletAddress={ADDRESS} locale="en" />;
+  });
+  return { controller, approver };
+}
+
+const sendKey = `pirate.coin-send.v3:${ADDRESS}:${COIN_ADDR}`;
+const firstPress = {
+  what: WHAT_1, before: ZERO_HASH, amount: 5000, to: RECIPIENT,
+  until: 1_794_000_120, reported: "checking", calls: [],
+};
+const went = {
+  ...firstPress, status: "sent" as const, finalized: true, at: 1_794_000_050,
+  txHash: TX_HASH_1, blockNumber: "201",
+};
+const absent = { what: WHAT_1, status: "not_sent" as const, finalized: true, lastHash: ZERO_HASH };
+const sheet = (state: string) => document.querySelector(`[data-coin-send-state="${state}"]`)!;
+const tick = (ms = 1) => vi.advanceTimersByTimeAsync(ms);
+
+async function sendFive() {
+  const inputs = document.querySelectorAll('[role="dialog"] input');
+  setInputValue(inputs[0]!, RECIPIENT);
+  setInputValue(inputs[1]!, "5000");
+  await tick();
+  findButton(document, "Next")!.click();
+  await tick();
+  findButton(document, "Send 5,000 $HARBOR")!.click();
+  await tick();
+}
+
+test.each(["before", "after"])("a retry cannot become a new payment when another tab confirms it %s a delayed poll returns", async (timing) => {
+  vi.useFakeTimers();
+  const storage = makeMemoryStorage();
+  let resolvePoll!: (response: Response) => void;
+  const delayed = new Promise<Response>((resolve) => { resolvePoll = resolve; });
+  let prepared: ReturnType<typeof makePrepared> | undefined;
+  let reads = 0;
+  const a = mountSendTab(storage, async (path, init) => {
+    const body = JSON.parse(String(init?.body));
+    if (path === "/api/coin/send/press") {
+      prepared = makePrepared(body, "201");
+      return Response.json(prepared);
+    }
+    if (!body.presses) return Response.json(makeStatus({ blockNumber: body.minBlock ?? "200", lastHash: body.shown }));
+    if (++reads === 2) return delayed;
+    return Response.json(makeStatus({ blockNumber: "202", results: {
+      [prepared!.what]: { ...absent, what: prepared!.what, finalized: false },
+    } }));
+  });
+  await a.controller.openSend();
+  await tick();
+  await sendFive();
+  await tick(2_010);
+  expect(reads).toBe(2);
+  expect(sheet("not-sent").textContent).toContain("5,000");
+  const what = prepared!.what;
+  const b = mountSendTab(storage, async () => Response.json(makeStatus({
+    blockNumber: "203", lastHash: what, results: { [what]: { ...went, what } },
+  })));
+  const release = async () => {
+    resolvePoll(Response.json(makeStatus({ blockNumber: "202", results: {
+      [what]: { ...absent, what, finalized: false },
+    } })));
+    await tick();
+  };
+  if (timing === "after") await release();
+  await b.controller.openSend();
+  await tick();
+  findButton(sheet("sent"), "Done")!.click();
+  await tick();
+  expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storage).seen).toBe(what);
+  if (timing === "before") {
+    await release();
+    await tick(2_010);
+  }
+  findButton(document, "Try again")?.click();
+  await tick();
+  expect(document.body.textContent).not.toContain("Not sent");
+  expect([...document.querySelectorAll("input")].map((input) => input.value)).toEqual(["", ""]);
+  expect(findButton(document, "Next")?.disabled).toBe(true);
+  expect(a.approver).toHaveBeenCalledTimes(1);
+});
+
+test("a vanished replacement gives way to the final Not sent for the original payment", async () => {
+  vi.useFakeTimers();
+  const storage = makeMemoryStorage();
+  storage.setItem(sendKey, JSON.stringify({ seen: WHAT_0, maxBlock: "200",
+    presses: { [WHAT_1]: { ...firstPress, before: WHAT_0 } } }));
+  const winner = { ...went, before: WHAT_0, what: WHAT_2, amount: 7000, finalized: false };
+  let restored = false;
+  const tab = mountSendTab(storage, async () => Response.json(restored
+    ? makeStatus({ blockNumber: "202", lastHash: WHAT_0, results: {
+        [WHAT_1]: { ...absent, lastHash: WHAT_0 },
+      } })
+    : makeStatus({ blockNumber: "201", lastHash: WHAT_2, head: { kind: "unseen", payment: winner },
+        results: { [WHAT_1]: { what: WHAT_1, status: "replaced", finalized: false,
+          lastHash: WHAT_2, replacedBy: winner } } })));
+  await tab.controller.openSend();
+  await tick();
+  expect(document.body.textContent).toContain("Sent earlier");
+  expect(document.body.textContent).toContain("7,000");
+  restored = true;
+  await tick(2_010);
+  expect(document.body.textContent).toContain("Your 5,000 $HARBOR didn’t move.");
+  expect(document.body.textContent).not.toContain("Sent earlier");
+  findButton(document, "Try again")!.click();
+  await tick();
+  expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storage).seen).toBe(WHAT_0);
+});
+
+test("two acknowledged payments that reverse together each get a notice across dismissal and reload", async () => {
+  vi.useFakeTimers();
+  const storage = makeMemoryStorage();
+  const prior = { ...firstPress, reported: "sent", acknowledged: true };
+  storage.setItem(sendKey, JSON.stringify({ seen: WHAT_2, maxBlock: "200", presses: {
+    [WHAT_1]: prior, [WHAT_2]: { ...prior, what: WHAT_2, before: WHAT_1, amount: 7000 },
+  } }));
+  const fetcher: typeof fetch = async (_, init) => {
+    const body = JSON.parse(String(init?.body));
+    return Response.json(makeStatus({ blockNumber: "202",
+      head: body.shown === ZERO_HASH ? { kind: "ready" } : { kind: "none", finalized: true },
+      results: { [WHAT_1]: absent, [WHAT_2]: { what: WHAT_2, status: "replaced", finalized: true,
+        lastHash: ZERO_HASH, replacedBy: { status: "none", lastHash: ZERO_HASH } } },
+    }));
+  };
+  for (const amount of ["5,000", "7,000"]) {
+    const tab = mountSendTab(storage, fetcher);
+    await tab.controller.openSend();
+    await tick();
+    expect(sheet("not-sent").textContent).toContain(`Your ${amount} $HARBOR didn’t move.`);
+    findButton(sheet("not-sent"), "Cancel")!.click();
+    await tick();
+    disposers.pop()!();
+  }
+  const state = readStoredCoinSend(ADDRESS, COIN_ADDR, storage);
+  expect(state.seen).toBe(ZERO_HASH);
+  expect(state.presses).toEqual({});
+});
+
+test("a recovered write retains a second tab’s pending payment, acknowledgement and highest block across reload", async () => {
+  vi.useFakeTimers();
+  const shared = makeMemoryStorage();
+  shared.setItem(sendKey, JSON.stringify({ seen: ZERO_HASH, maxBlock: "200", presses: { [WHAT_1]: firstPress } }));
+  let full = true;
+  const flaky = { getItem: shared.getItem, setItem(key: string, value: string) {
+    if (full) throw new Error("storage_full");
+    shared.setItem(key, value);
+  } };
+  const snapshots: Record<string, unknown>[] = [];
+  const check: typeof fetch = async (_, init) => {
+    const body = JSON.parse(String(init?.body));
+    snapshots.push(body);
+    const results = Object.fromEntries(body.presses.map(({ what }: { what: string }) =>
+      [what, { what, status: "checking", finalized: false, blockNumber: "201" }]));
+    return Response.json(makeStatus({ blockNumber: body.minBlock === "210" ? "211" : String(200 + snapshots.length), results }));
+  };
+  const a = mountSendTab(flaky, check);
+  await a.controller.openSend();
+  await tick();
+  expect(readStoredCoinSend(ADDRESS, COIN_ADDR, shared).maxBlock).toBe("200");
+  let next!: string;
+  const b = mountSendTab(shared, async (path, init) => {
+    if (path === "/api/coin/send/press") {
+      const prepared = makePrepared(JSON.parse(String(init?.body)), "210");
+      next = prepared.what;
+      return Response.json(prepared);
+    }
+    return Response.json(makeStatus({ blockNumber: "209", lastHash: WHAT_1, results: { [WHAT_1]: went } }));
+  });
+  await b.controller.openSend();
+  await tick();
+  findButton(sheet("sent"), "New send")!.click();
+  await tick();
+  await sendFive();
+  expect(b.approver).toHaveBeenCalledTimes(1);
+  b.controller.close();
+  full = false;
+  await tick(4_010);
+  a.controller.close();
+  const reload = mountSendTab(shared, check);
+  await reload.controller.openSend();
+  expect(snapshots.at(-1)).toMatchObject({ shown: WHAT_1, minBlock: "211", presses: [{ what: next }] });
+});
+
+test.each(["opening", "preparing", "after handoff"])("a stalled response body while %s recovers through status alone", async (phase) => {
+  vi.useFakeTimers();
+  const storage = makeMemoryStorage();
+  let stalled = false;
+  let preparations = 0;
+  let reads = 0;
+  const tab = mountSendTab(storage, async (path, init) => {
+    const body = JSON.parse(String(init?.body));
+    const preparing = path === "/api/coin/send/press";
+    if (preparing) preparations++;
+    else reads++;
+    if (!stalled && phase === (preparing ? "preparing" : body.presses ? "after handoff" : "opening")) {
+      stalled = true;
+      return new Response(new ReadableStream());
+    }
+    if (preparing) return Response.json(makePrepared(body));
+    if (!body.presses) return Response.json(makeStatus());
+    const what = firstWhat(body);
+    return Response.json(makeStatus({ blockNumber: "201", lastHash: what, results: { [what]: { ...went, what } } }));
+  });
+  void tab.controller.openSend();
+  await tick();
+  if (phase !== "opening") await sendFive();
+  await tick(10);
+  expect(stalled).toBe(true);
+  await tick(60_000);
+  expect(reads).toBeGreaterThanOrEqual(2);
+  expect(preparations).toBe(phase === "opening" ? 0 : 1);
+  expect(tab.approver).toHaveBeenCalledTimes(phase === "after handoff" ? 1 : 0);
+  if (phase === "after handoff") expect(sheet("sent").textContent).toContain("5,000");
+  else expect(findButton(document, "Next")).toBeDefined();
 });
