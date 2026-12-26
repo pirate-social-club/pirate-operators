@@ -95,7 +95,8 @@ ${guards}  handle {
       }
       assert.equal(await read(installation, "127.0.0.1"), 204);
       // The app matches the path literally. The query belongs to the challenge.
-      for (const path of ["/.Well-known/pirate-client.json", "/.well-known/Pirate-community.json?nonce=fixture"])
+      for (const path of ["/.Well-known/pirate-client.json", "/.well-known/Pirate-community.json?nonce=fixture",
+        "/.well-known/%70irate-client.json", "/.well-known%2Fpirate-community.json?nonce=fixture"])
         assert.equal(await read(path, "127.0.0.1"), 503, path);
       for (const path of ["/", client, installation, "/api/feed"]) assert.equal(await read(path), 503);
       assert.equal(await read("/", "127.0.0.1"), 503);
