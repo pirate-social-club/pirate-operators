@@ -34,7 +34,7 @@ import {
   type MediaFeedItem,
 } from "./client.ts";
 import { MEDIA_VERSION } from "../../../../packages/community-media/contracts.ts";
-import type { KeptFeed, KeptPicture } from "./kept-feed.ts";
+import type { KeptFeed, KeptPage, KeptPicture } from "./kept-feed.ts";
 import { FeedSkeleton, frameClass } from "./feed-skeleton.tsx";
 import { FeedVideoPlayer } from "./feed-video-player.tsx";
 import { songLine } from "./posted-video.tsx";
@@ -437,7 +437,8 @@ export function MediaFeed(props: {
     busy = true;
     setReading("now");
     const seen = reset ? new Set<string>() : new Set(items().map(({ id }) => id));
-    let found: readonly MediaFeedItem[] = [],
+    let ordinary: KeptPage | undefined,
+      found: readonly MediaFeedItem[] = [],
       linked: MediaFeedItem | undefined,
       placed: MediaFeedItem | undefined,
       feedDone = false,
@@ -462,6 +463,9 @@ export function MediaFeed(props: {
         const page = await props.client.feed(cursor);
         if (gone || readGen !== generation) return;
         cursor = page.cursor;
+        // Home keeps the first nonempty page in server order, even if its
+        // only video is already playing and this view reads on.
+        if (first && !ordinary?.items.length) ordinary = { items: page.items, cursor };
         found = page.items.filter(({ id }) => !seen.has(id));
       }
     } catch {
@@ -501,8 +505,7 @@ export function MediaFeed(props: {
     }
     setHasMore(cursor !== null);
     setReading(end);
-    if (first && asked && end !== "failed" && cursor !== undefined)
-      props.kept?.keep(asked, { items: found, cursor });
+    if (asked && end !== "failed" && ordinary) props.kept?.keep(asked, ordinary);
   }
   /** The linked video, or nothing if it cannot be watched: then this says so,
    * and the others are there. Any other failure is thrown. */
