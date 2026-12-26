@@ -138,11 +138,16 @@ function renderTokens(
   return rendered;
 }
 
-function renderDebugMobileAuthXml(canonicalOrigin: string, signInEnabled: boolean): string {
+function renderDebugMobileAuthXml(
+  canonicalOrigin: string,
+  signInEnabled: boolean,
+  studyEnabled: boolean,
+): string {
   const host = new URL(canonicalOrigin).hostname;
   return `<resources>
     <string name="pirate_callback_host" translatable="false" formatted="false">${host}</string>
     <bool name="pirate_sign_in_enabled">${signInEnabled ? "true" : "false"}</bool>
+    <bool name="pirate_study_enabled">${studyEnabled ? "true" : "false"}</bool>
 </resources>
 `;
 }
@@ -173,12 +178,15 @@ function verifySignedOutIosPrivacyManifest(privacyXml: string): void {
   }
 }
 
-function renderDebugCallbackManifest(canonicalOrigin: string): string {
+function renderDebugCallbackManifest(canonicalOrigin: string, studyEnabled: boolean): string {
   const originUrl = new URL(canonicalOrigin);
   const portAttr = originUrl.port ? `\n                    android:port="${originUrl.port}"` : "";
+  const audioPermission = studyEnabled
+    ? `    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n`
+    : "";
   return `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <application>
+${audioPermission}    <application>
         <activity
             android:name="club.pirate.community.listener.MobileCallbackActivity"
             android:enabled="@bool/pirate_sign_in_enabled"
@@ -205,6 +213,7 @@ function runtimeConfigFor(
   templateDigest: string,
 ): MobileAppRuntimeConfig {
   const androidSignIn = platform === "android" && input.features.signIn === true;
+  const androidStudy = androidSignIn && input.features.study === true;
   return {
     schema: MOBILE_APP_CONFIG_SCHEMA,
     communityId: input.communityId,
@@ -231,7 +240,11 @@ function runtimeConfigFor(
       privacyPolicyUrl: input.legal.privacyPolicyUrl,
       ...(input.legal.termsUrl ? { termsUrl: input.legal.termsUrl } : {}),
     },
-    features: androidSignIn ? { songsListener: true, signIn: true } : { songsListener: true },
+    features: androidStudy
+      ? { songsListener: true, signIn: true, study: true }
+      : androidSignIn
+        ? { songsListener: true, signIn: true }
+        : { songsListener: true },
     ...(androidSignIn && input.mobileAuth ? { mobileAuth: input.mobileAuth } : {}),
   };
 }
@@ -313,10 +326,10 @@ export function scaffoldCommunityApp(options: ScaffoldOptions): MobileScaffoldRe
   const androidTemplateDir = resolve(options.androidTemplateDir ?? DEFAULT_ANDROID_TEMPLATE);
   const includeIos = platforms.includes("ios");
   const includeAndroid = platforms.includes("android");
-  if (includeIos && input.features.signIn === true) {
+  if (includeIos && (input.features.signIn === true || input.features.study === true)) {
     throw new MobileContractError(
       "unsupported_ios_sign_in",
-      "Stage 2 signIn is Android-only and cannot be enabled for iOS output",
+      "Stage 2 signIn and private Study are Android-only and cannot be enabled for iOS output",
     );
   }
 
@@ -392,13 +405,14 @@ export function scaffoldCommunityApp(options: ScaffoldOptions): MobileScaffoldRe
         "{{PIRATE_ADAPTIVE_BACKGROUND_HEX}}": adaptiveBg,
         "{{PIRATE_CALLBACK_HOST}}": originUrl.hostname,
         "{{PIRATE_SIGN_IN_ENABLED}}": input.features.signIn === true ? "true" : "false",
+        "{{PIRATE_STUDY_ENABLED}}": input.features.study === true ? "true" : "false",
       },
     });
     if (input.features.signIn === true) {
       writeChecked(
         outDir,
         "android/app/src/debug/AndroidManifest.xml",
-        renderDebugCallbackManifest(input.canonicalOrigin),
+        renderDebugCallbackManifest(input.canonicalOrigin, input.features.study === true),
       );
     }
     const androidConfig = runtimeConfigFor(input, "android", androidTemplateDigest);
@@ -618,6 +632,7 @@ export function verifyScaffoldOutput(outDirPath: string): {
       const expectedDebugAuthXml = renderDebugMobileAuthXml(
         cfg.canonicalOrigin,
         cfg.features.signIn === true,
+        cfg.features.study === true,
       );
       if (actualDebugAuthXml !== expectedDebugAuthXml) {
         throw new MobileContractError(
@@ -627,15 +642,22 @@ export function verifyScaffoldOutput(outDirPath: string): {
       }
     }
     if (cfg.features.signIn === true) {
+      const studyEnabled = cfg.features.study === true;
+      const expectedFeatureKeys = studyEnabled
+        ? "signIn,songsListener,study"
+        : "signIn,songsListener";
+      const expectedScopes = studyEnabled
+        ? ["session:read", "study:private"]
+        : ["session:read"];
       if (
         check.platform !== "android" ||
-        featureKeys.join(",") !== "signIn,songsListener" ||
+        featureKeys.join(",") !== expectedFeatureKeys ||
         !cfg.mobileAuth ||
         Object.keys(cfg.mobileAuth).sort().join(",") !== "callbackPath,scopes" ||
         cfg.mobileAuth.callbackPath !== "/mobile/callback" ||
         !Array.isArray(cfg.mobileAuth.scopes) ||
-        cfg.mobileAuth.scopes.length !== 1 ||
-        cfg.mobileAuth.scopes[0] !== "session:read"
+        cfg.mobileAuth.scopes.length !== expectedScopes.length ||
+        cfg.mobileAuth.scopes.some((s, i) => s !== expectedScopes[i])
       ) {
         throw new MobileContractError("runtime_config_receipt_mismatch", check.configPath);
       }
@@ -643,7 +665,7 @@ export function verifyScaffoldOutput(outDirPath: string): {
         throw new MobileContractError("missing_required_platform_file", "android/app/src/debug/AndroidManifest.xml");
       }
       const manifestXml = readFileSync(debugManifestPath, "utf8");
-      if (manifestXml !== renderDebugCallbackManifest(cfg.canonicalOrigin)) {
+      if (manifestXml !== renderDebugCallbackManifest(cfg.canonicalOrigin, studyEnabled)) {
         throw new MobileContractError("debug_callback_manifest_mismatch", "android/app/src/debug/AndroidManifest.xml");
       }
     } else {

@@ -21,6 +21,19 @@ import {
 import { equalTokens } from "./token-comparison.ts";
 
 export const MOBILE_SCOPE_SESSION_READ = "session:read" as const;
+export const MOBILE_SCOPE_STUDY_PRIVATE = "study:private" as const;
+export const MOBILE_SCOPE_SET_READ_ONLY = MOBILE_SCOPE_SESSION_READ;
+export const MOBILE_SCOPE_SET_STUDY_PRIVATE =
+  `${MOBILE_SCOPE_SESSION_READ} ${MOBILE_SCOPE_STUDY_PRIVATE}` as const;
+export type MobileScope =
+  | typeof MOBILE_SCOPE_SESSION_READ
+  | typeof MOBILE_SCOPE_STUDY_PRIVATE;
+export type MobileScopeString =
+  | typeof MOBILE_SCOPE_SET_READ_ONLY
+  | typeof MOBILE_SCOPE_SET_STUDY_PRIVATE;
+export type AllowedMobileScopes =
+  | readonly [typeof MOBILE_SCOPE_SESSION_READ]
+  | readonly [typeof MOBILE_SCOPE_SESSION_READ, typeof MOBILE_SCOPE_STUDY_PRIVATE];
 export const MOBILE_CALLBACK_PATH = "/mobile/callback" as const;
 export const MOBILE_TX_COOKIE_NAME = "__Host-pirate_mobile_tx" as const;
 
@@ -48,7 +61,7 @@ export interface RegisteredAndroidMobileClient {
   readonly clientId: string;
   readonly displayName: string;
   readonly redirectUri: string;
-  readonly allowedScopes: readonly [typeof MOBILE_SCOPE_SESSION_READ];
+  readonly allowedScopes: AllowedMobileScopes;
   readonly androidSha256CertFingerprints: readonly string[];
 }
 
@@ -57,13 +70,34 @@ export interface RegisteredIosMobileClient {
   readonly clientId: string;
   readonly displayName: string;
   readonly redirectUri: string;
-  readonly allowedScopes: readonly [typeof MOBILE_SCOPE_SESSION_READ];
+  readonly allowedScopes: AllowedMobileScopes;
   readonly iosAppId: string;
 }
 
 export type RegisteredMobileClient =
   | RegisteredAndroidMobileClient
   | RegisteredIosMobileClient;
+
+export function scopeIncludes(grantedScope: string, required: MobileScope): boolean {
+  return grantedScope.split(" ").includes(required);
+}
+
+export function clientAllowsScope(
+  client: RegisteredMobileClient,
+  requestedScope: string,
+): requestedScope is MobileScopeString {
+  const scopes: readonly MobileScope[] = client.allowedScopes;
+  if (requestedScope === MOBILE_SCOPE_SET_READ_ONLY) {
+    return scopes.includes(MOBILE_SCOPE_SESSION_READ);
+  }
+  if (requestedScope === MOBILE_SCOPE_SET_STUDY_PRIVATE) {
+    return (
+      scopes.includes(MOBILE_SCOPE_SESSION_READ) &&
+      scopes.includes(MOBILE_SCOPE_STUDY_PRIVATE)
+    );
+  }
+  return false;
+}
 
 function fail(code: string, status = 400): never {
   throw new CommunityError(code, status);
@@ -157,6 +191,19 @@ export function parseMobileAppClients(
     const redirectUri = typeof record.redirectUri === "string" ? record.redirectUri : "";
     const scopes = record.allowedScopes;
 
+    let parsedScopes: AllowedMobileScopes | null = null;
+    if (Array.isArray(scopes)) {
+      if (scopes.length === 1 && scopes[0] === MOBILE_SCOPE_SESSION_READ) {
+        parsedScopes = [MOBILE_SCOPE_SESSION_READ];
+      } else if (
+        scopes.length === 2 &&
+        scopes[0] === MOBILE_SCOPE_SESSION_READ &&
+        scopes[1] === MOBILE_SCOPE_STUDY_PRIVATE
+      ) {
+        parsedScopes = [MOBILE_SCOPE_SESSION_READ, MOBILE_SCOPE_STUDY_PRIVATE];
+      }
+    }
+
     if (
       !clientId ||
       clientId.length > 128 ||
@@ -166,9 +213,7 @@ export function parseMobileAppClients(
       displayName.length > 64 ||
       /[\u0000-\u001f\u007f]/.test(displayName) ||
       redirectUri !== expectedRedirect ||
-      !Array.isArray(scopes) ||
-      scopes.length !== 1 ||
-      scopes[0] !== MOBILE_SCOPE_SESSION_READ
+      !parsedScopes
     ) {
       fail("invalid_mobile_app_clients", 503);
     }
@@ -205,7 +250,7 @@ export function parseMobileAppClients(
         clientId,
         displayName,
         redirectUri,
-        allowedScopes: [MOBILE_SCOPE_SESSION_READ],
+        allowedScopes: parsedScopes,
         androidSha256CertFingerprints: fingerprints,
       });
     } else {
@@ -218,7 +263,7 @@ export function parseMobileAppClients(
         clientId,
         displayName,
         redirectUri,
-        allowedScopes: [MOBILE_SCOPE_SESSION_READ],
+        allowedScopes: parsedScopes,
         iosAppId,
       });
     }
@@ -281,11 +326,14 @@ export interface VerifiedDpopProof {
 export async function verifyAndRecordDpopProof(params: {
   readonly db: D1Database;
   readonly dpopHeader: string | null;
-  readonly expectedMethod: "GET" | "POST";
+  readonly expectedMethod: "GET" | "POST" | "PUT";
   readonly expectedUri: string;
   readonly expectedAccessToken?: string;
   readonly nowMs: number;
 }): Promise<VerifiedDpopProof> {
+  if (params.expectedUri.includes("?") || params.expectedUri.includes("#")) {
+    fail("invalid_dpop_proof", 400);
+  }
   const raw = params.dpopHeader?.trim();
   if (!raw || raw.length > 4096) {
     fail("invalid_dpop_proof", 400);
@@ -466,15 +514,18 @@ export async function mobileAuthStart(params: {
     typeof params.body.code_challenge === "string" ? params.body.code_challenge : "";
   const codeChallengeMethod = params.body.code_challenge_method;
   const jkt = typeof params.body.jkt === "string" ? params.body.jkt : "";
-  const scope = params.body.scope;
+  const scope = typeof params.body.scope === "string" ? params.body.scope : "";
 
-  if (scope !== MOBILE_SCOPE_SESSION_READ) {
+  if (scope !== MOBILE_SCOPE_SET_READ_ONLY && scope !== MOBILE_SCOPE_SET_STUDY_PRIVATE) {
     fail("invalid_scope", 400);
   }
 
   const client = findClient(params.clients, clientId);
   if (!client || client.redirectUri !== redirectUri) {
     fail("invalid_request", 400);
+  }
+  if (!clientAllowsScope(client, scope)) {
+    fail("invalid_scope", 400);
   }
   try {
     bytes32(communityId);
@@ -517,7 +568,7 @@ export async function mobileAuthStart(params: {
       params.context.origin,
       client.clientId,
       client.redirectUri,
-      MOBILE_SCOPE_SESSION_READ,
+      scope,
       state,
       codeChallenge,
       "S256",
@@ -544,6 +595,7 @@ export async function mobileAuthBindBrowser(params: {
 }): Promise<{
   readonly transactionId: string;
   readonly client: RegisteredMobileClient;
+  readonly scope: MobileScopeString;
   readonly csrfToken: string;
   readonly setCookie?: string;
 }> {
@@ -552,7 +604,7 @@ export async function mobileAuthBindBrowser(params: {
   }
   const row = await params.db
     .prepare(
-      `SELECT transaction_id,client_id,status,browser_binding_hash,browser_csrf_token,expires_at
+      `SELECT transaction_id,client_id,scope,status,browser_binding_hash,browser_csrf_token,expires_at
        FROM mobile_auth_transactions
        WHERE transaction_id=? AND community_id=? AND community_origin=?`,
     )
@@ -560,6 +612,7 @@ export async function mobileAuthBindBrowser(params: {
     .first<{
       transaction_id: string;
       client_id: string;
+      scope: string;
       status: string;
       browser_binding_hash: string | null;
       browser_csrf_token: string | null;
@@ -570,7 +623,7 @@ export async function mobileAuthBindBrowser(params: {
     fail("invalid_grant", 400);
   }
   const client = findClient(params.clients, row.client_id);
-  if (!client) {
+  if (!client || !clientAllowsScope(client, row.scope)) {
     fail("invalid_grant", 400);
   }
 
@@ -590,6 +643,7 @@ export async function mobileAuthBindBrowser(params: {
       return {
         transactionId: row.transaction_id,
         client,
+        scope: row.scope,
         csrfToken,
         setCookie: formatMobileTxCookie(bindingToken, MOBILE_TX_TTL_SECONDS),
       };
@@ -622,6 +676,7 @@ export async function mobileAuthBindBrowser(params: {
     return {
       transactionId: row.transaction_id,
       client,
+      scope: row.scope,
       csrfToken: reloaded.browser_csrf_token,
     };
   }
@@ -638,6 +693,7 @@ export async function mobileAuthBindBrowser(params: {
   return {
     transactionId: row.transaction_id,
     client,
+    scope: row.scope,
     csrfToken: row.browser_csrf_token,
   };
 }
@@ -646,6 +702,7 @@ interface BoundTransactionRow {
   readonly transaction_id: string;
   readonly client_id: string;
   readonly redirect_uri: string;
+  readonly scope: string;
   readonly state: string;
   readonly status: string;
   readonly browser_binding_hash: string | null;
@@ -672,7 +729,7 @@ async function requireBoundTransaction(params: {
   }
   const tx = await params.db
     .prepare(
-      `SELECT transaction_id,client_id,redirect_uri,state,status,
+      `SELECT transaction_id,client_id,redirect_uri,scope,state,status,
               browser_binding_hash,browser_csrf_token,expires_at
        FROM mobile_auth_transactions
        WHERE transaction_id=? AND community_id=? AND community_origin=?`,
@@ -694,7 +751,7 @@ async function requireBoundTransaction(params: {
     fail("invalid_grant", 400);
   }
   const client = findClient(params.clients, tx.client_id);
-  if (!client || client.redirectUri !== tx.redirect_uri) {
+  if (!client || client.redirectUri !== tx.redirect_uri || !clientAllowsScope(client, tx.scope)) {
     fail("invalid_grant", 400);
   }
   return { tx, client };
@@ -733,6 +790,10 @@ export async function mobileAuthChallenge(params: {
   const subject = rawAddress.toLowerCase() as Address;
   const challengeId = token();
   const expiresAt = Math.min(params.nowMs + MOBILE_CHALLENGE_TTL_SECONDS * 1000, tx.expires_at);
+  const statement =
+    tx.scope === MOBILE_SCOPE_SET_STUDY_PRIVATE
+      ? `Sign in to ${tx.client_id} on ${params.context.origin} (community ${params.context.communityId}, scope ${tx.scope}, tx ${tx.transaction_id}). Authorizes private spoken Study lessons for this app only. This does not create a web session, publish public results, join, or authorize spending.`
+      : `Sign in to ${tx.client_id} on ${params.context.origin} (community ${params.context.communityId}, scope ${MOBILE_SCOPE_SESSION_READ}, tx ${tx.transaction_id}). This does not create a web session, join, or authorize signing.`;
   const message = createSiweMessage({
     address: getAddress(rawAddress),
     chainId: 6343,
@@ -742,7 +803,7 @@ export async function mobileAuthChallenge(params: {
     nonce: token(),
     issuedAt: new Date(params.nowMs),
     expirationTime: new Date(expiresAt),
-    statement: `Sign in to ${tx.client_id} on ${params.context.origin} (community ${params.context.communityId}, scope ${MOBILE_SCOPE_SESSION_READ}, tx ${tx.transaction_id}). This does not create a web session, join, or authorize signing.`,
+    statement,
   });
 
   const txStillBound =
@@ -1106,6 +1167,7 @@ export async function mobileAuthToken(params: {
       tx.community_origin !== params.context.origin ||
       tx.client_id !== clientId ||
       tx.redirect_uri !== redirectUri ||
+      !clientAllowsScope(client, tx.scope) ||
       !equalTokens(tx.jkt, proof.jkt) ||
       !tx.account_id ||
       !tx.binding_id ||
@@ -1224,7 +1286,7 @@ export async function mobileAuthToken(params: {
       refresh_token: refreshToken,
       expires_in: Math.max(1, Math.floor((accessExpiresAt - params.nowMs) / 1000)),
       refresh_expires_in: Math.max(1, Math.floor((familyExpiresAt - params.nowMs) / 1000)),
-      scope: MOBILE_SCOPE_SESSION_READ,
+      scope: tx.scope,
     };
   }
 
@@ -1277,6 +1339,7 @@ export async function mobileAuthToken(params: {
       row.community_id !== params.context.communityId ||
       row.community_origin !== params.context.origin ||
       row.client_id !== clientId ||
+      !clientAllowsScope(client, row.scope) ||
       !equalTokens(row.jkt, proof.jkt)
     ) {
       fail("invalid_grant", 400);
@@ -1418,7 +1481,7 @@ export async function mobileAuthToken(params: {
       refresh_token: nextRefresh,
       expires_in: Math.max(1, Math.floor((accessExpiresAt - params.nowMs) / 1000)),
       refresh_expires_in: Math.max(1, Math.floor((row.family_expires_at - params.nowMs) / 1000)),
-      scope: MOBILE_SCOPE_SESSION_READ,
+      scope: row.scope,
     };
   }
 
@@ -1472,14 +1535,15 @@ export async function mobileSessionRead(params: {
       community_origin: string;
       client_id: string;
       jkt: string;
-      scope: typeof MOBILE_SCOPE_SESSION_READ;
+      scope: MobileScopeString;
       account_id: string;
       author_id: Hex;
       wallet: Address;
       blocked: number;
     }>();
 
-  if (!row || !equalTokens(row.jkt, proof.jkt) || !findClient(params.clients, row.client_id)) {
+  const client = row ? findClient(params.clients, row.client_id) : undefined;
+  if (!row || !equalTokens(row.jkt, proof.jkt) || !client || !clientAllowsScope(client, row.scope)) {
     fail("invalid_token", 401);
   }
   if (row.blocked) {

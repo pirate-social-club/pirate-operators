@@ -1,5 +1,5 @@
 import type { DanceFence } from "../packages/dance/contracts.ts";
-import type { DancePrivateRequestSession } from "./dance-private-session.ts";
+import type { PrivateStudyRequestSession } from "./mobile-private-session.ts";
 import { StudyError } from "../packages/study/contracts.ts";
 
 /** Reuse the actual request session's accepting predicates. Prefixing the real
@@ -8,7 +8,7 @@ import { StudyError } from "../packages/study/contracts.ts";
  * Prepared statements/results/CAS metadata remain those of the native engine. */
 export function studyV5Database(
   db: D1Database,
-  session: DancePrivateRequestSession,
+  session: PrivateStudyRequestSession,
   checkRuntime: () => void,
   sourceFences: () => readonly DanceFence[] = () => [],
   /** For a request that asks one thing of the database after another and checks

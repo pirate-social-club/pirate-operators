@@ -26,19 +26,26 @@ internal class MobileVault(context: Context, private val pin: Community) {
     fun create() {
         clear()
         proof = MobileProof.open(create = true)
-        val spec = KeyGenParameterSpec.Builder(STORE, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-            .setKeySize(256).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build()
-        key = KeyGenerator.getInstance("AES", "AndroidKeyStore").run {
-            init(spec)
-            generateKey()
+        val backend = MobileStudyTestHooks.keyBackend
+        key = if (backend != null) {
+            backend.openAesKey(STORE, create = true)
+        } else {
+            val spec = KeyGenParameterSpec.Builder(STORE, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setKeySize(256).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build()
+            KeyGenerator.getInstance("AES", "AndroidKeyStore").run {
+                init(spec)
+                generateKey()
+            }
         }
     }
 
     fun restore(): JSONObject? {
         if (!file.baseFile.exists() && !File(file.baseFile.path + ".bak").exists()) return null
         proof = MobileProof.open(create = false)
-        key = androidKeys().getKey(STORE, null) as SecretKey
+        val backend = MobileStudyTestHooks.keyBackend
+        key = if (backend != null) backend.openAesKey(STORE, create = false)
+            else androidKeys().getKey(STORE, null) as SecretKey
         val bytes = file.readFully()
         require(bytes.size in 29..8192)
         val cipher = Cipher.getInstance(AES)
@@ -75,7 +82,9 @@ internal class MobileVault(context: Context, private val pin: Community) {
             file.delete()
         } finally {
             try {
-                androidKeys().deleteEntry(STORE)
+                val backend = MobileStudyTestHooks.keyBackend
+                if (backend != null) backend.deleteAesKey(STORE)
+                else androidKeys().deleteEntry(STORE)
             } finally {
                 MobileProof.delete()
             }

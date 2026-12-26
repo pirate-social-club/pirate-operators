@@ -22,7 +22,7 @@ export function previous(from: string) {
       Object.entries(identity(app)).some(([k,v]) => v !== record[k]) ||
       app.android.versionName !== record.versionName || app.android.versionCode !== record.versionCode ||
       record.sourceCommit !== app.sourceCommit || record.inputSha256 !== sha256(input) ||
-      app.features.signIn || app.branding.iconPath !== "icon-1024.png") {
+      app.features.signIn || app.features.study || app.branding.iconPath !== "icon-1024.png") {
     throw new Error("Saved identity or input changed. Start with an intact output folder and use flags for edits.");
   }
   const logo = join(from, "input/icon-1024.png");

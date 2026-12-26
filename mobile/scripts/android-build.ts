@@ -109,7 +109,7 @@ export function assemble(project: string, result: string, offline: boolean, key?
     { cwd, encoding: "utf8" });
   if (check.status !== 0) throw new Error("Package check failed. " + (check.stderr || check.error || check.signal));
   const info = JSON.parse(check.stdout);
-  if (info.signIn || (key && (info.signingCertSha256 !== key.fingerprint || (bundle && info.aabSigningCertSha256 !== key.fingerprint)))) {
+  if (info.signIn || info.study || (key && (info.signingCertSha256 !== key.fingerprint || (bundle && info.aabSigningCertSha256 !== key.fingerprint)))) {
     throw new Error("Unexpected build features or signing certificate.");
   }
   const outputs = join(cwd, "app/build/outputs");

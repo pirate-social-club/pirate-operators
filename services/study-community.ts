@@ -71,6 +71,8 @@ export interface StudyEnv extends KaraokeEnv, StudyPrivateV5Env {
   STUDY_RESULTS_V3_CONTRACT?: string;
   /** The V4 results contract; must equal the directory's learningRecords. */
   STUDY_RESULTS_V4_CONTRACT?: string;
+  /** Optional registered native mobile clients JSON for DPoP private Study. */
+  MOBILE_APP_CLIENTS_JSON?: string;
 }
 export interface StudyCommunityPorts {
   privateV5?: StudyV5Request;

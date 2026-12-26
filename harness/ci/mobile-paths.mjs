@@ -8,8 +8,8 @@ import { fileURLToPath } from "node:url";
 
 const MOBILE_PATH_PATTERNS = [
   /^mobile\//,
-  /^packages\/community\/mobile-auth\.ts$/,
-  /^services\/(?:community-mobile-auth|mobile-auth-bridge\.generated|community-application)\.ts$/,
+  /^packages\/community\/(?:mobile-auth|blocks|ordinary-sign-in)\.ts$/,
+  /^services\/(?:community-mobile-auth|mobile-auth-bridge\.generated|mobile-private-session|community-application|study-v5-http|study-community-api|study-spoken)\.ts$/,
   /^apps\/web\/src\/mobile\//,
   /^apps\/web\/scripts\/build-mobile-auth\.ts$/,
   /^apps\/web\/src\/listener\//,

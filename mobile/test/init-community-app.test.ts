@@ -139,8 +139,8 @@ test("deriveReverseDnsIdentifier produces iOS- and Android-valid defaults throug
         sourceCommit: SOURCE_COMMIT,
       });
       assert.equal(result.input.ios.bundleId, result.input.android.applicationId);
-      assert.equal(result.receipt?.files.length, 98);
-      assert.equal(verifyScaffoldOutput(scaffoldOut).checkedFiles, 98);
+      assert.equal(result.receipt?.files.length, 105);
+      assert.equal(verifyScaffoldOutput(scaffoldOut).checkedFiles, 105);
     }
   });
 });
@@ -249,7 +249,7 @@ test("initCommunityApp enforces all wire-vectors.json bootstrap and community ac
           scaffoldOutDir: scaffoldOut,
           sourceCommit: SOURCE_COMMIT,
         });
-        assert.equal(res.receipt?.files.length, 98, `bootstrap accept vector ${bc.id}`);
+        assert.equal(res.receipt?.files.length, 105, `bootstrap accept vector ${bc.id}`);
       } else {
         await assert.rejects(
           initCommunityApp({
@@ -281,7 +281,7 @@ test("initCommunityApp enforces all wire-vectors.json bootstrap and community ac
           scaffoldOutDir: scaffoldOut,
           sourceCommit: SOURCE_COMMIT,
         });
-        assert.equal(res.receipt?.files.length, 98, `community accept vector ${cc.id}`);
+        assert.equal(res.receipt?.files.length, 105, `community accept vector ${cc.id}`);
       } else {
         await assert.rejects(
           initCommunityApp({
@@ -404,8 +404,8 @@ test("initCommunityApp bootstraps from real mounted communityFetch (including ic
     assert.deepEqual(verifySquarePngIcon(readFileSync(res.adaptiveForegroundPath)), { width: 1024, height: 1024 });
 
     assert.ok(res.receipt);
-    assert.equal(res.receipt.files.length, 98);
-    assert.equal(verifyScaffoldOutput(scaffoldOut).checkedFiles, 98);
+    assert.equal(res.receipt.files.length, 105);
+    assert.equal(verifyScaffoldOutput(scaffoldOut).checkedFiles, 105);
     assert.equal(existsSync(join(scaffoldOut, "android/app/src/debug/AndroidManifest.xml")), false);
   });
 });

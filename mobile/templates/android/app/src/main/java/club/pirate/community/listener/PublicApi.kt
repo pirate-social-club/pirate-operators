@@ -89,11 +89,14 @@ class PublicApi(val pin: Community, val http: OkHttpClient = listenerHttp(pin)) 
         }
     }
 
-    suspend fun activities(song: Song): Map<CommunityActivity, String> {
+    suspend fun activities(song: Song): Map<CommunityActivity, String> =
+        activityAvailability(song).links
+
+    suspend fun activityAvailability(song: Song): ActivityAvailability {
         // Recheck the community after backgrounding or a site restore. An ordinary
         // feed or playback request never depends on practice being available.
         wire.bootstrap(read("/.well-known/pirate-client.json"))
-        return wire.activities(read("/api/capabilities/opening"), song.id)
+        return wire.activityAvailability(read("/api/capabilities/opening"), song.id)
     }
 
     suspend fun artwork(url: String) = load(url, "image/*", 4L * 1024 * 1024)

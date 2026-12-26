@@ -7,7 +7,6 @@ import okhttp3.MediaType.Companion.toMediaType
 import okio.BufferedSink
 import org.json.JSONObject
 
-private const val SCOPE = "session:read"
 private val opaque = Regex("[0-9a-f]{64}")
 
 internal class Pending(val state: String, val verifier: String, val expires: Long) {
@@ -41,6 +40,7 @@ private class Mutation(json: JSONObject) : RequestBody() {
 // The public playback client remains GET-only. This separate client has four fixed routes.
 internal class MobileApi(private val pin: Community, private val vault: MobileVault) {
     private val app = BuildConfig.APPLICATION_ID
+    private val scope = if (pin.study) "session:read study:private" else "session:read"
     val callback = pin.origin + "/mobile/callback"
     private val http = OkHttpClient.Builder().cookieJar(CookieJar.NO_COOKIES)
         .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
@@ -69,6 +69,7 @@ internal class MobileApi(private val pin: Community, private val vault: MobileVa
                 response.code == 200 && path != "auth/logout" -> json
                 response.code == 401 && json.optString("error") == "invalid_token" -> throw InvalidAccess()
                 response.code == 403 && json.optString("error") == "account_blocked" -> throw MobileAccountBlocked()
+                response.code == 403 && json.optString("error") == "insufficient_scope" -> throw InvalidGrant()
                 response.code == 400 && json.optString("error") == "invalid_grant" -> throw InvalidGrant()
                 else -> error("Unexpected mobile response")
             }
@@ -81,7 +82,7 @@ internal class MobileApi(private val pin: Community, private val vault: MobileVa
         val reply = request("auth/start", JSONObject()
             .put("clientId", app).put("redirectUri", callback).put("communityId", pin.id)
             .put("state", state).put("code_challenge", digest(verifier)).put("code_challenge_method", "S256")
-            .put("jkt", vault.proof.thumbprint).put("scope", SCOPE))
+            .put("jkt", vault.proof.thumbprint).put("scope", scope))
         val id = reply.get("transactionId") as String
         val url = pin.origin + "/mobile/auth?tx=" + id
         require(id.matches(opaque) && reply.get("authorizationUrl") == url)
@@ -90,7 +91,7 @@ internal class MobileApi(private val pin: Community, private val vault: MobileVa
 
     private fun exchange(body: JSONObject, identityHash: String?): Tokens {
         val reply = request("auth/token", body.put("clientId", app))
-        require(reply.get("token_type") == "DPoP" && reply.get("scope") == SCOPE)
+        require(reply.get("token_type") == "DPoP" && reply.get("scope") == scope)
         val access = reply.get("access_token") as String
         val refresh = reply.get("refresh_token") as String
         require(access.matches(opaque) && refresh.matches(opaque) && refresh != access)
@@ -107,7 +108,7 @@ internal class MobileApi(private val pin: Community, private val vault: MobileVa
 
     fun session(access: String): Member {
         val reply = request("session", access = access)
-        require(reply.get("origin") == pin.origin && reply.get("communityId") == pin.id && reply.get("scope") == SCOPE)
+        require(reply.get("origin") == pin.origin && reply.get("communityId") == pin.id && reply.get("scope") == scope)
         val account = reply.get("accountId") as String
         val author = reply.get("authorId") as String
         val wallet = reply.get("wallet") as String

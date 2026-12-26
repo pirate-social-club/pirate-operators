@@ -1,5 +1,5 @@
 PRAGMA foreign_keys = ON;
--- Opt-in mobile native authentication state (Stage 2 read-only session:read).
+-- Opt-in mobile native authentication state (session:read and optional study:private).
 -- Kept separate from web login_challenges, community_sessions, and learning_authorizations.
 
 CREATE TABLE mobile_auth_transactions (
@@ -8,7 +8,7 @@ CREATE TABLE mobile_auth_transactions (
   community_origin TEXT NOT NULL,
   client_id TEXT NOT NULL,
   redirect_uri TEXT NOT NULL,
-  scope TEXT NOT NULL CHECK(scope = 'session:read'),
+  scope TEXT NOT NULL CHECK(scope IN ('session:read', 'session:read study:private')),
   state TEXT NOT NULL,
   code_challenge TEXT NOT NULL,
   code_challenge_method TEXT NOT NULL CHECK(code_challenge_method = 'S256'),
@@ -50,7 +50,7 @@ CREATE TABLE mobile_token_families (
   account_id TEXT NOT NULL REFERENCES community_accounts(account_id) ON DELETE CASCADE,
   binding_id TEXT NOT NULL REFERENCES credential_bindings(binding_id) ON DELETE CASCADE,
   jkt TEXT NOT NULL,
-  scope TEXT NOT NULL CHECK(scope = 'session:read'),
+  scope TEXT NOT NULL CHECK(scope IN ('session:read', 'session:read study:private')),
   created_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL,
   revoked_at INTEGER

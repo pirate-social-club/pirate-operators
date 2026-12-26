@@ -1,4 +1,5 @@
 <resources>
     <string name="pirate_callback_host" translatable="false" formatted="false">{{PIRATE_CALLBACK_HOST}}</string>
     <bool name="pirate_sign_in_enabled">{{PIRATE_SIGN_IN_ENABLED}}</bool>
+    <bool name="pirate_study_enabled">{{PIRATE_STUDY_ENABLED}}</bool>
 </resources>

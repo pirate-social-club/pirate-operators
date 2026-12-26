@@ -46,7 +46,7 @@ android {
         }
         val config = JsonSlurper().parse(file("src/main/assets/community-app-config.json")) as Map<*, *>
         require(config["features"] == mapOf("songsListener" to true) && "mobileAuth" !in config) {
-            "Sign-in is debug-only. Generate a signed-out release input."
+            "Sign-in and Study are debug-only. Generate a signed-out release input."
         }
         releaseBuild.signingConfig = signingConfigs.create("upload") {
             storeFile = resolved.toFile()
@@ -71,6 +71,15 @@ android {
     }
 }
 kotlin { jvmToolchain(17) }
+
+tasks.matching { it.name.contains("Release") }.configureEach {
+    doFirst {
+        val config = JsonSlurper().parse(file("src/main/assets/community-app-config.json")) as Map<*, *>
+        require(config["features"] == mapOf("songsListener" to true) && "mobileAuth" !in config) {
+            "Sign-in and Study are debug-only. Generate a signed-out release input."
+        }
+    }
+}
 
 dependencies {
     implementation(platform(libs.compose.bom))

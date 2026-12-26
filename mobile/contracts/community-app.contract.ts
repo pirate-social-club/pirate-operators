@@ -11,9 +11,13 @@ export const MIN_ICON_PX = 1024;
 export const MAX_ICON_PX = 4096;
 export const MAX_ICON_BYTES = 4 * 1024 * 1024;
 
+export type MobileAuthScope = "session:read" | "study:private";
+
 export interface MobileAuthConfig {
   readonly callbackPath: "/mobile/callback";
-  readonly scopes: readonly ["session:read"];
+  readonly scopes:
+    | readonly ["session:read"]
+    | readonly ["session:read", "study:private"];
 }
 
 export interface CommunityAppInput {
@@ -54,7 +58,7 @@ export interface CommunityAppInput {
     readonly signIn?: boolean;
     readonly publicVideo: false;
     readonly live: false;
-    readonly study: false;
+    readonly study: boolean;
     readonly karaoke: false;
     readonly dance: false;
     readonly wallet: false;
@@ -92,6 +96,7 @@ export interface MobileAppRuntimeConfig {
   readonly features: {
     readonly songsListener: true;
     readonly signIn?: true;
+    readonly study?: true;
   };
   readonly mobileAuth?: MobileAuthConfig;
 }
@@ -437,7 +442,7 @@ export function validateCommunityAppInput(raw: unknown): CommunityAppInput {
     featuresRaw.songsListener !== true ||
     featuresRaw.publicVideo !== false ||
     featuresRaw.live !== false ||
-    featuresRaw.study !== false ||
+    typeof featuresRaw.study !== "boolean" ||
     featuresRaw.karaoke !== false ||
     featuresRaw.dance !== false ||
     featuresRaw.wallet !== false ||
@@ -447,6 +452,10 @@ export function validateCommunityAppInput(raw: unknown): CommunityAppInput {
     fail("unsupported_feature_enabled");
   }
   const signInEnabled = featuresRaw.signIn === true;
+  const studyEnabled = featuresRaw.study === true;
+  if (studyEnabled && !signInEnabled) {
+    fail("invalid_mobile_auth_config", "study requires signIn");
+  }
   let mobileAuth: MobileAuthConfig | undefined;
   if (!signInEnabled) {
     if (root.mobileAuth !== undefined) {
@@ -455,17 +464,20 @@ export function validateCommunityAppInput(raw: unknown): CommunityAppInput {
   } else {
     const authRaw = asPlainObject(root.mobileAuth, "invalid_mobile_auth_config");
     assertExactKeys(authRaw, ["callbackPath", "scopes"], [], "invalid_mobile_auth_config");
+    const expectedScopes = studyEnabled
+      ? (["session:read", "study:private"] as const)
+      : (["session:read"] as const);
     if (
       authRaw.callbackPath !== "/mobile/callback" ||
       !Array.isArray(authRaw.scopes) ||
-      authRaw.scopes.length !== 1 ||
-      authRaw.scopes[0] !== "session:read"
+      authRaw.scopes.length !== expectedScopes.length ||
+      authRaw.scopes.some((s, i) => s !== expectedScopes[i])
     ) {
       fail("invalid_mobile_auth_config");
     }
     mobileAuth = Object.freeze({
       callbackPath: "/mobile/callback" as const,
-      scopes: Object.freeze(["session:read"] as const),
+      scopes: Object.freeze(expectedScopes),
     });
   }
 
@@ -507,7 +519,7 @@ export function validateCommunityAppInput(raw: unknown): CommunityAppInput {
       ...(signInEnabled ? { signIn: true as const } : {}),
       publicVideo: false as const,
       live: false as const,
-      study: false as const,
+      study: studyEnabled,
       karaoke: false as const,
       dance: false as const,
       wallet: false as const,

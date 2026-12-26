@@ -52,7 +52,7 @@ private fun joseSignature(der: ByteArray): ByteArray {
     return signature
 }
 
-internal class MobileProof private constructor(private val key: PrivateKey, publicKey: ECPublicKey) {
+internal class MobileProof internal constructor(private val key: PrivateKey, publicKey: ECPublicKey) {
     private val jwk = JSONObject()
         .put("crv", "P-256").put("kty", "EC")
         .put("x", coordinate(publicKey.w.affineX)).put("y", coordinate(publicKey.w.affineY))
@@ -60,8 +60,9 @@ internal class MobileProof private constructor(private val key: PrivateKey, publ
     val thumbprint = digest("""{"crv":"P-256","kty":"EC","x":"${jwk.getString("x")}","y":"${jwk.getString("y")}"}""")
 
     fun sign(method: String, url: String, access: String? = null): String {
+        val htu = url.substringBefore('#').substringBefore('?')
         val header = JSONObject().put("typ", "dpop+jwt").put("alg", "ES256").put("jwk", jwk)
-        val claims = JSONObject().put("htm", method).put("htu", url)
+        val claims = JSONObject().put("htm", method).put("htu", htu)
             .put("iat", System.currentTimeMillis() / 1000L).put("jti", nonce())
         if (access != null) claims.put("ath", digest(access))
         val input = encode(header.toString().toByteArray()) + "." + encode(claims.toString().toByteArray())
@@ -73,6 +74,7 @@ internal class MobileProof private constructor(private val key: PrivateKey, publ
 
     companion object {
         fun open(create: Boolean): MobileProof {
+            MobileStudyTestHooks.keyBackend?.let { return it.openProof(create) }
             if (create) {
                 val spec = KeyGenParameterSpec.Builder(KEY, KeyProperties.PURPOSE_SIGN)
                     .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
@@ -94,6 +96,10 @@ internal class MobileProof private constructor(private val key: PrivateKey, publ
             return MobileProof(key, store.getCertificate(KEY).publicKey as ECPublicKey)
         }
 
-        fun delete() = androidKeys().deleteEntry(KEY)
+        fun delete() {
+            val backend = MobileStudyTestHooks.keyBackend
+            if (backend != null) backend.deleteProof()
+            else androidKeys().deleteEntry(KEY)
+        }
     }
 }
