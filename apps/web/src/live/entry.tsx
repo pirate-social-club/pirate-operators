@@ -1622,10 +1622,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setReportUrl(typeof community.reportUrl === "string" ? community.reportUrl : undefined);
     setTelegramBot(community.telegramBot);
     setCommunityAvatar(
-      community.avatarUrl === "/api/public/community/avatar.jpg" ? community.avatarUrl : undefined,
+      !publicService && community.avatarUrl === "/api/public/community/avatar.jpg" ? community.avatarUrl : undefined,
     );
     setCommunityCover(
-      community.coverUrl === "/api/public/community/cover.jpg" ? community.coverUrl : undefined,
+      !publicService && community.coverUrl === "/api/public/community/cover.jpg" ? community.coverUrl : undefined,
     );
     setDescription(
       typeof community.description === "string" ? community.description : "",
@@ -3838,4 +3838,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     </Show>
   );
 }
+
+// Keep the browser from requesting install icons before the service is known.
+const install = document.querySelector<HTMLTemplateElement>("template#community-install");
+if (install && !publicService) install.replaceWith(install.content);
+
 export const disposeApplication = render(() => <App />, document.getElementById("app")!);

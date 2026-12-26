@@ -1,4 +1,4 @@
-import { memberFetch } from "../../live/member-service.ts";
+import { memberFetch, publicService } from "../../live/member-service.ts";
 import type {
   OwnerProfile,
   PublicProfile,
@@ -52,7 +52,9 @@ const media = (value: unknown) => {
       path.includes("#"))
   )
     fail();
-  return path;
+  // Relative images and their retries would go to the static host. Keep
+  // the existing fallbacks until profile images have an anonymous transport.
+  return publicService ? null : path;
 };
 export function decodeProfile(
   value: unknown,
