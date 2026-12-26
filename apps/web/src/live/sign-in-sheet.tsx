@@ -18,6 +18,10 @@ const choice = {
   en: { title: "Sign in", keep: "Continue", another: "Use another account" },
   ar: { title: "تسجيل الدخول", keep: "متابعة", another: "استخدام حساب آخر" },
 };
+const failedWords = {
+  en: { title: "Couldn’t sign in", retry: "Try again" },
+  ar: { title: "تعذّر تسجيل الدخول", retry: "حاول مرة أخرى" },
+};
 /** Another use of the wallet has not ended, in another tab or in this one. */
 const reasons: Partial<Record<SignInSheetState, string>> = {
   busy: "Your wallet is busy in another tab.",
@@ -47,15 +51,18 @@ export function SignInSheet(props: SignInSheetProps) {
   // The last state stays drawn while the sheet moves out of view.
   const state = createMemo<SignInSheetState>((last) => props.state ?? last ?? "working");
   const working = () => state() === "working";
-  const locale = liveStatusLocale();
-  const words = choice[locale];
+  const locale = () => liveStatusLocale();
+  const words = () => choice[locale()];
   const heading = () => {
     const now = state();
-    return now === "account" ? words.title : now === "waiting" ? chainWaitWords(locale).title : headings[now];
+    if (now === "account") return words().title;
+    if (now === "waiting") return chainWaitWords(locale()).title;
+    if (now === "failed") return failedWords[locale()].title;
+    return headings[now];
   };
   /** It goes on by itself, and can be left. */
   const waiting = () => state() === "waiting";
-  const reason = () => (waiting() ? chainWaitWords(locale).signIn : reasons[state()]);
+  const reason = () => (waiting() ? chainWaitWords(locale()).signIn : reasons[state()]);
   const retries = () => state() === "failed" || state() === "busy";
 
   return (
@@ -76,7 +83,7 @@ export function SignInSheet(props: SignInSheetProps) {
           role={state() === "account" ? undefined : working() || waiting() ? "status" : "alert"}
           aria-busy={working() ? "true" : undefined}
           data-sign-in-state={state()}
-          {...(waiting() ? liveStatusLocaleAttrs(locale) : {})}
+          {...(waiting() || state() === "failed" ? liveStatusLocaleAttrs(locale()) : {})}
         >
           <Show when={state() !== "account"}>
             <StatusGlyph
@@ -86,7 +93,7 @@ export function SignInSheet(props: SignInSheetProps) {
           </Show>
           <ModalTitle
             class={`text-center text-xl font-semibold leading-7 ${state() === "account" ? "" : "mt-4"}`}
-            {...(state() === "account" ? liveStatusLocaleAttrs(locale) : {})}
+            {...(state() === "account" || state() === "failed" ? liveStatusLocaleAttrs(locale()) : {})}
           >
             {heading()}
           </ModalTitle>
@@ -100,22 +107,23 @@ export function SignInSheet(props: SignInSheetProps) {
           </Show>
         </div>
         <Show when={state() === "account"}>
-          <div class="mt-6 flex w-full shrink-0 flex-col gap-2" {...liveStatusLocaleAttrs(locale)}>
-            <Button size="lg" onClick={() => props.onAccount?.(true)}>{words.keep}</Button>
-            <Button size="lg" variant="outline" onClick={() => props.onAccount?.(false)}>{words.another}</Button>
+          <div class="mt-6 flex w-full shrink-0 flex-col gap-2" {...liveStatusLocaleAttrs(locale())}>
+            <Button size="lg" onClick={() => props.onAccount?.(true)}>{words().keep}</Button>
+            <Button size="lg" variant="outline" onClick={() => props.onAccount?.(false)}>{words().another}</Button>
           </div>
         </Show>
         <Show when={!working() && !waiting() && state() !== "account"}>
           <Button
             class="mt-6 w-full shrink-0"
             size="lg"
+            {...(state() === "failed" ? liveStatusLocaleAttrs(locale()) : {})}
             onClick={() => {
               if (retries()) props.onRetry?.();
               else if (props.onReload) props.onReload();
               else location.reload();
             }}
           >
-            {retries() ? "Try again" : "Reload"}
+            {state() === "failed" ? failedWords[locale()].retry : retries() ? "Try again" : "Reload"}
           </Button>
         </Show>
       </ModalContent>

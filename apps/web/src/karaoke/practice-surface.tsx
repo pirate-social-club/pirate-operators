@@ -23,6 +23,7 @@ import { KaraokeLyricStage } from "./lyric-stage.tsx";
 import type { KaraokeLineRating, KaraokeStageLine } from "./lyric-stage.tsx";
 import { createKaraokePlaybackRenewal, type KaraokePlaybackAccess } from "./playback-renewal.ts";
 import { positionPlaybackWhenReady } from "./playback-position.ts";
+import { wordsAttrs } from "../live-status-locale.ts";
 
 export interface KaraokeCenteredStatus {
   title: string;
@@ -379,6 +380,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
                       icon={status().icon}
                       title={status().title}
                       tone={status().tone}
+                      {...wordsAttrs(status().title)}
                     />
                   }
                 >

@@ -35,6 +35,7 @@ import {
   learningAuthorityMessage,
 } from "./operator-learning-http.ts";
 import { KaraokeCompletionStatus } from "./completion-status.tsx";
+import { karaokeResultsCatalog } from "./results-locale.ts";
 import { karaokeResultsSummary } from "./results-model.ts";
 import {
   karaokeHistoryTicket,
@@ -56,7 +57,7 @@ import {
   songPrepareWords,
   waitsForKaraokeSong,
 } from "../live/song-prepare-wait.ts";
-import { wordsAttrs } from "../live-status-locale.ts";
+import { liveStatusLocale, wordsAttrs } from "../live-status-locale.ts";
 import { accountRestrictedSentence, isAccountRestricted, isCheckingAccountRestricted, recheckIfForbidden } from "../live/account-restricted.ts";
 export type {
   KaraokeConsentRequest,
@@ -304,8 +305,14 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       throw error;
     }
   };
+  const takeNotSavedMessage = () =>
+    karaokeResultsCatalog(liveStatusLocale()).takeNotSaved;
   function returnToStart(message?: string) {
     if (!isCurrentOwner()) return;
+    finishing = undefined;
+    songMs = 0;
+    if (playback) playback.currentTime = 0;
+    setPlayingOutro(false);
     setStartPhase("idle");
     setStarting(false);
     setTake(null);
@@ -376,6 +383,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     } else if (view.state === "finished") {
       setResultError(null);
       setResultPhase(null);
+      setNotice(null);
       setResume(null);
       setStarting(false);
       setTake(null);
@@ -936,6 +944,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
   const singingStatus = () => {
     if (playingOutro()) return "active" as const;
     if (finished()) return "ended" as const;
+    if (!take()) return starting() ? ("connecting" as const) : ("idle" as const);
     const status = capture.state()?.status ?? "idle";
     if (status === "ended") return "finishing" as const;
     return (starting() || retrying() || refusedTake() !== null) && (status === "idle" || status === "error")
@@ -945,24 +954,23 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
   async function refreshUntil(
     done: (view: AttemptView) => boolean,
     expectedTicketId: string,
-  ) {
+  ): Promise<"done" | "none" | "timeout"> {
     for (let i = 0; i < 90 && isCurrentOwner(); i++) {
       const view = await attemptView().catch(() => null);
-      if (!isCurrentOwner()) return false;
+      if (!isCurrentOwner()) return "timeout";
       if (view) {
+        if (view.state === "none") return "none";
         const actual =
           view.state === "open"
             ? view.ticket.body.ticketId
-            : view.state === "finished"
-              ? view.result.body.ticketId
-              : null;
-        if (actual && actual !== expectedTicketId) return false;
+            : view.result.body.ticketId;
+        if (actual !== expectedTicketId) return "timeout";
         apply(view);
-        if (done(view)) return true;
+        if (done(view)) return "done";
       }
       await sleep(1000);
     }
-    return false;
+    return "timeout";
   }
   function finish(atMs: number): Promise<void> {
     return (finishing ??= (async () => {
@@ -972,12 +980,16 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       cancelPlaybackPosition?.();
       await capture.controls.noteFinish(atMs);
       if (isCurrentOwner()) setResultPhase("checking");
-      const confirmed = await refreshUntil(
+      const outcome = await refreshUntil(
         (view) => view.state === "finished",
         ticketId,
       );
       if (!isCurrentOwner()) return;
-      setResultPhase(confirmed ? null : "unavailable");
+      if (outcome === "none") {
+        returnToStart(takeNotSavedMessage());
+        return;
+      }
+      setResultPhase(outcome === "done" ? null : "unavailable");
     })());
   }
   async function downloadHistory(ticketId: string) {
@@ -1003,6 +1015,10 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     try {
       const value = await attemptView();
       if (!isCurrentOwner()) return;
+      if (!finished() && value.state === "none") {
+        returnToStart(takeNotSavedMessage());
+        return;
+      }
       const actual =
         value.state === "open"
           ? value.ticket.body.ticketId
