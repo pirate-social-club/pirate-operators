@@ -311,6 +311,11 @@ import type { CommunityMediaPorts } from "./community-media-ports.ts";
 import type { DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
 import { canonicalDanceRewardSource } from "./dance-reward-source.ts";
 import {
+  handleCoinSendRoute,
+  isCoinSendRoute,
+  triggerCoinScheduledDelivery,
+} from "./community-coin-send.ts";
+import {
   drainPendingCoinReceipts,
   isCommunityCoinActive,
   proxyCoinPicture,
@@ -487,8 +492,8 @@ export interface CommunityDependencies {
    * public clip, the public feed or the published verdicts. The opening check does
    * not read it from the chain again, and the runtime serves those alone, with
    * the removal of public clips, without the Dance policy. */
-  /** Test/harness opt-in for community coin earning while part 4 keeps
-   * COMMUNITY_COIN_SITE_ACTIVE false on installed sites. */
+  /** Test/harness opt-in for community coin routes while installed sites keep
+   * COMMUNITY_COIN_SITE_ACTIVE / COMMUNITY_COIN_SEND_ACTIVE false. */
   coinActive?: boolean;
   privateDance?(config: CommunityConfig, opened?: boolean, justRead?: boolean): CommunityPrivateDance | Promise<CommunityPrivateDance>;
 }
@@ -2694,6 +2699,10 @@ async function communityFetchBusiness(
       security.set("set-cookie", cookie("", 0));
       return reply({ signedOut: true });
     }
+    if (isCoinSendRoute(url.pathname)) {
+      const result = await handleCoinSendRoute(request, env, context, ports);
+      return reply(result.body, result.status);
+    }
     if (url.pathname.startsWith("/api/coin/")) {
       if (!isCommunityCoinActive(env, ports)) {
         insist(false, "not_found", 404);
@@ -4442,8 +4451,9 @@ async function maintainWeb2Community(
       ])).flat() }),
     ])(),
   ]);
-  // Isolated coin completion receipt retry runs before report() can throw so a
-  // failing sibling maintenance job never starves queued coin receipts.
+  // Isolated coin completion receipt retry and weekly/daily delivery trigger
+  // run before report() can throw so a failing sibling maintenance job never
+  // starves queued coin receipts or scheduled deliveries.
   if (isCommunityCoinActive(env, ports)) {
     await drainPendingCoinReceipts(
       env,
@@ -4451,6 +4461,7 @@ async function maintainWeb2Community(
       (ports.now ?? Date.now)(),
     ).catch(() => {});
   }
+  await triggerCoinScheduledDelivery(env, config.communityId, ports);
   report([
     ...parts.flat(),
     // Read-only payment reconciliation, claim expiry, and treasury audit run

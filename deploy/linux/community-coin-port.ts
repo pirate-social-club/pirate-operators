@@ -15,6 +15,7 @@ import type {
   Shown,
 } from "../../packages/community-coin/ledger.ts";
 import type { CoinNetworkName } from "../../packages/community-coin/network.ts";
+import type { CoinSendChain } from "../../packages/community-coin/send.ts";
 import type {
   CoinDeliverySummary,
   CoinSkippedInput,
@@ -59,6 +60,8 @@ export interface CoinMemberChainView {
 }
 
 export interface CoinProgramPort {
+  readonly sendChain?: CoinSendChain;
+  readonly oneAtATimeAddress?: Address;
   coin(): Attempt | Coin | null;
   draft(): Setup | null;
   rules(): readonly Rules[];
@@ -116,6 +119,8 @@ export interface CoinProgramPort {
   memberChainView(member: string, wallet: Address): Promise<CoinMemberChainView>;
   onChainCoinBalance(wallet: Address): Promise<number>;
   onChainPaused(): Promise<boolean>;
+  /** Returns the coin's Uniswap V3 pool address from CoinStarter.market(rewards), cached per launch. */
+  coinPoolAddress?(): Promise<Address | null>;
   deliver(member: string): Promise<boolean>;
   deliverAll(): Promise<{ failed: string[]; waiting: string[] }>;
   settle(): Promise<{
@@ -287,6 +292,10 @@ const STATUS_400 = new Set([
   "address_invalid",
   "subject_hash_invalid",
   "swap_too_small",
+  "press_invalid",
+  "nonce_invalid",
+  "seen_invalid",
+  "send_fingerprint_mismatch",
 ]);
 
 const STATUS_409 = new Set([
@@ -305,6 +314,10 @@ const STATUS_409 = new Set([
   "price_changed",
   "rest_later",
   "send_taken",
+  "payment_open",
+  "payment_unseen",
+  "press_mismatch",
+  "presses_full",
 ]);
 
 const STATUS_503 = new Set([
@@ -324,6 +337,7 @@ const STATUS_503 = new Set([
   "no_connection",
   "send_missing",
   "send_reverted",
+  "delivery_slow",
   "try_again",
   "failed",
 ]);
@@ -338,6 +352,51 @@ export class CoinCodedError extends CommunityError {
     super(code, status);
     this.detail = detail;
   }
+}
+
+export interface MemberRateLimit {
+  readonly maxRequests: number;
+  readonly windowSeconds: number;
+}
+
+/** Deterministic per-member sliding-window rate limiter keyed by lowercase
+ * member address and backed by the service clock (seconds). */
+export function createMemberRateLimiter(
+  limit: MemberRateLimit,
+  clock: () => number,
+  errorCode: string,
+): (member: string) => void {
+  const hits = new Map<string, number[]>();
+  return function check(member: string): void {
+    if (limit.maxRequests <= 0 || limit.windowSeconds <= 0) return;
+    const now = clock();
+    const cutoff = now - limit.windowSeconds;
+    const key = member.toLowerCase();
+    const prev = hits.get(key) ?? [];
+    let firstValid = 0;
+    while (firstValid < prev.length && prev[firstValid]! <= cutoff) {
+      firstValid++;
+    }
+    const active = firstValid > 0 ? prev.slice(firstValid) : prev;
+    if (active.length >= limit.maxRequests) {
+      hits.set(key, active);
+      const oldest = active[0]!;
+      const retryAfterSeconds = Math.max(
+        1,
+        oldest + limit.windowSeconds - now,
+      );
+      throw new CoinCodedError(errorCode, 429, { retryAfterSeconds });
+    }
+    active.push(now);
+    hits.set(key, active);
+    if (hits.size > 1024) {
+      for (const [k, entries] of hits) {
+        if (entries.length === 0 || entries[entries.length - 1]! <= cutoff) {
+          hits.delete(k);
+        }
+      }
+    }
+  };
 }
 
 /** Raised by the pre-sign / pre-send guard when delivery must abort immediately
@@ -359,7 +418,17 @@ export function classifyCoinError(error: unknown): {
     };
   }
   if (error instanceof CommunityError) {
-    return { status: error.status, body: { error: error.code } };
+    const detail =
+      "detail" in error &&
+      error.detail &&
+      typeof error.detail === "object" &&
+      !Array.isArray(error.detail)
+        ? (error.detail as Record<string, unknown>)
+        : undefined;
+    return {
+      status: error.status,
+      body: { error: error.code, ...(detail ?? {}) },
+    };
   }
   const message =
     error instanceof Error

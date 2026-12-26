@@ -1521,22 +1521,23 @@ test("end-to-end earning across days, second-activity same day, picture proxy, w
   assert.equal(degradedBody.streak.days, 2);
   assert.equal(degradedBody.history.length, 2);
 
-  // Part 4 endpoints (palm, send, swap, deliver) are never mounted here.
-  for (const part4Path of [
+  // Swap and unmounted legacy coin paths stay 404 (part 4a mounts palm intents,
+  // deliver, and OneAtATime send under /api/coin/palm/intents*, /api/coin/deliver,
+  // and /api/coin/send/{press,status}).
+  for (const unmountedPath of [
     "/api/coin/palm",
     "/api/coin/send",
     "/api/coin/swap",
-    "/api/coin/deliver",
   ]) {
     const res = await communityFetch(
-      new Request(`${ORIGIN}${part4Path}`, {
+      new Request(`${ORIGIN}${unmountedPath}`, {
         method: "POST",
         headers: { cookie: cookieA, origin: ORIGIN },
       }),
       env,
       ports,
     );
-    assert.equal(res.status, 404, `part 4 path ${part4Path} must be 404`);
+    assert.equal(res.status, 404, `unmounted coin path ${unmountedPath} must be 404`);
   }
 });
 
@@ -1562,6 +1563,13 @@ test("outage, 503 try_again, timeout backoff up to 1 hour, scheduled drain, and 
   };
   const stubFetcher = {
     fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+      const reqUrl =
+        input instanceof Request
+          ? new URL(input.url)
+          : new URL(String(input), "https://coin.internal");
+      if (reqUrl.pathname === "/v1/delivery/run") {
+        return liveFetcher.fetch(input, init);
+      }
       mode.calls++;
       if (mode.kind === "down") throw new Error("socket connect ENOENT");
       if (mode.kind === "try_again") {

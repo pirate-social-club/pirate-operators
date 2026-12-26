@@ -13,6 +13,8 @@ import {
   type CoinNetworkName,
   type Network,
 } from "../../packages/community-coin/network.ts";
+import type { RewardVerificationProvider } from "../../packages/rewards/contracts.ts";
+import type { VeryEndpoints } from "../../packages/rewards/very-transport.ts";
 import {
   readPrivateJSON,
   verifyRecord,
@@ -61,6 +63,13 @@ export interface CommunityPackageCoin {
   listenSocket?: typeof listenCommunityCoin;
   socketRetryInitialMs?: number;
   socketRetryMaxMs?: number;
+  oneAtATimeAddress?: Address;
+  sendDeliveryTimeoutMs?: number;
+  veryAppId?: string;
+  veryProvider?: RewardVerificationProvider;
+  veryEndpoints?: VeryEndpoints;
+  veryFetch?: typeof fetch;
+  palmPollPauseMs?: number;
 }
 
 export interface OpenedCommunityCoin {
@@ -181,6 +190,9 @@ export async function openInstalledCommunityCoin(
         ...(hooks.shutdownSignal
           ? { shutdownSignal: hooks.shutdownSignal }
           : {}),
+        ...(coin.oneAtATimeAddress
+          ? { oneAtATimeAddress: coin.oneAtATimeAddress }
+          : {}),
       }));
 
   // Verify existing storage/key custody eagerly on start (returns null without
@@ -273,11 +285,16 @@ export async function openInstalledCommunityCoin(
     await listener?.close();
   };
 
+  const maintenanceRoot =
+    policy.target.maintenanceDirectory ??
+    join(policy.target.stateRoot, "maintenance");
+
   const service = createCommunityCoinService({
     network: networkName,
     chainId: net.chainId,
     communityId,
     configurationRoot: policy.graph.stateRoots.configuration,
+    maintenanceRoot,
     ...(coin.clock ? { clock: coin.clock } : {}),
     resolveOwner:
       coin.resolveOwner ?? (() => readOptionalControllerFromWizard(stateRoot)),
@@ -312,6 +329,19 @@ export async function openInstalledCommunityCoin(
       coin.estimateWithoutStorage ??
       ((dollars, perDay, streak) =>
         createCoinEstimator(net, getChain())(dollars, perDay, streak)),
+    ...(coin.oneAtATimeAddress
+      ? { oneAtATimeAddress: coin.oneAtATimeAddress }
+      : {}),
+    ...(coin.sendDeliveryTimeoutMs !== undefined
+      ? { sendDeliveryTimeoutMs: coin.sendDeliveryTimeoutMs }
+      : {}),
+    ...(coin.veryAppId ? { veryAppId: coin.veryAppId } : {}),
+    ...(coin.veryProvider ? { veryProvider: coin.veryProvider } : {}),
+    ...(coin.veryEndpoints ? { veryEndpoints: coin.veryEndpoints } : {}),
+    ...(coin.veryFetch ? { veryFetch: coin.veryFetch } : {}),
+    ...(coin.palmPollPauseMs !== undefined
+      ? { palmPollPauseMs: coin.palmPollPauseMs }
+      : {}),
   });
 
   // Always attempt to bind the Unix socket on an eligible site so the Worker

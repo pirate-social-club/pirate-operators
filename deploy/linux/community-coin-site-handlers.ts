@@ -10,21 +10,31 @@ import { LEAST_SWAP as COIN_LEAST_SWAP } from "../../packages/community-coin/coi
 import { dayOf as coinDayOf } from "../../packages/community-coin/days.ts";
 import type { Activity } from "../../packages/community-coin/ledger.ts";
 import type { CoinNetworkName } from "../../packages/community-coin/network.ts";
+import { resolveOneAtATimeAddress } from "../../packages/community-coin/send-abi.ts";
 import {
   nextDeliveryDueAt,
   type createCoinDeliveryController,
 } from "./community-coin-delivery.ts";
 import {
   classifyCoinError,
+  createMemberRateLimiter,
   isCoinNetworkUnavailable,
   liveCoinSummaryOf,
   type CoinProgramPort,
   type CoinToken,
+  type MemberRateLimit,
 } from "./community-coin-port.ts";
 import { parseDecimalWei } from "./community-coin-program-adapter.ts";
+import type { CoinPalmController } from "./community-coin-palm.ts";
+import type { CoinSendController } from "./community-coin-send.ts";
 import type { CoinStorageHandle } from "./community-coin-storage.ts";
 
 export const COIN_MAX_FUTURE_SKEW_SECONDS = 600;
+
+export const COIN_DELIVER_RATE_LIMIT: MemberRateLimit = {
+  maxRequests: 10,
+  windowSeconds: 60,
+};
 
 const VALID_ACTIVITIES = new Set<Activity>(["study", "karaoke", "dance"]);
 const VALID_TOKENS = new Set<CoinToken>(["coin", "usdm", "eth"]);
@@ -137,6 +147,10 @@ export interface CoinSiteHandlersInputs {
   enqueue: <T>(fn: () => Promise<T>) => Promise<T>;
   existingSession: () => Promise<CoinSiteSession | null>;
   delivery: ReturnType<typeof createCoinDeliveryController>;
+  deliverRateLimit?: MemberRateLimit;
+  coinSend?: CoinSendController;
+  coinPalm?: CoinPalmController;
+  oneAtATimeAddress?: Address;
   prepareStandaloneSend?: (
     token: "usdm" | "eth",
     to: Address,
@@ -157,6 +171,11 @@ export function createCommunityCoinSiteDispatcher(
   input: CoinSiteHandlersInputs,
 ) {
   const communityId = input.communityId.toLowerCase() as Hex;
+  const checkDeliverLimit = createMemberRateLimiter(
+    input.deliverRateLimit ?? COIN_DELIVER_RATE_LIMIT,
+    input.clock,
+    "coin_delivery_rate_limited",
+  );
 
   function assertMatchingCommunity(body: Record<string, unknown>) {
     if (
@@ -391,6 +410,14 @@ export function createCommunityCoinSiteDispatcher(
           };
         }
 
+        const oneAtATime = resolveOneAtATimeAddress(
+          input.network,
+          input.chainId,
+          input.oneAtATimeAddress ?? program.oneAtATimeAddress,
+        );
+        const pool =
+          (await program.coinPoolAddress?.().catch(() => null)) ?? null;
+
         return Response.json(
           {
             live: true,
@@ -398,6 +425,9 @@ export function createCommunityCoinSiteDispatcher(
             chainId: input.chainId,
             coin: {
               ...summary,
+              communityId,
+              oneAtATime,
+              pool,
               paused: chainData ? chainData.onChainPaused : null,
               deliveryPaused: meta.deliveryPaused,
             },
@@ -482,6 +512,7 @@ export function createCommunityCoinSiteDispatcher(
         ) {
           throw new CommunityError("amount_invalid", 400);
         }
+        checkDeliverLimit(member);
         const result = await input.enqueue(async () => {
           const session = await input.existingSession();
           if (!session || session.program.coin()?.state !== "live") {
@@ -716,6 +747,20 @@ export function createCommunityCoinSiteDispatcher(
           ...(priorEthWei !== undefined ? { priorEthWei } : {}),
         });
         return Response.json(outcome, { status: 200, headers: noStore });
+      }
+
+      if (url.pathname.startsWith("/v1/coin-palm/") && input.coinPalm) {
+        const handled = await input.coinPalm.handleSitePost(url.pathname, body);
+        if (handled !== null) {
+          return Response.json(handled, { status: 200, headers: noStore });
+        }
+      }
+
+      if (url.pathname.startsWith("/v1/coin-send/") && input.coinSend) {
+        const handled = await input.coinSend.handleSitePost(url.pathname, body);
+        if (handled !== null) {
+          return Response.json(handled, { status: 200, headers: noStore });
+        }
       }
 
       if (url.pathname === "/v1/delivery/run") {

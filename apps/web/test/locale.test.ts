@@ -106,6 +106,120 @@ test("live status locale switches to Arabic only for explicit ?lang=ar", () => {
       "\u2068$WAVE\u2069",
     ),
   );
+  assert.equal(coinWalletMessage("en", "sentEarlier"), "Sent earlier");
+  assert.equal(coinWalletMessage("ar", "sentEarlier"), "تم الإرسال سابقاً");
+  assert.equal(coinWalletMessage("en", "checkingSend"), "Checking this send");
+  assert.equal(
+    coinWalletMessage("ar", "checkingSend"),
+    "جارٍ التحقّق من هذا الإرسال",
+  );
+  assert.equal(
+    coinWalletMessage("en", "checkingSendLine"),
+    "Takes up to 2 minutes. You can close this.",
+  );
+  assert.equal(
+    coinWalletMessage("ar", "checkingSendLine"),
+    "يستغرق حتى دقيقتين. يمكنك إغلاق هذه النافذة.",
+  );
+  assert.equal(coinWalletMessage("en", "notSent"), "Not sent");
+  assert.equal(coinWalletMessage("ar", "notSent"), "لم يتم الإرسال");
+  assert.equal(
+    coinWalletMessage("en", "notSentLine", { amount: "5,000", symbol: "HARBOR" }),
+    "Your 5,000 $HARBOR didn’t move.",
+  );
+  assert.equal(
+    coinWalletMessage("ar", "notSentLine", { amount: "5,000", symbol: "HARBOR" }),
+    "لم يتحرّك رصيدك من \u20685,000 $HARBOR\u2069.",
+  );
+  assert.equal(
+    coinWalletMessage("en", "unclearSend"),
+    "Check your wallet’s history",
+  );
+  assert.equal(coinWalletMessage("ar", "unclearSend"), "تحقّق من سجل محفظتك");
+  assert.equal(
+    coinWalletMessage("en", "unclearSendLine", { tx: "0x1234…abcd" }),
+    "Transaction 0x1234…abcd",
+  );
+  assert.equal(
+    coinWalletMessage("ar", "unclearSendLine", { tx: "0x1234…abcd" }),
+    "المعاملة \u20680x1234…abcd\u2069",
+  );
+  assert.equal(
+    coinWalletMessage("en", "checkingSendStill"),
+    "Still checking. You can close this.",
+  );
+  assert.equal(
+    coinWalletMessage("ar", "checkingSendStill"),
+    "لا يزال التحقّق جارياً. يمكنك إغلاق هذه النافذة.",
+  );
+  assert.equal(
+    coinWalletMessage("en", "unclearBlockLine", { block: "155" }),
+    "Block 155",
+  );
+  assert.equal(
+    coinWalletMessage("ar", "unclearBlockLine", { block: "155" }),
+    "الكتلة \u2068155\u2069",
+  );
+  assert.equal(
+    coinWalletMessage("en", "notSentHeadGone"),
+    "Your earlier send didn’t go through.",
+  );
+  assert.equal(
+    coinWalletMessage("ar", "notSentHeadGone"),
+    "لم يكتمل إرسالك السابق.",
+  );
+  assert.equal(
+    coinWalletMessage("en", "checkAddress"),
+    "Check this address.",
+  );
+  assert.equal(
+    coinWalletMessage("ar", "checkAddress"),
+    "تحقّق من هذا العنوان.",
+  );
+  assert.equal(
+    coinWalletMessage("en", "recipientNotAllowed"),
+    "Can’t send to this address.",
+  );
+  assert.equal(
+    coinWalletMessage("ar", "recipientNotAllowed"),
+    "لا يمكن الإرسال إلى هذا العنوان.",
+  );
+  assert.equal(
+    coinWalletMessage("en", "readyPaused", { amount: "2,000" }),
+    "2,000 ready now. Coin delivery is paused.",
+  );
+  assert.equal(
+    coinWalletMessage("ar", "readyPaused", { amount: "2,000" }),
+    "\u20682,000\u2069 جاهزة الآن. تسليم العملات متوقّف مؤقّتاً.",
+  );
+  assert.equal(
+    coinWalletMessage("en", "readyEmpty", { amount: "2,000" }),
+    "2,000 ready now. The community’s coin supply is empty.",
+  );
+  assert.equal(
+    coinWalletMessage("ar", "readyEmpty", { amount: "2,000" }),
+    "\u20682,000\u2069 جاهزة الآن. رصيد العملات لدى المجتمع فارغ.",
+  );
+  assert.equal(
+    coinWalletMessage("en", "sendDeliverySlowWithCoins", {
+      amount: "2,000",
+      symbol: "HARBOR",
+    }),
+    "Delivery is taking longer. 2,000 $HARBOR in your wallet now.",
+  );
+  assert.ok(
+    coinWalletMessage("ar", "sendDeliverySlowWithCoins", {
+      amount: "2,000",
+      symbol: "HARBOR",
+    }).includes("\u20682,000 $HARBOR\u2069"),
+  );
+  assert.ok(coinWalletMessage("en", "sendDeliverySlow").length > 0);
+  assert.ok(coinWalletMessage("ar", "sendDeliverySlow").length > 0);
+  assert.equal(
+    coinWalletMessage("en", "sendWaitPriorFinal"),
+    "Wait for earlier checks to finish.",
+  );
+  assert.ok(coinWalletMessage("ar", "sendWaitPriorFinal").length > 0);
   assert.equal(coinWeekDays("en").length, 7);
   assert.equal(coinWeekDays("ar").length, 7);
   assert.ok(accountRestrictedSentence("ar").trim().length > 0);

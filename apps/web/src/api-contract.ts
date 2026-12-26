@@ -192,6 +192,9 @@ export interface CoinWalletHistoryEntry {
 export interface CoinWalletLiveSummary {
   readonly address: string;
   readonly rewards: string;
+  readonly communityId?: string;
+  readonly oneAtATime?: string;
+  readonly pool?: string | null;
   readonly name: string;
   readonly symbol: string;
   readonly pictureHash: string;

@@ -25,6 +25,7 @@ import {
   type CoinTransferItem,
   type CommunityCoinOwnerPort,
   type LiveCoinSummary,
+  type MemberRateLimit,
   type Web2CoinView,
 } from "./community-coin-port.ts";
 import {
@@ -32,6 +33,16 @@ import {
   createCommunityCoinSiteDispatcher,
   resolveLearningTime,
 } from "./community-coin-site-handlers.ts";
+import {
+  createCoinPalmController,
+  type CoinPalmController,
+} from "./community-coin-palm.ts";
+import {
+  createCoinSendController,
+  type CoinSendController,
+} from "./community-coin-send.ts";
+import type { RewardVerificationProvider } from "../../packages/rewards/contracts.ts";
+import type { VeryEndpoints } from "../../packages/rewards/very-transport.ts";
 import type { CoinStorageHandle } from "./community-coin-storage.ts";
 
 export {
@@ -67,6 +78,7 @@ export interface CommunityCoinServiceInputs {
   chainId: number;
   communityId: Hex;
   configurationRoot?: string;
+  maintenanceRoot?: string;
   clock?: () => number;
   /** Host-resolved community owner (`controller` from setup's record). */
   resolveOwner?: () => Promise<Address | null> | Address | null;
@@ -104,6 +116,22 @@ export interface CommunityCoinServiceInputs {
   }) => Promise<{ status: "confirmed" | "not_found"; txHash?: Hex }>;
   /** Optional lease guard checked before mutating/signing operations. */
   assertHeld?: () => Promise<void> | void;
+  /** Optional OneAtATime contract override (local tests only). */
+  oneAtATimeAddress?: Address;
+  /** Optional short time limit (ms) for bringing earned coins on-chain before Send. */
+  sendDeliveryTimeoutMs?: number;
+  /** Optional threshold (blocks behind finalized head) for pruned historical logs. */
+  sendPrunedFinalBlocks?: bigint;
+  /** Optional per-member rate limits (defaults match production caps). */
+  sendPressRateLimit?: MemberRateLimit;
+  sendStatusRateLimit?: MemberRateLimit;
+  deliverRateLimit?: MemberRateLimit;
+  /** Optional Very configuration for coin palm verification (separate from Rewards). */
+  veryAppId?: string;
+  veryProvider?: RewardVerificationProvider;
+  veryEndpoints?: VeryEndpoints;
+  veryFetch?: typeof fetch;
+  palmPollPauseMs?: number;
 }
 
 /** Host-side community coin service: orchestrates the single writer, waiting
@@ -120,10 +148,13 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
   let startedCatchUp = false;
   let activeCatchUp: Promise<void> | null = null;
   let closed = false;
+  let coinSend: CoinSendController | null = null;
+  let coinPalm: CoinPalmController | null = null;
   const shutdownController = new AbortController();
 
   const beginShutdown = () => {
     closed = true;
+    coinPalm?.stop();
     if (!shutdownController.signal.aborted) {
       shutdownController.abort(
         new CoinDeliveryAbortError("coin_stopping", 503),
@@ -134,6 +165,9 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
   const delivery = createCoinDeliveryController({
     ...(input.configurationRoot
       ? { configurationRoot: input.configurationRoot }
+      : {}),
+    ...(input.maintenanceRoot
+      ? { maintenanceRoot: input.maintenanceRoot }
       : {}),
     clock,
     isClosed: () => closed,
@@ -155,8 +189,9 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
   };
 
   function maybeStartCatchUp(program: CoinProgramPort) {
-    if (startedCatchUp || closed) return;
+    if (closed) return;
     if (program.coin()?.state !== "live") return;
+    if (startedCatchUp) return;
     startedCatchUp = true;
     // Call catchUp() once at start and let it fail quietly; any later payment
     // or balance read awaits it and retries automatically if it failed.
@@ -210,6 +245,49 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
     return bindSession(storage);
   }
 
+  const sendController = createCoinSendController({
+    network: input.network,
+    chainId: input.chainId,
+    communityId,
+    clock,
+    isClosed: () => closed,
+    enqueue,
+    existingSession,
+    delivery,
+    ...(input.oneAtATimeAddress
+      ? { oneAtATimeAddress: input.oneAtATimeAddress }
+      : {}),
+    ...(input.sendDeliveryTimeoutMs !== undefined
+      ? { deliveryTimeoutMs: input.sendDeliveryTimeoutMs }
+      : {}),
+    ...(input.sendPrunedFinalBlocks !== undefined
+      ? { prunedFinalBlocks: input.sendPrunedFinalBlocks }
+      : {}),
+    ...(input.sendPressRateLimit
+      ? { pressRateLimit: input.sendPressRateLimit }
+      : {}),
+    ...(input.sendStatusRateLimit
+      ? { statusRateLimit: input.sendStatusRateLimit }
+      : {}),
+  });
+  coinSend = sendController;
+
+  const palmController = createCoinPalmController({
+    chainId: input.chainId,
+    communityId,
+    clock,
+    enqueue,
+    existingSession,
+    ...(input.veryAppId ? { veryAppId: input.veryAppId } : {}),
+    ...(input.veryProvider ? { veryProvider: input.veryProvider } : {}),
+    ...(input.veryEndpoints ? { veryEndpoints: input.veryEndpoints } : {}),
+    ...(input.veryFetch ? { veryFetch: input.veryFetch } : {}),
+    ...(input.palmPollPauseMs !== undefined
+      ? { pollPauseMs: input.palmPollPauseMs }
+      : {}),
+  });
+  coinPalm = palmController;
+
   const dispatch = createCommunityCoinSiteDispatcher({
     network: input.network,
     chainId: input.chainId,
@@ -219,6 +297,14 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
     enqueue,
     existingSession,
     delivery,
+    ...(input.deliverRateLimit
+      ? { deliverRateLimit: input.deliverRateLimit }
+      : {}),
+    coinSend: sendController,
+    coinPalm: palmController,
+    ...(input.oneAtATimeAddress
+      ? { oneAtATimeAddress: input.oneAtATimeAddress }
+      : {}),
     ...(input.prepareStandaloneSend
       ? { prepareStandaloneSend: input.prepareStandaloneSend }
       : {}),

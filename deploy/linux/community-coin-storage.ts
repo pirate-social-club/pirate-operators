@@ -36,6 +36,9 @@ import {
   privateFile,
   syncDirectory,
 } from "./backend-state.ts";
+import { RETURN_GUARD } from "./maintenance-guard.ts";
+
+export type CoinDeliveryHoldReason = "upgrade" | "restore" | "return";
 
 export const COIN_ROOT_DIR = "community-coin";
 export const COIN_NETWORK_FILE = "network.json";
@@ -103,6 +106,8 @@ export interface CoinStorageHandle {
   readonly chainId: number;
   readonly communityId: Hex;
   readMeta(): CoinMeta;
+  readPoolAddress(rewards: Address): Address | null;
+  setPoolAddress(rewards: Address, pool: Address): void;
   setStepSkipped(skipped: boolean): void;
   setDeliveryPaused(paused: boolean): void;
   recordDelivery(summary: CoinDeliverySummary): void;
@@ -303,6 +308,46 @@ export async function isUpgradeHeldOnDisk(
   }
 }
 
+/** Reads active update, restore, and return-in-progress holds on disk.
+ * Intentionally does NOT read `web2-return-hold.json`: after a return finishes,
+ * only update/restore/return-guard holds and the operator's pause hold deliveries. */
+export async function readDeliveryHoldOnDisk(
+  configurationRoot: string | undefined,
+  maintenanceRoot: string | undefined,
+): Promise<CoinDeliveryHoldReason | null> {
+  if (configurationRoot) {
+    if (await isUpgradeHeldOnDisk(configurationRoot)) {
+      return "upgrade";
+    }
+    try {
+      await readFile(
+        join(configurationRoot, "web2-restore-journal.json"),
+        "utf8",
+      );
+      return "restore";
+    } catch (error) {
+      if (!isEnoent(error)) return "restore";
+    }
+  }
+  if (maintenanceRoot) {
+    try {
+      const raw = await readFile(
+        join(maintenanceRoot, "maintenance-guard.json"),
+        "utf8",
+      );
+      try {
+        const parsed = JSON.parse(raw) as { schema?: unknown };
+        return parsed?.schema === RETURN_GUARD ? "return" : "upgrade";
+      } catch {
+        return "upgrade";
+      }
+    } catch (error) {
+      if (!isEnoent(error)) return "upgrade";
+    }
+  }
+  return null;
+}
+
 async function readPrivateCoinKey(
   keyPath: string,
 ): Promise<{ account: PrivateKeyAccount; address: Address }> {
@@ -378,6 +423,10 @@ create table if not exists pictures (
   hash text primary key,
   bytes blob not null
 ) strict;
+create table if not exists coin_meta_extra (
+  key text primary key,
+  value text not null
+) strict;
 `;
 
 interface MetaRow {
@@ -447,6 +496,31 @@ function createHandle(
     chainId,
     communityId,
     readMeta,
+    readPoolAddress(rewards: Address): Address | null {
+      const row = db
+        .prepare("select value from coin_meta_extra where key = ?")
+        .get("coin_pool:" + rewards.toLowerCase()) as unknown as { value: string } | undefined;
+      if (
+        row &&
+        /^0x[0-9a-f]{40}$/.test(row.value) &&
+        row.value !== "0x0000000000000000000000000000000000000000"
+      ) {
+        return row.value as Address;
+      }
+      return null;
+    },
+    setPoolAddress(rewards: Address, pool: Address) {
+      const lower = pool.toLowerCase();
+      insist(
+        /^0x[0-9a-f]{40}$/.test(lower) &&
+          lower !== "0x0000000000000000000000000000000000000000",
+        "address_invalid",
+        400,
+      );
+      db.prepare(
+        "insert into coin_meta_extra(key, value) values (?, ?) on conflict (key) do update set value = excluded.value",
+      ).run("coin_pool:" + rewards.toLowerCase(), lower);
+    },
     setStepSkipped(skipped: boolean) {
       db.prepare("update meta set step_skipped = ? where one = 1").run(
         skipped ? 1 : 0,

@@ -156,10 +156,10 @@ for (const [width, height] of [
     await expect(
       page.getByRole("button", { name: "Receive", exact: true }),
     ).toBeVisible();
-    // Part 4 actions must not appear.
+    // Part 4a adds coin-only Send; Swap stays off and palm prompt waits until Send needs delivery.
     await expect(
       page.getByRole("button", { name: "Send", exact: true }),
-    ).toHaveCount(0);
+    ).toBeVisible();
     await expect(
       page.getByRole("button", { name: "Swap", exact: true }),
     ).toHaveCount(0);
