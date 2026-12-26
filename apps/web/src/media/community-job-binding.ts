@@ -68,9 +68,10 @@ export function bindCommunitySongJob(options: {
     tail = next.catch(() => {});
     return next;
   };
+  const posting = controller.source();
   const source: SongObservationSource = {
-    refresh: (signal) => serial(() => controller.observe(signal), signal),
-    retry: (signal) => serial(() => controller.resume(signal), signal),
+    refresh: (signal) => serial(() => posting.refresh(signal), signal),
+    retry: (signal) => serial(() => posting.retry(signal), signal),
   };
   return { binding, source, controller };
 }

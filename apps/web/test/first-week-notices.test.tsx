@@ -45,10 +45,10 @@ test("first-week owner bell notices render clearly in English with rewards link 
   const rows = Array.from(host.querySelectorAll("li"));
   const texts = rows.map((li) => li.querySelector("span.flex-1")!.textContent!.trim());
   expect(texts).toEqual([
-    "A 5 test USDm prize was claimed and is waiting for payment.",
-    "The drawing account has too little ETH for the prize drawing; ask your server operator to add funds.",
-    "Your Filebase storage plan is full, so new posts are waiting. Raise the plan in the same Filebase account.",
-    "A song has waited over an hour for its check; ask your server operator to look into it.",
+    "A 5 test USDm prize was claimed and is waiting for payment. 1m",
+    "The drawing account has too little ETH for the prize drawing; ask your server operator to add funds. 2m",
+    "Your Filebase storage plan is full, so new posts are waiting. Raise the plan in the same Filebase account. 3m",
+    "A song has waited over an hour for its check; ask your server operator to look into it. 4m",
   ]);
   expect(rows[0]!.querySelector("a")?.getAttribute("href")).toBe("/operator/rewards");
   for (const text of texts) {
@@ -67,10 +67,10 @@ test("first-week owner bell notices render cleanly in Arabic RTL", async () => {
   expect(labels.length).toBe(4);
   const texts = labels.map((el) => el.textContent!.trim());
   expect(texts).toEqual([
-    "طولب بجائزة بقيمة 5 test USDm وهي بانتظار الدفع.",
-    "حساب السحب لا يملك ما يكفي من ETH لسحب الجوائز؛ اطلب من مشغّل الخادم إضافة رصيد.",
-    "خطة التخزين في Filebase ممتلئة، لذا تنتظر المنشورات الجديدة. ارفع الخطة في نفس حساب Filebase.",
-    "تنتظر أغنية فحصها منذ أكثر من ساعة؛ اطلب من مشغّل الخادم التحقّق من ذلك.",
+    "طولب بجائزة بقيمة 5 test USDm وهي بانتظار الدفع. 1m",
+    "حساب السحب لا يملك ما يكفي من ETH لسحب الجوائز؛ اطلب من مشغّل الخادم إضافة رصيد. 2m",
+    "خطة التخزين في Filebase ممتلئة، لذا تنتظر المنشورات الجديدة. ارفع الخطة في نفس حساب Filebase. 3m",
+    "تنتظر أغنية فحصها منذ أكثر من ساعة؛ اطلب من مشغّل الخادم التحقّق من ذلك. 4m",
   ]);
   expect(host.querySelector("li a")?.getAttribute("href")).toBe("/operator/rewards");
   for (const text of texts) {

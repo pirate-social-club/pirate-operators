@@ -224,7 +224,8 @@ test("a different allowance is replaced only by an explicit exact approval of th
 
 test("a settling or changed price or a full or silent server stops before the wallet opens and needs another check", async () => {
   for (const [code, expected] of [["live_quote_settling", "settling"], ["live_quote_changed", "price_changed"],
-    ["live_disk_full", "disk_full"], ["live_disk_unknown", "disk_unknown"], ["community_return_broadcasts_held", "live_held"]] as const) {
+    ["live_disk_full", "disk_full"], ["live_disk_unknown", "disk_unknown"], ["community_return_broadcasts_held", "live_held"],
+    ["live_payer_smart_account", "not_eoa"], ["live_other_purchase", "other_purchase"]] as const) {
     for (const buy of [false, true]) {
       const { wallet, state, sends } = fixture();
       state.allowance = buy ? total : 0n;
@@ -265,7 +266,10 @@ test("send repeats wallet checks with strict RPC types and exact gas arithmetic"
     ["eth_accounts", [], "account"], ["eth_accounts", [owner, payer], "account"],
     ["eth_accounts", payer, "account"], ["eth_chainId", "0x1", "chain"],
     ["eth_chainId", 100, "chain"], ["eth_getCode", "0xef0100", "not_eoa"],
-    ["eth_getCode", "0x00", "not_eoa"], ["eth_call", "0x0", "unavailable"],
+    ["eth_getCode", "0x00", "not_eoa"], ["eth_getCode", null, "unavailable"],
+    ["eth_getCode", "0x0", "unavailable"], ["eth_getCode", "0x123", "unavailable"],
+    ["eth_getCode", "not-hex", "unavailable"], ["eth_getCode", "", "unavailable"],
+    ["eth_call", "0x0", "unavailable"],
     ["eth_call", "0x" + "0".repeat(65), "unavailable"], ["eth_estimateGas", "0x0", "unavailable"],
     ["eth_gasPrice", "0x01", "unavailable"], ["eth_getBalance", 1, "unavailable"],
     ["eth_getBalance", quantity(gas * price - 1n), "gas_balance"],
@@ -337,8 +341,10 @@ test("hidden or obsolete reviews and cancellation interrupt pending work", async
 });
 
 test("expiry applies both to the local estimate and the underlying quote", async t => {
-  let now = Date.now();
+  const start = Date.now();
+  let now = start;
   t.mock.method(Date, "now", () => now);
+  t.mock.method(performance, "now", () => now - start);
   const { wallet, state, sends } = fixture();
   const estimate = await wallet.check();
   assert.ok(estimate.state === "estimate");
@@ -353,8 +359,10 @@ test("expiry applies both to the local estimate and the underlying quote", async
 });
 
 test("the last seconds of a price open no wallet, and one already open is still heard", async t => {
-  let now = Date.now();
+  const start = Date.now();
+  let now = start;
   t.mock.method(Date, "now", () => now);
+  t.mock.method(performance, "now", () => now - start);
   const { wallet, state, sends } = fixture();
   state.allowance = total;
   const ends = state.fresh.funding.expiresAtMs;
@@ -368,6 +376,26 @@ test("the last seconds of a price open no wallet, and one already open is still 
   await wallet.check();
   state.onCall = c => { if (c.method === "eth_sendTransaction") now = ends - 1_000; };
   assert.deepEqual(await wallet.buy(), { state: "pending", action: "buy", hash: purchaseHash });
+});
+
+test("a device clock one day ahead does not expire a quote with expiresInMs", async t => {
+  let mono = 1_000;
+  const serverNow = Date.now();
+  t.mock.method(Date, "now", () => serverNow + 86_400_000);
+  t.mock.method(performance, "now", () => mono);
+  const reviewed = order();
+  reviewed.funding.expiresAtMs = serverNow + 120_000;
+  reviewed.funding.expiresInMs = 120_000;
+  const { wallet, state } = fixture(reviewed);
+  state.allowance = total;
+  const est = await wallet.check();
+  assert.equal(est.state, "estimate");
+  mono += 89_000;
+  state.fresh.funding.expiresInMs = 31_000;
+  assert.equal((await wallet.check()).state, "estimate");
+  mono += 1_000;
+  state.fresh.funding.expiresInMs = 30_000;
+  assert.equal((await wallet.buy()).state, "ending");
 });
 
 test("late wallet drift prevents dispatch", async () => {

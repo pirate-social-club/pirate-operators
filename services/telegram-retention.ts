@@ -1,3 +1,4 @@
+import type { StudyLinePractice } from "../packages/study/line-selection.ts";
 import {
   TELEGRAM_HISTORY_MS,
   TELEGRAM_OPEN_MS,
@@ -6,6 +7,7 @@ import {
 } from "../packages/telegram/contracts.ts";
 import type { TelegramTrialRecord } from "../packages/telegram/study-contracts.ts";
 import type { TelegramStudyWork } from "../packages/telegram/work.ts";
+import type { TelegramJournal } from "./telegram-store.ts";
 import type { TelegramTrialLessons } from "./telegram-trial.ts";
 import { TelegramOutbox, type TelegramOutbound } from "./telegram-outbox.ts";
 import { hasTelegramReservationIntent } from "./telegram-speech.ts";
@@ -20,6 +22,43 @@ import {
 } from "./telegram-copy-retention.ts";
 
 export { TELEGRAM_VOICE_HANDLE_MS } from "./telegram-copy-retention.ts";
+
+const PRACTICE_CURSOR = "retention-practice-cursor";
+
+/** Deletes expired guest `trial-practice:` rows in one bounded step, advancing
+ * a persisted keyset cursor so the first clean-up on an old site holds nothing up. */
+export function telegramTrialPracticeRetention(
+  store: TelegramJournal,
+  now: number,
+  limit = 50,
+  most = limit,
+) {
+  telegramCheck(
+    Number.isSafeInteger(limit) && limit > 0 && limit <= 100 &&
+      Number.isSafeInteger(most) && most > 0,
+    "telegram_retention_limit_invalid",
+  );
+  const cursor = store.get<string>(PRACTICE_CURSOR);
+  const rows = store.entries<StudyLinePractice>("trial-practice:", limit, cursor);
+  let scanned = 0,
+    erased = 0;
+  let more = false;
+  store.transaction(() => {
+    for (const row of rows) {
+      if (erased === most) break;
+      scanned++;
+      const at = row.value?.lastPractisedAt;
+      if (typeof at === "number" && now <= at + TELEGRAM_HISTORY_MS) continue;
+      store.delete(row.key);
+      erased++;
+    }
+    more = rows.length === limit || scanned < rows.length;
+    if (more && scanned > 0) store.set(PRACTICE_CURSOR, rows[scanned - 1]!.key);
+    else store.delete(PRACTICE_CURSOR);
+  });
+  return { scanned, erased, more };
+}
+
 /** No raw audio bytes are persisted. File handles expire after application or
  * 24h; status recovery retains frozen context/digests. Open lessons close at
  * 30d. A member whose recording expired before it was sent for grading is asked
@@ -31,6 +70,7 @@ export function telegramTrialRetention(
   limit = 50,
   /** Stops after this many lessons. The next call goes on behind them. */
   most = limit,
+  includePractice = true,
 ) {
   telegramCheck(
     Number.isSafeInteger(limit) && limit > 0 && limit <= 100 &&
@@ -197,6 +237,9 @@ export function telegramTrialRetention(
     store.set(cursorKey, rows[scanned - 1]!.key);
   else store.delete(cursorKey);
   const copies = telegramCopyRetention(grants, communityId, limit);
+  const practice = includePractice
+    ? telegramTrialPracticeRetention(store, now, limit, most)
+    : { scanned: 0, erased: 0, more: false };
   return {
     scanned,
     erased: erased + copies.linkedErased,
@@ -204,6 +247,8 @@ export function telegramTrialRetention(
     handlesErased: handlesErased + copies.handlesErased,
     exportsScrubbed: copies.exportsScrubbed,
     linkedJobsErased: copies.jobsErased,
+    practiceErased: practice.erased,
+    practiceMore: practice.more,
     openMs: TELEGRAM_OPEN_MS,
     completedHistoryMs: TELEGRAM_HISTORY_MS,
   };

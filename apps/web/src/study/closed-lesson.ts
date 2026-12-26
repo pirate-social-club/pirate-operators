@@ -40,3 +40,18 @@ const goneWords = {
 };
 export const songGoneWords = (locale: LocaleCode = liveStatusLocale()) =>
   goneWords[locale === "ar" ? "ar" : "en"];
+
+const checkingWords = {
+  en: {
+    title: "Your answer is being checked",
+    page: "Wait a moment, then check again.",
+    action: "Check again",
+  },
+  ar: {
+    title: "جارٍ التحقق من إجابتك",
+    page: "انتظر قليلًا، ثم تحقق مرة أخرى.",
+    action: "التحقق مرة أخرى",
+  },
+};
+export const checkingAnswerWords = (locale: LocaleCode = liveStatusLocale()) =>
+  checkingWords[locale === "ar" ? "ar" : "en"];

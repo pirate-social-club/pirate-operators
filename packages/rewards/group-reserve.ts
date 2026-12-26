@@ -69,11 +69,25 @@ export async function reserveChange(
 
 // Bound maintenance to one expired roster (at most 500 entries) per tick.
 // The marker and reservation decrement share the program revision guard.
-export async function releaseExpired(store: RewardStore, now: number) {
+// Uses the chain's confirmed time, never later than the server's own; if no
+// confirmed time is available, nothing is released.
+export async function releaseExpired(
+  store: RewardStore,
+  serverNow: number,
+  confirmedNow?: number,
+) {
+  if (
+    typeof confirmedNow !== "number" ||
+    !Number.isSafeInteger(confirmedNow) ||
+    confirmedNow < 0 ||
+    !Number.isSafeInteger(serverNow)
+  )
+    return [];
+  const effectiveNow = Math.min(confirmedNow, serverNow);
   const offer = await store.statement(
     `SELECT offer_id FROM reward_offers WHERE program_id=? AND state='settled'
      AND cutoff_at<=? AND json_extract(purchase_evidence,'$.releasedAt') IS NULL
-     ORDER BY cutoff_at,offer_id LIMIT 1`, store.program, now - REWARD_CLAIM_EXPIRY_MS,
+     ORDER BY cutoff_at,offer_id LIMIT 1`, store.program, effectiveNow - REWARD_CLAIM_EXPIRY_MS,
   ).first<string>("offer_id");
   if (!offer) return [];
   const credits = await store.statement(
@@ -86,7 +100,7 @@ export async function releaseExpired(store: RewardStore, now: number) {
     await reserveChange(store, -amount),
     store.statement(
       `UPDATE reward_offers SET purchase_evidence=json_set(purchase_evidence,'$.releasedAt',?)
-       WHERE program_id=? AND offer_id=?`, now, store.program, offer,
+       WHERE program_id=? AND offer_id=?`, effectiveNow, store.program, offer,
     ),
   ];
 }

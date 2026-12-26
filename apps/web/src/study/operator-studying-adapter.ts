@@ -1,3 +1,4 @@
+import { STUDY_SPEECH_BUSY_MESSAGE } from "./studying-recording-policy.ts";
 import type { StudyAttempt } from "../../../../packages/study/contracts.ts";
 import type {
   StudyLesson,
@@ -20,11 +21,15 @@ export function operatorStudyPayload(
   value: StudyLesson,
 ): StudyingLessonPayload {
   const current = value.current;
+  const checking =
+    current &&
+    current.takeNumber <= STUDY_MAX_TAKES &&
+    (current.attempt?.state === "ready" ||
+      current.attempt?.state === "assessing");
   const blocked =
     current &&
-    (current.attempt?.state === "ready" ||
-      current.attempt?.state === "assessing" ||
-      current.attempt?.state === "uncertain" ||
+    !checking &&
+    (current.attempt?.state === "uncertain" ||
       current.takeNumber > STUDY_MAX_TAKES);
   const exercises: StudyingServerExercise[] = current
     ? [
@@ -52,17 +57,32 @@ export function operatorStudyPayload(
     served_count: value.progress.total,
     expired: value.status === "expired" || value.status === "abandoned",
     exercises,
-    spoken_submission: blocked
+    spoken_submission: checking
       ? {
-          state: "provider_outcome_unknown",
+          state: "checking",
           session_item_id: current.line.lineId,
           attempt_number: current.presentationNumber,
-          next_action: "operator_review",
+          next_action: "check_again",
         }
-      : null,
+      : blocked
+        ? {
+            state: "provider_outcome_unknown",
+            session_item_id: current.line.lineId,
+            attempt_number: current.presentationNumber,
+            next_action: "operator_review",
+          }
+        : null,
   };
 }
 
+const checkingInProgress = () =>
+  Object.assign(new Error("Still working. Try again in a moment."), {
+    status: 409,
+    details: {
+      reason_code: "study_answer_checking",
+      next_action: "check_again",
+    },
+  });
 const reviewRequired = () =>
   Object.assign(new Error("Still working. Try again in a moment."), {
     status: 409,
@@ -100,14 +120,17 @@ export function operatorStudyResult(
         attempt.failure === "speech_budget_exhausted"
         ? "Practice is used up today. Try again tomorrow."
         : lesson.speechRetryAfter
-        ? "Speech is busy. Not counted. Try again in a minute."
+        ? STUDY_SPEECH_BUSY_MESSAGE
         : "Couldn’t check that. Record it again.",
     );
   // The server reads an upload body before claiming assessing. A ready
   // readback can race that still-live upload; it proves no provider refusal.
+  if (attempt.state === "ready" || attempt.state === "assessing")
+    throw checkingInProgress();
   if (attempt.state !== "assessed" || !attempt.grade) throw reviewRequired();
   const grade = attempt.grade;
   const next = operatorStudyPayload(lesson);
+  if (next.spoken_submission?.state === "checking") throw checkingInProgress();
   if (next.spoken_submission) throw reviewRequired();
   return {
     attempt_state: "spent",
@@ -208,7 +231,12 @@ export function createOperatorStudyingClient(
     if (ownReservation(value)) payload.spoken_submission = null;
     // Retain the original audio/attempt marker across reloads. Never enable
     // replacement audio merely because this read still says ready or omits it.
-    if (unresolvedUpload && payload.exercises[0] && value.status === "active")
+    if (
+      unresolvedUpload &&
+      payload.exercises[0] &&
+      value.status === "active" &&
+      payload.spoken_submission?.state !== "checking"
+    )
       payload.spoken_submission = {
         state: "provider_outcome_unknown",
         session_item_id: payload.exercises[0].id,
@@ -309,7 +337,14 @@ export function createOperatorStudyingClient(
     },
     async restartLesson() {
       ensureCurrent();
-      if (pending) throw reviewRequired();
+      if (
+        pending ||
+        (lesson?.status === "active" &&
+          !ownReservation(lesson) &&
+          (lesson.current?.attempt?.state === "ready" ||
+            lesson.current?.attempt?.state === "assessing"))
+      )
+        throw checkingInProgress();
       const revision = ++generation;
       options.onLoading?.();
       ensureCurrent(revision);
@@ -344,7 +379,12 @@ export function createOperatorStudyingClient(
           ? pending
           : Promise.reject(reviewRequired());
       if (reconciliationRequired || unresolvedUpload)
-        return Promise.reject(reviewRequired());
+        return Promise.reject(
+          lesson?.current?.attempt?.state === "ready" ||
+            lesson?.current?.attempt?.state === "assessing"
+            ? checkingInProgress()
+            : reviewRequired(),
+        );
       if (input.type !== "say_it_back")
         return Promise.reject(
           Object.assign(
@@ -370,7 +410,10 @@ export function createOperatorStudyingClient(
       if (
         (current.current.attempt?.state === "ready" &&
           !ownReservation(current)) ||
-        current.current.attempt?.state === "assessing" ||
+        current.current.attempt?.state === "assessing"
+      )
+        return Promise.reject(checkingInProgress());
+      if (
         current.current.attempt?.state === "uncertain" ||
         current.current.takeNumber > STUDY_MAX_TAKES
       )
@@ -382,7 +425,9 @@ export function createOperatorStudyingClient(
         try {
           opened = (await client.open(current)).attempt;
           ensureCurrent(revision);
-          if (opened.state === "assessing" || opened.state === "uncertain")
+          if (opened.state === "assessing")
+            return reconcile(opened.attemptId, revision);
+          if (opened.state === "uncertain")
             throw reviewRequired();
           if (opened.state === "assessed")
             return reconcile(opened.attemptId, revision);
@@ -409,10 +454,9 @@ export function createOperatorStudyingClient(
             throw error;
           // The service says so before it reserves anything, and no audio was
           // sent: the card stays as it was, with these words on it.
-          if (!opened && (error as { code?: string }).code === "study_recording_unavailable")
-            throw Object.assign(new Error((error as Error).message), {
-              code: "study_recording_unavailable",
-            });
+          const refusal = (error as { code?: string }).code;
+          if (!opened && (refusal === "study_recording_unavailable" || refusal === "study_speech_retry_later"))
+            throw Object.assign(new Error((error as Error).message), { code: refusal });
           return reconcile(
             opened?.attemptId,
             revision,

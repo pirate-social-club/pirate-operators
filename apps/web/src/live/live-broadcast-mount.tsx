@@ -7,17 +7,18 @@ import { LiveEnding } from "../media/live-broadcast-ending.tsx";
 import { LiveTitle } from "../media/live-title.tsx";
 import { PostKindsContext, type PostKinds } from "../media/post-page.tsx";
 import { createPhoneLayout } from "../media/reference/src/features/shell/composing-surface.tsx";
-import { TransactionLink } from "../media/live-storage-payment.tsx";
+import { transactionHref } from "../media/live-storage-payment.tsx";
 import { browserLivePorts } from "../media/live-host-ports.ts";
+import { rememberedDeadline, serverClock } from "../media/live-site-time.ts";
 import { CheckoutUnavailable, diskFull, diskUnknown, liveCheckout, liveHeld, networkUnconfirmed, networkWait, waitOver } from "./live-checkout.ts";
-import { liveStatusLocale } from "../live-status-locale.ts";
+import { liveStatusLocale, wordsAttrs } from "../live-status-locale.ts";
 import { message } from "../locale.ts";
 import { livePayerCatalog } from "./live-payer-locale.ts";
-import { CopyLink, hasWallet, LiveOrder, PayFrame, PayHere } from "./live-payment-status.tsx";
+import { CopyLink, createClockOff, hasWallet, LiveOrder, PayFrame, PayHere } from "./live-payment-status.tsx";
 
 interface HostProps {
   csrf: () => string;
-  host: { mossAddress: string; livePaid?: true; expiresAt?: number };
+  host: { mossAddress: string; livePaid?: true; expiresAt?: number; expiresInMs?: number };
   onClose: () => void;
   /** The row of kinds above the title. */
   kinds?: PostKinds;
@@ -35,8 +36,20 @@ export function LiveBroadcastMount(props: HostProps) {
   );
 }
 
+function sessionDeadlineMono(host: HostProps["host"], mountedAt: number): number | undefined {
+  const remembered = rememberedDeadline(host);
+  if (remembered !== undefined) return remembered;
+  return typeof host.expiresInMs === "number" && Number.isSafeInteger(host.expiresInMs)
+    ? mountedAt + Math.max(0, host.expiresInMs)
+    : undefined;
+}
+
 function UnpaidLiveHost(props: HostProps) {
+  const mountedAt = performance.now();
   const lifetime = new AbortController();
+  const clock = serverClock();
+  const [clockTick, setClockTick] = createSignal(0);
+  onCleanup(clock.subscribe(() => setClockTick(count => count + 1)));
   const [captureNotice, setCaptureNotice] = createSignal("");
   onCleanup(() => lifetime.abort());
   void checkBrowserStreamingSupport().then((supported) => {
@@ -44,12 +57,21 @@ function UnpaidLiveHost(props: HostProps) {
       setCaptureNotice("This browser may not stream video. Try another browser.");
     }
   });
+  const sessionMono = () => {
+    const mono = sessionDeadlineMono(props.host, mountedAt);
+    if (mono !== undefined) return mono;
+    if (props.host.expiresAt === undefined) return undefined;
+    clockTick();
+    const server = clock.serverNow();
+    return server !== undefined ? performance.now() + Math.max(0, props.host.expiresAt - server) : undefined;
+  };
   return (
     <LiveBroadcastFlow
       onClose={props.onClose}
       onSignIn={props.signIn}
-      ports={browserLivePorts(props.csrf)}
+      ports={browserLivePorts(props.csrf, clock)}
       sessionExpiresAt={props.host.expiresAt}
+      sessionExpiresMono={sessionMono()}
       setupNotice={captureNotice()}
       typedTitle={props.typedTitle}
     />
@@ -96,6 +118,7 @@ async function checkBrowserStreamingSupport(): Promise<boolean> {
 
 function PaidLiveHost(props: HostProps) {
   // The host's account is no Gnosis wallet, so whoever pays uses the link.
+  const mountedAt = performance.now();
   const locale = liveStatusLocale(), words = livePayerCatalog(locale);
   const phone = createPhoneLayout();
   const lifetime = new AbortController();
@@ -104,31 +127,51 @@ function PaidLiveHost(props: HostProps) {
     if (lifetime.signal.aborted || csrf !== props.csrf()) throw new CheckoutUnavailable();
     return csrf;
   };
-  const client = liveCheckout(currentToken, lifetime.signal);
-  const ports = browserLivePorts(currentToken);
+  const clock = serverClock();
+  const [clockTick, setClockTick] = createSignal(0);
+  onCleanup(clock.subscribe(() => setClockTick(count => count + 1)));
+  const client = liveCheckout(currentToken, lifetime.signal, false, clock);
+  const ports = browserLivePorts(currentToken, clock);
   const [title, setTitle] = createSignal(untrack(() => props.typedTitle?.read() ?? ""));
   const [busy, setBusy] = createSignal(true);
   const [problem, setProblem] = createSignal("");
   const [signedOut, setSignedOut] = createSignal(false);
   const [sessionExpiring, setSessionExpiring] = createSignal(false);
-  const expiring = () => sessionExpiring() ||
-    (props.host.expiresAt !== undefined && props.host.expiresAt - Date.now() < LIVE_MIN_SESSION_MS);
+  const sessionMono = () => {
+    const mono = sessionDeadlineMono(props.host, mountedAt);
+    if (mono !== undefined) return mono;
+    if (props.host.expiresAt === undefined) return undefined;
+    clockTick();
+    const server = clock.serverNow();
+    return server !== undefined ? performance.now() + Math.max(0, props.host.expiresAt - server) : undefined;
+  };
+  const expiring = () => {
+    if (sessionExpiring()) return true;
+    const mono = sessionMono();
+    if (mono !== undefined) return mono - performance.now() < LIVE_MIN_SESSION_MS;
+    if (props.host.expiresAt === undefined) return false;
+    return props.host.expiresAt - Date.now() < LIVE_MIN_SESSION_MS;
+  };
   const [releaseNotice, setReleaseNotice] = createSignal("");
+  const [otherPurchaseNotice, setOtherPurchaseNotice] = createSignal(false);
   const [released, setReleased] = createSignal<string>();
   const [loaded, setLoaded] = createSignal(false);
   const [invitation, setInvitation] = createSignal<string>();
   const [reservation, setReservation] = createSignal<Reservation>();
   const [capture, setCapture] = createSignal<Capture>();
   /** An earlier payment may still arrive, so the next price has to wait. */
-  const [heldUntil, setHeldUntil] = createSignal<number>();
+  const [heldUntil, setHeldUntil] = createSignal<{ untilMs: number; untilMono?: number }>();
   createEffect(heldUntil, until => {
     if (!until) return;
-    const over = setTimeout(() => setHeldUntil(undefined), Math.max(0, until - Date.now()));
+    const left = until.untilMono !== undefined
+      ? until.untilMono - performance.now()
+      : until.untilMs - (clock.serverNow() ?? Date.now());
+    const over = setTimeout(() => setHeldUntil(undefined), Math.max(0, left));
     return () => clearTimeout(over);
   });
   const heldNotice = () => {
     const until = heldUntil();
-    return until ? message(words, "earlierPayment", { time: waitOver(until) }) : "";
+    return until ? message(words, "earlierPayment", { time: waitOver(until.untilMs, locale) }) : "";
   };
   let creation: { title: string; requestId: string } | undefined;
   onCleanup(() => lifetime.abort());
@@ -165,8 +208,12 @@ function PaidLiveHost(props: HostProps) {
       setCapture({active});
       return;
     }
-    const waiting = await client.reserved(until => setHeldUntil(until));
+    const waiting = await client.reserved(
+      (untilMs, untilMono) => setHeldUntil(untilMs === undefined ? undefined : { untilMs, untilMono }),
+      seen => setOtherPurchaseNotice(seen),
+    );
     if (waiting?.setup) {
+      setOtherPurchaseNotice(false);
       const { setup } = waiting;
       const handle = await client.paymentLink(setup, false).catch((e: unknown) => {
         // A reservation can exist before its host issues the public link.
@@ -218,6 +265,7 @@ function PaidLiveHost(props: HostProps) {
     const handle = reservation()?.handle;
     return handle !== released() ? handle : undefined;
   });
+  const clockOff = createClockOff(clock, () => !capture() && !paying());
   function renew() {
     setReleased(reservation()?.handle);
     setReleaseNotice("Your storage no longer covers a replay. Your payment is still recorded.");
@@ -241,6 +289,7 @@ function PaidLiveHost(props: HostProps) {
     currentToken();
     setInvitation(created.invitation);
     setReleaseNotice("");
+    setOtherPurchaseNotice(false);
   }
   function camera(allowed: Capture) {
     // A resume never reserves a new order. A new capture rechecks readiness
@@ -248,7 +297,8 @@ function PaidLiveHost(props: HostProps) {
     const setup = "setup" in allowed ? allowed.setup : undefined;
     return <LiveBroadcastFlow onClose={props.onClose} onSignIn={props.signIn} initialSetup={setup}
       sessionExpiresAt={"setup" in allowed ? props.host.expiresAt : undefined}
-      purchaseLink={"setup" in allowed ? () => <TransactionLink label="Purchase" hash={allowed.tx} /> : undefined}
+      sessionExpiresMono={"setup" in allowed ? sessionMono() : undefined}
+      paymentHref={"setup" in allowed ? transactionHref(allowed.tx) : undefined}
       resumeHost={"active" in allowed ? allowed.active : undefined}
       ports={{
         ...ports,
@@ -273,8 +323,8 @@ function PaidLiveHost(props: HostProps) {
   }
 
   /** Not while the host has to sign in, or while the next price has to wait. */
-  const payHere = () => hasWallet() && !signedOut() && !expiring() && !heldUntil();
-  const notices = () => [releaseNotice(), heldNotice(), captureNotice()].filter(Boolean);
+  const canPayHere = () => hasWallet() && !signedOut() && !expiring() && !heldUntil();
+  const notices = () => [releaseNotice(), otherPurchaseNotice() ? words.otherPurchaseNotice : "", heldNotice(), clockOff() ? words.clockWrong : "", captureNotice()].filter(Boolean);
   // A released order stays known until the server has been asked again.
   const unread = () => !busy() && (!loaded() || !!reservation());
   const signInBeforePay = () => !busy() && loaded() && !reservation() && expiring();
@@ -299,9 +349,14 @@ function PaidLiveHost(props: HostProps) {
             button: signedOut() && props.signIn ? { label: words.signIn, press: props.signIn } : undefined }}
           extra={<>
             <Show when={heldNotice()}><p class="text-center text-muted-foreground">{heldNotice()}</p></Show>
+            <Show when={clockOff()}><p {...wordsAttrs(words.clockWrong)} class="text-center text-muted-foreground">{words.clockWrong}</p></Show>
             <Show when={captureNotice()}><p class="text-center text-muted-foreground">{captureNotice()}</p></Show>
-            <Show when={payHere()}><PayHere route="live-invite" handle={invite()} label={words.pay} /></Show>
-            <CopyLink route="live-invite" handle={invite()} variant={payHere() ? "secondary" : undefined}
+            <Show when={canPayHere()}>
+              <Show when={!clockOff()} fallback={<Button class="w-full" size="lg" disabled>{words.pay}</Button>}>
+                <PayHere route="live-invite" handle={invite()} label={words.pay} />
+              </Show>
+            </Show>
+            <CopyLink route="live-invite" handle={invite()} variant={canPayHere() ? "secondary" : undefined}
               words={{ copy: words.copyLink, copied: words.copied, field: words.inviteLink }} />
             <Button class="w-full" size="lg" variant="ghost" onClick={() => setInvitation(undefined)}>{words.changeTitle}</Button>
           </>} />}

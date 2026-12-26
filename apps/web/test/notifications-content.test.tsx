@@ -70,7 +70,7 @@ test("results read as a list with their age, and an unread one says so in words"
   ));
   expect(names(host)).toEqual(["Turn on notifications"]);
   const rows = [...host.querySelectorAll('ul[aria-label="Activity"] > li')].map((row) => row.textContent);
-  expect(rows).toEqual(["You won 12 USDC1hNew", "Your dance passed2h"]);
+  expect(rows).toEqual(["You won 12 USDC 1hNew", "Your dance passed 2h"]);
 });
 
 test("a real problem has a red cross and not passing has a calm mark", async () => {

@@ -1619,6 +1619,7 @@ async function communityFetchBusiness(
     security = headers(env),
     reply = (value: unknown, status = 200) => {
       if (publicCors) security.set("access-control-allow-origin", "*");
+      security.set("date", new Date((ports.now ?? Date.now)()).toUTCString());
       security.set("server-timing", timing.header());
       return Response.json(value, { status, headers: security });
     };
@@ -2626,6 +2627,7 @@ async function communityFetchBusiness(
         mossAddress: session.wallet,
         csrf: session.csrf_token,
         expiresAt: session.expires_at,
+        expiresInMs: Math.max(0, session.expires_at - (ports.now ?? Date.now)()),
         creator: creator
           ? { evmAddress: creator.evm_address, verifiedAt: creator.verified_at }
           : null,
@@ -2846,6 +2848,15 @@ async function communityFetchBusiness(
       },
       async () => !!(await ports.awaitsSafe?.()),
       async (post) => !!ports.publicReads && postGone(env.DB, ports.publicReads.client, post),
+      async () => {
+        if (!web2 || !privatePractice?.activities.karaoke) return false;
+        try {
+          requirePrivateKaraoke(env, await configuration(), privatePractice);
+          return true;
+        } catch {
+          return false;
+        }
+      },
     );
     if (release) return release;
     // A loopback challenge can prove that a just restarted process loaded
@@ -4179,11 +4190,28 @@ async function maintainWeb2Rewards(
       return;
     }
   }
+  const confirmedNow =
+    profile.mode === "quicknet-6343" &&
+    ports.publicReads?.client &&
+    typeof ports.publicReads.client.getChainId === "function" &&
+    typeof ports.publicReads.client.getBlock === "function"
+      ? () =>
+          confirmedRewardTimestamp(
+            {
+              chainId: () => ports.publicReads!.client.getChainId(),
+              safeTimestampSeconds: async () =>
+                (await ports.publicReads!.client.getBlock({ blockTag: "safe" })).timestamp,
+            },
+            profile.chainId,
+          )
+      : undefined;
   await reconcileRewardPayments(
     env.DB,
     profile,
     ports.rewards?.chain,
     ports.now,
+    "maintenance",
+    confirmedNow,
   );
 }
 /** Deletes what this server no longer keeps. What members practised, a Live's

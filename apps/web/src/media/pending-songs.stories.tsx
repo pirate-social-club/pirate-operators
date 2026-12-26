@@ -1,5 +1,6 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { fn } from "storybook/test";
+import { inArabic } from "../../test/story-language.ts";
 import { PendingSongs } from "./reference/src/features/posts/song-submission/pending-songs.tsx";
 import type { SongSubmissionItem } from "./reference/src/features/posts/song-submission/song-submission-store.tsx";
 
@@ -134,4 +135,30 @@ export const AfterReload: Story = {
       ]}
     />
   ),
+};
+
+const savingItem: SongSubmissionItem = {
+  ...baseItem,
+  view: {
+    status: "processing",
+    submissionId: baseItem.submissionId,
+    phase: "analysis",
+    steps: [
+      { key: "checking", state: "done", startedAt: 1_000 },
+      { key: "saving", state: "current", startedAt: 33_000 },
+      { key: "registering", state: "current", startedAt: 33_000 },
+      { key: "publishing", state: "todo", startedAt: null },
+      { key: "timing", state: "todo", startedAt: null },
+    ],
+    observedAt: 40_000,
+  },
+};
+
+export const SavingStep: Story = {
+  render: () => <PendingList items={[savingItem]} />,
+};
+
+export const SavingStepArabic: Story = {
+  beforeEach: inArabic,
+  render: () => <PendingList items={[savingItem]} />,
 };

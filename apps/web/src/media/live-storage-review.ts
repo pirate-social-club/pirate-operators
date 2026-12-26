@@ -1,3 +1,5 @@
+import { remainingFrom } from "./live-site-time.ts";
+
 interface Calls {
   payer: string; token: string; postage: string; owner: string; order: string;
   total: string; perChunk: string; approval: string; purchase: string;
@@ -5,7 +7,7 @@ interface Calls {
 
 export interface MountedFunding {
   method: string; network: string; amountDisplay: string; contractAddress: string;
-  expiresAtMs: number; community: string;
+  expiresAtMs: number; expiresInMs?: number; community: string;
   phase: string;
   review?: Omit<Calls, "postage"> & { community: string; depth: number; bucketDepth: number; immutable: boolean };
   transactions: {kind: string; href: string}[];
@@ -21,11 +23,13 @@ const word = (v: string) => v.replace(/^0x/, "").padStart(64,"0");
 export function sponsorReview(f: MountedFunding) {
   if (f.method !== "contract" || f.network !== "Gnosis" || "paymentAddress" in f ||
       !valid(f.community,64) || !Number.isSafeInteger(f.expiresAtMs) || !Number.isFinite(new Date(f.expiresAtMs).getTime()) ||
+      (f.expiresInMs !== undefined && (!Number.isSafeInteger(f.expiresInMs) || f.expiresInMs < 0)) ||
       f.contractAddress !== "0x45a1502382541cd610cc9068e88727426b696293" ||
       typeof f.amountDisplay !== "string" || !/^(0|[1-9][0-9]{0,61})\.[0-9]{16} xBZZ$/.test(f.amountDisplay) ||
       !/[1-9]/.test(f.amountDisplay) || !Array.isArray(f.transactions)) throw Error("invalid_order");
 
-  const phase = f.phase === "review" && f.expiresAtMs <= Date.now() ? "expired" : f.phase;
+  const left = remainingFrom(f, f.expiresInMs, f.expiresAtMs);
+  const phase = f.phase === "review" && left !== undefined && left <= 0 ? "expired" : f.phase;
   const view: { phase: string; deadline: string; requests?: Calls; purchaseHash?: string } = {
     phase, deadline: new Date(f.expiresAtMs).toLocaleString(),
   };

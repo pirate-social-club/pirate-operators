@@ -385,7 +385,25 @@ export class RewardClaims {
   }
   /** Closes lapsed scans and returns lapsed shares to the reserve. Run by the
    * schedule, never by a member's request; it writes only if something lapsed. */
-  async expire() {
+  async expire(confirmedNow?: () => Promise<number>) {
+    let confirmedAt: number | undefined;
+    if (this.store.profile.mode === "quicknet-6343" && confirmedNow) {
+      const candidate = await this.store
+        .statement(
+          `SELECT 1 AS yes FROM reward_offers WHERE program_id=? AND state='settled'
+           AND cutoff_at<=? AND json_extract(purchase_evidence,'$.releasedAt') IS NULL LIMIT 1`,
+          this.store.program,
+          this.now() - REWARD_CLAIM_EXPIRY_MS,
+        )
+        .first();
+      if (candidate) {
+        try {
+          confirmedAt = await confirmedNow();
+        } catch {
+          confirmedAt = undefined;
+        }
+      }
+    }
     await this.store.atomic(async () => {
       const at = this.now();
       const lapsed = await this.store
@@ -399,7 +417,7 @@ export class RewardClaims {
         value: null,
         statements: [
           ...(this.store.profile.mode === "quicknet-6343"
-            ? await releaseExpired(this.store, at) : []),
+            ? await releaseExpired(this.store, at, confirmedAt) : []),
           ...(lapsed ? [this.lapse(at)] : []),
         ],
       };

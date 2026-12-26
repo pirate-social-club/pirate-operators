@@ -12,14 +12,13 @@ import {
   buttonVariants,
   cn,
 } from "../../../../../../design-system.ts";
-import { wordsAttrs } from "../../../../../../live-status-locale.ts";
+import { PostingSteps, postingWords } from "./posting-steps.tsx";
+import { liveStatusLocale, liveStatusLocaleAttrs, wordsAttrs } from "../../../../../../live-status-locale.ts";
 import { StatusGlyph, WHOLE_PAGE_HEIGHT } from "../../../../../../ui/error-state.tsx";
 import { PostKindsContext, PostPageHead } from "../../../../../post-page.tsx";
 import { createPhoneLayout } from "../../shell/composing-surface.tsx";
 import {
   PendingSongs,
-  SONG_PUBLISHING_TEXT,
-  SONG_UNREACHABLE_TEXT,
   songWaitText,
 } from "./pending-songs.tsx";
 import {
@@ -98,6 +97,17 @@ export interface PostedSongProps {
  */
 export function PostedSong(props: PostedSongProps): JSX.Element {
   const view = () => props.item.view;
+  const words = postingWords();
+  const report = () => {
+    const current = view();
+    if ((current.status === "processing" || current.status === "reconciling") && current.steps?.length &&
+        !songSaved(current) && !songPaused(current) && !(current.status === "reconciling" && props.onStartAgain))
+      return { steps: current.steps, observedAt: current.observedAt, reason: current.reasonCode };
+  };
+  const postedDetail = () => {
+    const current = view();
+    return current.status === "published" && current.karaokePending ? words.karaoke : title();
+  };
   const title = () =>
     props.item.title.trim() === "" ? "Untitled song" : props.item.title;
   const drawn = createMemo(() => {
@@ -130,7 +140,7 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
     >
       <Switch>
         <Match when={view().status === "published"}>
-          <SongState mark="done" title={SONG_POSTED_HEADING} detail={title()} />
+          <SongState mark="done" title={words.posted} detail={postedDetail()} />
         </Match>
         {/* With another song on offer, the feed has not shown this posted one for a minute. */}
         <Match when={songSaved(view()) || (view().status === "reconciling" && props.onStartAgain)}>
@@ -150,11 +160,14 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
             {(reason) => <SongState mark="failed" title={SONG_FAILED_HEADING} detail={reason()} />}
           </Show>
         </Match>
+        <Match when={report()}>
+          {(current) => <PostingSteps {...current()} slow={props.item.slow} />}
+        </Match>
         <Match when={true}>
           <SongState
             mark="waiting"
-            title={SONG_PUBLISHING_TEXT}
-            detail={props.item.slow ? SONG_UNREACHABLE_TEXT : songWaitText(view()) ?? "You can leave this page."}
+            title={words.posting}
+            detail={props.item.slow ? words.unreachable : songWaitText(view()) ?? words.leave}
           />
         </Match>
       </Switch>
@@ -163,12 +176,12 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
 
   const action = () => {
     const current = view();
-    if (current.status === "published")
+    if (current.status === "published" || (current.status === "processing" && current.postHref))
       // A full page load, as the pending card's link does: the post page is
       // server-rendered for its canonical address.
       return (
         <a class={cn(buttonVariants({ size: "lg" }), "w-full")} href={current.postHref} rel="external">
-          View song
+          {words.view}
         </a>
       );
     if (!props.onStartAgain || (current.status === "processing" && !songSaved(current))) return null;
@@ -188,7 +201,7 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
       data-posted-song={props.item.submissionId}
       data-posted-song-status={view().status}
     >
-      <SongStateFrame action={action()} closeLabel="Close song status" onClose={props.onClose}>
+      <SongStateFrame action={action()} reserveAction={!!report()} closeLabel={words.close} onClose={props.onClose}>
         {body()}
       </SongStateFrame>
     </div>
@@ -231,6 +244,8 @@ export function SongState(props: { mark: SongMark; title: string; detail: string
  * One that takes the whole page stands in its middle. */
 export function SongStateFrame(props: {
   closeLabel: string;
+  video?: boolean;
+  reserveAction?: boolean;
   onClose: () => void;
   /** Files are on their way, so no other kind of post is offered. */
   uploading?: boolean;
@@ -239,6 +254,9 @@ export function SongStateFrame(props: {
   children: JSX.Element;
 }): JSX.Element {
   const phone = createPhoneLayout();
+  const locale = liveStatusLocale();
+  const localeAttrs = liveStatusLocaleAttrs(locale);
+  const heading = () => props.video ? postingWords(locale).video : postingWords(locale).song;
   const body = children(() => props.children);
   const action = children(() => props.action);
   const kinds = useContext(PostKindsContext);
@@ -251,9 +269,9 @@ export function SongStateFrame(props: {
     <Show
       when={phone()}
       fallback={
-        <div class="relative mx-auto w-full max-w-[760px]" data-post-page>
-          <Show when={!props.uploading && kinds?.overStatus()} fallback={<h1 class="sr-only">Song</h1>}>
-            <PostPageHead kind="song" />
+        <div class="relative mx-auto w-full max-w-[760px]" data-post-page {...localeAttrs}>
+          <Show when={!props.uploading && kinds?.overStatus()} fallback={<h1 class="sr-only">{heading()}</h1>}>
+            <PostPageHead kind={props.video ? "video" : "song"} />
           </Show>
           <div class="absolute end-0 top-0">{close()}</div>
           <div class={cn("flex flex-col items-center gap-6", props.wholePage ? `[--state-above:2rem] ${WHOLE_PAGE_HEIGHT} justify-center` : "min-h-[28rem] pt-32")}>
@@ -265,15 +283,19 @@ export function SongStateFrame(props: {
         </div>
       }
     >
-      <div class="flex min-h-dvh flex-col">
+      <div class={cn("flex min-h-dvh flex-col", props.reserveAction && "h-dvh")} {...localeAttrs}>
         <header class="sticky top-0 z-20 -mx-4 grid min-h-14 grid-cols-[2.75rem_1fr_2.75rem] items-center bg-background px-3 pt-[env(safe-area-inset-top)]">
           {close()}
           <Type as="h1" class="text-center" variant="h3">
-            Song
+            {heading()}
           </Type>
         </header>
-        <div class="flex flex-1 items-center justify-center py-8">{body()}</div>
-        <Show when={action()}>
+        <div class={cn("flex flex-1 items-center justify-center", props.reserveAction ? "min-h-96 py-4" : "py-8")}>
+          {body()}
+        </div>
+        <Show when={action()} fallback={props.reserveAction && (
+          <div aria-hidden="true" class="h-[calc(4.8125rem+env(safe-area-inset-bottom))] shrink-0" />
+        )}>
           <footer class="sticky bottom-0 z-20 -mx-4 flex flex-col gap-2 border-t border-border-soft bg-background px-4 pb-[calc(env(safe-area-inset-bottom)+1rem)] pt-3">
             {action()}
           </footer>

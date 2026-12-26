@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { toFunctionSelector } from "viem";
-import { liveOrderQuote } from "../services/live-order-quote.ts";
+import { liveOrderQuote, LivePayerSmartAccount } from "../services/live-order-quote.ts";
 
 const stamp = "0x45a1502382541cd610cc9068e88727426b696293";
 const token = "0xdbf3ea6f5bee45c02255b2c26a16f300502f68da";
@@ -62,6 +62,12 @@ function provider(changes: Changes = {}) {
       assert.equal(tag, common.number);
       return { ...common, ...(++pins === 1 ? changes.pin : changes.after) };
     }
+    if (method === "eth_getCode") {
+      assert.deepEqual(params, [scope.payer, common.number]);
+      trace.push("code");
+      if (changes.fail === "code") throw new Error("upstream detail");
+      return changes.code ?? "0x";
+    }
     assert.equal(method, "eth_call");
     const [call, tag] = params;
     const { to, data } = call as { to: string; data: string };
@@ -105,7 +111,7 @@ for (const [scenario, left, right] of [
     const q = await quote(untrusted);
     for (const { trace } of [a, b]) {
       assert.deepEqual(trace.slice(0, 3), ["chain", "latest", block.number]);
-      assert.deepEqual(trace.slice(3, -2).sort(), reads.map(([, sig]) => sig).sort());
+      assert.deepEqual(trace.slice(3, -2).sort(), [...reads.map(([, sig]) => sig), "code"].sort());
       assert.deepEqual(trace.slice(-2), [block.number, "chain"]);
     }
     assert.deepEqual(q, { ...expected, order: "0x" + "01".repeat(32) });
@@ -248,4 +254,26 @@ test("prices above the safe integer range retain exact PLUR units", async (t) =>
   const q = await quote(scope);
   assert.equal(q.pricePerBlock, String(price));
   assert.equal(q.perChunk, String(price * 138240n));
+});
+
+test("an account with EIP-7702 delegated code is refused before quoting, and disagreements fail closed", async () => {
+  const delegated = "0xef0100" + "ab".repeat(20);
+  const step = { "currentPrice()": word(209529) };
+  for (const code of [delegated, "0x6000"]) {
+    const ask = (left: Changes, right: Changes) =>
+      liveOrderQuote([provider(left).rpc, provider(right).rpc], clock)(scope);
+    await assert.rejects(ask({ code }, { code }), (error: unknown) =>
+      error instanceof LivePayerSmartAccount && error.code === "live_payer_smart_account" && error.status === 409);
+    // Smart-account refusal outranks a price update so the payer never waits 90 s in vain.
+    await assert.rejects(ask({ code, ...step }, { code, ...step }), {
+      code: "live_payer_smart_account", status: 409,
+    });
+    // One provider alone, a fork, a wrong chain, or a paused contract still fails closed as invalid_live_quote.
+    await rejects({ code }, {});
+    await rejects({}, { code });
+    await rejects({ code, chain: "0x1" }, { code, chain: "0x1" });
+    await rejects({ code, "paused()": word(1) }, { code, "paused()": word(1) });
+  }
+  await rejects({ code: "0x0" }, { code: "0x0" });
+  await rejects({ fail: "code" }, { fail: "code" });
 });

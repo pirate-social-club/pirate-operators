@@ -80,13 +80,17 @@ const timedFeed: CommunityFeed = {
     manifest: { ...song.manifest, publishedAt: Math.floor(hoursAgo(2 + index * 24) / 1000) },
   })),
 };
+const fixtureVideoUrl = new URL(
+  "./dance-fixtures/paper-neutral-avc-aac.mp4",
+  import.meta.url,
+).href;
 const videos: readonly ShellPublicVideo[] = [1, 5].map((hours) => ({
   id: `video-${hours}`,
   title: `Fixture song ${hours === 1 ? "a" : "b"}`,
   authorId: "published-fixture-author-id",
   readyAt: hoursAgo(hours),
   picture: () => (
-    <PostedVideo item={{ id: `video-${hours}`, title: `Fixture song ${hours === 1 ? "a" : "b"}`, playbackUrl: "/storybook/silence.wav" }} />
+    <PostedVideo item={{ id: `video-${hours}`, title: `Fixture song ${hours === 1 ? "a" : "b"}`, playbackUrl: fixtureVideoUrl }} />
   ),
   menuActions: () => [],
 }));

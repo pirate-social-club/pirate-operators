@@ -22,13 +22,21 @@ export interface StudyingLessonPayload {
   session_id?: string;
   /** Server-derived expiry retains progress but cannot accept another answer. */
   expired?: boolean;
-  /** Authoritative current-card provider uncertainty, retained across reloads. */
-  spoken_submission?: {
-    state: "provider_outcome_unknown";
-    session_item_id: string;
-    attempt_number: number;
-    next_action: "operator_review";
-  } | null;
+  /** Authoritative current-card grading or provider uncertainty, retained across reloads. */
+  spoken_submission?:
+    | {
+        state: "provider_outcome_unknown";
+        session_item_id: string;
+        attempt_number: number;
+        next_action: "operator_review";
+      }
+    | {
+        state: "checking";
+        session_item_id: string;
+        attempt_number: number;
+        next_action: "check_again";
+      }
+    | null;
   /** Pre-session streak snapshot; only the completion slot animation reads it. */
   previous_streak?: number;
   reward_label?: string;

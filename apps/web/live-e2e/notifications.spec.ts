@@ -64,22 +64,22 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
     await page.goto(origin + "/#/notifications");
     const rows = page.getByRole("list", { name: "Activity" }).getByRole("listitem");
     await expect(rows).toHaveText([
-      "You won 12.5 test USDm1hNew",
-      "Your dance passed2hNew",
-      "Your dance didn't pass1dNew",
-      "The prize drawing isn’t working. The site keeps trying.2dNew",
-      "Removing old practice history isn’t working. The site keeps trying. An unfinished take is missing its ticket or song.2dNew",
-      "2 dances to review. The first expires in 4 days.2dNew",
-      "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.2dNew",
-      "No backup for two days. Ask your server operator.2dNew",
-      "Couldn’t check the last backup. Ask your server operator.2dNew",
-      "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server.2dNew",
-      "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds.2dNew",
-      "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing.2dNew",
-      "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server.2dNew",
-      "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying.2dNew",
-      "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one.3dNew",
-      "Your video couldn’t be posted. Post it again.4dNew",
+      "You won 12.5 test USDm 1hNew",
+      "Your dance passed 2hNew",
+      "Your dance didn't pass 1dNew",
+      "The prize drawing isn’t working. The site keeps trying. 2dNew",
+      "Removing old practice history isn’t working. The site keeps trying. An unfinished take is missing its ticket or song. 2dNew",
+      "2 dances to review. The first expires in 4 days. 2dNew",
+      "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it. 2dNew",
+      "No backup for two days. Ask your server operator. 2dNew",
+      "Couldn’t check the last backup. Ask your server operator. 2dNew",
+      "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server. 2dNew",
+      "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds. 2dNew",
+      "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing. 2dNew",
+      "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server. 2dNew",
+      "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying. 2dNew",
+      "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one. 3dNew",
+      "Your video couldn’t be posted. Post it again. 4dNew",
     ]);
     await page.screenshot({ path: test.info().outputPath(`notifications-${name}.png`) });
 
@@ -93,22 +93,22 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
 
     await page.reload();
     await expect(rows).toHaveText([
-      "You won 12.5 test USDm1h",
-      "Your dance passed2h",
-      "Your dance didn't pass1d",
-      "The prize drawing isn’t working. The site keeps trying.2d",
-      "Removing old practice history isn’t working. The site keeps trying. An unfinished take is missing its ticket or song.2d",
-      "2 dances to review. The first expires in 4 days.2d",
-      "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.2d",
-      "No backup for two days. Ask your server operator.2d",
-      "Couldn’t check the last backup. Ask your server operator.2d",
-      "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server.2d",
-      "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds.2d",
-      "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing.2d",
-      "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server.2d",
-      "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying.2d",
-      "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one.3d",
-      "Your video couldn’t be posted. Post it again.4d",
+      "You won 12.5 test USDm 1h",
+      "Your dance passed 2h",
+      "Your dance didn't pass 1d",
+      "The prize drawing isn’t working. The site keeps trying. 2d",
+      "Removing old practice history isn’t working. The site keeps trying. An unfinished take is missing its ticket or song. 2d",
+      "2 dances to review. The first expires in 4 days. 2d",
+      "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it. 2d",
+      "No backup for two days. Ask your server operator. 2d",
+      "Couldn’t check the last backup. Ask your server operator. 2d",
+      "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server. 2d",
+      "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds. 2d",
+      "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing. 2d",
+      "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server. 2d",
+      "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying. 2d",
+      "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one. 3d",
+      "Your video couldn’t be posted. Post it again. 4d",
     ]);
     await rows.last().click();
     await expect(page).toHaveURL(`${origin}/#/publish`);
@@ -201,7 +201,7 @@ test("an open Notifications page reads again after five minutes and shows a new 
   await page.clock.fastForward(5 * 60_000);
   await (await secondRead).finished();
   await expect(page.getByRole("list", { name: "Activity" }).getByRole("listitem")).toHaveText([
-    "You won 12.5 test USDm1hNew",
+    "You won 12.5 test USDm 1hNew",
   ]);
 });
 
@@ -256,12 +256,12 @@ test("owner posting, speech, .eth renewal, backup copy and live disk notices als
   await page.goto(origin + "/?lang=ar#/notifications");
   const rows = page.getByRole("list", { name: "Activity" }).getByRole("listitem");
   await expect(rows).toHaveText([
-    "المنشورات الجديدة في الانتظار لأن حساب النشر يحتاج إلى ETH؛ اطلب من مشغّل الخادم إضافة رصيد.1hNew",
-    "رُفضت خدمة الكلام؛ تحقّق أولًا من رصيدك أو الحد المسموح به في ElevenLabs، واطلب من مشغّل الخادم استبدال المفتاح إذا لزم الأمر.2hNew",
-    "لم تُجدَّد صفحتك على .eth منذ يومين وستتوقّف عن الفتح إذا استمر ذلك؛ اطلب من مشغّل الخادم إصلاحها.3hNew",
-    "لا توجد نسخة احتياطية منذ يومين. اسأل مشغّل الخادم.3hNew",
-    "تعذّر التحقّق من آخر نسخة احتياطية. اسأل مشغّل الخادم.3hNew",
-    "لا يمكن لأحد الدفع لبث مباشر لأن قرص كاتب تخزين البث ممتلئ؛ أفرغ مساحة على الخادم.4hNew",
+    "المنشورات الجديدة في الانتظار لأن حساب النشر يحتاج إلى ETH؛ اطلب من مشغّل الخادم إضافة رصيد. 1hNew",
+    "رُفضت خدمة الكلام؛ تحقّق أولًا من رصيدك أو الحد المسموح به في ElevenLabs، واطلب من مشغّل الخادم استبدال المفتاح إذا لزم الأمر. 2hNew",
+    "لم تُجدَّد صفحتك على .eth منذ يومين وستتوقّف عن الفتح إذا استمر ذلك؛ اطلب من مشغّل الخادم إصلاحها. 3hNew",
+    "لا توجد نسخة احتياطية منذ يومين. اسأل مشغّل الخادم. 3hNew",
+    "تعذّر التحقّق من آخر نسخة احتياطية. اسأل مشغّل الخادم. 3hNew",
+    "لا يمكن لأحد الدفع لبث مباشر لأن قرص كاتب تخزين البث ممتلئ؛ أفرغ مساحة على الخادم. 4hNew",
   ]);
   for (let i = 0; i < 6; i++) {
     const label = rows.nth(i).locator('[lang="ar"][dir="rtl"]');
@@ -291,11 +291,11 @@ test("low post room (< 5 GiB) warns the owner in English and Arabic", async ({ p
   await page.goto(origin + "/#/notifications");
   const rows = page.getByRole("list", { name: "Activity" }).getByRole("listitem");
   await expect(rows).toHaveText([
-    "Less than 5 GiB is left for new posts. Free some disk space or use a larger disk before posting stops.1hNew",
+    "Less than 5 GiB is left for new posts. Free some disk space or use a larger disk before posting stops. 1hNew",
   ]);
   await page.goto(origin + "/?lang=ar#/notifications");
   await expect(rows).toHaveText([
-    "بقي أقل من 5 GiB للمنشورات الجديدة. أفرغ مساحة على القرص أو استخدم قرصًا أكبر قبل أن يتوقّف النشر.1h",
+    "بقي أقل من 5 GiB للمنشورات الجديدة. أفرغ مساحة على القرص أو استخدم قرصًا أكبر قبل أن يتوقّف النشر. 1h",
   ]);
   await expect(rows.first().locator('[lang="ar"][dir="rtl"]')).toHaveCount(1);
 });
@@ -330,6 +330,6 @@ test("notifications after sign-in ended asks to sign in again instead of Couldn'
   await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
   await page.getByRole("main").getByRole("button", { name: "Sign in", exact: true }).click();
   await expect(page.getByRole("list", { name: "Activity" }).getByRole("listitem")).toHaveText([
-    "You won 12.5 test USDm1hNew",
+    "You won 12.5 test USDm 1hNew",
   ]);
 });

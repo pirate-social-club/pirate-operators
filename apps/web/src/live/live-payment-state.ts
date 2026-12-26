@@ -13,7 +13,7 @@ type Purchase =
   | { kind: "none" }
   | { kind: "submitted"; tx?: string; receipt?: ReceiptOutcome; display: SubmittedNotice }
   | { kind: "seen" | "missing" | "recorded"; tx: string }
-  | { kind: "released"; tx?: string };
+  | { kind: "released" | "other"; tx?: string };
 
 type LastCheck =
   | { kind: "idle" | "stale" }
@@ -131,9 +131,11 @@ export function paymentTransition(state: PaymentState, event: Event): PaymentSta
     case "verified": {
       const { result } = event;
       let purchase = state.purchase;
-      if (result.phase === "released") {
+      if (result.phase === "other_purchase") {
+        purchase = { kind: "other", tx: result.tx ?? (purchase.kind === "none" ? undefined : purchase.tx) };
+      } else if (result.phase === "released") {
         purchase = { kind: "released", tx: result.tx ?? (purchase.kind === "none" ? undefined : purchase.tx) };
-      } else if (purchase.kind !== "recorded" && purchase.kind !== "released") {
+      } else if (purchase.kind !== "recorded" && purchase.kind !== "released" && purchase.kind !== "other") {
         if (result.tx) {
           purchase = { kind: result.phase === "confirming" ? "seen" : "recorded", tx: result.tx };
         } else if (purchase.kind === "submitted") {
@@ -153,7 +155,7 @@ export function paymentTransition(state: PaymentState, event: Event): PaymentSta
         purchase,
         last: { kind: "verified", result },
         inFlight: undefined,
-        quote: result.phase === "expired" || result.phase === "released" ? "expired" : state.quote,
+        quote: result.phase === "expired" || result.phase === "released" || result.phase === "other_purchase" ? "expired" : state.quote,
       };
     }
   }
@@ -175,6 +177,7 @@ const messages: Record<Exclude<Observation["phase"], "waiting">, PaymentNotice> 
   confirming: checkingPayment,
   preparing: notice("waiting", "Getting storage ready", "Your payment went through."),
   released: notice("recoverable", "This storage ends too soon", "The host can set up a new stream."),
+  other_purchase: notice("failed", "This payment doesn’t count", "It came from another sender or with different terms, so it can’t be used here."),
   ready: notice("done", "Paid", "The host can go live now."),
   live: notice("done", "Paid", "The live has started."),
   ended: notice("done", "Paid", "The live is over."),
@@ -196,6 +199,7 @@ export function paymentView({ purchase, last, inFlight, quote }: PaymentState) {
   const used = result?.phase === "live" || result?.phase === "ended" ? result.phase : undefined;
   const message = (): PaymentNotice => {
     if (used) return messages[used];
+    if (purchase.kind === "other") return messages.other_purchase;
     if (purchase.kind === "released") return messages.released;
     if (expired || (purchase.kind === "none" && quote === "expired")) return messages.expired;
     if (missed) return notFound;
@@ -212,6 +216,7 @@ export function paymentView({ purchase, last, inFlight, quote }: PaymentState) {
     failed, recorded: kept,
     tx: purchase.kind === "none" ? undefined : purchase.tx,
     released: purchase.kind === "released",
+    other: purchase.kind === "other",
     ready: result?.phase === "ready" ? result : undefined,
     used: used !== undefined,
     /** What another page of this payer said, while the service has found nothing. */
@@ -219,12 +224,13 @@ export function paymentView({ purchase, last, inFlight, quote }: PaymentState) {
     checking: inFlight !== undefined,
     answered: result !== undefined,
     heldUntilMs: result?.heldUntilMs,
+    heldUntilMono: result?.heldUntilMono,
     sent: purchase.kind !== "none",
     lost,
     /** Looking has gone on without the service finding it. */
     unseen: purchase.kind === "submitted" && purchase.display.source === "server" && purchase.display.phase === "waiting",
     /** The service may still have something new to say. */
-    follow: purchase.kind !== "released" && !used && result?.phase !== "ready" && last.kind !== "stale",
+    follow: purchase.kind !== "released" && purchase.kind !== "other" && !used && result?.phase !== "ready" && last.kind !== "stale",
     /** The message already says why the check cannot go further by itself. */
     unclear: expired || missed || (purchase.kind === "none" && quote === "expired"),
     /** The wallet can still say what became of this purchase. */
