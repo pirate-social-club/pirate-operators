@@ -118,7 +118,15 @@ test("same named Web2 site keeps the author and both songs across a settled copy
 
   await cp(join(root, source), join(root, target), { recursive: true });
   const directory = join(root, target, "db");
-  const files = (await readdir(directory, { recursive: true })).filter(name => name.endsWith(".sqlite"));
+  const files = (await readdir(directory, { recursive: true })).filter(name => {
+    if (!name.endsWith(".sqlite")) return false;
+    const db = new DatabaseSync(join(directory, name), { readOnly: true });
+    try {
+      return db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='community_sessions'").get();
+    } finally {
+      db.close();
+    }
+  });
   assert.equal(files.length, 1);
   const file = join(directory, files[0]!);
   const copy = new DatabaseSync(file, { readOnly: true });
