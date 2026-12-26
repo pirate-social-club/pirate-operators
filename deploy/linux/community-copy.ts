@@ -213,40 +213,51 @@ function notIndexed(application: string, index: Set<string>, now: number) {
 
 type InstalledPlan = () => Promise<ReturnMigrationPlan>;
 
-/** What a return reads from the community's database: the signed installation record,
- * the active upgrade record when present, the release, schema, bindings, triggers and foreign keys. */
-async function installationRecordWhole(application: string, migrationPlan?: InstalledPlan) {
+/** Check the snapshot before counting a complete copy: the signed installation record,
+ * the community identity, any active upgrade, the release, schema, bindings, triggers and foreign keys. */
+async function installationRecordProblem(application: string, migrationPlan?: InstalledPlan): Promise<string | undefined> {
+  const damaged = "the record of the installation is missing or damaged, and a return stops without it";
   const db = new DatabaseSync(application, { readOnly: true });
   try {
     const has = (type: string, name: string) =>
       db.prepare("SELECT 1 FROM sqlite_schema WHERE type=? AND name=?").get(type, name) !== undefined;
     const original = db.prepare("SELECT original_digest,original_json FROM native_application_original WHERE singleton=1")
       .get() as { original_digest?: unknown; original_json?: unknown } | undefined;
-    if (typeof original?.original_digest !== "string" || typeof original.original_json !== "string") return false;
+    if (typeof original?.original_digest !== "string" || typeof original.original_json !== "string") return damaged;
     const parsed = await web2NativeOriginal(original.original_json);
-    if (original.original_digest !== nativeDigest(parsed) || original.original_json !== nativeCanonical(parsed)) return false;
+    if (original.original_digest !== nativeDigest(parsed) || original.original_json !== nativeCanonical(parsed)) return damaged;
+    // Read the snapshot without initializing a missing row or changing the recovery copy.
+    const { draft } = parsed.record.body;
+    const unavailable = "the community identity is missing or unreadable";
+    try {
+      const identity = db.prepare("SELECT community_id,community_origin FROM application_identity WHERE id=1").get();
+      if (typeof identity?.community_id !== "string" || typeof identity.community_origin !== "string") return unavailable;
+      if (identity.community_id !== draft.enrollment.communityId) return "the community ID differs from the signed installation";
+      if (identity.community_origin !== draft.origin) return "the community origin differs from the signed installation";
+    } catch { return unavailable; }
     if (has("table", "_pirate_web2_active_release")) {
       const active = db.prepare("SELECT original_digest,generation,upgrade_digest,release_sha256,upgrade_json FROM _pirate_web2_active_release WHERE singleton=1")
         .get() as { original_digest?: unknown; generation?: unknown; upgrade_digest?: unknown; release_sha256?: unknown; upgrade_json?: unknown } | undefined;
-      if (active?.original_digest !== original.original_digest || typeof active.upgrade_json !== "string") return false;
+      if (active?.original_digest !== original.original_digest || typeof active.upgrade_json !== "string") return damaged;
       const upgraded = await web2NativeUpgrade(active.upgrade_json, original.original_json);
       if (active.generation !== upgraded.upgrade.record.body.generation ||
         active.upgrade_digest !== upgraded.upgradeDigest ||
         active.release_sha256 !== upgraded.upgrade.releaseSha256 ||
-        active.upgrade_json !== nativeCanonical(upgraded.upgrade)) return false;
+        active.upgrade_json !== nativeCanonical(upgraded.upgrade)) return damaged;
     }
-    if (!has("table", "_pirate_linux_migrations") || !has("table", "_pirate_web2_schema")) return false;
+    if (!has("table", "_pirate_linux_migrations") || !has("table", "_pirate_web2_schema")) return damaged;
     // Check the snapshot a return would receive. An unreadable release still leaves a recovery copy.
     const plan = await migrationPlan?.();
-    if (!plan?.migrations.length || !await madeByRelease(sqliteD1(db) as unknown as D1Database, plan)) return false;
-    if (!["native_original_no_update", "native_business_no_update"].every(name => has("trigger", name))) return false;
+    if (!plan?.migrations.length || !await madeByRelease(sqliteD1(db) as unknown as D1Database, plan)) return damaged;
+    if (!["native_original_no_update", "native_business_no_update"].every(name => has("trigger", name))) return damaged;
     // Compare every object. Unlike the return transaction, this read has no temporary guard to exclude.
-    return db.prepare(`SELECT 1 FROM _pirate_web2_schema WHERE singleton=1 AND schema_json=(
+    const whole = db.prepare(`SELECT 1 FROM _pirate_web2_schema WHERE singleton=1 AND schema_json=(
       SELECT json_group_array(json_array(type,name,tbl_name,sql))
       FROM (SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name,tbl_name))`).get() !== undefined &&
       db.prepare("SELECT 1 FROM native_business_bindings WHERE original_digest IS NOT ?").get(original.original_digest) === undefined &&
       db.prepare("PRAGMA foreign_key_check").get() === undefined;
-  } catch { return false; } finally { db.close(); }
+    return whole ? undefined : damaged;
+  } catch { return damaged; } finally { db.close(); }
 }
 
 /** An upgrade or a restore that is not finished. The database and the records can
@@ -477,7 +488,7 @@ export async function writeCommunityCopy(input: {
       // Without the disk of the media the store makes a new index at the first request, and
       // the site soon fills it again. Only the community's own rows say what was in the old one.
       const unnamed = notIndexed(appCopy, stored, Date.now());
-      const recordWhole = await installationRecordWhole(appCopy, input.migrationPlan);
+      const recordProblem = await installationRecordProblem(appCopy, input.migrationPlan);
       const indexGone = !databases.some(row => row.name.startsWith(`state/${OBJECTS}/`)) && (blobFolders.length > 0 || unnamed.length > 0);
 
       await writer.file(STEPS, input.steps.length, [input.steps]); count++;
@@ -512,8 +523,7 @@ export async function writeCommunityCopy(input: {
       // Only an approved site that setup made has the proof. A request alone still waits for the owner.
       if (attended && there(APPROVED_INPUTS) || there(NEEDED_TO_POST[2]!)) for (const object of [APPROVED_INPUTS, ...NEEDED_TO_POST]) if (!there(object))
         notComplete.push({ object, reason: "it is missing on the server, and nobody can post without it" });
-      if (!recordWhole)
-        notComplete.push({ object: application[0]![1].name, reason: "the record of the installation is missing or damaged, and a return stops without it" });
+      if (recordProblem) notComplete.push({ object: application[0]![1].name, reason: recordProblem });
       if (!registrationReads(bytes.get(REGISTRATION)))
         notComplete.push({ object: REGISTRATION, reason: "it is damaged or names no finished registration, and a return stops without one" });
       for (const object of unread) notComplete.push({ object, reason: "it is damaged, and a return stops with it" });

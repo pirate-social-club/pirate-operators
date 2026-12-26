@@ -667,6 +667,103 @@ describe("what the form says and offers", () => {
     expect(server.uploads).toHaveLength(1);
   });
 
+  // A refused picture leaves the upload open. Either tab can still change it.
+  async function refusedInTwoTabs() {
+    let pixels = "old";
+    drawsPictures(() => pixels);
+    vi.stubGlobal("URL", class extends URL {
+      static createObjectURL(file: Blob | MediaSource) {
+        return file instanceof Blob ? `blob:preview-${file.size}` : "blob:media";
+      }
+      static revokeObjectURL() {}
+    });
+    const preview = (page: ReturnType<typeof tab>) =>
+      page.host.querySelector("[data-cover-preview]")?.getAttribute("src");
+    const choose = async (page: ReturnType<typeof tab>, image: string) => {
+      pixels = image;
+      page.choose("Upload cover art", picture());
+      await until(() => preview(page) === `blob:preview-${image.length}`, "the chosen picture");
+    };
+    const made = setup();
+    const first = made.open();
+    await first.fill("Interrupted song");
+    await choose(first, "old");
+    made.server.fail("cover", 415);
+    await first.tap("Post");
+    await until(() => first.alert().includes("Choose another"), "the refused picture");
+    const second = made.open();
+    await until(() => preview(second) === preview(first) && second.button("Edit song")?.disabled === false,
+      "the same saved song");
+    const original = made.store.saved() as CommunitySongDraft;
+    return { ...made, first, second, original, choose, preview };
+  }
+
+  for (const writer of ["first", "second"]) {
+    for (const change of ["replacement", "removal", "replacement then failed job"]) {
+      test(`Edit song keeps both covers after a ${change} in the ${writer} tab`, async () => {
+        const { first, second, original, choose, preview, server, store } = await refusedInTwoTabs();
+        const [other, stale] = writer === "first" ? [first, second] : [second, first];
+        const terminal = change === "replacement then failed job";
+        // Keep a local choice distinct from both the opened and the saved version.
+        if (writer === "second") await choose(stale, "mine");
+        const local = preview(stale);
+        if (change === "removal") await other.tap("Remove cover art");
+        else await choose(other, "other");
+        if (terminal) {
+          server.state.phase = "failed";
+          server.state.errorCode = "recognition_music_match";
+        } else server.fail("vocals", 503);
+        await other.tap(other.button("Try again") ? "Try again" : "Post");
+        await until(() => other.text().includes(terminal ? "It matches an existing recording." : "Couldn’t upload your song"),
+          "the interrupted song in the other tab");
+        const saved = store.saved() as CommunitySongDraft;
+        expect(saved.requestId).toBe(original.requestId);
+        expect(saved.cover?.stored).toBe(true);
+        expect(saved.cover?.sha256).not.toBe(original.cover?.sha256);
+        if (change === "removal") expect(saved.cover?.file).toBeNull();
+        else expect(saved.cover?.file?.size).toBe("other".length);
+        const writes = server.writes();
+        // A refusal must not silently adopt the newer version on a second press.
+        for (let press = 0; press < 2; press++) {
+          expect(preview(stale)).toBe(local);
+          await stale.tap("Edit song");
+          await until(() => edited(store) || stale.alert().includes("another tab"), "the edit result");
+          expect(store.saved()).toEqual(saved);
+          expect(stale.alert()).toMatch(/cover.*another tab/i);
+          expect(stale.title()).toBe("Interrupted song");
+          expect(stale.host.querySelector<HTMLTextAreaElement>("#song-lyrics")!.value).toBe("Fixture lyrics");
+          for (const file of ["master.mp3", "instrumental.mp3", "vocals.mp3"])
+            expect(stale.text()).toContain(file);
+          expect(preview(stale)).toBe(local);
+          expect(server.writes()).toBe(writes);
+          expect(server.uploads).toHaveLength(1);
+          expect(server.jobs()).toBe(terminal ? 1 : 0);
+        }
+      });
+    }
+  }
+
+  test("Edit song keeps a replacement chosen here after a refused cover", async () => {
+    const { first, choose, store, server } = await refusedInTwoTabs();
+    await choose(first, "mine");
+    await first.tap("Edit song");
+    await until(() => edited(store), "the open form");
+    expect((store.saved() as CommunitySongDraft).cover?.file?.size).toBe("mine".length);
+    expect(server.uploads).toHaveLength(1);
+    expect(server.jobs()).toBe(0);
+  });
+
+  test("two tabs retrying identical covers share one upload and job", async () => {
+    const { first, second, server } = await refusedInTwoTabs();
+    first.press("Try again");
+    second.press("Post");
+    await until(() => first.posted() && second.posted(), "both tabs to show the job");
+    expect(server.uploads).toHaveLength(1);
+    expect(server.sent("audio")).toBe(1);
+    expect(server.publishes()).toBe(1);
+    expect(server.jobs()).toBe(1);
+  });
+
   test("Edit song leaves the newer song of another tab as it is", async () => {
     const { server, store, first, second } = await failedInTwoTabs("Before");
     await first.tap("Edit song");
@@ -1334,13 +1431,13 @@ test("after Post another song the form stays, and the next visit starts at New p
 });
 
 /** jsdom cannot decode or draw a picture; the composer only needs a result. */
-function drawsPictures() {
+function drawsPictures(draw = () => "drawn") {
   vi.stubGlobal("createImageBitmap", async () => ({ width: 8, height: 8, close() {} }));
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
     { fillRect() {}, drawImage() {}, fillStyle: "" } as unknown as CanvasRenderingContext2D,
   );
   vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((done) =>
-    done(new Blob(["drawn"], { type: "image/jpeg" })),
+    done(new Blob([draw()], { type: "image/jpeg" })),
   );
 }
 
