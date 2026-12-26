@@ -378,7 +378,7 @@ test("leaving Notifications after a failed load or unacknowledged quiet refresh 
   await page.clock.fastForward(5 * 60_000);
   await (await quietRead).finished();
   await expect(page.getByRole("list", { name: "Activity" }).getByRole("listitem")).toHaveText([
-    "You won 12.5 test USDm1hNew",
+    "You won 12.5 test USDm 1hNew",
   ]);
   const exitRead = page.waitForResponse(`${origin}/api/notifications`);
   await page.goBack();
@@ -427,7 +427,7 @@ test("switching away before Notifications replies leaves notices unseen and rest
   releaseLoad();
   await (await hiddenResponse).finished();
   await expect(page.getByRole("list", { name: "Activity" }).getByRole("listitem")).toHaveText([
-    "You won 12.5 test USDm1hNew",
+    "You won 12.5 test USDm 1hNew",
   ]);
 
   const exitRead = page.waitForResponse(`${origin}/api/notifications`);
