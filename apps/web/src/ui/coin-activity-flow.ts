@@ -224,6 +224,7 @@ export function createActivityCoinFlow(options: ActivityCoinFlowOptions) {
     const sym = symbol();
     if (!sym) return undefined;
     if (alreadyEarned()) {
+      if (result()?.closed) return coinWalletMessage(locale(), "coinsStartAgainTomorrow");
       return coinWalletMessage(locale(), "alreadyEarnedToday", { symbol: sym });
     }
     if (timedOut()) {

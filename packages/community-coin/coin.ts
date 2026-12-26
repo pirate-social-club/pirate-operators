@@ -356,11 +356,14 @@ export class Community {
       const s = open[i]!, p = was[i];
       if (!p || !this.ledger.isCurrent(s)) continue;
       if (!isSame(p.to, s.to)) this.ledger.recordConflict(s, p.to, p.coins);
-      else if (s.epoch === cur && s.maxSigned > 0 && p.coins > s.maxSigned) this.ledger.recordConflict(s, p.to, p.coins);
+      // Earlier servers cannot have signed anything on this return's random stream.
+      else if (s.epoch === cur && (cur > 0 || s.maxSigned > 0) && p.coins > s.maxSigned) this.ledger.recordConflict(s, p.to, p.coins);
     }
     for (let k = 0; k < next.length; k++) {
       const s = next[k]!, p = was[open.length + k];
-      if (p && !isSame(p.to, s.to) && this.ledger.isCurrent(s)) this.ledger.recordConflict(s, p.to, p.coins);
+      if (p && this.ledger.isCurrent(s) && (!isSame(p.to, s.to) || (cur > 0 && s.epoch === cur && p.coins > 0))) {
+        this.ledger.recordConflict(s, p.to, p.coins);
+      }
     }
     for (const a of this.#arrived(open, was)) this.ledger.markDone(a.id, a.coins);
   }

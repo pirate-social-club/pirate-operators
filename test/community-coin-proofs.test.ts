@@ -6247,6 +6247,28 @@ test("service return closes day D (0 coins, streak alive), starts fresh on D+1, 
   const rec2 = await retHost.owner.reconcile();
   assert.equal(rec2.openSends, 0);
 
+  // The copy already credited day 0. A different activity on it earns nothing.
+  const replay = await fetchCommunityCoinSocket(
+    retHost.socketPath!,
+    new Request("https://coin.internal/v1/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        communityId: COMMUNITY_ID,
+        member: MEMBER_1,
+        activity: "dance",
+        source: "rl-d0-dance",
+        at: dayAt(0),
+      }),
+    }),
+  );
+  assert.equal(replay.status, 200);
+  const copied = (await replay.json()) as Record<string, unknown>;
+  assert.deepEqual(
+    [copied.closed, copied.coins, copied.bonus, copied.total, copied.empty],
+    [true, 0, 0, 0, false],
+  );
+
   // Day 1 on return day D = 1 is closed (0 coins, closed: true, streak continues to 2).
   const day1Replay = await fetchCommunityCoinSocket(
     retHost.socketPath!,
@@ -7001,11 +7023,10 @@ test("unreadable return marker blocks recovery/counting/payment until readable, 
     assert.equal(compOld.status, 409);
     assert.deepEqual(await compOld.json(), { error: "coin_not_live" });
 
-    // Slow return probe that outlasts the caller deadline BEFORE ensureStorage()
-    // MUST reject coin_order_expired and create ZERO files on disk.
+    // Only the second probe crosses the 3s deadline, just before storage creation.
     const origLaunched = chain.launched.bind(chain);
     chain.launched = async (owner, community) => {
-      virtualNowMs += 3_001;
+      virtualNowMs += 1_501;
       return origLaunched(owner, community);
     };
     await assert.rejects(

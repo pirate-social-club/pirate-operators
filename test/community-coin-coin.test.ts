@@ -469,12 +469,34 @@ test("return epochs: closed days up to D, exact numbers after D, unknown member,
     assert.equal((await play2(B, 0)).coins, 1000);
     assert.equal(await c2.deliver(B), true);
     assert.equal(p2.held_.get(address(12)), 1000);
+
+    // A fresh return stream has no earlier signer. Even a payment to the
+    // correct wallet exceeds the signed maximum if no send was started.
+    const { c: fresh, p: chain, play: earn } = await community();
+    fresh.returnCopy = "copy-unsigned";
+    await fresh.catchUp();
+    fresh.scanned(A, address(11), "palm of a", 0);
+    chain.clock = at(1);
+    await earn(A, 1);
+    chain.pay(fresh.ledger.next(A).id, address(11), 400);
+    chain.now += 20n;
+    await fresh.catchUp();
+    await assert.rejects(fresh.deliver(A), /send_taken/);
+    assert.equal(fresh.ledger.owed(), 0);
   }
 });
 
 test("200 random histories (days, payments, copies, returns, lagging chain, conflicts): never overpays, never loses post-D earnings, nobody blocks another", async () => {
   let seed = 1337;
-  const rnd = (n: number) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+  // Keep the low bits random too. A floating-point product loses them,
+  // leaving odd actions such as returning a copy almost unreachable.
+  const rnd = (n: number) => {
+    seed ^= seed << 13;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5;
+    return (seed >>> 0) % n;
+  };
+  let returns = 0, conflicts = 0, lagged = 0;
   const members = [A, B, C];
   const wallets = [address(11), address(12), address(13)];
 
@@ -541,7 +563,11 @@ test("200 random histories (days, payments, copies, returns, lagging chain, conf
           if (useLag) {
             for (const k of p.paid_.keys()) if (rnd(2) === 0) hiddenReads.add(k as Hex);
           }
-          await srv.deliver(m).catch(() => {});
+          try {
+            await srv.deliver(m);
+          } catch (error) {
+            if (!hiddenReads.size || !(error instanceof Error) || error.message !== "try_again") throw error;
+          }
           if (useLag) flushLag();
         }
       } else if (action === 8 && copies.length < 3) {
@@ -563,7 +589,13 @@ test("200 random histories (days, payments, copies, returns, lagging chain, conf
         copyFileSync(pick.file, curFile);
         srv = mk(curFile);
         srv.returnCopy = pick.id;
+        returns++;
+        if (p.paid_.size && rnd(2)) {
+          for (const id of p.paid_.keys()) hiddenReads.add(id as Hex);
+          lagged++;
+        }
         await srv.catchUp();
+        flushLag();
         epochCounter++;
         lastD = srv.ledger.closedDay();
         // Inject a wrong-wallet conflict on member C in ~15% of returns to verify nobody blocks another.
@@ -573,6 +605,7 @@ test("200 random histories (days, payments, copies, returns, lagging chain, conf
           if (!p.paid_.has(cNext.id)) {
             p.pay(cNext.id, address(66), 500);
             conflictedMember = C;
+            conflicts++;
           }
         }
         // Snapshot wallet balances right after return (post-D days have earned 0 so far).
@@ -628,6 +661,7 @@ test("200 random histories (days, payments, copies, returns, lagging chain, conf
       for (let j = 0; j < retSeq; j++) rmSync(`${baseFile}-ret-${j}.sqlite${suffix}`, { force: true });
     }
   }
+  assert.ok(returns > 0 && conflicts > 0 && lagged > 0, JSON.stringify({ returns, conflicts, lagged }));
 });
 
 test("verified adoption on every path (including confirm) and stop at each write (prepare, funds, prepareMore, complete, confirm, discovery, adoptVerified)", async () => {

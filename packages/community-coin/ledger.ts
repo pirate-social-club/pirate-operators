@@ -148,8 +148,8 @@ export class Ledger {
       }
       const mine = this.#all<{ source: string; coins: number; bonus: number }>("select source, coins, bonus from days where member = ? and day = ?", c.member, day)[0]!;
       const streak = earned(days, rules).find((d) => d.day === day)!.position, next = ruleOn(rules, day + 1);
-      const isClosedZero = closed && mine.coins + mine.bonus === 0;
-      return { day, first: mine.source === c.source, coins: mine.coins, bonus: mine.bonus, streak, tomorrow: daily(next, streak + 1), nextBonus: upcoming(rules, streak, day + 1), empty: !isClosedZero && mine.coins + mine.bonus === 0, ...(isClosedZero ? { closed: true } : {}) };
+      // A copied day keeps its original credit in the books. Its replay earns nothing.
+      return { day, first: mine.source === c.source, coins: closed ? 0 : mine.coins, bonus: closed ? 0 : mine.bonus, streak, tomorrow: daily(next, streak + 1), nextBonus: upcoming(rules, streak, day + 1), empty: !closed && mine.coins + mine.bonus === 0, ...(closed ? { closed: true } : {}) };
     });
   }
 

@@ -13,7 +13,7 @@
       "source": "program/ledger.ts",
       "sourceSha256": "c39acce7b2ef3a234db7fde68eb6008c2cff7a1b126736eb0d8945b72df4acc0",
       "destination": "packages/community-coin/ledger.ts",
-      "sha256": "9b4cd64f2d84f4c180c63bc001604e26d91cefc3cae025e1b2f7c6119877b74d"
+      "sha256": "7a54ff9ee7ecca7a612b41188f940aec95e57b66609d63216a01da2d6bc97c8a"
     },
     {
       "source": "program/chain.ts",
@@ -25,7 +25,7 @@
       "source": "program/coin.ts",
       "sourceSha256": "6f8ab808974f1eee958f876d7ac368fa1c1c2bb3d597dce9dd8b8eb39e197536",
       "destination": "packages/community-coin/coin.ts",
-      "sha256": "8316ae17145120442893b2d26c6a2e0e5060d8490dd7e037ba231809479a5a9b"
+      "sha256": "1dc3ef413e6826a72e613e8ad95d8ad8ab384a20df7bbfebe5b06958d731f794"
     },
     {
       "source": "test/program/ledger.test.ts",
@@ -37,7 +37,7 @@
       "source": "test/program/coin.test.ts",
       "sourceSha256": "ca7842c080020435c10bb17622520abdfc7c336d7d2a0f1013ae34d6e3f89878",
       "destination": "test/community-coin-coin.test.ts",
-      "sha256": "02a7526149844e56396eb2affa1ba580c868421e1d93e7334876fdd7fd9b55a9"
+      "sha256": "480fb94750960445ec07ee847196b8dff3205442498af637152c3d6556170e77"
     },
     {
       "source": "test/program/calls.test.ts",

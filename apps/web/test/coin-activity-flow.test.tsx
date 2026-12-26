@@ -683,6 +683,25 @@ test("closed return day keeps streak and shows 'Coins start again tomorrow.' in 
   resetSeenCoinRewardsForTest();
   document.body.replaceChildren();
 
+  const repeat = mount(() => (
+    <StudyCompletionFlow
+      capability={{ state: "unavailable", reason: "none" }}
+      coin={liveCoin}
+      coinFetcher={stubCoinFetch({
+        status: "confirmed",
+        result: { ...closedResult, first: false },
+      })}
+      onExit={vi.fn()}
+      result={studyResult}
+      target={{ ...studyTarget, lessonId: "lesson-closed-repeat" }}
+    />
+  ));
+  await flushUi();
+  expect(repeat.textContent).toContain("Coins start again tomorrow.");
+  expect(repeat.textContent).not.toContain("already earned");
+  resetSeenCoinRewardsForTest();
+  document.body.replaceChildren();
+
   // Arabic
   {
     history.replaceState(null, "", "/?lang=ar");
