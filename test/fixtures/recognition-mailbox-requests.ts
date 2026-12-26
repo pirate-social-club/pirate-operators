@@ -66,8 +66,8 @@ export async function workerMailbox(t: TestContext, service: ReservationFixture,
   function site({ host, inputs, intent }: Site, rtt = 0, peer?: Peer) {
     const config = host.configuration;
     const selection = sites.find(s => s.body.communityId === config.communityId)!.body;
-    const raw = (path: string, headers: Record<string, string>, body?: string | Uint8Array<ArrayBuffer> | AsyncIterable<Uint8Array>) =>
-      runtime.dispatchFetch(collectorUrl(selection, path), { method: "POST", headers, body, duplex: "half" });
+    const raw = (path: string, headers: Record<string, string>, body?: string | Uint8Array<ArrayBuffer> | AsyncIterable<Uint8Array>, signal?: AbortSignal) =>
+      runtime.dispatchFetch(collectorUrl(selection, path), { method: "POST", headers, body, signal, duplex: "half" });
     async function proof(path: string, expiresAt?: number, headers: Record<string, string> = {}): Promise<Record<string, string>> {
       const result = await raw("/challenge" + path, {});
       if (result.status !== 200 || peer === "unknown") return {};
@@ -105,7 +105,7 @@ export async function workerMailbox(t: TestContext, service: ReservationFixture,
       const headers = Object.fromEntries(request.headers);
       if (peer === "unknown") delete headers[proofHeader];
       const response = await raw("/" + route, headers,
-        request.body ? request.body as unknown as AsyncIterable<Uint8Array> : undefined);
+        request.body ? request.body as unknown as AsyncIterable<Uint8Array> : undefined, route === "collect" ? request.signal : undefined);
       if (route === "open") starts.headersAt = performance.now();
       return new Response(response.body as ReadableStream<Uint8Array> | null, {
         status: response.status, headers: Object.fromEntries(response.headers),

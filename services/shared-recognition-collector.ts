@@ -115,16 +115,42 @@ export async function collectorFetch(request: Request, namespace: DurableObjectN
       return issued ? Response.json(issued, { headers: { "cache-control": "no-store" } }) : empty(429);
     }
     const proof = await verifyCollectorProof(selection, path, request.headers);
-    if (!proof || !await box.consume(target, proof.nonce, proof.expiresAt)) return empty(403);
-    const config = await current(communityId);
-    checkCollector(selection, config);
+    if (!proof) return empty(403);
+    const admitted = await box.consume(target, proof.nonce, proof.expiresAt);
+    if (admitted === null) return empty(429);
+    if (!admitted) return empty(403);
+    let config: CommunityConfig;
+    try {
+      if (path === "/collect" && request.headers.get("prefer") === "wait=5") {
+        // Leave time for transit and a fresh pinned read, including its
+        // admission checks, within both ten-second deadlines.
+        const until = Math.min(Date.now() + 5_000, proof.expiresAt - 3_000);
+        const stop = () => { void box.stopWaiting(proof.nonce).catch(() => {}); };
+        request.signal.throwIfAborted();
+        request.signal.addEventListener("abort", stop, { once: true });
+        try {
+          const ready = await box.waitForWork(proof.nonce, until);
+          if (ready === null) return empty(429);
+          if (!ready) return empty(204);
+        } finally {
+          request.signal.removeEventListener("abort", stop);
+        }
+      }
+      request.signal.throwIfAborted();
+      config = await current(communityId);
+      checkCollector(selection, config);
+    } finally {
+      await box.releaseAdmission(proof.nonce);
+    }
     if (proof.expiresAt <= Date.now()) return empty(403);
     const [, verb, id, version] = path.split("/");
     if (verb === "open" && id === undefined) return await open(request, config, box);
     if (verb === "collect" && id === undefined) {
-      const claim = await box.collect();
+      request.signal.throwIfAborted();
+      const claim = await box.collect(proof.expiresAt);
       if (!claim) return empty(204);
       const wire = await authorizeCanonicalRequest(JSON.parse(claim.wire), config);
+      if (proof.expiresAt <= Date.now() || !await box.claimed(hashJson(wire), claim.generation)) return empty(409);
       return Response.json({ wire, generation: claim.generation }, { headers: { "cache-control": "no-store" } });
     }
     if (verb === "cancel" && version === undefined) {

@@ -21,7 +21,12 @@ canonical request and response signatures are checked independently.
 The site runs outbound collection alongside publication. It answers through
 the local catalog handler at the configured origin. It never forwards a URL
 from a question. Three concurrent polls leave room for a read during two
-audio transfers. The mailbox admits eight live requests, two of them audio,
+audio transfers. Each poll waits up to five seconds in the mailbox for a
+hint, leaving time for fresh authority and lease checks before disclosure.
+Empty waits require no Directory read. A temporary poll failure backs off
+from 200 ms to 3.2 seconds. A refusal or lost answer ends the group.
+The mailbox limits outstanding challenges, admissions and idle waiters
+separately to 64, 32 and eight per selection. The mailbox admits eight live requests, two of them audio,
 and stores metadata only. The recipient verifies every byte against the
 publisher receipt. A single upload can carry at most 25 MiB.
 

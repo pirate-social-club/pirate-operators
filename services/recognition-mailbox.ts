@@ -11,6 +11,7 @@ const empty = (status: number) => new Response(null, { status });
 export class Mailbox extends DurableObject<{ LEASE_MS?: string }> {
   private readonly leaseMs: number;
   private sql = this.ctx.storage.sql;
+  private waits = new Map<string, (ready: boolean) => void>();
   private readers = new Map<string, (frame: Frame | null) => void>();
 
   private uploads = new Map<string, {
@@ -21,6 +22,7 @@ export class Mailbox extends DurableObject<{ LEASE_MS?: string }> {
     super(ctx, env);
     this.leaseMs = integer(Number(env.LEASE_MS ?? 5_000), 1, 30_000);
     this.sql.exec("CREATE TABLE IF NOT EXISTS challenges (nonce TEXT PRIMARY KEY, target TEXT, expiry INTEGER)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS admissions (nonce TEXT PRIMARY KEY, expiry INTEGER)");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS questions (
       id TEXT PRIMARY KEY, wire TEXT, audioBytes INTEGER, expiry INTEGER, deadline INTEGER,
       generation INTEGER DEFAULT 0, lease INTEGER DEFAULT 0, sent INTEGER DEFAULT 0
@@ -40,8 +42,46 @@ export class Mailbox extends DurableObject<{ LEASE_MS?: string }> {
   }
 
   consume(target: string, nonce: string, expiresAt: number) {
-    return this.sql.exec("DELETE FROM challenges WHERE nonce=? AND target=? AND expiry=? AND expiry>?",
-      nonce, target, expiresAt, Date.now()).rowsWritten === 1;
+    const now = Date.now();
+    if (!this.sql.exec("DELETE FROM challenges WHERE nonce=? AND target=? AND expiry=? AND expiry>?",
+      nonce, target, expiresAt, now).rowsWritten) return false;
+    // Bound concurrent admission reads separately from outstanding
+    // challenges. A lost Worker cannot keep a slot past proof expiry.
+    this.sql.exec("DELETE FROM admissions WHERE expiry <= ?", now);
+    if (this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM admissions").one().n >= 32) return null;
+    this.sql.exec("INSERT INTO admissions VALUES(?,?)", nonce, expiresAt);
+    return true;
+  }
+
+  releaseAdmission(nonce: string) {
+    this.sql.exec("DELETE FROM admissions WHERE nonce=?", nonce);
+  }
+
+  // Wait only for a hint. No wire leaves the object and no lease
+  // advances until the Worker has checked fresh authority.
+  async waitForWork(nonce: string, until: number): Promise<boolean | null> {
+    if (this.waits.size >= 8) return null;
+    while (Date.now() < until) {
+      this.expire();
+      const { next } = this.sql.exec<{ next: number | null }>(
+        "SELECT MIN(lease) AS next FROM questions WHERE wire IS NOT NULL AND sent = 0 AND deadline > lease",
+      ).one();
+      if (next !== null && next <= Date.now()) return true;
+      const wake = Promise.withResolvers<boolean>();
+      this.waits.set(nonce, wake.resolve);
+      const timer = setTimeout(() => wake.resolve(true), Math.max(0, Math.min(until, next ?? until) - Date.now()));
+      try {
+        if (!await wake.promise) return false;
+      } finally {
+        clearTimeout(timer);
+        this.waits.delete(nonce);
+      }
+    }
+    return false;
+  }
+
+  stopWaiting(nonce: string) {
+    this.waits.get(nonce)?.(false);
   }
 
   private expire() {
@@ -72,16 +112,18 @@ export class Mailbox extends DurableObject<{ LEASE_MS?: string }> {
     if (total >= 8 || (audioBytes && streams >= 2)) return 503;
     this.sql.exec("INSERT INTO questions(id, wire, audioBytes, expiry, deadline) VALUES(?,?,?,?,?)",
       id, body, audioBytes, expiry, deadline);
+    for (const wake of this.waits.values()) wake(true);
     return 200;
   }
 
-  collect() {
+  collect(proofExpiry: number) {
     this.expire();
     const now = Date.now();
     for (const id of this.uploads.keys()) {
       if (this.sql.exec("SELECT id FROM questions WHERE id = ? AND lease <= ?", id, now).toArray().length)
         this.cancel(id);
     }
+    if (Date.now() >= proofExpiry) return null;
     const [claim] = this.sql.exec<{ wire: string; generation: number }>(
       `UPDATE questions SET generation = generation + 1, lease = MIN(deadline, ?)
        WHERE id = (SELECT id FROM questions WHERE wire IS NOT NULL AND sent = 0

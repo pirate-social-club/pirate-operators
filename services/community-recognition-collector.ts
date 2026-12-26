@@ -5,6 +5,19 @@ import { checkCollector, collectorPost, receiptHeader, type CollectorSelection, 
 import { collectorFrames, collectorRelay } from "../packages/recognition/collector-stream.ts";
 import { communityCanonicalFetch } from "./community-canonical.ts";
 
+function delay(ms: number, signal: AbortSignal) {
+  return new Promise<void>(resolve => {
+    function finish() {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    }
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener("abort", finish, { once: true });
+    if (signal.aborted) finish();
+  });
+}
+
 // Supervised separately from publication leases. No startup registration.
 // Three collectors leave a reader available even with both audio slots busy.
 export async function runRecognitionCollector(ports: CatalogPublicationPorts, selection: CollectorSelection,
@@ -17,20 +30,47 @@ export async function runRecognitionCollector(ports: CatalogPublicationPorts, se
     insist(ports.publisher.address.toLowerCase() === config.publisher, "collector_publisher_changed", 403);
     return config;
   };
+  // Retry only the poll. A partial claim is left to lease recovery. Never
+  // repeat an answer or a local effect on the strength of a transport error.
+  async function poll() {
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+    try {
+      const response = await collectorPost(selection, ports.publisher, send, "/collect", {
+        signal: deadline, headers: { prefer: "wait=5" },
+      });
+      if (response.status === 204) return null;
+      if ([408, 429, 500, 502, 503, 504].includes(response.status)) {
+        void response.body?.cancel().catch(() => {});
+        return undefined;
+      }
+      insist(response.status === 200, "collector_unavailable", response.status);
+      const bytes = await readCanonicalBytes(response, 64 * 1024 + 128, deadline);
+      return object(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+    } catch (error) {
+      if (signal.aborted || deadline.aborted || error instanceof TypeError) return undefined;
+      throw error;
+    }
+  }
   async function loop() {
+    let backoff = 200;
     while (!signal.aborted) {
-      const config = await current();
-      const poll = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-      const response = await collectorPost(selection, ports.publisher, send, "/collect", { signal: poll });
-      if (response.status === 204) {
-        await new Promise(resolve => setTimeout(resolve, 100));
+      const claim = await poll();
+      if (signal.aborted) return;
+      if (claim === undefined) {
+        await delay(backoff, signal);
+        backoff = Math.min(3_200, backoff * 2);
+        if (!signal.aborted) await current();
         continue;
       }
-      insist(response.status === 200, "collector_unavailable", 503);
-      const bytes = await readCanonicalBytes(response, 64 * 1024 + 128, poll);
-      const claim = object(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+      backoff = 200;
+      if (!claim) {
+        await delay(200, signal);
+        continue;
+      }
+      const config = await current();
       const generation = integer(claim.generation, 1, Number.MAX_SAFE_INTEGER);
       const wire = await authorizeCanonicalRequest(claim.wire, config);
+      signal.throwIfAborted();
       insist(wire.payload.signer === selection.signer, "collector_wrong_role", 403);
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(Math.max(0,
         Math.min(30_000, wire.payload.expiresAt * 1000 - Date.now())))]);
@@ -56,6 +96,8 @@ export async function runRecognitionCollector(ports: CatalogPublicationPorts, se
       insist(result.status === 409 || result.status === (audio ? 200 : 204), "collector_answer_failed", 503);
     }
   }
+  if (signal.aborted) return;
+  await current();
   const loops = [loop(), loop(), loop()];
   try { await Promise.all(loops); }
   catch (error) { if (!stop.aborted) throw error; }
