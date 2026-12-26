@@ -95,7 +95,9 @@ test("the chain calls of each request that a page makes", { timeout: 300_000 }, 
         assert.match(answer.timing, TIMING, path);
         assert.equal(answer.told, answer.calls, `${path} ${answer.timing}`);
       }
-      assert.equal(second.text, first.text, path);
+      // The time left for a sign-in runs down between two readings; all else stays.
+      const still = (text: string) => text.replace(/"expiresInMs":\d+/, '"expiresInMs":0');
+      assert.equal(still(second.text), still(first.text), path);
       if (fresh) assert.ok(first.receipts > 0, path);
       assert.equal(second.receipts, 0, path);
       if (fresh) assert.ok(second.calls >= 2, `${path} looks for the chain and its safe block`);
