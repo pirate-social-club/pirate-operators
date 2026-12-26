@@ -48,6 +48,7 @@ export interface CoinOwnerChainView {
 
 export interface CoinMemberChainView {
   coins: number;
+  onChainCoins: number;
   coinWorthUsd: number;
   usdm: string;
   eth: string;
@@ -114,6 +115,7 @@ export interface CoinProgramPort {
   memberBalance(member: string, wallet: Address): Promise<number>;
   memberChainView(member: string, wallet: Address): Promise<CoinMemberChainView>;
   onChainCoinBalance(wallet: Address): Promise<number>;
+  onChainPaused(): Promise<boolean>;
   deliver(member: string): Promise<boolean>;
   deliverAll(): Promise<{ failed: string[]; waiting: string[] }>;
   settle(): Promise<{
@@ -136,14 +138,14 @@ export interface CoinProgramPort {
     wallet: Address,
     token: CoinToken,
     to: Address,
-    amount: number,
+    amount: number | string,
   ): Promise<{ since: string; calls: Call[] }>;
   transfers(wallet: Address, fromBlock?: bigint): Promise<CoinTransferItem[]>;
   outcome(input: {
     wallet: Address;
     token: CoinToken;
     to?: Address;
-    amount: number;
+    amount: number | string;
     since: bigint;
     priorEthWei?: bigint;
   }): Promise<{ status: "confirmed" | "not_found"; txHash?: Hex }>;
@@ -186,6 +188,7 @@ export interface Web2CoinView {
 
 export interface CommunityCoinOwnerPort {
   read(): Promise<Web2CoinView>;
+  readPicture(hash: string): Promise<Uint8Array | null>;
   refresh(): Promise<
     Web2CoinView & {
       stock: { left: number; days: number; of: number } | null;
@@ -446,6 +449,7 @@ export function degradedCoinOwnerPort(
   };
   return {
     read: async () => view,
+    readPicture: async () => null,
     refresh: async () => ({
       ...view,
       stock: null,

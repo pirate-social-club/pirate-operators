@@ -37,6 +37,17 @@ test("it asks before it signs and before it sends, and whoever stops does not wa
   // Sent, no answer, and then the stop: it stays open instead of waiting for it.
   assert.deepEqual(pick(await delivery(t, { stops: 3 })), [1, 1, "stopped", true]);
 });
+test("a stop ends the waiting for a block, for a payment and for the fees", async (t) => {
+  for (const what of ["payment", "fees"]) {
+    t.mock.timers.reset(); t.mock.timers.enable({ apis: ["setTimeout"] });
+    const chain = new Chain(networks.test); let isStopped = false, waited = 0, looks = 0, end = ""; const seen: string[] = [];
+    (chain as any).read = { readContract: async () => { looks++; return [0n, [{ to: zeroAddress, amount: 0n }]]; }, simulateContract: async () => ({ result: [wei(1000), 0n] }), waitForTransactionReceipt: () => { seen.push("waits"); return new Promise(() => {}); } };
+    const server = { account: { address: at(1) }, chain: { id: 6343 }, signTypedData: async () => "0x", writeContract: async () => { seen.push("sent"); return "0xab"; } } as any, mayPay = async () => { if (isStopped) throw new Error("stopped"); };
+    (what === "payment" ? chain.deliver(server, at(2), send, mayPay) : chain.collect(server, { starter: at(3), rewards: at(2) }, mayPay)).then(() => (end = "done"), (e) => (end = e.message));
+    while (!end && waited < 40_000) { await new Promise((r) => setImmediate(r)); if (waited === 5000) { assert.deepEqual(seen, ["sent", "waits"]); isStopped = true; } t.mock.timers.tick(100); waited += 100; }
+    assert.equal(end, "stopped"); assert.ok(waited <= 5600, `${waited} ms`); assert.equal(looks, what === "payment" ? 1 : 0, "nobody looks after the stop");
+  }
+});
 test("chain, signer and delivery refuse every network but the test network", async () => {
   const account = privateKeyToAccount(`0x${"01".repeat(32)}`), other = { ...networks.test, chainId: 1 };
   for (const net of [networks.main, other]) { assert.throws(() => new Chain(net), /coin_mainnet_refused/); assert.throws(() => serverWallet(net, account), /coin_mainnet_refused/); }
