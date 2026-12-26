@@ -31,17 +31,23 @@ const VALID_ACTIVITIES = new Set<CoinActivityKind>([
   "dance",
 ]);
 
-/** Coalesces concurrent /v1/completions calls per DB + (community, source) so
- * scheduleCoinReceiptDelivery and immediate GET /api/coin/completion share one
- * socket request instead of sending two in parallel. */
+const IN_FLIGHT_POLL_MS = 25;
+
+interface InFlightReceiptSlot {
+  readonly deadlineMs: number;
+  done: boolean;
+  outcome?: CoinDeliveryOutcome;
+}
+
+/** Coalesces concurrent /v1/completions calls per DB + (community, source)
+ * without sharing I/O promises across workerd requests: only plain outcome
+ * values sit in the slot, and a waiting request polls with its own timer. */
 const inFlightByDb = new WeakMap<
   D1Database,
-  Map<string, Promise<CoinDeliveryOutcome>>
+  Map<string, InFlightReceiptSlot>
 >();
 
-function inFlightMapFor(
-  db: D1Database,
-): Map<string, Promise<CoinDeliveryOutcome>> {
+function inFlightMapFor(db: D1Database): Map<string, InFlightReceiptSlot> {
   let map = inFlightByDb.get(db);
   if (!map) {
     map = new Map();
@@ -356,17 +362,67 @@ async function deliverReceiptRow(
   nowMs: number,
   timeoutMs: number,
 ): Promise<CoinDeliveryOutcome> {
-  const inflight = inFlightMapFor(env.DB);
+  const slots = inFlightMapFor(env.DB);
   const key = `${row.community_id.toLowerCase()}\u0000${row.source}`;
-  const existing = inflight.get(key);
-  if (existing) return existing;
-  const work = deliverReceiptRowInner(env, row, nowMs, timeoutMs).finally(
-    () => {
-      if (inflight.get(key) === work) inflight.delete(key);
-    },
-  );
-  inflight.set(key, work);
-  return work;
+  const budgetMs = Math.max(1, timeoutMs);
+  let now = Date.now();
+  const waitDeadlineMs = now + budgetMs;
+
+  // Poll a peer request's plain slot from this request's own timer so workerd
+  // never awaits I/O created in another request context.
+  for (;;) {
+    const existing = slots.get(key);
+    if (!existing) break;
+    if (existing.done) {
+      if (existing.outcome) return existing.outcome;
+      if (slots.get(key) === existing) slots.delete(key);
+      continue;
+    }
+    if (now >= existing.deadlineMs) {
+      if (slots.get(key) === existing) slots.delete(key);
+      continue;
+    }
+    if (now >= waitDeadlineMs) {
+      return { response: { status: "pending" }, transportFailed: true };
+    }
+    const stepMs = Math.min(
+      IN_FLIGHT_POLL_MS,
+      Math.max(1, Math.min(existing.deadlineMs, waitDeadlineMs) - now),
+    );
+    await new Promise((resolve) => setTimeout(resolve, stepMs));
+    now = Date.now();
+    if (existing.done && existing.outcome) return existing.outcome;
+  }
+
+  for (const [entryKey, slot] of slots) {
+    if (slot.done || now >= slot.deadlineMs) slots.delete(entryKey);
+  }
+
+  const remainingMs = waitDeadlineMs - now;
+  if (remainingMs <= 0) {
+    return { response: { status: "pending" }, transportFailed: true };
+  }
+
+  // Nothing is awaited between the last look and this claim, so one request in
+  // the isolate sends /v1/completions while concurrent callers poll its slot.
+  const own: InFlightReceiptSlot = {
+    deadlineMs: now + remainingMs + 500,
+    done: false,
+  };
+  slots.set(key, own);
+  try {
+    const outcome = await deliverReceiptRowInner(
+      env,
+      row,
+      nowMs,
+      remainingMs,
+    );
+    own.outcome = outcome;
+    return outcome;
+  } finally {
+    own.done = true;
+    if (slots.get(key) === own) slots.delete(key);
+  }
 }
 
 async function deliverReceiptRowInner(

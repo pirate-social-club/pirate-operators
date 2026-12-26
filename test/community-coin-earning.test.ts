@@ -19,10 +19,17 @@
 //    remain absent (404).
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+import {
+  Miniflare,
+  Response as MiniflareResponse,
+  type Request as MiniflareRequest,
+} from "miniflare";
 import type { Address, Hex } from "viem";
 import {
   buildCoinWalletPresentation,
@@ -1588,10 +1595,11 @@ test("outage, 503 try_again, timeout backoff up to 1 hour, scheduled drain, and 
     { status: "completed", completedAt: t0 },
     t0,
   )!;
+  const faultDanceId = "0x" + "77".repeat(32);
   const r2 = danceCoinReceipt(
     COMMUNITY_ID,
     MEMBER_B,
-    "0x" + "77".repeat(32),
+    faultDanceId,
     t0,
     t0,
   )!;
@@ -1657,15 +1665,17 @@ test("outage, 503 try_again, timeout backoff up to 1 hour, scheduled drain, and 
     50,
   );
   assert.deepEqual(faultDeliver, { status: "none" });
+  const callsAfterFaultDeliver = mode.calls;
   const faultReadback = await readMemberCoinCompletion(
     env,
     COMMUNITY_ID,
     MEMBER_B,
     "dance",
-    "sub-retry-2",
+    faultDanceId,
     t0 + 215_000,
   );
   assert.deepEqual(faultReadback, { status: "none" });
+  assert.equal(mode.calls, callsAfterFaultDeliver);
   const faultRow = await db
     .prepare("SELECT status, last_error, reported_at FROM coin_completion_receipts WHERE source = ?")
     .bind(r2.source)
@@ -1805,4 +1815,187 @@ test("outage, 503 try_again, timeout backoff up to 1 hour, scheduled drain, and 
     .bind(r3.source)
     .first<{ status: string; last_error: string }>();
   assert.equal(deletedRow, null);
+});
+
+test("workerd: concurrent scheduleCoinReceiptDelivery and readMemberCoinCompletion coalesce without cross-request I/O failure", { timeout: 40_000 }, async (t) => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "coin-workerd-")));
+  await chmod(dir, 0o700);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const chain = new PretendChain();
+  const { fetcher: liveFetcher } = await openCoinServiceFixture(
+    t,
+    join(dir, "wizard"),
+    chain,
+    { launchLive: true },
+  );
+
+  const compiled = await build({
+    stdin: {
+      resolveDir: fileURLToPath(new URL("..", import.meta.url)),
+      sourcefile: "coin-workerd-coalesce.ts",
+      contents: `
+        import {
+          coinReceiptInsertStatement,
+          readMemberCoinCompletion,
+          scheduleCoinReceiptDelivery,
+          studyCoinReceipt,
+        } from "./services/community-coin.ts";
+
+        export default {
+          async fetch(request, bindings, ctx) {
+            try {
+              const url = new URL(request.url);
+              const env = {
+                DB: bindings.DB,
+                COMMUNITY_COIN_SERVICE: bindings.COMMUNITY_COIN_SERVICE,
+                LIVE_WAIT_UNTIL: (work) => ctx.waitUntil(work),
+              };
+              if (url.pathname === "/complete") {
+                const { communityId, member, id, atMs } = await request.json();
+                const receipt = studyCoinReceipt(
+                  communityId,
+                  member,
+                  id,
+                  { status: "completed", completedAt: atMs },
+                  atMs,
+                );
+                await coinReceiptInsertStatement(env.DB, receipt).run();
+                scheduleCoinReceiptDelivery(env, communityId, receipt.source, atMs);
+                return Response.json({ source: receipt.source }, { status: 200 });
+              }
+              if (url.pathname === "/completion") {
+                const res = await readMemberCoinCompletion(
+                  env,
+                  url.searchParams.get("communityId"),
+                  url.searchParams.get("member"),
+                  "study",
+                  url.searchParams.get("id"),
+                  Number(url.searchParams.get("atMs")),
+                );
+                return Response.json(res, { status: 200 });
+              }
+              return new Response("not_found", { status: 404 });
+            } catch (error) {
+              return Response.json(
+                { error: error instanceof Error ? error.message : String(error) },
+                { status: 500 },
+              );
+            }
+          },
+        };
+      `,
+    },
+    bundle: true,
+    write: false,
+    platform: "browser",
+    format: "esm",
+    target: "es2024",
+    external: ["node:*"],
+    logLevel: "silent",
+  });
+
+  let coinServiceCalls = 0;
+  let markCoinCallStarted!: () => void;
+  const coinCallStarted = new Promise<void>((resolve) => {
+    markCoinCallStarted = resolve;
+  });
+  let releaseCoinResponse!: () => void;
+  const holdCoinResponse = new Promise<void>((resolve) => {
+    releaseCoinResponse = resolve;
+  });
+
+  const mf = new Miniflare({
+    modules: true,
+    script: compiled.outputFiles[0]!.text,
+    compatibilityDate: "2026-08-06",
+    compatibilityFlags: ["nodejs_compat"],
+    d1Databases: ["DB"],
+    serviceBindings: {
+      COMMUNITY_COIN_SERVICE: async (request: MiniflareRequest) => {
+        const bodyBytes =
+          request.method === "GET" || request.method === "HEAD"
+            ? undefined
+            : await request.arrayBuffer();
+        const headers = new Headers();
+        request.headers.forEach((value, key) => headers.set(key, value));
+        const forwarded = new Request(request.url, {
+          method: request.method,
+          headers,
+          ...(bodyBytes !== undefined ? { body: bodyBytes } : {}),
+        });
+        if (new URL(request.url).pathname === "/v1/completions") {
+          coinServiceCalls += 1;
+          markCoinCallStarted();
+          await holdCoinResponse;
+        }
+        const upstream = await liveFetcher.fetch(forwarded);
+        return new MiniflareResponse(await upstream.arrayBuffer(), {
+          status: upstream.status,
+          headers: Object.fromEntries(upstream.headers.entries()),
+        });
+      },
+    },
+  });
+  t.after(() => mf.dispose());
+
+  const mfDb = await mf.getD1Database("DB");
+  const receiptMigrationSql = await readFile(
+    new URL(
+      "../apps/community-wizard/infra/migrations/0033_community_coin_receipts.sql",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  for (const statement of receiptMigrationSql
+    .replace(/--[^\n]*/g, "")
+    .split(";")
+    .map((part) => part.trim())
+    .filter(Boolean)) {
+    await mfDb.prepare(statement).run();
+  }
+
+  const atMs = dayAt(0, 300) * 1000;
+  chain.clock = Math.floor(atMs / 1000);
+
+  // Request 1 commits the receipt and starts /v1/completions in ctx.waitUntil.
+  const completeRes = await mf.dispatchFetch("https://site.invalid/complete", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      communityId: COMMUNITY_ID,
+      member: MEMBER_A,
+      id: "lesson-workerd-1",
+      atMs,
+    }),
+  });
+  assert.equal(completeRes.status, 200, await completeRes.clone().text());
+
+  // Wait until Request 1's ctx.waitUntil is actively in flight over the service binding.
+  await coinCallStarted;
+
+  // Request 2 arrives in a separate workerd request context while Request 1's I/O is open.
+  const completionUrl = `https://site.invalid/completion?communityId=${COMMUNITY_ID}&member=${MEMBER_A}&id=lesson-workerd-1&atMs=${atMs}`;
+  const readPromise = mf.dispatchFetch(completionUrl);
+  await new Promise((resolve) => setTimeout(resolve, 75));
+  assert.equal(coinServiceCalls, 1);
+
+  releaseCoinResponse();
+  const readRes = await readPromise;
+  assert.equal(readRes.status, 200, await readRes.clone().text());
+  const readBody = (await readRes.json()) as {
+    status: string;
+    result?: { first: boolean; coins: number; streak: number };
+  };
+  assert.equal(readBody.status, "confirmed");
+  assert.equal(readBody.result?.first, true);
+  assert.equal(readBody.result?.coins, 1_000);
+  assert.equal(readBody.result?.streak, 1);
+  assert.equal(coinServiceCalls, 1);
+
+  // Follow-up read hits confirmed D1 row without calling the coin service again.
+  const repeatRes = await mf.dispatchFetch(completionUrl);
+  assert.equal(repeatRes.status, 200, await repeatRes.clone().text());
+  const repeatBody = (await repeatRes.json()) as { status: string };
+  assert.equal(repeatBody.status, "confirmed");
+  assert.equal(coinServiceCalls, 1);
 });
