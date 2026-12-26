@@ -53,7 +53,11 @@ function temporaryConfigurationRead(error: unknown) {
   if (error instanceof TimeoutError) return true;
   if (!(error instanceof HttpRequestError)) return false;
   if (error.status !== undefined) return [408, 429, 500, 502, 503, 504].includes(error.status);
-  return error.headers === undefined && error.cause instanceof TypeError && error.cause.cause === undefined;
+  if (error.headers !== undefined || !(error.cause instanceof TypeError)) return false;
+  // Fetch can report a bare disconnect or preserve the socket failure.
+  const socket = error.cause.cause;
+  return socket === undefined || (socket instanceof Error && "code" in socket &&
+    (socket.code === "ECONNRESET" || socket.code === "UND_ERR_SOCKET"));
 }
 
 // Supervised separately from publication leases. No startup registration.

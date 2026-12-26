@@ -632,7 +632,9 @@ test("a fresh configuration mismatch ends recovery before a poll", { timeout: 30
   let reads = 0, sends = 0;
   await assert.rejects(runRecognitionCollector({ ...f.host.ports.catalog!, async currentConfiguration() {
     if (++reads === 1) throw contractReadFailure(new TimeoutError({ url: "https://registry.invalid", body: {} }));
-    return { ...f.host.configuration, installationId: hashJson("replaced") };
+    const config = f.host.configuration;
+    assert.ok(isSharedConfiguration(config));
+    return { ...config, installationId: hashJson("replaced") };
   } }, worker.selection, async request => {
     sends++;
     return worker.send(request);
