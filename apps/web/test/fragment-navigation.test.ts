@@ -63,3 +63,24 @@ test("query-free fragment controls preserve opaque query bytes and duplicate ord
     "?campaign=chosen%20value&tag=one&tag=two&space=a%20b",
   );
 });
+
+test("the wallet and community keep the listener comparison across page loads", () => {
+  const id = "0x" + "1".repeat(64);
+  const query = `listenerCommunity=${id}&listenerOrigin=https%3A%2F%2Fcommunity.example`;
+  const current = new URL(`https://community.example/?extra=discard&${query}#/`);
+  const wallet = new URL(fragmentNavigationHref("/wallet", current));
+  assert.equal(wallet.href, `https://community.example/wallet?${query}`);
+  assert.equal(fragmentNavigationHref("/#/community", wallet), `https://community.example/?${query}#/community`);
+  wallet.searchParams.set("claim", "credit_0001");
+  assert.equal(fragmentNavigationHref("/wallet", wallet), `https://community.example/wallet?${query}`);
+  const scan = new URL(fragmentNavigationHref("/verify/very?purpose=reward_claim", wallet));
+  assert.equal(scan.search, `?purpose=reward_claim&${query}`);
+  assert.equal(fragmentNavigationHref("/wallet", scan), `https://community.example/wallet?${query}`);
+  assert.equal(fragmentNavigationHref("/terms", current), "/terms");
+  assert.equal(fragmentNavigationHref("https://other.example/wallet", current), "https://other.example/wallet");
+  current.searchParams.append("listenerCommunity", id);
+  const invalid = new URL(fragmentNavigationHref("/wallet", current));
+  assert.equal(invalid.search, "?listenerCommunity=");
+  assert.equal(fragmentNavigationHref("/wallet", invalid), invalid.href);
+  assert.equal(fragmentNavigationHref("/wallet", new URL("https://community.example/wallet?claim=credit_0001")), "/wallet");
+});

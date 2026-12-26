@@ -2,6 +2,7 @@
 import { createEffect, createMemo, Show } from "solid-js";
 import { deviceRunsVerifierApp } from "../lib/verifier-device.ts";
 import { ErrorState } from "../ui/error-state.tsx";
+import { listenerHref } from "../shell/routing.ts";
 import { WalletSkeleton } from "../ui/wallet-skeleton.tsx";
 import { toast, Type } from "../design-system.ts";
 import { liveStatusLocaleAttrs } from "../live-status-locale.ts";
@@ -107,7 +108,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
               primaryAction={wallet.authorityLost()
                 ? {
                     label: t("signInAgain"),
-                    href: "/wallet",
+                    href: listenerHref("/wallet"),
                   }
                 : {
                     label: t("tryAgain"),

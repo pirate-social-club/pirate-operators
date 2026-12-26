@@ -9,6 +9,14 @@ import {
 
 let harness: Awaited<ReturnType<typeof startListenerQualificationHarness>>;
 
+function appLink(hash: string) {
+  const query = new URLSearchParams({
+    listenerCommunity: harness.communityId,
+    listenerOrigin: harness.canonicalOrigin,
+  });
+  return `${harness.canonicalOrigin}/?${query}${hash}`;
+}
+
 const receipt: Record<string, unknown> = {
   schema: "pirate.ens-listener-local-qualification/1",
   qualifiedAt: null,
@@ -104,7 +112,7 @@ test("empty feed, outage distinction, publication reload, audio 206 play+seek, a
   await expect(page.locator("header[data-mode='mirror']")).toBeVisible();
   await expect(page.locator("a[data-action='sign-in']")).toHaveAttribute(
     "href",
-    `${harness.canonicalOrigin}/#/`,
+    appLink("#/"),
   );
 
   await expect(page.locator('link[rel="canonical"]')).toHaveAttribute(
@@ -148,6 +156,7 @@ test("empty feed, outage distinction, publication reload, audio 206 play+seek, a
     }),
   ).toBeVisible();
   await expect(page.getByText("No posts in this community yet.")).toHaveCount(0);
+  await expect(page.locator("a[data-action='sign-in']")).toHaveCount(0);
   // The page says so at the first of its reads that fails, which may be another.
   const feedRead = () => harness.requests.find((r) => r.pathname === "/api/feed");
   await expect.poll(() => feedRead()?.status).toBe(503);
@@ -166,7 +175,7 @@ test("empty feed, outage distinction, publication reload, audio 206 play+seek, a
   await expect(postCard).toContainText(harness.authorDisplayName);
 
   await expect(postCard.getByRole("link", { name: harness.authorDisplayName })).toHaveAttribute(
-    "href", `${harness.canonicalOrigin}/#profile-${harness.authorId}`,
+    "href", appLink(`#profile-${harness.authorId}`),
   );
 
   const publishedLoadRequests = [...harness.requests];
@@ -320,17 +329,17 @@ test("empty feed, outage distinction, publication reload, audio 206 play+seek, a
   ).toBeVisible();
   await expect(
     page.locator("a[data-action='sign-in']"),
-  ).toHaveAttribute("href", `${harness.canonicalOrigin}/#song-${published.postId}`);
+  ).toHaveAttribute("href", appLink(`#song-${published.postId}`));
 
   const notFound = await page.goto(`${harness.mirrorOrigin}/missing-page`);
   expect(notFound?.status()).toBe(404);
   await expect(page.locator("[data-content='not-found']")).toBeVisible();
 
+  await expect(page.locator("a[rel='external']")).toHaveCount(0);
   await page.goto(`${harness.mirrorOrigin}//outside.invalid/path`);
-  const escapedHref = await page
-    .locator("a[data-action='sign-in']")
-    .getAttribute("href");
-  expect(escapedHref).toBe(`${harness.canonicalOrigin}/#/`);
+  await expect(page.locator("[data-content='not-found']")).toBeVisible();
+  await expect(page.locator("a[rel='external']")).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Back to community feed" })).toHaveAttribute("href", "/#/");
 
   const violations = await watcher.readViolations();
   expect(violations.pageErrors).toEqual([]);
@@ -398,13 +407,13 @@ for (const profile of [
 
     // Click outgoing canonical song link (title link) and land on built canonical dist/live.
     const songTitleLink = postCard.locator(
-      `a[href="${harness.canonicalOrigin}/#song-${harness.postId}"]`,
+      `a[href="${appLink(`#song-${harness.postId}`)}"]`,
     ).first();
     await expect(songTitleLink).toBeVisible();
 
     harness.clearRequests();
     await Promise.all([
-      page.waitForURL(`${harness.canonicalOrigin}/#song-${harness.postId}`),
+      page.waitForURL((url) => url.href === appLink(`#song-${harness.postId}`)),
       songTitleLink.click(),
     ]);
 
@@ -442,6 +451,34 @@ for (const profile of [
   });
 }
 
+test("a listener link refuses a changed site and a manual retry opens the original song", async ({ browser }) => {
+  const context = await browser.newContext({ ignoreHTTPSErrors: true });
+  const page = await context.newPage();
+  await harness.publishFixtureSong();
+  await page.goto(`${harness.mirrorOrigin}/?extra=discard#song-${harness.postId}`);
+  const link = page.locator("a[data-action='sign-in']");
+  await expect(link).toHaveAttribute("href", appLink(`#song-${harness.postId}`));
+
+  // The site starts reporting another community after the listener has loaded.
+  const identity = /\/(?:\.well-known\/pirate-client\.json|api\/public\/community)$/;
+  await page.route(identity, async (route) => {
+    const response = await route.fetch();
+    const json = { ...await response.json(), communityId: "0x" + "e".repeat(64) };
+    await route.fulfill({ response, json });
+  });
+  harness.clearRequests();
+  await link.click();
+  await expect(page.getByText(/Check the link/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Sign in", exact: true })).toHaveCount(0);
+  await page.unroute(identity);
+  await page.getByRole("button", { name: "Try again" }).click();
+  await expect(page.locator(`[data-community-post="${harness.postId}"]`)).toContainText(harness.songTitle);
+  await expect(page.getByText(/reports the community/)).toContainText(harness.communityId);
+  expect(page.url()).toBe(appLink(`#song-${harness.postId}`));
+  expect(harness.requests.filter((request) => request.pathname.startsWith("/api/auth/"))).toEqual([]);
+  await context.close();
+});
+
 test("signed-out phone (390x844) omits disabled Karaoke shortcut and opens the matching canonical song screen", async ({
   browser,
 }) => {
@@ -471,7 +508,7 @@ test("signed-out phone (390x844) omits disabled Karaoke shortcut and opens the m
   await expect(openCanonical).toBeVisible();
 
   await Promise.all([
-    page.waitForURL(`${harness.canonicalOrigin}/#song-${harness.postId}`),
+    page.waitForURL((url) => url.href === appLink(`#song-${harness.postId}`)),
     openCanonical.click(),
   ]);
 
@@ -728,6 +765,9 @@ test("a link opens a song older than the list, the list goes on at its end, and 
   }
   await page.getByRole("button", { name: "Try again" }).click();
   await expect(song).toContainText(harness.songTitle);
+  await expect(song.locator("a[data-action='open-canonical-song']")).toHaveAttribute(
+    "href", appLink(`#song-${harness.postId}`),
+  );
 
   const violations = await watcher.readViolations();
   expect(violations.pageErrors).toEqual([]);
@@ -757,7 +797,7 @@ test("a link to a song in a later format leads to the community's own site", asy
   await expect(page.getByRole("heading", { name: "Not available here" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
   await page.locator("main a[data-action='open-canonical-song']").click();
-  await page.waitForURL(`${harness.canonicalOrigin}/#song-${harness.postId}`);
+  await page.waitForURL((url) => url.href === appLink(`#song-${harness.postId}`));
   await expect(page.locator(`[data-community-post="${harness.postId}"]`)).toContainText(harness.songTitle);
 
   const violations = await watcher.readViolations();
@@ -809,7 +849,7 @@ test("the list says once, where the newest one is missing, that songs were left 
       await expect(page.locator("[data-list-end]")).toHaveCount(0, { timeout: 500 });
     }).toPass();
     expect(await shown(), `left out: ${left}`).toEqual(expected);
-    if (left.length) await expect(more).toHaveAttribute("href", `${harness.canonicalOrigin}/#/`);
+    if (left.length) await expect(more).toHaveAttribute("href", appLink("#/"));
   }
   expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
 

@@ -94,6 +94,34 @@ export function withoutActivity(current: URL): URL {
   return url;
 }
 
+/** Undefined is a direct visit. A broken link must stay distinguishable from one. */
+export function listenerCommunity(url: URL): string | null | undefined {
+  const ids = url.searchParams.getAll("listenerCommunity");
+  const origins = url.searchParams.getAll("listenerOrigin");
+  if (!ids.length && !origins.length) return undefined;
+  if (ids.length !== 1 || origins.length !== 1 || url.protocol !== "https:" ||
+      origins[0] !== url.origin || !/^0x[0-9a-f]{64}$/.test(ids[0])) return null;
+  return ids[0];
+}
+
+export const isWalletPage = (pathname: string) =>
+  ["/wallet", "/verify/very", "/operator/rewards"].includes(pathname);
+
+/** Build the actual link before a browser can open it in a new tab. Carry
+ * only the comparison, never the old page's claim or other query data. */
+export function listenerHref(href: string, current?: URL): string {
+  if (!current && typeof location === "undefined") return href;
+  current ??= new URL(location.href);
+  const id = listenerCommunity(current);
+  if (id === undefined) return href;
+  const target = new URL(href, current);
+  if (target.origin !== current.origin) return href;
+  target.searchParams.set("listenerCommunity", id ?? "");
+  if (id) target.searchParams.set("listenerOrigin", current.origin);
+  else target.searchParams.delete("listenerOrigin");
+  return target.href;
+}
+
 /** Internal fragment destinations retain public URL context. This never grants
  * account authority; session/cookie guards remain independent of query data. */
 export function fragmentNavigationHref(href: string, current?: URL): string {
@@ -104,8 +132,10 @@ export function fragmentNavigationHref(href: string, current?: URL): string {
   } catch {
     return href;
   }
+  if (target.origin !== current.origin) return href;
+  if (isWalletPage(target.pathname) || (isWalletPage(current.pathname) && target.pathname === "/"))
+    return listenerHref(href, current);
   if (
-    target.origin !== current.origin ||
     target.pathname !== current.pathname ||
     !(
       /^#\/(?:community|songs|notifications|account|publish|settings|join)?$/.test(

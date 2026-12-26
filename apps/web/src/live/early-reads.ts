@@ -51,8 +51,13 @@ if (!page.pirateEarlyReads) {
     return answer;
   };
   ask("/api/session");
-  ask("/.well-known/pirate-client.json");
-  ask("/api/public/community");
+  // Listener arrivals make their own bounded, anonymous reads without redirects.
+  const params = location.search ? new URLSearchParams(location.search) : null;
+  const fromListener = params?.has("listenerCommunity") || params?.has("listenerOrigin");
+  if (!fromListener) {
+    ask("/.well-known/pirate-client.json");
+    ask("/api/public/community");
+  }
   const settings = ask("/api/capabilities/opening");
   const { pathname, search, hash } = location;
   // A dance page names its member by the private account of the profile.
@@ -60,16 +65,18 @@ if (!page.pirateEarlyReads) {
     ask("/api/profile/owner");
     fetchCode("dance");
   } else if (pathname === "/wallet") {
-    // Fails where there are none, and then the page decides for itself.
-    const rewards = settings.then(async (response) => {
-      const said = (await response.clone().json()) as { rewardsPage?: unknown } | null;
-      if (!response.ok || said?.rewardsPage !== true) throw new Error("no_rewards");
-    });
-    ask("/api/rewards/wallet", rewards);
-    ask("/api/rewards/credits?limit=100", rewards);
+    // A marked wallet waits for comparison before reading private data.
+    if (!fromListener) {
+      // Fails where there are none, and then the page decides for itself.
+      const rewards = settings.then(async (response) => {
+        const said = (await response.clone().json()) as { rewardsPage?: unknown } | null;
+        if (!response.ok || said?.rewardsPage !== true) throw new Error("no_rewards");
+      });
+      ask("/api/rewards/wallet", rewards);
+      ask("/api/rewards/credits?limit=100", rewards);
+    }
     fetchCode("wallet");
   } else if (pathname === "/") {
-    const params = search ? new URLSearchParams(search) : null;
     const hasActivity =
       params !== null &&
       (params.has("study") || params.has("sing") || params.has("dance"));

@@ -1,3 +1,4 @@
+// @vitest-environment-options {"url":"https://community.example/"}
 // Settling sign-in through the real app entry with HTTP and the MOSS SDK stubbed.
 // Ways this can fail:
 //  1. A normal sign-in re-reads the community config, feed, capabilities,
@@ -316,6 +317,7 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
 async function open(
   set: Partial<typeof server> = {},
   path = "/#/community",
+  earlyReads = false,
 ) {
   server = {
     communityId: COMMUNITY_A,
@@ -346,6 +348,10 @@ async function open(
   host = document.body.appendChild(document.createElement("div"));
   host.id = "app";
   vi.resetModules();
+  if (earlyReads) {
+    vi.stubGlobal("pirateEarlyReads", undefined);
+    await import("../src/live/early-reads.ts");
+  }
   await import("../src/live/sign-in-sheet.tsx");
   const app = await import("../src/live/entry.tsx");
   dispose = app.disposeApplication;
@@ -385,6 +391,261 @@ afterEach(() => {
   vi.unstubAllGlobals();
   document.body.replaceChildren();
   history.replaceState(null, "", "/");
+});
+
+const listenerQuery = () => new URLSearchParams({
+  listenerCommunity: COMMUNITY_A,
+  listenerOrigin: location.origin,
+}).toString();
+
+function expectNoWallet() {
+  expect(wallet.initialiseCalls).toBe(0);
+  expect(wallet.signMessageCalls).toBe(0);
+  expect(times("/api/auth/challenge")).toBe(0);
+  expect(times("/api/auth/verify")).toBe(0);
+}
+
+test("a listener song refuses a replacement community and retry keeps the song without signing in", async () => {
+  const path = `/?${listenerQuery()}#song-${SONG_ID}`;
+  await open({ communityId: COMMUNITY_B, posts: [SAMPLE_SONG] }, path);
+  const retry = await until(() => button("Try again"));
+  expect(bodyText()).toContain("Check the link");
+  expect(button("Sign in")).toBeUndefined();
+  expectNoWallet();
+
+  server.communityId = COMMUNITY_A;
+  server.sessionQueue.push(401);
+  retry.click();
+  await until(() => bodyText().includes("Harbor Song") && button("Sign in"));
+  expect(location.search + location.hash).toBe(path.slice(1));
+  expect(bodyText()).toContain(location.host);
+  expect(bodyText()).toContain(COMMUNITY_A);
+  expectNoWallet();
+});
+
+const link = (label: string) =>
+  [...document.links].find((anchor) => anchor.textContent?.trim() === label);
+
+test("opening the Wallet link in a new tab keeps a refused community and no extra input", async () => {
+  await open({ communityId: COMMUNITY_B }, `/?extra=discard&${listenerQuery()}#/community`);
+  await until(() => button("Try again"));
+  const href = (await until(() => link("Wallet"))).href;
+  expect(href).toBe(`${location.origin}/wallet?${listenerQuery()}`);
+  dispose?.();
+  host.remove();
+  await open({ communityId: COMMUNITY_B }, href);
+  await until(() => button("Try again") || button("Sign in"));
+  expect(bodyText()).toContain("Check the link");
+  expect(button("Sign in")).toBeUndefined();
+  expect(link("Wallet")?.href).toBe(href);
+  expectNoWallet();
+});
+
+test("retry shows the public song but cannot skip a pending conflicting session", async () => {
+  await open({ communityId: COMMUNITY_B, posts: [SAMPLE_SONG] }, `/?${listenerQuery()}#song-${SONG_ID}`);
+  const retry = await until(() => button("Try again"));
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  server.communityId = COMMUNITY_A;
+  server.sessionQueue.push({ communityId: COMMUNITY_B, gate });
+  retry.click();
+  await until(() => times("/api/session") === 2 && bodyText().includes("Harbor Song"));
+  const premature = button("Sign in");
+  premature?.click();
+  release();
+  await until(() => button("Try again") || wallet.initialiseCalls > 0);
+  expectNoWallet();
+  expect(premature).toBeUndefined();
+  expect(bodyText()).toContain("Check the link");
+  expect(button("Sign in")).toBeUndefined();
+});
+
+const rewardsPath = "/api/rewards/wallet";
+function rewardsOpening(hold?: Promise<void>) {
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), location.href).pathname;
+    if (path === "/api/capabilities/opening")
+      return Response.json({ schema: "pirate.community-capabilities/1", rewardsPage: true });
+    if (path === rewardsPath) {
+      asked.push(path);
+      return new Response(null, { status: 401 });
+    }
+    if (path === "/api/public/community" && hold) {
+      await hold;
+      return new Response(null, { status: 503 });
+    }
+    return answer(input, init);
+  });
+}
+
+test.each([true, false])("rewards session loss cleans resume data and keeps the sign-in destination (marked %s)", async (marked) => {
+  rewardsOpening();
+  const path = marked ? `/wallet?${listenerQuery()}` : "/wallet";
+  await open({ sessionQueue: [{}], rewards: true }, `${path}${marked ? "&" : "?"}claim=credit_0001&intent=discard#old`);
+  const again = await until(() => link("Sign in again"));
+  expect(location.href).toBe(location.origin + path);
+  expect(again.href).toBe(location.href);
+  expect(times(rewardsPath)).toBe(1);
+  expectNoWallet();
+});
+
+test.each([true, false])("a slow failed comparison holds rewards only on listener entry (marked %s)", async (marked) => {
+  let release!: () => void;
+  const hold = new Promise<void>((resolve) => { release = resolve; });
+  rewardsOpening(hold);
+  await open({ sessionQueue: [{}], rewards: true }, marked ? `/wallet?${listenerQuery()}` : "/wallet", true);
+  await vi.dynamicImportSettled();
+  if (marked) {
+    expect.soft(times(rewardsPath)).toBe(0);
+    expect.soft(times("/api/rewards/credits")).toBe(0);
+    expect.soft(document.querySelector("[data-learner-wallet]")).toBeNull();
+    release();
+    await until(() => button("Try again"));
+    expect(bodyText()).toContain("Check the link");
+    expect(times(rewardsPath)).toBe(0);
+    expect(button("Sign in")).toBeUndefined();
+  } else {
+    await until(() => link("Sign in again"));
+    expect(times(rewardsPath)).toBeGreaterThan(0);
+    release();
+  }
+  expectNoWallet();
+});
+
+test("sign-in checks the listener community again before reaching the wallet", async () => {
+  await open({}, `/?${listenerQuery()}#/community`);
+  const signIn = await until(() => button("Sign in"));
+  server.communityId = COMMUNITY_B;
+  signIn.click();
+  await until(() => times(CONFIG) === 2 || wallet.initialiseCalls > 0);
+  expectNoWallet();
+  await until(() => button("Try again"));
+  expect(button("Sign in")).toBeUndefined();
+  expect(times("/api/public/community")).toBe(2);
+  expectNoWallet();
+});
+
+test.each([
+  "listenerOrigin=https%3A%2F%2Fcommunity.example",
+  `listenerCommunity=${COMMUNITY_A}`,
+  `listenerCommunity=${COMMUNITY_A}&listenerOrigin=https%3A%2F%2Fcommunity.example%3A9000`,
+  `listenerCommunity=${COMMUNITY_A}&listenerOrigin=https%3A%2F%2Fcommunity.example%2F`,
+  "listenerCommunity=bad&listenerOrigin=https%3A%2F%2Fcommunity.example",
+  `${listenerQuery()}&listenerCommunity=${COMMUNITY_A}`,
+  `${listenerQuery()}&listenerOrigin=${encodeURIComponent(location.origin)}`,
+])("rejects an invalid listener arrival %s", async (query) => {
+  await open({}, `/?${query}#/community`);
+  await until(() => button("Try again") || button("Sign in"));
+  expect(bodyText()).toContain("Check the link");
+  expect(button("Sign in")).toBeUndefined();
+  expectNoWallet();
+});
+
+test("a failed fresh read and a late answer cannot resume sign-in or override retry", async () => {
+  await open({}, `/?${listenerQuery()}#/community`);
+  const signIn = await until(() => button("Sign in"));
+  let release!: () => void;
+  const late = new Promise<void>((resolve) => { release = resolve; });
+  const requests: RequestInit[] = [];
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), location.href).pathname;
+    if (path === CONFIG || path === "/api/public/community") {
+      requests.push(init!);
+      if (path === CONFIG) await late;
+      else return new Response(null, { status: 503 });
+    }
+    return answer(input, init);
+  });
+  signIn.click();
+  const retry = await until(() => button("Try again"));
+  expect(requests).toHaveLength(2);
+  for (const request of requests) {
+    expect(request).toMatchObject({ credentials: "omit", cache: "no-store", redirect: "error" });
+    expect(request.signal).toBeDefined();
+  }
+  expect(button("Sign in")).toBeUndefined();
+  expectNoWallet();
+  vi.stubGlobal("fetch", answer);
+  server.sessionQueue.push(401);
+  retry.click();
+  await until(() => button("Sign in"));
+  release();
+  await until(() => times(CONFIG) === 3);
+  expectNoWallet();
+});
+
+test("a conflicting session after verification cannot finish a listener sign-in", async () => {
+  await open({ sessionQueue: [401, { communityId: COMMUNITY_B }] }, `/?${listenerQuery()}#/community`);
+  (await until(() => button("Sign in"))).click();
+  await until(() => button("Try again") || bodyText().includes("Signed in"));
+  expect(bodyText()).toContain("Check the link");
+  expect(bodyText()).not.toContain("Signed in");
+  expect(times("/api/auth/verify")).toBe(1);
+});
+
+test("expired activation leaves the wallet closed until a fresh listener sign-in tap", async () => {
+  const activation = { isActive: false };
+  Object.defineProperty(navigator, "userActivation", { configurable: true, value: activation });
+  try {
+    await open({}, `/?${listenerQuery()}#/community`);
+    (await until(() => button("Sign in"))).click();
+    await until(() => bodyText().includes("Tap Sign in again"));
+    expectNoWallet();
+    activation.isActive = true;
+    button("Sign in")!.click();
+    await until(() => bodyText().includes("Signed in"));
+    expect(times(CONFIG)).toBe(3);
+    expect(wallet.signMessageCalls).toBe(1);
+  } finally {
+    Reflect.deleteProperty(navigator, "userActivation");
+  }
+});
+
+test("a marked wallet page shows a retry instead of offering sign-in on a split identity", async () => {
+  vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+    new URL(String(input), location.href).pathname === "/api/public/community"
+      ? Promise.resolve(Response.json({ communityId: COMMUNITY_B, name: "North Pier" }))
+      : answer(input, init));
+  await open({}, `/wallet?${listenerQuery()}`);
+  await until(() => button("Try again") || button("Sign in"));
+  expect(bodyText()).toContain("Check the link");
+  expect(button("Sign in")).toBeUndefined();
+  expectNoWallet();
+});
+
+test("a cancelled listener check cannot open the wallet after a later mismatch", async () => {
+  await open({}, `/?${listenerQuery()}#/community`);
+  const signIn = await until(() => button("Sign in"));
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const response = await answer(input, init);
+    if (new URL(String(input), location.href).pathname === CONFIG) await pending;
+    return response;
+  });
+  signIn.click();
+  (await until(() => button("Cancel"))).click();
+  await until(() => !document.querySelector("[data-sign-in-state]"));
+  vi.stubGlobal("fetch", answer);
+  server.communityId = COMMUNITY_B;
+  button("Sign in")!.click();
+  await until(() => button("Try again"));
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(button("Sign in")).toBeUndefined();
+  expectNoWallet();
+});
+
+test("matching listener sign-in checks both public answers twice and signs once", async () => {
+  await open({}, `/?${listenerQuery()}#/community`);
+  (await until(() => button("Sign in"))).click();
+  await until(() => bodyText().includes("Signed in"));
+  expect(times(CONFIG)).toBe(2);
+  expect(times("/api/public/community")).toBe(2);
+  expect(times("/api/feed")).toBe(0);
+  expect(times("/api/auth/challenge")).toBe(1);
+  expect(wallet.signMessageCalls).toBe(1);
+  expect(times("/api/auth/verify")).toBe(1);
 });
 
 test("matching Web2 sign-in skips redundant refresh, clears earlyVideos, and reads offers once", async () => {

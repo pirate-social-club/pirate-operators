@@ -9,6 +9,7 @@ import {
 } from "solid-js";
 import QRCode from "qrcode";
 import { deviceRunsVerifierApp, type VerifierAppStore } from "../lib/verifier-device.ts";
+import { listenerHref } from "../shell/routing.ts";
 import { rewardsData } from "../live/rewards-data.ts";
 import {
   rewardAuthorityLost,
@@ -277,6 +278,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       props.csrf === capturedSession
     );
   }
+  const walletHref = listenerHref("/wallet");
   function loseAuthority() {
     if (stopped || authorityLost()) return;
     // Mask accessors first, before clearing the cached private projections.
@@ -286,7 +288,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     ++busySerial;
     setBusy(false);
     // Keep original server intents/receipts; remove automatic URL resume on reauthentication.
-    history.replaceState(null, "", "/wallet");
+    history.replaceState(null, "", walletHref);
     setIntent(null);
     setPromptCreditId(null);
     setVerifyingCreditId(null);
@@ -327,7 +329,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     clearTimeout(timer);
     timer = undefined;
     closePopup(pendingPopup);
-    history.replaceState(null, "", "/wallet");
+    history.replaceState(null, "", walletHref);
     setIntent(null);
     setPromptCreditId(null);
     setVerifyingCreditId(null);
@@ -362,7 +364,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       if (intent()) return;
       problem = null;
     }
-    history.replaceState(null, "", "/wallet");
+    history.replaceState(null, "", walletHref);
     setIntent(null);
     setVerifyingCreditId(null);
     setVerifierOpened(false);
@@ -423,7 +425,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     if (previousOwner !== null && previousOwner !== owner) {
       loseAuthority();
       if (props.onAccountChanged) props.onAccountChanged();
-      else location.replace("/wallet");
+      else location.replace(walletHref);
       return;
     }
     let rows: RewardCredit[];
@@ -451,7 +453,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       invalidateVerification();
       ++busySerial;
       setBusy(false);
-      history.replaceState(null, "", "/wallet");
+      history.replaceState(null, "", walletHref);
       setIntent(null);
       setPromptCreditId(null);
       setVerifyingCreditId(null);
@@ -463,7 +465,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       setLoadState("reloading");
       clearNotice();
       if (props.onAccountChanged) props.onAccountChanged();
-      else location.replace("/wallet");
+      else location.replace(walletHref);
       return;
     }
     // The server could not read this balance. The last one it read stays.
@@ -622,7 +624,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       history.replaceState(
         null,
         "",
-        `/wallet?claim=${encodeURIComponent(creditId)}`,
+        listenerHref(`/wallet?claim=${encodeURIComponent(creditId)}`),
       );
       setIntent(null);
       setVerifyingCreditId(null);
@@ -728,7 +730,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
                 ? candidate
                 : null;
           if (url.pathname === "/verify/very" && !existing) {
-            history.replaceState(null, "", "/wallet");
+            history.replaceState(null, "", walletHref);
             setVerifyingCreditId(null);
             setLocalizedNotice("palmLinkIncomplete");
             return;
@@ -835,7 +837,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
           history.replaceState(
             scanState(),
             "",
-            `/verify/very?purpose=reward_claim&return_to=${encodeURIComponent(returnTo)}&intent=${encodeURIComponent(next.intent_id)}`,
+            listenerHref(`/verify/very?purpose=reward_claim&return_to=${encodeURIComponent(returnTo)}&intent=${encodeURIComponent(next.intent_id)}`),
           );
           if (safeUrl) {
             await showCode(safeUrl, serial);
@@ -887,7 +889,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       await verify(id);
       return;
     }
-    history.replaceState(null, "", "/wallet");
+    history.replaceState(null, "", walletHref);
     await refreshWallet(() => currentVerification(serial));
     if (!currentVerification(serial)) return;
     if (outcome.outcome === "subject_conflict" || outcome.outcome === "expired")
@@ -992,7 +994,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
   }
   /** A new code in place of one that ended while the member got the app. */
   function renewCode(creditId: string) {
-    history.replaceState(null, "", "/wallet");
+    history.replaceState(null, "", walletHref);
     setPromptCreditId(creditId);
     void verify(creditId, { handoffWindow: openHandoff(), userInitiated: true });
   }
@@ -1108,7 +1110,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     creditFromUrl,
     consumeResume() {
       if (!active()) return;
-      history.replaceState(null, "", "/wallet");
+      history.replaceState(null, "", walletHref);
     },
     async claimFromRow(id: string) {
       if (!active())
@@ -1141,7 +1143,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       invalidateVerification();
       ++busySerial;
       setBusy(false);
-      history.replaceState(null, "", "/wallet");
+      history.replaceState(null, "", walletHref);
       setIntent(null);
       setPromptCreditId(null);
       setVerifyingCreditId(null);

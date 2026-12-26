@@ -36,7 +36,7 @@ import { forgetNotOpen, watchForOpening } from "./open-watch.ts";
 import { asksWhichAccount, forgetSignIn, rememberSession, rememberSignIn } from "./last-sign-in.ts";
 import type { SignInSheetState } from "./sign-in-sheet.tsx";
 import { loadOnce } from "./load-once.ts";
-import { isWalletPage, loadRewardWallet, WalletPage } from "./wallet-page.tsx";
+import { loadRewardWallet, WalletPage } from "./wallet-page.tsx";
 import {
   createSignInAttemptGuard,
   SignInCancelledByUser,
@@ -63,6 +63,7 @@ import {
   type CommunitySessionView,
 } from "./api.ts";
 import { earlyRead, forgetEarlyReads } from "./early-read.ts";
+import { readListenerIdentity } from "./listener-arrival.ts";
 import { openingFeed } from "./opening-feed.ts";
 import "./style.css";
 import type { CommunityHostContext } from "../media/community-contracts.ts";
@@ -103,6 +104,8 @@ import {
   activityUrl,
   withoutActivity,
   fragmentNavigationHref,
+  isWalletPage,
+  listenerCommunity,
   danceRoute,
   danceUrl,
 } from "../shell/routing.ts";
@@ -258,6 +261,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
 }
 
 function CommunityPage(props: { integrations?: ShellIntegrations }) {
+  const expectedCommunity = listenerCommunity(new URL(location.href));
+  const fromListener = expectedCommunity !== undefined;
   const walletPage = isWalletPage(location.pathname);
   const initialPractice = activityRoute(new URL(location.href));
   const initialDance = danceRoute(new URL(location.href));
@@ -539,11 +544,16 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     session: settling() ? null : session(),
     songs: feed()?.posts ?? [],
   });
+  // Boot can finish while the current refresh still waits for its session.
+  // An earlier guest answer must not let a tap discard that session.
+  const listenerMatches = () => !!expectedCommunity && boot()?.communityId === expectedCommunity &&
+    !bootPending() && !publicRefreshing() && !error() && committedGen === bootGeneration;
   // Until /api/session answers, the visitor may already be signed in, and
   // starting sign-in would discard that answer. Capabilities may still load.
   // Only the community's own no takes the button away: a failed read of what it
   // offers is no answer, and without a button there is no way on.
-  const signInPossible = () => sessionReady() && capabilities()?.signIn !== false;
+  const signInPossible = () => (!fromListener || listenerMatches()) &&
+    sessionReady() && capabilities()?.signIn !== false;
   const signInAvailable = () => Boolean(boot()) && signInPossible();
   const [danceSwitchPending, setDanceSwitchPending] = createSignal<
     string | null
@@ -1231,6 +1241,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         setAccountInDoubt(true);
       return;
     }
+    if (fromListener && next?.communityId !== undefined && next.communityId !== expectedCommunity) {
+      next = null;
+      refuseListener();
+    }
     // The member stays as they were, so a draft or a camera is not torn down.
     // The server still checks every request made with the session we hold.
     if (keep && unread && before) return;
@@ -1276,6 +1290,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
   }
   interface PublicCommunityPayload {
+    readonly canonicalOrigin?: unknown;
     readonly communityId?: string;
     readonly name?: string;
     readonly description?: string;
@@ -1526,25 +1541,26 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       setOpeningCapabilities(caps);
   }
   /** The two reads every load of the public community starts with. */
-  function readPublic() {
+  function readPublic(signal?: AbortSignal) {
     const options = opening() ? firstRead : undefined;
+    if (fromListener) return [
+      readListenerIdentity<CommunityClientConfig>("/.well-known/pirate-client.json", signal ?? options?.signal),
+      readListenerIdentity<PublicCommunityPayload>("/api/public/community", signal ?? options?.signal),
+    ] as const;
     return [
       get<CommunityClientConfig>("/.well-known/pirate-client.json", options),
       get<PublicCommunityPayload>("/api/public/community", options),
     ] as const;
   }
-  async function loadPublicCommunity(gen: number) {
-    const read = ++feedReads;
-    // The answers already on their way serve the first load only.
-    const early = gen === 1 ? earlyPublic : undefined;
-    earlyPublic = undefined;
-    const [config, community] = await Promise.all(early ?? readPublic());
+  async function checkedCommunity(reads: ReturnType<typeof readPublic>) {
+    const [config, community] = await Promise.all(reads);
     if (
       !config ||
       typeof config !== "object" ||
       config.schema !== "pirate.community-client-config/1" ||
       config.canonicalOrigin !== location.origin ||
       config.fixture === true ||
+      (fromListener && config.communityId !== expectedCommunity) ||
       typeof config.communityId !== "string" ||
       !config.communityId
     )
@@ -1556,12 +1572,21 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       typeof community !== "object" ||
       typeof community.communityId !== "string" ||
       community.communityId !== config.communityId ||
+      (fromListener && community.canonicalOrigin !== undefined && community.canonicalOrigin !== location.origin) ||
       typeof community.name !== "string" ||
       !community.name.trim()
     )
       throw new IdentityValidationError(
         "This is not the live community. Open its canonical address.",
       );
+    return { config, community, name: community.name };
+  }
+  async function loadPublicCommunity(gen: number) {
+    const read = ++feedReads;
+    // The answers already on their way serve the first load only.
+    const early = gen === 1 ? earlyPublic : undefined;
+    earlyPublic = undefined;
+    const { config, community, name } = await checkedCommunity(early ?? readPublic());
     let posts: CommunityFeed;
     if (community.posts !== undefined) {
       if (!isValidFeedPosts(community.posts))
@@ -1601,7 +1626,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     committedGen = gen;
     setBoot(config);
-    setName(community.name);
+    setName(name);
     setReportUrl(typeof community.reportUrl === "string" ? community.reportUrl : undefined);
     setTelegramBot(community.telegramBot);
     setCommunityAvatar(
@@ -1613,7 +1638,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setDescription(
       typeof community.description === "string" ? community.description : "",
     );
-    document.title = community.name;
+    document.title = name;
     const shown = showFeed(read, posts);
     setError(false);
     if (stagedReady) {
@@ -1630,7 +1655,21 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       }
     }
   }
-  async function refresh() {
+  function refuseListener() {
+    // Neither an older boot nor its outstanding answers may reopen sign-in.
+    bootGeneration++;
+    abortSignIn();
+    stagedCapabilities = null;
+    clearScopedState({ clearPublic: true, clearCapabilities: true });
+    setBootPending(false);
+    setPublicRefreshing(false);
+    setNotOpen(false);
+    setOffline(false);
+    setIdentityProblem("Couldn’t confirm the listener’s community. Check the link and try again.");
+    setError(true);
+  }
+  async function refresh(settlingAttempt?: number) {
+    if (fromListener && settlingAttempt === undefined) abortSignIn();
     const gen = ++bootGeneration;
     stagedCapabilities = { gen, caps: null, ready: false };
     setBootPending(true);
@@ -1638,6 +1677,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setError(false);
     setLoadError(null);
     if (!capabilities()) setCapabilitiesReady(false);
+    if (fromListener && !session()) setSessionStatus("pending");
     const sessionTask = refreshSession();
     void refreshCapabilities(gen);
     if (!capabilities()) void readOpeningCapabilities(gen);
@@ -1650,7 +1690,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         forgetNotOpen();
       }
     } catch (failure) {
-      if (gen === bootGeneration && !boot() && failure instanceof CommunityRequestError && failure.code === NOT_OPEN) {
+      if (fromListener && gen === bootGeneration) {
+        refuseListener();
+      } else if (gen === bootGeneration && !boot() && failure instanceof CommunityRequestError && failure.code === NOT_OPEN) {
         // Not a fault: one calm page, and the watch below asks again. The
         // opening deadline will have passed by the time it answers.
         firstRead = undefined;
@@ -1769,7 +1811,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       },
     });
     try {
-      return await walletStep(attempt, Promise.resolve().then(task));
+      return await walletStep(attempt, Promise.resolve().then(() => {
+        if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
+        return task();
+      }));
     } finally {
       stopWatch();
       if (signInGuard.isActive(attempt) && signInSheet() === "opening-slow") {
@@ -2036,6 +2081,25 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
   }
   async function settleSignIn(attempt: number) {
+    if (fromListener) {
+      const gen = bootGeneration;
+      setSignInSheet("opening");
+      try {
+        await signInGuard.awaitActive(attempt, checkedCommunity(readPublic(signInGuard.signal(attempt))));
+      } catch {
+        if (signInGuard.isActive(attempt) && gen === bootGeneration) refuseListener();
+        throw new SignInCancelledByUser();
+      }
+      if (!signInGuard.isActive(attempt) || gen !== bootGeneration || !signInAvailable()) {
+        if (signInGuard.isActive(attempt)) abortSignIn();
+        throw new SignInCancelledByUser();
+      }
+      if (navigator.userActivation?.isActive === false) {
+        abortSignIn();
+        toast.error("Tap Sign in again to open your wallet.");
+        throw new SignInCancelledByUser();
+      }
+    }
     const { mega, status } = await reachWallet(attempt);
     const known = await accountForSignIn(mega, status, attempt);
     const firstAttempt = await holdWallet("shared", () => signInOnce(mega, attempt, known));
@@ -2112,7 +2176,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       }
     } else {
       if (!declined) setSignInSheet("working");
-      await signInGuard.awaitActive(attempt, refresh());
+      await signInGuard.awaitActive(attempt, refresh(attempt));
     }
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     const settled = session();
@@ -2202,9 +2266,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     pageGate({
       notOpen: notOpen(),
       community: boot() ? "ready" : error() ? "failed" : "loading",
-      route: gateRoute(),
-      // An order is drawn only once sign-in has settled.
-      session: settling() && gateRoute() === "order" ? "pending" : sessionStatus(),
+      // The ordinary wallet can open without the community. A listener link
+      // needs the same failure and retry screen as the rest of the app.
+      route: fromListener && walletPage && error() ? "other" : gateRoute(),
+      // Even an existing session must wait for a marked wallet's comparison.
+      session: (fromListener && walletPage && !listenerMatches()) ||
+        (settling() && gateRoute() === "order") ? "pending" : sessionStatus(),
       signedIn: !!viewer(),
     }));
   const showsPage = () => gate().kind === "page";
@@ -3266,6 +3333,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           />
         </DeferredFeatureBoundary>
       </Show>
+      <Show when={listenerMatches()}>
+        <p class="mx-auto max-w-2xl break-all px-4 py-2 text-center text-xs text-muted-foreground" role="status">
+          {location.host} reports the community from your listener link. <bdi>{expectedCommunity}</bdi>
+        </p>
+      </Show>
       <Show when={!practiceOpen() && !showsPage()}>
         <GateState
           gate={gate()}
@@ -3568,7 +3640,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               onManage={reviewsDances() ? () => openDance({ kind: "queue" }) : undefined}
               manageCount={dancesToReview()}
               onRewards={boot() && !settling() && session()?.rewardsOperator === true
-                ? () => location.assign("/operator/rewards")
+                ? () => navigateInApp("/operator/rewards")
                 : undefined}
               integrations={{
                 ...props.integrations,

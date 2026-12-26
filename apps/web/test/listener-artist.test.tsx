@@ -8,16 +8,18 @@ const communityId = "0x" + "2".repeat(64);
 const authorId = "0x" + "4".repeat(64);
 const withArtistId = "0x" + "5".repeat(64);
 const withoutArtistId = "0x" + "6".repeat(64);
-const originalHash = location.hash;
+const originalPath = location.href;
+const appLink = `${canonicalOrigin}/?listenerCommunity=${communityId}&listenerOrigin=${encodeURIComponent(canonicalOrigin)}`;
 
 afterEach(() => {
-  location.hash = originalHash;
+  history.replaceState(null, "", originalPath);
   document.body.replaceChildren();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
-test("listener page shows song artist in list and player, and account name only when artist is absent", async () => {
+test.each([true, false])("listener shows artists and public players, with app navigation only when pinned (%s)", async (pinned) => {
+  vi.resetModules();
   vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async () => {});
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
   const songWithArtist = {
@@ -48,12 +50,16 @@ test("listener page shows song artist in list and player, and account name only 
     transactionHash: "0x" + "b".repeat(64),
   };
 
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  let changed = true;
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
     const url = new URL(String(input));
     if (url.pathname === "/.well-known/pirate-client.json") {
+      await pending;
       return Response.json({
         schema: "pirate.community-client-config/1",
-        communityId,
+        communityId: changed ? "0x" + "9".repeat(64) : communityId,
         canonicalOrigin,
         apiBase: "/api",
         protocolVersions: [1],
@@ -105,20 +111,36 @@ test("listener page shows song artist in list and player, and account name only 
     throw new Error(`unexpected fetch: ${url.href}`);
   });
 
-  location.hash = "#/";
+  history.replaceState(null, "", "/?extra=discard&listenerCommunity=discard#/");
   const configEl = document.createElement("script");
   configEl.id = "pirate-listener-config";
   configEl.type = "application/json";
   configEl.textContent = JSON.stringify({
     schema: "pirate.listener-entrance-config/1",
     canonicalOrigin,
-    expectedCommunityId: communityId,
+    expectedCommunityId: pinned ? communityId : undefined,
   });
   const appEl = document.createElement("div");
   appEl.id = "app";
   document.body.append(configEl, appEl);
 
   await import("../src/listener/entry.tsx");
+
+  flush();
+  const signIn = () => appEl.querySelector<HTMLAnchorElement>("a[data-action='sign-in']");
+  expect(signIn()).toBeNull();
+  release();
+  const retry = await vi.waitFor(() => {
+    flush();
+    const action = [...appEl.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Try again");
+    expect(action).toBeDefined();
+    return action!;
+  });
+  expect(signIn()).toBeNull();
+  changed = false;
+  retry.click();
+  flush();
+  expect(signIn()).toBeNull();
 
   const withArtistCard = await vi.waitFor(() => {
     flush();
@@ -130,18 +152,20 @@ test("listener page shows song artist in list and player, and account name only 
     `[data-community-post="${withoutArtistId}"]`,
   )!;
 
+  expect(signIn()?.href).toBe(pinned ? `${appLink}#/` : undefined);
+  expect(withArtistCard.querySelectorAll(`a[href="${appLink}#song-${withArtistId}"]`)).toHaveLength(pinned ? 2 : 0);
+
   // In the list: artist appears for the song with artist; account name does not.
   expect(withArtistCard.textContent).toContain("Harbor Quartet");
   expect(withArtistCard.textContent).not.toContain("Community Account");
   expect(withArtistCard.textContent).not.toContain("Unknown author");
-  expect(withArtistCard.querySelector(`a[href="${canonicalOrigin}/#profile-${authorId}"]`)).toBeNull();
+  expect(withArtistCard.querySelector(`a[href="${appLink}#profile-${authorId}"]`)).toBeNull();
 
   // In the list: account name appears where the song has no artist.
   expect(withoutArtistCard.textContent).toContain("Community Account");
   expect(withoutArtistCard.textContent).not.toContain("Harbor Quartet");
-  expect(
-    withoutArtistCard.querySelector(`a[href="${canonicalOrigin}/#profile-${authorId}"]`),
-  ).not.toBeNull();
+  expect(withoutArtistCard.querySelectorAll(`a[href="${appLink}#profile-${authorId}"]`)).toHaveLength(pinned ? 1 : 0);
+  if (!pinned) expect(appEl.querySelector(`a[href^="${canonicalOrigin}/?"]`)).toBeNull();
 
   // In the song player detail view for the song with artist.
   location.hash = `#song-${withArtistId}`;
@@ -152,6 +176,7 @@ test("listener page shows song artist in list and player, and account name only 
     expect(article?.querySelector("h1")?.textContent).toContain("Midnight Brass");
     return article!;
   });
+  expect(signIn()?.href).toBe(pinned ? `${appLink}#song-${withArtistId}` : undefined);
   expect(detailWithArtist.textContent).toContain("Harbor Quartet");
   expect(detailWithArtist.textContent).not.toContain("Community Account");
 
