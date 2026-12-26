@@ -48,7 +48,7 @@ export type StudyingSurfaceState =
     heardTranscript?: string;
     /** Token diff for the last miss, preserved for the wrong-phase feedback. */
     diff?: StudyingTranscriptDiff;
-    phase: "idle" | "acquiring" | "listening" | "checking" | "blocked" | "correct" | "wrong";
+    phase: "idle" | "acquiring" | "listening" | "checking" | "awaiting_result" | "blocked" | "correct" | "wrong";
     /** True once the card is spent, so the miss is final rather than retryable. */
     revealReference?: boolean;
     /** Whether a spent card is coming back later in this lesson. */

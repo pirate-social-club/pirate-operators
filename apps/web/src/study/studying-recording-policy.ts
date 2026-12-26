@@ -11,7 +11,7 @@ export const STUDY_PROVIDER_REVIEW_MESSAGE =
 /** Handle declared recovery details before the generic 400/409 reload path. */
 export function studyingRecordingFailure(
   rejection: StudyingAttemptRejection,
-): "too_short" | "provider_refused" | "provider_unknown" | undefined {
+): "too_short" | "provider_refused" | "provider_unknown" | "checking" | undefined {
   const details = rejection.details;
   if (
     details === null ||
@@ -20,6 +20,12 @@ export function studyingRecordingFailure(
     !("next_action" in details)
   )
     return undefined;
+  if (
+    rejection.status === 409 &&
+    details.reason_code === "study_answer_checking" &&
+    details.next_action === "check_again"
+  )
+    return "checking";
   if (
     rejection.status === 409 &&
     details.reason_code === "study_provider_outcome_unknown" &&
