@@ -74,10 +74,12 @@ export function storageValue(media: Web2MediaStorageView): RowValue {
   return warning ? needsAttention : works ? connected : notConnected;
 }
 
-/** `accepted` is whether ElevenLabs took the saved key when it was last asked. */
-export function speechValue(state: string, accepted: boolean): RowValue {
-  if (accepted) return connected;
-  return state === "saved" ? needsAttention : notConnected;
+/** `accepted` is whether ElevenLabs took the saved key when it was last asked;
+ * `refused` is whether live speech calls were refused since then. */
+export function speechValue(state: string, accepted: boolean, refused = false, arabic = false): RowValue {
+  if (state !== "saved") return notConnected;
+  if (refused) return { text: arabic ? "رُفضت خدمة الكلام" : "Speech was refused", warning: true };
+  return accepted ? connected : needsAttention;
 }
 
 export function telegramValue(bot: NonNullable<Web2WizardView["telegram"]>): RowValue {

@@ -2,7 +2,7 @@
 // in Settings that opens it to replace the key. The server checks a key with
 // ElevenLabs before it keeps it, so a key is either saved and accepted or not
 // saved. Only a lost reply leaves that unknown.
-import { SetupKeyForm, SetupShell } from "./setup-shell.tsx";
+import { isArabic, SetupKeyForm, SetupShell } from "./setup-shell.tsx";
 import { speechErrorText, type SpeechPageError } from "./speech-step.ts";
 
 export interface SpeechPageProps {
@@ -26,7 +26,7 @@ export interface SpeechPageProps {
 
 export function SpeechPage(props: SpeechPageProps) {
   const checkFirst = () => Boolean(props.checkFirst && props.onCheckSaved && !props.confirming);
-  const error = () => props.error && speechErrorText(props.error);
+  const error = () => props.error && speechErrorText(props.error, isArabic());
   return (
     <SetupShell step={props.replacing ? undefined : "speech"}>
       <SetupKeyForm

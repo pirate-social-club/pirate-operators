@@ -123,6 +123,7 @@ export async function fetchCommunitySpeechSocket(
         path: `${url.pathname}${url.search}`,
         headers,
         timeout: 60_000,
+        signal: request.signal,
       },
       (res) => {
         const parts: Buffer[] = [];

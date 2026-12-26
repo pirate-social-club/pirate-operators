@@ -4,6 +4,8 @@
 import { For, Show, createEffect, createSignal } from "solid-js";
 import { Button, IconCaretRight, IconCheckCircle, IconGlobe, Spinner, cn } from "../design-system.ts";
 import { HandshakeLogo } from "./setup-marks.tsx";
+import type { Web2MediaStorageView } from "../../server/web2-storage-setup.ts";
+import { storageCurrentStatusLine } from "./storage-status.ts";
 import {
   CopyButton,
   isArabic,
@@ -363,11 +365,13 @@ const STORAGE_ERRORS = {
   unreadable: "Couldn’t check your current storage key. Try again.",
   "saved-unchecked": "Key saved. Couldn’t reach Filebase.",
   "missing-config": "Key saved. Community files aren’t confirmed in this storage yet.",
+  changed: "The storage key was changed in another window. Enter a new key to replace it.",
 } as const;
 
 const STORAGE_ERRORS_AR: Partial<Record<keyof typeof STORAGE_ERRORS, string>> = {
   "plan-full": "خطة التخزين ممتلئة. ارفع الخطة في نفس حساب Filebase.",
   "bucket-refused": "رفض Filebase هذا المخزن. تحقّق في Filebase من أنه ما زال موجودًا ونشطًا.",
+  changed: "تغيّر مفتاح التخزين في نافذة أخرى. أدخل مفتاحاً جديداً لاستبداله.",
 };
 
 const storageErrorText = (error: keyof typeof STORAGE_ERRORS) =>
@@ -378,6 +382,8 @@ export function StoragePage(
     error?: keyof typeof STORAGE_ERRORS;
     /** Present bucket name when a running site refuses a key for another bucket. */
     bucket?: string;
+    /** Present storage state, shown when another window changed the key. */
+    media?: Web2MediaStorageView | null;
     /** True when replacing an existing key on a site that already has storage. */
     replacing?: boolean;
     /** True on a returned site before its first storage key has been saved. */
@@ -403,66 +409,77 @@ export function StoragePage(
     restoreTriggerFocus = true;
     setConfirmingGone(false);
   };
+  const ar = () => isArabic();
   const inField = () => ["empty", "not-saved", "rejected", "plan-full", "bucket-refused", "other-bucket"].includes(props.error ?? "");
   return (
     <SetupShell step="storage">
       <Show
         when={confirmingGone()}
         fallback={
-          <SetupKeyForm
-            action={
-              props.error === "saved-unchecked" || (props.error === "missing-config" && !props.value.trim())
-                ? "Check again"
-                : "Save"
-            }
-            busy={props.busy}
-            error={
-              inField()
-                ? props.error === "other-bucket" && props.bucket
-                  ? `This site’s files are in ${props.bucket}. Use a key for that bucket.`
-                  : storageErrorText(props.error!)
-                : undefined
-            }
-            label="Filebase key"
-            line={
-              props.replacing || props.returning
-                ? {
-                    before: "Copy a key for your community’s bucket from ",
-                    link: { label: "Filebase", href: props.filebaseUrl ?? "https://console.filebase.com/keys/api" },
-                    after: ".",
-                  }
-                : {
-                    before: "Create a bucket in ",
-                    link: { label: "Filebase", href: props.filebaseUrl ?? "https://console.filebase.com/keys/api" },
-                    after: ", then copy its key from Access Keys.",
-                  }
-            }
-            note={props.error && !inField() ? STORAGE_ERRORS[props.error] : undefined}
-            onAction={props.onContinue}
-            onBack={props.onBack}
-            onInput={(value) => {
-              restoreTriggerFocus = false;
-              setConfirmingGone(false);
-              props.onInput?.(value);
-            }}
-            secondaryAction={
-              props.error === "other-bucket" && props.onOldStorageGone
-                ? {
-                    label: "Old storage is gone, use this one",
-                    onClick: () => setConfirmingGone(true),
-                    ref: (el) => {
-                      if (!restoreTriggerFocus) return;
-                      restoreTriggerFocus = false;
-                      queueMicrotask(() => {
-                        if (el.isConnected) el.focus();
-                      });
-                    },
-                  }
-                : undefined
-            }
-            title="Connect storage"
-            value={props.value}
-          />
+          <>
+            <SetupKeyForm
+              action={
+                props.error === "saved-unchecked" || (props.error === "missing-config" && !props.value.trim())
+                  ? "Check again"
+                  : "Save"
+              }
+              busy={props.busy}
+              code={props.error === "changed" ? "media_storage_generation_changed" : undefined}
+              error={
+                inField()
+                  ? props.error === "other-bucket" && props.bucket
+                    ? `This site’s files are in ${props.bucket}. Use a key for that bucket.`
+                    : storageErrorText(props.error!)
+                  : undefined
+              }
+              label="Filebase key"
+              line={
+                props.replacing || props.returning
+                  ? {
+                      before: "Copy a key for your community’s bucket from ",
+                      link: { label: "Filebase", href: props.filebaseUrl ?? "https://console.filebase.com/keys/api" },
+                      after: ".",
+                    }
+                  : {
+                      before: "Create a bucket in ",
+                      link: { label: "Filebase", href: props.filebaseUrl ?? "https://console.filebase.com/keys/api" },
+                      after: ", then copy its key from Access Keys.",
+                    }
+              }
+              note={props.error && !inField() ? storageErrorText(props.error) : undefined}
+              onAction={props.onContinue}
+              onBack={props.onBack}
+              onInput={(value) => {
+                restoreTriggerFocus = false;
+                setConfirmingGone(false);
+                props.onInput?.(value);
+              }}
+              secondaryAction={
+                props.error === "other-bucket" && props.onOldStorageGone
+                  ? {
+                      label: "Old storage is gone, use this one",
+                      onClick: () => setConfirmingGone(true),
+                      ref: (el) => {
+                        if (!restoreTriggerFocus) return;
+                        restoreTriggerFocus = false;
+                        queueMicrotask(() => {
+                          if (el.isConnected) el.focus();
+                        });
+                      },
+                    }
+                  : undefined
+              }
+              title="Connect storage"
+              value={props.value}
+            />
+            <Show when={props.error === "changed" ? props.media : undefined}>
+              {(current) => (
+                <p class="text-sm text-muted-foreground" dir={ar() ? "rtl" : undefined} lang={ar() ? "ar" : undefined}>
+                  {storageCurrentStatusLine(current(), ar())}
+                </p>
+              )}
+            </Show>
+          </>
         }
       >
         <SetupHeading

@@ -348,6 +348,8 @@ export interface Web2SetupInputs {
   mediaStorage?: CommunityMediaStorage;
   /** Community-owned ElevenLabs speech key custody for Study and Karaoke. */
   speechCredential?: CommunitySpeechCredential;
+  /** Host speech proxy transport for reading live refusal state (/status). */
+  speechService?: (request: Request) => Promise<Response>;
   /** Community-owned Telegram bot connection and 0600 secret custody. */
   telegram?: Web2TelegramSetup;
   /** Songs of this community that wait for funds, from the site's own tables. */
@@ -621,6 +623,7 @@ export async function createWeb2Setup(
   });
   const speech = createWeb2SpeechSetup({
     speech: input.speechCredential ?? null,
+    ...(input.speechService ? { speechService: input.speechService } : {}),
   });
   // The vault is the durable record; this cache mirrors it for the synchronous
   // view. It refreshes at startup (restart recovery) and after each storage or
@@ -995,6 +998,10 @@ export async function createWeb2Setup(
   async function refreshTelegram() {
     if (input.telegram)
       telegramCache = await input.telegram.read().catch(() => telegramCache);
+  }
+  async function refreshSpeech() {
+    if (input.speechCredential && !busy)
+      speechCache = await speech.read().catch(() => speechCache);
   }
   const snapshotTimes = new WeakMap<Web2WizardView, number>();
   function snapshot(nowSeconds = clock()): Web2WizardView {
@@ -2254,6 +2261,7 @@ export async function createWeb2Setup(
     refreshPostRoom,
     refreshBackupCopy,
     refreshTelegram,
+    refreshSpeech,
     snapshotWithTime() {
       const serverTimeSeconds = clock();
       return { view: snapshot(serverTimeSeconds), serverTimeSeconds };

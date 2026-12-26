@@ -44,6 +44,8 @@ import { createWeb2ManagedServiceInputs, type InstalledWeb2ManagedServiceInputs 
 import { createWeb2PublisherProofSigner } from "./web2-publisher-proof.ts";
 import { openCommunityMediaVault } from "./community-media-bootstrap.ts";
 import { openCommunitySpeechVault } from "./community-speech-bootstrap.ts";
+import { communitySpeechSocket } from "./community-release-path.ts";
+import { fetchCommunitySpeechSocket } from "./community-speech-socket.ts";
 import { openCommunityTelegramSetup } from "./community-telegram-bootstrap.ts";
 import { openWeb2EnsMirrorOrDisable } from "./web2-ens-mirror.ts";
 import type { EnsListenerProvider } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
@@ -1062,7 +1064,14 @@ export async function createProductionWeb2BootstrapInputs(
           }
           return pins;
         };
-        const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, speechCredential, telegram, dns, hostedOrigin: named, hostInstallationId: cfg.installationId,
+        const speechService =
+          input.speechService ??
+          ((request: Request) =>
+            fetchCommunitySpeechSocket(
+              communitySpeechSocket(bindingPolicy.graph.readbackKeyFile),
+              request,
+            ));
+        const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, speechCredential, speechService, telegram, dns, hostedOrigin: named, hostInstallationId: cfg.installationId,
           // Only this start's guard can supply the comparison. Missing evidence fails closed.
           serviceHomeMatched: input.serviceHomeMatched === true,
           ensMirror: ensMirror ?? undefined,

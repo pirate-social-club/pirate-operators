@@ -81,6 +81,7 @@ import {
 import { openInstalledCommunityStorage, type CommunityPackageStorage } from "./community-release-bootstrap.ts";
 import { repairWeb2ConfigurationPins } from "./web2-configuration-pin-repair.ts";
 import { openInstalledCommunitySpeech, type CommunityPackageSpeech } from "./community-speech-bootstrap.ts";
+import { fetchCommunitySpeechSocket } from "./community-speech-socket.ts";
 import { openInstalledCommunityTelegram, type CommunityPackageTelegram } from "./community-telegram-bootstrap.ts";
 import {
   ONE_SHOT_DANCE_RENDERER_START_ATTEMPTS,
@@ -135,6 +136,7 @@ export interface Web2BootstrapInputs {
     installation: LinuxWeb2Installation;
     mediaStorage?: CommunityMediaStorage;
     speechCredential?: CommunitySpeechCredential;
+    speechService?: (request: Request) => Promise<Response>;
     telegram?: Web2TelegramSetup;
     /** Null when the service found no usable mirror, so it is not opened again. */
     ensMirror?: Web2EnsMirrorSetup | null;
@@ -892,7 +894,13 @@ export async function launchWeb2LocalInstallation(
           installation: installation.port,
           authorization,
           ...(storage ? {mediaStorage:storage.vault} : {}),
-          ...(speech ? {speechCredential:speech.vault} : {}),
+          ...(speech
+            ? {
+                speechCredential: speech.vault,
+                speechService: (request: Request) =>
+                  fetchCommunitySpeechSocket(speech!.socketPath, request),
+              }
+            : {}),
           ...(telegram ? {telegram:telegram.setup} : {}),
           ...(inputs.communityEnsMirror ? {ensMirror:ensMirror?.setup ?? null} : {}),
         }),

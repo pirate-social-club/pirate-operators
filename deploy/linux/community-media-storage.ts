@@ -295,13 +295,13 @@ export async function createCommunityMediaStorage(
         token.length > 0 && token.length <= 1024 && !/[\s\x00-\x1f]/.test(token),
         "media_storage_token_invalid",
       );
-      for (const existing of await generations()) {
-        const record = await load(existing);
-        if (record.requestId === requestId)
-          return { state: "saved", generation: existing, recovered: true, ...leftBehind(record) };
-      }
       const list = await generations();
       const activeGeneration = list.length ? list[list.length - 1]! : null;
+      if (activeGeneration !== null) {
+        const record = await load(activeGeneration);
+        if (record.requestId === requestId)
+          return { state: "saved", generation: activeGeneration, recovered: true, ...leftBehind(record) };
+      }
       insist(
         baseGeneration === activeGeneration,
         "media_storage_generation_changed",
@@ -406,11 +406,9 @@ export async function createCommunityMediaStorage(
     > {
       assert(!disposed);
       await input.lease.assertHeld();
-      for (const generation of await generations()) {
-        const record = await load(generation);
-        if (record.requestId === requestId)
-          return { state: "saved", generation, ...leftBehind(record) };
-      }
+      const record = await active();
+      if (record?.requestId === requestId)
+        return { state: "saved", generation: record.generation, ...leftBehind(record) };
       return { state: "not-saved" };
     },
     /** Secret-free state for wizard display and refresh recovery. */
