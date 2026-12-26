@@ -79,13 +79,17 @@ export async function reservationFixture(options:{named?:boolean;secondCommunity
     responses:Array<{path:string;status:number;body:string}>=[];
   let runtime:ReturnType<typeof sharedRecognitionRuntime>;
   const worker = recognitionWorker([], () => runtime);
+  const workerEnv = {} as Parameters<typeof worker.fetch>[1];
+  const dispatch = (batch: Parameters<typeof runtime.queue>[0]) => options.named
+    ? worker.queue(batch as Parameters<typeof worker.queue>[0], workerEnv)
+    : runtime.queue(batch);
   const transport=async(request:Request)=>{
     requests.push(request.clone());const path=new URL(request.url).pathname;
     if(path==='/v1/reservations'&&flags.loseReserveBeforeService) {
       flags.loseReserveBeforeService=false;throw Error('simulated transport loss before central received the original');
     }
     const response = options.named
-      ? await worker.fetch(request as Parameters<typeof worker.fetch>[0], {} as Parameters<typeof worker.fetch>[1])
+      ? await worker.fetch(request as Parameters<typeof worker.fetch>[0], workerEnv)
       : await runtime.fetch(request);
     responses.push({path,status:response.status,body:await response.clone().text()});
     if((path==='/v1/reservations'&&flags.loseReserveAck)||(path.endsWith('/bind')&&flags.loseBindAck)||(path.endsWith('/commit')&&flags.loseCommitAck)) {
@@ -103,6 +107,7 @@ export async function reservationFixture(options:{named?:boolean;secondCommunity
   if (hasSecond) {
     const registry = address(`0x${"8".repeat(40)}`);
     const b = await catalogCommunityFixture(profile, transport, {}, {
+      named: options.named,
       ownerWallet: (options.secondCreator ?? recognitionOwner).address,
       publisherAccount: privateKeyToAccount(`0x${"62".repeat(32)}`),
       community: {
@@ -202,11 +207,11 @@ export async function reservationFixture(options:{named?:boolean;secondCommunity
   return {db,profile,binding,communities,communityOverrides,grants,apps,wakes,sends,flags,counts,requests,responses,files,
     withdrawOnChain:(community:string,postId:string)=>{withdrawn.add(community+":"+postId);},
     collectorConfiguration:(id:string)=>runtime.collectorConfiguration(id),
-    fetch:transport,beforeSign:(hook:()=>Promise<void>)=>{nextSign=hook;},async deliverShared(){const message=wakes.shift();if(!message)return;await runtime.queue({messages:[{body:message,ack(){},retry(){wakes.push(message);}} as unknown as Message<RecognitionWake>]});},
+    fetch:transport,beforeSign:(hook:()=>Promise<void>)=>{nextSign=hook;},async deliverShared(){const message=wakes.shift();if(!message)return;await dispatch({messages:[{body:message,ack(){},retry(){wakes.push(message);}} as unknown as Message<RecognitionWake>]});},
     /** One queue run of a reservation through the actual queue entrypoint; a failure is logged and retried later, not thrown. */
-    runShared:(reservationId:string,message:Partial<Message<RecognitionWake>>={})=>runtime.queue({messages:[{body:{kind:'reservation',reservationId},ack(){},retry(){},...message} as unknown as Message<RecognitionWake>]}),
+    runShared:(reservationId:string,message:Partial<Message<RecognitionWake>>={})=>dispatch({messages:[{body:{kind:'reservation',reservationId},ack(){},retry(){},...message} as unknown as Message<RecognitionWake>]}),
     /** One queue run of a recording through the actual queue entrypoint; a failure is logged, not thrown. */
-    runRecording:(recordingId:string)=>runtime.queue({messages:[{body:{kind:'recording',recordingId},ack(){},retry(){}} as unknown as Message<RecognitionWake>]}),
+    runRecording:(recordingId:string)=>dispatch({messages:[{body:{kind:'recording',recordingId},ack(){},retry(){}} as unknown as Message<RecognitionWake>]}),
     recoverShared:()=>runtime.scheduled(),restart:()=>{runtime=build();},
     dispose:async()=>{for(const f of communityFixtures)await f.dispose();await mf.dispose();}};
 }

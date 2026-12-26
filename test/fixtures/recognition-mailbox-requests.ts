@@ -28,11 +28,9 @@ export async function workerMailbox(t: TestContext, service: ReservationFixture,
   const trust = { keyId: "fixture", spki: publicKey.export({ type: "spki", format: "der" }).toString("base64") };
   const control = crypto.randomUUID();
   const sites = service.apps.map(({ f: { configuration: config } }) => {
-    // The historical controls use a separately pinned installation. The
-    // named journey also carries that identity in its shared configuration.
-    const installed = ("installationId" in config && config.installationId) || hashJson(crypto.randomUUID());
+    assert.ok("installationId" in config && config.installationId);
     const selection: CollectorSelection = {
-      schema: "pirate.recognition-collector/1", installationId: installed, communityId: config.communityId,
+      schema: "pirate.recognition-collector/1", installationId: config.installationId, communityId: config.communityId,
       configurationSha256: hashJson(config), siteOrigin: config.app.origin, publisher: config.publisher,
       serviceOrigin: service.profile.origin, signer: service.profile.signer,
     };

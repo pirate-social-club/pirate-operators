@@ -23,7 +23,7 @@ export function checkCollector(selection: CollectorSelection, config: CommunityC
     selection.publisher === config.publisher && selection.siteOrigin === config.app.origin &&
     selection.serviceOrigin === profile.origin && selection.signer === profile.signer &&
     selection.signer !== config.publisher && bytes32(selection.installationId) &&
-    (!("installationId" in config) || config.installationId === selection.installationId),
+    "installationId" in config && config.installationId === selection.installationId,
     "collector_installation_changed", 403);
 }
 

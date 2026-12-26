@@ -111,7 +111,7 @@ export async function catalogCommunityFixture(
   } = {},
 ) {
   const publisher=publisherAccount;
-  const communityKey = hashText("synthetic named community");
+  const communityKey = hashJson({ named: identity?.communityId ?? baselineConfiguration.communityId });
   const configuration = validateConfiguration({
     ...baselineConfiguration,
     publisher:publisher.address.toLowerCase(),

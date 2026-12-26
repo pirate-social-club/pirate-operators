@@ -122,7 +122,7 @@ function collectSite(channel: { next(): Promise<Delivery | undefined>; close?():
 
 test("Recognition Worker refuses disabled or unadmitted collectors without opening or charging", { timeout: 60_000 }, async t => {
   for (const enabled of [false, true]) {
-    const f = await song(t);
+    const f = await song(t, { named: true });
     const { service, host, jobId } = f;
     const worker = await workerMailbox(t, service, f, 5_000, enabled);
     const caller = enabled ? worker.site(f, 0, "unknown") : worker;
@@ -145,7 +145,7 @@ test("Recognition Worker refuses disabled or unadmitted collectors without openi
 });
 
 test("Recognition Worker checks the installed peer independently of signed questions and replies", { timeout: 60_000 }, async t => {
-  const f = await song(t, { secondCommunity: true });
+  const f = await song(t, { named: true, secondCommunity: true });
   const worker = await workerMailbox(t, f.service, f);
   const wire = await worker.signAudio();
   const site = worker.site(f, 0, "site");
@@ -191,7 +191,7 @@ async function twoSongs(t: TestContext, acrossRequests: boolean) {
   // Explicit simulated provider. One commercial match, then the fixture's
   // ordinary no-match, upload and verification for the other recording.
   let matches = 0;
-  const a = await song(t, { wrapProvider: inner => ({
+  const a = await song(t, { named: acrossRequests, wrapProvider: inner => ({
     async request(request) {
       if (!matches && new URL(request.url).pathname === "/v1/identify") {
         matches++;
@@ -347,7 +347,7 @@ async function twoSongs(t: TestContext, acrossRequests: boolean) {
 }
 
 test("Recognition refuses an invalid Worker reply before reservation or billing", { timeout: 60_000 }, async t => {
-  const f = await song(t);
+  const f = await song(t, { named: true });
   const { service, host, jobId } = f;
   const worker = await workerMailbox(t, service, f);
   const site = collectSite(workerChannel(f, worker));

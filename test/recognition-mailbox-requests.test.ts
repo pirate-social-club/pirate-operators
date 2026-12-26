@@ -8,7 +8,7 @@ import { fullRecording, prepareSong, sealSong } from "./fixtures/recognition-son
 import { reservationFixture } from "./recognition-reservation-fixture.ts";
 
 async function fixture(t: TestContext, lease = 5_000, secondCommunity = false) {
-  const service = await reservationFixture({ secondCommunity });
+  const service = await reservationFixture({ named: true, secondCommunity });
   t.after(() => service.dispose());
   const f = await prepareSong(service.apps[0]!.f);
   return { ...f, service, ...await workerMailbox(t, service, f, lease) };

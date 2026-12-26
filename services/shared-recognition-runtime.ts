@@ -92,15 +92,16 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
   const readAudio=(p:AcceptedIntent|VerifiedPublication,signal:AbortSignal)=>readAudioFrom(community(p.communityId),p,signal);
   const sample=(p:AcceptedIntent|VerifiedPublication,signal=new AbortController().signal)=>sampleFrom(community(p.communityId))(p,signal);
   const quota=recognitionEffectBudget(inputs.db,profile.namespace,inputs.quotas);
-  const collectorConfiguration=async(id:string)=>{
+  const installedConfiguration=async(id:string)=>{
     await installation();
+    if(!inputs.communities.has(id))return null;
     const config=await community(id).currentConfiguration();
     insist(config.communityId===id&&canonical(config.policies.recognition)===canonical(profile),'recognition_profile_changed',403);
     return config;
   };
   const loadAuthority=async(id:string)=>{
-    if(!inputs.communities.has(id)){await installation();return null;}
-    const config=await collectorConfiguration(id);
+    const config=await installedConfiguration(id);
+    if(!config)return null;
     return {namespace:profile.namespace,profileSha256:profile.sha256,communityId:id,communityOrigin:config.app.origin,
       publisher:config.publisher,configurationRevision:config.configurationRevision,enabled:true};
   };
@@ -277,7 +278,11 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
     }
   };
   return {
-    collectorConfiguration,
+    async collectorConfiguration(id:string) {
+      const config=await installedConfiguration(id);
+      insist(config,"recognition_community_unconfigured",403);
+      return config;
+    },
     async fetch(request:Request) {
       const started=now();
       try {await atStage('installation',installation);}
