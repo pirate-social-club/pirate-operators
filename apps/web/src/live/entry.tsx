@@ -1630,24 +1630,27 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (gen === bootGeneration && !capabilitiesReady() && caps?.schema === "pirate.community-capabilities/1")
       setOpeningCapabilities(caps);
   }
-  function publicRead<T>(path: string) {
-    return settling()
-      ? limitedRequest((signal) => get<T>(path, { signal }))
-      : get<T>(path, opening() ? firstRead : undefined);
-  }
-  /** The two reads every load of the public community starts with. */
   function readPublic() {
-    return [
+    // Give Home one budget for both public answers and any fallback feed.
+    // Only the winning result can reach the state updates below.
+    return homeStartup && !boot() && !opening() && !settling()
+      ? limitedRequest(readCommunity, readBudgetMs)
+      : readCommunity();
+  }
+  async function readCommunity(signal?: AbortSignal) {
+    function publicRead<T>(path: string) {
+      if (signal) {
+        signal.throwIfAborted();
+        return get<T>(path, { signal });
+      }
+      return settling()
+        ? limitedRequest((signal) => get<T>(path, { signal }))
+        : get<T>(path, opening() ? firstRead : undefined);
+    }
+    const [config, community] = await Promise.all([
       publicRead<CommunityClientConfig>("/.well-known/pirate-client.json"),
       publicRead<PublicCommunityPayload>("/api/public/community"),
-    ] as const;
-  }
-  async function loadPublicCommunity(gen: number) {
-    const read = ++feedReads;
-    // The answers already on their way serve the first load only.
-    const early = gen === 1 ? earlyPublic : undefined;
-    earlyPublic = undefined;
-    const [config, community] = await Promise.all(early ?? readPublic());
+    ]);
     if (
       !config ||
       typeof config !== "object" ||
@@ -1694,6 +1697,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         );
       posts = openingFeed(config.communityId, rawFeed.posts, rawFeed);
     }
+    return { config, community, communityName: community.name, posts };
+  }
+  async function loadPublicCommunity(gen: number) {
+    const read = ++feedReads;
+    // The answers already on their way serve the first load only.
+    const early = gen === 1 ? earlyPublic : undefined;
+    earlyPublic = undefined;
+    const { config, community, communityName, posts } = await (early ?? readPublic());
     if (gen !== bootGeneration) return;
     const switched =
       boot() !== null && boot()!.communityId !== config.communityId;
@@ -1711,7 +1722,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     committedGen = gen;
     setBoot(config);
-    setName(community.name);
+    setName(communityName);
     setReportUrl(typeof community.reportUrl === "string" ? community.reportUrl : undefined);
     setTelegramBot(community.telegramBot);
     setCommunityAvatar(
@@ -1723,7 +1734,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setDescription(
       typeof community.description === "string" ? community.description : "",
     );
-    document.title = community.name;
+    document.title = communityName;
     const shown = showFeed(read, posts);
     setError(false);
     if (stagedReady) {
@@ -2236,10 +2247,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
 
   // Home's list and its code are asked for beside the settings, not after
   // them. Nothing of the list is shown until the settings say it may be.
-  if (
-    !walletPage && !opening() && initialDance.kind === "none" &&
-    location.pathname === "/" && view() === "home"
-  ) {
+  const homeStartup = !walletPage && !opening() && initialDance.kind === "none" &&
+    location.pathname === "/" && view() === "home";
+  if (homeStartup) {
     void import("../media/home-feed.tsx").catch(() => undefined);
     const stop = new AbortController();
     const answer = earlyRead("/api/media/feed", stop.signal) ??
@@ -2252,7 +2262,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   // and reports a failure; the wallet page does not wait for them.
   if (!walletPage) {
     earlyPublic = readPublic();
-    for (const answer of earlyPublic) answer.catch(() => undefined);
+    earlyPublic.catch(() => undefined);
   }
   // An address that names a practice, a dance or the wallet needs that page's
   // code, whatever the server answers.

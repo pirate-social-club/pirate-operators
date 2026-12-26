@@ -12,6 +12,8 @@
 //  7. "Sign in" flashes while the session is still being checked, or is shown
 //     where signing in is not possible.
 //  8. A public page is hidden from a signed-out visitor.
+//  9. Home waits forever for headers or a body, repeats a preload, blocks
+//     retry on the session, or replaces fresh data with a late answer.
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 vi.setConfig({ testTimeout: 180_000, hookTimeout: 180_000 });
@@ -249,6 +251,77 @@ test.each(["/#/account", "/#/settings"])("a member can still sign out from %s wh
   await vi.waitFor(() => expect(buttons("Sign out")).toHaveLength(1), { timeout: 30_000, interval: 100 });
   buttons("Sign out")[0]!.click();
   await vi.waitFor(() => expect(server.reads).toContain("/api/logout"), { timeout: 30_000, interval: 100 });
+});
+
+const COMMUNITY = "/api/public/community", FEED = "/api/feed";
+test.each([
+  { path: CONFIG, body: false, early: false },
+  { path: CONFIG, body: true, early: true },
+  { path: COMMUNITY, body: false, early: false },
+  { path: COMMUNITY, body: true, early: true },
+  { path: FEED, body: false, early: false },
+  { path: FEED, body: true, early: false },
+])("Home retries a silent $path (body $body, preload $early) while the session waits", async ({ path, body, early }) => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "performance"] });
+  const asked: string[] = [];
+  const count = (url: string) => asked.filter((read) => read === url).length;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  // Ignore abort so the old response can still arrive after the retry.
+  async function read(url: string) {
+    asked.push(url);
+    const value = url === CONFIG
+      ? { schema: "pirate.community-client-config/1", communityId: id, canonicalOrigin: location.origin }
+      : url === COMMUNITY
+        ? { communityId: id, name: count(url) === 1 ? "Old harbor" : "New harbor", posts: path === FEED ? undefined : [] }
+        : { schema: "pirate.community-feed/1", communityId: id, posts: [] };
+    if (url === path && count(url) === 1) {
+      if (body) return new Response(new ReadableStream({
+        async start(stream) {
+          await held;
+          stream.enqueue(new TextEncoder().encode(JSON.stringify(value)));
+          stream.close();
+        },
+      }));
+      await held;
+    }
+    return Response.json(value);
+  }
+  const stop = new AbortController();
+  vi.stubGlobal("pirateEarlyReads", new Map(early ? [[path, { answer: read(path), stop, at: performance.now() }]] : []));
+  vi.stubGlobal("fetch", (input: RequestInfo | URL) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), location.href).pathname;
+    return [CONFIG, COMMUNITY, FEED].includes(url) ? read(url) : answer(input);
+  });
+  try {
+    await open("/", { session: "pending" });
+    await turn();
+    expect(server.release).toBeDefined();
+    expect([count(CONFIG), count(COMMUNITY), count(FEED)]).toEqual([1, 1, path === FEED ? 1 : 0]);
+    await vi.advanceTimersByTimeAsync(24_999);
+    expect(buttons("Try again")).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    await turn();
+    expect(text()).toContain("Can’t connect");
+    const [retry] = buttons("Try again");
+    expect(retry).toBeInstanceOf(HTMLButtonElement);
+    expect(retry.hasAttribute("disabled")).toBe(false);
+    if (early) expect(stop.signal.aborted).toBe(true);
+
+    server.session = "out";
+    retry.click();
+    await turn();
+    expect([count(CONFIG), count(COMMUNITY), count(FEED)]).toEqual([2, 2, path === FEED ? 2 : 0]);
+    expect(document.title).toBe("New harbor");
+    release();
+    await turn();
+    expect(document.title).toBe("New harbor");
+    expect(buttons("Try again")).toHaveLength(0);
+  } finally {
+    release();
+    server.release?.();
+    vi.unstubAllGlobals();
+  }
 });
 
 test("no connection says so, in our words", async () => {
