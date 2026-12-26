@@ -24,7 +24,13 @@ import { CommunityError } from "../../../packages/community/common.ts";
 import { pinEntries } from "../../../packages/community/pin-list.ts";
 import { pinMissing } from "../../../packages/community/pin-missing.ts";
 
-export interface PublishEnsListenerInput {
+interface PointerWrite {
+  /** When supplied, even an expired or missing pointer cannot authorize a write. */
+  expectedCurrentRootCid?: string;
+  beforePublish?: (ipns: string) => Promise<void>;
+}
+
+export interface PublishEnsListenerInput extends PointerWrite {
   token: string;
   car: Uint8Array;
   carSha256: string;
@@ -37,7 +43,7 @@ export interface PublishEnsListenerInput {
   fetcher?: typeof fetch;
 }
 
-export interface RepublishEnsListenerInput {
+export interface RepublishEnsListenerInput extends PointerWrite {
   token: string;
   rootCid: string;
   keyLabel: string;
@@ -572,10 +578,16 @@ async function publishAndVerifyIpns(
   ipns: string,
   rootCid: string,
   fetcher: typeof fetch,
-  options?: { allowLostPublishRecovery?: boolean },
+  options: PointerWrite & { allowLostPublishRecovery?: boolean },
 ): Promise<void> {
-  const allowLostPublishRecovery = options?.allowLostPublishRecovery ?? true;
+  const allowLostPublishRecovery = options.allowLostPublishRecovery ?? true;
   await verifyKeyIdentityByLabel(token, keyLabel, ipns, fetcher);
+  if (options.expectedCurrentRootCid !== undefined) {
+    const expected = parseCanonicalRootCid(options.expectedCurrentRootCid);
+    if (await resolveIpnsPath(token, ipns, fetcher) !== `/ipfs/${expected}`) {
+      throw new Error("ens_ipns_target_changed");
+    }
+  }
 
   const expectedPath = `/ipfs/${rootCid}`;
   const publishPath =
@@ -583,6 +595,8 @@ async function publishAndVerifyIpns(
     `&key=${encodeURIComponent(keyLabel)}` +
     `&validity=${encodeURIComponent(FILEBASE_IPNS_VALIDITY)}`;
 
+  // A failed reservation must never enter lost-reply recovery.
+  await options.beforePublish?.(ipns);
   try {
     const res = await filebaseRpc(token, publishPath, fetcher);
     if (!res.ok) {
@@ -660,6 +674,8 @@ export async function publishEnsListener(
   await ensureCarPinned(token, carSnapshot, rootCid, fetcher);
   await publishAndVerifyIpns(token, keyLabel, ipns, rootCid, fetcher, {
     allowLostPublishRecovery: input.allowLostPublishRecovery ?? true,
+    expectedCurrentRootCid: input.expectedCurrentRootCid,
+    beforePublish: input.beforePublish,
   });
 
   return { ipns, rootCid };
@@ -681,18 +697,19 @@ export async function republishEnsListener(
   if (!(await isRootPinned(token, rootCid, fetcher))) {
     throw new Error("ens_pin_not_retained");
   }
-  const currentTarget = await resolveCurrentIpnsTargetForRepublish(
-    token,
-    expectedIpns,
-    fetcher,
-  );
-  const expectedPath = `/ipfs/${rootCid}`;
-  if (currentTarget !== null && currentTarget !== expectedPath) {
+  if (input.expectedCurrentRootCid === undefined) {
+    const currentTarget = await resolveCurrentIpnsTargetForRepublish(token, expectedIpns, fetcher);
+    if (currentTarget !== null && currentTarget !== `/ipfs/${rootCid}`) {
+      throw new Error("ens_ipns_target_changed");
+    }
+  } else if (input.expectedCurrentRootCid !== rootCid) {
     throw new Error("ens_ipns_target_changed");
   }
 
   await publishAndVerifyIpns(token, keyLabel, expectedIpns, rootCid, fetcher, {
     allowLostPublishRecovery: false,
+    expectedCurrentRootCid: input.expectedCurrentRootCid,
+    beforePublish: input.beforePublish,
   });
 
   return { ipns: expectedIpns, rootCid };
