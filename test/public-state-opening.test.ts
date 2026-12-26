@@ -269,7 +269,7 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
     await write(good);
   });
 
-  await t.test("a saved state without looked lists is readable but checked afresh once", async () => {
+  await t.test("a saved state without looked lists or with shorter looked song entries is readable but checked afresh once", async () => {
     const good = await file();
     assert.ok(good.looked);
     const { looked: _, ...legacy } = good;
@@ -282,7 +282,27 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
     now += 10 * MINUTE;
     await check();
     assert.equal(await save(), "saved");
-    assert.ok((await file()).looked);
+    const withLooked = await file();
+    assert.ok(withLooked.looked);
+    restart();
+    assert.equal(await openPublicPage(env), "opened");
+    assert.deepEqual(await fromMemory(), { status: [200, 200, 200], songs: 1, clips: ids });
+    // Shorter `<postId>:<revision>` entries (without the local row hash) load without fault and check songs afresh once.
+    const shorter = {
+      ...withLooked,
+      looked: {
+        ...withLooked.looked,
+        songs: withLooked.looked.songs.map((entry) => entry.split(":").slice(0, 2).join(":")),
+      },
+    };
+    await write(shorter);
+    assert.ok(await loadCheckedState(bucket, communityId, () => {}), "shorter looked.songs entries load without fault");
+    restart();
+    await openPublicPage(env);
+    assert.equal(store.peek(`songs:${communityId}`), undefined, "shorter looked.songs entries check songs afresh once");
+    assert.equal((await fromMemory()).songs, undefined);
+    await check();
+    assert.equal(await save(), "saved");
     restart();
     assert.equal(await openPublicPage(env), "opened");
     assert.deepEqual(await fromMemory(), { status: [200, 200, 200], songs: 1, clips: ids });
@@ -397,13 +417,14 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
         .first<{ post_id: Hex }>())!.post_id;
     const indexedCount = async () =>
       (await db.prepare("SELECT COUNT(*) AS n FROM public_post_revisions WHERE post_id=?").bind(secondSong).first<{ n: number }>())!.n;
-    const feedIds = async () => {
+    const feedPosts = async () => {
       const res = await f.application.fetch("/api/feed");
       assert.equal(res.status, 200);
-      const idsOut = ((await res.json()) as { posts: { manifest: { postId: string } }[] }).posts.map((p) => p.manifest.postId);
+      const posts = ((await res.json()) as { posts: { manifest: { postId: string; title: string } }[] }).posts;
       await settle();
-      return idsOut;
+      return posts;
     };
+    const feedIds = async () => (await feedPosts()).map((p) => p.manifest.postId);
     // Indexed in D1 while R2 CheckedState still has only the first song.
     assert.equal(await indexedCount(), 1);
     restart();
@@ -423,6 +444,117 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
     now += 15 * MINUTE;
     assert.equal(store.peek(`songs:${communityId}`), undefined);
     assert.ok((await feedIds()).includes(secondSong), "first visit after quiet night shows new song");
+
+    // 1a(i). Sequence (a): a v4 song indexed in public_post_revisions while held
+    // back by its catalogue check opens fast while held, then checks afresh once cleared.
+    await db.prepare("UPDATE publication_jobs SET phase='held' WHERE job_id=?").bind(published.jobId).run();
+    try {
+      now += 10 * MINUTE;
+      await check();
+      assert.equal(await save(), "saved");
+      const heldState = await file();
+      assert.equal(heldState.songs.posts.length, 1, "held v4 song is omitted from saved songs");
+      assert.ok(
+        heldState.looked?.songs.some((entry) => entry.startsWith(`${secondSong}:1:`)),
+        "held v4 song is recorded in looked.songs with its local row hash",
+      );
+      restart();
+      assert.equal(await openPublicPage(env), "opened");
+      assert.equal((await fromMemory()).songs, 1, "opens fast while held");
+      await db.prepare("UPDATE publication_jobs SET phase='catalog_confirm' WHERE job_id=?").bind(published.jobId).run();
+      restart();
+      await openPublicPage(env);
+      assert.equal(store.peek(`songs:${communityId}`), undefined, "newly cleared v4 song blocks opening songs");
+      assert.equal((await fromMemory()).songs, undefined);
+      const clearedIds = await feedIds();
+      assert.equal(clearedIds.length, 2);
+      assert.ok(clearedIds.includes(secondSong), "first visit after restart shows newly cleared song");
+
+      // 1a(ii). Sequence (b) part 1: a visible v4 song moving from catalog_confirm (open: 1)
+      // to published changes its local row hash; opening checks afresh instead of dropping it.
+      now += 10 * MINUTE;
+      await check();
+      assert.equal(await save(), "saved");
+      assert.equal((await file()).songs.posts.length, 2);
+      await db.prepare("UPDATE publication_jobs SET phase='published' WHERE job_id=?").bind(published.jobId).run();
+      restart();
+      await openPublicPage(env);
+      assert.equal(store.peek(`songs:${communityId}`), undefined, "catalog_confirm -> published blocks opening songs");
+      assert.equal((await fromMemory()).songs, undefined);
+      const publishedIds = await feedIds();
+      assert.equal(publishedIds.length, 2);
+      assert.ok(publishedIds.includes(secondSong), "first visit after restart keeps newly completed song");
+    } finally {
+      await db.prepare("UPDATE publication_jobs SET phase='published' WHERE job_id=?").bind(published.jobId).run();
+    }
+
+    // 1a(iii). Sequence (b) part 2: renaming a song on a two-song site changes its
+    // local row hash; opening checks afresh instead of dropping the renamed song.
+    now += 10 * MINUTE;
+    await check();
+    assert.equal(await save(), "saved");
+    assert.equal((await file()).songs.posts.length, 2);
+    await db
+      .prepare("INSERT OR REPLACE INTO karaoke_state(key,value) VALUES(?,?)")
+      .bind(`publicSong:${communityId}:${secondSong}`, JSON.stringify({ title: "Renamed Song", titledAt: now }))
+      .run();
+    try {
+      restart();
+      await openPublicPage(env);
+      assert.equal(store.peek(`songs:${communityId}`), undefined, "renamed song blocks opening songs");
+      assert.equal((await fromMemory()).songs, undefined);
+      const renamedPosts = await feedPosts();
+      assert.equal(renamedPosts.length, 2);
+      assert.equal(
+        renamedPosts.find((p) => p.manifest.postId === secondSong)?.manifest.title,
+        "Renamed Song",
+        "first visit after restart shows the renamed song",
+      );
+    } finally {
+      await db.prepare("DELETE FROM karaoke_state WHERE key=?").bind(`publicSong:${communityId}:${secondSong}`).run();
+    }
+
+    // 1a(iv). Sequence (c): a saved song whose on-chain revision advances before D1
+    // indexes it is judged changed; opening checks afresh instead of dropping it.
+    now += 10 * MINUTE;
+    await check();
+    assert.equal(await save(), "saved");
+    assert.equal((await file()).songs.posts.length, 2);
+    const rev1Row = (await db
+        .prepare("SELECT author_id,manifest_json FROM public_post_revisions WHERE community_id=? AND post_id=? ORDER BY revision DESC LIMIT 1")
+        .bind(communityId, secondSong)
+        .first<{ author_id: Hex; manifest_json: string }>())!,
+      rev2Manifest = new TextEncoder().encode(
+        canonical({ ...(JSON.parse(rev1Row.manifest_json) as Record<string, unknown>), revision: 2, title: "Updated On Chain" }),
+      ),
+      rev2Pin = await preparePin(rev2Manifest, "application/json");
+    f.chain.contents.set(rev2Pin.uri.slice(7), rev2Manifest);
+    await send(web2Publisher, postsContract, encodeFunctionData({
+      abi: postsAbi,
+      functionName: "publishRevision",
+      args: [
+        communityId,
+        secondSong,
+        1n,
+        BigInt(configurationRevision),
+        rev1Row.author_id,
+        0,
+        rev2Pin.sha256,
+        rev2Pin.uri,
+      ],
+    }));
+    restart();
+    await openPublicPage(env);
+    assert.equal(store.peek(`songs:${communityId}`), undefined, "on-chain revision advance blocks opening songs");
+    assert.equal((await fromMemory()).songs, undefined);
+    const updatedPosts = await feedPosts();
+    assert.equal(updatedPosts.length, 2);
+    assert.equal(
+      updatedPosts.find((p) => p.manifest.postId === secondSong)?.manifest.title,
+      "Updated On Chain",
+      "first visit after restart shows the updated on-chain revision",
+    );
+
     // Once withdrawn in D1, re-saving records it in looked; a ready on-chain video
     // of the withdrawn song also opens fast after a restart without showing that clip.
     await db
@@ -444,9 +576,9 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
         new TextDecoder().decode(f.chain.contents.get(sample.videoPost.manifest.uri.slice(7))!),
       ) as Record<string, unknown>,
       secondSongRow = (await db
-        .prepare("SELECT manifest_sha256 FROM public_post_revisions WHERE community_id=? AND post_id=? LIMIT 1")
+        .prepare("SELECT revision,manifest_sha256 FROM public_post_revisions WHERE community_id=? AND post_id=? ORDER BY revision DESC LIMIT 1")
         .bind(communityId, secondSong)
-        .first<{ manifest_sha256: Hex }>())!,
+        .first<{ revision: number; manifest_sha256: Hex }>())!,
       withdrawnClipId = crypto.randomUUID(),
       withdrawnClipBytes = new TextEncoder().encode(`withdrawn song clip ${withdrawnClipId}`),
       withdrawnClipPin = await preparePin(withdrawnClipBytes, "video/mp4"),
@@ -465,6 +597,7 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
           song: {
             ...(sampleManifest.song as Record<string, unknown>),
             postId: secondSong,
+            revision: secondSongRow.revision,
             manifestSha256: secondSongRow.manifest_sha256,
           },
         }),
@@ -515,6 +648,7 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
         videoCodec: "h264",
         audioCodec: "aac",
       },
+      songRevision: secondSongRow.revision,
       publicSong: { ...sample.publicSong, postId: secondSong, manifestSha256: secondSongRow.manifest_sha256 },
       videoPost: {
         ...sample.videoPost,
@@ -603,7 +737,7 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
       now += 10 * MINUTE;
       await check();
       assert.equal(await save(), "saved");
-      assert.ok((await file()).looked?.songs.includes(`${lostPostId}:0`));
+      assert.ok((await file()).looked?.songs.some((entry) => entry.startsWith(`${lostPostId}:0:`)));
       restart();
       assert.equal(await openPublicPage(env), "opened");
       assert.deepEqual(await fromMemory(), { status: [200, 200, 200], songs: 1, clips: ids });
@@ -632,8 +766,8 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
     try {
       const top100 = lookedSongs(await localSongs(db, communityId));
       assert.equal(top100.length, 100);
-      assert.ok(top100.includes(`${firstSongRow.post_id}:1`));
-      assert.ok(!top100.includes(`${olderIds[0]}:1`), "oldest song #101 sits outside the top 100");
+      assert.ok(top100.some((entry) => entry.startsWith(`${firstSongRow.post_id}:1:`)));
+      assert.ok(!top100.some((entry) => entry.startsWith(`${olderIds[0]}:1:`)), "oldest song #101 sits outside the top 100");
       await write({
         ...savedBefore101,
         looked: { ...savedBefore101.looked!, songs: top100 },

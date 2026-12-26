@@ -117,7 +117,9 @@ async function open(input: OpeningInput, at: number, expired: () => boolean) {
   const views = songs.filter(({ view }) => unchanged(state.songs.block, view.manifest.postId)),
     lookedSongSet = new Set(state.looked.songs),
     songsComplete =
-      views.length > 0 && lookedSongs(local).every((entry) => lookedSongSet.has(entry)),
+      views.length > 0 &&
+      views.length === state.songs.posts.length &&
+      lookedSongs(local).every((entry) => lookedSongSet.has(entry)),
     fitting = new Map(clips.map((clip) => [clip.id, clip])),
     savedClipIds = new Set(state.clips.map((clip) => clip.id)),
     lookedClipIds = new Set(state.looked.clips),

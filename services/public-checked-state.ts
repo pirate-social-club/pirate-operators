@@ -62,7 +62,7 @@ export interface CheckedState {
     readonly provedAt: number;
   }[];
   /** Ids looked at when saving (shown or not): top-100 songs + unindexed jobs as
-   * `<postId>:<revision>`, and public clip ids of the first page of 20. */
+   * `<postId>:<revision>:<rowHash>`, and public clip ids of the first page of 20. */
   readonly looked?: {
     readonly songs: readonly string[];
     readonly clips: readonly string[];
@@ -108,9 +108,10 @@ function songRows(songs: string) {
     hashText(JSON.stringify(parts.map((rows) => rows.filter((row) => row.post_id === postId))));
 }
 /** The songs the live feed page of 100 looks at, plus any unindexed published or
- * open job: each as `<postId>:<revision>` (`0` before indexing). */
+ * open job: each as `<postId>:<revision>:<rowHash>` (`0` before indexing). */
 export function lookedSongs(songs: string): string[] {
   const [rows, jobs] = JSON.parse(songs) as [{ post_id: string; revision: number; block_number: string; log_index: number }[], { post_id: string }[]],
+    hash = songRows(songs),
     latest = new Map<string, (typeof rows)[number]>();
   for (const row of rows)
     if (row.revision >= (latest.get(row.post_id)?.revision ?? 0)) latest.set(row.post_id, row);
@@ -120,9 +121,9 @@ export function lookedSongs(songs: string): string[] {
       return (bb > ba ? 1 : bb < ba ? -1 : 0) || b.log_index - a.log_index || (a.post_id < b.post_id ? -1 : 1);
     })
     .slice(0, 100)
-    .map((row) => `${row.post_id}:${row.revision}`);
+    .map((row) => `${row.post_id}:${row.revision}:${hash(row.post_id)}`);
   const seen = new Set(latest.keys());
-  for (const job of jobs) if (!seen.has(job.post_id)) { seen.add(job.post_id); page.push(`${job.post_id}:0`); }
+  for (const job of jobs) if (!seen.has(job.post_id)) { seen.add(job.post_id); page.push(`${job.post_id}:0:${hash(job.post_id)}`); }
   return page;
 }
 

@@ -210,7 +210,7 @@ test("dropped connections and a stalled chain keep the answer and saved state; o
     ["CommunityError configuration changed", new CommunityError("community_configuration_changed", 503)],
     ["CommunityError invalid configuration document", new CommunityError("invalid_directory_configuration", 503)],
     ["CommunityError invalid post manifest", new CommunityError("invalid_post_manifest", 503)],
-    ["CommunityError digest mismatch", new CommunityError("ipfs_digest_mismatch", 503)],
+    ["direct CommunityError ipfs_digest_mismatch (synthetic, not via fetchPublicIpfs)", new CommunityError("ipfs_digest_mismatch", 503)],
     ["ContractFunctionRevertedError", new ContractFunctionRevertedError({
       abi: postsAbi,
       functionName: "getPost",
