@@ -3200,7 +3200,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             transport={videoTransport}
             onShown={() => setHomeShown(true)}
             onMoving={() => setHomeMoved(true)}
-            onVideo={(id) => { lastVideo = { id, linked: linkedVideo(fragment()) }; }}
+            onVideo={(id) => {
+              // Swiping away from a pending practice choice leaves the URL unchanged.
+              if (lastVideo && lastVideo.id !== id) clearPendingLearning();
+              lastVideo = { id, linked: linkedVideo(fragment()) };
+            }
             moreBelowHeader={!session() && signInAvailable()}
             moderation={videoModeration()}
             onRevoked={onVideoRemoved}

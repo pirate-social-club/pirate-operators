@@ -75,9 +75,12 @@ export function FeedScroll(props: {
     }
   });
 
-  // Physical input can interrupt a smooth scroll without a scrollend event.
-  function releaseKeyScroll() {
+  // An interruption may be the last event. Read the visible row even if
+  // the browser sends neither another scroll nor scrollend.
+  function interruptKeyScroll() {
+    if (!scrollingByKey) return;
     scrollingByKey = false;
+    queueMicrotask(handleScroll);
   }
 
   const handleScroll = () => {
@@ -87,7 +90,7 @@ export function FeedScroll(props: {
     // The key already selected its destination. Frames still showing the
     // previous row aren't another swipe back and forth.
     if (scrollingByKey && newIndex !== activeIndex()) return;
-    releaseKeyScroll();
+    scrollingByKey = false;
     if (
       newIndex !== activeIndex() &&
       newIndex >= 0 &&
@@ -98,6 +101,8 @@ export function FeedScroll(props: {
   };
 
   const handleKeyDown = (event: KeyboardEvent) => {
+    if (["PageUp", "PageDown", "Home", "End", " "].includes(event.key))
+      return interruptKeyScroll();
     let nextIndex: number | undefined;
     if (event.key === "ArrowDown" && activeIndex() < props.posts.length - 1) {
       nextIndex = activeIndex() + 1;
@@ -119,10 +124,7 @@ export function FeedScroll(props: {
       <div
         ref={(el) => {
           containerRef = el;
-          el.onscrollend = () => {
-            releaseKeyScroll();
-            handleScroll();
-          };
+          el.onscrollend = interruptKeyScroll;
         }}
         role="region"
         aria-label={props.feedLabel ?? "Media feed"}
@@ -131,9 +133,9 @@ export function FeedScroll(props: {
           "h-[100dvh] w-full snap-y snap-mandatory overflow-y-scroll [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:h-screen",
           props.class,
         )}
-        onWheel={releaseKeyScroll}
-        onTouchStart={releaseKeyScroll}
-        onPointerDown={releaseKeyScroll}
+        onWheel={interruptKeyScroll}
+        onTouchStart={interruptKeyScroll}
+        onPointerDown={interruptKeyScroll}
         onScroll={handleScroll}
         onKeyDown={handleKeyDown}
       >

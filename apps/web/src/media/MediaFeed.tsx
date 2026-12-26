@@ -435,7 +435,8 @@ export function MediaFeed(props: {
     if (busy || (!reset && cursor === null)) return;
     const readGen = generation;
     const first = reset || !items().length;
-    let asked = first ? props.kept?.reading() : undefined;
+    // A link can be playing when the first ordinary page is retried.
+    let asked = first || cursor === undefined ? props.kept?.reading() : undefined;
     busy = true;
     setReading("now");
     const seen = reset ? new Set<string>() : new Set(items().map(({ id }) => id));
