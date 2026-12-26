@@ -3,6 +3,7 @@ import {
   TELEGRAM_HISTORY_MS,
   TELEGRAM_OPEN_MS,
   actorKey,
+  sameActor,
   telegramCheck,
 } from "../packages/telegram/contracts.ts";
 import type { TelegramTrialRecord } from "../packages/telegram/study-contracts.ts";
@@ -15,6 +16,7 @@ import { readTelegramSpeechJob } from "./telegram-job-privacy.ts";
 import {
   refundUnsentTrialDebit,
   trialDebitKey,
+  type TelegramTrialDebit,
 } from "./telegram-trial-quota.ts";
 import {
   telegramCopyRetention,
@@ -168,6 +170,22 @@ export function telegramTrialRetention(
     const pending = jobs.some(({ key }) => {
       const job = store.get<TelegramStudyWork>(key)!;
       if (job.state === "applied" || job.state === "cancelled") return false;
+      // The grade can no longer be applied. Only the receipt is outstanding.
+      if (job.state === "settling" && record.closedReceiptAttemptId === job.id) {
+        const debit = store.get<TelegramTrialDebit>(trialDebitKey(job.id));
+        return (
+          record.state.status !== "abandoned" || job.mode !== "trial" ||
+          job.lessonId !== record.id || key !== `speech-job:${job.id}` ||
+          actorKey(job.actor) !== actorKey(record.actor) || job.actor.chatId !== record.actor.chatId ||
+          job.resolution?.state !== "succeeded" || !job.grade || !job.reservation?.started ||
+          !job.reservation.keyGeneration || !job.audioDigest || !Number.isSafeInteger(job.retry) || job.retry < 0 ||
+          !debit?.actor || !sameActor(debit.actor, job.actor) ||
+          debit.lessonId !== record.id || debit.day !== job.reservedDay ||
+          store.get(`return-assessed:${job.id}`) !== row.key ||
+          store.get(`lesson-pending:${actorKey(record.actor)}:${record.id}`) !== job.id ||
+          store.get(`job-ready:${job.id}`) !== undefined
+        );
+      }
       // A refusal is finished only if return released this lesson's exact
       // attempt. Closure alone can also clear currentAttemptId.
       if (job.state !== "refused" || store.get(`return-refused:${job.id}`) !== row.key)
@@ -223,12 +241,15 @@ export function telegramTrialRetention(
           audioDigest: job.value.audioDigest,
           state: job.value.state,
           ...(job.value.state === "refused" ? { failure: job.value.failure } : {}),
+          // The retry number is part of the original budget request ID.
+          ...(job.value.state === "settling" ? { retry: job.value.retry, finishedAt: job.value.finishedAt } : {}),
           reservation: job.value.reservation ?? null,
           resolution: job.value.resolution ?? null,
         });
         store.delete(job.key);
         if (job.value.state === "refused") store.delete(`return-refused:${job.value.id}`);
-        store.delete(trialDebitKey(job.value.id));
+        if (job.value.state === "settling") store.delete(`return-assessed:${job.value.id}`);
+        else store.delete(trialDebitKey(job.value.id));
         store.delete(`job-ready:${job.value.id}`);
       }
       for (const index of indexedJobs) store.delete(index.key);

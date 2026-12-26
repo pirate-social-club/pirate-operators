@@ -219,7 +219,7 @@ export class TelegramTrialLessons {
     at: number,
     reason: "left" | "open_limit",
   ): TelegramTrialRecord {
-    const closed = {
+    const closed: TelegramTrialRecord = {
       ...record,
       revision: record.revision + 1,
       state: closeStudyLesson(
@@ -235,13 +235,16 @@ export class TelegramTrialLessons {
       ),
     };
     const saved = this.returnedGrade(record);
-    // No worker will revisit this copied answer. Cancel only application,
-    // preserving the original outcome, finish time and debit until expiry.
     if (saved?.state === "assessed") {
+      // Cancel only application, preserving the outcome, finish time and debit until expiry.
       this.grants.store.set(`speech-job:${saved.id}`, {
         ...saved, state: "cancelled", voice: null,
       });
       this.grants.store.delete(`return-assessed:${saved.id}`);
+    } else if (saved?.state === "settling") {
+      // Only here can we still match the original prompt and attempt.
+      // Leave the job and its return marker intact across further copies.
+      closed.closedReceiptAttemptId = saved.id;
     }
     this.grants.store.set(this.key(record.actor, record.id), closed);
     return closed;
