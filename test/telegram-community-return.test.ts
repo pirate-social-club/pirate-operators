@@ -393,6 +393,81 @@ for (const path of ["lost again", "early song", "budget exhausted", "stop", "tim
     if (!held) assert.notEqual(view.prompt!.key, lesson.prompt!.key);
   });
 
+for (const [delay, stop] of [[499, false], [500, false], [501, false], [500, true]] as const)
+  test(`a returned guest receipt finishes across the open limit (${delay} ms, stop ${stop})`, async (t) => {
+    const { source, lesson, job, next, f, receive, receipts } = await secondReturn(t, true);
+    const limit = lesson.startedAt + TELEGRAM_OPEN_MS;
+    const resolve = f.speech.admission.resolve;
+    f.speech.admission.resolve = async (...args) => {
+      await resolve(...args);
+      if (receipts.length === 2) throw new Error("fixture_lost_success_reply");
+      if (stop) await receive(f.message("/stop", 22));
+      f.advance(delay);
+    };
+    f.advance(limit - f.now() - 1_500);
+    const from = f.sent.length;
+    const update = f.message("/resume", 21);
+    await receive(update);
+    const checking = "Checking your answer. Your progress is saved.";
+    const replies = () => f.sent.slice(from).map(({ message }) =>
+      message.kind === "voice" ? message.promptKey : message.kind === "text" ? message.text : message.kind);
+    assert.deepEqual(replies(), [checking]);
+    assert.equal(receipts.length, 2);
+
+    const alarms: number[] = [];
+    const runtime = telegramRuntime(new TelegramBot({ ...f.botOptions, scope: next }),
+      async at => { alarms.push(at); }, f.now);
+    f.advance(1_000);
+    await runtime.tick();
+    assert.equal(f.now(), limit - 500 + delay);
+    alarms.length = 0;
+    await runtime.tick();
+    await receive(update);
+    await runtime.wake();
+    assert.deepEqual(alarms, []);
+    assert.equal(receipts.length, 3);
+    for (const receipt of receipts) assert.deepEqual(receipt, receipts[0]);
+    assert.equal(f.speechCalls() + f.linkedCalls() + f.reservations.size, 0);
+    assert.deepEqual(f.store.entries("trial-quota:"), source.store.entries("trial-quota:"));
+    assert.deepEqual(f.store.entries("trial-quota-debit:"), [{
+      key: "trial-quota-debit:" + job.id,
+      value: { actor: next, lessonId: lesson.id, day: job.reservedDay },
+    }]);
+
+    const view = f.study.session(next).view;
+    const saved = f.store.get<TelegramStudyWork>("speech-job:" + job.id)!;
+    assert.equal(view.id, lesson.id);
+    assert.deepEqual(saved.resolution, job.resolution);
+    if (delay < 500) {
+      assert.equal(view.status, "active");
+      assert.equal(view.progress.resolved, 1);
+      assert.equal(saved.state, "applied");
+      assert.notEqual(view.prompt!.key, lesson.prompt!.key);
+      assert.deepEqual(replies(), [checking, view.prompt!.key]);
+      return;
+    }
+    assert.deepEqual(replies(), [checking, stop
+      ? "Your lesson has ended. Your last answer will not be graded. Use /songs to start another."
+      : "This lesson has ended. Use /songs to start another."]);
+    assert.equal(view.status, "abandoned");
+    assert.equal(view.completedAt, stop ? limit - 500 : limit);
+    assert.equal(view.progress.resolved, 0);
+    assert.equal(view.score, null);
+    assert.equal(view.prompt, null);
+    assert.equal(saved.state, "cancelled");
+    assert.equal(saved.grade, null);
+    assert.deepEqual(f.store.entries("trial-practice:"), []);
+    const history = f.trial.history(next, lesson.id);
+    assert.deepEqual(history.lesson, view);
+    assert.equal(history.publication, "never");
+    assert.ok(history.lines.every(line => line.firstPassOutcome === null));
+    assert.equal(f.trial.record(next, lesson.id).state.currentAttemptId, null);
+    f.advance(TELEGRAM_HISTORY_MS + 1);
+    assert.equal(telegramTrialRetention(f.trial, next.communityId).erased, 1);
+    assert.throws(() => f.trial.history(next, lesson.id), /history_expired/);
+    assert.equal(f.store.get("return-assessed:" + job.id), undefined);
+  });
+
 for (const cleaned of [false, true])
   test(`first song selection starts fresh after returned guest timeout (cleanup ${cleaned})`, async (t) => {
     const { source, lesson, job, next, f, receive, receipts } = await secondReturn(t, true);
