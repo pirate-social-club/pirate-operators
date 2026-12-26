@@ -123,6 +123,24 @@ async function home(options: {
   };
 }
 
+for (const input of ["wheel", "touchstart", "pointerdown"]) {
+  test(`${input} interrupts a key scroll even without scrollend`, async () => {
+    const page = await home({ videos: 3 });
+    await page.swipeTo(1);
+    const region = page.region();
+    // The smooth scroll stops short of the third video and sends no scrollend.
+    region.scrollTo = () => {};
+    region.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    await settle();
+    await page.swipeTo(1);
+    expect(page.seen).toEqual([video(1).id, video(2).id, video(3).id]);
+
+    region.dispatchEvent(new Event(input, { bubbles: true }));
+    await page.swipeTo(0);
+    expect(page.seen).toEqual([video(1).id, video(2).id, video(3).id, video(1).id]);
+  });
+}
+
 test("an active broadcast opens home once, at its Community address", async () => {
   const page = await home({ live: [onAir, { ...onAir }, ended], videos: 2 });
   expect(page.order()).toEqual(["Harbor set", "Track 1", "Track 2"]);
