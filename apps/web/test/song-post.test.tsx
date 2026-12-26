@@ -38,6 +38,104 @@ function setup() {
   return { server, store, open, shut };
 }
 
+describe("two songs begun before either tab saves", () => {
+  for (const difference of ["whole form", "before seal", "job read unavailable", "lyrics", "artist", "cover", "vocals"]) {
+    test(`Post keeps this tab's edits and leaves the other song alone: ${difference}`, async () => {
+      const { server, store, open } = setup();
+      const first = open(), second = open();
+      await first.fill();
+      await second.fill();
+      const whole = difference === "whole form";
+      if (whole) {
+        second.press("Remove audio");
+        second.choose("Upload audio", mp3("alternate"));
+        await until(() => second.text().includes("alternate.mp3"), "the other recording");
+        second.press("Remove instrumental");
+        second.choose("Upload instrumental", mp3("backing"));
+        second.type("song-track-title", "Second song");
+      }
+      if (whole || difference === "vocals") {
+        second.press("Remove vocals");
+        second.choose("Upload vocals", mp3("voice"));
+      }
+      if (whole || difference === "cover") {
+        drawsPictures();
+        second.choose("Upload cover art", picture());
+        await until(() => second.button("Replace cover art"), "the chosen cover");
+      }
+      if (whole || difference === "artist") second.type("song-artist", "Fixture band");
+      const lyrics = ["artist", "cover", "vocals"].includes(difference) ? "Fixture lyrics" : "Another verse";
+      second.type("song-lyrics", lyrics);
+
+      const unfinished = difference === "before seal";
+      if (unfinished) server.fail("vocals", 503);
+      if (whole) server.state.phase = "published";
+      await first.tap("Post");
+      await until(() => unfinished ? first.alert() : whole
+        ? first.host.querySelector('a[href^="/#song-"]') : first.posted(), "the first result");
+      const saved = store.saved() as CommunitySongDraft;
+      expect(saved.jobId).toBe(unfinished ? undefined : server.uploads[0]!.jobId);
+      if (difference === "job read unavailable") server.fail("job", 503);
+      const requests = server.requests.length;
+      await second.tap("Post");
+      await until(() => second.alert() || second.posted(), "the second result");
+
+      expect(second.posted()).toBeNull();
+      expect(second.title()).toBe(whole ? "Second song" : "Fixture song");
+      expect(second.host.querySelector<HTMLTextAreaElement>("#song-lyrics")?.value).toBe(lyrics);
+      expect(second.host.querySelector<HTMLInputElement>("#song-artist")?.value)
+        .toBe(whole || difference === "artist" ? "Fixture band" : "");
+      expect(second.text()).toContain(whole ? "alternate.mp3" : "master.mp3");
+      expect(second.text()).toContain(whole ? "backing.mp3" : "instrumental.mp3");
+      expect(second.text()).toContain(whole || difference === "vocals" ? "voice.mp3" : "vocals.mp3");
+      if (whole || difference === "cover") expect(second.button("Replace cover art")).toBeDefined();
+      expect(second.alert()).toMatch(/another tab/i);
+      expect(second.alert()).toMatch(/finish.*post/i);
+      expect(second.button("Post")?.disabled).toBe(false);
+      expect(second.button("Edit song")).toBeUndefined();
+      expect(store.saved()).toBe(saved);
+      expect(server.requests.slice(requests)).toEqual([]);
+      expect(server.jobs()).toBe(unfinished ? 0 : 1);
+      expect(server.uploads).toHaveLength(1);
+
+      if (whole) {
+        await second.reopen();
+        await until(() => second.button("Post")?.disabled === false, "the still editable song");
+        expect(second.title()).toBe("Second song");
+        await first.reopen();
+        await until(() => !store.saved(), "the first tab to leave its posted song");
+        // Stop at reservation to inspect what the second form actually submitted.
+        server.fail("reserve", 503);
+        await second.tap("Post");
+        await until(() => second.alert() && store.saved(), "the second song saved for retry");
+        const next = store.saved() as CommunitySongDraft;
+        expect(next.requestId).not.toBe(saved.requestId);
+        expect(next.body).toMatchObject({ title: "Second song", lyrics });
+        expect(next.artist?.name).toBe("Fixture band");
+        expect(next.cover?.file?.name).toBe("art.jpg");
+        expect([next.files.audio.name, next.files.instrumental.name, next.files.vocals.name])
+          .toEqual(["alternate.mp3", "backing.mp3", "voice.mp3"]);
+      }
+    });
+  }
+
+  test("identical independent forms follow one job even when its read fails", async () => {
+    const { server, open } = setup();
+    const first = open(), second = open();
+    await first.fill();
+    await second.fill();
+    await first.tap("Post");
+    await until(() => first.posted(), "the first job");
+    server.fail("job", 503);
+    await second.tap("Post");
+    await until(() => second.text().includes("Posting your song"), "the same job");
+    expect(second.alert()).toBe("");
+    expect(server.uploads).toHaveLength(1);
+    expect(server.publishes()).toBe(1);
+    expect(server.jobs()).toBe(1);
+  });
+});
+
 describe("one Post", () => {
   test("uploads the three files and publishes once", async () => {
     const { server, open } = setup();
