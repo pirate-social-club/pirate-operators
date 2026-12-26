@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { request } from "node:http";
+import { createServer, type AddressInfo } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -30,6 +35,80 @@ const base = {
 };
 const primary = { ...base, tls: { kind: "hns-primary", entrance: h } };
 const communityId = "0x" + "42".repeat(32);
+
+// Run the primary's request guards, without TLS or a real application, in
+// the pinned daemon. 127.0.0.2 represents a peer other than the verifier.
+test("the same primary listener stays closed to members until its own readback succeeds", { timeout: 30000 }, async t => {
+  const binary = process.env.PIRATE_CADDY_BINARY;
+  assert(binary && process.env.PIRATE_CADDY_SHA256, "explicit_pinned_Caddy_required");
+  assert.equal(hash(await readFile(binary)), process.env.PIRATE_CADDY_SHA256);
+  const root = await mkdtemp(join(tmpdir(), "primary-check-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const rendered = renderPublicIngress(primary);
+  const guards = rendered.slice(rendered.indexOf("  @private path"), rendered.indexOf("  map {http.request.remote.host}"));
+  assert(guards.includes("respond 404"));
+  const client = "/.well-known/pirate-client.json";
+  const installation = "/.well-known/pirate-community.json?nonce=fixture";
+  for (const interrupted of [true, false]) {
+    const dir = await mkdtemp(join(root, "start-"));
+    const gate = await open(dir, "r");
+    const reservation = createServer().listen(0, "127.0.0.1");
+    await once(reservation, "listening");
+    const port = (reservation.address() as AddressInfo).port;
+    const config = join(root, "Caddyfile");
+    await writeFile(config, `{
+  admin off
+  persist_config off
+  auto_https off
+}
+http://127.0.0.1:${port} {
+${guards}  handle {
+    respond 204
+  }
+}
+`);
+    await new Promise<void>(resolve => reservation.close(() => resolve()));
+    const child = spawn(binary, ["run", "--config", config, "--adapter", "caddyfile"], {
+      cwd: root, env: { HOME: root, XDG_DATA_HOME: root, XDG_CONFIG_HOME: root },
+      stdio: ["ignore", "ignore", "inherit", "ignore", "ignore", "ignore", "ignore", "ignore", gate.fd],
+    });
+    const exited = once(child, "exit");
+    const read = (path: string, localAddress = "127.0.0.2", method = "GET") =>
+      new Promise<number | undefined>((resolve, reject) => {
+        const req = request({ host: "127.0.0.1", port, path, method, localAddress, agent: false,
+          headers: { "X-Forwarded-For": "127.0.0.1" }, signal: AbortSignal.timeout(2000) }, res => {
+          res.resume();
+          res.once("end", () => resolve(res.statusCode));
+        });
+        req.once("error", reject);
+        req.end();
+      });
+    try {
+      for (let i = 0; ; i++) {
+        try { assert.equal(await read(client, "127.0.0.1"), 204); break; }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ECONNREFUSED" || i > 80 || child.exitCode !== null) throw error;
+          await delay(40);
+        }
+      }
+      assert.equal(await read(installation, "127.0.0.1"), 204);
+      for (const path of ["/", client, installation, "/api/feed"]) assert.equal(await read(path), 503);
+      assert.equal(await read("/", "127.0.0.1"), 503);
+      assert.equal(await read(client, "127.0.0.1", "POST"), 503);
+      if (interrupted) continue;
+      await writeFile(join(dir, "ready"), "", { flag: "wx" });
+      assert.equal(await read("/"), 204);
+      assert.equal(await read("/api/feed"), 204);
+      assert.equal(await read("/_operator"), 404);
+      await rm(join(dir, "ready"));
+      assert.equal(await read("/"), 503);
+    } finally {
+      if (child.exitCode === null) child.kill("SIGKILL");
+      await exited;
+      await gate.close();
+    }
+  }
+});
 
 test("the host must explicitly select one primary and preserve both redirect inequalities", () => {
   assert.equal(selectHostTls({}).kind, "public-acme");
