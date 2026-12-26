@@ -4,6 +4,7 @@
 // session is known. Here only the community's settings are looked at: a
 // community without rewards is not asked for them.
 import type { EarlyReads } from "./early-read.ts";
+import { memberFetch, publicService } from "./member-service.ts";
 
 /** Fetches the code of the page this address names beside the application's own,
  * and runs none of it. The build writes the names of the files on this script. */
@@ -38,7 +39,7 @@ if (!page.pirateEarlyReads) {
     const state = { waits: !!when };
     const send = () => {
       state.waits = false;
-      return fetch(path, {
+      return memberFetch(path, {
         credentials: "same-origin",
         headers: { accept: "application/json" },
         cache: "no-store",
@@ -92,7 +93,7 @@ if (!page.pirateEarlyReads) {
       } else if (
         hash === "#/account" ||
         hash === "#/settings" ||
-        /^#profile-0x[0-9a-f]{64}$/.test(hash)
+        (!publicService && /^#profile-0x[0-9a-f]{64}$/.test(hash))
       ) {
         fetchCode("profile");
       }

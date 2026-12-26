@@ -1,3 +1,4 @@
+import { memberFetch, publicService } from "./member-service.ts";
 import "../abort-signal-any.ts";
 import { askBeforeLeaving, liveHolds } from "./live-hold.ts";
 import { createUnreadNotifications } from "./notifications-seen.ts";
@@ -30,6 +31,7 @@ import { pauseMedia } from "../shell/player/media-state.ts";
 import { ErrorState } from "../ui/error-state.tsx";
 import { CouldNotLoad, CouldNotRefresh, NotOpenYet } from "../ui/page-states.tsx";
 import { sameValues } from "./same-values.ts";
+import { liveUnavailable, UnavailablePage } from "./unavailable.tsx";
 import { GateState } from "./gate-state.tsx";
 import { pageGate, type PageRoute } from "./page-state.ts";
 import { forgetNotOpen, watchForOpening } from "./open-watch.ts";
@@ -83,7 +85,7 @@ import type { KaraokeWallet } from "../karaoke/page.tsx";
 
 import { CommunityAppShell } from "./app-shell.tsx";
 import { safeAccountHandle } from "../shell/reference/profile-avatar.tsx";
-import { songArtworkSrc } from "../shell/song-artwork.ts";
+import { memberSongArtworkSrc } from "../shell/playback-access.ts";
 import { renewFeed } from "../shell/renew-feed.ts";
 import { createOlderSongs } from "../shell/older-songs.ts";
 import {
@@ -243,6 +245,7 @@ function studyAvailable(
 export function App(props: { integrations?: ShellIntegrations } = {}) {
   const slug = /^\/posts\/([a-z0-9][a-z0-9-]{1,80})\/?$/.exec(location.pathname)?.[1];
   if (slug) {
+    if (publicService) return <UnavailablePage title={liveUnavailable} />;
     return (
       <DeferredFeatureBoundary
         feature="Live watch"
@@ -333,7 +336,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const [studyLesson, setStudyLesson] = createSignal<string | undefined>();
   /** A link to a broadcast, or to a song older than the feed lists. If it is a
    * song, it joins the feed and this lets it go. */
-  const liveWatchPostId = createMemo(() => {
+  const unlistedPostId = createMemo(() => {
     const postId = fragment().startsWith("#song-") ? fragment().slice(6) : "";
     const known = feed()?.posts;
     return /^0x[0-9a-f]{64}$/.test(postId) && known &&
@@ -341,6 +344,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       ? postId
       : undefined;
   });
+  // Live watch polls the page origin. A file host can only show the public song.
+  const liveWatchPostId = () => publicService ? undefined : unlistedPostId();
+  const listedBroadcast = (postId: string) =>
+    feed()?.livePosts?.some((post) => post.postId === postId);
   /** The song a link asks for, until the server has said whether it exists. */
   const [songLookup, setSongLookup] = createSignal<
     { postId: string; state: "reading" | "failed" } | undefined
@@ -384,7 +391,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   /** The first list may be on its way already. It is used once, soon, and
    * only for the community and the visitor the page opened with. */
   const videoTransport: typeof fetch = (input, init) => {
-    if (input === "/api/media/feed") {
+    if (input === publicService + "/api/media/feed") {
       const early = earlyVideos;
       earlyVideos = undefined;
       if (early && bootGeneration === 1 && performance.now() - early.at < 30_000)
@@ -474,11 +481,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   });
   onCleanup(() => { setRestrictedSessionCheck(null); setSessionRecheck(null); setAccountRestricted(false); sessionRead++; bootGeneration++; capabilitiesRead++; danceAuthority.dispose(); });
   createEffect(
-    () => ({ postId: liveWatchPostId(), currentFeed: feed() }),
-    ({ postId, currentFeed }) => {
+    () => {
+      const postId = unlistedPostId();
+      return { postId, broadcast: postId && listedBroadcast(postId) };
+    },
+    ({ postId, broadcast }) => {
       if (!postId) setSongLookup(undefined);
-      else if (!currentFeed?.livePosts?.some((post) => post.postId === postId))
-        lookUpSong(postId);
+      else if (!broadcast) lookUpSong(postId);
     },
   );
   const learningRoute = createMemo(() => {
@@ -493,7 +502,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const learningArtwork = () => {
     const postId = learningRoute()?.postId;
     const song = feed()?.posts.find((post) => post.manifest.postId === postId);
-    return song && songArtworkSrc(song);
+    return song && memberSongArtworkSrc(song);
   };
   const learningAccount = createMemo(() =>
     settling() ? null : (session()?.mossAddress ?? null),
@@ -528,6 +537,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   // A changed route disposes the old order and wallet listeners. Who is signed
   // in to the site does not matter here: the payer has a session of their own.
   const paymentPage = createMemo(() => {
+    if (publicService) return null;
     const route = fragment(), community = boot()?.communityId;
     return location.pathname === "/" && /^#\/live-(?:invite|payment)\/[a-f0-9]{64}$/.test(route) &&
       community && sessionReady() ? {route, community} : null;
@@ -919,6 +929,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       song = await get<unknown>(`/api/public/posts/${postId}`, { timeoutMs: 20_000 });
     } catch (failure) {
       if (!(failure instanceof CommunityRequestError && failure.status === 404)) throw failure;
+      // A generic file or gateway 404 is not a song lookup result.
+      if (publicService && failure.code !== "public_song_not_found") throw failure;
       notSongs.add(postId);
       return;
     }
@@ -955,6 +967,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const linkedSong = () => {
     const lookup = songLookup();
     return lookup && { state: lookup.state, retry: () => lookUpSong(lookup.postId, true) };
+  };
+  const publicLinkedSong = () => {
+    const postId = publicService && unlistedPostId();
+    if (!postId) return;
+    if (songLookup()?.postId === postId) return linkedSong();
+    // A new fragment can render before its lookup effect runs.
+    return notSongs.has(postId) ? undefined : { state: "reading" as const };
   };
   function withOlderSongs({ older: _, ...shown }: CommunityFeed): CommunityFeed {
     const next = olderSongs.next();
@@ -1412,7 +1431,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     // A server from before this read refuses it, and reads the chain first.
     let missing = false;
     try {
-      const response = await fetch("/api/live/posts", {
+      const response = await memberFetch("/api/live/posts", {
         credentials: "same-origin",
         headers: { accept: "application/json" },
         cache: "no-store",
@@ -1605,10 +1624,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setReportUrl(typeof community.reportUrl === "string" ? community.reportUrl : undefined);
     setTelegramBot(community.telegramBot);
     setCommunityAvatar(
-      community.avatarUrl === "/api/public/community/avatar.jpg" ? community.avatarUrl : undefined,
+      !publicService && community.avatarUrl === "/api/public/community/avatar.jpg" ? community.avatarUrl : undefined,
     );
     setCommunityCover(
-      community.coverUrl === "/api/public/community/cover.jpg" ? community.coverUrl : undefined,
+      !publicService && community.coverUrl === "/api/public/community/cover.jpg" ? community.coverUrl : undefined,
     );
     setDescription(
       typeof community.description === "string" ? community.description : "",
@@ -2136,7 +2155,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     location.pathname === "/" && view() === "home"
   ) {
     void import("../media/home-feed.tsx").catch(() => undefined);
-    const answer = earlyRead("/api/media/feed") ?? fetch("/api/media/feed", { credentials: "same-origin" });
+    const answer = earlyRead("/api/media/feed") ?? memberFetch("/api/media/feed", { credentials: "same-origin" });
     answer.catch(() => undefined);
     earlyVideos = { answer, at: performance.now() };
   }
@@ -2155,7 +2174,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   else if (opening()) early(learningPages);
   else if (location.pathname === "/") {
     if (
-      publicProfileAuthor(fragment()) ||
+      (!publicService && publicProfileAuthor(fragment())) ||
       view() === "account" ||
       view() === "settings"
     )
@@ -2218,7 +2237,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       liveDueAt = liveMissingUntil;
       return;
     }
-    if (!liveReadOpen && performance.now() >= liveDueAt) void readLive();
+    if (!publicService && !liveReadOpen && performance.now() >= liveDueAt) void readLive();
     if (
       feedReadsOpen > 0 ||
       (!feedLeft && (bootPending() || performance.now() < feedDueAt))
@@ -2359,7 +2378,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       const read = async () => {
         let again = true;
         try {
-          const response = await fetch("/api/live/active", {
+          const response = await memberFetch("/api/live/active", {
             credentials: "same-origin", cache: "no-store",
             signal: AbortSignal.any([stop.signal, AbortSignal.timeout(4_000)]),
           });
@@ -3147,7 +3166,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!boot() || !canShow() || sessionStatus() !== "ready" || viewer() || sessionEnded()) return null;
     const art = (postId: string) => {
       const song = feed()?.posts.find((post) => post.manifest.postId === postId);
-      return song ? { title: song.manifest.title, src: songArtworkSrc(song) } : undefined;
+      return song ? { title: song.manifest.title, src: memberSongArtworkSrc(song) } : undefined;
     };
     const learning = learningRoute();
     if (learning)
@@ -3233,7 +3252,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       busy={busy() || settling()}
       // Also while the community could not load: the sheet then says so.
       canSignIn={(gate().kind === "failed" ? signInPossible() : signInAvailable()) &&
-        !liveWatchPostId() && !pageAsksToSignIn()}
+        !unlistedPostId() && !pageAsksToSignIn()}
       couldNotLoad={gate().kind === "failed"}
       accountHandle={accountHandle()}
       accountAvatarSrc={accountAvatarSrc()}
@@ -3548,6 +3567,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               projectPosts={projectPosts}
               onSongsEnd={loadOlderSongs}
               liveWatch={liveWatchPostId() !== undefined}
+              linkedSong={publicLinkedSong()}
               session={session()}
               sessionPending={!sessionReady()}
               sessionEnded={sessionEnded()}
@@ -3812,12 +3832,31 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       </SongPlaybackProvider>
     </CommunityAppShell>
   );
-  return (
+  // Only the batched author labels support anonymous cross-origin reads.
+  // Resolve unsupported links before mounting their pages, even during boot.
+  const unavailable = () => {
+    const route = gateRoute();
+    if (route === "author") return "Profiles are unavailable on this site";
+    if (route === "order") return liveUnavailable;
+    const postId = unlistedPostId();
+    if (postId && listedBroadcast(postId)) return liveUnavailable;
+  };
+  const community = () => (
     <Show when={!notOpen()} fallback={
       <NotOpenYet slow={notOpenSlow()} checking={publicRefreshing()} onCheck={() => void refresh()} />
     }>
       {appShell()}
     </Show>
   );
+  return publicService ? (
+    <Show when={unavailable()} fallback={community()}>
+      {(title) => <UnavailablePage title={title()} />}
+    </Show>
+  ) : community();
 }
+
+// Keep the browser from requesting install icons before the service is known.
+const install = document.querySelector<HTMLTemplateElement>("template#community-install");
+if (install && !publicService) install.replaceWith(install.content);
+
 export const disposeApplication = render(() => <App />, document.getElementById("app")!);
