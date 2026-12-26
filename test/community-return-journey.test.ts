@@ -46,8 +46,11 @@ const sha = (character: string) => character.repeat(64);
 // Each case starts from a separate real copy, including the original guarded retry.
 const cases = (["before-intent", "before-start"] as const).flatMap((cut) =>
   (["unread", "old-site", "absent"] as const).map((answer) => ({ cut, answer })));
-for (const scenario of [undefined, ...cases])
-test(scenario ? `return after guard removal / ${scenario.cut} / ${scenario.answer}` :
+for (const { scenario, destroyed } of [
+  ...[undefined, ...cases].map((scenario) => ({ scenario, destroyed: false })),
+  { scenario: undefined, destroyed: true },
+])
+test(destroyed ? "a destroyed host with an unreachable former address allows placement and one start" : scenario ? `return after guard removal / ${scenario.cut} / ${scenario.answer}` :
   "an upgraded community comes back from its copy on a new machine", { timeout: 600_000 }, async (t) => {
   const f = await createBranchBInstallation(t, { limits: OLD_LARGEST_LIMITS }), { root, dirs } = f;
   /** The grant that the running site is started with. Its text is written out here
@@ -135,6 +138,26 @@ test(scenario ? `return after guard removal / ${scenario.cut} / ${scenario.answe
   let retryLookup: ((query: Buffer) => boolean) | undefined;
   t.after(await nobodyAnswers((query) => retryLookup?.(query) ?? false));
 
+  // The operator already confirmed destruction. An unreachable former address
+  // can otherwise block placement even when both name lookups succeeded.
+  let unreachable = 0;
+  if (destroyed) {
+    const { connect } = tls;
+    const offline = new Proxy(connect, { apply(target, self, args) {
+      const options = args[0];
+      if (options?.host !== "127.0.0.4" || options.port !== 443 || options.servername !== f.originHost)
+        return Reflect.apply(target, self, args);
+      unreachable++;
+      if (unreachable === 1) t.diagnostic("former address reports EHOSTUNREACH during placement");
+      const socket = Object.assign(new EventEmitter(), { destroy() {} });
+      queueMicrotask(() => socket.emit("error", Object.assign(Error("unreachable"), { code: "EHOSTUNREACH" })));
+      return socket;
+    } });
+    Object.assign(tls, { connect: offline });
+    syncBuiltinESMExports();
+    t.after(() => { Object.assign(tls, { connect }); syncBuiltinESMExports(); });
+  }
+
   // Setup on the new machine.
   for (const path of ["data", "plans", "service", "keys", "setup/public", "maintenance"]) await mkdir(join(root, path), { recursive: true, mode: 0o700 });
   await chmod(join(root, "setup"), 0o755); // As setup makes it. community-return-server.test.ts has its real owners.
@@ -145,6 +168,7 @@ test(scenario ? `return after guard removal / ${scenario.cut} / ${scenario.answe
     hostname: f.originHost, serverIpv4: "127.0.0.9", oldServer: "127.0.0.4",
     migrationPlan: f.gen5PolicyBody.graph.migrationPlanFile });
   assert("placed" in placed);
+  if (destroyed) assert(unreachable > 0, "setup skipped the former address");
   const gen5 = composedPractice(f.gen5PolicyBody, placed), body: Web2RuntimeBindingPolicy = { ...gen5, generation: 1,
     target: { ...gen5.target, daemonId: docker.daemonId },
     hostFingerprint: canonicalDigest({ machineId: (await readFile("/etc/machine-id", "utf8")).trim(), daemonId: docker.daemonId,
@@ -411,7 +435,9 @@ test(scenario ? `return after guard removal / ${scenario.cut} / ${scenario.answe
       syncBuiltinESMExports();
     }
   };
+  const beforeStart = unreachable;
   const observation = scenario ? await resumeAfterCut(scenario) : await port.apply(selection);
+  if (destroyed) assert(unreachable > beforeStart, "first start skipped the former address");
   if (retryHold) assert.deepEqual(await readFile(hold), retryHold);
   assert.equal(observation.state, "running");
   const recovered = await f.docker.readState();
