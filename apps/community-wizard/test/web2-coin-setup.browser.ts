@@ -503,7 +503,11 @@ test.describe("Community coin setup and Settings", () => {
       ).toBeVisible();
       await expect(page.getByText("0x4444…4444", { exact: true })).toBeVisible();
       await expect(page.getByText("$0.00", { exact: true })).toBeVisible();
-      await expect(button(page, "Copy address")).toBeVisible();
+      await expect(
+        page
+          .getByRole("button", { name: "Copy address", exact: true })
+          .filter({ hasText: "Copy address" }),
+      ).toBeVisible();
       const qr = page.getByRole("img", { name: "Your address as a QR code" });
       await expect(qr).toBeVisible();
       const qrSrc = await qr.getAttribute("src");
