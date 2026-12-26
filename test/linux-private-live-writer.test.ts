@@ -49,8 +49,8 @@ async function installation() {
     swarmNodeUrl: nodeUrl, swarmGatewayUrl: gatewayUrl, feedKeyFile: "/fixture/feed", gnosisRpcUrls: endpoints });
   const selected = { generation: 1, originalDigest: nativeDigest(original), feedOwner };
   function render(boot: string, option: typeof selected | undefined, source: NativeGraph = graph) {
-    return Reflect.apply(renderFullNativeConfig, undefined, [source, "serve", boot, "/fixture/original", source.socket,
-      true, false, false, false, undefined, undefined, option]) as string;
+    return renderFullNativeConfig(source, "serve", boot, "/fixture/original", source.socket,
+      true, false, false, false, undefined, undefined, option);
   }
   return { graph, render, selected, config, origin, communityId, original };
 }
@@ -63,6 +63,8 @@ test("private Live native configuration reserves the socket for the application 
   assert.equal(local.split('service="community-live-writer"').length, 2);
   assert.equal(local.slice(local.indexOf("sockets=[")), plain.slice(plain.indexOf("sockets=[")));
   assert(!local.includes('(name="LIVE_SWARM_NODE_URL",'));
+  const egress = (text: string) => text.slice(text.indexOf('(name="egress",worker='), text.indexOf('(name="deny",worker='));
+  assert.equal(egress(local), egress(plain));
   for (const name of ["NATIVE_LIVE_WRITER_JSON", "COMMUNITY_LIVE_WRITER_SERVICE", "LIVE_PRIVATE_WRITER"]) {
     assert.throws(() => render(boot, selected, { ...graph, secretBindings: [...graph.secretBindings, { name, path: "/fixture/shadow" }] }));
     assert.throws(() => render(boot, selected, { ...graph, applicationBindings: [...graph.applicationBindings, { name, text: "shadow" }] }));
@@ -129,9 +131,9 @@ test("private Live installed media read, restart, replacement and retirement thr
     }
     return new LocalResponse("piece", { headers });
   }
-  async function boot(id: string, mode: "private" | "missing" | "public" = "private", override = {}) {
+  async function boot(id: string, mode: "private" | "missing" | "public" = "private", override = {}, option = selected) {
     await worker?.dispose();
-    const rendered = render(id.repeat(64), mode === "public" ? undefined : selected);
+    const rendered = render(id.repeat(64), mode === "public" ? undefined : option);
     const application = rendered.split('(name="application",worker=(')[1]!.split("globalOutbound=")[0]!;
     const bindings: Record<string, string> = { LIVE_SWARM_FEED_PRIVATE_KEY: feed,
       NATIVE_APPLICATION_ORIGINAL_JSON: canonical(original) };
@@ -145,7 +147,7 @@ test("private Live installed media read, restart, replacement and retirement thr
       compatibilityFlags: ["nodejs_compat"], d1Databases: { DB: "site" }, d1Persist: root, r2Buckets: ["MEDIA"],
       bindings: { ...bindings, ...override },
       serviceBindings: serviceBound && mode !== "missing" ? { COMMUNITY_LIVE_WRITER_SERVICE: peer } : {},
-      outboundService: async request => {
+      outboundService: async (request: LocalRequest) => {
         outside.push(request.method + " " + request.url);
         return new LocalResponse("public", { status: publicRead ? 200 : 503 });
       },
@@ -171,8 +173,8 @@ test("private Live installed media read, restart, replacement and retirement thr
     (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,reference)
     VALUES (?,?,1,'segment-1.m4s','media','confirmed',5,?,?)`).bind(communityId, broadcast.id, now, reference).run();
   const path = "/api/public/live/" + postId + "/segment-1.m4s";
-  async function read(expected: number, body = "piece", route = path) {
-    const response = await worker!.dispatchFetch(origin + route, { headers: { [header]: current, cookie: "test=1" } });
+  async function read(expected: number, body = "piece", route = path, method = "GET") {
+    const response = await worker!.dispatchFetch(origin + route, { method, headers: { [header]: current, cookie: "test=1" } });
     const text = await response.text();
     assert.equal(response.status, expected, text);
     if (expected === 200) assert.equal(text, body);
@@ -199,12 +201,24 @@ test("private Live installed media read, restart, replacement and retirement thr
   }
   delay = undefined;
   await read(503, "", "/api/live/setup");
+  await read(503, "", "/api/live/setup", "POST");
+  await read(503, "", "/api/public/live-payment/" + reference);
   await boot("3", "missing");
   await read(503);
+  await read(503, "", "/api/live/setup", "POST");
   await boot("4", "private", { LIVE_PAID_OWNER: a("3") });
   active = current;
   await read(503);
-  await boot("5");
+  await read(503, "", "/api/live/setup", "POST");
+  await boot("5", "private", { NATIVE_LIVE_WRITER_JSON: "" });
+  await read(503);
+  await boot("8", "private", {}, { ...selected, generation: 2 });
+  active = current;
+  await read(503);
+  await boot("9", "private", {}, { ...selected, feedOwner: a("9").slice(2) });
+  active = current;
+  await read(503);
+  await boot("6");
   active = current;
   const restarted = await worker!.getD1Database("DB");
   await restarted.prepare("UPDATE native_application_original SET original_digest='changed'").run();
@@ -214,7 +228,7 @@ test("private Live installed media read, restart, replacement and retirement thr
   assert.equal(reads.length, 4);
   assert.deepEqual(denied, []);
   assert.deepEqual(outside, []);
-  await boot("6", "public");
+  await boot("7", "public");
   await read(200, "public");
   assert.deepEqual(outside, ["GET " + nodeUrl + object]);
 });

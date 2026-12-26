@@ -1,3 +1,4 @@
+import { installedLiveRead } from "./linux-live-writer.ts";
 import { RequestTiming } from "./request-timing.ts";
 import { nativeApplicationOriginal, web2ApplicationOriginal } from "./application-native-readback.ts";
 import {
@@ -17,6 +18,8 @@ import { warmAfterFirstAnswer, warmBesideOpening, warmPublicResults } from "./pu
 
 export interface LinuxCommunityEnv extends CommunityEnv, UpgradeHold {
   COMMUNITY_DEPLOYMENT_PROFILE_JSON: string;
+  COMMUNITY_LIVE_WRITER_SERVICE?: Pick<Fetcher, "fetch">;
+  NATIVE_LIVE_WRITER_JSON?: string;
 }
 type Web2Original=Awaited<ReturnType<typeof web2ApplicationOriginal>>;
 async function installedOriginal(env:LinuxCommunityEnv,deployment:CommunityDeploymentProfile,
@@ -63,7 +66,8 @@ export default {
       let original:Web2Original|undefined;
       const bound=await installedOriginal(env,deployment,async()=>
         (original=await timing.measure("native_original",()=>web2ApplicationOriginal(env))));
-      const requestEnv={...bound,PUBLIC_RESULTS:keptPublicAnswers,
+      const live = installedLiveRead(env, request, original);
+      const requestEnv={...bound,...live,PUBLIC_RESULTS:keptPublicAnswers,
         ...(ctx?{LIVE_WAIT_UNTIL:(promise:Promise<unknown>)=>ctx.waitUntil(promise)}:{})};
       const answer=await communityFetch(request, requestEnv, undefined, {timing,original});
       if(isWeb2Deployment(deployment)){
