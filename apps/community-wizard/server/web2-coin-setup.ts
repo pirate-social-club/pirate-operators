@@ -2,7 +2,7 @@
 // Validates browser payloads strictly, never accepts a browser-supplied owner
 // address, classifies coin errors without leaking paths or keys, and degrades
 // cleanly when the coin service is unavailable so setup never stalls.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { lstat, open, readFile, rename, unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { decodeFunctionData, keccak256, toHex, type Address, type Hex } from "viem";
@@ -25,6 +25,8 @@ import type { CoinSkippedInput } from "../../../deploy/linux/community-coin-stor
 /** Hard bound on non-blocking coin state and picture reads so a silent coin
  * service never stalls setup, Settings, or shutdown. */
 export const COIN_READ_TIMEOUT_MS = 3_000;
+/** Hard bound on any action sent toward the coin service. */
+export const COIN_ACTION_TIMEOUT_MS = 30_000;
 
 /** Owner port supplied by the host coin service (#724). */
 export type Web2CoinOwnerPort = CommunityCoinOwnerPort;
@@ -62,7 +64,11 @@ export type Web2CoinFundsResult = Awaited<
 >;
 export type Web2CoinPrepareLaunchResult = Awaited<
   ReturnType<CommunityCoinOwnerPort["prepareLaunch"]>
->;
+> & {
+  name?: string;
+  symbol?: string;
+  picture?: string;
+};
 export type Web2CoinConfirmLaunchResult = Awaited<
   ReturnType<CommunityCoinOwnerPort["confirmLaunch"]>
 >;
@@ -215,16 +221,44 @@ function raceWithTimeout<T>(
   ]);
 }
 
+function raceRejectWithTimeout<T>(
+  work: Promise<T>,
+  timeoutMs: number,
+  onTimeout: () => Error,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(onTimeout()), timeoutMs);
+    timer.unref?.();
+  });
+  return Promise.race([
+    work.finally(() => {
+      if (timer !== undefined) clearTimeout(timer);
+    }),
+    timeout,
+  ]);
+}
+
+function normalizedPictureHashOf(picture: string): string {
+  if (!picture) return "";
+  if (PICTURE_HASH_RE.test(picture)) return picture;
+  const prefix = "data:image/jpeg;base64,";
+  const b64 = picture.startsWith(prefix) ? picture.slice(prefix.length) : picture;
+  return createHash("sha256").update(Buffer.from(b64, "base64")).digest("hex");
+}
+
 /** Verifies that a prepared launch returned by the coin service targets the
  * exact signed installation owner and community ID (decoding the actual
- * CoinStarter.start call, plus any top-level owner/communityId fields). */
+ * CoinStarter.start call, plus any top-level owner/communityId fields), and
+ * when expectedWish is provided verifies exact name, symbol, and dollars. */
 export function verifyPreparedLaunchIdentity(
   prepared: Web2CoinPrepareLaunchResult & {
     owner?: Address;
     communityId?: Hex;
   },
   expected: ExpectedCoinIdentity,
-): void {
+  expectedWish?: Pick<Setup, "name" | "symbol" | "dollars" | "picture">,
+): { name: string; symbol: string; picture?: string } {
   const expectedOwner = expected.owner.toLowerCase();
   const expectedCommunity = expected.communityId.toLowerCase();
   // packages/community-coin/coin.ts hashes storage.communityId via
@@ -241,6 +275,8 @@ export function verifyPreparedLaunchIdentity(
     );
   }
   const starter = prepared.starter.toLowerCase();
+  let verifiedName = "";
+  let verifiedSymbol = "";
   let matchedStart = false;
   for (const call of prepared.calls) {
     if (call.to.toLowerCase() !== starter) continue;
@@ -252,13 +288,21 @@ export function verifyPreparedLaunchIdentity(
     }
     if (decoded.functionName !== "start") continue;
     const arg = decoded.args?.[0] as
-      | { owner?: unknown; community?: unknown; attempt?: unknown }
+      | {
+          owner?: unknown;
+          community?: unknown;
+          attempt?: unknown;
+          name?: unknown;
+          symbol?: unknown;
+        }
       | undefined;
     insist(
       arg &&
         typeof arg.owner === "string" &&
         typeof arg.community === "string" &&
-        typeof arg.attempt === "string",
+        typeof arg.attempt === "string" &&
+        typeof arg.name === "string" &&
+        typeof arg.symbol === "string",
       "coin_unavailable",
       503,
     );
@@ -273,9 +317,30 @@ export function verifyPreparedLaunchIdentity(
       "coin_unavailable",
       503,
     );
+    verifiedName = arg.name;
+    verifiedSymbol = arg.symbol;
     matchedStart = true;
   }
   insist(matchedStart, "coin_unavailable", 503);
+  if (expectedWish) {
+    insist(verifiedName === expectedWish.name.trim(), "coin_draft_mismatch", 409);
+    insist(
+      verifiedSymbol === expectedWish.symbol.trim().toUpperCase(),
+      "coin_draft_mismatch",
+      409,
+    );
+    insist(prepared.dollars === expectedWish.dollars, "coin_draft_mismatch", 409);
+    const expectedPicHash = normalizedPictureHashOf(expectedWish.picture);
+    if (typeof prepared.picture === "string") {
+      insist(prepared.picture === expectedPicHash, "coin_draft_mismatch", 409);
+    }
+    return {
+      name: verifiedName,
+      symbol: verifiedSymbol,
+      picture: expectedPicHash,
+    };
+  }
+  return { name: verifiedName, symbol: verifiedSymbol };
 }
 
 const WIZARD_COIN_STATE_FILE = "web2-coin-wizard.json";
@@ -349,9 +414,11 @@ export async function createWeb2CoinWizardState(directoryInput: string) {
 
 export function createWeb2CoinSetup(
   port?: Web2CoinOwnerPort,
-  options?: { readTimeoutMs?: number },
+  options?: { readTimeoutMs?: number; actionTimeoutMs?: number },
 ) {
   const defaultReadTimeoutMs = options?.readTimeoutMs ?? COIN_READ_TIMEOUT_MS;
+  const defaultActionTimeoutMs =
+    options?.actionTimeoutMs ?? COIN_ACTION_TIMEOUT_MS;
   return {
     configured: Boolean(port),
 
@@ -390,73 +457,119 @@ export function createWeb2CoinSetup(
       insist(port, "coin_unavailable", 503);
       const body = object(structuredClone(rawBody));
       delete body.revision;
+      const bound = <T>(work: Promise<T>): Promise<T> =>
+        raceRejectWithTimeout(
+          work,
+          defaultActionTimeoutMs,
+          () => new CommunityError("coin_unavailable", 503),
+        );
       try {
         switch (action) {
           case "coin-refresh": {
             exact(body, []);
-            return { action: "coin-refresh", state: "refreshed", refresh: await port.refresh() };
+            return {
+              action: "coin-refresh",
+              state: "refreshed",
+              refresh: await bound(port.refresh()),
+            };
           }
           case "coin-estimate": {
             exact(body, ["dollars", "perDay", "streak"]);
-            const estimate = await port.estimate({
-              dollars: finiteNumber(body.dollars, "amount_invalid"),
-              perDay: safeInt(body.perDay, "per_day_invalid"),
-              streak: boolField(body.streak),
-            });
+            const estimate = await bound(
+              port.estimate({
+                dollars: finiteNumber(body.dollars, "amount_invalid"),
+                perDay: safeInt(body.perDay, "per_day_invalid"),
+                streak: boolField(body.streak),
+              }),
+            );
             return { action: "coin-estimate", state: "estimated", estimate };
           }
           case "coin-keep": {
             exact(body, ["draft"]);
-            const keep = await port.keep({
-              draft: parseSetupPayload(body.draft),
-            });
+            const keep = await bound(
+              port.keep({
+                draft: parseSetupPayload(body.draft),
+              }),
+            );
             return { action: "coin-keep", state: "kept", keep };
           }
           case "coin-skip": {
             exact(body, body.input !== undefined ? ["input"] : []);
-            const skip = await port.skip(
-              body.input !== undefined
-                ? { input: parseSkippedInput(body.input) }
-                : undefined,
+            const skip = await bound(
+              port.skip(
+                body.input !== undefined
+                  ? { input: parseSkippedInput(body.input) }
+                  : undefined,
+              ),
             );
             return { action: "coin-skip", state: "skipped", skip };
           }
           case "coin-funds": {
             exact(body, ["dollars", "what"]);
             insist(body.what === "launch", "invalid_json", 400);
-            const funds = await port.funds({
-              dollars: finiteNumber(body.dollars, "amount_invalid"),
-              what: "launch",
-            });
+            const funds = await bound(
+              port.funds({
+                dollars: finiteNumber(body.dollars, "amount_invalid"),
+                what: "launch",
+              }),
+            );
             return { action: "coin-funds", state: "funds", funds };
           }
           case "coin-forget": {
             exact(body, ["what"]);
             insist(body.what === "launch", "invalid_json", 400);
-            const forget = await port.forget({ what: "launch" });
+            const forget = await bound(port.forget({ what: "launch" }));
             return { action: "coin-forget", state: "forgotten", forget };
           }
           case "coin-prepare-launch": {
             exact(body, ["wish"]);
+            const parsedWish = parseSetupPayload(body.wish);
             const prepareInput = expected
-              ? ({ wish: parseSetupPayload(body.wish), expected } as {
-                  wish: Setup;
-                })
-              : { wish: parseSetupPayload(body.wish) };
-            const prepared = await port.prepareLaunch(prepareInput);
+              ? ({ wish: parsedWish, expected } as { wish: Setup })
+              : { wish: parsedWish };
+            const prepared = await bound(port.prepareLaunch(prepareInput));
+            if (expected) {
+              const verified = verifyPreparedLaunchIdentity(
+                prepared,
+                expected,
+                parsedWish,
+              );
+              if (verified.picture) {
+                const storedPic = await bound(port.readPicture(verified.picture));
+                insist(
+                  storedPic && storedPic.byteLength > 0,
+                  "coin_draft_mismatch",
+                  409,
+                );
+              }
+              return {
+                action: "coin-prepare-launch",
+                state: "prepared",
+                prepared: {
+                  ...prepared,
+                  name: verified.name,
+                  symbol: verified.symbol,
+                  ...(verified.picture !== undefined
+                    ? { picture: verified.picture }
+                    : {}),
+                },
+              };
+            }
             return { action: "coin-prepare-launch", state: "prepared", prepared };
           }
           case "coin-confirm-launch": {
             exact(body, []);
-            const confirmed = await port.confirmLaunch();
+            const confirmed = await bound(port.confirmLaunch());
             return { action: "coin-confirm-launch", state: "confirmed", confirmed };
           }
           case "coin-set-rules": {
             exact(body, ["perDay", "streak"]);
-            const rules = await port.setRules({
-              perDay: safeInt(body.perDay, "per_day_invalid"),
-              streak: boolField(body.streak),
-            });
+            const rules = await bound(
+              port.setRules({
+                perDay: safeInt(body.perDay, "per_day_invalid"),
+                streak: boolField(body.streak),
+              }),
+            );
             return { action: "coin-set-rules", state: "rules-saved", rules };
           }
           default:

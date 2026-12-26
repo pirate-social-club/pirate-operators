@@ -213,8 +213,8 @@ export function offersCoinStep(input: {
 }
 
 /** Whether Coin should open automatically on the live screen before the finished
- * page: for the first-time optional step, or an unskipped unfinished setup /
- * pending launch attempt awaiting chain confirmation. */
+ * page. Once skipped OR once a launch was sent (shown in Settings instead), the
+ * setup step does not open again on reload. */
 export function opensCoinFirst(input: {
   coin: Web2CoinView | null | undefined;
   skipped: boolean;
@@ -223,7 +223,7 @@ export function opensCoinFirst(input: {
 }): boolean {
   const { coin, skipped, hasPendingAttempt, returned } = input;
   if (!coin || !coin.available || coin.status === "live") return false;
-  if (hasPendingAttempt) return true;
+  if (hasPendingAttempt || skipped) return false;
   return offersCoinStep({ coin, skipped, returned });
 }
 
@@ -238,17 +238,21 @@ export function resumesAtFunding(
   return coin.draft !== null && coin.skippedInput === null;
 }
 
-/** Settings row value for Coin: "Not set up", "Not finished", "Live", or
- * "Needs attention" when the coin service is unavailable. */
+/** Settings row value for Coin: "Not set up", "Not finished", "Checking" when
+ * an unresolved launch attempt exists, "Live", or "Needs attention" when down. */
 export function coinSettingsValue(
   coin: Web2CoinView,
   locale: CoinLocale = "en",
+  hasPendingAttempt = false,
 ): RowValue {
   if (!coin.available) {
     return { text: coinMessage(locale, "statusNeedsAttention"), warning: true };
   }
   if (coin.status === "live") {
     return { text: coinMessage(locale, "statusLive") };
+  }
+  if (hasPendingAttempt) {
+    return { text: coinMessage(locale, "statusChecking") };
   }
   if (coin.status === "not-finished") {
     return { text: coinMessage(locale, "statusNotFinished") };
@@ -266,14 +270,22 @@ export function coinApprovalCount(
   return coinMessage(locale, "countOf", { n: total, total });
 }
 
-/** True when the newly simulated launch rewards or fee changed from what was
- * displayed on CreateCoinApprovalPage (or either is unknown), requiring the
- * owner to see the updated terms and press Approve again before wallet handoff. */
+/** True when the newly simulated launch coins, fee, or draft fields differ
+ * from what was shown on CreateCoinApprovalPage (exact match required for
+ * name, symbol, picture, dollars, coins, and fee). */
 export function hasLaunchPriceChanged(input: {
   shownCoins: number | null;
   preparedCoins: number;
   shownFee: number | null;
   preparedFee: number | null;
+  shownName?: string;
+  preparedName?: string;
+  shownSymbol?: string;
+  preparedSymbol?: string;
+  shownPicture?: string;
+  preparedPicture?: string;
+  shownDollars?: number;
+  preparedDollars?: number;
   locale?: CoinLocale;
 }): boolean {
   const { shownCoins, preparedCoins, shownFee, preparedFee } = input;
@@ -290,16 +302,40 @@ export function hasLaunchPriceChanged(input: {
   if (!isKnownCoinFee(shownFee) || !isKnownCoinFee(preparedFee)) {
     return true;
   }
-  const relativeDiff = Math.abs(preparedCoins - shownCoins) / shownCoins;
-  if (relativeDiff > 0.005) return true;
   if (
-    formatCoinMillions(preparedCoins, locale) !==
-    formatCoinMillions(shownCoins, locale)
+    input.shownName !== undefined &&
+    input.preparedName !== undefined &&
+    input.shownName.trim() !== input.preparedName.trim()
   ) {
     return true;
   }
   if (
-    Math.abs(preparedFee - shownFee) >= 0.01 ||
+    input.shownSymbol !== undefined &&
+    input.preparedSymbol !== undefined &&
+    input.shownSymbol.trim().toUpperCase() !==
+      input.preparedSymbol.trim().toUpperCase()
+  ) {
+    return true;
+  }
+  if (
+    input.shownPicture !== undefined &&
+    input.preparedPicture !== undefined &&
+    input.shownPicture !== input.preparedPicture
+  ) {
+    return true;
+  }
+  if (
+    input.shownDollars !== undefined &&
+    input.preparedDollars !== undefined &&
+    Math.abs(input.preparedDollars - input.shownDollars) > 1e-6
+  ) {
+    return true;
+  }
+  // Exact coin match (catches even 50,000,000 -> 49,800,000).
+  if (Math.floor(preparedCoins) !== Math.floor(shownCoins)) return true;
+  if (
+    Math.round(preparedFee * 100) !== Math.round(shownFee * 100) ||
+    Math.abs(preparedFee - shownFee) >= 0.005 ||
     formatCoinFee(preparedFee, locale) !== formatCoinFee(shownFee, locale)
   ) {
     return true;
@@ -381,26 +417,89 @@ export function loadPendingCoinAttempt(
   }
 }
 
+/** Persists the pending launch attempt and verifies read-back. Returns false
+ * if storage is unavailable or throws; callers must NOT open the wallet when
+ * this returns false. */
 export function retainPendingCoinAttempt(
   attempt: PendingCoinAttempt,
-  storage: Pick<KeyValueStorage, "setItem"> | undefined = defaultLocalStorage(),
-): void {
+  storage: KeyValueStorage | undefined = defaultLocalStorage(),
+): boolean {
   const resolved = normalizedScope(attempt);
-  if (!resolved || !storage) return;
+  if (!resolved || !storage) return false;
+  const serialized = JSON.stringify({
+    attempt: attempt.attempt.toLowerCase(),
+    communityId: resolved.communityId,
+    ownerAddress: resolved.ownerAddress,
+    dollars: attempt.dollars,
+    coins: attempt.coins,
+    symbol: attempt.symbol,
+  });
   try {
-    storage.setItem(
-      resolved.key,
-      JSON.stringify({
-        attempt: attempt.attempt.toLowerCase(),
-        communityId: resolved.communityId,
-        ownerAddress: resolved.ownerAddress,
-        dollars: attempt.dollars,
-        coins: attempt.coins,
-        symbol: attempt.symbol,
-      }),
-    );
+    storage.setItem(resolved.key, serialized);
+    return storage.getItem(resolved.key) === serialized;
   } catch {
-    // Storage quota/privacy errors never block setup.
+    return false;
+  }
+}
+
+export function canPersistCoinAttempt(
+  scope: CoinAttemptScope | undefined,
+  storage: KeyValueStorage | undefined = defaultLocalStorage(),
+): boolean {
+  const resolved = normalizedScope(scope);
+  if (!resolved || !storage) return false;
+  const probeKey = `${resolved.key}:probe`;
+  try {
+    storage.setItem(probeKey, "1");
+    const ok = storage.getItem(probeKey) === "1";
+    storage.removeItem(probeKey);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+const inProcessLaunchLocks = new Set<string>();
+
+/** Acquires an exclusive cross-window browser lock (via Web Locks API when
+ * present, with an in-process fallback) for (communityId, ownerAddress) so
+ * two windows of this browser cannot both prepare and open a launch at once. */
+export async function withCoinLaunchLock<T>(
+  scope: CoinAttemptScope | undefined,
+  fn: () => Promise<T>,
+): Promise<{ acquired: true; value: T } | { acquired: false }> {
+  const resolved = normalizedScope(scope);
+  if (!resolved) return { acquired: false };
+  const lockName = `pirate.web2-coin-launch-lock:${resolved.communityId}:${resolved.ownerAddress}`;
+  const nav = globalThis as {
+    navigator?: {
+      locks?: {
+        request<R>(
+          name: string,
+          options: { ifAvailable: true },
+          callback: (lock: unknown | null) => Promise<R>,
+        ): Promise<R>;
+      };
+    };
+  };
+  if (typeof nav.navigator?.locks?.request === "function") {
+    return nav.navigator.locks.request(
+      lockName,
+      { ifAvailable: true },
+      async (lock) => {
+        if (!lock) return { acquired: false as const };
+        return { acquired: true as const, value: await fn() };
+      },
+    );
+  }
+  if (inProcessLaunchLocks.has(lockName)) {
+    return { acquired: false };
+  }
+  inProcessLaunchLocks.add(lockName);
+  try {
+    return { acquired: true, value: await fn() };
+  } finally {
+    inProcessLaunchLocks.delete(lockName);
   }
 }
 

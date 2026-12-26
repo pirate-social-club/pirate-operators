@@ -2,7 +2,8 @@
 // part 0 settles the real wallet flow. On an installed site today this stays
 // unavailable so nothing can be paid and no MOSS window opens. Tests supply a
 // double implementing CoinLaunchWallet.
-import type { Address, Hex } from "viem";
+import { decodeFunctionData, type Address, type Hex } from "viem";
+import { starterAbi } from "../../../packages/community-coin/abi.ts";
 import type { Call } from "../../../packages/community-coin/chain.ts";
 import type { Setup } from "../../../packages/community-coin/coin.ts";
 import type { CoinNetworkName } from "../../../packages/community-coin/network.ts";
@@ -17,6 +18,7 @@ import {
   COIN_LOST_ANSWER_TIMEOUT_MS,
   hasLaunchPriceChanged,
   isKnownCoinFee,
+  withCoinLaunchLock,
   type PendingCoinAttempt,
 } from "./setup/coin-step.ts";
 import type { CoinLocale } from "./setup/coin-locale.ts";
@@ -85,6 +87,14 @@ export type CoinLaunchOutcome =
   | { status: "not-approved" }
   | { status: "not-enough" }
   | { status: "terms-unknown"; code?: string }
+  | {
+      status: "draft-mismatch";
+      name: string;
+      symbol: string;
+      dollars: number;
+      coins: number;
+      fee: number | null;
+    }
   | { status: "price-changed"; coins: number; fee: number }
   | { status: "unconfirmed"; attempt?: Hex; code?: string }
   | { status: "left" }
@@ -100,12 +110,21 @@ export interface CoinLaunchCoordinatorPorts {
   shownFee: number | null;
   /** Any unresolved attempt already recorded for this (communityId, owner). */
   existingPendingAttempt?: PendingCoinAttempt | null;
+  /** Live reader invoked inside the cross-window lock to see attempts written
+   * by another window right before this window acquired the lock. */
+  readPendingAttempt?: () => PendingCoinAttempt | null;
+  /** Cross-window exclusive lock; defaults to Web Locks API per (community, owner). */
+  acquireLock?: <T>(
+    fn: () => Promise<T>,
+  ) => Promise<{ acquired: true; value: T } | { acquired: false }>;
   locale?: CoinLocale;
   /** True while this exact approval page is still mounted and active. */
   isStillOpen: () => boolean;
   prepareLaunch(wish: Setup): Promise<Web2CoinPrepareLaunchResult>;
   confirmLaunch(): Promise<Web2CoinConfirmLaunchResult>;
-  onAttemptPrepared?(attempt: PendingCoinAttempt): void;
+  /** Must return true only once the pending attempt is durably written; returning
+   * false aborts BEFORE the wallet opens so nothing can be paid untracked. */
+  onAttemptPrepared?(attempt: PendingCoinAttempt): boolean;
   onAttemptSettled?(): void;
   sleep?(ms: number): Promise<void>;
   nowMs?(): number;
@@ -144,11 +163,40 @@ function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function decodeStartWishFromCalls(
+  prepared: Web2CoinPrepareLaunchResult,
+): { name: string; symbol: string } | null {
+  const starter = prepared.starter.toLowerCase();
+  for (const call of prepared.calls) {
+    if (call.to.toLowerCase() !== starter) continue;
+    try {
+      const decoded = decodeFunctionData({
+        abi: starterAbi,
+        data: call.data,
+      }) as { functionName: string; args?: readonly unknown[] };
+      if (decoded.functionName !== "start") continue;
+      const arg = decoded.args?.[0] as
+        | { name?: unknown; symbol?: unknown }
+        | undefined;
+      if (typeof arg?.name === "string" && typeof arg?.symbol === "string") {
+        return { name: arg.name, symbol: arg.symbol };
+      }
+    } catch {
+      continue;
+    }
+  }
+  if (typeof prepared.name === "string" && typeof prepared.symbol === "string") {
+    return { name: prepared.name, symbol: prepared.symbol };
+  }
+  return null;
+}
+
 /** Polls confirmLaunch up to `timeoutMs` (default 30 s), retrying indexing lag
  * (`launch_time_missing`), transient outages (`coin_unavailable`,
- * `coin_stopping`, `no_connection`, `try_again`), and transport errors
- * (`Web2TransportError` / network failures without a code). Never classifies
- * an unresolved check as definitively failed or unpaid. */
+ * `coin_stopping`, `no_connection`, `try_again`), and transport errors.
+ * Distinguishes a clean chain answer `{ live: false }` (`not-found`) from an
+ * error/indexing uncertainty (`unconfirmed`) so "Check again" always leads out
+ * once the chain has cleanly answered. */
 export async function pollCoinLaunchConfirmation(input: {
   confirmLaunch(): Promise<Web2CoinConfirmLaunchResult>;
   isStillOpen: () => boolean;
@@ -159,6 +207,7 @@ export async function pollCoinLaunchConfirmation(input: {
 }): Promise<
   | { status: "live"; coin: LiveCoinSummary }
   | { status: "left" }
+  | { status: "not-found" }
   | { status: "unconfirmed"; code?: string }
 > {
   const sleep = input.sleep ?? defaultSleep;
@@ -167,6 +216,7 @@ export async function pollCoinLaunchConfirmation(input: {
   const timeoutMs = input.timeoutMs ?? COIN_CONFIRM_TIMEOUT_MS;
   const deadline = nowMs() + timeoutMs;
   let lastCode: string | undefined;
+  let lastCleanNotFound = false;
 
   while (true) {
     if (!input.isStillOpen()) return { status: "left" };
@@ -177,15 +227,18 @@ export async function pollCoinLaunchConfirmation(input: {
         return { status: "live", coin: confirmed.coin };
       }
       lastCode = undefined;
+      lastCleanNotFound = true;
     } catch (error) {
       if (!input.isStillOpen()) return { status: "left" };
       const code = errorCodeOf(error);
       lastCode = code;
+      lastCleanNotFound = false;
       if (code && HARD_DEGRADED_CODES.has(code)) {
         return { status: "unconfirmed", code };
       }
     }
     if (nowMs() >= deadline) {
+      if (lastCleanNotFound) return { status: "not-found" };
       return {
         status: "unconfirmed",
         ...(lastCode ? { code: lastCode } : {}),
@@ -196,75 +249,60 @@ export async function pollCoinLaunchConfirmation(input: {
 }
 
 /** Coordinates one owner press of Approve on CreateCoinApprovalPage:
- * 1. If an unresolved attempt is already retained for this (community, owner),
- *    checks the chain and refuses to prepare or approve a second launch.
- * 2. Checks the chain for any earlier saved attempt before asking again.
- * 3. Refuses without creating an unpayable attempt when the wallet handoff is
- *    not ready (installed site default) or when estimate/fee is unknown.
- * 4. Persists the launch attempt via prepareLaunch BEFORE opening the wallet.
- * 5. Stops if the page was left or if the simulated coins or fee changed,
- *    requiring another press for the updated terms.
- * 6. Once the wallet handoff starts, any unresolved outcome (lost answer,
- *    timeout, coin_unavailable, coin_stopping, transport error, or
- *    launch_time_missing) returns `unconfirmed` and keeps the pending attempt
- *    until the chain answers—never reporting failure or inviting a second
- *    approval. */
+ * 1. Acquires a cross-window browser lock for (community, owner) so two windows
+ *    cannot both begin launch preparation at once.
+ * 2. Refuses to prepare or open the wallet if an unresolved attempt is already
+ *    retained for this (community, owner).
+ * 3. Compares the prepared launch against the exact wish shown on the page
+ *    (name, symbol, picture, dollars, coins, and fee). Any difference stops
+ *    before opening the wallet.
+ * 4. Persists the pending attempt BEFORE opening the wallet; if writing fails,
+ *    refuses to open the wallet.
+ * 5. A clear wallet refusal ends the attempt at once; only genuine uncertainty
+ *    (lost answer, timeout, service outage, launch_time_missing) stays
+ *    `unconfirmed` until the chain answers. */
 export async function runCoinLaunchApproval(
   ports: CoinLaunchCoordinatorPorts,
 ): Promise<CoinLaunchOutcome> {
   if (!ports.isStillOpen()) return { status: "left" };
 
-  const poll = (timeoutMs?: number) =>
-    pollCoinLaunchConfirmation({
-      confirmLaunch: ports.confirmLaunch,
-      isStillOpen: ports.isStillOpen,
-      ...(ports.sleep ? { sleep: ports.sleep } : {}),
-      ...(ports.nowMs ? { nowMs: ports.nowMs } : {}),
-      ...(ports.confirmPollMs !== undefined
-        ? { pollMs: ports.confirmPollMs }
-        : {}),
-      ...(timeoutMs !== undefined
-        ? { timeoutMs }
-        : ports.confirmTimeoutMs !== undefined
-          ? { timeoutMs: ports.confirmTimeoutMs }
+  const acquire =
+    ports.acquireLock ??
+    (<T>(fn: () => Promise<T>) =>
+      withCoinLaunchLock(
+        { communityId: ports.communityId, ownerAddress: ports.ownerAddress },
+        fn,
+      ));
+
+  const locked = await acquire(async (): Promise<CoinLaunchOutcome> => {
+    if (!ports.isStillOpen()) return { status: "left" };
+
+    const poll = (timeoutMs?: number) =>
+      pollCoinLaunchConfirmation({
+        confirmLaunch: ports.confirmLaunch,
+        isStillOpen: ports.isStillOpen,
+        ...(ports.sleep ? { sleep: ports.sleep } : {}),
+        ...(ports.nowMs ? { nowMs: ports.nowMs } : {}),
+        ...(ports.confirmPollMs !== undefined
+          ? { pollMs: ports.confirmPollMs }
           : {}),
-    });
+        ...(timeoutMs !== undefined
+          ? { timeoutMs }
+          : ports.confirmTimeoutMs !== undefined
+            ? { timeoutMs: ports.confirmTimeoutMs }
+            : {}),
+      });
 
-  const lostTimeout = Math.min(
-    ports.confirmTimeoutMs ?? COIN_CONFIRM_TIMEOUT_MS,
-    ports.lostAnswerTimeoutMs ?? COIN_LOST_ANSWER_TIMEOUT_MS,
-  );
+    const lostTimeout = Math.min(
+      ports.confirmTimeoutMs ?? COIN_CONFIRM_TIMEOUT_MS,
+      ports.lostAnswerTimeoutMs ?? COIN_LOST_ANSWER_TIMEOUT_MS,
+    );
 
-  // 1. Existing unresolved attempt for this (community, owner) — never prepare
-  // or invite another approval until the chain answers.
-  if (ports.existingPendingAttempt) {
-    const polled = await poll(lostTimeout);
-    if (polled.status === "live") {
-      ports.onAttemptSettled?.();
-      return polled;
-    }
-    if (polled.status === "left") return { status: "left" };
-    return {
-      status: "unconfirmed",
-      attempt: ports.existingPendingAttempt.attempt,
-      ...(polled.code ? { code: polled.code } : {}),
-    };
-  }
-
-  // 2. Check if an earlier attempt in SQLite already launched on chain before
-  // asking again (zero RPC calls when no attempt exists on disk).
-  try {
-    const existing = await ports.confirmLaunch();
-    if (!ports.isStillOpen()) return { status: "left" };
-    if (existing.live && existing.coin) {
-      ports.onAttemptSettled?.();
-      return { status: "live", coin: existing.coin };
-    }
-  } catch (error) {
-    if (!ports.isStillOpen()) return { status: "left" };
-    const code = errorCodeOf(error);
-    if (code === "launch_time_missing") {
-      const polled = await poll();
+    // 1. Re-check retained unresolved attempt INSIDE the cross-window lock.
+    const pendingAttempt =
+      ports.readPendingAttempt?.() ?? ports.existingPendingAttempt ?? null;
+    if (pendingAttempt) {
+      const polled = await poll(lostTimeout);
       if (polled.status === "live") {
         ports.onAttemptSettled?.();
         return polled;
@@ -272,139 +310,22 @@ export async function runCoinLaunchApproval(
       if (polled.status === "left") return { status: "left" };
       return {
         status: "unconfirmed",
-        ...(polled.code ? { code: polled.code } : {}),
+        attempt: pendingAttempt.attempt,
+        ...(polled.status === "unconfirmed" && polled.code
+          ? { code: polled.code }
+          : {}),
       };
     }
-    if (!ports.wallet.ready) {
-      return { status: "not-ready" };
-    }
-    return { status: "unavailable", ...(code ? { code } : {}) };
-  }
 
-  if (!ports.wallet.ready) {
-    return { status: "not-ready" };
-  }
-
-  if (
-    ports.shownCoins === null ||
-    !Number.isFinite(ports.shownCoins) ||
-    ports.shownCoins <= 0 ||
-    !isKnownCoinFee(ports.shownFee)
-  ) {
-    return { status: "terms-unknown" };
-  }
-
-  let prepared: Web2CoinPrepareLaunchResult;
-  try {
-    prepared = await ports.prepareLaunch(ports.wish);
-  } catch (error) {
-    if (!ports.isStillOpen()) return { status: "left" };
-    const code = errorCodeOf(error);
-    if (code === "coin_already_live" || code === "launch_time_missing") {
-      const polled = await poll();
-      if (polled.status === "live") {
-        ports.onAttemptSettled?.();
-        return polled;
-      }
-      if (polled.status === "left") return { status: "left" };
-      return {
-        status: "unconfirmed",
-        ...(polled.code ? { code: polled.code } : {}),
-      };
-    }
-    if (code === "not_enough") return { status: "not-enough" };
-    if (
-      code === "coin_unavailable" ||
-      code === "coin_stopping" ||
-      (code !== undefined && HARD_DEGRADED_CODES.has(code))
-    ) {
-      return { status: "unavailable", code };
-    }
-    return { status: "failed", ...(code ? { code } : {}) };
-  }
-
-  if (!ports.isStillOpen()) return { status: "left" };
-
-  if (
-    !Number.isFinite(prepared.coins) ||
-    prepared.coins <= 0 ||
-    !isKnownCoinFee(prepared.fee)
-  ) {
-    return { status: "terms-unknown" };
-  }
-
-  if (
-    hasLaunchPriceChanged({
-      shownCoins: ports.shownCoins,
-      preparedCoins: prepared.coins,
-      shownFee: ports.shownFee,
-      preparedFee: prepared.fee,
-      ...(ports.locale ? { locale: ports.locale } : {}),
-    })
-  ) {
-    return {
-      status: "price-changed",
-      coins: prepared.coins,
-      fee: prepared.fee,
-    };
-  }
-
-  ports.onAttemptPrepared?.({
-    attempt: prepared.attempt,
-    communityId: ports.communityId,
-    ownerAddress: ports.ownerAddress,
-    dollars: prepared.dollars,
-    coins: prepared.coins,
-    symbol: ports.wish.symbol.trim().toUpperCase(),
-  });
-
-  let approval: CoinLaunchApprovalResult;
-  try {
-    approval = await ports.wallet.approveLaunch({
-      network: prepared.network,
-      chainId: prepared.chainId,
-      ownerAddress: ports.ownerAddress,
-      starter: prepared.starter,
-      attempt: prepared.attempt,
-      dollars: prepared.dollars,
-      coins: prepared.coins,
-      fee: prepared.fee,
-      calls: prepared.calls,
-      isStillOpen: ports.isStillOpen,
-    });
-  } catch (error) {
-    const code = errorCodeOf(error);
-    approval = { status: "failed", ...(code ? { code } : {}) };
-  }
-
-  if (!ports.isStillOpen()) return { status: "left" };
-
-  if (approval.status === "not-ready") {
-    ports.onAttemptSettled?.();
-    return { status: "not-ready" };
-  }
-
-  if (approval.status === "price-changed") {
-    ports.onAttemptSettled?.();
-    return {
-      status: "price-changed",
-      coins: prepared.coins,
-      fee: prepared.fee,
-    };
-  }
-
-  if (approval.status === "cancelled") {
-    // Check chain before concluding nothing went through; any uncertain answer
-    // or launch_time_missing keeps the pending attempt and enters unconfirmed.
+    // 2. Check if an earlier attempt in SQLite already launched on chain before
+    // asking again (zero RPC calls when no attempt exists on disk).
     try {
-      const afterCancel = await ports.confirmLaunch();
+      const existing = await ports.confirmLaunch();
       if (!ports.isStillOpen()) return { status: "left" };
-      if (afterCancel.live && afterCancel.coin) {
+      if (existing.live && existing.coin) {
         ports.onAttemptSettled?.();
-        return { status: "live", coin: afterCancel.coin };
+        return { status: "live", coin: existing.coin };
       }
-      ports.onAttemptSettled?.();
-      return { status: "not-approved" };
     } catch (error) {
       if (!ports.isStillOpen()) return { status: "left" };
       const code = errorCodeOf(error);
@@ -417,23 +338,234 @@ export async function runCoinLaunchApproval(
         if (polled.status === "left") return { status: "left" };
         return {
           status: "unconfirmed",
-          attempt: prepared.attempt,
-          ...(polled.code ? { code: polled.code } : {}),
+          ...(polled.status === "unconfirmed" && polled.code
+            ? { code: polled.code }
+            : {}),
         };
       }
+      if (!ports.wallet.ready) {
+        return { status: "not-ready" };
+      }
+      return { status: "unavailable", ...(code ? { code } : {}) };
+    }
+
+    if (!ports.wallet.ready) {
+      return { status: "not-ready" };
+    }
+
+    if (
+      ports.shownCoins === null ||
+      !Number.isFinite(ports.shownCoins) ||
+      ports.shownCoins <= 0 ||
+      !isKnownCoinFee(ports.shownFee)
+    ) {
+      return { status: "terms-unknown" };
+    }
+
+    let prepared: Web2CoinPrepareLaunchResult;
+    try {
+      prepared = await ports.prepareLaunch(ports.wish);
+    } catch (error) {
+      if (!ports.isStillOpen()) return { status: "left" };
+      const code = errorCodeOf(error);
+      if (code === "coin_already_live" || code === "launch_time_missing") {
+        const polled = await poll();
+        if (polled.status === "live") {
+          ports.onAttemptSettled?.();
+          return polled;
+        }
+        if (polled.status === "left") return { status: "left" };
+        return {
+          status: "unconfirmed",
+          ...(polled.status === "unconfirmed" && polled.code
+            ? { code: polled.code }
+            : {}),
+        };
+      }
+      if (code === "not_enough") return { status: "not-enough" };
+      if (code === "coin_draft_mismatch") {
+        return { status: "terms-unknown", code };
+      }
+      if (
+        code === "coin_unavailable" ||
+        code === "coin_stopping" ||
+        (code !== undefined && HARD_DEGRADED_CODES.has(code))
+      ) {
+        return { status: "unavailable", code };
+      }
+      return { status: "failed", ...(code ? { code } : {}) };
+    }
+
+    if (!ports.isStillOpen()) return { status: "left" };
+
+    if (
+      !Number.isFinite(prepared.coins) ||
+      prepared.coins <= 0 ||
+      !isKnownCoinFee(prepared.fee)
+    ) {
+      return { status: "terms-unknown" };
+    }
+
+    // 3. Compare EVERY field of the prepared launch against the shown wish
+    // (name, symbol, picture, dollars, coins, and fee — exact match required).
+    const decodedWish = decodeStartWishFromCalls(prepared);
+    if (!decodedWish) {
+      return { status: "terms-unknown", code: "coin_draft_mismatch" };
+    }
+    const wantName = ports.wish.name.trim();
+    const wantSymbol = ports.wish.symbol.trim().toUpperCase();
+    const pictureDiffers =
+      typeof prepared.picture === "string" &&
+      prepared.picture !== ports.wish.picture;
+    if (
+      decodedWish.name !== wantName ||
+      decodedWish.symbol !== wantSymbol ||
+      pictureDiffers ||
+      Math.abs(prepared.dollars - ports.wish.dollars) > 1e-6
+    ) {
+      return {
+        status: "draft-mismatch",
+        name: decodedWish.name,
+        symbol: decodedWish.symbol,
+        dollars: prepared.dollars,
+        coins: prepared.coins,
+        fee: prepared.fee,
+      };
+    }
+
+    if (
+      hasLaunchPriceChanged({
+        shownCoins: ports.shownCoins,
+        preparedCoins: prepared.coins,
+        shownFee: ports.shownFee,
+        preparedFee: prepared.fee,
+        shownName: wantName,
+        preparedName: decodedWish.name,
+        shownSymbol: wantSymbol,
+        preparedSymbol: decodedWish.symbol,
+        ...(typeof prepared.picture === "string"
+          ? {
+              shownPicture: ports.wish.picture,
+              preparedPicture: prepared.picture,
+            }
+          : {}),
+        shownDollars: ports.wish.dollars,
+        preparedDollars: prepared.dollars,
+        ...(ports.locale ? { locale: ports.locale } : {}),
+      })
+    ) {
+      return {
+        status: "price-changed",
+        coins: prepared.coins,
+        fee: prepared.fee,
+      };
+    }
+
+    // 4. Write the pending attempt BEFORE opening the wallet; if writing fails,
+    // abort before any wallet handoff so no payment can occur untracked.
+    const pendingRecord: PendingCoinAttempt = {
+      attempt: prepared.attempt,
+      communityId: ports.communityId,
+      ownerAddress: ports.ownerAddress,
+      dollars: prepared.dollars,
+      coins: prepared.coins,
+      symbol: wantSymbol,
+    };
+    if (ports.onAttemptPrepared && !ports.onAttemptPrepared(pendingRecord)) {
+      return { status: "unavailable", code: "storage_unavailable" };
+    }
+
+    let approval: CoinLaunchApprovalResult;
+    try {
+      approval = await ports.wallet.approveLaunch({
+        network: prepared.network,
+        chainId: prepared.chainId,
+        ownerAddress: ports.ownerAddress,
+        starter: prepared.starter,
+        attempt: prepared.attempt,
+        dollars: prepared.dollars,
+        coins: prepared.coins,
+        fee: prepared.fee,
+        calls: prepared.calls,
+        isStillOpen: ports.isStillOpen,
+      });
+    } catch (error) {
+      const code = errorCodeOf(error);
+      approval = { status: "failed", ...(code ? { code } : {}) };
+    }
+
+    if (!ports.isStillOpen()) return { status: "left" };
+
+    if (approval.status === "not-ready") {
+      ports.onAttemptSettled?.();
+      return { status: "not-ready" };
+    }
+
+    if (approval.status === "price-changed") {
+      ports.onAttemptSettled?.();
+      return {
+        status: "price-changed",
+        coins: prepared.coins,
+        fee: prepared.fee,
+      };
+    }
+
+    if (approval.status === "cancelled") {
+      // A clear refusal in the wallet ends the attempt at once; only a live
+      // coin or `launch_time_missing` (meaning CoinStarter.started is already
+      // on chain) overrides it. A transient RPC outage after a clear refusal
+      // never locks the owner in "being checked".
+      try {
+        const afterCancel = await ports.confirmLaunch();
+        if (!ports.isStillOpen()) return { status: "left" };
+        if (afterCancel.live && afterCancel.coin) {
+          ports.onAttemptSettled?.();
+          return { status: "live", coin: afterCancel.coin };
+        }
+      } catch (error) {
+        if (!ports.isStillOpen()) return { status: "left" };
+        if (errorCodeOf(error) === "launch_time_missing") {
+          const polled = await poll();
+          if (polled.status === "live") {
+            ports.onAttemptSettled?.();
+            return polled;
+          }
+          if (polled.status === "left") return { status: "left" };
+          return {
+            status: "unconfirmed",
+            attempt: prepared.attempt,
+            ...(polled.status === "unconfirmed" && polled.code
+              ? { code: polled.code }
+              : {}),
+          };
+        }
+      }
+      ports.onAttemptSettled?.();
+      return { status: "not-approved" };
+    }
+
+    if (approval.status === "failed") {
+      // Lost answer / uncertain handoff: poll briefly for fast inclusion, then
+      // retain the pending attempt and stay in unconfirmed (never failed).
+      const polled = await poll(lostTimeout);
+      if (polled.status === "live") {
+        ports.onAttemptSettled?.();
+        return polled;
+      }
+      if (polled.status === "left") return { status: "left" };
       return {
         status: "unconfirmed",
         attempt: prepared.attempt,
-        ...(code ? { code } : {}),
+        ...(polled.status === "unconfirmed" && polled.code
+          ? { code: polled.code }
+          : approval.code
+            ? { code: approval.code }
+            : {}),
       };
     }
-  }
 
-  if (approval.status === "failed") {
-    // Lost answer or uncertain handoff: poll briefly so a tx included right
-    // after a dropped popup resolves directly; if still unknown, keep the
-    // pending attempt and enter the read-only unconfirmed state (never failed).
-    const polled = await poll(lostTimeout);
+    // Approved: poll confirmLaunch up to 30 s for Started event indexing.
+    const polled = await poll();
     if (polled.status === "live") {
       ports.onAttemptSettled?.();
       return polled;
@@ -442,24 +574,14 @@ export async function runCoinLaunchApproval(
     return {
       status: "unconfirmed",
       attempt: prepared.attempt,
-      ...(polled.code
+      ...(polled.status === "unconfirmed" && polled.code
         ? { code: polled.code }
-        : approval.code
-          ? { code: approval.code }
-          : {}),
+        : {}),
     };
-  }
+  });
 
-  // Approved: poll confirmLaunch up to 30 s for Started event indexing.
-  const polled = await poll();
-  if (polled.status === "live") {
-    ports.onAttemptSettled?.();
-    return polled;
+  if (!locked.acquired) {
+    return { status: "unconfirmed", code: "launch_in_progress" };
   }
-  if (polled.status === "left") return { status: "left" };
-  return {
-    status: "unconfirmed",
-    attempt: prepared.attempt,
-    ...(polled.code ? { code: polled.code } : {}),
-  };
+  return locked.value;
 }

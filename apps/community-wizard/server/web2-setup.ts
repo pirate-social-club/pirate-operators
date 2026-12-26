@@ -356,6 +356,8 @@ export interface Web2SetupInputs {
   coin?: Web2CoinOwnerPort;
   /** Bound in ms for non-blocking coin state reads (defaults to 3 000 ms). */
   coinReadTimeoutMs?: number;
+  /** Bound in ms for any action toward the coin service (defaults to 30 000 ms). */
+  coinActionTimeoutMs?: number;
   /** Songs of this community that wait for funds, from the site's own tables. */
   waitingSongs?(communityId: Hex): Promise<WaitingSongs>;
   /** Room for new posts on this server's disk. */
@@ -682,6 +684,9 @@ export async function createWeb2Setup(
     ...(input.coinReadTimeoutMs !== undefined
       ? { readTimeoutMs: input.coinReadTimeoutMs }
       : {}),
+    ...(input.coinActionTimeoutMs !== undefined
+      ? { actionTimeoutMs: input.coinActionTimeoutMs }
+      : {}),
   });
   const coinWizardState = coinSetup.configured
     ? await createWeb2CoinWizardState(directoryInput)
@@ -692,7 +697,7 @@ export async function createWeb2Setup(
     if (!view) return null;
     if (
       view.available &&
-      view.status === "not-set-up" &&
+      view.status !== "live" &&
       coinWizardState?.isStepSkipped()
     ) {
       return { ...view, stepSkipped: true };
@@ -734,14 +739,11 @@ export async function createWeb2Setup(
     return read;
   }
   // Stand beside setup, never before it: kick off the bounded 3 s read in the
-  // background so startup never blocks even if the coin service hangs.
+  // background so startup and every state read answer at once with cached state.
   if (coinSetup.configured) void startCoinRead();
   async function refreshCoin() {
     if (!coinSetup.configured) return;
-    const read = startCoinRead();
-    // Before the community is live, coin state never delays ordinary setup reads.
-    if (!isCommunityLiveForCoin()) return;
-    await read;
+    void startCoinRead();
   }
   function handshakeView(name: Web2HandshakeRecords | null): Web2HandshakeView | null {
     if (!name) return null;
@@ -2307,6 +2309,12 @@ export async function createWeb2Setup(
     insist(coinSetup.configured, "coin_unavailable", 503);
     insist(isCommunityLiveForCoin(), "coin_community_required", 409);
     const signed = signedCoinIdentity();
+    if (action === "coin-skip") {
+      // Persist dismissal immediately in the Wizard's own state file BEFORE
+      // contacting the coin service so Skip holds across reload for every draft
+      // state even when the service is stalled.
+      await coinWizardState?.setStepSkipped(true);
+    }
     const outcome = await coinSetup.act(action, value, signed);
     if (outcome.action === "coin-keep") {
       insist(outcome.keep.owner.toLowerCase() === signed.owner, "wrong_wallet", 409);
@@ -2326,10 +2334,7 @@ export async function createWeb2Setup(
         "wrong_wallet",
         409,
       );
-    } else if (outcome.action === "coin-skip") {
-      // Plain Skip leaves zero files under community-coin/; remember it in the
-      // Wizard's own state file until the owner starts a draft or launch.
-      await coinWizardState?.setStepSkipped(outcome.skip.status === "not-set-up");
+      await coinWizardState?.setStepSkipped(false);
     }
     coinCache = coinViewWithWizardState(await coinSetup.readSafe());
     const view: Web2ActionView = Object.assign(snapshot(), { outcome });
@@ -2381,7 +2386,8 @@ export async function createWeb2Setup(
       settlement.stop();
       activationWatch.stop();
       await active;
-      await Promise.allSettled([...openCoinTasks]);
+      // Coin service actions are bounded to 30 s and tracked in openCoinTasks,
+      // and never hold up stopping the wizard.
     },
   };
 }

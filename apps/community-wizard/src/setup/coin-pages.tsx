@@ -152,7 +152,7 @@ export function YourCoinPage(props: YourCoinPageProps) {
       >
         <SetupHeading
           line={coinMessage(loc(), "yourCoinLine")}
-          onBack={props.busy ? undefined : props.onBack}
+          onBack={props.onBack}
           title={coinMessage(loc(), "yourCoinTitle")}
         />
         <div class="flex flex-col items-start gap-2">
@@ -240,7 +240,6 @@ export function YourCoinPage(props: YourCoinPageProps) {
           <Show when={props.onSkip}>
             {(skip) => (
               <Button
-                disabled={props.busy}
                 onClick={skip()}
                 size="lg"
                 type="button"
@@ -311,7 +310,7 @@ export function DailyRewardsPage(props: DailyRewardsPageProps) {
       >
         <SetupHeading
           line={coinMessage(loc(), "dailyRewardsLine")}
-          onBack={props.busy ? undefined : props.onBack}
+          onBack={props.onBack}
           title={coinMessage(loc(), "dailyRewardsTitle")}
         />
         <div class="flex flex-col divide-y divide-border-soft rounded-2xl border border-border">
@@ -451,7 +450,6 @@ export function DailyRewardsPage(props: DailyRewardsPageProps) {
           <Show when={props.onSkip}>
             {(skip) => (
               <Button
-                disabled={props.busy}
                 onClick={skip()}
                 size="lg"
                 type="button"
@@ -726,7 +724,7 @@ export function CreateCoinApprovalPage(props: CreateCoinApprovalPageProps) {
           count={count()}
           error={headingError()}
           line={coinMessage(loc(), "createCoinLine")}
-          onBack={props.approving ? undefined : props.onBack}
+          onBack={props.onBack}
           title={coinMessage(loc(), "createCoinTitle")}
         />
         <ApprovalSummary compact rows={rows()} />
@@ -935,7 +933,6 @@ export function CoinUnconfirmedPage(props: CoinUnconfirmedPageProps) {
           <Show when={props.onLeave}>
             {(leave) => (
               <Button
-                disabled={props.checking}
                 onClick={leave()}
                 size="lg"
                 type="button"

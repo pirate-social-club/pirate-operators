@@ -11,6 +11,7 @@ const coinEn = {
   settingsRowCoin: "Coin",
   statusNotSetUp: "Not set up",
   statusNotFinished: "Not finished",
+  statusChecking: "Checking",
   statusLive: "Live",
   statusNeedsAttention: "Needs attention",
   yourCoinTitle: "Your coin",
@@ -118,6 +119,7 @@ const coinAr: Record<CoinMessageKey, string> = {
   settingsRowCoin: "العملة",
   statusNotSetUp: "غير مُعدّة",
   statusNotFinished: "غير مكتملة",
+  statusChecking: "جارٍ التحقّق",
   statusLive: "نشطة",
   statusNeedsAttention: "تحتاج انتباهاً",
   yourCoinTitle: "عملتك",
@@ -253,14 +255,15 @@ export function formatCoinFee(
   return coinMessage(locale, "feeAbout", { amount: formatCoinUsd(fee) });
 }
 
-/** Formats large coin quantities as "50 million" / "1.5 million" or exact commas below 1M. */
+/** Formats large coin quantities as "50 million" / "49.8 million" or exact commas below 1M. */
 export function formatCoinMillions(
   coins: number,
   locale: CoinLocale = "en",
 ): string {
   const safe = Number.isFinite(coins) && coins > 0 ? Math.floor(coins) : 0;
   if (safe >= 1_000_000) {
-    const raw = (safe / 1_000_000).toFixed(safe < 10_000_000 ? 1 : 0);
+    const decimals = safe % 1_000_000 === 0 ? 0 : 1;
+    const raw = (safe / 1_000_000).toFixed(decimals);
     const count = raw.endsWith(".0") ? raw.slice(0, -2) : raw;
     return coinMessage(locale, "million", { count });
   }

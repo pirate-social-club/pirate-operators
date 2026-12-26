@@ -51,6 +51,7 @@ import {
   COIN_ESTIMATE_DEBOUNCE_MS,
   COIN_FUNDS_POLL_MS,
   COIN_LOST_ANSWER_TIMEOUT_MS,
+  canPersistCoinAttempt,
   clearPendingCoinAttempt,
   coinApprovalCount,
   coinFormFromView,
@@ -503,6 +504,14 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
         showLiveResult(polled.coin);
         return;
       }
+      if (polled.status === "not-found") {
+        // The chain answered cleanly that no coin launched; end the pending
+        // lock and return to the funding/approval check so the owner is never
+        // trapped once the chain has answered.
+        clearPendingCoinAttempt(attemptScope());
+        await reconcileAndCheckFunding();
+        return;
+      }
       if (polled.status === "unconfirmed") {
         setUnconfirmedCode(polled.code);
       }
@@ -824,10 +833,13 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
   }
 
   /** Leaves setup immediately and saves behind; explicit empty fields stay
-   * empty instead of falling back to an earlier draft. */
+   * empty instead of falling back to an earlier draft. Works even while
+   * Continue or checking is in flight. */
   function handleSkip(kind: "your-coin" | "daily-rewards" | "keep-draft") {
     if (skipping) return;
     skipping = true;
+    screenGen++;
+    setBusy(false);
     const shouldSaveInput =
       kind === "daily-rewards" ||
       (kind === "your-coin" &&
@@ -866,6 +878,7 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
     const parsedDollars = parseCoinDollars(dollars())!;
     const parsedPerDay = parseCoinPerDay(perDay())!;
     const previousLocalSrc = pictureSrc();
+    const myGen = screenGen;
     setBusy(true);
     try {
       const snap = await props.sendCoinAction("coin-keep", {
@@ -878,7 +891,7 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
           streak: streakBonus(),
         },
       });
-      if (!alive) return;
+      if (!alive || screenGen !== myGen) return;
       if (snap?.view.outcome?.action !== "coin-keep") {
         setCheckingError(coinMessage(locale(), "errorUnavailable"));
         setScreen("checking");
@@ -924,7 +937,7 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
         });
       }
     } catch (error) {
-      if (!alive) return;
+      if (!alive || screenGen !== myGen) return;
       const code = errorCodeOf(error);
       if (code === "name_invalid") {
         setNameError("empty");
@@ -1003,6 +1016,7 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
         shownCoins: approvalCoins(),
         shownFee: approvalFee(),
         existingPendingAttempt: currentPendingAttempt(),
+        readPendingAttempt: currentPendingAttempt,
         locale: locale(),
         isStillOpen: () => alive && screen() === "approve" && screenGen === myGen,
         prepareLaunch: async (wish) => {
@@ -1052,6 +1066,16 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
           setApprovalTermsFailed(!isKnownCoinFee(outcome.fee));
           setApprovalError("price-changed");
           break;
+        case "draft-mismatch":
+          // Prepared launch differed from the wish shown on screen: display the
+          // changed terms with NO Approve until reviewed/retried.
+          approvalTermsGen++;
+          setApprovalEstimateLoading(false);
+          setApprovalDollars(outcome.dollars);
+          setApprovalCoins(outcome.coins);
+          setApprovalFee(isKnownCoinFee(outcome.fee) ? outcome.fee : null);
+          setApprovalTermsFailed(true);
+          break;
         case "terms-unknown":
           approvalTermsGen++;
           setApprovalEstimateLoading(false);
@@ -1062,7 +1086,11 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
           await reconcileAndCheckFunding();
           break;
         case "unavailable":
-          setApprovalError("unavailable");
+          if (outcome.code === "storage_unavailable") {
+            setApprovalTermsFailed(true);
+          } else {
+            setApprovalError("unavailable");
+          }
           break;
         case "failed":
           setApprovalError("failed");
@@ -1121,9 +1149,12 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
       : undefined;
 
   const liveCoin = () => refreshData()?.coin ?? currentCoinView()?.coin ?? null;
+  const approvalStorageWritable = () =>
+    !props.wallet.ready || canPersistCoinAttempt(attemptScope());
   const approvalTermsUnknown = () =>
     !approvalEstimateLoading() &&
     (approvalTermsFailed() ||
+      !approvalStorageWritable() ||
       approvalCoins() === null ||
       !isKnownCoinFee(approvalFee()));
 
@@ -1181,7 +1212,10 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
             estimateError={estimateError()}
             estimateLoading={estimateLoading()}
             locale={locale()}
-            onBack={() => setScreen("your-coin")}
+            onBack={() => {
+              setBusy(false);
+              setScreen("your-coin");
+            }}
             onContinue={() => void continueFromDailyRewards()}
             onDollarsInput={(value) => {
               setDollars(value);

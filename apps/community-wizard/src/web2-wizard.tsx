@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, Match, onSettled, Show, Switch } from "solid-js";
+import { createEffect, createMemo, createSignal, Match, onCleanup, onSettled, Show, Switch } from "solid-js";
 import type { Address, Hex, TypedDataDefinition } from "viem";
 import { hashJson } from "../../../packages/community/common.ts";
 import { checkUntilAnswered, type Checking } from "../../../packages/page/check-until-answered.ts";
@@ -49,6 +49,7 @@ import { UNREADY_COIN_LAUNCH_WALLET, type CoinLaunchWallet } from "./web2-coin-w
 import { coinMessage } from "./setup/coin-locale.ts";
 import {
   clearLocalCoinSkipped,
+  clearPendingCoinAttempt,
   loadLocalCoinSkipped,
   loadPendingCoinAttempt,
   opensCoinFirst,
@@ -282,9 +283,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot; coinWallet?: CoinLaun
   const [telegramSkipped, setTelegramSkipped] = createSignal(false);
   const [coinSkipped, setCoinSkipped] = createSignal(false);
   const [coinOptimisticNotFinished, setCoinOptimisticNotFinished] = createSignal(false);
+  const [coinPendingTick, setCoinPendingTick] = createSignal(0);
   const [coinScreen, setCoinScreen] = createSignal<"auto" | "closed" | "open">("auto");
   const [coinEntry, setCoinEntry] = createSignal<"setup" | "settings">("setup");
   const [coinSettingsChecked, setCoinSettingsChecked] = createSignal(false);
+  if (typeof window !== "undefined") {
+    const onCoinStorage = () => setCoinPendingTick((n) => n + 1);
+    window.addEventListener("storage", onCoinStorage);
+    onCleanup(() => window.removeEventListener("storage", onCoinStorage));
+  }
   const [connectError, setConnectError] = createSignal<"not-finished" | "popup-blocked" | "signing-unavailable">();
   /** The connected account, when this server is set up for another one. */
   const [refusedWallet, setRefusedWallet] = createSignal<string>();
@@ -1374,17 +1381,18 @@ export function Web2Wizard(props: { opening: Web2Snapshot; coinWallet?: CoinLaun
   const coinCommunityId = () => view()?.selection?.communityId;
   const coinOwnerAddress = () =>
     view()?.selection?.controller ?? coin()?.ownerAddress ?? undefined;
-  const coinHasPendingAttempt = () =>
-    Boolean(
-      loadPendingCoinAttempt({
-        communityId: coinCommunityId(),
-        ownerAddress: coinOwnerAddress(),
-      }),
-    );
+  const coinAttemptScope = () => ({
+    communityId: coinCommunityId(),
+    ownerAddress: coinOwnerAddress(),
+  });
+  const coinHasPendingAttempt = () => {
+    coinPendingTick();
+    return Boolean(loadPendingCoinAttempt(coinAttemptScope()));
+  };
   const skippedCoin = () =>
     coinSkipped() ||
     Boolean(coin()?.stepSkipped) ||
-    (coin()?.status === "not-set-up" && loadLocalCoinSkipped(coinCommunityId()));
+    (coin()?.status !== "live" && loadLocalCoinSkipped(coinCommunityId()));
   const coinOpen = () => {
     const c = coin();
     if (!c) return false;
@@ -1418,6 +1426,14 @@ export function Web2Wizard(props: { opening: Web2Snapshot; coinWallet?: CoinLaun
         setCoinScreen("open");
       }
       setSnapshot(snap);
+      if (
+        snap.view.coin?.status === "live" ||
+        (snap.view.outcome?.action === "coin-confirm-launch" &&
+          snap.view.outcome.confirmed.live)
+      ) {
+        clearPendingCoinAttempt(coinAttemptScope());
+        setCoinPendingTick((n) => n + 1);
+      }
       return snap;
     } catch (e) {
       if (isWeb2SessionEnded(e)) {
@@ -1427,8 +1443,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot; coinWallet?: CoinLaun
       throw e;
     }
   }
-  // When opening Settings on an unfinished coin with a saved draft, reconcile
-  // once quietly so a launch that confirmed on chain flips the row to Live.
+  // When opening Settings on an unfinished coin with a saved draft or retained
+  // pending attempt, reconcile once quietly so a confirmed launch flips to Live.
   createEffect(
     () =>
       Boolean(
@@ -1438,8 +1454,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot; coinWallet?: CoinLaun
           settingsShown() &&
           !coinOpen() &&
           coin()?.available &&
-          coin()?.status === "not-finished" &&
-          coin()?.draft !== null &&
+          coin()?.status !== "live" &&
+          (coin()?.draft !== null || coinHasPendingAttempt()) &&
           !coinSettingsChecked() &&
           !failure(),
       ),
@@ -2916,7 +2932,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot; coinWallet?: CoinLaun
                                   setCoinEntry("settings");
                                   setCoinScreen("open");
                                 }}
-                                value={coinValue(effectiveCoin(), loc())}
+                                value={coinValue(
+                                  effectiveCoin(),
+                                  loc(),
+                                  coinHasPendingAttempt(),
+                                )}
                               />
                             </SettingsGroup>
                           );
@@ -3085,26 +3105,30 @@ export function Web2Wizard(props: { opening: Web2Snapshot; coinWallet?: CoinLaun
                   <Web2CoinFlow
                     entry={coinScreen() === "open" ? coinEntry() : "setup"}
                     onBackToSettings={() => {
+                      setCoinPendingTick((n) => n + 1);
                       setCoinScreen("closed");
                       setSettingsOpen(true);
                     }}
                     onDone={() => {
+                      setCoinPendingTick((n) => n + 1);
                       setCoinScreen("closed");
                       if (coinEntry() === "settings") setSettingsOpen(true);
                     }}
                     onLeaveUnconfirmed={() => {
+                      setCoinSkipped(true);
+                      retainLocalCoinSkipped(coinCommunityId());
+                      setCoinPendingTick((n) => n + 1);
                       setCoinScreen("closed");
                       if (coinEntry() === "settings") setSettingsOpen(true);
                     }}
                     onSkipped={({ hasInput, payload }) => {
-                      // Leave setup immediately and persist coin-skip behind so a
-                      // slow or silent coin service never stalls departure.
+                      // Leave setup immediately, persist dismissal for EVERY
+                      // draft status independently of the coin service, and
+                      // save coin-skip behind so a stalled service never blocks.
                       setCoinSkipped(true);
+                      retainLocalCoinSkipped(coinCommunityId());
                       if (hasInput) {
-                        clearLocalCoinSkipped(coinCommunityId());
                         setCoinOptimisticNotFinished(true);
-                      } else {
-                        retainLocalCoinSkipped(coinCommunityId());
                       }
                       setCoinScreen("closed");
                       if (coinEntry() === "settings") setSettingsOpen(true);

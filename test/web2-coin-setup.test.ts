@@ -200,12 +200,14 @@ test("a degraded or silent coin service never blocks startup, pre-live setup, or
   assert.equal((refused as { status?: number }).status, 503);
   assert.equal((refused as { code?: string }).code, "coin_key_missing");
 
-  // 2. Completely silent (hanging) port.read() never blocks startup or pre-live
-  // state reads, and live state reads return degraded within the read timeout.
+  // 2. Completely silent (hanging) port.read() never blocks startup, pre-live
+  // state reads, or live state reads (served immediately from cache with
+  // background refresh), and hung actions time out without holding up shutdown.
   const baseDegraded = degradedCoinOwnerPort("coin_unavailable", "test", TEST_CHAIN_ID);
   const silentPort = {
     ...baseDegraded,
     read: () => new Promise<Web2CoinView>(() => {}),
+    estimate: () => new Promise<{ coins: number; days: number }>(() => {}),
   };
   const startMs = Date.now();
   const fSilent = await hostedWizardFixture({
@@ -214,6 +216,7 @@ test("a degraded or silent coin service never blocks startup, pre-live setup, or
     telegram: false,
     coin: silentPort,
     coinReadTimeoutMs: 120,
+    coinActionTimeoutMs: 120,
   });
   t.after(() => fSilent.close());
   assert.ok(Date.now() - startMs < 5_000, "startup must not wait on silent coin read");
@@ -221,15 +224,32 @@ test("a degraded or silent coin service never blocks startup, pre-live setup, or
   const cSilent = makeClient(fSilent);
   const preStart = Date.now();
   const preState = await cSilent.state();
-  assert.ok(Date.now() - preStart < 1_000, "pre-live state must not wait on silent coin read");
+  assert.ok(Date.now() - preStart < 500, "pre-live state must answer immediately from cache");
   assert.equal(preState.view.phase, "empty");
 
   await goLive(fSilent);
   const liveStart = Date.now();
   const liveState = await cSilent.state();
-  assert.ok(Date.now() - liveStart < 1_500, "live state must bound silent coin read");
+  assert.ok(Date.now() - liveStart < 500, "live state must answer immediately from cache");
   assert.equal(liveState.view.coin?.available, false);
   assert.equal(liveState.view.coin?.error, "coin_unavailable");
+
+  const actionStart = Date.now();
+  const hungErr = await cSilent
+    .send("coin-estimate", { dollars: 50, perDay: 1000, streak: true }, liveState)
+    .then(() => assert.fail("expected timeout 503"), (e) => e);
+  assert.ok(Date.now() - actionStart < 1_500, "hung coin action must end at action timeout");
+  assert.equal((hungErr as { status?: number }).status, 503);
+  assert.equal((hungErr as { code?: string }).code, "coin_unavailable");
+
+  // Trigger another hung action and close immediately: shutdown must not hang.
+  const pendingHung = cSilent
+    .send("coin-estimate", { dollars: 50, perDay: 1000, streak: true }, liveState)
+    .catch(() => {});
+  const closeStart = Date.now();
+  await fSilent.close();
+  assert.ok(Date.now() - closeStart < 1_500, "wizard stopping must not wait on hung coin action");
+  await pendingHung;
 });
 
 test("owner or community mismatch between coin service and signed installation is refused in web2-setup.ts", async (t) => {
@@ -487,10 +507,13 @@ test("full coin setup through real Wizard server + coin service + delayed single
   assert.equal(stateSnap.view.phase, "running");
   snap = fundsSnap;
 
-  // 6. Launch approval: verify persisted attempt in SQLite BEFORE wallet signs,
-  // simulate lost wallet answer + indexing lag -> unconfirmed -> Check again settles live.
+  // 6. Launch approval with late inclusion: verify persisted attempt in SQLite
+  // BEFORE wallet signs, simulate lost wallet answer BEFORE tx mines on chain
+  // -> stays unconfirmed -> tx is mined late with Started indexing lag ->
+  // Check again confirms live with exactly one launch on the single-launch chain.
   const attemptStore = memoryStorage();
   let sqliteAttemptRow: { attempt: string; data: string } | undefined;
+  let capturedCalls: readonly import("../packages/community-coin/chain.ts").Call[] = [];
   let clockMs = 0;
 
   const wallet: CoinLaunchWallet = {
@@ -506,9 +529,8 @@ test("full coin setup through real Wizard server + coin service + delayed single
       } finally {
         ro.close();
       }
-      await chain.executeLaunchCalls(req.calls, resolvedOwner!);
-      chain.launchTimeMissingRemaining = 10;
-      // Lost wallet answer!
+      capturedCalls = req.calls;
+      // Lost wallet answer BEFORE the tx is even included on chain (late inclusion).
       return { status: "failed", code: "popup_lost" };
     },
   };
@@ -566,16 +588,19 @@ test("full coin setup through real Wizard server + coin service + delayed single
   assert.equal(persisted.dollars, 45);
   assert.equal(persisted.picture, picHash);
   assert.equal(lostOutcome.status, "unconfirmed");
-  // Balance was debited by the single-launch chain and pending attempt stays retained.
-  assert.ok(chain.getOwnerDollars(resolvedOwner) < 1);
+  assert.equal(chain.executedLaunchCount, 0);
   const retained = loadPendingCoinAttempt(
     { communityId: resolvedCommunity, ownerAddress: resolvedOwner },
     attemptStore,
   );
   assert.equal(retained?.attempt, sqliteAttemptRow!.attempt);
 
-  // Check again once indexing finishes -> confirms live and clears pending attempt.
-  chain.launchTimeMissingRemaining = 0;
+  // Now the previously sent tx lands LATE on chain (first hitting launch_time_missing
+  // indexing lag, then confirming live on Check again!).
+  await chain.executeLaunchCalls(capturedCalls, resolvedOwner);
+  assert.ok(chain.getOwnerDollars(resolvedOwner) < 1);
+  chain.launchTimeMissingRemaining = 1;
+  clockMs = 0;
   const confirmed = await runCoinLaunchApproval({
     wallet,
     ownerAddress: resolvedOwner,
@@ -603,6 +628,12 @@ test("full coin setup through real Wizard server + coin service + delayed single
         { communityId: resolvedCommunity, ownerAddress: resolvedOwner! },
         attemptStore,
       ),
+    nowMs: () => clockMs,
+    sleep: async (ms) => {
+      clockMs += ms;
+    },
+    confirmPollMs: 1000,
+    lostAnswerTimeoutMs: 5000,
   });
   assert.equal(confirmed.status, "live");
   assert.equal(chain.executedLaunchCount, 1);

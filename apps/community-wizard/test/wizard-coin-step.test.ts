@@ -155,6 +155,7 @@ test("coin form validation, parsing, formatting, and unknown-fee guards in Engli
   assert.equal(formatCoinFee(0.004, "en"), "Less than $0.01");
   assert.equal(formatCoinFee(0.6, "en"), "About $0.60");
   assert.equal(formatCoinMillions(50_000_000, "en"), "50 million");
+  assert.equal(formatCoinMillions(49_800_000, "en"), "49.8 million");
   assert.equal(formatCoinMillions(1_500_000, "en"), "1.5 million");
   assert.equal(formatCoinEstimateHeadline(50_000_000, "harbor", "en"), "50 million $HARBOR");
   assert.equal(formatCoinDuration(1, "en"), "Lasts 100 daily members 1 day");
@@ -191,7 +192,11 @@ test("step visibility, Settings values, emptied-field Skip preservation, and sco
   );
   assert.equal(
     opensCoinFirst({ coin: baseCoinView({ stepSkipped: true }), skipped: true, hasPendingAttempt: true }),
-    true,
+    false,
+  );
+  assert.equal(
+    opensCoinFirst({ coin: baseCoinView(), skipped: false, hasPendingAttempt: true }),
+    false,
   );
   assert.equal(resumesAtFunding(baseCoinView(), false), false);
   assert.equal(
@@ -208,6 +213,8 @@ test("step visibility, Settings values, emptied-field Skip preservation, and sco
 
   assert.deepEqual(coinSettingsValue(baseCoinView(), "en"), { text: "Not set up" });
   assert.deepEqual(coinSettingsValue(baseCoinView({ status: "not-finished" }), "en"), { text: "Not finished" });
+  assert.deepEqual(coinSettingsValue(baseCoinView({ status: "not-finished" }), "en", true), { text: "Checking" });
+  assert.deepEqual(coinSettingsValue(baseCoinView({ status: "not-finished" }), "ar", true), { text: "جارٍ التحقّق" });
   assert.deepEqual(coinSettingsValue(baseCoinView({ status: "live" }), "en"), { text: "Live" });
   assert.deepEqual(coinSettingsValue(baseCoinView({ available: false }), "en"), {
     text: "Needs attention",
@@ -248,15 +255,32 @@ test("step visibility, Settings values, emptied-field Skip preservation, and sco
   assert.equal(restoredCleared.perDay, "500");
   assert.equal(restoredCleared.streak, false);
 
-  // Price-change detection catches $0.60 -> $0.64, unknown fees, and coin shifts.
+  // Exact comparison catches 50M -> 49.8M, $0.60 -> $0.64, unknown fees, and any draft mismatch.
   assert.equal(
     hasLaunchPriceChanged({
       shownCoins: 50_000_000,
       preparedCoins: 50_000_000,
       shownFee: 0.6,
       preparedFee: 0.6,
+      shownName: "Harbor Lights",
+      preparedName: "Harbor Lights",
+      shownSymbol: "HARBOR",
+      preparedSymbol: "HARBOR",
+      shownPicture: pictureHash,
+      preparedPicture: pictureHash,
+      shownDollars: 50,
+      preparedDollars: 50,
     }),
     false,
+  );
+  assert.equal(
+    hasLaunchPriceChanged({
+      shownCoins: 50_000_000,
+      preparedCoins: 49_800_000,
+      shownFee: 0.6,
+      preparedFee: 0.6,
+    }),
+    true,
   );
   assert.equal(
     hasLaunchPriceChanged({
@@ -264,6 +288,28 @@ test("step visibility, Settings values, emptied-field Skip preservation, and sco
       preparedCoins: 50_000_000,
       shownFee: 0.6,
       preparedFee: 0.64,
+    }),
+    true,
+  );
+  assert.equal(
+    hasLaunchPriceChanged({
+      shownCoins: 50_000_000,
+      preparedCoins: 50_000_000,
+      shownFee: 0.6,
+      preparedFee: 0.6,
+      shownName: "Harbor Lights",
+      preparedName: "Other Coin",
+    }),
+    true,
+  );
+  assert.equal(
+    hasLaunchPriceChanged({
+      shownCoins: 50_000_000,
+      preparedCoins: 50_000_000,
+      shownFee: 0.6,
+      preparedFee: 0.6,
+      shownDollars: 50,
+      preparedDollars: 45,
     }),
     true,
   );
@@ -281,15 +327,6 @@ test("step visibility, Settings values, emptied-field Skip preservation, and sco
       shownCoins: 50_000_000,
       preparedCoins: 50_000_000,
       shownFee: null,
-      preparedFee: 0.6,
-    }),
-    true,
-  );
-  assert.equal(
-    hasLaunchPriceChanged({
-      shownCoins: 50_000_000,
-      preparedCoins: 49_000_000,
-      shownFee: 0.6,
       preparedFee: 0.6,
     }),
     true,
@@ -374,7 +411,7 @@ test("pollCoinLaunchConfirmation retries transient transport/service errors and 
   assert.equal(recovered.status, "live");
   assert.equal(calls, 5);
 
-  // Timeout always returns unconfirmed, never throws.
+  // Timeout on error returns unconfirmed; clean { live: false } returns not-found.
   now = 0;
   const timedOut = await pollCoinLaunchConfirmation({
     confirmLaunch: async () => {
@@ -390,6 +427,19 @@ test("pollCoinLaunchConfirmation retries transient transport/service errors and 
   });
   assert.equal(timedOut.status, "unconfirmed");
   assert.equal(timedOut.code, "coin_unavailable");
+
+  now = 0;
+  const cleanNotFound = await pollCoinLaunchConfirmation({
+    confirmLaunch: async () => ({ live: false, coin: null }),
+    isStillOpen: () => true,
+    nowMs: () => now,
+    sleep: async (ms) => {
+      now += ms;
+    },
+    pollMs: 1000,
+    timeoutMs: 2000,
+  });
+  assert.equal(cleanNotFound.status, "not-found");
 });
 
 test("runCoinLaunchApproval against real service + delayed single-launch chain: unconfirmed lost answers, second-window lock, fee changes, unknown fee, and external SQLite attempt verification", async (t) => {
@@ -520,6 +570,186 @@ test("runCoinLaunchApproval against real service + delayed single-launch chain: 
   assert.equal(walletCalls, 0);
   chain.feeLookupFails = false;
 
+  // 3b. Exact 6-field verification: 50M -> 49.8M stops before wallet opens;
+  // mismatched name/symbol/dollars/picture returns draft-mismatch with zero wallet calls.
+  chain.coinsPerDollar = 996_000; // 50 * 996,000 = 49,800,000
+  const slightCoinShift = await runCoinLaunchApproval({
+    wallet: walletDouble(async () => ({ status: "approved" })),
+    ownerAddress: OWNER_A,
+    communityId: COMMUNITY_A,
+    wish,
+    shownCoins: 50_000_000,
+    shownFee: 0.64,
+    isStillOpen: () => true,
+    prepareLaunch: (w) => service.owner.prepareLaunch({ wish: w }),
+    confirmLaunch: () => service.owner.confirmLaunch(),
+  });
+  assert.equal(slightCoinShift.status, "price-changed");
+  assert.equal(walletCalls, 0);
+  chain.coinsPerDollar = 1_000_000;
+
+  const draftMismatch = await runCoinLaunchApproval({
+    wallet: walletDouble(async () => ({ status: "approved" })),
+    ownerAddress: OWNER_A,
+    communityId: COMMUNITY_A,
+    wish,
+    shownCoins: 50_000_000,
+    shownFee: 0.64,
+    isStillOpen: () => true,
+    prepareLaunch: async (w) => ({
+      ...(await service.owner.prepareLaunch({ wish: w })),
+      dollars: 49,
+    }),
+    confirmLaunch: () => service.owner.confirmLaunch(),
+  });
+  assert.equal(draftMismatch.status, "draft-mismatch");
+  assert.equal(walletCalls, 0);
+
+  // 3c. Closed-page guard (restored): leaving the approval page while
+  // prepareLaunch is in flight stops before opening wallet or persisting attempt.
+  let pageOpen = true;
+  const closedStore = memoryStorage();
+  const closedResult = await runCoinLaunchApproval({
+    wallet: walletDouble(async () => ({ status: "approved" })),
+    ownerAddress: OWNER_A,
+    communityId: COMMUNITY_A,
+    wish,
+    shownCoins: 50_000_000,
+    shownFee: 0.64,
+    isStillOpen: () => pageOpen,
+    prepareLaunch: async (w) => {
+      const prepared = await service.owner.prepareLaunch({ wish: w });
+      pageOpen = false;
+      return prepared;
+    },
+    confirmLaunch: () => service.owner.confirmLaunch(),
+    onAttemptPrepared: (a) => retainPendingCoinAttempt(a, closedStore),
+  });
+  assert.equal(closedResult.status, "left");
+  assert.equal(walletCalls, 0);
+  assert.equal(
+    loadPendingCoinAttempt({ communityId: COMMUNITY_A, ownerAddress: OWNER_A }, closedStore),
+    null,
+  );
+
+  // 3d. Unwritable storage refuses to open the wallet so no payment goes untracked.
+  const brokenStorage: KeyValueStorage = {
+    getItem: () => null,
+    setItem: () => {
+      throw new Error("QuotaExceededError");
+    },
+    removeItem: () => {},
+  };
+  const storageBlocked = await runCoinLaunchApproval({
+    wallet: walletDouble(async () => ({ status: "approved" })),
+    ownerAddress: OWNER_A,
+    communityId: COMMUNITY_A,
+    wish,
+    shownCoins: 50_000_000,
+    shownFee: 0.64,
+    isStillOpen: () => true,
+    prepareLaunch: (w) => service.owner.prepareLaunch({ wish: w }),
+    confirmLaunch: () => service.owner.confirmLaunch(),
+    onAttemptPrepared: (a) => retainPendingCoinAttempt(a, brokenStorage),
+  });
+  assert.equal(storageBlocked.status, "unavailable");
+  if (storageBlocked.status === "unavailable") {
+    assert.equal(storageBlocked.code, "storage_unavailable");
+  }
+  assert.equal(walletCalls, 0);
+
+  // 3e. Clear refusal in the wallet ends the attempt at once even if
+  // confirmLaunch transiently fails, never locking the owner in "checking".
+  const cancelStore = memoryStorage();
+  let confirmShouldFail = false;
+  const cancelledOutcome = await runCoinLaunchApproval({
+    wallet: walletDouble(async () => {
+      confirmShouldFail = true;
+      return { status: "cancelled" };
+    }),
+    ownerAddress: OWNER_A,
+    communityId: COMMUNITY_A,
+    wish,
+    shownCoins: 50_000_000,
+    shownFee: 0.64,
+    isStillOpen: () => true,
+    prepareLaunch: (w) => service.owner.prepareLaunch({ wish: w }),
+    confirmLaunch: async () => {
+      if (confirmShouldFail) {
+        throw Object.assign(new Error("coin_unavailable"), { code: "coin_unavailable" });
+      }
+      return service.owner.confirmLaunch();
+    },
+    onAttemptPrepared: (a) => retainPendingCoinAttempt(a, cancelStore),
+    onAttemptSettled: () =>
+      clearPendingCoinAttempt(
+        { communityId: COMMUNITY_A, ownerAddress: OWNER_A },
+        cancelStore,
+      ),
+  });
+  assert.equal(cancelledOutcome.status, "not-approved");
+  assert.equal(
+    loadPendingCoinAttempt({ communityId: COMMUNITY_A, ownerAddress: OWNER_A }, cancelStore),
+    null,
+  );
+  assert.equal(walletCalls, 1);
+
+  // 3f. Two concurrent windows BEFORE execution: shared browser lock admits
+  // only Window 1; Window 2 returns unconfirmed immediately with 0 prepares
+  // and 0 wallet opens.
+  let releaseWindow1Prepare!: () => void;
+  let window1InPrepare!: () => void;
+  const window1Entered = new Promise<void>((r) => {
+    window1InPrepare = r;
+  });
+  const window1Hold = new Promise<void>((r) => {
+    releaseWindow1Prepare = r;
+  });
+  let window2Prepares = 0;
+  const concurrentStore = memoryStorage();
+  const win1Promise = runCoinLaunchApproval({
+    wallet: walletDouble(async () => ({ status: "cancelled" })),
+    ownerAddress: OWNER_A,
+    communityId: COMMUNITY_A,
+    wish,
+    shownCoins: 50_000_000,
+    shownFee: 0.64,
+    isStillOpen: () => true,
+    prepareLaunch: async (w) => {
+      window1InPrepare();
+      await window1Hold;
+      return service.owner.prepareLaunch({ wish: w });
+    },
+    confirmLaunch: () => service.owner.confirmLaunch(),
+    onAttemptPrepared: (a) => retainPendingCoinAttempt(a, concurrentStore),
+    onAttemptSettled: () =>
+      clearPendingCoinAttempt(
+        { communityId: COMMUNITY_A, ownerAddress: OWNER_A },
+        concurrentStore,
+      ),
+  });
+  await window1Entered;
+  const win2Result = await runCoinLaunchApproval({
+    wallet: walletDouble(async () => ({ status: "approved" })),
+    ownerAddress: OWNER_A,
+    communityId: COMMUNITY_A,
+    wish,
+    shownCoins: 50_000_000,
+    shownFee: 0.64,
+    isStillOpen: () => true,
+    prepareLaunch: async (w) => {
+      window2Prepares++;
+      return service.owner.prepareLaunch({ wish: w });
+    },
+    confirmLaunch: () => service.owner.confirmLaunch(),
+  });
+  assert.equal(win2Result.status, "unconfirmed");
+  assert.equal(window2Prepares, 0);
+  releaseWindow1Prepare();
+  const win1Result = await win1Promise;
+  assert.equal(win1Result.status, "not-approved");
+  assert.equal(walletCalls, 2);
+
   // 4. Lost wallet answer after prepareLaunch persists the attempt in SQLite
   // (verified externally via node:sqlite), enters unconfirmed (never failed!),
   // and keeps the scoped pending attempt so a second window cannot approve again.
@@ -628,7 +858,7 @@ test("runCoinLaunchApproval against real service + delayed single-launch chain: 
   });
   assert.equal(secondWindow.status, "unconfirmed");
   assert.equal(prepareCallsSecondWindow, 0);
-  assert.equal(walletCalls, 1);
+  assert.equal(walletCalls, 3);
 
   // 6. Once Started event finishes indexing, confirmLaunch settles to live and
   // clears the retained pending attempt with exactly one chain launch total.

@@ -149,6 +149,8 @@ export async function hostedWizardFixture(
     coin?: Web2CoinOwnerPort;
     /** Optional coin read timeout override for testing bounded silent reads. */
     coinReadTimeoutMs?: number;
+    /** Optional coin action timeout override for testing bounded hung actions. */
+    coinActionTimeoutMs?: number;
     activation?(attachment: Web2PublishingAttachment): Promise<void | string>;
     checkPublishingActivation?: LinuxWeb2Installation["checkPublishingActivation"];
     activatePublishing?: LinuxWeb2Installation["activatePublishing"];
@@ -855,6 +857,9 @@ export async function hostedWizardFixture(
       coin: options.coin,
       ...(options.coinReadTimeoutMs !== undefined
         ? { coinReadTimeoutMs: options.coinReadTimeoutMs }
+        : {}),
+      ...(options.coinActionTimeoutMs !== undefined
+        ? { coinActionTimeoutMs: options.coinActionTimeoutMs }
         : {}),
       dns: undefined as import("../../apps/community-wizard/server/web2-dns-setup.ts").Web2DnsSetup | undefined,
       async pinConfiguration(value: { uri: string; bytes: Uint8Array }) {

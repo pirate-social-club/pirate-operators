@@ -106,7 +106,7 @@ async function makeBrowserHarness(options: {
     ? await createWeb2CoinWizardState(dir)
     : null;
   const applyWizardState = (v: Web2CoinView | null): Web2CoinView | null =>
-    v && v.available && v.status === "not-set-up" && wizardCoinState?.isStepSkipped()
+    v && v.available && v.status !== "live" && wizardCoinState?.isStepSkipped()
       ? { ...v, stepSkipped: true }
       : v;
   let coinCache = applyWizardState(await coinSetup.readSafe());
@@ -141,6 +141,10 @@ async function makeBrowserHarness(options: {
       if (!action.startsWith("coin-")) {
         throw new Error(`unexpected action ${action}`);
       }
+      if (action === "coin-skip") {
+        // Persist skip in Wizard state BEFORE the coin service runs, matching web2-setup.ts.
+        await wizardCoinState?.setStepSkipped(true);
+      }
       if (actionGate) {
         await actionGate;
       }
@@ -156,8 +160,6 @@ async function makeBrowserHarness(options: {
         await wizardCoinState?.setStepSkipped(false);
       } else if (outcome.action === "coin-keep") {
         await wizardCoinState?.setStepSkipped(false);
-      } else if (outcome.action === "coin-skip") {
-        await wizardCoinState?.setStepSkipped(outcome.skip.status === "not-set-up");
       }
       coinCache = applyWizardState(await coinSetup.readSafe());
       if (action === "coin-skip") {
@@ -375,7 +377,7 @@ test.describe("Community coin setup and Settings", () => {
     }
   });
 
-  test("slow coin service never traps Skip on Your coin or on the checking spinner", async ({
+  test("stalled service never blocks Skip or Back while saving/checking, and reload before saving finishes keeps Skip for both plain and unfinished drafts", async ({
     page,
   }) => {
     const h = await makeBrowserHarness({ mode: "live-service" });
@@ -383,21 +385,24 @@ test.describe("Community coin setup and Settings", () => {
       await page.goto(`${h.origin}/?setup=linux-web2`);
       await expect(heading(page, "Your coin")).toBeVisible();
 
-      // Stall coin actions completely: Skip leaves IMMEDIATELY (< 2 s) and saves behind.
+      // 1. Plain Skip while service is completely stalled: leaves immediately AND
+      // reloading BEFORE the stalled coin-skip finishes still stays on live!
       h.blockActions();
-      const skipSaved = h.waitForNextSkipSaved();
       const t0 = Date.now();
       await button(page, "Skip").click();
       await expect(heading(page, "Your community is live")).toBeVisible({
         timeout: 2_000,
       });
       expect(Date.now() - t0).toBeLessThan(2_000);
+      await page.reload();
+      await expect(heading(page, "Your community is live")).toBeVisible({
+        timeout: 2_000,
+      });
       h.unblockActions();
-      await skipSaved;
 
-      // Save a draft on the service, reload so the browser sees the saved draft,
-      // then stall coin actions: opening Coin shows checking spinner WITH a Skip
-      // exit that leaves immediately without waiting on the stalled service.
+      // 2. Unfinished draft on Daily rewards: while Continue (coin-keep) is
+      // stalled, Back and Skip remain enabled; clicking Skip leaves immediately
+      // AND reloading BEFORE the stalled skip saves still stays dismissed!
       await h.ownerPort!.keep({
         draft: {
           name: "Harbor Lights",
@@ -408,23 +413,48 @@ test.describe("Community coin setup and Settings", () => {
           streak: true,
         },
       });
-      h.blockActions();
       await page.reload();
-      await expect(button(page, "Skip")).toBeVisible({ timeout: 2_000 });
+      await expect(heading(page, "Your community is live")).toBeVisible();
+      await openSettings(page);
+      await settingsRow(page, "Coin").click();
+      await expect(heading(page, "Add $51")).toBeVisible();
+      await button(page, "Back").click();
+      await expect(heading(page, "Daily rewards")).toBeVisible();
+
+      h.blockActions();
+      await button(page, "Continue").click();
+      // While Continue is saving, Skip and Back must BOTH stay enabled.
+      await expect(button(page, "Skip")).toBeEnabled();
+      await expect(button(page, "Back")).toBeEnabled();
       const t1 = Date.now();
       await button(page, "Skip").click();
+      await expect(heading(page, "Settings")).toBeVisible({ timeout: 2_000 });
+      expect(Date.now() - t1).toBeLessThan(2_000);
+      // Reload BEFORE unblocking the stalled service: must stay dismissed on live!
+      await page.reload();
       await expect(heading(page, "Your community is live")).toBeVisible({
         timeout: 2_000,
       });
-      expect(Date.now() - t1).toBeLessThan(2_000);
+      h.unblockActions();
+
+      // 3. Stalled checking spinner on a saved draft: Skip exits immediately.
+      await openSettings(page);
+      h.blockActions();
+      await settingsRow(page, "Coin").click();
+      await expect(button(page, "Skip")).toBeVisible({ timeout: 2_000 });
+      const t2 = Date.now();
+      await button(page, "Skip").click();
+      await expect(heading(page, "Settings")).toBeVisible({ timeout: 2_000 });
+      expect(Date.now() - t2).toBeLessThan(2_000);
     } finally {
       h.unblockActions();
       await h.close();
     }
   });
 
-  test("full flow: disclosures, unknown-fee guard, real QR, 90% rule, installed not-ready, unresolved Check-again lock, reconciliation, and live Settings", async ({
+  test("full flow: disclosures, unknown-fee guard, real QR, 90% rule, installed not-ready, two real windows, Check-again exit, late inclusion, and live Settings", async ({
     page,
+    context,
   }, info) => {
     test.setTimeout(90_000);
     const h = await makeBrowserHarness({ mode: "live-service" });
@@ -587,74 +617,119 @@ test.describe("Community coin setup and Settings", () => {
         prepareBefore,
       );
 
-      // Prepare an attempt and retain it in localStorage (scoped to COMMUNITY_ID + OWNER),
-      // while chain has NOT confirmed yet -> reload MUST show "Checking your coin" with
-      // "Check again", NO Approve, and NO Back/edit controls!
-      const prepared = await h.ownerPort!.prepareLaunch({
-        wish: {
-          name: "Harbor Lights",
-          symbol: "HARBOR",
-          picture: "",
+      // Open a SECOND REAL browser window in the same context on Create your coin.
+      const page2 = await context.newPage();
+      try {
+        await page2.goto(`${h.origin}/?setup=linux-web2`);
+        await expect(heading(page2, "Create your coin")).toBeVisible({
+          timeout: 10_000,
+        });
+
+        // Window 1 prepares an attempt and writes it to real localStorage: Chromium
+        // fires a genuine cross-window StorageEvent into Window 2, locking Window 2
+        // into read-only "Checking your coin" with NO Approve and NO Back!
+        const prepared = await h.ownerPort!.prepareLaunch({
+          wish: {
+            name: "Harbor Lights",
+            symbol: "HARBOR",
+            picture: "",
+            dollars: 45,
+            perDay: 1000,
+            streak: true,
+          },
+        });
+        const pendingKey = pendingCoinAttemptStorageKey({
+          communityId: COMMUNITY_ID,
+          ownerAddress: OWNER,
+        })!;
+        const pendingPayload = JSON.stringify({
+          attempt: prepared.attempt,
+          communityId: COMMUNITY_ID,
+          ownerAddress: OWNER,
           dollars: 45,
-          perDay: 1000,
-          streak: true,
-        },
-      });
-      const pendingKey = pendingCoinAttemptStorageKey({
-        communityId: COMMUNITY_ID,
-        ownerAddress: OWNER,
-      })!;
-      // Simulate a second window saving a pending attempt in localStorage (storage
-      // event): this window immediately switches to read-only Checking your coin
-      // with NO Approve and NO edit controls, and reload stays in that state too.
-      const pendingPayload = JSON.stringify({
-        attempt: prepared.attempt,
-        communityId: COMMUNITY_ID,
-        ownerAddress: OWNER,
-        dollars: 45,
-        coins: prepared.coins,
-        symbol: "HARBOR",
-      });
-      await page.evaluate(
-        ([k, payload]) => {
-          localStorage.setItem(k, payload);
-          window.dispatchEvent(new StorageEvent("storage", { key: k, newValue: payload }));
-        },
-        [pendingKey, pendingPayload],
-      );
-      await expect(heading(page, "Checking your coin")).toBeVisible({
-        timeout: 5_000,
-      });
-      await expect(button(page, "Approve")).toHaveCount(0);
+          coins: prepared.coins,
+          symbol: "HARBOR",
+        });
+        await page.evaluate(
+          ([k, payload]) => localStorage.setItem(k, payload),
+          [pendingKey, pendingPayload],
+        );
+        await expect(heading(page2, "Checking your coin")).toBeVisible({
+          timeout: 5_000,
+        });
+        await expect(button(page2, "Approve")).toHaveCount(0);
+        await expect(button(page2, "Back")).toHaveCount(0);
 
-      await page.reload();
-      await expect(heading(page, "Checking your coin")).toBeVisible({
-        timeout: 15_000,
-      });
-      await expect(button(page, "Check again")).toBeVisible();
-      await expect(button(page, "Approve")).toHaveCount(0);
-      await expect(button(page, "Back")).toHaveCount(0);
-      await page.setViewportSize({ width: 390, height: 844 });
-      expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
-      await page.screenshot({
-        path: info.outputPath("coin-unconfirmed-en-390.png"),
-        fullPage: true,
-      });
-      await page.setViewportSize({ width: 1280, height: 720 });
+        // Reloading Window 1 while a launch was sent does NOT reopen the setup
+        // step; Settings shows "Checking" and opens "Checking your coin".
+        await page.reload();
+        await expect(heading(page, "Your community is live")).toBeVisible({
+          timeout: 10_000,
+        });
+        await openSettings(page);
+        await expect(settingsRow(page, "Coin")).toContainText("Checking");
+        await page.setViewportSize({ width: 390, height: 844 });
+        await page.screenshot({
+          path: info.outputPath("coin-settings-checking-en-390.png"),
+          fullPage: true,
+        });
+        await settingsRow(page, "Coin").click();
+        await expect(heading(page, "Checking your coin")).toBeVisible({
+          timeout: 15_000,
+        });
+        await expect(button(page, "Check again")).toBeVisible();
+        await expect(button(page, "Approve")).toHaveCount(0);
+        await expect(button(page, "Back")).toBeEnabled();
+        expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
+        await page.screenshot({
+          path: info.outputPath("coin-unconfirmed-en-390.png"),
+          fullPage: true,
+        });
+        await page.setViewportSize({ width: 1280, height: 720 });
 
-      // Now confirm the prepared launch on the single-launch chain and press Check again!
-      await h.chain.executeLaunchCalls(prepared.calls, OWNER);
-      h.chain.signerWei = 0n;
-      await button(page, "Check again").click();
-      await expect(heading(page, "HARBOR is live")).toBeVisible({ timeout: 10_000 });
+        // Late inclusion: while chain RPC fails, Check again stays on Checking
+        // your coin (showing an error code) and Back stays enabled; once the tx
+        // is included late on chain, Check again settles straight into live.
+        h.chain.rpcFails = true;
+        await button(page, "Check again").click();
+        await expect(button(page, "Back")).toBeEnabled();
+        await expect(page.locator("[data-error-code]")).toBeVisible({
+          timeout: 10_000,
+        });
+        await expect(heading(page, "Checking your coin")).toBeVisible();
+        await expect(button(page, "Approve")).toHaveCount(0);
+
+        // Clean chain answer { live: false } on Check again leads out cleanly
+        // (never traps the owner forever once the chain answers).
+        h.chain.rpcFails = false;
+        await button(page, "Check again").click();
+        await expect(heading(page, "Create your coin")).toBeVisible({
+          timeout: 10_000,
+        });
+
+        // Re-record pending attempt, simulate late inclusion on chain, and
+        // confirm Check again transitions straight to "HARBOR is live".
+        await page.evaluate(
+          ([k, payload]) => localStorage.setItem(k, payload),
+          [pendingKey, pendingPayload],
+        );
+        await page.reload();
+        await openSettings(page);
+        await expect(settingsRow(page, "Coin")).toContainText("Checking");
+        await h.chain.executeLaunchCalls(prepared.calls, OWNER);
+        h.chain.signerWei = 0n;
+        await settingsRow(page, "Coin").click();
+        await expect(heading(page, "HARBOR is live")).toBeVisible({
+          timeout: 10_000,
+        });
+      } finally {
+        await page2.close();
+      }
       await expect(
         page.getByText("45 million coins for your members", { exact: true }),
       ).toBeVisible();
       await button(page, "Done").click();
-      await expect(heading(page, "Your community is live")).toBeVisible();
-
-      // Settings row now says Live and opens CoinSettingsPage with fee account warning + rule update.
-      await openSettings(page);
+      await expect(heading(page, "Settings")).toBeVisible();
       await expect(settingsRow(page, "Coin")).toContainText("Live");
       await settingsRow(page, "Coin").click();
       await expect(heading(page, "Coin")).toBeVisible();
@@ -764,6 +839,12 @@ test.describe("Community coin setup and Settings", () => {
         ],
       );
       await page.reload();
+      await expect(heading(page, "Your community is live")).toBeVisible({
+        timeout: 10_000,
+      });
+      await openSettings(page);
+      await expect(settingsRow(page, "العملة")).toContainText("جارٍ التحقّق");
+      await settingsRow(page, "العملة").click();
       await expect(heading(page, "جارٍ التحقّق من عملتك")).toBeVisible({
         timeout: 15_000,
       });
@@ -783,7 +864,6 @@ test.describe("Community coin setup and Settings", () => {
         page.getByRole("heading", { level: 1, name: /HARBOR.*نشطة الآن/ }),
       ).toBeVisible({ timeout: 10_000 });
       await button(page, "تم").click();
-      await openSettings(page);
       await expect(settingsRow(page, "العملة")).toContainText("نشطة");
       await settingsRow(page, "العملة").click();
       await expect(page.getByText("محفظة المالك", { exact: true })).toBeVisible();
