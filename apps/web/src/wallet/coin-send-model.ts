@@ -783,7 +783,7 @@ export function sameRemote(a?: RemoteObservation, b?: RemoteObservation) {
   if (!a || !b) return a === b;
   if (a.kind === "unseen") return b.kind === "unseen" && sameReceipt(a.payment, b.payment);
   return b.kind !== "unseen" && b.kind === a.kind && a.what === b.what &&
-    (a.kind !== "none" || sameReceipt(a.prior, b.prior));
+    sameReceipt(a.prior, b.prior);
 }
 
 export function sameCoinSendResult(a: StoredCoinPress, b: StoredCoinPress) {
@@ -810,17 +810,62 @@ export function observeCoinPress(press: StoredCoinPress, out: CoinSendPressOutco
   return { ...next, noticePending: press.noticePending || !(legacySent || sameCoinSendResult(press, next)) };
 }
 
-export function observeRemote(head: CoinSendHeadSnapshot, state: StoredCoinSendState): RemoteObservation {
+function remoteReceipt(state: StoredCoinSendState) {
+  const { remote, seen } = state;
+  const payment = remote?.kind === "unseen" ? remote.payment : remote?.prior;
+  return payment?.what === seen ? payment : undefined;
+}
+
+export function acknowledgedReceipt(state: StoredCoinSendState) {
+  const { remote } = state;
+  if (remote?.kind === "ready" || (remote?.kind === "unseen" && remote.acknowledged)) {
+    return remoteReceipt(state);
+  }
+}
+
+// A matching head says nothing about its transfer. Ask for the receipt by
+// its original fingerprint on status and preparation, just once per request.
+export function pendingRemoteReceipt(state: StoredCoinSendState) {
+  const prior = remoteReceipt(state);
+  if (prior?.status === "sent" && !prior.finalized && !state.presses[prior.what]) return prior;
+}
+
+export function observeRemote(
+  head: CoinSendHeadSnapshot,
+  state: StoredCoinSendState,
+  result?: CoinSendPressOutcome,
+): RemoteObservation {
   const { remote, seen: what } = state;
-  const last = remote?.kind === "unseen" ? remote.payment : remote?.prior;
-  const prior = last?.what === what ? last : undefined;
+  const prior = remoteReceipt(state);
   if (head.kind === "unseen") {
     const payment = storedReceipt(head.payment);
     if (payment) return { kind: "unseen", payment, finalized: payment.finalized,
-      acknowledged: remote?.kind === "unseen" && remote.acknowledged && sameReceipt(payment, prior) };
+      acknowledged: sameReceipt(payment, acknowledgedReceipt(state)) };
   }
-  if (head.kind === "none") return { kind: "none", what, prior, finalized: head.finalized };
-  if (head.kind === "ready") return { kind: "ready", what, prior, finalized: true };
+  if (head.kind === "none") {
+    if (pendingRemoteReceipt(state)) {
+      if (result?.what !== what || (result.status !== "not_sent" && result.status !== "replaced") ||
+          result.lastHash !== ZERO_HASH) return { kind: "checking", what, prior, finalized: false };
+      return { kind: "none", what, prior, finalized: head.finalized && result.finalized };
+    }
+    return { kind: "none", what, prior, finalized: head.finalized };
+  }
+  // A changed receipt for the same reference still needs its own decision.
+  if (remote?.kind === "unseen" && !remote.acknowledged && prior) return remote;
+  if (head.kind === "ready") {
+    if (prior?.finalized || what === ZERO_HASH) return { kind: "ready", what, prior, finalized: true };
+    const payment = storedReceipt(result);
+    if (!prior) {
+      const known = payment?.what === what ? payment : undefined;
+      return { kind: "ready", what, prior: known, finalized: known?.finalized === true };
+    }
+    if (payment?.what === what) {
+      if (!sameReceipt(payment, prior)) {
+        return { kind: "unseen", payment, finalized: payment.finalized, acknowledged: false };
+      }
+      return { kind: "ready", what, prior: payment, finalized: payment.finalized };
+    }
+  }
   return { kind: "checking", what, prior, finalized: false };
 }
 
@@ -841,9 +886,11 @@ function retireDecisions(state: StoredCoinSendState) {
 function recoverCoinSend(base: StoredCoinSendState, local: StoredCoinSendState, shared: StoredCoinSendState) {
   const presses = { ...shared.presses };
   const localNewer = BigInt(local.maxBlock) > BigInt(shared.maxBlock);
-  let remote = localNewer || !shared.remote ? local.remote : shared.remote;
+  const observed = localNewer || !shared.remote ? local.remote : shared.remote;
   let seen = shared.seen === base.seen ? local.seen : shared.seen;
-  if (seen !== shared.seen && !sameRemote(local.remote, remote)) seen = shared.seen;
+  const confirmed = observed?.kind === "unseen" &&
+    [shared, local].some((state) => sameReceipt(acknowledgedReceipt(state), observed.payment));
+  if (seen !== shared.seen && !sameRemote(local.remote, observed) && !confirmed) seen = shared.seen;
 
   for (const pending of Object.values({ ...local.retired, ...local.presses })) {
     const { what } = pending;
@@ -870,11 +917,8 @@ function recoverCoinSend(base: StoredCoinSendState, local: StoredCoinSendState, 
       seen = shared.seen;
     }
   }
-  if (remote?.kind === "unseen") {
-    const accepted = [shared.remote, local.remote].some((r) =>
-      r?.kind === "unseen" && r.acknowledged && sameRemote(r, remote));
-    remote = { ...remote, acknowledged: accepted && seen === remote.payment.what };
-  }
+  const remote = observed?.kind === "unseen"
+    ? { ...observed, acknowledged: confirmed && seen === observed.payment.what } : observed;
   return JSON.stringify(retireDecisions({
     seen, remote, maxBlock: localNewer ? local.maxBlock : shared.maxBlock, presses,
   }));
@@ -961,8 +1005,9 @@ export function hasUnresolvedCoinSends(
   coinAddress: string,
   storage: CoinSendStorageLike | null = defaultStorage(),
 ): boolean {
-  const { presses, remote, seen } = readStoredCoinSend(wallet, coinAddress, storage);
-  return Object.keys(presses).length > 0 ||
+  const state = readStoredCoinSend(wallet, coinAddress, storage);
+  const { presses, remote, seen } = state;
+  return Object.keys(presses).length > 0 || Boolean(pendingRemoteReceipt(state)) ||
     (remote?.kind === "unseen" && !remote.acknowledged) ||
     (remote?.kind === "none" && seen !== ZERO_HASH);
 }
