@@ -142,7 +142,7 @@ interface TriviaQuote {
 }
 
 export type AnnotationCheck =
-  | "no-source" | "unsuitable" | "unresolved" | "unchanged" | "daily-limit" | "depleted" | "declined" | "full"
+  | "eligible" | "genius-unavailable" | "no-source" | "unsuitable" | "unresolved" | "unchanged" | "daily-limit" | "depleted" | "declined" | "full"
   | TriviaQuote;
 
 // Local format check only. The host must resolve the exact recording via the
@@ -162,7 +162,7 @@ function songReference(input: string): string | undefined {
   }
 }
 
-/** A blank source is allowed during posting. Only Check source reads Genius.
+/** Only an explicit source check reads Genius.
  * Create quiz and Add questions confirm one specific quote. */
 export function SongTriviaControls(props: {
   initial?: AnnotationCheck;
@@ -171,7 +171,7 @@ export function SongTriviaControls(props: {
   hidden: boolean;
   onCheck: (reference?: string) => Promise<AnnotationCheck>;
   onHide: (hidden: boolean) => Promise<void>;
-  onAdd: (quote: TriviaQuote) => Promise<void>;
+  onAdd?: (quote: TriviaQuote) => Promise<void>;
   onDone: () => void;
 }) {
   const [source, setSource] = createSignal(props.initialSource ?? "");
@@ -182,9 +182,13 @@ export function SongTriviaControls(props: {
     const value = result();
     return typeof value === "object" ? value : null;
   };
+  const [checking, setChecking] = createSignal(false);
   const [adding, setAdding] = createSignal(false);
   const message = () => {
+    if (checking()) return props.hasQuiz ? "Checking for updates…" : "Checking source…";
     if (adding()) return "Preparing questions…";
+    if (result() === "genius-unavailable") return "Genius is disconnected. The community owner can reconnect it in Community setup.";
+    if (result() === "eligible" || (offer() && !props.onAdd)) return "Only the community owner can create this quiz.";
     if (result() === "daily-limit") return "The daily limit has been reached.";
     if (result() === "depleted") return "Out of credit. Open Song trivia in Management.";
     if (result() === "declined") return "OpenRouter declined the key. Check Community setup.";
@@ -207,7 +211,7 @@ export function SongTriviaControls(props: {
     if (pending || (props.hidden && action !== "hide")) return;
     const existing = props.hasQuiz;
     const quote = offer();
-    if (action === "check" && quote) return;
+    if ((action === "check" && quote) || (action !== "check" && !props.onAdd)) return;
     const reference = existing ? undefined : songReference(source());
     if (action === "check" && !existing && !reference) {
       setError("Enter a Genius song URL or numeric song ID.");
@@ -221,17 +225,21 @@ export function SongTriviaControls(props: {
         await props.onHide(!props.hidden);
         setResult(undefined);
       } else if (action === "check") {
+        setChecking(true);
         setResult(undefined);
         setResult(await props.onCheck(reference));
-      } else if (quote) {
+      } else if (quote && props.onAdd) {
         setAdding(true);
         await props.onAdd(quote);
         setResult(existing ? "added" : "created");
       }
     } catch {
       if (action === "add") setResult(undefined);
-      setError(action === "add" ? "Couldn’t confirm the update. Check the source again." : "Couldn’t finish. Try again.");
+      setError(action !== "add" ? "Couldn’t finish. Try again."
+        : existing ? "Couldn’t confirm the update. It may have cost credits. Use Check for updates to review it."
+        : "Couldn’t confirm the quiz. It may have cost credits. Check the source before trying again.");
     } finally {
+      setChecking(false);
       setAdding(false);
       pending = false;
       setBusy(false);
@@ -248,7 +256,7 @@ export function SongTriviaControls(props: {
           Genius song URL or ID
           <input class="min-h-11 w-full rounded-xl border border-border bg-background px-3 text-base"
             dir="ltr" autocomplete="off" placeholder="https://genius.com/… or 123456" maxlength={1024}
-            disabled={busy()} value={source()}
+            readonly={busy()} value={source()}
             onInput={event => {
               setResult(undefined);
               setError("");
@@ -268,7 +276,7 @@ export function SongTriviaControls(props: {
               {quote => (
                 <div class="mb-2 rounded-xl bg-card p-3 text-sm">
                   <p dir="auto" class="break-words font-semibold text-foreground">{quote.title} · {quote.artist} · ID {quote.songId}</p>
-                  <p>{quote.passages} eligible {quote.passages === 1 ? "passage" : "passages"}. Up to {quote.maxQuestions} {quote.maxQuestions === 1 ? "question" : "questions"}</p>
+                  <p>{quote.passages} usable {quote.passages === 1 ? "annotation" : "annotations"}. Up to {quote.maxQuestions} {quote.maxQuestions === 1 ? "question" : "questions"}.</p>
                 </div>
               )}
             </Show>
@@ -280,20 +288,22 @@ export function SongTriviaControls(props: {
       <div class="flex flex-wrap gap-2">
         <Show when={!props.hidden && result() !== "full"}>
           <Show when={offer()} fallback={
-            <Button type="button" size="sm" variant="outline" disabled={busy() || (!props.hasQuiz && !source().trim())}
+            <Button type="button" size="sm" variant="outline" loading={checking()} disabled={busy() || (!props.hasQuiz && !source().trim())}
               onClick={() => void act("check")}>
               {props.hasQuiz ? "Check for updates" : "Check source"}
             </Button>
           }>
             <div class="flex w-full flex-wrap justify-between gap-3">
               <Button type="button" variant="outline" disabled={busy()} onClick={() => setResult(undefined)}>Cancel</Button>
-              <Button type="button" class="ms-auto" loading={adding()} disabled={busy()} onClick={() => void act("add")}>
-                {props.hasQuiz ? "Add questions" : "Create quiz"}
-              </Button>
+              <Show when={props.onAdd}>
+                <Button type="button" class="ms-auto" loading={adding()} disabled={busy()} onClick={() => void act("add")}>
+                  {props.hasQuiz ? "Add questions" : "Create quiz"}
+                </Button>
+              </Show>
             </div>
           </Show>
         </Show>
-        <Show when={props.hasQuiz}>
+        <Show when={props.onAdd && (props.hasQuiz || props.hidden)}>
           <Button type="button" variant="ghost" size="sm" disabled={busy()} onClick={() => void act("hide")}>
             {props.hidden ? "Show trivia" : "Hide trivia"}
           </Button>

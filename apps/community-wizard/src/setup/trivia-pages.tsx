@@ -263,7 +263,7 @@ export function TriviaSetup(props: TriviaSetupProps) {
                     <Show when={limit() && limit()! >= 10000}>
                       <p role="status" class="text-sm text-destructive-text">Check your daily limit of {dollars(limit()!)} before saving.</p>
                     </Show>
-                    <p class="text-sm text-muted-foreground">Create quizzes manually with a Genius song URL or ID. Only existing annotations are used.</p>
+                    <p class="text-sm text-muted-foreground">Open a song’s menu and choose Manage trivia. Only existing Genius annotations are used.</p>
                   </Show>
                 </>
               )}

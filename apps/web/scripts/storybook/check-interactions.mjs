@@ -58,6 +58,8 @@ const checks = [
   ["community-screens-home-feed--with-songs", 768],
   ["community-screens-song-detail--loading", 1440],
   ["community-screens-song-detail--app-route", 390],
+  ["community-screens-song-detail--trivia-publisher", 390],
+  ["community-screens-song-detail--trivia-create-failure", 390],
   ["community-screens-song-detail--trivia-manual-source", 390],
   ["community-screens-song-detail--trivia-manual-source", 1280],
   ["community-screens-song-detail--trivia-answers", 390],

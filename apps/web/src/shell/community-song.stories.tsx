@@ -402,7 +402,7 @@ const exampleQuote = {
   quoteId: "preview", songId: 41, title: "Last train", artist: "Harbor Lights", maxCents: 2, passages: 2, maxQuestions: 2,
 };
 
-function TriviaSong(props: { unlinked?: boolean; single?: boolean; owner?: boolean; initial?: AnnotationCheck; hidden?: boolean; failure?: "check" | "add" | "hide" }) {
+function TriviaSong(props: { publisher?: boolean; unlinked?: boolean; single?: boolean; owner?: boolean; initial?: AnnotationCheck; hidden?: boolean; failure?: "check" | "add" | "hide" }) {
   const [manage, setManage] = createSignal(!!props.unlinked || !!props.initial || !!props.hidden || !!props.failure);
   const [hidden, setHidden] = createSignal(!!props.hidden);
   const [added, setAdded] = createSignal(false);
@@ -415,7 +415,7 @@ function TriviaSong(props: { unlinked?: boolean; single?: boolean; owner?: boole
       ageLabel="2h"
       onBack={fn()}
       onOpenCommunity={fn()}
-      menuActions={props.owner ? [
+      menuActions={props.publisher ? [{ label: "Manage trivia", run: () => setManage(true) }] : props.owner ? [
         { label: "Publication receipt", run: fn() },
         { label: "Edit song", run: fn() },
         { label: "Manage trivia", run: () => setManage(true) },
@@ -452,13 +452,14 @@ function TriviaSong(props: { unlinked?: boolean; single?: boolean; owner?: boole
               if (reference === "43") return "unsuitable";
               if (reference && reference !== "41" && reference !== "https://genius.com/Harbor-lights-last-train-lyrics")
                 return "unresolved";
+              if (props.publisher) return "eligible";
               return added() ? "unchanged" : exampleQuote;
             }}
             onHide={async value => {
               if (props.failure === "hide") throw new Error("Fixture offline");
               setHidden(value);
             }}
-            onAdd={async quote => {
+            onAdd={props.publisher ? undefined : async quote => {
               if (quote.quoteId !== exampleQuote.quoteId || quote.songId !== 41) throw new Error("Invalid preview quote");
               if (props.failure === "add") throw new Error("Fixture offline");
               setAdded(true);
@@ -522,6 +523,32 @@ export const TriviaManualSource: Story = {
   },
 };
 
+export const TriviaPublisher: Story = {
+  render: () => <TriviaSong unlinked publisher />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await userEvent.type(await page.findByRole("textbox", { name: "Genius song URL or ID" }), "41{Enter}");
+    await expect(await page.findByText("Only the community owner can create this quiz.")).toBeVisible();
+    await expect(page.queryByRole("button", { name: "Create quiz" })).toBeNull();
+    await expect(page.queryByText(/costs up to/)).toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "Done" }));
+    await expect(page.queryByText("Why does the narrator keep the ticket?")).toBeNull();
+  },
+};
+
+export const TriviaCreateFailure: Story = {
+  render: () => <TriviaSong owner unlinked failure="add" />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await userEvent.type(await page.findByRole("textbox", { name: "Genius song URL or ID" }), "41{Enter}");
+    await userEvent.click(await page.findByRole("button", { name: "Create quiz" }));
+    await expect(await page.findByRole("alert")).toHaveTextContent("Couldn’t confirm the quiz.");
+    await expect(page.queryByRole("button", { name: "Create quiz" })).toBeNull();
+    await expect(page.getByRole("button", { name: "Check source" })).toBeEnabled();
+  },
+};
+
+export const TriviaGeniusUnavailable: Story = { render: () => <TriviaSong owner unlinked initial="genius-unavailable" /> };
 export const TriviaNoAnnotations: Story = { render: () => <TriviaSong owner initial="no-source" /> };
 export const TriviaUnchanged: Story = { render: () => <TriviaSong owner initial="unchanged" /> };
 export const TriviaNewAnnotations: Story = { render: () => <TriviaSong owner single initial={exampleQuote} /> };
