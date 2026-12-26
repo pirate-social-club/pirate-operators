@@ -671,6 +671,12 @@ test("runCoinLaunchApproval against real service + delayed single-launch chain: 
     wish: initialWish,
     shownCoins: 50_000_000,
     shownFee: 0.6,
+    acquireLock: (fn) =>
+      withCoinLaunchLock(
+        { communityId: COMMUNITY_A, ownerAddress: OWNER_A },
+        fn,
+        {},
+      ),
     isStillOpen: () => true,
     prepareLaunch: async (w) => {
       noLockPrepares++;
@@ -1026,7 +1032,14 @@ test("runCoinLaunchApproval against real service + delayed single-launch chain: 
   assert.deepEqual(reacquired, { acquired: true, value: "free" });
   // Late clear refusal from the slow wallet still clears the retained attempt.
   resolveHungWallet({ status: "cancelled" });
-  await new Promise((r) => setTimeout(r, 30));
+  const lateDeadline = Date.now() + 1000;
+  while (
+    loadPendingCoinAttempt({ communityId: COMMUNITY_A, ownerAddress: OWNER_A }, hangStore) !==
+      null &&
+    Date.now() < lateDeadline
+  ) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
   assert.equal(
     loadPendingCoinAttempt({ communityId: COMMUNITY_A, ownerAddress: OWNER_A }, hangStore),
     null,
