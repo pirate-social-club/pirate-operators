@@ -141,6 +141,31 @@ for (const input of ["wheel", "touchstart", "pointerdown"]) {
   });
 }
 
+for (const input of ["PageUp", "wheel", "touchstart", "pointerdown"]) {
+  test(`${input} interrupts an arrow between rows without scrollend`, async () => {
+    const page = await home({ videos: 3 });
+    await page.swipeTo(1);
+    const region = page.region();
+    region.scrollTo = () => { region.scrollTop = HEIGHT * 1.25; };
+    const press = (key: string) =>
+      region.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+    press("ArrowDown");
+    await settle();
+    region.dispatchEvent(new Event("scroll"));
+    await settle();
+    expect(page.seen.at(-1)).toBe(video(3).id);
+    if (input === "PageUp") {
+      press(input);
+      await page.swipeTo(0);
+    } else {
+      // The gesture stops the animation here. No further scroll event arrives.
+      region.dispatchEvent(new Event(input, { bubbles: true }));
+    }
+    await settle();
+    expect(page.seen.at(-1)).toBe(video(input === "PageUp" ? 1 : 2).id);
+  });
+}
+
 test("an active broadcast opens home once, at its Community address", async () => {
   const page = await home({ live: [onAir, { ...onAir }, ended], videos: 2 });
   expect(page.order()).toEqual(["Harbor set", "Track 1", "Track 2"]);

@@ -522,6 +522,45 @@ test("an older video on Home shows practice buttons without pre-fetching and loo
   });
 });
 
+test.each(["study", "karaoke", "newer tap"])("a delayed Home action follows the active clip and latest choice (%s)", async (choice) => {
+  prepareVideoHome();
+  signedIn = true;
+  clips = [1, 10];
+  clipSongPostId = (at) => postId(at);
+  let release!: () => void;
+  const older = new Promise<void>((resolve) => { release = resolve; });
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const response = await answer(input, init);
+    const path = new URL(input instanceof Request ? input.url : String(input), location.href).pathname;
+    if (path === `/api/public/posts/${postId(1)}`) await older;
+    return response;
+  });
+  await open("/#/");
+  const action = (kind: string) =>
+    host.querySelector<HTMLButtonElement>(`[data-media-post="${clipId(1)}"] button[data-feed-action="${kind}"]`);
+  await soon(() => expect(action("study")).toBeTruthy());
+  action(choice === "karaoke" ? "karaoke" : "study")!.click();
+  await soon(() => expect(lookedUpSongs).toEqual([postId(1)]));
+  if (choice === "newer tap") {
+    action("karaoke")!.click();
+  } else {
+    const region = host.querySelector<HTMLElement>('[role="region"][aria-label="Videos"]')!;
+    Object.defineProperty(region, "clientHeight", { value: 800 });
+    region.scrollTop = 800;
+    region.dispatchEvent(new Event("scroll"));
+    await soon(() => expect(host.querySelector(`[data-media-post="${clipId(10)}"] video`)).toBeTruthy());
+  }
+  release();
+  if (choice === "newer tap") {
+    await soon(() => expect(new URL(location.href).searchParams.get("sing")).toBe(postId(1)));
+  } else {
+    await quiet();
+    expect(location.search).toBe("");
+    expect(host.querySelector(`[data-media-post="${clipId(10)}"] video`)).toBeTruthy();
+  }
+  expect(lookedUpSongs).toEqual([postId(1)]);
+});
+
 test("a later Karaoke tap on Home supersedes queued Study before the older song arrives", async () => {
   prepareVideoHome();
   signedIn = true;

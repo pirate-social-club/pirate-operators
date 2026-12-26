@@ -1409,17 +1409,21 @@ test("a shared video stays playing when the feed list fails, Try again appends t
   });
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
 
+  const kept = createRoot((dispose) => {
+    disposers.push(dispose);
+    return createKeptFeed(() => "visitor");
+  });
   let feedCalls = 0;
   const first = mountFeed(
     {
       feed: async () => {
         feedCalls += 1;
         if (feedCalls === 1) throw new Error("feed_down");
-        return { version: MEDIA_VERSION, items: [item1, item5, item2], cursor: null };
+        return { version: MEDIA_VERSION, items: [item1, item5, item2], cursor: "next" };
       },
       linked: async () => ({ version: MEDIA_VERSION, items: [item5], cursor: null }),
     },
-    { linked: item5.id },
+    { linked: item5.id, kept },
   );
   await settle();
 
@@ -1432,6 +1436,7 @@ test("a shared video stays playing when the feed list fails, Try again appends t
   expect(loads).toBe(1);
   expect(plays).toBe(1);
   expect(first.host.textContent).toContain("Couldn’t load more.");
+  expect(kept.take()).toBeUndefined();
 
   const retry = [...first.host.querySelectorAll("button")].find(
     (b) => b.textContent?.trim() === "Try again",
@@ -1446,6 +1451,7 @@ test("a shared video stays playing when the feed list fails, Try again appends t
   expect(ids).toEqual([item5.id, item1.id, item2.id]);
   expect(loads).toBe(1);
   expect(plays).toBe(1);
+  expect(kept.take()).toMatchObject({ items: [item1, item5, item2], cursor: "next" });
   first.dispose();
 
   // Returning via Back to a different video (startAt !== linked) waits for the list.

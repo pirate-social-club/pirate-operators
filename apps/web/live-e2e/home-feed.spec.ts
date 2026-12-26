@@ -970,6 +970,38 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await expect(videos(page)).toBeVisible();
     });
 
+    test("Home keeps the first page recovered after a shared video outlasts a timeout", async ({ page }) => {
+      const path = "/api/media/feed";
+      const down = new Set<string>();
+      let answer!: () => void;
+      const until = new Promise<void>((done) => (answer = done));
+      await using site = await home({ hold: { path, until }, down });
+      await page.clock.install();
+      try {
+        await page.goto(`${site.origin}/#video-${VIDEOS[1]!.id}`);
+        await plays(page, 2).toBe(true);
+        await page.clock.fastForward(16_000);
+        await expect(page.getByText("Couldn’t load more.")).toBeVisible();
+        expect(site.requests.filter((url) => url === path)).toHaveLength(1);
+      } finally {
+        answer();
+      }
+      await page.getByRole("button", { name: "Try again" }).click();
+      await expect(post(page, 3)).toBeAttached();
+      expect(site.requests.filter((url) => url === path)).toHaveLength(2);
+      await expect(post(page, 2)).toHaveCount(1);
+      await plays(page, 2).toBe(true);
+      await go(page, "#/community");
+      await expect(videos(page)).toHaveCount(0);
+      down.add(path);
+      await go(page, "#/");
+      await expect(page.locator("[data-refresh-notice]")).toContainText("Couldn’t refresh");
+      await expect(post(page, 2)).toHaveCount(1);
+      await expect(post(page, 2)).toBeInViewport({ ratio: 0.99 });
+      await plays(page, 2).toBe(true);
+      await swipe(page, 1, "ArrowUp");
+    });
+
     for (const continuation of ["held", "failed"]) {
       test(`Community returns Home to the only listed shared video with the next page ${continuation}`, async ({ page }) => {
         const path = "/api/media/feed", next = path + "?cursor=1";
