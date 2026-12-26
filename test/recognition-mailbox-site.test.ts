@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Effect } from "effect";
+import { isSharedConfiguration } from "../packages/community/config-manifest.ts";
 import { canonical, hashJson } from "../packages/community/common.ts";
 import { publicationStep } from "../packages/community/publication.ts";
 import { loadJob, resumeUncertainJob } from "../packages/community/publication-store.ts";
@@ -23,19 +24,29 @@ test("the Worker consumes a scoped publisher challenge once, even across restart
   assert.equal((await raw("/cancel/" + hashJson(wire), proof)).status, 403);
   const expired = await worker.proof("/collect", -1);
   assert.equal((await raw("/collect", expired)).status, 403);
+  // A correctly signed expiry chosen by the client is not the service grant.
+  const changed = await worker.proof("/collect", 5_000);
+  assert.equal((await raw("/collect", changed)).status, 403);
   const replay = await Promise.all([raw("/collect", proof), raw("/collect", proof)]);
   assert.deepEqual(replay.map(r => r.status).sort(), [204, 403]);
   await worker.reopen();
   assert.equal((await raw("/collect", proof)).status, 403);
   for (const role of ["prior", "other", "stale", "recognition"] as const)
     assert.equal((await worker.site(f, 0, role).post("/collect")).status, 403);
-  const pending = await worker.proof("/collect");
   const current = f.host.configuration;
+  assert.ok(isSharedConfiguration(current));
+  const prior = await worker.proof("/collect");
+  f.host.changeConfiguration({ ...current, installationId: hashJson("replacement") });
+  assert.equal((await raw("/collect", prior)).status, 403);
+  f.host.changeConfiguration(current);
+  const pending = await worker.proof("/collect");
   f.host.changeConfiguration({ ...current, publisher: f.service.apps[1]!.f.configuration.publisher });
   assert.equal((await raw("/collect", pending)).status, 403);
   f.host.changeConfiguration(current);
+  const live = await worker.proof("/collect");
   await worker.reopen("tampered");
-  assert.equal((await raw("/collect", pending)).status, 403);
+  assert.equal((await raw("/challenge/collect", {})).status, 403);
+  assert.equal((await raw("/collect", live)).status, 403);
   await worker.reopen("disabled");
   assert.equal((await raw("/collect", pending)).status, 503);
   assert.equal(f.offline.mock.callCount(), 0);
