@@ -17,8 +17,7 @@ export interface OrdinaryFixture extends Selection {
 
 const synthetic = /^https:\/\/[a-z][a-z0-9-]{0,62}\.invalid$/;
 
-// Only injected requests with a disposable database. No installation creates
-// fixture_challenges, and login verification never consults it.
+// Only injected requests with a disposable database. No deployment enables this.
 export async function fixtureOrdinaryChallenge(
   request: Request, fixture: OrdinaryFixture, db: D1Database, security: Headers,
   fresh: () => Promise<CommunityConfig>, now: () => number,
@@ -78,11 +77,13 @@ export async function fixtureOrdinaryChallenge(
   }
 
   const id = token(), message = ordinarySignInMessage(pageOrigin, zeroAddress, token(), time);
-  const saved = await db.prepare(`INSERT INTO fixture_challenges
-    (id,community_id,page,service,generation,subject,message,expires_at)
-    SELECT ?,community_id,?,community_origin,?,?,?,? FROM application_identity
+  // The challenge origin must match its message. The service remains the
+  // application identity and its ordinary verifier cannot select this row.
+  const saved = await db.prepare(`INSERT INTO login_challenges
+    (challenge_id,community_id,community_origin,subject,message,expires_at)
+    SELECT ?,community_id,?,?,?,? FROM application_identity
     WHERE id=1 AND community_id=? AND community_origin=?`)
-    .bind(id, pageOrigin, generation, zeroAddress, message, time + 300_000, communityId, serviceOrigin).run();
+    .bind(id, pageOrigin, zeroAddress, message, time + 300_000, communityId, serviceOrigin).run();
   insist(saved.meta.changes === 1, denied, 403);
   headers.set("vary", "Origin");
   return Response.json({ id, message }, { headers });

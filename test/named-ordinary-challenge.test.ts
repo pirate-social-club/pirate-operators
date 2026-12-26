@@ -54,9 +54,6 @@ async function fixture(t: TestContext) {
     }),
   } as CommunityEnv;
   await db.prepare("INSERT INTO application_identity VALUES (1,?,?)").bind(communityId, service).run();
-  await db.prepare(`CREATE TABLE fixture_challenges(
-    id TEXT PRIMARY KEY, community_id TEXT, page TEXT, service TEXT, generation INTEGER,
-    subject TEXT, message TEXT, expires_at INTEGER)`).run();
   const expected = { pageOrigin: page, serviceOrigin: service, communityId, generation: 7 };
   const approval = {
     pageOrigin: page, serviceOrigin: service, communityId, generation: 7,
@@ -82,7 +79,6 @@ async function fixture(t: TestContext) {
   const preflight = (headers = options, enabled = true) =>
     call({ method: "OPTIONS", headers }, path, enabled);
   const counts = () => db.prepare(`SELECT
-    (SELECT COUNT(*) FROM fixture_challenges) AS named,
     (SELECT COUNT(*) FROM login_challenges) AS logins,
     (SELECT COUNT(*) FROM community_accounts) AS accounts,
     (SELECT COUNT(*) FROM credential_bindings) AS bindings,
@@ -90,7 +86,7 @@ async function fixture(t: TestContext) {
   return { call, write, preflight, db, counts, expected, approval, ports, config,
     revoke: () => { current = undefined; } };
 }
-const empty = { named: 0, logins: 0, accounts: 0, bindings: 0, sessions: 0 };
+const empty = { logins: 0, accounts: 0, bindings: 0, sessions: 0 };
 
 function anonymous(response: Response, origin: string | null) {
   assert.equal(response.headers.get("access-control-allow-origin"), origin);
@@ -172,17 +168,17 @@ test("only the named JSON POST gets a bodyless, uncredentialed preflight", async
   assert.deepEqual(await f.counts(), empty);
 });
 
-test("the fixture records one page-bound ordinary challenge outside the login store", async t => {
+test("the fixture records one page-bound ordinary challenge in the login store", async t => {
   const f = await fixture(t);
   const response = await f.write();
   const result = await ordinary(response, page);
   anonymous(response, page);
   assert.equal(response.headers.get("vary"), "Origin");
-  assert.deepEqual(await f.db.prepare("SELECT * FROM fixture_challenges").first(), {
-    ...result, community_id: communityId, page, service, generation: 7,
-    subject: zeroAddress, expires_at: now + 300_000,
+  assert.deepEqual(await f.db.prepare("SELECT * FROM login_challenges").first(), {
+    challenge_id: result.id, community_id: communityId, community_origin: page,
+    subject: zeroAddress, message: result.message, expires_at: now + 300_000, consumed: 0,
   });
-  assert.deepEqual(await f.counts(), { ...empty, named: 1 });
+  assert.deepEqual(await f.counts(), { ...empty, logins: 1 });
 });
 
 for (const first of [page, service]) {
@@ -282,6 +278,9 @@ test("the fixture must still match the current approval, configuration and datab
   f.expected.pageOrigin = f.approval.pageOrigin = "https://page.example";
   await refused(await f.write({ headers: { ...post, origin: "https://page.example" } }));
   f.expected.pageOrigin = f.approval.pageOrigin = page;
+  await f.db.prepare("UPDATE application_identity SET community_origin=?").bind("https://other.invalid").run();
+  await refused(await f.write());
+  await f.db.prepare("UPDATE application_identity SET community_origin=?").bind(service).run();
   await f.db.prepare("UPDATE application_identity SET community_id=?").bind(h("1")).run();
   await refused(await f.write());
   await f.db.prepare("UPDATE application_identity SET community_id=?").bind(communityId).run();
