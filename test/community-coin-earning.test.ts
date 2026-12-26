@@ -1491,11 +1491,6 @@ test("end-to-end earning across days, second-activity same day, picture proxy, w
     [["WAVE", "—", "—"]],
   );
   assert.equal(degradedPresented.hubActivity.length, 2);
-    usdm: string | null;
-    eth: string | null;
-    streak: { days: number };
-    history: unknown[];
-  };
   assert.equal(degradedBody.live, true);
   assert.equal(degradedBody.hasEarned, true);
   assert.equal(degradedBody.coins, null);
