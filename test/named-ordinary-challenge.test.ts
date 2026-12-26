@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
-import { zeroAddress } from "viem";
+import { createPublicClient, custom, keccak256, pad, zeroAddress } from "viem";
 import { directoryInstanceId } from "../packages/community/shared-identity.ts";
 import { web2ProfileDocument } from "../packages/community/web2-directory.ts";
 import { communityFetch, type CommunityEnv } from "../services/community-application.ts";
@@ -26,6 +26,21 @@ async function fixture(t: TestContext) {
   });
   config.app.origin = service;
   config.feed.endpoint = service + "/api/feed";
+  // A confirmed block with no post events. Run the actual index and feed readers.
+  const posts = { address: config.postsContract, runtimeCodeHash: keccak256("0x6000"), deploymentBlock: 1n };
+  const client = createPublicClient({ transport: custom({
+    async request({ method }) {
+      switch (method) {
+        case "eth_chainId": return "0x18c7";
+        case "eth_blockNumber": return "0x2";
+        case "eth_getCode": return "0x6000";
+        case "eth_call": return pad(config.directory);
+        case "eth_getBlockByNumber": return { number: "0x1", hash: h("b"), transactions: [] };
+        case "eth_getLogs": return [];
+        default: throw Error("unexpected fixture RPC " + method);
+      }
+    },
+  }) });
   const env = {
     DB: db, MEDIA: media, COMMUNITY_NAME: config.app.label, APPLICATION_PROFILE_HASH: h("a"),
     COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify({
@@ -33,7 +48,7 @@ async function fixture(t: TestContext) {
       planId: "a".repeat(64), postingPeriod: "2026-01", rpcUrl: "https://rpc.invalid",
       ipfsGateways: ["https://ipfs.invalid"], managedOrigin: "https://managed.invalid",
       directoryProfile: web2ProfileDocument(profile),
-      posts: { address: config.postsContract, runtimeCodeHash: h("b"), deploymentBlock: "1" },
+      posts: { ...posts, deploymentBlock: "1" },
       freshness: { maxSafeBlockAgeSeconds: "300" },
     }),
   } as CommunityEnv;
@@ -48,6 +63,7 @@ async function fixture(t: TestContext) {
   };
   let current: typeof approval | undefined = approval;
   const ports = {
+    publicReads: { client, profile: posts },
     now: () => now,
     configuration: async () => config,
     freshConfiguration: async () => config,
@@ -126,7 +142,7 @@ test("the named page can read anonymous bootstrap, community and feed without st
   const f = await fixture(t);
   for (const route of ["/.well-known/pirate-client.json", "/api/public/community", "/api/feed"]) {
     const response = await f.call({ headers: { origin: page } }, route);
-    assert.equal(response.status, 200, route);
+    assert.equal(response.status, 200, route + " " + await response.clone().text());
     anonymous(response, "*");
     const value = await response.json() as Record<string, unknown>;
     assert.equal(value.communityId, communityId);
@@ -144,10 +160,12 @@ test("only the named JSON POST gets a bodyless, uncredentialed preflight", async
   assert.equal(response.status, 204);
   assert.equal(await response.text(), "");
   anonymous(response, page);
+  assert.equal(response.headers.get("access-control-max-age"), "0");
   assert.equal(response.headers.get("access-control-allow-methods"), "POST");
   assert.equal(response.headers.get("access-control-allow-headers"), "content-type");
   assert.equal(response.headers.get("vary"), "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
   assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await f.counts(), empty);
   f.revoke();
   await refused(await f.write());
   assert.deepEqual(await f.counts(), empty);
@@ -179,6 +197,7 @@ test("neither private requests nor wider preflights, bodies or destinations rece
   await refused(await f.preflight({ ...options, "access-control-request-headers": "content-type, authorization" }));
   await refused(await f.call({ method: "OPTIONS", headers: options, body }));
   await refused(await f.write({ headers: { "content-type": "application/json" } }));
+  await refused(await f.call({ method: "OPTIONS", headers: options, credentials: "include" }));
   await refused(await f.write({ credentials: "include" }));
   await refused(await f.write({ method: "PUT" }));
   await refused(await f.write({}, path, true, "https://other.invalid"));
@@ -206,6 +225,9 @@ test("the fixture must still match the current approval, configuration and datab
     await refused(await f.write());
     Object.assign(f.approval, original);
   }
+  f.expected.pageOrigin = f.approval.pageOrigin = service;
+  await refused(await f.write({ headers: { ...post, origin: service } }));
+  f.expected.pageOrigin = f.approval.pageOrigin = page;
   f.expected.generation = f.approval.generation = 0;
   await refused(await f.write());
   f.expected.generation = f.approval.generation = 7;
@@ -215,6 +237,8 @@ test("the fixture must still match the current approval, configuration and datab
   await f.db.prepare("UPDATE application_identity SET community_id=?").bind(h("1")).run();
   await refused(await f.write());
   await f.db.prepare("UPDATE application_identity SET community_id=?").bind(communityId).run();
+  f.ports.freshConfiguration = async () => ({ ...f.config, configurationRevision: 2 });
+  await refused(await f.write());
   f.ports.freshConfiguration = async () => ({ ...f.config, chainId: 31337 });
   await refused(await f.write());
   f.ports.freshConfiguration = async () => { f.revoke(); return f.config; };
