@@ -1140,6 +1140,8 @@ test("runCoinLaunchApproval against real service + delayed single-launch chain: 
         {
           network: req.network,
           chainId: req.chainId,
+          owner: req.ownerAddress,
+          communityId: COMMUNITY_A,
           starter: req.starter,
           attempt: req.attempt,
           coins: req.coins,

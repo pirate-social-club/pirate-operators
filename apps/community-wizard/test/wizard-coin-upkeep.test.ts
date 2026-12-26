@@ -124,6 +124,7 @@ function coinDouble(
             missing: 0,
             pays: 0,
             address: OWNER,
+            communityId: `0x${"bb".repeat(32)}` as const,
             network: "test",
             chainId: 6343,
           };

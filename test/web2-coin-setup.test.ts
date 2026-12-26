@@ -147,7 +147,7 @@ function createServiceHarness(
   const service = createCommunityCoinService({
     network: "test",
     chainId: TEST_CHAIN_ID,
-    communityId: FALLBACK_COMMUNITY,
+    communityId: getCommunityId(),
     clock: () => chain.clock,
     resolveOwner: () => getOwner(),
     async getExistingStorage() {
@@ -430,7 +430,7 @@ test("full coin setup through real Wizard server + coin service + delayed single
   let resolvedOwner: Address | null = null;
   let resolvedCommunity: Hex = FALLBACK_COMMUNITY;
 
-  const coinService = createServiceHarness(
+  const startService = () => createServiceHarness(
     t,
     coinDir,
     chain,
@@ -438,11 +438,13 @@ test("full coin setup through real Wizard server + coin service + delayed single
     () => resolvedCommunity,
   );
 
+  const coinService = startService();
+  const coinPort = { ...coinService.owner };
   const f = await hostedWizardFixture({
     publishing: true,
     scriptedInstallation: true,
     telegram: false,
-    coin: coinService.owner,
+    coin: coinPort,
     readCoinAttemptPicture: readStoredCoinAttemptPicture(coinDir),
     readCoinChainTime: () => chain.time(),
   });
@@ -491,7 +493,12 @@ test("full coin setup through real Wizard server + coin service + delayed single
   assert.equal(plainSkipped.view.coin?.stepSkipped, true);
   await assert.rejects(() => lstat(coinRootPath(coinDir)), /ENOENT/);
 
-  await f.restart();
+  await f.restart(async () => {
+    // Like the installed host, reopen the coin service pinned to the
+    // community assigned during enrollment, before any setup writes.
+    await coinService.close();
+    Object.assign(coinPort, startService().owner);
+  });
   const afterRestartClient = makeClient(f);
   const afterRestart = await waitForCoinState(afterRestartClient);
   assert.equal(afterRestart.view.coin?.status, "not-set-up");
