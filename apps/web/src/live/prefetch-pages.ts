@@ -42,6 +42,30 @@ export function mayPrefetchPages(
 }
 
 const fetchedFiles = new Set<string>();
+const inFlightFiles = new Map<string, Promise<void>>();
+
+function fetchCodeFile(
+  file: string,
+  transport: typeof fetch,
+): Promise<void> {
+  if (fetchedFiles.has(file)) return Promise.resolve();
+  const active = inFlightFiles.get(file);
+  if (active) return active;
+  const pending = (async () => {
+    const response = await transport(`/${file}`, {
+      credentials: "same-origin",
+    });
+    if (!response.ok) {
+      throw new Error(`prefetch_${response.status}`);
+    }
+    await response.arrayBuffer();
+    fetchedFiles.add(file);
+  })().finally(() => {
+    inFlightFiles.delete(file);
+  });
+  inFlightFiles.set(file, pending);
+  return pending;
+}
 
 /** Fetches the built files listed in `<script data-code-<name>>` into the HTTP
  * cache without touching the browser's ESM module map. Returns null when no
@@ -58,15 +82,7 @@ export function prefetchCodeFiles(
   if (files.length === 0) return null;
   return (async () => {
     for (const file of files) {
-      if (fetchedFiles.has(file)) continue;
-      const response = await transport(`/${file}`, {
-        credentials: "same-origin",
-      });
-      if (!response.ok) {
-        throw new Error(`prefetch_${response.status}`);
-      }
-      await response.arrayBuffer();
-      fetchedFiles.add(file);
+      await fetchCodeFile(file, transport);
     }
   })();
 }

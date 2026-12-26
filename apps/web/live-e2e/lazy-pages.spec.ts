@@ -110,6 +110,10 @@ interface FixtureOptions {
   readonly videoAuthorId?: string;
   readonly verifyFails?: () => boolean;
   readonly hold?: { readonly path: string; readonly until: Promise<void> };
+  readonly intercept?: (
+    path: string,
+    res: http.ServerResponse,
+  ) => Promise<boolean | void> | boolean | void;
   readonly silent?: ReadonlySet<string>;
 }
 
@@ -156,6 +160,8 @@ async function startFixture(options: FixtureOptions = {}) {
     const url = new URL(req.url!, origin);
     const path = url.pathname;
     requests.push(path);
+    if (options.intercept && (await options.intercept(path, res)) === true)
+      return;
     if (options.silent?.has(path)) return;
     if (options.hold?.path === path) await options.hold.until;
 
@@ -487,40 +493,37 @@ test("Home defers off-Home chunks until the first video moves, then prefetches C
   await stubConnection(page, { saveData: false, effectiveType: "4g" });
 
   let releaseVideo!: () => void;
-  await using site = await startFixture({
-    signedIn: false,
-    hold: {
-      path: `/api/media/${VIDEO_ID}/playback`,
-      until: new Promise<void>((resolve) => (releaseVideo = resolve)),
-    },
-  });
-  const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-
   let releaseCommunity!: () => void;
   let releaseSongs!: () => void;
   const communityGate = new Promise<void>((resolve) => (releaseCommunity = resolve));
   const songsGate = new Promise<void>((resolve) => (releaseSongs = resolve));
   const order: string[] = [];
 
-  await page.route("**/sign-in-sheet-*.js", async (route) => {
-    order.push("sign-in");
-    await route.continue();
+  // Gate chunk responses on the fixture server (not page.route, which disables
+  // Chromium's HTTP cache) so navigating to Community verifies the real HTTP
+  // cache hit warmed by plain fetch().
+  await using site = await startFixture({
+    signedIn: false,
+    hold: {
+      path: `/api/media/${VIDEO_ID}/playback`,
+      until: new Promise<void>((resolve) => (releaseVideo = resolve)),
+    },
+    intercept: async (path) => {
+      if (path.includes("sign-in-sheet-")) {
+        order.push("sign-in");
+      } else if (path.includes("community-feed-page-")) {
+        order.push("community");
+        await communityGate;
+      } else if (path.includes("songs-page-")) {
+        order.push("songs");
+        await songsGate;
+      } else if (path.includes("profile-pages-")) {
+        order.push("profile");
+      }
+    },
   });
-  await page.route("**/community-feed-page-*.js", async (route) => {
-    order.push("community");
-    await communityGate;
-    await route.continue();
-  });
-  await page.route("**/songs-page-*.js", async (route) => {
-    order.push("songs");
-    await songsGate;
-    await route.continue();
-  });
-  await page.route("**/profile-pages-*.js", async (route) => {
-    order.push("profile");
-    await route.continue();
-  });
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
 
   await page.goto(site.origin);
   await expect(page.locator(`[data-media-post="${VIDEO_ID}"]`)).toBeAttached();
@@ -1330,7 +1333,10 @@ test("failed prefetch never spoils a later tap, and explicit tap errors always o
     await expect(
       page.getByRole("heading", { name: "Couldn’t sign in" }),
     ).toBeVisible();
-    expect(signInHits).toBe(2);
+    // 1 failed background prefetch + 1 deduplicated hover/focus prefetch + 1 import()
+    // (Playwright page.route disables Chromium's HTTP cache across the page).
+    expect(signInHits).toBeGreaterThanOrEqual(2);
+    expect(signInHits).toBeLessThanOrEqual(3);
     await page.keyboard.press("Escape");
     expect(pageErrors).toEqual([]);
   } finally {

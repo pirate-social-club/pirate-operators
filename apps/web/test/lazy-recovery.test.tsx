@@ -116,16 +116,28 @@ test("mayPrefetchPages skips hidden or offline tabs and createPrefetchStep uses 
   document.head.append(script);
   const fallback = vi.fn(async () => ({ ok: true }));
   let hits = 0;
+  let releaseSecond!: () => void;
+  const secondGate = new Promise<void>((resolve) => {
+    releaseSecond = resolve;
+  });
   const transport: typeof fetch = async () => {
     hits++;
     if (hits === 1) return new Response("missing", { status: 404 });
+    await secondGate;
     return new Response("export const ok = 1;", { status: 200 });
   };
   try {
     const step = createPrefetchStep("testpage", fallback, transport);
     await expect(step()).rejects.toThrow("prefetch_404");
     expect(fallback).not.toHaveBeenCalled();
-    await expect(step()).resolves.toBeUndefined();
+    // Concurrent hover + focus calls share one in-flight fetch instead of firing duplicates.
+    const first = step();
+    const second = step();
+    releaseSecond();
+    await expect(Promise.all([first, second])).resolves.toEqual([
+      undefined,
+      undefined,
+    ]);
     expect(hits).toBe(2);
     expect(fallback).not.toHaveBeenCalled();
   } finally {
