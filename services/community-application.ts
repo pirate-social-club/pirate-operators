@@ -3916,9 +3916,24 @@ async function maintainWeb2Study(
   const privatePractice=communityPrivatePractice(env,deployment);
   if(privatePractice?.activities.study) {
     requirePrivateStudy(env,config,privatePractice);
+    const coinReceipts: CoinReceiptHooks | undefined = isCommunityCoinActive(
+      env,
+      ports,
+    )
+      ? {
+          enabled: true,
+          onSaved: (source) =>
+            scheduleCoinReceiptDelivery(
+              env,
+              config.communityId,
+              source,
+              (ports.now ?? Date.now)(),
+            ),
+        }
+      : undefined;
     await recoverStudyLessons({env,db:env.DB,config,reads:ports.publicReads ?? {
       client:megaethReadClient(undefined,deployment.rpcUrl),profile:publicPostsProfile(deployment),
-    },now:ports.now});
+    },now:ports.now,...(coinReceipts ? { coinReceipts } : {})});
     if (
       privatePractice.activities.study.kind === "private-v5" &&
       env.STUDY_RUNTIME === "private-v5" &&
@@ -4426,6 +4441,15 @@ async function maintainWeb2Community(
       ])).flat() }),
     ])(),
   ]);
+  // Isolated coin completion receipt retry runs before report() can throw so a
+  // failing sibling maintenance job never starves queued coin receipts.
+  if (isCommunityCoinActive(env, ports)) {
+    await drainPendingCoinReceipts(
+      env,
+      config.communityId,
+      (ports.now ?? Date.now)(),
+    ).catch(() => {});
+  }
   report([
     ...parts.flat(),
     // Read-only payment reconciliation, claim expiry, and treasury audit run
@@ -4436,14 +4460,6 @@ async function maintainWeb2Community(
     ...await songs,
     ...await drawing,
   ]);
-  // Isolated coin completion receipt retry: never delays or fails maintenance.
-  if (isCommunityCoinActive(env, ports)) {
-    await drainPendingCoinReceipts(
-      env,
-      config.communityId,
-      (ports.now ?? Date.now)(),
-    ).catch(() => {});
-  }
 }
 
 export async function communityScheduled(
@@ -4594,6 +4610,21 @@ export async function communityScheduled(
         "community_configuration_changed",
         503,
       );
+      const coinReceipts: CoinReceiptHooks | undefined = isCommunityCoinActive(
+        env,
+        ports,
+      )
+        ? {
+            enabled: true,
+            onSaved: (source) =>
+              scheduleCoinReceiptDelivery(
+                env,
+                config.communityId,
+                source,
+                (ports.now ?? Date.now)(),
+              ),
+          }
+        : undefined;
       await recoverStudyLessons({
         env,
         db: env.DB,
@@ -4603,6 +4634,7 @@ export async function communityScheduled(
           profile: publicPostsProfile(deployment),
         },
         now: ports.now,
+        ...(coinReceipts ? { coinReceipts } : {}),
       });
     } catch (error) {
       failures.push(error);

@@ -602,6 +602,7 @@ export function liveStudy(
         }
       : {}),
     db: ports.db,
+    store,
     attempts,
     now,
     consentExpiry: (owner, id) => store.consentExpiry(owner, id),
@@ -723,8 +724,15 @@ export function liveStudy(
     },
     // Internal scheduled recovery only; its caller supplies the privacy
     // database for an existing linked lesson and never starts new speech.
-    recoverSavedLesson: async (id: string) =>
-      reconcilePublication(await lessons.get(owner, id)),
+    recoverSavedLesson: async (id: string) => {
+      const lesson = await reconcilePublication(await lessons.get(owner, id));
+      if (!linked && lesson.status === "completed") {
+        ports.coinReceipts?.onSaved?.(
+          coinCompletionSource("study", lesson.lessonId),
+        );
+      }
+      return lesson;
+    },
     async get(id: string) {
       await participant(id);
       const lesson = await reconcilePublication(await lessons.get(owner, id));

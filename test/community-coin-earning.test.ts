@@ -25,6 +25,11 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import type { Address, Hex } from "viem";
 import {
+  buildCoinWalletPresentation,
+  type LiveCoinWalletData,
+} from "../apps/web/src/wallet/coin-wallet-presentation.ts";
+import type { CoinTransferEntry } from "../apps/web/src/api-contract.ts";
+import {
   createCoinEstimator,
   createCoinProgramAdapter,
 } from "../deploy/linux/community-coin-program-adapter.ts";
@@ -37,6 +42,12 @@ import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
 import { communityMigrations } from "../harness/package-migrations.ts";
 import { hashText } from "../packages/community/common.ts";
 import type { LegacyCommunityConfig } from "../packages/community/config-manifest.ts";
+import type { Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
+import { directoryInstanceId } from "../packages/community/shared-identity.ts";
+import {
+  directoryV3Build,
+  web2ProfileDocument,
+} from "../packages/community/web2-directory.ts";
 import type { Chain, Launched, MayPay, Paid } from "../packages/community-coin/chain.ts";
 import { DAY, EPOCH } from "../packages/community-coin/days.ts";
 import type { Send } from "../packages/community-coin/ledger.ts";
@@ -45,11 +56,16 @@ import {
   TEST_CHAIN_ID,
   type Network,
 } from "../packages/community-coin/network.ts";
+import { digest } from "../packages/protocol/index.ts";
 import {
   newLesson,
   type LessonState,
 } from "../packages/study/lesson.ts";
 import { StudyLessonStore } from "../packages/study/lesson-store.ts";
+import {
+  telegramStudyFence,
+  type TelegramStudyFacts,
+} from "../packages/study/telegram-publication.ts";
 import {
   communityFetch,
   communityScheduled,
@@ -65,15 +81,33 @@ import {
   deliverCoinReceiptBySource,
   drainPendingCoinReceipts,
   karaokeCoinReceipt,
+  readMemberCoinCompletion,
+  scheduleCoinReceiptDelivery,
   studyCoinReceipt,
 } from "../services/community-coin.ts";
-import type { HistoricalCommunityDeploymentProfile } from "../services/community-deployment-profile.ts";
+import type {
+  HistoricalCommunityDeploymentProfile,
+  Web2CommunityDeploymentProfile,
+} from "../services/community-deployment-profile.ts";
+import type { DancePrivateRequestSession } from "../services/dance-private-session.ts";
 import type { KaraokeResultBody } from "../packages/protocol/payments.ts";
+import {
+  liveStudy,
+  type StudyCommunityPorts,
+  type StudyEnv,
+} from "../services/study-community.ts";
+import { recoverStudyLessons } from "../services/study-recovery.ts";
+import {
+  livePrivateStudyV5,
+  type StudyV5Request,
+} from "../services/study-v5-community.ts";
 import { jpeg } from "./fixtures/community-image.ts";
 
 const E18 = 10n ** 18n;
 const ORIGIN = "https://community.example";
-const COMMUNITY_ID = ("0x" + "ab".repeat(32)) as Hex;
+const COMMUNITY_KEY = ("0x" + "ab".repeat(32)) as Hex;
+const INSTALLATION_ID = ("0x" + "ef".repeat(32)) as Hex;
+const COMMUNITY_ID = directoryInstanceId(6343, COMMUNITY_KEY);
 const OWNER = ("0x" + "50".repeat(20)) as Address;
 const MEMBER_A = ("0x" + "10".repeat(20)) as Address;
 const MEMBER_B = ("0x" + "20".repeat(20)) as Address;
@@ -407,6 +441,65 @@ function makeConfigAndDeployment(): {
   return { config, deployment };
 }
 
+function makeWeb2ConfigAndDeployment() {
+  const addr1 = ("0x" + "71".repeat(20)) as Address;
+  const addr3 = ("0x" + "73".repeat(20)) as Address;
+  const addr4 = ("0x" + "74".repeat(20)) as Address;
+  const addr5 = ("0x" + "75".repeat(20)) as Address;
+  const hash1 = ("0x" + "81".repeat(32)) as Hex;
+  const dirDoc = web2ProfileDocument({
+    schema: "pirate.web2-directory/3",
+    chainId: 6343,
+    directory: addr1,
+    directoryCodeHash: directoryV3Build.runtimeCodeHash,
+    directoryAbiSha256: directoryV3Build.abiSha256,
+    sourceCommit: "1".repeat(40),
+    deploymentBlock: 1n,
+    communityId: COMMUNITY_ID,
+    communityKey: COMMUNITY_KEY,
+    installationId: INSTALLATION_ID,
+  });
+  const config: Web2CommunityConfig = {
+    schema: "pirate.community-config/4",
+    chainId: 6343,
+    directory: addr1,
+    communityId: COMMUNITY_ID,
+    communityKey: COMMUNITY_KEY,
+    installationId: INSTALLATION_ID,
+    configurationRevision: 1,
+    postsContract: addr3,
+    controller: OWNER,
+    publisher: OWNER,
+    operatorPayments: addr4,
+    learningRecords: addr5,
+    app: { label: "community", origin: ORIGIN },
+    feed: { endpoint: `${ORIGIN}/api/feed`, signingKeyId: "k1" },
+    policies: {
+      admission: { version: "1", sha256: hash1 },
+      moderationSigner: OWNER,
+    },
+    publisherRevocations: [],
+  };
+  const deployment: Web2CommunityDeploymentProfile = {
+    schema: "pirate.community-deployment/2",
+    origin: ORIGIN,
+    name: "Test Community",
+    planId: "plan-1",
+    postingPeriod: "daily",
+    rpcUrl: "https://rpc.example",
+    ipfsGateways: ["https://ipfs.example/ipfs/"],
+    managedOrigin: "https://managed.example",
+    directoryProfile: dirDoc,
+    posts: {
+      address: addr3,
+      runtimeCodeHash: hash1,
+      deploymentBlock: "1",
+    },
+    freshness: { maxSafeBlockAgeSeconds: "120" },
+  };
+  return { config, deployment };
+}
+
 async function openCoinServiceFixture(
   t: TestContext,
   wizardDir: string,
@@ -610,10 +703,403 @@ test("installed sites keep the community coin switched off while part 4 is absen
 test("Study, Karaoke, and Dance qualification and atomic receipt insertion rules", async (t) => {
   const { db } = await openMigratedDb(t);
   const nowMs = dayAt(0, 200) * 1000;
+  const { config } = makeConfigAndDeployment();
+  const owner = { accountId: "acc-study", communityId: COMMUNITY_ID };
+  await db
+    .prepare(
+      "INSERT INTO community_accounts(account_id,author_id,created_at) VALUES(?,?,?)",
+    )
+    .bind(owner.accountId, "author-study", nowMs)
+    .run();
+  const song = {
+    chainId: 6343,
+    postsContract: config.postsContract,
+    communityId: COMMUNITY_ID,
+    postId: ("0x" + "44".repeat(32)) as Hex,
+    lyricRevision: 1,
+  };
+  const manifestDigest = ("0x" + "66".repeat(32)) as Hex;
+  const makeLine = (n: number) => ({
+    ...song,
+    lineId: (`0x${String(n).padStart(64, "0")}`) as Hex,
+    lineVersion: 1,
+    text: `line ${n}`,
+    language: "en",
+    manifestDigest,
+  });
 
-  // Study: atomic insert paired with StudyLessonStore.update CAS, excluded for
-  // active lessons, lost CAS races, and Telegram-linked lessons.
-  const store = new StudyLessonStore(db, {
+  // Helper to seed an active Study lesson with an already-assessed attempt so
+  // makeStudyLessonService.get() reconciles and finishes the lesson through the
+  // real service layer (not by calling StudyLessonStore.update directly).
+  const seedActiveWithAssessedAttempt = async (opts: {
+    requestId: string;
+    attemptId: string;
+    lines: number;
+    startedAt: number;
+    expiresAt?: number;
+    completedAt: number;
+    extraState?: Partial<LessonState>;
+    publication?: {
+      bindingJson: string;
+      state?: string;
+    };
+  }) => {
+    const rawStore = new StudyLessonStore(db);
+    const items = Array.from({ length: opts.lines }, (_, i) => makeLine(i + 1));
+    const base = newLesson(song, items, opts.startedAt);
+    const state: LessonState = {
+      ...base,
+      ...(opts.expiresAt !== undefined ? { expiresAt: opts.expiresAt } : {}),
+      ...(opts.extraState ?? {}),
+      currentIndex: 0,
+      currentAttemptId: opts.attemptId,
+      takeNumber: 1,
+    };
+    const row = await rawStore.create(owner, opts.requestId, state);
+    await db
+      .prepare(
+        `INSERT INTO study_attempts(
+          attempt_id, account_id, community_id, request_id, line_json, policy,
+          started_at, completed_at, state, audio_digest, audio_duration_ms,
+          lesson_id, presentation_number, take_number, grade_json, failure
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .bind(
+        opts.attemptId,
+        owner.accountId,
+        owner.communityId,
+        `req-${opts.attemptId}`,
+        JSON.stringify(items[0]),
+        "script_aware_token_phonetic_v5",
+        opts.startedAt,
+        opts.completedAt,
+        "assessed",
+        "0x" + "aa".repeat(32),
+        1200,
+        row.lesson_id,
+        1,
+        1,
+        JSON.stringify({ correct: true, scoreBps: 10000, rerecordReason: null }),
+        null,
+      )
+      .run();
+    if (opts.publication) {
+      await db
+        .prepare(
+          `INSERT INTO study_publications(
+            lesson_id, account_id, community_id, learner, source_json,
+            binding_json, state, receipt_json, created_at, updated_at
+          ) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+        )
+        .bind(
+          row.lesson_id,
+          owner.accountId,
+          owner.communityId,
+          MEMBER_A.toLowerCase(),
+          JSON.stringify({}),
+          opts.publication.bindingJson,
+          opts.publication.state ?? "bound",
+          null,
+          opts.startedAt,
+          opts.startedAt,
+        )
+        .run();
+    }
+    return row;
+  };
+
+  const savedSources: string[] = [];
+  const coinReceipts = {
+    enabled: true,
+    onSaved: (source: string) => savedSources.push(source),
+  };
+  const noopOperator = {
+    fetch: async () => new Response("unavailable", { status: 503 }),
+  } as unknown as Fetcher;
+
+  // 1. Private V5 Study service finishes a 2-line attempt (still active -> no receipt)
+  //    and a 1-line lesson (completed -> atomic receipt written via makeStudyLessonService).
+  const speechPolicy = {
+    communityId: COMMUNITY_ID,
+    keyGeneration: "gen1",
+    dailyUnits: 10,
+    websiteStudyReservedUnits: 5,
+    telegramTrialUnits: 0,
+  };
+  const v5Profile = {
+    schema: "pirate.study-private-runtime/5" as const,
+    version: 5 as const,
+    chainId: 6343 as const,
+    communityId: COMMUNITY_ID,
+    sourceChainId: 6343 as const,
+    contract: config.learningRecords,
+    releaseHash: ("0x" + "78".repeat(32)) as Hex,
+    speechPolicyHash: digest(speechPolicy),
+  };
+  const v5Env: StudyEnv = {
+    KARAOKE_SERVICE_MODE: "internal",
+    KARAOKE_OPERATOR: noopOperator,
+    KARAOKE_SIGNER_PRIVATE_KEY: ("0x" + "11".repeat(32)) as Hex,
+    KARAOKE_OPERATOR_ADDRESS: ("0x" + "76".repeat(20)) as Address,
+    KARAOKE_PAYMENT_CHAIN_ID: "6343",
+    STUDY_RUNTIME: "private-v5",
+    STUDY_PRIVATE_V5_PROFILE: JSON.stringify(v5Profile),
+    SPEECH_ADMISSION_CONFIG: JSON.stringify(speechPolicy),
+    SPEECH_BUDGET: {} as unknown as StudyEnv["SPEECH_BUDGET"],
+  };
+  const v5Request: StudyV5Request = {
+    session: {
+      actor: { accountId: owner.accountId, wallet: MEMBER_A.toLowerCase() },
+    } as unknown as DancePrivateRequestSession,
+    check: async () => {},
+    near: db,
+    accept: () => {},
+  };
+  const v5Ports: StudyCommunityPorts = {
+    env: v5Env,
+    db,
+    config,
+    reads: {} as StudyCommunityPorts["reads"],
+    now: () => nowMs,
+    coinReceipts,
+    privateV5: v5Request,
+  };
+  const v5Extra: Partial<LessonState> = {
+    privateV5: {
+      schema: "pirate.study-private-entry/5",
+      version: 5,
+      publication: { kind: "private" },
+      profileHash: digest(v5Profile),
+      learner: MEMBER_A.toLowerCase() as Address,
+      source: {
+        schema: "pirate.lyric-manifest/1",
+        postId: song.postId,
+        revision: 1,
+        language: "en",
+        lines: [],
+      } as unknown as NonNullable<LessonState["privateV5"]>["source"],
+    },
+  };
+  const v5Service = livePrivateStudyV5(
+    v5Ports,
+    { account_id: owner.accountId, wallet: MEMBER_A },
+    v5Request,
+  );
+  const v5Active = await seedActiveWithAssessedAttempt({
+    requestId: "req-study-v5-active-01",
+    attemptId: "att-v5-active-1",
+    lines: 2,
+    startedAt: nowMs - 5000,
+    completedAt: nowMs - 1000,
+    extraState: v5Extra,
+  });
+  const afterOneLine = await v5Service.get(v5Active.lesson_id);
+  assert.equal(afterOneLine.status, "active");
+  assert.equal(
+    (
+      await db
+        .prepare("SELECT count(*) AS n FROM coin_completion_receipts")
+        .first<{ n: number }>()
+    )?.n,
+    0,
+  );
+
+  const v5Done = await seedActiveWithAssessedAttempt({
+    requestId: "req-study-v5-done-0001",
+    attemptId: "att-v5-done-1",
+    lines: 1,
+    startedAt: nowMs - 5000,
+    completedAt: nowMs,
+    extraState: v5Extra,
+  });
+  const v5Completed = await v5Service.get(v5Done.lesson_id);
+  assert.equal(v5Completed.status, "completed");
+  assert.ok(savedSources.includes(`study:${v5Done.lesson_id}`));
+  const v5Receipt = await db
+    .prepare(
+      "SELECT source, member, activity, completed_at, status FROM coin_completion_receipts WHERE source = ?",
+    )
+    .bind(`study:${v5Done.lesson_id}`)
+    .first<{
+      source: string;
+      member: string;
+      activity: string;
+      completed_at: number;
+      status: string;
+    }>();
+  assert.deepEqual(v5Receipt, {
+    source: `study:${v5Done.lesson_id}`,
+    member: MEMBER_A.toLowerCase(),
+    activity: "study",
+    completed_at: Math.floor(nowMs / 1000),
+    status: "pending",
+  });
+
+  // 2. Website liveStudy (V4) writes receipt through makeStudyLessonService;
+  //    Telegram-linked liveStudy completes the lesson with ZERO coin receipt.
+  const authId = ("0x" + "13".repeat(32)) as Hex;
+  const v4Env: StudyEnv = {
+    KARAOKE_SERVICE_MODE: "internal",
+    KARAOKE_OPERATOR: noopOperator,
+    KARAOKE_SIGNER_PRIVATE_KEY: ("0x" + "11".repeat(32)) as Hex,
+    KARAOKE_OPERATOR_ADDRESS: ("0x" + "76".repeat(20)) as Address,
+    KARAOKE_PAYMENT_CHAIN_ID: "6343",
+    STUDY_RESULTS_V4_CONTRACT: config.learningRecords,
+    STUDY_TELEGRAM_AUTHORITY: noopOperator,
+  };
+  const v4Ports: StudyCommunityPorts = {
+    env: v4Env,
+    db,
+    config,
+    reads: {} as StudyCommunityPorts["reads"],
+    now: () => nowMs,
+    coinReceipts,
+  };
+  const v4WebRow = await seedActiveWithAssessedAttempt({
+    requestId: "req-study-v4-web-00001",
+    attemptId: "att-v4-web-1",
+    lines: 1,
+    startedAt: nowMs - 5000,
+    completedAt: nowMs,
+    publication: {
+      bindingJson: JSON.stringify({
+        target: { version: 4 },
+        authorization: { id: authId },
+        offer: { authorizationId: authId },
+      }),
+    },
+  });
+  const webService = liveStudy(v4Ports, {
+    account_id: owner.accountId,
+    wallet: MEMBER_A,
+  });
+  const webCompleted = await webService.get(v4WebRow.lesson_id);
+  assert.equal(webCompleted.status, "completed");
+  assert.ok(savedSources.includes(`study:${v4WebRow.lesson_id}`));
+  const webReceipt = await db
+    .prepare("SELECT source, status FROM coin_completion_receipts WHERE source = ?")
+    .bind(`study:${v4WebRow.lesson_id}`)
+    .first<{ source: string; status: string }>();
+  assert.deepEqual(webReceipt, {
+    source: `study:${v4WebRow.lesson_id}`,
+    status: "pending",
+  });
+
+  const tgFacts: TelegramStudyFacts = {
+    schema: "pirate.study.telegram-publication-fence/1",
+    version: 1,
+    grantId: "grant-tg-1",
+    actor: {
+      communityId: COMMUNITY_ID,
+      botId: "90001",
+      generation: 1,
+      userId: "101",
+      chatId: "101",
+    },
+    accountId: owner.accountId,
+    authorityVersion: "v1",
+  };
+  const tgFence = telegramStudyFence({ facts: tgFacts, hash: digest(tgFacts) });
+  const tgRow = await seedActiveWithAssessedAttempt({
+    requestId: "req-study-tg-linked-01",
+    attemptId: "att-tg-linked-1",
+    lines: 1,
+    startedAt: nowMs - 5000,
+    completedAt: nowMs,
+    extraState: {
+      telegram: { fenceHash: tgFence.hash, authorizationId: authId },
+    },
+    publication: {
+      bindingJson: JSON.stringify({
+        target: { version: 4 },
+        authorization: { id: authId },
+        offer: {
+          speechChannel: "telegram-linked",
+          telegramFence: { hash: tgFence.hash },
+          authorizationId: authId,
+        },
+      }),
+    },
+  });
+  const linkedService = liveStudy(
+    v4Ports,
+    { account_id: owner.accountId, wallet: MEMBER_A },
+    {
+      fence: tgFence,
+      authorizationId: authId,
+      startedAt: nowMs - 5000,
+      check: async () => {},
+    },
+  );
+  const tgCompleted = await linkedService.get(tgRow.lesson_id);
+  assert.equal(tgCompleted.status, "completed");
+  assert.equal(savedSources.includes(`study:${tgRow.lesson_id}`), false);
+  assert.equal(
+    await db
+      .prepare("SELECT 1 FROM coin_completion_receipts WHERE source = ?")
+      .bind(`study:${tgRow.lesson_id}`)
+      .first(),
+    null,
+  );
+
+  // 3. Scheduled recoverStudyLessons also saves receipts for website lessons
+  //    and excludes Telegram-linked lessons (note b).
+  const recWebRow = await seedActiveWithAssessedAttempt({
+    requestId: "req-study-recover-web1",
+    attemptId: "att-recover-web-1",
+    lines: 1,
+    startedAt: nowMs - 10_000,
+    expiresAt: nowMs - 1_000,
+    completedAt: nowMs - 2_000,
+    publication: {
+      bindingJson: JSON.stringify({
+        target: { version: 4 },
+        authorization: { id: authId },
+        offer: { authorizationId: authId },
+      }),
+    },
+  });
+  const recTgRow = await seedActiveWithAssessedAttempt({
+    requestId: "req-study-recover-tg01",
+    attemptId: "att-recover-tg-1",
+    lines: 1,
+    startedAt: nowMs - 10_000,
+    expiresAt: nowMs - 1_000,
+    completedAt: nowMs - 2_000,
+    extraState: {
+      telegram: { fenceHash: tgFence.hash, authorizationId: authId },
+    },
+    publication: {
+      bindingJson: JSON.stringify({
+        target: { version: 4 },
+        authorization: { id: authId },
+        offer: {
+          speechChannel: "telegram-linked",
+          telegramFence: { hash: tgFence.hash },
+          authorizationId: authId,
+        },
+      }),
+    },
+  });
+  await recoverStudyLessons(v4Ports, 20);
+  assert.ok(savedSources.includes(`study:${recWebRow.lesson_id}`));
+  assert.ok(
+    await db
+      .prepare("SELECT 1 FROM coin_completion_receipts WHERE source = ?")
+      .bind(`study:${recWebRow.lesson_id}`)
+      .first(),
+  );
+  assert.equal(savedSources.includes(`study:${recTgRow.lesson_id}`), false);
+  assert.equal(
+    await db
+      .prepare("SELECT 1 FROM coin_completion_receipts WHERE source = ?")
+      .bind(`study:${recTgRow.lesson_id}`)
+      .first(),
+    null,
+  );
+
+  // 4. Lost CAS race writes neither lesson nor receipt.
+  const casStore = new StudyLessonStore(db, {
     onCompleteStatement: (lessonId, state) => {
       const receipt = studyCoinReceipt(
         COMMUNITY_ID,
@@ -625,89 +1111,34 @@ test("Study, Karaoke, and Dance qualification and atomic receipt insertion rules
       return receipt ? coinReceiptInsertIfChangedStatement(db, receipt) : null;
     },
   });
-  const owner = { accountId: "acc-study", communityId: COMMUNITY_ID };
-  await db
-    .prepare(
-      "INSERT INTO community_accounts(account_id,author_id,created_at) VALUES(?,?,?)",
-    )
-    .bind(owner.accountId, "author-study", nowMs)
-    .run();
-  const song = {
-    chainId: 6343,
-    postsContract: ("0x" + "73".repeat(20)) as Address,
-    communityId: COMMUNITY_ID,
-    postId: ("0x" + "44".repeat(32)) as Hex,
-    lyricRevision: 1,
-  };
-  const manifestDigest = ("0x" + "66".repeat(32)) as Hex;
-  const baseState = newLesson(
-    song,
-    [1, 2, 3, 4].map((n) => ({
-      ...song,
-      lineId: (`0x${String(n).padStart(64, "0")}`) as Hex,
-      lineVersion: 1,
-      text: `line ${n}`,
-      language: "en",
-      manifestDigest,
-    })),
-    nowMs - 5000,
+  const casBase = newLesson(song, [makeLine(1)], nowMs - 5000);
+  const casCreated = await casStore.create(
+    owner,
+    "req-study-cas-race-001",
+    casBase,
   );
-  const created = await store.create(owner, "req-study-1234567890", baseState);
-
-  // Active lesson update (audio submission before completion) writes no receipt.
   assert.equal(
-    await store.update(owner, created, { ...baseState, presentationCount: 1 }),
+    await casStore.update(owner, casCreated, {
+      ...casBase,
+      presentationCount: 1,
+    }),
     true,
   );
   assert.equal(
-    (await db.prepare("SELECT count(*) AS n FROM coin_completion_receipts").first<{ n: number }>())?.n,
-    0,
+    await casStore.update(owner, casCreated, {
+      ...casBase,
+      status: "completed",
+      completedAt: nowMs,
+      currentIndex: null,
+      completionReason: "all_resolved",
+    }),
+    false,
   );
-
-  // Lost CAS race (stale revision) writes neither lesson nor receipt.
-  const completedState: LessonState = {
-    ...baseState,
-    status: "completed",
-    completedAt: nowMs,
-    currentIndex: null,
-    completionReason: "all_resolved",
-  };
-  assert.equal(await store.update(owner, created, completedState), false);
   assert.equal(
-    (await db.prepare("SELECT count(*) AS n FROM coin_completion_receipts").first<{ n: number }>())?.n,
-    0,
-  );
-
-  // Winning CAS update commits completed lesson and coin receipt in one batch.
-  const latestRow = await store.row(owner, created.lesson_id);
-  assert.equal(await store.update(owner, latestRow, completedState), true);
-  const savedStudy = await db
-    .prepare("SELECT source, member, activity, completed_at, status FROM coin_completion_receipts")
-    .first<{ source: string; member: string; activity: string; completed_at: number; status: string }>();
-  assert.deepEqual(savedStudy, {
-    source: `study:${created.lesson_id}`,
-    member: MEMBER_A.toLowerCase(),
-    activity: "study",
-    completed_at: Math.floor(nowMs / 1000),
-    status: "pending",
-  });
-
-  // Telegram-linked Study lesson never creates a coin receipt.
-  assert.equal(
-    studyCoinReceipt(
-      COMMUNITY_ID,
-      MEMBER_A,
-      "tg-lesson-1",
-      {
-        status: "completed",
-        completedAt: nowMs,
-        telegram: {
-          fenceHash: ("0x" + "12".repeat(32)) as Hex,
-          authorizationId: ("0x" + "13".repeat(32)) as Hex,
-        },
-      },
-      nowMs,
-    ),
+    await db
+      .prepare("SELECT 1 FROM coin_completion_receipts WHERE source = ?")
+      .bind(`study:${casCreated.lesson_id}`)
+      .first(),
     null,
   );
 
@@ -986,15 +1417,7 @@ test("end-to-end earning across days, second-activity same day, picture proxy, w
     ports,
   );
   assert.equal(walletRes.status, 200);
-  const walletBody = (await walletRes.json()) as {
-    live: boolean;
-    hasEarned: boolean;
-    coins: number | null;
-    usdm: string | null;
-    eth: string | null;
-    streak: { days: number; doneToday: boolean };
-    history: Array<{ activity: string; coins: number; ago: number }>;
-  };
+  const walletBody = (await walletRes.json()) as LiveCoinWalletData;
   assert.equal(walletBody.live, true);
   assert.equal(walletBody.hasEarned, true);
   assert.equal(walletBody.coins, 2_100);
@@ -1014,7 +1437,10 @@ test("end-to-end earning across days, second-activity same day, picture proxy, w
     ports,
   );
   assert.equal(transfersRes.status, 200);
-  assert.deepEqual(await transfersRes.json(), {
+  const transfersBody = (await transfersRes.json()) as {
+    transfers: CoinTransferEntry[];
+  };
+  assert.deepEqual(transfersBody, {
     transfers: [
       {
         txHash: "0x" + "ef".repeat(32),
@@ -1025,6 +1451,29 @@ test("end-to-end earning across days, second-activity same day, picture proxy, w
     ],
   });
 
+  // Cross-layer contract test: feed the real coin service's /api/coin/wallet
+  // and /api/coin/transfers responses directly into the Wallet view model so
+  // decimal formatting and parsing cannot drift apart.
+  const presented = buildCoinWalletPresentation(
+    walletBody,
+    transfersBody.transfers,
+    "en",
+  );
+  assert.equal(presented.chainUnavailable, false);
+  assert.equal(presented.totalUsd, "$15.42");
+  assert.deepEqual(
+    presented.tokens.map((token) => [token.symbol, token.amount, token.usdValue]),
+    [
+      ["USDm", "12.40", "$12.40"],
+      ["ETH", "0.002", "$3.00"],
+      ["WAVE", "2,100", "$0.02"],
+    ],
+  );
+  assert.equal(presented.detailActivity[0]?.kind, "sent");
+  assert.equal(presented.detailActivity[0]?.amountLabel, "-500");
+  assert.equal(presented.detailActivity[1]?.kind, "dance");
+  assert.equal(presented.detailActivity[2]?.kind, "study");
+
   // When RPC fails, /api/coin/wallet still returns local streak and history
   // while chain fields degrade to null.
   chain.rpcFails = true;
@@ -1034,10 +1483,14 @@ test("end-to-end earning across days, second-activity same day, picture proxy, w
     ports,
   );
   assert.equal(degradedRes.status, 200);
-  const degradedBody = (await degradedRes.json()) as {
-    live: boolean;
-    hasEarned: boolean;
-    coins: number | null;
+  const degradedBody = (await degradedRes.json()) as LiveCoinWalletData;
+  const degradedPresented = buildCoinWalletPresentation(degradedBody, [], "en");
+  assert.equal(degradedPresented.totalUsd, null);
+  assert.deepEqual(
+    degradedPresented.tokens.map((token) => [token.symbol, token.amount, token.usdValue]),
+    [["WAVE", "—", "—"]],
+  );
+  assert.equal(degradedPresented.hubActivity.length, 2);
     usdm: string | null;
     eth: string | null;
     streak: { days: number };
@@ -1179,13 +1632,30 @@ test("outage, 503 try_again, timeout backoff up to 1 hour, scheduled drain, and 
   assert.equal(downDrain.processed, 1);
   assert.equal(mode.calls, 1);
 
-  // Fault (409 source_reused) marks receipt fault once and stops retrying.
+  // Fault (409 source_reused) marks receipt fault once, returns { status: "none" }
+  // (never promising coins on the way), and stops retrying.
   mode.kind = "fault";
   await db
     .prepare("UPDATE coin_completion_receipts SET next_attempt_at = 0 WHERE source = ?")
     .bind(r2.source)
     .run();
-  await deliverCoinReceiptBySource(env, COMMUNITY_ID, r2.source, t0 + 210_000, 50);
+  const faultDeliver = await deliverCoinReceiptBySource(
+    env,
+    COMMUNITY_ID,
+    r2.source,
+    t0 + 210_000,
+    50,
+  );
+  assert.deepEqual(faultDeliver, { status: "none" });
+  const faultReadback = await readMemberCoinCompletion(
+    env,
+    COMMUNITY_ID,
+    MEMBER_B,
+    "dance",
+    "sub-retry-2",
+    t0 + 215_000,
+  );
+  assert.deepEqual(faultReadback, { status: "none" });
   const faultRow = await db
     .prepare("SELECT status, last_error, reported_at FROM coin_completion_receipts WHERE source = ?")
     .bind(r2.source)
@@ -1194,22 +1664,90 @@ test("outage, 503 try_again, timeout backoff up to 1 hour, scheduled drain, and 
   assert.equal(faultRow?.last_error, "source_reused");
   assert.ok(faultRow?.reported_at && faultRow.reported_at > 0);
 
-  // Service returns: communityScheduled drains pending receipt r1 and confirms
-  // it on its original learning day, without touching faulted r2.
+  // Concurrent scheduleCoinReceiptDelivery + readMemberCoinCompletion coalesce
+  // into a single /v1/completions socket request (note c).
+  let releaseHold!: () => void;
+  const holdPromise = new Promise<void>((resolve) => {
+    releaseHold = resolve;
+  });
+  let coalescedCalls = 0;
+  const heldFetcher = {
+    fetch: async (input: Request) => {
+      coalescedCalls += 1;
+      await holdPromise;
+      return liveFetcher.fetch(input);
+    },
+  };
+  const rCoalesce = studyCoinReceipt(
+    COMMUNITY_ID,
+    MEMBER_B,
+    "lesson-coalesce-1",
+    { status: "completed", completedAt: dayAt(1, 100) * 1000 },
+    dayAt(1, 100) * 1000,
+  )!;
+  await coinReceiptInsertStatement(db, rCoalesce).run();
+  chain.clock = dayAt(1, 120);
+  const bgPromises: Promise<unknown>[] = [];
+  const coalesceEnv = {
+    DB: db,
+    COMMUNITY_COIN_SERVICE: heldFetcher,
+    LIVE_WAIT_UNTIL: (work: Promise<unknown>) => bgPromises.push(work),
+  };
+  scheduleCoinReceiptDelivery(
+    coalesceEnv,
+    COMMUNITY_ID,
+    rCoalesce.source,
+    dayAt(1, 120) * 1000,
+  );
+  const readPromise = readMemberCoinCompletion(
+    coalesceEnv,
+    COMMUNITY_ID,
+    MEMBER_B,
+    "study",
+    "lesson-coalesce-1",
+    dayAt(1, 120) * 1000,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  releaseHold();
+  const [coalescedRes] = await Promise.all([readPromise, ...bgPromises]);
+  assert.equal(coalescedCalls, 1);
+  assert.equal(coalescedRes.status, "confirmed");
+
+  // Service returns: Web2 communityScheduled drains pending receipt r1 even when
+  // a sibling maintenance job (backup_copy) fails and causes report() to throw.
   mode.kind = "live";
   mode.calls = 0;
-  const { config, deployment } = makeConfigAndDeployment();
+  const { config: web2Config, deployment: web2Deployment } =
+    makeWeb2ConfigAndDeployment();
   const recoverTimeMs = t0 + 4_000_000;
   chain.clock = Math.floor(recoverTimeMs / 1000);
-  await communityScheduled(
-    { DB: db, COMMUNITY_COIN_SERVICE: stubFetcher } as unknown as CommunityEnv,
-    {
-      deployment,
-      configuration: async () => config,
-      verifyLogin: async () => true,
-      creatorHealth: async () => false,
-      coinActive: true,
-      now: () => recoverTimeMs,
+  const failingPinService = {
+    fetch: async () => new Response("pin down", { status: 503 }),
+  } as unknown as Fetcher;
+  await assert.rejects(
+    communityScheduled(
+      {
+        DB: db,
+        COMMUNITY_COIN_SERVICE: stubFetcher,
+        COMMUNITY_PIN_SERVICE: failingPinService,
+      } as unknown as CommunityEnv,
+      {
+        deployment: web2Deployment,
+        configuration: async () => web2Config,
+        freshConfiguration: async () => web2Config,
+        verifyLogin: async () => true,
+        creatorHealth: async () => false,
+        coinActive: true,
+        now: () => recoverTimeMs,
+      },
+    ),
+    (error: unknown) => {
+      const list =
+        error instanceof AggregateError ? error.errors : [error];
+      return list.some(
+        (item) =>
+          item instanceof Error && item.message === "backup_copy_unreadable",
+      );
     },
   );
   assert.equal(mode.calls, 1);

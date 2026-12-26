@@ -316,7 +316,7 @@ test("Study flow handles day 7 bonus, zero coins left, second activity today, ti
   press(secondHost, "Done");
   expect(secondExit).toHaveBeenCalledOnce();
 
-  // 4. Timeout / service down: quiet note, exits directly on Continue.
+  // 4. Timeout / service down: neutral note (never promises coins), exits directly on Continue.
   const pendingExit = vi.fn();
   const pendingHost = mount(() => (
     <StudyCompletionFlow
@@ -329,7 +329,10 @@ test("Study flow handles day 7 bonus, zero coins left, second activity today, ti
     />
   ));
   await flushUi();
-  expect(pendingHost.textContent).toContain("Your $WAVE is on the way.");
+  expect(pendingHost.textContent).toContain(
+    "Couldn’t check today’s $WAVE right now.",
+  );
+  expect(pendingHost.textContent).not.toContain("on the way");
   press(pendingHost, "Continue");
   expect(pendingExit).toHaveBeenCalledOnce();
 
@@ -405,6 +408,21 @@ test("Arabic ?lang=ar renders RTL Streak, Coins, and already-earned notes", asyn
   expect(host.textContent).toContain("مكتسبة");
   expect(host.textContent).toContain("ادرس مجدداً");
   expect(host.textContent).toContain("تم");
+
+  // Arabic timeout note is neutral and never promises coins.
+  const arPendingHost = mount(() => (
+    <StudyCompletionFlow
+      capability={{ state: "unavailable", reason: "none" }}
+      coin={liveCoin}
+      coinFetcher={stubCoinFetch({ status: "pending" })}
+      onExit={vi.fn()}
+      result={studyResult}
+      target={{ ...studyTarget, lessonId: "lesson-ar-pending" }}
+    />
+  ));
+  await flushUi();
+  expect(arPendingHost.textContent).toContain("تعذّر التحقّق من");
+  expect(arPendingHost.textContent).not.toContain("في الطريق");
 });
 
 test("Karaoke completed take advances Result -> Streak -> Coins with Sing again, while abandoned takes skip coin lookup", async () => {

@@ -555,13 +555,12 @@ test("every ledger a release can have goes to the newest in one step, and to the
     [live, all, ["0030", "0031", "0032", "0033"]],
     [{ ...live, ...quicknet }, all, ["0031", "0032", "0033"]],
     [{ ...paid, ...quicknet }, all, ["0032", "0033"]],
-    [{ ...paid, ...quicknet }, { ...paid, ...quicknet, ...coin }, ["0033"]],
+    [paid, { ...paid, ...coin }, ["0033"]],
     [preCoinAll, all, ["0033"]],
-    [quicknet, { ...quicknet, ...coin }, ["0033"]],
     [quicknet, { ...drawing, ...coin }, ["0032", "0033"]],
     [drawing, { ...drawing, ...coin }, ["0033"]],
     [all, all, []],
-    [{ ...paid, ...quicknet, ...coin }, { ...paid, ...quicknet, ...coin }, []],
+    [{ ...paid, ...coin }, { ...paid, ...coin }, []],
     [{ ...drawing, ...coin }, { ...drawing, ...coin }, []],
     [{ ...live, ...drawing, ...coin }, { ...live, ...drawing, ...coin }, []],
   ] as const;
@@ -608,6 +607,8 @@ test("every ledger a release can have goes to the newest in one step, and to the
     for (const [installed, next] of [
       [{}, quicknet], [{}, paid], [live, paid], [{}, { ...live, ...drawing }],
       [{ ...live, ...quicknet }, { ...live, ...drawing }],
+      [{ ...paid, ...quicknet }, { ...paid, ...quicknet, ...coin }],
+      [quicknet, { ...quicknet, ...coin }],
     ] as const) {
       await assert.rejects(
         validateAppendOnlyMigrationTransition(plan(installed).migrations, plan(next).migrations),

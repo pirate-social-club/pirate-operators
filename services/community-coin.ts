@@ -31,6 +31,25 @@ const VALID_ACTIVITIES = new Set<CoinActivityKind>([
   "dance",
 ]);
 
+/** Coalesces concurrent /v1/completions calls per DB + (community, source) so
+ * scheduleCoinReceiptDelivery and immediate GET /api/coin/completion share one
+ * socket request instead of sending two in parallel. */
+const inFlightByDb = new WeakMap<
+  D1Database,
+  Map<string, Promise<CoinDeliveryOutcome>>
+>();
+
+function inFlightMapFor(
+  db: D1Database,
+): Map<string, Promise<CoinDeliveryOutcome>> {
+  let map = inFlightByDb.get(db);
+  if (!map) {
+    map = new Map();
+    inFlightByDb.set(db, map);
+  }
+  return map;
+}
+
 export interface CoinServiceFetcher {
   fetch(input: Request): Promise<Response>;
 }
@@ -337,6 +356,25 @@ async function deliverReceiptRow(
   nowMs: number,
   timeoutMs: number,
 ): Promise<CoinDeliveryOutcome> {
+  const inflight = inFlightMapFor(env.DB);
+  const key = `${row.community_id.toLowerCase()}\u0000${row.source}`;
+  const existing = inflight.get(key);
+  if (existing) return existing;
+  const work = deliverReceiptRowInner(env, row, nowMs, timeoutMs).finally(
+    () => {
+      if (inflight.get(key) === work) inflight.delete(key);
+    },
+  );
+  inflight.set(key, work);
+  return work;
+}
+
+async function deliverReceiptRowInner(
+  env: CoinServiceEnv,
+  row: ReceiptRow,
+  nowMs: number,
+  timeoutMs: number,
+): Promise<CoinDeliveryOutcome> {
   if (!env.COMMUNITY_COIN_SERVICE) {
     return { response: { status: "pending" }, transportFailed: true };
   }
@@ -449,7 +487,7 @@ async function deliverReceiptRow(
         }),
       );
     }
-    return { response: { status: "pending" }, transportFailed: false };
+    return { response: { status: "none" }, transportFailed: false };
   }
 
   // Everything else (503 try_again, no_connection, etc.) keeps the receipt and
@@ -494,7 +532,7 @@ export async function deliverCoinReceiptBySource(
     const parsed = parseCompletionResult(row.result_json);
     return parsed ? { status: "confirmed", result: parsed } : { status: "none" };
   }
-  if (row.status === "fault") return { status: "pending" };
+  if (row.status === "fault") return { status: "none" };
   const outcome = await deliverReceiptRow(env, row, nowMs, timeoutMs);
   return outcome.response;
 }
@@ -702,7 +740,7 @@ export async function readMemberCoinCompletion(
     const parsed = parseCompletionResult(row.result_json);
     return parsed ? { status: "confirmed", result: parsed } : { status: "none" };
   }
-  if (row.status === "fault") return { status: "pending" };
+  if (row.status === "fault") return { status: "none" };
   const outcome = await deliverReceiptRow(
     env,
     row,

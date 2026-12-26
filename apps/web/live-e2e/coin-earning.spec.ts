@@ -61,8 +61,8 @@ const sampleWallet = {
   ],
   coins: 48_000,
   coinWorthUsd: 0.05,
-  usdm: "12400000000000000000",
-  eth: "2000000000000000",
+  usdm: "12.4",
+  eth: "0.002",
   ethWorthUsd: 3.05,
   ready: { coins: 48_000, moreTomorrow: false, reason: "ok" },
 };

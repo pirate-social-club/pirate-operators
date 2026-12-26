@@ -88,8 +88,8 @@ function sampleLiveWallet(
     ],
     coins: 48_000,
     coinWorthUsd: 0.05,
-    usdm: "12400000000000000000",
-    eth: "2000000000000000",
+    usdm: "12.4",
+    eth: "0.002",
     ethWorthUsd: 3.05,
     ready: { coins: 48_000, moreTomorrow: false, reason: "ok" },
     ...overrides,
@@ -97,13 +97,53 @@ function sampleLiveWallet(
 }
 
 test("buildCoinWalletPresentation enforces token visibility, coin-at-0 persistence, sub-cent copy, and chain-down fallback", () => {
-  // All three balances > 0.
+  // All three balances > 0 (decimal strings matching /v1/member/view CONTRACT.md).
   const full = buildCoinWalletPresentation(sampleLiveWallet(), [], "en");
   expect(full.totalUsd).toBe("$15.50");
   expect(full.tokens.map((t) => t.symbol)).toEqual(["USDm", "ETH", "WAVE"]);
   expect(full.tokens[0]?.amount).toBe("12.40");
+  expect(full.tokens[0]?.usdValue).toBe("$12.40");
   expect(full.tokens[1]?.amount).toBe("0.002");
+  expect(full.tokens[1]?.usdValue).toBe("$3.05");
   expect(full.tokens[2]?.amount).toBe("48,000");
+
+  // Whole-number decimal strings ("5", "1") parse as 5 USDm and 1 ETH, never wei.
+  const wholeDecimals = buildCoinWalletPresentation(
+    sampleLiveWallet({
+      usdm: "5",
+      eth: "1",
+      ethWorthUsd: 1500,
+      coins: 0,
+      coinWorthUsd: 0,
+      hasEarned: true,
+    }),
+    [],
+    "en",
+  );
+  expect(wholeDecimals.totalUsd).toBe("$1,505.00");
+  expect(wholeDecimals.tokens[0]?.amount).toBe("5.00");
+  expect(wholeDecimals.tokens[0]?.usdValue).toBe("$5.00");
+  expect(wholeDecimals.tokens[1]?.amount).toBe("1");
+  expect(wholeDecimals.tokens[1]?.usdValue).toBe("$1,500.00");
+
+  // Tiny non-zero decimals stay visible with compact "<0.01" / "<0.0001" display.
+  const tiny = buildCoinWalletPresentation(
+    sampleLiveWallet({
+      usdm: "0.004",
+      eth: "0.00001",
+      ethWorthUsd: 0.002,
+      coins: 0,
+      coinWorthUsd: 0,
+      hasEarned: false,
+    }),
+    [],
+    "en",
+  );
+  expect(tiny.totalUsd).toBe("Less than $0.01");
+  expect(tiny.tokens.map((t) => [t.symbol, t.amount, t.usdValue])).toEqual([
+    ["USDm", "<0.01", "Less than $0.01"],
+    ["ETH", "<0.0001", "Less than $0.01"],
+  ]);
 
   // Coin stays at 0 once earned; USDm and ETH disappear at 0.
   const atZero = buildCoinWalletPresentation(

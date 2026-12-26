@@ -201,7 +201,7 @@ export interface CoinWalletLiveSummary {
   readonly dailyMin: number;
   readonly dailyMax: number;
   readonly leastSwap: number;
-  readonly paused: boolean;
+  readonly paused: boolean | null;
   readonly deliveryPaused: boolean;
 }
 export type CoinWalletResponse =

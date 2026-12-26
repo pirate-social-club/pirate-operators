@@ -22,29 +22,13 @@ import ethIconUrl from "./assets/eth.svg";
 import harborCoinUrl from "./assets/harbor-coin.svg";
 import usdmIconUrl from "./assets/usdm.svg";
 import { coinWalletMessage, type CoinWalletKey } from "./coin-wallet-locale.ts";
+import type {
+  CoinActivityItem,
+  CoinTokenKind,
+  CoinWalletToken,
+} from "../coin-wallet-presentation.ts";
 
-export type CoinTokenKind = "coin" | "usdm" | "eth";
-
-export interface CoinWalletToken {
-  readonly id: string;
-  readonly kind: CoinTokenKind;
-  readonly symbol: string;
-  readonly name: string;
-  readonly amount: string;
-  readonly usdValue: string;
-  readonly hasBalance: boolean;
-  /** Optional custom icon URL; pass null for a live coin with no picture. */
-  readonly iconSrc?: string | null;
-}
-
-export interface CoinActivityItem {
-  readonly id: string;
-  readonly kind: "study" | "karaoke" | "dance" | "sent";
-  readonly dateLabel?: string;
-  readonly dateKey?: "today" | "yesterday";
-  readonly amountLabel: string;
-  readonly positive: boolean;
-}
+export type { CoinActivityItem, CoinTokenKind, CoinWalletToken };
 
 const TOKEN_ICONS: Record<CoinTokenKind, string> = {
   coin: harborCoinUrl,

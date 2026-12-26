@@ -277,6 +277,7 @@ export function livePrivateStudyV5(
   });
   const lessons = makeStudyLessonService({
     db,
+    store,
     attempts,
     now,
     consentExpiry: async () => Infinity,

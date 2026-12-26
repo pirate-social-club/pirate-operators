@@ -115,7 +115,7 @@ export const REVIEWED_APPEND_ONLY_MIGRATIONS: readonly ReviewedMigration[] = [
     sha256: "f92af483254919e72f6c7814fe9d2a551fbd1afcb92a3f27fc600ba3ee96fc07",
     statements: 1,
     needs: [QUICKNET],
-    feature: ["0032_drawing_sender.sql"],
+    feature: [QUICKNET],
   },
   {
     name: "0033_community_coin_receipts.sql",
