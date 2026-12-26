@@ -96,10 +96,9 @@ def load_choices(path):
     require(type(c["features"]) is list and all(x in FEATURES for x in c["features"])
             and len(set(c["features"])) == len(c["features"]), "choices_features_invalid")
     if "hostnameMode" in c:
-        require(c["hostnameMode"] == "hns-primary" and not {"hnsHostname", "ensName", "ensMirrorAdmissionFile"} & c.keys(),
+        require(c["hostnameMode"] == "hns-primary" and not {"hnsHostname", "ensMirrorAdmissionFile"} & c.keys(),
                 "hns_primary_selection_invalid")
         require(hns_name(c["hostname"]), "choices_hns_hostname_invalid")
-        require("live" not in c["features"], "hns_primary_live_refused")
     # The Wizard can activate Study and Karaoke only together with Dance.
     require("dance" in c["features"] or not {"study", "karaoke"} & set(c["features"]), "study_and_karaoke_require_dance")
     for flag in ("drawingSender", "installDocker"):
