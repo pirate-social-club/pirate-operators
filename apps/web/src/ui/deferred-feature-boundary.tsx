@@ -1,5 +1,5 @@
 import type { JSX } from "@solidjs/web";
-import { createEffect, createSignal, Errored, Loading, onCleanup, Show } from "solid-js";
+import { createEffect, createSignal, Errored, Loading, Show } from "solid-js";
 import { ErrorState } from "./error-state.tsx";
 
 /** Turns true only after `pending` stays true past `delayMs` so fast loads do
@@ -12,7 +12,7 @@ export function createDelayedLoading(pending: () => boolean, delayMs = 300) {
       return;
     }
     const timer = setTimeout(() => setShowing(true), delayMs);
-    onCleanup(() => clearTimeout(timer));
+    return () => clearTimeout(timer);
   });
   return showing;
 }

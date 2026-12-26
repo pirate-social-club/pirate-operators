@@ -10,6 +10,7 @@ const PAGE_CODE = {
   dance: "./src/live/dance-pages.tsx",
   wallet: "./src/live/rewards.tsx",
   home: "./src/media/home-feed.tsx",
+  signin: "./src/live/sign-in-sheet.tsx",
   community: "./src/shell/community-feed-page.tsx",
   songs: "./src/shell/songs-page.tsx",
   song: "./src/shell/song-page.tsx",

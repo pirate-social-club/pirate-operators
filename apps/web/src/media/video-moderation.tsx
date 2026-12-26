@@ -9,6 +9,41 @@ import { toast } from "../design-system.ts";
 import { mediaClient, MediaHttpError } from "./client.ts";
 import { liveStatusLocale, type LocaleCode } from "../live-status-locale.ts";
 
+export interface VideoClipSummary {
+  readonly title: string;
+  readonly detail?: string;
+}
+
+/** Identifies a specific clip using only fields already loaded on the page
+ * (author handle when known, plus published timestamp) so two takes of the
+ * same song are distinguishable without any extra network request. */
+export function videoClipSummary(
+  item: {
+    readonly title: string;
+    readonly artist?: string;
+    readonly readyAt?: number;
+  },
+  authorHandle?: string,
+  locale: LocaleCode = liveStatusLocale(),
+): VideoClipSummary {
+  const title = item.artist ? `${item.title} - ${item.artist}` : item.title;
+  const parts: string[] = [];
+  const handle = authorHandle?.trim();
+  if (handle) parts.push(handle);
+  if (typeof item.readyAt === "number" && Number.isFinite(item.readyAt)) {
+    parts.push(
+      new Date(item.readyAt).toLocaleString(locale === "ar" ? "ar" : undefined, {
+        dateStyle: "medium",
+        timeStyle: "medium",
+      }),
+    );
+  }
+  return {
+    title,
+    detail: parts.length > 0 ? parts.join(" · ") : undefined,
+  };
+}
+
 export function videoRevokeCopy(
   title: string | null | undefined,
   locale: LocaleCode = liveStatusLocale(),

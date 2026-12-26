@@ -1,5 +1,5 @@
 import { askBeforeLeaving } from "./live-hold.ts";
-import { Show, createEffect, createSignal, lazy, onCleanup } from "solid-js";
+import { Show, createEffect, createSignal, lazy } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import {
   AppHeader,
@@ -92,15 +92,15 @@ export function CommunityAppShell(props: {
       }
       if (menuLoaded()) return;
       let alive = true;
-      onCleanup(() => {
-        alive = false;
-      });
       void loadMobileNavDrawer().then(
         () => {
           if (alive) setMenuLoaded(true);
         },
         () => undefined,
       );
+      return () => {
+        alive = false;
+      };
     },
   );
   const navigate = (href: string) => {

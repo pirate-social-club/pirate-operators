@@ -2,7 +2,11 @@ import { createMemo, createSignal, flush, lazy } from "solid-js";
 import { render } from "@solidjs/web";
 import { afterEach, expect, test, vi } from "vitest";
 import { loadOnce } from "../src/live/load-once.ts";
-import { prefetchPagesSequentially } from "../src/live/prefetch-pages.ts";
+import {
+  createPrefetchStep,
+  mayPrefetchPages,
+  prefetchPagesSequentially,
+} from "../src/live/prefetch-pages.ts";
 import {
   createDelayedLoading,
   DeferredFeatureBoundary,
@@ -12,6 +16,8 @@ import {
   ProfilePagesMount,
   type OwnerVideosConfig,
 } from "../src/shell/profiles/profile-pages.tsx";
+import { videoClipSummary } from "../src/media/video-moderation.tsx";
+import { VideoRevokeDialog } from "../src/media/video-revoke-dialog.tsx";
 
 const disposers: Array<() => void> = [];
 
@@ -77,9 +83,11 @@ test("createDelayedLoading stays quiet under 300 ms and shows loading after 300 
   setPending(true);
   flush();
   vi.advanceTimersByTime(250);
+  flush();
   expect(showing()).toBe(false);
 
   vi.advanceTimersByTime(60);
+  flush();
   expect(showing()).toBe(true);
 
   setPending(false);
@@ -90,10 +98,39 @@ test("createDelayedLoading stays quiet under 300 ms and shows loading after 300 
   setPending(true);
   flush();
   vi.advanceTimersByTime(150);
+  flush();
   setPending(false);
   flush();
   vi.advanceTimersByTime(300);
+  flush();
   expect(showing()).toBe(false);
+});
+
+test("mayPrefetchPages skips hidden or offline tabs and createPrefetchStep uses plain fetch without poisoning import()", async () => {
+  expect(mayPrefetchPages({ onLine: false }, { visibilityState: "visible" })).toBe(false);
+  expect(mayPrefetchPages({ onLine: true }, { visibilityState: "hidden" })).toBe(false);
+  expect(mayPrefetchPages({ onLine: true, connection: { saveData: false, effectiveType: "4g" } }, { visibilityState: "visible" })).toBe(true);
+
+  const script = document.createElement("script");
+  script.setAttribute("data-code-testpage", "app/assets/test-page-abc12345.js");
+  document.head.append(script);
+  const fallback = vi.fn(async () => ({ ok: true }));
+  let hits = 0;
+  const transport: typeof fetch = async () => {
+    hits++;
+    if (hits === 1) return new Response("missing", { status: 404 });
+    return new Response("export const ok = 1;", { status: 200 });
+  };
+  try {
+    const step = createPrefetchStep("testpage", fallback, transport);
+    await expect(step()).rejects.toThrow("prefetch_404");
+    expect(fallback).not.toHaveBeenCalled();
+    await expect(step()).resolves.toBeUndefined();
+    expect(hits).toBe(2);
+    expect(fallback).not.toHaveBeenCalled();
+  } finally {
+    script.remove();
+  }
 });
 
 test("DeferredFeatureBoundary suppresses error wall while suppressError is true and shows Close beside Reload when false", async () => {
@@ -265,4 +302,55 @@ test("ProfilePagesMount keeps OwnerVideos mounted without aborting in-flight rea
   await vi.waitFor(() =>
     expect(document.body.textContent).toContain("Harbor Signal"),
   );
+});
+
+test("videoClipSummary and VideoRevokeDialog distinguish two takes of the same song by author and time", async () => {
+  const take1 = {
+    id: "11111111-1111-4111-8111-111111111111",
+    songKey: "0x" + "2".repeat(64),
+    songRevision: 1,
+    title: "Harbor Signal",
+    readyAt: Date.UTC(2026, 11, 26, 4, 10, 0),
+    playbackUrl: "/api/media/11111111-1111-4111-8111-111111111111/playback",
+    durationMs: 4000,
+  };
+  const take2 = {
+    ...take1,
+    id: "22222222-2222-4222-8222-222222222222",
+    readyAt: Date.UTC(2026, 11, 26, 4, 15, 30),
+    playbackUrl: "/api/media/22222222-2222-4222-8222-222222222222/playback",
+  };
+  const s1 = videoClipSummary(take1, "member-one", "en");
+  const s2 = videoClipSummary(take2, "member-two", "en");
+  expect(s1.title).toBe("Harbor Signal");
+  expect(s1.detail).toContain("member-one");
+  expect(s2.detail).toContain("member-two");
+  expect(s1.detail).not.toBe(s2.detail);
+
+  // Even for the same author, two takes have distinct timestamps.
+  const sameAuthor2 = videoClipSummary(take2, "member-one", "en");
+  expect(sameAuthor2.detail).not.toBe(s1.detail);
+
+  const dispose = render(
+    () => (
+      <VideoRevokeDialog
+        target={take2}
+        authorHandle="member-two"
+        pending={false}
+        error=""
+        onCancel={() => {}}
+        onConfirm={() => {}}
+      />
+    ),
+    document.body,
+  );
+  disposers.push(dispose);
+
+  await vi.waitFor(() =>
+    expect(document.querySelector("[data-video-revoke-clip]")).not.toBeNull(),
+  );
+  const clipText =
+    document.querySelector("[data-video-revoke-clip]")?.textContent ?? "";
+  expect(clipText).toContain("Harbor Signal");
+  expect(clipText).toContain("member-two");
 });

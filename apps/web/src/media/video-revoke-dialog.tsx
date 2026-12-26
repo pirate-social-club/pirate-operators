@@ -11,10 +11,11 @@ import {
   Type,
 } from "../design-system.ts";
 import { liveStatusLocale, liveStatusLocaleAttrs } from "../live-status-locale.ts";
-import { videoRevokeCopy } from "./video-moderation.tsx";
+import { videoClipSummary, videoRevokeCopy } from "./video-moderation.tsx";
 
 export function VideoRevokeDialog(props: {
   target: MediaFeedItem | null;
+  authorHandle?: string;
   pending: boolean;
   error: string;
   returnFocus?: () => HTMLElement | undefined;
@@ -23,6 +24,10 @@ export function VideoRevokeDialog(props: {
 }) {
   const locale = () => liveStatusLocale();
   const copy = () => videoRevokeCopy(props.target?.title, locale());
+  const clip = () =>
+    props.target
+      ? videoClipSummary(props.target, props.authorHandle, locale())
+      : undefined;
   const attrs = () => (locale() === "ar" ? liveStatusLocaleAttrs("ar") : {});
   return (
     <Modal
@@ -43,6 +48,24 @@ export function VideoRevokeDialog(props: {
       >
         <ModalHeader>
           <ModalTitle {...attrs()}>{copy().title}</ModalTitle>
+          <Show when={clip()}>
+            {(summary) => (
+              <p
+                class="text-sm font-medium text-foreground/80"
+                data-video-revoke-clip
+                dir="auto"
+              >
+                <span>{summary().title}</span>
+                <Show when={summary().detail}>
+                  {(detail) => (
+                    <span class="font-normal text-muted-foreground">
+                      {` · ${detail()}`}
+                    </span>
+                  )}
+                </Show>
+              </p>
+            )}
+          </Show>
           <ModalDescription>
             <span {...attrs()}>{copy().description}</span>
           </ModalDescription>

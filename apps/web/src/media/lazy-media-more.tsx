@@ -1,4 +1,4 @@
-import { createEffect, createSignal, lazy, onCleanup, Show } from "solid-js";
+import { createEffect, createSignal, lazy, Show } from "solid-js";
 import { IconDotsThree, Spinner } from "../design-system.ts";
 import { loadOnce } from "../live/load-once.ts";
 import {
@@ -6,6 +6,7 @@ import {
   DeferredFeatureBoundary,
   restoreFocus,
 } from "../ui/deferred-feature-boundary.tsx";
+import type { VideoClipSummary } from "./video-moderation.tsx";
 
 export interface MediaMoreAction {
   readonly id: string;
@@ -39,6 +40,8 @@ const LazyMediaMoreSheet = lazy(loadMediaMoreMenu, {
 export function LazyMediaMore(props: {
   /** False when another video row is active so a slow load never opens over it. */
   readonly active?: boolean;
+  /** Identifies this clip (song, author, timestamp) inside the menu/sheet. */
+  readonly clip?: VideoClipSummary;
   readonly isMuted: boolean;
   readonly onToggleMute: () => void;
   readonly actions?: readonly MediaMoreAction[];
@@ -85,15 +88,15 @@ export function LazyMediaMore(props: {
       }
       if (desktopLoaded()) return;
       let alive = true;
-      onCleanup(() => {
-        alive = false;
-      });
       void loadMediaMoreMenu().then(
         () => {
           if (alive) setDesktopLoaded(true);
         },
         () => undefined,
       );
+      return () => {
+        alive = false;
+      };
     },
   );
 
@@ -106,15 +109,15 @@ export function LazyMediaMore(props: {
       }
       if (sheetLoaded()) return;
       let alive = true;
-      onCleanup(() => {
-        alive = false;
-      });
       void loadMediaMoreMenu().then(
         () => {
           if (alive) setSheetLoaded(true);
         },
         () => undefined,
       );
+      return () => {
+        alive = false;
+      };
     },
   );
 
@@ -188,6 +191,7 @@ export function LazyMediaMore(props: {
             <LazyMediaMoreDesktop
               open={isActive() && menuOpen()}
               onOpenChange={setMenuOpen}
+              clip={props.clip}
               isMuted={props.isMuted}
               onToggleMute={props.onToggleMute}
               actions={props.actions}
@@ -244,6 +248,7 @@ export function LazyMediaMore(props: {
           <LazyMediaMoreSheet
             open={isActive() && sheetOpen()}
             onOpenChange={setSheetOpen}
+            clip={props.clip}
             returnFocus={() =>
               phoneTrigger?.isConnected ? phoneTrigger : undefined
             }

@@ -297,7 +297,10 @@ async function startFixture(options: FixtureOptions = {}) {
       return json(res, {
         schema: "pirate.community-profile-list/1",
         communityId: COMMUNITY,
-        profiles: [fixtureProfile(COMMUNITY, AUTHOR_ID, "Harbor Member")],
+        profiles: [
+          fixtureProfile(COMMUNITY, AUTHOR_ID, "Harbor Member"),
+          fixtureProfile(COMMUNITY, OTHER_AUTHOR_ID, "Dockside Take"),
+        ],
       });
     }
     if (path === `/api/public/authors/${AUTHOR_ID}`) {
@@ -328,13 +331,16 @@ async function startFixture(options: FixtureOptions = {}) {
       return json(res, { error: "not_found" }, 404);
     }
 
-    const rel = path.startsWith("/app/assets/") ? path.slice(1) : "index.html";
+    const isAsset = path.startsWith("/app/assets/");
+    const rel = isAsset ? path.slice(1) : "index.html";
     const file = join(DIST, rel);
     try {
       const data = await readFile(file);
       res.writeHead(200, {
         "content-type": TYPES[extname(file)] ?? "application/octet-stream",
-        "cache-control": "no-store",
+        "cache-control": isAsset
+          ? "public, max-age=31536000, immutable"
+          : "no-store",
       });
       res.end(data);
     } catch {
@@ -1258,28 +1264,41 @@ async function routeAutoMoss(page: Page) {
   });
 }
 
-test("failed lazy loads recover on the next tap without reloading (page, menus, sign-in)", async ({
+test("failed prefetch never spoils a later tap, and explicit tap errors always offer Close beside Reload page", async ({
   browser,
 }) => {
-  let failVerify = true;
   await using site = await startFixture({
     signedIn: false,
-    verifyFails: () => failVerify,
+    verifyFails: () => true,
   });
 
-  // 1. Page: failed background prefetch + failed direct tap both recover without reload.
-  const pageContext = await browser.newContext({
+  // 1. Background prefetch failure (plain fetch) never poisons a later user tap on Community or Sign in.
+  const prefetchContext = await browser.newContext({
     viewport: { width: 390, height: 844 },
   });
-  const page = await pageContext.newPage();
+  const page = await prefetchContext.newPage();
   const pageErrors: string[] = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
   await stubConnection(page, { saveData: false, effectiveType: "4g" });
+  await routeAutoMoss(page);
+  let failSignIn = true;
+  let signInHits = 0;
   let failCommunity = true;
   let communityHits = 0;
-  let failSongs = true;
-  let songsHits = 0;
   try {
+    await page.route("**/sign-in-sheet-*.js", async (route) => {
+      signInHits++;
+      if (failSignIn) {
+        await route.fulfill({
+          status: 404,
+          contentType: "text/plain",
+          headers: { "cache-control": "no-store" },
+          body: "Not found",
+        });
+      } else {
+        await route.continue();
+      }
+    });
     await page.route("**/community-feed-page-*.js", async (route) => {
       communityHits++;
       if (failCommunity) {
@@ -1293,9 +1312,46 @@ test("failed lazy loads recover on the next tap without reloading (page, menus, 
         await route.continue();
       }
     });
-    await page.route("**/songs-page-*.js", async (route) => {
-      songsHits++;
-      if (failSongs) {
+
+    await page.goto(site.origin);
+    await videoMoving(page).toBe(true);
+    // Background prefetch starts with Sign in, fails once, and stops cleanly.
+    await expect.poll(() => signInHits).toBe(1);
+    await page.waitForTimeout(200);
+    expect(communityHits).toBe(0);
+
+    // Network recovers: clicking Sign in opens SignInSheet cleanly without reloading!
+    failSignIn = false;
+    const signInBtn = page
+      .getByRole("button", { name: "Sign in", exact: true })
+      .filter({ visible: true })
+      .first();
+    await signInBtn.click();
+    await expect(
+      page.getByRole("heading", { name: "Couldn’t sign in" }),
+    ).toBeVisible();
+    expect(signInHits).toBe(2);
+    await page.keyboard.press("Escape");
+    expect(pageErrors).toEqual([]);
+  } finally {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await prefetchContext.close();
+  }
+
+  // Background prefetch failure on Community (after Sign in succeeds) never spoils tapping Community.
+  const commContext = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+  });
+  const commPage = await commContext.newPage();
+  const commErrors: string[] = [];
+  commPage.on("pageerror", (error) => commErrors.push(error.message));
+  await stubConnection(commPage, { saveData: false, effectiveType: "4g" });
+  let failCommOnce = true;
+  let commHits = 0;
+  try {
+    await commPage.route("**/community-feed-page-*.js", async (route) => {
+      commHits++;
+      if (failCommOnce) {
         await route.fulfill({
           status: 404,
           contentType: "text/plain",
@@ -1306,43 +1362,26 @@ test("failed lazy loads recover on the next tap without reloading (page, menus, 
         await route.continue();
       }
     });
+    await commPage.goto(site.origin);
+    await videoMoving(commPage).toBe(true);
+    await expect.poll(() => commHits).toBe(1);
 
-    await page.goto(site.origin);
-    await videoMoving(page).toBe(true);
-    // Background prefetch hits Community and fails once.
-    await expect.poll(() => communityHits).toBe(1);
-    failCommunity = false;
-    // User navigates to Community without reloading: forgotten rejection allows clean retry.
-    await page.evaluate(() => {
+    failCommOnce = false;
+    await commPage.evaluate(() => {
       location.hash = "#/community";
     });
     await expect(
-      page.locator(`[data-community-post="${POST_ID}"]`),
+      commPage.locator(`[data-community-post="${POST_ID}"]`),
     ).toBeVisible();
-    expect(communityHits).toBe(2);
-
-    // User taps Songs while offline/404, exits home, then retries once network is back.
-    await page.evaluate(() => {
-      location.hash = "#/songs";
-    });
-    await expect(
-      page.getByRole("heading", { name: "Songs could not be loaded" }),
-    ).toBeVisible();
-    expect(songsHits).toBe(1);
-    await page.getByRole("button", { name: "Go home" }).click();
-    failSongs = false;
-    await page.evaluate(() => {
-      location.hash = "#/songs";
-    });
-    await expect(page.getByRole("heading", { name: "Your songs" })).toBeVisible();
-    expect(songsHits).toBe(2);
-    expect(pageErrors).toEqual([]);
+    expect(commHits).toBe(2);
+    expect(commErrors).toEqual([]);
   } finally {
-    await page.unrouteAll({ behavior: "ignoreErrors" });
-    await pageContext.close();
+    await commPage.unrouteAll({ behavior: "ignoreErrors" });
+    await commContext.close();
   }
 
-  // 2. Menus (Video options + Navigation) and Sign in: fail once, recover on next tap without reload.
+  // 2. Menus (Video options + Navigation): explicit tap 404 -> Close restores focus,
+  //    second tap still shows Reload page beside Close, and Reload page recovers cleanly.
   const menuContext = await browser.newContext({
     viewport: { width: 390, height: 844 },
   });
@@ -1350,17 +1389,11 @@ test("failed lazy loads recover on the next tap without reloading (page, menus, 
   const menuErrors: string[] = [];
   menuPage.on("pageerror", (error) => menuErrors.push(error.message));
   await stubConnection(menuPage, { saveData: true, effectiveType: "4g" });
-  await routeAutoMoss(menuPage);
 
   let failMore = true;
-  let moreHits = 0;
   let failNav = true;
-  let navHits = 0;
-  let failSignIn = true;
-  let signInHits = 0;
   try {
     await menuPage.route("**/media-more-menu-*.js", async (route) => {
-      moreHits++;
       if (failMore) {
         await route.fulfill({
           status: 404,
@@ -1373,21 +1406,7 @@ test("failed lazy loads recover on the next tap without reloading (page, menus, 
       }
     });
     await menuPage.route("**/mobile-nav-drawer-*.js", async (route) => {
-      navHits++;
       if (failNav) {
-        await route.fulfill({
-          status: 404,
-          contentType: "text/plain",
-          headers: { "cache-control": "no-store" },
-          body: "Not found",
-        });
-      } else {
-        await route.continue();
-      }
-    });
-    await menuPage.route("**/sign-in-sheet-*.js", async (route) => {
-      signInHits++;
-      if (failSignIn) {
         await route.fulfill({
           status: 404,
           contentType: "text/plain",
@@ -1404,7 +1423,6 @@ test("failed lazy loads recover on the next tap without reloading (page, menus, 
       menuPage.locator(`[data-media-post="${VIDEO_ID}"]`),
     ).toBeAttached();
 
-    // Video options fails -> Close restores focus -> next tap succeeds without reload.
     const moreBtn = menuPage
       .locator(`[data-media-post="${VIDEO_ID}"]`)
       .getByRole("button", { name: "More options", exact: true })
@@ -1413,22 +1431,40 @@ test("failed lazy loads recover on the next tap without reloading (page, menus, 
     await expect(
       menuPage.getByRole("heading", { name: "Video options could not be loaded" }),
     ).toBeVisible();
+    await expect(
+      menuPage.getByRole("button", { name: "Reload page", exact: true }),
+    ).toBeVisible();
     await menuPage.getByRole("button", { name: "Close", exact: true }).click();
     await expect(
-      menuPage.getByRole("heading", { name: "Video options could not be loaded" }),
+      menuPage.locator("[data-deferred-feature-error]"),
     ).toHaveCount(0);
     await expect(moreBtn).toBeFocused();
-    expect(moreHits).toBe(1);
 
-    failMore = false;
+    // Even on a second failure (where the browser module map remembers the 404),
+    // both Reload page and Close remain available and Reload page recovers cleanly.
     await moreBtn.click();
+    await expect(
+      menuPage.getByRole("button", { name: "Reload page", exact: true }),
+    ).toBeVisible();
+    await expect(
+      menuPage.getByRole("button", { name: "Close", exact: true }),
+    ).toBeVisible();
+    failMore = false;
+    await menuPage.getByRole("button", { name: "Reload page", exact: true }).click();
+    await expect(
+      menuPage.locator(`[data-media-post="${VIDEO_ID}"]`),
+    ).toBeAttached();
+    await menuPage
+      .locator(`[data-media-post="${VIDEO_ID}"]`)
+      .getByRole("button", { name: "More options", exact: true })
+      .filter({ visible: true })
+      .click();
     await expect(
       menuPage.locator('[data-media-more-row="mute"]').filter({ visible: true }),
     ).toBeVisible();
-    expect(moreHits).toBe(2);
     await menuPage.keyboard.press("Escape");
 
-    // Navigation drawer fails -> Close restores focus -> next tap succeeds without reload.
+    // Navigation drawer 404 -> Close restores focus -> second tap shows Reload + Close -> Reload recovers.
     const navBtn = menuPage.getByRole("button", {
       name: "Open navigation",
       exact: true,
@@ -1439,37 +1475,31 @@ test("failed lazy loads recover on the next tap without reloading (page, menus, 
     ).toBeVisible();
     await menuPage.getByRole("button", { name: "Close", exact: true }).click();
     await expect(
-      menuPage.getByRole("heading", { name: "Navigation could not be loaded" }),
+      menuPage.locator("[data-deferred-feature-error]"),
     ).toHaveCount(0);
     await expect(navBtn).toBeFocused();
-    expect(navHits).toBe(1);
 
-    failNav = false;
     await navBtn.click();
+    await expect(
+      menuPage.getByRole("button", { name: "Reload page", exact: true }),
+    ).toBeVisible();
+    await expect(
+      menuPage.getByRole("button", { name: "Close", exact: true }),
+    ).toBeVisible();
+    failNav = false;
+    await menuPage.getByRole("button", { name: "Reload page", exact: true }).click();
+    await expect(
+      menuPage.locator(`[data-media-post="${VIDEO_ID}"]`),
+    ).toBeAttached();
+    await menuPage
+      .getByRole("button", { name: "Open navigation", exact: true })
+      .click();
     await expect(
       menuPage.getByRole("navigation", {
         name: "Community navigation",
         exact: true,
       }),
     ).toBeVisible();
-    expect(navHits).toBe(2);
-    await menuPage.keyboard.press("Escape");
-
-    // Sign in hover preload fails -> next Sign in tap loads SignInSheet cleanly without reload.
-    const signInBtn = menuPage
-      .getByRole("button", { name: "Sign in", exact: true })
-      .filter({ visible: true })
-      .first();
-    await signInBtn.focus();
-    await expect.poll(() => signInHits).toBe(1);
-
-    failSignIn = false;
-    failVerify = true;
-    await signInBtn.click();
-    await expect(
-      menuPage.getByRole("heading", { name: "Couldn’t sign in" }),
-    ).toBeVisible();
-    expect(signInHits).toBe(2);
     expect(menuErrors).toEqual([]);
   } finally {
     await menuPage.unrouteAll({ behavior: "ignoreErrors" });
@@ -1652,9 +1682,32 @@ test("stale-tab 404 never covers a running or finished sign-in and recovers clea
     ).toHaveCount(0);
     await expect(moreBtn).toBeFocused();
 
-    // Once the chunk is available again, Remove video retries and opens cleanly without reload.
-    revokeGone = false;
+    // Second tap still offers Reload page beside Close, and Reload page recovers cleanly
+    // and shows the clip's author/timestamp in the Remove video confirmation dialog.
     await moreBtn.click();
+    await revokePage
+      .locator('[data-media-more-row="revoke"]')
+      .filter({ visible: true })
+      .click();
+    await expect(
+      revokePage.getByRole("button", { name: "Reload page", exact: true }),
+    ).toBeVisible();
+    await expect(
+      revokePage.getByRole("button", { name: "Close", exact: true }),
+    ).toBeVisible();
+
+    revokeGone = false;
+    await revokePage
+      .getByRole("button", { name: "Reload page", exact: true })
+      .click();
+    await expect(
+      revokePage.locator(`[data-media-post="${VIDEO_ID}"]`),
+    ).toBeAttached();
+    await revokePage
+      .locator(`[data-media-post="${VIDEO_ID}"]`)
+      .getByRole("button", { name: "More options", exact: true })
+      .filter({ visible: true })
+      .click();
     await revokePage
       .locator('[data-media-more-row="revoke"]')
       .filter({ visible: true })
@@ -1662,6 +1715,9 @@ test("stale-tab 404 never covers a running or finished sign-in and recovers clea
     await expect(
       revokePage.getByRole("heading", { name: "Remove video", exact: true }),
     ).toBeVisible();
+    await expect(
+      revokePage.locator("[data-video-revoke-clip]"),
+    ).toContainText("Dockside Take");
     expect(revokeHits).toBe(2);
     expect(revokeErrors).toEqual([]);
   } finally {
@@ -1677,7 +1733,13 @@ test("slow video options and navigation drawer show delayed loading and never op
     signedIn: true,
     publisher: true,
     reportUrl: "https://reports.example/flag",
-    extraVideos: [{ id: VIDEO_ID_2, title: "Second Harbor Clip" }],
+    extraVideos: [
+      {
+        id: VIDEO_ID_2,
+        title: SONG_TITLE,
+        authorId: OTHER_AUTHOR_ID,
+      },
+    ],
   });
 
   // 1. Phone and desktop: Video 1 More tapped while chunk is slow -> 300ms spinner ->
@@ -1749,6 +1811,9 @@ test("slow video options and navigation drawer show delayed loading and never op
           .locator(`[data-media-more-row="report-${VIDEO_ID_2}"]`)
           .filter({ visible: true }),
       ).toBeVisible();
+      await expect(
+        page.locator("[data-media-more-clip]").filter({ visible: true }),
+      ).toContainText("Dockside Take");
       await expect(
         page
           .locator(`[data-media-more-row="report-${VIDEO_ID}"]`)

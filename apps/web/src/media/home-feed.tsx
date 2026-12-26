@@ -93,15 +93,15 @@ export function HomeFeed(props: {
         revokeReturnFocus = document.activeElement;
       if (revokeLoaded()) return;
       let alive = true;
-      onCleanup(() => {
-        alive = false;
-      });
       void loadVideoRevokeDialog().then(
         () => {
           if (alive) setRevokeLoaded(true);
         },
         () => undefined,
       );
+      return () => {
+        alive = false;
+      };
     },
   );
   const reportUrl = () => publicReport(props.reportUrl).reportUrl;
@@ -217,6 +217,12 @@ export function HomeFeed(props: {
         >
           <LazyVideoRevokeDialog
             target={moderation.target()}
+            authorHandle={(() => {
+              const target = moderation.target();
+              return target?.authorId
+                ? props.authorOf?.(target.authorId)?.handle
+                : undefined;
+            })()}
             pending={moderation.pending()}
             error={moderation.error()}
             returnFocus={() =>

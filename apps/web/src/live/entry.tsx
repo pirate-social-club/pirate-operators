@@ -115,6 +115,7 @@ import {
 import { SongPlaybackProvider } from "../shell/player/playback-context.tsx";
 import { SongDetailLoading } from "../shell/song-detail-loading.tsx";
 import {
+  createPrefetchStep,
   mayPrefetchPages,
   prefetchPagesSequentially,
 } from "./prefetch-pages.ts";
@@ -2541,8 +2542,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   onCleanup(() => {
     prefetchDisposed = true;
   });
+  const prefetchSignIn = createPrefetchStep("signin", loadSignInSheet);
+  const prefetchCommunity = createPrefetchStep("community", loadCommunityPage);
+  const prefetchSongs = createPrefetchStep("songs", loadSongsPage);
+  const prefetchProfile = createPrefetchStep("profile", loadProfilePages);
   // Once Home's first video moves, or after 3 seconds of quiet, fetch the main
-  // off-Home tabs one after another unless Data Saver or a 2g link is active.
+  // off-Home tabs one after another while the tab is visible and online.
   createEffect(
     () => {
       if (pagesPrefetched || walletPage || practiceOpen() || notOpen() || !boot())
@@ -2557,10 +2562,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         pagesPrefetched = true;
         void prefetchPagesSequentially(
           [
-            ...(!session() ? [loadSignInSheet] : []),
-            loadCommunityPage,
-            loadSongsPage,
-            loadProfilePages,
+            ...(!session() ? [prefetchSignIn] : []),
+            prefetchCommunity,
+            prefetchSongs,
+            prefetchProfile,
           ],
           () => !prefetchDisposed && !walletPage && !practiceOpen(),
         );
@@ -2808,15 +2813,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         handleReturnFocus = document.activeElement;
       if (chooseHandleLoaded()) return;
       let alive = true;
-      onCleanup(() => {
-        alive = false;
-      });
       void loadChooseHandle().then(
         () => {
           if (alive) setChooseHandleLoaded(true);
         },
         () => undefined,
       );
+      return () => {
+        alive = false;
+      };
     },
   );
   const [signInSheetLoaded, setSignInSheetLoaded] = createSignal(false, {
@@ -2836,15 +2841,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       }
       if (signInSheetLoaded()) return;
       let alive = true;
-      onCleanup(() => {
-        alive = false;
-      });
       void loadSignInSheet().then(
         () => {
           if (alive) setSignInSheetLoaded(true);
         },
         () => undefined,
       );
+      return () => {
+        alive = false;
+      };
     },
   );
   const accountHandle = () => {
@@ -3132,7 +3137,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       accountAvatarSrc={accountAvatarSrc()}
       composing={view() === "publish" && (gate().kind === "signed-out" || canOpenComposer() || Boolean(boot() && !settling() && session()?.liveHost === true))}
       onSignIn={() => void startFreshSignIn()}
-      onPreloadSignIn={() => void loadSignInSheet().catch(() => {})}
+      onPreloadSignIn={() => {
+        if (mayPrefetchPages()) void prefetchSignIn().catch(() => {});
+      }}
     >
       <SongPlaybackProvider scopeKey={boot()?.communityId || "anonymous"}>
       <Show when={handleState().mode !== null || chooseHandleLoaded()}>
