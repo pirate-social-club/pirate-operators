@@ -33,6 +33,13 @@ for (const applied of [false, true]) test(`retained ENS first Publish after site
   assert.match((await upgrade()).stderr, /web2_upgrade_ens_journal_invalid/);
   assert.equal(await page.journal(), "{");
   await writeFile(page.path, page.saved);
+  assert.equal(await backend(), original);
+  // Neither a different Wizard directory nor a lease for another directory
+  // can establish that the installed site has no outstanding publication.
+  const changed = applied ? { wizardDirectory: f.root } : { controlDirectory: f.root };
+  await writeFile(boot.backendConfigPath, JSON.stringify({ ...boot.gen1BackendConfigObj, ...changed }));
+  assert.match((await upgrade()).stderr, /web2_upgrade_service_boot_entry_mismatch/);
+  await boot.writeGen1BootEntry();
   assert.equal((await f.docker.readState()).counts.stop, before.counts.stop);
   await assert.rejects(lstat(join(f.dirs.plan, "web2-upgrade-journal.json")), { code: "ENOENT" });
   assert.equal(await backend(), original);

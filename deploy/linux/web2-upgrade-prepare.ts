@@ -46,7 +46,7 @@ import type { Web2SigningAdmission } from "./managed-key-channel.ts";
 import type { HnsRedirectTls } from "./hns-redirect-entrance.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
 import { verifySharedBinding } from "./shared-ingress.ts";
-import { readUpgradeEnsPage } from "./web2-upgrade-names.ts";
+import { readUpgradeEnsPage, requireSettledFirstEnsPublish } from "./web2-upgrade-names.ts";
 import {
   validateAppendOnlyMigrationTransition,
   type MigrationPlanEntry,
@@ -3055,6 +3055,12 @@ export async function prepareWeb2UpgradeCandidate(
     "web2_prepare_candidate_window_invalid",
     409,
   );
+
+  if (priorPolicy.ensMirrorAdmissionSha256 !== undefined) {
+    const runtime = await readPrivateJSON<{ wizardDirectory: string }>(localConfig.runtimeProfileFile);
+    insist(runtime.wizardDirectory === wizardDirectory, "web2_prepare_backend_configuration_mismatch", 409);
+    await requireSettledFirstEnsPublish(wizardDirectory);
+  }
 
   const outDir = cfg.outputs.outputDirectory;
   await ensureFreshPrivateOutputDirectory(outDir);

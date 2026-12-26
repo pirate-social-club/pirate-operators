@@ -763,8 +763,10 @@ async function createSyntheticFixture(
       checkPeerSha256: "a".repeat(64), identityManifestSha256: "b".repeat(64),
     };
   }
-  if (opts.retainedEns) opts.ensMirrorAdmissionFile = await installEnsPage(root, priorPolicyBody,
-    hostIssuer.trust, hostIssuer.privateKey, COMMUNITY_ID, GEN1_SOURCE_HEAD, QUALIFIED_MIRROR_CID);
+  const ensMirrorAdmissionFile = opts.retainedEns
+    ? await installEnsPage(root, priorPolicyBody, hostIssuer.trust, hostIssuer.privateKey,
+        COMMUNITY_ID, GEN1_SOURCE_HEAD, QUALIFIED_MIRROR_CID)
+    : opts.ensMirrorAdmissionFile;
   const signedPriorPolicy = signRecord(
     priorPolicyBody,
     hostIssuer.trust,
@@ -1135,8 +1137,7 @@ async function createSyntheticFixture(
     wizardDirectory: wizardDir,
     media: { keyRef: "media-key-1", keyGeneration: 1 },
     ...(includeSpeech ? { speech: { keyRef: "speech-key-1", keyGeneration: 1 } } : {}),
-    ...(Object.hasOwn(opts, "ensMirrorAdmissionFile")
-      ? { ensMirrorAdmissionFile: opts.ensMirrorAdmissionFile } : {}),
+    ...(opts.retainedEns || Object.hasOwn(opts, "ensMirrorAdmissionFile") ? { ensMirrorAdmissionFile } : {}),
     dns: { serverIpv4: "1.1.1.1" },
     canonicalIngress: { port: opts.publicPorts ? 443 : 19443, caFile: upstreamCaFile },
     wizard: {
@@ -2725,6 +2726,10 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
     broken.pendingWrite.first.pin = "bad";
     await writeFile(page.path, JSON.stringify(broken));
     await assert.rejects(prepare(), /web2_upgrade_ens_journal_invalid/);
+    await rename(page.path, page.path + ".broken");
+    await symlink(page.path + ".missing", page.path);
+    await assert.rejects(prepare(), /web2_upgrade_ens_journal_invalid/);
+    await rename(page.path + ".broken", page.path);
     await writeFile(page.path, page.saved);
     await page.resolve();
     await page.loseRenewal();
