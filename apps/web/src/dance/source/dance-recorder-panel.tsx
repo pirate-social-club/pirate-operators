@@ -1,4 +1,5 @@
 import { RecordingVideo } from "../recording-video.tsx";
+import type { CommunityCoinCapability } from "../../api-contract.ts";
 import { createDancePostingViewport, dancePostingAllowed } from "./dance-viewport.ts";
 import { isServer } from "@solidjs/web";
 import {
@@ -87,6 +88,9 @@ export function DanceRecorderPanel(props: {
   readonly onSignIn?: () => void;
   readonly recorder?: typeof createDanceRecorder;
   readonly assertFreshPosting?: () => void;
+  readonly coin?: CommunityCoinCapability | null;
+  readonly coinAccount?: string | null;
+  readonly coinFetcher?: typeof fetch;
 }) {
   const postingAllowed = createDancePostingViewport();
   const assertFreshPosting = () => {
@@ -651,6 +655,9 @@ export function DanceRecorderPanel(props: {
               songLabel={options.songLabel}
               localPreview={preview()}
               journey={journey}
+              coin={props.coin}
+              coinAccount={props.coinAccount}
+              coinFetcher={props.coinFetcher}
               onBack={options.onBack}
               onTryAgain={options.onBack}
               onAccessLost={deny}

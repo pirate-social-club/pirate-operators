@@ -1,4 +1,5 @@
 import { createMemo, onCleanup, Show, untrack } from "solid-js";
+import type { CommunityCoinCapability } from "../api-contract.ts";
 import { StudyPage } from "../study/page.tsx";
 import type { StudySong } from "../../../../packages/study/lesson.ts";
 import { createStudyStartHandoff, type StudyStartHandoff } from "../study/client.ts";
@@ -41,6 +42,7 @@ export interface LearningPageMountProps {
     ticket: KaraokeHistoryTicket | null,
     generation: number,
   ) => void;
+  coin?: CommunityCoinCapability | null;
 }
 
 /** A new URL, session or community disposes the original page/controller. A
@@ -126,6 +128,7 @@ export function LearningPageMount(props: LearningPageMountProps) {
                   serviceMode={owner.serviceMode}
                   privateKaraoke={owner.privateKaraoke}
                   signInPermission={owner.signInPermission}
+                  coin={props.coin}
                   onExit={props.onExit}
                   onConnect={props.onConnect}
                   onLearningActions={lease.publish}
@@ -144,6 +147,7 @@ export function LearningPageMount(props: LearningPageMountProps) {
                 studyRuntime={owner.studyRuntime}
                 startHandoff={start}
                 song={song}
+                coin={props.coin}
                 onExit={props.onExit}
                 onConnect={props.onConnect}
                 onLessonOpened={onLessonOpened}

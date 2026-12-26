@@ -129,7 +129,7 @@ async function applyInstalledSchema(db: D1Database) {
   )).stdout) as Source[];
   const numbered = await split(migrations, communityMigrations(await readdir(migrations), {
     ...web2PrivatePracticeMigrations({ study: true, karaoke: true, dance: true, rewards: true }),
-    quicknet: true, drawingSender: true, liveSwarm: true, livePaid: true,
+    quicknet: true, drawingSender: true, liveSwarm: true, livePaid: true, coinReceipts: true,
   }));
   await runRetainedBatch(db, numbered.flatMap(({ statements }) => statements.map((statement) => db.prepare(statement))));
   const overlays = await split(root, ["packages/community/catalog-phase-rebuild.sql",

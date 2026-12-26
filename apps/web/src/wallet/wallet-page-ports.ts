@@ -1,4 +1,5 @@
 import type { RewardWalletView } from "../../../../packages/rewards/contracts.ts";
+import type { CommunityCoinCapability } from "../api-contract.ts";
 import type { LocaleCode } from "../locale.ts";
 import type { RewardsData } from "../live/rewards-data.ts";
 import type { WalletSendAdapterV1 } from "./contracts.ts";
@@ -18,4 +19,7 @@ export interface LiveRewardWalletProps {
   identity?: WalletIdentityPresentation;
   /** Optional explicit locale override (defaults to `?lang=ar` in the live app). */
   locale?: LocaleCode;
+  /** Live community coin capability, when active on this site. */
+  coin?: CommunityCoinCapability | null;
+  coinFetcher?: typeof fetch;
 }

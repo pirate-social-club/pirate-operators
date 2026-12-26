@@ -6,6 +6,7 @@ import type { DanceRoute } from "../shell/routing.ts";
 import { DancePage, DancePageLoading, danceLoadingKind } from "../dance/dance-page.tsx";
 import { ErrorState } from "../ui/error-state.tsx";
 import { sameValues } from "./same-values.ts";
+import type { CommunityCoinCapability } from "../api-contract.ts";
 import type { CommunityDanceCapability } from "./api.ts";
 
 /** The default App reaches this real composition. There is no producer override.
@@ -29,6 +30,8 @@ export function DancePageMount(props: {
   onManage(reviewId: string): void;
   onTryAgain?(review: AnyDanceReview): void;
   onAccessLost(): void;
+  coin?: CommunityCoinCapability | null;
+  coinAccount?: string | null;
 }) {
   const snapshot = createMemo(() => {
     const route = props.route, capability = props.capability;
@@ -109,6 +112,8 @@ export function DancePageMount(props: {
             // cannot sign out a successor. Real denial retains this generation.
             if (owns() && owner.generation !== null) props.onAccessLost();
           }}
+          coin={props.coin}
+          coinAccount={props.coinAccount}
         />;
       }}</Show>
     </div>
