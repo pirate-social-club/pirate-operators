@@ -30,7 +30,7 @@ PARTS = {
     "base": "acb14b3a131d5a824a61c727ad0237039ab8ce89aff431a26cbd415bc211a302",
     "download": "81b9e3a8c546c00c100797a4308d127c5c5017317e5b78160c57dacb312be6d8",
     "updates": "85ee3be9c5c8a7609c5b1c75874b515b9d51082ed22165135f9ff62ace2e5040",
-    "choices": "590ee51b6b7341ca0a63aacabfb41083eae456a476d21526e03cd9db637815b8",
+    "choices": "0c29860adf8a7f113be11b3008cce70ffa2f0772e055b7ad305777a49ba50e77",
     "host": "471cb451594fc6b682664c4d8030e0cddbf885c87d3e4dfe1cf5019751e3bda9",
     "record": "eda5215dc9c5124b40315c0552953eb3dab4d2416f87d8d36f677f6e2e98c8be",
     "room": "892f0ab71c04e0486f6f625853acbe768156811450d06617413f7edcaa7147f1",
@@ -200,6 +200,9 @@ def main(args, host):
             stopping = args[1:] == ["--stop-attended"]
             naming = args[1:] == ["--names"]
             choices = load_choices(args[0]) if len(args) in (1, 3) or stopping or naming else None
+            # Intent only. Outside enrollment must independently verify this exact origin before setup can use it.
+            if choices and choices.get("hostnameMode") == "hns-primary":
+                raise Stop("hns_primary_trust_unavailable")
             key = take_key(choices["recognition"]["credentials"]) if choices and "recognition" in choices else None
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, held)
