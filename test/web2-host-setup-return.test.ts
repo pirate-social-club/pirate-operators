@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
 
 const run = promisify(execFile), program = join(import.meta.dirname, "../deploy/linux/web2-host-setup-cli.py");
@@ -98,9 +98,7 @@ except m.Stop as stop: print(json.dumps(stop.report))`, program, choices, base, 
   assert(!(await readdir(base)).includes("opened"));
 });
 
-// A restart could delete a later delivery, accept a different path with the
-// same digest, follow a linked marker or block after cleanup already finished.
-test("resumed setup removes only the opened copy it placed", async (t) => {
+async function resumeFixture(t: TestContext) {
   const base = await realpath(await mkdtemp(join(tmpdir(), "setup-resume-")));
   t.after(() => rm(base, { recursive: true, force: true }));
   const opened = join(base, "opened"), other = join(base, "other"), digest = "a".repeat(64);
@@ -109,13 +107,22 @@ test("resumed setup removes only the opened copy it placed", async (t) => {
     await writeFile(join(directory, "copy-sha256"), marker + "\n", { mode: 0o600 });
     await writeFile(join(directory, "payload"), "synthetic");
   };
-  const resume = async (directory = opened, copySha256 = digest) => {
+  const resume = async (directory = opened, copySha256 = digest, interrupt = false) => {
     const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", `
-import importlib.util, json, sys
+import importlib.util, json, os, sys
 from pathlib import Path
 spec = importlib.util.spec_from_file_location("setup", sys.argv[1])
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 base = Path(sys.argv[2])
+if sys.argv[5] == "interrupt":
+    unlink = os.unlink
+    def interrupt(path, *, dir_fd=None):
+        unlink(path, dir_fd=dir_fd)
+        if Path(path).name == "copy-sha256":
+            parent = Path(f"/proc/self/fd/{dir_fd}").resolve() if dir_fd is not None else Path(path).parent
+            (base / "stopped").write_text(str(parent))
+            raise m.Stop("interrupted_inside_cleanup")
+    os.unlink = interrupt
 class Machine(m.Host):
     setup = keys = library = base
     def account(self, *args): pass
@@ -128,6 +135,7 @@ class Setup(m.Setup):
     def place(self, *args): self.state = base
     def directory(self, *args): pass
     def node(self, *args, **kwargs):
+        if "returned" in self.done: raise m.Stop("placed_twice")
         return {"placed": 1, "accounts": {}, "names": {"hns": {"name": "site.hns-test"}}}
     def save(self, name, value):
         super().save(name, value)
@@ -142,9 +150,49 @@ try:
     s.recorded()
     s.steps()
 except m.Stop as stop: print(stop.report["error"])
-`, program, base, directory, copySha256]);
+`, program, base, directory, copySha256, interrupt ? "interrupt" : "continue"]);
     return stdout.trim().split("\n").at(-1);
   };
+  const interruptCleanup = async () => {
+    await deliver(opened, digest);
+    assert.equal(await resume(), "interrupted_after_placement");
+    assert.equal(await resume(opened, digest, true), "interrupted_inside_cleanup");
+    const stopped = await readFile(join(base, "stopped"), "utf8");
+    assert(!(await readdir(stopped)).includes("copy-sha256"));
+    return stopped;
+  };
+  return { base, opened, other, digest, deliver, resume, interruptCleanup };
+}
+
+// Losing the marker during removal could strand a placed return or place it twice.
+test("resumed setup finishes cleanup interrupted after unlinking the copy marker", async (t) => {
+  const { interruptCleanup, resume } = await resumeFixture(t);
+  const stopped = await interruptCleanup();
+  assert.equal(await resume(), "issuer_reached");
+  await assert.rejects(readdir(stopped), { code: "ENOENT" });
+  assert.equal(await resume(), "issuer_reached");
+});
+
+// A new delivery or a replacement at the interrupted location must never be swept up with the old copy.
+test("resumed setup keeps both trees when interrupted cleanup is ambiguous", async (t) => {
+  const { opened, other, digest, deliver, resume, interruptCleanup } = await resumeFixture(t);
+  const stopped = await interruptCleanup(), remaining = await readdir(stopped);
+  await deliver(opened, "b".repeat(64));
+  assert.equal(await resume(), "community_return_other_copy");
+  assert.deepEqual((await readdir(opened)).sort(), ["copy-sha256", "payload"]);
+  assert.deepEqual(await readdir(stopped), remaining);
+  await rename(opened, other);
+  await rename(stopped, other + "-original");
+  await deliver(stopped, digest);
+  assert.equal(await resume(), "community_return_other_copy");
+  assert.deepEqual((await readdir(stopped)).sort(), ["copy-sha256", "payload"]);
+  assert.deepEqual(await readdir(other + "-original"), remaining);
+});
+
+// A restart could delete a later delivery, accept a different path with the
+// same digest, follow a linked marker or block after cleanup already finished.
+test("resumed setup removes only the opened copy it placed", async (t) => {
+  const { base, opened, other, digest, deliver, resume } = await resumeFixture(t);
   await deliver(opened, digest);
   assert.equal(await resume(), "interrupted_after_placement");
   assert.equal(await resume(), "issuer_reached");
@@ -162,6 +210,43 @@ except m.Stop as stop: print(stop.report["error"])
   assert.equal(await resume(), "community_return_other_copy");
   assert.deepEqual((await readdir(opened)).sort(), ["copy-sha256", "payload"]);
   assert.deepEqual((await readdir(other)).sort(), ["copy-sha256", "payload"]);
+});
+
+// Even before cleanup starts, a saved placement cannot identify a new delivery by digest alone.
+test("resumed setup checks the original directory and its marker before cleanup", async (t) => {
+  const { opened, other, digest, deliver, resume } = await resumeFixture(t);
+  await deliver(opened, digest);
+  assert.equal(await resume(), "interrupted_after_placement");
+  await rename(opened, other);
+  await deliver(opened, digest);
+  assert.equal(await resume(), "community_return_other_copy");
+  await rm(opened, { recursive: true });
+  await rename(other, opened);
+  await deliver(other, digest);
+  const marker = join(opened, "copy-sha256");
+  await rm(marker);
+  assert.equal(await resume(), "community_return_other_copy");
+  await symlink(join(other, "copy-sha256"), marker);
+  assert.equal(await resume(), "community_return_other_copy");
+  assert.deepEqual((await readdir(opened)).sort(), ["copy-sha256", "payload"]);
+});
+
+// Older records prove placement but cannot identify the directory to remove.
+test("resumed setup with an older journal needs an absent directory", async (t) => {
+  const { base, opened, other, digest, deliver, resume } = await resumeFixture(t);
+  await deliver(opened, digest);
+  assert.equal(await resume(), "interrupted_after_placement");
+  const file = join(base, "a-example", "steps.json"), saved = JSON.parse(await readFile(file, "utf8"));
+  const { placed, accounts, names, chosen, opened: choice } = saved.returned;
+  saved.returned = { placed, accounts, names, chosen };
+  await writeFile(file, JSON.stringify(saved));
+  assert.equal(await resume(), "choices_changed");
+  assert.deepEqual((await readdir(opened)).sort(), ["copy-sha256", "payload"]);
+  await rename(opened, other);
+  assert.equal(await resume(), "issuer_reached");
+  saved.returned.opened = choice;
+  await writeFile(file, JSON.stringify(saved));
+  assert.equal(await resume(), "issuer_reached");
 });
 
 // Way to fail: somebody answers, the copy is placed, and only then setup stops for a writer that still reads the chain.
