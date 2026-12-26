@@ -36,7 +36,7 @@ try own-balance-ignored $L "(this.isChecked(c.member) ? 0 : this.due(c.member, a
 try always-funded $L "if (after > before && after > there)" "if (false)"
 try paid-part-needed-again $L "if (after > before && after > there)" "if (plus.coins + plus.bonus > there - before)"
 try paid-day-needs-coins $L "if (after > before && after > there)" "if (after > there)"
-try no-most $L "Math.min(this.due(member, arrived), most, again?.coins || Infinity)" "Math.min(this.due(member, arrived), again?.coins || Infinity)"
+try no-most $L "Math.min(slot.due, most, again?.coins || Infinity)" "Math.min(slot.due, again?.coins || Infinity)"
 try pays-what-was-planned $C "return a.coins === s.coins;" "return true;"
 try no-second-look $C "if (this.ledger.stamp() !== stamp) continue;" ""
 try scan-order $C "this.ledger.owed(arrived, member)" "this.ledger.owed(arrived)"
@@ -45,7 +45,7 @@ try coins-can-shrink $D "Math.max(0, sum(after, (d) => d.coins + d.bonus) - sum(
 try no-lowest-price $C "if (!Number.isFinite(shownDollars) || shownDollars <= 0) throw new Error(\"amount_invalid\");" ""
 try rise-given-away $C "Math.max(dollars, shownDollars) * 0.995" "shownDollars * 0.995"
 try stops-at-open $C "if (!(await this.#pay(c, send))) return null;" "if (!(await this.#pay(c, send))) return true;"
-try never-shrinks $L "return { ...again, coins };" "return again;"
+try never-shrinks $L "return { ...again, coins, maxSigned };" "return again;"
 try pays-another-wallet $C "return !p || (!isSame(p.to, s.to) && this.ledger.isCurrent(s)) ? []" "return !p ? []"
 try same-ids-after-new-key $L "this.#community, this.#signer.toLowerCase(), member, n" "this.#community, member, n"
 try tomorrows-rule-for-today $L "last?.day === today ? today + 1 : today)" "today + 1)"
@@ -79,7 +79,7 @@ try no-least-on-add $H "coins * 97n / 100n" "0n"
 try raises-for-anyone $H "if ((owner as Address).toLowerCase() === payer.toLowerCase()) calls.push" "calls.push"
 try spends-more $H "amountInMaximum: most" "amountInMaximum: most * 2n"
 try asks-for-money-again $C "if (came) return { came, note, has: 0, fee: 0, missing: 0, pays: 0 };" ""
-try launch-not-looked-for $C "(await this.#isLive(payer, this.draft())) ? this.live().coins : 0" "0"
+try launch-not-looked-for $C "(await this.#isLive(payer, this.draft(), mayWrite)) ? this.live().coins : 0" "0"
 try purchase-not-seen $C "rise > 0n ? whole(rise * CEILING_PART) : 0" "0"
 try unlisted-contract $H "s.starters?.find((x) => this.net.starters.includes(x)) ?? this.net.starters[0]" "s.starters?.[0] ?? this.net.starters[0]"
 try any-wallet-adds $C 'if (!isSame(payer, this.live().owner)) throw new Error("wrong_wallet");' ""
@@ -88,7 +88,7 @@ try emptied-wallet-forgotten $C "row?.id === id && BigInt(held!) < holds ?" "row
 try looks-too-late $C 'what === "add" ? await this.came() :' 'what === "add" ? { came: 0, note: null } :'
 try ticks-off-another $C 'delete from adding where ceiling = ?").run(note)' 'delete from adding").run()'
 try only-the-first-attempt $C "this.#attempts().map((a) => a.starter)" "this.#attempts().slice(0, 1).map((a) => a.starter)"
-try backup-asks-for-money $C "await this.#isLive(payer, this.draft())" "await this.confirm()"
+try backup-asks-for-money $C "await this.#isLive(payer, this.draft(), mayWrite)" "await this.confirm(mayWrite)"
 try rules-from-the-look $C "this.ledger.setRules(c.perDay, c.streak, l.at);" "this.ledger.setRules(c.perDay, c.streak, Math.floor(Date.now() / 1000));"
 try earlier-counts $C 'if (at < this.live().at) throw new Error("coin_not_started");' ''
 try never-for-good $C "at > time - SURE" "true"
@@ -96,7 +96,7 @@ try for-good-too-soon $C "at > time - SURE" "false"
 try never-compared $C "if (!found.length) return use(" "return use("
 try compares-one-each $C "this.ledger.takeOver(found); i = 0;" "this.ledger.takeOver(found); return use(there, this.#arrived(open, was));"
 try counts-nobody-new $C "if (member) who.add(member);" ""
-try takes-over-anything $C "return p && isSame(p.to, s.to); });" "return p; });"
+try takes-over-anything $C "if (isSame(p.to, s.to)) return [s];" "return [s];"
 try week-without-comparing $C "coin = this.live(); await this.catchUp();" "coin = this.live();"
 try goes-on-without-money $C 'if (e?.message === "fee_account_empty") break;' ''
 try gives-up-at-once $H "i < (isFinal ? 1 : 10)" "i < 1"
@@ -129,7 +129,7 @@ try nobody-before-the-scan $L "this.wallet(member) ?? member as Address" "this.w
 try source-of-anybody $L 'if (known && known.member !== c.member) throw new Error("source_reused");' ""
 try sent-again-another-day $L "known?.day ?? dayOf(c.at)" "dayOf(c.at)"
 try source-forgotten $L 'if (!known) this.#db.prepare("insert into sources values (?,?,?)").run(c.source, c.member, day);' ""
-try shrink-not-written $L 'this.#db.prepare("update sends set coins = ? where id = ?").run(coins, again.id);' ""
+try shrink-not-written $L 'this.#db.prepare("update sends set coins = ?, max_signed = ? where id = ?").run(coins, maxSigned, again.id);' ""
 try main-chain $H "constructor(net: Network) { onlyTest(net.chainId);" "constructor(net: Network) {"
 try main-signer $H "  onlyTest(net.chainId);" ""
 try main-delivery $H "onlyTest(server.chain?.id); return server.account!;" "return server.account!;"
@@ -147,17 +147,16 @@ try starts-after-a-stop $C "Promise<boolean | null> {
     await this.mayPay();" "Promise<boolean | null> {"
 try stop-not-passed-on $C "this.chain.deliver(this.#server, c.rewards, s, () => this.mayPay())" "this.chain.deliver(this.#server, c.rewards, s)"
 try stop-unknown-to-fees $C "this.chain.collect(this.#server, coin, () => this.mayPay())" "this.chain.collect(this.#server, coin)"
-try no-return-recovery $L 'for (const r of rows) this.#db.prepare("insert into recovered values (?,?,?,?)").run(returnId, r.member, day, r.excess);' ''
-try recovers-without-return $L 'if (!returnId) {' 'if (false) {'
-try recovers-non-taken-over $L "and exists (select 1 from sends x join taken_over t on t.id = x.id where x.member = s.member and x.state = 'done')" ""
-try repeats-return-settlement $L 'if (this.isReturnSettled(returnId)) {' 'if (false) {'
-try recovered-ignored-in-due $L 'select member, coins as n from recovered ${only}' 'select member, 0 as n from recovered ${only}'
-try same-day-paid-twice $L 'const take = Math.min(r.coins, left);' 'const take = 0;'
-try same-day-boundary-off $L 'where member = ? and day >= ? and coins > 0' 'where member = ? and day > ? and coins > 0'
+try closed-day-earns $L 'if (closed) {' 'if (false) {'
+try epoch-not-isolated $L 'group by member, epoch) d' 'group by member) d'
+try return-stream-reuses-epoch0 $L 'return epoch === 0' 'return true'
+try conflict-reserves-for-others $L '!bad.has(r.member) && r.place !== null' 'r.place !== null'
+try max-signed-shrinks $L 'const maxSigned = Math.max(again.maxSigned, coins);' 'const maxSigned = coins;'
 try ignores-conflicting-wallet-on-deliver $L 'if (this.conflicts(member).length || ' 'if (false && this.conflicts(member).length || '
-try counts-before-return-final $C 'if (pending) throw new Error("try_again");' ''
-try no-return-settlement-before-complete $C 'await this.#ensureReturnSettled();
-      await this.#settleMemberOnReturn(done.member);' ''
-try non-returned-absorbs-overpaid $C 'if (this.ledger.overpaid(done.member).length) {' 'if (false) {'
+try return-epoch-not-opened $C 'if (this.returnCopy) await this.#ensureReturnOpened();
+    const { rewards } = this.live()' 'const { rewards } = this.live()'
+try foreign-key-over-signed-ignored $C 's.epoch === this.ledger.currentEpoch() && s.maxSigned > 0 && a.coins > s.maxSigned' 'false'
+try confirm-skips-signer-check-on-return $C 'if (this.returnCopy && !(await this.verifySigner(l.rewards, owner))) throw new Error("coin_key_missing_on_return");
+      const coins = whole(await this.chain.held(l.coin, l.rewards));' 'const coins = whole(await this.chain.held(l.coin, l.rewards));'
 wait; cp "$UNIT_DIR"/logs/* "$logs/" 2>/dev/null
 ! grep -qvE ': (noticed|placed)$' "$UNIT_DIR/said"

@@ -5634,7 +5634,10 @@ test("after a return without live coin state, the service checks the chain befor
     await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
     await writeFile(
       join(plans, "web2-return.json"),
-      JSON.stringify({ schema: "pirate.web2-community-return/1" }),
+      JSON.stringify({
+        schema: "pirate.web2-community-return/1",
+        copySha256: "a".repeat(64),
+      }),
       { mode: 0o600 },
     );
 
@@ -5865,7 +5868,10 @@ test("after a return without live coin state, the service checks the chain befor
     // Mark server as returned while coin launched on chain after the copy.
     await writeFile(
       join(plans, "web2-return.json"),
-      JSON.stringify({ schema: "pirate.web2-community-return/1" }),
+      JSON.stringify({
+        schema: "pirate.web2-community-return/1",
+        copySha256: "b".repeat(64),
+      }),
       { mode: 0o600 },
     );
 
@@ -5882,7 +5888,8 @@ test("after a return without live coin state, the service checks the chain befor
       at: EPOCH,
     };
 
-    // D1: On-chain signer differs from local signer.hex -> key-missing + 503 on socket.
+    // D1: On-chain signer differs from local signer.hex -> key-missing + 503 on socket,
+    // and ordinary confirmLaunch ALSO refuses coin_key_missing_on_return.
     chain.onChainSigner = ("0x" + "cc".repeat(20)) as Address;
     const mismatchHost = await openInstalledCommunityCoin(wizard, binding, {
       communityId: COMMUNITY_ID,
@@ -5893,6 +5900,10 @@ test("after a return without live coin state, the service checks the chain befor
     const mismatchView = await mismatchHost.owner.refresh();
     assert.equal(mismatchView.status, "key-missing");
     assert.equal(mismatchView.error, "coin_key_missing_on_return");
+    await assert.rejects(
+      () => mismatchHost.owner.confirmLaunch(),
+      /coin_key_missing_on_return/,
+    );
     const mismatchStatus = await fetchCommunityCoinSocket(
       mismatchHost.socketPath!,
       new Request("https://coin.internal/v1/status", { method: "GET" }),
@@ -5901,11 +5912,12 @@ test("after a return without live coin state, the service checks the chain befor
     await mismatchHost.close();
 
     // D2: On-chain signer matches local signer.hex -> adopts live coin cleanly!
+    // Return day D = 2 is closed (0 coins, streak goes on); day 3 earns in full.
     chain.onChainSigner = kept.signerAddress;
     const matchHost = await openInstalledCommunityCoin(wizard, binding, {
       communityId: COMMUNITY_ID,
       resolveOwner: () => OWNER,
-      clock: () => dayAt(2),
+      clock: () => chain.clock,
       createChain: () => chain as unknown as Chain,
     });
     t.after(() => matchHost.close());
@@ -5918,7 +5930,7 @@ test("after a return without live coin state, the service checks the chain befor
     );
     assert.equal(liveStatus.status, 200);
     assert.equal(((await liveStatus.json()) as { live: boolean }).live, true);
-    const compOk = await fetchCommunityCoinSocket(
+    const compClosed = await fetchCommunityCoinSocket(
       matchHost.socketPath!,
       new Request("https://coin.internal/v1/completions", {
         method: "POST",
@@ -5927,13 +5939,40 @@ test("after a return without live coin state, the service checks the chain befor
           communityId: COMMUNITY_ID,
           member: MEMBER_1,
           activity: "study",
-          source: "ret-adopted-d0",
-          at: dayAt(0),
+          source: "ret-adopted-d2-closed",
+          at: dayAt(2),
         }),
       }),
     );
-    assert.equal(compOk.status, 200);
-    assert.equal(((await compOk.json()) as { coins: number }).coins, 1000);
+    assert.equal(compClosed.status, 200);
+    const closedBody = (await compClosed.json()) as {
+      coins: number;
+      empty: boolean;
+      closed?: boolean;
+      streak: number;
+    };
+    assert.equal(closedBody.coins, 0);
+    assert.equal(closedBody.empty, false);
+    assert.equal(closedBody.closed, true);
+    assert.equal(closedBody.streak, 1);
+
+    chain.clock = dayAt(3);
+    const compOpen = await fetchCommunityCoinSocket(
+      matchHost.socketPath!,
+      new Request("https://coin.internal/v1/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          communityId: COMMUNITY_ID,
+          member: MEMBER_1,
+          activity: "study",
+          source: "ret-adopted-d3",
+          at: dayAt(3),
+        }),
+      }),
+    );
+    assert.equal(compOpen.status, 200);
+    assert.equal(((await compOpen.json()) as { coins: number }).coins, 1100);
   }
 
   // Sub-case E (DECISION-2 point 4): returned pre-launch copy WITH bare key
@@ -5977,7 +6016,10 @@ test("after a return without live coin state, the service checks the chain befor
 
     await writeFile(
       join(plans, "web2-return.json"),
-      JSON.stringify({ schema: "pirate.web2-community-return/1" }),
+      JSON.stringify({
+        schema: "pirate.web2-community-return/1",
+        copySha256: "c".repeat(64),
+      }),
       { mode: 0o600 },
     );
 
@@ -5999,7 +6041,7 @@ test("after a return without live coin state, the service checks the chain befor
     const bareHost = await openInstalledCommunityCoin(wizard, binding, {
       communityId: COMMUNITY_ID,
       resolveOwner: () => OWNER,
-      clock: () => dayAt(2),
+      clock: () => chain.clock,
       createChain: () => chain as unknown as Chain,
     });
     t.after(() => bareHost.close());
@@ -6035,6 +6077,25 @@ test("after a return without live coin state, the service checks the chain befor
     assert.equal(chain.tried.length, 0);
     assert.equal((await bareHost.owner.read()).status, "live");
 
+    // Return day D = 2 is closed (0 coins); day 3 earns 1000.
+    const compClosed = await fetchCommunityCoinSocket(
+      bareHost.socketPath!,
+      new Request("https://coin.internal/v1/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          communityId: COMMUNITY_ID,
+          member: MEMBER_1,
+          activity: "study",
+          source: "bare-adopted-d2-closed",
+          at: dayAt(2),
+        }),
+      }),
+    );
+    assert.equal(compClosed.status, 200);
+    assert.equal(((await compClosed.json()) as { closed?: boolean }).closed, true);
+
+    chain.clock = dayAt(3);
     const compAfterAdopt = await fetchCommunityCoinSocket(
       bareHost.socketPath!,
       new Request("https://coin.internal/v1/completions", {
@@ -6044,48 +6105,48 @@ test("after a return without live coin state, the service checks the chain befor
           communityId: COMMUNITY_ID,
           member: MEMBER_1,
           activity: "study",
-          source: "bare-adopted-d0",
-          at: dayAt(0),
+          source: "bare-adopted-d3",
+          at: dayAt(3),
         }),
       }),
     );
     assert.equal(compAfterAdopt.status, 200);
-    assert.equal(((await compAfterAdopt.json()) as { coins: number }).coins, 1000);
+    assert.equal(((await compAfterAdopt.json()) as { coins: number }).coins, 1100);
   }
 });
 
-test("service return from an older copy recovers once after final taken-over sends so the next day counts in full, while a non-returned site refuses paid_more_than_earned", async (t) => {
+test("service return closes day D (0 coins, streak alive), starts fresh on D+1, and foreign-key conflict stops only that member without reserving coins", async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-ret-ledger-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
   const primaryWizard = join(root, "primary");
   const returnedWizard = join(root, "returned-w");
-  const normalWizard = join(root, "normal-w");
+  const conflictWizard = join(root, "conflict-w");
   const primarySecrets = join(root, "primary-s");
   const returnedSecrets = join(root, "returned-s");
-  const normalSecrets = join(root, "normal-s");
+  const conflictSecrets = join(root, "conflict-s");
   const returnedPlans = join(root, "returned-plans");
-  const normalPlans = join(root, "normal-plans");
+  const conflictPlans = join(root, "conflict-plans");
   const returnedMaint = join(root, "returned-maint");
-  const normalMaint = join(root, "normal-maint");
+  const conflictMaint = join(root, "conflict-maint");
   for (const d of [
     primaryWizard,
     returnedWizard,
-    normalWizard,
+    conflictWizard,
     primarySecrets,
     returnedSecrets,
-    normalSecrets,
+    conflictSecrets,
     returnedPlans,
-    normalPlans,
+    conflictPlans,
     returnedMaint,
-    normalMaint,
+    conflictMaint,
   ]) {
     await mkdir(d, { mode: 0o700 });
   }
   const primaryKey = join(primarySecrets, "readback.key");
   const returnedKey = join(returnedSecrets, "readback.key");
-  const normalKey = join(normalSecrets, "readback.key");
-  for (const k of [primaryKey, returnedKey, normalKey]) {
+  const conflictKey = join(conflictSecrets, "readback.key");
+  for (const k of [primaryKey, returnedKey, conflictKey]) {
     await writeFile(k, "0".repeat(64), { mode: 0o600 });
   }
 
@@ -6112,9 +6173,8 @@ test("service return from an older copy recovers once after final taken-over sen
     subjectHash: SUBJECT_A,
   });
 
-  // Snapshot before day 1 and delivery, into both a returned host and a non-returned host.
+  // Snapshot before day 1 and delivery.
   await snapshotLiveCoinBackup(primaryWizard, returnedWizard);
-  await snapshotLiveCoinBackup(primaryWizard, normalWizard);
 
   // Primary credits day 1 (1100) and delivers 2100 on chain, then chain finalizes.
   await primary.post("/v1/completions", {
@@ -6138,9 +6198,9 @@ test("service return from an older copy recovers once after final taken-over sen
   await primary.close();
   chain.now += 20n;
 
-  // 1. Returned site (<plans>/web2-return.json present): settles on day 1
-  // (recovering 1100 ONCE), same-day replay on day 1 brings nothing new,
-  // repeating changes nothing, and day 2 counts in full (total 3100).
+  // 1. Returned site (<plans>/web2-return.json present): closes return day D = 1
+  // (0 coins, closed: true, streak alive), repeating reconcile is idempotent,
+  // and day 2 (D+1) counts in full on the fresh return stream (1200 -> 3300).
   await writeFile(
     join(returnedPlans, "web2-return.json"),
     JSON.stringify({
@@ -6168,13 +6228,12 @@ test("service return from an older copy recovers once after final taken-over sen
     },
   );
   t.after(() => retHost.close());
-  // Wait for startup catchUp or trigger reconcile explicitly.
   const rec1 = await retHost.owner.reconcile();
   assert.equal(rec1.openSends, 0);
   const rec2 = await retHost.owner.reconcile();
   assert.equal(rec2.openSends, 0);
 
-  // Replaying day 1 on day 1 deducts from recovered and pays nothing new.
+  // Day 1 on return day D = 1 is closed (0 coins, closed: true, streak continues to 2).
   const day1Replay = await fetchCommunityCoinSocket(
     retHost.socketPath!,
     new Request("https://coin.internal/v1/completions", {
@@ -6190,6 +6249,16 @@ test("service return from an older copy recovers once after final taken-over sen
     }),
   );
   assert.equal(day1Replay.status, 200);
+  const day1Body = (await day1Replay.json()) as {
+    coins: number;
+    empty: boolean;
+    closed?: boolean;
+    streak: number;
+  };
+  assert.equal(day1Body.coins, 0);
+  assert.equal(day1Body.empty, false);
+  assert.equal(day1Body.closed, true);
+  assert.equal(day1Body.streak, 2);
   const day1Deliver = await fetchCommunityCoinSocket(
     retHost.socketPath!,
     new Request("https://coin.internal/v1/member/deliver", {
@@ -6239,64 +6308,94 @@ test("service return from an older copy recovers once after final taken-over sen
   assert.equal(day2Deliver.status, 200);
   assert.equal(chain.held_.get(MEMBER_WALLET.toLowerCase()), 3300);
 
-  // 2. Non-returned site (no return marker on disk): paid > earned is REFUSED
-  // on reconcile, deliver, AND completions (cannot absorb excess), never recovered.
-  const normHost = await openInstalledCommunityCoin(
-    normalWizard,
-    createSignedCoinTestBinding({
-      root: join(root, "norm-root"),
-      plansDir: normalPlans,
-      maintenanceDir: normalMaint,
-      readbackKeyFile: normalKey,
-      installationId: "inst-rl-norm",
-    }),
-    {
-      communityId: COMMUNITY_ID,
-      resolveOwner: () => OWNER,
-      clock: () => dayAt(2),
-      createChain: () => chain as unknown as Chain,
-    },
-  );
-  t.after(() => normHost.close());
-  await assert.rejects(
-    () => normHost.owner.reconcile(),
-    /paid_more_than_earned/,
-  );
-  assert.equal((await normHost.owner.read()).error, "paid_more_than_earned");
-  const normComp = await fetchCommunityCoinSocket(
-    normHost.socketPath!,
-    new Request("https://coin.internal/v1/completions", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        communityId: COMMUNITY_ID,
-        member: MEMBER_1,
-        activity: "study",
-        source: "rl-norm-d1",
-        at: dayAt(1),
-      }),
-    }),
-  );
-  assert.equal(normComp.status, 503);
-  assert.deepEqual(await normComp.json(), {
-    error: "paid_more_than_earned",
+  // 2. Foreign-key wrong-wallet conflict under a 1,000-coin purse shortage:
+  // MEMBER_1 (checked first!) has a send paid to a thief's wallet. Only MEMBER_1
+  // stops with 409 send_taken and appears in owner.read().conflictingSends;
+  // MEMBER_1 reserves NOTHING for MEMBER_2, who earns and receives all 1,000!
+  const conflictChain = new PretendChain();
+  conflictChain.clock = dayAt(0);
+  const conflictHost = await startRealCoinHost({
+    wizard: conflictWizard,
+    readbackKeyFile: conflictKey,
+    chain: conflictChain,
+    clock: () => conflictChain.clock,
   });
-  const normDeliver = await fetchCommunityCoinSocket(
-    normHost.socketPath!,
-    new Request("https://coin.internal/v1/member/deliver", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        communityId: COMMUNITY_ID,
-        member: MEMBER_1,
-        wallet: MEMBER_WALLET,
-      }),
-    }),
-  );
-  assert.equal(normDeliver.status, 503);
-  assert.deepEqual(await normDeliver.json(), {
-    error: "paid_more_than_earned",
+  await launchCoinViaOwner(conflictHost, conflictChain, 2_000);
+  await conflictHost.post("/v1/completions", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    activity: "study",
+    source: "fk-m1-d0",
+    at: dayAt(0),
   });
+  await conflictHost.post("/v1/member/palm", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+    subjectHash: SUBJECT_A,
+  });
+  await conflictHost.post("/v1/member/palm", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_2,
+    wallet: RECIPIENT,
+    subjectHash: SUBJECT_B,
+  });
+  const conflictSigner = (await conflictHost.owner.read()).signerAddress!;
+  const thiefWallet = ("0x" + "66".repeat(20)) as Address;
+  const stolenSendId = keccak256(
+    toHex(
+      JSON.stringify([
+        COMMUNITY_ID.toLowerCase(),
+        conflictSigner.toLowerCase(),
+        MEMBER_1.toLowerCase(),
+        0,
+      ]),
+    ),
+  );
+  // Thief pays MEMBER_1's send #0 to thiefWallet, draining purse to 1,000 coins!
+  conflictChain.paid_.set(stolenSendId, {
+    to: thiefWallet,
+    coins: 1000,
+    block: conflictChain.now,
+  });
+  conflictChain.held_.set(REWARDS_ADDR.toLowerCase(), 1000);
+  conflictChain.held_.set(thiefWallet.toLowerCase(), 1000);
+  conflictChain.now += 20n;
+
+  await conflictHost.owner.reconcile();
+  const conflictView = await conflictHost.owner.read();
+  assert.equal(conflictView.error, "send_taken");
+  assert.equal(conflictView.conflictingSends?.length, 1);
+  assert.equal(conflictView.conflictingSends?.[0]?.member, MEMBER_1.toLowerCase());
+
+  // MEMBER_1 is stopped with 409 send_taken.
+  const m1Del = await conflictHost.post("/v1/member/deliver", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+  });
+  assert.equal(m1Del.status, 409);
+  assert.equal(m1Del.body.error, "send_taken");
+
+  // MEMBER_2 earns 1,000 (not empty!) and receives all 1,000 coins cleanly.
+  const m2Comp = await conflictHost.post("/v1/completions", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_2,
+    activity: "study",
+    source: "fk-m2-d0",
+    at: dayAt(0),
+  });
+  assert.equal(m2Comp.status, 200);
+  assert.equal(m2Comp.body.coins, 1000);
+  assert.equal(m2Comp.body.empty, false);
+  const m2Del = await conflictHost.post("/v1/member/deliver", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_2,
+    wallet: RECIPIENT,
+  });
+  assert.equal(m2Del.status, 200);
+  assert.equal(conflictChain.held_.get(RECIPIENT.toLowerCase()), 1000);
+  await conflictHost.close();
 });
 
 test("queued mutating orders (resume, pause, deliverNow, setRules, keep, skip) that wait longer than their caller are never carried out", async (t) => {
@@ -6690,24 +6789,69 @@ test("unreadable return marker blocks recovery/counting/payment until readable, 
       });
     }
     assert.equal(chain.deliverCount, deliveriesBefore);
-    // Zero recovered rows written while marker was unreadable.
+    // Zero return epochs written while marker was unreadable.
     {
       const db = new DatabaseSync(coinDbPath(retWizard, "test"), {
         readOnly: true,
       });
-      const recTable = db
+      const epTable = db
         .prepare(
-          "SELECT 1 AS yes FROM sqlite_schema WHERE type = 'table' AND name = 'recovered'",
+          "SELECT 1 AS yes FROM sqlite_schema WHERE type = 'table' AND name = 'epochs'",
         )
         .get();
-      if (recTable) {
-        const rows = db.prepare("SELECT * FROM recovered").all();
+      if (epTable) {
+        const rows = db.prepare("SELECT * FROM epochs").all();
         assert.equal(rows.length, 0);
       }
       db.close();
     }
 
-    // Repair marker -> recovery, day 2 counting, and delivery succeed cleanly.
+    // Also reject {}, missing copySha256, wrong schema, short copySha256, and
+    // mismatched web2-return.json vs returned/placed.json as unreadable.
+    const retReturned = join(root, "ret-root", "returned");
+    await mkdir(retReturned, { recursive: true, mode: 0o700 });
+    for (const [permitBody, placedBody] of [
+      ["{}", null],
+      [JSON.stringify({ schema: "pirate.web2-community-return/1" }), null],
+      [
+        JSON.stringify({
+          schema: "pirate.wrong-schema/1",
+          copySha256: "2".repeat(64),
+        }),
+        null,
+      ],
+      [
+        JSON.stringify({
+          schema: "pirate.web2-community-return/1",
+          copySha256: "short",
+        }),
+        null,
+      ],
+      [
+        JSON.stringify({
+          schema: "pirate.web2-community-return/1",
+          copySha256: "2".repeat(64),
+        }),
+        JSON.stringify({ copySha256: "3".repeat(64) }),
+      ],
+    ] as const) {
+      await writeFile(join(retPlans, "web2-return.json"), permitBody, {
+        mode: 0o600,
+      });
+      if (placedBody !== null) {
+        await writeFile(join(retReturned, "placed.json"), placedBody, {
+          mode: 0o600,
+        });
+      } else {
+        await rm(join(retReturned, "placed.json"), { force: true });
+      }
+      const badRead = await opened.owner.read();
+      assert.equal(badRead.available, false);
+      assert.equal(badRead.error, "coin_return_marker_unreadable");
+    }
+    await rm(join(retReturned, "placed.json"), { force: true });
+
+    // Repair marker -> opening day D = 1, day 2 counting, and delivery succeed cleanly.
     await writeFile(
       join(retPlans, "web2-return.json"),
       JSON.stringify({
@@ -6750,8 +6894,10 @@ test("unreadable return marker blocks recovery/counting/payment until readable, 
     assert.equal(chain.held_.get(MEMBER_WALLET.toLowerCase()), 3100);
   }
 
-  // Part 2 (DECISION #5): cached absence NEVER survives a late launch before
-  // creation or before a receipt gets its final 409.
+  // Part 2 (DECISION #5 + SECOND #2 & #3): cached absence NEVER survives a late
+  // launch, uncertain "not found" (at > chainTime - 60) answers 503 try_again
+  // instead of final 409, and an expired probe before storage creation leaves
+  // ZERO files on disk.
   {
     const root = await realpath(await mkdtemp(join(tmpdir(), "coin-ret-recheck-")));
     await chmod(root, 0o700);
@@ -6774,7 +6920,9 @@ test("unreadable return marker blocks recovery/counting/payment until readable, 
       { mode: 0o600 },
     );
 
+    let virtualNowMs = 1_800_000_000_000;
     const chain = new PretendChain();
+    chain.clock = dayAt(2);
     chain.launchedResult = null;
     const opened = await openInstalledCommunityCoin(
       wizard,
@@ -6788,7 +6936,8 @@ test("unreadable return marker blocks recovery/counting/payment until readable, 
       {
         communityId: COMMUNITY_ID,
         resolveOwner: () => OWNER,
-        clock: () => dayAt(2),
+        clock: () => chain.clock,
+        nowMs: () => virtualNowMs,
         createChain: () => chain as unknown as Chain,
       },
     );
@@ -6798,6 +6947,57 @@ test("unreadable return marker blocks recovery/counting/payment until readable, 
     const first = await opened.owner.refresh();
     assert.equal(first.status, "not-set-up");
     assert.equal(first.returnCheckNeeded, false);
+
+    // Uncertain "not found" (activity time within 60s of chain time or ahead of a
+    // lagging chain) MUST return 503 try_again, NEVER final 409 coin_not_live.
+    const compRecent = await fetchCommunityCoinSocket(
+      opened.socketPath!,
+      new Request("https://coin.internal/v1/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          communityId: COMMUNITY_ID,
+          member: MEMBER_1,
+          activity: "study",
+          source: "ret-uncertain-recent",
+          at: dayAt(2) - 10,
+        }),
+      }),
+    );
+    assert.equal(compRecent.status, 503);
+    assert.deepEqual(await compRecent.json(), { error: "try_again" });
+
+    // Once the chain is caught up (at <= chainTime - 60) and still null, final 409 is allowed.
+    const compOld = await fetchCommunityCoinSocket(
+      opened.socketPath!,
+      new Request("https://coin.internal/v1/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          communityId: COMMUNITY_ID,
+          member: MEMBER_1,
+          activity: "study",
+          source: "ret-sure-old",
+          at: dayAt(0),
+        }),
+      }),
+    );
+    assert.equal(compOld.status, 409);
+    assert.deepEqual(await compOld.json(), { error: "coin_not_live" });
+
+    // Slow return probe that outlasts the caller deadline BEFORE ensureStorage()
+    // MUST reject coin_order_expired and create ZERO files on disk.
+    const origLaunched = chain.launched.bind(chain);
+    chain.launched = async (owner, community) => {
+      virtualNowMs += 3_001;
+      return origLaunched(owner, community);
+    };
+    await assert.rejects(
+      () => opened.owner.keep({ draft: wish }),
+      /coin_order_expired/,
+    );
+    chain.launched = origLaunched;
+    await assert.rejects(() => lstat(coinRootPath(wizard)), { code: "ENOENT" });
 
     // Late launch now appears on chain.
     chain.onChainSigner = ("0x" + "99".repeat(20)) as Address;

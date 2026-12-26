@@ -1035,6 +1035,7 @@ export function DanceReviewPage(props: {
       <Match when={coinFlow.step() === "coins" ? coinFlow.result() : null}>
         {(reward) => (
           <ActivityCoinsScreen
+            closedToday={reward().closed}
             coinImageSrc={coinFlow.pictureUrl()}
             coinsEarned={reward().total}
             emptyToday={reward().empty}

@@ -42,7 +42,7 @@ export type CoinDeliveryHoldReason = "upgrade" | "restore" | "return";
 
 export type CoinReturnMarkerState =
   | { state: "none" }
-  | { state: "returned"; returnId: string }
+  | { state: "returned"; copySha256: string }
   | { state: "unreadable"; error: string };
 
 export const COIN_ROOT_DIR = "community-coin";
@@ -351,70 +351,97 @@ export async function readDeliveryHoldOnDisk(
   return null;
 }
 
+const COPY_SHA256_RE = /^[0-9a-f]{64}$/;
+
 /** Reads `<plans>/web2-return.json` and `<stateRoot>/returned/placed.json`
  * without modifying anything on disk. Returns `{ state: "none" }` when neither
- * exists, `{ state: "returned", returnId }` when readable with a stable identity
- * for this return, and `{ state: "unreadable", error }` on any non-ENOENT read
- * error or invalid JSON so an unreadable marker is never treated as a return. */
+ * exists, `{ state: "returned", copySha256 }` only when every present marker
+ * carries a valid full 64-hex lowercase `copySha256` (plus schema on
+ * `web2-return.json`) and both match when both exist, and `{ state: "unreadable" }`
+ * on any read error, invalid JSON, missing identity, or mismatch. */
 export async function readReturnMarkerOnDisk(
   plansRoot: string | undefined,
   stateRoot: string | undefined,
 ): Promise<CoinReturnMarkerState> {
-  const candidates: Array<{ label: string; path: string }> = [];
-  if (plansRoot) {
-    candidates.push({
-      label: "permit",
-      path: join(plansRoot, "web2-return.json"),
-    });
-  }
-  if (stateRoot) {
-    candidates.push({
-      label: "placed",
-      path: join(stateRoot, "returned", "placed.json"),
-    });
-  }
-  const parts: string[] = [];
-  for (const candidate of candidates) {
+  const readJsonObject = async (
+    path: string,
+  ): Promise<
+    | { kind: "absent" }
+    | { kind: "ok"; value: Record<string, unknown> }
+    | { kind: "bad" }
+  > => {
     let raw: Buffer;
     try {
-      raw = await readFile(candidate.path);
+      raw = await readFile(path);
     } catch (error) {
-      if (isEnoent(error)) continue;
-      return { state: "unreadable", error: "coin_return_marker_unreadable" };
+      if (isEnoent(error)) return { kind: "absent" };
+      return { kind: "bad" };
     }
-    let parsed: unknown;
     try {
-      parsed = JSON.parse(raw.toString("utf8"));
+      const parsed: unknown = JSON.parse(raw.toString("utf8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { kind: "bad" };
+      }
+      return { kind: "ok", value: parsed as Record<string, unknown> };
     } catch {
+      return { kind: "bad" };
+    }
+  };
+
+  let permitCopySha: string | null = null;
+  if (plansRoot) {
+    const res = await readJsonObject(join(plansRoot, "web2-return.json"));
+    if (res.kind === "bad") {
       return { state: "unreadable", error: "coin_return_marker_unreadable" };
     }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { state: "unreadable", error: "coin_return_marker_unreadable" };
-    }
-    const obj = parsed as Record<string, unknown>;
-    const body =
-      obj.body && typeof obj.body === "object" && !Array.isArray(obj.body)
-        ? (obj.body as Record<string, unknown>)
-        : obj;
-    const copySha =
-      typeof body.copySha256 === "string" &&
-      /^[0-9a-f]{64}$/i.test(body.copySha256)
-        ? body.copySha256.toLowerCase()
-        : null;
-    if (copySha) {
-      parts.push(`copy:${copySha}`);
-    } else {
-      const digest = createHash("sha256").update(raw).digest("hex");
-      parts.push(`${candidate.label}:${digest}`);
+    if (res.kind === "ok") {
+      const obj = res.value;
+      const body =
+        obj.body && typeof obj.body === "object" && !Array.isArray(obj.body)
+          ? (obj.body as Record<string, unknown>)
+          : obj;
+      if (
+        body.schema !== "pirate.web2-community-return/1" ||
+        typeof body.copySha256 !== "string" ||
+        !COPY_SHA256_RE.test(body.copySha256)
+      ) {
+        return { state: "unreadable", error: "coin_return_marker_unreadable" };
+      }
+      permitCopySha = body.copySha256;
     }
   }
-  if (parts.length === 0) return { state: "none" };
-  const unique = [...new Set(parts)].sort();
-  const returnId =
-    unique.length === 1
-      ? unique[0]!
-      : createHash("sha256").update(unique.join("|")).digest("hex");
-  return { state: "returned", returnId };
+
+  let placedCopySha: string | null = null;
+  if (stateRoot) {
+    const res = await readJsonObject(
+      join(stateRoot, "returned", "placed.json"),
+    );
+    if (res.kind === "bad") {
+      return { state: "unreadable", error: "coin_return_marker_unreadable" };
+    }
+    if (res.kind === "ok") {
+      const sha = res.value.copySha256;
+      if (typeof sha !== "string" || !COPY_SHA256_RE.test(sha)) {
+        return { state: "unreadable", error: "coin_return_marker_unreadable" };
+      }
+      placedCopySha = sha;
+    }
+  }
+
+  if (permitCopySha === null && placedCopySha === null) {
+    return { state: "none" };
+  }
+  if (
+    permitCopySha !== null &&
+    placedCopySha !== null &&
+    permitCopySha !== placedCopySha
+  ) {
+    return { state: "unreadable", error: "coin_return_marker_unreadable" };
+  }
+  return {
+    state: "returned",
+    copySha256: (permitCopySha ?? placedCopySha)!,
+  };
 }
 
 /** Detects whether this installation returned from a backup copy by checking

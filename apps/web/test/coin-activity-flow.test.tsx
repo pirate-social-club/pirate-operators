@@ -639,3 +639,77 @@ test("Dance fresh submission advances Submitted -> Streak -> Coins without an ag
   await flushUi(10);
   expect(reopenedFetch).not.toHaveBeenCalled();
 });
+
+test("closed return day keeps streak and shows 'Coins start again tomorrow.' in English and Arabic", async () => {
+  const closedResult = sampleResult({
+    coins: 0,
+    bonus: 0,
+    total: 0,
+    empty: false,
+    closed: true,
+    streak: 4,
+  });
+
+  // English
+  {
+    const fetchStub = stubCoinFetch({
+      status: "confirmed",
+      result: closedResult,
+    });
+    const host = mount(() => (
+      <StudyCompletionFlow
+        capability={{ state: "unavailable", reason: "none" }}
+        coin={liveCoin}
+        coinFetcher={fetchStub}
+        onExit={vi.fn()}
+        result={studyResult}
+        target={{ ...studyTarget, lessonId: "lesson-closed-en" }}
+      />
+    ));
+    await vi.waitFor(() => expect(fetchStub).toHaveBeenCalledOnce());
+    await flushUi();
+    press(host, "Continue");
+    await flushUi();
+    expect(host.textContent).toContain("4");
+    expect(host.textContent).toContain("day streak");
+    press(host, "Continue");
+    await flushUi();
+    expect(host.textContent).toContain("Coins start again tomorrow.");
+    expect(host.textContent).toContain("Your streak goes on.");
+    expect(host.textContent).not.toContain("No coins left today");
+    expect(host.textContent).not.toContain("Tomorrow:");
+  }
+
+  resetSeenCoinRewardsForTest();
+  document.body.replaceChildren();
+
+  // Arabic
+  {
+    history.replaceState(null, "", "/?lang=ar");
+    const fetchStub = stubCoinFetch({
+      status: "confirmed",
+      result: closedResult,
+    });
+    const host = mount(() => (
+      <StudyCompletionFlow
+        capability={{ state: "unavailable", reason: "none" }}
+        coin={liveCoin}
+        coinFetcher={fetchStub}
+        onExit={vi.fn()}
+        result={studyResult}
+        target={{ ...studyTarget, lessonId: "lesson-closed-ar" }}
+      />
+    ));
+    await vi.waitFor(() => expect(fetchStub).toHaveBeenCalledOnce());
+    await flushUi();
+    press(host, "Continue");
+    await flushUi();
+    expect(host.querySelector('[dir="rtl"][lang="ar"]')).not.toBeNull();
+    expect(host.textContent).toContain("4");
+    press(host, "متابعة");
+    await flushUi();
+    expect(host.textContent).toContain("تبدأ العملات مجدداً غداً.");
+    expect(host.textContent).toContain("سلسلتك مستمرة.");
+    expect(host.textContent).not.toContain("لم تبقَ عملات لليوم");
+  }
+});

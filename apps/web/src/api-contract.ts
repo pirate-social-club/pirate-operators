@@ -171,6 +171,7 @@ export interface CoinCompletionResult {
   readonly tomorrow: number;
   readonly nextBonus: Readonly<{ day: number; coins: number }> | null;
   readonly empty: boolean;
+  readonly closed?: boolean;
   readonly week: readonly boolean[];
   readonly coin: Readonly<{
     name: string;

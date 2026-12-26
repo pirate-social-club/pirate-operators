@@ -395,7 +395,8 @@ export interface CoinProgramAdapterOptions {
   server?: WalletClient;
   beforeSend?: () => Promise<void>;
   shutdownSignal?: AbortSignal;
-  returnId?: string | null;
+  returnCopy?: string | null;
+  expectedOwner?: Address | null;
 }
 
 export interface CoinReturnedLaunchProbe {
@@ -404,23 +405,29 @@ export interface CoinReturnedLaunchProbe {
   raw: Launched;
 }
 
-/** Queries the chain for an already-launched coin for `(owner, communityId)`
- * without creating any local storage, key, or database. Used after a return
- * when local state is absent or not yet live. */
+export interface CoinReturnedLaunchProbeResult {
+  chainTime: number;
+  probe: CoinReturnedLaunchProbe | null;
+}
+
+/** Queries chain time first, then checks the chain for an already-launched coin
+ * for `(owner, communityId)` without creating any local storage, key, or
+ * database. Used after a return when local state is absent or not yet live. */
 export async function probeReturnedCoinLaunch(
   rawChain: Chain,
   owner: Address,
   communityId: Hex,
   shutdownSignal?: AbortSignal,
-): Promise<CoinReturnedLaunchProbe | null> {
+): Promise<CoinReturnedLaunchProbeResult> {
   assertTestChainId(rawChain.net?.chainId);
   const chain = wrapChainWithGuard(rawChain, undefined, shutdownSignal);
   const idHash = keccak256(toHex(communityId.toLowerCase()));
+  const chainTime = await chain.time();
   const launched = await chain.launched(
     owner.toLowerCase() as Address,
     idHash,
   );
-  if (!launched) return null;
+  if (!launched) return { chainTime, probe: null };
   const signer = (await chain.read.readContract({
     address: launched.rewards,
     abi: rewardsAbi,
@@ -428,17 +435,20 @@ export async function probeReturnedCoinLaunch(
   })) as Address;
   const signerLower = signer.toLowerCase() as Address;
   return {
-    found: {
-      address: launched.coin.toLowerCase() as Address,
-      rewards: launched.rewards.toLowerCase() as Address,
-      starter: launched.starter.toLowerCase() as Address,
-      signer: signerLower,
-      name: launched.name,
-      symbol: launched.symbol,
-      launchedAt: launched.at,
+    chainTime,
+    probe: {
+      found: {
+        address: launched.coin.toLowerCase() as Address,
+        rewards: launched.rewards.toLowerCase() as Address,
+        starter: launched.starter.toLowerCase() as Address,
+        signer: signerLower,
+        name: launched.name,
+        symbol: launched.symbol,
+        launchedAt: launched.at,
+      },
+      onChainSigner: signerLower,
+      raw: launched,
     },
-    onChainSigner: signerLower,
-    raw: launched,
   };
 }
 
@@ -472,9 +482,26 @@ export function createCoinProgramAdapter(
     chain,
     server,
   );
-  if (options.returnId) {
-    community.returnId = options.returnId;
+  if (options.returnCopy) {
+    community.returnCopy = options.returnCopy;
   }
+  if (options.expectedOwner) {
+    community.expectedOwner = options.expectedOwner.toLowerCase() as Address;
+  }
+  community.verifySigner = async (rewards: Address, owner: Address) => {
+    if (
+      options.expectedOwner &&
+      owner.toLowerCase() !== options.expectedOwner.toLowerCase()
+    ) {
+      return false;
+    }
+    const signer = (await chain.read.readContract({
+      address: rewards,
+      abi: rewardsAbi,
+      functionName: "signer",
+    })) as Address;
+    return signer.toLowerCase() === storage.signerAddress.toLowerCase();
+  };
   if (options.beforeSend || options.shutdownSignal) {
     community.mayPay = async () => {
       if (options.shutdownSignal?.aborted) {
@@ -525,17 +552,15 @@ export function createCoinProgramAdapter(
       };
     },
 
-    async confirmLaunch() {
-      const live = await community.confirm();
+    async confirmLaunch(mayWrite) {
+      const live = await community.confirm(mayWrite);
       const c = community.coin();
       return { live, coin: live && c?.state === "live" ? c : null };
     },
 
-    adoptVerified: (owner, launched, fallback) =>
-      community.adoptVerified(owner, launched, fallback),
-    recovered: () => community.ledger.recovered(),
+    adoptVerified: (owner, launched, fallback, mayWrite) =>
+      community.adoptVerified(owner, launched, fallback, mayWrite),
     conflicts: () => community.ledger.conflicts(),
-    overpaid: () => community.ledger.overpaid(),
 
     setRules(perDay, streak, now) {
       community.live();

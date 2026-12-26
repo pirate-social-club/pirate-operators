@@ -12,6 +12,7 @@ import type { Rules } from "../../packages/community-coin/days.ts";
 import type {
   Activity,
   Ledger,
+  SendConflict,
   Shown,
 } from "../../packages/community-coin/ledger.ts";
 import type { CoinNetworkName } from "../../packages/community-coin/network.ts";
@@ -117,11 +118,16 @@ export interface CoinProgramPort {
     fee: number | null;
     calls: Call[];
   }>;
-  confirmLaunch(): Promise<{ live: boolean; coin: Coin | null }>;
-  adoptVerified(owner: Address, launched: Launched, fallback: Setup): Promise<Coin>;
-  recovered(): { returnId: string; member: string; day: number; coins: number }[];
-  conflicts(): { id: Hex; member: string; paidTo: Address; coins: number }[];
-  overpaid(): { member: string; excess: number }[];
+  confirmLaunch(
+    mayWrite?: () => void,
+  ): Promise<{ live: boolean; coin: Coin | null }>;
+  adoptVerified(
+    owner: Address,
+    launched: Launched,
+    fallback: Setup,
+    mayWrite?: () => void,
+  ): Promise<Coin>;
+  conflicts(): SendConflict[];
   setRules(
     perDay: number,
     streak: boolean,
@@ -218,7 +224,7 @@ export interface Web2CoinView {
   coin: LiveCoinSummary | null;
   foundOnChain?: CoinReturnedLaunchFound | null;
   returnCheckNeeded?: boolean;
-  conflictingSends?: { id: Hex; member: string; paidTo: Address; coins: number }[];
+  conflictingSends?: SendConflict[];
   deliveryPaused: boolean;
   deliveryHeld?: boolean;
   deliveryHoldReason?: CoinDeliveryHoldReason | null;
@@ -384,7 +390,6 @@ const STATUS_503 = new Set([
   "coin_delivery_paused",
   "coin_delivery_held",
   "coin_return_marker_unreadable",
-  "paid_more_than_earned",
   "fee_account_empty",
   "launch_time_missing",
   "starter_missing",

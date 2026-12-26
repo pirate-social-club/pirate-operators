@@ -188,7 +188,10 @@ export async function openInstalledCommunityCoin(
         ...(hooks.shutdownSignal
           ? { shutdownSignal: hooks.shutdownSignal }
           : {}),
-        ...(hooks.returnId ? { returnId: hooks.returnId } : {}),
+        ...(hooks.returnCopy ? { returnCopy: hooks.returnCopy } : {}),
+        ...(hooks.expectedOwner
+          ? { expectedOwner: hooks.expectedOwner }
+          : {}),
       }));
 
   // Verify existing storage/key custody eagerly on start (returns null without
@@ -293,10 +296,10 @@ export async function openInstalledCommunityCoin(
           coin.returned
             ? {
                 state: "returned",
-                returnId:
+                copySha256:
                   typeof coin.returned === "string"
                     ? coin.returned
-                    : "override",
+                    : "0".repeat(64),
               }
             : { state: "none" }
       : () =>

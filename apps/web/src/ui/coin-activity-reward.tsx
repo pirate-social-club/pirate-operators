@@ -144,6 +144,8 @@ export interface ActivityCoinsScreenProps {
   readonly tomorrowCoins?: number;
   /** True when today's daily coin pool has run out. */
   readonly emptyToday?: boolean;
+  /** True when today is closed after a backup return (streak goes on, coins resume tomorrow). */
+  readonly closedToday?: boolean;
   /** False when the community turned streaks off; omits the streak reassurance line when empty. */
   readonly streakEnabled?: boolean;
   /** Secondary footer button, e.g. "Study again" or "Sing again". Omit for Dance. */
@@ -202,7 +204,7 @@ export function ActivityCoinsScreen(props: ActivityCoinsScreenProps) {
             </Show>
           </span>
           <Show
-            when={!props.emptyToday}
+            when={!props.emptyToday && !props.closedToday}
             fallback={
               <div class="flex flex-col items-center gap-2">
                 <Type
@@ -210,7 +212,9 @@ export function ActivityCoinsScreen(props: ActivityCoinsScreenProps) {
                   class="text-[32px] font-semibold leading-10 tracking-[-0.025em]"
                   variant="h1"
                 >
-                  {t("noCoinsLeftToday")}
+                  {props.closedToday
+                    ? t("coinsStartAgainTomorrow")
+                    : t("noCoinsLeftToday")}
                 </Type>
                 <Show when={props.streakEnabled !== false}>
                   <Type as="p" class="text-muted-foreground" variant="body">

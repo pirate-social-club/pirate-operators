@@ -266,6 +266,7 @@ export function StudyCompletionFlow(props: StudyCompletionFlowProps) {
                 ? coinWalletMessage(coinFlow.locale(), "studyAgain")
                 : undefined
             }
+            closedToday={reward().closed}
             coinImageSrc={coinFlow.pictureUrl()}
             coinsEarned={reward().total}
             emptyToday={reward().empty}

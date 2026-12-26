@@ -144,7 +144,7 @@ export interface CoinSiteHandlersInputs {
   ) => Promise<T>;
   existingSession: () => Promise<CoinSiteSession | null>;
   delivery: ReturnType<typeof createCoinDeliveryController>;
-  assertReturnNotLiveSafe?: () => Promise<void>;
+  assertReturnNotLiveSafe?: (at?: number) => Promise<void>;
   prepareStandaloneSend?: (
     token: "usdm" | "eth",
     to: Address,
@@ -292,7 +292,7 @@ export function createCommunityCoinSiteDispatcher(
           async (assertFresh) => {
             let session = await input.existingSession();
             if (!session || session.program.coin()?.state !== "live") {
-              await input.assertReturnNotLiveSafe?.();
+              await input.assertReturnNotLiveSafe?.(at);
               session = await input.existingSession();
             }
             if (!session) throw new CommunityError("coin_not_live", 409);

@@ -1310,6 +1310,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                           coinFlow.locale(),
                           "singAgain",
                         )}
+                        closedToday={reward().closed}
                         coinImageSrc={coinFlow.pictureUrl()}
                         coinsEarned={reward().total}
                         emptyToday={reward().empty}

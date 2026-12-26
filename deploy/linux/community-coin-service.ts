@@ -34,7 +34,7 @@ import {
   type LiveCoinSummary,
   type Web2CoinView,
 } from "./community-coin-port.ts";
-import type { CoinReturnedLaunchProbe } from "./community-coin-program-adapter.ts";
+import type { CoinReturnedLaunchProbeResult } from "./community-coin-program-adapter.ts";
 import {
   COIN_MAX_FUTURE_SKEW_SECONDS,
   createCommunityCoinSiteDispatcher,
@@ -78,13 +78,17 @@ export interface CoinEnqueueOptions extends CoinOrderWaitOptions {
   defaultExpiry?: boolean;
 }
 
+export const COIN_LAUNCH_SURE_SECONDS = 60;
+
 export interface CoinProgramOpenHooks {
   /** Checked before every signature and transaction submission. */
   beforeSend: () => Promise<void>;
   /** Aborted as soon as shutdown starts so in-flight waits end promptly. */
   shutdownSignal?: AbortSignal;
-  /** Stable return identity from the return marker, or null when not returned. */
-  returnId?: string | null;
+  /** Verified copy identity from the return marker, or null when not returned. */
+  returnCopy?: string | null;
+  /** Host-resolved community owner for verified launch adoption on return. */
+  expectedOwner?: Address | null;
 }
 
 export interface CommunityCoinServiceInputs {
@@ -100,12 +104,12 @@ export interface CommunityCoinServiceInputs {
   ownerOrderMaxWaitMs?: number;
   /** Reads the return marker state on disk without modifying anything. */
   readReturnMarker?: () => Promise<CoinReturnMarkerState> | CoinReturnMarkerState;
-  /** On a returned site with no local live coin, checks the chain for an
-   * existing launch without writing anything to disk. */
+  /** On a returned site with no local live coin, checks chain time and the chain
+   * for an existing launch without writing anything to disk. */
   checkReturnedLaunch?: (
     owner: Address,
     shutdownSignal?: AbortSignal,
-  ) => Promise<CoinReturnedLaunchProbe | null>;
+  ) => Promise<CoinReturnedLaunchProbeResult>;
   /** Host-resolved community owner (`controller` from setup's record). */
   resolveOwner?: () => Promise<Address | null> | Address | null;
   /** Lazily opens existing storage (or returns null when no coin has ever been initialized). */
@@ -175,7 +179,7 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
   }
 
   async function requireReadableReturnMarker(): Promise<
-    { state: "none" } | { state: "returned"; returnId: string }
+    { state: "none" } | { state: "returned"; copySha256: string }
   > {
     const marker = await getReturnMarker();
     if (marker.state === "unreadable") {
@@ -259,16 +263,7 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
     // or balance read awaits it and retries automatically if it failed.
     activeCatchUp = program
       .catchUp()
-      .catch((error) => {
-        if (error instanceof Error && error.message === "paid_more_than_earned") {
-          process.stderr.write(
-            JSON.stringify({
-              event: "community-coin-overpaid",
-              error: "paid_more_than_earned",
-            }) + "\n",
-          );
-        }
-      })
+      .catch(() => {})
       .finally(() => {
         activeCatchUp = null;
       });
@@ -282,16 +277,30 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
     storageReady = true;
   }
 
+  async function resolveOptionalOwner(): Promise<Address | null> {
+    const resolved = input.resolveOwner ? await input.resolveOwner() : null;
+    if (
+      !resolved ||
+      !isAddress(resolved) ||
+      resolved.toLowerCase() === zeroAddress
+    ) {
+      return null;
+    }
+    return resolved.toLowerCase() as Address;
+  }
+
   async function bindSession(
     storage: CoinStorageHandle,
-    returnId: string | null,
+    returnCopy: string | null,
   ) {
     if (!openedStorage || !openedProgram) {
+      const expectedOwner = await resolveOptionalOwner().catch(() => null);
       openedStorage = storage;
       openedProgram = input.openProgram(storage, {
         beforeSend: () => delivery.assertDeliveryAllowed(storage),
         shutdownSignal: shutdownController.signal,
-        ...(returnId ? { returnId } : {}),
+        ...(returnCopy ? { returnCopy } : {}),
+        ...(expectedOwner ? { expectedOwner } : {}),
       });
     }
     await ensureReady();
@@ -310,7 +319,7 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
     if (!storage) return null;
     return bindSession(
       storage,
-      marker.state === "returned" ? marker.returnId : null,
+      marker.state === "returned" ? marker.copySha256 : null,
     );
   }
 
@@ -321,7 +330,8 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
    * by its own attempt number instead of declaring the key missing. */
   async function inspectReturnedLaunch(
     force = false,
-  ): Promise<CoinReturnLaunchSnapshot> {
+    mayWrite?: () => void,
+  ): Promise<CoinReturnLaunchSnapshot & { chainTime?: number }> {
     const marker = await requireReadableReturnMarker();
     if (marker.state === "none") {
       return { kind: "confirmed-absent" };
@@ -342,19 +352,14 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
       returnLaunchState = { kind: "chain-error" };
       return returnLaunchState;
     }
-    const resolvedOwner = input.resolveOwner ? await input.resolveOwner() : null;
-    if (
-      !resolvedOwner ||
-      !isAddress(resolvedOwner) ||
-      resolvedOwner.toLowerCase() === zeroAddress
-    ) {
+    const ownerAddr = await resolveOptionalOwner();
+    if (!ownerAddr) {
       returnLaunchState = { kind: "chain-error" };
       return returnLaunchState;
     }
-    const ownerAddr = resolvedOwner.toLowerCase() as Address;
-    let probe: CoinReturnedLaunchProbe | null;
+    let result: CoinReturnedLaunchProbeResult;
     try {
-      probe = await input.checkReturnedLaunch(
+      result = await input.checkReturnedLaunch(
         ownerAddr,
         shutdownController.signal,
       );
@@ -362,9 +367,10 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
       returnLaunchState = { kind: "chain-error" };
       return returnLaunchState;
     }
+    const probe = result.probe;
     if (!probe) {
       returnLaunchState = { kind: "confirmed-absent" };
-      return returnLaunchState;
+      return { ...returnLaunchState, chainTime: result.chainTime };
     }
     if (
       session &&
@@ -383,26 +389,35 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
             perDay: 1000,
             streak: true,
           },
+          mayWrite,
         );
         if (adopted && session.program.coin()?.state === "live") {
           maybeStartCatchUp(session.program);
           returnLaunchState = { kind: "confirmed-absent" };
-          return returnLaunchState;
+          return { ...returnLaunchState, chainTime: result.chainTime };
         }
-      } catch {
+      } catch (error) {
+        if (
+          error instanceof CommunityError &&
+          error.code === "coin_order_expired"
+        ) {
+          throw error;
+        }
         returnLaunchState = { kind: "chain-error" };
         return returnLaunchState;
       }
     }
     returnLaunchState = { kind: "key-missing", found: probe.found };
-    return returnLaunchState;
+    return { ...returnLaunchState, chainTime: result.chainTime };
   }
 
-  async function assertReturnCreationAllowed(): Promise<void> {
+  async function assertReturnCreationAllowed(
+    mayWrite?: () => void,
+  ): Promise<void> {
     const marker = await requireReadableReturnMarker();
     if (marker.state === "none") return;
     // Always re-query the chain fresh before creating a key or launch.
-    const state = await inspectReturnedLaunch(true);
+    const state = await inspectReturnedLaunch(true, mayWrite);
     if (state.kind === "key-missing") {
       throw new CommunityError("coin_key_missing_on_return", 409);
     }
@@ -411,7 +426,7 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
     }
   }
 
-  async function assertReturnNotLiveSafe(): Promise<void> {
+  async function assertReturnNotLiveSafe(at?: number): Promise<void> {
     const marker = await requireReadableReturnMarker();
     if (marker.state === "none") return;
     // Always re-query the chain fresh before answering a final not-live 409.
@@ -422,23 +437,35 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
     if (state.kind !== "confirmed-absent") {
       throw new CommunityError("no_connection", 503);
     }
+    if (openedProgram?.coin()?.state === "live") return;
+    // Defer uncertain "not found" on a lagging chain or within the launch
+    // propagation window so receipts are never terminated prematurely.
+    if (
+      at !== undefined &&
+      (state.chainTime === undefined ||
+        at > state.chainTime - COIN_LAUNCH_SURE_SECONDS)
+    ) {
+      throw new CommunityError("try_again", 503);
+    }
   }
 
-  async function ensureSession() {
+  async function ensureSession(mayWrite: () => void = () => {}) {
     const marker = await requireReadableReturnMarker();
     if (openedStorage && openedProgram) {
       if (openedProgram.coin()?.state !== "live") {
-        await assertReturnCreationAllowed();
+        await assertReturnCreationAllowed(mayWrite);
       }
       await ensureReady();
       maybeStartCatchUp(openedProgram);
       return { storage: openedStorage, program: openedProgram };
     }
-    await assertReturnCreationAllowed();
+    await assertReturnCreationAllowed(mayWrite);
+    // Recheck deadline directly before creating storage on disk after the probe.
+    mayWrite();
     const storage = await input.ensureStorage();
     return bindSession(
       storage,
-      marker.state === "returned" ? marker.returnId : null,
+      marker.state === "returned" ? marker.copySha256 : null,
     );
   }
 

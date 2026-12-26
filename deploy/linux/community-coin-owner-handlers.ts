@@ -40,12 +40,12 @@ export interface CoinOwnerHandlersInputs {
     options?: CoinEnqueueOptions,
   ) => Promise<T>;
   existingSession: () => Promise<CoinSiteSession | null>;
-  ensureSession: () => Promise<CoinSiteSession>;
+  ensureSession: (mayWrite?: () => void) => Promise<CoinSiteSession>;
   delivery: ReturnType<typeof createCoinDeliveryController>;
   readReturnMarker?: () => Promise<CoinReturnMarkerState>;
   readReturnLaunchState?: () => CoinReturnLaunchSnapshot;
   checkReturnedLaunch?: (force?: boolean) => Promise<CoinReturnLaunchSnapshot>;
-  assertReturnCreationAllowed?: () => Promise<void>;
+  assertReturnCreationAllowed?: (mayWrite?: () => void) => Promise<void>;
   estimateWithoutStorage?: (
     dollars: number,
     perDay: number,
@@ -221,10 +221,7 @@ export function createCommunityCoinOwnerPort(
           ? "not-finished"
           : "not-set-up";
     const conflicts = program.conflicts();
-    const overpaidError =
-      program.overpaid().length > 0 ? "paid_more_than_earned" : undefined;
-    const viewError =
-      overpaidError ?? (conflicts.length > 0 ? "send_taken" : undefined);
+    const viewError = conflicts.length > 0 ? "send_taken" : undefined;
     return {
       available: true,
       ...(viewError ? { error: viewError } : {}),
@@ -372,13 +369,13 @@ export function createCommunityCoinOwnerPort(
     keep: ({ draft, ...wait }) =>
       input.enqueue(async (assertFresh) => {
         const ownerAddress = await resolveOwnerRequired();
-        await input.assertReturnCreationAllowed?.();
+        await input.assertReturnCreationAllowed?.(assertFresh);
         const already = await input.existingSession();
         if (already?.program.coin()?.state === "live") {
           throw new CommunityError("coin_already_live", 409);
         }
         assertFresh();
-        const { storage, program } = await input.ensureSession();
+        const { storage, program } = await input.ensureSession(assertFresh);
         if (program.coin()?.state === "live") {
           throw new CommunityError("coin_already_live", 409);
         }
@@ -417,7 +414,7 @@ export function createCommunityCoinOwnerPort(
 
     skip: (args) =>
       input.enqueue(async (assertFresh) => {
-        await input.assertReturnCreationAllowed?.();
+        await input.assertReturnCreationAllowed?.(assertFresh);
         const hasInput = hasSkippedEntry(args?.input);
         const existing = await input.existingSession();
         if (existing?.program.coin()?.state === "live") {
@@ -429,7 +426,7 @@ export function createCommunityCoinOwnerPort(
           return { status: "not-set-up" as const, stepSkipped: true };
         }
         assertFresh();
-        const { storage } = existing ?? (await input.ensureSession());
+        const { storage } = existing ?? (await input.ensureSession(assertFresh));
         assertFresh();
         if (hasInput && args?.input) {
           const next: CoinSkippedInput = { ...args.input };
@@ -446,9 +443,9 @@ export function createCommunityCoinOwnerPort(
     funds: ({ dollars, what, ...wait }) =>
       input.enqueue(async (assertFresh) => {
         const ownerAddress = await resolveOwnerRequired();
-        await input.assertReturnCreationAllowed?.();
+        await input.assertReturnCreationAllowed?.(assertFresh);
         assertFresh();
-        const { program } = await input.ensureSession();
+        const { program } = await input.ensureSession(assertFresh);
         assertFresh();
         const result = await program.funds(
           ownerAddress,
@@ -490,13 +487,13 @@ export function createCommunityCoinOwnerPort(
             throw new CommunityError("community_mismatch", 400);
           }
         }
-        await input.assertReturnCreationAllowed?.();
+        await input.assertReturnCreationAllowed?.(assertFresh);
         const already = await input.existingSession();
         if (already?.program.coin()?.state === "live") {
           throw new CommunityError("coin_already_live", 409);
         }
         assertFresh();
-        const { storage, program } = await input.ensureSession();
+        const { storage, program } = await input.ensureSession(assertFresh);
         if (program.coin()?.state === "live") {
           throw new CommunityError("coin_already_live", 409);
         }
@@ -526,7 +523,7 @@ export function createCommunityCoinOwnerPort(
     confirmLaunch: (wait) =>
       input.enqueue(async (assertFresh) => {
         await resolveOwnerRequired();
-        await input.assertReturnCreationAllowed?.();
+        await input.assertReturnCreationAllowed?.(assertFresh);
         const session = await input.existingSession();
         if (!session) return { live: false, coin: null };
         const { program } = session;
@@ -541,7 +538,7 @@ export function createCommunityCoinOwnerPort(
           };
         }
         assertFresh();
-        const confirmed = await program.confirmLaunch();
+        const confirmed = await program.confirmLaunch(assertFresh);
         return {
           live: confirmed.live,
           coin:

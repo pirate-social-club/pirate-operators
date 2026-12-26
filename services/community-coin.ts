@@ -320,6 +320,7 @@ function isCoinCompletionResult(value: unknown): value is CoinCompletionResult {
     typeof r.streak === "number" &&
     typeof r.tomorrow === "number" &&
     typeof r.empty === "boolean" &&
+    (r.closed === undefined || typeof r.closed === "boolean") &&
     Array.isArray(r.week) &&
     r.week.length === 7 &&
     Boolean(coin) &&

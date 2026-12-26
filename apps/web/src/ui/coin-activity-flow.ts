@@ -216,7 +216,9 @@ export function createActivityCoinFlow(options: ActivityCoinFlowOptions) {
   const streakEnabled = () => options.coin()?.streakEnabled ?? true;
   const tomorrowCoins = () => {
     const current = result();
-    return current && !current.empty ? coinTomorrowTotal(current) : undefined;
+    return current && !current.empty && !current.closed
+      ? coinTomorrowTotal(current)
+      : undefined;
   };
   const resultNote = () => {
     const sym = symbol();

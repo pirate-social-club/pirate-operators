@@ -226,334 +226,457 @@ test("an old copy pays nothing and tells no balance before it knows what was pai
   assert.deepEqual([p.held_.get(address(11)), earned(still)], [17_600, 17_600]); assert.equal(await old.balance(A, address(11)), 17_600);
 });
 
-test("after a return from an older copy, final taken-over sends recover once so the next day counts in full, while a non-returned site refuses", async () => {
-  // 1. Copy had day 0 (1000) unpaid; old server earned day 1 (1100) and paid 2100.
-  const { c, p, play, file, make } = await community();
-  await play(A, 0); c.scanned(A, address(11), "palm of a", 0); c.close(); copyFileSync(file, `${file}.old`); copyFileSync(file, `${file}.notret`);
-  const lost = make();
-  await lost.complete({ member: A, activity: "study", source: "lost-d1", at: at(1) });
-  await lost.deliver(A); lost.close();
-  assert.equal(p.held_.get(address(11)), 2100);
-  p.now += 20n;
-
-  // On a site that did NOT return, paid > earned refuses settlement, delivery,
-  // AND subsequent completions (cannot absorb the excess) and writes no recovered row.
-  const nonReturned = make(`${file}.notret`);
-  assert.equal(await nonReturned.balance(A, address(11)), 2100);
-  await assert.rejects(nonReturned.settle(), /paid_more_than_earned/);
-  await assert.rejects(nonReturned.deliver(A), /paid_more_than_earned/);
-  await assert.rejects(nonReturned.complete({ member: A, activity: "study", source: "norm-d1", at: at(1) }), /paid_more_than_earned/);
-  assert.equal(nonReturned.ledger.history(A).length, 1);
-  assert.deepEqual(nonReturned.ledger.recovered(), []);
-  nonReturned.close();
-
-  // On a returned site, catchUp settles the taken-over send and writes ONE recovered row (1100) on day 1.
-  p.clock = at(1);
-  const returned = make(`${file}.old`); returned.returnId = "ret-1";
-  await returned.catchUp();
-  assert.deepEqual(returned.ledger.recovered(A), [{ returnId: "ret-1", member: A, day: 1, coins: 1100 }]);
-  assert.equal(returned.ledger.due(A), 0);
-  assert.equal(returned.ledger.history(A).length, 1);
-  assert.equal(returned.ledger.streak(A, at(2)).days, 0);
-  // Repeating catchUp/settle changes nothing.
-  await returned.catchUp(); await returned.settle();
-  assert.deepEqual(returned.ledger.recovered(A), [{ returnId: "ret-1", member: A, day: 1, coins: 1100 }]);
-  // Next day (day 2 > return day 1) counts in full (1000) and pays out on top of 2100 -> 3100.
-  p.clock = at(2);
-  const d2 = await returned.complete({ member: A, activity: "study", source: "ret-d2", at: at(2) });
-  assert.equal(d2.coins, 1000);
-  assert.equal(await returned.balance(A, address(11)), 3100);
-  await returned.deliver(A);
-  assert.equal(p.held_.get(address(11)), 3100);
-  returned.close();
-
-  // 2. Member who had due = 0 in the copy (day 0 already paid before copy) and earned+received day 1 after copy.
-  const { c: c2, p: p2, play: play2, file: file2, make: make2 } = await community();
-  await play2(A, 0); c2.scanned(A, address(11), "palm of a", 0); await c2.deliver(A); p2.now += 20n; await c2.settle();
-  assert.equal(c2.ledger.due(A), 0);
-  c2.close(); copyFileSync(file2, `${file2}.old`);
-  const lost2 = make2();
-  await lost2.complete({ member: A, activity: "study", source: "lost2-d1", at: at(1) });
-  await lost2.deliver(A); lost2.close();
-  assert.equal(p2.held_.get(address(11)), 2100);
-  p2.now += 20n; p2.clock = at(1);
-  const ret2 = make2(`${file2}.old`); ret2.returnId = "ret-1";
-  await ret2.catchUp();
-  assert.deepEqual(ret2.ledger.recovered(A), [{ returnId: "ret-1", member: A, day: 1, coins: 1100 }]);
-  p2.clock = at(2);
-  await ret2.complete({ member: A, activity: "study", source: "ret2-d2", at: at(2) });
-  await ret2.deliver(A);
-  assert.equal(p2.held_.get(address(11)), 3100);
-  ret2.close();
-
-  // 3. Member who joined after the copy and completes day 2 on the returned site before catchUp knows them.
-  const { c: c3, p: p3, file: file3, make: make3 } = await community();
-  c3.close(); copyFileSync(file3, `${file3}.old`);
-  const lost3 = make3();
-  await lost3.complete({ member: B, activity: "study", source: "lost3-b0", at: at(0) });
-  lost3.scanned(B, B as Address, "palm of b", 0);
-  await lost3.deliver(B); lost3.close();
-  assert.equal(p3.held_.get(B), 1000);
-  p3.now += 20n; p3.clock = at(1);
-  const ret3 = make3(`${file3}.old`); ret3.returnId = "ret-1";
-  const bDay2 = await ret3.complete({ member: B, activity: "study", source: "ret3-b2", at: at(2) });
-  assert.equal(bDay2.coins, 1000);
-  assert.deepEqual(ret3.ledger.recovered(B), [{ returnId: "ret-1", member: B, day: 1, coins: 1000 }]);
-  ret3.scanned(B, B as Address, "palm of b", at(2));
-  await ret3.deliver(B);
-  assert.equal(p3.held_.get(B), 2000);
-  ret3.close();
-});
-
-test("returned site sequences: same-day replay brings nothing new, unsettled sends wait before new earnings, separate lost scan and conflicts isolate cleanly, and second return adds only its difference", async () => {
-  // Sequence 1 (SECOND.md #1): copy before day 0, earn & receive 1000 on day 0,
-  // return on day 0 AFTER finality (marked returned), complete day 0 again ->
-  // no second payment and no fresh send ID; day 1 counts in full -> 2100.
-  {
-    const { c, p, file, make } = await community();
-    c.scanned(A, address(11), "palm of a", 0);
+test("return epochs: closed days up to D, exact numbers after D, unknown member, lagging chain, two returns, same copy restored twice, and conflict shortage", async () => {
+  // 1. SECOND.md #1 and #3 with exact numbers: 2,100 paid against 1,000 in the copy;
+  // return on D = 1 (and also D = 2 -> new day 3): closed day <= D keeps streak with 0 coins,
+  // and a new day > D has EXACTLY 1,000 due and pays out cleanly -> 3,100 total.
+  for (const returnDay of [1, 2]) {
+    const { c, p, play, file, make } = await community();
+    await play(A, 0); c.scanned(A, address(11), "palm of a", 0);
     c.close(); copyFileSync(file, `${file}.old`);
     const lost = make();
-    await lost.complete({ member: A, activity: "study", source: "seq1-d0", at: at(0) });
+    await lost.complete({ member: A, activity: "study", source: `lost-d1-${returnDay}`, at: at(1) });
     await lost.deliver(A); lost.close();
-    assert.equal(p.held_.get(address(11)), 1000);
-    p.now += 20n; p.clock = at(0);
+    assert.equal(p.held_.get(address(11)), 2100);
+    p.now += 20n; p.clock = at(returnDay);
 
-    const ret = make(`${file}.old`); ret.returnId = "ret-seq1";
+    const ret = make(`${file}.old`); ret.returnCopy = `copy-d${returnDay}`;
     await ret.catchUp();
-    assert.deepEqual(ret.ledger.recovered(A), [{ returnId: "ret-seq1", member: A, day: 0, coins: 1000 }]);
-    await ret.complete({ member: A, activity: "study", source: "seq1-d0-again", at: at(0) });
-    assert.deepEqual(ret.ledger.recovered(A), [{ returnId: "ret-seq1", member: A, day: 0, coins: 0 }]);
-    assert.equal(ret.ledger.due(A), 0);
-    assert.equal(await ret.deliver(A), true);
-    assert.equal(p.held_.get(address(11)), 1000);
-    assert.equal(ret.ledger.sends().length, 1);
-    p.clock = at(1);
-    const d1 = await ret.complete({ member: A, activity: "study", source: "seq1-d1", at: at(1) });
-    assert.equal(d1.coins, 1100);
+    assert.equal(ret.ledger.closedDay(), returnDay);
+    assert.equal(await ret.balance(A, address(11)), 2100);
+
+    // Completing a closed day (<= D) brings 0 coins with closed: true and pays nothing new.
+    const closedPlay = await ret.complete({ member: A, activity: "study", source: `closed-${returnDay}`, at: at(returnDay) });
+    assert.deepEqual([closedPlay.coins, closedPlay.bonus, closedPlay.empty, closedPlay.closed], [0, 0, false, true]);
     assert.equal(await ret.deliver(A), true);
     assert.equal(p.held_.get(address(11)), 2100);
-    ret.close();
 
-    // Same-day return for a post-copy member (not in the copy at all):
-    const { c: c2, p: p2, file: f2, make: m2 } = await community();
-    c2.close(); copyFileSync(f2, `${f2}.old`);
-    const l2 = m2();
-    await l2.complete({ member: B, activity: "study", source: "seq1b-d0", at: at(0) });
-    l2.scanned(B, address(12), "palm of b", 0);
-    await l2.deliver(B); l2.close();
-    p2.now += 20n; p2.clock = at(0);
-    const r2 = m2(`${f2}.old`); r2.returnId = "ret-seq1b";
-    await r2.complete({ member: B, activity: "study", source: "seq1b-d0-again", at: at(0) });
-    r2.scanned(B, address(12), "palm of b", at(0));
-    assert.equal(r2.ledger.due(B), 0);
-    assert.equal(await r2.deliver(B), true);
-    assert.equal(p2.held_.get(address(12)), 1000);
-    p2.clock = at(1);
-    await r2.complete({ member: B, activity: "study", source: "seq1b-d1", at: at(1) });
-    await r2.deliver(B);
-    assert.equal(p2.held_.get(address(12)), 2100);
-    r2.close();
+    // Completing the day after D (> D) brings exact full coins on top of 2,100!
+    // When returnDay === 1, closedPlay kept streak 2 (days 0,1) -> day 2 earns 1200;
+    // when returnDay === 2, day 1 was missed -> day 2 is streak 1 (0 coins) -> day 3 is streak 2 (1100).
+    // Also test a fresh member B earning exact 1,000 on day returnDay + 1 with 0 in copy and 2,100 old paid.
+    const nextDay = returnDay + 1;
+    p.clock = at(nextDay);
+    const freshNext = await ret.complete({ member: A, activity: "study", source: `open-${returnDay}`, at: at(nextDay) });
+    const expectedNew = returnDay === 1 ? 1200 : 1100;
+    assert.equal(freshNext.coins, expectedNew);
+    assert.equal(ret.ledger.due(A), expectedNew);
+    assert.equal(await ret.deliver(A), true);
+    assert.equal(p.held_.get(address(11)), 2100 + expectedNew);
+    ret.close();
   }
 
-  // Sequence 2a (SECOND.md #2): open send of 2100 against 1000 earned is NOT YET FINAL.
-  // Returned site refuses new completion and delivery with try_again until final,
-  // then recovers full 1100 (NOT 100) and counts day 2 in full -> 3100.
+  // Exact 2,100 paid against 1,000 in copy, NO closed-day activity, then 1,000 on day 2 -> EXACTLY 1,000 due -> 3,100.
   {
     const { c, p, play, file, make } = await community();
     await play(A, 0); c.scanned(A, address(11), "palm of a", 0);
     c.close(); copyFileSync(file, `${file}.old`);
     const lost = make();
-    await lost.complete({ member: A, activity: "study", source: "seq2a-d1", at: at(1) });
+    await lost.complete({ member: A, activity: "study", source: "exact-d1", at: at(1) });
     await lost.deliver(A); lost.close();
     assert.equal(p.held_.get(address(11)), 2100);
-    // Still before 10-block finality!
-    p.clock = at(1);
-    const ret = make(`${file}.old`); ret.returnId = "ret-seq2a";
-    await assert.rejects(ret.complete({ member: A, activity: "study", source: "seq2a-d2", at: at(2) }), /try_again/);
-    await assert.rejects(ret.deliver(A), /try_again/);
-    assert.equal(ret.ledger.history(A).length, 1, "day 2 must not be counted before return settles");
-    assert.deepEqual(ret.ledger.recovered(A), []);
-    // After 10-block finality, return settles FIRST (1100), then day 2 counts in full (1000) -> 3100.
-    p.now += 20n;
-    const d2 = await ret.complete({ member: A, activity: "study", source: "seq2a-d2", at: at(2) });
+    p.now += 20n; p.clock = at(1);
+
+    const ret = make(`${file}.old`); ret.returnCopy = "copy-exact";
+    await ret.catchUp();
+    p.clock = at(2);
+    const d2 = await ret.complete({ member: A, activity: "study", source: "exact-d2", at: at(2) });
     assert.equal(d2.coins, 1000);
-    assert.deepEqual(ret.ledger.recovered(A), [{ returnId: "ret-seq2a", member: A, day: 1, coins: 1100 }]);
+    assert.equal(ret.ledger.due(A), 1000);
     assert.equal(await ret.deliver(A), true);
     assert.equal(p.held_.get(address(11)), 3100);
     ret.close();
   }
 
-  // Sequence 2b (SECOND.md #2): separate payment wallet whose palm scan was lost in copy.
-  // Returned site recovers the payment to address(22) BEFORE counting day 2; re-scanning
-  // the same wallet pays day 2 -> 3100, while re-scanning a different wallet is refused send_taken.
+  // 2. Member unknown to the copy (joined & paid 1,000 after copy): opens wallet, closes D, earns > D, never bricks sweep.
   {
-    const { c, p, play, file, make } = await community();
-    await play(A, 0); // NOT scanned in copy!
-    c.close(); copyFileSync(file, `${file}.old`); copyFileSync(file, `${file}.conflict`);
+    const { c, p, file, make } = await community();
+    c.close(); copyFileSync(file, `${file}.old`);
     const lost = make();
-    lost.scanned(A, address(22), "palm of a", 0);
-    await lost.complete({ member: A, activity: "study", source: "seq2b-d1", at: at(1) });
-    await lost.deliver(A); lost.close();
-    assert.equal(p.held_.get(address(22)), 2100);
-    p.clock = at(1);
+    await lost.complete({ member: B, activity: "study", source: "unk-b0", at: at(0) });
+    lost.scanned(B, address(12), "palm of b", 0);
+    await lost.deliver(B); lost.close();
+    assert.equal(p.held_.get(address(12)), 1000);
+    p.now += 20n; p.clock = at(1);
 
-    const ret = make(`${file}.old`); ret.returnId = "ret-seq2b";
-    await assert.rejects(ret.complete({ member: A, activity: "study", source: "seq2b-d2", at: at(2) }), /try_again/);
-    p.now += 20n;
-    const d2 = await ret.complete({ member: A, activity: "study", source: "seq2b-d2", at: at(2) });
-    assert.equal(d2.coins, 1000);
-    assert.deepEqual(ret.ledger.recovered(A), [{ returnId: "ret-seq2b", member: A, day: 1, coins: 1100 }]);
-    // Re-scanning a DIFFERENT wallet is refused with send_taken (tested before ret adds n=1).
-    const bad = make(`${file}.conflict`); bad.returnId = "ret-seq2b";
-    await bad.complete({ member: A, activity: "study", source: "seq2b-d2-bad", at: at(2) });
-    bad.scanned(A, address(33), "palm of a", at(2));
-    await assert.rejects(bad.deliver(A), /send_taken/);
-    assert.equal(p.held_.get(address(33)) ?? 0, 0);
-    bad.close();
-
-    ret.scanned(A, address(22), "palm of a", at(2));
-    assert.equal(await ret.deliver(A), true);
-    assert.equal(p.held_.get(address(22)), 3100);
+    const ret = make(`${file}.old`); ret.returnCopy = "copy-unk";
+    await ret.catchUp();
+    assert.equal(await ret.balance(B, address(12)), 1000);
+    assert.deepEqual(await ret.deliverAll(), { failed: [], waiting: [] });
+    const bClosed = await ret.complete({ member: B, activity: "study", source: "unk-b1", at: at(1) });
+    assert.deepEqual([bClosed.coins, bClosed.streak, bClosed.closed], [0, 1, true]);
+    p.clock = at(2);
+    const bNew = await ret.complete({ member: B, activity: "study", source: "unk-b2", at: at(2) });
+    assert.equal(bNew.coins, 1100);
+    ret.scanned(B, address(12), "palm of b", at(2));
+    assert.equal(await ret.balance(B, address(12)), 2100);
+    assert.equal(await ret.deliver(B), true);
+    assert.equal(p.held_.get(address(12)), 2100);
     ret.close();
   }
 
-  // Sequence 2c (DECISION #1): conflicting wallet leaves that member out alone,
-  // reports conflict to owner, and holds up nobody else.
+  // 3. Lagging chain that shows an old payment ONLY AFTER the first new day (including identical 1,000 amount collision!):
   {
     const { c, p, play, file, make } = await community();
-    await play(A, 0); await play(B, 0);
-    c.scanned(A, address(11), "palm of a", 0);
+    await play(A, 0); c.scanned(A, address(11), "palm of a", 0);
     c.scanned(B, address(12), "palm of b", 0);
     c.close(); copyFileSync(file, `${file}.old`);
     const lost = make();
-    // A's n=0 paid to stranger address(66); B earned day 1 and was paid 2100 to address(12).
-    p.pay(lost.ledger.next(A).id, address(66), 1000);
-    await lost.complete({ member: B, activity: "study", source: "seq2c-b1", at: at(1) });
-    await lost.deliver(B); lost.close();
-    p.now += 20n; p.clock = at(1);
-
-    const ret = make(`${file}.old`); ret.returnId = "ret-seq2c";
-    await ret.catchUp();
-    assert.equal(ret.ledger.conflicts(A).length, 1);
-    assert.equal(ret.ledger.conflicts(A)[0]!.paidTo, address(66));
-    assert.deepEqual(ret.ledger.recovered(B), [{ returnId: "ret-seq2c", member: B, day: 1, coins: 1100 }]);
-    await assert.rejects(ret.deliver(A), /send_taken/);
-    await ret.complete({ member: B, activity: "study", source: "seq2c-b2", at: at(2) });
-    const sweep = await ret.deliverAll();
-    assert.equal(sweep.failed.length, 1);
-    assert.match(sweep.failed[0]!, /send_taken/);
-    assert.equal(p.held_.get(address(12)), 3100);
-    ret.close();
-  }
-
-  // Sequence 2d (SECOND.md #2): withdrawn block does not obstruct recovery.
-  {
-    const { c, p, play, file, make } = await community();
-    await play(A, 0); c.scanned(A, address(11), "palm of a", 0);
-    c.close(); copyFileSync(file, `${file}.old`);
-    const lost = make();
-    await lost.complete({ member: A, activity: "study", source: "seq2d-d1", at: at(1) });
-    await lost.deliver(A);
-    p.now += 20n; // n=0 (2100) is final!
-    const withdrawnSend = lost.ledger.next(A);
-    p.pay(withdrawnSend.id, address(11), 500); // n=1 at latest block only (NOT final)
-    lost.close();
+    // A: earned day 1 (1100) and paid 2100; B: earned day 0 (1000) and paid 1000 (0 in copy!).
+    await lost.complete({ member: A, activity: "study", source: "lag-a1", at: at(1) });
+    await lost.complete({ member: B, activity: "study", source: "lag-b0", at: at(0) });
+    await lost.deliver(A); await lost.deliver(B); lost.close();
+    const hiddenPaid = new Map(p.paid_);
+    const realHoldA = p.held_.get(address(11))!, realHoldB = p.held_.get(address(12))!;
+    // Chain lags: hides BOTH old payments during return open AND day 2 completion + B's delivery!
+    p.paid_.clear(); p.held_.set(address(11), 0); p.held_.set(address(12), 0);
     p.clock = at(1);
-
-    const ret = make(`${file}.old`); ret.returnId = "ret-seq2d";
-    await assert.rejects(ret.catchUp(), /try_again/);
-    // Withdraw the unfinalized block containing n=1.
-    p.paid_.delete(withdrawnSend.id);
-    p.held_.set(address(11), 2100);
-    p.held_.set(address(2), (p.held_.get(address(2)) ?? 0) + 500);
+    const ret = make(`${file}.old`); ret.returnCopy = "copy-lag";
     await ret.catchUp();
-    assert.deepEqual(ret.ledger.recovered(A), [{ returnId: "ret-seq2d", member: A, day: 1, coins: 1100 }]);
-    await ret.complete({ member: A, activity: "study", source: "seq2d-d2", at: at(2) });
+    p.clock = at(2);
+    assert.equal((await ret.complete({ member: A, activity: "study", source: "lag-a2", at: at(2) })).coins, 1000);
+    assert.equal((await ret.complete({ member: B, activity: "study", source: "lag-b2", at: at(2) })).coins, 1000);
+    // B delivers day 2 (1,000) while old n=0 (1,000) is STILL hidden on the lagging node!
+    // Because epoch 1 uses its own random stream, it NEVER collides with old n=0!
+    assert.equal(await ret.deliver(B), true);
+    // Now chain catches up and reveals old payments (2,100 for A, 1,000 for B)!
+    for (const [k, v] of hiddenPaid) p.paid_.set(k, v);
+    p.held_.set(address(11), realHoldA);
+    p.held_.set(address(12), realHoldB + (p.held_.get(address(12)) ?? 0));
+    p.now += 20n;
+    await ret.catchUp();
+    // A has 1,000 due for day 2 (old 2,100 cancels only old 1,000); B already received 1,000 + 1,000 = 2,000!
+    assert.equal(ret.ledger.due(A), 1000);
+    assert.equal(ret.ledger.due(B), 0);
     assert.equal(await ret.deliver(A), true);
     assert.equal(p.held_.get(address(11)), 3100);
+    assert.equal(p.held_.get(address(12)), 2000);
     ret.close();
   }
 
-  // Sequence 3 (SECOND.md #3): second return from a copy containing first recovery
-  // adds ONLY its own further difference, is idempotent, and next day counts in full.
+  // 4. Two returns from consecutive copies: each epoch stays isolated, D advances to the second return.
   {
     const { c, p, play, file, make } = await community();
     await play(A, 0); c.scanned(A, address(11), "palm of a", 0);
     c.close(); copyFileSync(file, `${file}.copy1`);
-    const srv1 = make();
-    await srv1.complete({ member: A, activity: "study", source: "seq3-d1", at: at(1) });
-    await srv1.deliver(A); srv1.close();
+    const s1 = make();
+    await s1.complete({ member: A, activity: "study", source: "two-d1", at: at(1) });
+    await s1.deliver(A); s1.close();
     p.now += 20n; p.clock = at(1);
 
-    const ret1 = make(`${file}.copy1`); ret1.returnId = "ret-1";
-    await ret1.catchUp();
-    assert.deepEqual(ret1.ledger.recovered(A), [{ returnId: "ret-1", member: A, day: 1, coins: 1100 }]);
-    ret1.close(); copyFileSync(`${file}.copy1`, `${file}.copy2`);
+    const r1 = make(`${file}.copy1`); r1.returnCopy = "copy-1";
+    await r1.catchUp();
+    p.clock = at(2);
+    await r1.complete({ member: A, activity: "study", source: "two-d2", at: at(2) });
+    r1.close(); copyFileSync(`${file}.copy1`, `${file}.copy2`);
 
-    const srv2 = make(`${file}.copy1`); srv2.returnId = "ret-1";
+    const s2 = make(`${file}.copy1`); s2.returnCopy = "copy-1";
     p.clock = at(3);
-    await srv2.complete({ member: A, activity: "study", source: "seq3-d2", at: at(2) });
-    await srv2.complete({ member: A, activity: "study", source: "seq3-d3", at: at(3) });
-    await srv2.deliver(A); srv2.close();
+    await s2.complete({ member: A, activity: "study", source: "two-d3", at: at(3) });
+    await s2.deliver(A); s2.close();
     assert.equal(p.held_.get(address(11)), 4200);
+    p.now += 20n; p.clock = at(3);
+
+    const r2 = make(`${file}.copy2`); r2.returnCopy = "copy-2";
+    await r2.catchUp();
+    assert.equal(r2.ledger.epochs().length, 2);
+    assert.equal(r2.ledger.closedDay(), 3);
+    assert.equal((await r2.complete({ member: A, activity: "study", source: "two-d3-closed", at: at(3) })).closed, true);
+    p.clock = at(4);
+    const d4 = await r2.complete({ member: A, activity: "study", source: "two-d4", at: at(4) });
+    assert.equal(d4.coins, 1200);
+    assert.equal(await r2.deliver(A), true);
+    assert.equal(p.held_.get(address(11)), 5400);
+    r2.close();
+  }
+
+  // 5. THE SAME COPY RESTORED TWICE, with payments after the first return (lead's condition):
+  // both returns see the exact same copy identity, yet each gets its own random stream
+  // so the second return never collides with the first return's payments!
+  {
+    const { c, p, play, file, make } = await community();
+    await play(A, 0); c.scanned(A, address(11), "palm of a", 0);
+    await c.deliver(A); p.now += 20n; await c.settle();
+    c.close();
+    copyFileSync(file, `${file}.restore1`);
+    copyFileSync(file, `${file}.restore2`);
+
+    // First restoration of copy "same-copy-sha" on D = 1 -> earns day 2 (1,000) and pays it under stream_1.
+    p.clock = at(1);
+    const first = make(`${file}.restore1`); first.returnCopy = "same-copy-sha";
+    await first.catchUp();
+    const stream1 = first.ledger.epochs()[0]!.stream;
+    p.clock = at(2);
+    await first.complete({ member: A, activity: "study", source: "twice-d2", at: at(2) });
+    assert.equal(await first.deliver(A), true);
+    assert.equal(p.held_.get(address(11)), 2000);
+    first.close();
     p.now += 20n;
 
-    const ret2 = make(`${file}.copy2`); ret2.returnId = "ret-2";
-    await ret2.catchUp();
-    assert.deepEqual(ret2.ledger.recovered(A), [
-      { returnId: "ret-1", member: A, day: 1, coins: 1100 },
-      { returnId: "ret-2", member: A, day: 3, coins: 2100 },
-    ]);
-    // Repeating same return writes nothing.
-    await ret2.catchUp(); await ret2.settle();
-    assert.deepEqual(ret2.ledger.recovered(A), [
-      { returnId: "ret-1", member: A, day: 1, coins: 1100 },
-      { returnId: "ret-2", member: A, day: 3, coins: 2100 },
-    ]);
-    // Replaying day 3 on day 3 brings nothing new; day 4 counts in full.
-    await ret2.complete({ member: A, activity: "study", source: "seq3-d3-again", at: at(3) });
-    assert.equal(ret2.ledger.due(A), 0);
-    assert.equal(await ret2.deliver(A), true);
-    assert.equal(p.held_.get(address(11)), 4200);
-    p.clock = at(4);
-    const d4 = await ret2.complete({ member: A, activity: "study", source: "seq3-d4", at: at(4) });
-    assert.equal(d4.coins, 1100);
-    assert.equal(await ret2.deliver(A), true);
-    assert.equal(p.held_.get(address(11)), 5300);
-    ret2.close();
+    // Second restoration of the EXACT SAME copy "same-copy-sha" on D = 2 -> gets a NEW random stream_2 !== stream_1,
+    // closes day 2 (0 coins), earns day 3 (1,100), and pays 1,100 cleanly -> 3,100 total!
+    const second = make(`${file}.restore2`); second.returnCopy = "same-copy-sha";
+    await second.catchUp();
+    const stream2 = second.ledger.epochs()[0]!.stream;
+    assert.notEqual(stream2, stream1);
+    assert.equal((await second.complete({ member: A, activity: "study", source: "twice-d2-again", at: at(2) })).closed, true);
+    p.clock = at(3);
+    const d3 = await second.complete({ member: A, activity: "study", source: "twice-d3", at: at(3) });
+    assert.equal(d3.coins, 1100);
+    assert.equal(await second.deliver(A), true);
+    assert.equal(p.held_.get(address(11)), 3100);
+    second.close();
+  }
+
+  // 6. Shortage with a member in conflict: purse holds ONLY 1,000; A (checked FIRST!) has a
+  // wrong-wallet conflict, and in a second run a current-epoch payment above max_signed.
+  // A reserves NOTHING for B's share; B earns 1,000 and receives all 1,000!
+  {
+    // 6a: wrong-wallet conflict under shortage
+    const { c, p, play, file, make } = await community(2000);
+    await play(A, 0); c.scanned(A, address(11), "palm of a", 0);
+    c.scanned(B, address(12), "palm of b", 0);
+    const aConflictId = c.ledger.next(A).id;
+    c.close(); copyFileSync(file, `${file}.old`);
+    p.pay(aConflictId, address(66), 1000); // purse now holds ONLY 1,000!
+    p.now += 20n; p.clock = at(0);
+
+    const ret = make(`${file}.old`); ret.returnCopy = "copy-shortage";
+    await ret.catchUp();
+    assert.equal(ret.ledger.conflicts(A).length, 1);
+    await assert.rejects(ret.deliver(A), /send_taken/);
+    p.clock = at(1);
+    const bEarn = await ret.complete({ member: B, activity: "study", source: "short-b1", at: at(1) });
+    assert.deepEqual([bEarn.coins, bEarn.empty], [1000, false]);
+    assert.deepEqual(await ret.ready(B, address(12)), { coins: 1000, moreTomorrow: false });
+    const sweep = await ret.deliverAll();
+    assert.equal(sweep.failed.length, 1);
+    assert.match(sweep.failed[0]!, /send_taken/);
+    assert.equal(p.held_.get(address(12)), 1000);
+    ret.close();
+
+    // 6b: current-epoch payment ABOVE max_signed (foreign key) stops only A and reserves nothing for B.
+    const { c: c2, p: p2, play: play2 } = await community(2500);
+    await play2(A, 0); c2.scanned(A, address(11), "palm of a", 0);
+    c2.scanned(B, address(12), "palm of b", 0);
+    const aSend = c2.ledger.deliver(A)!; // signed max_signed = 1,000
+    p2.pay(aSend.id, address(11), 1500); // thief paid 1,500 > max_signed (1,000); purse left = 1,000!
+    p2.now += 20n;
+    await c2.settle();
+    assert.equal(c2.ledger.conflicts(A).length, 1);
+    await assert.rejects(c2.deliver(A), /send_taken/);
+    assert.equal((await play2(B, 0)).coins, 1000);
+    assert.equal(await c2.deliver(B), true);
+    assert.equal(p2.held_.get(address(12)), 1000);
   }
 });
 
-test("adoptVerified takes over only the exact verified launch, and prepare/prepareMore/funds check mayWrite right before writing", async () => {
-  // 1. adoptVerified ignores unrelated saved attempts for another owner and never calls chain.launched.
+test("200 random histories (days, payments, copies, returns, lagging chain, conflicts): never overpays, never loses post-D earnings, nobody blocks another", async () => {
+  let seed = 1337;
+  const rnd = (n: number) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+  const members = [A, B, C];
+  const wallets = [address(11), address(12), address(13)];
+
+  for (let h = 0; h < 200; h++) {
+    const baseFile = `${dir}${process.pid}-fuzz-${h}`;
+    const p = new Pretend();
+    p.held_.set(address(2), 10_000_000);
+    const mk = (f: string) => new Community(f, "harbor", p as unknown as Chain, SERVER as any);
+    let curFile = `${baseFile}-cur.sqlite`;
+    let srv = mk(curFile);
+    await srv.prepare(address(50), setup);
+    p.launched = async (owner) => (owner === address(50) ? { starter: address(7), attempt: p.tried[0]!, coin: address(101), rewards: address(2), name: "Harbor", symbol: "HARBOR", at: EPOCH } : null);
+    await srv.confirm();
+
+    const copies: { file: string; id: string }[] = [];
+    const creditedDayEpoch = new Map<string, Map<number, number>>(members.map((m) => [m, new Map()]));
+    const totalEverCredited = new Map<string, number>(members.map((m) => [m, 0]));
+    let curDay = 0, srcSeq = 0, copySeq = 0, retSeq = 0, epochCounter = 0;
+    let lastD: number | null = null;
+    let paidBeforeFinalEpoch = new Map<string, number>(members.map((m) => [m, 0]));
+    let postDEarned = new Map<string, number>(members.map((m) => [m, 0]));
+    let lagged = false;
+    let savedPaid = new Map<string, Paid & { block: bigint }>();
+    let conflictedMember: string | null = null;
+
+    const flushLag = () => {
+      if (!lagged) return;
+      for (const [k, v] of savedPaid) if (!p.paid_.has(k)) p.paid_.set(k, v);
+      savedPaid.clear(); lagged = false;
+    };
+
+    const recordCredit = (m: string, d: number, shown: { first: boolean; coins: number; bonus: number }) => {
+      if (!shown.first) return;
+      const amt = shown.coins + shown.bonus;
+      if (amt > 0) {
+        const seen = creditedDayEpoch.get(m)!;
+        assert.ok(!seen.has(d), `history ${h}: day ${d} earned coins twice across epochs (${seen.get(d)} and ${epochCounter})`);
+        seen.set(d, epochCounter);
+        totalEverCredited.set(m, totalEverCredited.get(m)! + amt);
+        if (lastD !== null && d > lastD) postDEarned.set(m, postDEarned.get(m)! + amt);
+      }
+    };
+
+    const steps = 10 + rnd(8);
+    for (let step = 0; step < steps; step++) {
+      if (rnd(3) === 0 && curDay < 10) curDay++;
+      p.clock = at(curDay);
+      const action = rnd(10);
+      if (action < 4) {
+        // Complete a day <= curDay for a random member.
+        const m = members[rnd(3)]!;
+        const d = rnd(4) === 0 && curDay > 0 ? rnd(curDay + 1) : curDay;
+        const shown = await srv.complete({ member: m, activity: "study", source: `f-${h}-${srcSeq++}`, at: at(d) });
+        recordCredit(m, d, shown);
+      } else if (action < 6) {
+        // Scan palm (same wallet).
+        const idx = rnd(3), m = members[idx]!, w = wallets[idx]!;
+        if (!srv.ledger.isChecked(m)) srv.scanned(m, w, `palm-${idx}`, at(curDay));
+      } else if (action < 8) {
+        // Deliver for a checked member (sometimes under lagging chain).
+        const idx = rnd(3), m = members[idx]!;
+        if (srv.ledger.isChecked(m) && m !== conflictedMember) {
+          const useLag = !lagged && lastD !== null && rnd(3) === 0;
+          if (useLag) {
+            lagged = true;
+            savedPaid = new Map(p.paid_);
+            // Hide a subset of prior payments temporarily.
+            for (const [k] of savedPaid) if (rnd(2) === 0) p.paid_.delete(k);
+          }
+          await srv.deliver(m).catch(() => {});
+          if (useLag) flushLag();
+        }
+      } else if (action === 8 && copies.length < 3) {
+        // Take a backup copy (while flushing WAL cleanly via close/reopen).
+        flushLag();
+        const retCopy = srv.returnCopy;
+        srv.close();
+        const cf = `${baseFile}-copy-${copySeq}.sqlite`;
+        copyFileSync(curFile, cf);
+        copies.push({ file: cf, id: `copy-${h}-${copySeq++}` });
+        srv = mk(curFile); srv.returnCopy = retCopy;
+      } else if (action === 9 && copies.length > 0 && retSeq < 2) {
+        // Return from a random earlier copy (possibly the SAME copy twice!).
+        flushLag();
+        srv.close();
+        p.now += 20n;
+        const pick = copies[rnd(copies.length)]!;
+        curFile = `${baseFile}-ret-${retSeq++}.sqlite`;
+        copyFileSync(pick.file, curFile);
+        srv = mk(curFile);
+        srv.returnCopy = pick.id;
+        await srv.catchUp();
+        epochCounter++;
+        lastD = srv.ledger.closedDay();
+        // Inject a wrong-wallet conflict on member C in ~15% of returns to verify nobody blocks another.
+        if (!conflictedMember && rnd(6) === 0 && !srv.ledger.isChecked(C)) {
+          srv.scanned(C, wallets[2]!, "palm-2", at(curDay));
+          const cNext = srv.ledger.next(C);
+          if (!p.paid_.has(cNext.id)) {
+            p.pay(cNext.id, address(66), 500);
+            conflictedMember = C;
+          }
+        }
+        // Snapshot wallet balances right after return (post-D days have earned 0 so far).
+        paidBeforeFinalEpoch = new Map(members.map((m, i) => [m, p.held_.get(wallets[i]!) ?? 0]));
+        postDEarned = new Map(members.map((m) => [m, 0]));
+      }
+    }
+
+    // Finalize: turn off lag, advance past finality, ensure one post-D day if returned, and deliver all.
+    flushLag();
+    p.now += 20n;
+    if (lastD !== null && curDay <= lastD) {
+      curDay = lastD + 1;
+      p.clock = at(curDay);
+    }
+    for (let i = 0; i < members.length; i++) {
+      const m = members[i]!, w = wallets[i]!;
+      if (m === conflictedMember) continue;
+      if (!srv.ledger.isChecked(m)) srv.scanned(m, w, `palm-${i}`, at(curDay));
+      if (lastD !== null) {
+        const shown = await srv.complete({ member: m, activity: "study", source: `final-${h}-${i}`, at: at(curDay) });
+        recordCredit(m, curDay, shown);
+      }
+    }
+    p.now += 20n;
+    const sweep = await srv.deliverAll();
+    // Nobody unconflicted should fail or wait.
+    for (const f of sweep.failed) assert.ok(conflictedMember && f.startsWith(conflictedMember), `unexpected failure in history ${h}: ${f}`);
+    assert.deepEqual(sweep.waiting, [], `unexpected waiting in history ${h}`);
+
+    for (let i = 0; i < members.length; i++) {
+      const m = members[i]!, w = wallets[i]!;
+      const got = p.held_.get(w) ?? 0;
+      const maxWorth = totalEverCredited.get(m)!;
+      assert.ok(got <= maxWorth, `history ${h} member ${i}: got ${got} > maxWorth ${maxWorth}`);
+      if (m !== conflictedMember) {
+        assert.equal(srv.ledger.due(m), 0, `history ${h} member ${i}: residual due`);
+        if (lastD !== null) {
+          assert.ok(
+            got >= paidBeforeFinalEpoch.get(m)! + postDEarned.get(m)!,
+            `history ${h} member ${i}: got ${got} < before ${paidBeforeFinalEpoch.get(m)} + postD ${postDEarned.get(m)}`,
+          );
+        }
+      }
+    }
+
+    srv.close();
+    for (const suffix of ["", "-wal", "-shm"]) {
+      rmSync(`${baseFile}-cur.sqlite${suffix}`, { force: true });
+      for (let j = 0; j < copySeq; j++) rmSync(`${baseFile}-copy-${j}.sqlite${suffix}`, { force: true });
+      for (let j = 0; j < retSeq; j++) rmSync(`${baseFile}-ret-${j}.sqlite${suffix}`, { force: true });
+    }
+  }
+});
+
+test("verified adoption on every path (including confirm) and stop at each write (prepare, funds, prepareMore, complete, confirm, discovery, adoptVerified)", async () => {
+  // 1. adoptVerified and ordinary confirm refuse unverified signer on a returned site and ignore unrelated owners.
   const p = new Pretend(), file = `${dir}${process.pid}-${serial++}.sqlite`;
   const c = new Community(file, "harbor", p as unknown as Chain, SERVER as any); open.push(c);
   await c.prepare(address(99), { ...setup, name: "Wrong Owner", symbol: "WRONG", perDay: 700 });
-  p.launched = async () => { throw new Error("must_not_re_query_launched"); };
+  await c.prepare(address(50), setup);
   p.held_.set(address(2), 50_000);
   const verified: Launched = { starter: address(7), attempt: `0x${"55".repeat(32)}`, coin: address(101), rewards: address(2), name: "Verified", symbol: "VER", at: EPOCH };
+  c.returnCopy = "copy-verify";
+  c.expectedOwner = address(50);
+  c.verifySigner = async () => false;
+  p.launched = async (owner) => (owner === address(50) ? verified : { ...verified, attempt: p.tried[0]!, name: "Wrong" });
+  await assert.rejects(c.confirm(), /coin_key_missing_on_return/);
+  assert.equal(c.coin()?.state, "prepared");
+  await assert.rejects(c.adoptVerified(address(50), verified, setup), /coin_key_missing_on_return/);
+  assert.equal(c.coin()?.state, "prepared");
+  // Once signer verifies, mayWrite checked directly before writing live coin; then succeeds cleanly.
+  c.verifySigner = async () => true;
+  await assert.rejects(c.adoptVerified(address(50), verified, setup, () => { throw new Error("coin_order_expired"); }), /coin_order_expired/);
+  assert.equal(c.coin()?.state, "prepared");
+  p.launched = async () => { throw new Error("must_not_re_query_launched"); };
   const adopted = await c.adoptVerified(address(50), verified, setup);
   assert.deepEqual([adopted.owner, adopted.attempt, adopted.name, adopted.symbol, adopted.coins], [address(50), verified.attempt, "Verified", "VER", 50_000]);
-  assert.equal(c.live().attempt, verified.attempt);
   c.close();
 
-  // 2. prepare and funds refuse to write to SQLite when mayWrite throws after async RPC completes.
+  // 2. prepare, discovery (#isLive), confirm, and funds refuse to write when mayWrite throws after async RPC completes.
   const q = new Pretend(), f2 = `${dir}${process.pid}-${serial++}.sqlite`;
   const d = new Community(f2, "harbor", q as unknown as Chain, SERVER as any); open.push(d);
   await assert.rejects(d.prepare(address(50), setup, () => { throw new Error("coin_order_expired"); }), /coin_order_expired/);
   assert.equal(d.coin(), null);
   q.dollars = 47;
   await assert.rejects(d.funds(address(50), 50, "launch", () => { throw new Error("coin_order_expired"); }), /coin_order_expired/);
-  // Because asked was NOT written, rising to 48 on the first real funds call still sees missing = 3 (no prior low recorded).
   q.dollars = 48;
   assert.equal((await d.funds(address(50), 50, "launch")).missing, 3);
+  // Discovery inside #isLive refuses to save found attempt when mayWrite throws.
+  q.held_.set(address(2), 50_000);
+  q.launched = async () => ({ starter: address(7), attempt: `0x${"44".repeat(32)}`, coin: address(101), rewards: address(2), name: "Found", symbol: "FND", at: EPOCH });
+  await assert.rejects(d.prepare(address(50), setup, () => { throw new Error("coin_order_expired"); }), /coin_order_expired/);
+  assert.equal(d.coin(), null);
   d.close();
 
-  // 3. prepareMore refuses to write adding note when mayWrite throws after async RPC completes.
+  // 3. prepareMore and complete refuse to write when mayWrite throws after async RPC completes.
   const { c: liveC } = await community();
   await assert.rejects(liveC.prepareMore(address(50), 20, () => { throw new Error("coin_order_expired"); }), /coin_order_expired/);
   assert.deepEqual(await liveC.came(), { came: 0, note: null });
+  await assert.rejects(liveC.complete({ member: A, activity: "study", source: "stop-comp", at: at(0) }, () => { throw new Error("coin_order_expired"); }), /coin_order_expired/);
+  assert.equal(liveC.ledger.history(A).length, 0);
 });
 
 test("who joined after the copy is the same person after the return, and a day is paid once", async () => {
