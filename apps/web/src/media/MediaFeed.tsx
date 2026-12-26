@@ -38,7 +38,6 @@ import type { KeptFeed, KeptPicture } from "./kept-feed.ts";
 import { FeedSkeleton, frameClass } from "./feed-skeleton.tsx";
 import { FeedVideoPlayer } from "./feed-video-player.tsx";
 import { songLine } from "./posted-video.tsx";
-import { videoClipSummary } from "./video-moderation.tsx";
 
 export interface FeedActivity {
   readonly id: "study" | "karaoke" | "dance";
@@ -246,7 +245,6 @@ function FeedVideo(props: {
           />
           <LazyMediaMore
             active={props.context.active()}
-            clip={videoClipSummary(props.item, props.author?.handle)}
             isMuted={muted()}
             belowHeader={props.moreBelowHeader}
             actions={[

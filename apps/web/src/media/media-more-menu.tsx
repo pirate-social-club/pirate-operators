@@ -1,4 +1,4 @@
-import { createSignal, For, onCleanup, onSettled, Show } from "solid-js";
+import { createSignal, For, onCleanup, onSettled } from "solid-js";
 import {
   cn,
   DropdownMenu,
@@ -11,7 +11,6 @@ import {
   SheetTitle,
 } from "../design-system.ts";
 import type { MediaMoreAction } from "./lazy-media-more.tsx";
-import type { VideoClipSummary } from "./video-moderation.tsx";
 
 const MORE_LABEL = "More options";
 
@@ -60,7 +59,6 @@ function useMountedAfterSettled(beforeOpen?: () => void) {
 export function MediaMoreDesktop(props: {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
-  readonly clip?: VideoClipSummary;
   readonly isMuted: boolean;
   readonly onToggleMute: () => void;
   readonly actions?: readonly MediaMoreAction[];
@@ -116,26 +114,6 @@ export function MediaMoreDesktop(props: {
         }}
         class="w-[220px] min-w-0 rounded-[var(--radius-lg)] border-border-soft bg-card p-1 text-foreground shadow-none outline-none"
       >
-        <Show when={props.clip}>
-          {(clip) => (
-            <div
-              class="mb-1 border-b border-border-soft px-3 py-2 text-start"
-              data-media-more-clip
-              dir="auto"
-            >
-              <p class="truncate text-sm font-medium leading-5 text-foreground">
-                {clip().title}
-              </p>
-              <Show when={clip().detail}>
-                {(detail) => (
-                  <p class="truncate text-xs leading-4 text-muted-foreground">
-                    {detail()}
-                  </p>
-                )}
-              </Show>
-            </div>
-          )}
-        </Show>
         <For each={rowsOf(props.isMuted, props.onToggleMute, props.actions)}>
           {(row) => (
             <DropdownMenuItem
@@ -158,7 +136,6 @@ export function MediaMoreDesktop(props: {
 export function MediaMoreSheet(props: {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
-  readonly clip?: VideoClipSummary;
   readonly returnFocus?: () => HTMLElement | undefined;
   readonly isMuted: boolean;
   readonly onToggleMute: () => void;
@@ -187,26 +164,6 @@ export function MediaMoreSheet(props: {
         <div class="flex h-11 justify-center" data-media-more-header>
           <div aria-hidden="true" class="h-1.5 w-12 rounded-full bg-border" />
         </div>
-        <Show when={props.clip}>
-          {(clip) => (
-            <div
-              class="border-b border-border-soft pb-3 text-start"
-              data-media-more-clip
-              dir="auto"
-            >
-              <p class="truncate text-sm font-medium leading-5 text-foreground">
-                {clip().title}
-              </p>
-              <Show when={clip().detail}>
-                {(detail) => (
-                  <p class="truncate text-xs leading-4 text-muted-foreground">
-                    {detail()}
-                  </p>
-                )}
-              </Show>
-            </div>
-          )}
-        </Show>
         <div class="flex flex-col">
           <For each={rowsOf(props.isMuted, props.onToggleMute, props.actions)}>
             {(row, index) => (

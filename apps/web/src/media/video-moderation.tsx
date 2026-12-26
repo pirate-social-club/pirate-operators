@@ -34,7 +34,7 @@ export function videoClipSummary(
     parts.push(
       new Date(item.readyAt).toLocaleString(locale === "ar" ? "ar" : undefined, {
         dateStyle: "medium",
-        timeStyle: "medium",
+        timeStyle: "short",
       }),
     );
   }

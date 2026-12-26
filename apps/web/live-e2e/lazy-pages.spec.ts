@@ -1812,9 +1812,6 @@ test("slow video options and navigation drawer show delayed loading and never op
           .filter({ visible: true }),
       ).toBeVisible();
       await expect(
-        page.locator("[data-media-more-clip]").filter({ visible: true }),
-      ).toContainText("Dockside Take");
-      await expect(
         page
           .locator(`[data-media-more-row="report-${VIDEO_ID}"]`)
           .filter({ visible: true }),
