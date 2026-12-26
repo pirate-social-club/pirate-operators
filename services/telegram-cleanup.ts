@@ -13,7 +13,10 @@ import type { UpdateReceipt } from "./telegram-bot.ts";
 import { TelegramGrants } from "./telegram-grants.ts";
 import { isTerminalOutboxRow, type TelegramOutbound } from "./telegram-outbox.ts";
 import type { TelegramSpeechJob } from "./telegram-speech.ts";
-import { telegramTrialRetention } from "./telegram-retention.ts";
+import {
+  telegramTrialPracticeRetention,
+  telegramTrialRetention,
+} from "./telegram-retention.ts";
 import { hasWaitingTelegramWork } from "./telegram-runtime.ts";
 import { TelegramSqlJournal, type TelegramJournal } from "./telegram-store.ts";
 import { TelegramTrialLessons } from "./telegram-trial.ts";
@@ -216,13 +219,25 @@ export async function telegramCleanup(
   );
   let left = STEP;
   for (;;) {
-    const page = telegramTrialRetention(trial, bot.value.communityId, PAGE, left);
+    const page = telegramTrialRetention(trial, bot.value.communityId, PAGE, left, false);
     left -= page.erased;
     if (left <= 0 || page.scanned < PAGE) break;
     await pause();
   }
-  if (left > 0) await deleteFinished(store, now);
-  const next = now + (left > 0 ? DAY_MS : NEXT_STEP_MS);
+  let more = left <= 0;
+  if (!more) {
+    for (;;) {
+      const practice = telegramTrialPracticeRetention(store, now, PAGE, left);
+      left -= practice.erased;
+      if (!practice.more || left <= 0) {
+        more = practice.more || left <= 0;
+        break;
+      }
+      await pause();
+    }
+    if (!more) await deleteFinished(store, now);
+  }
+  const next = now + (more ? NEXT_STEP_MS : DAY_MS);
   store.set(NEXT, next);
   await schedule(next);
   // An expired recording gives its reserved speech back.
