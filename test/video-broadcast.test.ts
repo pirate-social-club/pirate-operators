@@ -2380,9 +2380,12 @@ test("a Song winning while Dance signs prevents its send before either transacti
 
 test("a video is stored only once the wallet can pay for its post, and goes on after a refill", async (t) => {
   const f = await setup(t), video = f.service.ports.video!, pin = video.pin, asked: string[] = [];
+  const duringPins: (string | undefined)[] = [];
   video.pin = async (request) => {
     const body = await request.clone().arrayBuffer(), end = 4 + new DataView(body).getUint32(0);
     asked.push(JSON.parse(new TextDecoder().decode(body.slice(4, end))).message.action);
+    const view = await f.service.status(id, actor);
+    duringPins.push(view.error ?? view.steps?.find(step => step.key === "saving")?.state);
     return pin(request);
   };
   let balance = 0n;
@@ -2409,6 +2412,7 @@ test("a video is stored only once the wallet can pay for its post, and goes on a
   await f.service.process(id);
   assert.equal((await f.repository.get(id)).state, "ready");
   // The film and its manifest once each, and one post.
+  assert.deepEqual(duringPins, ["current", "current"]);
   assert.deepEqual([asked, f.sent.length, (await f.logs()).length], [["pin", "pin"], 1, 1]);
 });
 

@@ -44,16 +44,18 @@ async function advance(ms = 0) {
   flush();
 }
 
+const realPerformanceNow = performance.now.bind(performance);
+
 // The wallet lock uses native digests, which finish outside the fake clock.
 async function appears(check: () => unknown, label: string) {
-  const limit = performance.now() + 2_000;
-  while (!check() && performance.now() < limit) await advance();
+  const limit = realPerformanceNow() + 2_000;
+  while (!check() && realPerformanceNow() < limit) await advance();
   expect(check(), label).toBeTruthy();
 }
 
 // The last scripted reply repeats, so a persistent failure stays persistent.
 function start(view: () => JSX.Element, script: Record<string, Reply[]>) {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
   const calls: string[] = [];
   let reserved = false;
   const funding = { method: "contract", network: "Gnosis", community, contractAddress: postage,

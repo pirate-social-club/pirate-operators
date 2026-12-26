@@ -1,17 +1,26 @@
-import { createMemo, createSignal, onCleanup } from "solid-js";
+import { createEffect, createMemo, createSignal, lazy, onCleanup, Show } from "solid-js";
 import { publicReport } from "../../../../packages/community/public-report.ts";
-import { reportContent, shareCommunityLink } from "../shell/reference/community-more-menu.tsx";
+import { reportContent, shareCommunityLink } from "../shell/reference/community-share.ts";
 import type { PublicLivePostView, PublicSongView } from "../api-contract.ts";
+import { loadOnce } from "../live/load-once.ts";
+import {
+  DeferredFeatureBoundary,
+  restoreFocus,
+} from "../ui/deferred-feature-boundary.tsx";
 import { mediaClient, type MediaFeedItem } from "./client.ts";
-import { postsBySongKey, readSongIdentity, type SongIdentity } from "./feed-song.ts";
+import type { SongIdentity } from "./feed-song.ts";
 import type { AuthorJoin } from "../shell/decentralized-adapter.ts";
 import type { KeptFeed } from "./kept-feed.ts";
 import { MediaFeed, type FeedActivity } from "./MediaFeed.tsx";
 import {
   createVideoModeration,
-  VideoRevokeDialog,
   type VideoModerationSession,
 } from "./video-moderation.tsx";
+
+const loadVideoRevokeDialog = loadOnce(() => import("./video-revoke-dialog.tsx"));
+const LazyVideoRevokeDialog = lazy(loadVideoRevokeDialog, {
+  export: "VideoRevokeDialog",
+});
 
 /** Home for a community that posts videos. */
 export function HomeFeed(props: {
@@ -33,6 +42,8 @@ export function HomeFeed(props: {
   onVideo?: (id: string) => void;
   /** The first video has a frame to show, or there is none to wait for. */
   onShown?: () => void;
+  /** The first active video has started advancing frames. */
+  onMoving?: () => void;
   moreBelowHeader?: boolean;
   moderation?: VideoModerationSession | null;
   onRevoked?: (id: string) => void;
@@ -44,10 +55,19 @@ export function HomeFeed(props: {
   const transport: typeof fetch = (input, init) =>
     (props.transport ?? fetch)(input, init);
   const client = mediaClient(() => "", transport);
+  type FeedSongModule = typeof import("./feed-song.ts");
   const BYTES32 = /^0x[0-9a-f]{64}$/;
-  const [identity, setIdentity] = createSignal<SongIdentity | null>(null);
+  const [fallbackSong, setFallbackSong] = createSignal<{
+    readonly mod: FeedSongModule;
+    readonly identity: SongIdentity;
+  } | null>(null);
   const [localRefresh, setLocalRefresh] = createSignal(0);
-  const posts = createMemo(() => postsBySongKey(identity(), props.songs));
+  const legacyPosts = createMemo(() => {
+    const loaded = fallbackSong();
+    return loaded
+      ? loaded.mod.postsBySongKey(loaded.identity, props.songs)
+      : new Map<string, string>();
+  });
   const directSongPostId = (item: MediaFeedItem) => {
     const normalized = item.songPostId?.toLowerCase();
     return normalized && BYTES32.test(normalized) ? normalized : undefined;
@@ -58,6 +78,29 @@ export function HomeFeed(props: {
     onRevoked: (id) => props.onRevoked?.(id),
     onRefresh: () => setLocalRefresh((v) => v + 1),
   });
+  const [revokeLoaded, setRevokeLoaded] = createSignal(false, {
+    ownedWrite: true,
+  });
+  let revokeReturnFocus: HTMLElement | undefined;
+  createEffect(
+    () => moderation.target() !== null,
+    (open) => {
+      if (!open) return;
+      if (document.activeElement instanceof HTMLElement)
+        revokeReturnFocus = document.activeElement;
+      if (revokeLoaded()) return;
+      let alive = true;
+      void loadVideoRevokeDialog().then(
+        () => {
+          if (alive) setRevokeLoaded(true);
+        },
+        () => undefined,
+      );
+      return () => {
+        alive = false;
+      };
+    },
+  );
   const reportUrl = () => publicReport(props.reportUrl).reportUrl;
   const broadcast = createMemo<PublicLivePostView | undefined>((before) => {
     const listed = props.livePosts ?? [];
@@ -66,25 +109,32 @@ export function HomeFeed(props: {
   });
   let live = true;
   let taps = 0;
-  let reading: Promise<SongIdentity | null> | undefined;
+  let reading: Promise<ReadonlyMap<string, string>> | undefined;
   onCleanup(() => {
     live = false;
   });
-  /** Asked again after a failure, so one lost answer does not unlink every song. */
+  /** Fallback for older servers that omit `songPostId` on `/api/media/feed`.
+   * Loaded on demand so `viem` stays out of Home's initial bundle. */
   const identify = () =>
-    (reading ??= readSongIdentity(props.communityId, transport).then((found) => {
-      reading = undefined;
-      if (live) setIdentity(found);
-      return found;
-    }));
-  void identify();
+    (reading ??= import("./feed-song.ts").then(
+      async (mod) => {
+        const found = await mod.readSongIdentity(props.communityId, transport);
+        reading = undefined;
+        if (live && found) setFallbackSong({ mod, identity: found });
+        return found ? mod.postsBySongKey(found, props.songs) : new Map<string, string>();
+      },
+      () => {
+        reading = undefined;
+        return new Map<string, string>();
+      },
+    ));
 
   async function openSong(item: MediaFeedItem) {
     const tap = ++taps;
     const postId =
       directSongPostId(item) ??
-      posts().get(item.songKey) ??
-      postsBySongKey(await identify(), props.songs).get(item.songKey);
+      legacyPosts().get(item.songKey) ??
+      (await identify()).get(item.songKey);
     // Whoever has left, or tapped something else since, is not sent anywhere.
     if (!live || tap !== taps) return;
     props.navigate(postId ? `/#song-${postId}` : "/#/community");
@@ -97,7 +147,10 @@ export function HomeFeed(props: {
         live={broadcast()}
         liveHost={broadcast()?.authorId && props.authorOf?.(broadcast()!.authorId!)?.handle}
         linked={props.linked}
-        onItems={props.onItems}
+        onItems={(items) => {
+          props.onItems?.(items);
+          if (items.some((item) => !directSongPostId(item))) void identify();
+        }}
         authorOf={(item) => {
           const author = item.authorId && props.authorOf?.(item.authorId);
           if (!author || !author.handle) return undefined;
@@ -107,10 +160,17 @@ export function HomeFeed(props: {
         community={props.communityName}
         startAt={props.startAt}
         kept={props.kept}
-        onVideo={props.onVideo}
+        onVideo={(id) => {
+          props.onVideo?.(id);
+          const target = moderation.target();
+          if (target && !revokeLoaded() && id !== target.id) {
+            moderation.cancel();
+          }
+        }}
         onShown={props.onShown}
+        onMoving={props.onMoving}
         activities={(item) => {
-          const postId = directSongPostId(item) ?? posts().get(item.songKey);
+          const postId = directSongPostId(item) ?? legacyPosts().get(item.songKey);
           return postId ? props.activities(postId) : [];
         }}
         onSong={(item) => void openSong(item)}
@@ -135,13 +195,37 @@ export function HomeFeed(props: {
         moreBelowHeader={props.moreBelowHeader}
         refreshKey={(props.refreshKey ?? 0) + localRefresh()}
       />
-      <VideoRevokeDialog
-        target={moderation.target()}
-        pending={moderation.pending()}
-        error={moderation.error()}
-        onCancel={moderation.cancel}
-        onConfirm={() => void moderation.confirm()}
-      />
+      <Show when={moderation.target() !== null || revokeLoaded()}>
+        <DeferredFeatureBoundary
+          feature="Remove video"
+          loadingFallback={null}
+          exitLabel="Close"
+          onError={() => queueMicrotask(() => setRevokeLoaded(false))}
+          onExit={() => {
+            setRevokeLoaded(false);
+            moderation.cancel();
+            restoreFocus(revokeReturnFocus);
+          }}
+          class="fixed inset-0 z-50 flex items-center justify-center bg-background/95 px-5 py-8"
+        >
+          <LazyVideoRevokeDialog
+            target={moderation.target()}
+            authorHandle={(() => {
+              const target = moderation.target();
+              return target?.authorId
+                ? props.authorOf?.(target.authorId)?.handle
+                : undefined;
+            })()}
+            pending={moderation.pending()}
+            error={moderation.error()}
+            returnFocus={() =>
+              revokeReturnFocus?.isConnected ? revokeReturnFocus : undefined
+            }
+            onCancel={moderation.cancel}
+            onConfirm={() => void moderation.confirm()}
+          />
+        </DeferredFeatureBoundary>
+      </Show>
     </>
   );
 }

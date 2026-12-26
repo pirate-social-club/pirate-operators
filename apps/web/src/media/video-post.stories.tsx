@@ -3,6 +3,7 @@ import { expect, fn, userEvent, waitFor, within } from "storybook/test";
 import { canvasStream, captureDouble, storyGuide } from "../../test/media-reference/story-doubles.ts";
 import { toneWavUrl } from "../../test/media-reference/story-fixtures-media.ts";
 import { VIDEO_CONSENT, type MediaIntent, type MediaStatus } from "../../../../packages/community-media/contracts.ts";
+import type { PostingStep } from "../api-contract.ts";
 import { mediaClient, type MediaClient } from "./client.ts";
 import { CommunityPostComposer } from "./community-post-composer.tsx";
 import { digestBytes, MEDIA_ATTEMPT_VERSION, type MediaAttempt } from "./media-attempt.ts";
@@ -179,7 +180,7 @@ async function savedTake(): Promise<MediaAttempt> {
 
 function VideoPost(props: { song?: boolean; ports?: VideoComposerPorts; client?: MediaClient; onOpenChange?: (open: boolean) => void }) {
   return (
-    <main class="mx-auto min-h-screen max-w-2xl bg-background text-foreground">
+    <main class="mx-auto min-h-screen max-w-2xl bg-background px-4 text-foreground">
       <CommunityPostComposer
         open
         onOpenChange={props.onOpenChange ?? fn()}
@@ -396,8 +397,11 @@ export const UploadStopped: Story = {
     await userEvent.click(await button(canvasElement, "Stop"));
     await button(canvasElement, "Try again");
     await waitFor(() =>
-      expect(within(canvasElement).getByText("Stopped. Your video is saved here.")).toBeInTheDocument(),
+      expect(within(canvasElement).getByRole("heading", { name: "Upload stopped" })).toBeVisible(),
     );
+    await expect(within(canvasElement).getByText("Your video is saved here.")).toBeVisible();
+    await button(canvasElement, "Close");
+    await expect(within(canvasElement).queryByRole("button", { name: "Back" })).toBeNull();
     await button(canvasElement, "Start over");
   },
 };
@@ -479,10 +483,13 @@ export const NoRoomTriedAgain: Story = {
 function SavedPost(props: {
   saved: Partial<MediaAttempt>;
   answers: readonly { status?: number; body: unknown }[];
+  /** The host has the whole video by the time the author starts over. */
+  held?: boolean;
   onOpenChange?: (open: boolean) => void;
 }) {
   let saved: MediaAttempt | null | undefined;
   let at = 0;
+  let refused = false;
   return (
     <VideoPost
       onOpenChange={props.onOpenChange}
@@ -501,7 +508,12 @@ function SavedPost(props: {
       }}
       client={mediaClient(
         () => "story",
-        async () => {
+        async (_input, init) => {
+          if (props.held && init?.method === "DELETE") {
+            refused = true;
+            return Response.json({ error: "media_already_held" }, { status: 409 });
+          }
+          if (refused) return Response.json({ ...UPLOADING, state: "queued" });
           const answer = props.answers[Math.min(at++, props.answers.length - 1)]!;
           return Response.json(answer.body, { status: answer.status ?? 200 });
         },
@@ -526,6 +538,22 @@ export const UploadedThenLeaves: Story = {
     leave.mockClear();
     await userEvent.click(await button(canvasElement, "Try again"));
     await waitFor(() => expect(leave).toHaveBeenCalledWith(false));
+  },
+};
+
+/** Start over, when another tab has already finished the upload. */
+export const Uploaded: Story = {
+  ...phone,
+  render: () => (
+    <SavedPost saved={{ status: UPLOADING, stopped: true }} answers={[{ body: UPLOADING }]} held onOpenChange={leave} />
+  ),
+  play: async ({ canvasElement }) => {
+    await userEvent.click(await button(canvasElement, "Start over"));
+    await expect(
+      await within(canvasElement).findByRole("heading", { name: "Video uploaded" }, { timeout: 5_000 }),
+    ).toBeVisible();
+    await button(canvasElement, "Close");
+    await button(canvasElement, "Home");
   },
 };
 
@@ -647,5 +675,62 @@ export const FailedWithReason: Story = {
     await expect(
       within(canvasElement).getByText("The picture is shorter than your part of the song."),
     ).toBeInTheDocument();
+  },
+};
+
+const videoSteps = (states: readonly PostingStep["state"][]): PostingStep[] =>
+  (["converting", "saving", "publishing"] as const).map((key, index) => ({
+    key,
+    state: states[index]!,
+    startedAt: states[index] === "todo" ? null : 1_000 + index * 7_000,
+  }));
+
+export const PostingVideo: Story = {
+  name: "Posting your video",
+  ...phone,
+  render: () => {
+    const status: MediaStatus = {
+      ...PAUSED,
+      error: undefined,
+      steps: videoSteps(["done", "current", "todo"]),
+      observedAt: 12_000,
+    };
+    return <SavedPost saved={{ status }} answers={[{ body: status }]} />;
+  },
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(await page.findByRole("heading", { name: "Posting your video" }, { timeout: 5_000 })).toBeVisible();
+    await expect(page.getByText("Saving to Filebase (IPFS)")).toBeVisible();
+    await button(canvasElement, "Post another video");
+  },
+};
+
+export const PostedVideo: Story = {
+  name: "Video posted",
+  ...phone,
+  render: () => {
+    const saving: MediaStatus = {
+      ...PAUSED,
+      error: undefined,
+      steps: videoSteps(["done", "current", "todo"]),
+      observedAt: 12_000,
+    };
+    const ready: MediaStatus = {
+      ...PAUSED,
+      state: "ready",
+      error: undefined,
+      steps: videoSteps(["done", "done", "done"]),
+      observedAt: 42_000,
+    };
+    return <SavedPost saved={{ status: saving }} answers={[{ body: ready }]} />;
+  },
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(await page.findByRole("heading", { name: "Posted" }, { timeout: 5_000 })).toBeVisible();
+    await expect(page.getByText("Midnight Waves")).toBeVisible();
+    await expect(page.getByRole("link", { name: "View video" })).toHaveAttribute(
+      "href",
+      `/#video-${PAUSED.id}`,
+    );
   },
 };

@@ -4,7 +4,7 @@ import { quotedBlocks } from "./community-live-receipt.ts";
 import type { LiveOrderQuote } from "./community-live-evidence.ts";
 
 export type QuoteRpc = (
-  method: "eth_chainId" | "eth_getBlockByNumber" | "eth_call",
+  method: "eth_chainId" | "eth_getBlockByNumber" | "eth_call" | "eth_getCode",
   params: readonly unknown[],
 ) => Promise<unknown>;
 
@@ -14,6 +14,16 @@ export type QuoteRpc = (
 export class LiveQuoteSettling extends CommunityError {
   constructor() {
     super("live_quote_settling", 503, { waitingFor: "price_update" });
+  }
+}
+
+// Both providers agree that the payer address holds bytecode on Gnosis (such as
+// EIP-7702 smart-account delegation). Nothing was quoted or saved, so the payer
+// can switch smart-account mode off or choose another wallet without holding
+// the host for ten minutes.
+export class LivePayerSmartAccount extends CommunityError {
+  constructor() {
+    super("live_payer_smart_account", 409);
   }
 }
 
@@ -57,14 +67,14 @@ function fresh(at: number, observed: number) {
   check(Number.isSafeInteger(at) && observed <= at && at - observed <= 60_000);
 }
 
-async function terms(rpc: QuoteRpc, tag: string) {
+async function terms(rpc: QuoteRpc, tag: string, payer: string) {
   async function call(to: string, signature: string) {
     const data = toFunctionSelector(signature);
     const result = await rpc("eth_call", [{ to, data }, tag]);
     check(typeof result === "string" && /^0x[0-9a-f]{64}$/.test(result));
     return BigInt(result);
   }
-  const [asset, decimals, target, paused, stopped, expired, price, current, minimum, floor, bucket] =
+  const [asset, decimals, target, paused, stopped, expired, price, current, minimum, floor, bucket, rawCode] =
     await Promise.all([
       call(stamp, "bzzToken()"),
       call(token, "decimals()"),
@@ -77,19 +87,24 @@ async function terms(rpc: QuoteRpc, tag: string) {
       call(stamp, "minimumValidityBlocks()"),
       call(stamp, "minimumInitialBalancePerChunk()"),
       call(stamp, "minimumBucketDepth()"),
+      rpc("eth_getCode", [payer, tag]),
     ]);
   check(asset === BigInt(token) && decimals === 16n && target === BigInt(stamp));
   check(paused === 0n && stopped === 0n && expired <= 1n);
   check(price > 0n && current > 0n && minimum > 0n && minimum <= minimumCheckoutBlocks);
   check(floor === minimum * price && bucket <= 16n);
-  return { expired, price, current, minimum, bucket };
+  check(typeof rawCode === "string" && /^0x(?:[0-9a-f]{2})*$/i.test(rawCode));
+  return { expired, price, current, minimum, bucket, code: rawCode.toLowerCase() };
 }
 
 export function liveOrderQuote(rpcs: readonly [QuoteRpc, QuoteRpc], now = Date.now): LiveOrderQuote {
   const [left, right] = rpcs;
-  return async () => {
+  return async (scope) => {
     try {
       check(left !== right);
+      check(typeof scope?.payer === "string" && /^0x[0-9a-f]{40}$/i.test(scope.payer));
+      const payer = scope.payer.toLowerCase();
+      check(payer !== "0x" + "0".repeat(40));
       const both = <T>(read: (rpc: QuoteRpc) => Promise<T>) => Promise.all([read(left), read(right)] as const);
       const chain = async (rpc: QuoteRpc) => check((await rpc("eth_chainId", [])) === "0x64");
       await both(chain);
@@ -109,9 +124,9 @@ export function liveOrderQuote(rpcs: readonly [QuoteRpc, QuoteRpc], now = Date.n
       const tag = "0x" + pin.height.toString(16);
       const confirm = async (rpc: QuoteRpc) => same(pin, await header(rpc, tag));
       await both(confirm);
-      const [a, b] = await both((rpc) => terms(rpc, tag));
+      const [a, b] = await both((rpc) => terms(rpc, tag, payer));
       check(a.price === b.price && a.minimum === b.minimum && a.bucket === b.bucket);
-      check(a.expired === b.expired && a.current === b.current);
+      check(a.expired === b.expired && a.current === b.current && a.code === b.code);
       await both(confirm);
       await both(chain);
 
@@ -119,6 +134,7 @@ export function liveOrderQuote(rpcs: readonly [QuoteRpc, QuoteRpc], now = Date.n
       check(at >= started);
       fresh(at, pin.at);
       fresh(at, peer.at);
+      if (a.code !== "0x") throw new LivePayerSmartAccount();
       // createBatch clears expired batches. Keep agreement on the pinned state
       // and let the payer estimate the full cost of that call before signing.
       if (a.price !== a.current) throw new LiveQuoteSettling();
@@ -141,7 +157,7 @@ export function liveOrderQuote(rpcs: readonly [QuoteRpc, QuoteRpc], now = Date.n
         perChunk: String(perChunk),
       };
     } catch (error) {
-      if (error instanceof LiveQuoteSettling) throw error;
+      if (error instanceof LiveQuoteSettling || error instanceof LivePayerSmartAccount) throw error;
       throw new Error("invalid_live_quote");
     }
   };

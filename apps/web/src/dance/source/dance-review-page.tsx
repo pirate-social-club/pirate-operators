@@ -383,7 +383,7 @@ export function DanceReviewPage(props: {
       journey.send({type:"REVIEW_ERROR",error});
       setNotice(
         !expired() || retainedConfirmed()
-          ? "Still private. Try Done again."
+          ? "Couldn’t finish. Try again."
           : "That didn’t work. Try again.",
       );
     } finally {
@@ -705,7 +705,6 @@ export function DanceReviewPage(props: {
                   >
                     <Button class="h-12 w-full rounded-xl" variant={resumable() ? "secondary" : "default"} onClick={() => void load(false)}>Check again</Button>
                     <Show when={resumable()}><Button class="h-12 w-full rounded-xl" onClick={() => void load(true)}>Resume submission</Button></Show>
-                    <Button class="h-12 w-full rounded-xl" variant="secondary" onClick={provided.onBack}>Back to dance</Button>
                   </Show>
                 </div>
               </Show>

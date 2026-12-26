@@ -249,13 +249,13 @@ export async function createCommunitySpeechCredential(
           !/[\s\x00-\x1f]/.test(apiKey),
         "speech_credential_key_invalid",
       );
-      for (const existing of await generations()) {
-        const record = await load(existing);
-        if (record.requestId === requestId)
-          return { state: "saved", generation: existing, recovered: true };
-      }
       const list = await generations();
       const activeGeneration = list.length ? list[list.length - 1]! : null;
+      if (activeGeneration !== null) {
+        const record = await load(activeGeneration);
+        if (record.requestId === requestId)
+          return { state: "saved", generation: activeGeneration, recovered: true };
+      }
       insist(
         baseGeneration === activeGeneration,
         "speech_credential_generation_changed",
@@ -312,11 +312,9 @@ export async function createCommunitySpeechCredential(
     > {
       assert(!disposed);
       await input.lease.assertHeld();
-      for (const generation of await generations()) {
-        const record = await load(generation);
-        if (record.requestId === requestId)
-          return { state: "saved", generation };
-      }
+      const record = await active();
+      if (record?.requestId === requestId)
+        return { state: "saved", generation: record.generation };
       return { state: "not-saved" };
     },
 

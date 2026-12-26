@@ -21,6 +21,8 @@ export const usedTries = `(SELECT CAST(t.value AS INTEGER) FROM karaoke_state t
   WHERE t.key='karaokeTries:'||a.community_id||':'||a.post_id||':'||a.lyrics_revision)`;
 /** No further try is left for the alignment row `a`. */
 export const triesSpent = `COALESCE(${usedTries},0)>=${LAST}`;
+/** The last try was lost. Bind the latest start that has timed out. */
+export const lostAndSpent = `((a.state='uncertain' OR (a.state='running' AND COALESCE(a.started_at,0)<=?)) AND ${triesSpent})`;
 
 export interface AlignmentTryKey {
   communityId: string;

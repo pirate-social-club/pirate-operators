@@ -4,10 +4,14 @@
 //    or breaks into multiple sentences, or drops Arabic RTL rendering.
 // 3. The speech notice fails to mention ElevenLabs credits or limit before asking the server operator.
 import { render } from "@solidjs/web";
-import { flush } from "solid-js";
+import { createRoot, createSignal, flush } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
 import { LiveNotifications } from "../src/live/notifications.tsx";
-import { unseenNotifications } from "../src/live/notifications-seen.ts";
+import {
+  createUnreadNotifications,
+  rememberNotifications,
+  unseenNotifications,
+} from "../src/live/notifications-seen.ts";
 import type { CommunityNotification } from "../src/api-contract.ts";
 
 const communityId = "0x" + "1".repeat(64);
@@ -47,15 +51,26 @@ function sentenceCount(text: string): number {
     .filter(Boolean).length;
 }
 
+function noticeText(el: Element): string {
+  return Array.from(el.childNodes)
+    .filter((node) => node.nodeType === Node.TEXT_NODE)
+    .map((node) => node.textContent ?? "")
+    .join("")
+    .trim();
+}
+
 test("owner notices name the server operator in one English sentence each and put ElevenLabs credits/limit first", async () => {
   stubNotifications();
   const host = document.body.appendChild(document.createElement("div"));
   dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
   await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(5));
 
-  const texts = Array.from(host.querySelectorAll("li"), (li) =>
-    li.querySelector("span.flex-1")!.textContent!.trim(),
-  );
+  const labels = Array.from(host.querySelectorAll("li"), (li) => li.querySelector("span.flex-1")!);
+  const texts = labels.map(noticeText);
+  expect(labels.map((el) => el.querySelector("span")?.textContent?.trim())).toEqual([
+    "1m", "2m", "3m", "4m", "5m",
+  ]);
+  expect(labels[0]!.textContent).toContain("add funds. 1m");
   expect(texts).toEqual([
     "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds.",
     "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing.",
@@ -87,7 +102,11 @@ test("owner notices also render in one Arabic RTL sentence each without Settings
 
   const labels = Array.from(host.querySelectorAll('li span[lang="ar"][dir="rtl"]'));
   expect(labels.length).toBe(5);
-  const texts = labels.map((el) => el.textContent!.trim());
+  const texts = labels.map(noticeText);
+  expect(labels.map((el) => el.querySelector("span")?.textContent?.trim())).toEqual([
+    "1m", "2m", "3m", "4m", "5m",
+  ]);
+  expect(labels[0]!.textContent).toContain("إضافة رصيد. 1m");
   expect(texts).toEqual([
     "المنشورات الجديدة في الانتظار لأن حساب النشر يحتاج إلى ETH؛ اطلب من مشغّل الخادم إضافة رصيد.",
     "رُفضت خدمة الكلام؛ تحقّق أولًا من رصيدك أو الحد المسموح به في ElevenLabs، واطلب من مشغّل الخادم استبدال المفتاح إذا لزم الأمر.",
@@ -159,7 +178,7 @@ test("owner bell shows words for known job failure reasons and keeps raw code fo
   dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
   await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(6));
   const enTexts = Array.from(host.querySelectorAll("li"), (li) =>
-    li.querySelector("span.flex-1")!.textContent!.trim(),
+    noticeText(li.querySelector("span.flex-1")!),
   );
   expect(enTexts).toEqual([
     "Removing old practice history isn’t working. The site keeps trying. An unfinished take is missing its ticket or song.",
@@ -182,7 +201,7 @@ test("owner bell shows words for known job failure reasons and keeps raw code fo
   await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(6));
   const arLabels = Array.from(host.querySelectorAll('li span[lang="ar"][dir="rtl"]'));
   expect(arLabels.length).toBe(6);
-  const arTexts = arLabels.map((el) => el.textContent!.trim());
+  const arTexts = arLabels.map(noticeText);
   expect(arTexts).toEqual([
     "مسح سجل التمرين القديم لا يعمل. يواصل الموقع المحاولة. محاولة غير مكتملة تفتقد تذكرتها أو أغنيتها.",
     "مسح سجل التمرين القديم لا يعمل. يواصل الموقع المحاولة. مدة الاحتفاظ بالسجل غير مضبوطة.",
@@ -343,4 +362,151 @@ test("Notifications refreshes when seen again and every five minutes while open,
   document.dispatchEvent(new Event("visibilitychange"));
   await vi.advanceTimersByTimeAsync(10 * 60_000);
   expect(reads).toBe(readsBeforeDispose);
+});
+
+test("notices count as seen only when the page is visible at the moment they are shown, not when asked", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+  let visibility: DocumentVisibilityState = "visible";
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    get: () => visibility,
+  });
+
+  const prize1: CommunityNotification = {
+    kind: "claim_ready",
+    id: "credit_hidden_mid_load",
+    at: Date.now() - 60_000,
+    amountAtomic: "5000000",
+    tokenDecimals: 6,
+  };
+  let releaseFirst!: () => void;
+  let serverItems: CommunityNotification[] = [prize1];
+  vi.stubGlobal("fetch", async () => {
+    await new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    return Response.json({ items: serverItems });
+  });
+
+  // 1. Page is visible when it asks, then hidden before the reply arrives: must NOT count as seen.
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
+  await vi.advanceTimersByTimeAsync(0);
+  visibility = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  releaseFirst();
+  await vi.advanceTimersByTimeAsync(0);
+  flush();
+  expect(host.textContent).toContain("You won 5 test USDm");
+  expect(unseenNotifications(communityId, authorId, serverItems).has("claim_ready:credit_hidden_mid_load")).toBe(true);
+
+  // Closing while still hidden leaves the notice unseen.
+  dispose();
+  dispose = undefined;
+  host.replaceChildren();
+  expect(unseenNotifications(communityId, authorId, serverItems).has("claim_ready:credit_hidden_mid_load")).toBe(true);
+
+  // 2. Page is hidden when it asks, then becomes visible before the reply arrives: DOES count as seen.
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
+  await vi.advanceTimersByTimeAsync(0);
+  visibility = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  releaseFirst();
+  await vi.advanceTimersByTimeAsync(0);
+  flush();
+  expect(unseenNotifications(communityId, authorId, serverItems).size).toBe(0);
+
+  // 3. Returning to visible after >= 60 s starts a refresh, then hiding again mid-load keeps new items unseen.
+  const prize2: CommunityNotification = {
+    kind: "claim_ready",
+    id: "credit_return_hidden",
+    at: Date.now(),
+    amountAtomic: "2000000",
+    tokenDecimals: 6,
+  };
+  serverItems = [prize2, prize1];
+  visibility = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await vi.advanceTimersByTimeAsync(70_000);
+  visibility = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await vi.advanceTimersByTimeAsync(0);
+  visibility = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  releaseFirst();
+  await vi.advanceTimersByTimeAsync(0);
+  flush();
+  expect(unseenNotifications(communityId, authorId, serverItems).has("claim_ready:credit_return_hidden")).toBe(true);
+});
+
+test("leaving Notifications without having seen new notices puts the bell dot back at once", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+  const prize: CommunityNotification = {
+    kind: "claim_ready",
+    id: "credit_unseen_exit",
+    at: Date.now() - 60_000,
+    amountAtomic: "4000000",
+    tokenDecimals: 6,
+  };
+  let reads = 0;
+  vi.stubGlobal("fetch", async () => {
+    reads++;
+    return Response.json({ items: [prize] });
+  });
+
+  const [open, setOpen] = createSignal(false);
+  const [covered, setCovered] = createSignal(false);
+  let unread!: () => boolean;
+  createRoot((stop) => {
+    dispose = stop;
+    unread = createUnreadNotifications({
+      communityId: () => communityId,
+      authorId: () => authorId,
+      open,
+      covered,
+    });
+  });
+
+  await vi.advanceTimersByTimeAsync(0);
+  expect(reads).toBe(1);
+  expect(unread()).toBe(true);
+
+  // Opening Notifications clears the dot while the page owns the list.
+  setOpen(true);
+  flush();
+  expect(unread()).toBe(false);
+
+  // Leaving Notifications without rememberNotifications re-reads immediately (no 5 min wait) and restores the dot.
+  setOpen(false);
+  flush();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(reads).toBe(2);
+  expect(unread()).toBe(true);
+
+  // Leaving Notifications straight into a covered practice overlay defers the read until the overlay closes.
+  setOpen(true);
+  flush();
+  expect(unread()).toBe(false);
+  setCovered(true);
+  setOpen(false);
+  flush();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(reads).toBe(2);
+  expect(unread()).toBe(false);
+
+  setCovered(false);
+  flush();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(reads).toBe(3);
+  expect(unread()).toBe(true);
+
+  // Once notices have actually been seen and remembered, leaving Notifications keeps the dot off.
+  setOpen(true);
+  flush();
+  rememberNotifications(communityId, authorId, [prize]);
+  setOpen(false);
+  flush();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(reads).toBe(4);
+  expect(unread()).toBe(false);
 });

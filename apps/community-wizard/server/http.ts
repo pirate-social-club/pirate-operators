@@ -166,6 +166,7 @@ export function createWizardServer(
         await integrations.web2.refreshPostRoom?.();
         await integrations.web2.refreshBackupCopy?.();
         await integrations.web2.refreshTelegram?.();
+        await integrations.web2.refreshSpeech?.();
         if (typeof integrations.web2.snapshotWithTime === "function") {
           const { view, serverTimeSeconds } = integrations.web2.snapshotWithTime();
           res.setHeader("X-Pirate-Server-Time-Seconds", String(serverTimeSeconds));
@@ -435,7 +436,7 @@ const web2Corrections: Record<string,string> = {
   pin_provider_unavailable: "Filebase refused the upload. Try again, or change the storage key.",
   ipfs_unavailable: "Couldn’t reach Filebase storage. Try again, or change the storage key.",
   pin_not_retained: "Storage didn’t keep the file. Try again, or change the storage key.",
-  media_storage_generation_changed: "Storage was changed in another tab. Try again with the current storage.",
+  media_storage_generation_changed: "The storage key was changed in another window. Enter a new key to replace it.",
   public_ipfs_unavailable: "Couldn’t read the file back from storage. Try again, or change the storage key.",
   web2_configuration_pin_uncertain: "Couldn’t confirm the file in storage. Try again, or change the storage key.",
   web2_speech_check_required: "Check the saved ElevenLabs key, or replace it.",

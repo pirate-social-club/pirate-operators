@@ -15,9 +15,6 @@ import type { JSX } from "@solidjs/web";
 import {
   Avatar,
   toast,
-  VerticalFeed,
-  type VerticalFeedPlaceholderContext,
-  MediaMore,
   Button,
   IconChatCircleDots,
   IconMicrophoneStage,
@@ -29,6 +26,8 @@ import {
 import { ErrorState } from "../ui/error-state.tsx";
 import type { PublicLivePostView } from "../api-contract.ts";
 import { FeedLive } from "./feed-live.tsx";
+import { FeedScroll, type FeedRowContext } from "./feed-scroll.tsx";
+import { LazyMediaMore } from "./lazy-media-more.tsx";
 import {
   MediaHttpError,
   type MediaClient,
@@ -99,7 +98,7 @@ function RailButton(props: {
  * stands beside the title when the community names one. */
 function FeedVideo(props: {
   item: MediaFeedItem;
-  context: VerticalFeedPlaceholderContext;
+  context: FeedRowContext;
   /** Loaded ahead of the swipe that reaches it. */
   near: boolean;
   /** Whether its video is asked for, or held. */
@@ -244,7 +243,8 @@ function FeedVideo(props: {
             aria-hidden="true"
             class="pointer-events-none absolute inset-x-0 bottom-0 z-30 h-48 bg-gradient-to-t from-background/85 via-background/40 to-transparent"
           />
-          <MediaMore
+          <LazyMediaMore
+            active={props.context.active()}
             isMuted={muted()}
             belowHeader={props.moreBelowHeader}
             actions={[
@@ -347,6 +347,8 @@ export function MediaFeed(props: {
   onVideo?: (id: string) => void;
   /** The first video has a frame to show, or there is none to wait for. */
   onShown?: () => void;
+  /** The first active video has started advancing frames. */
+  onMoving?: () => void;
   activities?: (item: MediaFeedItem) => readonly FeedActivity[];
   authorOf?: (item: MediaFeedItem) => FeedAuthor | undefined;
   onShare: (item: MediaFeedItem) => void;
@@ -405,6 +407,7 @@ export function MediaFeed(props: {
   onCleanup(() => {
     gone = true;
     settled();
+    root?.removeEventListener("timeupdate", onMoving, true);
     leavePicture();
   });
   /** One small frame of the video being left. */
@@ -706,6 +709,18 @@ export function MediaFeed(props: {
     const video = videoOf(id);
     return !!video && (video.readyState >= 2 || !!video.error);
   };
+  let moved = false;
+  function onMoving(event: Event) {
+    if (moved || !(event.target instanceof HTMLVideoElement) || event.target.currentTime <= 0)
+      return;
+    const id = event.target.closest<HTMLElement>("[data-media-post]")?.dataset
+      .mediaPost;
+    if (id && id === active()) {
+      moved = true;
+      root?.removeEventListener("timeupdate", onMoving, true);
+      props.onMoving?.();
+    }
+  }
   function onFirstFrame(event: Event) {
     if (!(event.target instanceof HTMLVideoElement)) return;
     const id = event.target.closest<HTMLElement>("[data-media-post]")?.dataset
@@ -727,7 +742,7 @@ export function MediaFeed(props: {
     hasMore() &&
     shown() &&
     active() === posts().at(-1)?.id;
-  const row = (id: string, context: VerticalFeedPlaceholderContext) => (
+  const row = (id: string, context: FeedRowContext) => (
     <Show
       when={items().find((item) => item.id === id)}
       fallback={
@@ -765,6 +780,7 @@ export function MediaFeed(props: {
         // Neither of these bubbles.
         for (const kind of ["loadeddata", "error"])
           element.addEventListener(kind, onFirstFrame, true);
+        element.addEventListener("timeupdate", onMoving, true);
       }}
       class="relative h-[100dvh] bg-background text-foreground md:h-[var(--feed-height,100vh)]"
       data-video-feed={state()}
@@ -798,7 +814,7 @@ export function MediaFeed(props: {
         </div>
       </Show>
       <Show when={shown()}>
-        <VerticalFeed
+        <FeedScroll
           posts={posts()}
           initialPostId={openOn()}
           autoplay
@@ -813,7 +829,6 @@ export function MediaFeed(props: {
           }}
           feedLabel="Videos"
           class="md:h-full md:[&>div]:h-full"
-          hasMobileFooter
           renderPlaceholder={row}
         />
       </Show>

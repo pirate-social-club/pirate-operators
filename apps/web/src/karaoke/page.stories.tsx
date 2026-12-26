@@ -16,6 +16,7 @@ import type {
 import type { KaraokeCaptureState } from "../../../../packages/karaoke/capture-controller.ts";
 import type { KaraokePlaybackGraph } from "./playback-graph.ts";
 import { expect, userEvent, within } from "storybook/test";
+import { inArabic } from "../../test/story-language.ts";
 
 const meta = {
   title: "Karaoke/Screens/Song",
@@ -272,4 +273,94 @@ export const RecoveredOpenTake: Story = {
 export const RecoveryMobile: Story = {
   ...RecoveredOpenTake,
   globals: { viewport: { value: "mobile1", isRotated: false } },
+};
+
+function unsupportedBrowserCapture(
+  options: UseKaraokeCaptureOptions,
+): UseKaraokeCaptureResult {
+  const [state, setState] = createSignal<KaraokeCaptureState>({
+    status: "idle",
+    phase: "idle",
+    micError: null,
+    error: null,
+  });
+  const idle = () =>
+    setState({ status: "idle", phase: "idle", micError: null, error: null });
+  return {
+    playbackGraph: {} as KaraokePlaybackGraph,
+    playbackInterrupted: () => false,
+    state,
+    readyFor: (id) => options.enabled && id === options.ticketId,
+    controls: {
+      start: async () => {
+        setState({
+          status: "error",
+          phase: "aborted",
+          micError: {
+            code: "unsupported_browser",
+            message: "This browser can’t record. Try another browser.",
+          },
+          error: null,
+        });
+      },
+      abort: idle,
+      stop: idle,
+      reconnect: () => false,
+      send: () => false,
+      attachPlaybackElement() {},
+      resumePlayback: async () => false,
+      noteTime() {},
+      notePlay() {},
+      notePause() {},
+      noteSeek() {},
+      noteFinish() {},
+    },
+  };
+}
+
+const unsupportedBrowserRender = () => (
+  <KaraokePage
+    postId="story-post"
+    title="Paper Moon"
+    account="story-account"
+    csrf="story-csrf"
+    serviceMode="internal"
+    signInPermission
+    onExit={() => {}}
+    port={storyPort("ready")}
+    createCapture={unsupportedBrowserCapture}
+  />
+);
+
+export const UnsupportedBrowser: Story = {
+  render: unsupportedBrowserRender,
+  globals: { viewport: { value: "mobile1", isRotated: false } },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByText("Meet me by the old harbor")).toBeVisible();
+    await userEvent.click(canvas.getByRole("button", { name: /^Start$/ }));
+    await expect(await canvas.findByRole("alert")).toHaveTextContent(
+      "This browser can’t record. Try another browser.",
+    );
+    await expect(canvas.getByText("Meet me by the old harbor")).toBeVisible();
+    await expect(canvas.queryByRole("button", { name: "Try again" })).toBeNull();
+  },
+};
+
+export const UnsupportedBrowserArabic: Story = {
+  render: unsupportedBrowserRender,
+  globals: { viewport: { value: "mobile1", isRotated: false } },
+  beforeEach: inArabic,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByText("Meet me by the old harbor")).toBeVisible();
+    await userEvent.click(canvas.getByRole("button", { name: /^Start$/ }));
+    const alert = await canvas.findByRole("alert");
+    await expect(alert).toHaveTextContent(
+      "لا يمكن لهذا المتصفح التسجيل. جرّب متصفحًا آخر.",
+    );
+    await expect(alert).toHaveAttribute("dir", "rtl");
+    await expect(canvas.getByText("Meet me by the old harbor")).toBeVisible();
+    await expect(canvas.queryByRole("button", { name: "Try again" })).toBeNull();
+  },
 };

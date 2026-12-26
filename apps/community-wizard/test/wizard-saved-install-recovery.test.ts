@@ -199,6 +199,14 @@ test("stoppedStatusPresentation stays terse and validates code", () => {
     "لا يوجد بوت تيليجرام متّصل.",
   );
   assert.equal(
+    stoppedStatusPresentation({
+      code: "media_storage_generation_changed",
+      detail: "The storage key was changed in another window. Enter a new key to replace it.",
+      lang: "ar",
+    }).detail,
+    "تغيّر مفتاح التخزين في نافذة أخرى. أدخل مفتاحاً جديداً لاستبداله.",
+  );
+  assert.equal(
     safeErrorCode("web2_installation_start_timeout"),
     "web2_installation_start_timeout",
   );

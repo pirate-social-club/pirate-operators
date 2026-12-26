@@ -299,9 +299,10 @@ export function LiveNotifications(props: {
         signal: controller.signal,
       });
       if (disposed || mine !== current || controller.signal.aborted) return;
+      const visible = seen && document.visibilityState !== "hidden";
       const json = JSON.stringify(items);
       if (quiet && view().status === "ready" && json === latestItemsJson) {
-        if (seen && unacknowledged) {
+        if (visible && unacknowledged) {
           unacknowledged = false;
           rememberNotifications(props.communityId, props.authorId, items);
         }
@@ -310,7 +311,7 @@ export function LiveNotifications(props: {
       const fresh = unseenNotifications(props.communityId, props.authorId, items);
       latestItems = items;
       latestItemsJson = json;
-      if (seen) {
+      if (visible) {
         unacknowledged = false;
         rememberNotifications(props.communityId, props.authorId, items);
       } else {
@@ -366,6 +367,6 @@ export function LiveNotifications(props: {
     window.removeEventListener("scroll", acknowledge, { capture: true });
     active?.abort();
   });
-  void load(false, document.visibilityState !== "hidden");
+  void load(false, true);
   return <NotificationsContent view={view()} />;
 }

@@ -236,12 +236,14 @@ export async function processCommunityMedia(
       "media_processing_lease_expired",
       409,
     );
+    const convertedAt = service.ports.now();
     const readyRecord = await service.ports.repository.save(record, {
       state: record.publicationConsent ? "publishing" : "ready",
       expiresAt: record.publicationConsent ? NO_LIMIT : record.expiresAt,
       renditionKey: outputKey,
       rendition: output.facts,
-      readyAt: service.ports.now(),
+      readyAt: convertedAt,
+      ...(record.publicationConsent ? { savingStartedAt: convertedAt } : {}),
       claim: undefined,
       leaseUntil: undefined,
     });

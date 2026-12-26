@@ -19,6 +19,10 @@ export type ActivityRoute =
 export const linkedVideo = (hash: string) =>
   /^#video-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(hash)?.[1];
 
+/** The author id a public profile link names (`#profile-0x...`). */
+export const publicProfileAuthor = (hash: string): string | undefined =>
+  /^#profile-(0x[0-9a-f]{64})$/.exec(hash)?.[1];
+
 export function appView(hash: string): AppView {
   if (!hash || hash === "#/" || linkedVideo(hash)) return "home";
   if (hash === "#/join") return "community";

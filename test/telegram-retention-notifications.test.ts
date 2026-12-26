@@ -29,8 +29,12 @@ test("completion does not erase private history; eligible cleanup erases content
   assert.equal(f.trial.history(actor, id).lesson.status, "completed");
   f.advance(TELEGRAM_HISTORY_MS - 1);
   assert.equal(telegramTrialRetention(f.trial, actor.communityId).erased, 0);
+  assert.equal(f.store.entries("trial-practice:").length, 4);
   f.advance(2);
-  assert.equal(telegramTrialRetention(f.trial, actor.communityId).erased, 1);
+  const swept = telegramTrialRetention(f.trial, actor.communityId);
+  assert.equal(swept.erased, 1);
+  assert.equal(swept.practiceErased, 4);
+  assert.equal(f.store.entries("trial-practice:").length, 0);
   assert.throws(() => f.trial.history(actor, id), /history_expired/);
   assert.equal(f.store.entries("speech-job:").length, 0);
   assert.equal(f.store.entries("job-tombstone:").length, 4);

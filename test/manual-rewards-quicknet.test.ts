@@ -614,8 +614,8 @@ for (const [output, expected, digest] of [
         f.setNow(input.cutoffAt + 30 * 86400000);
         const [unclaimed] = await f.store.credits(b.accountId);
         await assert.rejects(f.claims.claim(b, unclaimed.credit_id), /reward_credit_expired/);
-        await f.claims.expire();
-        await f.claims.expire();
+        await f.claims.expire(async () => f.now());
+        await f.claims.expire(async () => f.now());
         assert.equal(await reserved(), "0");
         assert.equal(await f.db.prepare("SELECT paid_atomic FROM reward_inventory")
           .first<string>("paid_atomic"), "250");

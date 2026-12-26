@@ -37,7 +37,7 @@ export interface LiveOrderShortfall {
 }
 export type LiveConfirmation =
   | { phase: "waiting" | "expired" }
-  | { phase: "confirming" | "preparing" | "ready"; tx: string; validUntilMs: number; short?: LiveOrderShortfall };
+  | { phase: "confirming" | "preparing" | "ready"; tx: string; validUntilMs: number; fundedUntilMs?: number; short?: LiveOrderShortfall };
 
 export interface LiveStartAdmission {
   canOffer?(binding: Readonly<Binding>, order: Readonly<Order>): Promise<boolean>;

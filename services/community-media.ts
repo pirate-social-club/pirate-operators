@@ -1,3 +1,4 @@
+import { videoPostingSteps } from "./posting-steps.ts";
 import {
   readyForMediaReview,
   readyForMediaSubmission,
@@ -507,13 +508,15 @@ export class CommunityMedia {
       409,
     );
     const quota = await this.quota();
+    const now = this.ports.now();
     const queued = await this.ports.repository.takePlace(record, {
       state: "queued",
       // A previously failed upload can acquire its first verified binding on retry.
       ...(!record.publicSong ? publicSongBinding(record, song) : {}),
       ...(startsAfresh(record) ? { attempts: 0 } : {}),
+      ...(record.publicationConsent && !record.rendition ? { convertingStartedAt: now } : {}),
       error: undefined,
-    }, this.ports.now(), quota);
+    }, now, quota);
     await this.ports.enqueue(id).catch(() => {});
     return this.statusOf(queued);
   }
@@ -589,6 +592,7 @@ export class CommunityMedia {
         this.ports.now() >= record.uploadExpiresAt);
     return {
       id: record.id,
+      ...(!expired && videoPostingSteps(record, this.ports.now())),
       state: expired
         ? "expired"
         : record.state === "publishing"

@@ -6,9 +6,12 @@ import {
   Button,
   CommunityAvatar,
   IconMusicNote,
+  Spinner,
   Type,
   cn,
 } from "../../../../../../design-system.ts";
+import { liveStatusLocale, wordsAttrs } from "../../../../../../live-status-locale.ts";
+import { postingSummary, postingWords } from "./posting-steps.tsx";
 import type { SongSubmissionView } from "../media-submission/projection.ts";
 import {
   SONG_FAILED_HEADING,
@@ -70,22 +73,27 @@ export const UPLOAD_CHECK_PROCESSING_TEXT = "Still checking your song.";
 /** What a processing song is waiting for, or null when it is not waiting. */
 export function songWaitText(view: SongSubmissionView): string | null {
   if (view.status !== "processing") return null;
+  const words = liveStatusLocale() === "ar" ? postingWords("ar") : null;
   switch (view.reasonCode) {
     case "publication_fee_exceeds_cap":
-      return FEE_WAIT_PROCESSING_TEXT;
+      return words ? words.fees : FEE_WAIT_PROCESSING_TEXT;
     case "publication_publisher_balance_low":
-      return FUNDS_WAIT_PROCESSING_TEXT;
+      return words ? words.funds : FUNDS_WAIT_PROCESSING_TEXT;
     case "community_registration_confirming":
-      return NETWORK_WAIT_PROCESSING_TEXT;
+      return words ? words.notReady : NETWORK_WAIT_PROCESSING_TEXT;
     case "publication_upload_unclear":
-      return UPLOAD_CHECK_PROCESSING_TEXT;
+      return words ? words.checkingUpload : UPLOAD_CHECK_PROCESSING_TEXT;
     default:
       return null;
   }
 }
 
 export function songProcessingStatusText(view: SongSubmissionView): string {
-  return songWaitText(view) ?? `${SONG_PUBLISHING_TEXT}.`;
+  if ((view.status === "processing" || view.status === "reconciling") && view.steps) {
+    const summary = postingSummary({ steps: view.steps, reason: view.reasonCode });
+    if (summary) return summary;
+  }
+  return songWaitText(view) ?? `${postingWords().posting}.`;
 }
 
 /** The song is with the server and will be public without the author acting. */
@@ -163,10 +171,15 @@ export function PendingSongs(props: PendingSongsProps): JSX.Element {
         );
         const postHref = () => {
           const view = item().view;
-          return view.status === "published" ? view.postHref : null;
+          return view.status === "published" || view.status === "processing" ? view.postHref ?? null : null;
         };
         const publishing = () =>
           songPublishing(item().view) && !songSaved(item().view) && !songPaused(item().view);
+        const running = () => {
+          const view = item().view;
+          return publishing() && !item().slow && !songWaitText(view) &&
+            "steps" in view && view.steps?.some(step => step.state === "current");
+        };
         const note = () => attention(item().view);
         const author = () => item().authorHandle ?? "You";
         // The card is named by its title and described by its status, and the
@@ -180,7 +193,7 @@ export function PendingSongs(props: PendingSongsProps): JSX.Element {
         };
         return (
           <article
-            aria-busy={publishing() ? "true" : "false"}
+            aria-busy={running() ? "true" : "false"}
             aria-describedby={statusText() === null ? undefined : statusId}
             aria-labelledby={titleId}
             class="relative flex flex-col gap-3 border-b border-border-soft px-0 py-5 first:pt-0"
@@ -227,6 +240,7 @@ export function PendingSongs(props: PendingSongsProps): JSX.Element {
                 </Show>
                 <Show when={publishing()}>
                   <Type
+                    {...wordsAttrs(songProcessingStatusText(item().view))}
                     class="block"
                     id={statusId}
                     role="status"
@@ -236,10 +250,13 @@ export function PendingSongs(props: PendingSongsProps): JSX.Element {
                   </Type>
                 </Show>
               </div>
+              <Show when={running()}>
+                <Spinner class="shrink-0 text-primary" size="sm" decorative />
+              </Show>
             </div>
             <Show when={item().slow}>
               <div class="flex flex-wrap items-center gap-2" role="status">
-                <Type variant="caption">{SONG_UNREACHABLE_TEXT}</Type>
+                <Type {...wordsAttrs(postingWords().unreachable)} variant="caption">{postingWords().unreachable}</Type>
                 {/* Not a cancel: the server goes on with the song either way. */}
                 <Button
                   onClick={() => props.onDismiss(item().submissionId)}

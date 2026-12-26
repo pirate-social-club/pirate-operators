@@ -14,6 +14,8 @@ import {
   Spinner,
   Type,
 } from "../../../../../../design-system.ts";
+import { SongState, SongStateFrame } from "../song-submission/posted-song.tsx";
+import { PostingSteps, postingWords } from "../song-submission/posting-steps.tsx";
 import { SongExcerptComposer } from "../post-composer/song-excerpt-composer.tsx";
 import {
   OriginalVideoCaptureSurface,
@@ -24,12 +26,14 @@ import { songLengthForClip } from "./clip-duration.ts";
 import { SongReviewPreview } from "./song-review-preview.tsx";
 import { UnreadableVideo } from "../../../../../unreadable-video.tsx";
 import { videoPostText } from "../../../../../video-post-locale.ts";
+import { linkedVideo } from "../../../../../../shell/routing.ts";
 import {
   liveStatusLocale,
   liveStatusLocaleAttrs,
   wordsAttrs,
 } from "../../../../../../live-status-locale.ts";
 import { holdLive, holdTab } from "../../../../../../live/live-hold.ts";
+import { ErrorState } from "../../../../../../ui/error-state.tsx";
 import type { VideoComposerSurfaceProps } from "../../../../../video-flow.ts";
 import { VideoPostPage } from "../../../../../post-page.tsx";
 import { createPhoneLayout } from "../../shell/composing-surface.tsx";
@@ -87,6 +91,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
     uploading,
     canStartOver,
     stopUpload,
+    statusPage,
     statusText,
     posted,
     dropFile,
@@ -101,6 +106,10 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
   // Decided once: turning the page over halfway would drop the chosen song.
   const phone = createPhoneLayout();
   const page = !mobile && !untrack(phone);
+  const words = postingWords();
+  const following = () => !busy() && completedUpload() && !!record()?.status?.steps?.length;
+  const ready = () => record()?.status?.state === "ready";
+  const videoLink = () => linkedVideo(`#video-${record()?.status?.id}`);
   let picker: HTMLInputElement | undefined;
   let viewfinder: HTMLVideoElement | undefined;
   // Counts the chosen part of the song down. The take itself runs a moment
@@ -250,7 +259,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
   return (
     <section class="relative grid gap-3" aria-label="Video composer">
       {/* The song choice is a screen of its own and names itself. */}
-      <Show when={page ? !editing() && !reviewVisible() : !(editing() && songSheetOpen())}>
+      <Show when={!following() && (page ? !editing() && !reviewVisible() : !(editing() && songSheetOpen()))}>
         <h1 class="sr-only">
           {reviewVisible() ? "Review" : record() || flow.unreadable() || !mobile ? "Video" : "New video"}
         </h1>
@@ -491,16 +500,42 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
           onExit={props.onExit}
         />
       </Show>
-      <Show when={record() && !reviewVisible()}>
+      <Show when={following()}>
+        <SongStateFrame video closeLabel={words.closeVideo} onClose={props.onExit}
+          reserveAction={!ready()}
+          action={ready() ? (
+            <Show when={videoLink()} fallback={<Button class="w-full" size="lg" onClick={posted}>{words.home}</Button>}>
+              {(id) => (
+                <a class={cn(buttonVariants({ size: "lg" }), "w-full")} href={`/#video-${id()}`}>
+                  {words.viewVideo}
+                </a>
+              )}
+            </Show>
+          ) : (
+            <Button class="w-full" size="lg" variant="outline" disabled={!flow.canPostAnother()}
+              onClick={() => send({ type: "START_OVER" })}>
+              {words.anotherVideo}
+            </Button>
+          )}>
+          <Show when={ready()} fallback={
+            <PostingSteps video steps={record()!.status!.steps!} observedAt={record()!.status!.observedAt}
+              reason={record()!.status!.error} />
+          }>
+            <SongState mark="done" title={words.posted} detail={record()!.song.title} />
+          </Show>
+        </SongStateFrame>
+      </Show>
+      <Show when={record() && !reviewVisible() && !following()}>
         <ActionFooterShell
           class="bg-background text-foreground"
-          bodyClass={uploading() ? "flex flex-col" : undefined}
+          bodyClass={uploading() || statusPage() ? "flex flex-col" : undefined}
           fullViewport
           header={
             <MobilePageHeader
               class="relative z-10"
               title="Video"
               onBackClick={props.onExit}
+              onCloseClick={statusPage() ? props.onExit : undefined}
             />
           }
           footer={
@@ -535,7 +570,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
                     <Show when={canStartOver()}>
                       <Button
                         class="w-full"
-                        variant="ghost"
+                        variant="outline"
                         onClick={() => send({ type: "START_OVER" })}
                       >
                         Start over
@@ -557,16 +592,36 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
           <Show
             when={uploading()}
             fallback={
-              <div class="mx-auto grid w-full max-w-md gap-4 p-4">
-                <Show when={busy()}>
-                  <Spinner label="Checking your video" />
-                </Show>
-                <Show when={!busy()}>
-                  <p role={record()?.rejection ? "alert" : "status"} {...wordsAttrs(statusText())}>
-                    {statusText()}
-                  </p>
-                </Show>
-              </div>
+              <Show
+                when={statusPage()}
+                fallback={
+                  <div class="mx-auto grid w-full max-w-md gap-4 p-4">
+                    <Show when={busy()}>
+                      <Spinner label="Checking your video" />
+                    </Show>
+                    <Show when={!busy()}>
+                      <p role={record()?.rejection ? "alert" : "status"} {...wordsAttrs(statusText())}>
+                        {statusText()}
+                      </p>
+                    </Show>
+                  </div>
+                }
+              >
+                {(page) => {
+                  const title = () => videoPostText(page() === "stopped" ? "stoppedTitle" : "uploadedTitle");
+                  return (
+                    <div class="flex flex-1 flex-col justify-center">
+                      <ErrorState
+                        page
+                        tone={page() === "stopped" ? "held" : "done"}
+                        title={title()}
+                        description={page() === "stopped" ? statusText() : undefined}
+                        {...wordsAttrs(title())}
+                      />
+                    </div>
+                  );
+                }}
+              </Show>
             }
           >
             <div

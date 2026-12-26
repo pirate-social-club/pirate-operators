@@ -117,6 +117,8 @@ export interface TelegramBotPageProps {
   pending?: boolean;
   /** Telegram could not confirm disconnecting; Try again stays available. */
   disconnectFailed?: boolean;
+  /** Another window replaced the bot before a disconnect took effect. */
+  changed?: boolean;
   /** Shown when a retired bot's webhook deletion still needs confirmation. */
   cleanupPending?: boolean;
   /** The server no longer has the token, so only the owner can revoke the bot. */
@@ -128,6 +130,7 @@ const BOTFATHER = { label: "BotFather", href: "https://t.me/BotFather" };
 
 /** The connected bot: open it in Telegram, replace it, or disconnect it. */
 export function TelegramBotPage(props: ParentProps<TelegramBotPageProps>) {
+  const ar = () => isArabic();
   const name = () => botName(props.username);
   const cleaning = () => !props.disconnectFailed && Boolean(props.cleanupPending);
   const error = () => {
@@ -148,6 +151,16 @@ export function TelegramBotPage(props: ParentProps<TelegramBotPageProps>) {
         onBack={props.onBack}
         title="Telegram"
       />
+      <Show when={props.changed && !props.disconnectFailed && !cleaning()}>
+        <p
+          class="text-sm leading-5 text-destructive-text"
+          dir={ar() ? "rtl" : undefined}
+          lang={ar() ? "ar" : undefined}
+          role="alert"
+        >
+          {ar() ? "تغيّر البوت في نافذة أخرى." : "The bot was changed in another window."}
+        </p>
+      </Show>
       {props.children}
       <div class="flex flex-wrap justify-end gap-3 pt-2">
         <Show when={!props.disconnectFailed}>

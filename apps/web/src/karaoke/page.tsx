@@ -19,6 +19,7 @@ import type {
   KaraokeLineFeedback as LineFeedback,
 } from "../api-contract.ts";
 import { useKaraokeCapture } from "./use-karaoke-capture.ts";
+import { hasBrowserMicCapture } from "./mic-capture-browser.ts";
 import { ActivityStatusShell } from "../ui/activity-status-shell.tsx";
 import { deriveKaraokeFeedback } from "./scoring-feedback.ts";
 import { ScoringResponseWatch } from "./scoring-response-watch.ts";
@@ -307,6 +308,10 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
   };
   const takeNotSavedMessage = () =>
     karaokeResultsCatalog(liveStatusLocale()).takeNotSaved;
+  const unsupportedBrowserMessage = () =>
+    karaokeResultsCatalog(liveStatusLocale()).unsupportedBrowser;
+  const calmNotice = () =>
+    notice() === DAY_LIMIT_NOTICE || notice() === unsupportedBrowserMessage();
   function returnToStart(message?: string) {
     if (!isCurrentOwner()) return;
     finishing = undefined;
@@ -585,9 +590,11 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
         ? "Microphone is off. Allow it, then try again."
         : state.micError?.code === "no_device"
           ? "No microphone found"
-          : state.micError
-            ? "Couldn’t use the microphone. Try again."
-            : null;
+          : state.micError?.code === "unsupported_browser"
+            ? unsupportedBrowserMessage()
+            : state.micError
+              ? "Couldn’t use the microphone. Try again."
+              : null;
       return {
         microphone: microphone !== null,
         text: microphone ??
@@ -801,6 +808,11 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     scoringRecoveryUsed = false;
     setStarting(true);
     setStartPhase("idle");
+    if (!props.createCapture && !hasBrowserMicCapture()) {
+      setStarting(false);
+      setMicrophoneError(unsupportedBrowserMessage());
+      return;
+    }
     try {
       let currentTake = take();
       let reused = currentTake !== null;
@@ -1219,8 +1231,8 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                         : notice() && !finished() && take()
                           ? {
                               title: notice()!,
-                              tone: notice() === DAY_LIMIT_NOTICE ? "calm" : "retryable",
-                              error: notice() !== DAY_LIMIT_NOTICE,
+                              tone: calmNotice() ? "calm" : "retryable",
+                              error: !calmNotice(),
                             }
                           : startError() === DAY_LIMIT_NOTICE && !finished()
                             ? { title: DAY_LIMIT_NOTICE, tone: "calm", error: false }
@@ -1229,7 +1241,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                   centeredStatusAction={
                     resultPhase() === "unavailable"
                       ? { label: "Check again", onClick: () => void checkResult() }
-                      : notice() && !finished() && take() && notice() !== DAY_LIMIT_NOTICE
+                      : notice() && !finished() && take() && !calmNotice()
                         ? { label: "Try again", armsPlayback: true }
                         : undefined
                   }

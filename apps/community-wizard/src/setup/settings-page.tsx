@@ -48,7 +48,10 @@ export function SettingsRow(props: SettingsRowProps) {
       </span>
       <Show when={props.value}>
         {(value) => (
-          <span class={cn("max-w-[55%] text-end wrap-anywhere", value().warning ? "text-warning" : "text-muted-foreground")}>
+          <span
+            class={cn("max-w-[55%] text-end wrap-anywhere", value().warning ? "text-warning" : "text-muted-foreground")}
+            dir="auto"
+          >
             {value().text}
           </span>
         )}

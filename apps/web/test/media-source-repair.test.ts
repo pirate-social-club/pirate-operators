@@ -614,6 +614,14 @@ test("opening a new video lets go of the last one only when the host says now th
     const { store, opened } = await open(await seed(null, "queued"), () => Response.json(status(state)));
     assert.deepEqual([store.value(), opened], [null, null]);
   }
+  // The PUT reached the host but the page never received its reply.
+  const lost = await seed("upload");
+  const recovered = await open(lost, () => Response.json(status("processing", {
+    steps: [{ key: "saving", state: "current", startedAt: 1000 }],
+  })));
+  assert.equal(recovered.opened?.file, lost.file);
+  assert.equal(recovered.opened?.pending, null);
+  assert.equal(recovered.store.value()?.file, lost.file);
   // Without an answer the copy stays, and the page is free for a new video.
   for (const answer of [down, signedOut]) {
     const { store, lane, opened } = await open(await seed(null, "queued"), answer);

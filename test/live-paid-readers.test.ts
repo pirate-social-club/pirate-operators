@@ -57,6 +57,9 @@ function answer(call: Call) {
     return "0x" + [order.owner.slice(2), "15", "10", "1", "6be752001", "14"].map((s) => s.padStart(64, "0")).join("");
   switch (method) {
     case "eth_chainId": return "0x64";
+    case "eth_getCode":
+      assert.deepEqual(params, [order.payer, head.number]);
+      return "0x";
     case "eth_call": {
       assert.equal(params[1], head.number);
       const value = terms.get((params[0] as { data: `0x${string}` }).data);
@@ -495,4 +498,13 @@ test("a stalled body times out and aborts both requests", async (t) => {
   await pending;
   assert.equal(signals.length, 2);
   assert.ok(signals.every((signal) => signal.aborted));
+});
+
+test("quote refuses EIP-7702 smart accounts before reserving", async () => {
+  const { quote, state } = fixture();
+  const delegated = "0xef0100" + "cd".repeat(20);
+  state.view = (_url, c) => c.method === "eth_getCode" ? delegated : answer(c);
+  await assert.rejects(quote(scope), { code: "live_payer_smart_account", status: 409 });
+  state.view = (url, c) => url === left && c.method === "eth_getCode" ? delegated : answer(c);
+  await assert.rejects(quote(scope), badQuote);
 });

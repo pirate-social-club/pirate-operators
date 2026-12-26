@@ -1,6 +1,7 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, fn, userEvent, waitFor, within } from "storybook/test";
 import type { CommunitySessionView } from "../api-contract.ts";
+import { serverClock } from "../media/live-site-time.ts";
 import { sponsorReview, type MountedFunding } from "../media/live-storage-review.ts";
 import { CheckoutUnavailable, type LiveCheckout } from "./live-checkout.ts";
 import { LiveBroadcastMount } from "./live-broadcast-mount.tsx";
@@ -159,6 +160,7 @@ function RecordedPurchase(props: { failFirstRead?: boolean; failVerification?: b
   const funding = quote("preparing");
   let attempts = 0;
   return <HostOrder client={{
+    clock: serverClock(),
     create: unexpected, reserve: unexpected, carryOn: unexpected, reserved: unexpected, paymentLink: unexpected, review: unexpected, progress: unexpected,
     status: async () => {
       if (props.failFirstRead && attempts++ === 0) throw new Error("Order unavailable");
@@ -176,6 +178,7 @@ function RecordedPurchase(props: { failFirstRead?: boolean; failVerification?: b
 function openOrder(): LiveCheckout {
   const funding = quote("review");
   return {
+    clock: serverClock(),
     create: unexpected, reserve: unexpected, carryOn: unexpected, reserved: unexpected, paymentLink: unexpected, review: unexpected, progress: unexpected,
     status: async () => ({ funding, view: sponsorReview(funding).view }),
     confirm: async () => ({ phase: "waiting" }),

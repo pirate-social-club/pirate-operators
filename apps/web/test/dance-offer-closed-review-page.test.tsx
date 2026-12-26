@@ -316,13 +316,13 @@ test("submit 409 dance_offer_closed durably settles, and Done proves failure the
   expect(getCaptureAccessCalls()).toBe(accessBeforeEvents);
   expect(getReviewPostCount()).toBe(postsBeforeEvents);
 
-  // First Done click fails reset and names "Done" in notice.
+  // First Done click fails reset and shows the retry notice.
   button("Done")!.click();
   await waitFor(
     () =>
       Boolean(
         host.textContent?.includes(
-          "Still private. Try Done again.",
+          "Couldn’t finish. Try again.",
         ),
       ),
     "Done retry notice",

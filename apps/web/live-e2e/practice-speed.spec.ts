@@ -510,7 +510,12 @@ test("a visitor who opens the wallet signed out and signs in at once sees it", a
 });
 
 for (const { name, path, usable } of PAGES) {
-  const own = ({ dance: /\/dance-pages-[\w-]{8}\.js$/, wallet: /\/rewards-[\w-]{8}\.js$/, home: /\/home-feed-[\w-]{8}\.js$/ } as Record<string, RegExp>)[name];
+  const own = ({
+    dance: /\/dance-pages-[\w-]{8}\.js$/,
+    wallet: /\/rewards-[\w-]{8}\.js$/,
+    home: /\/home-feed-[\w-]{8}\.js$/,
+    song: /\/song-page-[\w-]{8}\.js$/,
+  } as Record<string, RegExp>)[name];
   if (own) test(`${name} fetches its code before the application is there`, async ({ page }) => {
     await serve(page);
     // The application's main file comes only once the page's own was asked for.

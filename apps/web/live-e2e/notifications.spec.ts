@@ -64,22 +64,22 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
     await page.goto(origin + "/#/notifications");
     const rows = page.getByRole("list", { name: "Activity" }).getByRole("listitem");
     await expect(rows).toHaveText([
-      "You won 12.5 test USDm1hNew",
-      "Your dance passed2hNew",
-      "Your dance didn't pass1dNew",
-      "The prize drawing isn’t working. The site keeps trying.2dNew",
-      "Removing old practice history isn’t working. The site keeps trying. An unfinished take is missing its ticket or song.2dNew",
-      "2 dances to review. The first expires in 4 days.2dNew",
-      "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.2dNew",
-      "No backup for two days. Ask your server operator.2dNew",
-      "Couldn’t check the last backup. Ask your server operator.2dNew",
-      "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server.2dNew",
-      "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds.2dNew",
-      "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing.2dNew",
-      "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server.2dNew",
-      "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying.2dNew",
-      "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one.3dNew",
-      "Your video couldn’t be posted. Post it again.4dNew",
+      "You won 12.5 test USDm 1hNew",
+      "Your dance passed 2hNew",
+      "Your dance didn't pass 1dNew",
+      "The prize drawing isn’t working. The site keeps trying. 2dNew",
+      "Removing old practice history isn’t working. The site keeps trying. An unfinished take is missing its ticket or song. 2dNew",
+      "2 dances to review. The first expires in 4 days. 2dNew",
+      "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it. 2dNew",
+      "No backup for two days. Ask your server operator. 2dNew",
+      "Couldn’t check the last backup. Ask your server operator. 2dNew",
+      "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server. 2dNew",
+      "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds. 2dNew",
+      "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing. 2dNew",
+      "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server. 2dNew",
+      "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying. 2dNew",
+      "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one. 3dNew",
+      "Your video couldn’t be posted. Post it again. 4dNew",
     ]);
     await page.screenshot({ path: test.info().outputPath(`notifications-${name}.png`) });
 
@@ -93,22 +93,22 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
 
     await page.reload();
     await expect(rows).toHaveText([
-      "You won 12.5 test USDm1h",
-      "Your dance passed2h",
-      "Your dance didn't pass1d",
-      "The prize drawing isn’t working. The site keeps trying.2d",
-      "Removing old practice history isn’t working. The site keeps trying. An unfinished take is missing its ticket or song.2d",
-      "2 dances to review. The first expires in 4 days.2d",
-      "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.2d",
-      "No backup for two days. Ask your server operator.2d",
-      "Couldn’t check the last backup. Ask your server operator.2d",
-      "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server.2d",
-      "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds.2d",
-      "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing.2d",
-      "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server.2d",
-      "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying.2d",
-      "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one.3d",
-      "Your video couldn’t be posted. Post it again.4d",
+      "You won 12.5 test USDm 1h",
+      "Your dance passed 2h",
+      "Your dance didn't pass 1d",
+      "The prize drawing isn’t working. The site keeps trying. 2d",
+      "Removing old practice history isn’t working. The site keeps trying. An unfinished take is missing its ticket or song. 2d",
+      "2 dances to review. The first expires in 4 days. 2d",
+      "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it. 2d",
+      "No backup for two days. Ask your server operator. 2d",
+      "Couldn’t check the last backup. Ask your server operator. 2d",
+      "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server. 2d",
+      "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds. 2d",
+      "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing. 2d",
+      "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server. 2d",
+      "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying. 2d",
+      "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one. 3d",
+      "Your video couldn’t be posted. Post it again. 4d",
     ]);
     await rows.last().click();
     await expect(page).toHaveURL(`${origin}/#/publish`);
@@ -164,8 +164,10 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
     await bell.click();
     await expect(page.getByRole("list", { name: "Activity" })).toBeVisible();
     await expect(dot).toHaveCount(0);
-    const read = page.waitForResponse(`${origin}/api/notifications`);
+    const onLeave = page.waitForResponse(`${origin}/api/notifications`);
     await page.goto(origin + "/#/songs");
+    await (await onLeave).finished();
+    const read = page.waitForResponse(`${origin}/api/notifications`);
     await page.reload();
     await read;
     await expect(bell).toBeVisible();
@@ -201,7 +203,7 @@ test("an open Notifications page reads again after five minutes and shows a new 
   await page.clock.fastForward(5 * 60_000);
   await (await secondRead).finished();
   await expect(page.getByRole("list", { name: "Activity" }).getByRole("listitem")).toHaveText([
-    "You won 12.5 test USDm1hNew",
+    "You won 12.5 test USDm 1hNew",
   ]);
 });
 
@@ -216,7 +218,9 @@ test("dances that were already shown give no dot once the newest is judged", asy
   }));
   await page.goto(origin + "/#/notifications");
   await expect(page.getByText("2 dances to review.")).toBeVisible();
+  const onLeave = page.waitForResponse(`${origin}/api/notifications`);
   await page.goto(origin + "/#/songs");
+  await (await onLeave).finished();
   const dot = page.getByRole("link", { name: "Notifications" }).locator(".bg-primary");
   const readAgain = async () => {
     const read = page.waitForResponse(`${origin}/api/notifications`);
@@ -256,12 +260,12 @@ test("owner posting, speech, .eth renewal, backup copy and live disk notices als
   await page.goto(origin + "/?lang=ar#/notifications");
   const rows = page.getByRole("list", { name: "Activity" }).getByRole("listitem");
   await expect(rows).toHaveText([
-    "المنشورات الجديدة في الانتظار لأن حساب النشر يحتاج إلى ETH؛ اطلب من مشغّل الخادم إضافة رصيد.1hNew",
-    "رُفضت خدمة الكلام؛ تحقّق أولًا من رصيدك أو الحد المسموح به في ElevenLabs، واطلب من مشغّل الخادم استبدال المفتاح إذا لزم الأمر.2hNew",
-    "لم تُجدَّد صفحتك على .eth منذ يومين وستتوقّف عن الفتح إذا استمر ذلك؛ اطلب من مشغّل الخادم إصلاحها.3hNew",
-    "لا توجد نسخة احتياطية منذ يومين. اسأل مشغّل الخادم.3hNew",
-    "تعذّر التحقّق من آخر نسخة احتياطية. اسأل مشغّل الخادم.3hNew",
-    "لا يمكن لأحد الدفع لبث مباشر لأن قرص كاتب تخزين البث ممتلئ؛ أفرغ مساحة على الخادم.4hNew",
+    "المنشورات الجديدة في الانتظار لأن حساب النشر يحتاج إلى ETH؛ اطلب من مشغّل الخادم إضافة رصيد. 1hNew",
+    "رُفضت خدمة الكلام؛ تحقّق أولًا من رصيدك أو الحد المسموح به في ElevenLabs، واطلب من مشغّل الخادم استبدال المفتاح إذا لزم الأمر. 2hNew",
+    "لم تُجدَّد صفحتك على .eth منذ يومين وستتوقّف عن الفتح إذا استمر ذلك؛ اطلب من مشغّل الخادم إصلاحها. 3hNew",
+    "لا توجد نسخة احتياطية منذ يومين. اسأل مشغّل الخادم. 3hNew",
+    "تعذّر التحقّق من آخر نسخة احتياطية. اسأل مشغّل الخادم. 3hNew",
+    "لا يمكن لأحد الدفع لبث مباشر لأن قرص كاتب تخزين البث ممتلئ؛ أفرغ مساحة على الخادم. 4hNew",
   ]);
   for (let i = 0; i < 6; i++) {
     const label = rows.nth(i).locator('[lang="ar"][dir="rtl"]');
@@ -291,11 +295,11 @@ test("low post room (< 5 GiB) warns the owner in English and Arabic", async ({ p
   await page.goto(origin + "/#/notifications");
   const rows = page.getByRole("list", { name: "Activity" }).getByRole("listitem");
   await expect(rows).toHaveText([
-    "Less than 5 GiB is left for new posts. Free some disk space or use a larger disk before posting stops.1hNew",
+    "Less than 5 GiB is left for new posts. Free some disk space or use a larger disk before posting stops. 1hNew",
   ]);
   await page.goto(origin + "/?lang=ar#/notifications");
   await expect(rows).toHaveText([
-    "بقي أقل من 5 GiB للمنشورات الجديدة. أفرغ مساحة على القرص أو استخدم قرصًا أكبر قبل أن يتوقّف النشر.1h",
+    "بقي أقل من 5 GiB للمنشورات الجديدة. أفرغ مساحة على القرص أو استخدم قرصًا أكبر قبل أن يتوقّف النشر. 1h",
   ]);
   await expect(rows.first().locator('[lang="ar"][dir="rtl"]')).toHaveCount(1);
 });
@@ -330,6 +334,104 @@ test("notifications after sign-in ended asks to sign in again instead of Couldn'
   await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
   await page.getByRole("main").getByRole("button", { name: "Sign in", exact: true }).click();
   await expect(page.getByRole("list", { name: "Activity" }).getByRole("listitem")).toHaveText([
+    "You won 12.5 test USDm 1hNew",
+  ]);
+});
+
+test("leaving Notifications after a failed load or unacknowledged quiet refresh puts the bell dot back at once", async ({ page }) => {
+  await page.clock.install();
+  let mode: "empty" | "fail" | "prize" = "fail";
+  await serve(page, true, false, true, "strict-origin", { ...options(), notifications: [] });
+  await page.route(`${origin}/api/notifications`, (route) => {
+    if (mode === "fail") {
+      return route.fulfill({ status: 503, contentType: "application/json", body: '{"error":"fixture_outage"}' });
+    }
+    return route.fulfill({
+      json: {
+        schema: "pirate.community-notifications/1",
+        communityId,
+        items: mode === "empty" ? [] : [items()[0]!],
+      },
+    });
+  });
+
+  const bell = page.getByRole("link", { name: "Notifications" });
+  const dot = bell.locator(".bg-primary");
+
+  // 1. Failed load on Notifications: leaving restores the dot at once when the server answers.
+  await page.goto(origin + "/#/songs");
+  await expect(bell).toBeVisible();
+  await bell.click();
+  await expect(page.getByRole("alert")).toHaveText("Couldn’t load notifications");
+  mode = "prize";
+  const restoreOnLeave = page.waitForResponse(`${origin}/api/notifications`);
+  await page.goBack();
+  await (await restoreOnLeave).finished();
+  await expect(dot).toBeVisible();
+
+  // 2. Unacknowledged 5-minute quiet refresh on Notifications: leaving via Back puts the dot back at once.
+  mode = "empty";
+  await bell.click();
+  await expect(page.getByText("Nothing yet", { exact: true })).toBeVisible();
+  mode = "prize";
+  const quietRead = page.waitForResponse(`${origin}/api/notifications`);
+  await page.clock.fastForward(5 * 60_000);
+  await (await quietRead).finished();
+  await expect(page.getByRole("list", { name: "Activity" }).getByRole("listitem")).toHaveText([
     "You won 12.5 test USDm1hNew",
   ]);
+  const exitRead = page.waitForResponse(`${origin}/api/notifications`);
+  await page.goBack();
+  await (await exitRead).finished();
+  await expect(dot).toBeVisible();
+});
+
+test("switching away before Notifications replies leaves notices unseen and restores the bell dot on exit", async ({ page }) => {
+  await page.addInitScript(() => {
+    let hidden = false;
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => (hidden ? "hidden" : "visible"),
+    });
+    Object.assign(window, {
+      __setHidden: (next: boolean) => {
+        hidden = next;
+        document.dispatchEvent(new Event("visibilitychange"));
+      },
+    });
+  });
+  let requestArrived!: () => void;
+  const arrived = new Promise<void>((resolve) => { requestArrived = resolve; });
+  let releaseLoad!: () => void;
+  let holdNext = false;
+  await serve(page, true, false, true, "strict-origin", { ...options(), notifications: [items()[0]!] });
+  await page.route(`${origin}/api/notifications`, async (route) => {
+    if (holdNext) {
+      holdNext = false;
+      requestArrived();
+      await new Promise<void>((resolve) => { releaseLoad = resolve; });
+    }
+    await route.fallback();
+  });
+
+  await page.goto(origin + "/#/songs");
+  const bell = page.getByRole("link", { name: "Notifications" });
+  const dot = bell.locator(".bg-primary");
+  await expect(dot).toBeVisible();
+
+  holdNext = true;
+  const hiddenResponse = page.waitForResponse(`${origin}/api/notifications`);
+  await bell.click();
+  await arrived;
+  await page.evaluate(() => (window as unknown as { __setHidden(next: boolean): void }).__setHidden(true));
+  releaseLoad();
+  await (await hiddenResponse).finished();
+  await expect(page.getByRole("list", { name: "Activity" }).getByRole("listitem")).toHaveText([
+    "You won 12.5 test USDm1hNew",
+  ]);
+
+  const exitRead = page.waitForResponse(`${origin}/api/notifications`);
+  await page.goBack();
+  await (await exitRead).finished();
+  await expect(dot).toBeVisible();
 });

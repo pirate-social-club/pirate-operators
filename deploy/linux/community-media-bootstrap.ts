@@ -99,6 +99,7 @@ export async function openCommunityMediaVault(input: {
   keyGeneration: number;
   installationId: string;
   send?: IpfsTransport;
+  now?: () => number;
 }): Promise<CommunityMediaStorage> {
   const root = resolve(input.stateRoot);
   await privateDirectory(root);
@@ -119,5 +120,6 @@ export async function openCommunityMediaVault(input: {
     openRemovals: () => openRemovals(root),
     hasStoredFiles: (goneThrough) => hasStoredFiles(root, goneThrough),
     ...(input.send ? { send: input.send } : {}),
+    ...(input.now ? { now: input.now } : {}),
   });
 }
