@@ -95,7 +95,6 @@ import { ownerNeeds, type OwnerNeed } from "./setup/owner-needs.ts";
 import { SettingsGroup, SettingsPage, SettingsRow } from "./setup/settings-page.tsx";
 import { backupCopyValue, ensValue, handshakeValue, roomValue, speechValue, storageValue, telegramValue, walletValue } from "./setup/settings-values.ts";
 import { PublishingWaitPage, StatusPage, WaitPage } from "./setup/setup-states.tsx";
-import type { Web2HandshakeOutcome } from "../server/web2-handshake-records.ts";
 import { ConnectHandshakePage, HandshakePage, type HandshakeConnectRecord } from "./setup/handshake-pages.tsx";
 import { afterStorage, openingScreen } from "./setup/setup-order.ts";
 import { BackupCopyPage } from "./setup/backup-copy-page.tsx";
@@ -1028,11 +1027,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     setHandshakeCheckFailed(false);
     if (!(await perform(() => send("handshake-check")))) return;
     const outcome = view()?.outcome;
-    const result =
-      outcome?.action === "handshake-check"
-        ? (outcome as Web2HandshakeOutcome).result
-        : handshake()?.check;
-    setHandshakeCheckFailed(result?.state === "unavailable");
+    const state = outcome?.action === "handshake-check" ? outcome.state : handshake()?.check?.state;
+    setHandshakeCheckFailed(state === "unavailable");
   }
   async function removeDomain() {
     const challenge = dns()?.challenge?.value;

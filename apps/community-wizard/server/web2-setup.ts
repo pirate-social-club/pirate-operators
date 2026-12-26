@@ -2108,7 +2108,7 @@ export async function createWeb2Setup(
     } finally {
       busy = false;
     }
-    const outcome: Web2HandshakeOutcome = { action: "handshake-check", result };
+    const outcome: Web2HandshakeOutcome = { action: "handshake-check", ...result };
     return Object.assign(snapshot(), { outcome });
   }
   async function readBoundedUtf8(response: Response, maxBytes: number): Promise<string> {

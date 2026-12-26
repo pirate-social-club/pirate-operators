@@ -28,10 +28,18 @@ export type Web2HandshakeCheckResult =
       checkedAt: number;
     };
 
-export interface Web2HandshakeOutcome {
-  action: "handshake-check";
-  result: Web2HandshakeCheckResult;
-}
+export type Web2HandshakeOutcome =
+  | {
+      action: "handshake-check";
+      state: "matched" | "wrong";
+      checkedAt: number;
+      records: Web2HandshakeCheckedRecord[];
+    }
+  | {
+      action: "handshake-check";
+      state: "unavailable";
+      checkedAt: number;
+    };
 
 export interface Web2HandshakeView extends Web2HandshakeRecords {
   /** This server reads its own redirect. Absent until the site runs. */
