@@ -1023,6 +1023,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       stampNavState(navDepth, true);
     }
     lastLocation = location.href;
+    // Back or Forward closes a closable sign-in sheet just like Cancel/Close,
+    // without cutting an open wallet prompt or an in-flight server check.
+    if (signInSheet() !== null && signInSheet() !== "working") {
+      cancelSignIn();
+    }
     const nextView = appView(location.hash);
     if (view() === "publish" && nextView !== "publish") {
       setComposerInitialVideo(undefined);

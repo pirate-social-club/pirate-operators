@@ -1157,3 +1157,84 @@ test("after handshake succeeds, a hidden MOSS connect shows opening-slow after 8
     await srv.close();
   }
 });
+
+test("Back cancels when our opening sheet is on screen, and lets sign-in continue when the MOSS wallet prompt is on screen", async ({
+  page,
+}) => {
+  test.setTimeout(60_000);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const state: FixtureState = {
+    signedIn: false,
+    challengeIds: [],
+    verifiedChallengeIds: [],
+    publicResultsOnCalls: 0,
+  };
+  const srv = await startLiveFixture(state);
+  const penpalSrc = await readFile(PENPAL_PATH, "utf8");
+  let mode: "hung" | "interactive" = "hung";
+  await page.route("https://account.megaeth.com/**", async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname === "/penpal.mjs") {
+      return route.fulfill({
+        contentType: "application/javascript",
+        body: penpalSrc,
+      });
+    }
+    if (mode === "hung") {
+      return route.fulfill({
+        contentType: "text/html",
+        body: "<!doctype html><body><div id='blocked'></div></body>",
+      });
+    }
+    return route.fulfill({
+      contentType: "text/html",
+      body: interactiveMossIframeHtml(),
+    });
+  });
+
+  try {
+    await page.goto(`${srv.origin}/#/`, { waitUntil: "domcontentloaded" });
+    const signInButton = page
+      .getByRole("button", { name: "Sign in", exact: true })
+      .first();
+    await expect(signInButton).toBeVisible();
+    await page.evaluate(() => {
+      location.hash = "#/community";
+    });
+    await expect(page).toHaveURL(`${srv.origin}/#/community`);
+    await expect(signInButton).toBeVisible();
+    await signInButton.click();
+    await expect(page.locator('[data-sign-in-state="opening"]')).toBeVisible();
+
+    await page.goBack();
+    await expect(page).toHaveURL(`${srv.origin}/#/`);
+    await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+    await expect(signInButton).toBeEnabled();
+
+    // Reload with a working MOSS prompt: Back while MOSS is visible cuts nothing.
+    mode = "interactive";
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(signInButton).toBeVisible();
+    await page.evaluate(() => {
+      location.hash = "#/community";
+    });
+    await expect(page).toHaveURL(`${srv.origin}/#/community`);
+    await expect(signInButton).toBeVisible();
+    await signInButton.click();
+
+    const frame = page.frameLocator('iframe[src^="https://account.megaeth.com"]');
+    await expect(frame.locator("#moss-connect")).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+
+    await page.goBack();
+    await expect(page).toHaveURL(`${srv.origin}/#/`);
+    await clickMossButton(page, "#moss-connect");
+    await clickMossButton(page, "#moss-sign");
+    await expect(
+      page.getByRole("status").filter({ hasText: "Signed in" }),
+    ).toBeVisible({ timeout: 10_000 });
+    expect(state.verifiedChallengeIds).toEqual(["challenge-1"]);
+  } finally {
+    await srv.close();
+  }
+});

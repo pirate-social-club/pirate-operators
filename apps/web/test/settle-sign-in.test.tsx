@@ -1652,3 +1652,129 @@ test("opening-slow clears immediately when a delayed wallet becomes visible at 9
   expect(bodyText()).toContain("Signed in");
   expect(times("/api/auth/verify")).toBe(1);
 });
+
+test.each(["opening", "opening-slow", "account", "open-failed"] as const)(
+  "going back while our closable %s sheet is on screen cancels sign-in and releases wallet locks",
+  async (sheet) => {
+    let releaseHung: (() => void) | undefined;
+    if (sheet === "opening") {
+      wallet.initialise = () =>
+        new Promise<void>((resolve) => {
+          releaseHung = resolve;
+        });
+    } else if (sheet === "opening-slow") {
+      wallet.connect = () =>
+        new Promise<void>((resolve) => {
+          releaseHung = resolve;
+        });
+    } else if (sheet === "account") {
+      wallet.connected = WALLET_B;
+      localStorage.setItem("last-sign-in", WALLET_A);
+    } else {
+      wallet.connectFail = new Error("popup blocked");
+    }
+
+    await open({}, "/#/community");
+    if (sheet === "opening-slow") mountMossFrame("none");
+    const signIn = await until(() => button("Sign in"));
+    await until(() => times("/api/capabilities") === 1);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    vi.useFakeTimers();
+    signIn.click();
+    await vi.advanceTimersByTimeAsync(sheet === "opening-slow" ? 8_000 : 1);
+    expect(document.querySelector(`[data-sign-in-state="${sheet}"]`)).not.toBeNull();
+
+    history.pushState(null, "", "/#/");
+    window.dispatchEvent(new Event("popstate"));
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(document.querySelector("[data-sign-in-state]")).toBeNull();
+    expect(button("Sign in")?.disabled).toBe(false);
+
+    let exclusiveAcquired = false;
+    await holdWallet("exclusive", async () => {
+      exclusiveAcquired = true;
+    });
+    expect(exclusiveAcquired).toBe(true);
+
+    releaseHung?.();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(times("/api/auth/verify")).toBe(0);
+    expect(bodyText()).not.toContain("Signed in");
+
+    wallet.initialise = undefined;
+    wallet.connect = undefined;
+    wallet.connectFail = undefined;
+    wallet.connected = null;
+    button("Sign in")!.click();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(bodyText()).toContain("Signed in");
+    expect(times("/api/auth/verify")).toBe(1);
+  },
+);
+
+test("going back while a visible wallet prompt is open does not cut sign-in", async () => {
+  let releaseSign!: () => void;
+  wallet.signMessage = () =>
+    new Promise<void>((resolve) => {
+      releaseSign = resolve;
+    });
+  await open({}, "/#/community");
+  const frame = mountMossFrame("block");
+  const signIn = await until(() => button("Sign in"));
+  await until(() => times("/api/capabilities") === 1);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  vi.useFakeTimers();
+  signIn.click();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(document.querySelector("[data-sign-in-state]")).toBeNull();
+  expect(wallet.signMessageCalls).toBe(1);
+
+  history.pushState(null, "", "/#/");
+  window.dispatchEvent(new Event("popstate"));
+  await vi.advanceTimersByTimeAsync(50);
+  expect(location.hash).toBe("#/");
+
+  frame.style.display = "none";
+  releaseSign();
+  await vi.advanceTimersByTimeAsync(50);
+  expect(bodyText()).toContain("Signed in");
+  expect(times("/api/auth/verify")).toBe(1);
+});
+
+test("going back while the non-closable working sheet checks sign-in does not cut verify", async () => {
+  let releaseVerify!: () => void;
+  await open(
+    {
+      verifyGate: () =>
+        new Promise<void>((resolve) => {
+          releaseVerify = resolve;
+        }),
+    },
+    "/#/community",
+  );
+  const signIn = await until(() => button("Sign in"));
+  await until(() => times("/api/capabilities") === 1);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  vi.useFakeTimers();
+  signIn.click();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(document.querySelector('[data-sign-in-state="working"]')).not.toBeNull();
+  expect(server.verifySignals[0]?.aborted).toBe(false);
+
+  history.pushState(null, "", "/#/");
+  window.dispatchEvent(new Event("popstate"));
+  await vi.advanceTimersByTimeAsync(50);
+  expect(location.hash).toBe("#/");
+  expect(server.verifySignals[0]?.aborted).toBe(false);
+  expect(document.querySelector('[data-sign-in-state="working"]')).not.toBeNull();
+
+  releaseVerify();
+  await vi.advanceTimersByTimeAsync(50);
+  expect(bodyText()).toContain("Signed in");
+  expect(document.querySelector("[data-sign-in-state]")).toBeNull();
+  expect(times("/api/auth/verify")).toBe(1);
+});
