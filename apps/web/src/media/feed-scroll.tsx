@@ -35,11 +35,17 @@ export function FeedScroll(props: {
   readonly feedLabel?: string;
   readonly class?: string;
   readonly onActivePostChange?: (postId: string, index: number) => void;
-  readonly onEndReached?: () => void;
+  readonly onEndReached?: (fromSwipe: boolean) => void;
   readonly onMuteToggle?: (postId: string, muted: boolean) => void;
 }) {
   let containerRef: HTMLDivElement | undefined;
   const [activeIndex, setActiveIndex] = createSignal(0, { ownedWrite: true });
+  // Opening at the remembered row is not a swipe.
+  let fromSwipe = false;
+  function moveTo(index: number) {
+    fromSwipe = true;
+    setActiveIndex(index);
+  }
   const [hasUserInteracted, setHasUserInteracted] = createSignal(false);
   const markUserInteracted = () => {
     if (!hasUserInteracted()) setHasUserInteracted(true);
@@ -52,7 +58,7 @@ export function FeedScroll(props: {
         const post = props.posts[index];
         if (post) props.onActivePostChange?.(post.id, index);
         if (props.hasMore && index >= props.posts.length - 2) {
-          props.onEndReached?.();
+          props.onEndReached?.(fromSwipe);
         }
       });
     },
@@ -77,7 +83,7 @@ export function FeedScroll(props: {
       newIndex >= 0 &&
       newIndex < props.posts.length
     ) {
-      setActiveIndex(newIndex);
+      moveTo(newIndex);
     }
   };
 
@@ -90,7 +96,7 @@ export function FeedScroll(props: {
     }
     if (nextIndex === undefined) return;
     event.preventDefault();
-    setActiveIndex(nextIndex);
+    moveTo(nextIndex);
     containerRef?.scrollTo({
       top: nextIndex * containerRef.clientHeight,
       behavior: "smooth",

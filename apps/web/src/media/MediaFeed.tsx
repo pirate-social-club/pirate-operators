@@ -680,8 +680,8 @@ export function MediaFeed(props: {
   // A broadcast waits for the first videos, which settle where it goes.
   const shown = () =>
     items().length > 0 || (!!props.live && reading() !== "now");
-  // Beside a broadcast alone, a failed read is only tried again when asked.
-  const readsOn = () => items().length > 0 && hasMore() && reading() !== "failed";
+  // A stale page must refresh before its cursor can be used.
+  const readsOn = () => items().length > 0 && hasMore() && !stale();
   // Counted in rows, so the videos on both sides of a broadcast load ahead.
   const place = (id: string | undefined) =>
     posts().findIndex((post) => post.id === id);
@@ -829,7 +829,9 @@ export function MediaFeed(props: {
           muted={muted()}
           onMuteToggle={(_id, next) => setMuted(next)}
           hasMore={readsOn()}
-          onEndReached={() => void read()}
+          onEndReached={(fromSwipe) => {
+            if (reading() !== "failed" || (fromSwipe && cursor !== undefined)) void read();
+          }}
           onActivePostChange={(id) => {
             setActive(id);
             setBegun(hasFrame(id) ? id : undefined);
