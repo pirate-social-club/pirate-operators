@@ -292,7 +292,7 @@ const returns = ["created", "explicit", "custody", "archive", "pending", "rpc", 
   "old digest", "new digest", "old signature", "conflict", "label", "new archive", "published receipt"] as const;
 
 const upgrades = ["two returns", "key missing", "lost switch", "third target", "damaged A", "changed custody",
-  "unconfirmed A", "missing signed policy", "different receipt", "unlisted A"] as const;
+  "unconfirmed A", "missing signed policy", "different receipt", "unlisted A", "explicit A"] as const;
 
 async function returnPublished(t: TestContext, change: typeof returns[number], upgrade?: typeof upgrades[number]) {
   const { at, request, trust, rootCid, files, packer } = await ensHost(t);
@@ -311,7 +311,7 @@ async function returnPublished(t: TestContext, change: typeof returns[number], u
     return record;
   }
   const bootstrap = { schema: "pirate.linux-web2-bootstrap-release/1", root: request.release, sourceHead, files,
-    artifactDigest: "0x" + canonicalDigest(files), sourceDigest: "0x" + canonicalDigest({}) };
+    artifactDigest: "0x" + canonicalDigest(files), sourceHashes: {}, sourceDigest: "0x" + canonicalDigest({}) };
   const custody = { publisher: "0x" + "1".repeat(40), keyReference: "publisher", generation: 1 };
   const bytesB = "second archive", b = CID.createV1(0x70, digest(0x12, Buffer.from(hash(bytesB), "hex"))).toString();
   const policy = async (admissionFile: string, round: number) => sign({
@@ -422,7 +422,7 @@ async function returnPublished(t: TestContext, change: typeof returns[number], u
       const reviewed = await hostEnsMirror({ mirrors: [b], admissionFile: file, admissionSha256, trust,
         installationId, origin, communityId, sourceHead: headB, ...{ returning } });
       assert(reviewed);
-      const mirrors = upgrade === "unlisted A" ? [b] : reviewed.mirrors;
+      const mirrors: string[] = upgrade === "unlisted A" ? [b] : reviewed.mirrors;
       const current = await sign({ ...old.body, generation: 1, hostFingerprint: String(round + 1).repeat(64),
         publisherCustody: upgrade === "changed custody" ? { ...custody, generation: 2 } : custody,
         graph: { ...old.body.graph, applicationBindings: [{ name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify(mirrors) }] },
@@ -447,7 +447,7 @@ async function returnPublished(t: TestContext, change: typeof returns[number], u
       site.start();
       const renewal = await site.tick;
       await site.close();
-      if (!["two returns", "lost switch", "third target"].includes(upgrade)) {
+      if (!["two returns", "lost switch", "third target", "explicit A"].includes(upgrade)) {
         assert.notEqual(renewal.outcome, "renewed");
         const again = await open(current, file, "held", true);
         const result = await again.publish().catch((e: Error) => e.message);
@@ -469,7 +469,7 @@ async function returnPublished(t: TestContext, change: typeof returns[number], u
     const owner = await open(old, file, "owner", true);
     const result = await owner.publish();
     await owner.close();
-    const success = upgrade === "two returns";
+    const success = upgrade === "two returns" || upgrade === "explicit A";
     assert.equal(result.state, success ? "published" : "unavailable");
     const writes = () => calls.filter(call => call === "name/publish" || call === "key/gen").length;
     const count = upgrade === "third target" ? 1 : 2;
@@ -599,4 +599,4 @@ for (const change of returns)
 
 
 for (const upgrade of upgrades)
-  test("installed ENS page return after site upgrade with " + upgrade, t => returnPublished(t, "created", upgrade));
+  test("installed ENS page return after site upgrade with " + upgrade, t => returnPublished(t, upgrade === "explicit A" ? "explicit" : "created", upgrade));

@@ -3390,7 +3390,13 @@ describe("Web2 owner upgrade approval", () => {
     const candidate = { ...rest.candidate, ensMirrorAdmission: { file: b.file, sha256: b.sha256 } };
     await writePrivateFile(fx.configFile, JSON.stringify({ ...config, candidate }));
     const { cfg: { expectedTrustPublicKeySha256: _key, ...approval }, request, outcome } = await open(fx);
-    const { view } = await loadUpgradeReview({ ...approval, shipmentSha256: shipped.shipmentSha256 }, () => BASE_TIME);
+    const review = { ...approval, shipmentSha256: shipped.shipmentSha256 };
+    const { view } = await loadUpgradeReview(review, () => BASE_TIME);
+    const options = { now: () => BASE_TIME, client: await chain(t) };
+    const owner = await createUpgradeApproval(review, options);
+    assert.equal((await owner.approve({ planDigest: review.planDigest, requestDigest: view.signing.requestDigest,
+      signature: await sign(request) })).state, "approved");
+    await verifyOwnerUpgradeApproval(review, options);
     assert.match(view.changes.find(row => row.label === "ENS page")?.text ?? "", /community-test\.eth.*Publish/);
     const next = request.successorPolicyBody;
     assert.equal(next.ensMirrorAdmissionSha256, b.sha256);
@@ -3398,6 +3404,25 @@ describe("Web2 owner upgrade approval", () => {
     const operation = await readPrivateJSON<Web2UpgradeOperationConfiguration>(outcome.outputPaths.operationConfigFile);
     assert.equal(operation.ensMirrorAdmissionFile, b.file);
     assert.equal(await pages.journal(), pages.before);
+    assert.deepEqual(pages.provider.calls, []);
+    const attempt = async () => {
+      const configFile = join(fx.root, "another.json");
+      await writePrivateFile(configFile, JSON.stringify({ ...config, candidate, outputs: { outputDirectory: join(fx.root, "another") } }));
+      await assert.rejects(prepareWeb2UpgradeCandidate(configFile, { now: () => BASE_TIME }), /web2_upgrade_ens_page_unproved/);
+      await assert.rejects(lstat(join(fx.root, "another")), { code: "ENOENT" });
+    };
+    const saved = JSON.parse(pages.before);
+    for (const changed of [{ ...saved, targetConflict: true }, { ...saved, publicationPin: "f".repeat(64) },
+      { ...saved, published: { ...saved.published, sourceCommit: GEN2_SOURCE_HEAD } }]) {
+      await writeFile(pages.path, JSON.stringify(changed));
+      await attempt();
+    }
+    await rename(pages.path, pages.path + ".missing");
+    await attempt();
+    await rename(pages.path + ".missing", pages.path);
+    await writeFile(pages.path, pages.before);
+    await writeFile(join(dirname(pages.prior.ensMirrorAdmissionFile), "page/car/site.car"), "damaged");
+    await attempt();
     assert.deepEqual(pages.provider.calls, []);
   });
 

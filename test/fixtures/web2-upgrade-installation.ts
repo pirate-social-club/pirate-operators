@@ -1937,7 +1937,7 @@ export async function createDisposableInstallationFixture(
     paidLive?: boolean;
     /** Media objects stored with the seeded post, before generation one restarts. */
     seedObjects?: Record<string, string>;
-    retainedEns?: boolean;
+    retainedEns?: boolean | "published";
     gen2ExtraFiles?: Record<string, string>;
     fixtureTransport?: NativeGraph["fixtureTransport"];
     lowFeeQuote?: boolean;
@@ -2028,6 +2028,8 @@ export async function createDisposableInstallationFixture(
   const gen1ImageId = "sha256:" + hash("image:gen1");
   const gen2ImageId = "sha256:" + hash("image:gen2");
 
+  const pages = options.retainedEns === "published"
+    ? { "listener/pack-listener.mjs": "// pack", "listener/inventory.json": "{}" } : undefined;
   const gen1Bootstrap = await createImmutableReleaseTree(
     dirs.gen1Release,
     GEN1_SOURCE_HEAD,
@@ -2038,7 +2040,7 @@ export async function createDisposableInstallationFixture(
     trust,
     signingKey,
     undefined,
-    paidLive ? migrationFiles(gen1MigrationPlan) : undefined,
+    paidLive ? migrationFiles(gen1MigrationPlan) : pages,
   );
   const gen2Bootstrap = await createImmutableReleaseTree(
     dirs.gen2Release,
@@ -2050,7 +2052,7 @@ export async function createDisposableInstallationFixture(
     trust,
     signingKey,
     undefined,
-    { ...options.gen2ExtraFiles, ...(paidLive ? migrationFiles(gen2MigrationPlan) : {}) },
+    { ...pages, ...options.gen2ExtraFiles, ...(paidLive ? migrationFiles(gen2MigrationPlan) : {}) },
   );
 
   // Persist signed gen-2 bootstrap file for the managed key agent's admission.
@@ -2306,7 +2308,9 @@ export async function createDisposableInstallationFixture(
     Object.assign(gen2Target, { dockerSha256, dockerBinaryTransition:
       deriveDockerBinaryTransition(priorPolicyBody, gen2Bootstrap.body.artifactDigest, dockerSha256) });
   }
-  const ensMirrorAdmissionFile = options.retainedEns
+  const published = pages && await (await import("./web2-upgrade-ens.ts")).setupPage(root, priorPolicyBody, trust,
+    signingKey, draft.enrollment.communityId, gen1Bootstrap.body);
+  const ensMirrorAdmissionFile = published ? published.file : options.retainedEns
     ? await (await import("./web2-upgrade-ens.ts")).installEnsPage(root, priorPolicyBody, trust, signingKey,
         draft.enrollment.communityId, GEN1_SOURCE_HEAD, QUALIFIED_MIRROR_CID)
     : undefined;
@@ -2319,7 +2323,7 @@ export async function createDisposableInstallationFixture(
     graph: makeBaseGraph(dirs.gen2Release, [
       {
         name: "COMMUNITY_MIRRORS_JSON",
-        text: JSON.stringify([QUALIFIED_MIRROR_CID]),
+        text: JSON.stringify([published?.rootCid ?? QUALIFIED_MIRROR_CID]),
       },
     ]),
   };

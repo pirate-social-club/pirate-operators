@@ -3,11 +3,11 @@
 // The CLI and service control are real. The installation and IPNS are disposable.
 import assert from "node:assert/strict";
 import { lstat, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import test from "node:test";
-import { signRecord } from "../deploy/linux/installed-records.ts";
+import { canonicalDigest, signRecord } from "../deploy/linux/installed-records.ts";
 import { createInstalledBootEntry } from "./fixtures/web2-upgrade-boot-entry.ts";
-import { firstPublish } from "./fixtures/web2-upgrade-ens.ts";
+import { firstPublish, installedPages, setupPage } from "./fixtures/web2-upgrade-ens.ts";
 import { createDisposableInstallationFixture, QUALIFIED_MIRROR_CID, runOperatorCli } from "./fixtures/web2-upgrade-installation.ts";
 
 for (const applied of [false, true, "conflict", "legacy"] as const) {
@@ -78,4 +78,68 @@ test("a legacy first pin still works on its original policy and a lost renewal s
   assert.equal(upgraded.exitCode, 0, upgraded.stderr);
   assert.deepEqual(JSON.parse(await readFile(boot.backendConfigPath, "utf8")).bindingPolicy, f.successorPolicy);
   assert.equal(await page.journal(), settled);
+});
+
+async function publishedInstallation(t: import("node:test").TestContext) {
+  const f = await createDisposableInstallationFixture(t, { retainedEns: "published" });
+  const boot = await createInstalledBootEntry(f);
+  Object.assign(boot.gen1BackendConfigObj, {
+    speech: { keyRef: "speech-vault-v1", keyGeneration: 1 }, ensMirrorAdmissionFile: f.ensMirrorAdmissionFile,
+  });
+  await boot.writeGen1BootEntry();
+  const community = f.gen1OriginalPlanBody.draft.enrollment.communityId;
+  const pages = await installedPages(boot.backendConfigPath, community);
+  return { f, boot, community, pages };
+}
+
+test("installed ENS page A renews after a site-only promotion to B", async t => {
+  const { f, boot, pages } = await publishedInstallation(t);
+  const config = await f.writeCliConfig({ serviceConfigurationFile: boot.serviceConfigPath });
+  const result = await runOperatorCli(config, "upgrade");
+  assert.equal(result.exitCode, 0, result.stderr);
+  const installed = JSON.parse(await readFile(boot.backendConfigPath, "utf8"));
+  assert.deepEqual(installed.bindingPolicy, f.successorPolicy);
+  assert.equal(installed.ensMirrorAdmissionFile, pages.prior.ensMirrorAdmissionFile);
+  assert.equal(await pages.journal(), pages.before);
+  assert.deepEqual(pages.provider.calls, []);
+  assert.equal(await pages.act("renew"), "renewed");
+  assert.equal(pages.provider.target(), "/ipfs/" + pages.a);
+  assert.deepEqual(pages.provider.calls.filter(call => call === "name/publish" || call === "key/gen"), ["name/publish"]);
+});
+
+test("installed ENS page promotion checks both archives and a fresh journal before stopping", async t => {
+  const { f, boot, pages, community } = await publishedInstallation(t);
+  const b = await setupPage(f.root, f.priorPolicy.body, f.trust, f.signingKey, community, f.gen2Bootstrap.body, true);
+  const next = structuredClone(f.successorPolicy.body);
+  next.graph.applicationBindings.find(row => row.name === "COMMUNITY_MIRRORS_JSON")!.text = JSON.stringify([pages.a, b.rootCid]);
+  const successorPolicy = signRecord({ ...next, ensMirrorAdmissionSha256: b.sha256, ensPrevious: {
+    folder: basename(dirname(pages.prior.ensMirrorAdmissionFile)), records: "signed", policyDigest: canonicalDigest(f.priorPolicy),
+  } }, f.trust, f.signingKey);
+  const config = await f.writeCliConfig({ serviceConfigurationFile: boot.serviceConfigPath, successorPolicy, ensMirrorAdmissionFile: b.file });
+  const upgrade = () => runOperatorCli(config, "upgrade");
+  const before = await f.docker.readState();
+  await writeFile(b.carFile, "changed");
+  assert.match((await upgrade()).stderr, /web2_upgrade_ens_page_unproved/);
+  await writeFile(b.carFile, "next archive");
+  const pending = JSON.stringify({ ...JSON.parse(pages.before), targetConflict: true });
+  await writeFile(pages.path, pending);
+  assert.match((await upgrade()).stderr, /web2_upgrade_ens_page_unproved/);
+  assert.equal(await pages.journal(), pending);
+  assert.equal((await f.docker.readState()).counts.stop, before.counts.stop);
+  await writeFile(pages.path, pages.before);
+  const result = await upgrade();
+  assert.equal(result.exitCode, 0, result.stderr);
+  const installed = JSON.parse(await readFile(boot.backendConfigPath, "utf8"));
+  assert.deepEqual(installed.bindingPolicy, successorPolicy);
+  assert.equal(installed.ensMirrorAdmissionFile, b.file);
+  assert.equal(await pages.journal(), pages.before);
+  assert.deepEqual(pages.provider.calls, []);
+  pages.provider.nextArchive(b.rootCid);
+  assert.equal(await pages.act("renew"), "renewed");
+  assert.equal(pages.provider.target(), "/ipfs/" + pages.a);
+  await assert.rejects(pages.act("decline", b.rootCid), /confirmation_required/);
+  assert.equal(await pages.act("publish", b.rootCid), "published");
+  assert.equal(await pages.act("renew"), "renewed");
+  assert.equal(pages.provider.target(), "/ipfs/" + b.rootCid);
+  assert.deepEqual(pages.provider.calls.filter(call => call === "name/publish" || call === "key/gen"), Array(3).fill("name/publish"));
 });
