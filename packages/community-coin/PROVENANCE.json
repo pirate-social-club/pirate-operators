@@ -37,7 +37,7 @@
       "source": "test/program/coin.test.ts",
       "sourceSha256": "ca7842c080020435c10bb17622520abdfc7c336d7d2a0f1013ae34d6e3f89878",
       "destination": "test/community-coin-coin.test.ts",
-      "sha256": "bedb7c1a83ed681d6cc17b55a0c26747167561664019628852d9f74e815a3d28"
+      "sha256": "8a9a04d37bf7ad1bd0bfb1a57a8480ce77466fafd01b15ea31b31ee45be9d6ca"
     },
     {
       "source": "test/program/calls.test.ts",

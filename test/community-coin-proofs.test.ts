@@ -4742,6 +4742,7 @@ test("restored server after partial payment counts only the unpaid increase agai
     chain,
     clock: () => dayAt(2),
   });
+  t.after(() => primary.close());
   await launchCoinViaOwner(primary, chain, 1000);
   await primary.post("/v1/member/palm", {
     communityId: COMMUNITY_ID,
@@ -5897,6 +5898,7 @@ test("after a return without live coin state, the service checks the chain befor
       clock: () => dayAt(2),
       createChain: () => chain as unknown as Chain,
     });
+    t.after(() => mismatchHost.close());
     const mismatchView = await mismatchHost.owner.refresh();
     assert.equal(mismatchView.status, "key-missing");
     assert.equal(mismatchView.error, "coin_key_missing_on_return");
@@ -6158,6 +6160,7 @@ test("service return closes day D (0 coins, streak alive), starts fresh on D+1, 
     chain,
     clock: () => dayAt(2),
   });
+  t.after(() => primary.close());
   await launchCoinViaOwner(primary, chain, 50_000);
   await primary.post("/v1/completions", {
     communityId: COMMUNITY_ID,
@@ -6320,6 +6323,7 @@ test("service return closes day D (0 coins, streak alive), starts fresh on D+1, 
     chain: conflictChain,
     clock: () => conflictChain.clock,
   });
+  t.after(() => conflictHost.close());
   await launchCoinViaOwner(conflictHost, conflictChain, 2_000);
   await conflictHost.post("/v1/completions", {
     communityId: COMMUNITY_ID,
@@ -6340,7 +6344,7 @@ test("service return closes day D (0 coins, streak alive), starts fresh on D+1, 
     wallet: RECIPIENT,
     subjectHash: SUBJECT_B,
   });
-  const conflictSigner = (await conflictHost.owner.read()).signerAddress!;
+  const conflictSigner = (await conflictHost.service.owner.read()).signerAddress!;
   const thiefWallet = ("0x" + "66".repeat(20)) as Address;
   const stolenSendId = keccak256(
     toHex(
@@ -6362,8 +6366,8 @@ test("service return closes day D (0 coins, streak alive), starts fresh on D+1, 
   conflictChain.held_.set(thiefWallet.toLowerCase(), 1000);
   conflictChain.now += 20n;
 
-  await conflictHost.owner.reconcile();
-  const conflictView = await conflictHost.owner.read();
+  await conflictHost.service.owner.reconcile();
+  const conflictView = await conflictHost.service.owner.read();
   assert.equal(conflictView.error, "send_taken");
   assert.equal(conflictView.conflictingSends?.length, 1);
   assert.equal(conflictView.conflictingSends?.[0]?.member, MEMBER_1.toLowerCase());

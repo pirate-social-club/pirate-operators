@@ -1,6 +1,6 @@
 // The delivery against a pretend chain, for what rarely happens on a real one.
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, rmSync } from "node:fs";
+import { accessSync, constants, copyFileSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, afterEach, test } from "node:test";
@@ -10,7 +10,8 @@ import { Community, isAmount } from "../packages/community-coin/coin.ts";
 import { DAY, EPOCH } from "../packages/community-coin/days.ts";
 import type { Send } from "../packages/community-coin/ledger.ts";
 
-const ownedDir = process.env.UNIT_DIR ? null : join(tmpdir(), `coin-unit-${process.pid}`), E18 = 10n ** 18n, dir = `${process.env.UNIT_DIR ?? ownedDir!}/`; mkdirSync(dir, { recursive: true });
+const fastTmp = (() => { try { accessSync("/dev/shm", constants.W_OK); return "/dev/shm"; } catch { return tmpdir(); } })();
+const ownedDir = process.env.UNIT_DIR ? null : join(fastTmp, `coin-unit-${process.pid}`), E18 = 10n ** 18n, dir = `${process.env.UNIT_DIR ?? ownedDir!}/`; mkdirSync(dir, { recursive: true });
 const address = (n: number) => `0x${n.toString(16).padStart(40, "0")}` as Address;
 const at = (day: number) => EPOCH + day * DAY + 100, SERVER = { account: { address: address(1) }, chain: { id: 6343 } };
 /** Members go by the address they sign in with. */
@@ -495,15 +496,15 @@ test("200 random histories (days, payments, copies, returns, lagging chain, conf
     let lastD: number | null = null;
     let paidBeforeFinalEpoch = new Map<string, number>(members.map((m) => [m, 0]));
     let postDEarned = new Map<string, number>(members.map((m) => [m, 0]));
-    let lagged = false;
-    let savedPaid = new Map<string, Paid & { block: bigint }>();
+    const hiddenReads = new Set<Hex>();
     let conflictedMember: string | null = null;
-
-    const flushLag = () => {
-      if (!lagged) return;
-      for (const [k, v] of savedPaid) if (!p.paid_.has(k)) p.paid_.set(k, v);
-      savedPaid.clear(); lagged = false;
+    const origLook = p.look.bind(p);
+    p.look = async (rewards, of, ids, block) => {
+      const r = await origLook(rewards, of, ids, block);
+      if (!hiddenReads.size) return r;
+      return { ...r, was: r.was.map((w, idx) => (hiddenReads.has(ids[idx]!) ? null : w)) };
     };
+    const flushLag = () => { hiddenReads.clear(); };
 
     const recordCredit = (m: string, d: number, shown: { first: boolean; coins: number; bonus: number }) => {
       if (!shown.first) return;
@@ -533,15 +534,12 @@ test("200 random histories (days, payments, copies, returns, lagging chain, conf
         const idx = rnd(3), m = members[idx]!, w = wallets[idx]!;
         if (!srv.ledger.isChecked(m)) srv.scanned(m, w, `palm-${idx}`, at(curDay));
       } else if (action < 8) {
-        // Deliver for a checked member (sometimes under lagging chain).
+        // Deliver for a checked member (sometimes under a lagging read RPC that hides prior payments).
         const idx = rnd(3), m = members[idx]!;
         if (srv.ledger.isChecked(m) && m !== conflictedMember) {
-          const useLag = !lagged && lastD !== null && rnd(3) === 0;
+          const useLag = !hiddenReads.size && lastD !== null && rnd(3) === 0;
           if (useLag) {
-            lagged = true;
-            savedPaid = new Map(p.paid_);
-            // Hide a subset of prior payments temporarily.
-            for (const [k] of savedPaid) if (rnd(2) === 0) p.paid_.delete(k);
+            for (const k of p.paid_.keys()) if (rnd(2) === 0) hiddenReads.add(k as Hex);
           }
           await srv.deliver(m).catch(() => {});
           if (useLag) flushLag();
