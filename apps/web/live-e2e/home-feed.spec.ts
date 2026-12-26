@@ -970,8 +970,18 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await using site = await home({
         signedIn: true, sessionWallet: wallet, controller: wallet, capabilities: { publicVideo: true },
       });
+      const index = test.info().repeatEachIndex;
+      const cdp = await page.context().newCDPSession(page);
+      await cdp.send("Emulation.setCPUThrottlingRate", { rate: 2 + index % 3 });
+      const timeline: string[] = [];
+      page.on("request", req => {
+        if (req.url().includes("media-more-menu")) timeline.push("request More");
+      });
+      page.on("response", res => {
+        if (res.url().includes("media-more-menu")) timeline.push("response More " + res.status());
+      });
       page.on("console", msg => {
-        if (msg.text().startsWith("more-state")) console.log(test.info().repeatEachIndex, msg.text());
+        if (msg.text().startsWith("more-state")) timeline.push(msg.text());
       });
       page.on("pageerror", error => console.log("more-error", error.name));
       await page.addInitScript(() => {
@@ -982,18 +992,26 @@ for (const [screen, viewport] of Object.entries(screens)) {
             [el.getAttribute("data-media-post")?.slice(-1),
              el.querySelector("video")?.paused, el.querySelector('[data-media-more="phone"] button')?.ariaExpanded]);
           const rows = [...document.querySelectorAll("[data-media-more-row]")].map(el => el.getAttribute("data-media-more-row"));
-          const current = JSON.stringify({ posts, rows, dialogs: document.querySelectorAll('[role="dialog"]').length });
+          const top = document.querySelector('[aria-label="Videos"]')?.scrollTop;
+          const current = JSON.stringify({ top, posts, rows, dialogs: document.querySelectorAll('[role="dialog"]').length });
           if (event || current !== last) console.log("more-state", Math.round(performance.now()), event?.type ?? "change",
             target?.closest("[data-media-post]")?.getAttribute("data-media-post")?.slice(-1),
             target?.closest("[data-media-more]")?.getAttribute("data-media-more"), target?.tagName, current);
           last = current;
         };
-        for (const type of ["pointerdown", "pointerup", "click", "playing", "pause", "scrollend"])
+        for (const type of ["pointerdown", "pointerup", "click", "playing", "pause", "scrollend", "focusin"])
           document.addEventListener(type, state, true);
         new MutationObserver(() => state()).observe(document, { subtree: true, childList: true, attributeFilter: ["aria-expanded"] });
       });
       const remove = async (n: number) => {
         await post(page, n).getByRole("button", { name: "More options" }).filter({ visible: true }).click();
+        try {
+          await expect(page.locator('[data-media-more-row="revoke"]').filter({ visible: true })).toBeVisible();
+        } catch (error) {
+          console.log("miss", index, n, timeline.join("\n"));
+          throw error;
+        }
+        if (n === 1) console.log("first-click", index, timeline.filter(line => /scrollend|click 1 |playing 1 |pause 1 /.test(line)).map(line => line.split("{")[0]).join("; "));
         await page.locator('[data-media-more-row="revoke"]').filter({ visible: true }).click();
         await page.getByRole("dialog").getByRole("button", { name: "Confirm removal", exact: true }).click();
         await expect(page.getByRole("dialog")).toBeHidden();
