@@ -25,23 +25,24 @@ export async function song(t: TestContext, options?: Parameters<typeof reservati
   return { host, service, inputs, ...first, offline };
 }
 
-export async function sealSong(host: ReservationFixture["apps"][number]["f"], second = false) {
+export async function sealSong(host: ReservationFixture["apps"][number]["f"], second = false, recording?: Uint8Array<ArrayBuffer>) {
   const { community: { db, media }, session, profile, authorization, managed, configuration } = host;
-  const audio = new Uint8Array(managed.audio);
-  if (second) for (let i = 4; i < audio.length; i += 417) audio[i] = 11;
+  const stem = new Uint8Array(managed.audio);
+  if (second) for (let i = 4; i < stem.length; i += 417) stem[i] = 11;
+  const audio = recording ?? stem;
   const { submission_id: id } = await reserveOwnerSubmission(db, session, profile, authorization, {
     title: second ? "Second sample" : "Offline sample", language: "en", lyrics: managed.lyrics,
     original: true, acceptedPolicy: authorization.policy.version, rating: "general",
     terms: { revision: 1, allowsDerivatives: false },
     audioSha256: sha256(audio), audioBytes: audio.length,
   }, second ? "recognition-mailbox-second" : "recognition-mailbox");
-  const upload = () => new Request(configuration.app.origin + "/fixture", {
-    method: "PUT", body: audio, headers: { "content-type": "audio/mpeg" },
+  const upload = (body: Uint8Array<ArrayBuffer>) => new Request(configuration.app.origin + "/fixture", {
+    method: "PUT", body, headers: { "content-type": "audio/mpeg" },
   });
-  await uploadAudio(db, media, session.account_id, id, upload());
+  await uploadAudio(db, media, session.account_id, id, upload(audio));
   for (const slot of stemSlots) {
-    await reserveStem(db, session.account_id, id, slot, { sha256: sha256(audio), byteLength: audio.length });
-    await uploadStem(db, media, session.account_id, id, slot, upload());
+    await reserveStem(db, session.account_id, id, slot, { sha256: sha256(stem), byteLength: stem.length });
+    await uploadStem(db, media, session.account_id, id, slot, upload(stem));
   }
   const { jobId } = await sealSubmission(db, media, session, profile, id, Date.now(), authorization);
   const intent = acceptedIntent(JSON.parse((await catalogObligation(db, jobId)).intent_json));
