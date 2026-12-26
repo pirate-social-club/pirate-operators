@@ -49,7 +49,10 @@ type WorkerMailbox = Awaited<ReturnType<typeof workerMailbox>>;
 
 // The test harness selects an admitted synthetic origin locally. No remote
 // peer authentication is implied by access to these Miniflare requests.
-function workerChannel(worker: WorkerMailbox, streamed = new Set<string>()) {
+function workerChannel({ service, host }: Fixture, worker: WorkerMailbox, streamed = new Set<string>()) {
+  // Fetch, queue and reconciliation all resolve this installed community.
+  // Route its canonical calls through the signed client even after restart.
+  service.communityOverrides.set(host.configuration.communityId, worker.client);
   async function next() {
     const claim = await worker.poll();
     if (!claim) return;
@@ -144,7 +147,7 @@ async function twoSongs(t: TestContext, acrossRequests: boolean) {
   const central = (table: string) => rows(service.db, "shared_recognition_" + table);
   const worker = acrossRequests ? await workerMailbox(t, service, a) : undefined;
   const streamed = new Set<string>();
-  const start = () => collectSite(worker ? workerChannel(worker, streamed) : memoryChannel(a));
+  const start = () => collectSite(worker ? workerChannel(a, worker, streamed) : memoryChannel(a));
   let site = start();
   const first = step(a.jobId);
   let second: ReturnType<typeof step> | undefined;
@@ -286,7 +289,7 @@ test("Recognition refuses an invalid Worker reply before reservation or billing"
   const f = await song(t);
   const { service, host, jobId } = f;
   const worker = await workerMailbox(t, service, f);
-  const site = collectSite(workerChannel(worker));
+  const site = collectSite(workerChannel(f, worker));
   const db = host.community.db;
   try {
     const reserve = Effect.runPromise(publicationStep(db, jobId, firstSongDriver(host.ports)));
