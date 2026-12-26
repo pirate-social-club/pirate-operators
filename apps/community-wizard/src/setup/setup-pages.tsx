@@ -68,7 +68,7 @@ export interface AddressesPageProps {
   /** The Handshake name chosen in host setup, if there is one. */
   handshakeName?: string;
   /** Public-zone check status for the Handshake name. Omit until checked. */
-  handshakeStatus?: "matched" | "wrong";
+  handshakeStatus?: "matched" | "unconfirmed" | "not-found" | "wrong";
   /** Open the Handshake records page. Omit for read-only display. */
   onOpenHandshake?: () => void;
   onAdd?: () => void;
@@ -79,6 +79,8 @@ export interface AddressesPageProps {
 }
 
 export function AddressesPage(props: AddressesPageProps) {
+  const ar = () => isArabic();
+  const arLang = () => (ar() ? "ar" : undefined);
   return (
     <SetupShell step="addresses">
       <SetupHeading onBack={props.onBack} title="Domains" />
@@ -105,27 +107,30 @@ export function AddressesPage(props: AddressesPageProps) {
             <Show
               when={Boolean(props.onOpenHandshake)}
               fallback={
-                <p class="min-w-0 flex-1 text-base font-semibold leading-6 [overflow-wrap:anywhere]">{name()}</p>
+                <p class="min-w-0 flex-1 text-base font-semibold leading-6 [overflow-wrap:anywhere]">
+                  <bdi dir="ltr">{name()}</bdi>
+                </p>
               }
             >
               <>
                 <button
                   aria-label={
-                    isArabic()
+                    ar()
                       ? `افتح سجلات Handshake للاسم ${name()}`
                       : `Open Handshake records for ${name()}`
                   }
                   class="min-w-0 flex-1 cursor-pointer text-start text-base font-semibold leading-6 underline-offset-4 hover:underline [overflow-wrap:anywhere]"
+                  lang={arLang()}
                   onClick={() => props.onOpenHandshake?.()}
                   type="button"
                 >
-                  {name()}
+                  <bdi dir="ltr">{name()}</bdi>
                 </button>
                 <Show
                   when={props.handshakeStatus === "matched"}
                   fallback={
                     <Show
-                      when={props.handshakeStatus === "wrong"}
+                      when={props.handshakeStatus}
                       fallback={
                         <IconCaretRight
                           aria-hidden="true"
@@ -133,16 +138,39 @@ export function AddressesPage(props: AddressesPageProps) {
                         />
                       }
                     >
-                      <span class="shrink-0 text-sm font-medium text-destructive-text">
-                        {isArabic() ? "غير مطابق" : "Doesn’t match"}
-                      </span>
+                      {(status) => (
+                        <span
+                          class={cn(
+                            "shrink-0 text-sm font-medium",
+                            status() === "wrong"
+                              ? "text-destructive-text"
+                              : status() === "not-found"
+                                ? "text-warning"
+                                : "text-muted-foreground",
+                          )}
+                          lang={arLang()}
+                        >
+                          {status() === "wrong"
+                            ? ar()
+                              ? "غير مطابق"
+                              : "Doesn’t match"
+                            : status() === "not-found"
+                              ? ar()
+                                ? "غير موجود بعد"
+                                : "Not found yet"
+                              : ar()
+                                ? "لم يُؤكَّد بعد"
+                                : "Not confirmed yet"}
+                        </span>
+                      )}
                     </Show>
                   }
                 >
                   <IconCheckCircle
                     aria-hidden="false"
-                    aria-label={isArabic() ? "مطابق" : "Matches"}
+                    aria-label={ar() ? "مطابق" : "Matches"}
                     class="size-6 shrink-0 text-success"
+                    lang={arLang()}
                     role="img"
                   />
                 </Show>

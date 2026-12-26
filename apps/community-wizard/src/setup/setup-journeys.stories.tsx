@@ -89,7 +89,7 @@ export const RetryDomainCheck: Story = {
 };
 
 function HandshakeJourney() {
-  const [step, setStep] = createSignal<"initial" | "wrong" | "matched" | "done">("initial");
+  const [step, setStep] = createSignal<"initial" | "not-found" | "wrong" | "unconfirmed" | "matched" | "done">("initial");
   const base: readonly HandshakeConnectRecord[] = [
     { type: "TXT", value: "verify=8c4a…6ef2" },
     { type: "GLUE4", value: "ns1.boys. 192.0.2.1" },
@@ -97,6 +97,9 @@ function HandshakeJourney() {
     { type: "DS", value: "41712 13 2 5d21ba37…b41fdcc8" },
   ];
   const rows = (): readonly HandshakeConnectRecord[] => {
+    if (step() === "not-found") {
+      return base.map((record) => ({ ...record, status: "not-found" }));
+    }
     if (step() === "wrong") {
       return [
         { ...base[0]!, status: "matched" },
@@ -106,8 +109,18 @@ function HandshakeJourney() {
         { type: "NS", value: "ns1.oldhost.net.", status: "remove" },
       ];
     }
+    if (step() === "unconfirmed") {
+      return base.map((record) => ({ ...record, status: "unconfirmed" }));
+    }
     if (step() === "matched") return base.map((record) => ({ ...record, status: "matched" }));
     return base;
+  };
+  const nextStep = () => {
+    const current = step();
+    if (current === "initial") setStep("not-found");
+    else if (current === "not-found") setStep("wrong");
+    else if (current === "wrong") setStep("unconfirmed");
+    else if (current === "unconfirmed") setStep("matched");
   };
   return (
     <Show
@@ -117,9 +130,10 @@ function HandshakeJourney() {
           kind="tld"
           name="boys"
           onBack={() => setStep("done")}
-          onCheck={() => setStep(step() === "initial" ? "wrong" : "matched")}
+          onCheck={nextStep}
           onContinue={() => setStep("done")}
           records={rows()}
+          unconfirmed={step() === "unconfirmed"}
         />
       }
     >
@@ -135,6 +149,9 @@ export const ConnectHandshake: Story = {
     await expect(canvas.getByRole("heading", { name: "Connect your Handshake TLD" })).toBeVisible();
     await expect(canvas.queryByRole("img", { name: "Matches" })).toBeNull();
     await userEvent.click(canvas.getByRole("button", { name: "Check" }));
+    await expect(await canvas.findByRole("status")).toHaveTextContent("Not found yet.");
+    await expect(canvas.queryByRole("alert")).toBeNull();
+    await userEvent.click(canvas.getByRole("button", { name: "Check" }));
     await expect(await canvas.findByRole("alert")).toHaveTextContent(
       "The marked records are wrong. Save the whole list again.",
     );
@@ -143,9 +160,14 @@ export const ConnectHandshake: Story = {
     await expect(canvas.queryByText("Found")).toBeNull();
     await expect(canvas.queryByRole("button", { name: /ns1\.oldhost\.net\./ })).toBeNull();
     await userEvent.click(canvas.getByRole("button", { name: "Check" }));
-    await expect(await canvas.findByText("Handshake takes a few hours to confirm it.")).toBeVisible();
+    await expect(await canvas.findByRole("status")).toHaveTextContent("Not confirmed yet.");
+    await expect(canvas.queryByRole("img", { name: "Matches" })).toBeNull();
+    await userEvent.click(canvas.getByRole("button", { name: "Check" }));
+    await expect(await canvas.findByRole("status")).toHaveTextContent("Handshake takes a few hours to confirm it.");
     await expect(canvas.getAllByRole("img", { name: "Matches" })).toHaveLength(4);
-    await userEvent.click(canvas.getByRole("button", { name: "Continue" }));
+    const continueBtn = canvas.getByRole("button", { name: "Continue" });
+    await expect(continueBtn).toHaveFocus();
+    await userEvent.click(continueBtn);
     await expect(await canvas.findByRole("heading", { name: "Domains" })).toBeVisible();
   },
 };

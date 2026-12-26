@@ -1014,14 +1014,14 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const handshakeConnectRecords = (): readonly HandshakeConnectRecord[] => {
     const h = handshake();
     if (!h) return [];
-    if (h.check && (h.check.state === "matched" || h.check.state === "wrong")) {
+    if (h.check && h.check.state !== "unavailable") {
       return h.check.records;
     }
     return h.records;
   };
-  const handshakeStatus = (): "matched" | "wrong" | undefined => {
+  const handshakeStatus = (): "matched" | "unconfirmed" | "not-found" | "wrong" | undefined => {
     const state = handshake()?.check?.state;
-    return state === "matched" || state === "wrong" ? state : undefined;
+    return state && state !== "unavailable" ? state : undefined;
   };
   async function checkHandshake() {
     setHandshakeCheckFailed(false);
@@ -2601,6 +2601,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                     onCheck={name().checkAvailable ? () => void checkHandshake() : undefined}
                     onContinue={() => go("addresses")}
                     records={handshakeConnectRecords()}
+                    unconfirmed={handshake()?.check?.state === "unconfirmed"}
                   />
                 )}
               </Match>

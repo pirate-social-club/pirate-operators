@@ -11,7 +11,12 @@ export type HandshakeConnectRecordKind =
   | "AAAA"
   | "CNAME";
 
-export type HandshakeConnectRecordStatus = "matched" | "mismatch" | "remove";
+export type HandshakeConnectRecordStatus =
+  | "matched"
+  | "unconfirmed"
+  | "not-found"
+  | "mismatch"
+  | "remove";
 
 export interface HandshakeConnectRecord {
   type: HandshakeConnectRecordKind;
@@ -22,10 +27,19 @@ export interface HandshakeConnectRecord {
   status?: HandshakeConnectRecordStatus;
 }
 
+const fqdnWithDot = (name: string) => {
+  const trimmed = name.trim().replace(/\.+$/, "");
+  return trimmed ? `${trimmed}.` : "";
+};
+
 export function formatHandshakeCopyAll(records: readonly HandshakeConnectRecord[]): string {
   return records
     .filter((record) => record.status !== "remove")
-    .map((record) => (record.at ? `${record.at} ${record.type} ${record.value}` : `${record.type} ${record.value}`))
+    .map((record) =>
+      record.at
+        ? `${fqdnWithDot(record.at)} ${record.type} ${record.value}`
+        : `${record.type} ${record.value}`,
+    )
     .join("\n");
 }
 

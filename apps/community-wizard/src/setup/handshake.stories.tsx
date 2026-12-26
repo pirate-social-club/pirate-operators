@@ -137,6 +137,56 @@ export const ConnectServerRecords: Story = {
   ),
 };
 
+export const ConnectNotFound: Story = {
+  name: "handshake-not-found",
+  render: () => (
+    <ConnectHandshakePage
+      kind="hostname"
+      name={name}
+      onBack={act}
+      onCheck={act}
+      records={[
+        { type: "A", at: name, value: "203.0.113.10", status: "not-found" },
+        { type: "TLSA", at: `_443._tcp.${name}`, value: `3 1 1 ${"5e".repeat(32)}`, status: "not-found" },
+      ]}
+    />
+  ),
+};
+
+export const ConnectUnconfirmed: Story = {
+  name: "handshake-unconfirmed",
+  render: () => (
+    <ConnectHandshakePage
+      kind="hostname"
+      name={name}
+      onBack={act}
+      onCheck={act}
+      records={[
+        { type: "A", at: name, value: "203.0.113.10", status: "unconfirmed" },
+        { type: "TLSA", at: `_443._tcp.${name}`, value: `3 1 1 ${"5e".repeat(32)}`, status: "unconfirmed" },
+      ]}
+      unconfirmed
+    />
+  ),
+};
+
+export const ConnectServerMatched: Story = {
+  name: "handshake-server-matched",
+  render: () => (
+    <ConnectHandshakePage
+      kind="hostname"
+      name={name}
+      onBack={act}
+      onCheck={act}
+      onContinue={act}
+      records={[
+        { type: "A", at: name, value: "203.0.113.10", status: "matched" },
+        { type: "TLSA", at: `_443._tcp.${name}`, value: `3 1 1 ${"5e".repeat(32)}`, status: "matched" },
+      ]}
+    />
+  ),
+};
+
 export const ConnectCheckFailed: Story = {
   name: "handshake-check-failed",
   render: () => (
