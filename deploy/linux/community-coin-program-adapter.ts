@@ -424,16 +424,18 @@ export async function probeReturnedCoinLaunch(
     abi: rewardsAbi,
     functionName: "signer",
   })) as Address;
+  const signerLower = signer.toLowerCase() as Address;
   return {
     found: {
       address: launched.coin.toLowerCase() as Address,
       rewards: launched.rewards.toLowerCase() as Address,
       starter: launched.starter.toLowerCase() as Address,
+      signer: signerLower,
       name: launched.name,
       symbol: launched.symbol,
       launchedAt: launched.at,
     },
-    onChainSigner: signer.toLowerCase() as Address,
+    onChainSigner: signerLower,
   };
 }
 

@@ -24,6 +24,7 @@ import {
   CoinDeliveryAbortError,
   degradedCoinOwnerPort,
   type CoinDeliveryHoldReason,
+  type CoinOrderWaitOptions,
   type CoinProgramPort,
   type CoinReturnedLaunchFound,
   type CoinToken,
@@ -52,6 +53,7 @@ export {
   degradedCoinOwnerPort,
   resolveLearningTime,
   type CoinDeliveryHoldReason,
+  type CoinOrderWaitOptions,
   type CoinProgramPort,
   type CoinReturnedLaunchFound,
   type CoinToken,
@@ -62,6 +64,17 @@ export {
 };
 
 export const COIN_SHUTDOWN_DEADLINE_MS = 5_000;
+/** Default maximum wait in the serial queue for mutating owner orders (matching
+ * the Wizard's 3-second upkeep deadline) so a timed-out resume/pause/mutation
+ * is never carried out after its caller gave up. */
+export const COIN_OWNER_ORDER_MAX_WAIT_MS = 3_000;
+
+export type CoinQueueAssertFresh = () => void;
+
+export interface CoinEnqueueOptions extends CoinOrderWaitOptions {
+  /** Enforces `ownerOrderMaxWaitMs` (default 3 s) even when caller passes no explicit deadline. */
+  defaultExpiry?: boolean;
+}
 
 export interface CoinProgramOpenHooks {
   /** Checked before every signature and transaction submission. */
@@ -79,6 +92,10 @@ export interface CommunityCoinServiceInputs {
   configurationRoot?: string;
   maintenanceRoot?: string;
   clock?: () => number;
+  /** Wall-clock ms source used for queue expiry checks (defaults to Date.now). */
+  nowMs?: () => number;
+  /** Maximum queue wait budget for mutating owner orders (defaults to 3 000 ms). */
+  ownerOrderMaxWaitMs?: number;
   /** True when the installation returned from a backup copy. */
   isReturned?: () => Promise<boolean> | boolean;
   /** On a returned site with no local live coin, checks the chain for an
@@ -131,6 +148,9 @@ export interface CommunityCoinServiceInputs {
 export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
   assertCoinNetworkAllowed(input.network, { chainId: input.chainId });
   const clock = input.clock ?? (() => Math.floor(Date.now() / 1000));
+  const nowMs = input.nowMs ?? (() => Date.now());
+  const defaultOwnerWaitMs =
+    input.ownerOrderMaxWaitMs ?? COIN_OWNER_ORDER_MAX_WAIT_MS;
   const communityId = input.communityId.toLowerCase() as Hex;
 
   let openedStorage: CoinStorageHandle | null = null;
@@ -171,12 +191,43 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
 
   // Internal waiting queue: serializes coin actions and funds polls in order
   // without holding setup's global busy lock or refusing overlapping polls.
+  // Mutating orders check expiry inside the queue AND right before writing so
+  // an order that waited longer than its caller is never carried out.
   let queue: Promise<unknown> = Promise.resolve();
-  const enqueue = <T>(fn: () => Promise<T>): Promise<T> => {
-    const next = queue.catch(() => {}).then(async () => {
+  const enqueue = <T>(
+    fn: (assertFresh: CoinQueueAssertFresh) => Promise<T>,
+    options?: CoinEnqueueOptions,
+  ): Promise<T> => {
+    const enqueuedAt = nowMs();
+    let deadlineMs: number | undefined = options?.deadlineMs;
+    const waitMs =
+      options?.maxWaitMs ??
+      (options?.defaultExpiry ? defaultOwnerWaitMs : undefined);
+    if (waitMs !== undefined) {
+      const computed = enqueuedAt + Math.max(0, waitMs);
+      deadlineMs =
+        deadlineMs === undefined ? computed : Math.min(deadlineMs, computed);
+    }
+    const assertFresh: CoinQueueAssertFresh = () => {
       if (closed) throw new CommunityError("coin_unavailable", 503);
+      if (options?.signal?.aborted) {
+        throw new CommunityError("coin_order_expired", 503);
+      }
+      if (deadlineMs !== undefined && nowMs() >= deadlineMs) {
+        throw new CommunityError("coin_order_expired", 503);
+      }
+    };
+    if (
+      options?.signal?.aborted ||
+      (deadlineMs !== undefined && nowMs() >= deadlineMs)
+    ) {
+      return Promise.reject(new CommunityError("coin_order_expired", 503));
+    }
+    const next = queue.catch(() => {}).then(async () => {
+      assertFresh();
       if (input.assertHeld) await input.assertHeld();
-      return fn();
+      assertFresh();
+      return fn(assertFresh);
     });
     queue = next;
     return next;

@@ -64,6 +64,8 @@ export interface CommunityPackageCoin {
   socketRetryInitialMs?: number;
   socketRetryMaxMs?: number;
   returned?: boolean;
+  nowMs?: () => number;
+  ownerOrderMaxWaitMs?: number;
 }
 
 export interface OpenedCommunityCoin {
@@ -299,6 +301,10 @@ export async function openInstalledCommunityCoin(
     checkReturnedLaunch: (owner, shutdownSignal) =>
       probeReturnedCoinLaunch(getChain(), owner, communityId, shutdownSignal),
     ...(coin.clock ? { clock: coin.clock } : {}),
+    ...(coin.nowMs ? { nowMs: coin.nowMs } : {}),
+    ...(coin.ownerOrderMaxWaitMs !== undefined
+      ? { ownerOrderMaxWaitMs: coin.ownerOrderMaxWaitMs }
+      : {}),
     resolveOwner:
       coin.resolveOwner ?? (() => readOptionalControllerFromWizard(stateRoot)),
     assertHeld: () => binding.lease.assertHeld(),

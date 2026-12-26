@@ -5720,6 +5720,7 @@ test("after a return without live coin state, the service checks the chain befor
       address: COIN_ADDR.toLowerCase(),
       rewards: REWARDS_ADDR.toLowerCase(),
       starter: STARTER_ADDR.toLowerCase(),
+      signer: ("0x" + "99".repeat(20)).toLowerCase(),
       name: "Harbor Lights",
       symbol: "HARBOR",
       launchedAt: EPOCH,
@@ -5934,6 +5935,123 @@ test("after a return without live coin state, the service checks the chain befor
     assert.equal(compOk.status, 200);
     assert.equal(((await compOk.json()) as { coins: number }).coins, 1000);
   }
+
+  // Sub-case E (DECISION-2 point 4): returned pre-launch copy WITH bare key
+  // (created via partial skip, zero draft, zero attempts) whose signer matches
+  // on-chain Rewards.signer. While chain is unreadable, completions get 503
+  // (never final 409). Once chain answers, owner.keep/prepareLaunch take over
+  // the live coin and refuse 409 coin_already_live without making a second coin,
+  // and completions succeed with 200.
+  {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "coin-ret-bare-")));
+    await chmod(root, 0o700);
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const wizard = join(root, "wizard");
+    const plans = join(root, "plans");
+    const maintenance = join(root, "maintenance");
+    const secrets = join(root, "secrets");
+    for (const d of [wizard, plans, maintenance, secrets]) {
+      await mkdir(d, { mode: 0o700 });
+    }
+    const readbackKey = join(secrets, "readback.key");
+    await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+    const binding = createSignedCoinTestBinding({
+      root,
+      plansDir: plans,
+      maintenanceDir: maintenance,
+      readbackKeyFile: readbackKey,
+      installationId: "inst-ret-e",
+    });
+    const seedChain = new PretendChain();
+    const seeder = await openInstalledCommunityCoin(wizard, binding, {
+      communityId: COMMUNITY_ID,
+      resolveOwner: () => OWNER,
+      clock: () => dayAt(2),
+      createChain: () => seedChain as unknown as Chain,
+    });
+    await seeder.owner.skip({ input: { name: "Bare Key Only" } });
+    const bareSigner = (await seeder.owner.read()).signerAddress!;
+    assert.ok(bareSigner);
+    await seeder.close();
+
+    await writeFile(
+      join(plans, "web2-return.json"),
+      JSON.stringify({ schema: "pirate.web2-community-return/1" }),
+      { mode: 0o600 },
+    );
+
+    const chain = new PretendChain();
+    chain.clock = dayAt(2);
+    chain.rpcFails = true;
+    chain.onChainSigner = bareSigner;
+    chain.held_.set(REWARDS_ADDR.toLowerCase(), 50_000_000);
+    chain.launchedResult = {
+      starter: STARTER_ADDR,
+      attempt: ("0x" + "66".repeat(32)) as Hex,
+      coin: COIN_ADDR,
+      rewards: REWARDS_ADDR,
+      name: wish.name,
+      symbol: wish.symbol,
+      at: EPOCH,
+    };
+
+    const bareHost = await openInstalledCommunityCoin(wizard, binding, {
+      communityId: COMMUNITY_ID,
+      resolveOwner: () => OWNER,
+      clock: () => dayAt(2),
+      createChain: () => chain as unknown as Chain,
+    });
+    t.after(() => bareHost.close());
+
+    // Until settled, completions get 503 (never final 409).
+    const compWhileOffline = await fetchCommunityCoinSocket(
+      bareHost.socketPath!,
+      new Request("https://coin.internal/v1/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          communityId: COMMUNITY_ID,
+          member: MEMBER_1,
+          activity: "study",
+          source: "bare-offline-1",
+          at: dayAt(0),
+        }),
+      }),
+    );
+    assert.equal(compWhileOffline.status, 503);
+
+    // Once chain answers, calling keep or prepareLaunch adopts the existing coin
+    // and refuses coin_already_live (never creating a second launch).
+    chain.rpcFails = false;
+    await assert.rejects(
+      () => bareHost.owner.keep({ draft: wish }),
+      /coin_already_live/,
+    );
+    await assert.rejects(
+      () => bareHost.owner.prepareLaunch({ wish }),
+      /coin_already_live/,
+    );
+    assert.equal(chain.tried.length, 0);
+    assert.equal((await bareHost.owner.read()).status, "live");
+
+    const compAfterAdopt = await fetchCommunityCoinSocket(
+      bareHost.socketPath!,
+      new Request("https://coin.internal/v1/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          communityId: COMMUNITY_ID,
+          member: MEMBER_1,
+          activity: "study",
+          source: "bare-adopted-d0",
+          at: dayAt(0),
+        }),
+      }),
+    );
+    assert.equal(compAfterAdopt.status, 200);
+    assert.equal(((await compAfterAdopt.json()) as { coins: number }).coins, 1000);
+  }
 });
 
 test("service return from an older copy recovers once after final taken-over sends so the next day counts in full, while a non-returned site refuses paid_more_than_earned", async (t) => {
@@ -6121,4 +6239,255 @@ test("service return from an older copy recovers once after final taken-over sen
   assert.deepEqual(await normDeliver.json(), {
     error: "paid_more_than_earned",
   });
+});
+
+test("queued mutating orders (resume, pause, deliverNow, setRules, keep, skip) that wait longer than their caller are never carried out", async (t) => {
+  // Part A: live coin with deliveries PAUSED; slow queued refresh stalls the
+  // queue past 3s -> queued resume, deliverNow, setRules, aborted resume, and
+  // short-deadline resume are ALL refused and leave state untouched.
+  {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "coin-q-exp-")));
+    await chmod(root, 0o700);
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const wizard = join(root, "wizard");
+    const plans = join(root, "plans");
+    const maintenance = join(root, "maintenance");
+    const secrets = join(root, "secrets");
+    for (const d of [wizard, plans, maintenance, secrets]) {
+      await mkdir(d, { mode: 0o700 });
+    }
+    const readbackKey = join(secrets, "readback.key");
+    await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+    let virtualNowMs = 1_800_000_000_000;
+    let leaseDelayHook: (() => Promise<void>) | null = null;
+    const baseBinding = createSignedCoinTestBinding({
+      root,
+      plansDir: plans,
+      maintenanceDir: maintenance,
+      readbackKeyFile: readbackKey,
+      installationId: "inst-q-exp",
+    });
+    const binding = {
+      ...baseBinding,
+      lease: {
+        installationId: "inst-q-exp",
+        assertHeld: async () => {
+          if (leaseDelayHook) await leaseDelayHook();
+        },
+      } as never,
+    };
+
+    const chain = new PretendChain();
+    chain.clock = dayAt(2);
+    const opened = await openInstalledCommunityCoin(wizard, binding, {
+      communityId: COMMUNITY_ID,
+      resolveOwner: () => OWNER,
+      clock: () => dayAt(2),
+      nowMs: () => virtualNowMs,
+      createChain: () => chain as unknown as Chain,
+    });
+    t.after(() => opened.close());
+
+    const wish = {
+      name: "Harbor Lights",
+      symbol: "HARBOR",
+      picture: "",
+      dollars: 50,
+      perDay: 1000,
+      streak: true,
+    };
+    const kept = await opened.owner.keep({ draft: wish });
+    const prepared = await opened.owner.prepareLaunch({ wish });
+    chain.onChainSigner = kept.signerAddress;
+    chain.held_.set(REWARDS_ADDR.toLowerCase(), 50_000_000);
+    chain.launchedResult = {
+      starter: prepared.starter,
+      attempt: prepared.attempt,
+      coin: COIN_ADDR,
+      rewards: REWARDS_ADDR,
+      name: wish.name,
+      symbol: wish.symbol,
+      at: EPOCH,
+    };
+    assert.equal((await opened.owner.confirmLaunch()).live, true);
+
+    assert.equal(
+      (
+        await fetchCommunityCoinSocket(
+          opened.socketPath!,
+          new Request("https://coin.internal/v1/completions", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              communityId: COMMUNITY_ID,
+              member: MEMBER_1,
+              activity: "study",
+              source: "q-exp-d0",
+              at: dayAt(0),
+            }),
+          }),
+        )
+      ).status,
+      200,
+    );
+    assert.equal(
+      (
+        await fetchCommunityCoinSocket(
+          opened.socketPath!,
+          new Request("https://coin.internal/v1/member/palm", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              communityId: COMMUNITY_ID,
+              member: MEMBER_1,
+              wallet: MEMBER_WALLET,
+              subjectHash: SUBJECT_A,
+            }),
+          }),
+        )
+      ).status,
+      200,
+    );
+
+    // Pause deliveries cleanly first.
+    assert.deepEqual(await opened.owner.setDeliveryPaused({ paused: true }), {
+      deliveryPaused: true,
+    });
+
+    // Park a slow refresh in the queue by holding chain.read.getBalance.
+    const origGetBalance = chain.read.getBalance;
+    let enteredSlow: (() => void) | undefined;
+    let releaseSlow: (() => void) | undefined;
+    const sawSlow = new Promise<void>((resolve) => {
+      enteredSlow = resolve;
+    });
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    chain.read.getBalance = async (arg) => {
+      enteredSlow?.();
+      await slowGate;
+      return origGetBalance(arg);
+    };
+
+    const slowRefresh = opened.owner.refresh();
+    await sawSlow;
+
+    // Queue Resume (default 3s wait), deliverNow (default 3s wait), setRules
+    // (default 3s wait), and an AbortSignal-controlled Resume while stalled.
+    const ac = new AbortController();
+    const timedOutResume = opened.owner.setDeliveryPaused({ paused: false });
+    const timedOutDeliverNow = opened.owner.deliverNow();
+    const timedOutSetRules = opened.owner.setRules({
+      perDay: 2500,
+      streak: false,
+    });
+    const abortedResume = opened.owner.setDeliveryPaused({
+      paused: false,
+      signal: ac.signal,
+    });
+
+    // Advance virtual clock beyond the 3s default wait and abort the signaled order.
+    virtualNowMs += 3_001;
+    ac.abort();
+
+    // Attach rejection assertions before releasing the queue head so Node
+    // never observes an unhandled rejection on intermediate microtasks.
+    const expiryChecks = [
+      assert.rejects(timedOutResume, /coin_order_expired/),
+      assert.rejects(timedOutDeliverNow, /coin_order_expired/),
+      assert.rejects(timedOutSetRules, /coin_order_expired/),
+      assert.rejects(abortedResume, /coin_order_expired/),
+    ];
+
+    // Release the slow head-of-queue operation.
+    chain.read.getBalance = origGetBalance;
+    releaseSlow!();
+    await slowRefresh;
+    await Promise.all(expiryChecks);
+
+    // Resume MUST NOT have been applied; rules and deliveries MUST remain untouched!
+    const afterStall = await opened.owner.read();
+    assert.equal(afterStall.deliveryPaused, true);
+    assert.equal(afterStall.coin?.perDay, 1000);
+    assert.equal(afterStall.coin?.streakEnabled, true);
+    assert.equal(chain.deliverCount, 0);
+
+    // Also verify the check stands right before writing when time expires
+    // DURING the async lease check (after queue entry already succeeded).
+    leaseDelayHook = async () => {
+      virtualNowMs += 3_001;
+    };
+    await assert.rejects(
+      () => opened.owner.setDeliveryPaused({ paused: false }),
+      /coin_order_expired/,
+    );
+    leaseDelayHook = null;
+    assert.equal((await opened.owner.read()).deliveryPaused, true);
+
+    // A fresh Resume within the deadline succeeds normally.
+    assert.deepEqual(await opened.owner.setDeliveryPaused({ paused: false }), {
+      deliveryPaused: false,
+    });
+    assert.equal((await opened.owner.read()).deliveryPaused, false);
+  }
+
+  // Part B: expired keep and skip on a fresh site create ZERO files on disk.
+  {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "coin-q-fresh-")));
+    await chmod(root, 0o700);
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const wizard = join(root, "wizard");
+    const plans = join(root, "plans");
+    const maintenance = join(root, "maintenance");
+    const secrets = join(root, "secrets");
+    for (const d of [wizard, plans, maintenance, secrets]) {
+      await mkdir(d, { mode: 0o700 });
+    }
+    const readbackKey = join(secrets, "readback.key");
+    await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+    let virtualNowMs = 1_800_000_000_000;
+    const binding = createSignedCoinTestBinding({
+      root,
+      plansDir: plans,
+      maintenanceDir: maintenance,
+      readbackKeyFile: readbackKey,
+      installationId: "inst-q-fresh",
+    });
+    const opened = await openInstalledCommunityCoin(wizard, binding, {
+      communityId: COMMUNITY_ID,
+      resolveOwner: () => OWNER,
+      clock: () => dayAt(2),
+      nowMs: () => virtualNowMs,
+      createChain: () => new PretendChain() as unknown as Chain,
+    });
+    t.after(() => opened.close());
+
+    await assert.rejects(
+      () =>
+        opened.owner.keep({
+          draft: {
+            name: "Harbor",
+            symbol: "HARBOR",
+            picture: "",
+            dollars: 50,
+            perDay: 1000,
+            streak: true,
+          },
+          deadlineMs: virtualNowMs - 1,
+        }),
+      /coin_order_expired/,
+    );
+    await assert.rejects(
+      () =>
+        opened.owner.skip({
+          input: { name: "Draft" },
+          deadlineMs: virtualNowMs - 1,
+        }),
+      /coin_order_expired/,
+    );
+    await assert.rejects(() => lstat(coinRootPath(wizard)), { code: "ENOENT" });
+  }
 });

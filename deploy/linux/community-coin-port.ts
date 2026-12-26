@@ -27,9 +27,19 @@ export interface CoinReturnedLaunchFound {
   address: Address;
   rewards: Address;
   starter: Address;
+  signer: Address;
   name: string;
   symbol: string;
   launchedAt: number;
+}
+
+export interface CoinOrderWaitOptions {
+  /** Aborted if the caller stopped waiting; never applied once aborted. */
+  signal?: AbortSignal;
+  /** Wall-clock epoch deadline in ms (`Date.now()`); never applied once reached. */
+  deadlineMs?: number;
+  /** Maximum queue wait budget in ms before writing (defaults to 3 000 ms). */
+  maxWaitMs?: number;
 }
 
 export type CoinToken = "coin" | "usdm" | "eth";
@@ -226,7 +236,7 @@ export interface CommunityCoinOwnerPort {
     perDay: number;
     streak: boolean;
   }): Promise<{ coins: number; days: number }>;
-  keep(input: { draft: Setup }): Promise<{
+  keep(input: { draft: Setup } & CoinOrderWaitOptions): Promise<{
     draft: Setup;
     owner: Address;
     signerAddress: Address;
@@ -234,22 +244,28 @@ export interface CommunityCoinOwnerPort {
     chainId: number;
     funds: CoinFundsResult | null;
   }>;
-  skip(input?: { input?: CoinSkippedInput }): Promise<{
+  skip(
+    input?: { input?: CoinSkippedInput } & CoinOrderWaitOptions,
+  ): Promise<{
     status: Web2CoinView["status"];
     stepSkipped: boolean;
   }>;
-  funds(input: {
-    dollars: number;
-    what: "launch" | "add";
-  }): Promise<
+  funds(
+    input: {
+      dollars: number;
+      what: "launch" | "add";
+    } & CoinOrderWaitOptions,
+  ): Promise<
     CoinFundsResult & {
       address: Address;
       network: CoinNetworkName;
       chainId: number;
     }
   >;
-  forget(input: { what: "launch" | "add" }): Promise<{ ok: true }>;
-  prepareLaunch(input: { wish: Setup }): Promise<{
+  forget(
+    input: { what: "launch" | "add" } & CoinOrderWaitOptions,
+  ): Promise<{ ok: true }>;
+  prepareLaunch(input: { wish: Setup } & CoinOrderWaitOptions): Promise<{
     network: CoinNetworkName;
     chainId: number;
     starter: Address;
@@ -260,12 +276,16 @@ export interface CommunityCoinOwnerPort {
     fee: number;
     calls: Call[];
   }>;
-  confirmLaunch(): Promise<{ live: boolean; coin: LiveCoinSummary | null }>;
-  setRules(input: {
-    perDay: number;
-    streak: boolean;
-  }): Promise<{ effectiveFromDay: number; perDay: number; streak: boolean }>;
-  prepareAddMore(input: { dollars: number }): Promise<{
+  confirmLaunch(
+    input?: CoinOrderWaitOptions,
+  ): Promise<{ live: boolean; coin: LiveCoinSummary | null }>;
+  setRules(
+    input: {
+      perDay: number;
+      streak: boolean;
+    } & CoinOrderWaitOptions,
+  ): Promise<{ effectiveFromDay: number; perDay: number; streak: boolean }>;
+  prepareAddMore(input: { dollars: number } & CoinOrderWaitOptions): Promise<{
     came: boolean;
     network: CoinNetworkName;
     chainId: number;
@@ -273,16 +293,18 @@ export interface CommunityCoinOwnerPort {
     calls: Call[];
     note: string | null;
   }>;
-  acknowledgeAdded(input: { note: string }): Promise<{ ok: true }>;
-  setDeliveryPaused(input: {
-    paused: boolean;
-  }): Promise<{ deliveryPaused: boolean }>;
-  deliverNow(): Promise<{
+  acknowledgeAdded(
+    input: { note: string } & CoinOrderWaitOptions,
+  ): Promise<{ ok: true }>;
+  setDeliveryPaused(
+    input: { paused: boolean } & CoinOrderWaitOptions,
+  ): Promise<{ deliveryPaused: boolean }>;
+  deliverNow(input?: CoinOrderWaitOptions): Promise<{
     started: boolean;
     running: boolean;
     lastDelivery: CoinDeliverySummary | null;
   }>;
-  reconcile(): Promise<{
+  reconcile(input?: CoinOrderWaitOptions): Promise<{
     signerAddress: Address | null;
     onChainSigner: Address | null;
     signerMatchesOnChain: boolean | null;
@@ -329,6 +351,7 @@ const STATUS_409 = new Set([
 
 const STATUS_503 = new Set([
   "coin_unavailable",
+  "coin_order_expired",
   "coin_stopping",
   "coin_mainnet_refused",
   "coin_key_missing",

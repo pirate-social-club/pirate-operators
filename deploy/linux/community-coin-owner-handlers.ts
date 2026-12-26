@@ -9,11 +9,16 @@ import {
   isCoinNetworkUnavailable,
   liveCoinSummaryOf,
   type CoinFundsResult,
+  type CoinOrderWaitOptions,
   type CoinOwnerChainView,
   type CoinReturnedLaunchFound,
   type CommunityCoinOwnerPort,
   type Web2CoinView,
 } from "./community-coin-port.ts";
+import type {
+  CoinEnqueueOptions,
+  CoinQueueAssertFresh,
+} from "./community-coin-service.ts";
 import { COIN_MAX_FUTURE_SKEW_SECONDS } from "./community-coin-site-handlers.ts";
 import type { CoinSiteSession } from "./community-coin-site-handlers.ts";
 import type { CoinSkippedInput } from "./community-coin-storage.ts";
@@ -28,7 +33,10 @@ export interface CoinOwnerHandlersInputs {
   chainId: number;
   clock: () => number;
   resolveOwner?: () => Promise<Address | null> | Address | null;
-  enqueue: <T>(fn: () => Promise<T>) => Promise<T>;
+  enqueue: <T>(
+    fn: (assertFresh: CoinQueueAssertFresh) => Promise<T>,
+    options?: CoinEnqueueOptions,
+  ) => Promise<T>;
   existingSession: () => Promise<CoinSiteSession | null>;
   ensureSession: () => Promise<CoinSiteSession>;
   delivery: ReturnType<typeof createCoinDeliveryController>;
@@ -55,6 +63,18 @@ function hasSkippedEntry(input: CoinSkippedInput | undefined): boolean {
       input.perDay?.trim() ||
       input.streak !== undefined,
   );
+}
+
+function waitOpts(
+  opts?: CoinOrderWaitOptions,
+  defaultExpiry = true,
+): CoinEnqueueOptions {
+  return {
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+    ...(opts?.deadlineMs !== undefined ? { deadlineMs: opts.deadlineMs } : {}),
+    ...(opts?.maxWaitMs !== undefined ? { maxWaitMs: opts.maxWaitMs } : {}),
+    ...(defaultExpiry ? { defaultExpiry: true } : {}),
+  };
 }
 
 /** In-process owner port passed from web2-service.ts to the paired Wizard. */
@@ -295,11 +315,20 @@ export function createCommunityCoinOwnerPort(
       throw new CommunityError("coin_unavailable", 503);
     },
 
-    keep: ({ draft }) =>
-      input.enqueue(async () => {
+    keep: ({ draft, ...wait }) =>
+      input.enqueue(async (assertFresh) => {
         const ownerAddress = await resolveOwnerRequired();
         await input.assertReturnCreationAllowed?.();
+        const already = await input.existingSession();
+        if (already?.program.coin()?.state === "live") {
+          throw new CommunityError("coin_already_live", 409);
+        }
+        assertFresh();
         const { storage, program } = await input.ensureSession();
+        if (program.coin()?.state === "live") {
+          throw new CommunityError("coin_already_live", 409);
+        }
+        assertFresh();
         const pictureHash = storage.storePicture(draft.picture ?? "");
         const saved = program.keep({ ...draft, picture: pictureHash });
         storage.setStepSkipped(false);
@@ -319,19 +348,24 @@ export function createCommunityCoinOwnerPort(
           chainId: input.chainId,
           funds,
         };
-      }),
+      }, waitOpts(wait)),
 
     skip: (args) =>
-      input.enqueue(async () => {
+      input.enqueue(async (assertFresh) => {
         await input.assertReturnCreationAllowed?.();
         const hasInput = hasSkippedEntry(args?.input);
         const existing = await input.existingSession();
+        if (existing?.program.coin()?.state === "live") {
+          throw new CommunityError("coin_already_live", 409);
+        }
         if (!existing && !hasInput) {
           // Plain Skip without any entered input leaves zero files, key, or
           // chain client on disk.
           return { status: "not-set-up" as const, stepSkipped: true };
         }
+        assertFresh();
         const { storage } = existing ?? (await input.ensureSession());
+        assertFresh();
         if (hasInput && args?.input) {
           const next: CoinSkippedInput = { ...args.input };
           if (typeof next.pictureHash === "string" && next.pictureHash !== "") {
@@ -342,13 +376,15 @@ export function createCommunityCoinOwnerPort(
         storage.setStepSkipped(true);
         const view = await readViewInternal();
         return { status: view.status, stepSkipped: true };
-      }),
+      }, waitOpts(args)),
 
-    funds: ({ dollars, what }) =>
-      input.enqueue(async () => {
+    funds: ({ dollars, what, ...wait }) =>
+      input.enqueue(async (assertFresh) => {
         const ownerAddress = await resolveOwnerRequired();
         await input.assertReturnCreationAllowed?.();
+        assertFresh();
         const { program } = await input.ensureSession();
+        assertFresh();
         const result = await program.funds(ownerAddress, dollars, what);
         return {
           ...result,
@@ -356,20 +392,30 @@ export function createCommunityCoinOwnerPort(
           network: input.network,
           chainId: input.chainId,
         };
-      }),
+      }, waitOpts(wait, false)),
 
-    forget: ({ what }) =>
-      input.enqueue(async () => {
+    forget: ({ what, ...wait }) =>
+      input.enqueue(async (assertFresh) => {
         const session = await input.existingSession();
+        assertFresh();
         session?.program.forget(what);
         return { ok: true as const };
-      }),
+      }, waitOpts(wait)),
 
-    prepareLaunch: ({ wish }) =>
-      input.enqueue(async () => {
+    prepareLaunch: ({ wish, ...wait }) =>
+      input.enqueue(async (assertFresh) => {
         const ownerAddress = await resolveOwnerRequired();
         await input.assertReturnCreationAllowed?.();
+        const already = await input.existingSession();
+        if (already?.program.coin()?.state === "live") {
+          throw new CommunityError("coin_already_live", 409);
+        }
+        assertFresh();
         const { storage, program } = await input.ensureSession();
+        if (program.coin()?.state === "live") {
+          throw new CommunityError("coin_already_live", 409);
+        }
+        assertFresh();
         const pictureHash = storage.storePicture(wish.picture ?? "");
         const cleanWish: Setup = { ...wish, picture: pictureHash };
         const prepared = await program.prepareLaunch(ownerAddress, cleanWish);
@@ -384,15 +430,26 @@ export function createCommunityCoinOwnerPort(
           fee: prepared.fee,
           calls: prepared.calls,
         };
-      }),
+      }, waitOpts(wait)),
 
-    confirmLaunch: () =>
-      input.enqueue(async () => {
+    confirmLaunch: (wait) =>
+      input.enqueue(async (assertFresh) => {
         await resolveOwnerRequired();
         await input.assertReturnCreationAllowed?.();
         const session = await input.existingSession();
         if (!session) return { live: false, coin: null };
         const { program } = session;
+        if (program.coin()?.state === "live") {
+          const liveCoin = program.coin();
+          return {
+            live: true,
+            coin:
+              liveCoin?.state === "live"
+                ? liveCoinSummaryOf(liveCoin, program.rules())
+                : null,
+          };
+        }
+        assertFresh();
         const confirmed = await program.confirmLaunch();
         return {
           live: confirmed.live,
@@ -401,10 +458,10 @@ export function createCommunityCoinOwnerPort(
               ? liveCoinSummaryOf(confirmed.coin, program.rules())
               : null,
         };
-      }),
+      }, waitOpts(wait)),
 
-    setRules: ({ perDay, streak }) =>
-      input.enqueue(async () => {
+    setRules: ({ perDay, streak, ...wait }) =>
+      input.enqueue(async (assertFresh) => {
         const session = await input.existingSession();
         if (!session || session.program.coin()?.state !== "live") {
           throw new CommunityError("coin_not_live", 409);
@@ -417,16 +474,18 @@ export function createCommunityCoinOwnerPort(
             coinDayOf(now) > coinDayOf(chainTime))
             ? chainTime
             : now;
+        assertFresh();
         return session.program.setRules(perDay, streak, effectiveNow);
-      }),
+      }, waitOpts(wait)),
 
-    prepareAddMore: ({ dollars }) =>
-      input.enqueue(async () => {
+    prepareAddMore: ({ dollars, ...wait }) =>
+      input.enqueue(async (assertFresh) => {
         const ownerAddress = await resolveOwnerRequired();
         const session = await input.existingSession();
         if (!session || session.program.coin()?.state !== "live") {
           throw new CommunityError("coin_not_live", 409);
         }
+        assertFresh();
         const prepared = await session.program.prepareAddMore(
           ownerAddress,
           dollars,
@@ -439,40 +498,43 @@ export function createCommunityCoinOwnerPort(
           calls: prepared.calls,
           note: prepared.note,
         };
-      }),
+      }, waitOpts(wait)),
 
-    acknowledgeAdded: ({ note }) =>
-      input.enqueue(async () => {
+    acknowledgeAdded: ({ note, ...wait }) =>
+      input.enqueue(async (assertFresh) => {
         const session = await input.existingSession();
+        assertFresh();
         session?.program.acknowledgeAdded(note);
         return { ok: true as const };
-      }),
+      }, waitOpts(wait)),
 
-    setDeliveryPaused: ({ paused }) =>
-      input.enqueue(async () => {
+    setDeliveryPaused: ({ paused, ...wait }) =>
+      input.enqueue(async (assertFresh) => {
         const session = await input.existingSession();
         if (!session || session.program.coin()?.state !== "live") {
           throw new CommunityError("coin_not_live", 409);
         }
+        assertFresh();
         session.storage.setDeliveryPaused(Boolean(paused));
         return { deliveryPaused: session.storage.readMeta().deliveryPaused };
-      }),
+      }, waitOpts(wait)),
 
-    deliverNow: () =>
-      input.enqueue(async () => {
+    deliverNow: (wait) =>
+      input.enqueue(async (assertFresh) => {
         const session = await input.existingSession();
         if (!session) {
           return { started: false, running: false, lastDelivery: null };
         }
         const { storage, program } = session;
         await input.delivery.assertDeliveryAllowed(storage);
+        assertFresh();
         const { started, running, lastDelivery } =
           input.delivery.startSweepIfEligible(storage, program, true);
         return { started, running, lastDelivery };
-      }),
+      }, waitOpts(wait)),
 
-    reconcile: () =>
-      input.enqueue(async () => {
+    reconcile: (wait) =>
+      input.enqueue(async (assertFresh) => {
         const session = await input.existingSession();
         if (!session) {
           return {
@@ -484,6 +546,7 @@ export function createCommunityCoinOwnerPort(
           };
         }
         const { storage, program } = session;
+        assertFresh();
         const settled = await program.settle();
         const onChainSigner = settled.onChainSigner
           ? (settled.onChainSigner.toLowerCase() as Address)
@@ -498,6 +561,6 @@ export function createCommunityCoinOwnerPort(
           openSends: settled.openSends,
           settledCount: settled.settledCount,
         };
-      }),
+      }, waitOpts(wait)),
   };
 }

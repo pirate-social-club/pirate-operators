@@ -22,6 +22,10 @@ import {
   type CoinToken,
 } from "./community-coin-port.ts";
 import { parseDecimalWei } from "./community-coin-program-adapter.ts";
+import type {
+  CoinEnqueueOptions,
+  CoinQueueAssertFresh,
+} from "./community-coin-service.ts";
 import type { CoinStorageHandle } from "./community-coin-storage.ts";
 
 export const COIN_MAX_FUTURE_SKEW_SECONDS = 600;
@@ -134,7 +138,10 @@ export interface CoinSiteHandlersInputs {
   communityId: Hex;
   clock: () => number;
   assertHeld?: () => Promise<void> | void;
-  enqueue: <T>(fn: () => Promise<T>) => Promise<T>;
+  enqueue: <T>(
+    fn: (assertFresh: CoinQueueAssertFresh) => Promise<T>,
+    options?: CoinEnqueueOptions,
+  ) => Promise<T>;
   existingSession: () => Promise<CoinSiteSession | null>;
   delivery: ReturnType<typeof createCoinDeliveryController>;
   assertReturnNotLiveSafe?: () => Promise<void>;
@@ -281,44 +288,48 @@ export function createCommunityCoinSiteDispatcher(
         const now = input.clock();
         const at = validateCompletionAt(body.at, now);
 
-        const result = await input.enqueue(async () => {
-          let session = await input.existingSession();
-          if (!session || session.program.coin()?.state !== "live") {
-            await input.assertReturnNotLiveSafe?.();
-            session = await input.existingSession();
-          }
-          if (!session) throw new CommunityError("coin_not_live", 409);
-          const { program } = session;
-          // Without any attempt or live coin, fail final without asking the chain.
-          if (!program.coin()) throw new CommunityError("coin_not_live", 409);
-          const chainTime = await program.chainTime();
-          const { effectiveAt, effectiveNow } = resolveLearningTime(
-            at,
-            now,
-            chainTime,
-          );
-          const shown = await program.complete({
-            member,
-            activity,
-            source: body.source as string,
-            at: effectiveAt,
-          });
-          const live = program.coin();
-          if (live?.state !== "live") {
-            throw new CommunityError("coin_not_live", 409);
-          }
-          const week = program.week(member, effectiveNow);
-          return {
-            ...shown,
-            total: shown.coins + shown.bonus,
-            week,
-            coin: {
-              name: live.name,
-              symbol: live.symbol,
-              pictureHash: live.picture,
-            },
-          };
-        });
+        const result = await input.enqueue(
+          async (assertFresh) => {
+            let session = await input.existingSession();
+            if (!session || session.program.coin()?.state !== "live") {
+              await input.assertReturnNotLiveSafe?.();
+              session = await input.existingSession();
+            }
+            if (!session) throw new CommunityError("coin_not_live", 409);
+            const { program } = session;
+            // Without any attempt or live coin, fail final without asking the chain.
+            if (!program.coin()) throw new CommunityError("coin_not_live", 409);
+            const chainTime = await program.chainTime();
+            const { effectiveAt, effectiveNow } = resolveLearningTime(
+              at,
+              now,
+              chainTime,
+            );
+            assertFresh();
+            const shown = await program.complete({
+              member,
+              activity,
+              source: body.source as string,
+              at: effectiveAt,
+            });
+            const live = program.coin();
+            if (live?.state !== "live") {
+              throw new CommunityError("coin_not_live", 409);
+            }
+            const week = program.week(member, effectiveNow);
+            return {
+              ...shown,
+              total: shown.coins + shown.bonus,
+              week,
+              coin: {
+                name: live.name,
+                symbol: live.symbol,
+                pictureHash: live.picture,
+              },
+            };
+          },
+          { signal: request.signal },
+        );
         return Response.json(result, { status: 200, headers: noStore });
       }
 
@@ -465,14 +476,18 @@ export function createCommunityCoinSiteDispatcher(
           400,
         );
         const subjectHash = body.subjectHash.toLowerCase();
-        const result = await input.enqueue(async () => {
-          const session = await input.existingSession();
-          if (!session || session.program.coin()?.state !== "live") {
-            throw new CommunityError("coin_not_live", 409);
-          }
-          session.program.scanned(member, wallet, subjectHash, input.clock());
-          return { scanned: true, wallet };
-        });
+        const result = await input.enqueue(
+          async (assertFresh) => {
+            const session = await input.existingSession();
+            if (!session || session.program.coin()?.state !== "live") {
+              throw new CommunityError("coin_not_live", 409);
+            }
+            assertFresh();
+            session.program.scanned(member, wallet, subjectHash, input.clock());
+            return { scanned: true, wallet };
+          },
+          { signal: request.signal },
+        );
         return Response.json(result, { status: 200, headers: noStore });
       }
 
@@ -493,61 +508,66 @@ export function createCommunityCoinSiteDispatcher(
         ) {
           throw new CommunityError("amount_invalid", 400);
         }
-        const result = await input.enqueue(async () => {
-          const session = await input.existingSession();
-          if (!session || session.program.coin()?.state !== "live") {
-            throw new CommunityError("coin_not_live", 409);
-          }
-          const { storage, program } = session;
-          const checked = program.checkedWallet(member);
-          if (!checked) throw new CommunityError("palm_scan_needed", 409);
-          if (checked.toLowerCase() !== wallet) {
-            throw new CommunityError("wallet_changed", 409);
-          }
-          if (minCoins !== undefined) {
-            const onChainCoins = await input.delivery.bringOnChain(
-              storage,
-              program,
-              member,
-              wallet,
-              minCoins,
-            );
-            const view = await program
-              .memberChainView(member, wallet)
-              .catch((error) => {
-                if (!isCoinNetworkUnavailable(error)) throw error;
-                return null;
-              });
-            const paused =
-              storage.readMeta().deliveryPaused ||
-              Boolean(view?.onChainPaused) ||
-              (await input.delivery.blockReason(storage)) !== null;
-            const ready = view?.ready
-              ? paused
-                ? {
-                    coins: Math.min(view.ready.coins, view.onChainCoins),
-                    moreTomorrow: false,
-                  }
-                : view.ready
-              : null;
+        const result = await input.enqueue(
+          async (assertFresh) => {
+            const session = await input.existingSession();
+            if (!session || session.program.coin()?.state !== "live") {
+              throw new CommunityError("coin_not_live", 409);
+            }
+            const { storage, program } = session;
+            const checked = program.checkedWallet(member);
+            if (!checked) throw new CommunityError("palm_scan_needed", 409);
+            if (checked.toLowerCase() !== wallet) {
+              throw new CommunityError("wallet_changed", 409);
+            }
+            if (minCoins !== undefined) {
+              assertFresh();
+              const onChainCoins = await input.delivery.bringOnChain(
+                storage,
+                program,
+                member,
+                wallet,
+                minCoins,
+              );
+              const view = await program
+                .memberChainView(member, wallet)
+                .catch((error) => {
+                  if (!isCoinNetworkUnavailable(error)) throw error;
+                  return null;
+                });
+              const paused =
+                storage.readMeta().deliveryPaused ||
+                Boolean(view?.onChainPaused) ||
+                (await input.delivery.blockReason(storage)) !== null;
+              const ready = view?.ready
+                ? paused
+                  ? {
+                      coins: Math.min(view.ready.coins, view.onChainCoins),
+                      moreTomorrow: false,
+                    }
+                  : view.ready
+                : null;
+              return {
+                allDelivered: view ? view.coins <= onChainCoins : false,
+                onChainCoins,
+                balance: view ? view.coins : null,
+                ready,
+              };
+            }
+            await input.delivery.assertDeliveryAllowed(storage);
+            assertFresh();
+            const allDelivered = await program.deliver(member);
+            const onChainCoins = await program.onChainCoinBalance(wallet);
+            const view = await program.memberChainView(member, wallet);
             return {
-              allDelivered: view ? view.coins <= onChainCoins : false,
+              allDelivered,
               onChainCoins,
-              balance: view ? view.coins : null,
-              ready,
+              balance: view.coins,
+              ready: view.ready,
             };
-          }
-          await input.delivery.assertDeliveryAllowed(storage);
-          const allDelivered = await program.deliver(member);
-          const onChainCoins = await program.onChainCoinBalance(wallet);
-          const view = await program.memberChainView(member, wallet);
-          return {
-            allDelivered,
-            onChainCoins,
-            balance: view.coins,
-            ready: view.ready,
-          };
-        });
+          },
+          { signal: request.signal },
+        );
         return Response.json(result, { status: 200, headers: noStore });
       }
 
@@ -584,38 +604,42 @@ export function createCommunityCoinSiteDispatcher(
         if (!Number.isFinite(shownDollars) || shownDollars <= 0) {
           throw new CommunityError("amount_invalid", 400);
         }
-        const result = await input.enqueue(async () => {
-          const session = await input.existingSession();
-          if (!session || session.program.coin()?.state !== "live") {
-            throw new CommunityError("coin_not_live", 409);
-          }
-          const { storage, program } = session;
-          const checked = program.checkedWallet(member);
-          if (!checked) throw new CommunityError("palm_scan_needed", 409);
-          if (checked.toLowerCase() !== wallet) {
-            throw new CommunityError("wallet_changed", 409);
-          }
-          const prepared = await program.prepareSwap(
-            wallet,
-            coins,
-            shownDollars,
-          );
-          await input.delivery.bringOnChain(
-            storage,
-            program,
-            member,
-            wallet,
-            coins,
-          );
-          return {
-            chainId: input.chainId,
-            since: prepared.since,
-            calls: prepared.calls,
-            coins,
-            quotedDollars: prepared.quotedDollars,
-            minDollars: prepared.minDollars,
-          };
-        });
+        const result = await input.enqueue(
+          async (assertFresh) => {
+            const session = await input.existingSession();
+            if (!session || session.program.coin()?.state !== "live") {
+              throw new CommunityError("coin_not_live", 409);
+            }
+            const { storage, program } = session;
+            const checked = program.checkedWallet(member);
+            if (!checked) throw new CommunityError("palm_scan_needed", 409);
+            if (checked.toLowerCase() !== wallet) {
+              throw new CommunityError("wallet_changed", 409);
+            }
+            const prepared = await program.prepareSwap(
+              wallet,
+              coins,
+              shownDollars,
+            );
+            assertFresh();
+            await input.delivery.bringOnChain(
+              storage,
+              program,
+              member,
+              wallet,
+              coins,
+            );
+            return {
+              chainId: input.chainId,
+              since: prepared.since,
+              calls: prepared.calls,
+              coins,
+              quotedDollars: prepared.quotedDollars,
+              minDollars: prepared.minDollars,
+            };
+          },
+          { signal: request.signal },
+        );
         return Response.json(result, { status: 200, headers: noStore });
       }
 
@@ -633,53 +657,57 @@ export function createCommunityCoinSiteDispatcher(
         );
         const token = body.token as CoinToken;
         const amount = parseTokenAmount(token, body.amount);
-        const result = await input.enqueue(async () => {
-          const session = await input.existingSession();
-          if (!session || session.program.coin()?.state !== "live") {
-            throw new CommunityError("coin_not_live", 409);
-          }
-          const { storage, program } = session;
-          if (token === "usdm" || token === "eth") {
+        const result = await input.enqueue(
+          async (assertFresh) => {
+            const session = await input.existingSession();
+            if (!session || session.program.coin()?.state !== "live") {
+              throw new CommunityError("coin_not_live", 409);
+            }
+            const { storage, program } = session;
+            if (token === "usdm" || token === "eth") {
+              const prepared = await program.prepareSend(
+                wallet,
+                token,
+                to,
+                amount,
+              );
+              return {
+                chainId: input.chainId,
+                since: prepared.since,
+                calls: prepared.calls,
+              };
+            }
+            const coinAmount = amount as number;
+            const already = await program.onChainCoinBalance(wallet);
+            if (already < coinAmount) {
+              const checked = program.checkedWallet(member);
+              if (!checked) throw new CommunityError("palm_scan_needed", 409);
+              if (checked.toLowerCase() !== wallet) {
+                throw new CommunityError("wallet_changed", 409);
+              }
+              assertFresh();
+              await input.delivery.bringOnChain(
+                storage,
+                program,
+                member,
+                wallet,
+                coinAmount,
+              );
+            }
             const prepared = await program.prepareSend(
               wallet,
               token,
               to,
-              amount,
+              coinAmount,
             );
             return {
               chainId: input.chainId,
               since: prepared.since,
               calls: prepared.calls,
             };
-          }
-          const coinAmount = amount as number;
-          const already = await program.onChainCoinBalance(wallet);
-          if (already < coinAmount) {
-            const checked = program.checkedWallet(member);
-            if (!checked) throw new CommunityError("palm_scan_needed", 409);
-            if (checked.toLowerCase() !== wallet) {
-              throw new CommunityError("wallet_changed", 409);
-            }
-            await input.delivery.bringOnChain(
-              storage,
-              program,
-              member,
-              wallet,
-              coinAmount,
-            );
-          }
-          const prepared = await program.prepareSend(
-            wallet,
-            token,
-            to,
-            coinAmount,
-          );
-          return {
-            chainId: input.chainId,
-            since: prepared.since,
-            calls: prepared.calls,
-          };
-        });
+          },
+          { signal: request.signal },
+        );
         return Response.json(result, { status: 200, headers: noStore });
       }
 
