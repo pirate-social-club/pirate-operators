@@ -463,6 +463,7 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
   const owner = createCommunityCoinOwnerPort({
     network: input.network,
     chainId: input.chainId,
+    communityId,
     clock,
     ...(input.resolveOwner ? { resolveOwner: input.resolveOwner } : {}),
     enqueue,

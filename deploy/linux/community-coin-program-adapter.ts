@@ -520,7 +520,7 @@ export function createCoinProgramAdapter(
         attempt: latest.attempt,
         coins: prepared.coins,
         days: prepared.days,
-        fee: feeInfo?.fee ?? 0,
+        fee: feeInfo ? feeInfo.fee : null,
         calls: prepared.calls,
       };
     },

@@ -114,7 +114,7 @@ export interface CoinProgramPort {
     attempt: Hex;
     coins: number;
     days: number;
-    fee: number;
+    fee: number | null;
     calls: Call[];
   }>;
   confirmLaunch(): Promise<{ live: boolean; coin: Coin | null }>;
@@ -208,6 +208,7 @@ export interface Web2CoinView {
   error?: string;
   network: CoinNetworkName;
   chainId: number;
+  communityId?: Hex;
   status: "not-set-up" | "not-finished" | "live" | "key-missing";
   stepSkipped: boolean;
   signerAddress: Address | null;
@@ -219,8 +220,8 @@ export interface Web2CoinView {
   returnCheckNeeded?: boolean;
   conflictingSends?: { id: Hex; member: string; paidTo: Address; coins: number }[];
   deliveryPaused: boolean;
-  deliveryHeld: boolean;
-  deliveryHoldReason: CoinDeliveryHoldReason | null;
+  deliveryHeld?: boolean;
+  deliveryHoldReason?: CoinDeliveryHoldReason | null;
   lastDelivery: CoinDeliverySummary | null;
 }
 
@@ -248,6 +249,7 @@ export interface CommunityCoinOwnerPort {
   keep(input: { draft: Setup } & CoinOrderWaitOptions): Promise<{
     draft: Setup;
     owner: Address;
+    communityId: Hex;
     signerAddress: Address;
     network: CoinNetworkName;
     chainId: number;
@@ -267,6 +269,7 @@ export interface CommunityCoinOwnerPort {
   ): Promise<
     CoinFundsResult & {
       address: Address;
+      communityId: Hex;
       network: CoinNetworkName;
       chainId: number;
     }
@@ -274,15 +277,25 @@ export interface CommunityCoinOwnerPort {
   forget(
     input: { what: "launch" | "add" } & CoinOrderWaitOptions,
   ): Promise<{ ok: true }>;
-  prepareLaunch(input: { wish: Setup } & CoinOrderWaitOptions): Promise<{
+  prepareLaunch(
+    input: {
+      wish: Setup;
+      expected?: {
+        owner: Address;
+        communityId: Hex;
+      };
+    } & CoinOrderWaitOptions,
+  ): Promise<{
     network: CoinNetworkName;
     chainId: number;
+    owner: Address;
+    communityId: Hex;
     starter: Address;
     attempt: Hex;
     coins: number;
     days: number;
     dollars: number;
-    fee: number;
+    fee: number | null;
     calls: Call[];
   }>;
   confirmLaunch(

@@ -1173,8 +1173,9 @@ test("full copy -> wipe -> return -> boot: returned service holds offline and as
   assert.equal(wallet2AfterOld, 2100); // 1000 + 1100
   const deliversAfterOld = chain.deliverCount;
 
-  // Wipe old server and return onto a fresh server.
+  // Wipe old server and advance chain past finality depth before returning onto a fresh server.
   await oldService.close();
+  chain.now += 20n;
   await rm(fixture.state, { recursive: true, force: true });
 
   const openedCopy = join(fixture.root, "opened-return-flow");

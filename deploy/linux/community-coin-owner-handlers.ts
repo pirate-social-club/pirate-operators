@@ -1,4 +1,4 @@
-import { isAddress, zeroAddress, type Address } from "viem";
+import { isAddress, zeroAddress, type Address, type Hex } from "viem";
 import { CommunityError } from "../../packages/community/common.ts";
 import type { Setup } from "../../packages/community-coin/coin.ts";
 import { dayOf as coinDayOf } from "../../packages/community-coin/days.ts";
@@ -32,6 +32,7 @@ export interface CoinReturnLaunchSnapshot {
 export interface CoinOwnerHandlersInputs {
   network: CoinNetworkName;
   chainId: number;
+  communityId: Hex;
   clock: () => number;
   resolveOwner?: () => Promise<Address | null> | Address | null;
   enqueue: <T>(
@@ -82,6 +83,8 @@ function waitOpts(
 export function createCommunityCoinOwnerPort(
   input: CoinOwnerHandlersInputs,
 ): CommunityCoinOwnerPort {
+  const communityId = input.communityId.toLowerCase() as Hex;
+
   async function resolveOwnerRequired(): Promise<Address> {
     const resolved = input.resolveOwner ? await input.resolveOwner() : null;
     if (
@@ -115,6 +118,7 @@ export function createCommunityCoinOwnerPort(
         error: marker.error,
         network: input.network,
         chainId: input.chainId,
+        communityId,
         status: "not-set-up",
         stepSkipped: false,
         signerAddress: null,
@@ -138,6 +142,7 @@ export function createCommunityCoinOwnerPort(
           error: "coin_key_missing_on_return",
           network: input.network,
           chainId: input.chainId,
+          communityId,
           status: "key-missing",
           stepSkipped: false,
           signerAddress: null,
@@ -157,6 +162,7 @@ export function createCommunityCoinOwnerPort(
         available: true,
         network: input.network,
         chainId: input.chainId,
+        communityId,
         status: "not-set-up",
         stepSkipped: false,
         signerAddress: null,
@@ -192,6 +198,7 @@ export function createCommunityCoinOwnerPort(
         error: "coin_key_missing_on_return",
         network: input.network,
         chainId: input.chainId,
+        communityId,
         status: "key-missing",
         stepSkipped: meta.stepSkipped,
         signerAddress: storage.signerAddress,
@@ -223,6 +230,7 @@ export function createCommunityCoinOwnerPort(
       ...(viewError ? { error: viewError } : {}),
       network: input.network,
       chainId: input.chainId,
+      communityId,
       status,
       stepSkipped: meta.stepSkipped,
       signerAddress: storage.signerAddress,
@@ -399,6 +407,7 @@ export function createCommunityCoinOwnerPort(
         return {
           draft: saved,
           owner: ownerAddress,
+          communityId,
           signerAddress: storage.signerAddress,
           network: input.network,
           chainId: input.chainId,
@@ -450,6 +459,7 @@ export function createCommunityCoinOwnerPort(
         return {
           ...result,
           address: ownerAddress,
+          communityId,
           network: input.network,
           chainId: input.chainId,
         };
@@ -463,9 +473,23 @@ export function createCommunityCoinOwnerPort(
         return { ok: true as const };
       }, waitOpts(wait)),
 
-    prepareLaunch: ({ wish, ...wait }) =>
+    prepareLaunch: ({ wish, expected, ...wait }) =>
       input.enqueue(async (assertFresh) => {
         const ownerAddress = await resolveOwnerRequired();
+        if (expected) {
+          if (
+            !isAddress(expected.owner) ||
+            expected.owner.toLowerCase() !== ownerAddress
+          ) {
+            throw new CommunityError("wrong_wallet", 409);
+          }
+          if (
+            typeof expected.communityId !== "string" ||
+            expected.communityId.toLowerCase() !== communityId
+          ) {
+            throw new CommunityError("community_mismatch", 400);
+          }
+        }
         await input.assertReturnCreationAllowed?.();
         const already = await input.existingSession();
         if (already?.program.coin()?.state === "live") {
@@ -487,6 +511,8 @@ export function createCommunityCoinOwnerPort(
         return {
           network: input.network,
           chainId: input.chainId,
+          owner: ownerAddress,
+          communityId,
           starter: prepared.starter,
           attempt: prepared.attempt,
           coins: prepared.coins,

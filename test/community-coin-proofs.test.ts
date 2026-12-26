@@ -7025,3 +7025,101 @@ test("unreadable return marker blocks recovery/counting/payment until readable, 
     assert.equal(viewBody.checkedWallet, null);
   }
 });
+
+test("prepareLaunch checks expected owner and communityId before creating any files and reports unknown fee as null", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "coin-prep-check-")));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const wizard = join(root, "wizard");
+  const plans = join(root, "plans");
+  const maintenance = join(root, "maintenance");
+  const secrets = join(root, "secrets");
+  for (const d of [wizard, plans, maintenance, secrets]) {
+    await mkdir(d, { mode: 0o700 });
+  }
+  const readbackKey = join(secrets, "readback.key");
+  await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+  const chain = new PretendChain();
+  const opened = await openInstalledCommunityCoin(
+    wizard,
+    createSignedCoinTestBinding({
+      root,
+      plansDir: plans,
+      maintenanceDir: maintenance,
+      readbackKeyFile: readbackKey,
+      installationId: "inst-prep-check",
+    }),
+    {
+      communityId: COMMUNITY_ID,
+      resolveOwner: () => OWNER,
+      clock: () => dayAt(2),
+      createChain: () => chain as unknown as Chain,
+    },
+  );
+  t.after(() => opened.close());
+
+  const wish = {
+    name: "Harbor Lights",
+    symbol: "HARBOR",
+    picture: "",
+    dollars: 50,
+    perDay: 1000,
+    streak: true,
+  };
+  const wrongOwner = ("0x" + "99".repeat(20)) as Address;
+  const wrongCommunity = ("0x" + "cd".repeat(32)) as Hex;
+
+  // Mismatched expected owner refuses 409 wrong_wallet BEFORE creating any files.
+  await assert.rejects(
+    () =>
+      opened.owner.prepareLaunch({
+        wish,
+        expected: { owner: wrongOwner, communityId: COMMUNITY_ID },
+      }),
+    (err: unknown) =>
+      err instanceof Error &&
+      err.message === "wrong_wallet" &&
+      (err as { status?: number }).status === 409,
+  );
+  await assert.rejects(() => lstat(coinRootPath(wizard)), { code: "ENOENT" });
+
+  // Mismatched expected communityId refuses 400 community_mismatch BEFORE creating any files.
+  await assert.rejects(
+    () =>
+      opened.owner.prepareLaunch({
+        wish,
+        expected: { owner: OWNER, communityId: wrongCommunity },
+      }),
+    (err: unknown) =>
+      err instanceof Error &&
+      err.message === "community_mismatch" &&
+      (err as { status?: number }).status === 400,
+  );
+  await assert.rejects(() => lstat(coinRootPath(wizard)), { code: "ENOENT" });
+
+  // Matching expected (case-insensitive) succeeds, returns lowercase owner &
+  // communityId, and reports fee: null (never 0) when chain.funds fails.
+  const origFunds = chain.funds.bind(chain);
+  chain.funds = async () => {
+    throw new Error("HTTP request failed: fee unavailable");
+  };
+  const prepared = await opened.owner.prepareLaunch({
+    wish,
+    expected: {
+      owner: OWNER.toUpperCase().replace("0X", "0x") as Address,
+      communityId: COMMUNITY_ID.toUpperCase().replace("0X", "0x") as Hex,
+    },
+  });
+  assert.equal(prepared.owner, OWNER.toLowerCase());
+  assert.equal(prepared.communityId, COMMUNITY_ID.toLowerCase());
+  assert.equal(prepared.fee, null);
+
+  chain.funds = origFunds;
+  const view = await opened.owner.read();
+  assert.equal(view.communityId, COMMUNITY_ID.toLowerCase());
+  const kept = await opened.owner.keep({ draft: wish });
+  assert.equal(kept.communityId, COMMUNITY_ID.toLowerCase());
+  const funds = await opened.owner.funds({ dollars: 50, what: "launch" });
+  assert.equal(funds.communityId, COMMUNITY_ID.toLowerCase());
+});
