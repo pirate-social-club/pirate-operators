@@ -840,7 +840,8 @@ test("Try again after Scoring stopped waits through attempt_closed, settles, and
   vi.mocked(service.attempt).mockResolvedValue(completedTake("take-2"));
   host.querySelector("audio")!.dispatchEvent(new Event("ended"));
   await vi.advanceTimersByTimeAsync(100);
-  expect(host.textContent).toContain("Great work!");
+  expect(host.textContent).toContain("Outstanding!");
+  expect(host.textContent).toContain("92%");
 });
 
 test("Try again when the provider still refuses on the new take shows the same message without looping", async () => {

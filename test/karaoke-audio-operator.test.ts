@@ -869,7 +869,6 @@ test("a take with a day limit terminal still waits after disconnect", async () =
     [{ words: [], dropAfterChunks: 3 }],
     undefined,
     {
-      serviceMode: "internal",
       speechAdmission: JSON.stringify({
         communityId: "0x" + "a".repeat(64),
         keyGeneration: "fixture-1",
@@ -882,6 +881,7 @@ test("a take with a day limit terminal still waits after disconnect", async () =
   );
   try {
     const a = await c.attempt(5);
+    await c.payAll(a);
     const t = a.ticket.body.ticketId;
     const nominalEnd =
       a.start.body.startedAt + Math.ceil(songEndMs(a.manifest) / 1000);
@@ -891,10 +891,11 @@ test("a take with a day limit terminal still waits after disconnect", async () =
       await nextErrorCode(a.socket),
       "speech_member_daily_limit_reached",
     );
-    await c.at(a.start.body.startedAt + 3);
+    const closedAt = c.now();
+    assert.ok(closedAt < nominalEnd);
     a.socket.close();
     const disconnectedAt = await waitDisconnected(c, t);
-    assert.equal(disconnectedAt, a.start.body.startedAt + 3);
+    assert.equal(disconnectedAt, closedAt);
 
     // Unlike stt_reconnect_failed, a day limit does not end at disconnect.
     await c.at(disconnectedAt + PAYMENT_GRACE_S);
