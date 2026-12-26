@@ -2487,15 +2487,11 @@ test("registrar Handshake readback requires fresh independent delegation and the
   const dns = await startSignedWireServer(zoneOptions);
   t.after(dns.close);
   const hash = "a".repeat(64);
-  let time = nowSeconds;
   const height = 100;
-  let tip = hash;
-  const input: Parameters<typeof createHnsInstallationReader>[0] = {
-    hostname, ipv4: "127.0.0.1", ipv6: "::1", spkiSha256: pin,
-    authorities: [{ ns, host: dns.host, port: dns.port }],
-    candidateLeafPem: cert.toString(),
-    nodeUrl: "https://node.invalid", maxHeaderAgeSeconds: 600,
-    async rpc(_url, init) {
+  const primary = { tip: hash, time: nowSeconds, records };
+  function parentRpc(source: { tip: string; time: number; records: typeof records }): typeof fetch {
+    return async (_url, init) => {
+      const { tip, time, records } = source;
       const { method, params } = JSON.parse(String(init?.body));
       if (method === "getnameinfo" || method === "getnameresource") assert.deepEqual(params, ["example", true]);
       const results: Record<string, unknown> = {
@@ -2506,11 +2502,18 @@ test("registrar Handshake readback requires fresh independent delegation and the
       };
       assert.ok(Object.hasOwn(results, method));
       return Response.json({ result: results[method] });
-    },
+    };
+  }
+  const input: Parameters<typeof createHnsInstallationReader>[0] = {
+    hostname, ipv4: "127.0.0.1", ipv6: "::1", spkiSha256: pin,
+    authorities: [{ ns, host: dns.host, port: dns.port }],
+    candidateLeafPem: cert.toString(),
+    nodeUrl: "https://node.invalid", maxHeaderAgeSeconds: 600,
+    rpc: parentRpc(primary),
     async readIndependent(request) {
       return {
         request, hostname, observedAtMs: Date.now(), chainHeight: 100, bestBlockHash: hash,
-        blockTimeSeconds: time, resource: { records: structuredClone(records) },
+        blockTimeSeconds: primary.time, resource: { records: structuredClone(records) },
       };
     },
     connectTls(options) {
@@ -2535,9 +2538,9 @@ test("registrar Handshake readback requires fresh independent delegation and the
   await refused(createHnsInstallationReader({ ...input, async readIndependent(request) {
     return input.readIndependent({ ...request });
   } }));
-  time -= 601;
+  primary.time -= 601;
   await refused();
-  time = nowSeconds;
+  primary.time = nowSeconds;
 
   records[1] = { type: "DS", ...ds, digest: "0".repeat(64) };
   await refused();
@@ -2569,10 +2572,10 @@ test("registrar Handshake readback requires fresh independent delegation and the
   assert.equal(requests.length, 2);
   assert.equal(requests[0], requests[1]);
   await refused(createHnsInstallationReader({ ...input, connectTls(options) {
-    tip = "b".repeat(64);
+    primary.tip = "b".repeat(64);
     return input.connectTls(options);
   } }));
-  tip = hash;
+  primary.tip = hash;
   cached = true;
   await refused();
   cached = false;
@@ -2633,9 +2636,10 @@ test("registrar Handshake readback requires fresh independent delegation and the
   t.after(dns6.close);
   records.push({ type: "GLUE6", ns, address: "::1" });
   await refused(single);
-  const both = createHnsInstallationReader({ ...input, ipv6: undefined,
+  const bothOptions = { ...input, ipv6: undefined,
     authorities: [...input.authorities, { ns, host: dns6.host, port: dns6.port }],
-  });
+  };
+  const both = createHnsInstallationReader(bothOptions);
   await verify(both);
   assert.equal(requests.length, before + 2);
   dns6.faults.tamperRrsigType = types.NS;
@@ -2643,4 +2647,70 @@ test("registrar Handshake readback requires fresh independent delegation and the
   assert.equal(requests.length, before + 2);
   assert.equal(f.state.registrarSignatures, 0);
   assert.equal(f.state.sendCount, 0);
+
+  await t.test("hosted redeem refuses a differing or unavailable second observation before registering once", async () => {
+    const { createHostedEnrollmentService } = await import("../services/hosted-community-enrollment.ts");
+    const { allOperations } = await import("../packages/community/hosted-enrollment-store.ts");
+    const { readTrustedHsdAnchor } = await import("../deploy/linux/hns-custody-gather.ts");
+    delete dns6.faults.tamperRrsigType;
+
+    // A second synthetic safe-tree transcript, separate from the first RPC's mutable records and tip.
+    const secondRecords = [
+      { type: "GLUE4", ns, address: dns.host },
+      { type: "DS", ...computeDsFromDnskey(zone, signing.dnskey, 2) },
+      { type: "GLUE6", ns, address: "::1" },
+    ];
+    let secondTip: string | undefined;
+    const observations: (string | undefined)[] = [];
+    const siteCalls = requests.length;
+    let connections = 0;
+    const readInstallation = createHnsInstallationReader({
+      ...bothOptions,
+      async readIndependent(request) {
+        if (!secondTip) {
+          observations.push(undefined);
+          return undefined;
+        }
+        const { anchor, resource } = await readTrustedHsdAnchor({
+          nodeUrl: "https://second.invalid", expectedNetwork: "main", useSafeTree: true,
+          maxBlockHeaderAgeSeconds: 600,
+          fetcher: parentRpc({ tip: secondTip, time: nowSeconds, records: secondRecords }),
+        }, request.tld);
+        observations.push(anchor.bestBlockHash);
+        return {
+          request, hostname, observedAtMs: Date.now(), resource,
+          chainHeight: anchor.chainHeight, bestBlockHash: anchor.bestBlockHash, blockTimeSeconds: anchor.blockTimeSeconds,
+        };
+      },
+      connectTls(options) {
+        connections++;
+        return input.connectTls(options);
+      },
+    });
+    const handler = createHostedEnrollmentService({ ...f.runtime, readInstallation });
+    const redeem = () => f.post("/redeem", registrationAuth, handler);
+    for (const observation of ["b".repeat(64), undefined]) {
+      secondTip = observation;
+      assert.deepEqual(await redeem(), { status: 503, body: { error: "installation_https_unavailable" } });
+      assert.deepEqual(observations.splice(0), [observation]);
+      assert.equal(connections, 0);
+      assert.equal(requests.length, siteCalls);
+      assert.equal(f.state.registrarSignatures, 0);
+      assert.equal(f.state.sendCount, 0);
+      assert.equal((await allOperations(f.db, e.id)).length, 0);
+    }
+
+    secondTip = "a".repeat(64);
+    assert.equal((await redeem()).status, 200);
+    assert.deepEqual(observations, [secondTip]);
+    assert.equal(requests.length, siteCalls + 1);
+    assert.equal(f.state.registrarSignatures, 1);
+    assert.equal(f.state.sendCount, 1);
+    await f.mine();
+    assert.equal((await redeem()).status, 200);
+    assert.equal(f.state.registrarSignatures, 1);
+    assert.equal(f.state.sendCount, 1);
+    const operations = await allOperations(f.db, e.id);
+    assert.deepEqual(operations.map(op => [op.kind, op.state]), [["registration", "consumed"]]);
+  });
 });
