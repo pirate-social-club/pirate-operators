@@ -69,12 +69,18 @@ test("a repeated result counts once and a result cannot be used twice", () => {
   assert.deepEqual(l.complete(c, PLENTY), first);
   assert.equal(l.due(A), 1000);
   assert.throws(() => l.complete({ ...c, member: B }, PLENTY), /source_reused/);
-  assert.throws(() => l.complete({ ...c, at: at(1) }, PLENTY), /source_reused/);
   // The same for one that earned nothing, because the day was earned already.
   const second = did(A, 0, { activity: "karaoke" }), said = l.complete(second, PLENTY); assert.equal(said.first, false);
   assert.throws(() => l.complete({ ...second, member: B }, PLENTY), /source_reused/);
-  assert.throws(() => l.complete({ ...second, at: at(1) }, PLENTY), /source_reused/);
   assert.deepEqual(l.complete(second, PLENTY), said); assert.equal(l.due(A), 1000); assert.equal(l.due(B), 0);
+});
+
+test("a result that is sent again after a clock was put right keeps its first day", () => {
+  // The answer got lost around 17:00 UTC, and the time is judged anew. Refused,
+  // the site would send it for ever; counted, it would earn a second day.
+  const l = fresh(), one = did(A, 0), first = l.complete(one, PLENTY), other = did(A, 0, { activity: "karaoke" }), second = l.complete(other, PLENTY);
+  for (const d of [1, 30]) { assert.deepEqual(l.complete({ ...one, at: at(d) }, PLENTY), first); assert.deepEqual(l.complete({ ...other, at: at(d) }, PLENTY), second); }
+  assert.deepEqual([l.due(A), l.history(A).length, l.complete(did(A, 1), PLENTY).coins], [1000, 1, 1100]);
 });
 
 test("a member is an address, never the number of an account", () => {
@@ -160,6 +166,15 @@ test("with no coins left the day keeps the streak but promises nothing", () => {
   assert.deepEqual([second.empty, second.coins, second.streak], [true, 0, 2]);
   assert.equal(l.due(A), 1000);
   assert.equal(l.complete(did(A, 2), 5000).coins, 1200);
+});
+
+test("what the chain has paid already needs no coins a second time", () => {
+  // Back from an old copy: A's first day was paid in full, and the purse holds
+  // less than B still gets.
+  const l = fresh(); l.setChecked(A, wallet(1), "palm of a", 0); l.setChecked(B, wallet(2), "palm of b", 0); l.complete(did(B, 0), PLENTY);
+  const s = l.next(A); l.takeOver([s]); const paid = [{ id: s.id, coins: 1000 }];
+  const said = l.complete(did(A, 0), 500, paid); assert.deepEqual([said.coins, said.empty, l.due(A, paid), l.owed(paid)], [1000, false, 0, 1000]);
+  assert.equal(l.complete(did(A, 1), 2099, paid).empty, true, "one coin short for both"); assert.equal(l.complete(did(A, 2), 2200, paid).coins, 1200);
 });
 
 test("accounts without a palm scan cannot use up the coins", () => {

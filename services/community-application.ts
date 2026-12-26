@@ -310,6 +310,17 @@ import { isBlocked } from "../packages/community/blocks.ts";
 import type { CommunityMediaPorts } from "./community-media-ports.ts";
 import type { DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
 import { canonicalDanceRewardSource } from "./dance-reward-source.ts";
+import {
+  drainPendingCoinReceipts,
+  isCommunityCoinActive,
+  proxyCoinPicture,
+  readCoinCapability,
+  readMemberCoinCompletion,
+  readMemberCoinTransfers,
+  readMemberCoinWallet,
+  scheduleCoinReceiptDelivery,
+  type CoinReceiptHooks,
+} from "./community-coin.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import { reconcileRewardPayments } from "./reward-payment-recovery.ts";
 import type { FirstSongDriverPorts } from "./first-song-driver.ts";
@@ -476,6 +487,9 @@ export interface CommunityDependencies {
    * public clip, the public feed or the published verdicts. The opening check does
    * not read it from the chain again, and the runtime serves those alone, with
    * the removal of public clips, without the Dance policy. */
+  /** Test/harness opt-in for community coin earning while part 4 keeps
+   * COMMUNITY_COIN_SITE_ACTIVE false on installed sites. */
+  coinActive?: boolean;
   privateDance?(config: CommunityConfig, opened?: boolean, justRead?: boolean): CommunityPrivateDance | Promise<CommunityPrivateDance>;
 }
 export function communityPrivateDanceDefaults(
@@ -1851,7 +1865,19 @@ async function communityFetchBusiness(
         );
       }
       const response = await timing.measure("dance_answer", () => runtime.fetch(request, context, security, reused?.reuse,
-        (name, work) => timing.measure(name, work)));
+        (name, work) => timing.measure(name, work),
+        isCommunityCoinActive(env, ports)
+          ? {
+              enabled: true,
+              onSaved: (source) =>
+                scheduleCoinReceiptDelivery(
+                  env,
+                  context.communityId,
+                  source,
+                  (ports.now ?? Date.now)(),
+                ),
+            }
+          : undefined));
       if (response) {
         if (publicRead || publicControl)
           response.headers.set("server-timing", timing.header());
@@ -2668,6 +2694,80 @@ async function communityFetchBusiness(
       security.set("set-cookie", cookie("", 0));
       return reply({ signedOut: true });
     }
+    if (url.pathname.startsWith("/api/coin/")) {
+      if (!isCommunityCoinActive(env, ports)) {
+        insist(false, "not_found", 404);
+      }
+      const picMatch = /^\/api\/coin\/picture\/([0-9a-f]{64})$/.exec(
+        url.pathname,
+      );
+      if (picMatch) {
+        insist(
+          request.method === "GET" || request.method === "HEAD",
+          "method_not_allowed",
+          405,
+        );
+        const response = await proxyCoinPicture(env, picMatch[1]!, security);
+        return request.method === "HEAD"
+          ? new Response(null, { status: response.status, headers: response.headers })
+          : response;
+      }
+      if (url.pathname === "/api/coin/completion") {
+        insist(request.method === "GET", "method_not_allowed", 405);
+        const session = await accountSession(request, env.DB, context);
+        const expected = request.headers.get("x-study-account");
+        if (
+          expected !== null &&
+          expected.toLowerCase() !== session.wallet.toLowerCase()
+        ) {
+          insist(false, "study_account_changed", 409);
+        }
+        const status = await readMemberCoinCompletion(
+          env,
+          context.communityId,
+          session.wallet,
+          url.searchParams.get("activity"),
+          url.searchParams.get("id"),
+          (ports.now ?? Date.now)(),
+        );
+        return reply(status);
+      }
+      if (url.pathname === "/api/coin/wallet") {
+        insist(request.method === "GET", "method_not_allowed", 405);
+        const session = await accountSession(request, env.DB, context);
+        const expected = request.headers.get("x-study-account");
+        if (
+          expected !== null &&
+          expected.toLowerCase() !== session.wallet.toLowerCase()
+        ) {
+          insist(false, "study_account_changed", 409);
+        }
+        const result = await readMemberCoinWallet(
+          env,
+          context.communityId,
+          session.wallet,
+        );
+        return reply(result.body, result.status);
+      }
+      if (url.pathname === "/api/coin/transfers") {
+        insist(request.method === "GET", "method_not_allowed", 405);
+        const session = await accountSession(request, env.DB, context);
+        const expected = request.headers.get("x-study-account");
+        if (
+          expected !== null &&
+          expected.toLowerCase() !== session.wallet.toLowerCase()
+        ) {
+          insist(false, "study_account_changed", 409);
+        }
+        const result = await readMemberCoinTransfers(
+          env,
+          context.communityId,
+          session.wallet,
+        );
+        return reply(result.body, result.status);
+      }
+      insist(false, "not_found", 404);
+    }
     if (
       request.method === "GET" &&
       url.pathname === "/api/public/configuration-diagnostics"
@@ -3190,6 +3290,10 @@ async function communityFetchBusiness(
         }
         catch { /* Fail closed when Web2 rewards runtime inputs do not verify. */ }
       };
+      let coinCapability: CommunityCapabilities["coin"] | undefined;
+      const checkCoin = async () => {
+        coinCapability = await readCoinCapability(env, config.communityId, ports);
+      };
       const [creatorConnection] = forOpening
         ? await Promise.all([false, checkDance()])
         : await Promise.all([
@@ -3197,6 +3301,7 @@ async function communityFetchBusiness(
             checkDance(),
             checkRelease(),
             checkRewards(),
+            checkCoin(),
           ]);
       // Which wallet page to open, never whether a prize may be claimed or paid.
       // Both answers say the same: Rewards that are chosen and not working now
@@ -3229,6 +3334,7 @@ async function communityFetchBusiness(
         ...(withoutKaraoke.length ? { songsWithoutKaraoke: withoutKaraoke } : {}),
         ...((!web2 && !forOpening && env.REWARDS_PROFILE_JSON) || privateRewards ? { rewards: true } : {}),
         ...(rewardsPage ? { rewardsPage: true as const } : {}),
+        ...(coinCapability ? { coin: coinCapability } : {}),
         study: web2 ? privateStudy : studyAvailable(env, config),
         ...(privateStudy ? {studyRuntime:"private-v5" as const} : {}),
         schema: "pirate.community-capabilities/1",
@@ -3447,12 +3553,28 @@ async function communityFetchBusiness(
       publicResource.headers.set("server-timing", timing.header());
       return publicResource;
     }
+    const coinReceipts: CoinReceiptHooks | undefined = isCommunityCoinActive(
+      env,
+      ports,
+    )
+      ? {
+          enabled: true,
+          onSaved: (source) =>
+            scheduleCoinReceiptDelivery(
+              env,
+              context.communityId,
+              source,
+              (ports.now ?? Date.now)(),
+            ),
+        }
+      : undefined;
     const karaokePorts = {
       env,
       db: env.DB,
       config,
       reads: publicReads,
       now: ports.now,
+      ...(coinReceipts ? { coinReceipts } : {}),
     };
     const keptSongs = songProofs(env);
     const timed = /^\/api\/public\/posts\/(0x[0-9a-f]{64})\/karaoke$/.exec(
@@ -3794,9 +3916,24 @@ async function maintainWeb2Study(
   const privatePractice=communityPrivatePractice(env,deployment);
   if(privatePractice?.activities.study) {
     requirePrivateStudy(env,config,privatePractice);
+    const coinReceipts: CoinReceiptHooks | undefined = isCommunityCoinActive(
+      env,
+      ports,
+    )
+      ? {
+          enabled: true,
+          onSaved: (source) =>
+            scheduleCoinReceiptDelivery(
+              env,
+              config.communityId,
+              source,
+              (ports.now ?? Date.now)(),
+            ),
+        }
+      : undefined;
     await recoverStudyLessons({env,db:env.DB,config,reads:ports.publicReads ?? {
       client:megaethReadClient(undefined,deployment.rpcUrl),profile:publicPostsProfile(deployment),
-    },now:ports.now});
+    },now:ports.now,...(coinReceipts ? { coinReceipts } : {})});
     if (
       privatePractice.activities.study.kind === "private-v5" &&
       env.STUDY_RUNTIME === "private-v5" &&
@@ -4305,6 +4442,15 @@ async function maintainWeb2Community(
       ])).flat() }),
     ])(),
   ]);
+  // Isolated coin completion receipt retry runs before report() can throw so a
+  // failing sibling maintenance job never starves queued coin receipts.
+  if (isCommunityCoinActive(env, ports)) {
+    await drainPendingCoinReceipts(
+      env,
+      config.communityId,
+      (ports.now ?? Date.now)(),
+    ).catch(() => {});
+  }
   report([
     ...parts.flat(),
     // Read-only payment reconciliation, claim expiry, and treasury audit run
@@ -4345,7 +4491,16 @@ export async function communityScheduled(
         read.app.origin === deployment.origin, "community_configuration_changed", 503);
       config = read;
     }, () => urgent, 0);
-    if (!config) return report([...authority, ...await cleanOwnRecords(env, deployment, ports, run)]);
+    if (!config) {
+      if (isCommunityCoinActive(env, ports)) {
+        await drainPendingCoinReceipts(
+          env,
+          deployment.directoryProfile.communityId,
+          (ports.now ?? Date.now)(),
+        ).catch(() => {});
+      }
+      return report([...authority, ...await cleanOwnRecords(env, deployment, ports, run)]);
+    }
     const now = ports.now?.() ?? env.PUBLIC_RESULTS?.now() ?? Date.now();
     const lastKaraokeCheck = jobs ? karaokeRevisionChecks.get(jobs) : undefined;
     const karaokeSyncIdle =
@@ -4456,6 +4611,22 @@ export async function communityScheduled(
         "community_configuration_changed",
         503,
       );
+      const scheduledPorts = ports;
+      const coinReceipts: CoinReceiptHooks | undefined = isCommunityCoinActive(
+        env,
+        scheduledPorts,
+      )
+        ? {
+            enabled: true,
+            onSaved: (source) =>
+              scheduleCoinReceiptDelivery(
+                env,
+                config.communityId,
+                source,
+                (scheduledPorts.now ?? Date.now)(),
+              ),
+          }
+        : undefined;
       await recoverStudyLessons({
         env,
         db: env.DB,
@@ -4465,6 +4636,7 @@ export async function communityScheduled(
           profile: publicPostsProfile(deployment),
         },
         now: ports.now,
+        ...(coinReceipts ? { coinReceipts } : {}),
       });
     } catch (error) {
       failures.push(error);
@@ -4518,6 +4690,13 @@ export async function communityScheduled(
     }
   } catch (error) {
     failures.push(error);
+  }
+  if (isCommunityCoinActive(env, provided)) {
+    await drainPendingCoinReceipts(
+      env,
+      deployment.directoryProfile.communityId,
+      (provided?.now ?? Date.now)(),
+    ).catch(() => {});
   }
   if (failures.length)
     throw new AggregateError(failures, "community_scheduled_failed");

@@ -29,6 +29,7 @@ import type { DanceSelectedCatalogue } from "./dance-production.ts";
 import { requireProductionTarget } from "./dance-production.ts";
 import { DanceProductionReads } from "./dance-production-reads.ts";
 import type { RequestTiming } from "./request-timing.ts";
+import type { CoinReceiptHooks } from "./community-coin.ts";
 
 export interface DanceCommunityPorts {
   db: D1Database;
@@ -44,6 +45,7 @@ export interface DanceCommunityPorts {
   measure?: RequestTiming["measure"];
   /** Required for production catalogue/access routes; no successful fallback. */
   catalogue?: DanceSelectedCatalogue;
+  coinReceipts?: CoinReceiptHooks;
 }
 /** Shared Worker mount is coordinator-owned. This adapter never trusts actor JSON. */
 export async function danceCommunityApi(
@@ -73,6 +75,7 @@ export async function danceCommunityApi(
         now: ports.now,
         verdictPublisher: ports.verdictPublisher,
         measure: ports.measure,
+        coinReceipts: ports.coinReceipts,
       },
     );
   if (url.pathname === "/api/public/dance/verdicts") return null;

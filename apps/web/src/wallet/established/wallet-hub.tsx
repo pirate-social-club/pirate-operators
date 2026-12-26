@@ -6,6 +6,8 @@ import {
   Card,
   CardContent,
   CardHeader,
+  FlatTabBar,
+  FlatTabButton,
   IconArrowCounterClockwise,
   IconArrowDown,
   IconArrowUp,
@@ -14,6 +16,9 @@ import {
   toast,
   Type,
 } from "../../design-system.ts";
+import { liveStatusLocaleAttrs } from "../../live-status-locale.ts";
+import { coinWalletMessage, type CoinWalletKey } from "./coin-wallet-locale.ts";
+import { ActivityRows, CoinTokenIcon } from "./coin-wallet-view.tsx";
 import { buildWalletHubView } from "./wallet-hub-view-model.ts";
 import type { WalletHubChainSection, WalletHubProps } from "./wallet-hub.types";
 import { TokenChainIcon } from "./wallet-visuals.tsx";
@@ -87,6 +92,13 @@ export function WalletHub(props: WalletHubProps) {
     ownedWrite: true,
   });
   const [sendOpen, setSendOpen] = createSignal(false, { ownedWrite: true });
+  const [coinTab, setCoinTab] = createSignal<"tokens" | "activity">("tokens", {
+    ownedWrite: true,
+  });
+  const locale = () => props.locale ?? "en";
+  const localeAttrs = () =>
+    props.locale ? liveStatusLocaleAttrs(props.locale) : undefined;
+  const t = (key: CoinWalletKey) => coinWalletMessage(locale(), key);
 
   // An effect runs again for an equal value, and each new balance gives one: the
   // memo keeps that from closing a send that is under way.
@@ -97,6 +109,7 @@ export function WalletHub(props: WalletHubProps) {
   createEffect(identity, () => {
     setReceiveOpen(false);
     setSendOpen(false);
+    setCoinTab("tokens");
   });
   createEffect(() => props.accountInDoubt, (doubt) => {
     if (!doubt || !receiveOpen()) return;
@@ -151,10 +164,12 @@ export function WalletHub(props: WalletHubProps) {
       class="mx-auto flex w-full max-w-[640px] flex-col gap-4"
       data-variant={props.variant ?? "route"}
       data-wallet-hub
+      dir={localeAttrs()?.dir}
+      lang={localeAttrs()?.lang}
     >
       <header class="flex flex-wrap items-center justify-between gap-3">
         <Type variant="h2" as="h1">
-          {view().title}
+          {props.locale ? t("wallet") : view().title}
         </Type>
         <div class="flex items-center gap-2">
           <Show when={props.variant !== "pilot"}>
@@ -167,7 +182,7 @@ export function WalletHub(props: WalletHubProps) {
             <IconButton
               variant="ghost"
               class="-me-2 text-muted-foreground"
-              aria-label="Refresh balances"
+              aria-label={props.locale ? t("refresh") : "Refresh balances"}
               loading={props.walletActionsPending}
               disabled={!props.walletAddress}
               onClick={() => props.onRefresh?.()}
@@ -194,7 +209,7 @@ export function WalletHub(props: WalletHubProps) {
         <CardHeader>
           <span class="sr-only">Balance</span>
           <Type variant="display" as="p" class="break-all">
-            {view().totalBalanceLabel ?? "—"}
+            <span dir="ltr">{view().totalBalanceLabel ?? "—"}</span>
           </Type>
         </CardHeader>
         <CardContent class="flex gap-3">
@@ -205,7 +220,7 @@ export function WalletHub(props: WalletHubProps) {
             disabled={view().actions.receive.disabled}
             onClick={openReceive}
           >
-            {view().actions.receive.label}
+            {props.locale ? t("receive") : view().actions.receive.label}
           </Button>
           <Show when={props.onSend || props.renderSendSheet}>
             <Button
@@ -215,11 +230,102 @@ export function WalletHub(props: WalletHubProps) {
               disabled={view().actions.send.disabled}
               onClick={openSend}
             >
-              {view().actions.send.label}
+              {props.locale ? t("send") : view().actions.send.label}
             </Button>
           </Show>
         </CardContent>
       </Card>
+
+      <Show when={props.tokenRows !== undefined}>
+        <section aria-label={t("tokens")} class="flex flex-col gap-3">
+          <FlatTabBar class="w-full" columns={2}>
+            <FlatTabButton
+              active={coinTab() === "tokens"}
+              onClick={() => setCoinTab("tokens")}
+            >
+              {t("tokens")}
+            </FlatTabButton>
+            <FlatTabButton
+              active={coinTab() === "activity"}
+              onClick={() => setCoinTab("activity")}
+            >
+              {t("activity")}
+            </FlatTabButton>
+          </FlatTabBar>
+          <Show
+            when={coinTab() === "tokens"}
+            fallback={
+              <ActivityRows
+                emptyMessage={props.activityEmptyMessage ?? t("noActivityYet")}
+                items={props.activityItems ?? []}
+                locale={locale()}
+              />
+            }
+          >
+            <Show
+              when={(props.tokenRows?.length ?? 0) > 0}
+              fallback={
+                <p class="py-4 text-sm text-muted-foreground">
+                  {props.tokensEmptyMessage ?? t("noTokensYet")}
+                </p>
+              }
+            >
+              <ul class="flex w-full flex-col">
+                <For each={props.tokenRows}>
+                  {(token) => {
+                    const rowContent = () => (
+                      <>
+                        <CoinTokenIcon
+                          fallbackSymbol={token.symbol}
+                          kind={token.kind}
+                          size="md"
+                          src={token.iconSrc}
+                        />
+                        <span class="flex min-w-0 flex-1 flex-col">
+                          <span class="font-semibold leading-6 text-foreground">
+                            {token.symbol}
+                          </span>
+                          <span class="truncate text-sm leading-5 text-muted-foreground">
+                            {token.name}
+                          </span>
+                        </span>
+                        <span class="flex shrink-0 flex-col items-end tabular-nums">
+                          <span class="font-semibold leading-6 text-foreground" dir="ltr">
+                            {token.amount}
+                          </span>
+                          <span class="text-sm leading-5 text-muted-foreground" dir="ltr">
+                            {token.usdValue}
+                          </span>
+                        </span>
+                      </>
+                    );
+                    return (
+                      <li>
+                        <Show
+                          when={token.kind === "coin" && props.onSelectToken}
+                          fallback={
+                            <div class="flex min-h-16 w-full items-center gap-3 py-3 text-start">
+                              {rowContent()}
+                            </div>
+                          }
+                        >
+                          <button
+                            class="flex min-h-16 w-full items-center gap-3 rounded-lg py-3 text-start transition-colors hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            onClick={() => props.onSelectToken?.(token)}
+                            type="button"
+                          >
+                            {rowContent()}
+                          </button>
+                        </Show>
+                      </li>
+                    );
+                  }}
+                </For>
+              </ul>
+            </Show>
+          </Show>
+        </section>
+      </Show>
 
       <Show when={view().claim}>
         {(claim) => (

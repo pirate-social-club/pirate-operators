@@ -76,24 +76,27 @@ export class Ledger {
 
   /** A finished Study, Karaoke or Dance. `there` is what the contract holds and
    * `arrived` the open sends it had paid by then. Safe to repeat: the same
-   * source gives the same answer and counts once, for one member and one day,
-   * also if another activity had earned that day already. */
+   * source gives the same answer and counts once, for one member, also if
+   * another activity had earned that day already. It keeps the day it was first
+   * counted for, whatever time comes with it when it is sent again. */
   complete(c: Completion, there: number, arrived: readonly Arrived[] = []): Shown {
-    const day = dayOf(c.at);
     if (!isMember(c.member)) throw new Error("member_invalid");
     return this.#atomic(() => {
-      const rules = this.rules(); ruleOn(rules, day);
       const known = this.#all<{ member: string; day: number }>("select member, day from sources where source = ?", c.source)[0];
-      if (known && (known.member !== c.member || known.day !== day)) throw new Error("source_reused");
+      if (known && known.member !== c.member) throw new Error("source_reused");
+      const day = known?.day ?? dayOf(c.at), rules = this.rules(); ruleOn(rules, day);
       if (!known) this.#db.prepare("insert into sources values (?,?,?)").run(c.source, c.member, day);
       const days = this.#days(c.member);
       if (!days.includes(day)) {
         const plus = brings(days, day, rules);
         // A member without a scan has no coins kept for them yet, but alone
         // they must not collect more than there is.
-        const free = there - this.owed(arrived) - (this.isChecked(c.member) ? 0 : this.due(c.member, arrived));
-        const isFunded = plus.coins + plus.bonus <= free;
-        this.#db.prepare("insert into days values (?,?,?,?,?,?,?)").run(c.member, day, c.activity, c.source, c.at, isFunded ? plus.coins : 0, isFunded ? plus.bonus : 0);
+        const claims = () => this.owed(arrived) + (this.isChecked(c.member) ? 0 : this.due(c.member, arrived)), before = claims();
+        this.#db.prepare("insert into days values (?,?,?,?,?,?,?)").run(c.member, day, c.activity, c.source, c.at, plus.coins, plus.bonus);
+        // Only what is new has to be there. After a return from an old copy
+        // the chain may have paid this day already, or a part of it.
+        const after = claims();
+        if (after > before && after > there) this.#db.prepare("update days set coins = 0, bonus = 0 where member = ? and day = ?").run(c.member, day);
         days.push(day); days.sort((a, b) => a - b);
       }
       const mine = this.#all<{ source: string; coins: number; bonus: number }>("select source, coins, bonus from days where member = ? and day = ?", c.member, day)[0]!;

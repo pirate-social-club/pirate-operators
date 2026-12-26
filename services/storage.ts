@@ -58,6 +58,22 @@ export class D1Store implements AsyncStore {
       .bind(key, JSON.stringify(value))
       .run();
   }
+  async batchSet(
+    entries: readonly { key: string; value: unknown }[],
+    extraStatements: readonly D1PreparedStatement[] = [],
+  ) {
+    await this.init();
+    await this.db.batch([
+      ...entries.map((entry) =>
+        this.db
+          .prepare(
+            `INSERT OR REPLACE INTO ${this.table} (key, value) VALUES (?, ?)`,
+          )
+          .bind(entry.key, JSON.stringify(entry.value)),
+      ),
+      ...extraStatements,
+    ]);
+  }
   async delete(key: string) {
     await this.init();
     await this.db.prepare(`DELETE FROM ${this.table} WHERE key = ?`).bind(key).run();

@@ -9,7 +9,7 @@ export function makeUpMigration(table: string) {
     ...adds.map((column, i) => `${i ? "\n" : ""}ALTER TABLE ${table} ADD COLUMN ${column};`),
     "\nCREATE TABLE made_up_notes (note_id TEXT PRIMARY KEY);",
   ];
-  const sql = statements.join(""), name = "0033_made_up.sql";
+  const sql = statements.join(""), name = "0034_made_up.sql";
   const migration = { name, sql, sha256: createHash("sha256").update(sql).digest("hex"), statements };
   /** All that a developer adds for it: one row in the list. Returns what takes it out. */
   const review = () => {

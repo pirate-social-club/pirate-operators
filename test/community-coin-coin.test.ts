@@ -245,6 +245,22 @@ test("who joined after the copy is the same person after the return, and a day i
   assert.deepEqual([q.held_.get(address(11)), q.held_.get(address(12))], [1000, 1000]);
 });
 
+test("a day that was paid in part before the return needs only the rest", async () => {
+  // Scanned before the copy or only after it: the chain knows the payment both times.
+  for (const isScanned of [true, false]) {
+    const { c, p, file, make } = await community(1000); if (isScanned) c.scanned(A, address(11), "palm of a", 0); c.close(); copyFileSync(file, `${file}.old`);
+    const wallet = isScanned ? address(11) : A as Address, day = (x: Community, who: string, d: number, source: string) => x.complete({ member: who, activity: "study", source, at: at(d) });
+    const lost = make(); await day(lost, A, 0, "first"); if (!isScanned) lost.scanned(A, wallet, "palm of a", 0);
+    p.ceiling = 400; assert.equal(await lost.deliver(A), false); lost.close(); assert.deepEqual([p.held_.get(wallet), p.held_.get(address(2))], [400, 600]);
+    // The site is back from the copy, and the same day is done again.
+    const old = make(`${file}.old`), said = await day(old, A, 0, "again"); assert.deepEqual([said.coins, said.empty], [1000, false]);
+    // The rest is this member's, and nobody else is promised it.
+    if (!isScanned) old.scanned(A, wallet, "palm of a", 0);
+    assert.equal(await old.balance(A, wallet), 1000); assert.equal((await old.stock()).left, 0); assert.equal((await day(old, B, 0, "b")).empty, true);
+    p.used = 0; p.ceiling = 1_000_000; assert.equal(await old.deliver(A), true); assert.deepEqual([p.held_.get(wallet), p.held_.get(address(2))], [1000, 0]);
+  }
+});
+
 test("two servers and one purse: a balance counts once, and nobody's day is written down as empty", async () => {
   const { c, p, play, file, make } = await community(2000); await play(A, 0); c.scanned(A, address(11), "palm of a", 0); c.close(); copyFileSync(file, `${file}.old`);
   // The restored one has compared everything. Then the first one pays.
@@ -495,6 +511,9 @@ test("a swap never goes without a lowest price, and keeps a rise for the member"
   const { c, p } = await community(); p.price = 0.001;
   for (const bad of [0, -1, NaN, undefined as any]) await assert.rejects(c.prepareSwap(address(11), 10_000, bad), /amount_invalid/);
   await assert.rejects(c.prepareSwap(address(11), 10_000, 11), /price_changed/);
-  assert.equal((await c.prepareSwap(address(11), 10_000, 10))[0]!.value, "10000 9.95");
-  assert.equal((await c.prepareSwap(address(11), 10_000, 5))[0]!.value, "10000 9.95");
+  assert.equal((await c.prepareSwap(address(11), 10_000, 10)).calls[0]!.value, "10000 9.95");
+  assert.equal((await c.prepareSwap(address(11), 10_000, 5)).calls[0]!.value, "10000 9.95");
+  // The price falls with every look: what is told and what is signed are one.
+  let looks = 0; p.worth = async (_, coins) => coins * (0.002 - 0.0005 * looks++); const s = await c.prepareSwap(address(11), 10_000, 5);
+  assert.deepEqual([looks, s.dollars, s.least, s.calls[0]!.value], [1, 20, 19.9, "10000 19.9"]);
 });

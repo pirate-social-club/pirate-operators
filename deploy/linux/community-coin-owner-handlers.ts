@@ -33,6 +33,20 @@ export interface CoinOwnerHandlersInputs {
   ) => Promise<{ coins: number; days: number }>;
 }
 
+const PICTURE_HASH_RE = /^[0-9a-f]{64}$/;
+
+function hasSkippedEntry(input: CoinSkippedInput | undefined): boolean {
+  if (!input) return false;
+  return Boolean(
+    input.name?.trim() ||
+      input.symbol?.trim() ||
+      input.pictureHash?.trim() ||
+      input.dollars?.trim() ||
+      input.perDay?.trim() ||
+      input.streak !== undefined,
+  );
+}
+
 /** In-process owner port passed from web2-service.ts to the paired Wizard. */
 export function createCommunityCoinOwnerPort(
   input: CoinOwnerHandlersInputs,
@@ -97,6 +111,12 @@ export function createCommunityCoinOwnerPort(
 
   return {
     read: () => readViewInternal(),
+
+    readPicture: async (hash) => {
+      if (typeof hash !== "string" || !PICTURE_HASH_RE.test(hash)) return null;
+      const session = await input.existingSession();
+      return session?.storage.readPicture(hash) ?? null;
+    },
 
     refresh: () =>
       input.enqueue(async () => {
@@ -209,8 +229,15 @@ export function createCommunityCoinOwnerPort(
 
     skip: (args) =>
       input.enqueue(async () => {
-        const { storage } = await input.ensureSession();
-        if (args?.input) {
+        const hasInput = hasSkippedEntry(args?.input);
+        const existing = await input.existingSession();
+        if (!existing && !hasInput) {
+          // Plain Skip without any entered input leaves zero files, key, or
+          // chain client on disk.
+          return { status: "not-set-up" as const, stepSkipped: true };
+        }
+        const { storage } = existing ?? (await input.ensureSession());
+        if (hasInput && args?.input) {
           const next: CoinSkippedInput = { ...args.input };
           if (typeof next.pictureHash === "string" && next.pictureHash !== "") {
             next.pictureHash = storage.storePicture(next.pictureHash);

@@ -22,6 +22,11 @@ import {
   walletStatusMessage,
 } from "../src/wallet/wallet-status-locale.ts";
 import {
+  coinWalletCatalog,
+  coinWalletMessage,
+  coinWeekDays,
+} from "../src/wallet/established/coin-wallet-locale.ts";
+import {
   accountRestrictedSentence,
   blockedAccountsFailedText,
   blockedAccountsHeading,
@@ -79,6 +84,7 @@ test("live status locale switches to Arabic only for explicit ?lang=ar", () => {
     [playbackStatusCatalog("en"), playbackStatusCatalog("ar")],
     [liveWatchStatusCatalog("en"), liveWatchStatusCatalog("ar")],
     [walletStatusCatalog("en"), walletStatusCatalog("ar")],
+    [coinWalletCatalog("en"), coinWalletCatalog("ar")],
     [liveRoomCatalog("en"), liveRoomCatalog("ar")],
     [karaokeResultsCatalog("en"), karaokeResultsCatalog("ar")],
     [songPageCatalog("en"), songPageCatalog("ar")],
@@ -91,6 +97,17 @@ test("live status locale switches to Arabic only for explicit ?lang=ar", () => {
   assert.equal(playbackStatusMessage("ar", "accessShort"), "تعذّر التشغيل");
   assert.equal(liveWatchStatusMessage("en", "tryAgain"), "Try again");
   assert.equal(walletStatusMessage("ar", "tryAgain"), "حاول مرة أخرى");
+  assert.equal(
+    coinWalletMessage("en", "alreadyEarnedToday", { symbol: "WAVE" }),
+    "You already earned today’s $WAVE.",
+  );
+  assert.ok(
+    coinWalletMessage("ar", "alreadyEarnedToday", { symbol: "WAVE" }).includes(
+      "\u2068$WAVE\u2069",
+    ),
+  );
+  assert.equal(coinWeekDays("en").length, 7);
+  assert.equal(coinWeekDays("ar").length, 7);
   assert.ok(accountRestrictedSentence("ar").trim().length > 0);
   assert.ok(restrictedVideoFailedText("ar").trim().length > 0);
   assert.ok(blockedAccountsHeading("ar").trim().length > 0);

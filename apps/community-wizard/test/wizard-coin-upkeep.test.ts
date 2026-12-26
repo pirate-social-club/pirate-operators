@@ -107,6 +107,7 @@ function coinDouble(
       if (readThrows) throw readThrows;
       return structuredClone(state);
     },
+    readPicture: async () => null,
     refresh: fail,
     estimate: fail,
     keep: fail,

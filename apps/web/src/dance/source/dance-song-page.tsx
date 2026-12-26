@@ -2,6 +2,7 @@
 // account-private latest attempt and recorder. Authenticated owner producer
 // replaces central session/persona services; shared routing stays host-owned.
 import { createDancePostingViewport, dancePostingAllowed } from "./dance-viewport.ts";
+import type { CommunityCoinCapability } from "../../api-contract.ts";
 import { isServer } from "@solidjs/web";
 import {
   createEffect,
@@ -92,6 +93,9 @@ export interface DanceSongPageProps {
   readonly onBack: () => void;
   readonly onSignIn: () => void;
   readonly onReview?: (review: AnyDanceReview) => void;
+  readonly coin?: CommunityCoinCapability | null;
+  readonly coinAccount?: string | null;
+  readonly coinFetcher?: typeof fetch;
 }
 type Ready = {
   account: DanceAccount;
@@ -768,6 +772,9 @@ export function DanceSongPage(props: DanceSongPageProps) {
                   }}
                   songLabel={selected()?.title}
                   recorder={props.recorder}
+                  coin={props.coin}
+                  coinAccount={props.coinAccount}
+                  coinFetcher={props.coinFetcher}
                   onSignIn={props.onSignIn}
                   onAccessLost={() => {
                     clear();

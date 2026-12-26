@@ -51,6 +51,12 @@ import { publishedKaraoke } from "./karaoke-song.ts";
 import { practiceAuthorization, signInV4 } from "./learning-sign-in.ts";
 import { noteChainWithdrawal } from "./learning-public-results.ts";
 import { songChange } from "./song-changes.ts";
+import {
+  coinReceiptInsertStatement,
+  karaokeCoinReceipt,
+  type CoinCompletionReceiptInput,
+  type CoinReceiptHooks,
+} from "./community-coin.ts";
 
 /** The application's Karaoke bindings. Karaoke is off until all are present. */
 export interface KaraokeEnv {
@@ -168,6 +174,7 @@ export interface KaraokePorts {
   config: CommunityConfig;
   reads: PublicReadPorts;
   now?: () => number;
+  coinReceipts?: CoinReceiptHooks;
 }
 const socketUrl = (env: KaraokeEnv) => {
   const origin = new URL(env.KARAOKE_OPERATOR_ORIGIN!);
@@ -237,8 +244,9 @@ async function connectionProof(
 }
 
 /**
- * Persists the signed public result index and lastTicket BEFORE settleTicket
- * clears state.open, so a failure leaves the ticket open for durable retry.
+ * Persists the signed public result index, lastTicket, and any qualifying coin
+ * completion receipt in one atomic D1 batch BEFORE settleTicket clears
+ * state.open, so a failure leaves the ticket open for durable retry.
  */
 async function settleResult(
   env: Env,
@@ -247,12 +255,21 @@ async function settleResult(
   postId: Hex,
   ticketId: Hex,
   result: Signed<KaraokeResultBody>,
+  coinReceipt: CoinCompletionReceiptInput | null = null,
 ) {
-  await store.set(
-    `publicKaraokeResult:${wallet.toLowerCase()}:${postId}:${ticketId}`,
-    { postId, result },
+  await store.batchSet(
+    [
+      {
+        key: `publicKaraokeResult:${wallet.toLowerCase()}:${postId}:${ticketId}`,
+        value: { postId, result },
+      },
+      {
+        key: `lastTicket:${wallet}:${postId}`,
+        value: ticketId,
+      },
+    ],
+    coinReceipt ? [coinReceiptInsertStatement(store.db, coinReceipt)] : [],
   );
-  await store.set(`lastTicket:${wallet}:${postId}`, ticketId);
   await settleTicket(env, store, wallet, ticketId, true);
 }
 
@@ -277,8 +294,19 @@ async function releaseOtherSong(
     ticket = await store.get<Signed<Ticket>>(`ticket:${ticketId}`),
     expired = (await store.now()) >= open.expiresAt,
     result = ticket && (await boundResult(env, store, ticket.body));
-  if (result && postId)
-    return settleResult(env, store, wallet, postId, ticketId, result);
+  if (result && postId) {
+    const coinReceipt = ports.coinReceipts?.enabled
+      ? karaokeCoinReceipt(
+          ports.config.communityId,
+          wallet,
+          result.body,
+          (ports.now ?? Date.now)(),
+        )
+      : null;
+    await settleResult(env, store, wallet, postId, ticketId, result, coinReceipt);
+    if (coinReceipt) ports.coinReceipts?.onSaved?.(coinReceipt.source);
+    return;
+  }
   // Before expiry a signed purchase could still be redeemed. An internal
   // operator sells none, so only there can a withdrawn song release early.
   if (
@@ -634,13 +662,34 @@ async function readAttempt(
         proof,
       };
     }
-    await settleResult(env, store, wallet, postId, ticketId, result);
+    const coinReceipt = ports.coinReceipts?.enabled
+      ? karaokeCoinReceipt(
+          ports.config.communityId,
+          wallet,
+          result.body,
+          (ports.now ?? Date.now)(),
+        )
+      : null;
+    await settleResult(env, store, wallet, postId, ticketId, result, coinReceipt);
+    if (coinReceipt) ports.coinReceipts?.onSaved?.(coinReceipt.source);
   }
   insist(result, "karaoke_result_pending", 409);
+  const coinReceipt = ports.coinReceipts?.enabled
+    ? karaokeCoinReceipt(
+        ports.config.communityId,
+        wallet,
+        result.body,
+        (ports.now ?? Date.now)(),
+      )
+    : null;
   // Idempotent repair on retry after settlement if the public index entry is absent.
   const publicIndexKey = `publicKaraokeResult:${wallet.toLowerCase()}:${postId}:${ticketId}`;
   if (!(await store.get(publicIndexKey))) {
-    await store.set(publicIndexKey, { postId, result });
+    await store.batchSet(
+      [{ key: publicIndexKey, value: { postId, result } }],
+      coinReceipt ? [coinReceiptInsertStatement(store.db, coinReceipt)] : [],
+    );
+    if (coinReceipt) ports.coinReceipts?.onSaved?.(coinReceipt.source);
   }
   const record = await call<{
     attemptId: Hex;
