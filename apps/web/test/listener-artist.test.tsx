@@ -1,0 +1,169 @@
+// The .eth listener page shows a song's artist in the list and player, and the
+// account's display name only where a song has no artist.
+import { flush } from "solid-js";
+import { afterEach, expect, test, vi } from "vitest";
+
+const canonicalOrigin = "https://community.example";
+const communityId = "0x" + "2".repeat(64);
+const authorId = "0x" + "4".repeat(64);
+const withArtistId = "0x" + "5".repeat(64);
+const withoutArtistId = "0x" + "6".repeat(64);
+const originalHash = location.hash;
+
+afterEach(() => {
+  location.hash = originalHash;
+  document.body.replaceChildren();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+test("listener page shows song artist in list and player, and account name only when artist is absent", async () => {
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async () => {});
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+  const songWithArtist = {
+    manifest: {
+      schema: "pirate.community-post/4",
+      postId: withArtistId,
+      authorId,
+      title: "Midnight Brass",
+      language: "en",
+      rating: "general",
+    },
+    audioUrl: `/api/public/posts/${withArtistId}/audio`,
+    artist: "Harbor Quartet",
+    postUrl: `/#song-${withArtistId}`,
+    transactionHash: "0x" + "a".repeat(64),
+  };
+  const songWithoutArtist = {
+    manifest: {
+      schema: "pirate.community-post/4",
+      postId: withoutArtistId,
+      authorId,
+      title: "Opening Tune",
+      language: "en",
+      rating: "general",
+    },
+    audioUrl: `/api/public/posts/${withoutArtistId}/audio`,
+    postUrl: `/#song-${withoutArtistId}`,
+    transactionHash: "0x" + "b".repeat(64),
+  };
+
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/.well-known/pirate-client.json") {
+      return Response.json({
+        schema: "pirate.community-client-config/1",
+        communityId,
+        canonicalOrigin,
+        apiBase: "/api",
+        protocolVersions: [1],
+        defaultLanguage: "en",
+        supportedLanguages: ["en"],
+        mirrors: [],
+      });
+    }
+    if (url.pathname === "/api/public/community") {
+      return Response.json({
+        communityId,
+        name: "Music Club",
+        description: "Public songs.",
+        lang: "en",
+        dir: "ltr",
+      });
+    }
+    if (url.pathname === "/api/feed") {
+      return Response.json({
+        schema: "pirate.community-feed/1",
+        communityId,
+        posts: [songWithArtist, songWithoutArtist],
+      });
+    }
+    if (url.pathname === "/api/public/authors") {
+      return Response.json({
+        schema: "pirate.community-profile-list/1",
+        communityId,
+        profiles: [
+          {
+            schema: "pirate.community-profile/1",
+            communityId,
+            authorId,
+            revision: 1,
+            displayName: "Community Account",
+            bio: null,
+            avatarRef: null,
+            coverRef: null,
+          },
+        ],
+      });
+    }
+    if (url.pathname === `/api/public/posts/${withArtistId}`) {
+      return Response.json(songWithArtist);
+    }
+    if (url.pathname === `/api/public/posts/${withoutArtistId}`) {
+      return Response.json(songWithoutArtist);
+    }
+    throw new Error(`unexpected fetch: ${url.href}`);
+  });
+
+  location.hash = "#/";
+  const configEl = document.createElement("script");
+  configEl.id = "pirate-listener-config";
+  configEl.type = "application/json";
+  configEl.textContent = JSON.stringify({
+    schema: "pirate.listener-entrance-config/1",
+    canonicalOrigin,
+    expectedCommunityId: communityId,
+  });
+  const appEl = document.createElement("div");
+  appEl.id = "app";
+  document.body.append(configEl, appEl);
+
+  await import("../src/listener/entry.tsx");
+
+  const withArtistCard = await vi.waitFor(() => {
+    flush();
+    const card = appEl.querySelector<HTMLElement>(`[data-community-post="${withArtistId}"]`);
+    expect(card).not.toBeNull();
+    return card!;
+  });
+  const withoutArtistCard = appEl.querySelector<HTMLElement>(
+    `[data-community-post="${withoutArtistId}"]`,
+  )!;
+
+  // In the list: artist appears for the song with artist; account name does not.
+  expect(withArtistCard.textContent).toContain("Harbor Quartet");
+  expect(withArtistCard.textContent).not.toContain("Community Account");
+  expect(withArtistCard.textContent).not.toContain("Unknown author");
+  expect(withArtistCard.querySelector(`a[href="${canonicalOrigin}/#profile-${authorId}"]`)).toBeNull();
+
+  // In the list: account name appears where the song has no artist.
+  expect(withoutArtistCard.textContent).toContain("Community Account");
+  expect(withoutArtistCard.textContent).not.toContain("Harbor Quartet");
+  expect(
+    withoutArtistCard.querySelector(`a[href="${canonicalOrigin}/#profile-${authorId}"]`),
+  ).not.toBeNull();
+
+  // In the song player detail view for the song with artist.
+  location.hash = `#song-${withArtistId}`;
+  window.dispatchEvent(new Event("hashchange"));
+  const detailWithArtist = await vi.waitFor(() => {
+    flush();
+    const article = appEl.querySelector<HTMLElement>(`[data-community-post="${withArtistId}"]`);
+    expect(article?.querySelector("h1")?.textContent).toContain("Midnight Brass");
+    return article!;
+  });
+  expect(detailWithArtist.textContent).toContain("Harbor Quartet");
+  expect(detailWithArtist.textContent).not.toContain("Community Account");
+
+  // In the song player detail view for the song without artist.
+  location.hash = `#song-${withoutArtistId}`;
+  window.dispatchEvent(new Event("hashchange"));
+  const detailWithoutArtist = await vi.waitFor(() => {
+    flush();
+    const article = appEl.querySelector<HTMLElement>(`[data-community-post="${withoutArtistId}"]`);
+    expect(article?.querySelector("h1")?.textContent).toContain("Opening Tune");
+    return article!;
+  });
+  expect(detailWithoutArtist.textContent).toContain("Community Account");
+  expect(detailWithoutArtist.textContent).not.toContain("Harbor Quartet");
+});

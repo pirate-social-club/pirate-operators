@@ -1031,13 +1031,17 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await page.goto(site.origin);
       await plays(page, 1).toBe(true);
       await expect(post(page, 1).locator("[data-feed-author]")).toHaveText("Harbor singer");
-      // One without a name has the generated one, and no profile to open.
-      await expect(post(page, 2).locator("[data-feed-author]")).not.toBeEmpty();
-      await expect(post(page, 2).locator('[data-feed-action="author"]')).toHaveCount(0);
+      // One without a name has the generated one, and still keeps a link to their profile.
+      await expect(post(page, 2).locator("[data-feed-author]")).toHaveText(/^User [0-9A-Z]{6}$/);
+      await expect(post(page, 2).locator('[data-feed-action="author"]')).toHaveCount(1);
       // From before authors were recorded: nobody is named.
       await expect(post(page, 3).locator("[data-feed-author]")).toHaveCount(0);
       await post(page, 1).getByRole("button", { name: "Open Harbor singer" }).click();
       await expect.poll(() => new URL(page.url()).hash).toBe(`#profile-${named}`);
+      await page.goto(site.origin);
+      await post(page, 2).scrollIntoViewIfNeeded();
+      await post(page, 2).locator("[data-feed-author]").click();
+      await expect.poll(() => new URL(page.url()).hash).toBe(`#profile-${unnamed}`);
     });
 
     test("a notice on Home covers the video and moves nothing", async ({

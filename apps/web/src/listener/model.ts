@@ -334,6 +334,7 @@ function parseSongView(
       ? { artworkUrl: raw.artworkUrl }
       : {}),
   });
+  const artist = typeof raw.artist === "string" ? raw.artist.trim() : "";
   return {
     manifest: {
       schema,
@@ -353,6 +354,7 @@ function parseSongView(
     postUrl: canonicalSongHref(canonicalOrigin, postId),
     transactionHash: raw.transactionHash,
     ...(artwork ? { artworkUrl: canonicalOrigin + artwork } : {}),
+    ...(artist ? { artist } : {}),
     ...(typeof raw.lyricsText === "string"
       ? { lyricsText: raw.lyricsText }
       : {}),

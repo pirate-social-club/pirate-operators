@@ -9,7 +9,9 @@ import {
   canonicalProfileHref,
   canonicalSongHref,
   canonicalSongProofHref,
+  fetchLinkedSong,
   fetchListenerCommunity,
+  fetchOlderSongs,
   listenerContentSecurityPolicy,
   parseListenerConfig,
   verifyListenerBootstrap,
@@ -512,4 +514,98 @@ test("mixed feeds keep valid songs in order and reject identity or origin drift"
     ),
     /invalid_canonical_origin/,
   );
+});
+
+test("listener model preserves artist across feed, older pages and linked songs while keeping missing artist optional", async () => {
+  const config = parseListenerConfig({
+    schema: "pirate.listener-entrance-config/1",
+    canonicalOrigin,
+    expectedCommunityId: communityId,
+  });
+  const olderId = "0x" + "6".repeat(64);
+  const linkedId = "0x" + "7".repeat(64);
+  const blankId = "0x" + "8".repeat(64);
+  const song = (id: string, artist?: unknown) => ({
+    manifest: {
+      schema: "pirate.community-post/4",
+      postId: id,
+      authorId,
+      title: `Song ${id.slice(-2)}`,
+      language: "en",
+      rating: "general",
+    },
+    audioUrl: `/api/public/posts/${id}/audio`,
+    transactionHash: "0x" + "5".repeat(64),
+    ...(artist !== undefined ? { artist } : {}),
+  });
+  const fetcher: typeof fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/.well-known/pirate-client.json") {
+      return Response.json({
+        schema: "pirate.community-client-config/1",
+        communityId,
+        canonicalOrigin,
+        apiBase: "/api",
+        protocolVersions: [1],
+        defaultLanguage: "en",
+        supportedLanguages: ["en"],
+        mirrors: [],
+      });
+    }
+    if (url.pathname === "/api/public/community") {
+      return Response.json({
+        communityId,
+        name: "Music Club",
+        description: "Songs",
+      });
+    }
+    if (url.pathname === "/api/feed") {
+      return Response.json({
+        schema: "pirate.community-feed/1",
+        communityId,
+        posts: [song(postId, "  Harbor Quartet  "), song(blankId, "   ")],
+        older: blankId,
+      });
+    }
+    if (url.pathname === "/api/public/songs") {
+      return Response.json({
+        schema: "pirate.community-songs/1",
+        communityId,
+        posts: [song(olderId, "Older Duo")],
+        next: null,
+      });
+    }
+    if (url.pathname === `/api/public/posts/${linkedId}`) {
+      return Response.json(song(linkedId, "Linked Solo"));
+    }
+    if (url.pathname === "/api/public/authors") {
+      return Response.json({
+        schema: "pirate.community-profile-list/1",
+        communityId,
+        profiles: [
+          {
+            schema: "pirate.community-profile/1",
+            communityId,
+            authorId,
+            revision: 1,
+            displayName: "Community Account",
+            bio: null,
+            avatarRef: null,
+            coverRef: null,
+          },
+        ],
+      });
+    }
+    throw new Error(`unexpected fetch: ${url.href}`);
+  };
+
+  const snapshot = await fetchListenerCommunity(config, fetcher);
+  assert.equal(snapshot.feed.posts[0]?.artist, "Harbor Quartet");
+  assert.equal(snapshot.feed.posts[1]?.artist, undefined);
+
+  const older = await fetchOlderSongs(snapshot, blankId, () => true, undefined, fetcher);
+  assert.equal(older.posts[0]?.artist, "Older Duo");
+
+  const linked = await fetchLinkedSong(snapshot, linkedId, () => true, undefined, fetcher);
+  assert.equal(linked?.posts[0]?.artist, "Linked Solo");
 });

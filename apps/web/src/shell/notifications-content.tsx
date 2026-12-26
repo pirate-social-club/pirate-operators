@@ -163,24 +163,25 @@ export function NotificationsContent(props: { view: NotificationsView }) {
               </Show>
               <Show when={view().results.length > 0}>
                 <ul aria-label="Activity" class="list-none p-0">
-                  <For each={view().results}>
+                  <For each={view().results} keyed={(result) => result.id}>
                     {(result) => (
                       <li>
-                        <a href={result.href} onClick={(event) => openInPlace(event, result.onOpen)}
+                        <a href={result().href} onClick={(event) => openInPlace(event, result().onOpen)}
                           class={cn(row, "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring")}>
-                          <ResultIcon tone={result.tone} />
+                          <ResultIcon tone={result().tone} />
                           <span
-                            class={cn("min-w-0 flex-1", result.unread ? "font-semibold" : "font-medium")}
-                            {...wordsAttrs(result.text)}
+                            class={cn("min-w-0 flex-1", result().unread ? "font-semibold" : "font-medium")}
+                            {...wordsAttrs(result().text)}
                           >
-                            {result.text}
-                            <Show when={result.age}>
+                            {result().text}
+                            <Show when={result().age}>
+                              {" "}
                               <span class="ms-2 inline-block whitespace-nowrap text-sm font-normal leading-5 text-muted-foreground">
-                                {result.age}
+                                {result().age}
                               </span>
                             </Show>
                           </span>
-                          <Show when={result.unread}>
+                          <Show when={result().unread}>
                             <span aria-hidden="true" class="size-2.5 shrink-0 rounded-full bg-primary" />
                             <span class="sr-only">New</span>
                           </Show>

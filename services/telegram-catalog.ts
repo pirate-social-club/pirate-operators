@@ -96,7 +96,9 @@ export function telegramPublishedCatalog(options: {
   referenceAudio: TelegramCatalogPort["referenceAudio"];
 }): TelegramCatalogPort {
   const origin = httpsOrigin(options.origin),
-    now = options.now ?? Date.now;
+    now = options.now ?? Date.now,
+    isWithdrawn = async (postId: string) =>
+      Boolean((await songChange(options.db, options.config.communityId, postId)).withdrawnAt);
   async function source(song: StudySong) {
     telegramCheck(
       song.communityId === options.config.communityId &&
@@ -105,12 +107,15 @@ export function telegramPublishedCatalog(options: {
       "telegram_wrong_community",
       403,
     );
+    telegramCheck(!(await isWithdrawn(song.postId)), "telegram_song_withdrawn", 410);
     const records = await publicSongs(
       options.db,
       options.config,
       options.reads,
       song.postId,
     );
+    if (records.length !== 1)
+      telegramCheck(!(await isWithdrawn(song.postId)), "telegram_song_withdrawn", 410);
     telegramCheck(records.length === 1, "telegram_song_unavailable", 404);
     const lyrics = await publicLyricManifest(
       records[0].post,
@@ -241,10 +246,19 @@ export function telegramPublishedCatalog(options: {
       };
     },
     async song(actor, key, grant) {
-      const known = await named(key),
-        [record] = known
-          ? await publicSongs(options.db, options.config, options.reads, known.postId)
-          : [];
+      telegramCheck(
+        actor.communityId === options.config.communityId,
+        "telegram_wrong_community",
+        403,
+      );
+      const known = await named(key);
+      if (known)
+        telegramCheck(!(await isWithdrawn(known.postId)), "telegram_song_withdrawn", 410);
+      const [record] = known
+        ? await publicSongs(options.db, options.config, options.reads, known.postId)
+        : [];
+      if (known && !record)
+        telegramCheck(!(await isWithdrawn(known.postId)), "telegram_song_withdrawn", 410);
       telegramCheck(record, "telegram_song_revision_changed", 409);
       // A download or a link needs no lyrics, so an unreadable file stops neither.
       const [lyrics] = await readableLyrics([record.post], options.reads),
@@ -257,8 +271,7 @@ export function telegramPublishedCatalog(options: {
         (entry) => entry.line,
       );
     },
-    withdrawn: async (postId) =>
-      Boolean((await songChange(options.db, options.config.communityId, postId)).withdrawnAt),
+    withdrawn: isWithdrawn,
     referenceAudio: options.referenceAudio,
   };
   return catalog;
