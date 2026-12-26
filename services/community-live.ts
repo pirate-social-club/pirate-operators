@@ -1297,6 +1297,10 @@ export async function communityLiveApi(
           current.postId === postId && current.mediaTransport === "swarm", "live_broadcast_not_found", 404);
         const refused = publicFileRefusal(current, path, now());
         if (refused) throw refused;
+        // A slower feed attempt can retire this writer while the winning
+        // read verifies its version or waits for the final visibility check.
+        insist(env.LIVE_PAID_OWNER && livePaidWriterMatches(playbackTransport, env, env.LIVE_PAID_OWNER),
+          "live_paid_writer_invalid", 503);
       }
       const bodyBytes = new Uint8Array(bytes.byteLength);
       bodyBytes.set(bytes);
