@@ -361,8 +361,9 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv, UpgradeHold
   COMMUNITY_PUBLISHER_PRIVATE_KEY: string;
   /** Pirate's provider key for the one forced alignment per lyric revision. */
   ALIGNMENT_ELEVENLABS_API_KEY?: string;
-  /** Host-side Unix-socket speech vault proxy (keeps ElevenLabs keys out of Worker env). */
+  /** Only song metadata travels to the Genius service. */
   COMMUNITY_GENIUS_SERVICE?: GeniusService;
+  /** Host-side Unix-socket speech vault proxy (keeps ElevenLabs keys out of Worker env). */
   COMMUNITY_SPEECH_SERVICE?: Pick<Fetcher, "fetch">;
   REWARDS_PROFILE_JSON?: string;
   WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC?: string;

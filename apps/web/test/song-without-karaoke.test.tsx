@@ -82,18 +82,22 @@ test("the author reads it in Arabic, from right to left", async () => {
 });
 
 test("listeners answer once, see the source and play again without a graded attempt", async () => {
-  const read = vi.fn(async () => Response.json({
-    songId: 4, questions: [
-      { prompt: "Which year?", choices: ["2004", "2008", "2010", "2012"], answer: 1 },
-      { prompt: "Which instrument?", choices: ["Piano", "Flute", "Violin", "Cello"], answer: 2, referentId: 52 },
-    ],
-  }));
+  const path = `/api/public/posts/${postId}/trivia`;
+  const read = vi.fn(async (url: string): Promise<Response> => {
+    if (url !== path || read.mock.calls.length > 1) throw Error("unexpected song read");
+    return Response.json({
+      songId: 4, questions: [
+        { prompt: "Which year?", choices: ["2004", "2008", "2010", "2012"], answer: 1 },
+        { prompt: "Which instrument?", choices: ["Piano", "Flute", "Violin", "Cello"], answer: 2, referentId: 52 },
+      ],
+    });
+  });
   vi.stubGlobal("fetch", read);
   try {
     const { root } = await songPage(undefined, null, { ...song, artist: "Harbor Ensemble" });
     const button = (label: string) => [...root.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
     await vi.waitFor(() => expect(button("2004")).toBeTruthy());
-    expect(read.mock.calls[0]).toContain(`/api/public/posts/${postId}/trivia`);
+    expect(read.mock.calls[0]?.[0]).toBe(path);
     button("2004")!.click();
     await vi.waitFor(() => expect(root.textContent).toContain("Correct answer: 2008"));
     expect(button("2008")?.disabled).toBe(true);

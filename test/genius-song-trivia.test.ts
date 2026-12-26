@@ -3,13 +3,35 @@
 // a failed replacement, provider downtime blocking a post, duplicate work,
 // stale questions surviving a title correction or withdrawal.
 import assert from "node:assert/strict";
+import { request as localRequest } from "node:http";
 import { readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import test from "node:test";
 import { hostedWizardFixture } from "./fixtures/web2-hosted-wizard.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
+import { createPublicResults } from "../services/public-song-feed.ts";
 import { communityQueue, communityScheduled } from "../services/community-application.ts";
 import type { SongTrivia } from "../packages/community/song-trivia.ts";
+
+// Cross the installed private listener, including its path and body checks.
+function socket(directory: string) {
+  return async (request: Request) => {
+    const bytes = Buffer.from(await request.arrayBuffer());
+    return new Promise<Response>((resolve, reject) => {
+      const call = localRequest({
+        socketPath: join(directory, "community-genius.sock"), path: new URL(request.url).pathname,
+        method: request.method, signal: request.signal, agent: false,
+      }, response => {
+        const parts: Buffer[] = [];
+        response.on("data", part => parts.push(part));
+        response.once("error", reject);
+        response.once("end", () => resolve(new Response(parts.length ? Buffer.concat(parts) : null, { status: response.statusCode })));
+      });
+      call.once("error", reject);
+      call.end(bytes);
+    });
+  };
+}
 
 const token = "fixture-client-token";
 const artist = "Harbor Ensemble";
@@ -39,7 +61,13 @@ function provider() {
           ...(state.ambiguous ? [hit(5, artist)] : []),
         ] });
       if (url.pathname === "/songs/4")
-        return data({ song: { ...hit(4, artist).result, release_date_components: { year: 2008, month: 7 } } });
+        return data({ song: { ...hit(4, artist).result, release_date_components: { year: 2008, month: 7 },
+          song_relationships: [
+            { relationship_type: "samples", songs: [{ id: 40 }] },
+            { relationship_type: "interpolates", songs: [] },
+            { relationship_type: "remix_of", songs: [] },
+            { relationship_type: "cover_of", songs: [] },
+          ] } });
       if (url.pathname === "/referents" && url.searchParams.get("song_id") === "4" &&
           url.searchParams.get("text_format") === "plain" && url.searchParams.get("per_page") === "50")
         return data({ referents: [
@@ -68,7 +96,7 @@ test("paired setup checks the token before replacing it and never reads it back"
   const saved = await f.send("genius-save", body);
   assert.deepEqual(saved.genius, { connected: true, generation: 1 });
   assert.equal(JSON.stringify(saved).includes(token), false);
-  const stored = await readFile(join(dirname(f.journal), "community-genius", "credential.json"), "utf8");
+  const stored = await readFile(join(f.directory, "community-genius", "credential.json"), "utf8");
   assert.equal(stored.includes(token), false);
   await f.restart();
   assert.deepEqual((await f.state()).genius, saved.genius);
@@ -90,7 +118,7 @@ test("published song gets one sourced quiz through maintenance, hidden after an 
   const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2 });
   t.after(f.close);
   const { env } = f.application;
-  env.COMMUNITY_GENIUS_SERVICE = { fetch: (request: Request) => wizard.genius()!.fetch(request) };
+  env.COMMUNITY_GENIUS_SERVICE = { fetch: socket(wizard.directory) };
   const owner = await f.login();
   let id = "";
   p.paths.length = 0;
@@ -103,9 +131,15 @@ test("published song gets one sourced quiz through maintenance, hidden after an 
   } });
   assert.equal(f.effects.broadcasts, 1);
   assert.equal(p.requests.length, 1, "publication did not wait for a Genius API request");
-  p.unavailable = false;
+  let now = Date.now();
+  env.PUBLIC_RESULTS = createPublicResults(() => now);
   const read = () => f.application.fetch(`/api/public/posts/${id}/trivia`);
   await f.application.fetch("/api/feed");
+  await communityScheduled(env);
+  assert.equal((await read()).status, 202, "rate limit leaves a retry, no failed post");
+  assert.equal(p.requests.length, 2);
+  p.unavailable = false;
+  now += 61_000;
   await communityScheduled(env);
   const response = await read();
   assert.equal(response.status, 200);
@@ -114,6 +148,7 @@ test("published song gets one sourced quiz through maintenance, hidden after an 
   assert.doesNotMatch(JSON.stringify(quiz), /private fragment|fixture-client-token|baseball|boxing/i);
   const answers = quiz.questions.map(q => q.choices[q.answer]);
   assert.ok(answers.includes("2008"));
+  assert.ok(answers.includes("It samples another track"));
   assert.ok(answers.includes("Saxophone"));
   assert.ok(answers.includes("Metaphor"));
   for (const q of quiz.questions) {
@@ -130,10 +165,14 @@ test("published song gets one sourced quiz through maintenance, hidden after an 
   const rename = await operator.write(`/api/operator/songs/${id}/title`, "POST",
     JSON.stringify({ title: "Different recording" }), { "content-type": "application/json" });
   assert.equal(rename.status, 200);
-  assert.notEqual((await read()).status, 200);
+  assert.equal((await read()).status, 204);
+  const withdraw = await operator.write(`/api/operator/songs/${id}/withdraw`, "POST",
+    "{}", { "content-type": "application/json" });
+  assert.equal(withdraw.status, 200);
+  assert.equal((await read()).status, 204);
   p.ambiguous = true;
   p.paths.length = 0;
-  const result = await wizard.genius()!.fetch(new Request("https://trivia.internal/generate", {
+  const result = await socket(wizard.directory)(new Request("https://trivia.internal/generate", {
     method: "POST", body: JSON.stringify({ title, artist, generation: 1 }),
   }));
   assert.equal(result.status, 204);

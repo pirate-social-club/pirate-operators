@@ -136,6 +136,26 @@ export async function generateGeniusTrivia(token: string, send: GeniusTransport,
     if (data.next_page !== page + 1 && data.referents.length < 50) break;
   }
   const questions = annotated(songId, refs);
+  // Use only directions explicitly present in the data. A song sampled by
+  // another recording need not itself contain a sample.
+  const relationships = new Map([
+    ["samples", "It samples another track"],
+    ["interpolates", "It interpolates another track"],
+    ["cover_of", "It covers another song"],
+    ["remix_of", "It remixes another track"],
+    ["references", "It references another song"],
+  ]);
+  const present = new Set<string>(), absent = new Set<string>();
+  for (const link of rows(song.song_relationships)) {
+    const type = link.relationship_type ?? link.type;
+    const label = typeof type === "string" && relationships.get(type);
+    if (!label || !Array.isArray(link.songs)) continue;
+    if (!link.songs.length) absent.add(label);
+    else if (rows(link.songs).some(item => id(item.id) && item.id !== songId)) present.add(label);
+  }
+  const other = [...absent].filter(label => !present.has(label));
+  if (present.size && other.length >= 3)
+    questions.push(question("Which connection to another recording does Genius list?", [...present][0]!, other));
   const date = record(song.release_date_components);
   const iso = typeof song.release_date === "string" ? /^(\d{4})(?:-(\d{2})-\d{2})?$/.exec(song.release_date) : null;
   const year = date.year ?? Number(iso?.[1]);

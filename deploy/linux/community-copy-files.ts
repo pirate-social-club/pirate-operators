@@ -98,6 +98,7 @@ const LEFT_OUT: Record<CopyRoot, [pattern: RegExp, reason: string][]> = {
     [/^wizard\/ens-mirror\/filebase-ipns\.token$/, "token"],
     [/^wizard\/telegram-bot\/.*\.secret(\..+)?$/, "token"],
     [/^wizard\/community-(media|speech)-vault$/, "token"],
+    [/^wizard\/community-genius$/, "token"],
     [/^copy-work-\d+$/, "a copy that did not finish"],
     [/^maintenance\/(backups|restore-preserved|pirate-web2-inspect-[\w-]+)$/, "older database"],
     [/^data\/\.restore-db-[\w.-]+$/, "older database"],

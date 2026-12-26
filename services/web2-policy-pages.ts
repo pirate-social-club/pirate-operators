@@ -37,6 +37,8 @@ ${videoTermsArabic}`;
 
 export const web2Privacy = `For Study and Karaoke, your microphone audio goes through the community operator to ElevenLabs for speech recognition, with provider logging enabled. This pilot runs on a test network and does not promise end-to-end encryption from the speech provider or zero provider retention. For Dance, your camera video with its sound is uploaded to the community operator and processed on the operator's host, which puts the song in place of that sound and prepares the clip for review.
 
+If the community enables song trivia, its server sends the published song title and artist to Genius. Quiz answers and scores stay in your browser until you leave the song page.
+
 Raw Study and Karaoke audio is used transiently and is not kept in history downloads. When you finish a Study lesson or a Karaoke take, its result is public under your wallet address: the song, the time and how you did on each line, in Study on each try. The lyrics, the words that were heard and your audio are not in it. A lesson you have not finished and a take that broke off are not shown.
 
 Your own history has the lyrics, the words that were heard, grades and retries. The operator holds it for about thirty days after the lesson or take ends, and only you can download it while signed in. A public Study result goes away with that history; a public Karaoke result stays.

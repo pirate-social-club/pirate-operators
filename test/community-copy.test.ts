@@ -68,6 +68,7 @@ const NEVER = {
 const NEVER_FOLDERS = {
   "state/wizard/community-media-vault": "token",
   "state/wizard/community-speech-vault": "token",
+  "state/wizard/community-genius": "token",
   "state/maintenance/backups": "older database",
   "setup/attended": "work of setup, with the owner's link",
   "setup/tools-k3_x9ab2": "downloaded release",

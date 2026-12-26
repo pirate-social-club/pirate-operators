@@ -1,4 +1,4 @@
-import { createSignal, For, onCleanup, onSettled, Show } from "solid-js";
+import { createEffect, createSignal, For, Show } from "solid-js";
 import { validTrivia, type SongTrivia } from "../../../../packages/community/song-trivia.ts";
 import { Button, cn } from "../design-system.ts";
 import { memberFetch } from "../live/member-service.ts";
@@ -6,25 +6,27 @@ import { memberFetch } from "../live/member-service.ts";
 /** Mounted for one post. Choices and score live only for this visit. */
 export function SongTriviaPanel(props: { postId: string }) {
   const [quiz, setQuiz] = createSignal<SongTrivia>();
-  const abort = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const path = `/api/public/posts/${props.postId}/trivia`;
-  async function load(retries: number) {
-    try {
-      const response = await memberFetch(path, { signal: abort.signal });
-      if (abort.signal.aborted) return;
-      if (response.status === 202 && retries > 0) {
-        timer = setTimeout(() => void load(retries - 1), 30_000);
-      } else if (response.status === 200) {
-        const result: unknown = await response.json();
-        if (!abort.signal.aborted && validTrivia(result)) setQuiz(result);
+  createEffect(() => props.postId, postId => {
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const path = `/api/public/posts/${postId}/trivia`;
+    async function load(retries: number) {
+      try {
+        const response = await memberFetch(path, { signal: abort.signal });
+        if (abort.signal.aborted) return;
+        if (response.status === 202 && retries > 0) {
+          timer = setTimeout(() => void load(retries - 1), 30_000);
+        } else if (response.status === 200) {
+          const result: unknown = await response.json();
+          if (!abort.signal.aborted && validTrivia(result)) setQuiz(result);
+        }
+      } catch {
+        // A quiz is optional. The song and its player stay available.
       }
-    } catch {
-      // A quiz is optional. The song and its player stay available.
     }
-  }
-  onSettled(() => { void load(4); });
-  onCleanup(() => { abort.abort(); clearTimeout(timer); });
+    void load(4);
+    return () => { abort.abort(); clearTimeout(timer); };
+  });
   return <Show when={quiz()} keyed>{data => <Quiz data={data} />}</Show>;
 }
 

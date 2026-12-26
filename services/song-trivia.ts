@@ -7,7 +7,10 @@ export interface GeniusService {
   fetch(request: Request): Promise<Response>;
 }
 
-const prefix = (community: string) => "songTrivia:" + community + ":";
+// Separate ranges keep each tick proportional to outstanding work, even
+// after a community has accumulated years of finished quizzes.
+const pendingPrefix = (community: string) => "waitingTrivia:" + community + ":";
+const settledPrefix = (community: string) => "songTrivia:" + community + ":";
 interface Pending {
   state: "waiting";
   generation: number;
@@ -41,38 +44,41 @@ export async function queueTrivia(db: D1Database, service: GeniusService, commun
   await db.batch(jobs.map(job => db.prepare(
     `INSERT OR IGNORE INTO karaoke_state(key,value)
      SELECT ?||m.post_id,? FROM publication_jobs j JOIN media_submissions m ON m.submission_id=j.submission_id
-     WHERE j.job_id=? AND j.phase='published'`,
-  ).bind(prefix(community), JSON.stringify(pending), job)));
+     WHERE j.job_id=? AND j.phase='published'
+       AND NOT EXISTS (SELECT 1 FROM karaoke_state WHERE key=?||m.post_id)`,
+  ).bind(pendingPrefix(community), JSON.stringify(pending), job, settledPrefix(community))));
 }
 
 async function visible(db: D1Database, config: CommunityConfig, reads: PublicReadPorts, postId: string) {
-  const [record] = await publicSongs(db, config, reads, postId);
-  if (!record) return;
   const change = await songChange(db, config.communityId, postId);
   if (change.withdrawnAt || !change.artist?.trim()) return;
+  const [record] = await publicSongs(db, config, reads, postId);
+  if (!record) return null;
   return { title: change.title ?? record.post.title, artist: change.artist, transactionHash: record.transactionHash };
 }
 
 // Claim one item per maintenance tick. A crash leaves a timed lease. The final
 // compare-and-set prevents a late reply from overwriting a newer attempt.
 export async function prepareTrivia(db: D1Database, service: GeniusService, config: CommunityConfig, reads: PublicReadPorts, now: number) {
-  const from = prefix(config.communityId);
+  const from = pendingPrefix(config.communityId);
   const row = await db.prepare(
     `SELECT key,value FROM karaoke_state WHERE key>=? AND key<?
        AND json_extract(value,'$.state')='waiting' AND json_extract(value,'$.due')<=?
        ORDER BY json_extract(value,'$.due'),key LIMIT 1`,
   ).bind(from, from.slice(0, -1) + ";", now).first<{ key: string; value: string }>();
   if (!row) return;
-  const update = async (before: string, after: string) =>
-    (await db.prepare("UPDATE karaoke_state SET value=? WHERE key=? AND value=?")
-      .bind(after, row.key, before).run()).meta.changes;
+  const postId = row.key.slice(from.length);
+  const update = async (before: string, after: string, finished = false) =>
+    (await db.prepare("UPDATE karaoke_state SET key=?, value=? WHERE key=? AND value=?")
+      .bind(finished ? settledPrefix(config.communityId) + postId : row.key, after, row.key, before).run()).meta.changes;
   const job = JSON.parse(row.value) as Pending;
   const lease = JSON.stringify({ ...job, attempts: job.attempts + 1, due: now + 120_000 });
   if (!await update(row.value, lease)) return;
   let result: Work = { state: "skipped" };
   try {
-    const postId = row.key.slice(from.length);
     const song = await visible(db, config, reads, postId);
+    // The chain index can lag a newly confirmed publication.
+    if (song === null) throw Error("song_proof_pending");
     if (song && job.attempts < 4) {
       const response = await call(service, "generate", {
         generation: job.generation, title: song.title, artist: song.artist,
@@ -88,12 +94,12 @@ export async function prepareTrivia(db: D1Database, service: GeniusService, conf
     if (job.attempts < 3)
       result = { ...job, attempts: job.attempts + 1, due: now + 60_000 * 2 ** job.attempts };
   }
-  await update(lease, JSON.stringify(result));
+  await update(lease, JSON.stringify(result), result.state !== "waiting");
 }
 
 export async function readTrivia(db: D1Database, config: CommunityConfig, reads: PublicReadPorts, postId: string) {
-  const value = await db.prepare("SELECT value FROM karaoke_state WHERE key=?")
-    .bind(prefix(config.communityId) + postId).first<string>("value");
+  const value = await db.prepare("SELECT value FROM karaoke_state WHERE key IN (?,?)")
+    .bind(pendingPrefix(config.communityId) + postId, settledPrefix(config.communityId) + postId).first<string>("value");
   if (!value) return null;
   const row = JSON.parse(value) as Work;
   if (row.state === "skipped") return null;
