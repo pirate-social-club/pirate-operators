@@ -1,5 +1,6 @@
-// Paid Live edge cases for EIP-7702 smart accounts, OtherPurchase, fast cancel
-// nonce saving, and tight second-Live storage dates in English and Arabic.
+// Paid Live edge cases for EIP-7702 smart accounts (including malformed and silent
+// wallet code replies), OtherPurchase, and tight second-Live storage dates in
+// English and Arabic.
 import { render, type JSX } from "@solidjs/web";
 import { flush } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
@@ -49,13 +50,6 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
-
-async function storageSlot(orderId: string, payerAddress: string) {
-  const bytes = new Uint8Array(
-    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(orderId + ":" + payerAddress.toLowerCase())),
-  );
-  return "pirate.live-payment.v1." + Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
-}
 
 let hashing = 0;
 const digest = crypto.subtle.digest.bind(crypto.subtle);
@@ -141,15 +135,12 @@ function mountView(view: () => JSX.Element, script: Record<string, Reply[]> = {}
 }
 
 function stubWallet(opts: {
-  chain?: string; code?: string;
-  knownTx?: () => unknown;
-  finalizedCount?: () => number;
-  minedCount?: () => number;
-  bought?: () => boolean;
+  chain?: string; code?: unknown; hangCode?: boolean;
 } = {}) {
   const state = {
     chain: opts.chain ?? "0x64",
-    code: opts.code ?? "0x",
+    code: opts.code !== undefined ? opts.code : "0x",
+    hangCode: opts.hangCode ?? false,
     sends: [] as unknown[],
   };
   vi.stubGlobal("ethereum", {
@@ -160,18 +151,14 @@ function stubWallet(opts: {
         case "eth_requestAccounts":
         case "eth_accounts": return [payer];
         case "eth_chainId": return state.chain;
-        case "eth_getCode": return state.code;
+        case "eth_getCode":
+          if (state.hangCode) return new Promise(() => {});
+          return state.code;
         case "eth_call": return "0x" + ((params![0] as { data: string }).data.startsWith("0xc81e25ab")
-          ? word(opts.bought?.() ? 1n : 0n).repeat(6) : word(total));
+          ? word(0n).repeat(6) : word(total));
         case "eth_estimateGas":
         case "eth_gasPrice": return "0x1";
         case "eth_getBalance": return "0x100";
-        case "eth_getTransactionByHash": return opts.knownTx ? opts.knownTx() : null;
-        case "eth_getTransactionCount": {
-          const tag = params![1];
-          const count = tag === "finalized" ? (opts.finalizedCount?.() ?? 0) : (opts.minedCount?.() ?? 0);
-          return "0x" + count.toString(16);
-        }
         case "eth_getTransactionReceipt": return null;
         case "eth_sendTransaction": state.sends.push(params?.[0]); return purchaseHash;
         default: throw new Error("unexpected wallet method " + method);
@@ -244,6 +231,50 @@ test.each([
   },
 );
 
+test("malformed or silent eth_getCode is never called a smart account and never leaves Reserve dead", async () => {
+  // Malformed/null eth_getCode on invite lets Reserve ask the server instead of mislabeling.
+  for (const bad of [null, "0x0", "0x123", "not-hex", ""] as const) {
+    location.hash = inviteRoute;
+    stubWallet({ code: bad });
+    const ui = mountView(
+      () => <LivePaymentPage route={inviteRoute} community={community} session={session} signIn={() => {}} leave={() => {}} />,
+      { [reservePath]: [[200, { reserved: true }]] },
+    );
+    await appears(() => ui.button("Reserve")?.disabled === false, "Reserve stays open for " + String(bad));
+    expect(ui.text()).not.toContain("smart account");
+    await ui.click("Reserve");
+    await appears(() => ui.calls.some(c => c.key === reservePath), "server decides for " + String(bad));
+    unmount();
+    vi.useRealTimers();
+  }
+
+  // A silent wallet hanging on eth_getCode times out after ~3 s so the server decides and Reserve is never dead.
+  location.hash = inviteRoute;
+  stubWallet({ hangCode: true });
+  const silentUi = mountView(
+    () => <LivePaymentPage route={inviteRoute} community={community} session={session} signIn={() => {}} leave={() => {}} />,
+    { [reservePath]: [[409, { error: "live_payer_smart_account" }]] },
+  );
+  await silentUi.click("Reserve");
+  expect(silentUi.calls.some(c => c.key === reservePath)).toBe(false);
+  await advance(3_100);
+  await appears(() => silentUi.calls.some(c => c.key === reservePath), "server called after 3 s probe timeout");
+  await appears(() => silentUi.line().startsWith("This wallet is set to a smart account"), "server verdict shown");
+  unmount();
+  vi.useRealTimers();
+
+  // On the payment page, null eth_getCode says Couldn't check your wallet, never smart account.
+  location.hash = paymentRoute;
+  stubWallet({ code: null });
+  const payUi = mountView(
+    () => <LivePaymentPage route={paymentRoute} community={community} session={session} signIn={() => {}} leave={() => {}} />,
+  );
+  await payUi.click("Pay");
+  await appears(() => payUi.line() === "Couldn’t check your wallet / Check it before you pay.", "malformed code is unknown");
+  expect(payUi.text()).not.toContain("smart account");
+  expect(payUi.text()).not.toContain("Wrong wallet");
+});
+
 test.each([
   ["/", "This payment doesn’t count", "It came from another sender or with different terms", "The earlier payment didn’t count.", false],
   ["/?lang=ar", "هذه الدفعة لا تُحتسب", "وصلت الدفعة من مرسل آخر أو بشروط مختلفة", "لم تُحتسب الدفعة السابقة", true],
@@ -288,56 +319,6 @@ test.each([
       { "GET /api/live/reserved-setup": [[200, { setupId: null, otherPurchase: true }]] },
     );
     await appears(() => hostUi.text().includes(hostNotice), "host sees earlier payment did not count");
-  },
-);
-
-test.each([
-  ["/", "Payment failed / Ask the host for a new link.", false],
-  ["/?lang=ar", "فشلت الدفعة / اطلب رابطًا جديدًا من المضيف.", true],
-] as const)(
-  "a fast cancel in the wallet saves the nonce at send, reports it, and ends the hold once final (%s)",
-  async (url, expectedFailed, arabic) => {
-    history.replaceState(null, "", url);
-    location.hash = paymentRoute;
-    let known: unknown = null;
-    let finalized = 4;
-    let mined = 4;
-    stubWallet({
-      knownTx: () => known,
-      finalizedCount: () => finalized,
-      minedCount: () => mined,
-      bought: () => false,
-    });
-    const confirmations: Reply[] = [[200, { handle, chainId: 100, phase: "waiting" }]];
-    const ui = mountView(
-      () => <LivePaymentPage route={paymentRoute} community={community} session={session} signIn={() => {}} leave={() => {}} />,
-      { [confirmPath]: confirmations },
-    );
-    known = { hash: purchaseHash, from: payer, to: postage, input: ui.review.purchase, nonce: "0x4" };
-    await ui.click("Pay");
-    await ui.click("Pay 6.08 xBZZ");
-    await appears(() => ui.line().startsWith("Checking your payment"), "sent payment tracked");
-    const slot = await storageSlot(order, payer);
-    expect(localStorage.getItem(slot + ".number")).toBe(purchaseHash + ":4");
-    await appears(
-      () => ui.calls.some(c => c.key === sentPath && c.headers.get("x-live-payment-nonce") === "4"),
-      "nonce reported to server",
-    );
-
-    // Fast cancel: tx disappears from mempool immediately; stays checking until final.
-    known = null;
-    mined = 5;
-    await advance(6_000);
-    expect(ui.line()).toContain("Checking your payment");
-
-    // Once finalized and quote ended, the server reports no 30-min hold and the UI shows failed immediately.
-    finalized = 5;
-    confirmations[0] = [200, { handle, chainId: 100, phase: "expired" }];
-    await advance(610_000);
-    await appears(() => ui.line() === expectedFailed, "failed without 30-min hold");
-    if (arabic) {
-      expect(ui.root.querySelector('[lang="ar"][dir="rtl"]')?.textContent).toContain("فشلت الدفعة");
-    }
   },
 );
 

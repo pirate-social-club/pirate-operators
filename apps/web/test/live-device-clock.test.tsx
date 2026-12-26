@@ -561,14 +561,14 @@ test("wrong clock disables non-sent retry buttons with a warning and still allow
 
   unmount();
 
-  // 3. Sent-payment check ("Couldn't find your payment" from a lost approval): always runs even on a wrong clock.
+  // 3. Sent-payment check ("Couldn't find your payment" from a corrupted record): always runs even on a wrong clock.
   vi.setSystemTime(serverNow() + 45_000);
   const bytes = new Uint8Array(
     await crypto.subtle.digest("SHA-256", new TextEncoder().encode(orderId + ":" + payer)),
   );
   const slot =
     "pirate.live-payment.v1." + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  localStorage.setItem(slot, "approve:?");
+  localStorage.setItem(slot, "corrupted-record");
   const sentLifetime = new AbortController();
   const sentClient = liveCheckout(current, sentLifetime.signal, true);
   const sentPage = mount(() => (

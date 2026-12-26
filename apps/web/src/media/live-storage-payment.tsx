@@ -6,7 +6,7 @@ import {
 } from "../live/live-checkout.ts";
 import { livePayerCatalog } from "../live/live-payer-locale.ts";
 import { sponsorReview, type MountedFunding } from "./live-storage-review.ts";
-import { askedBefore, createRecoveryWallet, pendingStoragePurchase, pendingStoragePurchaseNonce } from "./live-storage-recovery.ts";
+import { askedBefore, createRecoveryWallet, pendingStoragePurchase } from "./live-storage-recovery.ts";
 import type { EIP1193Provider, WalletOrder, WalletResult } from "./live-storage-wallet.ts";
 
 export const transactionHref = (hash: string) => "https://gnosisscan.io/tx/" + hash;
@@ -140,36 +140,13 @@ export function createStoragePayer(props: PayProps) {
   const load = (signal: AbortSignal) => props.client.review(props.handle, props.terms, props.payer, signal)
     .catch((error: unknown) => { heldUntilMs = paymentOnItsWay(error)?.untilMs; throw error; });
   /** While a sent payment is not mined, the service offers nobody another price. */
-  let sentState: "none" | "sending" | "sent" = "none";
-  let sentNonceReported: string | undefined;
-  let pendingNonce: string | undefined;
-  async function sendProgress(nonce?: string) {
+  let reported = false;
+  async function report() {
+    if (reported) return;
+    reported = true;
     for (let tries = 0; tries < 6 && !lifetime.signal.aborted; tries++) {
-      const useNonce = nonce ?? pendingNonce;
-      try {
-        await props.client.progress(props.handle, "sent", lifetime.signal, useNonce);
-        if (useNonce) sentNonceReported = useNonce;
-        return true;
-      } catch {
-        await new Promise(resolve => setTimeout(resolve, 5_000));
-      }
-    }
-    return false;
-  }
-  async function report(nonce?: string) {
-    if (nonce) pendingNonce = nonce;
-    if (nonce && sentNonceReported === nonce) return;
-    if (sentState === "none") {
-      sentState = "sending";
-      const ok = await sendProgress(nonce);
-      sentState = ok ? "sent" : "none";
-      if (ok && pendingNonce && sentNonceReported !== pendingNonce) {
-        void sendProgress(pendingNonce);
-      }
-      return;
-    }
-    if (sentState === "sent" && nonce && sentNonceReported !== nonce) {
-      await sendProgress(nonce);
+      try { return await props.client.progress(props.handle, "sent", lifetime.signal); }
+      catch { await new Promise(resolve => setTimeout(resolve, 5_000)); }
     }
   }
   const settled = (next: PayStep) => { clearTimeout(renewal); setStep(next); };
@@ -196,7 +173,6 @@ export function createStoragePayer(props: PayProps) {
       canSubmit: () => props.canPay() && !props.clockOff?.(), signal: own.signal,
       opening: signal => props.client.progress(props.handle, "opened", signal),
       sent: () => void report(),
-      sentNonce: nonce => void report(nonce),
     });
     // Nothing went out while a price is only on offer: look again who is connected.
     const stop = (about: PayProblem) => {
@@ -372,10 +348,7 @@ export function createStoragePayer(props: PayProps) {
     // The wallet reads the chain again before it shows a price.
     if (cleared && pending.action === "buy" && !pending.hash) return false;
     if (pending.action === "buy") {
-      if (pending.hash) {
-        const nonce = await pendingStoragePurchaseNonce(order.funding.review!.order, props.payer);
-        if (!lifetime.signal.aborted) void report(nonce);
-      }
+      if (pending.hash) void report();
       props.submitted(pending.hash);
     }
     else problem(problems.unknown);

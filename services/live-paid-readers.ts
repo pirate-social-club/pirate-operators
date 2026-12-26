@@ -9,10 +9,7 @@ import { liveOrderQuote, LivePayerSmartAccount, LiveQuoteSettling, type QuoteRpc
 import { readLiveReceiptPair } from "./live-receipt-pair.ts";
 
 type EvidenceSource = Parameters<typeof liveOrders>[2];
-type Rpc = (
-  method: Parameters<ReadRpc | QuoteRpc>[0] | "eth_getTransactionCount",
-  params: readonly unknown[],
-) => Promise<unknown>;
+type Rpc = (method: Parameters<ReadRpc | QuoteRpc>[0], params: readonly unknown[]) => Promise<unknown>;
 export type LiveIssuer = NonNullable<Observation["bee"]>;
 
 export interface LivePaidReaderOptions {
@@ -27,7 +24,6 @@ export interface LivePaidReaderOptions {
 const methods = new Set([
   "eth_chainId", "eth_getBlockByNumber", "eth_call", "eth_getCode",
   "eth_getLogs", "eth_getTransactionByHash", "eth_getTransactionReceipt",
-  "eth_getTransactionCount",
 ]);
 const unavailable = "live_order_unavailable";
 const writerBindingsCheckPath = "/pirate-writer/bindings-check";
@@ -197,56 +193,6 @@ async function balanceSpent(rpcs: readonly [Rpc, Rpc], q: Order, chain: Observat
   return (storedBatch(q, a.stored)?.balance ?? normalized) <= a.out;
 }
 
-/**
- * True only when both providers agree at a finalized block that `payer`'s
- * transaction `nonce` has already been consumed and the postage contract holds
- * no batch for `order` (neither at that finalized block nor at `latest`). Any
- * disagreement or incomplete answer throws so callers fail closed.
- */
-async function noncePassedOnChain(
-  rpcs: readonly [Rpc, Rpc],
-  payment: Readonly<Pick<Order, "order" | "payer"> & { nonce: bigint }>,
-) {
-  check(rpcs[0] !== rpcs[1] && payment.nonce >= 0n);
-  const call = batchCall(payment);
-  const both = <T>(read: (rpc: Rpc) => Promise<T>) => Promise.all([read(rpcs[0]), read(rpcs[1])] as const);
-  const chain = async (rpc: Rpc) => check((await rpc("eth_chainId", [])) === "0x64");
-  const header = async (rpc: Rpc, tag: string) => {
-    const value = await rpc("eth_getBlockByNumber", [tag, false]);
-    check(value && typeof value === "object" && !Array.isArray(value));
-    const { number, hash } = value as Record<string, unknown>;
-    check(typeof number === "string" && /^0x[1-9a-f][0-9a-f]{0,13}$/.test(number));
-    check(typeof hash === "string" && /^0x(?!0{64}$)[0-9a-f]{64}$/.test(hash));
-    const height = Number(number);
-    check(Number.isSafeInteger(height) && (tag === "finalized" || number === tag));
-    return { height, hash };
-  };
-  await both(chain);
-  const [leftFinal, rightFinal] = await both((rpc) => header(rpc, "finalized"));
-  const height = Math.min(leftFinal.height, rightFinal.height);
-  const tag = "0x" + height.toString(16);
-  const [aBlock, bBlock] = await Promise.all([
-    leftFinal.height === height ? leftFinal : header(rpcs[0], tag),
-    rightFinal.height === height ? rightFinal : header(rpcs[1], tag),
-  ]);
-  check(aBlock.hash === bBlock.hash);
-  const inspect = async (rpc: Rpc) => {
-    const [rawCount, atFinal, atLatest] = await Promise.all([
-      rpc("eth_getTransactionCount", [payment.payer, tag]),
-      rpc("eth_call", [call, tag]),
-      rpc("eth_call", [call, "latest"]),
-    ]);
-    check(typeof rawCount === "string" && /^0x(?:0|[1-9a-f][0-9a-f]{0,15})$/i.test(rawCount));
-    check(typeof atFinal === "string" && /^0x[0-9a-f]{384}$/.test(atFinal));
-    check(typeof atLatest === "string" && /^0x[0-9a-f]{384}$/.test(atLatest));
-    return { count: BigInt(rawCount), empty: BigInt(atFinal) === 0n && BigInt(atLatest) === 0n };
-  };
-  const [a, b] = await both(inspect);
-  await both(chain);
-  check(a.count === b.count);
-  return a.empty && b.empty && a.count > payment.nonce;
-}
-
 export function livePaidReaders({
   endpoints, getIssuer, now, fetchImpl = fetch,
 }: LivePaidReaderOptions): { quote: LiveOrderQuote; source: EvidenceSource } {
@@ -281,10 +227,6 @@ export function livePaidReaders({
       const found = new Set<string>();
       await bounded((signal) => findEmptyBatches(pair(signal), orders, found), unavailable, 4_000).catch(() => {});
       return new Set(found);
-    },
-
-    async noncePassed(payment) {
-      return bounded((signal) => noncePassedOnChain(pair(signal), payment), unavailable, 4_000).catch(() => false);
     },
 
     async observe(order, pinnedTx) {

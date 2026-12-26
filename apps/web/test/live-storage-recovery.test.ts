@@ -57,9 +57,8 @@ function fixture() {
   const receipts: unknown[] = [];
   /** What the service was told, and how many requests the wallet had by then. */
   const told: [string, number][] = [];
-  const nonces: string[] = [];
   const state = {
-    allowance: 0n, mined: 0, batch: false as boolean | "unreadable", receipt: null as unknown, chain: "0x64", busy: false, fault: "",
+    allowance: 0n, mined: 0, batch: false as boolean | "unreadable", receipt: null as unknown, chain: "0x64", code: "0x" as unknown, busy: false, fault: "",
     /** What the network knows of a transaction, and the count of the final block. */
     known: null as unknown, final: 0, refuse: "",
     onRead: () => {},
@@ -101,14 +100,13 @@ function fixture() {
         told.push(["opened", sends.length]);
       },
       sent() { told.push(["sent", sends.length]); },
-      sentNonce(nonce) { nonces.push(nonce); },
       provider: {
         async request({ method, params }) {
           switch (method) {
             case "eth_requestAccounts": return state.connect();
             case "eth_chainId": return state.chain;
             case "eth_accounts": return [payer];
-            case "eth_getCode": return "0x";
+            case "eth_getCode": return state.code;
             case "eth_call": {
               const { data } = params![0] as { data: string };
               if (data.startsWith("0xc81e25ab")) {
@@ -141,7 +139,7 @@ function fixture() {
       },
     }, browser);
   }
-  return { tab, browser, state, sends, data, receipts, told, nonces, locks, records };
+  return { tab, browser, state, sends, data, receipts, told, locks, records };
 }
 
 function estimate(result: WalletResult, action: string) {
@@ -684,44 +682,21 @@ test("a payment replaced in the wallet has failed only once a final block shows 
   assert.deepEqual(await tab().check(), sent);
 });
 
-test("the payment's nonce is saved at send time so a fast cancel is recognised as soon as the chain is final", async () => {
-  const { tab, state, sends, nonces, records } = fixture();
-  const orderReview = review();
-  state.allowance = total;
-  state.known = {
-    hash: purchase, from: payer, to: postage,
-    input: orderReview.funding.review!.purchase, nonce: "0x4",
-  };
-  const first = tab(orderReview);
-  await first.check();
-  assert.deepEqual(await first.buy(), { state: "pending", action: "buy", hash: purchase });
-  // Saved immediately at send time without waiting for a later poll.
-  assert.equal(records.get(slot + ".number"), purchase + ":4");
-  assert.deepEqual(nonces, ["4"]);
-
-  // Fast cancel drops the original tx from the mempool before any poll runs.
-  state.known = null;
-  state.mined = 5;
-  state.final = 4;
-  assert.deepEqual(await tab(orderReview).check(), { state: "pending", action: "buy", hash: purchase },
-    "never failed before finality");
-  state.final = 5;
-  state.batch = true;
-  assert.deepEqual(await tab(orderReview).check(), { state: "pending", action: "buy", hash: purchase },
-    "never failed if a sped-up payment created the batch");
-  state.batch = false;
-  assert.deepEqual(await tab(orderReview).check(), { state: "purchase_failed", hash: purchase });
-  assert.deepEqual(sends, [postage]);
-
-  // A transaction targeting the token contract (approval) is never saved as the purchase's nonce.
-  const wrongTarget = fixture();
-  wrongTarget.state.allowance = total;
-  wrongTarget.state.known = { hash: purchase, from: payer, to: token, nonce: "0x2" };
-  const second = wrongTarget.tab();
-  await second.check();
-  await second.buy();
-  assert.equal(wrongTarget.records.get(slot + ".number"), undefined);
-  assert.deepEqual(wrongTarget.nonces, []);
+test("connectForReceipt treats only proper non-empty hex code as a smart account and malformed replies as unavailable", async () => {
+  for (const [code, expected] of [
+    ["0x", "connected"],
+    ["0xef0100" + "ab".repeat(20), "not_eoa"],
+    [null, "unavailable"],
+    ["0x0", "unavailable"],
+    ["0x123", "unavailable"],
+    ["not-hex", "unavailable"],
+    ["", "unavailable"],
+  ] as const) {
+    const { tab, state, records } = fixture();
+    records.set(slot, "buy:" + purchase);
+    state.code = code;
+    assert.deepEqual(await tab().connect(), { state: expected }, String(code));
+  }
 });
 
 test("the service hears of a payment before the wallet does, and a refusal opens nothing", async () => {

@@ -1,5 +1,5 @@
 import { keccak256 } from "viem";
-import { approvalGone, createLiveStorageWallet, type WalletOptions, type WalletResult } from "./live-storage-wallet.ts";
+import { approvalGone, classifyAccountCode, createLiveStorageWallet, type WalletOptions, type WalletResult } from "./live-storage-wallet.ts";
 
 type Action = "approve" | "buy";
 type Intent = Action | "check" | "connect" | "settle";
@@ -35,16 +35,6 @@ export async function pendingStoragePurchase(order: string, payer: string) {
   if (/^buy:0x(?!0{64}$)[a-f0-9]{64}$/.test(value)) return { action: "buy", hash: value.slice(4) } as const;
   if (value === "buy:?") return { action: "buy", hash: undefined } as const;
   return { action: "unknown" } as const;
-}
-
-/** Saved transaction nonce for a pending purchase hash in this browser, if known. */
-export async function pendingStoragePurchaseNonce(order: string, payer: string): Promise<string | undefined> {
-  const key = await storageSlot(order + ":" + payer.toLowerCase());
-  const value = localStorage.getItem(key);
-  if (!value || !/^buy:0x(?!0{64}$)[a-f0-9]{64}$/.test(value)) return undefined;
-  const hash = value.slice(4);
-  const [known, own] = (localStorage.getItem(key + ".number") ?? "").split(":");
-  return known === hash && own && /^(?:0|[1-9][0-9]{0,15})$/.test(own) ? own : undefined;
 }
 
 /** Something was asked of the wallet for this order, whatever became of it. */
@@ -148,42 +138,6 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
     });
   }
 
-  function validTxNonce(tx: unknown, hash: string): string | undefined {
-    if (!tx || typeof tx !== "object") return undefined;
-    const t = tx as Record<string, unknown>;
-    if (t.hash !== hash || typeof t.from !== "string" || t.from.toLowerCase() !== payer) return undefined;
-    if (t.to !== undefined && t.to !== null &&
-        (typeof t.to !== "string" || t.to.toLowerCase() !== reviewed.funding.contractAddress.toLowerCase()))
-      return undefined;
-    const expectedInput = reviewed.funding.review?.purchase.toLowerCase();
-    if (t.input !== undefined && expectedInput &&
-        (typeof t.input !== "string" || t.input.toLowerCase() !== expectedInput))
-      return undefined;
-    if (typeof t.nonce !== "string" || !/^0x(?:0|[1-9a-f][0-9a-f]{0,15})$/i.test(t.nonce)) return undefined;
-    return String(BigInt(t.nonce));
-  }
-
-  /** Best-effort read of the sent transaction's nonce immediately at send time
-   * so a fast cancel in the wallet is recognised as soon as the chain is final. */
-  async function rememberSentNonce(hash: string, store: RecoveryBrowser["localStorage"], key: string) {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const tx = await Promise.race([
-        provider.request({ method: "eth_getTransactionByHash", params: [hash] }),
-        new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 3_000); }),
-      ]);
-      const nonce = validTxNonce(tx, hash);
-      if (nonce !== undefined) {
-        try { store.setItem(key + ".number", hash + ":" + nonce); } catch { /* best effort */ }
-        options.sentNonce?.(nonce);
-      }
-    } catch {
-      // Never block or lose a sent purchase if the wallet RPC cannot return the pending tx.
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
   /**
    * A sent purchase without a receipt. True once a final block holds another
    * transaction with its number and the contract holds no purchase of this order:
@@ -200,16 +154,12 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
         };
         const tx = await read("eth_getTransactionByHash", [hash]) as Record<string, unknown> | null;
         if (tx) {
-          const nonce = validTxNonce(tx, hash);
-          if (nonce !== undefined) {
-            store.setItem(key + ".number", hash + ":" + nonce);
-            options.sentNonce?.(nonce);
-          }
+          if (tx.hash === hash && typeof tx.from === "string" && tx.from.toLowerCase() === payer)
+            store.setItem(key + ".number", hash + ":" + number(tx.nonce));
           return false;
         }
         const [known, own] = (store.getItem(key + ".number") ?? "").split(":");
-        if (known !== hash || !own || !/^(?:0|[1-9][0-9]{0,15})$/.test(own)) return false;
-        options.sentNonce?.(own);
+        if (known !== hash || !own) return false;
         if (await read("eth_chainId") !== "0x64" ||
             number(await read("eth_getTransactionCount", [payer, "finalized"])) <= BigInt(own)) return false;
         return await read("eth_getTransactionReceipt", [hash]) === null &&
@@ -228,7 +178,9 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
         const accounts = await read("eth_accounts");
         if (!Array.isArray(accounts) || typeof accounts[0] !== "string" ||
             accounts[0].toLowerCase() !== payer) return { state: "account" };
-        if (await read("eth_getCode", [payer, "latest"]) !== "0x") return { state: "not_eoa" };
+        const code = classifyAccountCode(await read("eth_getCode", [payer, "latest"]));
+        if (code === "smart") return { state: "not_eoa" };
+        if (code !== "eoa") return { state: "unavailable" };
         return { state: "connected" };
       });
     } catch (error) {
@@ -357,7 +309,6 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
           if (result.hash === approval) return { state: "unknown", action: intent };
           replace(store, key, marker, intent + ":" + result.hash);
           if (intent === "approve") localApproval = result.hash;
-          else await rememberSentNonce(result.hash, store, key);
           return result;
         }
         return { state: result.state === "pending" ? "pending" : "unknown", action: intent };

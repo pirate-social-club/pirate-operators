@@ -16,6 +16,7 @@ import { deadlineFrom, serverClock, type ServerClock } from "../media/live-site-
 import {
   approvalUnknown, createStoragePayer, roundedUp, storagePrice, transactionHref, type StoragePayer,
 } from "../media/live-storage-payment.tsx";
+import { classifyAccountCode } from "../media/live-storage-wallet.ts";
 import {
   CheckoutUnavailable, diskFull, diskUnknown, liveCheckout, liveHeld, networkUnconfirmed, paymentOnItsWay, smartAccount, stillSettling, tryAfter, waitOver, whileSettling, type LiveCheckout, type Observation,
 } from "./live-checkout.ts";
@@ -301,9 +302,9 @@ export function LiveOrder(props: {
     if (!value || !address || replaced() || props.share) return;
     return untrack(() => createStoragePayer({
       handle: props.handle, terms: value.funding, payer: address, current: props.current,
-      client: { ...props.client, progress(order, step, signal, nonce) {
+      client: { ...props.client, progress(order, step, signal) {
         if (step === "opened") setOpenedHere(true);
-        return props.client.progress(order, step, signal, nonce);
+        return props.client.progress(order, step, signal);
       } },
       canPay: () => !!view()?.canPay,
       clockOff: () => clockOff(),
@@ -670,29 +671,47 @@ export function LivePaymentPage(props: {
     state === "full" || state === "held" || state === "earlier" || state === "unknown" || state === "failed" ||
     (state === "smart-account" && smartAccountFromServer());
   const clockOff = createClockOff(clock, () => invited && !!session && canReserve(reserving()));
-  async function isBrowserSmartAccount(): Promise<boolean> {
+  const SMART_ACCOUNT_PROBE_MS = 3_000;
+  async function browserAccountCode(): Promise<"eoa" | "smart" | "unknown"> {
     const wallet = (window as Window & {
       ethereum?: { request?(args: { method: string; params?: readonly unknown[] }): Promise<unknown> };
     }).ethereum;
-    if (!session || typeof wallet?.request !== "function") return false;
+    const req = typeof wallet?.request === "function" ? wallet.request.bind(wallet) : undefined;
+    if (!session || !req) return "unknown";
+    const payerAddress = session.mossAddress.toLowerCase();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<"unknown">(resolve => {
+      timer = setTimeout(() => resolve("unknown"), SMART_ACCOUNT_PROBE_MS);
+    });
+    const onAbort = () => clearTimeout(timer);
+    lifetime.signal.addEventListener("abort", onAbort, { once: true });
+    const probe = (async (): Promise<"eoa" | "smart" | "unknown"> => {
+      try {
+        const [chain, accounts] = await Promise.all([
+          req({ method: "eth_chainId" }),
+          req({ method: "eth_accounts" }),
+        ]);
+        if (chain !== "0x64" || !Array.isArray(accounts) ||
+            typeof accounts[0] !== "string" || accounts[0].toLowerCase() !== payerAddress)
+          return "unknown";
+        return classifyAccountCode(
+          await req({ method: "eth_getCode", params: [payerAddress, "latest"] }),
+        );
+      } catch {
+        return "unknown";
+      }
+    })();
     try {
-      const [chain, accounts] = await Promise.all([
-        wallet.request({ method: "eth_chainId" }),
-        wallet.request({ method: "eth_accounts" }),
-      ]);
-      if (chain !== "0x64" || !Array.isArray(accounts) ||
-          typeof accounts[0] !== "string" || accounts[0].toLowerCase() !== session.mossAddress.toLowerCase())
-        return false;
-      const code = await wallet.request({ method: "eth_getCode", params: [session.mossAddress.toLowerCase(), "latest"] });
-      return typeof code === "string" && /^0x(?:[0-9a-f]{2})+$/i.test(code);
-    } catch {
-      return false;
+      return await Promise.race([probe, timeout]);
+    } finally {
+      clearTimeout(timer);
+      lifetime.signal.removeEventListener("abort", onAbort);
     }
   }
   createEffect(() => invited && !!session && reserving() === "ready", ready => {
     if (!ready) return;
-    void isBrowserSmartAccount().then(delegated => {
-      if (!lifetime.signal.aborted && delegated && untrack(reserving) === "ready") {
+    void browserAccountCode().then(code => {
+      if (!lifetime.signal.aborted && code === "smart" && untrack(reserving) === "ready") {
         setSmartAccountFromServer(false);
         setReserving("smart-account");
       }
@@ -717,11 +736,11 @@ export function LivePaymentPage(props: {
   async function reserve() {
     if (reserving() === "waiting" || clockOff() || clock.clockOff()) return;
     setReserving("waiting");
-    if (await isBrowserSmartAccount()) {
-      if (!lifetime.signal.aborted) {
-        setSmartAccountFromServer(false);
-        setReserving("smart-account");
-      }
+    const code = await browserAccountCode();
+    if (lifetime.signal.aborted) return;
+    if (code === "smart") {
+      setSmartAccountFromServer(false);
+      setReserving("smart-account");
       return;
     }
     try {
@@ -786,8 +805,8 @@ export function LivePaymentPage(props: {
             ...(heldByClock ? {} : {
               press: () => {
                 if (fromServer) { void reserve(); return; }
-                void isBrowserSmartAccount().then(delegated => {
-                  if (!lifetime.signal.aborted && !delegated) setReserving("ready");
+                void browserAccountCode().then(code => {
+                  if (!lifetime.signal.aborted && code !== "smart") setReserving("ready");
                 });
               },
             }),

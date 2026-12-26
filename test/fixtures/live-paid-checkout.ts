@@ -587,6 +587,8 @@ export async function checkPaidOrders(
   const paidBy = new Map<string, `0x${string}`>([[hash("d"), hash("a")], [hash("f"), hash("b")],
     [hash("c"), hash("e")], [hash("b"), hash("9")]]);
   const ttlBy = new Map<string, number>();
+  const delayBy = new Map<string, () => Promise<void>>();
+  const observedOrders: string[] = [];
   const mount = () =>
     liveOrders(
       db,
@@ -594,6 +596,9 @@ export async function checkPaidOrders(
       {
         async observe(q, pinned) {
           observed.push(pinned);
+          observedOrders.push(q.order);
+          const wait = delayBy.get(q.order);
+          if (wait) await wait();
           const paidTx = paidBy.get(q.order) ?? tx;
           if (issuer === "down") throw new Error("live_order_unavailable");
           if (finalized === 0 || unmined.has(q.order)) return null;
@@ -1233,6 +1238,24 @@ export async function checkPaidOrders(
       await post("/api/live/payment-confirmation/" + extraUrl.split("/").at(-1), host),
     )) as { second?: { own: boolean; untilMs: number } }).second;
     assert.deepEqual(zeroMargin, { own: false, untilMs: now - 5_000 });
+    // Confirming the first order reuses the second confirmation instead of reading it twice.
+    const beforeReuse = observedOrders.length;
+    await privateReply(await post("/api/live/payment-confirmation/" + extraUrl.split("/").at(-1), host));
+    assert.equal(observedOrders.slice(beforeReuse).filter(id => id === hash("b")).length, 1);
+    // A stalled second-storage lookup is bounded so confirming the first order still replies ready without `second`.
+    let releaseSecond!: () => void;
+    delayBy.set(hash("b"), () => new Promise<void>(resolve => { releaseSecond = resolve; }));
+    const startedBounded = performance.now();
+    const boundedReply = await privateReply(
+      await post("/api/live/payment-confirmation/" + extraUrl.split("/").at(-1), host),
+    ) as { phase: string; tx: string; second?: unknown };
+    const boundedElapsed = performance.now() - startedBounded;
+    delayBy.clear();
+    releaseSecond();
+    assert.equal(boundedReply.phase, "ready");
+    assert.equal(boundedReply.tx, hash("e"));
+    assert.equal(boundedReply.second, undefined);
+    assert.ok(boundedElapsed < 15_000, `second-storage lookup took ${boundedElapsed} ms`);
     ttlBy.clear();
     for (const { setup: turn } of [extra, other]) {
       assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: turn.id });

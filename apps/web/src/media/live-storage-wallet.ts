@@ -26,9 +26,16 @@ export interface WalletOptions {
   opening?(signal: AbortSignal): Promise<void>;
   /** The wallet sent the purchase, even if this page has stopped waiting for it. */
   sent?(): void;
-  /** The transaction nonce observed for the sent purchase, once known. */
-  sentNonce?(nonce: string): void;
   signal: AbortSignal;
+}
+
+/** "0x" is an ordinary account, proper even hex with content is a smart
+ * account, and anything else (null or malformed) is unknown. */
+export function classifyAccountCode(code: unknown): "eoa" | "smart" | "unknown" {
+  if (typeof code !== "string") return "unknown";
+  if (code === "0x") return "eoa";
+  if (/^0x(?:[0-9a-f]{2})+$/i.test(code)) return "smart";
+  return "unknown";
 }
 
 type Action = "approve" | "buy";
@@ -241,7 +248,9 @@ export function createLiveStorageWallet(options: WalletOptions) {
       if (await rpc("eth_chainId") !== "0x64") throw new Stop("chain");
       const accounts = await rpc("eth_accounts");
       if (!Array.isArray(accounts) || !sameAddress(accounts[0], payer)) throw new Stop("account");
-      if (await rpc("eth_getCode", [payer, "latest"]) !== "0x") throw new Stop("not_eoa");
+      const code = classifyAccountCode(await rpc("eth_getCode", [payer, "latest"]));
+      if (code === "smart") throw new Stop("not_eoa");
+      if (code !== "eoa") throw new Stop("unavailable");
     }
 
     const read = async (data: string) =>

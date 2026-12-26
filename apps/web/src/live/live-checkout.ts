@@ -144,7 +144,6 @@ export function liveCheckout(
 ) {
   async function request<T>(path: string, options: {
     post?: boolean; body?: string; public?: boolean; signal?: AbortSignal; durations?: boolean;
-    extraHeaders?: Record<string, string>;
   } = {}): Promise<{ body: T; receivedAt: number; dateMs?: number }> {
     const signal = AbortSignal.any([lifetime, AbortSignal.timeout(30_000), ...(options.signal ? [options.signal] : [])]);
     signal.throwIfAborted();
@@ -156,9 +155,6 @@ export function liveCheckout(
       if (payer) headers.set("x-live-payer", "1");
     }
     if (options.durations) headers.set("x-live-durations", "1");
-    if (options.extraHeaders) {
-      for (const [name, value] of Object.entries(options.extraHeaders)) headers.set(name, value);
-    }
     if (options.body) headers.set("content-type", "application/json");
     const sentAt = performance.now();
     const response = await fetch(path, {
@@ -257,12 +253,9 @@ export function liveCheckout(
       return order;
     },
     /** Before the wallet is asked to pay, and once it has sent the payment. */
-    async progress(handle: string, step: "opened" | "sent", signal?: AbortSignal, nonce?: string) {
+    async progress(handle: string, step: "opened" | "sent", signal?: AbortSignal) {
       check(key.test(handle));
-      const extraHeaders = step === "sent" && nonce !== undefined && /^(?:0|[1-9][0-9]{0,15})$/.test(nonce)
-        ? { "x-live-payment-nonce": nonce } : undefined;
-      const { body: reply } = await request<{ recorded: boolean }>(
-        "/api/live/payment-progress/" + handle + "/" + step, { post: true, signal, extraHeaders });
+      const { body: reply } = await request<{ recorded: boolean }>("/api/live/payment-progress/" + handle + "/" + step, { post: true, signal });
       check(reply.recorded === true);
     },
     async confirm(handle: string, known?: string, signal?: AbortSignal): Promise<Observation> {
