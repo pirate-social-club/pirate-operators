@@ -94,7 +94,7 @@ import {
 } from "../shell/decentralized-adapter.ts";
 import { createKeptFeed } from "../media/kept-feed.ts";
 import { HomeWaiting } from "../media/home-waiting.tsx";
-import type { FeedActivity } from "../media/MediaFeed.tsx";
+import type { FeedActivity, WhenSelected } from "../media/MediaFeed.tsx";
 import {
   appView,
   linkedVideo,
@@ -525,10 +525,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   let lastLocation = location.href;
   let pendingLearning: { href: string; from: string } | undefined;
   let pendingSignInLearning: { href: string; from: string } | undefined;
+  let whenSelected: WhenSelected | undefined;
   let learningLookup = 0;
   function clearPendingLearning() {
     pendingLearning = undefined;
     pendingSignInLearning = undefined;
+    whenSelected = undefined;
     learningLookup++;
   }
   const sessionReady = () => sessionStatus() !== "pending";
@@ -1094,11 +1096,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     window.removeEventListener("hashchange", syncLocation);
     window.removeEventListener("popstate", syncLocation);
   });
-  function navigateLearning(href: string) {
+  function navigateLearning(href: string, selected?: WhenSelected) {
     // One tap owns the choice through song lookup, session checks and sign-in.
     clearPendingLearning();
     const tap = learningLookup;
-    resumeLearning(href);
+    whenSelected = selected;
+    // A later Home tap shares the current sign-in. Check the song and its
+    // availability when that account has settled, just like the first tap.
+    if (selected && settling()) pendingSignInLearning = { href, from: location.href };
+    else resumeLearning(href);
     return () => {
       if (tap === learningLookup) clearPendingLearning();
     };
@@ -2011,7 +2017,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   function openPendingSignInLearning() {
     const target = pendingSignInLearning;
     pendingSignInLearning = undefined;
-    if (target?.from === location.href) resumeLearning(target.href);
+    const tap = learningLookup, verified = session();
+    const open = () => {
+      if (tap === learningLookup && session() === verified && target?.from === location.href)
+        resumeLearning(target.href);
+    };
+    if (whenSelected) whenSelected(open);
+    else open();
   }
   function startFreshSignIn() {
     return run(async () => {
@@ -3167,10 +3179,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!song && notSongs().has(postId)) return [];
     return [
       ...(studyAvailable(shownCapabilities(), song)
-        ? [{ id: "study" as const, label: "Study", open: () => navigateLearning(`/?study=${postId}`) }]
+        ? [{ id: "study" as const, label: "Study", open: (selected: WhenSelected) => navigateLearning(`/?study=${postId}`, selected) }]
         : []),
       ...(karaokeAvailable(shownCapabilities(), postId)
-        ? [{ id: "karaoke" as const, label: "Karaoke", open: () => navigateLearning(`/?sing=${postId}`), rewards: openDraws(postId) && [LOTTERY] }]
+        ? [{ id: "karaoke" as const, label: "Karaoke", open: (selected: WhenSelected) => navigateLearning(`/?sing=${postId}`, selected), rewards: openDraws(postId) && [LOTTERY] }]
         : []),
       ...(dance && dance.available(postId)
         ? [{ id: "dance" as const, label: "Dance", open: () => dance.open(dance.postHref(postId)) }]

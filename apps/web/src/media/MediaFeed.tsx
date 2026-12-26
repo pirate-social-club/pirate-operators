@@ -39,11 +39,13 @@ import { FeedSkeleton, frameClass } from "./feed-skeleton.tsx";
 import { FeedVideoPlayer } from "./feed-video-player.tsx";
 import { songLine } from "./posted-video.tsx";
 
+export type WhenSelected = (resume: () => void) => void;
+
 export interface FeedActivity {
   readonly id: "study" | "karaoke" | "dance";
   readonly label: string;
   /** Returns a cancellation for a choice still waiting when this clip is left. */
-  readonly open: () => void | (() => void);
+  readonly open: (whenSelected: WhenSelected) => void | (() => void);
   /** What it can win now. */
   readonly rewards?: readonly { readonly label: string }[];
 }
@@ -105,6 +107,8 @@ function FeedVideo(props: {
   /** Whether its video is asked for, or held. */
   load: boolean;
   activities: readonly FeedActivity[];
+  onActivity: (activity: FeedActivity) => void;
+  onLeave: () => void;
   /** Not known for a video from before authors were recorded. */
   author?: FeedAuthor;
   onShare: () => void;
@@ -122,18 +126,13 @@ function FeedVideo(props: {
   // the person's choice stays, and it is asked for again on the next video.
   const [refused, setRefused] = createSignal(false, { ownedWrite: true });
   // A broadcast deactivates this row. Removal can dispose it while still active.
-  let cancelActivity: (() => void) | void;
-  const leave = () => {
-    if (cancelActivity) cancelActivity();
-    cancelActivity = undefined;
-  };
-  onCleanup(leave);
+  onCleanup(() => props.onLeave());
   // Swiping back to a video plays it, whoever paused it before.
   createEffect(
     () => props.context.active(),
     (active) => {
       if (active) return;
-      leave();
+      props.onLeave();
       setPaused(false);
       setRefused(false);
     },
@@ -198,7 +197,7 @@ function FeedVideo(props: {
               label={activity.label}
               text={activity.label}
               id={activity.id}
-              onClick={() => { cancelActivity = activity.open(); }}
+              onClick={() => props.onActivity(activity)}
             >
               <Icon class="size-8 text-foreground md:size-7" />
             </RailButton>
@@ -411,12 +410,28 @@ export function MediaFeed(props: {
   /** Set while what is on show has not been read again since it was kept. */
   let unread: ReturnType<typeof setTimeout> | undefined;
   let keptUntil = 0;
+  // The account change clears retained rows immediately. Keep only the tap
+  // until the fresh page confirms which clip is actually on screen.
+  let choice: { id: string; cancel: () => void; restoring?: boolean; resume?: () => void } | undefined;
+  function cancelChoice() {
+    choice?.cancel();
+    choice = undefined;
+  }
+  function choose(id: string, activity: FeedActivity) {
+    const cancel = activity.open((resume) => {
+      if (choice?.restoring) choice.resume = resume;
+      else resume();
+    });
+    // A rejected Dance tap has no cancellation of its own.
+    if (cancel) choice = { id, cancel };
+  }
   function settled() {
     clearTimeout(unread);
     unread = undefined;
   }
   onCleanup(() => {
     gone = true;
+    cancelChoice();
     settled();
     root?.removeEventListener("timeupdate", onMoving, true);
     leavePicture();
@@ -523,6 +538,7 @@ export function MediaFeed(props: {
     }
     setHasMore(cursor !== null);
     setReading(end);
+    if (choice?.restoring && !linked && !found.length) cancelChoice();
     if (asked && end !== "failed" && ordinary) props.kept?.keep(asked, ordinary);
   }
   /** The linked video, or nothing if it cannot be watched: then this says so,
@@ -609,7 +625,9 @@ export function MediaFeed(props: {
     setHasMore(true);
     props.kept?.clear();
   }
-  function reload() {
+  function reload(restore = false) {
+    if (restore && choice) choice.restoring = true;
+    else cancelChoice();
     settled();
     setPicture(undefined);
     generation++;
@@ -629,7 +647,7 @@ export function MediaFeed(props: {
   createEffect(
     () => props.kept?.version(),
     (next, prev) => {
-      if (prev !== undefined && next !== prev && unread !== undefined) reload();
+      if (prev !== undefined && next !== prev && unread !== undefined) reload(true);
     },
   );
   // Another link opened on the same page, or the way back to Home from one.
@@ -777,6 +795,10 @@ export function MediaFeed(props: {
           load={held().has(id)}
           picture={picture()?.id === id ? picture()?.canvas : undefined}
           activities={props.activities?.(item()) ?? []}
+          onActivity={(activity) => choose(id, activity)}
+          onLeave={() => {
+            if (choice?.id === id && !choice.restoring) cancelChoice();
+          }}
           author={props.authorOf?.(item())}
           onShare={() => props.onShare(item())}
           onSong={() => props.onSong(item())}
@@ -846,6 +868,12 @@ export function MediaFeed(props: {
             setActive(id);
             setBegun(hasFrame(id) ? id : undefined);
             if (index(id) >= 0) props.onVideo?.(id);
+            if (!choice?.restoring) return;
+            if (choice.id !== id) return cancelChoice();
+            const { resume } = choice;
+            choice.restoring = false;
+            choice.resume = undefined;
+            resume?.();
           }}
           feedLabel="Videos"
           class="md:h-full md:[&>div]:h-full"
