@@ -1,3 +1,4 @@
+import { publicService, publicVideoSource } from "../live/member-service.ts";
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import type { MediaFeedItem } from "../../../../packages/community-media/contracts.ts";
 import { cn, IconPlay } from "../design-system.ts";
@@ -66,7 +67,8 @@ export function PostedVideo(props: { readonly item: Pick<MediaFeedItem, "id" | "
           onPlay={() => setPlayed(true)}
           playsinline
           preload="metadata"
-          src={props.item.playbackUrl}
+          crossorigin={publicService ? "anonymous" : undefined}
+          src={publicVideoSource(props.item)}
         />
         <Show when={!played()}>
           <button

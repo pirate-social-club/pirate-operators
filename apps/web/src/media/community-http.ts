@@ -1,3 +1,4 @@
+import { memberFetch } from "../live/member-service.ts";
 import type { CommunityOwner } from "./community-contracts.ts";
 import { recheckSessionOn401 } from "../live/session-recheck.ts";
 export class CommunityPortError extends Error {
@@ -34,13 +35,13 @@ export function communityHttp(
       AbortSignal.timeout(init.method === "PUT" ? 120000 : 30000),
       ...(signal ? [signal] : []),
     ];
-    const response = await transport(path, {
+    const response = await memberFetch(path, {
       ...init,
       headers,
       credentials: "same-origin",
       cache: "no-store",
       signal: AbortSignal.any(signals),
-    });
+    }, transport);
     if (response.status === 401) void recheckSessionOn401();
     const body = (await response.json()) as { error?: unknown } | null;
     if (!response.ok)

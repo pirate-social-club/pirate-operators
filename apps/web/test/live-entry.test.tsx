@@ -26,6 +26,7 @@ let server: {
   liveHost: boolean;
   publisher: boolean;
   sessionReads: number;
+  firstSession?: Promise<void>;
   /** How the next session reads fail, if they do. */
   session?: number | "offline";
   /** Held until the community says what members may post. */
@@ -52,6 +53,7 @@ async function answer(input: RequestInfo | URL): Promise<Response> {
   }
   if (url.pathname === "/api/session") {
     server.sessionReads++;
+    if (server.sessionReads === 1 && server.firstSession) await server.firstSession;
     if (server.session === "offline") throw new TypeError("Failed to fetch");
     if (server.session) return Response.json({ error: "refused" }, { status: server.session });
     return Response.json({ authenticated: true, authorId: author, mossAddress: "0x" + "4".repeat(40),
@@ -297,6 +299,21 @@ test("a failed early read gives the usual page, and Try again reads anew", async
   await until(() => button("Live"));
   expect(times("/api/public/community")).toBe(2);
   expect(times(CONFIG)).toBe(2);
+});
+
+test("a failed community can be retried while the first session read is still pending", async () => {
+  let answer!: () => void;
+  await open({ communityFailures: 1, firstSession: new Promise<void>((resolve) => { answer = resolve; }) });
+  try {
+    const again = await until(() => button("Try again"));
+    expect(again.disabled).toBe(false);
+    again.click();
+    await until(() => button("Live"));
+    expect(times("/api/public/community")).toBe(2);
+    expect(server.sessionReads).toBe(2);
+  } finally {
+    answer();
+  }
 });
 
 test("a community that could not be read puts no host into a broadcast", async () => {

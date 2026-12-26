@@ -158,6 +158,11 @@ export function createTrackSession(
   audio.preload = "metadata";
   audio.setAttribute("aria-label", "Audio for " + options.title);
   if (options.crossOrigin) audio.crossOrigin = options.crossOrigin;
+  // Set CORS before src, including when a cached track starts a range read.
+  function loadSource(source: SongPlaybackGrant) {
+    if (source.anonymous) audio.crossOrigin = "anonymous";
+    audio.src = source.playback_url;
+  }
   options.parking?.appendChild(audio);
 
   let disposed = false;
@@ -237,7 +242,7 @@ export function createTrackSession(
       shouldResume = true;
       setWaiting(true);
       if (grant() !== cached) setGrant(cached);
-      if (audio.src !== cached.playback_url) audio.src = cached.playback_url;
+      if (audio.src !== cached.playback_url) loadSource(cached);
       if (retrying) {
         audio.load();
         return;
@@ -283,7 +288,7 @@ export function createTrackSession(
       if (disposed) return;
       setGrant(next);
       if (audio.src !== next.playback_url) {
-        audio.src = next.playback_url;
+        loadSource(next);
       } else if (previousSource === next.playback_url) {
         audio.load();
       }
@@ -375,14 +380,14 @@ export function createTrackSession(
     (next) => {
       if (!disposed && options.cacheAccess !== false) {
         setGrant(next);
-        if (audio.src !== next.playback_url) audio.src = next.playback_url;
+        if (audio.src !== next.playback_url) loadSource(next);
       }
     },
   );
 
   // The cache can outlive an audio element, including A → B → A.
   const initial = untrack(grant);
-  if (initial) audio.src = initial.playback_url;
+  if (initial) loadSource(initial);
 
   const play = () => {
     if (disposed) return;

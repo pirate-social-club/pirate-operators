@@ -1,0 +1,111 @@
+import { afterEach, expect, test, vi } from "vitest";
+
+const service = "https://service.invalid";
+const postId = "0x" + "a".repeat(64);
+const audio = `/api/public/posts/${postId}/audio`;
+const send = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+  Response.json({ apiBase: "https://other.invalid" }),
+);
+
+afterEach(() => {
+  document.documentElement.removeAttribute("data-community-service");
+  history.replaceState(null, "", "/");
+  localStorage.clear();
+  vi.unstubAllGlobals();
+  vi.resetModules();
+  send.mockClear();
+});
+
+async function load(origin?: string) {
+  if (origin !== undefined)
+    document.documentElement.setAttribute("data-community-service", origin);
+  vi.stubGlobal("fetch", send);
+  return import("../src/live/api.ts");
+}
+
+test("ordinary member reads and writes keep their page paths and credential modes", async () => {
+  history.replaceState(null, "", "/?service=https://other.invalid");
+  localStorage.setItem("community-service", service);
+  const { get, post } = await load();
+  const { mediaClient } = await import("../src/media/client.ts");
+  const { publicPlaybackAccess } = await import("../src/shell/playback-access.ts");
+  await get("/api/session");
+  await get("/api/feed");
+  await post("/api/auth/challenge", {});
+  await mediaClient(() => "").feed("next");
+  expect(send.mock.calls.map(([path, init]) => [path, init?.credentials, init?.mode])).toEqual([
+    ["/api/session", "same-origin", "same-origin"],
+    ["/api/feed", "same-origin", "same-origin"],
+    ["/api/auth/challenge", "same-origin", "same-origin"],
+    ["/api/media/feed?cursor=next", "omit", "same-origin"],
+  ]);
+  expect(publicPlaybackAccess(audio).playback_url).toBe(location.origin + audio);
+  expect(() => publicPlaybackAccess(service + audio)).toThrow();
+  for (const path of [service + "/api/session", "//other.invalid/api/session", "/\\other.invalid/api/feed"])
+    await expect(post(path, {})).rejects.toThrow();
+  expect(send).toHaveBeenCalledTimes(4);
+});
+
+test("the static destination stays fixed across answers, paths, storage and later markup", async () => {
+  const { get } = await load(service);
+  await get("/.well-known/pirate-client.json");
+  document.documentElement.setAttribute("data-community-service", "https://other.invalid");
+  history.replaceState(null, "", "/?service=https://other.invalid#song-" + postId);
+  localStorage.setItem("community-service", "https://other.invalid");
+  const { mediaClient } = await import("../src/media/client.ts");
+  const { publicPlaybackAccess } = await import("../src/shell/playback-access.ts");
+  await get("/api/feed");
+  await get("/api/public/songs?after=" + postId);
+  await get("/api/public/posts/" + postId);
+  await get("/api/public/posts/" + postId + "/proof");
+  await mediaClient(() => "").feed("one/two");
+  expect(send.mock.calls.map(([path]) => path)).toEqual([
+    service + "/.well-known/pirate-client.json",
+    service + "/api/feed",
+    service + "/api/public/songs?after=" + postId,
+    service + "/api/public/posts/" + postId,
+    service + "/api/public/posts/" + postId + "/proof",
+    service + "/api/media/feed?cursor=one%2Ftwo",
+  ]);
+  for (const [, init] of send.mock.calls)
+    expect(init).toMatchObject({ credentials: "omit", redirect: "error", referrerPolicy: "no-referrer" });
+  expect(publicPlaybackAccess(audio, postId).playback_url).toBe(service + audio);
+  for (const input of [service + audio, "https://other.invalid" + audio, audio + "?extra", "/api/session"])
+    expect(() => publicPlaybackAccess(input, postId)).toThrow();
+  expect(() => publicPlaybackAccess(audio, "0x" + "b".repeat(64))).toThrow();
+});
+
+test("an alternate gets no private reads, writes, disguised paths or private headers", async () => {
+  const { get, post, putAudio } = await load(service);
+  const { mediaClient } = await import("../src/media/client.ts");
+  const file = new File([], "empty");
+  for (const path of [
+    "/api/session", "/api/profile/owner", "/api/rewards/wallet", "/api/public/unknown",
+    `/api/public/authors/${postId}`, `/api/public/authors/${postId}/activity?limit=20`,
+    "/api/live/posts", `/api/live/payer/live-invite/${postId.slice(2)}`, "/api/public/live-post/open-broadcast",
+    "/api/feed?extra", "/api/media/feed?cursor=one&extra", "/api/public/posts/../session",
+    "/app/assets/code.js", "/#song-" + postId, "//other.invalid/api/feed", service + "/api/feed",
+  ]) await expect(get(path)).rejects.toThrow();
+  for (const name of ["authorization", "x-csrf-token", "x-media-account", "cookie"])
+    await expect(get("/api/feed", { headers: { [name]: "refuse" } })).rejects.toThrow();
+  await expect(post("/api/feed", {})).rejects.toThrow();
+  await expect(post("/api/auth/challenge", {})).rejects.toThrow();
+  await expect(putAudio("/api/uploads/draft/audio", file, "")).rejects.toThrow();
+  await expect(mediaClient(() => "").upload("draft", file)).rejects.toThrow();
+  const { shellFixture } = await import("./media-community-shell-fixture.ts");
+  const { captureCommunityOwner } = await import("../src/media/community-contracts.ts");
+  const { communityHttp } = await import("../src/media/community-http.ts");
+  const { context } = shellFixture(location.origin);
+  const owner = captureCommunityOwner(() => context);
+  await expect(communityHttp(owner)("/api/uploads", { method: "POST", body: "{}" })).rejects.toThrow();
+  owner.dispose();
+  expect(send).not.toHaveBeenCalled();
+});
+
+test.each(["", "http://service.invalid", "//service.invalid", service + "/", service + "?a", service + "#b"])(
+  "invalid declaration %s cannot silently fall back to the page",
+  async (origin) => {
+    await expect(load(origin).then((api) => api.get("/api/session"))).rejects.toThrow();
+    expect(send).not.toHaveBeenCalled();
+  },
+);

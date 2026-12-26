@@ -1,3 +1,4 @@
+import { memberFetch } from "../live/member-service.ts";
 import { liveStatusLocale } from "../live-status-locale.ts";
 import { recheckSessionOn401 } from "../live/session-recheck.ts";
 import { ShownError } from "../ui/readable-error.ts";
@@ -140,11 +141,11 @@ export function mediaClient(
     const headers = new Headers(init.headers);
     if (init.method && !["GET", "HEAD"].includes(init.method))
       headers.set("x-csrf-token", csrf());
-    const response = await transport(path, {
+    const response = await memberFetch(path, {
       ...init,
       headers,
       credentials,
-    });
+    }, transport);
     if (response.status === 401 && credentials === "same-origin") void recheckSessionOn401();
     // Retain the HTTP authentication status independently of body decoding.
     // Structured policy refusals keep their original code. Intermediary HTML,
@@ -192,22 +193,37 @@ export function mediaClient(
     retryPath?: string,
   ): Promise<T> {
     const outer = bound(init.signal ?? undefined);
-    if (credentials !== "same-origin" || init.method === "PUT")
+    if (init.method === "PUT")
       return send(path, { ...init, signal: outer }, credentials);
     let timedOut = false;
     const once = async (target: string, req: RequestInit) => {
       if (outer?.aborted) throw outer.reason ?? new DOMException("Aborted", "AbortError");
       const limit = new AbortController();
       const timer = setTimeout(() => limit.abort(new DOMException("media_request_timeout", "TimeoutError")), timeoutMs);
+      const signal = outer ? AbortSignal.any([outer, limit.signal]) : limit.signal;
       const stop = () => clearTimeout(timer);
       outer?.addEventListener("abort", stop, { once: true });
-      try { return await send<T>(target, { ...req, signal: outer ? AbortSignal.any([outer, limit.signal]) : limit.signal }, credentials); }
-      catch (error) { timedOut = limit.signal.aborted; throw error; }
-      finally { stop(); outer?.removeEventListener("abort", stop); }
+      try {
+        const answer = send<T>(target, { ...req, signal }, credentials);
+        // Author operations still save late receipts after the owner leaves.
+        if (credentials === "same-origin") return await answer;
+        // A public read may have started before this call and ignore its signal.
+        const stopped = new Promise<never>((_, reject) => {
+          if (signal.aborted) reject(signal.reason);
+          else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+        return await Promise.race([answer, stopped]);
+      } catch (error) {
+        timedOut = limit.signal.aborted;
+        throw error;
+      } finally {
+        stop();
+        outer?.removeEventListener("abort", stop);
+      }
     };
     try { return await once(path, init); }
     catch (error) {
-      if (timedOut && !outer?.aborted)
+      if (credentials === "same-origin" && timedOut && !outer?.aborted)
         return once(retryPath ?? path, retryPath ? { headers: init.headers } : init);
       throw error;
     }
@@ -250,13 +266,13 @@ export function mediaClient(
     revoke: async (id, signal) => {
       if (!/^[a-f0-9-]{36}$/.test(id))
         throw new MediaHttpError(400, "media_not_found");
-      const response = await transport(`/api/media/${id}/revoke`, {
+      const response = await memberFetch(`/api/media/${id}/revoke`, {
         method: "POST",
         headers: { "x-csrf-token": csrf() },
         credentials: "same-origin",
         redirect: "error",
         signal,
-      });
+      }, transport);
       if (response.status === 204) return;
       if (response.status === 401) void recheckSessionOn401();
       const authenticationStatus =

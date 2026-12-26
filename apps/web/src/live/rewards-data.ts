@@ -193,8 +193,8 @@ export function rewardsData(csrf: string) {
       ),
     operator: () =>
       get<RewardOperatorView>("/api/operator/rewards", { timeoutMs: 15000 }),
-    operation: <T>(path: string, body: unknown) =>
-      post<T>(`/api/operator/rewards${path}`, body, csrf),
+    operation: <T>(path: string, body: unknown, signal?: AbortSignal) =>
+      post<T>(`/api/operator/rewards${path}`, body, csrf, undefined, undefined, signal),
   };
 }
 export type RewardsData = ReturnType<typeof rewardsData>;

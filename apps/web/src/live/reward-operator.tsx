@@ -141,7 +141,13 @@ export function LiveRewardOperator(props: {
       if (!stopped && serial === refreshSerial) {
         songs = joined(next.songs, songs);
         if (behind === undefined) behind = next.songsEnd;
+        const review = selected()?.payment;
+        if (review && !next.payments.some((payment) =>
+          payment.paymentId === review.paymentId && payment.guardNonce === review.guardNonce &&
+          payment.state === review.state && payment.latestAttemptId === review.latestAttemptId
+        )) setSelected(null);
         setView({ ...next, songs });
+        setOutdated(false);
         setRound((before) => before + 1);
         void readOlderSongs();
       }
@@ -149,8 +155,8 @@ export function LiveRewardOperator(props: {
       clearTimeout(deadline);
     }
   }
-  // A payment went to the wallet and the service's reply was lost. The list is
-  // read again until it comes, and the payment is then looked for.
+  // After a dispatch, only an overview started afterwards can restore actions.
+  // If the outcome or the overview is lost, keep reading without signing.
   const [outdated, setOutdated] = createSignal(false);
   createEffect(outdated, (active) => {
     if (!active) return;
@@ -158,8 +164,7 @@ export function LiveRewardOperator(props: {
       async ask() {
         if (busy()) return false;
         await refresh();
-        setOutdated(false);
-        return true;
+        return !outdated();
       },
       patienceMs: 15 * 60_000,
       onQuiet() {},
@@ -176,7 +181,6 @@ export function LiveRewardOperator(props: {
       await action();
       await refresh();
       if (initialLoad) setNotice("");
-      setOutdated(false);
     } catch (error) {
       setNotice(
         error instanceof Error
@@ -393,7 +397,7 @@ export function LiveRewardOperator(props: {
                           </Type>
                         </div>
                         <Button
-                          disabled={busy() || current().unmatched.length > 0}
+                          disabled={busy() || outdated() || current().unmatched.length > 0}
                           onClick={() =>
                             void run(async () => {
                               setSelected({
@@ -484,7 +488,11 @@ export function LiveRewardOperator(props: {
               busy={busy()}
               unconfirmed={unconfirmed()}
               onCheckAgain={() => looking?.again()}
-              onReplyLost={() => setOutdated(true)}
+              outdated={outdated()}
+              onDispatchEnd={() => {
+                refreshSerial++;
+                setOutdated(true);
+              }}
               data={data}
               run={run}
               sign={props.sign}

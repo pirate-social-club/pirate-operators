@@ -1,3 +1,4 @@
+import { memberFetch } from "../live/member-service.ts";
 import { songKeyOf } from "../../../../packages/protocol/records.ts";
 
 /** A video names its song by the key its contract gives it, never by its post. */
@@ -16,10 +17,10 @@ export async function readSongIdentity(
   transport: typeof fetch = fetch,
 ): Promise<SongIdentity | null> {
   try {
-    const response = await transport("/.well-known/pirate-community.json", {
+    const response = await memberFetch("/.well-known/pirate-community.json", {
       credentials: "omit",
       cache: "no-store",
-    });
+    }, transport);
     if (!response.ok) return null;
     const config = (await response.json()) as Record<string, unknown>;
     const { chainId, postsContract } = config;
