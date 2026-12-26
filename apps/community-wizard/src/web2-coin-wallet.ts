@@ -502,10 +502,11 @@ export async function runCoinLaunchApproval(
 
     if (!ports.isStillOpen()) return { status: "left" };
 
+    const fee = prepared.fee;
     if (
       !Number.isFinite(prepared.coins) ||
       prepared.coins <= 0 ||
-      !isKnownCoinFee(prepared.fee)
+      !isKnownCoinFee(fee)
     ) {
       return { status: "terms-unknown" };
     }
@@ -531,7 +532,7 @@ export async function runCoinLaunchApproval(
         symbol: decodedWish.symbol,
         dollars: prepared.dollars,
         coins: prepared.coins,
-        fee: prepared.fee,
+        fee,
       };
     }
 
@@ -540,7 +541,7 @@ export async function runCoinLaunchApproval(
         shownCoins: ports.shownCoins,
         preparedCoins: prepared.coins,
         shownFee: ports.shownFee,
-        preparedFee: prepared.fee,
+        preparedFee: fee,
         shownName: wantName,
         preparedName: decodedWish.name,
         shownSymbol: wantSymbol,
@@ -555,7 +556,7 @@ export async function runCoinLaunchApproval(
       return {
         status: "price-changed",
         coins: prepared.coins,
-        fee: prepared.fee,
+        fee,
       };
     }
 
@@ -649,7 +650,7 @@ export async function runCoinLaunchApproval(
           attempt: prepared.attempt,
           dollars: prepared.dollars,
           coins: prepared.coins,
-          fee: prepared.fee,
+          fee,
           calls: prepared.calls,
           isStillOpen: ports.isStillOpen,
         }),
@@ -718,7 +719,7 @@ export async function runCoinLaunchApproval(
       return {
         status: "price-changed",
         coins: prepared.coins,
-        fee: prepared.fee,
+        fee,
       };
     }
 
