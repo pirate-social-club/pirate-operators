@@ -14,6 +14,7 @@ import { openingAnswer } from "./capabilities-fixture.ts";
 const here = (path: string) =>
   resolve(fileURLToPath(new URL(path, import.meta.url)));
 const DIST = here("../dist/live");
+const PENPAL_PATH = here("../node_modules/penpal/dist/penpal.mjs");
 const CLIP = here(
   "../node_modules/@pirate/web-solid-ui/src/patterns/engagement/vertical-feed/fixtures/clip-1.mp4",
 );
@@ -33,6 +34,8 @@ const WALLET = `0x${"7".repeat(40)}` as const;
 const ACCOUNT_ID = "11111111-1111-4111-8111-111111111111";
 const SONG_TITLE = "Harbor Signal";
 const VIDEO_ID = "00000000-0000-4000-8000-000000000001";
+const VIDEO_ID_2 = "00000000-0000-4000-8000-000000000002";
+const OTHER_AUTHOR_ID = `0x${"9".repeat(64)}` as const;
 const SONG_KEY = songKeyOf({
   chainId: 6343,
   posts: POSTS,
@@ -95,7 +98,17 @@ function sendRange(
 
 interface FixtureOptions {
   readonly signedIn?: boolean;
+  readonly operator?: boolean;
+  readonly publisher?: boolean;
   readonly omitSongPostId?: boolean;
+  readonly reportUrl?: string;
+  readonly extraVideos?: readonly {
+    readonly id: string;
+    readonly title: string;
+    readonly authorId?: string;
+  }[];
+  readonly videoAuthorId?: string;
+  readonly verifyFails?: () => boolean;
   readonly hold?: { readonly path: string; readonly until: Promise<void> };
   readonly silent?: ReadonlySet<string>;
 }
@@ -106,18 +119,30 @@ async function startFixture(options: FixtureOptions = {}) {
   const requests: string[] = [];
   let audioRequests = 0;
   let origin = "";
+  let signedIn = options.signedIn !== false;
+  let challengeCount = 0;
 
   const capabilities = {
     schema: "pirate.community-capabilities/1",
     membership: false,
     signIn: true,
     creatorConnection: false,
-    upload: false,
-    publication: false,
+    upload: options.publisher === true,
+    publication: options.publisher === true,
     policyVersion: "fixture",
     publicVideo: true,
     publicVideoPublishing: false,
   };
+
+  const videos = [
+    {
+      id: VIDEO_ID,
+      title: SONG_TITLE,
+      authorId: options.videoAuthorId ?? AUTHOR_ID,
+    },
+    ...(options.extraVideos ?? []),
+  ];
+  const videoIds = new Set(videos.map((v) => v.id));
 
   const json = (res: http.ServerResponse, body: unknown, status = 200) => {
     res.writeHead(status, {
@@ -163,25 +188,48 @@ async function startFixture(options: FixtureOptions = {}) {
       return json(res, capabilities);
     }
     if (path === "/api/session") {
-      if (options.signedIn === false) {
+      if (!signedIn) {
         return json(res, { error: "session_required" }, 401);
       }
       return json(res, {
         authenticated: true,
+        communityId: COMMUNITY,
         authorId: AUTHOR_ID,
         mossAddress: WALLET,
         csrf: "fixture-csrf",
         creator: null,
         pendingConnection: null,
         publicResults: "unavailable",
-        publisher: false,
+        publisher: options.publisher === true,
+        operator: options.operator === true,
       });
+    }
+    if (path === "/api/auth/challenge" && req.method === "POST") {
+      for await (const _ of req) {
+        // drain POST body
+      }
+      challengeCount++;
+      return json(res, {
+        id: `challenge-${challengeCount}`,
+        message: `Sign in to Harbor Collective (#${challengeCount})`,
+      });
+    }
+    if (path === "/api/auth/verify" && req.method === "POST") {
+      for await (const _ of req) {
+        // drain POST body
+      }
+      if (options.verifyFails?.()) {
+        return json(res, { error: "verify_failed" }, 500);
+      }
+      signedIn = true;
+      return json(res, { authenticated: true, csrf: "fixture-csrf" });
     }
     if (path === "/api/public/community") {
       return json(res, {
         schema: "pirate.community-feed/1",
         communityId: COMMUNITY,
         name: "Harbor Collective",
+        ...(options.reportUrl ? { reportUrl: options.reportUrl } : {}),
         posts: [
           {
             manifest: {
@@ -216,29 +264,28 @@ async function startFixture(options: FixtureOptions = {}) {
       return json(res, {
         version: MEDIA_VERSION,
         cursor: null,
-        items: [
-          {
-            id: VIDEO_ID,
-            ...(options.omitSongPostId ? {} : { songPostId: POST_ID }),
-            authorId: AUTHOR_ID,
-            songKey: SONG_KEY,
-            songRevision: 1,
-            title: SONG_TITLE,
-            readyAt: 1_796_582_400_000,
-            playbackUrl: `/api/media/${VIDEO_ID}/playback`,
-            durationMs: 4000,
-          },
-        ],
+        items: videos.map((video, idx) => ({
+          id: video.id,
+          ...(options.omitSongPostId ? {} : { songPostId: POST_ID }),
+          authorId: video.authorId ?? AUTHOR_ID,
+          songKey: SONG_KEY,
+          songRevision: 1,
+          title: video.title,
+          readyAt: 1_796_582_400_000 - idx * 1000,
+          playbackUrl: `/api/media/${video.id}/playback`,
+          durationMs: 4000,
+        })),
       });
     }
-    if (path === `/api/media/${VIDEO_ID}/playback`) {
+    const playbackMatch = /^\/api\/media\/([^/]+)\/playback$/.exec(path);
+    if (playbackMatch && videoIds.has(playbackMatch[1]!)) {
       return sendRange(req, res, clip, "video/mp4");
     }
     if (path === "/api/notifications") {
       return json(res, { items: [] });
     }
     if (path === "/api/profile/owner") {
-      if (options.signedIn === false) {
+      if (!signedIn) {
         return json(res, { error: "session_required" }, 401);
       }
       return json(
@@ -421,7 +468,10 @@ test("built index.html isolates off-Home chunks from entry and data-code-home an
     homeFiles: homeStats.items,
   };
   console.log("lazy-pages-sizes " + JSON.stringify(summary));
+  // Hold Home's first-visit JS budget (now ~146.2 kB gzip level 9 / 147.5 kB Vite gzip, 5 files).
   expect(summary.entryPlusHomeJsGzip).toBeGreaterThan(0);
+  expect(summary.entryPlusHomeJsGzip).toBeLessThanOrEqual(155_000);
+  expect(wave1.size).toBeLessThanOrEqual(6);
 });
 
 test("Home defers off-Home chunks until the first video moves, then prefetches Community, Songs, and Profile sequentially", async ({
@@ -848,7 +898,8 @@ test("shared stale-tab recovery handles a gone chunk once for every new boundary
   }
 
   // Also verify that a background prefetch 404 on an open Home tab raises no
-  // pageerror and still surfaces the boundary cleanly when the user taps the tab.
+  // pageerror, does not spoil a later user tap (attempts one fresh fetch), and
+  // surfaces the boundary without a reload loop if the chunk is still gone.
   const prefetchContext = await browser.newContext({
     viewport: { width: 390, height: 844 },
   });
@@ -878,7 +929,8 @@ test("shared stale-tab recovery handles a gone chunk once for every new boundary
       prefetchPage.getByRole("heading", { name: "Community could not be loaded" }),
     ).toBeVisible();
     await prefetchPage.waitForTimeout(400);
-    expect(prefetchHits).toBe(1);
+    // 1 failed background prefetch + 1 fresh retry on user navigation, no loop.
+    expect(prefetchHits).toBe(2);
     expect(prefetchErrors).toEqual([]);
   } finally {
     await prefetchPage.unrouteAll({ behavior: "ignoreErrors" });
@@ -1168,5 +1220,601 @@ test("direct opening of every lazy page fetches its chunk alongside entry before
       await page.unrouteAll({ behavior: "ignoreErrors" });
       await context.close();
     }
+  }
+});
+
+async function routeAutoMoss(page: Page) {
+  const penpalSrc = await readFile(PENPAL_PATH, "utf8");
+  const html = `<!doctype html><html><body><script type="module">
+    import { connect, WindowMessenger } from '/penpal.mjs';
+    const origin = document.referrer ? new URL(document.referrer).origin : '*';
+    let connected = false;
+    const connection = connect({
+      messenger: new WindowMessenger({ remoteWindow: window.parent, allowedOrigins: [origin] }),
+      methods: {
+        status: () => connected
+          ? { status: 'connected', address: '${WALLET}', network: 'testnet' }
+          : { status: 'disconnected', network: 'testnet' },
+        connect: async () => {
+          connected = true;
+          return { status: 'connected', address: '${WALLET}', network: 'testnet' };
+        },
+        signMessage: async () => ({ status: 'success', signature: '0x' + 'a'.repeat(130) }),
+        disconnect: async () => {
+          connected = false;
+          return { status: 'disconnected', network: 'testnet' };
+        },
+      },
+    });
+    const app = await connection.promise;
+    await app.ready();
+  </script></body></html>`;
+  await page.route("https://account.megaeth.com/**", async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname === "/penpal.mjs") {
+      return route.fulfill({ contentType: "application/javascript", body: penpalSrc });
+    }
+    return route.fulfill({ contentType: "text/html", body: html });
+  });
+}
+
+test("failed lazy loads recover on the next tap without reloading (page, menus, sign-in)", async ({
+  browser,
+}) => {
+  let failVerify = true;
+  await using site = await startFixture({
+    signedIn: false,
+    verifyFails: () => failVerify,
+  });
+
+  // 1. Page: failed background prefetch + failed direct tap both recover without reload.
+  const pageContext = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+  });
+  const page = await pageContext.newPage();
+  const pageErrors: string[] = [];
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+  await stubConnection(page, { saveData: false, effectiveType: "4g" });
+  let failCommunity = true;
+  let communityHits = 0;
+  let failSongs = true;
+  let songsHits = 0;
+  try {
+    await page.route("**/community-feed-page-*.js", async (route) => {
+      communityHits++;
+      if (failCommunity) {
+        await route.fulfill({
+          status: 404,
+          contentType: "text/plain",
+          headers: { "cache-control": "no-store" },
+          body: "Not found",
+        });
+      } else {
+        await route.continue();
+      }
+    });
+    await page.route("**/songs-page-*.js", async (route) => {
+      songsHits++;
+      if (failSongs) {
+        await route.fulfill({
+          status: 404,
+          contentType: "text/plain",
+          headers: { "cache-control": "no-store" },
+          body: "Not found",
+        });
+      } else {
+        await route.continue();
+      }
+    });
+
+    await page.goto(site.origin);
+    await videoMoving(page).toBe(true);
+    // Background prefetch hits Community and fails once.
+    await expect.poll(() => communityHits).toBe(1);
+    failCommunity = false;
+    // User navigates to Community without reloading: forgotten rejection allows clean retry.
+    await page.evaluate(() => {
+      location.hash = "#/community";
+    });
+    await expect(
+      page.locator(`[data-community-post="${POST_ID}"]`),
+    ).toBeVisible();
+    expect(communityHits).toBe(2);
+
+    // User taps Songs while offline/404, exits home, then retries once network is back.
+    await page.evaluate(() => {
+      location.hash = "#/songs";
+    });
+    await expect(
+      page.getByRole("heading", { name: "Songs could not be loaded" }),
+    ).toBeVisible();
+    expect(songsHits).toBe(1);
+    await page.getByRole("button", { name: "Go home" }).click();
+    failSongs = false;
+    await page.evaluate(() => {
+      location.hash = "#/songs";
+    });
+    await expect(page.getByRole("heading", { name: "Your songs" })).toBeVisible();
+    expect(songsHits).toBe(2);
+    expect(pageErrors).toEqual([]);
+  } finally {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await pageContext.close();
+  }
+
+  // 2. Menus (Video options + Navigation) and Sign in: fail once, recover on next tap without reload.
+  const menuContext = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+  });
+  const menuPage = await menuContext.newPage();
+  const menuErrors: string[] = [];
+  menuPage.on("pageerror", (error) => menuErrors.push(error.message));
+  await stubConnection(menuPage, { saveData: true, effectiveType: "4g" });
+  await routeAutoMoss(menuPage);
+
+  let failMore = true;
+  let moreHits = 0;
+  let failNav = true;
+  let navHits = 0;
+  let failSignIn = true;
+  let signInHits = 0;
+  try {
+    await menuPage.route("**/media-more-menu-*.js", async (route) => {
+      moreHits++;
+      if (failMore) {
+        await route.fulfill({
+          status: 404,
+          contentType: "text/plain",
+          headers: { "cache-control": "no-store" },
+          body: "Not found",
+        });
+      } else {
+        await route.continue();
+      }
+    });
+    await menuPage.route("**/mobile-nav-drawer-*.js", async (route) => {
+      navHits++;
+      if (failNav) {
+        await route.fulfill({
+          status: 404,
+          contentType: "text/plain",
+          headers: { "cache-control": "no-store" },
+          body: "Not found",
+        });
+      } else {
+        await route.continue();
+      }
+    });
+    await menuPage.route("**/sign-in-sheet-*.js", async (route) => {
+      signInHits++;
+      if (failSignIn) {
+        await route.fulfill({
+          status: 404,
+          contentType: "text/plain",
+          headers: { "cache-control": "no-store" },
+          body: "Not found",
+        });
+      } else {
+        await route.continue();
+      }
+    });
+
+    await menuPage.goto(site.origin);
+    await expect(
+      menuPage.locator(`[data-media-post="${VIDEO_ID}"]`),
+    ).toBeAttached();
+
+    // Video options fails -> Close restores focus -> next tap succeeds without reload.
+    const moreBtn = menuPage
+      .locator(`[data-media-post="${VIDEO_ID}"]`)
+      .getByRole("button", { name: "More options", exact: true })
+      .filter({ visible: true });
+    await moreBtn.click();
+    await expect(
+      menuPage.getByRole("heading", { name: "Video options could not be loaded" }),
+    ).toBeVisible();
+    await menuPage.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(
+      menuPage.getByRole("heading", { name: "Video options could not be loaded" }),
+    ).toHaveCount(0);
+    await expect(moreBtn).toBeFocused();
+    expect(moreHits).toBe(1);
+
+    failMore = false;
+    await moreBtn.click();
+    await expect(
+      menuPage.locator('[data-media-more-row="mute"]').filter({ visible: true }),
+    ).toBeVisible();
+    expect(moreHits).toBe(2);
+    await menuPage.keyboard.press("Escape");
+
+    // Navigation drawer fails -> Close restores focus -> next tap succeeds without reload.
+    const navBtn = menuPage.getByRole("button", {
+      name: "Open navigation",
+      exact: true,
+    });
+    await navBtn.click();
+    await expect(
+      menuPage.getByRole("heading", { name: "Navigation could not be loaded" }),
+    ).toBeVisible();
+    await menuPage.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(
+      menuPage.getByRole("heading", { name: "Navigation could not be loaded" }),
+    ).toHaveCount(0);
+    await expect(navBtn).toBeFocused();
+    expect(navHits).toBe(1);
+
+    failNav = false;
+    await navBtn.click();
+    await expect(
+      menuPage.getByRole("navigation", {
+        name: "Community navigation",
+        exact: true,
+      }),
+    ).toBeVisible();
+    expect(navHits).toBe(2);
+    await menuPage.keyboard.press("Escape");
+
+    // Sign in hover preload fails -> next Sign in tap loads SignInSheet cleanly without reload.
+    const signInBtn = menuPage
+      .getByRole("button", { name: "Sign in", exact: true })
+      .filter({ visible: true })
+      .first();
+    await signInBtn.focus();
+    await expect.poll(() => signInHits).toBe(1);
+
+    failSignIn = false;
+    failVerify = true;
+    await signInBtn.click();
+    await expect(
+      menuPage.getByRole("heading", { name: "Couldn’t sign in" }),
+    ).toBeVisible();
+    expect(signInHits).toBe(2);
+    expect(menuErrors).toEqual([]);
+  } finally {
+    await menuPage.unrouteAll({ behavior: "ignoreErrors" });
+    await menuContext.close();
+  }
+});
+
+test("stale-tab 404 never covers a running or finished sign-in and recovers cleanly on Remove video", async ({
+  browser,
+}) => {
+  // Part A: stale-tab 404 on sign-in-sheet during a successful sign-in ("working" -> signed in).
+  let releaseVerify!: () => void;
+  const verifyGate = new Promise<void>((resolve) => {
+    releaseVerify = resolve;
+  });
+  await using okSignInSite = await startFixture({
+    signedIn: false,
+    hold: { path: "/api/auth/verify", until: verifyGate },
+  });
+  const okContext = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+  });
+  const okPage = await okContext.newPage();
+  const okErrors: string[] = [];
+  okPage.on("pageerror", (error) => okErrors.push(error.message));
+  await stubConnection(okPage, { saveData: true, effectiveType: "4g" });
+  await routeAutoMoss(okPage);
+  let workingSheetHits = 0;
+  try {
+    await okPage.route("**/sign-in-sheet-*.js", async (route) => {
+      workingSheetHits++;
+      await route.fulfill({
+        status: 404,
+        contentType: "text/plain",
+        headers: { "cache-control": "no-store" },
+        body: "Not found",
+      });
+    });
+    await okPage.goto(okSignInSite.origin);
+    await expect(
+      okPage.locator(`[data-media-post="${VIDEO_ID}"]`),
+    ).toBeAttached();
+    const signInBtn = okPage
+      .getByRole("button", { name: "Sign in", exact: true })
+      .filter({ visible: true })
+      .first();
+    await signInBtn.click();
+
+    // Wait until sign-in-sheet 404 has actually occurred while verify is in-flight ("working").
+    await expect.poll(() => workingSheetHits).toBeGreaterThanOrEqual(1);
+    await okPage.waitForTimeout(150);
+    await expect(
+      okPage.locator("[data-deferred-feature-error]"),
+    ).toHaveCount(0);
+
+    // Finish /api/auth/verify: visitor signs in cleanly with zero stuck error wall.
+    releaseVerify();
+    await expect(
+      okPage.locator('[data-shell-auth="authenticated"]'),
+    ).toBeVisible();
+    await expect(okPage.getByText("Signed in")).toBeVisible();
+    await expect(
+      okPage.locator("[data-deferred-feature-error]"),
+    ).toHaveCount(0);
+    expect(okErrors).toEqual([]);
+  } finally {
+    releaseVerify();
+    await okPage.unrouteAll({ behavior: "ignoreErrors" });
+    await okContext.close();
+  }
+
+  // Part B: stale-tab 404 on sign-in-sheet when verify fails -> error wall has Close and restores focus.
+  await using failSignInSite = await startFixture({
+    signedIn: false,
+    verifyFails: () => true,
+  });
+  const failContext = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+  });
+  const failPage = await failContext.newPage();
+  const failErrors: string[] = [];
+  failPage.on("pageerror", (error) => failErrors.push(error.message));
+  await stubConnection(failPage, { saveData: true, effectiveType: "4g" });
+  await routeAutoMoss(failPage);
+  try {
+    await failPage.route("**/sign-in-sheet-*.js", async (route) => {
+      await route.fulfill({
+        status: 404,
+        contentType: "text/plain",
+        headers: { "cache-control": "no-store" },
+        body: "Not found",
+      });
+    });
+    await failPage.goto(failSignInSite.origin);
+    await expect(
+      failPage.locator(`[data-media-post="${VIDEO_ID}"]`),
+    ).toBeAttached();
+    const signInBtn = failPage
+      .getByRole("button", { name: "Sign in", exact: true })
+      .filter({ visible: true })
+      .first();
+    await signInBtn.click();
+
+    await expect(
+      failPage.getByRole("heading", { name: "Sign in could not be loaded" }),
+    ).toBeVisible();
+    await expect(
+      failPage.getByRole("button", { name: "Reload page", exact: true }),
+    ).toBeVisible();
+    await failPage.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(
+      failPage.locator("[data-deferred-feature-error]"),
+    ).toHaveCount(0);
+    await expect(signInBtn).toBeFocused();
+    expect(failErrors).toEqual([]);
+  } finally {
+    await failPage.unrouteAll({ behavior: "ignoreErrors" });
+    await failContext.close();
+  }
+
+  // Part C: stale-tab 404 during Remove video -> Close restores focus, retry opens dialog when back.
+  await using revokeSite = await startFixture({
+    signedIn: true,
+    operator: true,
+    videoAuthorId: OTHER_AUTHOR_ID,
+  });
+  const revokeContext = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+  });
+  const revokePage = await revokeContext.newPage();
+  const revokeErrors: string[] = [];
+  revokePage.on("pageerror", (error) => revokeErrors.push(error.message));
+  await stubConnection(revokePage, { saveData: true, effectiveType: "4g" });
+  let revokeGone = true;
+  let revokeHits = 0;
+  try {
+    await revokePage.route("**/video-revoke-dialog-*.js", async (route) => {
+      revokeHits++;
+      if (revokeGone) {
+        await route.fulfill({
+          status: 404,
+          contentType: "text/plain",
+          headers: { "cache-control": "no-store" },
+          body: "Not found",
+        });
+      } else {
+        await route.continue();
+      }
+    });
+
+    await revokePage.goto(revokeSite.origin);
+    await expect(
+      revokePage.locator(`[data-media-post="${VIDEO_ID}"]`),
+    ).toBeAttached();
+
+    const moreBtn = revokePage
+      .locator(`[data-media-post="${VIDEO_ID}"]`)
+      .getByRole("button", { name: "More options", exact: true })
+      .filter({ visible: true });
+    await moreBtn.click();
+    await revokePage
+      .locator('[data-media-more-row="revoke"]')
+      .filter({ visible: true })
+      .click();
+
+    await expect(
+      revokePage.getByRole("heading", {
+        name: "Remove video could not be loaded",
+      }),
+    ).toBeVisible();
+    await expect(
+      revokePage.getByRole("button", { name: "Reload page", exact: true }),
+    ).toBeVisible();
+    await revokePage.waitForTimeout(300);
+    expect(revokeHits).toBe(1);
+
+    await revokePage.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(
+      revokePage.locator("[data-deferred-feature-error]"),
+    ).toHaveCount(0);
+    await expect(moreBtn).toBeFocused();
+
+    // Once the chunk is available again, Remove video retries and opens cleanly without reload.
+    revokeGone = false;
+    await moreBtn.click();
+    await revokePage
+      .locator('[data-media-more-row="revoke"]')
+      .filter({ visible: true })
+      .click();
+    await expect(
+      revokePage.getByRole("heading", { name: "Remove video", exact: true }),
+    ).toBeVisible();
+    expect(revokeHits).toBe(2);
+    expect(revokeErrors).toEqual([]);
+  } finally {
+    await revokePage.unrouteAll({ behavior: "ignoreErrors" });
+    await revokeContext.close();
+  }
+});
+
+test("slow video options and navigation drawer show delayed loading and never open on a different video or page", async ({
+  browser,
+}) => {
+  await using site = await startFixture({
+    signedIn: true,
+    publisher: true,
+    reportUrl: "https://reports.example/flag",
+    extraVideos: [{ id: VIDEO_ID_2, title: "Second Harbor Clip" }],
+  });
+
+  // 1. Phone and desktop: Video 1 More tapped while chunk is slow -> 300ms spinner ->
+  //    move to Video 2 before arrival -> nothing opens over Video 2; Video 2 opens its own menu.
+  for (const screen of ["phone", "desktop"] as const) {
+    const context = await browser.newContext({
+      viewport:
+        screen === "phone"
+          ? { width: 390, height: 844 }
+          : { width: 1280, height: 800 },
+    });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await stubConnection(page, { saveData: true, effectiveType: "4g" });
+
+    let releaseMore!: () => void;
+    const moreGate = new Promise<void>((resolve) => {
+      releaseMore = resolve;
+    });
+    let moreRequested = false;
+    try {
+      await page.route("**/media-more-menu-*.js", async (route) => {
+        moreRequested = true;
+        await moreGate;
+        await route.continue();
+      });
+
+      await page.goto(site.origin);
+      await expect(
+        page.locator(`[data-media-post="${VIDEO_ID}"]`),
+      ).toBeInViewport({ ratio: 0.99 });
+
+      const more1 = page
+        .locator(`[data-media-post="${VIDEO_ID}"]`)
+        .getByRole("button", { name: "More options", exact: true })
+        .filter({ visible: true });
+      await more1.click();
+      await expect.poll(() => moreRequested).toBe(true);
+      // After 300 ms, the button shows a loading sign; on desktop it keeps focus.
+      await expect(more1).toHaveAttribute("aria-busy", "true", {
+        timeout: 2_000,
+      });
+      if (screen === "desktop") {
+        await expect(more1).toBeFocused();
+      }
+
+      // Move to Video 2 before the chunk arrives.
+      await page.getByRole("region", { name: "Videos" }).press("ArrowDown");
+      await expect(
+        page.locator(`[data-media-post="${VIDEO_ID_2}"]`),
+      ).toBeInViewport({ ratio: 0.99 });
+
+      // Now let the chunk arrive: Video 1's menu/sheet must NOT open over Video 2.
+      releaseMore();
+      await page.waitForTimeout(350);
+      await expect(
+        page.locator('[data-media-more-row="mute"]').filter({ visible: true }),
+      ).toHaveCount(0);
+
+      // Tapping More on Video 2 opens Video 2's own menu (not Video 1's).
+      const more2 = page
+        .locator(`[data-media-post="${VIDEO_ID_2}"]`)
+        .getByRole("button", { name: "More options", exact: true })
+        .filter({ visible: true });
+      await more2.click();
+      await expect(
+        page
+          .locator(`[data-media-more-row="report-${VIDEO_ID_2}"]`)
+          .filter({ visible: true }),
+      ).toBeVisible();
+      await expect(
+        page
+          .locator(`[data-media-more-row="report-${VIDEO_ID}"]`)
+          .filter({ visible: true }),
+      ).toHaveCount(0);
+      expect(errors, `${screen} pageerror`).toEqual([]);
+    } finally {
+      releaseMore();
+      await page.unrouteAll({ behavior: "ignoreErrors" });
+      await context.close();
+    }
+  }
+
+  // 2. Phone navigation drawer: slow chunk -> 300ms spinner -> route change #/ -> #/publish
+  //    (where active tab stays "home") before arrival -> drawer must not open over Publish.
+  const navContext = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+  });
+  const navPage = await navContext.newPage();
+  const navErrors: string[] = [];
+  navPage.on("pageerror", (error) => navErrors.push(error.message));
+  await stubConnection(navPage, { saveData: true, effectiveType: "4g" });
+
+  let releaseNav!: () => void;
+  const navGate = new Promise<void>((resolve) => {
+    releaseNav = resolve;
+  });
+  let navRequested = false;
+  try {
+    await navPage.route("**/mobile-nav-drawer-*.js", async (route) => {
+      navRequested = true;
+      await navGate;
+      await route.continue();
+    });
+
+    await navPage.goto(site.origin);
+    await expect(
+      navPage.locator(`[data-media-post="${VIDEO_ID}"]`),
+    ).toBeAttached();
+    const navBtn = navPage.getByRole("button", {
+      name: "Open navigation",
+      exact: true,
+    });
+    await navBtn.click();
+    await expect.poll(() => navRequested).toBe(true);
+    await expect(navBtn).toHaveAttribute("aria-busy", "true", {
+      timeout: 2_000,
+    });
+
+    await navPage.evaluate(() => {
+      location.hash = "#/publish";
+    });
+    await expect(navPage).toHaveURL(`${site.origin}/#/publish`);
+
+    releaseNav();
+    await navPage.waitForTimeout(350);
+    await expect(
+      navPage.getByRole("navigation", {
+        name: "Community navigation",
+        exact: true,
+      }),
+    ).toHaveCount(0);
+    expect(navErrors).toEqual([]);
+  } finally {
+    releaseNav();
+    await navPage.unrouteAll({ behavior: "ignoreErrors" });
+    await navContext.close();
   }
 });

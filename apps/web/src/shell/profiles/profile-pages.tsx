@@ -11,8 +11,9 @@ import {
 } from "./pages.tsx";
 
 export interface OwnerVideosConfig {
-  readonly authorityKey: string;
-  readonly accountId: string;
+  readonly show: () => boolean;
+  readonly authorityKey: () => string;
+  readonly accountId: () => string;
   readonly csrf: () => string;
   readonly onWithdrawn: (id: string) => void;
 }
@@ -28,6 +29,18 @@ export function ProfilePagesMount(
     readonly blockedAccountsKey?: string;
   },
 ) {
+  const renderBlockedAccounts = () => (
+    <BlockedAccounts authorityKey={props.blockedAccountsKey!} />
+  );
+  const renderRecordings = () => (
+    <OwnerVideos
+      authorityKey={props.ownerVideos!.authorityKey()}
+      accountId={props.ownerVideos!.accountId()}
+      csrf={props.ownerVideos!.csrf}
+      onWithdrawn={props.ownerVideos!.onWithdrawn}
+    />
+  );
+
   const services: ProfileSettingsServices = {
     get privateHistory() {
       return props.services?.privateHistory;
@@ -43,22 +56,11 @@ export function ProfilePagesMount(
     },
     get blockedAccounts() {
       if (props.services?.blockedAccounts) return props.services.blockedAccounts;
-      const key = props.blockedAccountsKey;
-      return key ? () => <BlockedAccounts authorityKey={key} /> : undefined;
+      return props.blockedAccountsKey ? renderBlockedAccounts : undefined;
     },
     get recordings() {
       if (props.services?.recordings) return props.services.recordings;
-      const config = props.ownerVideos;
-      return config
-        ? () => (
-            <OwnerVideos
-              authorityKey={config.authorityKey}
-              accountId={config.accountId}
-              csrf={config.csrf}
-              onWithdrawn={config.onWithdrawn}
-            />
-          )
-        : undefined;
+      return props.ownerVideos?.show() ? renderRecordings : undefined;
     },
   };
 

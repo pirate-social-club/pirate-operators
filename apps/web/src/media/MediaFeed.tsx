@@ -244,6 +244,7 @@ function FeedVideo(props: {
             class="pointer-events-none absolute inset-x-0 bottom-0 z-30 h-48 bg-gradient-to-t from-background/85 via-background/40 to-transparent"
           />
           <LazyMediaMore
+            active={props.context.active()}
             isMuted={muted()}
             belowHeader={props.moreBelowHeader}
             actions={[

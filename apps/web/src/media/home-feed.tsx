@@ -3,7 +3,10 @@ import { publicReport } from "../../../../packages/community/public-report.ts";
 import { reportContent, shareCommunityLink } from "../shell/reference/community-share.ts";
 import type { PublicLivePostView, PublicSongView } from "../api-contract.ts";
 import { loadOnce } from "../live/load-once.ts";
-import { DeferredFeatureBoundary } from "../ui/deferred-feature-boundary.tsx";
+import {
+  DeferredFeatureBoundary,
+  restoreFocus,
+} from "../ui/deferred-feature-boundary.tsx";
 import { mediaClient, type MediaFeedItem } from "./client.ts";
 import type { SongIdentity } from "./feed-song.ts";
 import type { AuthorJoin } from "../shell/decentralized-adapter.ts";
@@ -88,7 +91,17 @@ export function HomeFeed(props: {
       if (!open) return;
       if (document.activeElement instanceof HTMLElement)
         revokeReturnFocus = document.activeElement;
-      setRevokeLoaded(true);
+      if (revokeLoaded()) return;
+      let alive = true;
+      onCleanup(() => {
+        alive = false;
+      });
+      void loadVideoRevokeDialog().then(
+        () => {
+          if (alive) setRevokeLoaded(true);
+        },
+        () => undefined,
+      );
     },
   );
   const reportUrl = () => publicReport(props.reportUrl).reportUrl;
@@ -151,7 +164,13 @@ export function HomeFeed(props: {
         community={props.communityName}
         startAt={props.startAt}
         kept={props.kept}
-        onVideo={props.onVideo}
+        onVideo={(id) => {
+          props.onVideo?.(id);
+          const target = moderation.target();
+          if (target && !revokeLoaded() && id !== target.id) {
+            moderation.cancel();
+          }
+        }}
         onShown={props.onShown}
         onMoving={props.onMoving}
         activities={(item) => {
@@ -188,9 +207,11 @@ export function HomeFeed(props: {
           feature="Remove video"
           loadingFallback={null}
           exitLabel="Close"
+          onError={() => queueMicrotask(() => setRevokeLoaded(false))}
           onExit={() => {
             setRevokeLoaded(false);
             moderation.cancel();
+            restoreFocus(revokeReturnFocus);
           }}
           class="fixed inset-0 z-50 flex items-center justify-center bg-background/95 px-5 py-8"
         >

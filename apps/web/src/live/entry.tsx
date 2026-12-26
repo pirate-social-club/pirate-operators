@@ -45,6 +45,7 @@ import type { ComposerUnavailableState } from "../media/community-host.tsx";
 import {
   DeferredFeatureBoundary,
   DeferredFeatureError,
+  restoreFocus,
 } from "../ui/deferred-feature-boundary.tsx";
 import {
   CommunityRequestError,
@@ -137,7 +138,9 @@ const NOT_OPEN = "community_registration_confirming";
 /** Limit for the sign-in requests before and after the wallet prompt. */
 const SIGN_IN_REQUEST_TIMEOUT_MS = 20_000;
 
-const learningPages = loadOnce(() => import("./learning-pages.tsx"));
+const learningPages = loadOnce(() => import("./learning-pages.tsx"), {
+  keepFailure: true,
+});
 const dancePages = loadOnce(() => import("./dance-pages.tsx"));
 const LazyLearningPageMount = lazy(learningPages, {
   export: "LearningPageMount",
@@ -145,7 +148,8 @@ const LazyLearningPageMount = lazy(learningPages, {
 const LazyDancePageMount = lazy(dancePages, {
   export: "DancePageMount",
 });
-const LazyChooseHandle = lazy(() => import("../shell/choose-handle.tsx"), {
+const loadChooseHandle = loadOnce(() => import("../shell/choose-handle.tsx"));
+const LazyChooseHandle = lazy(loadChooseHandle, {
   export: "ChooseHandle",
 });
 const loadSignInSheet = loadOnce(() => import("./sign-in-sheet.tsx"));
@@ -1853,6 +1857,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     });
   }
   async function signIn() {
+    if (
+      document.activeElement instanceof HTMLElement &&
+      document.activeElement !== document.body
+    ) {
+      signInReturnFocus = document.activeElement;
+    }
     if (!signInAvailable()) {
       // A session still loading is not a sign-in failure.
       if (boot() && !sessionReady()) return;
@@ -2794,8 +2804,19 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     () => handleState().mode !== null,
     (open) => {
       if (!open) return;
-      if (document.activeElement instanceof HTMLElement) handleReturnFocus = document.activeElement;
-      setChooseHandleLoaded(true);
+      if (document.activeElement instanceof HTMLElement)
+        handleReturnFocus = document.activeElement;
+      if (chooseHandleLoaded()) return;
+      let alive = true;
+      onCleanup(() => {
+        alive = false;
+      });
+      void loadChooseHandle().then(
+        () => {
+          if (alive) setChooseHandleLoaded(true);
+        },
+        () => undefined,
+      );
     },
   );
   const [signInSheetLoaded, setSignInSheetLoaded] = createSignal(false, {
@@ -2806,9 +2827,24 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     () => signInSheet() !== null,
     (open) => {
       if (!open) return;
-      if (document.activeElement instanceof HTMLElement)
+      if (
+        document.activeElement instanceof HTMLElement &&
+        document.activeElement !== document.body &&
+        document.activeElement.tagName !== "IFRAME"
+      ) {
         signInReturnFocus = document.activeElement;
-      setSignInSheetLoaded(true);
+      }
+      if (signInSheetLoaded()) return;
+      let alive = true;
+      onCleanup(() => {
+        alive = false;
+      });
+      void loadSignInSheet().then(
+        () => {
+          if (alive) setSignInSheetLoaded(true);
+        },
+        () => undefined,
+      );
     },
   );
   const accountHandle = () => {
@@ -2893,21 +2929,25 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setVideoFeedVersion((value) => value + 1);
   };
   const projectPosts = createPostProjector();
-  const ownerVideosConfig = () =>
-    showOwnerVideos()
-      ? {
-          authorityKey: `${boot()?.communityId}:${profileIntegration.authorityKey()}`,
-          accountId: profileIntegration.ownerAccountId() ?? "",
-          csrf: () => session()?.csrf ?? "",
-          onWithdrawn: onVideoRemoved,
-        }
-      : undefined;
-  const blockedAccountsKey = () => {
+  const ownerVideosAuthorityKey = createMemo(
+    () => `${boot()?.communityId ?? ""}:${profileIntegration.authorityKey()}`,
+  );
+  const ownerVideosAccountId = createMemo(
+    () => profileIntegration.ownerAccountId() ?? "",
+  );
+  const ownerVideosConfig = {
+    show: showOwnerVideos,
+    authorityKey: ownerVideosAuthorityKey,
+    accountId: ownerVideosAccountId,
+    csrf: () => session()?.csrf ?? "",
+    onWithdrawn: onVideoRemoved,
+  };
+  const blockedAccountsKey = createMemo(() => {
     const current = boot() && !settling() ? session() : null;
     return current?.operator === true
       ? `${boot()?.communityId}:${current.authorId}:${current.csrf}`
       : undefined;
-  };
+  });
   const settingsServices = {
     get returnRelease() {
       const current = boot() && !settling() ? session() : null;
@@ -3075,6 +3115,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       publicProfileAuthor={publicProfileAuthor(fragment())}
       ownPublicProfile={publicProfileAuthor(fragment()) === session()?.authorId}
       view={!videoHome() && view() === "community" ? "home" : view()}
+      routeKey={`${location.pathname}${fragment()}`}
       fullScreen={fullScreenHome()}
       walletPage={walletPage}
       practiceOpen={practiceOpen()}
@@ -3099,9 +3140,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           feature="Handle picker"
           loadingFallback={null}
           exitLabel="Close"
+          onError={() => queueMicrotask(() => setChooseHandleLoaded(false))}
           onExit={() => {
             setChooseHandleLoaded(false);
             handleStep.close();
+            restoreFocus(handleReturnFocus);
           }}
           class="fixed inset-0 z-50 flex items-center justify-center bg-background/95 px-5 py-8"
         >
@@ -3371,7 +3414,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           learningPolicy={shownCapabilities()?.learningPolicy}
           onProfileSaved={() => setAuthorProfileRefresh((value) => value + 1)}
           services={settingsServices}
-          ownerVideos={ownerVideosConfig()}
+          ownerVideos={ownerVideosConfig}
           blockedAccountsKey={blockedAccountsKey()}
           privateDance={() =>
             session() && !settling()
@@ -3635,15 +3678,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         <DeferredFeatureBoundary
           feature="Sign in"
           loadingFallback={null}
-          exitLabel={signInSheet() === "working" ? undefined : "Close"}
-          onExit={
-            signInSheet() === "working"
-              ? undefined
-              : () => {
-                  setSignInSheetLoaded(false);
-                  cancelSignIn();
-                }
-          }
+          suppressError={signInSheet() === "working"}
+          exitLabel="Close"
+          onError={() => queueMicrotask(() => setSignInSheetLoaded(false))}
+          onExit={() => {
+            setSignInSheetLoaded(false);
+            cancelSignIn();
+            restoreFocus(signInReturnFocus);
+          }}
           class="fixed inset-0 z-50 flex items-center justify-center bg-background/95 px-5 py-8"
         >
           <LazySignInSheet

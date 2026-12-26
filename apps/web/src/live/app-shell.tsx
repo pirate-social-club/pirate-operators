@@ -1,5 +1,5 @@
 import { askBeforeLeaving } from "./live-hold.ts";
-import { Show, createEffect, createSignal, lazy } from "solid-js";
+import { Show, createEffect, createSignal, lazy, onCleanup } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import {
   AppHeader,
@@ -7,6 +7,7 @@ import {
   cn,
   IconButton,
   IconList,
+  Spinner,
   Toaster,
   Type,
   createMediaQuery,
@@ -20,7 +21,11 @@ import type { NavigationCommunity } from "../shell/reference/navigation-model.ts
 import { safeAccountHandle } from "../shell/reference/profile-avatar.tsx";
 import { MobileFooterNav } from "../shell/reference/mobile-footer-nav.tsx";
 import { communityChrome } from "../shell/chrome-adapter.ts";
-import { DeferredFeatureBoundary } from "../ui/deferred-feature-boundary.tsx";
+import {
+  createDelayedLoading,
+  DeferredFeatureBoundary,
+  restoreFocus,
+} from "../ui/deferred-feature-boundary.tsx";
 import { fragmentNavigationHref, type AppView } from "../shell/routing.ts";
 import { loadOnce } from "./load-once.ts";
 
@@ -42,6 +47,8 @@ export function CommunityAppShell(props: {
   publicProfileAuthor?: string;
   ownPublicProfile?: boolean;
   view: AppView;
+  /** Route identity (pathname + hash) so every page change closes the drawer. */
+  routeKey?: string;
   /** The page is one full screen of video, under the phone's header and tabs. */
   fullScreen?: boolean;
   walletPage: boolean;
@@ -70,12 +77,30 @@ export function CommunityAppShell(props: {
 }) {
   const [menuOpen, setMenuOpen] = createSignal(false, { ownedWrite: true });
   const [menuLoaded, setMenuLoaded] = createSignal(false, { ownedWrite: true });
+  const [menuError, setMenuError] = createSignal(false, { ownedWrite: true });
+  const menuBusy = createDelayedLoading(
+    () => menuOpen() && !menuLoaded() && !menuError(),
+  );
   let menuTrigger: HTMLButtonElement | undefined;
   let pendingNavigation: string | undefined;
   createEffect(
     () => menuOpen(),
     (open) => {
-      if (open) setMenuLoaded(true);
+      if (!open) {
+        setMenuError(false);
+        return;
+      }
+      if (menuLoaded()) return;
+      let alive = true;
+      onCleanup(() => {
+        alive = false;
+      });
+      void loadMobileNavDrawer().then(
+        () => {
+          if (alive) setMenuLoaded(true);
+        },
+        () => undefined,
+      );
     },
   );
   const navigate = (href: string) => {
@@ -128,9 +153,13 @@ export function CommunityAppShell(props: {
       ? ("home" as const)
       : policy().mobileActiveItem;
   const desktop = createMediaQuery("(min-width: 768px)");
-  createEffect(active, (_, previous) => {
-    if (previous !== undefined) setMenuOpen(false);
-  });
+  createEffect(
+    () =>
+      `${props.view}|${props.walletPage}|${props.publicProfileAuthor ?? ""}|${props.routeKey ?? ""}`,
+    (_, previous) => {
+      if (previous !== undefined) setMenuOpen(false);
+    },
+  );
   createEffect(desktop, (wide, previous) => {
     if (wide && previous === false) setMenuOpen(false);
   });
@@ -185,11 +214,17 @@ export function CommunityAppShell(props: {
       aria-label="Open navigation"
       aria-expanded={menuOpen() ? "true" : "false"}
       aria-haspopup="dialog"
-      onClick={() => setMenuOpen(true)}
+      aria-busy={menuBusy() ? "true" : undefined}
+      onClick={() => {
+        setMenuError(false);
+        setMenuOpen(true);
+      }}
       variant="ghost"
       class={className}
     >
-      <IconList class="size-6" />
+      <Show when={menuBusy()} fallback={<IconList class="size-6" />}>
+        <Spinner size="sm" />
+      </Show>
     </IconButton>
   );
   const sidebar = (mobile: boolean) => (
@@ -305,10 +340,17 @@ export function CommunityAppShell(props: {
               feature="Navigation"
               loadingFallback={null}
               exitLabel="Close"
+              onError={() =>
+                queueMicrotask(() => {
+                  setMenuLoaded(false);
+                  setMenuError(true);
+                })
+              }
               onExit={() => {
                 setMenuOpen(false);
                 setMenuLoaded(false);
-                menuTrigger?.focus({ preventScroll: true });
+                setMenuError(false);
+                restoreFocus(menuTrigger);
               }}
               class="fixed inset-0 z-50 flex items-center justify-center bg-background/95 px-5 py-8"
             >
