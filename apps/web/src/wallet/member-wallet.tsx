@@ -5,6 +5,10 @@
 import { Show } from "solid-js";
 import type { CommunityCoinCapability } from "../api-contract.ts";
 import type { LocaleCode } from "../locale.ts";
+import type {
+  CoinSendApprover,
+  CoinSendStorageLike,
+} from "./coin-send-model.ts";
 import { createCoinWalletController } from "./coin-wallet-controller.ts";
 import { CoinWalletSubviews } from "./coin-wallet-subviews.tsx";
 import { coinWalletMessage } from "./established/coin-wallet-locale.ts";
@@ -14,10 +18,16 @@ import { WalletReceiveSheet } from "./established/wallet-receive-sheet.tsx";
 
 export function MemberWallet(props: {
   address: string;
+  csrf?: string;
   checkSession?: () => Promise<void>;
   accountInDoubt?: boolean;
+  onAccountChanged?: () => void;
   coin?: CommunityCoinCapability | null;
   coinFetcher?: typeof fetch;
+  coinSendApprover?: CoinSendApprover;
+  coinSendStorage?: CoinSendStorageLike | null;
+  coinSendPollMs?: number;
+  coinSendNowMs?: () => number;
   locale?: LocaleCode;
 }) {
   const coinCtrl = createCoinWalletController({
@@ -52,7 +62,14 @@ export function MemberWallet(props: {
             accountInDoubt={props.accountInDoubt}
             beforeOpen={props.checkSession}
             chainSections={chainSections()}
+            coinFetcher={props.coinFetcher}
+            coinSendApprover={props.coinSendApprover}
+            coinSendNowMs={props.coinSendNowMs}
+            coinSendPollMs={props.coinSendPollMs}
+            coinSendStorage={props.coinSendStorage}
             controller={coinCtrl}
+            csrf={props.csrf}
+            onAccountChanged={props.onAccountChanged}
             walletAddress={props.address}
           />
         </div>

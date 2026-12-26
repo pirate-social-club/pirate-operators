@@ -106,6 +106,31 @@ test("live status locale switches to Arabic only for explicit ?lang=ar", () => {
       "\u2068$WAVE\u2069",
     ),
   );
+  assert.equal(coinWalletMessage("en", "sentEarlier"), "Sent earlier");
+  assert.equal(coinWalletMessage("ar", "sentEarlier"), "تم الإرسال سابقاً");
+  assert.equal(coinWalletMessage("en", "checkingSend"), "Checking this send");
+  assert.equal(
+    coinWalletMessage("ar", "checkingSend"),
+    "جارٍ التحقّق من هذا الإرسال",
+  );
+  assert.equal(
+    coinWalletMessage("en", "checkingSendLine"),
+    "Takes up to 2 minutes. You can close this.",
+  );
+  assert.equal(
+    coinWalletMessage("ar", "checkingSendLine"),
+    "يستغرق حتى دقيقتين. يمكنك إغلاق هذه النافذة.",
+  );
+  assert.equal(coinWalletMessage("en", "notSent"), "Not sent");
+  assert.equal(coinWalletMessage("ar", "notSent"), "لم يتم الإرسال");
+  assert.equal(
+    coinWalletMessage("en", "notSentLine", { amount: "5,000", symbol: "HARBOR" }),
+    "Your 5,000 $HARBOR didn’t move.",
+  );
+  assert.equal(
+    coinWalletMessage("ar", "notSentLine", { amount: "5,000", symbol: "HARBOR" }),
+    "لم يتحرّك رصيدك من \u20685,000 $HARBOR\u2069.",
+  );
   assert.equal(coinWeekDays("en").length, 7);
   assert.equal(coinWeekDays("ar").length, 7);
   assert.ok(accountRestrictedSentence("ar").trim().length > 0);

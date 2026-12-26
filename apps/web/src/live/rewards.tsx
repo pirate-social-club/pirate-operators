@@ -148,7 +148,14 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
                 accountInDoubt={props.accountInDoubt}
                 beforeOpen={props.checkSession}
                 chainSections={current().sections}
+                coinFetcher={props.coinFetcher}
+                coinSendApprover={props.coinSendApprover}
+                coinSendNowMs={props.coinSendNowMs}
+                coinSendPollMs={props.coinSendPollMs}
+                coinSendStorage={props.coinSendStorage}
                 controller={coinCtrl}
+                csrf={props.csrf}
+                onAccountChanged={props.onAccountChanged}
                 walletAddress={current().wallet.address ?? ""}
               />
             }

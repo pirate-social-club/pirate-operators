@@ -295,12 +295,12 @@ test("MemberWallet integrates coin rows, lazy transfers, Coin detail (no Send/Sw
   expect(calls).toEqual(["/api/coin/wallet", "/api/coin/transfers"]);
   expect(host.textContent).toContain("48,000");
   expect(host.textContent).toContain("Receive");
-  // Part 4 controls must NOT appear.
+  // Part 4a adds coin-only Send; Swap stays absent and palm prompt waits until Send needs delivery.
   expect(
     [...host.querySelectorAll("button")].some(
       (b) => b.textContent?.trim() === "Send",
     ),
-  ).toBe(false);
+  ).toBe(true);
   expect(
     [...host.querySelectorAll("button")].some(
       (b) => b.textContent?.trim() === "Swap",
@@ -409,7 +409,7 @@ test("LiveRewardWallet integrates community coin rows alongside Rewards without 
   expect(host.textContent).toContain("WAVE");
   expect(host.textContent).toContain("48,000");
 
-  // Open Coin detail -> no Swap button.
+  // Open Coin detail -> coin Send is available, Swap stays absent.
   const coinBtn = [...host.querySelectorAll("button")].find((b) =>
     b.textContent?.includes("WAVE"),
   );
@@ -425,7 +425,7 @@ test("LiveRewardWallet integrates community coin rows alongside Rewards without 
     [...host.querySelectorAll("button")].some(
       (b) => b.textContent?.trim() === "Send",
     ),
-  ).toBe(false);
+  ).toBe(true);
 
   // Without coin: zero /api/coin/* requests.
   const idleCoinFetch = vi.fn<typeof fetch>();

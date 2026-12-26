@@ -65,8 +65,6 @@ const supportPaths = [
   "src/shell/management/reward-payment.tsx",
   "src/shell/management/rewards-pages.tsx",
   "src/shell/management/settings-pages.tsx",
-  // Community coin send/swap sheets belong to Part 4; production does not import them yet.
-  "src/wallet/established/coin-send-swap-sheets.tsx",
 ];
 
 export function runtimeSpecifiers(text, fileName = "input.tsx") {

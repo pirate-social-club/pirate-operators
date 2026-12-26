@@ -108,6 +108,7 @@ export function WalletPage(props: WalletPageProps) {
                 fallback={
                   <LazyMemberWallet
                     address={props.session?.mossAddress ?? ""}
+                    csrf={session}
                     checkSession={props.checkSession}
                     accountInDoubt={props.accountInDoubt}
                     coin={props.coin}

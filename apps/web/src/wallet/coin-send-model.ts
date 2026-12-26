@@ -1,0 +1,419 @@
+// Browser HTTP client, per-device storage, validation, and formatting for
+// community coin OneAtATime sending and coin-scoped Very palm verification.
+// Only the community's own coin; ETH, USDm, and Swap stay off here.
+import type { VerificationIntent } from "../../../../packages/rewards/contracts.ts";
+import type { LocaleCode } from "../locale.ts";
+import { coinWalletMessage } from "./established/coin-wallet-locale.ts";
+
+export const ZERO_HASH =
+  "0x0000000000000000000000000000000000000000000000000000000000000000";
+const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
+const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+const BYTES32_RE = /^0x[0-9a-fA-F]{64}$/;
+const WHOLE_INT_RE = /^[1-9]\d*$/;
+const STORAGE_PREFIX = "pirate.coin-send.v1";
+
+export interface CoinSendCall {
+  readonly to: string;
+  readonly value: string;
+  readonly data: string;
+}
+
+export type CoinSendStatusKind = "checking" | "sent" | "not_sent";
+
+export interface CoinSendRecordView {
+  readonly press: string;
+  readonly status: CoinSendStatusKind;
+  readonly chainId: number;
+  readonly contract: string;
+  readonly line: string;
+  readonly wallet: string;
+  readonly to: string;
+  readonly amount: number;
+  readonly before: string;
+  readonly what: string;
+  readonly until: number;
+  readonly calls: readonly CoinSendCall[];
+  readonly txHash: string | null;
+  readonly sentAt: number | null;
+  readonly resultBlock: string | null;
+  readonly finalized: boolean;
+  readonly changedFrom: "sent" | "not_sent" | null;
+}
+
+export interface CoinSendUnseenView {
+  readonly what: string;
+  readonly to: string | null;
+  readonly amount: number | null;
+  readonly at: number;
+  readonly txHash: string;
+  readonly blockNumber: string;
+}
+
+export interface CoinSendStatusResponse {
+  readonly chainId: number;
+  readonly contract: string;
+  readonly line: string;
+  readonly open: CoinSendRecordView | null;
+  readonly press: CoinSendRecordView | null;
+  readonly recent: readonly CoinSendRecordView[];
+  readonly lastHash: string;
+  readonly last: CoinSendUnseenView | null;
+}
+
+export interface CoinPalmOpenResponse {
+  readonly alreadyScanned: boolean;
+  readonly wallet: string;
+  readonly intent: VerificationIntent | null;
+}
+
+export interface CoinPalmReadResponse {
+  readonly scanned: boolean;
+  readonly wallet: string;
+  readonly conflict?: "palm_taken" | "wallet_taken";
+  readonly intent: VerificationIntent;
+}
+
+export interface CoinDeliverResponse {
+  readonly allDelivered: boolean;
+  readonly onChainCoins: number;
+  readonly balance: number | null;
+  readonly ready: { readonly coins: number; readonly moreTomorrow: boolean } | null;
+}
+
+export interface ActiveCoinPressRecovery {
+  readonly press: string;
+  readonly to: string;
+  readonly amount: number;
+  readonly what: string;
+  readonly before: string;
+  readonly until: number;
+}
+
+export interface StoredCoinSendState {
+  readonly seen: string;
+  readonly activePress: ActiveCoinPressRecovery | null;
+}
+
+export interface CoinSendStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+/** Injectable wallet approval double. Production does not open MOSS yet; tests
+ * inject a double that executes, declines, or drops answers to prove look() is sole judge. */
+export type CoinSendApprover = (input: {
+  readonly chainId: number;
+  readonly wallet: string;
+  readonly calls: readonly CoinSendCall[];
+}) => Promise<void>;
+
+export type CoinApiResult<T> =
+  | { readonly ok: true; readonly data: T }
+  | {
+      readonly ok: false;
+      readonly status: number;
+      readonly code: string;
+      readonly retryAfterSeconds?: number;
+      readonly onChainCoins?: number;
+    };
+
+export function shortCoinAddress(address: string): string {
+  return address.length <= 14
+    ? address
+    : `${address.slice(0, 6)}…${address.slice(-4)}`;
+}
+
+export function isValidCoinRecipient(raw: string, senderAddress: string): boolean {
+  const trimmed = raw.trim();
+  if (!ADDRESS_RE.test(trimmed)) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower === ZERO_ADDRESS) return false;
+  if (lower === senderAddress.toLowerCase()) return false;
+  return true;
+}
+
+export function parseWholeCoinSendAmount(raw: string): number {
+  const cleaned = raw.replace(/[,\s]/g, "").trim();
+  if (!WHOLE_INT_RE.test(cleaned)) return 0;
+  const n = Number(cleaned);
+  return Number.isSafeInteger(n) && n >= 1 ? n : 0;
+}
+
+export function formatCoinSendTime(
+  atSeconds: number,
+  nowMs: number,
+  locale: LocaleCode,
+): string {
+  const date = new Date(atSeconds * 1000);
+  const now = new Date(nowMs);
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+  const clockRaw = `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+  const clock = locale === "ar" ? `\u2068${clockRaw}\u2069` : clockRaw;
+
+  const sameLocalDay = (a: Date, b: Date) =>
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate();
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+
+  let dayPart: string;
+  if (sameLocalDay(date, now)) {
+    dayPart = coinWalletMessage(locale, "today");
+  } else if (sameLocalDay(date, yesterday)) {
+    dayPart = coinWalletMessage(locale, "yesterday");
+  } else {
+    try {
+      dayPart = new Intl.DateTimeFormat(
+        locale === "ar" ? "ar-u-nu-latn" : "en-GB",
+        { day: "numeric", month: "short" },
+      ).format(date);
+    } catch {
+      dayPart = date.toISOString().slice(0, 10);
+    }
+  }
+  return locale === "ar" ? `${dayPart}، ${clock}` : `${dayPart}, ${clock}`;
+}
+
+export function newCoinSendPressId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `send-${crypto.randomUUID()}`;
+  }
+  return `send-${Date.now()}-${Math.random().toString(16).slice(2, 12)}`;
+}
+
+function storageKey(wallet: string, coinAddress: string): string {
+  return `${STORAGE_PREFIX}:${wallet.toLowerCase()}:${coinAddress.toLowerCase()}`;
+}
+
+function defaultStorage(): CoinSendStorageLike | null {
+  try {
+    if (typeof localStorage !== "undefined") return localStorage;
+  } catch {
+    // Storage denied or unavailable.
+  }
+  return null;
+}
+
+function validRecovery(raw: unknown): ActiveCoinPressRecovery | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (
+    typeof r.press !== "string" ||
+    !r.press ||
+    typeof r.to !== "string" ||
+    !ADDRESS_RE.test(r.to) ||
+    typeof r.amount !== "number" ||
+    !Number.isSafeInteger(r.amount) ||
+    r.amount < 1 ||
+    typeof r.what !== "string" ||
+    !BYTES32_RE.test(r.what) ||
+    typeof r.before !== "string" ||
+    !BYTES32_RE.test(r.before) ||
+    typeof r.until !== "number" ||
+    !Number.isSafeInteger(r.until) ||
+    r.until < 1
+  ) {
+    return null;
+  }
+  return {
+    press: r.press,
+    to: r.to.toLowerCase(),
+    amount: r.amount,
+    what: r.what.toLowerCase(),
+    before: r.before.toLowerCase(),
+    until: r.until,
+  };
+}
+
+export function readStoredCoinSend(
+  wallet: string,
+  coinAddress: string,
+  storage: CoinSendStorageLike | null = defaultStorage(),
+): StoredCoinSendState {
+  const empty: StoredCoinSendState = { seen: ZERO_HASH, activePress: null };
+  if (!storage) return empty;
+  try {
+    const raw = storage.getItem(storageKey(wallet, coinAddress));
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const seen =
+      typeof parsed.seen === "string" && BYTES32_RE.test(parsed.seen)
+        ? parsed.seen.toLowerCase()
+        : ZERO_HASH;
+    const activePress = validRecovery(parsed.activePress);
+    return { seen, activePress };
+  } catch {
+    return empty;
+  }
+}
+
+export function writeStoredCoinSend(
+  wallet: string,
+  coinAddress: string,
+  state: StoredCoinSendState,
+  storage: CoinSendStorageLike | null = defaultStorage(),
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(storageKey(wallet, coinAddress), JSON.stringify(state));
+  } catch {
+    // Private browsing or quota full; in-memory state still works for this session.
+  }
+}
+
+async function postCoinJson<T>(input: {
+  readonly path: string;
+  readonly account: string;
+  readonly csrf: string;
+  readonly body: Record<string, unknown>;
+  readonly signal?: AbortSignal;
+  readonly fetcher?: typeof fetch;
+}): Promise<CoinApiResult<T>> {
+  try {
+    const response = await (input.fetcher ?? fetch)(input.path, {
+      method: "POST",
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: {
+        accept: "application/json",
+        "content-type": "application/json",
+        "x-csrf-token": input.csrf,
+        ...(ADDRESS_RE.test(input.account)
+          ? { "x-study-account": input.account }
+          : {}),
+      },
+      body: JSON.stringify(input.body),
+      signal: input.signal,
+    });
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      const json = (await response.json()) as unknown;
+      if (json && typeof json === "object" && !Array.isArray(json)) {
+        parsed = json as Record<string, unknown>;
+      }
+    } catch {
+      parsed = null;
+    }
+    if (!response.ok || !parsed) {
+      return {
+        ok: false,
+        status: response.status,
+        code:
+          typeof parsed?.error === "string" ? parsed.error : "coin_unavailable",
+        ...(typeof parsed?.retryAfterSeconds === "number"
+          ? { retryAfterSeconds: parsed.retryAfterSeconds }
+          : {}),
+        ...(typeof parsed?.onChainCoins === "number"
+          ? { onChainCoins: parsed.onChainCoins }
+          : {}),
+      };
+    }
+    return { ok: true, data: parsed as unknown as T };
+  } catch {
+    return { ok: false, status: 0, code: "network_error" };
+  }
+}
+
+export function fetchCoinSendStatus(input: {
+  readonly account: string;
+  readonly csrf: string;
+  readonly press?: string;
+  readonly recovery?: Omit<ActiveCoinPressRecovery, "press">;
+  readonly signal?: AbortSignal;
+  readonly fetcher?: typeof fetch;
+}): Promise<CoinApiResult<CoinSendStatusResponse>> {
+  return postCoinJson<CoinSendStatusResponse>({
+    path: "/api/coin/send/status",
+    account: input.account,
+    csrf: input.csrf,
+    body: {
+      ...(input.press ? { press: input.press } : {}),
+      ...(input.recovery ? { recovery: input.recovery } : {}),
+    },
+    signal: input.signal,
+    fetcher: input.fetcher,
+  });
+}
+
+export function postCoinSendPress(input: {
+  readonly account: string;
+  readonly csrf: string;
+  readonly press: string;
+  readonly to: string;
+  readonly amount: number;
+  readonly seen: string;
+  readonly recovery?: {
+    readonly what: string;
+    readonly before: string;
+    readonly until: number;
+  };
+  readonly signal?: AbortSignal;
+  readonly fetcher?: typeof fetch;
+}): Promise<CoinApiResult<CoinSendRecordView>> {
+  return postCoinJson<CoinSendRecordView>({
+    path: "/api/coin/send/press",
+    account: input.account,
+    csrf: input.csrf,
+    body: {
+      press: input.press,
+      to: input.to,
+      amount: input.amount,
+      seen: input.seen,
+      ...(input.recovery ? { recovery: input.recovery } : {}),
+    },
+    signal: input.signal,
+    fetcher: input.fetcher,
+  });
+}
+
+export function postCoinDeliver(input: {
+  readonly account: string;
+  readonly csrf: string;
+  readonly minCoins?: number;
+  readonly signal?: AbortSignal;
+  readonly fetcher?: typeof fetch;
+}): Promise<CoinApiResult<CoinDeliverResponse>> {
+  return postCoinJson<CoinDeliverResponse>({
+    path: "/api/coin/deliver",
+    account: input.account,
+    csrf: input.csrf,
+    body: input.minCoins !== undefined ? { minCoins: input.minCoins } : {},
+    signal: input.signal,
+    fetcher: input.fetcher,
+  });
+}
+
+export function postCoinPalmIntent(input: {
+  readonly account: string;
+  readonly csrf: string;
+  readonly signal?: AbortSignal;
+  readonly fetcher?: typeof fetch;
+}): Promise<CoinApiResult<CoinPalmOpenResponse>> {
+  return postCoinJson<CoinPalmOpenResponse>({
+    path: "/api/coin/palm/intents",
+    account: input.account,
+    csrf: input.csrf,
+    body: {},
+    signal: input.signal,
+    fetcher: input.fetcher,
+  });
+}
+
+export function postCoinPalmComplete(input: {
+  readonly account: string;
+  readonly csrf: string;
+  readonly intentId: string;
+  readonly signal?: AbortSignal;
+  readonly fetcher?: typeof fetch;
+}): Promise<CoinApiResult<CoinPalmReadResponse>> {
+  return postCoinJson<CoinPalmReadResponse>({
+    path: `/api/coin/palm/intents/${encodeURIComponent(input.intentId)}/complete`,
+    account: input.account,
+    csrf: input.csrf,
+    body: {},
+    signal: input.signal,
+    fetcher: input.fetcher,
+  });
+}

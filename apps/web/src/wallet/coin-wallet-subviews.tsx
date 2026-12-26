@@ -1,8 +1,15 @@
 // Shared Coin detail and Streak subviews for MemberWallet and LiveRewardWallet.
-// Part 3 shows Receive, Streak, and Activity only; Send, Swap, and palm scan
-// belong to Part 4 and are intentionally absent here.
+// Part 4a adds coin-only Send (OneAtATime with Earlier/Checking/Sent/Not sent)
+// and coin-scoped Very palm verification apart from Rewards. Swap stays absent.
 import { createEffect, createSignal, Match, onCleanup, Switch } from "solid-js";
 import { toast } from "../design-system.ts";
+import { createCoinSendController } from "./coin-send-controller.ts";
+import { CoinSendFlow } from "./coin-send-flow.tsx";
+import {
+  readStoredCoinSend,
+  type CoinSendApprover,
+  type CoinSendStorageLike,
+} from "./coin-send-model.ts";
 import type { CoinWalletController } from "./coin-wallet-controller.ts";
 import { coinWalletMessage } from "./established/coin-wallet-locale.ts";
 import {
@@ -15,9 +22,16 @@ import { WalletReceiveSheet } from "./established/wallet-receive-sheet.tsx";
 export interface CoinWalletSubviewsProps {
   readonly controller: CoinWalletController;
   readonly walletAddress: string;
+  readonly csrf?: string;
   readonly chainSections: readonly WalletHubChainSection[];
   readonly beforeOpen?: () => Promise<void>;
   readonly accountInDoubt?: boolean;
+  readonly onAccountChanged?: () => void;
+  readonly coinFetcher?: typeof fetch;
+  readonly coinSendApprover?: CoinSendApprover;
+  readonly coinSendStorage?: CoinSendStorageLike | null;
+  readonly coinSendPollMs?: number;
+  readonly coinSendNowMs?: () => number;
 }
 
 export function CoinWalletSubviews(props: CoinWalletSubviewsProps) {
@@ -25,17 +39,38 @@ export function CoinWalletSubviews(props: CoinWalletSubviewsProps) {
     ownedWrite: true,
   });
 
+  const sendCtrl = createCoinSendController({
+    wallet: () => props.controller.wallet(),
+    address: () => props.walletAddress,
+    csrf: () => props.csrf ?? "",
+    locale: () => props.controller.locale(),
+    fetcher: props.coinFetcher,
+    approver: props.coinSendApprover,
+    storage: props.coinSendStorage,
+    pollIntervalMs: props.coinSendPollMs,
+    nowMs: props.coinSendNowMs,
+    onRefreshWallet: () => props.controller.refresh(),
+    onAccountChanged: props.onAccountChanged,
+  });
+
   createEffect(
     () => `${props.walletAddress}:${props.controller.subview()}`,
     () => {
       setReceiveOpen(false);
+      sendCtrl.close();
+      sendCtrl.palm.close();
     },
   );
   createEffect(
     () => props.accountInDoubt,
     (doubt) => {
-      if (!doubt || !receiveOpen()) return;
+      if (!doubt) return;
+      const anyOpen =
+        receiveOpen() || sendCtrl.step() !== "closed" || sendCtrl.palm.open();
+      if (!anyOpen) return;
       setReceiveOpen(false);
+      sendCtrl.close();
+      sendCtrl.palm.close();
       toast.error("Your account may have changed.");
     },
   );
@@ -46,9 +81,9 @@ export function CoinWalletSubviews(props: CoinWalletSubviewsProps) {
     gone = true;
   });
 
-  const openReceive = () => {
+  const checkedOpen = (openAction: () => void) => {
     if (!props.beforeOpen) {
-      setReceiveOpen(true);
+      openAction();
       return;
     }
     if (asking) return;
@@ -67,9 +102,20 @@ export function CoinWalletSubviews(props: CoinWalletSubviewsProps) {
         asking = false;
         if (gone) return;
         if (props.accountInDoubt) toast.error("Couldn’t check your account");
-        else setReceiveOpen(true);
+        else openAction();
       });
   };
+
+  const openReceive = () => checkedOpen(() => setReceiveOpen(true));
+  const openSend = () => checkedOpen(() => void sendCtrl.openSend());
+
+  const hasActiveSend = (coinAddress: string) =>
+    sendCtrl.step() === "checking" ||
+    readStoredCoinSend(
+      props.walletAddress,
+      coinAddress,
+      props.coinSendStorage,
+    ).activePress !== null;
 
   return (
     <Switch>
@@ -97,6 +143,7 @@ export function CoinWalletSubviews(props: CoinWalletSubviewsProps) {
             locale={props.controller.locale()}
             onBack={props.controller.backToHub}
             onReceive={openReceive}
+            onSend={openSend}
             onStreak={
               current().wallet.coin.streakEnabled
                 ? props.controller.openStreak
@@ -106,12 +153,21 @@ export function CoinWalletSubviews(props: CoinWalletSubviewsProps) {
             streakDays={current().wallet.streak.days}
             symbol={current().wallet.coin.symbol}
             usdValue={current().view.coinUsdValue}
-            zeroBalance={current().view.coinZeroBalance}
+            zeroBalance={
+              current().view.coinZeroBalance &&
+              !hasActiveSend(current().wallet.coin.address)
+            }
           >
             <WalletReceiveSheet
               chainSections={[...props.chainSections]}
               onOpenChange={setReceiveOpen}
               open={receiveOpen()}
+              walletAddress={props.walletAddress}
+            />
+            <CoinSendFlow
+              controller={sendCtrl}
+              locale={props.controller.locale()}
+              wallet={current().wallet}
               walletAddress={props.walletAddress}
             />
           </CoinDetailScreen>

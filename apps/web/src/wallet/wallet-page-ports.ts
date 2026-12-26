@@ -2,6 +2,10 @@ import type { RewardWalletView } from "../../../../packages/rewards/contracts.ts
 import type { CommunityCoinCapability } from "../api-contract.ts";
 import type { LocaleCode } from "../locale.ts";
 import type { RewardsData } from "../live/rewards-data.ts";
+import type {
+  CoinSendApprover,
+  CoinSendStorageLike,
+} from "./coin-send-model.ts";
 import type { WalletSendAdapterV1 } from "./contracts.ts";
 import type { WalletIdentityPresentation } from "./wallet-portfolio-view.ts";
 
@@ -22,4 +26,8 @@ export interface LiveRewardWalletProps {
   /** Live community coin capability, when active on this site. */
   coin?: CommunityCoinCapability | null;
   coinFetcher?: typeof fetch;
+  coinSendApprover?: CoinSendApprover;
+  coinSendStorage?: CoinSendStorageLike | null;
+  coinSendPollMs?: number;
+  coinSendNowMs?: () => number;
 }
