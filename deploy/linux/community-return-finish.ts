@@ -174,6 +174,11 @@ export async function finishCommunityReturn(input: {
       returnId: randomBytes(32).toString("hex") };
     // Held on the open site until the owner releases them. Written before the start block goes.
     if (!await optional(readFile(join(input.plans, RETURN_HOLD)))) await createJSON(input.plans, RETURN_HOLD.slice(0, -5), hold);
+    // A retry with the new plan already committed skips the precommit checks.
+    // Recheck on both paths while the guard still blocks ordinary startup.
+    await input.assertStopped();
+    await input.assertApproved(await web2NativeOriginal(input.plan));
+    await checked();
     await rm(guardFile);
     await syncDirectory(maintenance);
     const result: {
