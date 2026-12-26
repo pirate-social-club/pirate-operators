@@ -314,7 +314,7 @@ function waitsOnPermission(
  * provider or synthesized receipt. */
 export class CommunitySongController {
   private record: CommunitySongDraft | null = null;
-  // Compare against the version we saw in storage, or the copy we opened.
+  // Keep the last conflict separate from the editable copy in this.record.
   private conflict?: { song: CommunitySongDraft; prompted: boolean };
   private verifiedJobId?: string;
   private busy = false;
@@ -842,13 +842,16 @@ export class CommunitySongController {
         current && !saved.jobId &&
         (step === "prepare" ||
           (held?.requestId === saved.requestId && held.cover?.sha256 === saved.cover?.sha256));
-      if (
-        next.bodyDigest !== saved.bodyDigest ||
-        next.hashes.instrumental !== saved.hashes.instrumental ||
-        next.hashes.vocals !== saved.hashes.vocals ||
-        (input.artist?.trim() ?? "") !== (saved.artist?.name ?? "") ||
-        (!canChangeCover && cover !== saved.cover)
-      ) {
+      const matches = (song: CommunitySongDraft) =>
+        next.bodyDigest === song.bodyDigest &&
+        next.hashes.instrumental === song.hashes.instrumental &&
+        next.hashes.vocals === song.hashes.vocals &&
+        (input.artist?.trim() ?? "") === (song.artist?.name ?? "");
+      // A later conflict may be an unrelated song. On every empty-slot
+      // Post, also refuse a return to the original, including its cover.
+      if (!current && held && matches(held) &&
+          (cover?.sha256 ?? null) === (held.cover?.sha256 ?? null)) return;
+      if (!matches(saved) || (!canChangeCover && cover !== saved.cover)) {
         this.assertActive();
         if (!current) {
           // A missing slot alone is never consent to recreate a draft. Check
