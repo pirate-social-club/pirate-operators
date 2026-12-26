@@ -12,6 +12,7 @@ import {
   type KeyObject,
 } from "node:crypto";
 import dgram from "node:dgram";
+import { once } from "node:events";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer as createHttpServer, type Server as HttpServer, type ServerResponse } from "node:http";
 import { createServer as createTcpServer, type Server as TcpServer } from "node:net";
@@ -2394,7 +2395,6 @@ test("custody challenge PATCH timeout keeps the write-ahead journal pending so a
 // The parent RPC and independent observer are synthetic. Use the real DNS wire
 // servers, TLS sockets, hosted publisher proof and controller commitment.
 test("registrar Handshake readback requires fresh independent delegation and the challenged TLS peers", async (t) => {
-  const { once } = await import("node:events");
   const { createServer } = await import("node:https");
   const { connect } = await import("node:tls");
   const { readFile } = await import("node:fs/promises");
