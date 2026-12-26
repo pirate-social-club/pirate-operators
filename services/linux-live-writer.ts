@@ -1,7 +1,7 @@
 import { hashJson, object } from "../packages/community/common.ts";
 import { nativeDigest } from "../packages/community/native-business-binding.ts";
 import { web2ApplicationRelease } from "./application-native-readback.ts";
-import { privatePlaybackOrigin } from "./community-application.ts";
+import { privatePlaybackOrigin } from "./private-playback-origin.ts";
 import { publicationConfiguration } from "./community-live-swarm.ts";
 import { invalidPaidWriter } from "./community-live-writer.ts";
 import type { LinuxCommunityEnv } from "./linux-community.ts";

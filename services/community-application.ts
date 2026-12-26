@@ -202,6 +202,7 @@ import type { LiveStartAdmission } from "./community-live-start.ts";
 import { heldAfterReturn, requireReleased, returnReleaseApi } from "./return-hold.ts";
 import type { UpgradeHold } from "./upgrade-hold.ts";
 import { configuredSwarmLiveTransport, createSwarmLiveTransport, type LiveConfigEnvironment, livePaidWriterMatches, paidLiveSelected, publicationConfiguration } from "./community-live-swarm.ts";
+import { privatePlaybackOrigin } from "./private-playback-origin.ts";
 import { adoptCuratedPublication } from "../packages/community/adopt-curated.ts";
 import {
   firstSongRuntime,
@@ -1322,9 +1323,6 @@ function dependencies(
     },
   };
 }
-// Only the installed entry can supply this in-process value. A text binding
-// or request header cannot opt a document into private playback.
-export const privatePlaybackOrigin = Symbol("privatePlaybackOrigin");
 function headers(
   env: Pick<KaraokeEnv, "KARAOKE_OPERATOR_ORIGIN"> &
     { [privatePlaybackOrigin]?: string } &
