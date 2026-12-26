@@ -4,7 +4,7 @@ import { lstat, readFile } from "node:fs/promises";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
 import { skipTelegramStep } from "./telegram-step.ts";
-import { openSettings, settingsRow } from "./web2-live.ts";
+import { goLive, openSettings, settingsRow } from "./web2-live.ts";
 
 // End-to-end installed acceptance run (offline simulated providers):
 // 1. Fresh setup requires DNS control, Filebase storage, and a verified
@@ -354,3 +354,63 @@ test("installed setup requires verified speech key, then paired operator connect
     await f.close();
   }
 });
+
+for (const lang of ["en", "ar"] as const) {
+  test(`disconnecting Telegram after a 409 shows the connected bot in ${lang} with no Try again that would disconnect it`, async ({
+    page,
+    context,
+  }) => {
+    test.setTimeout(120_000);
+    const previous = process.cwd();
+    process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+    const f = await hostedWizardFixture({ publishing: true, scriptedInstallation: true, telegram: true });
+    const bot1Token = "9121969577:FixtureDisconnectBotOne_0123456789ab";
+    const bot2Token = "9221969588:FixtureDisconnectBotTwo_0123456789ab";
+    f.telegram.bots.set(bot1Token, { id: "9121969577", username: "harborlightsbot" });
+    f.telegram.bots.set(bot2Token, { id: "9221969588", username: "harbornightsbot" });
+    try {
+      await goLive(f);
+      await f.send("telegram-connect", { botToken: bot1Token, requestId: "1".repeat(32), baseGeneration: 0 });
+      await context.addCookies([{ name: "wizard_fixture", value: "paired", url: f.origin }]);
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto(f.origin + (lang === "ar" ? "/?setup=linux-web2&lang=ar" : "/?setup=linux-web2"));
+
+      const heading = (name: string) => page.getByRole("heading", { level: 1, name, exact: true });
+      await openSettings(page);
+      await settingsRow(page, "Telegram").click();
+      await expect(heading("Telegram")).toBeVisible();
+      await expect(page.getByText("harborlightsbot", { exact: true })).toBeVisible();
+
+      // Another window replaces bot 1 with bot 2 before this window clicks Disconnect.
+      await f.send("telegram-connect", { botToken: bot2Token, requestId: "2".repeat(32), baseGeneration: 1 });
+      expect((await f.state()).telegram).toMatchObject({ state: "connected", generation: 2, username: "@harbornightsbot" });
+
+      await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+
+      // Shows the bot that is connected now, never a Try again that would disconnect it.
+      await expect(heading("Telegram")).toBeVisible();
+      await expect(page.getByText("harbornightsbot", { exact: true })).toBeVisible();
+      await expect(page.getByRole("link", { name: "Open in Telegram", exact: true })).toHaveAttribute(
+        "href",
+        "https://t.me/harbornightsbot",
+      );
+      await expect(
+        page.getByText(
+          lang === "ar" ? "تغيّر البوت في نافذة أخرى." : "The bot was changed in another window.",
+          { exact: true },
+        ),
+      ).toBeVisible();
+      await expect(page.getByRole("button", { name: "Try again", exact: true })).toHaveCount(0);
+      await expect(page.getByText(/Couldn’t disconnect/)).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Disconnect", exact: true })).toBeEnabled();
+      await expect(page.getByRole("button", { name: "Replace", exact: true })).toBeEnabled();
+      await page.evaluate(() => document.fonts.ready);
+      expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
+      expect((await f.state()).telegram).toMatchObject({ state: "connected", generation: 2, username: "@harbornightsbot" });
+      expect(f.telegram.webhooks.has("9221969588")).toBe(true);
+    } finally {
+      process.chdir(previous);
+      await f.close();
+    }
+  });
+}

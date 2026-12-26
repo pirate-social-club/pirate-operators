@@ -22,7 +22,10 @@ export function ownerNeeds(
   if (view.backupCopy?.overdue) needs.push("backup-copy");
   if (view.mediaStorage && storageRowStatus(view.mediaStorage).warning) needs.push("storage");
   const speech = view.speechCredential;
-  if (speech?.state === "saved" && (speech.definitiveObservation ?? speech.observation)?.outcome === "declined")
+  if (
+    speech?.state === "saved" &&
+    ((speech.definitiveObservation ?? speech.observation)?.outcome === "declined" || speech.refusedAt !== undefined)
+  )
     needs.push("speech");
   if (view.handshake && !view.handshake.redirectRunning) needs.push("handshake");
   const ens = ensPageState(view.ensMirror);

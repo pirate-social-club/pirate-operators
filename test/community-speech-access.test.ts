@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +10,11 @@ import {
   createCommunitySpeechCredential,
   type CommunitySpeechCredentialInputs,
 } from "../deploy/linux/community-speech-credential.ts";
+import { communitySpeechService } from "../deploy/linux/community-speech-service.ts";
+import {
+  fetchCommunitySpeechSocket,
+  listenCommunitySpeech,
+} from "../deploy/linux/community-speech-socket.ts";
 import { createWeb2SpeechSetup } from "../apps/community-wizard/server/web2-speech-setup.ts";
 import {
   elevenLabsAccepts,
@@ -346,4 +351,114 @@ test("a save ElevenLabs never answered keeps nothing", async (t) => {
     state: "unavailable",
   });
   assert.deepEqual(await setup.read(), { state: "empty" });
+});
+
+test("after a lost reply a speech key counts as saved only if it is the active generation", async (t) => {
+  const first = "sk_fixture_speech_gen1", second = "sk_fixture_speech_gen2";
+  const { setup } = await vault(t, async (request) => elevenLabsAccepts(request));
+  const r1 = "1".repeat(32), r2 = "2".repeat(32);
+
+  assert.deepEqual(await setup.act("speech-save", { apiKey: first, requestId: r1, baseGeneration: null }), {
+    action: "speech-save",
+    state: "saved",
+    generation: 1,
+    recovered: false,
+  });
+  assert.deepEqual(await setup.act("speech-reconcile", { requestId: r1 }), {
+    action: "speech-reconcile",
+    state: "saved",
+    generation: 1,
+  });
+
+  // Another window replaces the key with generation 2.
+  assert.deepEqual(await setup.act("speech-save", { apiKey: second, requestId: r2, baseGeneration: 1 }), {
+    action: "speech-save",
+    state: "saved",
+    generation: 2,
+    recovered: false,
+  });
+  assert.deepEqual(await setup.act("speech-reconcile", { requestId: r2 }), {
+    action: "speech-reconcile",
+    state: "saved",
+    generation: 2,
+  });
+  assert.deepEqual(await setup.act("speech-reconcile", { requestId: r1 }), {
+    action: "speech-reconcile",
+    state: "not-saved",
+  });
+  await assert.rejects(
+    setup.act("speech-save", { apiKey: first, requestId: r1, baseGeneration: null }),
+    /speech_credential_generation_changed/,
+  );
+});
+
+test("web2-speech-setup reads live refusals from speech /status and says nothing new when unread", async (t) => {
+  const secretKey = "sk_fixture_live_speech_key";
+  let clock = Date.UTC(2026, 11, 26, 10, 0, 0);
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "speech-st-")));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await mkdir(join(directory, "vault"), { mode: 0o700 });
+  const masterKey = Buffer.alloc(32, 9);
+  const speech = await createCommunitySpeechCredential({
+    directory: join(directory, "vault"),
+    lease: { assertHeld: async () => {} },
+    channel: {
+      withKey: (_ref: string, _generation: number, use: (key: Buffer) => unknown) => use(masterKey),
+    },
+    keyRef: "speech-key",
+    keyGeneration: 1,
+    installationId: "installation-fixture",
+    now: () => Math.floor(clock / 1000),
+    send: async (request) => elevenLabsAccepts(request),
+  } as unknown as CommunitySpeechCredentialInputs);
+
+  await speech.checkAndSave({ requestId: "a".repeat(32), apiKey: secretKey, baseGeneration: null });
+
+  let upstreamReply: () => Response = () => Response.json({ text: "ok" });
+  const listener = await listenCommunitySpeech(
+    join(directory, "readback"),
+    communitySpeechService({
+      vault: speech,
+      now: () => clock,
+      send: async () => upstreamReply(),
+    }),
+  );
+  t.after(() => listener.close());
+
+  const overSocket = (request: Request) => fetchCommunitySpeechSocket(listener.socketPath, request);
+  const setup = createWeb2SpeechSetup({ speech, speechService: overSocket });
+
+  // No refusal yet.
+  assert.equal((await setup.read())?.refusedAt, undefined);
+
+  // Live speech refusal surfaces refusedAt in setup.read() without leaking the key.
+  clock += 5_000;
+  upstreamReply = () => new Response("payment required", { status: 402 });
+  const failed = await overSocket(
+    new Request("https://api.elevenlabs.io/v1/speech-to-text?enable_logging=true", { method: "POST" }),
+  );
+  assert.equal(failed.status, 402);
+  const refusedView = await setup.read();
+  assert.equal(refusedView?.state, "saved");
+  assert.equal(refusedView?.refusedAt, clock);
+  assert.equal(JSON.stringify(refusedView).includes(secretKey), false);
+
+  // A passing recheck clears the refusal reported by /status.
+  clock += 10_000;
+  assert.deepEqual(await setup.act("speech-check", {}), { action: "speech-check", state: "ok" });
+  assert.equal((await setup.read())?.refusedAt, undefined);
+
+  // Unreadable /status (non-200, invalid JSON, thrown transport error) says nothing new.
+  for (const broken of [
+    async () => new Response("unavailable", { status: 503 }),
+    async () => new Response("not-json", { status: 200 }),
+    async () => {
+      throw new Error("ECONNREFUSED");
+    },
+  ]) {
+    const fallbackSetup = createWeb2SpeechSetup({ speech, speechService: broken });
+    const view = await fallbackSetup.read();
+    assert.equal(view?.state, "saved");
+    assert.equal(view?.refusedAt, undefined);
+  }
 });

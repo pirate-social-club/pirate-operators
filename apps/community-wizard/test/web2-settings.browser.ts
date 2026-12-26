@@ -322,3 +322,48 @@ test("Backup copy labels the row as Last backup sent in Arabic under ?lang=ar", 
     await w.close();
   }
 });
+
+for (const lang of ["en", "ar"] as const) {
+  test(`Settings shows a live speech refusal in ${lang} and says nothing new when absent`, async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const refused = {
+      ...settled(),
+      speechCredential: {
+        state: "saved" as const,
+        generation: 1,
+        observation: { outcome: "ok" as const, checkedAt: 1 },
+        refusedAt: Date.UTC(2026, 11, 26, 10, 0, 0),
+      },
+    };
+    const w = await wizard(page, refused);
+    try {
+      if (lang === "ar") await page.goto(new URL(page.url()).origin + "/?setup=linux-web2&lang=ar");
+      await settings(page);
+      const rowText = lang === "ar" ? "رُفضت خدمة الكلام" : "Speech was refused";
+      await expect(settingsRow(page, "ElevenLabs")).toContainText(rowText);
+      expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
+
+      await settingsRow(page, "ElevenLabs").click();
+      await expect(heading(page, "Replace ElevenLabs key")).toBeVisible();
+      await expect(
+        page.getByText(
+          lang === "ar"
+            ? "رُفضت خدمة الكلام. تحقّق أولًا من رصيدك أو الحد المسموح به في ElevenLabs، أو استبدل المفتاح."
+            : "Speech was refused. Check your credits or limit at ElevenLabs first, or replace the key.",
+          { exact: true },
+        ),
+      ).toBeVisible();
+      await expect(button(page, "Check again")).toBeEnabled();
+      await expect(button(page, "Save")).toBeEnabled();
+      expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
+
+      // Without refusedAt (cleared or unreadable /status), the row says nothing new.
+      w.show(settled());
+      await page.reload();
+      await openSettings(page);
+      await expect(settingsRow(page, "ElevenLabs")).toContainText("Connected");
+    } finally {
+      await w.close();
+    }
+  });
+}

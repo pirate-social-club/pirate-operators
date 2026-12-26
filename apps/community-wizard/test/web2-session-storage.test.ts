@@ -9,7 +9,7 @@ import {
   remainingSessionSeconds,
   shouldExpireSessionLocally,
 } from "../src/setup/session-status.ts";
-import { storageRowStatus } from "../src/setup/storage-status.ts";
+import { storageCurrentStatusLine, storageRowStatus } from "../src/setup/storage-status.ts";
 import { createWeb2WizardClient } from "../src/web2-api.ts";
 
 const VALID_CSRF = "a".repeat(64);
@@ -161,5 +161,22 @@ test("storageRowStatus projects saved observations, errors, and empty state with
       detail: "Couldn’t reach Filebase. Try again.",
       canCheck: true,
     },
+  );
+
+  assert.equal(
+    storageCurrentStatusLine({ state: "saved", generation: 2, observation: { outcome: "ok", checkedAt: 1000 } }),
+    "Current storage: Connected",
+  );
+  assert.equal(
+    storageCurrentStatusLine({ state: "saved", generation: 2, observation: { outcome: "ok", checkedAt: 1000 } }, true),
+    "التخزين الحالي: متّصل",
+  );
+  assert.equal(
+    storageCurrentStatusLine({ state: "saved", generation: 2, observation: { outcome: "declined", checkedAt: 1000 } }, true),
+    "التخزين الحالي: رفض Filebase المفتاح.",
+  );
+  assert.equal(
+    storageCurrentStatusLine({ state: "empty" }, true),
+    "التخزين الحالي: غير متّصل",
   );
 });

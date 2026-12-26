@@ -786,7 +786,7 @@ async function setupFixture(initialToken = TOKEN_1) {
   };
 }
 
-async function openWizard(page: Page, setup: Web2Setup) {
+async function openWizard(page: Page, setup: Web2Setup, lang?: "ar") {
   const server = createWizardServer(
     undefined,
     dist,
@@ -807,7 +807,7 @@ async function openWizard(page: Page, setup: Web2Setup) {
       posts.push(new URL(request.url()).pathname.replace("/api/web2/", ""));
   });
   const { port } = server.address() as AddressInfo;
-  await page.goto(`http://127.0.0.1:${port}/?setup=linux-web2`);
+  await page.goto(`http://127.0.0.1:${port}/?setup=linux-web2${lang ? `&lang=${lang}` : ""}`);
   return posts;
 }
 
@@ -1247,37 +1247,95 @@ test("when the server stays busy after a lost storage reply, polling continues u
   await shown(heading(page, "Connect storage"));
 });
 
-test("a 409 storage generation conflict shows plain text and Try again uses the present generation", async ({ page }) => {
+test("a 409 storage generation conflict never overwrites, empties the field, shows present state, and sends only a fresh key", async ({ page }) => {
   const f = await setupFixture();
   await f.stageLive();
 
-  await openWizard(page, f.setup);
+  const posts = await openWizard(page, f.setup);
   await shown(heading(page, "Your community is live"));
   await button(page, "Settings").click();
   await page.getByRole("button", { name: /Storage/ }).click();
   await button(page, "Replace key").click();
   await shown(heading(page, "Connect storage"));
 
-  // Another tab rotates storage from gen 1 to gen 2 before this tab clicks Save.
+  // Another window rotates storage from gen 1 to gen 2 before this window clicks Save.
   f.filebase.key(TOKEN_TAB2, TOKEN_1);
   await f.send("storage-save", { token: TOKEN_TAB2, requestId: "cc".repeat(16), baseGeneration: 1 });
   expect(f.setup.snapshot().mediaStorage?.generation).toBe(2);
 
   f.filebase.key(TOKEN_TAB1);
-  await page.getByLabel("Filebase key").fill(TOKEN_TAB1);
+  const field = page.getByLabel("Filebase key");
+  await field.fill(TOKEN_TAB1);
   await button(page, "Save").click();
 
-  await shown(heading(page, "Setup stopped"));
+  await shown(heading(page, "Connect storage"));
+  await expect(heading(page, "Setup stopped")).toHaveCount(0);
+  await expect(button(page, "Try again")).toHaveCount(0);
   await expect(page.locator('[data-error-code="media_storage_generation_changed"]')).toBeVisible();
   await expect(
-    page.getByText("Storage was changed in another tab. Try again with the current storage.", { exact: true }),
+    page.getByText("The storage key was changed in another window. Enter a new key to replace it.", { exact: true }),
   ).toBeVisible();
+  await expect(page.getByText("Current storage: Connected", { exact: true })).toBeVisible();
+  await expect(field).toHaveValue("");
+  expect(f.setup.snapshot().mediaStorage?.generation).toBe(2);
+  expect(posts.filter((p) => p === "storage-save")).toHaveLength(1);
 
-  // Clicking Try again takes the present generation (2) and saves token-tab1 cleanly as generation 3.
-  await button(page, "Try again").click();
+  // Clicking Save with an empty field sends nothing and never resends the old entry.
+  await button(page, "Save").click();
+  await expect(page.getByText("Enter a key.", { exact: true })).toBeVisible();
+  await button(page, "Save").click();
+  await expect(page.getByText("Enter a key.", { exact: true })).toBeVisible();
+  expect(posts.filter((p) => p === "storage-save")).toHaveLength(1);
+  expect(f.setup.snapshot().mediaStorage?.generation).toBe(2);
+
+  // Only a fresh entry is sent under generation 2 and becomes generation 3.
+  f.filebase.key(TOKEN_2, TOKEN_TAB2);
+  await field.fill(TOKEN_2);
+  await button(page, "Save").click();
   await shown(heading(page, "Storage"));
   await expect(page.getByText("Connected", { exact: true })).toBeVisible();
   expect(f.setup.snapshot().mediaStorage?.generation).toBe(3);
+  expect(posts.filter((p) => p === "storage-save")).toHaveLength(2);
+});
+
+test("retrying a failed storage save after another window rotated storage refuses with 409 in Arabic instead of overwriting", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const f = await setupFixture();
+  await f.stageLive();
+
+  await openWizard(page, f.setup, "ar");
+  await shown(heading(page, "Your community is live"));
+  await button(page, "Settings").click();
+  await page.getByRole("button", { name: /Storage/ }).click();
+  await button(page, "Replace key").click();
+  await shown(heading(page, "Connect storage"));
+
+  // First attempt fails on a full bucket -> Setup stopped with Try again.
+  f.filebase.key(TOKEN_TAB1);
+  f.filebase.setFull(TOKEN_TAB1, true);
+  await page.getByLabel("Filebase key").fill(TOKEN_TAB1);
+  await button(page, "Save").click();
+  await shown(heading(page, "Setup stopped"));
+  expect(f.setup.snapshot().mediaStorage?.generation).toBe(1);
+
+  // Another window rotates storage to generation 2 while this window sits on Setup stopped.
+  f.filebase.key(TOKEN_TAB2, TOKEN_1);
+  await f.send("storage-save", { token: TOKEN_TAB2, requestId: "cd".repeat(16), baseGeneration: 1 });
+  expect(f.setup.snapshot().mediaStorage?.generation).toBe(2);
+
+  // Even after freeing space, Try again keeps baseGeneration 1 and never overwrites generation 2.
+  f.filebase.setFull(TOKEN_TAB1, false);
+  await button(page, "Try again").click();
+  await shown(heading(page, "Connect storage"));
+  await expect(page.locator('[data-error-code="media_storage_generation_changed"]')).toBeVisible();
+  await expect(
+    page.getByText("تغيّر مفتاح التخزين في نافذة أخرى. أدخل مفتاحاً جديداً لاستبداله.", { exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText("التخزين الحالي: متّصل", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Filebase key")).toHaveValue("");
+  expect(f.setup.snapshot().mediaStorage?.generation).toBe(2);
+  await page.evaluate(() => document.fonts.ready);
+  expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
 });
 
 test("Setup stopped for a non-storage reason does not show Change storage key", async ({ page }) => {

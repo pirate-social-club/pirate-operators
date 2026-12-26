@@ -63,7 +63,7 @@ import { CommunityNameStep } from "./web2-identity.tsx";
 import { SpeechPage } from "./setup/speech-pages.tsx";
 import { saveRefusal, type SaveRefusal } from "./setup/save-refusal.ts";
 import { askedActivationUntil, keepAskedActivation, keepSentActivation, sentActivation, type SentActivation } from "./setup/sent-activation.ts";
-import { SetupHeading, SetupNav, SetupShell, type SetupStep } from "./setup/setup-shell.tsx";
+import { isArabic, SetupHeading, SetupNav, SetupShell, type SetupStep } from "./setup/setup-shell.tsx";
 import {
   ACTIVATION_OBSERVE_MS,
   ACTIVATION_SAFE_BLOCK_BUDGET_MS,
@@ -239,7 +239,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [token, setToken] = createSignal("");
   const [addressDraft, setAddressDraft] = createSignal<CommunityAddress>();
   const [addressError, setAddressError] = createSignal<string>();
-  const [storageError, setStorageError] = createSignal<"empty" | "not-saved" | "rejected" | "other-bucket" | "unreachable" | "unreadable">();
+  const [storageError, setStorageError] = createSignal<"empty" | "not-saved" | "rejected" | "other-bucket" | "unreachable" | "unreadable" | "changed">();
   /** Files left in a storage that was given up, until the owner has read it. */
   const [storageLeft, setStorageLeft] = createSignal<readonly string[]>();
   const [pending, setPending] = createSignal(pendingRequest());
@@ -253,6 +253,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [telegramToken, setTelegramToken] = createSignal("");
   const [telegramError, setTelegramError] = createSignal<TelegramError | TelegramRefusal>();
   const [telegramDisconnectFailed, setTelegramDisconnectFailed] = createSignal(false);
+  const [telegramChanged, setTelegramChanged] = createSignal(false);
   const [ensMirrorOpen, setEnsMirrorOpen] = createSignal(false);
   const [handshakeOpen, setHandshakeOpen] = createSignal(false);
   const [ensPublish, setEnsPublish] = createSignal<EnsPublishState>();
@@ -1096,9 +1097,14 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     retrySave?: { token: string; requestId: string; baseGeneration: number | null },
   ) {
     if (busy() || view()?.busy) return;
+    const mustEnter = storageError() === "changed" || storageError() === "empty";
     setStorageError(undefined);
     const entered = retrySave ? retrySave.token : token().trim();
     if (!entered) {
+      if (mustEnter) {
+        setStorageError("empty");
+        return;
+      }
       if (storageReady() && media()?.observation?.outcome !== "unavailable") return storageDone();
       if (media()?.state === "saved" && (media()?.observation?.outcome === "unavailable" || media()?.configurationMissing)) {
         if (await perform(() => send("storage-check"), { storageAction: true })) {
@@ -1129,16 +1135,13 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         : null;
     // Only a lost answer (transport failure or uncoded reply) is reconciled;
     // a coded server refusal is final and never triggers a second try on its own.
+    // A retry keeps the original baseGeneration so it never overwrites a newer key.
     let needsReconcile = false;
+    let generationChanged = false;
     const retryRecovery: Recovery = {
       action: "storage-save",
       retry: () => {
-        const retryBaseGeneration = oldStorageGone
-          ? null
-          : media()?.state === "saved"
-            ? (media()?.generation ?? null)
-            : null;
-        void saveStorage(oldStorageGone, { token: entered, requestId, baseGeneration: retryBaseGeneration });
+        void saveStorage(oldStorageGone, { token: entered, requestId, baseGeneration });
       },
     };
     const saved = await perform(
@@ -1153,6 +1156,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         storageAction: true,
         recovery: retryRecovery,
         transient: (error) => {
+          const refusal = saveRefusal(error);
+          if (refusal?.settled && refusal.code === "media_storage_generation_changed") {
+            generationChanged = true;
+            return true;
+          }
           if (!isWeb2TransportError(error) && stoppedFailureFromError(error).code !== undefined) return false;
           needsReconcile = true;
           return true;
@@ -1165,6 +1173,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       } else {
         clearPendingRequest();
         setPending(null);
+        if (generationChanged && !failure()) {
+          if (continuation()) setStorageDetour(true);
+          else setScreen("storage");
+          setStorageError("changed");
+        }
       }
       return;
     }
@@ -1199,7 +1212,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       setPending(null);
     }
     if (storageOutcome()?.state === "saved") storageDone();
-    else setStorageError("not-saved");
+    else {
+      if (!continuation()) setScreen("storage");
+      setStorageError("not-saved");
+    }
   }
   // Required community speech key ----------------------------------------
   async function speechAct(
@@ -1385,11 +1401,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       }
       const refused = telegramSaveError(e);
       const connecting = action === "telegram-connect";
-      // A refused check leaves the earlier save to check again.
-      setTelegramError(refused && { ...refused, settled: refused.settled && connecting });
-      if (refused?.settled && connecting) {
-        clearPendingTelegramRequest();
-        setPendingTelegram(null);
+      if (action !== "telegram-disconnect") {
+        // A refused check leaves the earlier save to check again.
+        setTelegramError(refused && { ...refused, settled: refused.settled && connecting });
+      }
+      if (refused?.settled) {
+        if (connecting) {
+          clearPendingTelegramRequest();
+          setPendingTelegram(null);
+        }
         onRefused?.(refused);
       }
       try {
@@ -1560,7 +1580,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     if (!tg || (tg.state !== "connected" && tg.state !== "disconnecting")) return;
     setTelegramError(undefined);
     setTelegramDisconnectFailed(false);
-    const outcome = await telegramAct("telegram-disconnect", { baseGeneration: tg.generation });
+    setTelegramChanged(false);
+    let disconnectRefused: TelegramRefusal | undefined;
+    const outcome = await telegramAct(
+      "telegram-disconnect",
+      { baseGeneration: tg.generation },
+      (refused) => {
+        disconnectRefused = refused;
+      },
+    );
     if (outcome?.state === "disconnected" || telegram()?.state === "disconnected") {
       clearPendingTelegramRequest();
       setPendingTelegram(null);
@@ -1568,10 +1596,19 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       setTelegramToken("");
       setTelegramError(undefined);
       setTelegramDisconnectFailed(false);
+      setTelegramChanged(false);
       setTelegramScreen("live");
       setSettingsOpen(true);
       return;
     }
+    if (
+      disconnectRefused?.code === "web2_telegram_generation_changed" ||
+      (telegram()?.state === "connected" && telegram()?.generation !== tg.generation)
+    ) {
+      setTelegramChanged(true);
+      return;
+    }
+    if (disconnectRefused?.settled) return;
     if (!outcome || outcome.state === "unconfirmed") {
       setTelegramDisconnectFailed(true);
       return;
@@ -2495,6 +2532,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                   bucket={storageExpectedBucket()}
                   busy={busy() || Boolean(view()?.busy)}
                   error={storagePageError()}
+                  media={media()}
                   onBack={storageNeedsReturn() || view()?.approvalBlock === "web2_storage_check_required" ? undefined : () => {
                     if (storageDetour()) {
                       setToken("");
@@ -2800,7 +2838,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                               <SettingsRow
                                 name="ElevenLabs"
                                 onOpen={speechKey.replace}
-                                value={speechValue(key().state, speechKey.accepted())}
+                                value={speechValue(key().state, speechKey.accepted(), key().refusedAt !== undefined, isArabic())}
                               />
                             )}
                           </Show>
@@ -2820,6 +2858,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                                 onOpen={() => {
                                   setTelegramToken("");
                                   setTelegramError(undefined);
+                                  setTelegramChanged(false);
                                   setTelegramReplacing(false);
                                   setTelegramScreen(tg().state === "connected" || tg().state === "disconnecting" ? "bot" : "connect");
                                 }}
@@ -2963,6 +3002,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                 >
                   {(username) => (
                     <TelegramBotPage
+                      changed={telegramChanged()}
                       deliveryOff={telegram()?.state === "disconnecting"}
                       pending={telegramPending()}
                       cleanupPending={Boolean(telegram()?.cleanupPending)}
@@ -2972,6 +3012,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                       onBack={() => {
                         setTelegramReplacing(false);
                         setTelegramDisconnectFailed(false);
+                        setTelegramChanged(false);
                         setTelegramScreen("live");
                         setSettingsOpen(true);
                       }}
@@ -2980,6 +3021,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                         setTelegramToken("");
                         setTelegramError(undefined);
                         setTelegramDisconnectFailed(false);
+                        setTelegramChanged(false);
                         setTelegramReplacing(true);
                         setTelegramScreen("connect");
                       }}

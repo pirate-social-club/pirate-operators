@@ -180,7 +180,7 @@ const AR_OWNER_STOPPED: Record<string, string> = {
   public_ipfs_unavailable: "تعذّرت قراءة الملف من التخزين. حاول مرة أخرى أو غيّر مفتاح التخزين.",
   web2_configuration_pin_uncertain: "تعذّر تأكيد الملف في التخزين. حاول مرة أخرى أو غيّر مفتاح التخزين.",
   media_storage_bucket_gone: "لم يعد يُستخدم مخزن الملفات هذا. غيّر مفتاح التخزين.",
-  media_storage_generation_changed: "تغيّر التخزين في نافذة أخرى. حاول مرة أخرى بالتخزين الحالي.",
+  media_storage_generation_changed: "تغيّر مفتاح التخزين في نافذة أخرى. أدخل مفتاحاً جديداً لاستبداله.",
   web2_controller_not_selected: "أُعدّ هذا الخادم لمحفظة أخرى. اربط تلك المحفظة للمتابعة.",
   web2_controller_address_invalid: "عنوان المحفظة غير صالح. اربط المحفظة مرة أخرى.",
   web2_wallet_change_unavailable: "لم يعد بالإمكان تغيير المحفظة. تابع بالمحفظة التي ربطتها.",

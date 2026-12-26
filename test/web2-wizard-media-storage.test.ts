@@ -131,10 +131,13 @@ test(
       );
       assert.equal(view.mediaStorage?.generation, 2);
 
-      // Interrupted-save recovery is by request id only, never the token.
+      // Interrupted-save recovery is by request id only, never the token, and
+      // only the active generation counts as saved (not superseded gen 1).
       view = asStorage(await f.send("storage-reconcile", { requestId: bravo }));
       assert.equal(view.outcome?.state, "saved");
       assert.equal(view.outcome?.generation, 2);
+      view = asStorage(await f.send("storage-reconcile", { requestId: alpha }));
+      assert.equal(view.outcome?.state, "not-saved");
       view = asStorage(
         await f.send("storage-reconcile", { requestId: requestId() }),
       );

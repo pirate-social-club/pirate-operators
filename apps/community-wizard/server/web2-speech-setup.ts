@@ -21,6 +21,8 @@ export interface Web2SpeechCredentialView {
     checkedAt: number;
     refusal?: ElevenLabsKeyRefusal;
   };
+  /** Unix ms when live ElevenLabs calls began being refused, from speech proxy /status. */
+  refusedAt?: number;
 }
 
 export type Web2SpeechOutcome =
@@ -40,11 +42,31 @@ export type Web2SpeechOutcome =
 
 export function createWeb2SpeechSetup(input: {
   speech: CommunitySpeechCredential | null;
+  speechService?: (request: Request) => Promise<Response>;
 }) {
+  async function readRefusedAt(): Promise<number | undefined> {
+    if (!input.speechService) return undefined;
+    try {
+      const response = await input.speechService(
+        new Request("https://api.elevenlabs.io/status", {
+          method: "POST",
+          signal: AbortSignal.timeout(2_000),
+        }),
+      );
+      if (response.status !== 200) return undefined;
+      const body = (await response.json()) as { refusedAt?: unknown };
+      return typeof body?.refusedAt === "number" && Number.isSafeInteger(body.refusedAt)
+        ? body.refusedAt
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
   async function read(): Promise<Web2SpeechCredentialView | null> {
     if (!input.speech) return null;
     const status = await input.speech.status();
     if (!status) return { state: "empty" };
+    const refusedAt = await readRefusedAt();
     return {
       state: "saved",
       generation: status.generation,
@@ -52,6 +74,7 @@ export function createWeb2SpeechSetup(input: {
       checkedAt: status.check.checkedAt,
       observation: structuredClone(status.observation),
       definitiveObservation: structuredClone(status.definitiveObservation),
+      ...(refusedAt !== undefined ? { refusedAt } : {}),
     };
   }
   return {

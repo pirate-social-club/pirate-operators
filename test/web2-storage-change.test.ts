@@ -2100,7 +2100,7 @@ test("Round 2 Point 1: during setup a pending rev 2 upload refused by the old st
   const stale409 = await postAction("storage-save", { token: TOKEN_2, requestId: "d2".repeat(16), baseGeneration: 99 });
   assert.equal(stale409.status, 409);
   assert.equal(stale409.body.code, "media_storage_generation_changed");
-  assert.equal(stale409.body.error, "Storage was changed in another tab. Try again with the current storage.");
+  assert.equal(stale409.body.error, "The storage key was changed in another window. Enter a new key to replace it.");
 
   // Free bucket 2 and retry storage-save: rev 1 is already held (not sent twice), pending rev 2 uploads, gen 2 commits!
   const addsBeforeRetry = f.filebase.adds;
