@@ -38,8 +38,8 @@ export const postRoom = (left: number | undefined, live: boolean): PostRoom =>
   ({ ...(left === undefined ? {} : { left }), low: left === undefined || left < POST_ROOM_LOW, live });
 
 /** When the last complete backup copy left this server. Without `at` and without `unreadable`,
- * none has left yet. */
-export interface BackupCopy { at?: number; overdue: boolean; unreadable?: true }
+ * none has left yet. `coinMissing` means a live community coin on disk is not yet included in the latest copy. */
+export interface BackupCopy { at?: number; overdue: boolean; unreadable?: true; coinMissing?: true }
 
 /** Asks for the room of this server. */
 export type MediaRoom = () => Promise<number | undefined>;
@@ -67,8 +67,9 @@ export async function hasCacheWriteBackRoom(room: MediaRoom | undefined, bytes: 
  * `uploads`: for everything new. `below`: how much of the reserve itself is used up. `writerFull`: the Swarm
  * writer on this server has no room left on its own disk. `writerUnknown`: one
  * is there, and does not say that it can take a Live. `ensOverdue`: the page at the .eth
- * name was not renewed for two days. `copyOverdue`: no complete backup copy left for two days. */
-export interface MediaDisk { bytes: number; uploads: number; below: number; writerFull?: true; writerUnknown?: true; ensOverdue?: true; copyOverdue?: true }
+ * name was not renewed for two days. `copyOverdue`: no complete backup copy left for two days.
+ * `copyCoinMissing`: a live community coin on disk is not yet included in the latest complete copy. */
+export interface MediaDisk { bytes: number; uploads: number; below: number; writerFull?: true; writerUnknown?: true; ensOverdue?: true; copyOverdue?: true; copyCoinMissing?: true }
 export const mediaDisk = (free: number, databases: number): MediaDisk =>
   ({ bytes: Math.max(0, free - DISK_RESERVE), uploads: Math.max(0, free - uploadsLeave(databases)), below: Math.max(0, DISK_RESERVE - free) });
 
@@ -84,10 +85,10 @@ export async function readMediaDisk(host: MediaHost, origin: string, waitMs = 2_
       new Request(origin + MEDIA_ROOM_PATH, { signal: AbortSignal.timeout(waitMs) }),
     );
     if (response?.status !== 200) return undefined;
-    const { bytes, uploads, below, writerFull, writerUnknown, ensOverdue, copyOverdue } = (await response.json()) as Record<string, unknown>;
+    const { bytes, uploads, below, writerFull, writerUnknown, ensOverdue, copyOverdue, copyCoinMissing } = (await response.json()) as Record<string, unknown>;
     return size(bytes) ? { bytes, uploads: size(uploads) ? uploads : bytes, below: size(below) ? below : 0, ...(writerFull === true ? { writerFull } : {}),
       ...(writerUnknown === true ? { writerUnknown } : {}), ...(ensOverdue === true ? { ensOverdue } : {}),
-      ...(copyOverdue === true ? { copyOverdue } : {}) } : undefined;
+      ...(copyOverdue === true ? { copyOverdue } : {}), ...(copyCoinMissing === true ? { copyCoinMissing } : {}) } : undefined;
   } catch {
     return undefined;
   }

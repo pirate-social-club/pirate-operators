@@ -1,4 +1,5 @@
 import { RecordingVideo } from "../recording-video.tsx";
+import type { CommunityCoinCapability } from "../../api-contract.ts";
 import { createDancePostingViewport, dancePostingAllowed } from "./dance-viewport.ts";
 import { isServer } from "@solidjs/web";
 import {
@@ -32,7 +33,7 @@ import { DanceStatusHeader } from "./dance-media-header.tsx";
 import { DanceReviewPage } from "./dance-review-page.tsx";
 import { ErrorState } from "../../ui/error-state.tsx";
 import { accountRestrictedSentence, isAccountRestricted } from "../../live/account-restricted.ts";
-import { wordsAttrs } from "../../live-status-locale.ts";
+import { liveStatusLocale, wordsAttrs } from "../../live-status-locale.ts";
 
 type DanceFailure = {
   tone: "recoverable" | "calm";
@@ -41,6 +42,8 @@ type DanceFailure = {
   action: string;
   /** Trying again here cannot help, so the button leaves. */
   leaves?: true;
+  /** Puts away the failed take and opens the camera for a new one. */
+  discards?: true;
 };
 const CONNECTION_LOST: DanceFailure = {
   tone: "recoverable",
@@ -85,6 +88,9 @@ export function DanceRecorderPanel(props: {
   readonly onSignIn?: () => void;
   readonly recorder?: typeof createDanceRecorder;
   readonly assertFreshPosting?: () => void;
+  readonly coin?: CommunityCoinCapability | null;
+  readonly coinAccount?: string | null;
+  readonly coinFetcher?: typeof fetch;
 }) {
   const postingAllowed = createDancePostingViewport();
   const assertFreshPosting = () => {
@@ -237,13 +243,25 @@ export function DanceRecorderPanel(props: {
       (value?.kind === "upload" && value.upload.kind === "expired")
     );
   };
+  const tooShort = () => {
+    const value = view();
+    const error = state()?.context.error;
+    return (
+      (value?.kind === "upload" &&
+        value.upload.kind === "unavailable" &&
+        value.upload.error === "media_video_too_short") ||
+      (error instanceof MediaHttpError &&
+        error.code === "media_video_too_short")
+    );
+  };
   const missingOriginal = () => {
     const value = view();
     return (
       value?.kind === "upload" &&
       ["missing_recording", "original_command_missing", "unavailable"].includes(
         value.upload.kind,
-      )
+      ) &&
+      !tooShort()
     );
   };
   const errorMessage = () => {
@@ -318,6 +336,16 @@ export function DanceRecorderPanel(props: {
         action: "Try again",
       };
     if (missingOriginal()) return;
+    if (tooShort()) {
+      const ar = liveStatusLocale() === "ar";
+      return {
+        tone: "recoverable",
+        title: ar ? "قصير جدًا. سجّل مرة أخرى." : "Too short. Record again.",
+        line: "",
+        action: ar ? "سجّل مرة أخرى" : "Record again",
+        discards: true,
+      };
+    }
     if (offline(error)) return CONNECTION_LOST;
     if (error instanceof MediaHttpError && error.code.startsWith("media_capacity_full"))
       return {
@@ -339,7 +367,7 @@ export function DanceRecorderPanel(props: {
   /** A dance is in the way: one of another song, or this song's own that
    * cannot simply go on. */
   const canDiscard = () => {
-    if (!postingAllowed() || !matches("recovery") || discardFailed()) return false;
+    if (!postingAllowed() || !matches("recovery") || discardFailed() || tooShort()) return false;
     const error = state()?.context.error, kind = view()?.kind;
     return (
       error instanceof DanceOriginalHeldError ||
@@ -455,6 +483,7 @@ export function DanceRecorderPanel(props: {
                             tone={shown.tone}
                             title={shown.title}
                             description={shown.line || undefined}
+                            {...wordsAttrs(shown.title)}
                           />
                         </div>
                       )}
@@ -485,8 +514,9 @@ export function DanceRecorderPanel(props: {
                     <Show when={matches("recovery") && !discardFailed()}>
                       <Show
                         when={
-                          view()?.kind === "recovery" ||
-                          view()?.kind === "upload_recovery"
+                          (view()?.kind === "recovery" ||
+                            view()?.kind === "upload_recovery") &&
+                          !tooShort()
                         }
                         fallback={
                           <Show
@@ -497,8 +527,11 @@ export function DanceRecorderPanel(props: {
                                   disabled={!postingAllowed()}
                                   onClick={() => {
                                     if (failure()?.leaves) back();
+                                    else if (failure()?.discards && dancePostingAllowed())
+                                      journey?.send({ type: "DISCARD" });
                                     else if (dancePostingAllowed()) journey?.send({ type: "RETRY" });
                                   }}
+                                  {...(failure() ? wordsAttrs(failure()!.action) : {})}
                                 >
                                   {failure()?.action ?? "Resume recording"}
                                 </Button>
@@ -622,6 +655,9 @@ export function DanceRecorderPanel(props: {
               songLabel={options.songLabel}
               localPreview={preview()}
               journey={journey}
+              coin={props.coin}
+              coinAccount={props.coinAccount}
+              coinFetcher={props.coinFetcher}
               onBack={options.onBack}
               onTryAgain={options.onBack}
               onAccessLost={deny}

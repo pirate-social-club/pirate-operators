@@ -26,25 +26,39 @@ export function SettingsFact(props: { label: string; value: string }) {
 
 /** Shortened to one line. Copy gives all of it, and so does a screen reader. When
  * copying fails it is shown whole, to be selected. */
-export function AddressFact(props: { address: string }) {
+export function AddressFact(props: {
+  address: string;
+  label?: string;
+  copyAriaLabel?: string;
+  copiedAriaLabel?: string;
+  copyFailedMessage?: string;
+}) {
   const [whole, setWhole] = createSignal(false);
   return (
     <div class={rowClass}>
-      <span class="text-sm leading-5 text-muted-foreground">Address</span>
+      <span class="text-sm leading-5 text-muted-foreground">{props.label ?? "Address"}</span>
       <Show
         when={whole()}
         fallback={
           <span title={props.address}>
-            <span aria-hidden="true" class="font-mono text-[15px] leading-[22px]">
+            <span aria-hidden="true" class="font-mono text-[15px] leading-[22px]" dir="ltr">
               {props.address.slice(0, 6)}…{props.address.slice(-4)}
             </span>
             <span class="sr-only">{props.address}</span>
           </span>
         }
       >
-        <span class="select-all font-mono text-[15px] leading-[22px] wrap-anywhere">{props.address}</span>
+        <span class="select-all font-mono text-[15px] leading-[22px] wrap-anywhere" dir="ltr">{props.address}</span>
       </Show>
-      <CopyButton class="contents" label="address" onFailed={() => setWhole(true)} value={props.address} />
+      <CopyButton
+        class="contents"
+        copiedAriaLabel={props.copiedAriaLabel}
+        copyAriaLabel={props.copyAriaLabel}
+        failedMessage={props.copyFailedMessage}
+        label="address"
+        onFailed={() => setWhole(true)}
+        value={props.address}
+      />
     </div>
   );
 }

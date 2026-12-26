@@ -20,6 +20,9 @@ export function web2RequestTimeoutMs(method: string, path: string) {
     case "/api/web2/publishing-authorize":
     case "/api/web2/activation-prepare":
     case "/api/web2/ens-check":
+    case "/api/web2/storage-save":
+    case "/api/web2/storage-reconcile":
+    case "/api/web2/storage-check":
       return 180_000;
     // Up to three reads of the ENS name, each with 30 seconds.
     case "/api/names/save":
@@ -33,6 +36,11 @@ export function web2RequestTimeoutMs(method: string, path: string) {
     case "/api/web2/reconcile":
     case "/api/web2/topup":
       return 60_000;
+    // Coin launch confirmation can wait up to 20 s for Started event indexing.
+    case "/api/web2/coin-confirm-launch":
+    case "/api/web2/coin-prepare-launch":
+    case "/api/web2/coin-refresh":
+      return 45_000;
     default:
       return 30_000;
   }

@@ -6,6 +6,7 @@ import {readInstalledFiles} from "./installed-file-reader.ts";
 import {immutableRecord} from "./installed-records.ts";
 import {type OperationLease} from "./backend-state.ts";
 import {type NativeGraph,renderFullNativeConfig} from "./full-native-config.ts";
+import {web2GraphHasCoinActivities} from "./community-coin-eligibility.ts";
 export interface FullRelease {
   schema:"pirate.complete-linux-release/1"|"pirate.complete-linux-web2-release/1";sourceHead:string;sourceTree:string;root:string;
   sourceRoot:string;
@@ -223,7 +224,8 @@ export async function verifyInstalledRelease(record:SignedRecord<FullRelease>,tr
     (typeof release.graph.stateRoots.telegram==="string" && release.graph.stateRoots.telegram.length>0 && !release.graph.secretBindings.some(b=>b.name==="ALIGNMENT_ELEVENLABS_API_KEY"));
   const hasCommunityTelegram=release.graph.applicationBindings.some(b=>b.name==="TELEGRAM_WIZARD_MANAGED" && b.text==="1");
   const hasCommunityDanceRenderer=release.graph.actors.some(a=>a.bindings.some(b=>b.service==="community-dance-renderer"));
-  renderFullNativeConfig(release.graph,"serve","1".repeat(64),undefined,release.graph.socket,release.schema==="pirate.complete-linux-web2-release/1",hasCommunitySpeech,hasCommunityTelegram,hasCommunityDanceRenderer); // structure only; launcher supplies fresh actual boot ID
+  const hasCommunityCoin=web2GraphHasCoinActivities(release.graph);
+  renderFullNativeConfig(release.graph,"serve","1".repeat(64),undefined,release.graph.socket,release.schema==="pirate.complete-linux-web2-release/1",hasCommunitySpeech,hasCommunityTelegram,hasCommunityDanceRenderer,undefined,undefined,hasCommunityCoin); // structure only; launcher supplies fresh actual boot ID
   assert.equal(release.graph.releaseRoot,release.root);
   assert.equal(release.graph.migrationPlanFile,join(release.root,"migration-plan.json"),"exact_installed_migration_plan_required");
   return release;

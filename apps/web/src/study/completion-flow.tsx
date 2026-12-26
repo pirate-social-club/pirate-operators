@@ -2,7 +2,14 @@
 // src/features/studying/study-completion-flow.tsx. Central auth, persona and
 // private API replaced by an explicit exact-lesson completion capability.
 import type { JSX } from "@solidjs/web";
-import { createEffect, createSignal, onCleanup } from "solid-js";
+import { createEffect, createSignal, Match, onCleanup, Switch } from "solid-js";
+import type { CommunityCoinCapability } from "../api-contract.ts";
+import { createActivityCoinFlow } from "../ui/coin-activity-flow.ts";
+import {
+  ActivityCoinsScreen,
+  ActivityStreakScreen,
+} from "../ui/coin-activity-reward.tsx";
+import { coinWalletMessage } from "../wallet/established/coin-wallet-locale.ts";
 import type { StudyingSurfaceState } from "./presentation/studying-model.ts";
 import { StudyingSurface } from "./presentation/studying-surface.tsx";
 import { bindLearningPageLifecycle } from "./private-page-lifecycle.ts";
@@ -61,6 +68,8 @@ export interface StudyCompletionFlowProps {
   target: StudyCompletionTarget;
   result: CompleteState;
   capability: StudyCompletionCapability;
+  coin?: CommunityCoinCapability | null;
+  coinFetcher?: typeof fetch;
   rewardSlot?: JSX.Element;
   onExit?(): void;
   onStudyAgain?(): void;
@@ -76,6 +85,13 @@ export function StudyCompletionFlow(props: StudyCompletionFlowProps) {
     week: readonly boolean[];
   }>();
   const [showStreak, setShowStreak] = createSignal(false);
+  const coinFlow = createActivityCoinFlow({
+    activity: "study",
+    coin: () => props.coin,
+    account: () => props.target.account,
+    id: () => props.target.lessonId,
+    fetcher: props.coinFetcher,
+  });
   let generation = 0,
     disposed = false;
   let controller: AbortController | undefined,
@@ -186,6 +202,7 @@ export function StudyCompletionFlow(props: StudyCompletionFlowProps) {
     }),
   );
   const continueResult = () => {
+    if (coinFlow.advanceFromResult()) return;
     const value = earned(),
       capability = props.capability;
     if (
@@ -214,11 +231,61 @@ export function StudyCompletionFlow(props: StudyCompletionFlowProps) {
         };
   };
   return (
-    <StudyingSurface
-      state={surface()}
-      rewardSlot={showStreak() ? undefined : props.rewardSlot}
-      onExit={continueResult}
-      onStudyAgain={showStreak() ? undefined : props.onStudyAgain}
-    />
+    <Switch
+      fallback={
+        <StudyingSurface
+          state={surface()}
+          completeExitLabel={showStreak() ? undefined : coinFlow.resultExitLabel()}
+          completeNote={showStreak() ? undefined : coinFlow.resultNote()}
+          rewardSlot={showStreak() ? undefined : props.rewardSlot}
+          onExit={continueResult}
+          onStudyAgain={showStreak() ? undefined : props.onStudyAgain}
+        />
+      }
+    >
+      <Match when={coinFlow.step() === "streak" ? coinFlow.result() : null}>
+        {(reward) => (
+          <ActivityStreakScreen
+            bonusToday={reward().bonus > 0 ? reward().bonus : undefined}
+            locale={coinFlow.locale()}
+            nextBonus={
+              reward().bonus > 0 ? undefined : (reward().nextBonus ?? undefined)
+            }
+            onContinue={coinFlow.advanceFromStreak}
+            streakDays={reward().streak}
+            symbol={coinFlow.symbol()}
+            week={reward().week}
+          />
+        )}
+      </Match>
+      <Match when={coinFlow.step() === "coins" ? coinFlow.result() : null}>
+        {(reward) => (
+          <ActivityCoinsScreen
+            againLabel={
+              props.onStudyAgain
+                ? coinWalletMessage(coinFlow.locale(), "studyAgain")
+                : undefined
+            }
+            closedToday={reward().closed}
+            coinImageSrc={coinFlow.pictureUrl()}
+            coinsEarned={reward().total}
+            emptyToday={reward().empty}
+            locale={coinFlow.locale()}
+            onAgain={
+              props.onStudyAgain
+                ? () => {
+                    coinFlow.reset();
+                    props.onStudyAgain?.();
+                  }
+                : undefined
+            }
+            onDone={props.onExit}
+            streakEnabled={coinFlow.streakEnabled()}
+            symbol={coinFlow.symbol()}
+            tomorrowCoins={coinFlow.tomorrowCoins()}
+          />
+        )}
+      </Match>
+    </Switch>
   );
 }

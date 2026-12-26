@@ -443,6 +443,42 @@ test("an opened answer never replaces a check or a refusal of this process", asy
   assert.ok(f.store.refused("feed"));
 });
 
+test("an opened answer never replaces a held proof, refusal, or newer drop even after 45 s", async () => {
+  const f = setup();
+  await f.hold("proved");
+  f.pass(50_000);
+  f.store.putOpened("feed", "saved", 1_050_000 - 45_000, 900_000);
+  assert.equal(f.store.peek("feed"), "proved");
+  f.store.putOpened("feed", "saved-future", 1_050_000 - 45_000, 2_000_000);
+  assert.equal(f.store.peek("feed"), "proved");
+  f.store.refuse("feed", 1_050_000);
+  f.pass(50_000);
+  f.store.putOpened("feed", "saved", 1_100_000 - 45_000, 900_000);
+  assert.equal(f.store.peek("feed"), undefined);
+  assert.ok(f.store.refused("feed"));
+  await f.hold("live", "other");
+  f.store.drop("other");
+  f.pass(50_000);
+  f.store.putOpened("other", "saved", 1_150_000 - 45_000, 900_000);
+  assert.equal(f.store.peek("other"), undefined);
+});
+
+test("a refusal that began after an opened answer's provedAt forgets it even before its synthetic time", () => {
+  const f = setup();
+  // Opened at 1_000_000 (synthetic verifiedAt 955_000) from a state saved at 800_000.
+  f.store.putOpened("feed", "saved", 1_000_000 - 45_000, 800_000);
+  assert.equal(f.store.peek("feed"), "saved");
+  // A check that began at 950_000 (after 800_000, before 955_000) refuses it.
+  f.store.refuse("feed", 950_000);
+  assert.equal(f.store.peek("feed"), undefined);
+  assert.ok(f.store.refused("feed"));
+  // A check that began before provedAt does not refuse an opened answer.
+  f.store.putOpened("other", "saved", 1_000_000 - 45_000, 960_000);
+  f.store.refuse("other", 950_000);
+  assert.equal(f.store.peek("other"), "saved");
+  assert.ok(!f.store.refused("other"));
+});
+
 test("a refusal by an older check than the last change here still counts, until a new proof", async () => {
   const f = setup();
   await f.hold("proved");

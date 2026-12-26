@@ -9,11 +9,19 @@ import {
   createSignal,
   useContext,
   For,
+  Match,
   onCleanup,
   onSettled,
   Show,
+  Switch,
   untrack,
 } from "solid-js";
+import type { CommunityCoinCapability } from "../../api-contract.ts";
+import { createActivityCoinFlow } from "../../ui/coin-activity-flow.ts";
+import {
+  ActivityCoinsScreen,
+  ActivityStreakScreen,
+} from "../../ui/coin-activity-reward.tsx";
 import {
   Button,
   Modal,
@@ -102,6 +110,9 @@ export function DanceReviewPage(props: {
   readonly onAccessLost: () => void;
   readonly onSignIn?: () => void;
   readonly assertFreshPosting?: () => void;
+  readonly coin?: CommunityCoinCapability | null;
+  readonly coinAccount?: string | null;
+  readonly coinFetcher?: typeof fetch;
 }) {
   const postingAllowed = createDancePostingViewport();
   const publicationAvailable = useContext(DancePublicationAvailable);
@@ -269,6 +280,26 @@ export function DanceReviewPage(props: {
       : danceAwaitingReview(result) ? (communityName() ? `${communityName()}’s owner checks your dance.` : "") : danceResultPresentation(result).detail;
   /** What the page shows, unless the question of the send comes first. */
   const shown = () => (sendUnknown() ? undefined : ready());
+  const submittedCoinId = () => {
+    if (provided.reviewId) return null;
+    const view = shown();
+    if (!view || view.result.kind !== "review") return null;
+    if (
+      view.result.review.localDenied ||
+      view.result.state === "withdrawal_pending" ||
+      view.result.state === "expired"
+    ) {
+      return null;
+    }
+    return view.result.review.receipt.submissionId;
+  };
+  const coinFlow = createActivityCoinFlow({
+    activity: "dance",
+    coin: () => props.coin,
+    account: () => props.coinAccount ?? provided.source.scope.accountId,
+    id: submittedCoinId,
+    fetcher: props.coinFetcher,
+  });
 
   async function load(recover = false) {
     // A write in flight applies its own result; a read must not replace it.
@@ -616,14 +647,16 @@ export function DanceReviewPage(props: {
     }
   }
   return (
-    <main
-      class={
-        fullMedia()
-          ? "relative flex h-dvh min-h-0 flex-col overflow-hidden bg-background"
-          : "relative flex min-h-dvh flex-col bg-background md:items-center md:justify-center md:px-6 md:py-10"
-      }
-      data-dance-review={phase()}
-    >
+    <Switch
+      fallback={
+        <main
+          class={
+            fullMedia()
+              ? "relative flex h-dvh min-h-0 flex-col overflow-hidden bg-background"
+              : "relative flex min-h-dvh flex-col bg-background md:items-center md:justify-center md:px-6 md:py-10"
+          }
+          data-dance-review={phase()}
+        >
       <h1 class="sr-only">Your recording</h1>
       <Show when={fullMedia()}>
         <div class="absolute inset-0 bg-[#171B1F]" />
@@ -787,6 +820,17 @@ export function DanceReviewPage(props: {
                       </p>
                     )}
                   </Show>
+                  <Show when={coinFlow.resultNote()}>
+                    {(note) => (
+                      <p
+                        class="mt-1 max-w-md text-center text-sm text-muted-foreground"
+                        role="status"
+                        {...wordsAttrs(note())}
+                      >
+                        {note()}
+                      </p>
+                    )}
+                  </Show>
                 </div>
               </section>
               <Show
@@ -945,9 +989,18 @@ export function DanceReviewPage(props: {
                   }
                   variant={fullMedia() || privatePractice() ? "secondary" : "default"}
                   disabled={privatePractice() && busy()}
-                  onClick={() => privatePractice() ? void finishPrivate() : provided.onBack()}
+                  onClick={() => {
+                    if (privatePractice()) {
+                      void finishPrivate();
+                      return;
+                    }
+                    if (coinFlow.advanceFromResult()) return;
+                    provided.onBack();
+                  }}
                 >
-                  {privatePractice() ? "Keep private" : "Done"}
+                  {privatePractice()
+                    ? "Keep private"
+                    : (coinFlow.resultExitLabel() ?? "Done")}
                 </Button>
               </Show>
             </div>
@@ -962,5 +1015,38 @@ export function DanceReviewPage(props: {
         </ModalContent>
       </Modal>
     </main>
+      }
+    >
+      <Match when={coinFlow.step() === "streak" ? coinFlow.result() : null}>
+        {(reward) => (
+          <ActivityStreakScreen
+            bonusToday={reward().bonus > 0 ? reward().bonus : undefined}
+            locale={coinFlow.locale()}
+            nextBonus={
+              reward().bonus > 0 ? undefined : (reward().nextBonus ?? undefined)
+            }
+            onContinue={coinFlow.advanceFromStreak}
+            streakDays={reward().streak}
+            symbol={coinFlow.symbol()}
+            week={reward().week}
+          />
+        )}
+      </Match>
+      <Match when={coinFlow.step() === "coins" ? coinFlow.result() : null}>
+        {(reward) => (
+          <ActivityCoinsScreen
+            closedToday={reward().closed}
+            coinImageSrc={coinFlow.pictureUrl()}
+            coinsEarned={reward().total}
+            emptyToday={reward().empty}
+            locale={coinFlow.locale()}
+            onDone={provided.onBack}
+            streakEnabled={coinFlow.streakEnabled()}
+            symbol={coinFlow.symbol()}
+            tomorrowCoins={coinFlow.tomorrowCoins()}
+          />
+        )}
+      </Match>
+    </Switch>
   );
 }

@@ -29,3 +29,14 @@ const words = {
 };
 export const closedLessonWords = (locale: LocaleCode = liveStatusLocale()) =>
   words[locale === "ar" ? "ar" : "en"];
+
+export const songIsGone = (error: unknown) =>
+  (error as { code?: string } | null | undefined)?.code ===
+  "public_song_not_found";
+
+const goneWords = {
+  en: { title: "This song is no longer here.", action: "Go Home" },
+  ar: { title: "لم تعد هذه الأغنية هنا.", action: "العودة إلى الرئيسية" },
+};
+export const songGoneWords = (locale: LocaleCode = liveStatusLocale()) =>
+  goneWords[locale === "ar" ? "ar" : "en"];

@@ -46,7 +46,7 @@ export const SPEECH_LIMIT_HOLD_MS = 2 * 60_000;
 
 export interface CommunitySpeechServiceInputs {
   vault: Pick<CommunitySpeechCredential, "useApiKey"> &
-    Partial<Pick<CommunitySpeechCredential, "lastVerifiedAt">>;
+    Partial<Pick<CommunitySpeechCredential, "lastVerifiedAt" | "activeGeneration">>;
   upstreamOrigin?: string;
   send?: SpeechProbeTransport;
   now?: () => number;
@@ -106,17 +106,35 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
       });
     }
     if (request.method === "POST" && url.pathname === "/ready") {
-      // Whether a request could be sent now. Nothing reaches the provider.
-      const ready = await input.vault
-        .useApiKey(async (apiKey) => apiKey.length > 0)
-        .catch(() => false);
-      return Response.json(
-        ready ? { ready: true } : { error: "speech_credential_unavailable" },
-        {
-          status: ready ? 200 : 503,
-          headers: { "cache-control": "no-store" },
-        },
-      );
+      // Whether a key is configured now. Uses activeGeneration so readiness
+      // checks never open the key agent, and never reaches the provider.
+      try {
+        const active = input.vault.activeGeneration
+          ? (await input.vault.activeGeneration()) !== null
+          : await input.vault.useApiKey(async (apiKey) => apiKey.length > 0);
+        return Response.json(
+          active ? { ready: true } : { error: "speech_credential_missing" },
+          {
+            status: active ? 200 : 503,
+            headers: { "cache-control": "no-store" },
+          },
+        );
+      } catch (error) {
+        const missing =
+          error instanceof Error &&
+          error.message === "speech_credential_missing";
+        return Response.json(
+          {
+            error: missing
+              ? "speech_credential_missing"
+              : "speech_credential_unavailable",
+          },
+          {
+            status: 503,
+            headers: { "cache-control": "no-store" },
+          },
+        );
+      }
     }
     if (request.method !== "POST" || !ALLOWED_SPEECH_PATHS.has(url.pathname)) {
       return Response.json(

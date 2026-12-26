@@ -39,7 +39,7 @@ interface Delivery {
 export function pairedTelegram(origin: string, stateRoot: string) {
   assert.match(origin, /^https:\/\/(?:community\.activation\.example|c-[0-9a-f]{40}\.hosted\.example)$/);
   const credential = String(botId) + ":" + randomBytes(30).toString("base64url");
-  let webhookProof = "";
+  let webhookProof = "", webhookUrl = "";
   const registrations: string[] = [];
   const deliveries: Delivery[] = [];
   let exercise: Exercise | undefined;
@@ -70,6 +70,10 @@ export function pairedTelegram(origin: string, stateRoot: string) {
       registrations.push(method);
       return ok({ id: botId, is_bot: true, username });
     }
+    if (method === "getWebhookInfo") {
+      registrations.push(method);
+      return ok({ url: webhookUrl });
+    }
     if (method === "setWebhook") {
       assert.equal(body.url, origin + webhookPath);
       assert.ok(body.secret_token && /^[a-zA-Z0-9_-]{20,256}$/.test(body.secret_token));
@@ -77,6 +81,7 @@ export function pairedTelegram(origin: string, stateRoot: string) {
       assert.equal(body.drop_pending_updates, false);
       registrations.push(method);
       webhookProof = body.secret_token;
+      webhookUrl = body.url;
       return ok(true);
     }
     if (method === "setMyCommands") {
@@ -160,7 +165,7 @@ export function pairedTelegram(origin: string, stateRoot: string) {
     transport,
     fixture: { credential, username },
     async verify(call: Ingress, directory: string, title: string, input: Exercise) {
-      assert.deepEqual(registrations, ["getMe", "setWebhook", "setMyCommands"]);
+      assert.deepEqual(registrations, ["getMe", "getWebhookInfo", "setWebhook", "setMyCommands"]);
       assert.ok(webhookProof.length > 0);
       for (const file of ["bot-token.secret", "webhook-secret.secret", "bot-token-g1.secret", "webhook-secret-g1.secret"]) {
         const saved = await lstat(join(directory, "telegram-bot", file));
@@ -236,7 +241,7 @@ export function pairedTelegram(origin: string, stateRoot: string) {
       picker(0, chatId, title);
       picker(7, nextChat, title);
       checkSpeech();
-      assert.deepEqual(registrations, ["getMe", "setWebhook", "setMyCommands"]);
+      assert.deepEqual(registrations, ["getMe", "getWebhookInfo", "setWebhook", "setMyCommands"]);
       console.log(JSON.stringify({ event: "paired-telegram-recovered", updates: 10, replays: 4, sends: 7, pins: 2, downloads }));
     },
   };

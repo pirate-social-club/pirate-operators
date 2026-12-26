@@ -12,9 +12,11 @@ import {
 } from "../shell/notifications-content.tsx";
 import { compactRelativeTime } from "../shell/reference/relative-time.ts";
 import { danceUrl } from "../shell/routing.ts";
-import { get } from "./api.ts";
+import { POST_ROOM_LOW } from "../../../../packages/community-media/room.ts";
+import { CommunityRequestError, get } from "./api.ts";
 import { isAccountRestricted, restrictedVideoFailedText } from "./account-restricted.ts";
 import { notificationMark as mark, rememberNotifications, unseenNotifications } from "./notifications-seen.ts";
+import { recheckSessionOn401 } from "./session-recheck.ts";
 
 /** For the operator only. */
 const jobNames: Partial<Record<MaintenanceJob, string>> = {
@@ -50,9 +52,12 @@ const videoAdvice = (reason?: string) => {
   }
 };
 
+const postRoomLowGiB = POST_ROOM_LOW / 1024 ** 3;
 /** Operator notices for posting, speech, .eth renewal, backup copies and live disk stops. */
 const ownerNotices = {
   en: {
+    post_room_low:
+      `Less than ${postRoomLowGiB} GiB is left for new posts. Free some disk space or use a larger disk before posting stops.`,
     posting_funds_low:
       "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds.",
     speech_refused:
@@ -61,10 +66,16 @@ const ownerNotices = {
       "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.",
     backup_copy:
       "No backup for two days. Ask your server operator.",
+    backup_copy_coin_missing:
+      "The latest backup doesn’t include your coin yet. Ask your server operator.",
+    backup_copy_unreadable:
+      "Couldn’t check the last backup. Ask your server operator.",
     live_disk_full:
       "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server.",
   },
   ar: {
+    post_room_low:
+      `بقي أقل من ${postRoomLowGiB} GiB للمنشورات الجديدة. أفرغ مساحة على القرص أو استخدم قرصًا أكبر قبل أن يتوقّف النشر.`,
     posting_funds_low:
       "المنشورات الجديدة في الانتظار لأن حساب النشر يحتاج إلى ETH؛ اطلب من مشغّل الخادم إضافة رصيد.",
     speech_refused:
@@ -73,6 +84,10 @@ const ownerNotices = {
       "لم تُجدَّد صفحتك على .eth منذ يومين وستتوقّف عن الفتح إذا استمر ذلك؛ اطلب من مشغّل الخادم إصلاحها.",
     backup_copy:
       "لا توجد نسخة احتياطية منذ يومين. اسأل مشغّل الخادم.",
+    backup_copy_coin_missing:
+      "لا تتضمن أحدث نسخة احتياطية عملتك بعد. اسأل مشغّل الخادم.",
+    backup_copy_unreadable:
+      "تعذّر التحقّق من آخر نسخة احتياطية. اسأل مشغّل الخادم.",
     live_disk_full:
       "لا يمكن لأحد الدفع لبث مباشر لأن قرص كاتب تخزين البث ممتلئ؛ أفرغ مساحة على الخادم.",
   },
@@ -102,10 +117,16 @@ export function LiveNotifications(props: {
         // Never /wallet?claim=, which claims as it loads.
         href: "/wallet",
       };
+    if (item.kind === "site_job_failing" && item.job === "media_space" && item.reason === "post_room_low")
+      return { ...shared, tone: "problem", text: notices.post_room_low };
     if (item.kind === "site_job_failing" && item.job === "media_space")
       return { ...shared, tone: "problem", text: "The server’s disk is nearly full or can’t be read, so new videos and songs have to wait. The space that is left is kept for the next upgrade. Free some disk space or use a larger disk." };
     if (item.kind === "site_job_failing" && item.job === "ens_page")
       return { ...shared, tone: "problem", text: notices.ens_page };
+    if (item.kind === "site_job_failing" && item.job === "backup_copy" && item.reason === "backup_copy_unreadable")
+      return { ...shared, tone: "problem", text: notices.backup_copy_unreadable };
+    if (item.kind === "site_job_failing" && item.job === "backup_copy" && item.reason === "backup_copy_coin_missing")
+      return { ...shared, tone: "problem", text: notices.backup_copy_coin_missing };
     if (item.kind === "site_job_failing" && item.job === "backup_copy")
       return { ...shared, tone: "problem", text: notices.backup_copy };
     if (item.kind === "site_job_failing" && item.job === "live_storage" && item.reason === "live_disk_full")
@@ -175,7 +196,11 @@ export function LiveNotifications(props: {
           return built ? [built] : [];
         }),
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof CommunityRequestError && error.status === 401) {
+        await recheckSessionOn401();
+        if (left.signal.aborted) return;
+      }
       if (!left.signal.aborted) setView({ status: "failed", onRetry: () => void load() });
     }
   };

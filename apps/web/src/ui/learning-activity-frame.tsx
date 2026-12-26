@@ -27,7 +27,12 @@ export function LearningActivityFrame(props: LearningActivityFrameProps) {
       aria-label={props.ariaLabel}
       aria-atomic={props.ariaAtomic ? "true" : undefined}
       aria-live={props.ariaLive}
-      class={cn("flex h-dvh min-h-0 w-full flex-col overflow-hidden bg-background text-foreground", props.class)}
+      tabindex={props.as === "main" ? -1 : undefined}
+      class={cn(
+        "flex h-dvh min-h-0 w-full flex-col overflow-hidden bg-background text-foreground",
+        props.as === "main" && "focus:outline-none",
+        props.class,
+      )}
     >
       <Show when={props.header}>
         <div class="mx-auto w-full max-w-[640px] shrink-0" data-activity-frame-slot="header">

@@ -77,15 +77,25 @@ export async function readPinnedManagedCommunity(
     client.getBlock({ blockTag: "safe" }),
   ]) : null;
   let provisional = false;
+  let initialRegistration:
+    | { transactionHash: Hex; blockNumber: bigint; blockHash: Hex }
+    | undefined;
   if (initial) {
     const [included, safe] = initial;
     insist(included.status === "consumed" && safe.number !== null, "managed_registration_not_safe", 503);
     provisional = safe.number < included.receipt.blockNumber;
+    if (provisional) {
+      initialRegistration = {
+        transactionHash: included.receipt.transactionHash,
+        blockNumber: included.receipt.blockNumber,
+        blockHash: included.receipt.blockHash,
+      };
+    }
   }
   const [observedResult, readResult] = await Promise.allSettled([
     initial?.[0] ?? observeWeb2Registration(client, original),
     readWeb2Community(client, p, policy, communityIpfsTransport(d), configurationBytes,
-      provisional ? undefined : directoryCheckpoints, provisional ? "latest" : "safe"),
+      provisional ? undefined : directoryCheckpoints, provisional ? "latest" : "safe", initialRegistration),
   ]);
   if (observedResult.status === "rejected") throw observedResult.reason;
   insist(observedResult.value.status === "consumed", "managed_registration_not_safe", 503);

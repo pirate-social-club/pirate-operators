@@ -165,6 +165,13 @@ export function createWizardServer(
         await integrations.web2.refreshPostingWallet?.();
         await integrations.web2.refreshPostRoom?.();
         await integrations.web2.refreshBackupCopy?.();
+        // Never wait for the coin service on GET /api/web2/state: trigger a
+        // single bounded (<= 3 s) background read beside the Wizard and return immediately.
+        if (typeof integrations.web2.triggerCoinUpkeepRefresh === "function") {
+          integrations.web2.triggerCoinUpkeepRefresh();
+        } else {
+          void integrations.web2.refreshCoinUpkeep?.().catch(() => {});
+        }
         if (typeof integrations.web2.snapshotWithTime === "function") {
           const { view, serverTimeSeconds } = integrations.web2.snapshotWithTime();
           res.setHeader("X-Pirate-Server-Time-Seconds", String(serverTimeSeconds));
@@ -172,6 +179,24 @@ export function createWizardServer(
         } else {
           json(200, { available: true, csrf, view: integrations.web2.snapshot() });
         }
+        return;
+      }
+      const coinPictureMatch =
+        req.method === "GET"
+          ? /^\/api\/web2\/coin-picture\/([0-9a-f]{64})$/.exec(path)
+          : null;
+      if (coinPictureMatch) {
+        if (!integrations.web2) throw new CommunityError("web2_setup_unavailable", 503);
+        await integrations.authorizeWeb2!(req, "read");
+        const bytes = await integrations.web2.readCoinPicture?.(coinPictureMatch[1]!);
+        if (!bytes) throw new SetupError("Not found.", 404);
+        res
+          .writeHead(200, {
+            "Content-Type": "image/jpeg",
+            "Cache-Control": "private, max-age=31536000, immutable",
+            "X-Content-Type-Options": "nosniff",
+          })
+          .end(Buffer.from(bytes));
         return;
       }
       if (req.method === "GET" && path === "/api/state") {
@@ -350,7 +375,9 @@ export function createWizardServer(
             error:
               (error.code === STATE_WRITER_CODE
                 ? stateWriterMessage(error.details)
-                : web2Corrections[error.code]) ??
+                : error.code === "pin_provider_unavailable"
+                  ? storageUploadMessage(error.details)
+                  : web2Corrections[error.code]) ??
               (error instanceof KeyServiceRefused ? refusalText(error.code) : UNKNOWN_FAULT),
           });
         }
@@ -404,9 +431,20 @@ function codedAssertionError(error: unknown): string | null {
 
 /** Trying again does not help with many of the faults without their own text. */
 const UNKNOWN_FAULT = "This step didn’t finish. Try again. If this message returns, ask the administrator.";
+const storageUploadMessage = (details?: Readonly<Record<string, unknown>>) =>
+  details?.status === 402
+    ? "This storage bucket is full. Use another storage key, or free space and try again."
+    : web2Corrections.pin_provider_unavailable;
 const web2Corrections: Record<string,string> = {
   web2_signed_home_required: "This server doesn’t match its signed installation. Ask the administrator.",
   web2_storage_check_required: "Check the saved Filebase key, or replace it.",
+  community_storage_access_unconfirmed: "Couldn’t check Filebase storage. Try again, or change the storage key.",
+  pin_provider_unavailable: "Filebase refused the upload. Try again, or change the storage key.",
+  ipfs_unavailable: "Couldn’t reach Filebase storage. Try again, or change the storage key.",
+  pin_not_retained: "Storage didn’t keep the file. Try again, or change the storage key.",
+  media_storage_generation_changed: "Storage was changed in another tab. Try again with the current storage.",
+  public_ipfs_unavailable: "Couldn’t read the file back from storage. Try again, or change the storage key.",
+  web2_configuration_pin_uncertain: "Couldn’t confirm the file in storage. Try again, or change the storage key.",
   web2_speech_check_required: "Check the saved ElevenLabs key, or replace it.",
   web2_speech_credential_required: "Save your ElevenLabs key first.",
   [STATE_WRITER_CODE]:stateWriterMessage(),
@@ -416,6 +454,11 @@ const web2Corrections: Record<string,string> = {
   community_return_keys_in_use:"The old server is still running and still sends transactions with the community’s keys. Don’t try again before the administrator has destroyed it. Then wait five minutes.",
   community_return_address_unread:"Couldn’t look up the community’s address. Try again in a minute.",
   community_return_other_release:"This server runs another version than the lost server. Nothing changed. Stop and ask the administrator.",
+  owner_authorization_outside_window:"Publishing has expired. Ask the administrator to renew it.",
+  install_enrollment_authorization_expired:"This approval expired.",
+  media_storage_credential_missing:"Couldn’t check Filebase storage. Try again, or change the storage key.",
+  media_storage_bucket_gone:"That storage bucket is no longer used. Change the storage key.",
+  pin_credentials_missing:"Couldn’t check Filebase storage. Try again, or change the storage key.",
   backend_home_changed:"This server doesn’t match its signed installation. Ask the administrator.",
   web2_approval_expired:"This approval expired.",
   owner_grant_outside_window:"Publishing has expired. Ask the administrator to renew it.",
@@ -430,6 +473,20 @@ const web2Corrections: Record<string,string> = {
   web2_activation_onchain_effect_incomplete:"The network recorded only part of the approval. Stop and ask the administrator.",
   web2_activation_contracts_not_deployed:"Study, Karaoke and Dance aren’t on the network. Stop and ask the administrator.",
   web2_activation_learning_community_mismatch:"Study and Karaoke on this server belong to another community. Stop and ask the administrator.",
+  coin_not_live:"No live coin is set up on this server.",
+  coin_already_live:"A coin is already live for this community.",
+  coin_unavailable:"The coin service isn’t available right now. Try again.",
+  coin_delivery_paused:"Coin reward payments are paused.",
+  coin_delivery_held:"Coin reward payments are on hold while an update or return finishes.",
+  coin_key_missing:"The coin’s signing key is missing on this server. Ask the administrator.",
+  coin_key_invalid:"The coin’s signing key on this server is damaged. Ask the administrator.",
+  coin_key_mismatch:"The coin’s signing key doesn’t match its database. Ask the administrator.",
+  coin_key_missing_on_return:"A coin was found on the chain for this community, but its key is missing from this copy. Restore a newer copy.",
+  coin_db_missing:"The coin database is missing on this server. Ask the administrator.",
+  coin_db_corrupt:"The coin database is damaged on this server. Ask the administrator.",
+  coin_mainnet_refused:"The coin service accepts MegaETH testnet only in this release.",
+  fee_account_empty:"The server’s coin fee account has no test ETH left.",
+  no_connection:"Couldn’t reach the chain right now. Try again.",
   web2_activation_dance_community_mismatch:"Dance on this server belongs to another community. Stop and ask the administrator.",
   web2_activation_dance_learning_mismatch:"Dance on this server doesn’t match its Study and Karaoke. Stop and ask the administrator.",
   web2_activation_community_check_unavailable:"Couldn’t check Study, Karaoke and Dance on the network. Try again.",
@@ -492,6 +549,21 @@ const web2Corrections: Record<string,string> = {
   web2_waiting_network_confirmation: "Waiting for network confirmation.",
   web2_controller_not_selected: "This server is set up for a different wallet. Connect that wallet to continue.",
   web2_wallet_change_unavailable: "The wallet can’t be changed anymore. Continue with the wallet you connected.",
+  coin_community_required: "Your community must be live first.",
+  coin_owner_required: "Connect the community owner wallet first.",
+  coin_draft_mismatch: "Your saved coin changed. Review the details and try again.",
+  name_invalid: "Enter a name.",
+  symbol_invalid: "2 to 10 letters or numbers.",
+  picture_invalid: "The coin picture couldn’t be saved. Choose another picture.",
+  amount_invalid: "Check the amount.",
+  per_day_invalid: "Check the coins a day.",
+  not_enough: "Not enough money in the wallet.",
+  price_changed: "The price changed.",
+  launch_time_missing: "Waiting for the network to confirm your coin.",
+  starter_missing: "Coin setup isn’t available on this network.",
+  wrong_wallet: "Use the wallet that launched the coin.",
+  try_again: "Try again in a moment.",
+  failed: "That didn’t work. Try again.",
 };
 async function asset(res: ServerResponse, path: string, type: string) {
   const contents = await readFile(path);

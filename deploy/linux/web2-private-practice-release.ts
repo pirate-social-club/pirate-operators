@@ -278,6 +278,7 @@ export interface Web2PrivatePracticeReleaseBindings {
   secretBindings: Array<{ name: string; path: string }>;
   communitySpeech: boolean;
   communityDanceRenderer: boolean;
+  communityCoin: boolean;
 }
 
 const SERVICE_NAME = /^[a-z][a-z0-9-]*$/;
@@ -916,6 +917,7 @@ export function buildWeb2PrivatePracticeReleaseBindings(
     secretBindings,
     communitySpeech: studySelected || karaokeSelected,
     communityDanceRenderer: danceSelected && !dance?.rendererUpstreamUrl,
+    communityCoin: studySelected || karaokeSelected || danceSelected,
   };
 }
 
@@ -988,7 +990,7 @@ function assertDrawingKeyFile(graph: NativeGraph, produced: Web2PrivatePracticeR
 export function applyWeb2PrivatePracticeToGraph(
   graph: NativeGraph,
   produced: Web2PrivatePracticeReleaseBindings,
-  options?: { communityPins?: boolean },
+  options?: { communityPins?: boolean; communityCoin?: boolean },
 ): { graph: NativeGraph; renderedConfig: string } {
   assertNoDirectQuicknetAuthority(graph);
   const existingApp = new Set(graph.applicationBindings.map((b) => b.name));
@@ -1163,6 +1165,9 @@ export function applyWeb2PrivatePracticeToGraph(
     produced.communitySpeech,
     false,
     produced.communityDanceRenderer,
+    undefined,
+    undefined,
+    options?.communityCoin ?? false,
   );
   return { graph: merged, renderedConfig };
 }

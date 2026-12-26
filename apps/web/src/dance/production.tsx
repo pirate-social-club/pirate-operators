@@ -1,4 +1,5 @@
 import { createMemo, createSignal, onCleanup, onSettled, Show } from "solid-js";
+import type { CommunityCoinCapability } from "../api-contract.ts";
 import type {
   DanceConsentPolicy,
   DanceVerdict,
@@ -216,6 +217,9 @@ export function DanceProductionPage(props: {
   onManage(reviewId: string): void;
   onTryAgain?(review: AnyDanceReview): void;
   onAccessLost(): void;
+  coin?: CommunityCoinCapability | null;
+  coinAccount?: string | null;
+  coinFetcher?: typeof fetch;
 }) {
   const route = props.route;
   const [loaded, setLoaded] = createSignal<{ source: DanceSourcePorts; review: AnyDanceReview }>();
@@ -350,6 +354,9 @@ export function DanceProductionPage(props: {
         if (postId) props.onCreateDance!(postId);
       } : undefined}
       onOpenQueue={props.onOpenQueue}
+      coin={props.coin}
+      coinAccount={props.coinAccount}
+      coinFetcher={props.coinFetcher}
       onBack={props.onBack} onSignIn={props.onSignIn} onReview={props.onReview} /></Show>;
   }
   const childAccessLost = () => loseAccess("Sign in to view your recording.", props.producer.deniedStatus() ?? undefined);
@@ -381,6 +388,9 @@ export function DanceProductionMount(props: {
   onManage(reviewId: string): void;
   onTryAgain?(review: AnyDanceReview): void;
   onAccessLost(): void;
+  coin?: CommunityCoinCapability | null;
+  coinAccount?: string | null;
+  coinFetcher?: typeof fetch;
 }) {
   const snapshot = createMemo(() => {
     const route = props.route, session = props.session.current();
@@ -398,6 +408,7 @@ export function DanceProductionMount(props: {
       resolveSongPostId={props.resolveSongPostId} postingConfirmed={props.postingConfirmed} onCreateDance={props.onCreateDance}
       onOpenQueue={props.onOpenQueue}
       onBack={props.onBack} onSignIn={props.onSignIn} onReview={props.onReview}
-      onManage={props.onManage} onTryAgain={props.onTryAgain} onAccessLost={props.onAccessLost} />;
+      onManage={props.onManage} onTryAgain={props.onTryAgain} onAccessLost={props.onAccessLost}
+      coin={props.coin} coinAccount={props.coinAccount} coinFetcher={props.coinFetcher} />;
   }}</Show>;
 }

@@ -51,6 +51,7 @@ import {
 } from "./community-dance-renderer-socket.ts";
 import { waitForCommunityTelegramSocket } from "./community-telegram-socket.ts";
 import { renderFullNativeConfig } from "./full-native-config.ts";
+import { web2GraphHasCoinActivities } from "./community-coin-eligibility.ts";
 import {
   verifyWeb2TelegramSecretCustody,
   web2TelegramIsWizardManaged,
@@ -828,6 +829,7 @@ async function launch(
       ) &&
         existsSync(communitySpeechSocket(graph.readbackKeyFile)));
     const communityTelegram = web2TelegramIsWizardManaged(graph);
+    const communityCoin = web2GraphHasCoinActivities(graph);
     await writeExclusive(
       file,
       renderFullNativeConfig(
@@ -842,6 +844,7 @@ async function launch(
         communityDanceRenderer,
         nativeUpgradeFile,
         graph.stateRoots.configuration!,
+        communityCoin,
       ),
     );
     await syncDirectory(scratch);

@@ -1,0 +1,79 @@
+{
+  "repository": "pirate-community-coin",
+  "commit": "76df59df41a812d922590edb29911d152b2a301f",
+  "changes": "days.ts and chain.ts copied verbatim; ledger.ts and coin.ts extended with per-return epoch streams and closed learning day D (random 32-byte stream per return so the same copy restored twice gets distinct payment ids, closed days <= D keeping streaks alive with 0 coins and no money mending, independent per-epoch books so old-server payments never eat post-D earnings, non-shrinking max_signed for foreign-key detection, isolated member conflicts reserving nothing in owed(), verified signer adoption on every return path including confirm(), and mayWrite write-time deadline guards); program/network.ts replaced by pinned packages/community-coin/network.ts + abi.ts without setDefaultAutoSelectFamilyAttemptTimeout or out/*.json reads and with every network other than 6343 refused in code; test/program/ files and program-mutants.sh adapted for repository paths, TMPDIR, and review-5 tests/faults.",
+  "files": [
+    {
+      "source": "program/days.ts",
+      "sourceSha256": "5420b605b6871bc01e1c3d943f001d674e41ec538541860481543629a8bf83d0",
+      "destination": "packages/community-coin/days.ts",
+      "sha256": "5420b605b6871bc01e1c3d943f001d674e41ec538541860481543629a8bf83d0"
+    },
+    {
+      "source": "program/ledger.ts",
+      "sourceSha256": "c39acce7b2ef3a234db7fde68eb6008c2cff7a1b126736eb0d8945b72df4acc0",
+      "destination": "packages/community-coin/ledger.ts",
+      "sha256": "7a54ff9ee7ecca7a612b41188f940aec95e57b66609d63216a01da2d6bc97c8a"
+    },
+    {
+      "source": "program/chain.ts",
+      "sourceSha256": "0e89fff8c1266a5d930dad79d5b0386b2dc69374eba70f51956222c5ae4b1f25",
+      "destination": "packages/community-coin/chain.ts",
+      "sha256": "0e89fff8c1266a5d930dad79d5b0386b2dc69374eba70f51956222c5ae4b1f25"
+    },
+    {
+      "source": "program/coin.ts",
+      "sourceSha256": "6f8ab808974f1eee958f876d7ac368fa1c1c2bb3d597dce9dd8b8eb39e197536",
+      "destination": "packages/community-coin/coin.ts",
+      "sha256": "1dc3ef413e6826a72e613e8ad95d8ad8ab384a20df7bbfebe5b06958d731f794"
+    },
+    {
+      "source": "test/program/ledger.test.ts",
+      "sourceSha256": "e053f78e58b4f52499e212448bff714b0e7961c56bea60e51aeed6e203066da1",
+      "destination": "test/community-coin-ledger.test.ts",
+      "sha256": "735c4da300441b4a58cce5a90345194ede98fbcc73ab210e51bb2abfc65ef0ab"
+    },
+    {
+      "source": "test/program/coin.test.ts",
+      "sourceSha256": "ca7842c080020435c10bb17622520abdfc7c336d7d2a0f1013ae34d6e3f89878",
+      "destination": "test/community-coin-coin.test.ts",
+      "sha256": "480fb94750960445ec07ee847196b8dff3205442498af637152c3d6556170e77"
+    },
+    {
+      "source": "test/program/calls.test.ts",
+      "sourceSha256": "d9ced2cee25d9663bfaef44651e04e901870d5034785cc5a43b390e702b21234",
+      "destination": "test/community-coin-calls.test.ts",
+      "sha256": "b851ea9b6b81815419ea87931b70658f25fd78e40b67829844432ab7c0e54a56"
+    },
+    {
+      "source": "test/program/deliver.test.ts",
+      "sourceSha256": "de46cd14372d1f63bbb3dc6e6a890176d351cc670a452c81725d5753faeff716",
+      "destination": "test/community-coin-deliver.test.ts",
+      "sha256": "f26ab36fe62727e8eb2a919e3fd5793c89dc4d3a598dfa5b8355b619123c7520"
+    },
+    {
+      "source": "test/program/funds.test.ts",
+      "sourceSha256": "dc0758d19fcd3ff372b4a38f400890f1dcef1e20ab8d9d770fef2f1a758d3ff9",
+      "destination": "test/community-coin-funds.test.ts",
+      "sha256": "ad70262eff146132a8c9fc28d40ff65ade74539661c9a63b5443ab65a792e4dd"
+    },
+    {
+      "source": "test/program/page-model.ts",
+      "sourceSha256": "30979dbcadc1aa4137e8a0b2b3e668e388ca9db64f652d71818e5b91958310d2",
+      "destination": "test/community-coin-page-model.ts",
+      "sha256": "942d3e22398990af45fbd4d31f23884c1e9701abc8034b190ea5cd72024482d9"
+    },
+    {
+      "source": "test/program/page.test.ts",
+      "sourceSha256": "8e1be38494b6fa32a7342c7e0ac78a1c31f48d758e9c427b3dd195377f3898a8",
+      "destination": "test/community-coin-page.test.ts",
+      "sha256": "4c687cace6ae15d2cca095767a242b5f6cfe07432ab01bdc5630cf9724374f0c"
+    },
+    {
+      "source": "test/program-mutants.sh",
+      "sourceSha256": "17b7e93826b7e8ebe17fe6ce64ae0fe9c5ec20bdd0f9e64c5a1d95efe50722d4",
+      "destination": "test/coin-program-mutants.sh",
+      "sha256": "96748e97124703a4f3c0b3356018addb78441286868c53bf284cce29299d70c2"
+    }
+  ]
+}

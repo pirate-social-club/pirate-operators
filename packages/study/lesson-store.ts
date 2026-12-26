@@ -31,8 +31,21 @@ const LATEST_ON_WEBSITE = `account_id=? AND community_id=? AND song_json=? AND h
         ORDER BY started_at DESC,rowid DESC LIMIT 1`;
 export class StudyLessonStore {
   readonly db: D1Database;
-  constructor(db: D1Database) {
+  private readonly onCompleteStatement?: (
+    lessonId: string,
+    state: LessonState,
+  ) => D1PreparedStatement | null;
+  constructor(
+    db: D1Database,
+    options?: {
+      onCompleteStatement?: (
+        lessonId: string,
+        state: LessonState,
+      ) => D1PreparedStatement | null;
+    },
+  ) {
     this.db = db;
+    this.onCompleteStatement = options?.onCompleteStatement;
   }
   async row(owner: StudyPrincipal, id: string) {
     const row = await this.db
@@ -188,7 +201,7 @@ export class StudyLessonStore {
   }
   async update(owner: StudyPrincipal, row: LessonRow, state: LessonState) {
     this.sameEntry(row, state);
-    const result = await this.db
+    const updateStmt = this.db
       .prepare(
         "UPDATE study_lessons SET state_json=?,revision=revision+1 WHERE lesson_id=? AND account_id=? AND community_id=? AND revision=?",
       )
@@ -198,9 +211,17 @@ export class StudyLessonStore {
         owner.accountId,
         owner.communityId,
         row.revision,
-      )
-      .run();
-    return result.meta.changes === 1;
+      );
+    const extra =
+      state.status === "completed"
+        ? (this.onCompleteStatement?.(row.lesson_id, state) ?? null)
+        : null;
+    if (!extra) {
+      const result = await updateStmt.run();
+      return result.meta.changes === 1;
+    }
+    const results = await this.db.batch([updateStmt, extra]);
+    return results[0]!.meta.changes === 1;
   }
   /**
    * The bound consent's end in seconds, or null for a draft never bound. A V4

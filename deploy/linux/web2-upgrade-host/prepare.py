@@ -62,7 +62,7 @@ class Copy:
                 *others, last = self.h.docker_folders()
             except (Stop, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
                 raise Stop("disk_space_unknown", cause=getattr(error, "reason", type(error).__name__),
-                           next="Docker does not say where it keeps images. The site keeps running on the old version.") from None
+                           next="Docker does not say where it keeps images. Nothing was stopped or changed.") from None
             needs += [*((p, 0) for p in others), (last, 4 * size["image.tar"])]
         if "place" not in done:
             # The files of the archive, each rounded up to a block.
@@ -166,12 +166,16 @@ class Copy:
 
     def service_file(self):
         unit = f"pirate-web2-{self.h.id}.service"
-        require(self.h.active(unit), "web_service_not_running", next="Start the site first. An upgrade needs a site that works.")
-        return installed(self.h, unit, "web2-service-boot.ts")[2]
+        _, root, config = installed(self.h, unit, "web2-service-boot.ts")
+        require(self.h.active(unit) or self.h.after_upgrade(root), "web_service_not_running",
+                next="Start the site first. An upgrade needs a site that works.")
+        return config
 
     def look(self):
         """Prepare again if the site or the time has moved on since the last run."""
-        h, now = self.h, self.h.installed_facts(self.service_file())
+        h = self.h
+        h.check_takeover_current()
+        now = h.installed_facts(self.service_file())
         if not same(h.done.get("facts"), now):
             if "facts" in h.done:
                 h.drop("facts")

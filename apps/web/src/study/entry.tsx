@@ -1,4 +1,5 @@
 // Standalone acceptance entry. The coordinator owns the live router and sign-in.
+import "../abort-signal-any.ts";
 import { render } from "@solidjs/web";
 import type { StudySong } from "../../../../packages/study/lesson.ts";
 import { createStudyClient } from "./client.ts";

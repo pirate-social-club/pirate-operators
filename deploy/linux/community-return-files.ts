@@ -5,11 +5,15 @@ import { isIPv4 } from "node:net";
 import { dirname, join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
+import { nativeCanonical, nativeDigest } from "../../packages/community/native-business-binding.ts";
+import { web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
 import { hash, privateDirectory, syncDirectory } from "./backend-state.ts";
-import { DATABASES, RENEWED, type CopyRoot } from "./community-copy-files.ts";
+import { COIN_NETWORK_RECORD, COIN_NETWORKS, DATABASES, readCopiedCoinNetwork, RENEWED, type CopyRoot } from "./community-copy-files.ts";
+import { REPORT } from "./community-copy-format.ts";
+import { COPY_FUTURE_MS, recordCompleteCopy } from "./community-copy-status.ts";
 import { RETURNED_TOKENS, type ReturnedTokens } from "./community-media-storage.ts";
 import { RETURN_GUARD } from "./maintenance-guard.ts";
-import type { HostIdentities } from "./web2-host-keys.ts";
+import { accountAddress, type HostIdentities } from "./web2-host-keys.ts";
 
 /** What a copy gives to the new machine. Everything else in it describes the old
  * one: it is kept in `returned/`, and nothing there is ever read as current. */
@@ -23,6 +27,7 @@ const BACK: Record<CopyRoot, RegExp[]> = {
     /^wizard\/web2-(wizard-(original|initialized)|signing-(selection|initialized|accepted|sidecar)|activation-sidecar)\.json$/,
     /^wizard\/ens-mirror\/web2-ens-mirror-original\.json$/,
     /^wizard\/telegram-bot\/state\.json$/,
+    /^wizard\/community-coin\/(network\.json|(test|main)\/signer\.hex)$/,
   ],
   keys: [
     /^roles\/((channel|media|speech|publisher)\.bin|service-auth\.txt)$/,
@@ -81,21 +86,44 @@ export function returnedHost(raw: string): OldHost {
 const PINS = { "wizard/community-pin-journal/pin-journal.sqlite": "pin_credentials",
   "wizard/web2-configuration-pins/configuration-pins.sqlite": "setup_pins" };
 /** Files that the lost site had stored, for the first token of this server to
- * find: the newest three of each journal, without those that were removed. */
+ * find. When the site has confirmed media that was not removed or left in a
+ * given-up bucket, only those media files prove the old bucket; configuration
+ * files alone prove it only when no live media exists. */
 function storedRoots(state: string, names: string[]) {
-  const roots = new Set<string>();
-  for (const [path, table, uri] of [["wizard/web2-configuration-pins/configuration-pins.sqlite", "setup_pins", "uri"],
-    ["wizard/community-pin-journal/pin-journal.sqlite", "funded_pins", "json_extract(intent_json,'$.uri')"]] as const) if (names.includes(path)) {
+  const read = (path: string, table: string, uri: string, excludeGone: boolean) => {
+    if (!names.includes(path)) return [];
     const db = new DatabaseSync(join(state, path), { readOnly: true });
     try {
       const has = (name: string) => !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
-      if (!has(table)) continue;
-      const kept = has("video_pin_removals") ? " AND operation_id NOT IN (SELECT operation_id FROM video_pin_removals)" : "";
-      for (const row of db.prepare(`SELECT ${uri} AS uri FROM ${table} WHERE state='confirmed'${kept} ORDER BY created_at DESC LIMIT 3`).all())
+      if (!has(table)) return [];
+      const kept = has("video_pin_removals")
+        ? has("video_pin_removal_attempts")
+          ? " AND operation_id NOT IN (SELECT operation_id FROM video_pin_removals WHERE completed=1 UNION SELECT operation_id FROM video_pin_removal_attempts)"
+          : " AND operation_id NOT IN (SELECT operation_id FROM video_pin_removals WHERE completed=1)"
+        : "";
+      const liveBucket =
+        excludeGone && has("pin_credentials") && has("pin_buckets_gone")
+          ? " AND operation_id NOT IN (SELECT operation_id FROM pin_credentials WHERE generation <= COALESCE((SELECT max(through) FROM pin_buckets_gone), 0))"
+          : "";
+      const roots = new Set<string>();
+      for (const row of db.prepare(`SELECT ${uri} AS uri FROM ${table} WHERE state='confirmed'${kept}${liveBucket} ORDER BY created_at DESC LIMIT 3`).all())
         roots.add(String(row.uri).slice("ipfs://".length));
+      return [...roots];
     } finally { db.close(); }
-  }
-  return [...roots];
+  };
+  const media = read(
+    "wizard/community-pin-journal/pin-journal.sqlite",
+    "funded_pins",
+    "json_extract(intent_json,'$.uri')",
+    true,
+  );
+  if (media.length) return media;
+  return read(
+    "wizard/web2-configuration-pins/configuration-pins.sqlite",
+    "setup_pins",
+    "uri",
+    false,
+  );
 }
 /** The highest token number in the copy. The tokens are not in it, and a new
  * server counts from 1 again, so an old number would name nothing or another token. */
@@ -167,6 +195,176 @@ const readOr = async (path: string) => readFile(path, "utf8").catch((error: Node
   throw error;
 });
 
+const COIN_LOWER_KEY = /^0x[0-9a-f]{64}$/;
+const COIN_ADDRESS = /^0x[0-9a-f]{40}$/;
+
+/** Reads and verifies the signed installation's communityId from the opened
+ * copy's community D1 database. */
+async function signedInstallationCommunityId(openedState: string, stateFiles: string[]): Promise<string> {
+  const candidates: string[] = [];
+  for (const rel of stateFiles) {
+    if (!DATABASES.some((pattern) => pattern.test(rel))) continue;
+    let db: DatabaseSync;
+    try {
+      db = new DatabaseSync(join(openedState, rel), { readOnly: true });
+    } catch {
+      continue;
+    }
+    try {
+      const hasBoth = ["native_application_original", "application_identity"].every(
+        (table) => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) !== undefined,
+      );
+      if (hasBoth) candidates.push(rel);
+    } finally {
+      db.close();
+    }
+  }
+  assert(candidates.length === 1, "community_return_coin_community_mismatch");
+  const db = new DatabaseSync(join(openedState, candidates[0]!), { readOnly: true });
+  let original: { original_digest?: unknown; original_json?: unknown } | undefined;
+  try {
+    original = db.prepare("SELECT original_digest, original_json FROM native_application_original WHERE singleton = 1")
+      .get() as typeof original;
+  } finally {
+    db.close();
+  }
+  assert(
+    typeof original?.original_digest === "string" && typeof original.original_json === "string",
+    "community_return_coin_community_mismatch",
+  );
+  let parsed: Awaited<ReturnType<typeof web2NativeOriginal>>;
+  try {
+    parsed = await web2NativeOriginal(original.original_json);
+  } catch {
+    assert.fail("community_return_coin_community_mismatch");
+  }
+  assert(
+    original.original_digest === nativeDigest(parsed) && original.original_json === nativeCanonical(parsed),
+    "community_return_coin_community_mismatch",
+  );
+  return parsed.record.body.draft.enrollment.communityId.toLowerCase();
+}
+
+/** Verifies coin database, signer key, signed community identity, and network
+ * choice in an opened copy before anything is placed: never a database without
+ * its key or vice versa, never a mismatched signer key or community_id, and
+ * never a main-to-test downgrade while a mainnet coin is live. Older copies
+ * without coin files pass untouched. */
+async function verifyReturnedCoin(openedState: string, stateFiles: string[]): Promise<{ liveSigners: string[] }> {
+  const hasAnyCoinDb = COIN_NETWORKS.some((net) => stateFiles.includes(`wizard/community-coin/${net}/coin.sqlite`));
+  let expectedCommunityId: string | undefined;
+  let mainLive = false;
+  const liveSigners: string[] = [];
+  for (const net of COIN_NETWORKS) {
+    const dbRel = `wizard/community-coin/${net}/coin.sqlite`;
+    const keyRel = `wizard/community-coin/${net}/signer.hex`;
+    const hasDb = stateFiles.includes(dbRel);
+    const hasKey = stateFiles.includes(keyRel);
+    assert(hasDb === hasKey, "community_return_coin_incomplete");
+    if (!hasDb) continue;
+    if (expectedCommunityId === undefined && hasAnyCoinDb) {
+      expectedCommunityId = await signedInstallationCommunityId(openedState, stateFiles);
+    }
+    const keyBytes = await readFile(join(openedState, keyRel));
+    let derived: string;
+    try {
+      assert(keyBytes.length === 66 && COIN_LOWER_KEY.test(keyBytes.toString("latin1")), "community_return_coin_key_invalid");
+      derived = accountAddress(keyBytes);
+    } finally {
+      keyBytes.fill(0);
+    }
+    let db: DatabaseSync;
+    try {
+      db = new DatabaseSync(join(openedState, dbRel), { readOnly: true });
+    } catch {
+      assert.fail("community_return_coin_invalid");
+    }
+    try {
+      let row: { schema_version?: unknown; network?: unknown; chain_id?: unknown; community_id?: unknown; signer_address?: unknown } | undefined;
+      try {
+        row = db.prepare("SELECT schema_version, network, chain_id, community_id, signer_address FROM meta WHERE one = 1")
+          .get() as typeof row;
+      } catch {
+        assert.fail("community_return_coin_invalid");
+      }
+      const expectedChainId = net === "main" ? 4326 : 6343;
+      assert(
+        row &&
+          row.schema_version === 1 &&
+          row.network === net &&
+          row.chain_id === expectedChainId &&
+          typeof row.community_id === "string" && COIN_LOWER_KEY.test(row.community_id) &&
+          typeof row.signer_address === "string" && COIN_ADDRESS.test(row.signer_address),
+        "community_return_coin_invalid",
+      );
+      assert(row.community_id === expectedCommunityId, "community_return_coin_community_mismatch");
+      assert(row.signer_address === derived, "community_return_coin_key_mismatch");
+      const hasAttempts = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='attempts'").get() !== undefined;
+      const isLive = hasAttempts &&
+        db.prepare("SELECT 1 FROM attempts WHERE json_extract(data, '$.state') = 'live' LIMIT 1").get() !== undefined;
+      if (isLive) {
+        liveSigners.push(row.signer_address);
+        if (net === "main") mainLive = true;
+      }
+    } finally {
+      db.close();
+    }
+  }
+  let networkChoice: "test" | "main" | undefined;
+  if (stateFiles.includes(COIN_NETWORK_RECORD)) {
+    try {
+      networkChoice = readCopiedCoinNetwork(await readFile(join(openedState, COIN_NETWORK_RECORD), "utf8")).network;
+    } catch {
+      assert.fail("community_return_coin_network_invalid");
+    }
+  }
+  if (mainLive) {
+    assert(networkChoice !== undefined, "community_return_coin_network_invalid");
+    assert(networkChoice === "main", "community_return_coin_network_downgrade");
+  }
+  return { liveSigners };
+}
+
+/** Restores the last-complete-copy marker on the returned server when the copy
+ * itself was complete (`copy-result.json` has `notComplete: []`) AND carries
+ * its verified archive creation timestamp (`copy-created-at`). Never falls back
+ * to file mtime (an older sender's extraction time would make an old copy look
+ * fresh). A write failure is reported and never stops placement. */
+async function restoreReturnedCopyMarker(
+  opened: string,
+  state: string,
+  liveSigners: readonly string[],
+): Promise<string | undefined> {
+  const reportRaw = await readOr(join(opened, REPORT));
+  if (reportRaw === undefined) return undefined;
+  let report: { notComplete?: unknown };
+  try {
+    report = JSON.parse(reportRaw) as { notComplete?: unknown };
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(report.notComplete) || report.notComplete.length > 0) return undefined;
+  const createdRaw = (await readOr(join(opened, "copy-created-at")))?.trim();
+  if (!createdRaw) return undefined;
+  const parsed = Date.parse(createdRaw);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > Date.now() + COPY_FUTURE_MS) return undefined;
+  try {
+    if (new Date(parsed).toISOString() !== createdRaw) return undefined;
+  } catch {
+    return undefined;
+  }
+  try {
+    await recordCompleteCopy(state, createdRaw, undefined, liveSigners);
+    return undefined;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code ?? "copy_marker_write_failed";
+    process.stderr.write(
+      JSON.stringify({ event: "community_return_copy_marker_failed", error: code }) + "\n",
+    );
+    return code;
+  }
+}
+
 /** Puts an opened copy into the folders that a fresh setup just made. The guard
  * is first, so nothing starts on a half placed community, and the identities are
  * last, because setup takes their presence for a complete set. A cut run goes on
@@ -184,7 +382,7 @@ export async function placeCommunityReturn(input: {
   const mark = JSON.stringify({ schema: RETURN_GUARD, copySha256 }) + "\n";
   const finished = await readOr(placed);
   if (finished !== undefined) {
-    const result = JSON.parse(finished) as { copySha256: string; placed: number; kept: string[] };
+    const result = JSON.parse(finished) as { copySha256: string; placed: number; kept: string[]; copyMarkerFailed?: string };
     assert(result.copySha256 === copySha256, "community_return_other_copy");
     await syncNames(input.state, [placed]); // The run that wrote it can have ended right after.
     return result;
@@ -193,6 +391,7 @@ export async function placeCommunityReturn(input: {
     [root, await files(join(opened, root))]))) as Record<CopyRoot, string[]>;
   assert(!names.state.some((path) => RENEWED.test(path)), "community_return_after_renewal_unsupported");
   assert(names.setup.includes(IDENTITIES) && names.state.includes(JOURNAL), "community_return_copy_incomplete");
+  const { liveSigners } = await verifyReturnedCoin(join(opened, "state"), names.state);
   const identities = JSON.parse(await readFile(join(opened, "setup", IDENTITIES), "utf8")) as HostIdentities;
   const changed = new Map<string, string>();
   for (const [path, change] of Object.entries(CHANGED)) if (names.state.includes(path))
@@ -239,11 +438,18 @@ export async function placeCommunityReturn(input: {
   const token = await readOr(join(input.state, TOKEN)) ?? randomBytes(32).toString("hex");
   await write(join(input.state, TOKEN), { text: token });
   written.state.push(join(input.state, TOKEN));
+  const copyMarkerFailed = await restoreReturnedCopyMarker(opened, input.state, liveSigners);
   for (const root of ["state", "keys", "setup"] as const) await syncNames(input[root], written[root]);
   await write(join(input.setup, IDENTITIES), { text: JSON.stringify({ ...identities,
     swarmTokenSha256: createHash("sha256").update(token).digest("hex") }) + "\n" });
   await syncNames(input.setup, [join(input.setup, IDENTITIES)]);
-  const result = { copySha256, placed: count + 1, kept, identitiesSha256: hash(await readFile(join(input.setup, IDENTITIES))) };
+  const result = {
+    copySha256,
+    placed: count + 1,
+    kept,
+    identitiesSha256: hash(await readFile(join(input.setup, IDENTITIES))),
+    ...(copyMarkerFailed ? { copyMarkerFailed } : {}),
+  };
   await write(placed, { text: JSON.stringify(result) });
   await syncNames(input.state, [placed]);
   return result;

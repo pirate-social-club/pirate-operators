@@ -22,6 +22,9 @@ import {
 import { SETUP_STEPS, type SetupStep } from "./setup-order.ts";
 
 export type { SetupStep };
+export const isArabic = () =>
+  typeof location !== "undefined" &&
+  new URLSearchParams(location.search).get("lang")?.trim().toLowerCase() === "ar";
 
 export type RailStep = SetupStep | "usernames" | "telegram" | "coin";
 
@@ -171,6 +174,8 @@ export interface SetupHeadingProps {
   /** Where this page is in its set, such as "3 of 4". */
   count?: string;
   onBack?: () => void;
+  /** Move keyboard/screen-reader focus to the heading when this view mounts. */
+  focusTitle?: boolean;
 }
 
 export function SetupBack(props: { onBack?: () => void }) {
@@ -225,8 +230,20 @@ export function SetupHeading(props: SetupHeadingProps) {
           <span class="text-sm leading-5 text-muted-foreground">{props.count}</span>
         </div>
       </Show>
-      <div class="flex flex-col gap-2">
-        <Type as="h1" class="text-[32px] leading-10 tracking-[-0.025em]" variant="h1">
+      <div
+        class="flex flex-col gap-2"
+        ref={(el) => {
+          if (!props.focusTitle) return;
+          queueMicrotask(() => {
+            const heading = el.querySelector("h1");
+            if (heading?.isConnected) {
+              heading.tabIndex = -1;
+              heading.focus();
+            }
+          });
+        }}
+      >
+        <Type as="h1" class="text-[32px] leading-10 tracking-[-0.025em] outline-none" variant="h1">
           {props.title}
         </Type>
         <Show
@@ -301,6 +318,7 @@ export interface SetupKeyFormProps {
     label: string;
     onClick: () => void;
     disabled?: boolean;
+    ref?: (el: HTMLElement) => void;
   };
   busy?: boolean;
 }
@@ -329,6 +347,7 @@ export function SetupKeyForm(props: SetupKeyFormProps) {
               class="px-6"
               disabled={props.busy || secondary().disabled}
               onClick={secondary().onClick}
+              ref={(el: HTMLElement) => secondary().ref?.(el)}
               size="lg"
               type="button"
               variant="outline"
@@ -423,10 +442,14 @@ export function SetupAlert(props: ParentProps) {
 }
 
 /** The runner's error code, for reporting a problem. */
-export function SetupErrorCode(props: { code: string; class?: string }) {
+export function SetupErrorCode(props: {
+  code: string;
+  class?: string;
+  label?: string;
+}) {
   return (
     <p class={cn("text-xs text-muted-foreground", props.class)}>
-      Error code:{" "}
+      {props.label ?? "Error code:"}{" "}
       <code class="rounded bg-muted px-1.5 py-0.5 font-mono text-foreground" data-error-code={props.code}>
         {props.code}
       </code>
@@ -489,7 +512,7 @@ export function SetupField(props: SetupFieldProps) {
       </div>
       <TextFieldErrorMessage class="text-sm leading-5">{props.error}</TextFieldErrorMessage>
       <Show when={!props.error && props.note}>
-        <p class="text-sm leading-5 text-destructive-text" role="alert">
+        <p class="text-sm leading-5 text-destructive-text" dir="auto" role="alert">
           {props.note}
         </p>
       </Show>
@@ -541,12 +564,19 @@ export function CopyButton(props: {
   class?: string;
   /** The owner has to copy it by hand, so a shortened value must be shown whole. */
   onFailed?: () => void;
+  copyAriaLabel?: string;
+  copiedAriaLabel?: string;
+  failedMessage?: string;
 }) {
   const { status, copy } = createClipboardCopy(() => props.value, () => props.onFailed?.());
   return (
     <span class={props.class ?? "inline-grid min-w-0 justify-items-start"}>
       <Button
-        aria-label={status() === "copied" ? `${props.label} copied` : `Copy ${props.label}`}
+        aria-label={
+          status() === "copied"
+            ? (props.copiedAriaLabel ?? `${props.label} copied`)
+            : (props.copyAriaLabel ?? `Copy ${props.label}`)
+        }
         class="size-9 text-muted-foreground"
         disabled={status() === "pending"}
         onClick={copy}
@@ -559,7 +589,7 @@ export function CopyButton(props: {
       </Button>
       <Show when={status() === "failed"}>
         <span class="col-span-full block text-sm text-destructive-text" role="alert">
-          Couldn’t copy. Copy the {props.label} manually.
+          {props.failedMessage ?? `Couldn’t copy. Copy the ${props.label} manually.`}
         </span>
       </Show>
     </span>

@@ -79,8 +79,11 @@ import {
 } from "./web2-profile-authority.ts";
 
 import { openInstalledCommunityStorage, type CommunityPackageStorage } from "./community-release-bootstrap.ts";
+import { repairWeb2ConfigurationPins } from "./web2-configuration-pin-repair.ts";
 import { openInstalledCommunitySpeech, type CommunityPackageSpeech } from "./community-speech-bootstrap.ts";
 import { openInstalledCommunityTelegram, type CommunityPackageTelegram } from "./community-telegram-bootstrap.ts";
+import { openInstalledCommunityCoinOrDegrade, type CommunityPackageCoin, type OpenedCommunityCoin } from "./community-coin-bootstrap.ts";
+import type { CommunityCoinOwnerPort } from "./community-coin-service.ts";
 import {
   ONE_SHOT_DANCE_RENDERER_START_ATTEMPTS,
   openInstalledCommunityDanceRenderer,
@@ -122,6 +125,7 @@ export interface Web2BootstrapInputs {
   communityStorage?: CommunityPackageStorage;
   communitySpeech?: CommunityPackageSpeech;
   communityTelegram?: CommunityPackageTelegram;
+  communityCoin?: CommunityPackageCoin;
   communityDanceRenderer?: CommunityPackageDanceRenderer;
   communityEnsMirror?: CommunityPackageEnsMirror;
   /** Release only the foreground control lock after its listeners have stopped.
@@ -135,6 +139,7 @@ export interface Web2BootstrapInputs {
     mediaStorage?: CommunityMediaStorage;
     speechCredential?: CommunitySpeechCredential;
     telegram?: Web2TelegramSetup;
+    coin?: CommunityCoinOwnerPort;
     /** Null when the service found no usable mirror, so it is not opened again. */
     ensMirror?: Web2EnsMirrorSetup | null;
     authorization: Parameters<PairedOperatorInputs["createRuntime"]>[0];
@@ -806,6 +811,7 @@ export async function launchWeb2LocalInstallation(
   let storage: Awaited<ReturnType<typeof openInstalledCommunityStorage>> | undefined;
   let speech: Awaited<ReturnType<typeof openInstalledCommunitySpeech>> | undefined;
   let telegram: Awaited<ReturnType<typeof openInstalledCommunityTelegram>> | undefined;
+  let coin: OpenedCommunityCoin | undefined;
   let ensMirror:
     | Awaited<ReturnType<typeof openInstalledCommunityEnsMirror>>
     | undefined;
@@ -825,6 +831,13 @@ export async function launchWeb2LocalInstallation(
         inputs.communityTelegram,
       );
     }
+    if (inputs.communityCoin) {
+      coin = await openInstalledCommunityCoinOrDegrade(
+        runtime.wizardDirectory,
+        inputs.binding,
+        inputs.communityCoin,
+      );
+    }
     // No container starts before the renderer it uses is ready.
     danceRenderer ??= openRenderer();
     await danceRenderer;
@@ -835,6 +848,39 @@ export async function launchWeb2LocalInstallation(
         inputs.communityEnsMirror,
         storage?.vault,
       );
+    }
+    if (storage && inputs.communityStorage) {
+      const policyBody = inputs.binding.policy.body;
+      await repairWeb2ConfigurationPins({
+        wizardDirectory: runtime.wizardDirectory,
+        ...(typeof policyBody.bindingDirectory === "string"
+          ? { planDirectory: policyBody.bindingDirectory }
+          : {}),
+        ...(typeof policyBody.currentAdmissionFile === "string"
+          ? {
+              privatePracticeActivationFile: join(
+                dirname(policyBody.currentAdmissionFile),
+                "web2-private-practice-activation.json",
+              ),
+            }
+          : {}),
+        ...(policyBody.privatePractice
+          ? { privatePracticePolicy: policyBody.privatePractice }
+          : {}),
+        trust: inputs.binding.trust,
+        vault: storage.vault,
+        lease: inputs.binding.lease,
+        installationId: runtime.installationId,
+        ...(inputs.communityStorage.send ? { send: inputs.communityStorage.send } : {}),
+      }).catch((error) => {
+        const code =
+          error instanceof CommunityError
+            ? error.code
+            : "web2_configuration_pin_repair_failed";
+        console.error(
+          JSON.stringify({ event: "web2_configuration_pin_repair_failed", code }),
+        );
+      });
     }
     const paired = await startPairedOperator({
       installationId: runtime.installationId,
@@ -860,6 +906,7 @@ export async function launchWeb2LocalInstallation(
           ...(storage ? {mediaStorage:storage.vault} : {}),
           ...(speech ? {speechCredential:speech.vault} : {}),
           ...(telegram ? {telegram:telegram.setup} : {}),
+          ...(coin ? {coin:coin.owner} : {}),
           ...(inputs.communityEnsMirror ? {ensMirror:ensMirror?.setup ?? null} : {}),
         }),
     });
@@ -888,6 +935,7 @@ export async function launchWeb2LocalInstallation(
       runtime: { close: closeSetup },
       shutdownService: () =>
         (serviceStop ??= (async () => {
+          coin?.beginShutdown();
           const steps: Record<string, number> = {};
           const step = async (name: string, close: () => unknown) => {
             const began = performance.now();
@@ -902,6 +950,7 @@ export async function launchWeb2LocalInstallation(
             await step("setup", closeSetup);
             await step("renderer", closeRenderer);
             await step("telegram", () => telegram?.close());
+            if (coin) await step("coin", () => coin!.close());
             await step("speech", () => speech?.close());
             await step("storage", () => storage?.close());
             await step("control", () => inputs.closeControl());
@@ -916,11 +965,13 @@ export async function launchWeb2LocalInstallation(
   } catch (error) {
     secret.fill(0);
     const cleanup = async () => {
+      coin?.beginShutdown();
       await ensMirror?.close();
       await installation.shutdownService();
       if (error instanceof PairedOperatorStartupFailure) await error.close();
       await closeRenderer();
       await telegram?.close();
+      await coin?.close();
       await speech?.close();
       await storage?.close();
       await inputs.closeControl();

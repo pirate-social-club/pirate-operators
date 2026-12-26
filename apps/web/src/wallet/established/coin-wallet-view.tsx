@@ -1,8 +1,7 @@
 // Community coin Wallet, Coin detail, and Streak views.
-// Reference: Paper board a2E8K (Flows/Rewards/Coin). Planned display
-// components; production does not import this module yet.
+// Reference: Paper board a2E8K (Flows/Rewards/Coin).
 import type { JSX } from "@solidjs/web";
-import { For, Show, createSignal } from "solid-js";
+import { createEffect, For, Show, createSignal } from "solid-js";
 import {
   FlatTabBar,
   FlatTabButton,
@@ -18,32 +17,18 @@ import {
 } from "../../design-system.ts";
 import { liveStatusLocaleAttrs } from "../../live-status-locale.ts";
 import type { LocaleCode } from "../../locale.ts";
-import { formatCompactCoins } from "../../ui/coin-activity-reward.tsx";
+import { formatCompactCoins, formatWholeCoins } from "../../ui/coin-activity-reward.tsx";
 import ethIconUrl from "./assets/eth.svg";
 import harborCoinUrl from "./assets/harbor-coin.svg";
 import usdmIconUrl from "./assets/usdm.svg";
 import { coinWalletMessage, type CoinWalletKey } from "./coin-wallet-locale.ts";
+import type {
+  CoinActivityItem,
+  CoinTokenKind,
+  CoinWalletToken,
+} from "../coin-wallet-presentation.ts";
 
-export type CoinTokenKind = "coin" | "usdm" | "eth";
-
-export interface CoinWalletToken {
-  readonly id: string;
-  readonly kind: CoinTokenKind;
-  readonly symbol: string;
-  readonly name: string;
-  readonly amount: string;
-  readonly usdValue: string;
-  readonly hasBalance: boolean;
-}
-
-export interface CoinActivityItem {
-  readonly id: string;
-  readonly kind: "study" | "karaoke" | "dance" | "sent";
-  readonly dateLabel?: string;
-  readonly dateKey?: "today" | "yesterday";
-  readonly amountLabel: string;
-  readonly positive: boolean;
-}
+export type { CoinActivityItem, CoinTokenKind, CoinWalletToken };
 
 const TOKEN_ICONS: Record<CoinTokenKind, string> = {
   coin: harborCoinUrl,
@@ -54,35 +39,57 @@ const TOKEN_ICONS: Record<CoinTokenKind, string> = {
 export function CoinTokenIcon(props: {
   kind: CoinTokenKind;
   size: "xs" | "sm" | "md" | "lg";
-  src?: string;
+  src?: string | null;
+  fallbackSymbol?: string;
 }) {
   const sizeClass = () => {
     switch (props.size) {
       case "xs":
-        return "size-6";
+        return "size-6 text-xs";
       case "sm":
-        return "size-7";
+        return "size-7 text-xs";
       case "md":
-        return "size-10";
+        return "size-10 text-base";
       case "lg":
-        return "size-16";
+        return "size-16 text-2xl";
     }
   };
+  const resolvedSrc = () =>
+    props.src === undefined ? TOKEN_ICONS[props.kind] : props.src;
+  const [failed, setFailed] = createSignal(false);
+  createEffect(resolvedSrc, () => {
+    setFailed(false);
+  });
+  const monogram = () =>
+    props.fallbackSymbol?.trim().slice(0, 1).toUpperCase() || "$";
+
   return (
     <span
       class={cn(
-        "block shrink-0 overflow-hidden rounded-full",
-        props.kind === "coin" && "border border-border-soft",
+        "grid shrink-0 place-items-center overflow-hidden rounded-full",
+        props.kind === "coin" && "border border-border-soft bg-warning/15 text-warning",
         sizeClass(),
       )}
     >
-      <img
-        alt=""
-        aria-hidden="true"
-        class="size-full object-cover"
-        draggable={false}
-        src={props.src ?? TOKEN_ICONS[props.kind]}
-      />
+      <Show
+        when={!failed() ? resolvedSrc() : null}
+        fallback={
+          <span aria-hidden="true" class="font-bold leading-none">
+            {monogram()}
+          </span>
+        }
+      >
+        {(src) => (
+          <img
+            alt=""
+            aria-hidden="true"
+            class="size-full object-cover"
+            draggable={false}
+            onError={() => setFailed(true)}
+            src={src()}
+          />
+        )}
+      </Show>
     </span>
   );
 }
@@ -123,9 +130,10 @@ function ActionTile(props: {
   );
 }
 
-function ActivityRows(props: {
+export function ActivityRows(props: {
   items: readonly CoinActivityItem[];
   locale: LocaleCode;
+  emptyMessage?: string;
 }) {
   const t = (key: CoinWalletKey) => coinWalletMessage(props.locale, key);
   const titleOf = (kind: CoinActivityItem["kind"]) => {
@@ -143,31 +151,46 @@ function ActivityRows(props: {
   const dateOf = (item: CoinActivityItem) =>
     item.dateKey ? t(item.dateKey) : (item.dateLabel ?? "");
   return (
-    <ul class="flex w-full flex-col">
-      <For each={props.items}>
-        {(item) => (
-          <li class="flex min-h-16 items-center justify-between gap-3 py-3">
-            <div class="flex min-w-0 flex-1 flex-col">
-              <span class="font-semibold leading-6 text-foreground">
-                {titleOf(item.kind)}
+    <Show
+      when={props.items.length > 0}
+      fallback={
+        <Show when={props.emptyMessage}>
+          {(empty) => (
+            <p class="py-4 text-sm text-muted-foreground">{empty()}</p>
+          )}
+        </Show>
+      }
+    >
+      <ul class="flex w-full flex-col">
+        <For each={props.items}>
+          {(item) => (
+            <li class="flex min-h-16 items-center justify-between gap-3 py-3">
+              <div class="flex min-w-0 flex-1 flex-col">
+                <span class="font-semibold leading-6 text-foreground">
+                  {titleOf(item.kind)}
+                </span>
+                <Show when={dateOf(item)}>
+                  {(date) => (
+                    <span class="text-sm leading-5 text-muted-foreground">
+                      {date()}
+                    </span>
+                  )}
+                </Show>
+              </div>
+              <span
+                class={cn(
+                  "shrink-0 font-semibold leading-6 tabular-nums",
+                  item.positive ? "text-success" : "text-muted-foreground",
+                )}
+                dir="ltr"
+              >
+                {item.amountLabel}
               </span>
-              <span class="text-sm leading-5 text-muted-foreground">
-                {dateOf(item)}
-              </span>
-            </div>
-            <span
-              class={cn(
-                "shrink-0 font-semibold leading-6 tabular-nums",
-                item.positive ? "text-success" : "text-muted-foreground",
-              )}
-              dir="ltr"
-            >
-              {item.amountLabel}
-            </span>
-          </li>
-        )}
-      </For>
-    </ul>
+            </li>
+          )}
+        </For>
+      </ul>
+    </Show>
   );
 }
 
@@ -261,7 +284,12 @@ export function CoinWalletScreen(props: CoinWalletScreenProps) {
                   onClick={() => props.onSelectToken?.(token)}
                   type="button"
                 >
-                  <CoinTokenIcon kind={token.kind} size="md" />
+                  <CoinTokenIcon
+                    fallbackSymbol={token.symbol}
+                    kind={token.kind}
+                    size="md"
+                    src={token.iconSrc}
+                  />
                   <span class="flex min-w-0 flex-1 flex-col">
                     <span class="font-semibold leading-6 text-foreground">
                       {token.symbol}
@@ -290,11 +318,14 @@ export function CoinWalletScreen(props: CoinWalletScreenProps) {
 
 export interface CoinDetailScreenProps {
   readonly symbol: string;
+  readonly coinImageSrc?: string | null;
   readonly balanceLabel: string;
   readonly usdValue: string;
   readonly zeroBalance?: boolean;
   readonly streakDays: number;
+  readonly showStreak?: boolean;
   readonly activity: readonly CoinActivityItem[];
+  readonly activityEmptyMessage?: string;
   readonly locale?: LocaleCode;
   readonly onBack?: () => void;
   readonly onReceive?: () => void;
@@ -336,7 +367,12 @@ export function CoinDetailScreen(props: CoinDetailScreenProps) {
           aria-label={props.symbol}
           class="flex flex-col items-center gap-4 pt-2 text-center"
         >
-          <CoinTokenIcon kind="coin" size="lg" />
+          <CoinTokenIcon
+            fallbackSymbol={props.symbol}
+            kind="coin"
+            size="lg"
+            src={props.coinImageSrc}
+          />
           <div class="flex flex-col items-center">
             <p
               class="text-[48px] font-bold leading-[56px] tracking-[-0.03em] tabular-nums text-foreground"
@@ -356,38 +392,48 @@ export function CoinDetailScreen(props: CoinDetailScreenProps) {
             label={t("receive")}
             onClick={props.onReceive}
           />
-          <ActionTile
-            disabled={props.zeroBalance}
-            icon={<IconArrowUp class="size-5" />}
-            label={t("send")}
-            onClick={props.onSend}
-          />
-          <ActionTile
-            disabled={props.zeroBalance}
-            icon={<SwapArrowsIcon class="size-5" />}
-            label={t("swap")}
-            onClick={props.onSwap}
-          />
+          <Show when={props.onSend}>
+            <ActionTile
+              disabled={props.zeroBalance}
+              icon={<IconArrowUp class="size-5" />}
+              label={t("send")}
+              onClick={props.onSend}
+            />
+          </Show>
+          <Show when={props.onSwap}>
+            <ActionTile
+              disabled={props.zeroBalance}
+              icon={<SwapArrowsIcon class="size-5" />}
+              label={t("swap")}
+              onClick={props.onSwap}
+            />
+          </Show>
         </div>
 
-        <button
-          class="flex min-h-16 w-full items-center gap-3 rounded-2xl border border-border px-4 py-3 text-start transition-colors hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          onClick={() => props.onStreak?.()}
-          type="button"
-        >
-          <span class="flex-1 font-medium text-foreground">{t("streak")}</span>
-          <span class="text-base text-muted-foreground">{streakLabel()}</span>
-          <IconCaretRight
-            aria-hidden="true"
-            class="size-5 shrink-0 text-muted-foreground rtl:rotate-180"
-          />
-        </button>
+        <Show when={props.showStreak !== false}>
+          <button
+            class="flex min-h-16 w-full items-center gap-3 rounded-2xl border border-border px-4 py-3 text-start transition-colors hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            onClick={() => props.onStreak?.()}
+            type="button"
+          >
+            <span class="flex-1 font-medium text-foreground">{t("streak")}</span>
+            <span class="text-base text-muted-foreground">{streakLabel()}</span>
+            <IconCaretRight
+              aria-hidden="true"
+              class="size-5 shrink-0 text-muted-foreground rtl:rotate-180"
+            />
+          </button>
+        </Show>
 
         <section aria-label={t("activity")} class="flex w-full flex-col">
           <h2 class="text-sm font-medium leading-5 text-muted-foreground">
             {t("activity")}
           </h2>
-          <ActivityRows items={props.activity} locale={locale()} />
+          <ActivityRows
+            emptyMessage={props.activityEmptyMessage}
+            items={props.activity}
+            locale={locale()}
+          />
         </section>
       </main>
       {props.children}
@@ -400,6 +446,7 @@ export interface CoinStreakScreenProps {
   readonly symbol: string;
   readonly dailyMin?: number;
   readonly dailyMax?: number;
+  readonly streakEnabled?: boolean;
   readonly locale?: LocaleCode;
   readonly onBack?: () => void;
 }
@@ -409,8 +456,9 @@ export function CoinStreakScreen(props: CoinStreakScreenProps) {
   const attrs = () => liveStatusLocaleAttrs(locale());
   const t = (key: CoinWalletKey, values?: Record<string, string>) =>
     coinWalletMessage(locale(), key, values);
-  const minPerDay = () => (props.dailyMin ?? 1000).toLocaleString("en");
-  const maxPerDay = () => (props.dailyMax ?? 2000).toLocaleString("en");
+  const basePerDay = () => props.dailyMin ?? 1000;
+  const minPerDay = () => formatWholeCoins(basePerDay());
+  const maxPerDay = () => formatWholeCoins(props.dailyMax ?? basePerDay() * 2);
   const milestones = () => {
     const base = [7, 30, 60, 90];
     if (props.streakDays >= 90) {
@@ -465,39 +513,46 @@ export function CoinStreakScreen(props: CoinStreakScreenProps) {
           <div class="flex min-h-16 items-center justify-between gap-3 px-4 py-3">
             <span class="font-medium text-foreground">{t("everyDay")}</span>
             <span class="text-base tabular-nums text-muted-foreground">
-              {t("dayRange", { max: maxPerDay(), min: minPerDay() })}
+              {props.streakEnabled === false
+                ? t("everyDayFixed", { amount: minPerDay() })
+                : t("dayRange", { max: maxPerDay(), min: minPerDay() })}
             </span>
           </div>
-          <For each={milestones()}>
-            {(day) => {
-              const reached = () => day <= props.streakDays;
-              const rewardCoins = day === 7 ? 5000 : 20000;
-              return (
-                <div class="flex min-h-16 items-center justify-between gap-3 px-4 py-3">
-                  <span class="font-medium text-foreground">
-                    {t("dayNumber", { day: String(day) })}
-                  </span>
-                  <Show
-                    when={reached()}
-                    fallback={
-                      <span class="text-base tabular-nums text-muted-foreground" dir="ltr">
-                        {formatCompactCoins(rewardCoins)} ${props.symbol}
-                      </span>
-                    }
-                  >
-                    <span class="text-base font-medium text-success">
-                      {t("earned")}
+          <Show when={props.streakEnabled !== false}>
+            <For each={milestones()}>
+              {(day) => {
+                const reached = () => day <= props.streakDays;
+                const rewardCoins = () =>
+                  day === 7 ? basePerDay() * 5 : basePerDay() * 20;
+                return (
+                  <div class="flex min-h-16 items-center justify-between gap-3 px-4 py-3">
+                    <span class="font-medium text-foreground">
+                      {t("dayNumber", { day: String(day) })}
                     </span>
-                  </Show>
-                </div>
-              );
-            }}
-          </For>
+                    <Show
+                      when={reached()}
+                      fallback={
+                        <span class="text-base tabular-nums text-muted-foreground" dir="ltr">
+                          {formatCompactCoins(rewardCoins())} ${props.symbol}
+                        </span>
+                      }
+                    >
+                      <span class="text-base font-medium text-success">
+                        {t("earned")}
+                      </span>
+                    </Show>
+                  </div>
+                );
+              }}
+            </For>
+          </Show>
         </div>
 
-        <p class="text-center text-sm leading-5 text-muted-foreground">
-          {t("missDayNote")}
-        </p>
+        <Show when={props.streakEnabled !== false}>
+          <p class="text-center text-sm leading-5 text-muted-foreground">
+            {t("missDayNote")}
+          </p>
+        </Show>
       </main>
     </div>
   );
