@@ -777,6 +777,67 @@ describe("what the form says and offers", () => {
     });
   }
 
+  for (const action of ["post anew", "revert", "another tab saves"]) {
+    test(`first Post after the saved copy is gone keeps edits for review: ${action}`, async () => {
+      const { server, store, first, second } = await editingInTwoTabs();
+      const lyrics = action === "another tab saves" ? "Fixture lyrics" : "Another verse";
+      second.type("song-lyrics", lyrics);
+      if (action !== "revert") {
+        second.press("Remove vocals");
+        second.choose("Upload vocals", mp3("new-voice"));
+      }
+      server.state.phase = "published";
+      await first.tap("Post");
+      await until(() => first.host.querySelector('a[href^="/#song-"]'), "the posted song");
+      const posted = store.saved() as CommunitySongDraft;
+      await first.reopen();
+      await until(() => !store.saved() && first.title() === "", "the posted song to be cleared");
+
+      const requests = server.requests.length;
+      await second.tap("Post");
+      await until(() => second.alert() && !second.button("Post")?.disabled, "the review prompt");
+      expect(second.host.querySelector<HTMLTextAreaElement>("#song-lyrics")?.value).toBe(lyrics);
+      expect(second.title()).toBe("Edited twice");
+      for (const file of ["master.mp3", "instrumental.mp3", action === "revert" ? "vocals.mp3" : "new-voice.mp3"])
+        expect(second.text()).toContain(file);
+      expect(second.alert()).toMatch(/may already.*post.*new song/i);
+      expect(store.saved()).toBeNull();
+      expect(server.requests.slice(requests)).toEqual([]);
+
+      if (action === "revert") {
+        second.type("song-lyrics", "Fixture lyrics");
+        await second.tap("Post");
+        await until(() => second.title() === "" && second.alert(), "the unchanged copy to be refused");
+        expect(store.saved()).toBeNull();
+        expect(server.requests.slice(requests)).toEqual([]);
+      } else if (action === "another tab saves") {
+        await first.fill("Newer song");
+        server.fail("vocals", 503);
+        await first.tap("Post");
+        await until(() => first.alert(), "the newer song");
+        const newer = store.saved() as CommunitySongDraft;
+        expect(newer.body.title).toBe("Newer song");
+        const before = server.requests.length;
+        await second.tap("Post");
+        await until(() => second.alert().includes("different song"), "the new conflict");
+        expect(second.text()).toContain("new-voice.mp3");
+        expect(store.saved()).toBe(newer);
+        expect(server.requests.slice(before)).toEqual([]);
+      } else {
+        server.fail("reserve", 503);
+        await second.tap("Post");
+        await until(() => second.alert() && store.saved(), "the confirmed new request");
+        const next = store.saved() as CommunitySongDraft;
+        expect(next.requestId).not.toBe(posted.requestId);
+        expect(next.body.lyrics).toBe(lyrics);
+        expect(next.hashes.vocals).not.toBe(posted.hashes.vocals);
+        expect(next.files.vocals.name).toBe("new-voice.mp3");
+      }
+      expect(server.publishes()).toBe(1);
+      expect(server.jobs()).toBe(1);
+    });
+  }
+
   test("a song open for editing in two tabs is posted once", async () => {
     const { server, store, first, second } = await editingInTwoTabs();
     server.state.phase = "published";
