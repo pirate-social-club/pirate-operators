@@ -400,6 +400,8 @@ export function MediaFeed(props: {
     gone = false,
     retried = false,
     generation = 0,
+    /** A stale page can repeat this video until the next fresh lookup. */
+    missingLink: string | undefined,
     /** The linked video still has to be read. */
     unlinked = true,
     /** It was here, so its viewer is not told that it never was. */
@@ -472,7 +474,7 @@ export function MediaFeed(props: {
       feedDone = false,
       end: "stopped" | "failed" = "stopped";
     // Both leave at once; the list alone does not stand in for a lost answer.
-    const link = first && unlinked && props.linked ? readLinked(props.linked) : undefined;
+    const link = first && unlinked && props.linked ? readLinked(props.linked, readGen) : undefined;
     const earlyLink = Boolean(link && (!openAt || openAt === props.linked));
     link?.then(
       (got) => {
@@ -489,14 +491,17 @@ export function MediaFeed(props: {
     try {
       for (let n = 0; n < PAGES && cursor !== null && !found.length; n++) {
         const page = await props.client.feed(cursor);
+        // Resolve a conflicting row before deciding whether this page is empty.
+        if (link && page.items.some(({ id }) => id === props.linked)) await link;
         if (gone || readGen !== generation) return;
         cursor = page.cursor;
-        found = page.items.filter(({ id }) => !seen.has(id));
+        const listed = missingLink ? page.items.filter(({ id }) => id !== missingLink) : page.items;
+        found = listed.filter(({ id }) => !seen.has(id));
         if (asked) {
-          ordinary = { items: page.items, cursor };
+          ordinary = { items: listed, cursor };
           // The only listed video is already playing. Save its page once,
           // before reading ahead for another video to show.
-          if (page.items.length && !found.length && cursor !== null) {
+          if (listed.length && !found.length && cursor !== null) {
             props.kept?.keep(asked, ordinary);
             asked = undefined;
           }
@@ -544,9 +549,13 @@ export function MediaFeed(props: {
   }
   /** The linked video, or nothing if it cannot be watched: then this says so,
    * and the others are there. Any other failure is thrown. */
-  async function readLinked(id: string) {
+  async function readLinked(id: string, readGen: number) {
     const missing = () => {
-      if (!gone && !linkSeen && id === props.linked) toast.info("This video isn’t here.");
+      if (!gone && readGen === generation && id === props.linked) {
+        missingLink = id;
+        props.kept?.drop(id);
+        if (!linkSeen) toast.info("This video isn’t here.");
+      }
       return [];
     };
     try {
@@ -633,6 +642,7 @@ export function MediaFeed(props: {
     setPicture(undefined);
     generation++;
     cursor = undefined;
+    missingLink = undefined;
     unlinked = true;
     busy = false;
     setStale(false);
