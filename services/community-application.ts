@@ -3290,14 +3290,18 @@ async function communityFetchBusiness(
         }
         catch { /* Fail closed when Web2 rewards runtime inputs do not verify. */ }
       };
-      const [creatorConnection, , , , coinCapability] = forOpening
+      let coinCapability: CommunityCapabilities["coin"] | undefined;
+      const checkCoin = async () => {
+        coinCapability = await readCoinCapability(env, config.communityId, ports);
+      };
+      const [creatorConnection] = forOpening
         ? await Promise.all([false, checkDance()])
         : await Promise.all([
             creatorAvailable(config),
             checkDance(),
             checkRelease(),
             checkRewards(),
-            readCoinCapability(env, config.communityId, ports),
+            checkCoin(),
           ]);
       // Which wallet page to open, never whether a prize may be claimed or paid.
       // Both answers say the same: Rewards that are chosen and not working now
