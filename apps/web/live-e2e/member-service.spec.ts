@@ -1,10 +1,11 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
+import http from "node:http";
 import { MEDIA_VERSION } from "../../../packages/community-media/contracts.ts";
 import { latch } from "../test/media-community-shell-fixture.ts";
 import { catalogAudioPath, catalogAuthorId, catalogPostId, communityId, policy, wav } from "./community-fixture.ts";
 
-const site = "https://member.invalid";
+const defaultSite = "https://member.invalid";
 // Documentation address, intercepted in memory. Never a page destination.
 const alternate = "https://192.0.2.44";
 const videoId = "00000000-0000-4000-8000-000000000001";
@@ -44,11 +45,45 @@ const opening = ["/.well-known/pirate-client.json", "/api/public/community", "/a
 
 test.use({ trace: "retain-on-failure" });
 
-for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "early"], [alternate, "entry"]] as const) {
-  test(`built member page, ${service === site ? "default" : "separate"} service, ${first} first`, async ({ page }) => {
+async function localDocument(html: string) {
+  let requests = 0;
+  const server = http.createServer((req, res) => {
+    if (req.method !== "GET" || req.url !== "/") {
+      res.writeHead(404).end();
+      return;
+    }
+    requests++;
+    res.writeHead(200, { "content-type": "text/html", "content-length": Buffer.byteLength(html) });
+    res.end(html);
+  });
+  await new Promise<void>((ready, reject) => {
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", ready);
+  });
+  return {
+    site: `http://localhost:${(server.address() as { port: number }).port}`,
+    count: () => requests,
+    async [Symbol.asyncDispose]() {
+      server.closeAllConnections();
+      await new Promise<void>((done) => server.close(() => done()));
+    },
+  };
+}
+
+const variants: [string, "early" | "entry", ("intercepted" | "served")?][] = [
+  [defaultSite, "early"], [defaultSite, "entry"], [alternate, "early"], [alternate, "entry"],
+  [alternate, "early", "intercepted"], [alternate, "early", "served"],
+];
+for (const [service, first, delivery] of variants) {
+  const title = `built member page, ${service === defaultSite ? "default" : "separate"} service, ${first} first`;
+  test(delivery ? title + ", document " + delivery : title, async ({ page }) => {
     const started = performance.now();
+    const html = await readFile("dist/live/index.html", "utf8");
+    const memberDocument = service === defaultSite ? html : html.replace("<html ", `<html data-community-service="${service}" `);
+    await using local = delivery ? await localDocument(memberDocument) : null;
+    const site = local?.site ?? defaultSite;
     const mark = (step: string) => {
-      if (service !== site) console.log(`[profile ${first} +${Math.round(performance.now() - started)}ms] ${step}`);
+      if (service !== site) console.log(`[profile ${delivery ?? first} +${Math.round(performance.now() - started)}ms] ${step}`);
     };
     if (service !== site) {
       // Observe the actual target without changing focus, cancelling the event or retrying the click.
@@ -63,7 +98,6 @@ for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "e
         }, { capture: true, passive: true });
       }, "/#profile-" + catalogAuthorId);
     }
-    const html = await readFile("dist/live/index.html", "utf8");
     const requests: string[] = [], assets: string[] = [], ranges: string[] = [];
     const context = page.context();
     let held = latch(), waiting = latch(), configRead = latch();
@@ -97,13 +131,15 @@ for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "e
           (pathname.startsWith("/api/") || pathname.startsWith("/.well-known/")))
         staticReads.push(pathname + search);
     });
-    await context.route("**/*", async (route) => {
+    // Only the root document in the served variant reaches the loopback listener.
+    const intercept = (url: URL) => url.origin !== site || url.pathname !== "/";
+    await context.route(delivery === "served" ? intercept : "**/*", async (route) => {
       const request = route.request();
       const { origin, pathname: path } = new URL(request.url());
       if (origin === site && (path === "/" || path === onAir.postUrl))
         return route.fulfill({
           contentType: "text/html",
-          body: service === site ? html : html.replace("<html ", `<html data-community-service="${service}" `),
+          body: memberDocument,
         });
       if (path.startsWith("/app/assets/")) {
         expect(origin).toBe(site);
@@ -332,6 +368,7 @@ for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "e
 
     if (service !== site) {
       await direct("/#profile-" + catalogAuthorId, profileUnavailable, authorLink);
+      if (local) expect(local.count()).toBe(delivery === "served" ? 2 : 0);
       await authorLink.click();
       await expect(page).toHaveURL(site + "/#profile-" + catalogAuthorId);
       await unavailable(page, profileUnavailable);
