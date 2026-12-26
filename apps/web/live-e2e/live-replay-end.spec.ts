@@ -1,6 +1,7 @@
 import { expect, test, type Browser, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
-import { origin, ownerAuthorId, serveCommunity, type LiveFixtureBroadcast } from "./community-fixture.ts";
+import { gatewayUrl, playbackDirectives } from "./fixtures/private-playback.ts";
+import { catalogPostId, communityId, origin, ownerAuthorId, serveCommunity, type LiveFixtureBroadcast } from "./community-fixture.ts";
 
 type Sound = "opus" | "aac";
 
@@ -61,6 +62,53 @@ async function replayFiles(page: Page, fractionalStart = false, resumed: Sound =
   }, { fractionalStart, resumed });
   return new Map(Object.entries(encoded).map(([path, body]) => [path, Buffer.from(body)]));
 }
+
+// Back replaces the Dance address. The player still runs under the policy
+// of that first document, even after a fragment opens another post.
+test("direct Dance, Back and replay use the same document and selected playback gateway", async ({ page }) => {
+  await page.route("**/*", route => route.abort());
+  const files = await replayFiles(page, true);
+  const { liveStore } = await serveCommunity(page, false, false, false, "strict-origin", {
+    songs: true, membership: false, contentSecurityPolicy: playbackDirectives.join("; "),
+    getDanceCapability: () => ({
+      version: "pirate.dance-capability/2", communityId, captureProfile: "private-v2",
+      media: { version: "pirate.community-media/1", purpose: "private-review",
+        policyVersion: "pirate.dance-private/1", maximumBytes: 50 * 1024 * 1024 },
+    }),
+  });
+  const id = randomUUID(), postId = "0x" + "a".repeat(64), now = Date.now();
+  const reads = new Set<string>();
+  let playlist = files.get("live.m3u8")!.toString();
+  for (const [name, body] of files) {
+    if (!name.endsWith(".m4s")) continue;
+    const url = gatewayUrl + "/" + name;
+    playlist = playlist.replaceAll(name, url);
+    await page.route(url, route => {
+      reads.add(name);
+      return route.fulfill({ body, contentType: "video/mp4", headers: { "access-control-allow-origin": origin } });
+    });
+  }
+  liveStore.broadcasts.set(id, {
+    id, postId, setupId: randomUUID(), title: "After Dance", state: "ended",
+    startedAtMs: now - 4_000, endedAtMs: now, replayUntilMs: now + 60_000,
+    files: new Map([["live.m3u8", Buffer.from(playlist)]]),
+  });
+  liveStore.broadcastsByPost.set(postId, id);
+  const direct = origin + "/dance/" + communityId + "/posts/" + catalogPostId;
+  const documents: string[] = [];
+  page.on("request", request => { if (request.resourceType() === "document") documents.push(request.url()); });
+  await page.goto(direct);
+  await expect(page.getByRole("button", { name: "Sign in to dance" })).toBeVisible();
+  await page.getByRole("button", { name: "Back to song" }).click();
+  await expect(page).toHaveURL(origin + "/");
+  await page.evaluate(post => { location.hash = "song-" + post; }, postId);
+  const video = page.locator("[data-live-watch] video");
+  await expect.poll(() => video.evaluate((node: HTMLVideoElement) => node.currentTime), { timeout: 12_000 })
+    .toBeGreaterThan(0.25);
+  expect(reads.has("init-0.m4s")).toBe(true);
+  expect([...reads].some(name => name.startsWith("segment-"))).toBe(true);
+  expect(documents).toEqual([direct]);
+});
 
 test("replay presents the opening keyframe when the camera starts between clock ticks", async ({ page }) => {
   const files = await replayFiles(page, true);

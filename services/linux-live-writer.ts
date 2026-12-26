@@ -17,9 +17,10 @@ export function installedLiveRead(env: LinuxCommunityEnv, request: Request, rele
   if ((path.startsWith("/api/live/") && path !== "/api/live/posts") ||
       path.startsWith("/api/public/live-payment/")) invalidPaidWriter();
   if (path.startsWith("/api/public/live/")) return privateReader(env, request, release);
-  // Both the community shell and a direct post can open the viewer. Validate
-  // the same installed selection without probing the peer or lending a handle.
-  if (path !== "/" && !/^\/posts\/[a-z0-9][a-z0-9-]{1,80}\/?$/.test(path)) return;
+  // Dance exits to / by replacing history, so its document keeps the policy
+  // for the next in-app viewer. Match the same boundaries as withoutActivity.
+  const shell = path === "/" || path === "/index.html" || path === "/dance" || path.startsWith("/dance/");
+  if (!shell && !/^\/posts\/[a-z0-9][a-z0-9-]{1,80}\/?$/.test(path)) return;
   try {
     const config = publicationConfiguration({ ...env, ...privateReader(env, request, release) });
     if (!config || !("paidOwner" in config) || !config.privateWriter) return;

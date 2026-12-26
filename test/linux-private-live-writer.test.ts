@@ -16,11 +16,11 @@ import { applyWeb2LiveToGraph } from "../deploy/linux/web2-live-release.ts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
 import { nativeDigest } from "../packages/community/native-business-binding.ts";
 import { web2ProfileDocument } from "../packages/community/web2-directory.ts";
+import { gatewayOrigin, gatewayUrl, playbackDirectives } from "../apps/web/live-e2e/fixtures/private-playback.ts";
 import { communityRuntime } from "./community-runtime.ts";
 import { a, h, web2DirectoryFixture } from "./fixtures/web2-directory.ts";
 
-const nodeUrl = "https://writer.invalid", gatewayOrigin = "https://playback.invalid:8443";
-const gatewayUrl = gatewayOrigin + "/media";
+const nodeUrl = "https://writer.invalid";
 const feed = hashText("public test fixture only").slice(2);
 const feedOwner = new PrivateKey(feed).publicKey().address().toHex();
 const reference = h("b").slice(2), object = "/bzz/" + reference + "/";
@@ -114,7 +114,7 @@ test("private Live installed media read, restart, replacement and retirement thr
         import { communityFetch as serve } from "./services/community-application.ts";
         export async function communityFetch(request, env, ...rest) {
           const answer = await serve(request, env, ...rest);
-          if (new URL(request.url).pathname.startsWith("/posts/") &&
+          if (request.headers.get("accept") === "text/html" &&
               ["COMMUNITY_LIVE_WRITER_SERVICE", "NATIVE_LIVE_WRITER_JSON", "LIVE_PRIVATE_WRITER"]
                 .some(name => name in env)) answer.headers.set("x-fixture-writer", "present");
           return answer;
@@ -184,9 +184,14 @@ test("private Live installed media read, restart, replacement and retirement thr
       bindings: { ...bindings, ...override },
       serviceBindings: {
         ...(serviceBound && mode !== "missing" ? { COMMUNITY_LIVE_WRITER_SERVICE: peer } : {}),
-        ASSETS: async (request: LocalRequest) => new LocalResponse("<main>viewer</main>", {
-          status: new URL(request.url).pathname === "/" ? 200 : 404, headers: { "content-type": "text/html" },
-        }),
+        ASSETS: async (request: LocalRequest) => {
+          const path = new URL(request.url).pathname;
+          // The installed handler must still map a known broadcast slug to root.
+          const shell = path === "/" || (path !== broadcast.postPath && request.headers.get("accept") === "text/html");
+          return new LocalResponse("<main>viewer</main>", {
+            status: shell ? 200 : 404, headers: { "content-type": "text/html" },
+          });
+        },
       },
       outboundService: async (request: LocalRequest) => {
         outside.push(request.method + " " + request.url);
@@ -225,9 +230,9 @@ test("private Live installed media read, restart, replacement and retirement thr
   active = current;
   await read(200);
   assert.deepEqual(reads, [object]);
-  async function viewer() {
+  async function viewer(route = broadcast.postPath) {
     const before = probes;
-    const page = await worker!.dispatchFetch(origin + broadcast.postPath, { headers: { accept: "text/html" } });
+    const page = await worker!.dispatchFetch(origin + route, { headers: { accept: "text/html" } });
     const html = await page.text();
     assert.equal(page.status, 200, html);
     assert.equal(html, "<main>viewer</main>");
@@ -243,6 +248,22 @@ test("private Live installed media read, restart, replacement and retirement thr
       .filter(d => d.includes(gatewayOrigin)).map(d => d[0]).sort(), ["connect-src", "media-src"]);
   });
   await t.test("the application page receives no private writer", () => assert.equal(document.exposed, false));
+
+  const dance = "/dance/" + communityId;
+  await t.test("Dance and viewer documents have the same installed playback policy", async () => {
+    for (const route of ["/", "/index.html", broadcast.postPath.slice(0, -1), "/dance", "/dance/",
+      dance + "/posts/" + postId, dance + "/songs/" + postId, dance + "/queue",
+      dance + "/reviews/fixture", dance + "/reviews/fixture/recording"]) {
+      const shell = await viewer(route);
+      assert.deepEqual(shell, document, route);
+      assert.deepEqual(shell.policy.split(";").map(d => d.trim()).filter(d => d.includes(gatewayOrigin)),
+        playbackDirectives, route);
+    }
+    for (const route of ["/dance-other", "/wallet", "/verify/very", "/operator/rewards", "/unrelated"]) {
+      const other = await viewer(route);
+      assert(!other.policy.includes(gatewayOrigin) && !other.exposed, route);
+    }
+  });
 
   // An acknowledged feed update can be visible before its journal status
   // advances. Serve its real inline bytes and reconstruct them from R2 and D1.
@@ -307,6 +328,7 @@ test("private Live installed media read, restart, replacement and retirement thr
   assert(!off.policy.includes(gatewayOrigin));
   await boot("a", "private", { LIVE_SWARM_GATEWAY_URL: "https://other.invalid" });
   assert.equal((await viewer()).policy, off.policy);
+  assert.deepEqual(await viewer(dance + "/posts/" + postId), off);
   await read(503);
   await boot("5", "private", { NATIVE_LIVE_WRITER_JSON: "" });
   await read(503);
