@@ -319,7 +319,11 @@ function parseSongView(
   ) {
     return null;
   }
-  if (!URL.canParse(raw.audioUrl, canonicalOrigin)) return null;
+  try {
+    new URL(raw.audioUrl, canonicalOrigin);
+  } catch {
+    return null;
+  }
   let audioUrl: string;
   try {
     audioUrl = canonicalAudioUrl(canonicalOrigin, postId, raw.audioUrl);
