@@ -14,6 +14,8 @@ import {
   type SongDetailScreenProps,
 } from "./song-detail-screen.tsx";
 
+import { SongTriviaQuiz, SongTriviaControls, type AnnotationCheck } from "./song-trivia.tsx";
+
 const readStoryPlayback = async () => publicPlaybackAccess("/storybook/silence.wav");
 
 const EARN_ACTIVITIES = songEarnActivities("harbor-lights").map(activity => ({ ...activity, onClick: fn() }));
@@ -378,5 +380,125 @@ export const Unavailable: Story = {
   args: {
     post: undefined,
     comments: undefined,
+  },
+};
+// Fictional annotations, never attributed to a real external page.
+const questions = [
+  {
+    prompt: "Why does the narrator keep the ticket?",
+    choices: ["To remember the date of departure", "To leave a way back open", "To prove the fare was paid", "To save a seat for a friend"],
+    answer: 1,
+    explanation: "Keeping the ticket lets the narrator imagine coming back. Leaving still feels reversible.",
+  },
+  {
+    prompt: "What does the station clock represent?",
+    choices: ["The end of a long wait", "A delay on the journey", "A decision put off", "The start of a new day"],
+    answer: 2,
+    explanation: "The stopped clock echoes a choice the narrator keeps putting off.",
+  },
+];
+
+function TriviaSong(props: { single?: boolean; owner?: boolean; initial?: AnnotationCheck }) {
+  const [manage, setManage] = createSignal(!!props.initial);
+  const [hidden, setHidden] = createSignal(false);
+  const [added, setAdded] = createSignal(false);
+  const [source, setSource] = createSignal<number>();
+  const none = () => props.initial === "no-source";
+  return (
+    <SongPostStoryFrame
+      communityName="Harbor Collective"
+      post={{ ...SONG_POST, title: "Last train", mediaTitle: "Last train", mediaArtist: "Harbor Lights", body: "" }}
+      ageLabel="2h"
+      onBack={fn()}
+      onOpenCommunity={fn()}
+      menuActions={props.owner ? [
+        { label: "Publication receipt", run: fn() },
+        { label: "Edit song", run: fn() },
+        { label: "Manage trivia", run: () => setManage(true) },
+        { label: "Withdraw song", run: fn() },
+      ] : [{ label: "Publication receipt", run: fn() }]}
+      activities={[
+        { id: "karaoke", label: "Karaoke", href: "#karaoke", onClick: fn() },
+        { id: "dance", label: "Dance", href: "#dance", onClick: fn() },
+      ]}
+      extraContent={
+        <Show when={manage()} fallback={
+          <Show when={!hidden() && !none()}>
+            <SongTriviaQuiz
+              data={{ songId: 1, questions: props.single && !added() ? questions.slice(0, 1) : questions }}
+              onSource={index => setSource(index)}
+            />
+            <Show when={source() !== undefined}>
+              <aside class="rounded-xl bg-card p-4 text-sm">
+                <h3 class="font-semibold">Example annotation</h3>
+                <p>{source() === 0 ? "The ticket gives the narrator a way back, even after leaving." : "The station clock stops whenever the narrator avoids choosing."}</p>
+                <button class="mt-2 text-primary-text" type="button" onClick={() => setSource(undefined)}>Close source</button>
+              </aside>
+            </Show>
+          </Show>
+        }>
+          <SongTriviaControls
+            initial={props.initial}
+            hasQuiz={!none()}
+            hidden={hidden()}
+            onCheck={async () => none() ? "no-source" : added() ? "unchanged" : { maxCents: 2 }}
+            onHide={async value => { setHidden(value); }}
+            onAdd={async () => { setAdded(true); }}
+            onDone={() => { setSource(undefined); setManage(false); }}
+          />
+        </Show>
+      }
+    />
+  );
+}
+
+export const Trivia: Story = { render: () => <TriviaSong /> };
+export const TriviaNoAnnotations: Story = { render: () => <TriviaSong owner initial="no-source" /> };
+export const TriviaUnchanged: Story = { render: () => <TriviaSong owner initial="unchanged" /> };
+export const TriviaNewAnnotations: Story = { render: () => <TriviaSong owner single initial={{ maxCents: 2 }} /> };
+
+export const TriviaAnswers: Story = {
+  render: () => <TriviaSong />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(page.queryByText("From a Genius annotation")).toBeNull();
+    await userEvent.click(await page.findByRole("button", { name: "To remember the date of departure" }));
+    await expect(await page.findByText(/Correct answer: To leave/)).toBeVisible();
+    await expect(page.getByRole("button", { name: "To leave a way back open" })).toBeDisabled();
+    await userEvent.click(page.getByText("From a Genius annotation"));
+    await userEvent.click(await page.findByText("Close source"));
+    await userEvent.click(page.getByText("Next question"));
+    await userEvent.click(await page.findByText("A decision put off"));
+    await expect(await page.findByText("1 of 2 correct")).toBeVisible();
+    await userEvent.click(page.getByText("Play again"));
+    await expect(await page.findByRole("button", { name: "To leave a way back open" })).toBeEnabled();
+  },
+};
+
+export const TriviaSingle: Story = {
+  render: () => <TriviaSong single />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await userEvent.click(await page.findByText("To leave a way back open"));
+    await expect(await page.findByText("1 of 1 correct")).toBeVisible();
+    await expect(page.getByText("Play again")).toBeVisible();
+  },
+};
+
+export const TriviaOwner: Story = {
+  render: () => <TriviaSong owner single />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement.ownerDocument.body);
+    await userEvent.click((await page.findAllByRole("button", { name: "Post options" }))[0]);
+    await userEvent.click(await page.findByRole("menuitem", { name: "Manage trivia" }));
+    await userEvent.click(await page.findByText("Check for updates"));
+    await expect(await page.findByText(/costs up to \$0.02/)).toBeVisible();
+    await userEvent.click(page.getByText("Add questions"));
+    await expect(await page.findByText("Questions added.")).toBeVisible();
+    await userEvent.click(page.getByText("Hide trivia"));
+    await expect(await page.findByText("Trivia is hidden from listeners.")).toBeVisible();
+    await userEvent.click(page.getByText("Show trivia"));
+    await userEvent.click(await page.findByText("Done"));
+    await expect(await page.findByText("1 of 2")).toBeVisible();
   },
 };

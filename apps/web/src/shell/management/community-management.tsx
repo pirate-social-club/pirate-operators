@@ -11,6 +11,7 @@ import {
 } from "./dance-queue.tsx";
 import type { CommunitySettings, CommunitySettingsActions, ConnectionId } from "./community-settings.ts";
 import { ManagementShell, type ManagementGroup, type ManagementSection } from "./management-shell.tsx";
+import { TriviaSettings, triviaSidebar, type TriviaConnection } from "./trivia-settings.tsx";
 import { createRewardsPages, type RewardsPagesProps } from "./rewards-pages.tsx";
 import {
   AddressPage,
@@ -26,6 +27,8 @@ import {
 export interface CommunityManagementProps extends RewardsPagesProps {
   readonly communityId: string;
   readonly settings: CommunitySettings;
+  /** Omitted unless the owner has a connected trivia service. */
+  readonly trivia?: TriviaConnection;
   readonly actions: CommunitySettingsActions;
   readonly section: ManagementSection | null;
   readonly dances: readonly QueuedDance[];
@@ -86,6 +89,7 @@ export function CommunityManagement(props: CommunityManagementProps) {
           { id: "elevenlabs", label: "ElevenLabs", value: state(connections.elevenlabs) },
           { id: "storage", label: "Storage", value: state(connections.storage) },
           { id: "telegram", label: "Telegram", value: connections.telegram ?? state(false) },
+          ...(props.trivia ? [{ id: "trivia" as const, label: "Song trivia", value: triviaSidebar(props.trivia) }] : []),
         ],
       },
     ];
@@ -203,6 +207,9 @@ export function CommunityManagement(props: CommunityManagementProps) {
                     onDisconnectTelegram={props.actions.disconnectTelegram}
                   />
                 )}
+              </Match>
+              <Match when={props.section === "trivia" && props.trivia}>
+                {connection => <TriviaSettings connection={connection()} />}
               </Match>
               <Match when={props.section === "rewards"}>
                 <rewards.Page />

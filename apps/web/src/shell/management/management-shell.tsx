@@ -24,6 +24,7 @@ export type ManagementSection =
   | "rewards"
   | "elevenlabs"
   | "storage"
+  | "trivia"
   | "telegram";
 
 export interface ManagementSectionItem {
@@ -31,7 +32,7 @@ export interface ManagementSectionItem {
   readonly label: string;
   /** Things waiting for the owner. Zero is left out. */
   readonly count?: number;
-  /** How the setting stands, shown only in the phone's list. */
+  /** The phone shows this status. The desktop also shows the owner’s trivia credit. */
   readonly value?: string;
 }
 
@@ -141,8 +142,8 @@ export function ManagementShell(props: ManagementShellProps) {
                     onClick={() => props.onSection(item.id)}
                   >
                     <span class="min-w-0 flex-1 truncate">{item.label}</span>
-                    <Show when={item.count}>
-                      <span class="text-sm text-muted-foreground">{item.count}</span>
+                    <Show when={item.count || (item.id === "trivia" && item.value)}>
+                      <span class="truncate text-sm text-muted-foreground">{item.count || item.value}</span>
                     </Show>
                   </button>
                 </li>
