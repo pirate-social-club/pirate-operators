@@ -1762,10 +1762,237 @@ test("Host service: zero send tables in SQLite, Rule 11 slow delivery returns 50
 });
 
 // ============================================================================
-// 4. Randomized multi-history property test (SIMPLER.md requirement)
-//    Two tabs on Device A, Device B, lost storage, RPC lag, splits, reorgs,
-//    and 1-hour stale approvals — comparing what went on-chain against what
-//    the member wanted and was told.
+// 4. Regression tests for DECISION-STATELESS.md (RED on 2be67b720 before repair)
+// ============================================================================
+
+test("DECISION-STATELESS #1, #7 (SECOND 1, 3, 4; REVIEW 1, 2, 4): retry check sees F despite G, older finalized W0 never terminates W2 inside until, fin.time <= until still catches finalized F, and past until at -200/-500 is refused", async () => {
+  // (a) SECOND 1 / REVIEW 1: F lands -> Device B sends G -> losing fork gives F false Not sent ->
+  //     Device A prepares retry R -> canonical branch (F -> G) returns while R is still Checking ->
+  //     polling R while carrying prior F MUST report F (never hide F behind replaced(G))!
+  {
+    const world = new PretendSendWorld(dayAt(0));
+    world.held_.set(WALLET_1, 1_000);
+    const cfg = makeConfig(world);
+
+    const prepF = await prepareCoinSend(cfg, {
+      member: MEMBER_1,
+      wallet: WALLET_1,
+      to: RECIPIENT_1,
+      amount: 5,
+      shown: zeroHash,
+      nonce: "0x000000000101",
+    });
+    assert.equal(prepF.kind, "prepared");
+    world.executeBatch(WALLET_1, prepF.calls);
+
+    const prepG = await prepareCoinSend(cfg, {
+      member: MEMBER_1,
+      wallet: WALLET_1,
+      to: RECIPIENT_2,
+      amount: 7,
+      shown: prepF.what,
+      nonce: "0x000000000102",
+    });
+    assert.equal(prepG.kind, "prepared");
+    world.executeBatch(WALLET_1, prepG.calls);
+
+    // Non-empty losing fork hides F and G past F.until, so Device A prepares retry R on that fork.
+    const forkTip: SimBlock = {
+      number: world.head.number + 1n,
+      hash: keccak256(toHex("non-empty-losing-fork-1")).toLowerCase() as Hex,
+      time: prepF.until + 10,
+      entries: [
+        {
+          txHash: keccak256(toHex("fork-unrelated-tx")).toLowerCase() as Hex,
+          account: WALLET_2,
+          line: LINE,
+          before: zeroHash,
+          what: keccak256(toHex("fork-unrelated-what")).toLowerCase() as Hex,
+          until: prepF.until + 100,
+          coinTransfers: [{ from: WALLET_2, to: RECIPIENT_3, value: wei(1) }],
+          ok: true,
+        },
+      ],
+    };
+    world.viewBlocks = [world.blocks[0]!, forkTip];
+    const prepR = await prepareCoinSend(
+      makeConfig(world, { clock: () => forkTip.time }),
+      {
+        member: MEMBER_1,
+        wallet: WALLET_1,
+        to: RECIPIENT_1,
+        amount: 5,
+        shown: zeroHash,
+        nonce: "0x000000000103",
+        priorWhats: [
+          { what: prepF.what, to: RECIPIENT_1, amount: 5, until: prepF.until },
+        ],
+      },
+    );
+    assert.equal(prepR.kind, "prepared");
+
+    // Canonical branch (F -> G) returns while Device A is polling R!
+    world.viewBlocks = null;
+    world.mine(200);
+    world.finalizeHead();
+    const pollDuringR = await checkCoinSend(cfg, {
+      member: MEMBER_1,
+      wallet: WALLET_1,
+      shown: zeroHash,
+      check: {
+        what: prepR.what,
+        before: zeroHash,
+        until: prepR.until,
+        to: RECIPIENT_1,
+        amount: 5,
+      },
+      priorWhats: [
+        { what: prepF.what, to: RECIPIENT_1, amount: 5, until: prepF.until },
+      ],
+    });
+    // Server MUST surface F (not hide F behind replaced(G)!)
+    const sawF =
+      (pollDuringR.check?.status === "sent" && pollDuringR.check.what === prepF.what) ||
+      (pollDuringR.head?.kind === "prior_went" && pollDuringR.head.payment.what === prepF.what);
+    assert.equal(sawF, true, "checking R alongside prior F must surface F instead of hiding it behind G");
+  }
+
+  // (b) SECOND 3 / REVIEW 2: older finalized ancestor W0 must NOT finalize-replace W2 behind unfinalized W1 inside W2.until!
+  {
+    const world = new PretendSendWorld(dayAt(1));
+    world.held_.set(WALLET_1, 1_000);
+    const cfg = makeConfig(world);
+
+    const w0 = await prepareCoinSend(cfg, {
+      member: MEMBER_1,
+      wallet: WALLET_1,
+      to: RECIPIENT_3,
+      amount: 10,
+      shown: zeroHash,
+      nonce: "0x000000000201",
+    });
+    assert.equal(w0.kind, "prepared");
+    world.executeBatch(WALLET_1, w0.calls);
+    world.finalizeHead();
+
+    world.mine(10);
+    const w1 = await prepareCoinSend(cfg, {
+      member: MEMBER_1,
+      wallet: WALLET_1,
+      to: RECIPIENT_2,
+      amount: 4,
+      shown: w0.what,
+      nonce: "0x000000000202",
+    });
+    assert.equal(w1.kind, "prepared");
+    world.executeBatch(WALLET_1, w1.calls);
+
+    const w2 = await prepareCoinSend(cfg, {
+      member: MEMBER_1,
+      wallet: WALLET_1,
+      to: RECIPIENT_1,
+      amount: 5,
+      shown: w1.what,
+      nonce: "0x000000000203",
+    });
+    assert.equal(w2.kind, "prepared");
+
+    // 1-block reorg drops W1 while W2 is still well inside W2.until!
+    assert.equal(world.reorgBack(1, 1), true);
+    assert.ok(world.head.time < w2.until);
+    const w2Check = await checkCoinSend(cfg, {
+      member: MEMBER_1,
+      wallet: WALLET_1,
+      shown: w1.what,
+      check: {
+        what: w2.what,
+        before: w1.what,
+        until: w2.until,
+        to: RECIPIENT_1,
+        amount: 5,
+      },
+    });
+    assert.equal(w2Check.check?.status, "checking");
+    assert.equal(w2Check.check?.finalized, false);
+  }
+
+  // (c) SECOND 4 / REVIEW note 5: finalized F with fin.time <= F.until MUST be found even if latest is a losing fork past F.until!
+  {
+    const world = new PretendSendWorld(dayAt(2));
+    world.held_.set(WALLET_1, 1_000);
+    const cfg = makeConfig(world);
+
+    const f = await prepareCoinSend(cfg, {
+      member: MEMBER_1,
+      wallet: WALLET_1,
+      to: RECIPIENT_1,
+      amount: 5,
+      shown: zeroHash,
+      nonce: "0x000000000301",
+    });
+    assert.equal(f.kind, "prepared");
+    world.executeBatch(WALLET_1, f.calls);
+    world.finalizeHead();
+    assert.ok(world.head.time <= f.until);
+
+    // Split/losing latest branch past f.until without F, while finalized still has F (at fin.time <= f.until)!
+    world.finalizedOverrideBlocks = [...world.blocks];
+    world.viewBlocks = [
+      world.blocks[0]!,
+      {
+        number: world.head.number + 2n,
+        hash: keccak256(toHex("split-past-until")).toLowerCase() as Hex,
+        time: f.until + 20,
+        entries: [],
+      },
+    ];
+    const checked = await checkCoinSend(cfg, {
+      member: MEMBER_1,
+      wallet: WALLET_1,
+      shown: zeroHash,
+      check: {
+        what: f.what,
+        before: zeroHash,
+        until: f.until,
+        to: RECIPIENT_1,
+        amount: 5,
+      },
+    });
+    assert.equal(checked.check?.status, "sent");
+    assert.equal(checked.check?.finalized, true);
+  }
+
+  // (d) REVIEW 4 / DECISION-STATELESS #7: refuse until <= serverNow (test -200 and -500)!
+  {
+    const world = new PretendSendWorld(dayAt(3));
+    world.held_.set(WALLET_1, 1_000);
+    const cfg = makeConfig(world);
+    for (const offset of [-200, -500]) {
+      world.reportedTimeOffset = offset;
+      await assert.rejects(
+        () =>
+          prepareCoinSend(cfg, {
+            member: MEMBER_1,
+            wallet: WALLET_1,
+            to: RECIPIENT_1,
+            amount: 5,
+            shown: zeroHash,
+            nonce: "0x000000000401",
+          }),
+        (err: unknown) => err instanceof CoinSendError && err.code === "try_again",
+        `reportedTimeOffset=${offset} must be refused`,
+      );
+    }
+    world.reportedTimeOffset = 0;
+  }
+});
+
+// ============================================================================
+// 5. Randomized multi-history property test (SIMPLER.md + DECISION-STATELESS.md)
+//    Two tabs sharing storage on Device A, Device B paying in between,
+//    non-empty losing forks, lost storage (per-intent exemption only), RPC lag,
+//    splits, reorgs, and 1-hour stale approvals — checking canonical transfers
+//    against member intent AND checking both finalized Sent and finalized Absent.
 // ============================================================================
 
 function mulberry32(seed: number) {
@@ -1782,33 +2009,41 @@ function mulberry32(seed: number) {
 interface SimPendingApproval {
   calls: readonly Call[];
   what: Hex;
+  before: Hex;
   until: number;
   to: Address;
   amount: number;
   intentId: number;
 }
 
-interface SimClientDevice {
-  name: string;
-  seen: Hex;
-  maxBlock: bigint;
-  unfinalized: {
-    what: Hex;
-    before: Hex;
-    until: number;
-    to: Address;
-    amount: number;
-    reported: "checking" | "sent";
-    intentId: number;
-  } | null;
-  priorNotSent: (CoinSendPriorEntry & { intentId: number })[];
-  /** Currently active intent the member is trying to get paid (null if idle). */
-  activeIntent: { id: number; to: Address; amount: number } | null;
-  /** Finalized `sent` payments this device has told the member about. */
-  toldFinalizedSent: { what: Hex; to: Address; amount: number }[];
+interface SimStoredPress {
+  what: Hex;
+  before: Hex;
+  until: number;
+  to: Address;
+  amount: number;
+  reported: "checking" | "sent" | "not_sent";
+  intentId: number;
 }
 
-test("Property test (80 randomized histories): two tabs, two devices, lost storage, RPC lag/splits, reorgs, and stale approvals never double-pay, never misreport finalized Sent, and never lock out", { timeout: 30_000 }, async () => {
+interface SimDeviceStorage {
+  seen: Hex;
+  maxBlock: bigint;
+  presses: Map<Hex, SimStoredPress>;
+}
+
+interface SimClientTab {
+  name: string;
+  storage: SimDeviceStorage;
+  /** Currently active intent the member is trying to get paid (null if idle). */
+  activeIntent: { id: number; to: Address; amount: number } | null;
+  /** Finalized `sent` payments this tab told the member about. */
+  toldFinalizedSent: { what: Hex; to: Address; amount: number }[];
+  /** Finalized `not_sent` or `replaced` presses this tab told the member did NOT go. */
+  toldFinalizedAbsent: Hex[];
+}
+
+test("Property test (80 randomized histories): Rule-1 client with shared tab storage, Device B paying in between, non-empty forks, reorgs, and stale approvals never double-pay, never misreport finalized Sent or Absent, and never lock out", { timeout: 30_000 }, async () => {
   const rand = mulberry32(0x20261226);
   const recipients = [RECIPIENT_1, RECIPIENT_2, RECIPIENT_3];
   let nonceCounter = 1;
@@ -1820,270 +2055,336 @@ test("Property test (80 randomized histories): two tabs, two devices, lost stora
     world.held_.set(WALLET_1, 100_000);
     const cfg = makeConfig(world, { prunedFinalBlocks: 40n });
 
-    // 3 client contexts: Tab A1 & Tab A2 (two tabs on Device A) + Device B.
-    const devices: SimClientDevice[] = [
+    // Tab A1 and Tab A2 share ONE storage on Device A; Device B has its own storage!
+    const deviceAStorage: SimDeviceStorage = {
+      seen: zeroHash,
+      maxBlock: 0n,
+      presses: new Map(),
+    };
+    const deviceBStorage: SimDeviceStorage = {
+      seen: zeroHash,
+      maxBlock: 0n,
+      presses: new Map(),
+    };
+    const tabs: SimClientTab[] = [
       {
         name: "tabA1",
-        seen: zeroHash,
-        maxBlock: 0n,
-        unfinalized: null,
-        priorNotSent: [],
+        storage: deviceAStorage,
         activeIntent: null,
         toldFinalizedSent: [],
+        toldFinalizedAbsent: [],
       },
       {
         name: "tabA2",
-        seen: zeroHash,
-        maxBlock: 0n,
-        unfinalized: null,
-        priorNotSent: [],
+        storage: deviceAStorage,
         activeIntent: null,
         toldFinalizedSent: [],
+        toldFinalizedAbsent: [],
       },
       {
         name: "deviceB",
-        seen: zeroHash,
-        maxBlock: 0n,
-        unfinalized: null,
-        priorNotSent: [],
+        storage: deviceBStorage,
         activeIntent: null,
         toldFinalizedSent: [],
+        toldFinalizedAbsent: [],
       },
     ];
 
     const approvals: SimPendingApproval[] = [];
     const whatToIntent = new Map<Hex, number>();
     let nextIntentId = 1;
-    // Member wants AT MOST one canonical transfer per intentId!
-    const intentsCompletedOnChain = new Map<number, number>();
-    // Track how many times storage was lost on a device while an unmined or
-    // unacknowledged press existed (SIMPLER.md accepted boundary).
-    let storageWipedDuringOpenIntent = false;
+    // Exact per-intent exemption ONLY for intents whose device storage was wiped mid-flight.
+    const wipedIntents = new Set<number>();
 
-    const stepDevice = async (dev: SimClientDevice) => {
-      // Optionally inject transient RPC lag (older snapshot) or hash-pin miss.
+    const makeNonEmptyFork = (): SimBlock[] => {
+      const baseIdx = Math.max(
+        0,
+        world.blocks.findIndex(
+          (b) => world.finalizedHeight !== null && b.number === world.finalizedHeight,
+        ),
+      );
+      const prefix = world.blocks.slice(0, baseIdx + 1);
+      const baseBlock = prefix.at(-1)!;
+      // Pick a rival payment (possibly from approvals or a synthetic rival on a non-empty fork!).
+      let baseLast: Hex = zeroHash;
+      for (const b of prefix) {
+        for (const e of b.entries) {
+          if (e.account === WALLET_1 && e.line === LINE && e.ok) {
+            baseLast = e.what;
+          }
+        }
+      }
+      const rivalNonce = nextNonce();
+      const rivalUntil = baseBlock.time + COIN_SEND_WINDOW_SECONDS;
+      const rivalBuilt = buildCoinSendCalls({
+        chainId: TEST_CHAIN_ID,
+        contract: ONE_AT_A_TIME_TESTNET_ADDRESS,
+        coin: COIN_ADDR,
+        account: WALLET_1,
+        line: LINE,
+        before: baseLast,
+        until: rivalUntil,
+        nonce: rivalNonce,
+        to: RECIPIENT_3,
+        amount: 3,
+      });
+      const forkTime = Math.max(world.head.time, baseBlock.time + 5);
+      const forkBlock: SimBlock = {
+        number: Math.max(world.head.number, baseBlock.number + 1n),
+        hash: keccak256(
+          toHex(`non-empty-fork-${trial}-${nonceCounter++}`),
+        ).toLowerCase() as Hex,
+        time: forkTime,
+        entries:
+          rand() < 0.7
+            ? [
+                {
+                  txHash: keccak256(
+                    toHex(`fork-tx-${trial}-${nonceCounter++}`),
+                  ).toLowerCase() as Hex,
+                  account: WALLET_1,
+                  line: LINE,
+                  before: baseLast,
+                  what: rivalBuilt.what,
+                  until: rivalUntil,
+                  coinTransfers: [
+                    { from: WALLET_1, to: RECIPIENT_3, value: wei(3) },
+                  ],
+                  ok: true,
+                },
+              ]
+            : [],
+      };
+      return [...prefix, forkBlock];
+    };
+
+    const stepTab = async (tab: SimClientTab) => {
+      const store = tab.storage;
       const prevView = world.viewBlocks;
       const prevFailPin = world.failLookHashPin;
       const rFault = rand();
       if (rFault < 0.08 && world.blocks.length > 2) {
-        // Lagging RPC serving an older prefix
         const cut = 1 + Math.floor(rand() * (world.blocks.length - 1));
         world.viewBlocks = world.blocks.slice(0, cut);
-      } else if (rFault < 0.14) {
-        // Temporary losing fork
-        const baseIdx = Math.max(
-          0,
-          world.blocks.findIndex(
-            (b) => world.finalizedHeight !== null && b.number === world.finalizedHeight,
-          ),
-        );
-        const prefix = world.blocks.slice(0, baseIdx + 1);
-        const forkBlock: SimBlock = {
-          number: world.head.number,
-          hash: keccak256(
-            toHex(`rand-fork-${trial}-${nonceCounter++}`),
-          ).toLowerCase() as Hex,
-          time: world.head.time,
-          entries: [],
-        };
-        world.viewBlocks = [...prefix, forkBlock];
-      } else if (rFault < 0.18) {
+      } else if (rFault < 0.22) {
+        world.viewBlocks = makeNonEmptyFork();
+      } else if (rFault < 0.26) {
         world.failLookHashPin = true;
       }
 
       try {
-        // 1. Rule 13: check unfinalized press first!
-        if (dev.unfinalized) {
-          const target = dev.unfinalized;
+        // 1. Rule-1 client checks its unresolved presses (keeping every press under its `what` until finalized for itself).
+        const unresolved = [...store.presses.values()];
+        const activePress =
+          unresolved.find((p) => p.reported !== "not_sent") ?? null;
+        if (activePress) {
+          const priors = unresolved
+            .filter((p) => p.what !== activePress.what)
+            .map((p) => ({
+              what: p.what,
+              to: p.to,
+              amount: p.amount,
+              until: p.until,
+            }));
           const res = await checkCoinSend(cfg, {
             member: MEMBER_1,
             wallet: WALLET_1,
-            shown: dev.seen,
-            minBlock: dev.maxBlock > 0n ? dev.maxBlock : undefined,
+            shown: store.seen,
+            minBlock: store.maxBlock > 0n ? store.maxBlock : undefined,
             check: {
-              what: target.what,
-              before: target.before,
-              until: target.until,
-              to: target.to,
-              amount: target.amount,
+              what: activePress.what,
+              before: activePress.before,
+              until: activePress.until,
+              to: activePress.to,
+              amount: activePress.amount,
             },
+            priorWhats: priors,
           });
           const bn = BigInt(res.blockNumber);
-          if (bn < dev.maxBlock) return;
-          dev.maxBlock = bn;
+          if (bn < store.maxBlock) return;
+          store.maxBlock = bn;
           const out = res.check!;
           if (out.status === "sent") {
-            dev.seen = out.what;
-            dev.priorNotSent = [];
+            store.seen = out.what;
             if (out.finalized) {
-              dev.unfinalized = null;
-              dev.toldFinalizedSent.push({
+              store.presses.delete(out.what);
+              tab.toldFinalizedSent.push({
                 what: out.what,
                 to: out.to,
                 amount: out.amount,
               });
             } else {
-              dev.unfinalized = { ...target, reported: "sent" };
+              store.presses.set(out.what, { ...activePress, reported: "sent" });
             }
-            if (dev.activeIntent?.id === target.intentId) {
-              dev.activeIntent = null;
+            if (tab.activeIntent?.id === activePress.intentId) {
+              tab.activeIntent = null;
             }
           } else if (out.status === "unclear") {
-            dev.seen = out.what;
-            dev.priorNotSent = [];
-            dev.unfinalized = null;
-            if (dev.activeIntent?.id === target.intentId) {
-              dev.activeIntent = null;
+            store.seen = out.what;
+            store.presses.delete(out.what);
+            if (tab.activeIntent?.id === activePress.intentId) {
+              tab.activeIntent = null;
             }
           } else if (out.status === "replaced") {
-            dev.unfinalized = null;
-            if (out.replacedBy.status === "none") {
-              dev.seen = zeroHash;
-              dev.priorNotSent = [];
+            if (out.finalized) {
+              store.presses.delete(activePress.what);
+              tab.toldFinalizedAbsent.push(activePress.what);
             } else {
-              // Member sees the winning payment and acknowledges it.
-              dev.seen = out.replacedBy.what;
-              dev.priorNotSent = [];
-              // If the winning payment already paid the same bill (e.g. other tab),
-              // member decides whether the intent is already satisfied!
+              store.presses.set(activePress.what, {
+                ...activePress,
+                reported: "not_sent",
+              });
+            }
+            if (out.replacedBy.status === "none") {
+              store.seen = zeroHash;
+            } else {
+              store.seen = out.replacedBy.what;
               const winnerIntent = whatToIntent.get(out.replacedBy.what);
               if (
-                dev.activeIntent &&
+                tab.activeIntent &&
                 out.replacedBy.status === "sent" &&
-                (winnerIntent === dev.activeIntent.id ||
-                  (out.replacedBy.to === dev.activeIntent.to &&
-                    out.replacedBy.amount === dev.activeIntent.amount))
+                (winnerIntent === tab.activeIntent.id ||
+                  (out.replacedBy.to === tab.activeIntent.to &&
+                    out.replacedBy.amount === tab.activeIntent.amount))
               ) {
-                dev.activeIntent = null;
+                tab.activeIntent = null;
               }
             }
           } else if (out.status === "not_sent") {
-            if (target.reported === "sent") {
-              // Reorg caught! Revert `shown` back to `target.before` and retry same intent.
-              dev.seen = target.before;
-              dev.activeIntent = {
-                id: target.intentId,
-                to: target.to,
-                amount: target.amount,
+            if (activePress.reported === "sent") {
+              store.seen = activePress.before;
+              tab.activeIntent = {
+                id: activePress.intentId,
+                to: activePress.to,
+                amount: activePress.amount,
               };
             }
-            dev.unfinalized = null;
-            if (
-              !out.finalized &&
-              dev.priorNotSent.length < COIN_SEND_MAX_PRIOR_WHATS &&
-              !dev.priorNotSent.some((p) => p.what === target.what)
-            ) {
-              dev.priorNotSent.push({
-                what: target.what,
-                to: target.to,
-                amount: target.amount,
-                until: target.until,
-                intentId: target.intentId,
+            if (out.finalized) {
+              store.presses.delete(activePress.what);
+              tab.toldFinalizedAbsent.push(activePress.what);
+            } else {
+              store.presses.set(activePress.what, {
+                ...activePress,
+                reported: "not_sent",
               });
             }
           } else if (out.status === "checking") {
-            if (target.reported === "sent") {
-              dev.seen = target.before;
-              dev.unfinalized = { ...target, reported: "checking" };
+            if (activePress.reported === "sent") {
+              store.seen = activePress.before;
+              store.presses.set(activePress.what, {
+                ...activePress,
+                reported: "checking",
+              });
             }
           }
           return;
         }
 
-        // 2. If idle, start a new member intent with probability 0.6.
-        if (!dev.activeIntent && rand() < 0.6) {
+        // 2. If idle, start a new member intent with probability 0.65.
+        if (!tab.activeIntent && rand() < 0.65) {
           const to = recipients[Math.floor(rand() * recipients.length)]!;
           const amount = 1 + Math.floor(rand() * 20);
-          dev.activeIntent = { id: nextIntentId++, to, amount };
+          tab.activeIntent = { id: nextIntentId++, to, amount };
         }
-        if (!dev.activeIntent) return;
+        if (!tab.activeIntent) return;
 
-        // Rule 17: if 10 unfinalized Not sent entries, poll status to prune finalized ones.
-        if (dev.priorNotSent.length >= COIN_SEND_MAX_PRIOR_WHATS) {
+        const allPrior = [...store.presses.values()].map((p) => ({
+          what: p.what,
+          to: p.to,
+          amount: p.amount,
+          until: p.until,
+        }));
+
+        // Cap of 10 unresolved presses: poll to prune finalized ones before preparing!
+        if (allPrior.length >= COIN_SEND_MAX_PRIOR_WHATS) {
           const st = await checkCoinSend(cfg, {
             member: MEMBER_1,
             wallet: WALLET_1,
-            shown: dev.seen,
-            minBlock: dev.maxBlock > 0n ? dev.maxBlock : undefined,
-            priorWhats: dev.priorNotSent,
+            shown: store.seen,
+            minBlock: store.maxBlock > 0n ? store.maxBlock : undefined,
+            priorWhats: allPrior,
           });
           const bn = BigInt(st.blockNumber);
-          if (bn < dev.maxBlock) return;
-          dev.maxBlock = bn;
-          if (st.finalizedNotSent?.length) {
-            const set = new Set(st.finalizedNotSent);
-            dev.priorNotSent = dev.priorNotSent.filter((p) => !set.has(p.what));
+          if (bn < store.maxBlock) return;
+          store.maxBlock = bn;
+          for (const doneWhat of st.finalizedNotSent ?? []) {
+            store.presses.delete(doneWhat);
+            tab.toldFinalizedAbsent.push(doneWhat);
           }
           if (st.head?.kind === "prior_went" && st.head.payment.status === "sent") {
-            dev.seen = st.head.payment.what;
-            dev.priorNotSent = [];
-            dev.activeIntent = null;
+            store.seen = st.head.payment.what;
+            if (st.head.payment.finalized) {
+              store.presses.delete(st.head.payment.what);
+              tab.toldFinalizedSent.push({
+                what: st.head.payment.what,
+                to: st.head.payment.to,
+                amount: st.head.payment.amount,
+              });
+            }
+            tab.activeIntent = null;
           }
           return;
         }
 
-        // 3. Prepare send for activeIntent (frozen shown = dev.seen, fresh 6-byte nonce).
-        const intent = dev.activeIntent;
+        // 3. Prepare send for activeIntent carrying ALL unresolved presses.
+        const intent = tab.activeIntent;
         const prep = await prepareCoinSend(cfg, {
           member: MEMBER_1,
           wallet: WALLET_1,
           to: intent.to,
           amount: intent.amount,
-          shown: dev.seen,
+          shown: store.seen,
           nonce: nextNonce(),
-          minBlock: dev.maxBlock > 0n ? dev.maxBlock : undefined,
-          priorWhats: dev.priorNotSent,
+          minBlock: store.maxBlock > 0n ? store.maxBlock : undefined,
+          priorWhats: allPrior,
         });
         const bn = BigInt(prep.blockNumber);
-        if (bn < dev.maxBlock) return;
-        dev.maxBlock = bn;
+        if (bn < store.maxBlock) return;
+        store.maxBlock = bn;
 
         if (prep.kind === "prior_went") {
-          // Rule 7 / 17: earlier Not sent press went after all!
           if (prep.payment.status === "sent") {
-            dev.seen = prep.payment.what;
-            dev.priorNotSent = [];
+            store.seen = prep.payment.what;
             if (prep.payment.finalized) {
-              dev.toldFinalizedSent.push({
+              store.presses.delete(prep.payment.what);
+              tab.toldFinalizedSent.push({
                 what: prep.payment.what,
                 to: prep.payment.to,
                 amount: prep.payment.amount,
               });
             } else {
-              dev.unfinalized = {
+              const prev = store.presses.get(prep.payment.what);
+              store.presses.set(prep.payment.what, {
                 what: prep.payment.what,
-                before: prep.payment.before ?? dev.seen,
-                until: prep.payment.until ?? prep.payment.at + 120,
+                before: prep.payment.before ?? prev?.before ?? store.seen,
+                until: prep.payment.until ?? prev?.until ?? prep.payment.at + 120,
                 to: prep.payment.to,
                 amount: prep.payment.amount,
                 reported: "sent",
-                intentId: intent.id,
-              };
+                intentId: prev?.intentId ?? intent.id,
+              });
             }
-            dev.activeIntent = null;
+            tab.activeIntent = null;
           } else if (prep.payment.status === "unclear") {
-            dev.seen = prep.payment.what;
-            dev.priorNotSent = [];
-            dev.activeIntent = null;
+            store.seen = prep.payment.what;
+            store.presses.delete(prep.payment.what);
+            tab.activeIntent = null;
           }
           return;
         }
         if (prep.kind === "none") {
-          dev.seen = zeroHash;
-          dev.priorNotSent = [];
+          store.seen = zeroHash;
           return;
         }
         if (prep.kind === "unseen") {
           if (prep.payment.status === "sent" || prep.payment.status === "unclear") {
-            dev.seen = prep.payment.what;
-            dev.priorNotSent = [];
+            store.seen = prep.payment.what;
           }
           return;
         }
 
-        // Prepared! Save in memory/storage BEFORE handing off to wallet queue.
         whatToIntent.set(prep.what, intent.id);
-        dev.unfinalized = {
+        store.presses.set(prep.what, {
           what: prep.what,
           before: prep.before,
           until: prep.until,
@@ -2091,10 +2392,11 @@ test("Property test (80 randomized histories): two tabs, two devices, lost stora
           amount: prep.amount,
           reported: "checking",
           intentId: intent.id,
-        };
+        });
         approvals.push({
           calls: prep.calls,
           what: prep.what,
+          before: prep.before,
           until: prep.until,
           to: prep.to,
           amount: prep.amount,
@@ -2110,118 +2412,122 @@ test("Property test (80 randomized histories): two tabs, two devices, lost stora
       }
     };
 
-    // Run 35 randomized events per history.
-    for (let step = 0; step < 35; step++) {
+    for (let step = 0; step < 45; step++) {
       const action = rand();
       if (action < 0.45) {
-        const dev = devices[Math.floor(rand() * devices.length)]!;
-        await stepDevice(dev);
-      } else if (action < 0.68 && approvals.length > 0) {
-        // Attempt to mine a queued approval (possibly out of order or stale 1 hour later).
+        const tab = tabs[Math.floor(rand() * tabs.length)]!;
+        await stepTab(tab);
+      } else if (action < 0.70 && approvals.length > 0) {
         const idx = Math.floor(rand() * approvals.length);
         const approval = approvals.splice(idx, 1)[0]!;
-        if (rand() < 0.1) world.mine(3600); // 1-hour stale approval -> must revert NotNow!
+        if (rand() < 0.08) world.mine(3600);
         try {
           world.executeBatch(WALLET_1, approval.calls);
         } catch (e) {
           assert.match(String(e), /NotNow/);
         }
       } else if (action < 0.78) {
-        // Advance time / mine empty blocks (sometimes expiring open presses).
         world.mine(rand() < 0.4 ? COIN_SEND_WINDOW_SECONDS + 5 : 15);
-      } else if (action < 0.86) {
+      } else if (action < 0.87) {
         // Reorg back 1 or 2 unfinalized blocks!
         world.reorgBack(1 + Math.floor(rand() * 2), 1);
-      } else if (action < 0.94) {
-        // Advance finality to current head.
+      } else if (action < 0.95) {
         world.finalizeHead();
       } else {
-        // Lost storage on one device (reload with clean browser state).
-        const dev = devices[Math.floor(rand() * devices.length)]!;
-        if (dev.activeIntent !== null || dev.unfinalized !== null || dev.priorNotSent.length > 0) {
-          storageWipedDuringOpenIntent = true;
+        // Storage wipe on one device: exempt ONLY the exact intents currently open/unresolved on that device!
+        const wipeA = rand() < 0.5;
+        const targetStorage = wipeA ? deviceAStorage : deviceBStorage;
+        for (const p of targetStorage.presses.values()) {
+          wipedIntents.add(p.intentId);
         }
-        dev.seen = zeroHash;
-        dev.maxBlock = 0n;
-        dev.unfinalized = null;
-        dev.priorNotSent = [];
-        dev.activeIntent = null;
+        for (const t of tabs) {
+          if (t.storage === targetStorage && t.activeIntent) {
+            wipedIntents.add(t.activeIntent.id);
+            t.activeIntent = null;
+          }
+        }
+        targetStorage.seen = zeroHash;
+        targetStorage.maxBlock = 0n;
+        targetStorage.presses.clear();
       }
     }
 
-    // Stabilize chain: clear remaining approvals past window, advance time, finalize!
+    // Stabilize chain and finalize!
     world.viewBlocks = null;
     world.failLookHashPin = false;
     world.mine(COIN_SEND_WINDOW_SECONDS + 10);
     world.finalizeHead();
 
-    // Check Invariant 1: ZERO duplicate execution of any intent (unless storage was
-    // explicitly wiped mid-flight, which SIMPLER.md documents as accepted).
     const canonical = world.canonicalTransfersFrom(WALLET_1);
     const canonicalByWhat = new Map(canonical.map((c) => [c.what, c]));
+
+    // Invariant 1: ZERO unintended double-pay on ANY non-wiped intent!
+    const countsByIntent = new Map<number, number>();
     for (const c of canonical) {
       const intentId = whatToIntent.get(c.what);
       assert.ok(intentId !== undefined);
-      intentsCompletedOnChain.set(
-        intentId,
-        (intentsCompletedOnChain.get(intentId) ?? 0) + 1,
+      countsByIntent.set(intentId, (countsByIntent.get(intentId) ?? 0) + 1);
+    }
+    for (const [intentId, count] of countsByIntent) {
+      if (wipedIntents.has(intentId)) continue;
+      assert.equal(
+        count,
+        1,
+        `trial ${trial}: non-wiped intent ${intentId} paid ${count} times on canonical chain!`,
       );
     }
-    if (!storageWipedDuringOpenIntent) {
-      for (const [intentId, count] of intentsCompletedOnChain) {
-        assert.equal(
-          count,
-          1,
-          `trial ${trial}: intent ${intentId} paid ${count} times on canonical chain!`,
-        );
-      }
-    }
 
-    // Check Invariant 2: Every finalized `Sent` reported by ANY device MUST exist
-    // identically on the canonical finalized chain!
-    for (const dev of devices) {
-      for (const told of dev.toldFinalizedSent) {
+    // Invariant 2: Every finalized Sent MUST exist identically on canonical chain!
+    // Invariant 3: Every finalized Not sent / replaced MUST NOT exist on canonical chain!
+    for (const tab of tabs) {
+      for (const told of tab.toldFinalizedSent) {
         const onChain = canonicalByWhat.get(told.what);
         assert.ok(
           onChain,
-          `trial ${trial} ${dev.name}: reported finalized Sent ${told.what} missing on chain!`,
+          `trial ${trial} ${tab.name}: reported finalized Sent ${told.what} missing on chain!`,
         );
         assert.equal(onChain.to, told.to);
         assert.equal(onChain.amount, told.amount);
       }
+      for (const absentWhat of tab.toldFinalizedAbsent) {
+        assert.equal(
+          canonicalByWhat.has(absentWhat),
+          false,
+          `trial ${trial} ${tab.name}: reported finalized Absent ${absentWhat} actually landed on canonical chain!`,
+        );
+      }
     }
 
-    // Check Invariant 3: Zero permanent lockout — every device can settle, acknowledge
-    // what it is shown, and successfully send one fresh verification coin on-chain!
-    for (const dev of devices) {
-      for (let settle = 0; settle < 12; settle++) {
-        if (dev.unfinalized) {
-          await stepDevice(dev);
-          continue;
-        }
+    // Invariant 4: Zero permanent lockout on either device!
+    for (const store of [deviceAStorage, deviceBStorage]) {
+      for (let settle = 0; settle < 15; settle++) {
+        const allPrior = [...store.presses.values()].map((p) => ({
+          what: p.what,
+          to: p.to,
+          amount: p.amount,
+          until: p.until,
+        }));
         const st = await checkCoinSend(cfg, {
           member: MEMBER_1,
           wallet: WALLET_1,
-          shown: dev.seen,
-          minBlock: dev.maxBlock > 0n ? dev.maxBlock : undefined,
-          priorWhats: dev.priorNotSent,
+          shown: store.seen,
+          minBlock: store.maxBlock > 0n ? store.maxBlock : undefined,
+          priorWhats: allPrior,
         });
-        dev.maxBlock = BigInt(st.blockNumber);
-        if (st.finalizedNotSent?.length) {
-          const drop = new Set(st.finalizedNotSent);
-          dev.priorNotSent = dev.priorNotSent.filter((p) => !drop.has(p.what));
+        store.maxBlock = BigInt(st.blockNumber);
+        for (const doneWhat of st.finalizedNotSent ?? []) {
+          store.presses.delete(doneWhat);
         }
-        if (st.head?.kind === "ready") break;
+        if (st.head?.kind === "ready" && store.presses.size === 0) break;
         if (st.head?.kind === "none") {
-          dev.seen = zeroHash;
-          dev.priorNotSent = [];
+          store.seen = zeroHash;
         } else if (
           st.head?.kind === "unseen" ||
           st.head?.kind === "prior_went"
         ) {
           assert.notEqual(st.head.payment.status, "checking");
-          dev.seen = st.head.payment.what;
-          dev.priorNotSent = [];
+          store.seen = st.head.payment.what;
+          store.presses.delete(st.head.payment.what);
         }
       }
       const verifyPrep = await prepareCoinSend(cfg, {
@@ -2229,20 +2535,25 @@ test("Property test (80 randomized histories): two tabs, two devices, lost stora
         wallet: WALLET_1,
         to: RECIPIENT_1,
         amount: 1,
-        shown: dev.seen,
+        shown: store.seen,
         nonce: nextNonce(),
-        minBlock: dev.maxBlock > 0n ? dev.maxBlock : undefined,
-        priorWhats: dev.priorNotSent,
+        minBlock: store.maxBlock > 0n ? store.maxBlock : undefined,
+        priorWhats: [...store.presses.values()].map((p) => ({
+          what: p.what,
+          to: p.to,
+          amount: p.amount,
+          until: p.until,
+        })),
       });
       assert.equal(
         verifyPrep.kind,
         "prepared",
-        `trial ${trial} ${dev.name}: permanently locked out (got ${verifyPrep.kind})`,
+        `trial ${trial}: device permanently locked out (got ${verifyPrep.kind})`,
       );
       world.executeBatch(WALLET_1, verifyPrep.calls);
       world.finalizeHead();
-      dev.seen = verifyPrep.what;
-      dev.maxBlock = world.head.number;
+      store.seen = verifyPrep.what;
+      store.maxBlock = world.head.number;
     }
   }
 });
