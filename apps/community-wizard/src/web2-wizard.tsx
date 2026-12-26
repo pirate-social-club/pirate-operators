@@ -1383,8 +1383,17 @@ export function Web2Wizard(props: { opening: Web2Snapshot; coinWallet?: CoinLaun
   ): Promise<Web2Snapshot | null> {
     const current = snapshot();
     if (!current) return null;
+    // Latch an auto-opened Coin step open across state transitions (such as
+    // confirming the coin live on chain) so CoinLivePage stays mounted until
+    // the owner presses Done.
+    const keepOpen =
+      action !== "coin-skip" && coinOpen() && coinScreen() === "auto";
     try {
       const snap = await api.send(action, input, current);
+      if (keepOpen && coinScreen() === "auto") {
+        setCoinEntry("setup");
+        setCoinScreen("open");
+      }
       setSnapshot(snap);
       return snap;
     } catch (e) {
