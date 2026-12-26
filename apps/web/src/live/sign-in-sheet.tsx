@@ -88,6 +88,8 @@ async function copyPageUrl(url: string, host: HTMLElement | null): Promise<boole
 export interface SignInSheetProps {
   /** Null while the sheet is closed. */
   readonly state: SignInSheetState | null;
+  /** Keep focus on Try again while a dismissible session read is pending. */
+  readonly rechecking?: boolean;
   readonly forceMobile?: boolean;
   /** The remembered account, for "account". */
   readonly account?: string;
@@ -115,7 +117,8 @@ export function SignInSheet(props: SignInSheetProps) {
   const [copyState, setCopyState] = createSignal<"ready" | "copied" | "select">("ready");
   let actionsHost: HTMLDivElement | undefined;
   createEffect(() => props.state, () => { setCopyState("ready"); });
-  const working = () => state() === "working";
+  const locked = () => state() === "working";
+  const working = () => locked() || props.rechecking;
   const opening = () => state() === "opening" || state() === "opening-slow";
   const browserAdvice = () => state() === "opening-slow" || state() === "open-failed";
   const locale = () => liveStatusLocale();
@@ -151,12 +154,12 @@ export function SignInSheet(props: SignInSheetProps) {
       open={props.state !== null}
       forceMobile={props.forceMobile}
       onOpenChange={(open) => {
-        if (!open && !working()) props.onClose?.();
+        if (!open && !locked()) props.onClose?.();
       }}
     >
       <ModalContent
         class={`flex outline-none w-full max-w-[440px] flex-col items-center justify-center gap-0 px-5 max-md:max-w-none ${browserAdvice() ? "min-h-[220px] py-6" : "h-[220px] py-0"}`}
-        hideCloseButton={working()}
+        hideCloseButton={locked()}
         hideCloseButtonOnMobile
         onCloseAutoFocus={(event) => {
           const target = props.returnFocus?.();
@@ -169,7 +172,7 @@ export function SignInSheet(props: SignInSheetProps) {
           class="flex flex-col items-center"
           role={state() === "account" ? undefined : working() || waiting() || opening() ? "status" : "alert"}
           aria-busy={working() || opening() ? "true" : undefined}
-          data-sign-in-state={state()}
+          data-sign-in-state={working() ? "working" : state()}
           {...(localized() ? liveStatusLocaleAttrs(locale()) : {})}
         >
           <Show when={state() !== "account"}>
@@ -244,12 +247,14 @@ export function SignInSheet(props: SignInSheetProps) {
             </Button>
           </div>
         </Show>
-        <Show when={!working() && !waiting() && !opening() && !browserAdvice() && state() !== "account"}>
+        <Show when={!locked() && !waiting() && !opening() && !browserAdvice() && state() !== "account"}>
           <Button
             class="mt-6 w-full shrink-0"
             size="lg"
             {...(state() === "failed" ? liveStatusLocaleAttrs(locale()) : {})}
+            aria-disabled={props.rechecking}
             onClick={() => {
+              if (props.rechecking) return;
               if (retries()) props.onRetry?.();
               else if (props.onReload) props.onReload();
               else location.reload();

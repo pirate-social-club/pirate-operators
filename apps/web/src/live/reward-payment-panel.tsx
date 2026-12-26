@@ -23,8 +23,8 @@ export function RewardPaymentPanel(props: {
   /** Looked for without an answer for a while. */
   unconfirmed: boolean;
   onCheckAgain: () => void;
-  /** The wallet step reached the service, and its end is not known here. */
-  onReplyLost: () => void;
+  outdated: boolean;
+  onDispatchEnd: () => void;
   data: RewardsData;
   /** The heading of the recorded payments, for what leads there. */
   heading?: (element: HTMLElement) => void;
@@ -65,7 +65,6 @@ export function RewardPaymentPanel(props: {
             timer = setTimeout(() => {
               resolve();
               report.abort();
-              props.onReplyLost();
             }, 15_000);
           }),
         ]);
@@ -74,10 +73,10 @@ export function RewardPaymentPanel(props: {
       }
     } catch (error) {
       keepReview = error instanceof RewardWalletAccountError;
-      if (dispatched) props.onReplyLost();
       throw error;
     } finally {
-      if (!keepReview) props.onSelect(null);
+      if (dispatched) props.onDispatchEnd();
+      if (dispatched || !keepReview) props.onSelect(null);
     }
   }
   const active = (p: RewardPayment) =>
@@ -215,7 +214,7 @@ export function RewardPaymentPanel(props: {
                 <Show when={active(payment) && isOldPaymentId(payment.guardNonce)}>
                   <Type as="p">{OLD_PAYMENT_MESSAGE}</Type>
                 </Show>
-                <Show when={active(payment)}>
+                <Show when={active(payment) && !props.outdated}>
                   <Button
                     variant="outline"
                     disabled={props.busy}

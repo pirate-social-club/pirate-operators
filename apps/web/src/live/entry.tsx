@@ -1100,6 +1100,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       location.assign(fragmentNavigationHref(href, new URL(location.href)));
       return;
     }
+    // A new tap supersedes the previous choice even while its song loads.
+    pendingLearning = undefined;
     const tap = ++learningLookup;
     const song = feed()?.posts.find(
       (item) => item.manifest.postId === requested.postId,
@@ -1269,8 +1271,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const timedOut = (failure: unknown) => failure instanceof DOMException && failure.name === "TimeoutError";
     let expired = false;
     try {
+      // A manual recheck can finish on its own deadline after dismissal.
+      // The attempt signal still excludes its answer and any further retry.
+      const parent = signInSheet() === "failed" ? undefined : signal;
       const readVerified = () => limitedRequest(
-        (signal) => get<CommunitySessionView>("/api/session", { signal }), timeoutMs, signal,
+        (signal) => get<CommunitySessionView>("/api/session", { signal }), timeoutMs, parent,
       );
       const result = timeoutMs === undefined
         ? await get<CommunitySessionView>("/api/session", opening() ? firstRead : limit && { signal: limit.signal })
@@ -2076,7 +2081,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
   }
   async function startOrResume(attempt: number) {
-    if (pendingVerification || sessionStatus() === "unavailable") setSignInSheet("working");
+    if (signInSheet() !== "failed" && (pendingVerification || sessionStatus() === "unavailable"))
+      setSignInSheet("working");
     if (pendingVerification) {
       return checkVerification(attempt, pendingVerification);
     }
@@ -2100,6 +2106,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   async function settleSignIn(attempt: number) {
     const firstAttempt = await startOrResume(attempt);
     if (!firstAttempt) return;
+    setSignInSheet("working");
     // Results are always public. A session still reads "off" when an old
     // withdrawal is on record, or when a slow check meant this sign-in was not
     // yet recorded as the publication permission. Either way, clear any old
@@ -3865,6 +3872,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         >
           <LazySignInSheet
             state={signInSheet()}
+            rechecking={signInSheet() === "failed" && settling()}
             account={knownAccount()}
             returnFocus={() =>
               signInReturnFocus?.isConnected ? signInReturnFocus : undefined
