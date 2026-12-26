@@ -3,11 +3,12 @@
 // rejection fencing, visibly recoverable blocked autoplay, source changes,
 // single play() per activation, and preserving user pause and teardown.
 import { render } from "@solidjs/web";
-import { createSignal, flush } from "solid-js";
+import { createRoot, createSignal, flush } from "solid-js";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { MEDIA_VERSION } from "../../../packages/community-media/contracts.ts";
+import { MEDIA_VERSION, type MediaFeedPage } from "../../../packages/community-media/contracts.ts";
 import type { MediaClient, MediaFeedItem } from "../src/media/client.ts";
 import { FeedVideoPlayer } from "../src/media/feed-video-player.tsx";
+import { createKeptFeed, type KeptFeed } from "../src/media/kept-feed.ts";
 import { MediaFeed } from "../src/media/MediaFeed.tsx";
 
 function deferred<T>() {
@@ -95,7 +96,7 @@ afterEach(() => {
 
 function mountFeed(
   client: Pick<MediaClient, "feed"> & Partial<Pick<MediaClient, "linked">>,
-  extra?: { linked?: string; startAt?: string },
+  extra?: { linked?: string; startAt?: string; kept?: KeptFeed },
 ): { host: HTMLDivElement; dispose: () => void } {
   const host = document.createElement("div");
   document.body.append(host);
@@ -103,6 +104,7 @@ function mountFeed(
     () => (
       <MediaFeed
         client={client}
+        kept={extra?.kept}
         linked={extra?.linked}
         startAt={extra?.startAt}
         onShare={() => {}}
@@ -1214,6 +1216,46 @@ test("failed feed video can be tapped to try again in English and Arabic and aut
     history.replaceState(null, "", original);
   }
 });
+
+for (const first of ["link", "feed"]) {
+  for (const result of ["listed", "only row", "link only", "missing"]) {
+    test(`Home keeps the ordinary page when the ${first} finishes first (${result})`, async () => {
+      vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+      vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+      const kept = createRoot((dispose) => {
+        disposers.push(dispose);
+        return createKeptFeed(() => "visitor");
+      });
+      const one = makeItem(1), two = makeItem(2), three = makeItem(3);
+      const items = result === "listed" ? [one, two, three]
+        : result === "only row" ? [two] : [one, three];
+      const page = deferred<MediaFeedPage>();
+      const link = deferred<MediaFeedPage>();
+      const { host } = mountFeed({
+        feed: (cursor) => cursor
+          ? Promise.resolve({ version: MEDIA_VERSION, items: [makeItem(4)], cursor: null })
+          : page.promise,
+        linked: () => link.promise,
+      }, { linked: two.id, kept });
+      const answerLink = () => link.resolve({
+        version: MEDIA_VERSION,
+        items: result === "missing" ? [] : [{ ...two, title: "Shared" }],
+        cursor: null,
+      });
+      const answerFeed = () => page.resolve({ version: MEDIA_VERSION, items, cursor: "next" });
+      await settle();
+      const replies = first === "link" ? [answerLink, answerFeed] : [answerFeed, answerLink];
+      for (const reply of replies) {
+        reply();
+        await settle();
+      }
+
+      expect(kept.take()).toMatchObject({ items, cursor: "next" });
+      expect(host.querySelectorAll(`[data-media-post="${two.id}"]`))
+        .toHaveLength(result === "missing" ? 0 : 1);
+    });
+  }
+}
 
 test("a shared video renders and plays before the feed list arrives, without jumping, duplicating, or double-playing", async () => {
   const item5 = makeItem(5);

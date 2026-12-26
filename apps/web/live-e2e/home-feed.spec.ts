@@ -951,6 +951,40 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await expect(videos(page)).toBeVisible();
     });
 
+    for (const refresh of ["fails", "succeeds"]) {
+      test(`Community returns Home to the shared video when refresh ${refresh}`, async ({ page }) => {
+        const path = "/api/media/feed";
+        const down = new Set<string>();
+        let answer!: () => void;
+        const until = new Promise<void>((done) => (answer = done));
+        await using site = await home({ hold: { path, until }, down });
+        try {
+          await page.goto(`${site.origin}/#video-${VIDEOS[1]!.id}`);
+          await plays(page, 2).toBe(true);
+          await expect(post(page, 1)).toHaveCount(0);
+        } finally {
+          answer();
+        }
+        await expect(post(page, 3)).toBeAttached();
+        await expect(post(page, 2)).toHaveCount(1);
+        await go(page, "#/community");
+        await expect(videos(page)).toHaveCount(0);
+
+        if (refresh === "fails") down.add(path);
+        else site.pages[0] = [VIDEOS[0]!, VIDEOS[1]!, VIDEOS[3]!];
+        if (screen === "phone")
+          await page.getByRole("button", { name: "Go back", exact: true }).click();
+        else await forYou(page).click();
+        await expect(page).toHaveURL(`${site.origin}/#/`);
+        if (refresh === "fails")
+          await expect(page.locator("[data-refresh-notice]")).toContainText("Couldn’t refresh");
+        else await expect(post(page, 4)).toBeAttached();
+        await expect(post(page, 2)).toBeInViewport({ ratio: 0.99 });
+        await plays(page, 2).toBe(true);
+        await swipe(page, 1, "ArrowUp");
+      });
+    }
+
     test("Back to a shared link shows the video that was left, a new link its own", async ({ page }) => {
       await using site = await home();
       await page.goto(`${site.origin}/#video-${VIDEOS[4]!.id}`);
