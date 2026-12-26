@@ -1,13 +1,13 @@
 import { bytes32, canonical, CommunityError, hashJson, integer, MAX_AUDIO_BYTES, object } from "../packages/community/common.ts";
+import { verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/linux/record-verification.ts";
+import { checkCollector, verifyCollectorProof, receiptHeader, type CollectorSelection } from "../packages/recognition/collector-channel.ts";
+import type { Mailbox } from "./recognition-mailbox.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import {
   authorizeCanonicalRequest, canonicalRequestBody, readCanonicalBytes, verifyCanonicalReceipt,
   type CanonicalWireRequest,
 } from "../packages/recognition/canonical-protocol.ts";
 import { collectorRelay } from "../packages/recognition/collector-stream.ts";
-
-// An in-process capability only. A deployment binding cannot supply this key.
-export const collectorCapability = Symbol("recognition collector");
 
 export interface CollectorFrame {
   status: number;
@@ -17,33 +17,25 @@ export interface CollectorFrame {
   last: boolean;
 }
 
-interface Mailbox {
-  open(body: string, limit: number, audioBytes: number): Promise<number>;
-  collect(): Promise<{ wire: string; generation: number } | null>;
-  claimed(id: string, generation: number): Promise<string | null>;
-  cancel(id: string): Promise<void>;
-  take(id: string): Promise<CollectorFrame | null>;
-  offer(id: string, generation: number, offset: number, frame: CollectorFrame): Promise<number>;
-  // The mailbox must recheck the current lease atomically on each delivery.
-  fetch(request: Request): Promise<Response>;
+type Box = DurableObjectStub<Mailbox>;
+export type CollectorRecords = readonly SignedRecord<CollectorSelection>[];
+
+export function collectorSelections(records: CollectorRecords, trust: TrustAnchor) {
+  const selections = new Map<string, CollectorSelection>();
+  for (const record of records) {
+    const selection = structuredClone(verifyRecord(record, trust));
+    if (selection.schema !== "pirate.recognition-collector/1" || selections.has(selection.communityId))
+      throw new Error("collector_selection_invalid");
+    selections.set(selection.communityId, selection);
+  }
+  return selections;
 }
 
-// No deployed peer verifier. Only an isolated caller can supply all three
-// dependencies. Identity and the current admission must be independent.
-export interface CollectorCapability {
-  verifyPeer(request: Request): Promise<{
-    role: "recognition" | "site"; communityId: string; installationId: string; configurationSha256: string;
-  } | null>;
-  current(communityId: string): Promise<{ config: CommunityConfig; installationId: string } | undefined>;
-  mailbox(key: string): Mailbox;
-}
-
-const receiptHeader = "x-pirate-canonical-receipt";
 const empty = (status: number) => new Response(null, { status, headers: { "cache-control": "no-store" } });
 
-async function open(request: Request, config: CommunityConfig, box: Mailbox) {
+async function open(request: Request, config: CommunityConfig, box: Box) {
   const wire = await authorizeCanonicalRequest(await canonicalRequestBody(request), config);
-  if (wire.payload.signer !== config.policies.recognition?.signer) return empty(403);
+  if (wire.payload.signer !== config.policies.recognition?.signer || hashJson(wire) !== request.headers.get("x-pirate-question-sha256")) return empty(403);
   const limit = Number(request.headers.get("x-wait-ms") ?? 30_000);
   if (!Number.isSafeInteger(limit) || limit <= 0 || limit > 30_000) return empty(400);
   const audioBytes = wire.payload.action === "audio"
@@ -78,7 +70,7 @@ async function open(request: Request, config: CommunityConfig, box: Mailbox) {
   return new Response(fixed.readable, { status: first.status, headers });
 }
 
-async function answer(request: Request, config: CommunityConfig, box: Mailbox, id: string, generation: number, upload: boolean) {
+async function answer(request: Request, config: CommunityConfig, box: Box, id: string, generation: number, upload: boolean) {
   const status = Number(request.headers.get("x-answer-status"));
   const mime = request.headers.get("content-type") ?? "";
   const receipt = request.headers.get(receiptHeader) ?? "";
@@ -107,22 +99,27 @@ async function answer(request: Request, config: CommunityConfig, box: Mailbox, i
   return empty(await box.offer(id, generation, 0, { status, mime, receipt, bytes, last: true }));
 }
 
-export async function collectorFetch(request: Request, capability: CollectorCapability) {
+export async function collectorFetch(request: Request, namespace: DurableObjectNamespace<Mailbox>,
+  selected: ReadonlyMap<string, CollectorSelection>, current: (id: string) => Promise<CommunityConfig>) {
   try {
     const url = new URL(request.url);
-    const [, , , communityId, verb, id, version, ...extra] = url.pathname.split("/");
-    if (request.method !== "POST" || url.search || extra.length || !communityId) return empty(404);
-    const peer = await capability.verifyPeer(request);
-    const role = verb === "open" || verb === "cancel" ? "recognition" : "site";
-    if (!peer || peer.role !== role || peer.communityId !== communityId) return empty(403);
-    const installed = await capability.current(communityId);
-    if (!installed?.installationId || peer.installationId !== installed.installationId) return empty(403);
-    const { config, installationId } = installed;
-    const configurationSha256 = hashJson(config);
-    if (config.communityId !== communityId || config.policies.recognition?.origin !== url.origin ||
-        ("installationId" in config && config.installationId !== installationId) ||
-        peer.configurationSha256 !== configurationSha256) return empty(403);
-    const box = capability.mailbox(hashJson({ communityId, installationId, configurationSha256 }));
+    const match = /^\/v1\/collector\/(0x[0-9a-f]{64})(\/challenge)?(\/(?:collect|open|cancel\/0x[0-9a-f]{64}|(?:answer|upload)\/0x[0-9a-f]{64}\/[1-9][0-9]{0,15}))$/.exec(url.pathname);
+    if (request.method !== "POST" || url.search || !match) return empty(404);
+    const [, communityId, challenge, path] = match;
+    const selection = selected.get(communityId);
+    if (!selection || url.origin !== selection.serviceOrigin) return empty(403);
+    const key = hashJson(selection), target = hashJson({ key, path });
+    const box = namespace.getByName(key);
+    if (challenge) {
+      const issued = await box.challenge(target);
+      return issued ? Response.json(issued, { headers: { "cache-control": "no-store" } }) : empty(429);
+    }
+    const proof = await verifyCollectorProof(selection, path, request.headers);
+    if (!proof || !await box.consume(target, proof.nonce, proof.expiresAt)) return empty(403);
+    const config = await current(communityId);
+    checkCollector(selection, config);
+    if (proof.expiresAt <= Date.now()) return empty(403);
+    const [, verb, id, version] = path.split("/");
     if (verb === "open" && id === undefined) return await open(request, config, box);
     if (verb === "collect" && id === undefined) {
       const claim = await box.collect();
@@ -130,13 +127,11 @@ export async function collectorFetch(request: Request, capability: CollectorCapa
       const wire = await authorizeCanonicalRequest(JSON.parse(claim.wire), config);
       return Response.json({ wire, generation: claim.generation }, { headers: { "cache-control": "no-store" } });
     }
-    if (!id || !/^0x[0-9a-f]{64}$/.test(id)) return empty(404);
     if (verb === "cancel" && version === undefined) {
       await box.cancel(id);
       return empty(204);
     }
-    if ((verb !== "answer" && verb !== "upload") || !/^[1-9][0-9]*$/.test(version) ||
-        !Number.isSafeInteger(Number(version))) return empty(404);
+    if (!Number.isSafeInteger(Number(version))) return empty(404);
     return await answer(request, config, box, id, Number(version), verb === "upload");
   } catch (error) {
     if (error instanceof CommunityError) return empty(error.code === "canonical_response_too_large" ? 413 : error.status);

@@ -8,6 +8,7 @@ import { hashJson, hashText } from "../packages/community/common.ts";
 import { communityId, address } from "../packages/community/manifest-core.ts";
 import { catalogCommunityFixture } from "./fixtures/recognition-community.ts";
 import { runRetainedBatch } from "./community-runtime.ts";
+import { recognitionWorker } from "../services/shared-recognition-worker.ts";
 import { sharedRecognitionRuntime, type RecognitionWake } from "../services/shared-recognition-runtime.ts";
 import { communityFetch, communityQueue, communityScheduled, type CommunityDependencies, type CommunityEnv } from "../services/community-application.ts";
 import { firstSong } from "../services/first-song-profile.ts";
@@ -37,7 +38,7 @@ function loadRecognitionSchema(): Promise<string[]> {
 }
 
 /** providerTimer and wrapProvider are explicit simulations of the deadline clock and provider network. */
-export async function reservationFixture(options:{secondCommunity?:boolean;secondCreator?:typeof recognitionOwner;serviceDatabase?:(db:D1Database)=>D1Database;
+export async function reservationFixture(options:{named?:boolean;secondCommunity?:boolean;secondCreator?:typeof recognitionOwner;serviceDatabase?:(db:D1Database)=>D1Database;
   providerTimer?:ProviderDeadlineTimer;diagnostics?:(event:RecognitionFailureEvent)=>void;timingDiagnostics?:RecognitionTimingSink;
   reservationTimingDiagnostics?:RecognitionReservationTimingSink;reservationRequestBudgetMs?:number;
   /** How long a status question is held; answered at once unless set. */
@@ -77,12 +78,15 @@ export async function reservationFixture(options:{secondCommunity?:boolean;secon
     counts={identifies:0,uploads:0,deletes:0,lookups:0},requests:Array<ReturnType<Request["clone"]>>=[],withdrawn=new Set<string>(),
     responses:Array<{path:string;status:number;body:string}>=[];
   let runtime:ReturnType<typeof sharedRecognitionRuntime>;
+  const worker = recognitionWorker([], () => runtime);
   const transport=async(request:Request)=>{
     requests.push(request.clone());const path=new URL(request.url).pathname;
     if(path==='/v1/reservations'&&flags.loseReserveBeforeService) {
       flags.loseReserveBeforeService=false;throw Error('simulated transport loss before central received the original');
     }
-    const response=await runtime.fetch(request);
+    const response = options.named
+      ? await worker.fetch(request as Parameters<typeof worker.fetch>[0], {} as Parameters<typeof worker.fetch>[1])
+      : await runtime.fetch(request);
     responses.push({path,status:response.status,body:await response.clone().text()});
     if((path==='/v1/reservations'&&flags.loseReserveAck)||(path.endsWith('/bind')&&flags.loseBindAck)||(path.endsWith('/commit')&&flags.loseCommitAck)) {
       flags.loseReserveAck=flags.loseBindAck=flags.loseCommitAck=false;throw Error('simulated lost central acknowledgement');
@@ -90,6 +94,7 @@ export async function reservationFixture(options:{secondCommunity?:boolean;secon
     return response;
   };
   const a = await catalogCommunityFixture(profile, transport, {}, {
+    named: options.named,
     ownerWallet: recognitionOwner.address,
     now: options.clientNow,
     ...window,
@@ -196,6 +201,7 @@ export async function reservationFixture(options:{secondCommunity?:boolean;secon
   });
   return {db,profile,binding,communities,communityOverrides,grants,apps,wakes,sends,flags,counts,requests,responses,files,
     withdrawOnChain:(community:string,postId:string)=>{withdrawn.add(community+":"+postId);},
+    collectorConfiguration:(id:string)=>runtime.collectorConfiguration(id),
     fetch:transport,beforeSign:(hook:()=>Promise<void>)=>{nextSign=hook;},async deliverShared(){const message=wakes.shift();if(!message)return;await runtime.queue({messages:[{body:message,ack(){},retry(){wakes.push(message);}} as unknown as Message<RecognitionWake>]});},
     /** One queue run of a reservation through the actual queue entrypoint; a failure is logged and retried later, not thrown. */
     runShared:(reservationId:string,message:Partial<Message<RecognitionWake>>={})=>runtime.queue({messages:[{body:{kind:'reservation',reservationId},ack(){},retry(){},...message} as unknown as Message<RecognitionWake>]}),

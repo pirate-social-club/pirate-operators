@@ -31,7 +31,8 @@ import {
   hashText,
   publicId,
 } from "../../packages/community/common.ts";
-import { validateConfig } from "../../packages/community/config-manifest.ts";
+import { directoryInstanceId, sharedNamespaceId } from "../../packages/community/shared-identity.ts";
+import { configurationState, validateConfiguration } from "../../packages/community/config-manifest.ts";
 import {
   CATALOG_OWNER_POLICY_HASH,
   CATALOG_OWNER_POLICY_VERSION,
@@ -88,6 +89,7 @@ export async function catalogCommunityFixture(
     community: identity,
     ownerWallet,
     publisherAccount = baselinePublisher,
+    named = false,
     now: clientNow,
   }: {
     grantSeconds?: number;
@@ -103,12 +105,14 @@ export async function catalogCommunityFixture(
     /** The owner wallet; defaults to the fixture's session wallet. */
     ownerWallet?: string;
     publisherAccount?: typeof baselinePublisher;
+    named?: boolean;
     /** Optional clock in milliseconds for reservation client verification. */
     now?: () => number;
   } = {},
 ) {
   const publisher=publisherAccount;
-  const configuration = validateConfig({
+  const communityKey = hashText("synthetic named community");
+  const configuration = validateConfiguration({
     ...baselineConfiguration,
     publisher:publisher.address.toLowerCase(),
     schema:"pirate.community-config/2",
@@ -124,6 +128,11 @@ export async function catalogCommunityFixture(
           },
         }
       : {}),
+    ...(named ? {
+      schema: "pirate.community-config/3", communityKey, installationId: publicId(),
+      communityId: directoryInstanceId(6343, communityKey), namespaceId: sharedNamespaceId(baselineConfiguration.tld),
+      registryCodeHash: hashText("registry"), registryAbiSha256: hashText("abi"), registrySourceCommit: "1".repeat(40),
+    } : {}),
     controller: ownerController.address.toLowerCase(),
     policies: {
       ...baselineConfiguration.policies,
@@ -133,7 +142,7 @@ export async function catalogCommunityFixture(
         sha256: CATALOG_OWNER_POLICY_HASH,
       },
     },
-  });
+  }, configurationState());
   const [communityResult, managedResult] = await Promise.allSettled([
     communityRuntime(),
     releaseFixture(1001, false, Math.max(3600, grantSeconds), false),
@@ -182,7 +191,7 @@ export async function catalogCommunityFixture(
       managed.db,
       parseSimple(m04).map((s) => managed.db.prepare(s)),
     );
-    managed.config.currentConfiguration = async () => configuration;
+    Object.assign(managed.config, { currentConfiguration: async () => configuration });
     const pairing = managed.config.pairings[0]!;
     Object.assign(pairing, {
       controller: configuration.controller,

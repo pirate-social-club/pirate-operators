@@ -4,7 +4,10 @@ import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { build } from "esbuild";
-import { Miniflare } from "miniflare";
+import { generateKeyPairSync } from "node:crypto";
+import { Miniflare, Response as MiniflareResponse } from "miniflare";
+import { signRecord } from "../../deploy/linux/installed-records.ts";
+import { collectorProof, collectorUrl, proofHeader, recognitionMailboxTransport, type CollectorSelection } from "../../packages/recognition/collector-channel.ts";
 import { canonical, hashJson } from "../../packages/community/common.ts";
 import {
   canonicalPath, signCanonicalRequest, type CanonicalWireRequest,
@@ -21,28 +24,39 @@ type Site = Awaited<ReturnType<typeof prepareSong>>;
 const receipt = "x-pirate-canonical-receipt";
 
 export async function workerMailbox(t: TestContext, service: ReservationFixture, f: Site, lease = 5_000, enabled = true) {
-  // Historical catalog fixtures predate installation IDs. Supply an independent
-  // installation and opaque channel identities only to this isolated runtime.
-  const sites = service.apps.map(({ f }) => ({
-    config: f.configuration, installationId: crypto.randomUUID(),
-    site: crypto.randomUUID(), recognition: crypto.randomUUID(),
-    prior: crypto.randomUUID(), stale: crypto.randomUUID(),
-  }));
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const trust = { keyId: "fixture", spki: publicKey.export({ type: "spki", format: "der" }).toString("base64") };
+  const control = crypto.randomUUID();
+  const sites = service.apps.map(({ f: { configuration: config } }) => {
+    // The historical controls use a separately pinned installation. The
+    // named journey also carries that identity in its shared configuration.
+    const installed = ("installationId" in config && config.installationId) || hashJson(crypto.randomUUID());
+    const selection: CollectorSelection = {
+      schema: "pirate.recognition-collector/1", installationId: installed, communityId: config.communityId,
+      configurationSha256: hashJson(config), siteOrigin: config.app.origin, publisher: config.publisher,
+      serviceOrigin: service.profile.origin, signer: service.profile.signer,
+    };
+    return signRecord(selection, trust, privateKey.export({ type: "pkcs8", format: "der" }));
+  });
   const compiled = await build({
     entryPoints: ["test/fixtures/recognition-mailbox-worker.ts"],
     bundle: true, write: false, format: "esm", platform: "browser", target: "es2024",
     external: ["cloudflare:workers", "node:*"],
   });
   const root = await mkdtemp(join(process.cwd(), ".local/recognition-requests-"));
-  const start = () => new Miniflare({
+  const start = (mode?: "disabled" | "tampered") => new Miniflare({
     modules: true, script: compiled.outputFiles[0].text,
     compatibilityDate: "2026-07-01", compatibilityFlags: ["nodejs_compat"],
-    durableObjects: { MAIL: { className: "Mailbox", useSQLite: true } },
+    durableObjects: { RECOGNITION_MAILBOX: { className: "Mailbox", useSQLite: true } },
     durableObjectsPersist: root,
     bindings: {
-      SITES: JSON.stringify(sites), ENABLED: String(enabled),
+      SITES: JSON.stringify(!enabled || mode === "disabled" ? [] : mode === "tampered"
+        ? sites.map(s => ({ ...s, body: { ...s.body, installationId: hashJson("retired") } })) : sites),
+      SERVICE_CONFIGURATION_TRUST_JSON: JSON.stringify(trust), CONTROL: control,
       LEASE_MS: String(lease),
     },
+    serviceBindings: { CURRENT: async request =>
+      MiniflareResponse.json(await service.collectorConfiguration(new URL(request.url).pathname.slice(1))) },
   });
   let runtime = start();
   t.after(async () => {
@@ -53,7 +67,21 @@ export async function workerMailbox(t: TestContext, service: ReservationFixture,
 
   function site({ host, inputs, intent }: Site, rtt = 0, peer?: Peer) {
     const config = host.configuration;
-    const installed = sites.find(s => s.config.communityId === config.communityId)!;
+    const selection = sites.find(s => s.body.communityId === config.communityId)!.body;
+    const raw = (path: string, headers: Record<string, string>, body?: string | Uint8Array<ArrayBuffer> | AsyncIterable<Uint8Array>) =>
+      runtime.dispatchFetch(collectorUrl(selection, path), { method: "POST", headers, body, duplex: "half" });
+    async function proof(path: string, expiresAt?: number, headers: Record<string, string> = {}): Promise<Record<string, string>> {
+      const result = await raw("/challenge" + path, {});
+      if (result.status !== 200 || peer === "unknown") return {};
+      const challenge = await result.json() as { nonce: string; expiresAt: number };
+      if (expiresAt !== undefined) challenge.expiresAt = Date.now() + expiresAt;
+      const role = peer ?? (path === "/open" || path.startsWith("/cancel/") ? "recognition" : "site");
+      const signer = role === "recognition" ? inputs.signer : role === "other"
+        ? service.apps[1]!.f.ports.catalog!.publisher : host.ports.catalog!.publisher;
+      const scope = role === "prior" ? { ...selection, installationId: hashJson("retired") }
+        : role === "stale" ? { ...selection, configurationSha256: hashJson("old") } : selection;
+      return { [proofHeader]: await collectorProof(scope, signer, path, new Headers(headers), challenge) };
+    }
     const starts = { questions: 0, polls: 0, answers: 0, busy: 0, peakFrame: 0, headersAt: 0 };
     async function post(path: string, body?: string | Uint8Array<ArrayBuffer> | AsyncIterable<Uint8Array>, headers?: Record<string, string>) {
       if (path === canonicalPath) starts.questions++;
@@ -62,36 +90,31 @@ export async function workerMailbox(t: TestContext, service: ReservationFixture,
       if (body instanceof Uint8Array) starts.peakFrame = Math.max(starts.peakFrame, body.buffer.byteLength);
       // Model a full round trip per collector start, including empty polls.
       if (rtt && (path === "/collect" || path.startsWith("/upload/"))) await delay(rtt);
-      const role = peer ?? (path === canonicalPath || path.startsWith("/cancel/") ? "recognition" : "site");
-      const channel = role === "unknown" ? "" : role === "other" ? sites[1]!.site : installed[role];
-      const init = { method: "POST", headers: { ...headers, "x-fixture-peer": channel }, body, duplex: "half" as const };
       const route = path === canonicalPath ? "/open" : path;
-      const result = await runtime.dispatchFetch(service.profile.origin + "/v1/collector/" + config.communityId + route, init);
+      const metadata = { ...headers };
+      if (route === "/open") metadata["x-pirate-question-sha256"] = hashJson(JSON.parse(body as string));
+      const auth: Record<string, string> = /^\/(frame|progress)\//.test(path) ? { "x-control": control } : await proof(route, undefined, metadata);
+      const result = await raw(route, { ...metadata, ...auth }, body);
       if (path === canonicalPath) starts.headersAt = performance.now();
       if (result.status === 429) starts.busy++;
       return result;
     }
     const ask = (wire: CanonicalWireRequest, limit = 30_000) =>
       post(canonicalPath, canonical(wire), { "content-type": "application/json", "x-wait-ms": String(limit) });
-    const client = canonicalCommunityClient({
-      ...inputs,
-      async transport(request) {
-        assert.equal(request.url, config.app.origin + canonicalPath);
-        const body = await request.text();
-        const stop = () => { void cancel(JSON.parse(body)).catch(() => {}); };
-        request.signal.throwIfAborted();
-        request.signal.addEventListener("abort", stop, { once: true });
-        try {
-          const response = await post(canonicalPath, body, { "content-type": "application/json" });
-          request.signal.throwIfAborted();
-          return new Response(response.body as ReadableStream<Uint8Array> | null, {
-            status: response.status, headers: Object.fromEntries(response.headers),
-          });
-        } finally {
-          request.signal.removeEventListener("abort", stop);
-        }
-      },
-    });
+    async function send(request: Request) {
+      const route = new URL(request.url).pathname.split("/").slice(4).join("/");
+      if (route === "challenge/open") starts.questions++;
+      const headers = Object.fromEntries(request.headers);
+      if (peer === "unknown") delete headers[proofHeader];
+      const response = await raw("/" + route, headers,
+        request.body ? request.body as unknown as AsyncIterable<Uint8Array> : undefined);
+      if (route === "open") starts.headersAt = performance.now();
+      return new Response(response.body as ReadableStream<Uint8Array> | null, {
+        status: response.status, headers: Object.fromEntries(response.headers),
+      });
+    }
+    const client = canonicalCommunityClient({ ...inputs,
+      transport: recognitionMailboxTransport(selection, inputs.signer, send) });
     async function poll() {
       const response = await post("/collect");
       if (response.status === 204) return;
@@ -169,11 +192,11 @@ export async function workerMailbox(t: TestContext, service: ReservationFixture,
     }
     const signAudio = () => signCanonicalRequest(inputs.signer, config, "audio", { source: intent });
     const cancel = (wire: CanonicalWireRequest) => post("/cancel/" + hashJson(wire));
-    return { post, ask, client, poll, collect, produce, frame, answer, stream, signAudio, cancel, starts, upload, progress };
+    return { raw, send, proof, selection, post, ask, client, poll, collect, produce, frame, answer, stream, signAudio, cancel, starts, upload, progress };
   }
-  return { ...site(f), site, async reopen() {
+  return { ...site(f), site, async reopen(mode?: "disabled" | "tampered") {
     await runtime.dispose();
-    runtime = start();
+    runtime = start(mode);
     await runtime.ready;
   } };
 }
