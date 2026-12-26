@@ -326,34 +326,43 @@ async function verifyReturnedCoin(openedState: string, stateFiles: string[]): Pr
 }
 
 /** Restores the last-complete-copy marker on the returned server when the copy
- * itself was complete (`copy-result.json` has `notComplete: []`), preserving
- * its creation timestamp and any live coin signers included in that copy. */
-async function restoreReturnedCopyMarker(opened: string, state: string, liveSigners: readonly string[]) {
+ * itself was complete (`copy-result.json` has `notComplete: []`) AND carries
+ * its verified archive creation timestamp (`copy-created-at`). Never falls back
+ * to file mtime (an older sender's extraction time would make an old copy look
+ * fresh). A write failure is reported and never stops placement. */
+async function restoreReturnedCopyMarker(
+  opened: string,
+  state: string,
+  liveSigners: readonly string[],
+): Promise<string | undefined> {
   const reportRaw = await readOr(join(opened, REPORT));
-  if (reportRaw === undefined) return;
+  if (reportRaw === undefined) return undefined;
   let report: { notComplete?: unknown };
   try {
     report = JSON.parse(reportRaw) as { notComplete?: unknown };
   } catch {
-    return;
+    return undefined;
   }
-  if (!Array.isArray(report.notComplete) || report.notComplete.length > 0) return;
+  if (!Array.isArray(report.notComplete) || report.notComplete.length > 0) return undefined;
   const createdRaw = (await readOr(join(opened, "copy-created-at")))?.trim();
-  let createdAt: string | undefined;
-  if (createdRaw) {
-    const parsed = Date.parse(createdRaw);
-    if (Number.isSafeInteger(parsed) && parsed > 0 && parsed <= Date.now() + COPY_FUTURE_MS) {
-      createdAt = new Date(parsed).toISOString();
-    }
+  if (!createdRaw) return undefined;
+  const parsed = Date.parse(createdRaw);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > Date.now() + COPY_FUTURE_MS) return undefined;
+  try {
+    if (new Date(parsed).toISOString() !== createdRaw) return undefined;
+  } catch {
+    return undefined;
   }
-  if (!createdAt) {
-    const info = await lstat(join(opened, REPORT)).catch(() => undefined);
-    if (info && Number.isFinite(info.mtimeMs) && info.mtimeMs > 0 && info.mtimeMs <= Date.now() + COPY_FUTURE_MS) {
-      createdAt = new Date(Math.trunc(info.mtimeMs)).toISOString();
-    }
+  try {
+    await recordCompleteCopy(state, createdRaw, undefined, liveSigners);
+    return undefined;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code ?? "copy_marker_write_failed";
+    process.stderr.write(
+      JSON.stringify({ event: "community_return_copy_marker_failed", error: code }) + "\n",
+    );
+    return code;
   }
-  if (!createdAt) return;
-  await recordCompleteCopy(state, createdAt, undefined, liveSigners);
 }
 
 /** Puts an opened copy into the folders that a fresh setup just made. The guard
@@ -373,7 +382,7 @@ export async function placeCommunityReturn(input: {
   const mark = JSON.stringify({ schema: RETURN_GUARD, copySha256 }) + "\n";
   const finished = await readOr(placed);
   if (finished !== undefined) {
-    const result = JSON.parse(finished) as { copySha256: string; placed: number; kept: string[] };
+    const result = JSON.parse(finished) as { copySha256: string; placed: number; kept: string[]; copyMarkerFailed?: string };
     assert(result.copySha256 === copySha256, "community_return_other_copy");
     await syncNames(input.state, [placed]); // The run that wrote it can have ended right after.
     return result;
@@ -429,12 +438,18 @@ export async function placeCommunityReturn(input: {
   const token = await readOr(join(input.state, TOKEN)) ?? randomBytes(32).toString("hex");
   await write(join(input.state, TOKEN), { text: token });
   written.state.push(join(input.state, TOKEN));
-  await restoreReturnedCopyMarker(opened, input.state, liveSigners);
+  const copyMarkerFailed = await restoreReturnedCopyMarker(opened, input.state, liveSigners);
   for (const root of ["state", "keys", "setup"] as const) await syncNames(input[root], written[root]);
   await write(join(input.setup, IDENTITIES), { text: JSON.stringify({ ...identities,
     swarmTokenSha256: createHash("sha256").update(token).digest("hex") }) + "\n" });
   await syncNames(input.setup, [join(input.setup, IDENTITIES)]);
-  const result = { copySha256, placed: count + 1, kept, identitiesSha256: hash(await readFile(join(input.setup, IDENTITIES))) };
+  const result = {
+    copySha256,
+    placed: count + 1,
+    kept,
+    identitiesSha256: hash(await readFile(join(input.setup, IDENTITIES))),
+    ...(copyMarkerFailed ? { copyMarkerFailed } : {}),
+  };
   await write(placed, { text: JSON.stringify(result) });
   await syncNames(input.state, [placed]);
   return result;

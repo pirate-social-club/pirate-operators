@@ -100,6 +100,21 @@ async function setupTimeMs(root: string): Promise<number | null | undefined> {
   }
 }
 
+/** Whether this state folder came from a return. Without a verified copy marker
+ * on a returned server, copy age is unknown and the missing-copy notice is never held back. */
+async function isReturnedServer(root: string): Promise<boolean | undefined> {
+  for (const relative of ["returned/placed.json", "plans/web2-return.json"]) {
+    try {
+      const info = await lstat(join(root, relative));
+      if (info.isFile()) return true;
+      return undefined;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+    }
+  }
+  return false;
+}
+
 /** Public signer addresses of any live coin on disk. Empty when no coin folder
  * or no live coin exists; undefined if the coin state cannot be read. */
 export async function liveCoinSignersOnDisk(root: string): Promise<string[] | undefined> {
@@ -173,6 +188,11 @@ export async function readBackupCopy(state: string, now = Date.now()): Promise<B
   if (liveSigners === undefined) return { overdue: true, unreadable: true };
   // Once a coin goes live, demand a complete backup copy right away so its key cannot be lost.
   if (liveSigners.length > 0) return { overdue: true, coinMissing: true };
+  // On a returned server with no verified copy marker (for example from an older sender),
+  // copy age is unknown: do not hold back the ordinary missing-copy notice for 50 hours.
+  const returned = await isReturnedServer(root);
+  if (returned === undefined) return { overdue: true, unreadable: true };
+  if (returned) return { overdue: true };
   const installedAt = await setupTimeMs(root);
   if (installedAt === undefined) return { overdue: true, unreadable: true };
   if (installedAt === null) return { overdue: false };

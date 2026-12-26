@@ -9,7 +9,7 @@
 import { spawn } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { constants, rmSync } from "node:fs";
-import { link, lstat, mkdir, open, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, open, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -181,8 +181,6 @@ export async function openCopy(input: { copy: string; privateKeyFile: string; fo
   check(!damaged.length, "copy_database_damaged", { ...result, damaged });
   // Without it nobody can tell whether media is missing. The folder stays.
   check(Array.isArray(notComplete) && Array.isArray(leftOut), "copy_report_missing", about);
-  const created = new Date(header!.createdAt);
-  await utimes(join(folder, REPORT), created, created).catch(() => {});
   return { status: "opened", ...result };
 }
 
