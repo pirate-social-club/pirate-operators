@@ -140,8 +140,8 @@ const UNAVAILABLE_RECHECK_INTERVAL_MS = 60_000;
 const fileName = (generation: number) =>
   evidenceId(CREDENTIAL_ID) + "-" + generation + ".json";
 /** Written by a return. The pin journals came back with token numbers up to
- * `last`, and the tokens themselves did not. `last` is 0 if the only number was
- * 1, which the first token here gets again. `roots` are files that the lost
+ * `last`, and the tokens themselves did not. Older placements wrote zero
+ * for generation one and could reuse it. `roots` are files that the lost
  * site had stored: the first token must see one of them. */
 export const RETURNED_TOKENS = "returned-tokens.json";
 export interface ReturnedTokens {
@@ -426,7 +426,10 @@ export async function createCommunityMediaStorage(
       }
       // Setup repairs its documents after every save. They must not lock in
       // a guess. Once new media is dispatched, ordinary rotation rules apply.
-      const canCorrect = () => input.hasStoredFiles?.(lostThrough, true) === false;
+      // A local record under a lost number means an earlier release could
+      // have dispatched new media under that same number. Protect both uses.
+      const copiedThrough = list.length ? Math.min(lostThrough, list[0]! - 1) : lostThrough;
+      const canCorrect = () => input.hasStoredFiles?.(copiedThrough, true) === false;
       let correcting = false;
       if (activeGeneration !== null) {
         let stored = false;
@@ -478,9 +481,9 @@ export async function createCommunityMediaStorage(
           return { state: "other-bucket" };
         if (!seen) oldBucketGone = { notRemoved: input.openRemovals?.() ?? [] };
       }
-      // Never let a provisional generation write evidence under a lost number.
-      const separate = oldBucketGone || provisional || returned?.unverified;
-      const generation = (activeGeneration ?? (separate ? lostThrough : lost)) + 1;
+      // Even a verified setup-only copy must recheck its documents on
+      // the first save. No new dispatch may reuse a copied number.
+      const generation = (activeGeneration ?? lostThrough) + 1;
       if (beforeCommit && activeGeneration !== null) {
         await beforeCommit({ token, generation });
       }

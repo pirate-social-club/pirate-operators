@@ -248,7 +248,7 @@ function returnedTokens(state: string, names: string[]): ReturnedTokens | undefi
   const [bucket] = buckets;
   return {
     schema: "pirate.community-media-returned-tokens/1",
-    last: highest > 1 ? highest : 0,
+    last: highest,
     roots: [...roots],
     ...(incomplete || buckets.size > 1 ? { blocked: true } : {
       ...(bucket ? { bucket } : {}),

@@ -165,17 +165,37 @@ export async function freeRefusedPin(
 export async function removeRoot(
   db: D1Database,
   input: CommunityPinExecutorInputs,
-  generation: number,
+  generation: number | null,
   id: string,
-  cid: string,
+  uri: string,
   confirmed: boolean,
   send: IpfsTransport,
-  shared = false,
 ) {
-  if (shared && !input.vault.isReturning()) return;
-  if (generation <= (await bucketsGone(db, input)).through) {
+  insist(generation, "community_pin_generation_unknown", 409);
+  const { through } = await bucketsGone(db, input);
+  if (generation <= through) {
     await db.prepare("INSERT INTO pin_removals_impossible VALUES(?) ON CONFLICT DO NOTHING").bind(id).run();
     return;
+  }
+  // Only a surviving use can keep this copy pinned. Keep every historical
+  // row and exclude only references known to belong to a given-up bucket.
+  const { results: others } = await db.prepare(
+    `SELECT f.provider_receipt_json,f.result_json FROM funded_pins f
+     WHERE f.operation_id<>? AND f.state<>'prepared' AND json_extract(f.intent_json,'$.uri')=?
+       AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=f.operation_id)
+       AND NOT EXISTS(SELECT 1 FROM pin_credentials c WHERE c.operation_id=f.operation_id AND c.generation<=?)`,
+  ).bind(id, uri, through).all<{ provider_receipt_json: string | null; result_json: string | null }>();
+  const shared = others.some(other => other.result_json !== null || pinRefusalStatus(other.provider_receipt_json) === null);
+  if (shared && !input.vault.isReturning()) return;
+  let settled = confirmed;
+  if (!shared && !settled) {
+    // No add can start after the removal was recorded. Its own preparation
+    // time could have been long before it was actually sent.
+    const now = (input.now ?? Date.now)();
+    await db.prepare("INSERT INTO video_pin_removals_unconfirmed VALUES(?,?) ON CONFLICT DO NOTHING").bind(id, now).run();
+    const since = await db.prepare("SELECT since FROM video_pin_removals_unconfirmed WHERE operation_id=?")
+      .bind(id).first<number>("since");
+    settled = since !== null && since < now - LATE_ADD_MS;
   }
   await input.vault.useToken(async (token) => {
     let copied = false;
@@ -184,7 +204,7 @@ export async function removeRoot(
         .bind(generation).first<string>("bucket");
       copied = input.vault.verifyRemovalBucket(generation, token, recorded);
     }
-    if (!shared) await removeStoredRoot(db, id, cid, confirmed, token, send, copied, input.now);
+    if (!shared) await removeStoredRoot(db, id, uri.slice(7), settled, token, send, copied, input.now);
   }, await input.vault.removalGeneration(generation));
 }
 
@@ -436,33 +456,7 @@ export function videoPins(
         row.result_json === null &&
         pinRefusalStatus(row.provider_receipt_json) !== null;
       if (row && row.state !== "prepared" && !definitelyUnstored) {
-        const uri = ipfsUri(intent.uri);
-        const { results: others } = await db
-          .prepare(
-            `SELECT f.provider_receipt_json,f.result_json FROM funded_pins f
-          WHERE f.operation_id<>? AND f.state<>'prepared' AND json_extract(f.intent_json,'$.uri')=?
-          AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=f.operation_id)`,
-          )
-          .bind(id, uri)
-          .all<{ provider_receipt_json: string | null; result_json: string | null }>();
-        const shared = others.some(
-          (other) =>
-            other.result_json !== null ||
-            pinRefusalStatus(other.provider_receipt_json) === null,
-        );
-        insist(row.generation, "community_pin_generation_unknown", 409);
-        let settled = row.state === "confirmed";
-        if (!shared && !settled) {
-          // The removal above lets no add start any more, so one that was sent
-          // is at least this old. The time of the add itself is not known: its
-          // record can be made long before it is sent.
-          const now = (input.now ?? Date.now)();
-          await db.prepare("INSERT INTO video_pin_removals_unconfirmed VALUES(?,?) ON CONFLICT DO NOTHING").bind(id, now).run();
-          const since = await db.prepare("SELECT since FROM video_pin_removals_unconfirmed WHERE operation_id=?")
-            .bind(id).first<number>("since");
-          settled = since !== null && since < now - LATE_ADD_MS;
-        }
-        await removeRoot(db, input, row.generation, id, uri.slice(7), settled, send, shared);
+        await removeRoot(db, input, row.generation, id, ipfsUri(intent.uri), row.state === "confirmed", send);
       }
       await db
         .prepare(
