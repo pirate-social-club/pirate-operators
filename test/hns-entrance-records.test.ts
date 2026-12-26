@@ -2600,9 +2600,14 @@ test("registrar Handshake readback requires fresh independent delegation and the
   await refused(single);
   rrsets.delete(hostname + ".|" + types.AAAA);
   await refused(single);
-  const denial = Buffer.concat([encodeName(ns), Buffer.from([0, 6, 0x40, 0, 0, 0, 0, 3])]);
-  aaaaDenial.nsec = Buffer.from(denial);
-  aaaaDenial.nsec[aaaaDenial.nsec.length - 3] = 8; // signed bitmap includes AAAA
+  // The TLSA owner follows the host in this minimal signed zone.
+  const bitmap = Buffer.from([0, 6, 0x40, 0, 0, 0, 0, 3]);
+  const denial = Buffer.concat([encodeName(owner), bitmap]);
+  aaaaDenial.nsec = Buffer.concat([encodeName("_443._tcp.community.invalid."), bitmap]);
+  await refused(single);
+  const contradictory = Buffer.from(denial);
+  contradictory[contradictory.length - 3] = 8; // signed bitmap includes AAAA
+  aaaaDenial.nsec = contradictory;
   await refused(single);
   aaaaDenial.nsec = denial;
   dns.faults.tamperRrsigType = 47;

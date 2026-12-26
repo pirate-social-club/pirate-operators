@@ -8,7 +8,7 @@ import { isIP } from "node:net";
 import type { TLSSocket } from "node:tls";
 import { canonicalizeIpAddress, verifyRrsetRrsig, type DnskeyRecord } from "../../packages/community-names/hns-ds-lifecycle.ts";
 import { normalizeFqdn } from "../../packages/community-names/pirate-zone-publisher.ts";
-import { decodeName } from "../../packages/community-names/v4-codec.ts";
+import { encodeName } from "../../packages/community-names/v4-codec.ts";
 import type { HsdResource, HsdDsRecord } from "../../packages/community-names/hns-custody-verifier.ts";
 import {
   parseEntranceHostname, validateEntranceLeafCertificate, verifyEntranceDnssecChain,
@@ -145,9 +145,9 @@ function signedNoAaaa(req: ParentRequest, name: ParsedEntranceHostname,
   const rr = records[0]!;
   const bitmap = Buffer.from([0, 6, 0x40, 0, 0, 0, 0, 3]);
   const data = Buffer.from(rr.canonicalRdata);
-  assert(bitmap.equals(data.subarray(-bitmap.length)));
-  const next = decodeName(data.subarray(0, -bitmap.length));
-  assert(isValidDnsHostname(next) && (next === name.zone || next.endsWith("." + name.zone)));
+  // Only the minimal zone ordering is supported. This DNS owner is part
+  // of the signed NSEC RDATA, never a hostname to connect to.
+  assert(data.equals(Buffer.concat([encodeName(name.tlsaOwner), bitmap])));
   const keys = dnskey.answers.filter(r => r.type === DNS_TYPE_CODES.DNSKEY)
     .map(r => r.decoded as DnskeyRecord);
   const signed = aaaa.authorities.some(r => {
