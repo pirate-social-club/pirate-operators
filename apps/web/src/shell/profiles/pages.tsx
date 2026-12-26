@@ -131,7 +131,7 @@ function activityDependencies(
               mediaSrc: songArtworkSrc(song),
               body: "",
               publishedAt: at ? new Date(at).toISOString() : undefined,
-              readPlayback: async () => publicPlaybackAccess(song.audioUrl),
+              readPlayback: async () => publicPlaybackAccess(song.audioUrl, song.manifest.postId),
             },
           };
         }),

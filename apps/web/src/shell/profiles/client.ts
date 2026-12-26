@@ -1,3 +1,4 @@
+import { memberFetch } from "../../live/member-service.ts";
 import type {
   OwnerProfile,
   PublicProfile,
@@ -125,7 +126,7 @@ export function createProfileClient(
   ) => {
     let response: Response;
     try {
-      response = await fetcher(path, {
+      response = await memberFetch(path, {
         method: body ? "PUT" : "GET",
         signal,
         cache: "no-store",
@@ -137,7 +138,7 @@ export function createProfileClient(
             : {}),
         },
         ...(body ? { body: JSON.stringify(body) } : {}),
-      });
+      }, fetcher);
     } catch (error) {
       if (signal.aborted) throw error;
       throw new ProfileRequestError(0, "profile_outcome_unknown");

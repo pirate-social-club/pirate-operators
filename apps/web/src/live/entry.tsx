@@ -1,3 +1,4 @@
+import { memberFetch, publicService } from "./member-service.ts";
 import "../abort-signal-any.ts";
 import { askBeforeLeaving, liveHolds } from "./live-hold.ts";
 import { createUnreadNotifications } from "./notifications-seen.ts";
@@ -384,7 +385,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   /** The first list may be on its way already. It is used once, soon, and
    * only for the community and the visitor the page opened with. */
   const videoTransport: typeof fetch = (input, init) => {
-    if (input === "/api/media/feed") {
+    if (input === publicService + "/api/media/feed") {
       const early = earlyVideos;
       earlyVideos = undefined;
       if (early && bootGeneration === 1 && performance.now() - early.at < 30_000)
@@ -1412,7 +1413,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     // A server from before this read refuses it, and reads the chain first.
     let missing = false;
     try {
-      const response = await fetch("/api/live/posts", {
+      const response = await memberFetch("/api/live/posts", {
         credentials: "same-origin",
         headers: { accept: "application/json" },
         cache: "no-store",
@@ -2136,7 +2137,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     location.pathname === "/" && view() === "home"
   ) {
     void import("../media/home-feed.tsx").catch(() => undefined);
-    const answer = earlyRead("/api/media/feed") ?? fetch("/api/media/feed", { credentials: "same-origin" });
+    const answer = earlyRead("/api/media/feed") ?? memberFetch("/api/media/feed", { credentials: "same-origin" });
     answer.catch(() => undefined);
     earlyVideos = { answer, at: performance.now() };
   }
@@ -2359,7 +2360,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       const read = async () => {
         let again = true;
         try {
-          const response = await fetch("/api/live/active", {
+          const response = await memberFetch("/api/live/active", {
             credentials: "same-origin", cache: "no-store",
             signal: AbortSignal.any([stop.signal, AbortSignal.timeout(4_000)]),
           });

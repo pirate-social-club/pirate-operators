@@ -142,7 +142,7 @@ export function projectSongPosts(
       authorAvatarSrc: join.avatarSrc,
       authorHref: join.href,
       publishedAt: songPublishedAt(song),
-      readPlayback: async () => publicPlaybackAccess(song.audioUrl),
+      readPlayback: async () => publicPlaybackAccess(song.audioUrl, song.manifest.postId),
     };
   });
   return withLivePosts(feed, songPosts, joinOf);
@@ -234,7 +234,7 @@ export function createPostProjector(): (
         get authorHref() {
           return joinValue().href;
         },
-        readPlayback: async () => publicPlaybackAccess(song.audioUrl),
+        readPlayback: async () => publicPlaybackAccess(song.audioUrl, song.manifest.postId),
       })));
     return withVideosByTime(withLivePosts(feed, songPosts, joinOf), videoPosts);
   };

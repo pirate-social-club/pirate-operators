@@ -1,3 +1,4 @@
+import { memberFetch } from "../live/member-service.ts";
 import { createEffect, onCleanup, untrack } from "solid-js";
 import {
   MEDIA_VERSION,
@@ -73,9 +74,10 @@ export function PublicVideoFeedSection(props: {
     from: string | null,
     signal: AbortSignal,
   ): Promise<VideoPage> {
-    const response = await transport(
+    const response = await memberFetch(
       `/api/media/feed${from === null ? "" : `?cursor=${encodeURIComponent(from)}`}`,
       { credentials: "omit", cache: "no-store", signal },
+      transport,
     );
     if (!response.ok) throw new Error("public_videos_unavailable");
     const value = (await response.json()) as MediaFeedPage;
