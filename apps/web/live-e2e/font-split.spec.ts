@@ -388,7 +388,7 @@ test("Latin-Extended loads on demand without jumping Basic Latin text width", as
   }
 });
 
-test("Arabic pages stay unchanged and never fetch Latin-Extended or full Inter", async ({ page }) => {
+test("Arabic pages stay unchanged and never fetch Latin-Extended or full Inter", async ({ page, context }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const arabicTitle = "أغنية جديدة · «المطالبة» — جارٍ التحميل… \u200fVery.org \u206810 USDm\u2069";
   const srv = await startFontLiveServer({
@@ -410,29 +410,58 @@ test("Arabic pages stay unchanged and never fetch Latin-Extended or full Inter",
     expect(fontRequests.some((r) => r.path.includes("/InterVariable-core-"))).toBe(true);
     expect(fontRequests.filter((r) => !r.path.includes("/InterVariable-core-"))).toEqual([]);
 
-    // Pure Arabic text stays on the system font with identical metrics to a stack without Inter.
-    const arabicParity = await page.evaluate(() => {
-      const sample = "أغنية جديدة من القاهرة ١٢٣";
-      const measure = (family: string) => {
-        const p = document.createElement("p");
-        p.dir = "rtl";
-        p.lang = "ar";
-        p.style.cssText = `position:fixed;visibility:hidden;white-space:nowrap;font:500 18px/1.5 ${family}`;
-        p.textContent = sample;
-        document.body.append(p);
-        const r = document.createRange();
-        r.selectNodeContents(p);
-        const rect = r.getBoundingClientRect();
-        p.remove();
-        return [rect.width, rect.height];
-      };
-      const withInter = measure("var(--font-sans)");
-      const withoutInter = measure(
-        'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", "Noto Sans", "Noto Sans Arabic", "Noto Sans Hebrew", Arial, sans-serif',
-      );
-      return { withInter, withoutInter };
-    });
-    expect(arabicParity.withInter).toEqual(arabicParity.withoutInter);
+    const measureArabic = (target: Page) =>
+      target.evaluate(async (title) => {
+        const samples = [
+          { id: "word", text: "المطالبة", family: "var(--font-sans)" },
+          {
+            id: "word-fallback",
+            text: "المطالبة",
+            family:
+              'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", "Noto Sans", "Noto Sans Arabic", "Noto Sans Hebrew", Arial, sans-serif',
+          },
+          { id: "phrase", text: "أغنية جديدة من القاهرة ١٢٣", family: "var(--font-sans)" },
+          { id: "mixed", text: title, family: "var(--font-sans)" },
+        ];
+        const host = document.createElement("div");
+        host.style.cssText = "position:fixed;visibility:hidden;white-space:nowrap;";
+        for (const s of samples) {
+          const p = document.createElement("p");
+          p.dir = "rtl";
+          p.lang = "ar";
+          p.style.cssText = `font:500 18px/1.5 ${s.family}`;
+          p.textContent = s.text;
+          host.append(p);
+        }
+        document.body.append(host);
+        host.getBoundingClientRect();
+        await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+        await document.fonts.ready;
+        const out: Record<string, [number, number]> = {};
+        for (let i = 0; i < samples.length; i++) {
+          const r = document.createRange();
+          r.selectNodeContents(host.children[i]!);
+          const rect = r.getBoundingClientRect();
+          out[samples[i]!.id] = [rect.width, rect.height];
+        }
+        host.remove();
+        return out;
+      }, arabicTitle);
+
+    const splitArabic = await measureArabic(page);
+    // Arabic glyphs themselves render identically with or without Inter in the stack.
+    expect(splitArabic.word).toEqual(splitArabic["word-fallback"]);
+
+    // Full mixed Arabic + punctuation + ASCII phrases match the unchanged monolithic InterVariable.woff2.
+    const compare = await context.newPage();
+    try {
+      await compare.goto(`${srv.origin}/__compare-full.html`, { waitUntil: "domcontentloaded" });
+      await compare.evaluate(() => document.fonts.ready);
+      const fullArabic = await measureArabic(compare);
+      expect(splitArabic).toEqual(fullArabic);
+    } finally {
+      await compare.close();
+    }
     expect(errors).toEqual([]);
   } finally {
     await srv.close();
