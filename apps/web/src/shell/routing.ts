@@ -94,6 +94,16 @@ export function withoutActivity(current: URL): URL {
   return url;
 }
 
+/** Undefined is a direct visit. A broken link must stay distinguishable from one. */
+export function listenerCommunity(url: URL): string | null | undefined {
+  const ids = url.searchParams.getAll("listenerCommunity");
+  const origins = url.searchParams.getAll("listenerOrigin");
+  if (!ids.length && !origins.length) return undefined;
+  if (ids.length !== 1 || origins.length !== 1 || url.protocol !== "https:" ||
+      origins[0] !== url.origin || !/^0x[0-9a-f]{64}$/.test(ids[0])) return null;
+  return ids[0];
+}
+
 /** Internal fragment destinations retain public URL context. This never grants
  * account authority; session/cookie guards remain independent of query data. */
 export function fragmentNavigationHref(href: string, current?: URL): string {
@@ -104,8 +114,18 @@ export function fragmentNavigationHref(href: string, current?: URL): string {
   } catch {
     return href;
   }
+  if (target.origin !== current.origin) return href;
+  // The wallet has its own document and sign-in. Keep just the comparison
+  // across that boundary. A broken pair stays broken without copying its data.
+  if ((current.pathname === "/" && target.pathname === "/wallet") ||
+      (current.pathname === "/wallet" && target.pathname === "/")) {
+    const id = listenerCommunity(current);
+    if (id === undefined) return href;
+    target.searchParams.set("listenerCommunity", id ?? "");
+    if (id) target.searchParams.set("listenerOrigin", current.origin);
+    return target.href;
+  }
   if (
-    target.origin !== current.origin ||
     target.pathname !== current.pathname ||
     !(
       /^#\/(?:community|songs|notifications|account|publish|settings|join)?$/.test(

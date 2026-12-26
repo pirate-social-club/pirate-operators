@@ -79,8 +79,10 @@ proof or session is copied. Media and publication receipts keep their own URLs.
 
 The app uses the pair only for comparison. It checks the actual origin and
 the site's public bootstrap and community on arrival and again on Sign in,
-before opening the wallet. Either parameter requires both. A malformed,
-duplicate, incomplete, unreadable or conflicting result blocks sign-in.
+before opening the wallet. The comparison stays with internal fragment
+navigation and the link to and from `/wallet`. Either parameter requires
+both. A malformed, duplicate, incomplete, unreadable or conflicting result
+blocks sign-in.
 Check the link and try again. Retry keeps the route and never signs in by
 itself. If browser activation expires, tap Sign in again. Direct visits
 without either parameter keep their usual behavior.

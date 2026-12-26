@@ -63,7 +63,7 @@ import {
   type CommunitySessionView,
 } from "./api.ts";
 import { earlyRead, forgetEarlyReads } from "./early-read.ts";
-import { listenerCommunity, readListenerIdentity } from "./listener-arrival.ts";
+import { readListenerIdentity } from "./listener-arrival.ts";
 import { openingFeed } from "./opening-feed.ts";
 import "./style.css";
 import type { CommunityHostContext } from "../media/community-contracts.ts";
@@ -104,6 +104,7 @@ import {
   activityUrl,
   withoutActivity,
   fragmentNavigationHref,
+  listenerCommunity,
   danceRoute,
   danceUrl,
 } from "../shell/routing.ts";
@@ -1806,7 +1807,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       },
     });
     try {
-      return await walletStep(attempt, Promise.resolve().then(task));
+      return await walletStep(attempt, Promise.resolve().then(() => {
+        if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
+        return task();
+      }));
     } finally {
       stopWatch();
       if (signInGuard.isActive(attempt) && signInSheet() === "opening-slow") {
@@ -2258,7 +2262,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     pageGate({
       notOpen: notOpen(),
       community: boot() ? "ready" : error() ? "failed" : "loading",
-      route: gateRoute(),
+      // The ordinary wallet can open without the community. A listener link
+      // needs the same failure and retry screen as the rest of the app.
+      route: fromListener && walletPage && error() ? "other" : gateRoute(),
       // An order is drawn only once sign-in has settled.
       session: settling() && gateRoute() === "order" ? "pending" : sessionStatus(),
       signedIn: !!viewer(),

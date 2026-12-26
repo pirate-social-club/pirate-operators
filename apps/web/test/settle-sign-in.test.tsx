@@ -507,6 +507,41 @@ test("expired activation leaves the wallet closed until a fresh listener sign-in
   }
 });
 
+test("a marked wallet page shows a retry instead of offering sign-in on a split identity", async () => {
+  vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+    new URL(String(input), location.href).pathname === "/api/public/community"
+      ? Promise.resolve(Response.json({ communityId: COMMUNITY_B, name: "North Pier" }))
+      : answer(input, init));
+  await open({}, `/wallet?${listenerQuery()}`);
+  await until(() => button("Try again") || button("Sign in"));
+  expect(bodyText()).toContain("Check the link");
+  expect(button("Sign in")).toBeUndefined();
+  expectNoWallet();
+});
+
+test("a cancelled listener check cannot open the wallet after a later mismatch", async () => {
+  await open({}, `/?${listenerQuery()}#/community`);
+  const signIn = await until(() => button("Sign in"));
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const response = await answer(input, init);
+    if (new URL(String(input), location.href).pathname === CONFIG) await pending;
+    return response;
+  });
+  signIn.click();
+  (await until(() => button("Cancel"))).click();
+  await until(() => !document.querySelector("[data-sign-in-state]"));
+  vi.stubGlobal("fetch", answer);
+  server.communityId = COMMUNITY_B;
+  button("Sign in")!.click();
+  await until(() => button("Try again"));
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(button("Sign in")).toBeUndefined();
+  expectNoWallet();
+});
+
 test("matching listener sign-in checks both public answers twice and signs once", async () => {
   await open({}, `/?${listenerQuery()}#/community`);
   (await until(() => button("Sign in"))).click();
