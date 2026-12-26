@@ -200,20 +200,24 @@ export function mediaClient(
       const limit = new AbortController();
       const timer = setTimeout(() => limit.abort(new DOMException("media_request_timeout", "TimeoutError")), timeoutMs);
       const signal = outer ? AbortSignal.any([outer, limit.signal]) : limit.signal;
-      // The transport may be handing back a read that started before this call.
-      let stop!: () => void;
-      const stopped = new Promise<never>((_, reject) => {
-        stop = () => reject(signal.reason);
-        signal.addEventListener("abort", stop, { once: true });
-      });
+      const stop = () => clearTimeout(timer);
+      outer?.addEventListener("abort", stop, { once: true });
       try {
-        return await Promise.race([send<T>(target, { ...req, signal }, credentials), stopped]);
+        const answer = send<T>(target, { ...req, signal }, credentials);
+        // Author operations still save late receipts after the owner leaves.
+        if (credentials === "same-origin") return await answer;
+        // A public read may have started before this call and ignore its signal.
+        const stopped = new Promise<never>((_, reject) => {
+          if (signal.aborted) reject(signal.reason);
+          else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+        return await Promise.race([answer, stopped]);
       } catch (error) {
         timedOut = limit.signal.aborted;
         throw error;
       } finally {
-        clearTimeout(timer);
-        signal.removeEventListener("abort", stop);
+        stop();
+        outer?.removeEventListener("abort", stop);
       }
     };
     try { return await once(path, init); }

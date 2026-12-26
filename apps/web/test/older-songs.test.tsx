@@ -144,6 +144,10 @@ const soon = (check: () => void) => vi.waitFor(check, { timeout: 30_000, interva
 const quiet = () => new Promise((done) => setTimeout(done, 300));
 
 beforeEach(() => {
+  // jsdom has no scrollTo. A shared link scrolls to its opening video.
+  HTMLElement.prototype.scrollTo = function (this: HTMLElement, options?: ScrollToOptions | number) {
+    this.scrollTop = typeof options === "object" ? options.top ?? 0 : 0;
+  } as typeof HTMLElement.prototype.scrollTo;
   all = [10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
   first = 4;
   size = 3;
@@ -169,6 +173,7 @@ afterEach(() => {
   dispose?.();
   dispose = undefined;
   ends.clear();
+  delete (HTMLElement.prototype as Partial<HTMLElement>).scrollTo;
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   document.body.replaceChildren();

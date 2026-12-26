@@ -61,6 +61,10 @@ function surfaceButton(host: HTMLElement): HTMLButtonElement {
 const disposers: (() => void)[] = [];
 
 beforeEach(() => {
+  // jsdom has no scrollTo. A shared link scrolls to its opening video.
+  HTMLElement.prototype.scrollTo = function (this: HTMLElement, options?: ScrollToOptions | number) {
+    this.scrollTop = typeof options === "object" ? options.top ?? 0 : 0;
+  } as typeof HTMLElement.prototype.scrollTo;
   vi.useFakeTimers({
     toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
   });
@@ -83,6 +87,7 @@ beforeEach(() => {
 afterEach(() => {
   for (const dispose of disposers.splice(0)) dispose();
   vi.useRealTimers();
+  delete (HTMLElement.prototype as Partial<HTMLElement>).scrollTo;
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   document.body.replaceChildren();

@@ -670,7 +670,7 @@ export function MediaFeed(props: {
   const shown = () =>
     items().length > 0 || (!!props.live && reading() !== "now");
   // Beside a broadcast alone, a failed read is only tried again when asked.
-  const readsOn = () => items().length > 0 && hasMore();
+  const readsOn = () => items().length > 0 && hasMore() && reading() !== "failed";
   // Counted in rows, so the videos on both sides of a broadcast load ahead.
   const place = (id: string | undefined) =>
     posts().findIndex((post) => post.id === id);
