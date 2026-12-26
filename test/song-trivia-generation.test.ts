@@ -229,3 +229,16 @@ test("community sources need two passes to start, and identical drafts replay wi
   assert.equal(calls, 2);
   assert.equal(failed.quiz, undefined);
 });
+test("a prompt and answer cannot reconstruct an annotation even when each uses shorter runs", async () => {
+  const note = { ...ticket, text: "The thin rustle in the final minute comes from unfolding discarded ballots. Their late opening shows that the formal vote mattered very little." };
+  const result = await generateTrivia({ songId: 7, notes: [note] }, async request => {
+    assert.equal(request.stage, "write");
+    return { questions: [{
+      ...first, question: "According to the annotation, what produces the thin rustle in the final minute?",
+      choices: ["Unfolding discarded ballots", "Sorting the evening mail", "Folding paper decorations", "Opening a fresh notebook"],
+      evidence: "unfolding discarded ballots",
+    }] };
+  });
+  assert.equal(result.accepted.length, 0);
+  assert.equal(result.rejected[0].reason, "failed_check");
+});

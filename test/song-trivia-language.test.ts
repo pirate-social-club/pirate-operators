@@ -2,6 +2,7 @@
 // quiz, wrong recording or writing system into the current revision must fail.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { prepareTranslation, prepareLanguages, translationPreview } from "../services/song-trivia-translation.ts";
 import { selectTrivia, validTrivia, type VersionedTrivia } from "../packages/community/song-trivia.ts";
 
 const english: VersionedTrivia = {
@@ -53,5 +54,109 @@ test("malformed and stale translations cannot override the English answer or cro
       { choiceIds: ["car", "rain", "meal", "coffee"] }].map(delta => ({ ...chinese, questions: [{ ...q, ...delta }] })),
   ]) {
     assert.equal(selectTrivia(english, [changed], ["zh-CN"]), english);
+  }
+});
+// Translation must bind every choice, retain the key across independent
+// orderings and prevent unverified, stale or partial copies from appearing.
+test("an explicit prepared language gets one translation and one independent alignment check", async () => {
+  const calls: string[] = [];
+  const translated = await prepareTranslation(english, "zh-Hans", async request => {
+    calls.push(request.stage);
+    const text = request.messages[1].content;
+    assert.doesNotMatch(text, /answer|referentId|songId|choiceIds|rev-a|paper|annotationId|evidence/);
+    const { items, language } = JSON.parse(text);
+    assert.equal(language, "zh-Hans");
+    assert.equal(items.length, 1);
+    const q = items[0];
+    const before = english.questions[0];
+    const after = chinese.questions[0];
+    if (request.stage === "translate") {
+      assert.deepEqual(q.choices, before.choices);
+      return { items: [{ index: 0, prompt: after.prompt, explanation: after.explanation, choices: ["喝咖啡", "乘车", "避雨", "吃饭"] }] };
+    }
+    const reference: string[] = q.english.choices;
+    const local: string[] = q.translated.choices;
+    assert.notDeepEqual(reference, before.choices);
+    assert.notDeepEqual(local, ["喝咖啡", "乘车", "避雨", "吃饭"]);
+    const dictionary: Record<string, string> = { "乘车": "A bus trip", "避雨": "Shelter", "吃饭": "A meal", "喝咖啡": "Coffee" };
+    return { items: [{
+      index: 0, issue: "none", answer: "ABCD"[local.indexOf("喝咖啡")],
+      matches: local.map(word => "ABCD"[reference.indexOf(dictionary[word])]),
+    }] };
+  });
+  assert.deepEqual(calls, ["translate", "check"]);
+  assert.ok(translated);
+  const q = translated.questions[0];
+  assert.equal(q.choices[q.answer], "喝咖啡");
+  assert.equal(q.answerId, english.questions[0].answerId);
+  assert.equal(selectTrivia(english, [translated], ["zh-CN"]), translated);
+  assert.equal(await prepareTranslation(english, "zh-Hans", async () => assert.fail("No translation needed"), translated)
+    .then(copy => copy?.questions[0].explanation), q.explanation);
+});
+
+test("failed or absent translation requests leave the master alone and never retry uncertain charges", async () => {
+  for (const unsupported of ["en", "zh-TW", "", "ru-RU"]) {
+    assert.equal(await prepareTranslation(english, unsupported, async () => assert.fail()), undefined);
+  }
+  const item = { index: 0, prompt: "Что означает пустой ящик?", explanation: "Хлеб ещё в печи.",
+    choices: ["Выпить кофе", "Сесть в автобус", "Укрыться от дождя", "Пообедать"] };
+  for (const broken of [
+    { ...item, index: 1 }, { ...item, prompt: english.questions[0].prompt }, { ...item, explanation: "Смотри https://example.org" },
+    { ...item, choices: ["Кофе", "кофе!", "Дождь", "Обед"] }, { ...item, choices: item.choices.slice(1) },
+  ]) {
+    const result = await prepareTranslation(english, "ru", async request => {
+      assert.equal(request.stage, "translate");
+      return { items: [broken] };
+    });
+    assert.equal(result, undefined);
+  }
+  for (const issue of ["none", "meaning", "clue", "language", "explanation"]) {
+    const result = await prepareTranslation(english, "ru", async request => request.stage === "translate"
+      ? { items: [item] } : { items: [{ index: 0, issue, answer: "A", matches: ["A", "A", "B", "B"] }] });
+    assert.equal(result, undefined);
+  }
+  let attempts = 0;
+  await assert.rejects(prepareTranslation(english, "ru", async () => {
+    attempts++;
+    throw new Error("Unknown cost");
+  }), /Unknown cost/);
+  assert.equal(attempts, 1);
+  assert.equal(english.language, "en");
+});
+test("a quote covers only requested languages and an interrupted call stops the batch", async () => {
+  assert.deepEqual(translationPreview([]), { languages: [], maxCalls: 0 });
+  assert.equal(translationPreview(["zh-Hans", "ru", "ja"]).maxCalls, 6);
+  assert.throws(() => translationPreview(["ja", "ja"]));
+  assert.throws(() => translationPreview(["fr"]));
+  const empty = await prepareLanguages(english, [], async () => assert.fail());
+  assert.equal(empty.versions.length, 0);
+  let count = 0;
+  const interrupted = await prepareLanguages(english, ["zh-Hans", "ru", "ja"], async request => {
+    count++;
+    const { language } = JSON.parse(request.messages[1].content);
+    assert.equal(language, "ru");
+    throw new Error("Uncertain cost");
+  }, [chinese]);
+  assert.deepEqual(interrupted.versions, [chinese]);
+  assert.equal(interrupted.stoppedAt, "ru");
+  assert.equal(count, 1);
+});
+test("the checker must independently match Japanese choices and solve the right answer", async () => {
+  for (const fault of ["none", "swapped", "wrong answer", "meaning", "language"]) {
+    const choices = ["コーヒーを飲む", "バスに乗る", "雨宿りする", "食事をする"];
+    const version = await prepareTranslation(english, "ja", async request => {
+      if (request.stage === "translate") return { items: [{
+        index: 0, prompt: "空の箱は何をする時間があるという合図ですか？", choices, explanation: "パンはまだ焼き上がっていません。",
+      }] };
+      const [q] = JSON.parse(request.messages[1].content).items;
+      const local: string[] = q.translated.choices;
+      const matches = local.map(text => "ABCD"[q.english.choices.indexOf(english.questions[0].choices[choices.indexOf(text)])]);
+      if (fault === "swapped") [matches[1], matches[2]] = [matches[2], matches[1]];
+      return { items: [{
+        index: 0, issue: fault === "meaning" || fault === "language" ? fault : "none",
+        answer: "ABCD"[local.indexOf(choices[fault === "wrong answer" ? 1 : 0])], matches,
+      }] };
+    });
+    assert.equal(version?.language, fault === "none" ? "ja" : undefined);
   }
 });

@@ -50,7 +50,7 @@ export type Completion = (request: ReturnType<typeof completionRequest>) => Prom
 
 const id = (n: number) => Number.isSafeInteger(n) && n > 0;
 const normalize = (s: string) => s.normalize("NFC").replace(/[‘’]/gu, "'").replace(/[“”]/gu, '"').replace(/\s+/gu, " ").trim();
-const fold = (s: string) => s.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+const fold = (s: string) => s.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, "");
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 const position = /\b(?:[Oo]ption|[Cc]hoice|[Aa]nswer)\s+(?:is\s+)?[(]?[A-D]\b|\b(?:[Ff]irst|[Ss]econd|[Tt]hird|[Ff]ourth)\s+(?:choice|option|answer)\b/u;
 
@@ -71,6 +71,19 @@ function copied(note: string, text: string, count = 8) {
     if (source.includes(" " + output.slice(i, i + count).join(" ") + " ")) return true;
   }
   return false;
+}
+
+// English writing heuristic. Ignore common question framing and short words
+// so a paraphrase cannot simply split a copied claim across two fields.
+const framing = new Set(("the and but for how what why this that from about did does say says annotation according " +
+  "which who where are was with have into its their they were can has there not would rather interpretation suggest").split(" "));
+function reconstructs(note: string, question: string, answer: string) {
+  const words = (text: string) => new Set((text.toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) ?? [])
+    .filter(w => w.length > 2 && !framing.has(w)));
+  const source = words(note), stem = words(question), key = words(answer);
+  const both = new Set([...stem, ...key]);
+  const hits = (terms: Set<string>) => [...terms].filter(w => source.has(w)).length;
+  return hits(both) >= 7 && (hits(both) >= both.size * 0.8 || (hits(key) >= 4 && hits(key) >= key.size * 0.8));
 }
 
 const rank = { artist: 3, verified: 2, community: 1, excluded: 0 };
@@ -109,7 +122,7 @@ function select({ songId, notes, existing = [], rejected = [], reconsider = [] }
     if (used.some(r => r.referentId === referentId || r.annotationId === annotationId || r.contentHash === contentHash) ||
         rejected.some(r => r.songId === songId && r.annotationId === annotationId &&
           r.referentId === referentId && r.contentHash === contentHash &&
-          !(reconsider.includes(annotationId) && ["skipped", "failed_check"].includes(r.reason)))) continue;
+          !(reconsider.includes(annotationId) && ["skipped", "failed_check", "ambiguous", "bad_premise", "giveaway", "invalid_reply"].includes(r.reason)))) continue;
     const size = Buffer.byteLength(note.text);
     if (bytes + size > 6000) continue;
     bytes += size;
@@ -132,7 +145,7 @@ export function previewTrivia(batch: TriviaBatch) {
 
 type Draft = z.infer<typeof draft>;
 function usable(q: Draft, note: string) {
-  if (!plain(q.idea, 60) || !plain(q.question, 160) || !supported(note, q.evidence) ||
+  if (reconstructs(note, q.question, q.choices["ABCD".indexOf(q.answer)]) || !plain(q.idea, 60) || !plain(q.question, 160) || !supported(note, q.evidence) ||
       copied(note, q.question) || position.test(q.question)) return false;
   if (q.choices.some(c => !plain(c, 80) || /^\p{Ll}|^\(?[A-D][.):]/u.test(c) ||
       fold(q.question).includes(fold(c)) || copied(note, c, 5) || position.test(c))) return false;
@@ -176,11 +189,15 @@ export async function generateTrivia(batch: TriviaBatch, complete: Completion): 
   const envelope = z.strictObject({ questions: z.array(z.unknown()).max(12) }).safeParse(response);
   // The host stores attempts separately from durable source rejections.
   // Never re-quote the same skipped revision without an explicit request.
+  const attempted = new Set<number>();
+  let unpaired: number | undefined;
   function outcome(): Result {
     if (accepted.length < maxQuestions) {
       for (const { source } of pool) {
         if (!accepted.some(a => a.source === source) && !rejected.some(r => r.annotationId === source.annotationId)) {
-          rejected.push({ ...source, reason: "skipped" });
+          if (unpaired === source.annotationId || (attempted.size >= maxQuestions && !attempted.has(source.annotationId))) continue;
+          const reason = !envelope.success ? "invalid_reply" : attempted.has(source.annotationId) ? "failed_check" : "skipped";
+          rejected.push({ ...source, reason });
         }
       }
     }
@@ -195,14 +212,17 @@ export async function generateTrivia(batch: TriviaBatch, complete: Completion): 
     const q = parsed.data;
     const entry = pool.find(row => row.note.annotationId === q.id);
     if (!entry || candidates.some(c => c.q.id === q.id)) continue;
+    attempted.add(q.id);
     if (!usable(q, entry.note.text) || duplicate([...existing], q)) continue;
     candidates.push({ q, ...entry });
     if (candidates.length === maxQuestions) break;
   }
-  if (!existing.length && candidates.length === 1 && candidates[0].note.support !== "artist") return outcome();
 
   for (const [i, { q, source, note }] of candidates.entries()) {
-    if (!existing.length && !accepted.length && i === candidates.length - 1 && note.support !== "artist") break;
+    if (!existing.length && !accepted.length && i === candidates.length - 1 && note.support !== "artist") {
+      unpaired = q.id;
+      break;
+    }
     if (duplicate([...existing, ...accepted], q)) continue;
     const key = hash(JSON.stringify([songId, source.annotationId, source.contentHash, q.question, q.choices]));
     const order = shuffled(key);
@@ -223,7 +243,10 @@ export async function generateTrivia(batch: TriviaBatch, complete: Completion): 
     accepted.push({ id: key, choiceIds: order.map(i => key + "-" + i), source, idea: q.idea, question });
   }
   if (!existing.length && accepted.length === 1 &&
-      !pool.some(row => row.source === accepted[0].source && row.note.support === "artist")) accepted.length = 0;
+      !pool.some(row => row.source === accepted[0].source && row.note.support === "artist")) {
+    unpaired = accepted[0].source.annotationId;
+    accepted.length = 0;
+  }
   return outcome();
 }
 

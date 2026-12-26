@@ -29,7 +29,7 @@ export interface VersionedTrivia extends SongTrivia {
 
 const id = (value: unknown) => Number.isSafeInteger(value) && Number(value) > 0;
 const label = (value: unknown, max = 160) => typeof value === "string" && !!value.trim() && value.length <= max;
-const normalizedChoice = (text: string) => text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+const normalizedChoice = (text: string) => text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, "");
 
 export function validTrivia(value: unknown): value is SongTrivia {
   const quiz = value as SongTrivia | null;
