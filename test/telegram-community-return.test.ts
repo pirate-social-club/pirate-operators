@@ -6,6 +6,7 @@ import test, { type TestContext } from "node:test";
 import { settleTelegram } from "../deploy/linux/community-return-settle.ts";
 import { actorKey, TELEGRAM_HISTORY_MS, TELEGRAM_OPEN_MS } from "../packages/telegram/contracts.ts";
 import type { TelegramStudyWork } from "../packages/telegram/work.ts";
+import { telegramRuntime } from "../services/telegram-runtime.ts";
 import { TelegramBot } from "../services/telegram-bot.ts";
 import { keepTelegramChats } from "../services/telegram-token-change.ts";
 import { telegramTrialRetention } from "../services/telegram-retention.ts";
@@ -289,7 +290,7 @@ function songButton(f: Fixture, id: number) {
   };
 }
 
-async function secondReturn(t: TestContext, waiting: boolean) {
+async function secondReturn(t: TestContext, waiting: boolean, delayed = false) {
   const { source, lesson } = await guestLesson(t);
   const receipts: unknown[][] = [];
   const resolve = source.speech.admission.resolve;
@@ -303,6 +304,11 @@ async function secondReturn(t: TestContext, waiting: boolean) {
   assert.equal(job.resolution?.state, "succeeded");
   assert.ok(job.grade?.correct);
   assert.equal(source.speechCalls(), 1);
+  if (delayed) {
+    await source.speech.work(job.id);
+    const paused = await source.speech.work(job.id);
+    assert.equal(paused.nextAt, source.now() + 5_000);
+  }
   const first = await restore(t, source, 1);
   assert.equal(first.f.speechCalls(), 0);
   first.f.advance(1000);
@@ -314,6 +320,120 @@ async function secondReturn(t: TestContext, waiting: boolean) {
   };
   return { source, lesson, job, first, next, f, receive, receipts };
 }
+
+for (const path of ["lost again", "early song", "budget exhausted", "stop", "timeout", "unknown"])
+  test(`a returned guest receipt resumes on the durable alarm (${path})`, async (t) => {
+    const early = path !== "lost again" && path !== "budget exhausted";
+    const { source, lesson, job, next, f, receive, receipts } = await secondReturn(t, true, early);
+    const key = "speech-job:" + job.id;
+    const saved = () => f.store.get<TelegramStudyWork>(key)!;
+    const resolve = f.speech.admission.resolve;
+    if (!early) f.speech.admission.resolve = async (...args) => {
+      await resolve(...args);
+      if (path === "budget exhausted" || receipts.length === 2)
+        throw new Error("fixture_lost_success_reply");
+    };
+    const from = f.sent.length;
+    const update = early ? songButton(f, 21) : f.message("/resume", 21);
+    await receive(update);
+    assert.equal(f.study.session(next).view.progress.resolved, 0);
+    assert.equal(receipts.length, early ? 3 : 2);
+    const alarms: number[] = [];
+    const runtime = telegramRuntime(new TelegramBot({ ...f.botOptions, scope: next }),
+      async at => { alarms.push(at); }, f.now);
+    await runtime.wake();
+    assert.deepEqual(alarms, [saved().nextAt]);
+    if (early) {
+      assert.ok(saved().nextAt > f.now());
+      f.advance(saved().nextAt - f.now() - 1);
+      await runtime.tick();
+      assert.equal(receipts.length, 3);
+      if (path === "stop") await receive(f.message("/stop", 22));
+      if (path === "unknown") {
+        const changed = saved();
+        changed.resolution!.state = "unknown";
+        f.store.set(key, changed);
+      }
+      if (path === "timeout") f.advance(TELEGRAM_OPEN_MS);
+      else f.advance(1);
+    }
+    await runtime.tick();
+    if (path === "budget exhausted") {
+      for (const pause of [5_000, 20_000, 60_000]) {
+        assert.equal(saved().nextAt, f.now() + pause);
+        f.advance(pause);
+        await runtime.tick();
+      }
+    }
+    await runtime.tick();
+    await receive(update);
+    alarms.length = 0;
+    await runtime.wake();
+    assert.deepEqual(alarms, []);
+    const held = ["stop", "timeout", "unknown"].includes(path);
+    assert.equal(receipts.length, held ? 3 : early ? 4 : path === "lost again" ? 3 : 6);
+    for (const receipt of receipts) assert.deepEqual(receipt, receipts[0]);
+    assert.equal(f.speechCalls() + f.linkedCalls() + f.reservations.size, 0);
+    assert.equal(source.speechCalls(), 1);
+    assert.deepEqual(f.store.entries("trial-quota:"), source.store.entries("trial-quota:"));
+    assert.deepEqual(f.store.entries("trial-quota-debit:").map(r => r.key), ["trial-quota-debit:" + job.id]);
+    const view = f.study.session(next).view;
+    assert.equal(view.id, lesson.id);
+    assert.equal(view.progress.resolved, held ? 0 : 1);
+    assert.equal(saved().state, held ? "settling" : "applied");
+    assert.deepEqual(f.store.entries<{ presentations: number }>("trial-practice:").map(r => r.value.presentations),
+      held ? [] : [1]);
+    const replies = f.sent.slice(from).map(({ message }) =>
+      message.kind === "voice" ? message.promptKey : message.kind === "text" ? message.text : message.kind);
+    const checking = "Checking your answer. Your progress is saved.";
+    assert.ok(replies.filter(r => r === checking).length <= 1);
+    const final = replies.filter(r => r !== checking);
+    if (path === "stop") assert.ok(final.length === 1 && final[0]?.startsWith("Your lesson has ended."));
+    else assert.deepEqual(final, held ? [] : [view.prompt!.key]);
+    if (!held) assert.notEqual(view.prompt!.key, lesson.prompt!.key);
+  });
+
+for (const cleaned of [false, true])
+  test(`first song selection starts fresh after returned guest timeout (cleanup ${cleaned})`, async (t) => {
+    const { source, lesson, job, next, f, receive, receipts } = await secondReturn(t, true);
+    const cleanup = () => telegramTrialRetention(f.trial, next.communityId);
+    f.advance(lesson.startedAt + TELEGRAM_OPEN_MS - f.now());
+    if (cleaned) cleanup();
+    await receive(f.message("/songs", 21));
+    const from = f.sent.length;
+    const selection = songButton(f, 22);
+    await receive(selection);
+    await receive(selection);
+    const view = f.study.session(next).view;
+    assert.notEqual(view.id, lesson.id);
+    assert.equal(view.status, "active");
+    assert.equal(view.songKey, lesson.songKey);
+    assert.equal(view.progress.resolved, 0);
+    assert.equal(f.sent.length, from + 1);
+    const prompt = f.sent.at(-1)!.message;
+    assert.ok(prompt.kind === "voice" && prompt.promptKey === view.prompt!.key);
+    f.advance(TELEGRAM_HISTORY_MS);
+    assert.equal(cleanup().erased, 0);
+    const history = f.trial.history(next, lesson.id);
+    assert.equal(history.lesson.status, "abandoned");
+    assert.equal(history.lesson.progress.resolved, 0);
+    assert.equal(history.publication, "never");
+    f.advance(1);
+    assert.equal(cleanup().erased, 1);
+    assert.throws(() => f.trial.record(next, lesson.id), /history_expired/);
+    assert.equal(f.store.get("speech-job:" + job.id), undefined);
+    const evidence = f.store.get<TelegramStudyWork>("job-tombstone:" + job.id)!;
+    assert.equal(evidence.state, "settling");
+    assert.deepEqual(evidence.resolution, job.resolution);
+    assert.equal(evidence.grade, undefined);
+    assert.equal(receipts.length, 1);
+    assert.equal(f.speechCalls() + f.linkedCalls() + f.reservations.size, 0);
+    assert.deepEqual(f.store.entries("trial-quota:"), source.store.entries("trial-quota:"));
+    assert.deepEqual(f.store.entries("trial-quota-debit:"), [{
+      key: "trial-quota-debit:" + job.id,
+      value: { actor: next, lessonId: lesson.id, day: job.reservedDay },
+    }]);
+  });
 
 for (const path of ["lost receipt", "song button", "both"])
   test(`a saved guest answer survives a second copy after reconnect (${path})`, async (t) => {
