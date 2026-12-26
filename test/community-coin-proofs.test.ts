@@ -1222,7 +1222,7 @@ test(
   },
 );
 
-test("service invariants: timestamp bounds, pause and upgrade-hold scope, member/view without localBalance, transfers/outcome, and non-blocking delivery/run", async (t) => {
+test("service invariants: timestamp bounds, pause and upgrade-hold scope, member/view without localBalance, transfers/outcome, and non-blocking delivery/run", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-inv-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -1543,7 +1543,7 @@ test("service invariants: timestamp bounds, pause and upgrade-hold scope, member
   finishSweep!();
 });
 
-test("service restart settles an in-flight open payment before paying again (arrived and never-sent cases)", async (t) => {
+test("service restart settles an in-flight open payment before paying again (arrived and never-sent cases)", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-restart-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -1565,6 +1565,7 @@ test("service restart settles an in-flight open payment before paying again (arr
     chain,
     clock: () => dayAt(3),
   });
+  t.after(() => host1.close());
   await launchCoinViaOwner(host1, chain);
   await host1.post("/v1/completions", {
     communityId: COMMUNITY_ID,
@@ -1615,6 +1616,7 @@ test("service restart settles an in-flight open payment before paying again (arr
     chain,
     clock: () => dayAt(3),
   });
+  t.after(() => host2.close());
   // Earn day 1 (1100) and deliver: Instance 2 must settle id0 first and send
   // ONLY day 1 under n=1, never paying id0 twice.
   await host2.post("/v1/completions", {
@@ -1690,7 +1692,7 @@ test("service restart settles an in-flight open payment before paying again (arr
   assert.equal(chain.paid_.size, 3);
 });
 
-test("service return from an old backup holds payments and balances while offline and reconciles automatically via catchUp()", async (t) => {
+test("service return from an old backup holds payments and balances while offline and reconciles automatically via catchUp()", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-return-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -1721,6 +1723,7 @@ test("service return from an old backup holds payments and balances while offlin
     chain,
     clock: () => dayAt(2),
   });
+  t.after(() => primary1.close());
   await launchCoinViaOwner(primary1, chain);
   await primary1.post("/v1/completions", {
     communityId: COMMUNITY_ID,
@@ -1841,7 +1844,7 @@ test("service return from an old backup holds payments and balances while offlin
   assert.equal(chain.paid_.size, 1);
 });
 
-test("bootstrap failure isolation: missing key degrades cleanly without blocking host startup", async (t) => {
+test("bootstrap failure isolation: missing key degrades cleanly without blocking host startup", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-degrade-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -1958,7 +1961,7 @@ test("bootstrap failure isolation: missing key degrades cleanly without blocking
   await opened.close();
 });
 
-test("an eligible site without a coin always binds the socket, answers coin_not_live without files/key/chain client, and answers 503 on broken disk state", async (t) => {
+test("an eligible site without a coin always binds the socket, answers coin_not_live without files/key/chain client, and answers 503 on broken disk state", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-lazy-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -2183,7 +2186,7 @@ test("an eligible site without a coin always binds the socket, answers coin_not_
   assert.equal(statusRes.status, 200);
 });
 
-test("stop, pause, upgrade hold, and lease loss mid-sweep end right after the in-flight payment", async (t) => {
+test("stop, pause, upgrade hold, and lease loss mid-sweep end right after the in-flight payment", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-sweep-stop-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -2223,6 +2226,7 @@ test("stop, pause, upgrade hold, and lease loss mid-sweep end right after the in
     clock: () => now,
     assertHeld,
   });
+  t.after(() => host1.close());
   await launchCoinViaOwner(host1, chain);
   for (const [m, w, s] of [
     [MEMBER_1, w1, s1],
@@ -2433,7 +2437,7 @@ test("stop, pause, upgrade hold, and lease loss mid-sweep end right after the in
   assert.equal((await host2.service.owner.read()).lastDelivery!.at, prevDeliveryAt);
 });
 
-test("learning day follows chain time when server clock crosses 17:00 UTC or exceeds skew allowance", async (t) => {
+test("learning day follows chain time when server clock crosses 17:00 UTC or exceeds skew allowance", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-clock-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -2509,7 +2513,7 @@ test("learning day follows chain time when server clock crosses 17:00 UTC or exc
   assert.equal(lateDance.body.day, 0);
 });
 
-test("program adapter and estimator refuse injected mainnet clients", async (t) => {
+test("program adapter and estimator refuse injected mainnet clients", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-main-guard-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -2544,7 +2548,7 @@ test("program adapter and estimator refuse injected mainnet clients", async (t) 
   );
 });
 
-test("two-process post-copy signup: member joining after backup copy is paid once after return", async (t) => {
+test("two-process post-copy signup: member joining after backup copy is paid once after return", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-2p-signup-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -2719,7 +2723,7 @@ test("two-process post-copy signup: member joining after backup copy is paid onc
   assert.equal(chain.paid_.size, 2);
 });
 
-test("two-process simultaneous servers on one purse: balance counts once and no earned day is marked empty", async (t) => {
+test("two-process simultaneous servers on one purse: balance counts once and no earned day is marked empty", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-2p-purse-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -2851,7 +2855,7 @@ test("two-process simultaneous servers on one purse: balance counts once and no 
   assert.equal(m2Day1.body.empty, true);
 });
 
-test("chain reversal: conflicting payment amount waits ten blocks and never pays extra on top", async (t) => {
+test("chain reversal: conflicting payment amount waits ten blocks and never pays extra on top", { timeout: 45_000 }, async (t) => {
   // Sub-case A: transient 400-coin conflict is reversed back to 1000 before 10 blocks.
   {
     const root = await realpath(await mkdtemp(join(tmpdir(), "coin-reorg-a-")));
@@ -3407,6 +3411,7 @@ test(
       chain: seedChain,
       clock: () => now,
     });
+    t.after(() => seeder.close());
     const { kept } = await launchCoinViaOwner(seeder, seedChain, 50_000);
     for (const [m, w, s] of [
       [MEMBER_1, w1, s1],
@@ -3826,7 +3831,7 @@ test(
   },
 );
 
-test("future lastDelivery counts as due now and rewrites delivery time from chain time with a clock a month ahead", async (t) => {
+test("future lastDelivery counts as due now and rewrites delivery time from chain time with a clock a month ahead", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-o-clock-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -3991,7 +3996,7 @@ test("future lastDelivery counts as due now and rewrites delivery time from chai
   assert.equal((await host.service.owner.read()).lastDelivery?.at, chainNow);
 });
 
-test("unscanned member holding coins on-chain may send them without a scan; scan is required only when delivery is needed", async (t) => {
+test("unscanned member holding coins on-chain may send them without a scan; scan is required only when delivery is needed", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-p-send-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -4086,7 +4091,7 @@ test("unscanned member holding coins on-chain may send them without a scan; scan
   assert.equal(chain.held_.get(MEMBER_NEW.toLowerCase()), 1500);
 });
 
-test("while payments are paused or held, ready shows only what the wallet really holds on-chain", async (t) => {
+test("while payments are paused or held, ready shows only what the wallet really holds on-chain", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-q-ready-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -4239,7 +4244,7 @@ test("while payments are paused or held, ready shows only what the wallet really
   });
 });
 
-test("owner.readPicture reads stored JPEG bytes lazily without creating files and returns null on invalid hashes or degraded port", async (t) => {
+test("owner.readPicture reads stored JPEG bytes lazily without creating files and returns null on invalid hashes or degraded port", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-pic-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -4294,7 +4299,7 @@ test("owner.readPicture reads stored JPEG bytes lazily without creating files an
   assert.equal(await degraded.readPicture("bad"), null);
 });
 
-test("failed first socket bind or onStorageReady retries cleanly on the next request without restart", async (t) => {
+test("failed first socket bind or onStorageReady retries cleanly on the next request without restart", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-retry-bind-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -4369,7 +4374,7 @@ test("failed first socket bind or onStorageReady retries cleanly on the next req
   assert.equal(readyAttempts, 3);
 });
 
-test("ETH and USDm send/prepare and member/outcome parse decimal text directly to exact wei without float distortion", async (t) => {
+test("ETH and USDm send/prepare and member/outcome parse decimal text directly to exact wei without float distortion", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-dec-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -4470,7 +4475,7 @@ test("ETH and USDm send/prepare and member/outcome parse decimal text directly t
   }
 });
 
-test("plain skip without entered input creates no coin folder, key, database, or chain client", async (t) => {
+test("plain skip without entered input creates no coin folder, key, database, or chain client", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-skip-plain-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -4582,7 +4587,7 @@ test("plain skip without entered input creates no coin folder, key, database, or
   });
 });
 
-test("status reports actual on-chain paused state and degrades to null when RPC is unavailable", async (t) => {
+test("status reports actual on-chain paused state and degrades to null when RPC is unavailable", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-status-pause-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -4637,7 +4642,7 @@ test("status reports actual on-chain paused state and degrades to null when RPC 
   );
 });
 
-test("prepareSwap uses a single price quote so minDollars matches the decoded swap call", async (t) => {
+test("prepareSwap uses a single price quote so minDollars matches the decoded swap call", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-swap-one-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -4713,7 +4718,7 @@ test("prepareSwap uses a single price quote so minDollars matches the decoded sw
   assert.equal(changed.body.currentDollars, 8);
 });
 
-test("restored server after partial payment counts only the unpaid increase against purse stock", async (t) => {
+test("restored server after partial payment counts only the unpaid increase against purse stock", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-k-partial-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -4811,7 +4816,7 @@ test("restored server after partial payment counts only the unpaid increase agai
   assert.equal(chain.held_.get(REWARDS_ADDR.toLowerCase()), 0);
 });
 
-test("shutdown finishes within 5s when the chain never answers and rechecks shutdown right before signing and sending", async (t) => {
+test("shutdown finishes within 5s when the chain never answers and rechecks shutdown right before signing and sending", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-n-hang-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -4832,6 +4837,7 @@ test("shutdown finishes within 5s when the chain never answers and rechecks shut
     chain: seedChain,
     clock: () => now,
   });
+  t.after(() => seeder.close());
   await launchCoinViaOwner(seeder, seedChain, 50_000);
   await seeder.post("/v1/completions", {
     communityId: COMMUNITY_ID,
@@ -4873,6 +4879,7 @@ test("shutdown finishes within 5s when the chain never answers and rechecks shut
     chain: hungChain,
     clock: () => now,
   });
+  t.after(() => hungHost.close());
   await sawLook;
   assert.ok(lookEntered >= 1);
 
@@ -5005,7 +5012,7 @@ test("shutdown finishes within 5s when the chain never answers and rechecks shut
   }
 });
 
-test("installed coin start survives first socket bind failure and retries with 1s, 2s, 4s ... 60s backoff", async (t) => {
+test("installed coin start survives first socket bind failure and retries with 1s, 2s, 4s ... 60s backoff", { timeout: 45_000 }, async (t) => {
   // Sub-case A: real openInstalledCommunityCoinOrDegrade + real listenCommunityCoin
   // when the socket directory initially rejects binding (mode 0755), recovering
   // automatically after the 1s retry once permissions are fixed.
@@ -5337,7 +5344,7 @@ function createSignedCoinTestBinding(input: {
   };
 }
 
-test("delivery holds enforce upgrade, restore, and return maintenance guards, ignore web2-return-hold.json, and report deliveryHeld/deliveryHoldReason", async (t) => {
+test("delivery holds enforce upgrade, restore, and return maintenance guards, ignore web2-return-hold.json, and report deliveryHeld/deliveryHoldReason", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-upkeep-holds-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -5527,7 +5534,7 @@ test("delivery holds enforce upgrade, restore, and return maintenance guards, ig
   assert.equal(chain.held_.get(MEMBER_WALLET.toLowerCase()), 14_100);
 });
 
-test("owner.setDeliveryPaused refuses coin_not_live without creating coin storage before launch", async (t) => {
+test("owner.setDeliveryPaused refuses coin_not_live without creating coin storage before launch", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-pause-nolive-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
