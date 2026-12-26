@@ -609,6 +609,8 @@ test.describe("Community coin setup and Settings", () => {
       ).toBeVisible();
 
       await page.setViewportSize({ width: 390, height: 844 });
+      // Clicking Save scrolled the 720px desktop viewport down; check phone layout from the top.
+      await page.evaluate(() => window.scrollTo(0, 0));
       expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
     } finally {
       await h.close();
