@@ -289,31 +289,36 @@ function songButton(f: Fixture, id: number) {
   };
 }
 
+async function secondReturn(t: TestContext, waiting: boolean) {
+  const { source, lesson } = await guestLesson(t);
+  const receipts: unknown[][] = [];
+  const resolve = source.speech.admission.resolve;
+  if (waiting) source.speech.admission.resolve = async (...args) => {
+    receipts.push(args);
+    await resolve(...args);
+    throw new Error("fixture_lost_success_reply");
+  };
+  const job = await record(source);
+  assert.equal(job.state, waiting ? "settling" : "assessed");
+  assert.equal(job.resolution?.state, "succeeded");
+  assert.ok(job.grade?.correct);
+  assert.equal(source.speechCalls(), 1);
+  const first = await restore(t, source, 1);
+  assert.equal(first.f.speechCalls(), 0);
+  first.f.advance(1000);
+  const next = { ...guest, generation: guest.generation + 1 };
+  const { f, receive } = await restore(t, first.f, 1, true, next);
+  f.speech.admission.resolve = async (...args) => {
+    receipts.push(args);
+    await resolve(...args);
+  };
+  return { source, lesson, job, first, next, f, receive, receipts };
+}
+
 for (const path of ["lost receipt", "song button", "both"])
   test(`a saved guest answer survives a second copy after reconnect (${path})`, async (t) => {
-    const { source, lesson } = await guestLesson(t);
     const waiting = path !== "song button";
-    const receipts: unknown[][] = [];
-    const resolve = source.speech.admission.resolve;
-    if (waiting) source.speech.admission.resolve = async (...args) => {
-      receipts.push(args);
-      await resolve(...args);
-      throw new Error("fixture_lost_success_reply");
-    };
-    const job = await record(source);
-    assert.equal(job.state, waiting ? "settling" : "assessed");
-    assert.equal(job.resolution?.state, "succeeded");
-    assert.ok(job.grade?.correct);
-    assert.equal(source.speechCalls(), 1);
-    const first = await restore(t, source, 1);
-    assert.equal(first.f.speechCalls(), 0);
-    first.f.advance(1000);
-    const next = { ...guest, generation: guest.generation + 1 };
-    const { f, receive } = await restore(t, first.f, 1, true, next);
-    f.speech.admission.resolve = async (...args) => {
-      receipts.push(args);
-      await resolve(...args);
-    };
+    const { source, lesson, job, next, f, receive, receipts } = await secondReturn(t, waiting);
     const from = f.sent.length;
     await receive(path === "lost receipt" ? f.message("/resume", 21) : songButton(f, 21));
     const view = f.study.session(next).view;
@@ -383,6 +388,76 @@ for (const end of ["stop", "timeout", "unknown", "delivery", "changed prompt"])
         assert.equal(f.store.entries("session:").length, 0);
         assert.deepEqual(f.store.get<TelegramStudyWork>("job-tombstone:" + job.id)?.resolution, job.resolution);
         assert.throws(() => f.trial.record(next, lesson.id), /history_expired/);
+      }
+      f.advance(TELEGRAM_HISTORY_MS);
+    }
+  });
+
+for (const end of ["stop", "timeout", "unknown", "delivery", "changed prompt"])
+  test(`a guest closes after a second return with a lost receipt (${end})`, async (t) => {
+    const { source, lesson, job, first, next, f, receive, receipts } = await secondReturn(t, true);
+    const key = "speech-job:" + job.id;
+    const saved = f.store.get<TelegramStudyWork>(key)!;
+    assert.equal(saved.state, "settling");
+    assert.equal(f.trial.record(next, lesson.id).state.currentAttemptId, job.id);
+    if (end === "unknown") saved.resolution!.state = "unknown";
+    if (end === "changed prompt") saved.promptKey += "_other";
+    f.store.set(key, saved);
+    const cleanup = () => telegramTrialRetention(f.trial, next.communityId);
+    const from = f.sent.length;
+    if (end === "timeout") {
+      f.advance(lesson.startedAt + TELEGRAM_OPEN_MS - f.now());
+      cleanup();
+      assert.equal(f.sent.length, from);
+    } else {
+      await receive(f.message("/stop", 21));
+      assert.equal(f.sent.length, from + 1);
+      const reply = f.sent.at(-1)!.message;
+      assert.ok(reply.kind === "text" && reply.text.startsWith("Your lesson has ended."));
+    }
+    if (end === "delivery") {
+      const [index] = f.store.entries<string>("lesson-delivery:");
+      const delivery = f.store.get<TelegramOutbound>(index.value)!;
+      f.store.set(index.value, { ...delivery, state: "unknown", unrecoverable: false });
+    }
+    f.advance(TELEGRAM_HISTORY_MS);
+    assert.equal(cleanup().erased, 0);
+    const history = f.trial.history(next, lesson.id);
+    assert.equal(history.lesson.status, "abandoned");
+    assert.equal(history.lesson.progress.resolved, 0);
+    assert.equal(history.lesson.score, null);
+    assert.equal(history.publication, "never");
+    assert.deepEqual(f.store.get<TelegramStudyWork>(key)?.grade, job.grade);
+    assert.deepEqual(f.store.entries("trial-practice:"), []);
+    assert.ok(f.store.entries<TelegramOutbound>("outbox:").every(r => !r.value.effectId.startsWith("outcome:")));
+    const held = end !== "stop" && end !== "timeout";
+    f.advance(1);
+    for (const pass of [1, 2]) {
+      const result = cleanup();
+      assert.equal(result.recoveryHeld, held ? 1 : 0);
+      assert.equal(result.erased, !held && pass === 1 ? 1 : 0);
+      assert.equal(first.f.speechCalls() + f.speechCalls() + f.linkedCalls(), 0);
+      assert.equal(first.f.reservations.size + f.reservations.size, 0);
+      assert.equal(source.reservations.size, 1);
+      assert.deepEqual(receipts, [[`telegram:${job.id}:${job.retry}`, "succeeded", job.resolution!.evidenceDigest]]);
+      assert.deepEqual(f.store.entries("job-ready:"), []);
+      assert.deepEqual(f.store.entries("trial-quota:"), source.store.entries("trial-quota:"));
+      assert.deepEqual(f.store.entries("trial-quota-debit:"), [{
+        key: "trial-quota-debit:" + job.id,
+        value: { actor: next, lessonId: lesson.id, day: job.reservedDay },
+      }]);
+      if (held) {
+        assert.equal(f.store.get<TelegramStudyWork>(key)?.state, "settling");
+        assert.ok(f.store.entries("session:").length);
+      } else {
+        assert.throws(() => f.trial.record(next, lesson.id), /history_expired/);
+        for (const prefix of ["speech-job:", "session:", "lesson-job:", "lesson-pending:", "return-assessed:"])
+          assert.deepEqual(f.store.entries(prefix), []);
+        assert.deepEqual(f.store.get("job-tombstone:" + job.id), {
+          id: job.id, lessonId: lesson.id, state: "settling", retry: job.retry,
+          voiceFingerprint: job.voiceFingerprint, audioDigest: job.audioDigest,
+          reservation: job.reservation, resolution: job.resolution, finishedAt: job.finishedAt,
+        });
       }
       f.advance(TELEGRAM_HISTORY_MS);
     }
