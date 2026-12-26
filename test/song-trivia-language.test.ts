@@ -160,3 +160,38 @@ test("the checker must independently match Japanese choices and solve the right 
     assert.equal(version?.language, fault === "none" ? "ja" : undefined);
   }
 });
+test("short shared terms survive translation, while labels, wrong scripts and English filler stop before checking", async () => {
+  const master = { ...english, questions: [{
+    ...english.questions[0], prompt: "Who ends the debate in the annotation's reading of 鶴の一声?",
+    choices: ["The youngest member", "The host", "The signer", "DJ"],
+    explanation: "A younger voice settles the debate.",
+  }] };
+  const item = {
+    index: 0, prompt: "注释中提到的「鶴の一声」指谁平息了争论？",
+    choices: ["最年轻的成员", "主持人", "签字人", "DJ"], explanation: "一位年轻成员的话结束了争论。",
+  };
+  let stages = 0;
+  const result = await prepareLanguages(master, ["zh-Hans"], async request => {
+    stages++;
+    if (request.stage === "translate") return { items: [item] };
+    return { items: [] };
+  });
+  assert.equal(stages, 2);
+  assert.deepEqual(result.failures, [{ language: "zh-Hans", reason: "invalid_check" }]);
+  for (const [language, change] of [
+    ["ja", { prompt: "谁平息了争论？" }],
+    ["zh-Hans", { prompt: "注释中提到的「鶴の一言」指谁平息了争论？" }],
+    ["zh-Hans", { prompt: "Who ends the debate in this note 沙？" }],
+    ["zh-Hans", { explanation: "选项 A 的观点是正确的。" }],
+    ["zh-Hans", { explanation: "一位年轻成员结束了争论。 " }],
+    ["zh-Hans", { explanation: "一位年轻成员结束了争论。{{name}}" }],
+    ...["① 最年轻的成员", "A. 最年轻的成员", "(A) 最年轻的成员"].map(label =>
+      ["zh-Hans", { choices: [label, ...item.choices.slice(1)] }] as const),
+  ] as const) {
+    const failed = await prepareLanguages(master, [language], async request => {
+      assert.equal(request.stage, "translate");
+      return { items: [{ ...item, ...change }] };
+    });
+    assert.deepEqual(failed.failures, [{ language, reason: "invalid_text" }]);
+  }
+});

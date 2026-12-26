@@ -44,13 +44,28 @@ function request(stage: "translate" | "check", language: string, items: object[]
 
 type Translate = (req: ReturnType<typeof request>) => Promise<unknown>;
 
-function suitable(text: string, language: string, max: number) {
-  if (!text.trim() || text.length > max || /[<>\p{Cc}\p{Cf}]|https?:|www\.|\b(?:choice|option|answer)\s+[A-D]\b/iu.test(text)) return false;
-  if (/^\d+$/u.test(text)) return true;
-  if (language === "ru") return /\p{Script=Cyrillic}/u.test(text);
-  const kana = /[\p{Script=Katakana}\p{Script=Hiragana}]/u.test(text);
-  const han = /\p{Script=Han}/u.test(text);
-  return language === "ja" ? han || kana : han && !kana;
+function suitable(text: string, english: string, language: string, choice = false) {
+  if (!text || text !== text.trim() || text.length > (choice ? 160 : 240) ||
+      /[<>\p{Cc}\p{Cf}]|https?:|www\.|\{\{|\{\d+\}|%s/iu.test(text)) return false;
+  const canonical = text.normalize("NFKC");
+  if (/\b(?:[Oo]ption|[Cc]hoice|[Aa]nswer)\s+(?:is\s+)?[A-D]\b/u.test(canonical) ||
+      /(?:选项|選択肢|вариант|答案|正解)\s*[：:是为は]?\s*[(]?[A-DА-Г1-4](?![\p{L}\d])/iu.test(canonical)) return false;
+  if (choice && (/^\(?[A-DА-Г][.):]/u.test(canonical) || /^[①-④]/u.test(text))) return false;
+  if (canonical === english.normalize("NFKC")) return choice && /^(?:\d+|[A-Z]{2,6})$/u.test(text);
+
+  // A quoted Japanese expression can be the subject of a Chinese question.
+  // Remove only a verbatim phrase from this exact English field before
+  // counting script coverage, never arbitrary foreign text in the result.
+  let prose = canonical;
+  for (const phrase of english.normalize("NFKC").match(/[\p{Script=Han}\p{Script=Katakana}\p{Script=Hiragana}ー]{2,}/gu) ?? []) {
+    if (phrase.length <= 32) prose = prose.replace(phrase, "");
+  }
+  const letters = prose.match(/\p{L}/gu)?.length ?? 0;
+  if (!letters) return false;
+  if (language === "ru") return (prose.match(/\p{Script=Cyrillic}/gu)?.length ?? 0) * 2 > letters;
+  const kana = prose.match(/[\p{Script=Katakana}\p{Script=Hiragana}]/gu)?.length ?? 0;
+  const han = prose.match(/\p{Script=Han}/gu)?.length ?? 0;
+  return language === "ja" ? (choice || kana > 0) && (han + kana) * 2 > letters : han * 2 > letters && !kana;
 }
 
 function orderFor(seed: string) {
@@ -67,11 +82,18 @@ const plain = (q: VersionedQuestion, order = [0, 1, 2, 3]) => ({
   prompt: q.prompt, choices: order.map(i => q.choices[i]), explanation: q.explanation,
 });
 
+type Failure = "invalid_master" | "invalid_translation" | "invalid_text" | "invalid_check" | "rejected" | "interrupted";
+
 /** The caller must supply a confirmed target and only previously verified
  * versions from this community and policy. No lookup or provider lives here. */
 export async function prepareTranslation(master: VersionedTrivia, language: string, complete: Translate,
-                                         previous?: VersionedTrivia): Promise<VersionedTrivia | undefined> {
-  if (!targets.includes(language) || master.language !== "en" || !validTrivia(master)) return;
+                                         previous?: VersionedTrivia,
+                                         onFailure?: (reason: Failure) => void): Promise<VersionedTrivia | undefined> {
+  function failed(reason: Failure) {
+    onFailure?.(reason);
+    return undefined;
+  }
+  if (!targets.includes(language) || master.language !== "en" || !validTrivia(master)) return failed("invalid_master");
   const reusable = previous && validTrivia(previous) && previous.songId === master.songId && previous.language === language
     ? previous.questions : [];
   const pending: number[] = [];
@@ -87,14 +109,17 @@ export async function prepareTranslation(master: VersionedTrivia, language: stri
   const payload = pending.map(index => ({ index, ...plain(master.questions[index]) }));
   const written = await complete(request("translate", language, payload));
   const output = z.strictObject({ items: z.array(translation).length(pending.length) }).safeParse(written);
-  if (!output.success) return;
+  if (!output.success) return failed("invalid_translation");
   for (const i of pending) {
     const item = output.data.items.find(row => row.index === i);
-    if (!item || !suitable(item.prompt, language, 240) || !suitable(item.explanation, language, 240) ||
-        item.choices.length !== 4 || !item.choices.every(c => suitable(c, language, 160))) return;
+    const source = master.questions[i];
+    if (!item || !suitable(item.prompt, source.prompt, language) || !suitable(item.explanation, source.explanation, language) ||
+        item.choices.length !== 4 || !item.choices.every((c, j) => suitable(c, source.choices[j], language, true))) {
+      return failed("invalid_text");
+    }
     questions[i] = { ...master.questions[i], prompt: item.prompt, choices: item.choices, explanation: item.explanation };
   }
-  if (selectTrivia(master, [result], [language]) !== result) return;
+  if (selectTrivia(master, [result], [language]) !== result) return failed("invalid_text");
 
   const orders = pending.map(index => {
     const key = master.questions[index].id + "/" + language;
@@ -110,12 +135,12 @@ export async function prepareTranslation(master: VersionedTrivia, language: stri
   }));
   const checked = await complete(request("check", language, checks));
   const report = z.strictObject({ items: z.array(alignment).length(pending.length) }).safeParse(checked);
-  if (!report.success) return;
+  if (!report.success) return failed("invalid_check");
   for (const { index, original, localized } of orders) {
     const check = report.data.items.find(row => row.index === index);
     if (!check || check.issue !== "none" || check.matches.length !== 4 ||
         localized["ABCD".indexOf(check.answer)] !== master.questions[index].answer ||
-        localized.some((n, i) => original["ABCD".indexOf(check.matches[i])] !== n)) return;
+        localized.some((n, i) => original["ABCD".indexOf(check.matches[i])] !== n)) return failed("rejected");
   }
   return result;
 }
@@ -125,13 +150,16 @@ export async function prepareTranslation(master: VersionedTrivia, language: stri
 export async function prepareLanguages(master: VersionedTrivia, requested: readonly string[], complete: Translate,
                                        previous: readonly VersionedTrivia[] = []) {
   const versions: VersionedTrivia[] = [];
+  const failures: { language: string; reason: Failure }[] = [];
   for (const language of translationPreview(requested).languages) {
     try {
-      const version = await prepareTranslation(master, language, complete, previous.find(v => v.language === language));
+      const version = await prepareTranslation(master, language, complete, previous.find(v => v.language === language),
+        reason => failures.push({ language, reason }));
       if (version) versions.push(version);
     } catch {
-      return { versions, stoppedAt: language };
+      failures.push({ language, reason: "interrupted" });
+      return { versions, failures, stoppedAt: language };
     }
   }
-  return { versions, stoppedAt: undefined };
+  return { versions, failures, stoppedAt: undefined };
 }
