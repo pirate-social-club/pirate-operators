@@ -39,7 +39,7 @@ const runAfterClose = (action: (() => void) | undefined) => {
 
 /** Flips true one microtask after initial DOM settle so Popper measures the
  * live trigger and the opening click completes before dismiss listeners attach. */
-function useMountedAfterSettled() {
+function useMountedAfterSettled(beforeOpen?: () => void) {
   const [mounted, setMounted] = createSignal(false, { ownedWrite: true });
   let alive = true;
   onCleanup(() => {
@@ -48,7 +48,9 @@ function useMountedAfterSettled() {
   onSettled(() => {
     if (!mounted())
       queueMicrotask(() => {
-        if (alive) setMounted(true);
+        if (!alive) return;
+        beforeOpen?.();
+        setMounted(true);
       });
   });
   return mounted;
@@ -61,7 +63,14 @@ export function MediaMoreDesktop(props: {
   readonly onToggleMute: () => void;
   readonly actions?: readonly MediaMoreAction[];
 }) {
-  const mounted = useMountedAfterSettled();
+  let triggerEl: HTMLButtonElement | undefined;
+  // Focus the real trigger right before Kobalte opens so Escape and menu
+  // actions restore focus to the More button rather than document.body.
+  const mounted = useMountedAfterSettled(() => {
+    if (props.open && triggerEl?.isConnected) {
+      triggerEl.focus({ preventScroll: true });
+    }
+  });
   let pendingMenuAction: (() => void) | undefined;
 
   return (
@@ -79,6 +88,9 @@ export function MediaMoreDesktop(props: {
       }}
     >
       <DropdownMenuTrigger
+        ref={(el: HTMLButtonElement) => {
+          triggerEl = el;
+        }}
         aria-label={MORE_LABEL}
         class="flex size-[52px] cursor-pointer items-center justify-center rounded-full bg-black/30 text-foreground transition-colors hover:bg-black/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         onClick={(event: MouseEvent) => event.stopPropagation()}

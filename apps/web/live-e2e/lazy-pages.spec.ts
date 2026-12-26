@@ -95,6 +95,7 @@ function sendRange(
 
 interface FixtureOptions {
   readonly signedIn?: boolean;
+  readonly omitSongPostId?: boolean;
   readonly hold?: { readonly path: string; readonly until: Promise<void> };
   readonly silent?: ReadonlySet<string>;
 }
@@ -218,7 +219,7 @@ async function startFixture(options: FixtureOptions = {}) {
         items: [
           {
             id: VIDEO_ID,
-            songPostId: POST_ID,
+            ...(options.omitSongPostId ? {} : { songPostId: POST_ID }),
             authorId: AUTHOR_ID,
             songKey: SONG_KEY,
             songRevision: 1,
@@ -340,6 +341,16 @@ const OFF_HOME_CHUNKS = [
   "profile-pages-",
 ] as const;
 
+const DEFERRED_HOME_CHUNKS = [
+  "records-",
+  "feed-song-",
+  "design-system-",
+  "sign-in-sheet-",
+  "mobile-nav-drawer-",
+  "media-more-menu-",
+  "video-revoke-dialog-",
+] as const;
+
 test("built index.html isolates off-Home chunks from entry and data-code-home and records exact byte totals", async () => {
   const html = await readFile(join(DIST, "index.html"), "utf8");
   const entryJs = new Set<string>();
@@ -373,7 +384,7 @@ test("built index.html isolates off-Home chunks from entry and data-code-home an
   }
 
   const wave1 = new Set([...entryJs, ...homeFiles]);
-  for (const chunk of OFF_HOME_CHUNKS) {
+  for (const chunk of [...OFF_HOME_CHUNKS, ...DEFERRED_HOME_CHUNKS]) {
     expect(
       [...wave1].filter((file) => file.includes(chunk)),
       `entry + data-code-home must not include ${chunk}`,
@@ -421,6 +432,7 @@ test("Home defers off-Home chunks until the first video moves, then prefetches C
 
   let releaseVideo!: () => void;
   await using site = await startFixture({
+    signedIn: false,
     hold: {
       path: `/api/media/${VIDEO_ID}/playback`,
       until: new Promise<void>((resolve) => (releaseVideo = resolve)),
@@ -435,6 +447,10 @@ test("Home defers off-Home chunks until the first video moves, then prefetches C
   const songsGate = new Promise<void>((resolve) => (releaseSongs = resolve));
   const order: string[] = [];
 
+  await page.route("**/sign-in-sheet-*.js", async (route) => {
+    order.push("sign-in");
+    await route.continue();
+  });
   await page.route("**/community-feed-page-*.js", async (route) => {
     order.push("community");
     await communityGate;
@@ -455,7 +471,9 @@ test("Home defers off-Home chunks until the first video moves, then prefetches C
   await page.waitForTimeout(1_200);
   expect(
     site.requests.filter((path) =>
-      OFF_HOME_CHUNKS.some((chunk) => path.includes(chunk)),
+      [...OFF_HOME_CHUNKS, ...DEFERRED_HOME_CHUNKS].some((chunk) =>
+        path.includes(chunk),
+      ),
     ),
   ).toEqual([]);
 
@@ -463,24 +481,34 @@ test("Home defers off-Home chunks until the first video moves, then prefetches C
   releaseVideo();
   await videoMoving(page).toBe(true);
 
-  // Community must start first; Songs and Profile wait until Community finishes.
-  await expect.poll(() => order).toEqual(["community"]);
+  // Sign-in sheet prefetches first so Join/Sign in does not wait; then
+  // Community, Songs, and Profile fetch strictly one after another.
+  await expect.poll(() => order).toEqual(["sign-in", "community"]);
   await page.waitForTimeout(200);
-  expect(order).toEqual(["community"]);
+  expect(order).toEqual(["sign-in", "community"]);
 
   releaseCommunity();
-  await expect.poll(() => order).toEqual(["community", "songs"]);
+  await expect.poll(() => order).toEqual(["sign-in", "community", "songs"]);
   await page.waitForTimeout(200);
-  expect(order).toEqual(["community", "songs"]);
+  expect(order).toEqual(["sign-in", "community", "songs"]);
 
   releaseSongs();
-  await expect.poll(() => order).toEqual(["community", "songs", "profile"]);
+  await expect
+    .poll(() => order)
+    .toEqual(["sign-in", "community", "songs", "profile"]);
 
-  // Song detail and Notifications were not prefetched.
+  // Song detail, Notifications, viem records, and unopened menus stay unloaded.
   expect(
-    site.requests.filter(
-      (path) =>
-        path.includes("song-page-") || path.includes("live-notifications-page-"),
+    site.requests.filter((path) =>
+      [
+        "song-page-",
+        "live-notifications-page-",
+        "records-",
+        "feed-song-",
+        "mobile-nav-drawer-",
+        "media-more-menu-",
+        "video-revoke-dialog-",
+      ].some((chunk) => path.includes(chunk)),
     ),
   ).toEqual([]);
 
@@ -533,7 +561,9 @@ test("Home prefetches Community, Songs, and Profile after 3 seconds of quiet whe
               ? "profile"
               : null,
       )
-      .filter((name): name is string => name !== null);
+      .filter(
+        (name): name is "community" | "songs" | "profile" => name !== null,
+      );
   await expect.poll(fetched).toEqual(["community", "songs", "profile"]);
   expect(errors).toEqual([]);
 });
@@ -853,6 +883,210 @@ test("shared stale-tab recovery handles a gone chunk once for every new boundary
   } finally {
     await prefetchPage.unrouteAll({ behavior: "ignoreErrors" });
     await prefetchContext.close();
+  }
+
+  // Verify stale-tab 404 recovery on lazy Home dialog boundaries too.
+  const dialogBoundaries = [
+    {
+      name: "Navigation drawer",
+      pattern: "**/mobile-nav-drawer-*.js",
+      heading: "Navigation could not be loaded",
+      open: (page: Page) =>
+        page.getByRole("button", { name: "Open navigation", exact: true }).click(),
+      verify: async (page: Page) => {
+        await page
+          .getByRole("button", { name: "Open navigation", exact: true })
+          .click();
+        await expect(
+          page.getByRole("navigation", {
+            name: "Community navigation",
+            exact: true,
+          }),
+        ).toBeVisible();
+      },
+    },
+    {
+      name: "Video options",
+      pattern: "**/media-more-menu-*.js",
+      heading: "Video options could not be loaded",
+      open: (page: Page) =>
+        page
+          .locator(`[data-media-post="${VIDEO_ID}"]`)
+          .getByRole("button", { name: "More options", exact: true })
+          .filter({ visible: true })
+          .click(),
+      verify: async (page: Page) => {
+        await page
+          .locator(`[data-media-post="${VIDEO_ID}"]`)
+          .getByRole("button", { name: "More options", exact: true })
+          .filter({ visible: true })
+          .click();
+        await expect(
+          page.locator('[data-media-more-row="mute"]').filter({ visible: true }),
+        ).toBeVisible();
+      },
+    },
+  ] as const;
+
+  for (const boundary of dialogBoundaries) {
+    const context = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+    });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await stubConnection(page, { saveData: true, effectiveType: "4g" });
+
+    let gone = true;
+    let hits = 0;
+    try {
+      await page.route(boundary.pattern, async (route) => {
+        hits++;
+        if (gone) {
+          await route.fulfill({
+            status: 404,
+            contentType: "text/plain",
+            headers: { "cache-control": "no-store" },
+            body: "Not found",
+          });
+        } else {
+          await route.continue();
+        }
+      });
+
+      await page.goto(site.origin);
+      await expect(
+        page.locator(`[data-media-post="${VIDEO_ID}"]`),
+      ).toBeAttached();
+      expect(hits).toBe(0);
+
+      await boundary.open(page);
+      await expect(
+        page.getByRole("heading", { name: boundary.heading }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Close", exact: true }),
+      ).toBeVisible();
+
+      await page.waitForTimeout(400);
+      expect(hits, `${boundary.name} must not reload-loop`).toBe(1);
+
+      gone = false;
+      await page.getByRole("button", { name: "Reload page" }).click();
+      await expect(
+        page.getByRole("heading", { name: boundary.heading }),
+      ).toHaveCount(0);
+      await boundary.verify(page);
+      expect(errors, `${boundary.name} pageerror`).toEqual([]);
+    } finally {
+      await page.unrouteAll({ behavior: "ignoreErrors" });
+      await context.close();
+    }
+  }
+});
+
+test("Home uses songPostId without loading viem, falls back for older servers, and preserves focus on lazy Home menus", async ({
+  browser,
+}) => {
+  // New server: songPostId opens the song without loading feed-song/records or config.
+  await using currentSite = await startFixture({ signedIn: false });
+  for (const screen of ["phone", "desktop"] as const) {
+    const context = await browser.newContext({
+      viewport:
+        screen === "phone"
+          ? { width: 390, height: 844 }
+          : { width: 1280, height: 800 },
+    });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await stubConnection(page, { saveData: true, effectiveType: "4g" });
+    try {
+      await page.goto(currentSite.origin);
+      await expect(
+        page.locator(`[data-media-post="${VIDEO_ID}"]`),
+      ).toBeAttached();
+
+      // Open lazy More menu, verify Mute row, press Escape and confirm focus returns.
+      const more = page
+        .locator(`[data-media-post="${VIDEO_ID}"]`)
+        .getByRole("button", { name: "More options", exact: true })
+        .filter({ visible: true });
+      await more.click();
+      await expect(
+        page.locator('[data-media-more-row="mute"]').filter({ visible: true }),
+      ).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(more).toBeFocused();
+
+      if (screen === "phone") {
+        const nav = page.getByRole("button", {
+          name: "Open navigation",
+          exact: true,
+        });
+        await nav.click();
+        await expect(
+          page.getByRole("navigation", {
+            name: "Community navigation",
+            exact: true,
+          }),
+        ).toBeVisible();
+        await page.keyboard.press("Escape");
+        await expect(nav).toBeFocused();
+      }
+
+      // Open the song directly via songPostId without loading viem.
+      await page
+        .locator(`[data-media-post="${VIDEO_ID}"] [data-feed-song]`)
+        .click();
+      await expect(page).toHaveURL(`${currentSite.origin}/#song-${POST_ID}`);
+      await expect(
+        page.locator('[data-public-post-state="content"]'),
+      ).toBeVisible();
+      expect(
+        currentSite.requests.filter(
+          (path) =>
+            path.includes("records-") ||
+            path.includes("feed-song-") ||
+            path === "/.well-known/pirate-community.json",
+        ),
+      ).toEqual([]);
+      expect(errors, `${screen} pageerror`).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  }
+
+  // Older server without songPostId: falls back cleanly to feed-song + records.
+  await using legacySite = await startFixture({
+    signedIn: false,
+    omitSongPostId: true,
+  });
+  const legacyContext = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+  });
+  const legacyPage = await legacyContext.newPage();
+  const legacyErrors: string[] = [];
+  legacyPage.on("pageerror", (error) => legacyErrors.push(error.message));
+  await stubConnection(legacyPage, { saveData: true, effectiveType: "4g" });
+  try {
+    await legacyPage.goto(legacySite.origin);
+    await expect(
+      legacyPage.locator(`[data-media-post="${VIDEO_ID}"]`),
+    ).toBeAttached();
+    await legacyPage
+      .locator(`[data-media-post="${VIDEO_ID}"] [data-feed-song]`)
+      .click();
+    await expect(legacyPage).toHaveURL(`${legacySite.origin}/#song-${POST_ID}`);
+    await expect(
+      legacyPage.locator('[data-public-post-state="content"]'),
+    ).toBeVisible();
+    expect(
+      legacySite.requests.some((path) => path.includes("feed-song-")),
+    ).toBe(true);
+    expect(legacyErrors).toEqual([]);
+  } finally {
+    await legacyContext.close();
   }
 });
 
