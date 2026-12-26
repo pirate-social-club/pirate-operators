@@ -10,7 +10,9 @@ import vm from "node:vm";
 import { privateKeyToAccount } from "viem/accounts";
 import { communityMigrations, MOBILE_AUTH_MIGRATION } from "../../harness/package-migrations.ts";
 import { verifyLoginOffline } from "../../harness/login-verifier.ts";
+import { blockKey } from "../../packages/community/blocks.ts";
 import { validateConfig } from "../../packages/community/config-manifest.ts";
+import { web2ProfileDocument } from "../../packages/community/web2-directory.ts";
 import {
   MOBILE_TX_COOKIE_NAME,
   sha256Base64Url,
@@ -23,6 +25,7 @@ import {
 import { MOBILE_AUTH_BRIDGE_SHA256 } from "../../services/mobile-auth-bridge.generated.ts";
 import { firstSong } from "../../services/first-song-profile.ts";
 import { communityRuntime } from "../../test/community-runtime.ts";
+import { a as fixtureAddress, h as fixtureHash, web2DirectoryFixture } from "../../test/fixtures/web2-directory.ts";
 import { releasePostsFixture } from "../../test/fixtures/release-posts.ts";
 
 const walletA = privateKeyToAccount(`0x${"31".repeat(32)}`);
@@ -1308,4 +1311,356 @@ test("Security invariants: reuse revocation, concurrency races, DPoP checks, coo
     ).status,
     400,
   );
+});
+
+test("Web2 mobile auth routes fail closed when ordinary sign-in does not support the community origin", async (t) => {
+  for (const [host, supported] of [
+    ["site.hns-test", false],
+    ["site-test.example", true],
+  ] as const) {
+    const origin = `https://${host}`;
+    const runtime = await communityRuntime();
+    t.after(() => runtime.dispose());
+    const sql = await readFile(
+      new URL("../../apps/community-wizard/infra/migrations/0033_mobile_auth.sql", import.meta.url),
+      "utf8",
+    );
+    await runtime.db.batch(
+      sql
+        .replace(/--[^\n]*/g, "")
+        .split(";")
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((s) => runtime.db.prepare(s)),
+    );
+    const { config, profile } = await web2DirectoryFixture(1, "", undefined, {
+      chainId: 6343,
+      controller: fixtureAddress("4"),
+    });
+    config.app.origin = origin;
+    config.feed.endpoint = `${origin}/api/feed`;
+    const clientsJson = JSON.stringify([
+      {
+        clientId: ANDROID_CLIENT_ID,
+        platform: "android",
+        displayName: "Web2 Origin Test",
+        redirectUri: `${origin}/mobile/callback`,
+        allowedScopes: ["session:read"],
+        androidSha256CertFingerprints: [TEST_FINGERPRINT],
+      },
+      {
+        clientId: IOS_CLIENT_ID,
+        platform: "ios",
+        displayName: "Web2 Origin Test iOS",
+        redirectUri: `${origin}/mobile/callback`,
+        allowedScopes: ["session:read"],
+        iosAppId: IOS_APP_ID,
+      },
+    ]);
+    let currentTimeMs = Date.now();
+    const env = {
+      DB: runtime.db,
+      MEDIA: runtime.media,
+      COMMUNITY_NAME: config.app.label,
+      APPLICATION_PROFILE_HASH: fixtureHash("a"),
+      COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify({
+        schema: "pirate.community-deployment/2",
+        name: config.app.label,
+        origin,
+        planId: "a".repeat(64),
+        postingPeriod: "2026-12",
+        rpcUrl: "https://rpc.example",
+        ipfsGateways: ["https://ipfs.example"],
+        managedOrigin: "https://managed.example",
+        directoryProfile: web2ProfileDocument(profile),
+        posts: { address: config.postsContract, runtimeCodeHash: fixtureHash("b"), deploymentBlock: "1" },
+        freshness: { maxSafeBlockAgeSeconds: "300" },
+      }),
+      MOBILE_APP_CLIENTS_JSON: undefined as string | undefined,
+    } as unknown as CommunityEnv;
+    const call = (path: string, init: RequestInit = {}) =>
+      communityFetch(new Request(`${origin}${path}`, init), env, {
+        configuration: async () => config,
+        freshConfiguration: async () => config,
+        verifyLogin: verifyLoginOffline,
+        creatorHealth: async () => false,
+        now: () => currentTimeMs,
+      });
+
+    // Unconfigured mobile clients stay 404 even on an unsupported origin.
+    assert.equal((await call("/.well-known/assetlinks.json")).status, 404);
+    assert.equal((await call("/api/mobile/auth/start", { method: "POST" })).status, 404);
+
+    // Enable mobile clients and verify capabilities agree with mobile auth gating.
+    (env as { MOBILE_APP_CLIENTS_JSON?: string }).MOBILE_APP_CLIENTS_JSON = clientsJson;
+    const caps = (await (await call("/api/capabilities/opening")).json()) as { signIn: boolean };
+    assert.equal(caps.signIn, supported, `capabilities.signIn mismatch for ${host}`);
+
+    const dpop = await createDpopSigner();
+    const verifier = randomB64url(32);
+    const startBody = JSON.stringify({
+      clientId: ANDROID_CLIENT_ID,
+      redirectUri: `${origin}/mobile/callback`,
+      communityId: config.communityId,
+      state: randomB64url(32),
+      code_challenge: await sha256Base64Url(verifier),
+      code_challenge_method: "S256",
+      jkt: dpop.jkt,
+      scope: "session:read",
+    });
+
+    if (!supported) {
+      for (const [method, path] of [
+        ["GET", "/.well-known/assetlinks.json"],
+        ["GET", "/.well-known/apple-app-site-association"],
+        ["GET", "/mobile/auth?tx=" + "a".repeat(64)],
+        ["GET", "/mobile/auth.js"],
+        ["GET", "/mobile/callback"],
+        ["POST", "/api/mobile/auth/start"],
+        ["POST", "/api/mobile/auth/challenge"],
+        ["POST", "/api/mobile/auth/authorize"],
+        ["POST", "/api/mobile/auth/token"],
+        ["GET", "/api/mobile/session"],
+        ["POST", "/api/mobile/auth/logout"],
+      ] as const) {
+        const res = await call(path, {
+          method,
+          ...(method === "POST"
+            ? { headers: { "content-type": "application/json", origin }, body: startBody }
+            : {}),
+        });
+        assert.equal(res.status, 503, `unsupported origin ${host} must refuse ${method} ${path} with 503`);
+        assert.deepEqual(await res.json(), { error: "sign_in_unavailable" });
+      }
+      const txCount = (
+        await runtime.db.prepare("SELECT COUNT(*) AS n FROM mobile_auth_transactions").first<{ n: number }>()
+      )!.n;
+      assert.equal(txCount, 0);
+    } else {
+      assert.equal((await call("/.well-known/assetlinks.json")).status, 200);
+      const startRes = await call("/api/mobile/auth/start", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: startBody,
+      });
+      assert.equal(startRes.status, 200);
+      const started = (await startRes.json()) as { authorizationUrl: string };
+      const authUrl = new URL(started.authorizationUrl);
+      const pageRes = await call(`${authUrl.pathname}${authUrl.search}`);
+      assert.equal(pageRes.status, 200);
+      const csrf = parseCsrfFromHtml(await pageRes.text());
+      const txCookie = extractCookiePair(pageRes.headers.get("set-cookie"));
+      const txId = authUrl.searchParams.get("tx")!;
+      const chalRes = await call("/api/mobile/auth/challenge", {
+        method: "POST",
+        headers: {
+          origin,
+          cookie: txCookie,
+          "x-csrf-token": csrf,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ transactionId: txId, address: walletA.address }),
+      });
+      assert.equal(chalRes.status, 200);
+    }
+  }
+});
+
+test("Blocked accounts are refused on mobile authorize, code exchange, refresh, and session, while logout stays available", async (t) => {
+  const fx = await createMountedMobileFixture();
+  t.after(() => fx.dispose());
+
+  const dpop = await createDpopSigner();
+  const tokenUri = `${fx.origin}/api/mobile/auth/token`;
+  const sessionUri = `${fx.origin}/api/mobile/session`;
+  const logoutUri = `${fx.origin}/api/mobile/auth/logout`;
+
+  const startTx = async () => {
+    const state = randomB64url(32);
+    const verifier = randomB64url(32);
+    const res = await fx.call("/api/mobile/auth/start", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        clientId: ANDROID_CLIENT_ID,
+        redirectUri: `${fx.origin}/mobile/callback`,
+        communityId: fx.communityId,
+        state,
+        code_challenge: await sha256Base64Url(verifier),
+        code_challenge_method: "S256",
+        jkt: dpop.jkt,
+        scope: "session:read",
+      }),
+    });
+    assert.equal(res.status, 200);
+    return {
+      ...((await res.json()) as { transactionId: string; authorizationUrl: string }),
+      state,
+      verifier,
+    };
+  };
+
+  // Sign in once so walletA has an accountId and live tokens.
+  const tx1 = await startTx();
+  const approved1 = await runBrowserApprove(fx, tx1.authorizationUrl, walletA);
+  const grant1Res = await fx.call("/api/mobile/auth/token", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      dpop: await dpop.sign({ htm: "POST", htu: tokenUri, iat: Math.floor(fx.now() / 1000) }),
+    },
+    body: JSON.stringify({
+      grant_type: "authorization_code",
+      clientId: ANDROID_CLIENT_ID,
+      redirectUri: `${fx.origin}/mobile/callback`,
+      code: approved1.code,
+      code_verifier: tx1.verifier,
+    }),
+  });
+  assert.equal(grant1Res.status, 200);
+  const grant1 = (await grant1Res.json()) as { access_token: string; refresh_token: string };
+
+  const sessBefore = await fx.call("/api/mobile/session", {
+    method: "GET",
+    headers: {
+      authorization: `DPoP ${grant1.access_token}`,
+      dpop: await dpop.sign({
+        htm: "GET",
+        htu: sessionUri,
+        iat: Math.floor(fx.now() / 1000),
+        ath: await sha256Base64Url(grant1.access_token),
+      }),
+    },
+  });
+  assert.equal(sessBefore.status, 200);
+  const { accountId } = (await sessBefore.json()) as { accountId: string };
+
+  // Also prepare a second authorized code BEFORE blocking, to test code-exchange refusal after block.
+  const tx2 = await startTx();
+  const approved2 = await runBrowserApprove(fx, tx2.authorizationUrl, walletA);
+
+  // Block walletA in karaoke_state.
+  await fx.db
+    .prepare("INSERT OR REPLACE INTO karaoke_state(key, value) VALUES(?, ?)")
+    .bind(blockKey(accountId), JSON.stringify({ blockedAt: fx.now() }))
+    .run();
+
+  // 1. /api/mobile/session refuses with 403 account_blocked.
+  const sessBlocked = await fx.call("/api/mobile/session", {
+    method: "GET",
+    headers: {
+      authorization: `DPoP ${grant1.access_token}`,
+      dpop: await dpop.sign({
+        htm: "GET",
+        htu: sessionUri,
+        iat: Math.floor(fx.now() / 1000),
+        ath: await sha256Base64Url(grant1.access_token),
+      }),
+    },
+  });
+  assert.equal(sessBlocked.status, 403);
+  assert.deepEqual(await sessBlocked.json(), { error: "account_blocked" });
+
+  // 2. Refresh token refuses with 403 account_blocked without revoking the family.
+  const refreshBlocked = await fx.call("/api/mobile/auth/token", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      dpop: await dpop.sign({ htm: "POST", htu: tokenUri, iat: Math.floor(fx.now() / 1000) }),
+    },
+    body: JSON.stringify({
+      grant_type: "refresh_token",
+      clientId: ANDROID_CLIENT_ID,
+      refresh_token: grant1.refresh_token,
+    }),
+  });
+  assert.equal(refreshBlocked.status, 403);
+  assert.deepEqual(await refreshBlocked.json(), { error: "account_blocked" });
+
+  // 3. Previously authorized code exchange refuses with 403 account_blocked.
+  const redeemBlocked = await fx.call("/api/mobile/auth/token", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      dpop: await dpop.sign({ htm: "POST", htu: tokenUri, iat: Math.floor(fx.now() / 1000) }),
+    },
+    body: JSON.stringify({
+      grant_type: "authorization_code",
+      clientId: ANDROID_CLIENT_ID,
+      redirectUri: `${fx.origin}/mobile/callback`,
+      code: approved2.code,
+      code_verifier: tx2.verifier,
+    }),
+  });
+  assert.equal(redeemBlocked.status, 403);
+  assert.deepEqual(await redeemBlocked.json(), { error: "account_blocked" });
+  assert.equal(await fx.tableCount("mobile_token_families"), 1);
+
+  // 4. Fresh browser authorize refuses with 403 account_blocked and does not authorize the transaction.
+  const tx3 = await startTx();
+  const page3 = await fx.call(`/mobile/auth?tx=${tx3.transactionId}`);
+  const csrf3 = parseCsrfFromHtml(await page3.text());
+  const cookie3 = extractCookiePair(page3.headers.get("set-cookie"));
+  const chal3 = (await (
+    await fx.call("/api/mobile/auth/challenge", {
+      method: "POST",
+      headers: {
+        origin: fx.origin,
+        cookie: cookie3,
+        "x-csrf-token": csrf3,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ transactionId: tx3.transactionId, address: walletA.address }),
+    })
+  ).json()) as { id: string; message: string };
+  const sig3 = await walletA.signMessage({ message: chal3.message });
+  const authBlocked = await fx.call("/api/mobile/auth/authorize", {
+    method: "POST",
+    headers: {
+      origin: fx.origin,
+      cookie: cookie3,
+      "x-csrf-token": csrf3,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ transactionId: tx3.transactionId, id: chal3.id, signature: sig3 }),
+  });
+  assert.equal(authBlocked.status, 403);
+  assert.deepEqual(await authBlocked.json(), { error: "account_blocked" });
+  const tx3Status = await fx.db
+    .prepare("SELECT status, code_hash FROM mobile_auth_transactions WHERE transaction_id=?")
+    .bind(tx3.transactionId)
+    .first<{ status: string; code_hash: string | null }>();
+  assert.equal(tx3Status?.status, "bound");
+  assert.equal(tx3Status?.code_hash, null);
+
+  // 5. Logout remains usable while blocked (204) and revokes the family cleanly.
+  const logoutWhileBlocked = await fx.call("/api/mobile/auth/logout", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      dpop: await dpop.sign({ htm: "POST", htu: logoutUri, iat: Math.floor(fx.now() / 1000) }),
+    },
+    body: JSON.stringify({
+      clientId: ANDROID_CLIENT_ID,
+      refresh_token: grant1.refresh_token,
+    }),
+  });
+  assert.equal(logoutWhileBlocked.status, 204);
+
+  // Unblocking after logout still rejects the revoked refresh token as invalid_grant.
+  await fx.db.prepare("DELETE FROM karaoke_state WHERE key=?").bind(blockKey(accountId)).run();
+  const postLogoutRefresh = await fx.call("/api/mobile/auth/token", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      dpop: await dpop.sign({ htm: "POST", htu: tokenUri, iat: Math.floor(fx.now() / 1000) }),
+    },
+    body: JSON.stringify({
+      grant_type: "refresh_token",
+      clientId: ANDROID_CLIENT_ID,
+      refresh_token: grant1.refresh_token,
+    }),
+  });
+  assert.equal(postLogoutRefresh.status, 400);
+  assert.deepEqual(await postLogoutRefresh.json(), { error: "invalid_grant" });
 });

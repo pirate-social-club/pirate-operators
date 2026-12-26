@@ -22,6 +22,7 @@ internal class Tokens(val access: String, val expires: Long, val grant: Grant)
 internal class Member(val account: String, val author: String, val wallet: String)
 internal class InvalidAccess : Exception()
 internal class InvalidGrant : Exception()
+internal class MobileAccountBlocked : Exception()
 
 private fun JSONObject.lifetime(key: String, max: Int): Long {
     val seconds = get(key) as Int
@@ -67,6 +68,7 @@ internal class MobileApi(private val pin: Community, private val vault: MobileVa
             when {
                 response.code == 200 && path != "auth/logout" -> json
                 response.code == 401 && json.optString("error") == "invalid_token" -> throw InvalidAccess()
+                response.code == 403 && json.optString("error") == "account_blocked" -> throw MobileAccountBlocked()
                 response.code == 400 && json.optString("error") == "invalid_grant" -> throw InvalidGrant()
                 else -> error("Unexpected mobile response")
             }

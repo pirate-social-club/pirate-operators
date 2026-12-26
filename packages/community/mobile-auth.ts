@@ -6,6 +6,7 @@ import type { D1Database } from "@cloudflare/workers-types";
 import { createSiweMessage } from "viem/siwe";
 import { getAddress, isAddress, type Address, type Hex } from "viem";
 import { ensureCommunityIdentity, type AuthContext, type VerifyLogin } from "./accounts.ts";
+import { isBlocked } from "./blocks.ts";
 import {
   CommunityError,
   bytes32,
@@ -893,6 +894,18 @@ export async function mobileAuthAuthorize(params: {
     fail("invalid_grant", 400);
   }
 
+  const existingAccount = await params.db
+    .prepare(
+      `SELECT b.account_id, ${isBlocked("b.account_id")} AS blocked
+       FROM credential_bindings b
+       WHERE b.namespace='moss' AND b.network=6343 AND b.subject=?`,
+    )
+    .bind(challenge.subject)
+    .first<{ account_id: string; blocked: number }>();
+  if (existingAccount?.blocked) {
+    fail("account_blocked", 403);
+  }
+
   const code = token();
   const codeHash = hashText(code);
   const codeExpiresAt = Math.min(tx.expires_at, commitMs + MOBILE_CODE_TTL_SECONDS * 1000);
@@ -956,7 +969,11 @@ export async function mobileAuthAuthorize(params: {
              code_expires_at=?
          WHERE transaction_id=? AND community_id=? AND community_origin=? AND status='bound' AND expires_at>?
            AND EXISTS(SELECT 1 FROM mobile_auth_challenges WHERE challenge_id=? AND transaction_id=? AND consumed=0 AND expires_at>?)
-           AND EXISTS(SELECT 1 FROM credential_bindings WHERE namespace='moss' AND network=6343 AND subject=?)`,
+           AND EXISTS(
+             SELECT 1 FROM credential_bindings b
+             WHERE b.namespace='moss' AND b.network=6343 AND b.subject=?
+               AND NOT ${isBlocked("b.account_id")}
+           )`,
       )
       .bind(
         challenge.subject,
@@ -984,6 +1001,17 @@ export async function mobileAuthAuthorize(params: {
   ]);
 
   if (batch[2]!.meta.changes !== 1 || batch[3]!.meta.changes !== 1) {
+    const blockedNow = await params.db
+      .prepare(
+        `SELECT ${isBlocked("b.account_id")} AS blocked
+         FROM credential_bindings b
+         WHERE b.namespace='moss' AND b.network=6343 AND b.subject=?`,
+      )
+      .bind(challenge.subject)
+      .first<{ blocked: number }>();
+    if (blockedNow?.blocked) {
+      fail("account_blocked", 403);
+    }
     fail("invalid_grant", 400);
   }
 
@@ -1048,7 +1076,7 @@ export async function mobileAuthToken(params: {
       .prepare(
         `SELECT t.transaction_id,t.community_id,t.community_origin,t.client_id,t.redirect_uri,
                 t.scope,t.code_challenge,t.jkt,t.status,t.account_id,t.binding_id,t.wallet,
-                t.code_expires_at,t.expires_at
+                t.code_expires_at,t.expires_at,${isBlocked("t.account_id")} AS blocked
          FROM mobile_auth_transactions t
          WHERE t.code_hash=?`,
       )
@@ -1068,6 +1096,7 @@ export async function mobileAuthToken(params: {
         wallet: string | null;
         code_expires_at: number | null;
         expires_at: number;
+        blocked: number;
       }>();
 
     if (
@@ -1092,6 +1121,9 @@ export async function mobileAuthToken(params: {
     if (!equalTokens(computedChallenge, tx.code_challenge)) {
       fail("invalid_grant", 400);
     }
+    if (tx.blocked) {
+      fail("account_blocked", 403);
+    }
 
     const familyId = crypto.randomUUID();
     const refreshToken = token();
@@ -1109,6 +1141,7 @@ export async function mobileAuthToken(params: {
            SET status='redeemed',redeemed_family_id=?
            WHERE transaction_id=? AND status='authorized' AND redeemed_family_id IS NULL
              AND code_hash=? AND expires_at>? AND code_expires_at>?
+             AND NOT ${isBlocked("mobile_auth_transactions.account_id")}
              AND EXISTS(
                SELECT 1 FROM community_accounts a
                JOIN credential_bindings b ON b.account_id=a.account_id
@@ -1175,6 +1208,13 @@ export async function mobileAuthToken(params: {
       batch[2]!.meta.changes !== 1 ||
       batch[3]!.meta.changes !== 1
     ) {
+      const blockedNow = await params.db
+        .prepare(`SELECT ${isBlocked("?")} AS blocked`)
+        .bind(tx.account_id)
+        .first<{ blocked: number }>();
+      if (blockedNow?.blocked) {
+        fail("account_blocked", 403);
+      }
       fail("invalid_grant", 400);
     }
 
@@ -1207,7 +1247,8 @@ export async function mobileAuthToken(params: {
       .prepare(
         `SELECT r.refresh_hash,r.family_id,r.generation,r.expires_at AS refresh_expires_at,
                 r.consumed_at,f.community_id,f.community_origin,f.client_id,f.account_id,
-                f.binding_id,f.jkt,f.scope,f.expires_at AS family_expires_at,f.revoked_at
+                f.binding_id,f.jkt,f.scope,f.expires_at AS family_expires_at,f.revoked_at,
+                ${isBlocked("f.account_id")} AS blocked
          FROM mobile_refresh_tokens r
          JOIN mobile_token_families f ON f.family_id=r.family_id
          WHERE r.refresh_hash=?`,
@@ -1228,6 +1269,7 @@ export async function mobileAuthToken(params: {
         scope: string;
         family_expires_at: number;
         revoked_at: number | null;
+        blocked: number;
       }>();
 
     if (
@@ -1252,6 +1294,10 @@ export async function mobileAuthToken(params: {
     if (row.consumed_at !== null) {
       await revokeFamilyNow(params.db, row.family_id, params.nowMs);
       fail("invalid_grant", 400);
+    }
+
+    if (row.blocked) {
+      fail("account_blocked", 403);
     }
 
     const activeBinding = await params.db
@@ -1289,6 +1335,7 @@ export async function mobileAuthToken(params: {
                JOIN credential_bindings b ON b.binding_id=f.binding_id AND b.account_id=a.account_id
                WHERE f.family_id=? AND f.revoked_at IS NULL AND f.expires_at>?
                  AND b.namespace='moss' AND b.network=6343
+                 AND NOT ${isBlocked("f.account_id")}
              )`,
         )
         .bind(
@@ -1348,6 +1395,18 @@ export async function mobileAuthToken(params: {
       batch[1]!.meta.changes !== 1 ||
       batch[2]!.meta.changes !== 1
     ) {
+      const checkBlocked = await params.db
+        .prepare(
+          `SELECT r.consumed_at, f.revoked_at, ${isBlocked("f.account_id")} AS blocked
+           FROM mobile_refresh_tokens r
+           JOIN mobile_token_families f ON f.family_id=r.family_id
+           WHERE r.refresh_hash=?`,
+        )
+        .bind(refreshHash)
+        .first<{ consumed_at: number | null; revoked_at: number | null; blocked: number }>();
+      if (checkBlocked?.blocked && checkBlocked.consumed_at === null && checkBlocked.revoked_at === null) {
+        fail("account_blocked", 403);
+      }
       // Concurrent reuse/race lost: revoke the entire family before returning terminal error.
       await revokeFamilyNow(params.db, row.family_id, params.nowMs);
       fail("invalid_grant", 400);
@@ -1396,7 +1455,8 @@ export async function mobileSessionRead(params: {
   const row = await params.db
     .prepare(
       `SELECT f.community_id,f.community_origin,f.client_id,f.jkt,f.scope,
-              a.account_id,a.author_id,b.subject AS wallet
+              a.account_id,a.author_id,b.subject AS wallet,
+              ${isBlocked("a.account_id")} AS blocked
        FROM mobile_access_tokens t
        JOIN mobile_token_families f ON f.family_id=t.family_id
        JOIN community_accounts a ON a.account_id=f.account_id
@@ -1416,10 +1476,14 @@ export async function mobileSessionRead(params: {
       account_id: string;
       author_id: Hex;
       wallet: Address;
+      blocked: number;
     }>();
 
   if (!row || !equalTokens(row.jkt, proof.jkt) || !findClient(params.clients, row.client_id)) {
     fail("invalid_token", 401);
+  }
+  if (row.blocked) {
+    fail("account_blocked", 403);
   }
 
   return {

@@ -4,6 +4,7 @@
 import type { D1Database } from "@cloudflare/workers-types";
 import type { AuthContext, VerifyLogin } from "../packages/community/accounts.ts";
 import { CommunityError, jsonBody, requestOrigin } from "../packages/community/common.ts";
+import { supportsOrdinarySignIn } from "../packages/community/ordinary-sign-in.ts";
 import {
   MOBILE_CALLBACK_PATH,
   buildAppleAppSiteAssociation,
@@ -24,6 +25,7 @@ export interface CommunityMobileAuthPorts {
   readonly context: AuthContext;
   readonly communityName: string;
   readonly mobileClientsJson?: string;
+  readonly signInAvailable?: boolean;
   readonly verifyLogin: VerifyLogin;
   readonly now?: () => number;
 }
@@ -187,12 +189,20 @@ export async function communityMobileAuthApi(
 
   // Validate configured mobile clients fail-closed before serving any mobile path.
   const clients = parseMobileAppClients(ports.mobileClientsJson, ports.context.origin);
+  if (!clients) {
+    throw new CommunityError("not_found", 404);
+  }
+  const signInAllowed =
+    ports.signInAvailable ?? supportsOrdinarySignIn(ports.context.origin);
+  if (!signInAllowed) {
+    throw new CommunityError("sign_in_unavailable", 503);
+  }
 
   if (url.pathname === "/.well-known/assetlinks.json") {
     if (request.method !== "GET" || url.search) {
       throw new CommunityError("not_found", 404);
     }
-    const payload = clients ? buildAssetLinks(clients) : null;
+    const payload = buildAssetLinks(clients);
     if (!payload) throw new CommunityError("not_found", 404);
     return mobileJson(payload, 200, security);
   }
@@ -201,14 +211,9 @@ export async function communityMobileAuthApi(
     if (request.method !== "GET" || url.search) {
       throw new CommunityError("not_found", 404);
     }
-    const payload = clients ? buildAppleAppSiteAssociation(clients) : null;
+    const payload = buildAppleAppSiteAssociation(clients);
     if (!payload) throw new CommunityError("not_found", 404);
     return mobileJson(payload, 200, security);
-  }
-
-  // Remaining mobile auth endpoints are disabled (404) when no mobile clients are configured.
-  if (!clients) {
-    throw new CommunityError("not_found", 404);
   }
 
   if (url.pathname === MOBILE_CALLBACK_PATH) {

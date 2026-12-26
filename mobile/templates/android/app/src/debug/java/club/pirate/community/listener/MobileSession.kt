@@ -49,6 +49,15 @@ internal class MobileSession private constructor(context: Context, pin: Communit
         worker.execute {
             try {
                 action()
+            } catch (_: MobileAccountBlocked) {
+                val current = grant
+                if (current != null) {
+                    runCatching {
+                        vault.consume()
+                        api.logout(current)
+                    }
+                }
+                clear("Your account is restricted. You can still listen.")
             } catch (_: InvalidGrant) {
                 clear("Session ended. Sign in again.")
             } catch (_: IOException) {

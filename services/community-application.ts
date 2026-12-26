@@ -1696,6 +1696,7 @@ async function communityFetchBusiness(
       communityId: deployment.directoryProfile.communityId,
       origin: deployment.origin,
     };
+    const signInAvailable = () => !web2 || supportsOrdinarySignIn(context.origin);
     const mobileAuthResponse = await communityMobileAuthApi(
       request,
       {
@@ -1703,6 +1704,7 @@ async function communityFetchBusiness(
         context,
         communityName: env.COMMUNITY_NAME,
         mobileClientsJson: env.MOBILE_APP_CLIENTS_JSON,
+        signInAvailable: signInAvailable(),
         verifyLogin: ports.verifyLogin,
         now: ports.now,
       },
@@ -1877,7 +1879,6 @@ async function communityFetchBusiness(
         return response;
       }
     }
-    const signInAvailable = () => !web2 || supportsOrdinarySignIn(context.origin);
     // Owner-only publishing has no creator connection; its service is never
     // contacted for status or capabilities under that policy.
     const creatorAvailable = async (known?: CommunityConfig) => {
