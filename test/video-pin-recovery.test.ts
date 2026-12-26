@@ -29,6 +29,7 @@ import { createWeb2StorageSetup } from "../apps/community-wizard/server/web2-sto
 import { openCommunityMediaVault } from "../deploy/linux/community-media-bootstrap.ts";
 import { openCommunityPinExecutor } from "../deploy/linux/community-publication-pins.ts";
 import { openWeb2ConfigurationPins } from "../deploy/linux/web2-configuration-pins.ts";
+import { settlePinJournal } from "../deploy/linux/community-return-settle.ts";
 import { placeCommunityReturn } from "../deploy/linux/community-return-files.ts";
 import { communityReleaseService, type CommunityReleaseInputs } from "../deploy/linux/community-release-service.ts";
 import { communityStorageHost } from "./fixtures/community-storage-host.ts";
@@ -240,7 +241,7 @@ async function setup(t: TestContext, content = bytes, token = "offline-fixture")
 
 /** The site of `f` comes back from its copy on a new server, without its tokens. */
 async function comeBack(t: TestContext, f: Awaited<ReturnType<typeof setup>>, replaced: boolean,
-  { includeKept = true, edit, setupPath }: { includeKept?: boolean; edit?: (copy: DatabaseSync) => void; setupPath?: string } = {}) {
+  { includeKept = true, edit, setupPath, settle }: { includeKept?: boolean; settle?: boolean; edit?: (copy: DatabaseSync) => void; setupPath?: string } = {}) {
   const root = dirname(dirname(dirname(f.journalPath))), at = (...path: string[]) => join(root, "return", ...path);
   for (const path of ["opened/state/wizard/community-pin-journal", "opened/state/wizard/web2-configuration-pins", "opened/keys", "opened/setup/public",
     "state/maintenance", "state/data", "state/plans", "state/wizard", "state/service", "keys", "setup/public"])
@@ -281,6 +282,7 @@ async function comeBack(t: TestContext, f: Awaited<ReturnType<typeof setup>>, re
   await placeCommunityReturn({ opened: at("opened"), copySha256: "a".repeat(64), state: at("state"), keys: at("keys"), setup: at("setup") });
 
   const { lease, channel, send } = f, stateRoot = at("state/wizard");
+  if (settle) assert.equal(settlePinJournal(join(stateRoot, "community-pin-journal/pin-journal.sqlite")), 1);
   const vault = await openCommunityMediaVault({ stateRoot, lease, channel, keyRef: "community-media", keyGeneration: 1, installationId, send });
   const pins = await openCommunityPinExecutor({ stateRoot, lease, vault, installationId, send });
   t.after(() => pins.close());
@@ -720,9 +722,8 @@ for (const kind of ["video", "early audio"])
     assert.deepEqual([f.provider.retained, f.provider.removals], [false, 1]);
   });
 
-// The first bucket shares a setup file but refuses the video. Withdrawal
-// leaves its receipt and binding behind. Only the corrected bucket holds it.
-test("a withdrawn 402 does not block another return after correction", async t => {
+// The first bucket shares a setup file but refuses the video.
+async function provisionalBucket(t: TestContext) {
   const original = fixtureBucket("original");
   const f = await setup(t, bytes, original);
   const setupPath = join(dirname(f.journalPath), "setup.sqlite");
@@ -741,8 +742,49 @@ test("a withdrawn 402 does not block another return after correction", async t =
   const first = await comeBack(t, { ...f, send }, false, { includeKept: false, setupPath });
   f.provider.kept = [f.provider.elsewhere = "bafyshared"];
   assert.equal((await save(first.vault, otherKey, null)).state, "saved");
+  return { f, first, setupPath, original, get refused() { return refused; } };
+}
+
+// A copy can arrive before the refusal resets. Its old number must survive
+// settlement even when the corrected bucket has no media yet.
+for (const uploaded of [false, true])
+  test(`a waiting 402 permits another return ${uploaded ? "after" : "before"} an unrelated upload`, async t => {
+    const choice = await provisionalBucket(t);
+    const { f, first, setupPath, original } = choice;
+    const body = new TextEncoder().encode("refused video");
+    const video = await preparePin(body, "video/mp4");
+    const refusedRequest = (remove = false) => videoPinRequest(config, publisher, post, "video", video, remove ? undefined : body);
+    const refusal = await first.pins.video(await refusedRequest(), config, f.grant, async () => {});
+    assert.deepEqual(await refusal.json(), { state: "refused" });
+    assert.equal(choice.refused, 1);
+    assert.deepEqual(await save(first.vault, original, 2), { state: "saved", generation: 3, recovered: false });
+    if (uploaded) assert.equal((await first.pins.video(await request(second), config, f.grant, async () => {})).status, 200);
+    await first.pins.close();
+    const journalPath = join(first.stateRoot, "community-pin-journal/pin-journal.sqlite");
+    const again = await comeBack(t, { ...f, journalPath }, false, { includeKept: false, setupPath, settle: true });
+    f.provider.kept = ["bafyshared"];
+    assert.deepEqual(await save(again.vault, original, null), { state: "saved", generation: uploaded ? 4 : 3, recovered: false });
+    const history = new DatabaseSync(join(again.stateRoot, "community-pin-journal/pin-journal.sqlite"), { readOnly: true });
+    try {
+      assert.deepEqual({ ...history.prepare(`SELECT generation,bucket,json_extract(provider_receipt_json,'$.status') AS status
+        FROM pin_credentials JOIN pin_bucket_names USING(generation) JOIN pin_returned_doubt USING(operation_id)
+        JOIN funded_pins USING(operation_id) WHERE operation_id=?`).get(hashJson(videoPinScope(config, post, "video"))) },
+        { generation: 2, bucket: "other-files", status: 402 });
+    } finally { history.close(); }
+    const withdrawal = await again.pins.video(await refusedRequest(true), config, f.grant, async () => {});
+    assert.deepEqual(await withdrawal.json(), { removed: true });
+    assert.deepEqual([f.provider.adds, f.provider.removals, f.provider.retained], [Number(uploaded), 0, uploaded]);
+    if (uploaded) {
+      assert.deepEqual(await (await again.pins.video(await request(second, true), config, f.grant, async () => {})).json(), { removed: true });
+      assert.equal(f.provider.removals, 1);
+    }
+  });
+
+test("a withdrawn 402 does not block another return after correction", async t => {
+  const choice = await provisionalBucket(t);
+  const { f, first, setupPath, original } = choice;
   assert.deepEqual(await (await first.run()).json(), { state: "refused" });
-  assert.equal(refused, 1);
+  assert.equal(choice.refused, 1);
   assert.deepEqual(await (await first.run(true)).json(), { removed: true });
   assert.equal(f.provider.removals, 0);
   assert.equal((await save(first.vault, original, 2)).state, "saved");
@@ -788,6 +830,40 @@ for (const sibling of ["none", "completed", "empty", "partial", "timeout", "late
     if (sibling === "none") assert.deepEqual(saved, { state: "saved", generation: 8, recovered: false });
     else assert.deepEqual(saved, { state: "unavailable", unreadable: true });
   });
+
+// Only the actual active token can resume an opaque generation. It still
+// cannot prove that a missing file from the ambiguous number was removed.
+test("a reopened zero marker accepts the identical opaque key with media", async t => {
+  const f = await setup(t);
+  assert.equal((await f.run()).status, 200);
+  await f.pins.close();
+  const stateRoot = dirname(dirname(f.journalPath));
+  await writeFile(join(stateRoot, "community-media-vault/returned-tokens.json"), JSON.stringify({
+    schema: "pirate.community-media-returned-tokens/1", last: 0, roots: [cid],
+  }), { mode: 0o600 });
+  const options = { ...f, stateRoot, keyRef: "community-media", keyGeneration: 1, installationId };
+  const silent = await openCommunityMediaVault({ ...options,
+    channel: { ...f.channel, withKey: async () => { throw Error("key_agent_silent"); } } });
+  t.after(() => silent.dispose());
+  const token = f.provider.accepted;
+  assert.deepEqual(await save(silent, token, 1), { state: "unavailable", unreadable: true });
+  const vault = await openCommunityMediaVault(options);
+  const pins = await openCommunityPinExecutor({ ...options, vault });
+  t.after(() => pins.close());
+  for (const candidate of ["offline-fixturE", otherKey])
+    assert.deepEqual(await save(vault, candidate, 1), { state: "unavailable", unreadable: true });
+  f.provider.offline = true;
+  assert.deepEqual(await save(vault, token, 1), { state: "unavailable" });
+  f.provider.offline = false;
+  assert.equal((await vault.status())?.needsResave, true);
+  assert.deepEqual(await save(vault, token, 1), { state: "saved", generation: 2, recovered: false });
+  assert.equal(JSON.stringify(await vault.status(true)).includes(token), false);
+  assert.equal((await pins.video(await request(second), config, f.grant, async () => {})).status, 200);
+  f.provider.retained = false;
+  await assert.rejects(pins.video(await request(post, true), config, f.grant, async () => {}), /video_pin_outcome_unknown/);
+  assert.deepEqual((await vault.status(true))?.pendingRemovals, [intent.uri]);
+  assert.equal(f.provider.removals, 0);
+});
 
 // Recreate an earlier release's local generation one with a dispatch. A
 // different bucket holding the old sample must not strand that dispatch.
