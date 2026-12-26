@@ -92,6 +92,7 @@ import {
   type InstalledWeb2ManagedServiceInputs,
 } from "./web2-managed-service-inputs.ts";
 import type { HnsRedirectTls } from "./hns-redirect-entrance.ts";
+import { requireFirstEnsPublishContinuity } from "./web2-upgrade-names.ts";
 import { readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
 import { validateProductionWeb2BootstrapConfiguration } from "./web2-production-bootstrap.ts";
 import {
@@ -1639,7 +1640,7 @@ async function collectReservedNonSpeechKeyRefs(input: {
 
 async function validateAndPlanServiceBootPromotion(input: {
   serviceConfigurationFile: string;
-  installationId: string;
+  lease: OperationLease;
   trust: TrustAnchor;
   priorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
   successorBootstrap: SignedRecord<Web2BootstrapRelease>;
@@ -1654,7 +1655,8 @@ async function validateAndPlanServiceBootPromotion(input: {
    * required-speech successors. */
   allowCompletedLegacy17KeyReplay?: boolean;
 }): Promise<ServiceBootPromotionPlan> {
-  const { serviceConfigurationFile, installationId, trust } = input;
+  const { serviceConfigurationFile, lease, trust } = input;
+  const { installationId } = lease;
   insist(
     typeof serviceConfigurationFile === "string" &&
       isAbsolute(serviceConfigurationFile) &&
@@ -1899,6 +1901,16 @@ async function validateAndPlanServiceBootPromotion(input: {
     "web2_upgrade_service_boot_entry_mismatch",
     409,
   );
+  if (backendPolicyMatchesPrior && priorPolicyBody.ensMirrorAdmissionSha256 !== undefined) {
+    // Publish could have started after preparation. The service lease owns a
+    // boot directory directly under the installed control directory and keeps
+    // the Wizard stopped from this preflight through promotion.
+    await lease.assertHeld();
+    insist(backendConfig.controlDirectory === dirname(lease.directory) &&
+      backendConfig.wizardDirectory === parsedRuntimeProfile.wizardDirectory,
+      "web2_upgrade_service_boot_entry_mismatch", 409);
+    await requireFirstEnsPublishContinuity(parsedRuntimeProfile.wizardDirectory, priorPolicyBody, successorPolicyBody);
+  }
   if (backendBootstrapMatchesPrior && backendPolicyMatchesPrior && backendHasSpeech) {
     // Reject `speech` injected into a prior-shaped config when the signed prior
     // release shipped web2-production-bootstrap.ts without community-speech-bootstrap.ts
@@ -3336,7 +3348,7 @@ async function runWeb2StatePreservingUpgrade(
   const serviceBootPromotion = captured.serviceConfigurationFile
     ? await validateAndPlanServiceBootPromotion({
         serviceConfigurationFile: captured.serviceConfigurationFile,
-        installationId: lease.installationId,
+        lease,
         trust: captured.trust,
         priorPolicy: captured.priorPolicy,
         successorBootstrap: captured.successorBootstrap,
@@ -5450,7 +5462,7 @@ async function recoverCompletedWeb2Upgrade(
   const serviceBootPromotion = captured.serviceConfigurationFile
     ? await validateAndPlanServiceBootPromotion({
         serviceConfigurationFile: captured.serviceConfigurationFile,
-        installationId: lease.installationId,
+        lease,
         trust: captured.trust,
         priorPolicy: captured.priorPolicy,
         successorBootstrap: captured.successorBootstrap,

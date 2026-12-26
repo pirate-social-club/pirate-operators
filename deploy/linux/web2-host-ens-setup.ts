@@ -33,6 +33,13 @@ export type HostEnsSetup =
   | Exclude<HostEnsName, { state: "ready" }>
   | { state: "ready"; ensName: string; content: "none" | "ipns" | "other"; admissionFile: string; rootCid: string };
 
+/** The admission signs the absolute archive path. A return must explain the
+ * folder change from exactly the same inputs as the original setup. */
+export function hostEnsFolder(config: Web2EnsMirrorConfig, origin: string, communityId: string, bootstrap: Web2BootstrapRelease) {
+  return hash(canonical({ config: { ...config }, origin, communityId, inventorySha256: bootstrap.files[INVENTORY],
+    packerSha256: bootstrap.files[PACKER], sourceHead: bootstrap.sourceHead })).slice(0, 16);
+}
+
 export async function prepareHostEns(
   request: HostEnsRequest,
   readName: (request: HostEnsNameRequest) => Promise<HostEnsName> = hostEnsName,
@@ -48,8 +55,7 @@ export async function prepareHostEns(
   const origin = "https://" + request.hostname;
   await privateDirectory(request.directory);
   // The name of the folder covers every input, so another choice never reuses it.
-  const folder = join(request.directory, hash(canonical({ config: { ...config }, origin, communityId, inventorySha256, packerSha256,
-    sourceHead: bootstrap.sourceHead })).slice(0, 16));
+  const folder = join(request.directory, hostEnsFolder(config, origin, communityId, bootstrap));
   const admissionFile = join(folder, "admission.json"), page = join(folder, "page"), carFile = join(page, "car/site.car");
   const { trust } = await readWeb2HostIssuerPublic(issuerDir);
   const read = async () => {
