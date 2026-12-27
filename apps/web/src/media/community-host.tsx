@@ -1,6 +1,7 @@
 import {
   createEffect,
   createSignal,
+  For,
   onCleanup,
   Show,
   untrack,
@@ -366,6 +367,25 @@ function CommunityHostView(
     },
     unresolved: () => r.busy(), // The close callback pauses; it never discards this obligation.
     publish: () => r.post(input()),
+    savedSongs: () => (
+      <Show when={r.savedSongs().some(song => song.requestId !== r.selected()?.requestId)}>
+        <nav aria-label="Saved songs" class="flex flex-wrap items-center gap-2 px-4 py-2 text-sm">
+          <span>Saved songs</span>
+          <For each={r.savedSongs()}>{(song, index) => (
+            <button
+              type="button"
+              class="max-w-full truncate rounded-md border px-3 py-1 disabled:opacity-60"
+              aria-label={`Open saved song ${song.body.title}`}
+              aria-current={song.requestId === r.selected()?.requestId ? "true" : undefined}
+              disabled={r.busy() || r.unsaved() || song.requestId === r.selected()?.requestId}
+              onClick={() => { if (lease.active()) r.selectSong(song.requestId); }}
+            >
+              {index() + 1}. {song.body.title} · {song.files.audio.name}
+            </button>
+          )}</For>
+        </nav>
+      </Show>
+    ),
     actions: id => id === r.record()?.submissionId && !r.busy() && capability().allowed
       ? { edit, another: r.another, elapsed: r.elapsed().has(id), unchecked: r.unchecked() === id }
       : undefined,

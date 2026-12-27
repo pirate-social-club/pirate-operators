@@ -45,6 +45,7 @@ export interface SongComposerPort {
   };
   /** Actual coordinator submit/reconciliation; never an optimistic receipt. */
   readonly publish: () => Promise<SongSubmissionHandover>;
+  readonly savedSongs?: () => JSX.Element;
   readonly actions?: (submissionId: string) => PostedSongProps["actions"];
   readonly chooseFile: (file: File) => void;
   /** A song is already begun or sent, so Song returns to it. */
@@ -253,6 +254,7 @@ function ComposerSession(props: CommunityPostComposerProps) {
           );
   return (
     <PostKindsContext value={kinds}>
+      <Show when={kind() === "song"}>{props.song?.savedSongs?.()}</Show>
       <Show
         when={postedSong()}
         fallback={

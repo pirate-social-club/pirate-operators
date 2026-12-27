@@ -127,6 +127,15 @@ export function createCommunityComposerRuntime(
     let storage: ReturnType<typeof createBrowserSongStorage> | undefined;
     const jobs = new Map<string, ReturnType<typeof bindCommunitySongJob>>();
     let latest: CommunitySongDraft | null = null;
+    const [selected, setSelected] = createSignal<CommunitySongDraft | null>(null, { ownedWrite: true });
+    const [savedSongs, setSavedSongs] = createSignal<CommunitySongDraft[]>([], { ownedWrite: true });
+    let chain: CommunitySongDraft[] = [];
+    const list = (head: CommunitySongDraft | null) => {
+      if (!active()) return;
+      chain = [];
+      for (let song = head; song; song = song.previous ?? null) chain.push(song);
+      setSavedSongs(chain);
+    };
     const refreshed = new Set<string>();
     const invalidate = (
       reason = "Sign in again to continue.",
@@ -187,12 +196,14 @@ export function createCommunityComposerRuntime(
         setError(new SavedCopyGone().message);
       }
       if (next?.jobId && next.submissionId) seen(next.submissionId);
+      const sameEdit = copied && selected()?.requestId === next?.requestId;
+      setSelected(next);
       copied = next?.editing === true;
       latest = copied ? null : next;
       setEditing(copied);
       setRecord(latest);
       // An open form keeps what it holds now, which may be newer.
-      if (next && !removing && !(copied && drafting())) {
+      if (next && !removing && !sameEdit) {
         fillForm(next);
       }
     };
@@ -206,6 +217,7 @@ export function createCommunityComposerRuntime(
         store: storage,
         http,
         onChange: receive,
+        onList: list,
         onProgress: (percent) => {
           if (active()) setUploadProgress(percent);
         },
@@ -229,6 +241,19 @@ export function createCommunityComposerRuntime(
           value.vocalAudioUpload || value.coverUpload || value.title?.trim() || value.artist?.trim() ||
           lyrics().trim(),
       );
+    };
+    // A saved edit may look like a filled form even before anyone types.
+    // Do not switch away from unsaved words, files or cover replacements.
+    const unsaved = () => {
+      const draft = selected(), form = song();
+      if (!draft) return drafting();
+      if (draft.jobId) return false;
+      if ((form.coverUpload ?? null) !== (draft.cover?.file ?? null)) return true;
+      return !!draft.editing && (form.title !== draft.body.title ||
+        (form.artist ?? "") !== (draft.artist?.name ?? "") || lyrics() !== draft.body.lyrics ||
+        form.primaryAudioUpload !== draft.files.audio ||
+        form.instrumentalAudioUpload !== draft.files.instrumental ||
+        form.vocalAudioUpload !== draft.files.vocals);
     };
     // Leaving the page loses what is not saved in the browser yet, and ends an
     // upload. The browser's own warning is shown only then.
@@ -413,21 +438,23 @@ export function createCommunityComposerRuntime(
         if (active()) setBusy(false);
       }
     };
-    const reconcile = async () => {
+    const reconcile = async (requestId?: string) => {
       if (!active() || !controller || main) return;
-      // Reopening the composer must not replace an unsaved form with a
-      // different song that another tab saved while this one was open.
-      if (!latest && drafting()) return;
-      // Keep watching, but do not show the previous answer while reopening.
-      // The fresh handover selects the song and its actions together.
-      setSelectedId(undefined);
+      const keepForm = () => requestId ? unsaved() : !latest && drafting();
+      if (keepForm()) return;
+      // A pending Status request can keep its waiting screen during the
+      // read. Never offer an old refusal or public link as a fresh answer.
+      const waiting = requestId && items().find(item => item.submissionId === selectedId() &&
+        item.view.status === "reconciling" && jobs.get(item.submissionId)?.binding.requestId === requestId);
+      if (!waiting) setSelectedId(undefined);
       await run(
         async () => {
-          const draft = await controller!.restore(() => !latest && drafting());
+          const draft = await controller!.restore(keepForm, requestId);
           owner.assert();
-          // A reload loses the in-memory observers, not the jobs set aside.
-          for (let prior = draft?.previous; prior; prior = prior.previous) {
-            if (prior.jobId && prior.submissionId && !jobs.has(prior.submissionId))
+          // Reattach every other accepted job, including newer ones above
+          // the selected request. A pending seal has no observer until found.
+          for (const prior of chain) {
+            if (prior.requestId !== draft?.requestId && prior.jobId && prior.submissionId && !jobs.has(prior.submissionId))
               adopt(prior, unread(prior), false);
           }
           if (draft?.jobId) {
@@ -492,11 +519,14 @@ export function createCommunityComposerRuntime(
         .then(() => reconcile())
         .catch(() => {});
     };
+    let requested: string | undefined;
     const acquireView = () => {
       owner.assert();
       const epoch = ++viewEpoch;
       views++;
-      void reconcile().catch(() => {});
+      const target = requested;
+      requested = undefined;
+      void reconcile(target).catch(() => {});
       let closed = false;
       return {
         active: () => !closed && active() && epoch === viewEpoch,
@@ -527,7 +557,10 @@ export function createCommunityComposerRuntime(
       if (!active() || !items().some((item) => item.submissionId === id))
         return false;
       asked = true;
-      if (!drafting() || latest?.submissionId === id) setSelectedId(id);
+      if (!unsaved()) {
+        requested = jobs.get(id)?.binding.requestId;
+        setSelectedId(id);
+      }
       return true;
     };
     const takeStatusRequest = () => {
@@ -563,6 +596,15 @@ export function createCommunityComposerRuntime(
       drafting,
       editing,
       selectedId,
+      selected,
+      savedSongs,
+      unsaved,
+      selectSong: (requestId: string) => {
+        if (main || !active() || unsaved()) return;
+        setUnchecked(undefined);
+        setDraftVersion(value => value + 1);
+        void reconcile(requestId).catch(() => {});
+      },
       draftVersion,
       elapsed,
       unchecked,
@@ -634,18 +676,16 @@ export function createCommunityComposerRuntime(
         }),
       another: () => {
         if (main || !latest) return;
-        const interrupted = requireController().another();
+        requireController().another();
+        setSelected(null);
         setUnchecked(undefined);
         // Leave the bound observer running. Its replies update only the
         // original saved song, even after this form posts another one.
         latest = null;
         setRecord(null);
         setSelectedId(undefined);
-        if (interrupted) fillForm(interrupted);
-        else {
-          setSong({});
-          setLyrics("");
-        }
+        setSong({});
+        setLyrics("");
         setError(null);
         setPostFailed(false);
         setDraftVersion(value => value + 1);
