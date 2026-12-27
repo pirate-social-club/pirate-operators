@@ -183,7 +183,7 @@ async function playbackAttempt(path: string) {
   const starts = [];
   assert.equal((await readdir(dir)).length, 5);
   for (const [kind, body] of Object.entries({ bootstrap: cfg.bootstrapBody, "binding-policy": policy })) {
-    const pair = { attemptId, kind, issuerDigest, commitmentDigest, candidateDigest: canonicalDigest(body) };
+    const pair: Record<string, string> = { attemptId, kind, issuerDigest, commitmentDigest, candidateDigest: canonicalDigest(body) };
     assert.deepEqual(await read("request-" + kind), { schema: "pirate.web2-provision-signing-request/1", ...pair, body });
     const start = await read("start-" + kind);
     assert(Number.isSafeInteger(start.at));
