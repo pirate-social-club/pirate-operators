@@ -48,6 +48,9 @@ export const AddressesHandshakeName: Story = {
 export const Storage: Story = {
   name: "storage",
   render: () => <StoragePage onBack={back} value="FBK3X9M2QW7RT5LP" />,
+  play: async ({ canvasElement }) => {
+    await expect(within(canvasElement).getByRole("link", { name: "Filebase" })).toBeVisible();
+  },
 };
 export const Speech: Story = {
   name: "speech",
@@ -123,7 +126,7 @@ export const ActivateApprove: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(canvas.getByRole("heading", { name: "Turn on Study, Karaoke and Dance" })).toBeVisible();
-    await expect(canvas.getByText("Your site is open, but nobody can post yet. This turns on posting, and lets this server save Study, Karaoke and Dance results.")).toBeVisible();
+    await expect(canvas.getByText("Turns on posting, and saves Study, Karaoke and Dance results.")).toBeVisible();
   },
 };
 export const ActivateDetails: Story = {

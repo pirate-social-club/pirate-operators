@@ -404,7 +404,7 @@ export interface SetupKeyFormProps {
 export function SetupKeyForm(props: SetupKeyFormProps) {
   return (
     <>
-      <SetupHeading line={props.line} onBack={props.onBack} title={props.title} />
+      <SetupHeading line={props.error ? undefined : props.line} onBack={props.onBack} title={props.title} />
       <SetupField
         error={props.error}
         label={props.label}
