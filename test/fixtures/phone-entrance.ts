@@ -17,6 +17,7 @@ import { sharedLeaf } from "./shared-ingress.ts";
 import { FILES, policyFiles } from "../../deploy/linux/community-copy-files.ts";
 import { placeCommunityReturn } from "../../deploy/linux/community-return-files.ts";
 import { phoneReads } from "./phone-reads.ts";
+import { phoneParts } from "./phone-parts.ts";
 import { phoneActions } from "./phone-actions.ts";
 import { phoneIssuer } from "./phone-issuer.ts";
 
@@ -276,6 +277,7 @@ try {
       assert.equal((await named()).body, "named page");
       await until(async () => (await status()).phone?.status === "enabled");
     });
+    let metrics;
     await start(async release => {
       release();
       assert.equal((await named()).body, "named page");
@@ -283,9 +285,10 @@ try {
       assert.equal(ca.state.issued, 2);
       assert.equal(ca.state.challenges, 2);
       await phoneReads(f, read, ca.ca, namedCa);
+      metrics = await phoneParts(f, p, post);
       await phoneActions(f, ca.ca);
     });
-    process.stdout.write(JSON.stringify({ issued: ca.state.issued, challenges: ca.state.challenges, persisted: true }));
+    process.stdout.write(JSON.stringify({ issued: ca.state.issued, challenges: ca.state.challenges, persisted: true, metrics }));
   } finally { ca.close(); }
 } finally {
   await f.close();

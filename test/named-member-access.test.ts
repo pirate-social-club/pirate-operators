@@ -467,8 +467,10 @@ test("named posting authenticates before reading, retains ownership and never di
   }
   assert.ok(!(await preflight("uploads", "GET", "authorization,x-pirate-native-request")).ok);
   for (const change of [{ origin: other }, { origin: page + ".invalid" }, { cookie: "a=1" },
-    { "x-csrf-token": "bad" }, { "x-unknown": "new" }, { future: "field" }, { authorization: "" }] as Record<string, string>[])
+    { "x-csrf-token": "bad" }, { "x-pirate-unknown": "new" }, { "content-encoding": "gzip" }, { authorization: "" }] as Record<string, string>[])
     assert.ok(!(await send(prefix + "uploads", { headers: { ...headers, ...change } })).ok);
+  assert.equal((await send(prefix + "uploads", { headers: { ...headers, "save-data": "on",
+    "x-requested-with": "test.app", "x-unknown": "new", future: "field" } })).status, 200);
   let pulls = 0;
   const body = new ReadableStream<Uint8Array>({ pull(controller) { pulls++; controller.close(); } }, { highWaterMark: 0 });
   const attempt = await send(prefix + "uploads/" + id + "/audio", {

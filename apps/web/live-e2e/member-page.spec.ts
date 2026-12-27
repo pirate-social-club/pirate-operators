@@ -412,9 +412,9 @@ test("packed phone posts a song with stems, artist and cover and opens its named
   await page.locator("#song-cover").setInputFiles({ name: "cover.png", mimeType: "image/png", buffer: Buffer.from(data, "base64") });
   await expect(page.locator("[data-cover-preview]")).toBeVisible();
   await page.getByRole("button", { name: "Post", exact: true }).click();
-  await expect(page.getByText(/Waiting to send your file/)).toBeVisible();
+  await expect(page.locator("[data-composer-uploading]").getByText("Waiting to upload…")).toBeVisible();
   await expect.poll(state.posted, { timeout: 15000 }).toBe(true);
-  expect(state.calls.filter(v => v.endsWith("/audio"))).toHaveLength(2);
+  expect(state.calls.filter(v => v.endsWith("/audio"))).toHaveLength(4);
   await page.goto(host + "/#song-" + catalogPostId);
   await page.reload();
   await expect(page.locator("[data-song-player] img")).toBeVisible();

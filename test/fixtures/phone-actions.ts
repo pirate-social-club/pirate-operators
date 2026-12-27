@@ -21,7 +21,7 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
       assert.equal(req.method, "GET");
       const token = req.headers.authorization!;
       if (token === auth("0")) res.statusCode = 401;
-      const digit = token === auth("b") ? "2" : token === auth("c") ? "3" : "1";
+      const digit = token === auth("b") ? "2" : token === auth("c") ? "3" : token === auth("e") ? "4" : token === auth("f") ? "5" : "1";
       return void res.end(JSON.stringify({ communityId: "0x" + "ab".repeat(32), accountId: digit + id.slice(1) }));
     }
     assert.equal(req.url, path);
@@ -59,7 +59,7 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
   }
   for (const target of ["/api/uploads", prefix + "operator", prefix + "future", path + "?extra", path + "/new"])
     assert.ok((await send(target)) >= 400);
-  for (const fields of [{ Cookie: "x=1" }, { "X-Future": "y" }, { "X-Media-Account": id }])
+  for (const fields of [{ Cookie: "x=1" }, { "X-Pirate-Future": "y" }, { "X-Media-Account": id }])
     assert.ok((await send(path, fields)) >= 400);
   assert.equal(calls, 0);
   assert.equal(await start("0").result, 401);
@@ -78,6 +78,13 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
   for (let i = 0; i < 30 && received < 4; i++) await delay(20);
   assert.equal(received, 4);
   assert.equal(await send(path), 429);
+  const pending = async (token: string, serial: number) => {
+    const partId = serial + id.slice(1);
+    const { client, result } = start(token, path, { "X-Pirate-Upload": partId + " 0 2" });
+    client.end("a");
+    return result;
+  };
+  for (const [i, token] of ["e", "e", "f", "f"].entries()) assert.equal(await pending(token, i), 204);
   const full = start("c");
   full.client.end("z");
   assert.equal(await full.result, 429);
@@ -89,6 +96,8 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
   for (let i = 0; i < 9; i++) { long.client.write("x"); await delay(200); }
   long.client.end();
   assert.equal(await long.result, 200);
+  assert.equal(await pending("e", 5), 204, "idle transfers returned their places");
+  await delay(100);
   const before = uploads;
   const part = (token: string, offset: number) => {
     const { client, result } = start(token, path, { "X-Pirate-Upload": id + " " + offset + " 3" });

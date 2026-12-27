@@ -7,7 +7,8 @@ test("one primary and anonymous phone entrance orders, renews, reports failure a
   { timeout: 100000 }, async t => {
     const run = await lowPortNamespace(t, 90000);
     if (!run) return t.skip("this host does not allow a private network namespace");
-    const result = await run(80, join(import.meta.dirname, "fixtures/phone-entrance.ts"));
+    const { metrics, ...result } = await run(80, join(import.meta.dirname, "fixtures/phone-entrance.ts"));
     assert.deepEqual(result, { issued: 2, challenges: 2, persisted: true });
+    t.diagnostic("Phone transfer " + JSON.stringify(metrics));
     t.diagnostic(JSON.stringify(result));
   });
