@@ -1,6 +1,6 @@
 // Independently owned copy of pirate-web-solid c7cb87835a1858a1955c820b03d566365e6d42db src/features/studying/studying-route-view.tsx.
 import type { JSX } from "@solidjs/web";
-import { createSignal, onCleanup, Show } from "solid-js";
+import { createMemo, createSignal, onCleanup, Show } from "solid-js";
 
 import { Button, Type } from "../design-system.ts";
 
@@ -13,6 +13,7 @@ import {
   makeAttemptIdempotencyKey,
   STUDY_ATTEMPT_DIVERGENCE_RECOVERY_LIMIT,
   type StudyingLessonState,
+  type StudyingMultipleChoiceExercise,
   type StudyingSurfaceState,
 } from "./presentation/studying-model.ts";
 import {
@@ -57,7 +58,17 @@ const STUDY_CORRECT_SHOWN_MS = 1_000;
 // a correct spoken card goes on by itself.
 // Mirrors the legacy `study-route.tsx` controller minus Telegram handoff.
 
+/** Already accepted by the host for this lesson. No owner or grading data. */
+export interface StudyTrivia {
+  postId: string;
+  lessonId: string;
+  /** Opaque per profile, song and quiz revision. Never an account identifier. */
+  rotationKey: string;
+  questions: readonly Pick<StudyingMultipleChoiceExercise, "id" | "prompt" | "options" | "correctOptionId">[];
+}
+
 export interface StudyingRouteViewProps {
+  trivia?: StudyTrivia;
   rewardSlot?: JSX.Element;
   feedback?: ReturnType<typeof createStudyFeedbackAudio>;
   loadingSlot?: JSX.Element;
@@ -111,6 +122,44 @@ function initialSurface(payload: StudyingLessonPayload): StudyingSurfaceState {
       };
   }
   return surface;
+}
+
+function lessonTrivia(props: StudyingRouteViewProps, payload: StudyingLessonPayload) {
+  const quiz = props.trivia;
+  if (!quiz || !quiz.rotationKey || !payload.session_id || quiz.lessonId !== payload.session_id ||
+      quiz.postId !== props.postId || quiz.postId !== payload.post_id) return;
+  let questions: StudyTrivia["questions"];
+  try {
+    questions = structuredClone(quiz.questions);
+    if (!questions.length || new Set(questions.map(q => q.id)).size !== questions.length ||
+        questions.some(q => !q.id || !q.prompt.trim() || q.options.length !== 4 ||
+          q.options.some(o => !o.id || !o.text.trim()) ||
+          new Set(q.options.map(o => o.id)).size !== 4 ||
+          new Set(q.options.map(o => o.text.trim())).size !== 4 ||
+          !q.options.some(o => o.id === q.correctOptionId))) return;
+  } catch { return; }
+
+  const key = "study-trivia/" + quiz.rotationKey;
+  let cursor = 0;
+  try {
+    const saved = Number(sessionStorage.getItem(key));
+    if (Number.isSafeInteger(saved) && saved >= 0 && saved < questions.length) cursor = saved;
+  } catch { /* Storage is optional. */ }
+
+  // Pin the set at lesson start. Withdrawal may remove a card, but a later
+  // arrival cannot displace a live recording, a retry or a pending result.
+  const [lastStep, setLastStep] = createSignal(-1);
+  let remaining = questions.length;
+  return {
+    current: () => props.trivia === quiz && props.postId === quiz.postId,
+    question: (step: number) => remaining && step > lastStep() ? questions[cursor] : undefined,
+    advance(step: number) {
+      remaining--;
+      cursor = (cursor + 1) % questions.length;
+      try { sessionStorage.setItem(key, String(cursor)); } catch { /* Memory only. */ }
+      setLastStep(step);
+    },
+  };
 }
 
 function LoadedStudyingLesson(
@@ -622,6 +671,43 @@ function LoadedStudyingLesson(
     if (!props.feedback) sounds.dispose();
   });
 
+  const trivia = lessonTrivia(props, props.payload);
+  const question = createMemo(() => {
+    if (!trivia?.current()) return;
+    const state = lesson();
+    if (state.surface.kind === "say_it_back" && state.surface.phase === "idle")
+      return trivia.question(lessonProgressOf(state).resolvedCount);
+  });
+
+  // Separate controls keep a stale Skip or Next from becoming Record.
+  function renderTrivia(card: StudyTrivia["questions"][number]) {
+    const [choice, select] = createSignal<string>();
+    let dismissed = false;
+    const state = (): MultipleChoiceSurfaceState => ({
+      kind: "multiple_choice", trivia: true, attemptNumber: 1,
+      exercise: {
+        id: card.id, lineNumber: 0, maxAttempts: 1, question: "Trivia:",
+        prompt: card.prompt, options: card.options, correctOptionId: card.correctOptionId,
+      },
+      selectedOptionId: choice(),
+      result: choice() ? (choice() === card.correctOptionId ? "correct" : "wrong") : undefined,
+    });
+    return (
+      <StudyingSurface
+        lessonProgress={lessonProgressOf(lesson())}
+        onExit={props.onExit}
+        rewardLabel={props.payload.reward_label}
+        state={state()}
+        onOptionSelect={id => select(previous => previous ?? id)}
+        onPrimaryAction={() => {
+          if (!active || dismissed || question() !== card) return;
+          dismissed = true;
+          trivia?.advance(lessonProgressOf(lesson()).resolvedCount);
+        }}
+      />
+    );
+  }
+
   const completed = () => {
     const surface = lesson().surface;
     return props.renderComplete && surface.kind === "complete"
@@ -652,31 +738,35 @@ function LoadedStudyingLesson(
               <Show
                 when={completed()}
                 fallback={
-                  <StudyingSurface
-                    lessonProgress={lessonProgressOf(lesson())}
-                    onExit={props.onExit}
-                    onKaraoke={props.onKaraoke}
-                    onOptionSelect={handleOptionSelect}
-                    onPrimaryAction={handlePrimaryAction}
-                    onStudyAgain={props.onStudyAgain}
-                    rewardLabel={props.payload.reward_label}
-                    rewardSlot={
-                      <>
-                        <Show when={props.restartError}>
-                          <Type
-                            as="p"
-                            class="text-destructive-text"
-                            role="alert"
-                            variant="caption"
-                          >
-                            {props.restartError}
-                          </Type>
-                        </Show>
-                        {props.rewardSlot}
-                      </>
-                    }
-                    state={lesson().surface}
-                  />
+                  <Show when={question()} keyed fallback={
+                    <StudyingSurface
+                      lessonProgress={lessonProgressOf(lesson())}
+                      onExit={props.onExit}
+                      onKaraoke={props.onKaraoke}
+                      onOptionSelect={handleOptionSelect}
+                      onPrimaryAction={handlePrimaryAction}
+                      onStudyAgain={props.onStudyAgain}
+                      rewardLabel={props.payload.reward_label}
+                      rewardSlot={
+                        <>
+                          <Show when={props.restartError}>
+                            <Type
+                              as="p"
+                              class="text-destructive-text"
+                              role="alert"
+                              variant="caption"
+                            >
+                              {props.restartError}
+                            </Type>
+                          </Show>
+                          {props.rewardSlot}
+                        </>
+                      }
+                      state={lesson().surface}
+                    />
+                  }>
+                    {renderTrivia}
+                  </Show>
                 }
               >
                 {(result) =>
