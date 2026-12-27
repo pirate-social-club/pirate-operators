@@ -173,7 +173,7 @@ export async function publicHostedStatus(r: HostedRuntime, e: Enrollment, purpos
  * The response is not evidence transported across time: it must be a fresh
  * no-store readback from the enrollment's exact origin, and every validated
  * configuration field must equal the enrollment for registration, or the
- * safe authorized configuration for a later recheck. */
+ * safe authorized configuration for recovery or a later recheck. */
 async function checkPublisher(r: HostedRuntime, e: Enrollment, expected = e.plan.config) {
   const origin = new URL(e.plan.config.app.origin);
   insist(origin.protocol === "https:", "installation_origin_not_https", 409);
@@ -260,8 +260,9 @@ async function checkPublisher(r: HostedRuntime, e: Enrollment, expected = e.plan
   return { installed, proof, observed: observedPeer(response), hostFingerprint: proof.hostFingerprint };
 }
 
-export async function verifyHostedInstallation(r: HostedRuntime, e: Enrollment, commitmentValue: unknown) {
-  const { installed, proof, observed } = await checkPublisher(r, e);
+export async function verifyHostedInstallation(r: HostedRuntime, e: Enrollment, commitmentValue: unknown,
+  expected = e.plan.config) {
+  const { installed, proof, observed } = await checkPublisher(r, e, expected);
   let commitment;
   try {
     commitment = parseInstallationPlanCommitment(commitmentValue);
@@ -467,7 +468,7 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
       // Registration remains readable if the verifier or signing key is down.
       // A later authenticated status can recover from the saved commitment.
       const primaryApproval = await registrationApproval(r, e, status.operations.find(op => op.kind === "registration"),
-        checked, commitment => verifyHostedInstallation(r, e, commitment)).catch(() => undefined);
+        checked, (commitment, expected) => verifyHostedInstallation(r, e, commitment, expected)).catch(() => undefined);
       return hostedResponse(primaryApproval ? { ...status, primaryApproval } : status);
     } catch (error) {
       return hostedError(error);

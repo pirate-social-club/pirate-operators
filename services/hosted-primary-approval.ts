@@ -78,7 +78,8 @@ async function issue(r: HostedRuntime, e: Enrollment, check: Observation, previo
 
 export async function registrationApproval(r: HostedRuntime, e: Enrollment,
   operation: { state: string; transactionHash: `0x${string}` | null } | undefined,
-  checked: Checked | undefined, recover: (commitment: unknown) => Promise<Checked>) {
+  checked: Checked | undefined,
+  recover: (commitment: unknown, expected: Enrollment["plan"]["config"]) => Promise<Checked>) {
   if (!r.primary?.listed(e.plan.config.app.origin) || !operation ||
       !["dispatched", "consumed"].includes(operation.state)) return;
   const row = await newest(r, e);
@@ -90,7 +91,11 @@ export async function registrationApproval(r: HostedRuntime, e: Enrollment,
     const tx = await r.client.getTransaction({ hash: operation.transactionHash });
     if (tx.hash !== operation.transactionHash) return;
   }
-  const check = checked ?? await recover(JSON.parse(row.record));
+  // Only recovery after inclusion can use a successor. A dispatch alone
+  // still requires the original configuration, as does first registration.
+  const current = !checked && operation.state === "consumed" ? await currentConfiguration(r, e) : undefined;
+  const check = checked ?? await recover(JSON.parse(row.record), current?.expected ?? e.plan.config);
+  if (current) await confirmSafeView(r, current.safe);
   insist(canonical(check.commitment) === row.record, refused, 503);
   await issue(r, e, check, 0, hashJson({ firstApproval: e.id }));
   return JSON.parse((await newest(r, e))!.record);
@@ -146,13 +151,9 @@ async function practiceSuccessor(r: HostedRuntime, e: Enrollment, blockNumber: b
   return { expected, uri };
 }
 
-async function authorize(r: HostedRuntime, request: ReturnType<typeof parseRequest>) {
-  const { message, controllerSignature } = request;
-  const e = await loadEnrollment(r.db, message.enrollmentId);
+async function currentConfiguration(r: HostedRuntime, e: Enrollment) {
   const { profile, config } = e.plan;
   assertDeployment(r.policy, e.plan);
-  insist(r.primary?.listed(message.origin) && message.origin === config.app.origin &&
-    message.installationId === profile.installationId && message.communityId === profile.communityId, unauthorized, 409);
   const safe = await safeView(r.client, r.policy, r.now);
   const call = { address: profile.directory, abi: directoryV3Abi,
     args: [profile.communityId], blockNumber: safe.number } as const;
@@ -171,6 +172,21 @@ async function authorize(r: HostedRuntime, request: ReturnType<typeof parseReque
     await practiceSuccessor(r, e, safe.number);
   insist(current.learningRecords.toLowerCase() === expected.learningRecords &&
     current.sha256Digest === hashJson(expected) && current.uri === uri, unauthorized, 409);
+  return { expected, safe };
+}
+
+async function confirmSafeView(r: HostedRuntime, safe: Awaited<ReturnType<typeof safeView>>) {
+  insist((await r.client.getBlock({ blockNumber: safe.number })).hash === safe.hash, unavailable, 503);
+  assertFreshBlock(safe, r.policy, r.now());
+}
+
+async function authorize(r: HostedRuntime, request: ReturnType<typeof parseRequest>) {
+  const { message, controllerSignature } = request;
+  const e = await loadEnrollment(r.db, message.enrollmentId);
+  const { profile, config } = e.plan;
+  insist(r.primary?.listed(message.origin) && message.origin === config.app.origin &&
+    message.installationId === profile.installationId && message.communityId === profile.communityId, unauthorized, 409);
+  const { expected, safe } = await currentConfiguration(r, e);
   const valid = await verifyAccountTypedData(r.client, {
     address: config.controller, signature: controllerSignature, blockNumber: safe.number,
     data: {
@@ -183,8 +199,7 @@ async function authorize(r: HostedRuntime, request: ReturnType<typeof parseReque
       ] }, message,
     },
   });
-  insist((await r.client.getBlock({ blockNumber: safe.number })).hash === safe.hash, unavailable, 503);
-  assertFreshBlock(safe, r.policy, r.now());
+  await confirmSafeView(r, safe);
   insist(valid, unauthorized, 409);
   return { e, expected };
 }

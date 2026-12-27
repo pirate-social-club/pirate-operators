@@ -152,6 +152,9 @@ async function exerciseRegistration(t: TestContext, practiceFirst: boolean) {
     await worker.restart({ ...disarmed, primaryConfiguration: configuration });
     await pending();
     await worker.restart({ ...disarmed, primaryConfiguration: pinned });
+    Object.assign(site.config, e.plan.config);
+    await pending();
+    Object.assign(site.config, current);
     f.state.installationMismatch = true;
     await pending();
     f.state.installationMismatch = false;
