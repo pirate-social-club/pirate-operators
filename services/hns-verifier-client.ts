@@ -35,22 +35,23 @@ export function installationTransport(selection: Selection, direct: typeof fetch
 }
 
 type Binding = { fetch(url: string, init: RequestInit): Promise<Response> };
-type Route = Selection & { enrollmentId: string; origin: string; binding?: Binding };
+type Route = Extract<Selection, { kind: "hns-primary" }> & { binding?: Binding };
 
-// Supply the complete trusted enrollment table when selecting this mode.
-// Unknown, ambiguous and incomplete selections all fail closed. A binding
-// is a private VPC Service, never a URL supplied with the challenge.
+// The trusted table predates enrollment. Only an unlisted origin uses
+// ordinary HTTPS. A private binding selects transport, never authority.
 export function registrarInstallationTransport(routes: readonly Route[], direct: typeof fetch = fetch): typeof fetch {
   return async (input, init) => {
     try {
       requireValid(typeof input === "string");
-      const url = new URL(input);
-      const matches = routes.filter(row => row.enrollmentId === url.searchParams.get("enrollmentId"));
-      requireValid(matches.length === 1);
-      const route = matches[0]!;
-      requireValid(route.origin === url.origin && url.protocol === "https:");
-      checkChallenge(input, route.origin);
-      if (route.kind !== "web2") {
+      const { origin, protocol } = new URL(input);
+      requireValid(protocol === "https:");
+      checkChallenge(input, origin);
+      // Include noncanonical spellings of this origin in the conflict
+      // check so they cannot silently turn a listed site into a direct read.
+      const matches = routes.filter(row => new URL(row.origin).origin === origin);
+      if (matches.length) {
+        const route = matches[0]!;
+        requireValid(matches.length === 1 && route.origin === origin);
         const binding = route.binding;
         requireValid(binding && typeof binding.fetch === "function");
         return await hnsTransport(route, (url, options) => binding.fetch(url, options))(input, init);

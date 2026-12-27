@@ -23,14 +23,19 @@ The certificate identifies the service, including every Worker that can bind
 it. Verify this beta feature and the isolation policy before any selection.
 
 In this mode supply `registrarInstallationTransport` as the runtime's
-`readInstallation` for the complete set of trusted enrollment decisions.
-Each row needs the enrollment ID and exact HTTPS origin. Only an explicit
-`web2` row uses ordinary fetch. An `hns-primary` row also needs its private
-service binding, HTTPS endpoint ending in `/check` with the verifier's TLS
-name, and both exchange keys. Derive decisions from approved enrollment
-state. Never infer a kind from a suffix or accept caller-provided routes.
-Keep this selector installed on configuration loss, with an empty table.
-The existing default runtime is for ordinary installations only.
+`readInstallation`. List only approved Handshake primaries. Each row needs
+`kind` set to `hns-primary`, the exact canonical HTTPS origin, the private
+service binding, the verifier's HTTPS endpoint ending in `/check` and both
+exchange keys. A listed origin never retries through direct fetch. Keep its
+row in place during outages or rotation. Losing a whole row makes that
+origin unlisted. Treat an unavailable table as configuration failure.
+
+Unlisted origins retain the ordinary HTTPS checks. There is no suffix test
+or separate Handshake intent flag. A name absent from public DNS will fail
+ordinary resolution. If the same name also works on public HTTPS, only the
+table selects Handshake verification. An origin match selects a transport.
+The registrar still requires the exact installation, fresh publisher proof
+and controller commitment for the enrollment. No Worker selects this yet.
 
 ## One process
 
