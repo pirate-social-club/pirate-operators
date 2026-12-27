@@ -344,17 +344,21 @@ async function installedSite(t: TestContext) {
   await writeFile(admission, JSON.stringify(signed({ expiresAt: 1_900_000_000_000 })), { mode: 0o600 });
   await writeFile(original, JSON.stringify(signed({ draft: { enrollment: { communityId: "0x" + "aa".repeat(32) } } })), { mode: 0o600 });
 
-  const askFacts = async (live?: object, writerBeside = false, ingress = {}, origin = "https://community.example", generation = 1) => {
+  const askFacts = async (live?: object, writerBeside = false, ingress = {}, origin = "https://community.example", generation = 1,
+    files?: Record<string, string>) => {
     const root = generation === 1 ? "/srv/old" : "/srv/new";
-    await writeFile(service, JSON.stringify({ trust, release: signed({ root }), runtimeProfileFile: profile }), { mode: 0o600 });
-    await writeFile(join(base, "service-secrets/backend.json"), JSON.stringify({
+    const current = files ? join(base, "generation-" + generation, "service.json") : service;
+    if (files) await mkdir(join(dirname(current), "service-secrets"), { recursive: true, mode: 0o700 });
+    await writeFile(current, JSON.stringify({ trust, release: signed(files ? { root, files } : { root }), runtimeProfileFile: profile }), { mode: 0o600 });
+    await writeFile(join(dirname(current), "service-secrets/backend.json"), JSON.stringify({
       wizardDirectory: join(base, "wizard"),
       controlDirectory: join(base, "control"),
       dns: { serverIpv4: "203.0.113.10" },
       bindingPolicy: signed({
         installationId: "site-1", origin, generation, expiresAt: 1_900_000_000_000,
         bindingDirectory: base, currentAdmissionFile: admission,
-        graph: { releaseRoot: root, readbackKeyFile: join(base, "sockets/readback"), stateRoots: { database: join(base, "db") } },
+        ...(files && { nativeRuntimeDirectory: join(base, "sockets") }),
+        graph: { ...(files && { durableScope: "7".repeat(64) }), releaseRoot: root, readbackKeyFile: join(base, "sockets/readback"), stateRoots: { database: join(base, "db") } },
         target: {
           resourceDirectory: join(base, "res"), stateRoot: join(base, "state"), maintenanceDirectory: join(base, "maint"),
           docker: "/usr/bin/docker", dockerSha256: "d".repeat(64),
@@ -365,7 +369,7 @@ async function installedSite(t: TestContext) {
       }),
     }), { mode: 0o600 });
     const going = run(process.execPath, [join(linux, "web2-upgrade-host-facts.ts"), "facts"]);
-    going.child.stdin!.end(JSON.stringify({ current: service }));
+    going.child.stdin!.end(JSON.stringify({ current }));
     return JSON.parse((await going).stdout) as Record<string, unknown>;
   };
 
@@ -651,15 +655,18 @@ test("primary Handshake paid Live verifies its local writer before outage and on
     configurationFile: "/config/Caddyfile", dataDirectory: "/state/caddy", httpPort: 80, httpsPort: 443,
     tls: { kind: "hns-primary", entrance, placement: { ipv4: serviceIP, ipv6: null, hostFingerprint: "3".repeat(64) } },
   };
-  const privateWriter = { serviceIP, serviceHash: "1".repeat(64), playbackHash: "2".repeat(64),
-    feedOwner: "0x" + "3".repeat(40), probeReference: "4".repeat(64), probeSha256: "5".repeat(64) };
+  const privateWriter = { serviceIP, serviceHash: "1".repeat(64), playbackHash: sha256("fixture-".repeat(5)),
+    feedOwner: "0x" + "3".repeat(40), probeReference: "4".repeat(64), probeSha256: sha256("whole piece") };
   const paid = { schema: "pirate.web2-live-policy/1", enabled: true, hostWallet: "0x" + "11".repeat(20),
     swarmNodeUrl: "https://writer.example", swarmGatewayUrl: "https://gateway.example", nodeAuthTokenFile: "/run/live/auth",
     feedKeyFile: "/run/live/feed", paidOwner: "0x" + "22".repeat(20), gnosisRpcUrls: ["https://a.example", "https://b.example"] };
   const live = { ...paid, privateWriter };
-  const prior = await askFacts(live, false, ingress, origin);
+  const files: Record<string, string> = {};
+  for (const file of ["bee-proxy.mjs", "viewer-pieces.mjs", "install-writer.py", "one_server.py", "writer_binding.py"])
+    files["source/deploy/bee-writer/" + file] = sha256(await readFile(join(linux, "../bee-writer", file)));
+  const prior = await askFacts(live, false, ingress, origin, 1, files);
   assert.equal(prior.writer, "here");
-  const next = await askFacts(live, false, ingress, origin, 2);
+  const next = await askFacts(live, false, ingress, origin, 2, files);
   assert.equal(next.writer, "here");
   const changed = await askFacts({ ...paid, privateWriter: { ...privateWriter, playbackHash: "6".repeat(64) } }, false, ingress, origin, 2);
   await assert.rejects(askFacts(paid, false, ingress, origin), /hns_primary_live_refused/);
@@ -668,7 +675,7 @@ test("primary Handshake paid Live verifies its local writer before outage and on
   const site = { id: "site-hns-test", serviceIP, serviceHash: privateWriter.serviceHash, playbackHash: privateWriter.playbackHash,
     feedOwner: privateWriter.feedOwner.slice(2), allowedOrigins: [origin] };
   const { stdout } = await run(python, ["-I", "-B", join(import.meta.dirname, "fixtures/private-live-upgrade.py"),
-    base, JSON.stringify([prior, next, changed, site])]);
+    base, JSON.stringify([prior, next, changed, site]), process.execPath]);
   assert.equal(stdout.trim(), "writer checked before stop, upgrade, restart, rollback and identity change");
 });
 

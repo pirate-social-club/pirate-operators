@@ -1,5 +1,7 @@
 """Run the real switch with both generations of the signed fixture and disposable installed writer files."""
 import json
+import os
+import subprocess
 from pathlib import Path
 import runpy
 import sys
@@ -26,20 +28,72 @@ stamp.write_text(json.dumps(base.digest("".join(parts))))
 stamp.chmod(0o600)
 
 
+def private(path, value):
+    path.write_text(value if isinstance(value, str) else json.dumps(value))
+    path.chmod(0o600)
+
+
+# The root-owned preparation record names the staged receipt. The peer
+# reads a different file under the site's state directory on every boot.
+host.SETUP = root / "setup"
+setup = host.SETUP / prior["installationId"]
+stage = setup / "public/host-abc"
+playback = Path(prior["stateRoot"]) / "private-playback"
+reader = Path(prior["socketDirectory"]) / "private-live"
+for folder in (stage, playback, reader):
+    folder.mkdir(mode=0o700, parents=True)
+private(setup / "steps.json", {"prepare": {"host": str(stage)}})
+service = Path(prior["service"])
+policy = json.loads((service.parent / "service-secrets/backend.json").read_text())["bindingPolicy"]["body"]
+identity = dict(hostname=prior["names"]["primary"]["name"], communityId=prior["communityId"],
+                durableScope=policy["graph"]["durableScope"], swarmTokenSha256=site["serviceHash"],
+                addresses={"live-feed": "0x" + site["feedOwner"]})
+config, token = playback / "private-live.json", playback / "token"
+private(config, dict(policy=policy, identities=identity, trust=json.loads(service.read_text())["trust"], writerFiles=expected))
+private(stage / "receipt.json", {"files": {config.name: host.writer_digest(config)}})
+private(token, "fixture-" * 5 + "\n")
+
+
+def publish(facts):
+    live = policy["live"]
+    current = dict(hostInstallationId=facts["installationId"], generation=facts["generation"],
+                   durableScope=identity["durableScope"], originalDigest="8" * 64, bootId="9" * 64,
+                   feedOwner=site["feedOwner"], nodeUrl=live["swarmNodeUrl"], gatewayUrl=live["swarmGatewayUrl"],
+                   paidOwner=live["paidOwner"], hostWallet=live["hostWallet"])
+    private(reader / "reader.json", current)
+    return "0x" + base.canonical_digest(current)
+
+
 class Installed(model["Server"]):
     installed_facts = host.Host.installed_facts
     id = prior["installationId"]
 
+    piece = "whole piece"
+
+    def completed_generation(self, binding=None):
+        generation = self.facts["generation"] + self.boot - 1
+        return generation if generation > 1 else None
+
     def helper(self, action, **kwargs):
+        if action == "private-playback":
+            cli = model["LINUX"] / "web2-upgrade-host-facts.ts"
+            transport = Path(__file__).with_name("private-live-upgrade-http.mjs")
+            result = subprocess.run([sys.argv[3], "--import", transport, cli, action],
+                                    input=json.dumps(kwargs), text=True, capture_output=True, check=True,
+                                    env=dict(os.environ, FIXTURE_READER=str(reader), FIXTURE_PIECE=self.piece,
+                                             FIXTURE_LIFETIME=self.lifetime))
+            assert "fixture-" not in result.stdout + result.stderr
+            return json.loads(result.stdout)
         if action == "facts":
             return self.answers[self.boot - 1]
         return super().helper(action, **kwargs)
 
 
-def server(rollback=False):
+def server(rollback=False, current=prior):
     s = Installed(phases=model["ROTATED"], fail_at="starting" if rollback else None, always=True)
-    s.answers, s.facts = [prior, successor], None
-    s.done["facts"] = s.facts = s.installed_facts(prior["service"])
+    s.answers, s.facts = [current, successor], None
+    s.lifetime = publish(current)
+    s.done["facts"] = s.facts = s.installed_facts(current["service"])
     s.done.update(place={"root": successor["priorRoot"]}, release={"root": successor["priorRoot"], "writerFiles": expected})
     return s
 
@@ -73,4 +127,43 @@ for rollback in (False, True):
     s = server(rollback)
     s.answers[boot - 1] = dict(s.answers[boot - 1], primaryPlacement=changed["primaryPlacement"])
     assert command(s) == 5 and "installed_site_changed" in s.said and model["WEB"] not in s.running, s.said
+# Repeat the last check from either running generation. Collect both
+# regressions even when the unguarded switch succeeds on the first one.
+raw = config.read_text()
+source = lib / "writer_binding.py"
+original = source.read_bytes()
+failures = []
+for current in (prior, successor):
+    s = server(current=current)
+    s.check_writer(root)
+    token.unlink()
+    for fault in ("missing token", "wrong token", "missing config", "changed config", "missing piece", "wrong piece",
+                  "incoming writer changed", "installed writer changed too"):
+        reason = "private_live_playback_unavailable"
+        if fault == "wrong token":
+            private(token, "wrong-" * 8)
+        elif fault == "missing config":
+            private(token, "fixture-" * 5)
+            config.unlink()
+        elif fault == "changed config":
+            private(config, raw + " ")
+        elif fault == "missing piece":
+            private(config, raw)
+            s.piece = ""
+        elif fault == "wrong piece":
+            s.piece = "other piece"
+        elif "writer" in fault:
+            # This source is absent from the startup stamp. Even a matching
+            # incoming and on-disk set must satisfy the retained peer.
+            reason = "private_live_writer_incompatible"
+            s.done["release"]["writerFiles"] = dict(expected, **{"writer_binding.py": base.digest(b"new")})
+            if fault.startswith("installed"):
+                source.write_bytes(b"new")
+        code = command(s)
+        if not (code == 1 and reason in s.said and "install-writer.py" not in s.said and not s.trace
+                and s.boot == 1 and s.running == model["WHOLE"][0] and s.site_answers()):
+            failures.append((current["generation"], fault, code, s.trace[:5], s.said[-200:]))
+        s = server(current=current)
+    source.write_bytes(original)
+assert not failures, failures
 print("writer checked before stop, upgrade, restart, rollback and identity change")
