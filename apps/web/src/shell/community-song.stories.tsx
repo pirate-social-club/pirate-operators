@@ -294,6 +294,44 @@ export const AppRouteWithoutRewards: Story = {
   },
 };
 
+export const SongLeader: Story = {
+  args: {
+    comments: THREAD_COMMENTS,
+    leader: { handle: "deckhand.pirate", current: 41, onOpen: fn() },
+  },
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    const button = page.getByRole("button", { name: "Leaderboard, number 1 is deckhand.pirate, 41 day streak" });
+    await expect(button.getBoundingClientRect().height).toBe(60);
+    const next = window.matchMedia("(min-width: 768px)").matches
+      ? page.getByRole("textbox", { name: "Add a comment" })
+      : page.getByRole("region", { name: "Comments" });
+    await expect(button.getBoundingClientRect().bottom).toBeLessThanOrEqual(next.getBoundingClientRect().top);
+  },
+};
+
+const longHandle = "tidewater-and-the-night-shift-singers.pirate";
+export const SongLeaderNarrow: Story = {
+  args: {
+    comments: THREAD_COMMENTS,
+    leader: { handle: longHandle, current: 41, onOpen: fn() },
+  },
+  render: (args) => (
+    <div class="[&_main]:max-w-[320px]">
+      <SongPostStoryFrame {...args} />
+    </div>
+  ),
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    const button = page.getByRole("button", { name: `Leaderboard, number 1 is ${longHandle}, 41 day streak` });
+    const handle = within(button).getByText(longHandle);
+    await expect(handle.scrollWidth).toBeGreaterThan(handle.clientWidth);
+    await expect(getComputedStyle(handle).textOverflow).toBe("ellipsis");
+    await expect(button.scrollWidth).toBe(button.clientWidth);
+    await expect(button.getBoundingClientRect().height).toBe(60);
+  },
+};
+
 export const SignedIn: Story = {
   name: "Member engagement (planned)",
   play: async ({ canvasElement }) => {
