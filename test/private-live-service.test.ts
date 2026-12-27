@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, request, type Server } from "node:http";
 import { createServer as listen, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -230,7 +230,7 @@ test("the program binds one fresh reader to the local writer and frees all stall
   const source = join(parent, "source");
   mkdirSync(source, { mode: 0o700 });
   function start(isolate = true, privatePids = true, control?: Socket) {
-    const actual = readFileSync(auth, "utf8");
+    const actual = existsSync(auth) ? readFileSync(auth, "utf8") : undefined;
     const env = { ...process.env, RUNTIME_DIRECTORY: directory };
     const args = [program, config, plan.digest, ...(control ? ["--paired"] : [])];
     const stdio: (Socket | "pipe")[] = [control ?? "pipe", "pipe", "pipe"];
@@ -247,7 +247,7 @@ test("the program binds one fresh reader to the local writer and frees all stall
     for (const pipe of [child.stdout, child.stderr]) pipe!.on("data", bytes => { log += bytes; });
     const done = once(child, "close").then(([code]) => {
       children.delete(child);
-      assert(!log.includes(token) && !log.includes(actual) && !log.includes(writerToken));
+      assert(!log.includes(token) && (!actual || !log.includes(actual)) && !log.includes(writerToken));
       return code;
     });
     function signal(name: NodeJS.Signals) {
@@ -397,6 +397,20 @@ test("the program binds one fresh reader to the local writer and frees all stall
   await until(() => !active);
   await assert.rejects(open(hash(bytes), { ...expected, generation: 2 }));
   await until(() => !active);
+  // An interrupted handoff leaves only the original private file. Never
+  // fall back to writer auth or reuse the preceding reader's evidence.
+  const held = join(parent, "held");
+  const inode = statSync(auth).ino;
+  renameSync(auth, held);
+  await assert.rejects(open());
+  await until(() => !active);
+  assert(!existsSync(auth) && !existsSync(ready));
+  writeFileSync(auth, writerToken, { mode: 0o600, flag: "wx" });
+  await assert.rejects(open());
+  await until(() => !active);
+  assert(!existsSync(ready) && hash(readFileSync(auth)) === hash(writerToken));
+  rmSync(auth);
+  renameSync(held, auth);
   const session = await open();
   assert.equal(session.bootId, plan.reader(readFileSync(ready, "utf8")).bootId);
   await session.check();
@@ -404,7 +418,14 @@ test("the program binds one fresh reader to the local writer and frees all stall
   await session.lost;
   await assert.rejects(session.check());
   await until(() => !active);
+  renameSync(auth, held);
+  await assert.rejects(open());
+  await until(() => !active);
+  assert(!existsSync(ready) && !existsSync(auth));
+  renameSync(held, auth);
   const recovered = await open();
+  assert.equal(statSync(auth).ino, inode);
+  assert.equal(hash(readFileSync(auth)), input.admission.playbackHash);
   assert.notEqual(recovered.bootId, session.bootId);
   await recovered.close();
   await until(() => !active);

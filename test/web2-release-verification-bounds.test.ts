@@ -723,7 +723,8 @@ test(
   },
 );
 
-for (const scenario of ["authorization", "registration"] as const) test(
+for (const scenario of ["authorization", "registration", "playback"] as const) test(
+  scenario === "playback" ? "private playback outage blocks native startup and retires a running site" :
   "runWeb2Native performs 1 inventory scan per native launch and restart with " + scenario,
   { timeout: 60000 },
   async (t) => {
@@ -876,6 +877,11 @@ process.on("SIGINT", shutdown);
     await writeFile(launchConfigPath, JSON.stringify(launchConfig) + "\n", {
       mode: 0o600,
     });
+
+    if (scenario === "playback") {
+      const { playbackOutage } = await import("./fixtures/web2-playback-outage.ts");
+      return playbackOutage(t, launchConfigPath, launchConfig, f.sign);
+    }
 
     const capture = captureVerificationEvents();
     t.after(capture.restore);
