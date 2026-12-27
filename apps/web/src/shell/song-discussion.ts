@@ -39,13 +39,15 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     : thread()?.participation === true && notice() !== unavailable && props.canSignIn && !!props.signInForSong;
   // A lost reply or moderation response remains unresolved even when its
   // target goes away. Only a command still available here can lock the page.
-  const parent = (id: string | null) => thread()?.comments.find(row => row.id === id && row.parentId === null);
-  const permitted = (next: Command) => {
+  const parent = (id: string | null, page = thread()) =>
+    page?.comments.find(row => row.id === id && row.parentId === null);
+  const permitted = (next: Command, page = thread()) => {
     if (next.kind === "vote") return true;
-    if (next.kind === "comment") return next.parentId === null || !!parent(next.parentId);
-    return verified() && thread()?.comments.some(row => row.id === next.commentId && row.moderation === next.kind);
+    if (next.kind === "comment") return next.parentId === null || !!parent(next.parentId, page);
+    return eligible() && page?.viewer?.access === "verified" &&
+      page.comments.some(row => row.id === next.commentId && row.moderation === next.kind);
   };
-  const retryable = () => draft().uncertain?.find(permitted);
+  const retryable = () => draft().uncertain?.find(item => permitted(item));
   const without = (command: Command) => draft().uncertain?.filter(item => item !== command);
   const locked = () => busy() || !!retryable() || props.sessionPending || props.settling ||
     !!props.session?.blocked || (!verified() && !canJoin());
@@ -104,9 +106,10 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     let result = more ? thread() : undefined;
     try {
       const intent = joining?.intent;
-      const pending = draft().uncertain ?? [];
+      const stored = drafts.get(draftKey());
+      const pending = stored?.uncertain ?? [];
       const vote = pending.find(item => item.kind === "vote");
-      const wanted = [intent?.kind === "vote" ? intent.commentId : intent?.parentId, draft().target,
+      const wanted = [intent?.kind === "vote" ? intent.commentId : intent?.parentId, stored?.target,
         ...pending.map(item => item.kind === "comment" ? item.parentId : item.commentId)];
       let superseded = false;
       let count = more ? 1 : scope.pages;
@@ -135,18 +138,18 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         if (!more && i + 1 === count && missing && rows.size < page.commentCount && rows.size > before) count++;
       }
       scope.pages = more ? scope.pages + 1 : count;
+      // Select the composer from this response, before publishing the new
+      // thread. Reading the signal here can still see the previous page.
+      const saved = draft();
+      const uncertain = superseded && vote ? without(vote) : saved.uncertain;
+      const retry = uncertain?.find(item => permitted(item, result));
+      const target = retry?.kind === "comment" ? retry.parentId : saved.target;
+      if (saved.readback || superseded || target !== saved.target)
+        save({ ...saved, target, uncertain, readback: undefined });
       setData(result);
-      const outcome = draft().readback;
-      if (outcome) {
-        save({ ...draft(), readback: undefined });
-        setNotice(outcome === "refused" ? refused : "");
-      } else if (superseded && vote) {
-        save({ ...draft(), uncertain: without(vote) });
-        setNotice("Your vote has changed since this request.");
-      } else setNotice("");
-      const retry = retryable();
-      if (retry?.kind === "comment" && retry.parentId !== draft().target)
-        save({ ...draft(), target: retry.parentId });
+      if (saved.readback === "refused") setNotice(refused);
+      else if (superseded) setNotice("Your vote has changed since this request.");
+      else setNotice("");
       return result;
     } catch (error) {
       if (!active(scope)) return;
