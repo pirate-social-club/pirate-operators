@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import sys
 import types
@@ -44,7 +45,7 @@ PARTS = {
     "compose": "6194105da5654360180c730d992a2ab3b890e7f4cfe85905e4eab40e0e578d1f",
     "approval": "2cf826024e42608503b741a80bd27f8349f2cfb8b1bb2426f416f0bd4146cd63",
     "units": "c7f4c72194acf10a6565fde2b6bf19f22e7f58b0149771089ed7e503301171bc",
-    "attended": "dcab3536a50c975b67b2ae02a26076a975c1cf1a33bcbf8b2453426c97bc2e73",
+    "attended": "f87b13d115adfcf9cee494820e998a9b91d278c3517d0ba3a31e1510699f7934",
 }
 STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
@@ -207,6 +208,35 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
         self.attend()
 
 
+def check_return_choice(choices):
+    """A copy can require an explicit choice. Only the release can verify
+    the signed policy and authorize placement after this read-only check."""
+    if "returning" not in choices or "hostnameMode" in choices:
+        return
+    directory = choices["returning"]["directory"]
+    try:
+        folder = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return  # Setup already removes the opened copy after placement.
+    except OSError:
+        raise Stop("return_folder_unsafe")
+    try:
+        for name in ("state", "service", "service-secrets"):
+            child = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
+            os.close(folder)
+            folder = child
+        with os.fdopen(os.open("backend.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder), "rb") as source:
+            info = os.fstat(source.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_size <= 16 * 1024 ** 2, "community_return_copy_incomplete")
+            policy = json.loads(source.read(16 * 1024 ** 2))["bindingPolicy"]["body"]
+            if policy["ingress"]["tls"]["kind"] == "hns-primary":
+                raise Stop("hns_primary_choice_required", next='Set hostnameMode to "hns-primary" and repeat setup.')
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        raise Stop("community_return_copy_incomplete")
+    finally:
+        os.close(folder)
+
+
 def main(args, host):
     key = setup = None
     try:
@@ -217,6 +247,8 @@ def main(args, host):
             stopping = args[1:] == ["--stop-attended"]
             naming = args[1:] == ["--names"]
             choices = load_choices(args[0]) if len(args) in (1, 3) or stopping or naming else None
+            if choices:
+                check_return_choice(choices)
             # Never take a recognition credential without its services file.
             # The primary listener cannot share an installation with a writer.
             if choices and choices.get("hostnameMode") == "hns-primary":

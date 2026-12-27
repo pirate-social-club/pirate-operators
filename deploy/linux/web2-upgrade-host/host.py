@@ -112,16 +112,33 @@ def port_free(port):
     return True
 
 
-def healthy(origin, address=None):
+def healthy(origin, address=None, primary=None):
     """The community itself must answer, not only its public listener. With an
     address, ask there, under the site's own name and certificate."""
     site = urlsplit(origin)
     port = site.port or 443
-    asked = http.client.HTTPSConnection(site.hostname, port, timeout=15)
+    if primary is not None:
+        certificate = primary.get("primaryCertificate")
+        identity = primary["names"]["primary"]
+        if (address != "127.0.0.1" or site.hostname != identity["name"] or not isinstance(certificate, str)
+                or hashlib.sha256(certificate.encode()).hexdigest() != identity["tlsCertSha256"]):
+            return False
+        # Use only the verified leaf of this release, including on rollback.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        try:
+            context.load_verify_locations(cadata=certificate)
+            leaf = ssl.PEM_cert_to_DER_cert(certificate)
+        except (OSError, ValueError):
+            return False
+    else:
+        context = None
+    asked = http.client.HTTPSConnection(site.hostname, port, timeout=15, context=context)
     try:
         plain = socket.create_connection((address or site.hostname, port), timeout=15)
         try:
-            asked.sock = ssl.create_default_context().wrap_socket(plain, server_hostname=site.hostname)
+            asked.sock = (context or ssl.create_default_context()).wrap_socket(plain, server_hostname=site.hostname)
+            if primary is not None and asked.sock.getpeercert(binary_form=True) != leaf:
+                return False
         except BaseException:
             plain.close()
             raise
@@ -576,6 +593,8 @@ class Host(Machine):
     def site_up(self):
         """One check, on this server first."""
         origin = self.facts["origin"]
+        if self.facts.get("hostnameMode") == "hns-primary":
+            return healthy(origin, self.facts.get("primaryAddress", "127.0.0.1"), self.facts)
         return healthy(origin, "127.0.0.1") or healthy(origin)
 
     def site_answers(self):
@@ -590,6 +609,8 @@ class Host(Machine):
 
     def reachable(self):
         """Only a warning, because this server may not be able to tell."""
+        if self.facts.get("hostnameMode") == "hns-primary":
+            return None
         return healthy(self.facts["origin"])
 
     def arm(self):

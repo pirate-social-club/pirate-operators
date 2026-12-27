@@ -732,12 +732,6 @@ export async function createWeb2Installation(
     await edge.stop();
     edge = undefined;
   }
-  // A refused operation (for example an insufficient activation window)
-  // says nothing about the edge. Only ingress checks use this cleanup.
-  async function ingressRefused(error: unknown): Promise<never> {
-    await stopPrimary();
-    throw error;
-  }
   let inFlightActivation:
     | { key: string; promise: Promise<LinuxWeb2Observation> }
     | undefined;
@@ -802,6 +796,7 @@ export async function createWeb2Installation(
   };
   const appWatch = createWeb2AppWatch({
     busy: () => busy || closed || signal?.aborted === true,
+    ingressMissing: () => !edge || edge.exited(),
     repair: () => exclusive(repairStoppedApp, true),
     answers: () => new Promise<boolean>((resolve) => {
       const { hostname, port } = new URL(ingress.upstream);
@@ -823,27 +818,33 @@ export async function createWeb2Installation(
    * a restore cannot be under way: each needs the lease that this service holds.
    * Its journal and its maintenance guard would still refuse here. */
   async function repairStoppedApp() {
+    assert(!ingressFailure, "original_ingress_custody_unresolved");
     if (primary) await checkPrimaryIngress(ingress, stopPrimary);
     await open();
     await assertNoInProgressWeb2Upgrade(selected.planDirectory);
-    for (const intent of [restartIntentPath, privatePracticeRestartIntentPath])
-      if ((await optionalRecord(intent)) !== null) return "activation_unfinished" as const;
+    const activating = (await optionalRecord(restartIntentPath)) !== null ||
+      (await optionalRecord(privatePracticeRestartIntentPath)) !== null;
+    if (activating && edge && !edge.exited()) return "activation_unfinished" as const;
     const round = await rounds.begin();
     try {
-      return await startStoppedApp(round);
+      return await startStoppedApp(round, activating);
     } catch (error) {
       await round.record("web2-app-restart-failed", { reason: appFailureReason(error), restarts }).catch(() => {});
       throw error;
     }
   }
-  async function startStoppedApp(round: OperationLease) {
+  async function startStoppedApp(round: OperationLease, activating: boolean) {
     // Docker can come back with a new socket. Accept it as a service start would.
     if (!(await controller.socketUnchanged()))
       controller = await createLocalController(selected.target, lease);
     const own = await createLocalController(selected.target, round);
     const state = await own.inspect(serviceStop);
     const stopped = state.resources.filter((row) => row.actual && !row.actual.State.Running);
-    if (!stopped.length && state.resources.every((row) => row.actual)) {
+    const running = !stopped.length && state.resources.every((row) => row.actual);
+    // Only activation may start a stopped container while its intent exists.
+    // A running one can still recover its listener.
+    if (activating && !running) return "activation_unfinished" as const;
+    if (running && edge && !edge.exited()) {
       appWatch.watch(state.resources);
       await appRuns(false, round);
       return "running" as const;
@@ -866,16 +867,23 @@ export async function createWeb2Installation(
       ? await loadActiveUpgrade()
       : await load(selectionFor(verifyRecord(
           await readPrivateJSON<SignedRecord<Web2InstallPlan>>(originalPath), selected.trust)));
-    const current = async () =>
-      (await authorize(body.draft, body.planId, body.generation, false, scope, own)).host;
+    if (!selected.activeUpgrade)
+      assert(canonicalDigest(await readStartIntent()) === canonicalDigest(startIntent(body)), "original_start_intent_changed");
+    const current = async () => {
+      const { host } = await authorize(body.draft, body.planId, body.generation, false, scope, own);
+      if (running) assert(host.resources.every(r => r.actual?.State.Running), "original_resources_not_running");
+      return host;
+    };
+    // start checks maintenance and container state even when no start is
+    // needed. The check above refuses a stop that raced this listener repair.
     const after = await own.start(serviceStop, current);
-    if (primary) {
+    if (primary || !edge || edge.exited()) {
       await waitForUpstreamReadiness(body, originalBody, current);
       await ensurePublicIngress(body, current);
     }
     appWatch.watch(after.resources);
-    await appRuns(true, round);
-    return "started" as const;
+    await appRuns(!running, round);
+    return running ? "running" as const : "started" as const;
   }
   const admissionReader = (draft: LinuxWeb2Draft, planId?: string, retainedGeneration = selected.minimumGeneration) =>
     () =>
@@ -1275,7 +1283,7 @@ export async function createWeb2Installation(
     const { body, originalBody, selectedBody } = await load(structuredClone(selection));
     const base = { ...selectionFor(selectedBody), installationId: body.installationId };
     try {
-      if (primary) await checkPrimaryIngress(ingress);
+      if (primary) await checkPrimaryIngress(ingress, stopPrimary);
       const { host: state, evidence } = checked && !primary
         ? { host: checked, evidence: undefined }
         : await authorize(body.draft, body.planId, body.generation, false, verificationScope);
@@ -1288,12 +1296,10 @@ export async function createWeb2Installation(
             state.resources.every((r) => r.actual === null),
             "unrecorded_installation_effect",
           );
-          if (primary) await stopPrimary();
           return { ...base, state: "prepared" };
         }
       }
       if (!state.resources.every((r) => r.actual?.State.Running)) {
-        if (primary) await stopPrimary();
         if (finalActivation) report("original_resources_not_running", null);
         return {
           ...base,
@@ -1345,7 +1351,6 @@ export async function createWeb2Installation(
       );
       return { ...base, state: "running" };
     } catch (error) {
-      if (primary) await stopPrimary();
       if (finalActivation) {
         if (step === "proof" && error instanceof CommunityError && error.code === "web2_activation_readback_pending")
           throw error;
@@ -1402,7 +1407,7 @@ export async function createWeb2Installation(
       if (!edge) edge = await startPublicIngress(ingress, lease, check, communityId, proof, primary ? currentProof : undefined);
     } catch (error) {
       if (error instanceof IngressStartupFailure) ingressFailure = error;
-      return ingressRefused(error);
+      throw error;
     }
     return last;
   }
@@ -1422,9 +1427,6 @@ export async function createWeb2Installation(
         { observe: (obs) => { ingressWait = obs; } },
       );
       return probe;
-    } catch (error) {
-      // Observe the rejection before the diagnostic write yields in finally.
-      return await ingressRefused(error);
     } finally {
       if (ingressWait)
         await writeFile(
@@ -1464,6 +1466,7 @@ export async function createWeb2Installation(
     const bound = (name: string) => release.graph.applicationBindings.find((row) => row.name === name)?.text;
     const paidOwner = bound("LIVE_PAID_OWNER"), hostWallet = bound("LIVE_HOST_WALLET");
     const input: Parameters<typeof finishCommunityReturn>[0] = {
+      ...(ingress.tls.kind === "hns-primary" && { look: { primaryPins: ingress.tls.entrance.allowedSpkiSha256 } }),
       ...(paidOwner && hostWallet ? { live: { paidOwner, hostWallet } } : {}),
       maintenance: selected.target.maintenanceDirectory, plans: selected.planDirectory, hostFingerprint: selected.hostFingerprint,
       stores: { database: release.graph.stateRoots.database!, objects: release.graph.stateRoots.objects, telegram: release.graph.stateRoots.telegram,
@@ -1676,7 +1679,8 @@ export async function createWeb2Installation(
             checked = undefined;
           }
         }
-        await retainPublicIngress(ingress, lease).catch(ingressRefused);
+        if (primary) await checkPrimaryIngress(ingress, stopPrimary);
+        await retainPublicIngress(ingress, lease);
         if (neverStarted) {
           await checkVacancy?.(body, true);
           checked = undefined;
@@ -2590,6 +2594,7 @@ export async function createWeb2Installation(
             ).host;
           const state = await current();
           if (state.resources.every((r) => r.actual?.State.Running)) {
+            appWatch.watch(state.resources);
             await ensurePublicIngress(active, current);
           }
           await lease.record("web2-publishing-activation-intent-superseded", {
@@ -2633,6 +2638,7 @@ export async function createWeb2Installation(
             ).host;
           const state = await current();
           if (state.resources.every((r) => r.actual?.State.Running)) {
+            appWatch.watch(state.resources);
             await ensurePublicIngress(active, current);
           }
           await lease.record(
@@ -2667,7 +2673,7 @@ export async function createWeb2Installation(
               (await authorize(active.draft, active.planId, active.generation, false, scope)).host;
             const state = await current();
             assert(state.resources.every((r) => r.actual !== null), "original_start_effect_uncertain");
-            await controller.start(serviceStop, current, state);
+            await startApp(serviceStop, current, state);
             await ensurePublicIngress(active, current);
             return observation(selection, scope);
           });
