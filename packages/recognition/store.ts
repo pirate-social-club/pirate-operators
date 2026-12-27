@@ -443,8 +443,12 @@ export class RecognitionStore {
           // enrollment echo. A listing without it cannot identify a send.
           if (row.kind === "receipt:lookup" && copy.enrollment !== enrollment.current) {
             if (copy.enrollment !== null && enrollment.earlier.has(copy.enrollment)) earlier.add(copy.fileId);
-            else if (copy.unmarked) unmarked.add(copy.fileId);
-            else uncertain.add(copy.fileId);
+            else if (copy.unmarked) {
+              // Contrary evidence resolves only a prior title match, never
+              // a marked copy or an outstanding dispatch.
+              if ("foreign" in copy && copy.foreign === true) unmarked.delete(copy.fileId);
+              else unmarked.add(copy.fileId);
+            } else uncertain.add(copy.fileId);
             continue;
           }
           const prior = dispatch.get(copy.fileId);

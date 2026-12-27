@@ -124,6 +124,21 @@ export function acrCatalog(
       return [];
     }
   });
+  const different = (value: unknown, expected: string) => {
+    if (value == null || value === expected) return false;
+    try { return bytes32(value) !== expected; } catch { return false; }
+  };
+  const id = (value: unknown) => typeof value === "string" || Number.isSafeInteger(value) ? String(value) : "";
+  // Only a valid conflicting identity rules out a same-bucket title match.
+  // Missing or malformed metadata supplies no evidence either way.
+  const sibling = (r: Recording, row: Record<string, unknown> | null) => {
+    if (row?.title !== title(r) || id(row.bucket_id) !== options.bucketId ||
+      !/^[1-9][0-9]*$/.test(id(row.id))) return;
+    const meta = row.user_defined as Record<string, unknown> | undefined;
+    const foreign = different(meta?.namespace, namespace) || different(meta?.recording_id, r.recording_id) ||
+      different(meta?.audio_sha256, r.audio_sha256);
+    return { fileId: String(row.id), foreign };
+  };
   return {
     receiptCopies(kind, r, receipt) {
       // Only a successful, intact response can supply provider file rows.
@@ -135,20 +150,11 @@ export function acrCatalog(
       const copies = marked.map(m => ({ fileId: m.file.fileId, enrollment: m.enrollment, uploadAttempt: m.uploadAttempt }));
       if (kind !== "receipt:lookup" || marked.length === rows.length) return copies;
       // A title can identify a possible sibling, never a dispatch or a
-      // removable file. Keep these IDs out of find() and upload answers.
+      // removable file. Never return these IDs as marked files or uploads.
       const decoded = new Set(marked.map(m => m.row));
-      const different = (value: unknown, expected: string) => {
-        if (value == null || value === expected) return false;
-        try { return bytes32(value) !== expected; } catch { return false; }
-      };
-      const id = (value: unknown) => typeof value === "string" || Number.isSafeInteger(value) ? String(value) : "";
       const unmarked = rows.flatMap(row => {
-        if (decoded.has(row) || row?.title !== title(r) || id(row.bucket_id) !== options.bucketId ||
-          !/^[1-9][0-9]*$/.test(id(row.id))) return [];
-        const meta = row.user_defined;
-        if (different(meta?.namespace, namespace) || different(meta?.recording_id, r.recording_id) ||
-          different(meta?.audio_sha256, r.audio_sha256)) return [];
-        return [{ fileId: String(row.id), enrollment: null, uploadAttempt: null, unmarked: true }];
+        const match = !decoded.has(row) && sibling(r, row);
+        return match ? [{ ...match, enrollment: null, uploadAttempt: null, unmarked: true }] : [];
       });
       return [...copies, ...unmarked];
     },
@@ -193,7 +199,8 @@ export function acrCatalog(
         (typeof data.last_page === "number" && data.last_page > 1)
       )
         return { outcome: "ambiguous", files: own };
-      const exact = rows.filter((v) => object(v).title === title(r));
+      const exact = rows.filter((v) => object(v).title === title(r) &&
+        (r.state !== "deleting" || !sibling(r, v)?.foreign));
       if (exact.length === 0) return { outcome: "none" };
       if (exact.length !== 1)
         return own.length === 1
