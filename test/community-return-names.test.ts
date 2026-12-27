@@ -227,6 +227,7 @@ test("a name that would be missing, or needs a new record, is said before anybod
   // A page of another release is a new one, and the renewal does not take it by itself.
   const newer = await setup(f.at("run"), returned, { review: { ensMirror: { ...review.ensMirror, rootCid: "another" } } });
   assert.match(newer.said.next, /publishes it once in the Wizard/);
+  assert.match(newer.said.next, /only if.*same key.*both pages/i);
 
   // Without the old key, or with one that does not fit, the name needs a new record, and setup says so.
   const pair = (file: string) => join(opened, `keys/redirects/${HNS}`, file), key = await readFile(pair("leaf.key")), pem = await readFile(pair("leaf.pem"));

@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { CID } from "multiformats/cid";
 import { create as digest } from "multiformats/hashes/digest";
 import type { Hex } from "viem";
+import { canonical } from "../../packages/community/common.ts";
 import { hash } from "../../deploy/linux/backend-state.ts";
 import { canonicalDigest, readPrivateJSON, signRecord, type SignedRecord, type TrustAnchor } from "../../deploy/linux/installed-records.ts";
 import { openInstalledCommunityEnsMirror } from "../../deploy/linux/web2-ens-mirror.ts";
@@ -17,16 +18,22 @@ const older = CID.createV1(0x70, digest(0x12, Buffer.from(hash("older"), "hex"))
 
 /** Both releases serve the same page on the same retained key. */
 export async function installEnsPage(root: string, policy: Web2RuntimeBindingPolicy, trust: TrustAnchor,
-  signingKey: Uint8Array, communityId: Hex, sourceCommit: string, rootCid: string) {
+  signingKey: Uint8Array, communityId: Hex, sourceCommit: string, rootCid: string, returning = false) {
   const { installationId, origin: canonicalOrigin } = policy;
-  const carFile = join(root, "site.car"), file = join(root, "ens-admission.json");
+  const directory = returning ? join(root, "keys/ens/1234567890abcdef") : root;
+  const carFile = join(directory, returning ? "page/car/site.car" : "site.car");
+  const file = join(directory, returning ? "admission.json" : "ens-admission.json");
+  if (returning) await mkdir(dirname(carFile), { recursive: true, mode: 0o700 });
   await writeFile(carFile, archive, { mode: 0o600 });
-  const admission = JSON.stringify(signRecord({
+  const record = signRecord({
     schema: "pirate.web2-ens-mirror-admission/1", installationId, canonicalOrigin, carFile,
     receipt: { schema: "pirate.listener-offline-check/1", canonicalOrigin, expectedCommunityId: communityId,
       sourceCommit, rootCid, carSha256, releaseManifestSha256: "cd".repeat(32) },
-    ensConfig: { rpcUrl: "https://ens-rpc.example", keyLabel, expectedIpns: ipns, allowCreate: false, ens },
-  }, trust, signingKey));
+    ensConfig: { rpcUrl: "https://ens-rpc.example", ens, ...(returning
+      ? { keyLabel: "pirate-" + installationId, allowCreate: true }
+      : { keyLabel, expectedIpns: ipns, allowCreate: false }) },
+  }, trust, signingKey);
+  const admission = returning ? canonical(record) + "\n" : JSON.stringify(record);
   await writeFile(file, admission, { mode: 0o600 });
   policy.ensMirrorAdmissionSha256 = hash(admission);
   policy.graph.applicationBindings.push({ name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify([rootCid]) });

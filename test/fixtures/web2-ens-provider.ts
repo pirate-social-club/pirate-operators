@@ -10,7 +10,8 @@ export const keyLabel = "rehearsal-listener";
 export function syntheticProvider(rootCid: string, older: string, label = keyLabel, create = false) {
   let hasKey = !create;
   const calls: string[] = [];
-  let target = "/ipfs/" + older, pinned = false, loseReply = false, apply = true;
+  const pinned = new Set<string>(), writes: string[] = [];
+  let target = "/ipfs/" + older, loseReply = false, apply = true;
   const fault = { missingKey: false, unresolved: false, changeAfterWrite: false, targetOnImport: "" };
   // A synthetic provider. Any other address, including the ENS RPC, fails.
   const fetcher: typeof fetch = async input => {
@@ -25,9 +26,9 @@ export function syntheticProvider(rootCid: string, older: string, label = keyLab
       hasKey = true;
       return Response.json({ Name: label, Id: ipns });
     }
-    if (call === "pin/ls") return filebasePinLs(url, pinned ? [rootCid] : []);
+    if (call === "pin/ls") return filebasePinLs(url, [...pinned]);
     if (call === "dag/import") {
-      pinned = true;
+      pinned.add(rootCid);
       if (fault.targetOnImport) target = "/ipfs/" + fault.targetOnImport;
       return new Response(JSON.stringify({ Root: { Cid: { "/": rootCid }, PinErrorMsg: "" } }) + "\n");
     }
@@ -36,6 +37,7 @@ export function syntheticProvider(rootCid: string, older: string, label = keyLab
       : Response.json({ Path: target });
     assert.equal(call, "name/publish");
     assert.equal(url.searchParams.get("key"), label);
+    writes.push(url.searchParams.get("arg")!);
     if (!loseReply || apply) target = url.searchParams.get("arg")!;
     if (loseReply) {
       loseReply = false;
@@ -45,6 +47,6 @@ export function syntheticProvider(rootCid: string, older: string, label = keyLab
     if (fault.changeAfterWrite) target = "/ipfs/" + older;
     return reply;
   };
-  return { fetcher, calls, target: () => target, dropReply: (applied = true) => { loseReply = true; apply = applied; },
+  return { fetcher, calls, writes, importPage(cid: string) { rootCid = cid; }, target: () => target, dropReply: (applied = true) => { loseReply = true; apply = applied; },
     fault, changeTarget: () => { target = "/ipfs/" + older; }, restore: () => { target = "/ipfs/" + rootCid; } };
 }
