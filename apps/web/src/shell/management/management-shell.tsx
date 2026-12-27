@@ -52,6 +52,8 @@ export interface ManagementShellProps {
   readonly active: ManagementSection | null;
   /** Names a page inside a section, such as one song. */
   readonly title?: string;
+  /** A question replacing the section heading, with its own desktop Cancel. */
+  readonly question?: string;
   /** A short mark beside the heading, such as "Test money". */
   readonly badge?: string;
   readonly onSection: (section: ManagementSection) => void;
@@ -108,7 +110,7 @@ function SectionList(props: Pick<ManagementShellProps, "groups" | "onSection">) 
  */
 export function ManagementShell(props: ManagementShellProps) {
   const heading = () =>
-    props.title ??
+    props.question ?? props.title ??
     props.groups.flatMap((group) => group.items).find((item) => item.id === props.active)?.label ??
     props.communityName;
   return (

@@ -31,7 +31,7 @@ export function providerLabel(source: () => ProviderPort | undefined, selected: 
 }
 
 type Page = "loading" | "entry" | "connected" | "models" | "disconnect" | "unconfirmed";
-type Quote = { checkId: string; check: RouterCheck; editing: boolean };
+type Quote = { checkId: string; check: RouterCheck; editing: boolean; ending?: string };
 type Selection = TriviaPreferences & { maxCents: number };
 
 export function providerFlow(kind: Provider, port: ProviderPort, leave: () => void, status: (text: string) => void) {
@@ -44,6 +44,7 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
   const [secret, setSecret] = createSignal("");
   let live = true, pending = false;
   let origin: Element | null = null;
+  let hintTimer: ReturnType<typeof setTimeout> | undefined;
   let session: ProviderSession | undefined;
   let mutation: Mutation | undefined;
   const saved = () => view()?.saved;
@@ -52,11 +53,13 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
 
   onCleanup(() => {
     live = false;
+    clearTimeout(hintTimer);
     mutation = undefined;
     if (session) void session.dispose().catch(() => {});
   });
   function reset(next: Page, notice = "") {
     setSecret("");
+    clearTimeout(hintTimer);
     setQuote(undefined);
     say(notice);
     show(next);
@@ -121,14 +124,16 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
   }
   function failed(result: ProviderResult, editing = false) {
     if (result.state === "rejected") {
-      if (editing) invalidate("The saved key was not accepted. Replace it or refresh.");
+      if (editing) invalidate("OpenRouter didn’t accept the saved key. Replace it or refresh.");
       else {
-        reset("entry", "This value was not accepted. Try another.");
+        reset("entry", kind === "genius" ? "Genius didn’t accept this token." : "OpenRouter didn’t accept this key.");
         setRefused(true);
       }
     } else if (result.state === "offline") {
-      if (editing) invalidate("Couldn’t refresh models. Refresh again before saving.");
-      else say(page() === "entry" ? "Couldn’t check the connection. Enter the value again." : "Couldn’t check the connection. Nothing was saved.");
+      if (editing) invalidate("Couldn’t refresh OpenRouter models. Refresh again before saving.");
+      else if (page() === "entry") say(kind === "genius" ? "Couldn’t reach Genius. Paste the token again." :
+        "Couldn’t reach OpenRouter. Paste the key again.");
+      else say("Couldn’t reach OpenRouter. Nothing was saved.");
     } else return false;
     return true;
   }
@@ -147,7 +152,7 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
     const prior = quote();
     if (body.op !== "save" || !body.model || !prior || result.state !== "review" || !result.check || !result.checkId)
       return unavailable();
-    setQuote({ check: result.check, checkId: result.checkId, editing: prior.editing });
+    setQuote({ ...prior, check: result.check, checkId: result.checkId });
     review(result.check, body.model);
   }
   const discard = (next: "leave" | "keep" | "replace" | "refresh") => run(async () => {
@@ -161,6 +166,7 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
     const value = secret().trim();
     setSecret("");
     if (!value || page() !== "entry") return;
+    const started = Date.now();
     const result = await session!.act({ op: "check", generation: generation(), secret: value });
     if (!live || failed(result)) return;
     if (result.state !== "ok" || !result.checkId) return unavailable();
@@ -168,7 +174,14 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
       await commit({ op: "save", generation: generation(), requestId: requestId(), checkId: result.checkId });
     } else {
       if (!result.check) return unavailable();
-      setQuote({ check: result.check, checkId: result.checkId, editing: false });
+      // A checked hint belongs only to this offer. Never project it onto the saved view.
+      const remaining = 15 * 60_000 - (Date.now() - started);
+      const ending = remaining > 0 && value.length >= 10 && /^[A-Za-z0-9._~+\/=-]{4}$/.test(value.slice(-4))
+        ? value.slice(-4) : undefined;
+      setQuote({ check: result.check, checkId: result.checkId, editing: false, ending });
+      if (ending) hintTimer = setTimeout(() => {
+        if (live) setQuote(q => q?.ending ? { ...q, ending: undefined } : q);
+      }, remaining);
       show("models");
     }
   });
@@ -211,8 +224,8 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
     skip: () => discard("leave"),
     keep: () => discard("keep"),
     replace: () => discard("replace"),
-    confirm: () => reset("disconnect"),
-    cancel: () => reset("connected"),
+    confirm: () => { if (!pending && page() === "connected") reset("disconnect"); },
+    cancel: () => { if (!pending && page() === "disconnect") reset("connected"); },
     disconnect: () => run(() => commit({ op: "disconnect", generation: generation(), requestId: requestId() })),
   };
 }

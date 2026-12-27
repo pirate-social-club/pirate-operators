@@ -13,7 +13,7 @@ export function ProviderSetup(props: { providers: OwnerProviders; onBack(): void
   const back = () => select(undefined);
   onProviderRevoked(section, () => props.providers, back);
   const layout: ProviderLayout = {
-    heading: (title, line) => <SetupHeading title={title} line={line} onBack={back} />,
+    heading: (title, line, cancel) => <SetupHeading title={title} line={line} onBack={cancel ?? back} />,
   };
   return <Show when={section() && props.providers[section()!]} keyed fallback={
     <SettingsPage onBack={props.onBack}>

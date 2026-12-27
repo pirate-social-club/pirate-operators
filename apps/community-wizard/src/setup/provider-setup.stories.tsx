@@ -21,6 +21,12 @@ export const TokenFirst: Story = {
     await expect(page.queryByText(/OpenRouter/)).toBeNull();
     await userEvent.click(page.getByRole("button", { name: "Save" }));
     await expect(await page.findByLabelText("Ends in oken")).toBeVisible();
+    await expect(page.queryByRole("button", { name: "Save" })).toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "Disconnect" }));
+    await expect(await page.findByRole("heading", { name: "Disconnect Genius?" })).toBeVisible();
+    await expect(page.queryByRole("button", { name: "Cancel" })).toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "Back" }));
+    await expect(await page.findByLabelText("Ends in oken")).toBeVisible();
     await userEvent.click(page.getByRole("button", { name: "Back" }));
     await expect(await page.findByRole("button", { name: /Genius.*Connected/ })).toBeVisible();
     await expect(await page.findByRole("button", { name: /OpenRouter.*Not connected/ })).toBeVisible();
@@ -38,6 +44,7 @@ export const KeyFirst: Story = {
     await userEvent.click(await page.findByRole("button", { name: /Studio low/ }));
     await expect(page.queryByText(/Genius/)).toBeNull();
     await userEvent.click(page.getByRole("button", { name: "Save" }));
+    await expect(await page.findByText("Credit at last save")).toBeVisible();
     await expect(await page.findByLabelText("Ends in -key")).toBeVisible();
     await expect(page.getByDisplayValue("1.00")).toBeVisible();
   },

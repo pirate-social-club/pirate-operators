@@ -1,4 +1,4 @@
-import { createSignal } from "solid-js";
+import { createSignal, Show } from "solid-js";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, fn, userEvent, within } from "storybook/test";
 import { KeyField } from "../../../web/src/shell/connection-key.tsx";
@@ -22,7 +22,7 @@ function Example(props: { name: string; label: string; ending: string; optional?
       <Button class="px-6" size="lg" variant="outline" disabled={editing()} onClick={fn()}>
         {props.optional ? "Disconnect" : "Check again"}
       </Button>
-      <Button class="px-7" size="lg" disabled={!value().trim()} onClick={keep}>Save</Button>
+      <Show when={editing()}><Button class="px-7" size="lg" disabled={!value().trim()} onClick={keep}>Save</Button></Show>
     </div>
   </SetupShell>;
 }
@@ -34,14 +34,15 @@ export const Speech: Story = {
     await expect(page.queryByRole("button", { name: "Disconnect" })).toBeNull();
     await userEvent.click(page.getByRole("button", { name: "Replace" }));
     await expect(page.getByRole("button", { name: "Check again" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();
     await userEvent.type(page.getByLabelText(/ElevenLabs key/), "sample-only");
     await userEvent.click(page.getByRole("button", { name: "Keep the saved key" }));
     await expect(page.getByLabelText("Ends in 9c1e")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();
+    await expect(page.queryByRole("button", { name: "Save" })).toBeNull();
     await expect(page.getByRole("button", { name: "Check again" })).toBeEnabled();
   },
 };
-export const Storage: Story = { render: () => <Example name="Storage" label="Storage key" ending="2b3d" />,
+export const Storage: Story = { render: () => <Example name="Storage" label="Filebase key" ending="2b3d" />,
   play: async ({ canvasElement }) => {
     const page = within(canvasElement);
     await expect(page.getByRole("button", { name: "Check again" })).toBeEnabled();
@@ -52,6 +53,6 @@ export const Telegram: Story = { render: () => <Example name="Telegram" label="B
   play: async ({ canvasElement }) => {
     const page = within(canvasElement);
     await expect(page.getByRole("button", { name: "Disconnect" })).toBeEnabled();
-    await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();
+    await expect(page.queryByRole("button", { name: "Save" })).toBeNull();
   },
 };

@@ -73,7 +73,10 @@ test("skip, replace and disconnect affect only the selected connection", async (
   expect(button("Skip")).toBeUndefined();
   await wait(() => expect(button("Check")?.disabled).toBe(true));
   await router("fixture-new-key-9c1e");
-  expect(content().textContent).not.toContain("9c1e");
+  await see("••••••••9c1e");
+  expect(content().querySelector('[aria-label="Checked key, ends in 9c1e"]')).not.toBeNull();
+  expect(button("Replace")).toBeUndefined();
+  expect((await host.read()).openrouter).toEqual(before.openrouter);
   await click("Keep the saved key");
   await connected();
   await see("••••••••-key");
@@ -92,6 +95,8 @@ test("skip, replace and disconnect affect only the selected connection", async (
   await click("Disconnect");
   await click("Cancel");
   await connected();
+  await wait(() => expect(document.activeElement).toBe(button("Replace")));
+  expect(document.body.textContent).not.toContain("Disconnect OpenRouter?");
   await click("Disconnect");
   await click("Disconnect");
   await see("OpenRouter key");
@@ -108,7 +113,7 @@ test("skip, replace and disconnect affect only the selected connection", async (
   await click("Replace");
   await enter("invalid");
   await click("Save");
-  await see("not accepted");
+  await see("Genius didn’t accept this token.");
   expect(content().querySelector("input")?.getAttribute("aria-invalid")).toBe("true");
   expect((await host.read()).genius).toEqual(before.genius);
   host.state.loseReply = true;
@@ -133,8 +138,8 @@ test("smaller known credit gates setup, missing models and fresh prices require 
     await choose();
     expect(button("Save")?.disabled).toBe(true);
     expect((await host.read()).openrouter.saved).toBeNull();
-    await click("Skip");
-    await row("OpenRouter");
+    expect(button("Skip")).toBeUndefined();
+    await click("Clear checked key");
     await see("OpenRouter key");
   }
   host.state.allowance = 100;
@@ -142,8 +147,7 @@ test("smaller known credit gates setup, missing models and fresh prices require 
   await router();
   await see("No compatible models");
   expect(button("Save")?.disabled).toBe(true);
-  await click("Skip");
-  await row("OpenRouter");
+  await click("Clear checked key");
   host.state.models = true;
   await router();
   await choose();
@@ -152,7 +156,8 @@ test("smaller known credit gates setup, missing models and fresh prices require 
   await click("Save");
   await see("Review");
   await see("About $0.23 per question");
-  expect(content().textContent).not.toContain("-key");
+  await see("••••••••-key");
+  await see("Checked. Not saved.");
   expect((await host.read()).openrouter.saved).toBeNull();
   await click("Save");
   await connected();
@@ -194,6 +199,7 @@ test("stale checks cannot overwrite newer settings and a lost save reply resolve
   host.state.now += 16 * 60_000;
   await click("Save");
   await see("Check again");
+  expect(content().textContent).not.toContain("-key");
   expect((await host.read()).openrouter.saved).toBeNull();
   await router();
   await choose();
@@ -325,7 +331,7 @@ test("an offline check shows a recoverable error without keeping the entered sec
   host.state.offline = true;
   await enter("fixture-token");
   await click("Save");
-  await see("Couldn’t check");
+  await see("Couldn’t reach Genius. Paste the token again.");
   await wait(() => expect(document.activeElement).toBe(content().querySelector("input")));
   expect(content().querySelector("input")?.getAttribute("aria-invalid")).not.toBe("true");
   expect(content().querySelector<HTMLInputElement>("input")!.value).toBe("");
@@ -541,7 +547,8 @@ test("checking a replacement locks the saved controls and X restores the origina
   mount(() => <Management providers={host.ports} start="openrouter" />);
   const before = await host.read();
   await click("Replace");
-  await see("Saved key settings");
+  await see("Credit at last save");
+  expect(content().textContent).not.toContain("Saved key settings");
   expect(button("Model, Studio low")?.disabled).toBe(true);
   expect(button("Refresh")?.disabled).toBe(true);
   expect(button("Disconnect")?.disabled).toBe(true);
@@ -556,6 +563,9 @@ test("checking a replacement locks the saved controls and X restores the origina
   } finally { host.resume(); }
   await see("Not saved");
   expect(button("Disconnect")?.disabled).toBe(true);
+  expect(button("Replace")).toBeUndefined();
+  await click("Keep the saved key");
+  await connected();
   await click("Replace");
   await wait(() => expect(content().querySelector<HTMLInputElement>("input[type=password]")?.value).toBe(""));
   expect(button("Check")?.disabled).toBe(true);
@@ -572,7 +582,7 @@ test("a saved key rejection keeps its controls, a price drop saves, revocation r
   mount(() => <Management providers={ports()} start="openrouter" />);
   host.state.rejectKey = true;
   await click("Refresh");
-  await see("saved key was not accepted");
+  await see("OpenRouter didn’t accept the saved key.");
   await see("Credit at last save");
   await connected();
   expect(await host.read()).toEqual(before);
@@ -620,4 +630,91 @@ test("unavailable or invalid pricing during an inline edit requires an explicit 
   await click("Save");
   await connected();
   expect((await host.read()).openrouter.saved?.model).toBe("studio-other");
+});
+
+test("only setup can skip and Back on the disconnect question preserves the saved key", async () => {
+  const host = await setup();
+  mount(() => <ProviderSetup providers={host.ports} onBack={vi.fn()} />);
+  await row("Genius");
+  await genius();
+  expect(button("Save")).toBeUndefined();
+  await click("Disconnect");
+  await see("Disconnect Genius?");
+  expect(button("Cancel")).toBeUndefined();
+  await click("Back");
+  await connected();
+  expect((await host.read()).genius.generation).toBe(1);
+});
+
+test("a checked first key has one way to clear it, and a refused or offline key has no hint", async () => {
+  const host = await setup();
+  mount(() => <Management providers={host.ports} start="openrouter" />);
+  await enter("invalid-secret-8ddd");
+  expect(button("Skip")).toBeUndefined();
+  await click("Check");
+  await see("OpenRouter didn’t accept this key.");
+  expect(content().textContent).not.toContain("8ddd");
+  expect(content().querySelector("input")?.getAttribute("aria-invalid")).toBe("true");
+  host.state.offline = true;
+  await enter("fixture-new-key-9c1e");
+  await click("Check");
+  await see("Couldn’t reach OpenRouter. Paste the key again.");
+  const input = content().querySelector("input")!;
+  expect(input.getAttribute("aria-describedby")).toBe(content().querySelector('[role="alert"]')?.id);
+  expect(input.getAttribute("aria-invalid")).not.toBe("true");
+  expect(content().textContent).not.toContain("9c1e");
+  host.state.offline = false;
+  await router("fixture-new-key-9c1e");
+  await see("••••••••9c1e");
+  expect(button("Replace")).toBeUndefined();
+  expect(button("Skip")).toBeUndefined();
+  await click("Clear checked key");
+  await wait(() => expect(content().querySelector<HTMLInputElement>("input[type=password]")?.value).toBe(""));
+  expect(content().textContent).not.toContain("9c1e");
+  expect((await host.read()).openrouter.saved).toBeNull();
+});
+
+
+test("Back cannot cancel a disconnect that has been sent", async () => {
+  const host = await setup();
+  await host.saveElsewhere("genius");
+  const port = host.ports.genius!;
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const delayed = { ...port, async open() {
+    const session = await port.open();
+    return { ...session, async act(body: Parameters<typeof session.act>[0]) {
+      if (body.op === "disconnect") await held;
+      return session.act(body);
+    } };
+  } };
+  mount(() => <ProviderSetup providers={{ genius: delayed }} onBack={vi.fn()} />);
+  await row("Genius");
+  await connected();
+  await click("Disconnect");
+  await see("Disconnect Genius?");
+  await click("Disconnect");
+  try {
+    await click("Back");
+    await see("Disconnect Genius?");
+    expect(button("Disconnect")?.disabled).toBe(true);
+    expect(button("Replace")).toBeUndefined();
+  } finally { release(); }
+  await see("Client access token");
+  expect((await host.read()).genius.saved).toBeNull();
+});
+
+test("leaving a disconnect question clears the heading and cancels no other service", async () => {
+  const host = await setup();
+  await host.saveElsewhere("genius");
+  mount(() => <Management providers={host.ports} start="genius" />);
+  await connected();
+  await click("Disconnect");
+  await wait(() => expect(document.body.textContent).toContain("Disconnect Genius?"));
+  const buttons = document.querySelectorAll("aside button");
+  [...buttons].find(el => el.textContent?.startsWith("OpenRouter"))!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  flush();
+  await see("OpenRouter key");
+  expect(document.body.textContent).not.toContain("Disconnect Genius?");
+  expect((await host.read()).genius.saved).toBe(true);
 });

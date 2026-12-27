@@ -13,7 +13,7 @@ import type { CommunitySettings, CommunitySettingsActions, ConnectionId } from "
 import { ManagementShell, type ManagementGroup, type ManagementSection } from "./management-shell.tsx";
 import type { OwnerProviders } from "./provider-access.ts";
 import { onProviderRevoked, providerLabel } from "./provider-flow.ts";
-import { ProviderPage } from "./provider-screen.tsx";
+import { ProviderPage, type DisconnectQuestion } from "./provider-screen.tsx";
 import { TriviaSettings, triviaSidebar, type TriviaConnection } from "./trivia-settings.tsx";
 import { createRewardsPages, type RewardsPagesProps } from "./rewards-pages.tsx";
 import {
@@ -53,6 +53,7 @@ export interface CommunityManagementProps extends RewardsPagesProps {
 export function CommunityManagement(props: CommunityManagementProps) {
   const [danceId, setDanceId] = createSignal<string | null>(null);
   const rewards = createRewardsPages(props);
+  const [question, setQuestion] = createSignal<DisconnectQuestion>();
   onProviderRevoked(() => props.section, () => props.providers, () => props.onSection(null));
   const [tokenStatus, setTokenStatus] = providerLabel(() => props.providers?.genius, () => props.section === "genius");
   const [keyStatus, setKeyStatus] = providerLabel(() => props.providers?.openrouter, () => props.section === "openrouter");
@@ -156,6 +157,7 @@ export function CommunityManagement(props: CommunityManagementProps) {
             groups={groups()}
             active={props.section}
             title={pageTitle()}
+            question={question()?.title}
             badge={
               props.testMoney && props.section === "rewards" && !pageTitle() ? "Test money" : undefined
             }
@@ -164,7 +166,8 @@ export function CommunityManagement(props: CommunityManagementProps) {
               props.onSection(section);
             }}
             onBack={() => {
-              if (pageTitle()) leavePages();
+              if (question()) question()!.cancel();
+              else if (pageTitle()) leavePages();
               else props.onSection(null);
             }}
             onExit={props.onExit}
@@ -219,10 +222,10 @@ export function CommunityManagement(props: CommunityManagementProps) {
                 )}
               </Match>
               <Match when={props.section === "genius" && props.providers?.genius} keyed>
-                {port => <ProviderPage port={port} kind="genius" onStatus={setTokenStatus} onLeave={() => props.onSection(null)} />}
+                {port => <ProviderPage port={port} onQuestion={setQuestion} kind="genius" onStatus={setTokenStatus} onLeave={() => props.onSection(null)} />}
               </Match>
               <Match when={props.section === "openrouter" && props.providers?.openrouter} keyed>
-                {port => <ProviderPage port={port} kind="openrouter" onStatus={setKeyStatus} onLeave={() => props.onSection(null)} />}
+                {port => <ProviderPage port={port} onQuestion={setQuestion} kind="openrouter" onStatus={setKeyStatus} onLeave={() => props.onSection(null)} />}
               </Match>
               <Match when={props.section === "trivia" && !props.providers && props.trivia}>
                 {connection => <TriviaSettings connection={connection()} />}

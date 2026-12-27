@@ -70,7 +70,8 @@ export async function connected() {
   await wait(() => {
     expect(button("Replace")?.disabled).toBe(false);
     expect(button("Disconnect")?.disabled).toBe(false);
-    expect(button("Save")?.disabled).toBe(true);
+    if (content().querySelector("input[inputmode=decimal]")) expect(button("Save")?.disabled).toBe(true);
+    else expect(button("Save")).toBeUndefined();
     expect(button("Skip")).toBeUndefined();
     expect(content().textContent).not.toContain("Not saved");
   });

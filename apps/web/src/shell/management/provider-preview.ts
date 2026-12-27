@@ -32,10 +32,10 @@ export function simulatedEnding() {
 }
 
 // Browser-only catalog responses. No provider or storage access.
-export function previewProviders(): OwnerProviders {
+export function previewProviders(failure?: () => "offline" | "rejected" | undefined): OwnerProviders {
   const check = {
     balanceCents: 1840, allowanceCents: 620,
-    models: [{ id: "studio-low", name: "Studio low", maxCents: 72, questionCents: 22, recommended: true }],
+    models: [{ id: "studio-low", name: "Studio low", maxCents: 72, questionCents: 1, recommended: true }],
   };
   function port(name: "genius"): ProviderPort<"genius">;
   function port(name: "openrouter"): ProviderPort<"openrouter">;
@@ -56,6 +56,12 @@ export function previewProviders(): OwnerProviders {
           }
           let result: ProviderResult;
           if (body.op === "check" || body.op === "refresh") {
+            const refused = body.op === "check" && failure?.();
+            if (refused) {
+              checkId = "";
+              draft.clear();
+              return { state: refused };
+            }
             checkId = crypto.randomUUID();
             result = { state: "ok", checkId, ...(name === "openrouter" ? { check } : {}) };
           } else if (body.op === "skip") {
