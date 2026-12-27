@@ -3634,8 +3634,8 @@ test(
               sql: `INSERT INTO media_submissions(
                      submission_id,account_id,author_id,post_id,idempotency_key,request_hash,
                      metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,
-                     object_key,upload_state,created_at,sealed_at
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+                     object_key,object_etag,upload_state,created_at,sealed_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
               params: [
                 "sub_act_1",
                 authorAcctId,
@@ -3649,6 +3649,7 @@ test(
                 audioPin.sha256,
                 audioBytes.byteLength,
                 vocalKey,
+                `__ETAG__:${vocalKey}`,
                 "sealed",
                 1,
                 1,
@@ -4802,7 +4803,8 @@ test(
         const answersAgain = await nobodyAnswers();
         cleanups.push(async () => answersAgain());
         const returnedPolicy = await returnToNewServer({
-          root: sandbox, hostname: hostnameOrigin, trust: releaseTrust, rpcUrl: rpcProxy.url, policy: bindingPolicyBody,
+          root: sandbox, hostname: hostnameOrigin, trust: releaseTrust, rpcUrl: rpcProxy.url,
+          durableScope: originalPlan.durableScope, policy: verifyRecord(signedBindingPolicy, releaseTrust),
           addresses: { publisher: publisherAccount.address.toLowerCase(), operator: operatorAddress,
             "live-feed": privateKeyToAccount(liveFeedKey).address.toLowerCase() },
           about: { installationId, origin: bindingPolicyBody.origin, wizardPolicy: policyDocument(wizardPolicy),

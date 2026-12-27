@@ -32,11 +32,14 @@ import {
   type TelegramOutbox,
 } from "./telegram-outbox.ts";
 import { laterToken } from "./telegram-token-change.ts";
+import { claimTelegramControl, TelegramReceiptPending } from "./telegram-study.ts";
 import { telegramScanDue } from "./telegram-store.ts";
 
 export const MAX_UPDATE_TRIES = 5;
 export const UNSUPPORTED_REPLY_WINDOW_MS = 3_600_000;
 export const UNSUPPORTED_REPLY_LIMIT = 10;
+
+const CHECKING_ANSWER = "Checking your answer. Your progress is saved.";
 
 const UNUSABLE_SONG_STUDY_ERRORS = new Set([
   "insufficient_study_lines",
@@ -104,6 +107,7 @@ export interface UpdateReceipt {
   failure?: string | null;
   failureCause?: string | null;
   failedAt?: number | null;
+  returnedAttemptId?: string;
   preferenceApplied?: {
     key: "reminders" | "rewards" | "dance";
     value: boolean;
@@ -231,13 +235,11 @@ export class TelegramBot {
     } catch (error) {
       return Response.json(
         {
-          error:
-            error instanceof TelegramError
-              ? error.code
-              : "telegram_update_invalid",
+          // A failed journal write must be retried by either transport.
+          error: error instanceof TelegramError ? error.code : "telegram_unavailable",
         },
         {
-          status: error instanceof TelegramError ? error.status : 400,
+          status: error instanceof TelegramError ? error.status : 503,
           headers: privateHeaders(),
         },
       );
@@ -246,6 +248,7 @@ export class TelegramBot {
   private async commands(
     update: TelegramUpdate,
     receiptKey: string,
+    createdAt: number,
   ): Promise<TelegramNativeMessage[]> {
     const actor = update.actor,
       grants = this.views.linking.grants,
@@ -418,7 +421,7 @@ export class TelegramBot {
         ];
       }
       case "stop": {
-        const ended = study.stop(actor, update.id);
+        const ended = study.stop(actor, update.id, createdAt);
         grants.setPreferences(actor, {
           reminders: false,
           rewards: false,
@@ -488,19 +491,14 @@ export class TelegramBot {
         current.retryAt > grants.now()
       )
         return false;
-      if (control) {
-        const controlKey = `control:${actorKey(update.actor)}`,
-          last = grants.store.get<number>(controlKey) ?? -1;
-        if (last > update.id) {
-          grants.store.set(key, {
-            ...current,
-            state: "complete",
-            update: scrubTerminalUpdate(current.update),
-          });
-          grants.store.delete(`update-ready:${key}`);
-          return false;
-        }
-        grants.store.set(controlKey, update.id);
+      if (control && !claimTelegramControl(grants, update.actor, update.id, current.createdAt)) {
+        grants.store.set(key, {
+          ...current,
+          state: "complete",
+          update: scrubTerminalUpdate(current.update),
+        });
+        grants.store.delete(`update-ready:${key}`);
+        return false;
       }
       const nextTries = (current.tries ?? 0) + 1;
       if (nextTries > MAX_UPDATE_TRIES) {
@@ -526,7 +524,13 @@ export class TelegramBot {
     let terminalFailure: string | undefined;
     let terminalFailureCause: string | undefined;
     try {
-      messages = await this.commands(update, key);
+      // Continue only the saved attempt. A delayed song tap must never start
+      // a new lesson or repeat a different command.
+      messages = receipt.returnedAttemptId
+        ? await this.views.resumed(
+            await this.views.study.resume(update.actor, update.id, receipt.returnedAttemptId),
+          )
+        : await this.commands(update, key, receipt.createdAt);
     } catch (error) {
       const unusableSongCode =
         error instanceof StudyError && UNUSABLE_SONG_STUDY_ERRORS.has(error.code)
@@ -539,7 +543,7 @@ export class TelegramBot {
             ? "telegram_song_unusable"
             : "telegram_unavailable";
       if (code === "telegram_control_stale") messages = [];
-      else if (code === "telegram_unavailable") {
+      else if (error instanceof TelegramReceiptPending || code === "telegram_unavailable") {
         if (!(error instanceof TelegramError)) logUnnamedError("telegram update", error);
         const failure = updateFailureCode(error);
         grants.store.transaction(() => {
@@ -553,6 +557,14 @@ export class TelegramBot {
           const tries = current.tries ?? 1;
           if (tries >= MAX_UPDATE_TRIES) {
             this.failUpdate(key, current, update, control, failure);
+          } else if (error instanceof TelegramReceiptPending) {
+            if (!current.returnedAttemptId && grants.store.get(`control:${actorKey(update.actor)}`) === update.id)
+              this.outbox.enqueue(update.actor, `${key}:checking`, { kind: "text", text: CHECKING_ANSWER });
+            grants.store.set(key, {
+              ...current,
+              returnedAttemptId: error.attemptId,
+              retryAt: error.retryAt,
+            });
           } else {
             grants.store.set(key, {
               ...current,
@@ -560,6 +572,7 @@ export class TelegramBot {
             });
           }
         });
+        if (error instanceof TelegramReceiptPending) return;
         throw error;
       } else if (code === "telegram_start_required")
         messages = [{ kind: "start-required" }];
@@ -588,7 +601,7 @@ export class TelegramBot {
                             code === "telegram_button_stale"
                         ? "Use /songs to continue."
                         : code === "telegram_answer_pending"
-                          ? "Checking your answer. Your progress is saved."
+                          ? CHECKING_ANSWER
                           : code === "telegram_start_required"
                             ? "Send /start to reconnect this chat."
                             : "Learning is unavailable right now. Your progress is saved.",

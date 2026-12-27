@@ -1,7 +1,25 @@
 """The part of an upgrade with downtime."""
-from base import Stop, require, say
+from base import Stop, require, same, say
 
 PRIOR = ("priorActive", "priorAgentActive", "priorEnabled", "priorContainerRunning", "priorDown")
+
+
+def check_primary(h, forward):
+    """Reopen the installed pair on either side of the switch. A completed
+    generation number alone cannot identify the site that will start."""
+    saved = h.facts or {}
+    if "hostnameMode" not in saved:
+        return
+    current = h.helper("facts", current=saved["service"])
+    generation = saved["nextGeneration" if forward else "generation"]
+    root = h.done["place"]["root"] if forward else saved["priorRoot"]
+    expected = {key: saved[key] for key in ("installationId", "communityId", "origin", "hostnameMode", "serverIpv4", "primaryPlacement")}
+    names = dict(saved["names"])
+    if forward and (h.done["candidate"].get("names") or {}).get("ens"):
+        names["ens"] = True
+    expected.update(generation=generation, priorRoot=root, names=names)
+    require(isinstance(current, dict) and all(same(current.get(key), value) for key, value in expected.items()),
+            "installed_site_changed", 5)
 
 
 class Switch:
@@ -87,6 +105,7 @@ class Switch:
                         and state.get("activeGeneration") in (None, prior)
                         and self.h.completed_generation(self.h.facts.get("bindingDirectory")) == (prior if prior > 1 else None),
                         "old_state_not_restored", 5, next="The return to the earlier version did not finish. Repeat the command.")
+            check_primary(self.h, side == "new")
             self.settle(side, allow_down=prior_unit_down)
             if side == "old" and not prior_down:
                 require(self.h.site_answers(), "old_site_does_not_answer", 5,
@@ -194,6 +213,7 @@ class Switch:
         """The old site again. Nothing of it has changed."""
         self.down = True
         self.prior = self.expected_units()
+        check_primary(self.h, False)
         enabled = [unit for unit, (want_enabled, _) in self.prior.items() if want_enabled]
         for unit in enabled:
             self.h.systemctl("enable", unit)

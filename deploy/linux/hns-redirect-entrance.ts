@@ -160,11 +160,19 @@ export type HnsRedirectTls = Pick<HnsRedirectEntrance,
 >;
 
 export function hnsRedirectTlsFrom(value: unknown, canonicalOrigin: string): HnsRedirectTls {
+  return parseEntranceTls(value, { canonicalOrigin });
+}
+
+export function hnsEntranceTlsFrom(value: unknown): HnsRedirectTls {
+  return parseEntranceTls(value);
+}
+
+function parseEntranceTls(value: unknown, redirect?: { canonicalOrigin: string }): HnsRedirectTls {
   const row = object(value);
   exact(row, ["hnsHostname", "tlsCertFile", "tlsKeyFile", "tlsCertSha256", "allowedSpkiSha256"]);
   const hnsHostname = validateHnsHostname(row.hnsHostname);
-  assert(
-    hnsHostname !== new URL(canonicalOrigin).hostname.toLowerCase(),
+  if (redirect) assert(
+    hnsHostname !== new URL(redirect.canonicalOrigin).hostname.toLowerCase(),
     "hns_redirect_loop_refused",
   );
   assert(
@@ -173,7 +181,7 @@ export function hnsRedirectTlsFrom(value: unknown, canonicalOrigin: string): Hns
       row.allowedSpkiSha256.length <= 2,
     "hns_allowed_spki_pins_required",
   );
-  const allowedSpkiSha256 = row.allowedSpkiSha256.map(sha256Pin);
+  const allowedSpkiSha256 = Array.from(row.allowedSpkiSha256, sha256Pin);
   assert(
     new Set(allowedSpkiSha256).size === allowedSpkiSha256.length,
     "duplicate_hns_spki_pin",
@@ -782,6 +790,12 @@ export async function verifyHnsRedirectDestination(
     options,
     options.timeoutMs ?? 5000,
   );
+  return requireDestinationIdentity(clientConfig, p.communityId, p.canonicalOrigin);
+}
+
+export function requireDestinationIdentity(
+  clientConfig: Record<string, unknown>, communityId: string, origin: string,
+): HnsRedirectEntranceVerification["destination"] {
   assert(
     clientConfig.fixture !== true &&
       clientConfig.schema === "pirate.community-client-config/1",
@@ -789,19 +803,19 @@ export async function verifyHnsRedirectDestination(
   );
   assert(
     typeof clientConfig.communityId === "string" &&
-      clientConfig.communityId.toLowerCase() === p.communityId.toLowerCase(),
+      clientConfig.communityId.toLowerCase() === communityId.toLowerCase(),
     "hns_destination_community_mismatch",
   );
   assert.equal(
     clientConfig.canonicalOrigin,
-    p.canonicalOrigin,
+    origin,
     "hns_destination_origin_mismatch",
   );
 
   return {
     schema: "pirate.community-client-config/1",
     communityId: bytes32(clientConfig.communityId.toLowerCase()),
-    canonicalOrigin: p.canonicalOrigin,
+    canonicalOrigin: origin,
   };
 }
 

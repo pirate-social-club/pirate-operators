@@ -14,6 +14,8 @@
 //  8. A public page is hidden from a signed-out visitor.
 //  9. Home waits forever for headers or a body, repeats a preload, blocks
 //     retry on the session, or replaces fresh data with a late answer.
+// 10. A direct post or notifications link waits forever after the session
+//     answers, or asks for sign-in before the community has been validated.
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 vi.setConfig({ testTimeout: 180_000, hookTimeout: 180_000 });
@@ -254,14 +256,21 @@ test.each(["/#/account", "/#/settings"])("a member can still sign out from %s wh
 });
 
 const COMMUNITY = "/api/public/community", FEED = "/api/feed";
-test.each([
+const pages = [
+  { route: "/", prompt: null },
+  { route: "/#/publish", prompt: "Sign in to post" },
+  { route: "/#/notifications", prompt: "Sign in to see notifications" },
+];
+const stalledReads = [
   { path: CONFIG, body: false, early: false },
   { path: CONFIG, body: true, early: true },
   { path: COMMUNITY, body: false, early: false },
   { path: COMMUNITY, body: true, early: true },
   { path: FEED, body: false, early: false },
   { path: FEED, body: true, early: false },
-])("Home retries a silent $path (body $body, preload $early) while the session waits", async ({ path, body, early }) => {
+];
+const cases = pages.flatMap((page) => stalledReads.map((read) => ({ ...page, ...read })));
+test.each(cases)("$route retries a silent $path (body $body, preload $early)", async ({ route, prompt, path, body, early }) => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "performance"] });
   const asked: string[] = [];
   const count = (url: string) => asked.filter((read) => read === url).length;
@@ -294,15 +303,18 @@ test.each([
     return [CONFIG, COMMUNITY, FEED].includes(url) ? read(url) : answer(input);
   });
   try {
-    await open("/", { session: "pending" });
+    await open(route, { session: route === "/" ? "pending" : "out" });
     await turn();
-    expect(server.release).toBeDefined();
+    expect(server.reads).toContain("/api/session");
+    if (route === "/") expect(server.release).toBeDefined();
     expect([count(CONFIG), count(COMMUNITY), count(FEED)]).toEqual([1, 1, path === FEED ? 1 : 0]);
     await vi.advanceTimersByTimeAsync(24_999);
+    expect(text()).not.toContain("Sign in to");
     expect(buttons("Try again")).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(1);
     await turn();
     expect(text()).toContain("Can’t connect");
+    expect(text()).not.toContain("Sign in to");
     const [retry] = buttons("Try again");
     expect(retry).toBeInstanceOf(HTMLButtonElement);
     expect(retry.hasAttribute("disabled")).toBe(false);
@@ -313,9 +325,11 @@ test.each([
     await turn();
     expect([count(CONFIG), count(COMMUNITY), count(FEED)]).toEqual([2, 2, path === FEED ? 2 : 0]);
     expect(document.title).toBe("New harbor");
+    if (prompt) expect(text()).toContain(prompt);
     release();
     await turn();
     expect(document.title).toBe("New harbor");
+    if (prompt) expect(text()).toContain(prompt);
     expect(buttons("Try again")).toHaveLength(0);
   } finally {
     release();
@@ -588,4 +602,67 @@ test("a link to a listed song waits the same way, then shows the song", async ()
   expect(waiting()).toBeNull();
   expect(host.querySelector("[data-live-watch]")).toBeNull();
   expect(wrong()).toEqual([]);
+});
+
+// The opening answer can show Home. It cannot let a member post. A transport
+// may ignore abort and deliver old permission after the member has tried again.
+test.each(["headers", "body", "superseded"])("New post bounds the full permissions read (%s)", async (phase) => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "performance"] });
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let first: AbortSignal | null | undefined, count = 0;
+  const permission = { schema: "pirate.community-capabilities/1", upload: true, publication: true };
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(input instanceof Request ? input.url : String(input), location.href).pathname;
+    if (path === "/api/capabilities/opening") return Response.json(permission);
+    if (path === "/api/media/feed") return Response.json({ version: "pirate.community-media/1", items: [], cursor: null });
+    if (path !== "/api/capabilities") return answer(input);
+    if (++count > 1) return Response.json({ ...permission, upload: false, publication: false, waiting: true });
+    first = init?.signal;
+    if (phase === "body") return new Response(new ReadableStream({
+      async start(stream) {
+        await held;
+        stream.enqueue(new TextEncoder().encode(JSON.stringify(permission)));
+        stream.close();
+      },
+    }));
+    await held;
+    return Response.json(permission);
+  });
+  try {
+    const superseded = phase === "superseded";
+    await open(superseded ? "/#/publish" : "/", {
+      session: "in", publisher: true, community: superseded ? "broken" : "open",
+    });
+    await turn(200);
+    if (!superseded) {
+      expect(document.title).toBe("Harbor Collective");
+      history.pushState(null, "", "/#/publish");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+      await turn(200);
+      await vi.advanceTimersByTimeAsync(24_999);
+      expect(text()).toContain("Loading composer");
+      expect(buttons("Try again")).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(1);
+      await turn();
+      expect(text()).not.toContain("Loading composer");
+      expect(first?.aborted).toBe(true);
+    }
+    expect(count).toBe(1);
+    expect(host.querySelectorAll("input, textarea")).toHaveLength(0);
+    expect(buttons("Try again")).toHaveLength(1);
+    server.community = "open";
+    buttons("Try again")[0].click();
+    await turn(200);
+    expect(count).toBe(2);
+    expect(first?.aborted).toBe(true);
+    expect(text()).toContain("Posting comes back by itself.");
+    release();
+    await turn();
+    expect(text()).toContain("Posting comes back by itself.");
+    expect(host.querySelectorAll("input, textarea")).toHaveLength(0);
+  } finally {
+    release();
+    vi.unstubAllGlobals();
+  }
 });

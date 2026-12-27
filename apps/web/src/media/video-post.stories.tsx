@@ -657,6 +657,7 @@ export const LastVideoUnreadable: Story = {
           ...ports(),
           storage: {
             exclusive: (work) => work(),
+            revision: () => gone ? 2 : 1,
             load: async () => (gone ? null : { ...(await savedTake()), intentDigest: "of other bytes" }),
             save: async () => {},
             remove: async () => {

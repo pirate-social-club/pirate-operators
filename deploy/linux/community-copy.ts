@@ -10,17 +10,24 @@ import { setTimeout as pause } from "node:timers/promises";
 import { createHash, createPrivateKey, createPublicKey, type Hash, type KeyObject } from "node:crypto";
 import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
-import { AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
-import { damagedTogether, ENS_ADMISSION, READ_ALONE, reads, TOGETHER, type CopiedSite } from "./community-copy-checks.ts";
+import type { D1Database } from "@cloudflare/workers-types";
+import { primaryFolder, type policyFiles, AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
+import { BACKEND, damagedTogether, ENS_ADMISSION, IDENTITIES, installationProblems, ISSUER_PUBLIC, READ_ALONE, reads, TOGETHER, type CopiedInstallation, type CopiedSite } from "./community-copy-checks.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { recordCompleteCopy } from "./community-copy-status.ts";
+import { sqliteD1 } from "./d1-sqlite.ts";
+import { madeByRelease, readReturnedPlan, type ReturnMigrationPlan } from "./community-return-plan.ts";
 import { returnedJournal } from "./community-return-files.ts";
-import { privateDirectory } from "./backend-state.ts";
+import { hash, privateDirectory } from "./backend-state.ts";
+import { web2HostIssuerPublic } from "./web2-host-issuer.ts";
+import { verifiedPrimaryIdentity } from "./shared-ingress.ts";
 import { accountAddress, certificateFits, type HostIdentities } from "./web2-host-keys.ts";
 import { nativeCanonical, nativeDigest } from "../../packages/community/native-business-binding.ts";
 import { web2NativeOriginal, web2NativeUpgrade } from "../../packages/community/web2-native-business-binding.ts";
 import { copyNeeds } from "../../packages/community-media/room.ts";
-import { PUBLIC_RETENTION_MS } from "../../packages/community-media/validation.ts";
+import type { MediaRecord } from "../../packages/community-media/contracts.ts";
+import { mayRetry, PUBLIC_RETENTION_MS } from "../../packages/community-media/validation.ts";
+import { liveSetupKey, setupForOrder, type PaidSetupScope, type StoredLiveSetup } from "../../services/community-live-setup.ts";
 import { readFilesystemSpace, type ReadFilesystemSpace } from "./web2-upgrade-space.ts";
 
 const WORK = /^copy-work-(\d+)$/;
@@ -125,7 +132,7 @@ function finishSnapshot(name: string, target: string) {
  * unfinished uploads, old videos and old recordings, and keeps the rows of some of
  * them. It marks an old video once the owner's storage has confirmed that it has it. It removes the original of a video while it posts it, before the row says so. */
 const STORED: [tables: string[], query: string][] = [
-  [["media_submissions"], "SELECT object_key AS key, object_key AS object FROM media_submissions WHERE upload_state='sealed'"],
+  [["media_submissions"], "SELECT object_key AS key, object_key AS object, audio_bytes, object_etag FROM media_submissions WHERE upload_state IN ('uploaded','sealed')"],
   [["media_stems"], "SELECT object_key AS key, object_key AS object FROM media_stems WHERE state='sealed'"],
   [["publication_jobs", "media_submissions"], `SELECT key, key AS object FROM (
     SELECT 'song-artwork/'||json_extract(j.authority_json,'$.communityId')||'/'||s.post_id||'/'||json_extract(j.authority_json,'$.artwork.version') AS key
@@ -148,14 +155,8 @@ const STORED: [tables: string[], query: string][] = [
     FROM live_swarm_publication_events JOIN live_broadcasts USING(community_id,broadcast_id)
     WHERE admission_state IN ('live','ended') AND json_extract(broadcast_json,'$.replayUntilMs')>:now AND
       json_extract(broadcast_json,'$.replayLostAtMs') IS NULL)`],
-  // What was paid for a Live that has not begun. Without its setup the Live cannot start.
-  [["live_paid_orders", "live_broadcasts"], `SELECT key, key AS object FROM (
-    SELECT 'live/'||community_id||'/setup/'||setup_id||'.json' AS key FROM live_paid_orders o
-    WHERE tx IS NOT NULL AND NOT EXISTS(SELECT 1 FROM live_broadcasts b WHERE b.community_id=o.community_id AND
-      b.setup_id=o.setup_id AND b.admission_state<>'unpublished'))`],
 ];
 
-const IDENTITIES = "setup/public/identities.json";
 type Account = keyof HostIdentities["addresses"];
 /** Setup makes these keys once and checks them so again when a copy comes back: the
  * length, and that an account's key gives the address that the identities name. */
@@ -179,62 +180,108 @@ async function hostIdentities(setup: string) {
     return identities;
   } catch { throw new CopyRefused("copy_record_damaged", { path: IDENTITIES }); }
 }
-const ISSUER_KEY = "keys/issuer/issuer-ed25519.pkcs8.der", ISSUER_PUBLIC = "keys/issuer/issuer-public.json";
+const ISSUER_KEY = "keys/issuer/issuer-ed25519.pkcs8.der";
 /** A return stops when the issuer's key does not give the public key in its record. */
 function checkIssuer(key: Buffer | undefined, record: Buffer | undefined) {
-  let spki: unknown, derived: string | undefined;
-  try { spki = JSON.parse(record!.toString("utf8")).trust.spki; } catch { /* Refused below. */ }
+  let raw: { trust?: { spki?: unknown } } | undefined, derived: string | undefined;
+  try { raw = JSON.parse(record!.toString("utf8")); } catch { /* Refused below. */ }
+  const spki = raw?.trust?.spki;
   if (typeof spki !== "string") throw new CopyRefused("copy_record_damaged", { path: ISSUER_PUBLIC });
   try {
     derived = createPublicKey(createPrivateKey({ key: key!, format: "der", type: "pkcs8" })).export({ format: "der", type: "spki" }).toString("base64");
   } catch { /* Refused below. */ }
   if (derived !== spki) throw new CopyRefused("copy_key_damaged", { path: ISSUER_KEY });
+  // A readable pair with a damaged public record still goes into the recovery copy.
+  try { if (record && record.length <= 65536) return web2HostIssuerPublic(raw); } catch { /* Reported below. */ }
 }
 const REGISTRATION = "state/wizard/web2-wizard-original.json";
 /** By the reading of the return itself. */
 const registrationReads = (record: Buffer | undefined) => reads(() => returnedJournal(record!.toString("utf8")));
-/** The objects that the community's database names and the store's index does not. */
-function notIndexed(application: string, index: Set<string>, now: number) {
+/** Missing objects and the paid orders that still need their captured setup. */
+function requiredMedia(application: string, index: Set<string>, now: number) {
   const db = new DatabaseSync(application, { readOnly: true }), gone = new Set<string>();
+  const masters = new Map<string, { size: number; etag: string }>();
+  const orders = new Map<string, PaidSetupScope>();
   try {
+    const has = (table: string) => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) !== undefined;
     for (const [tables, query] of STORED) {
-      if (!tables.every(table => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) !== undefined)) continue;
+      if (!tables.every(has)) continue;
       const values: Record<string, number> = query.includes(":now") ? { now } : {};
-      for (const row of db.prepare(query).iterate(values))
+      for (const row of db.prepare(query).iterate(values)) {
         if (!index.has(String(row.key))) gone.add(String(row.object));
+        else if ("audio_bytes" in row)
+          masters.set(String(row.key), { size: Number(row.audio_bytes), etag: String(row.object_etag) });
+      }
+    }
+    if (has("live_paid_orders") && has("live_broadcasts")) {
+      const paid = db.prepare(`SELECT community_id AS communityId, setup_id AS setupId, account_id AS accountId, owner
+        FROM live_paid_orders o WHERE tx IS NOT NULL AND NOT EXISTS(SELECT 1 FROM live_broadcasts b
+          WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id AND b.admission_state<>'unpublished')`);
+      for (const row of paid.iterate()) {
+        const order = row as PaidSetupScope;
+        const key = liveSetupKey(order.communityId, order.setupId);
+        if (index.has(key)) orders.set(key, order);
+        else gone.add(key);
+      }
+    }
+    // Retry reads the original even when the store has lost all reference to it.
+    if (has("community_media")) {
+      for (const row of db.prepare("SELECT body FROM community_media WHERE state='failed' AND expires_at>? AND json_valid(body)").iterate(now)) {
+        const record = JSON.parse(String(row.body)) as MediaRecord;
+        if (record?.sourceKey && mayRetry(record) && !index.has(record.sourceKey)) gone.add(record.sourceKey);
+      }
     }
   } finally { db.close(); }
-  return [...gone];
+  return { unnamed: [...gone], masters, orders };
 }
 
-/** What a return reads from the community's database: the signed installation record,
- * the active upgrade record when present, the schema ledgers and both immutability triggers. */
-async function installationRecordWhole(application: string) {
+type InstalledPlan = () => Promise<ReturnMigrationPlan>;
+
+/** Check the snapshot before counting a complete copy: the signed installation record,
+ * the community identity, any active upgrade, the release, schema, bindings, triggers and foreign keys. */
+async function installationRecord(application: string, copy: CopiedInstallation, migrationPlan?: InstalledPlan) {
+  const damaged = "the record of the installation is missing or damaged, and a return stops without it";
   const db = new DatabaseSync(application, { readOnly: true });
   try {
     const has = (type: string, name: string) =>
       db.prepare("SELECT 1 FROM sqlite_schema WHERE type=? AND name=?").get(type, name) !== undefined;
-    const original = db.prepare("SELECT original_digest,original_json FROM native_application_original WHERE singleton=1")
-      .get() as { original_digest?: unknown; original_json?: unknown } | undefined;
-    if (typeof original?.original_digest !== "string" || typeof original.original_json !== "string") return false;
-    const parsed = await web2NativeOriginal(original.original_json);
-    if (original.original_digest !== nativeDigest(parsed) || original.original_json !== nativeCanonical(parsed)) return false;
+    const d1 = sqliteD1(db) as unknown as D1Database;
+    const { original, digest, upgrade } = await readReturnedPlan(d1);
+    if (typeof digest !== "string" || typeof original !== "string") return damaged;
+    const parsed = await web2NativeOriginal(original);
+    if (digest !== nativeDigest(parsed) || original !== nativeCanonical(parsed)) return damaged;
+    // Read the snapshot without initializing a missing row or changing the recovery copy.
+    const { draft } = parsed.record.body;
+    const unavailable = "the community identity is missing or unreadable";
+    try {
+      const identity = db.prepare("SELECT community_id,community_origin FROM application_identity WHERE id=1").get();
+      if (typeof identity?.community_id !== "string" || typeof identity.community_origin !== "string") return unavailable;
+      if (identity.community_id !== draft.enrollment.communityId) return "the community ID differs from the signed installation";
+      if (identity.community_origin !== draft.origin) return "the community origin differs from the signed installation";
+    } catch { return unavailable; }
     if (has("table", "_pirate_web2_active_release")) {
-      const active = db.prepare("SELECT original_digest,generation,upgrade_digest,release_sha256,upgrade_json FROM _pirate_web2_active_release WHERE singleton=1")
-        .get() as { original_digest?: unknown; generation?: unknown; upgrade_digest?: unknown; release_sha256?: unknown; upgrade_json?: unknown } | undefined;
-      if (active?.original_digest !== original.original_digest || typeof active.upgrade_json !== "string") return false;
-      const upgraded = await web2NativeUpgrade(active.upgrade_json, original.original_json);
+      const active = db.prepare("SELECT original_digest,generation,upgrade_digest,release_sha256 FROM _pirate_web2_active_release WHERE singleton=1")
+        .get() as { original_digest?: unknown; generation?: unknown; upgrade_digest?: unknown; release_sha256?: unknown } | undefined;
+      if (active?.original_digest !== digest || typeof upgrade !== "string") return damaged;
+      const upgraded = await web2NativeUpgrade(upgrade, original);
       if (active.generation !== upgraded.upgrade.record.body.generation ||
         active.upgrade_digest !== upgraded.upgradeDigest ||
         active.release_sha256 !== upgraded.upgrade.releaseSha256 ||
-        active.upgrade_json !== nativeCanonical(upgraded.upgrade)) return false;
+        upgrade !== nativeCanonical(upgraded.upgrade)) return damaged;
     }
-    if (!has("table", "_pirate_linux_migrations") || !has("table", "_pirate_web2_schema")) return false;
-    const migrations = db.prepare("SELECT count(*) AS count FROM _pirate_linux_migrations").get() as { count?: number } | undefined;
-    const schema = db.prepare("SELECT manifest_sha256 FROM _pirate_web2_schema WHERE singleton=1").get() as { manifest_sha256?: unknown } | undefined;
-    if (!migrations?.count || typeof schema?.manifest_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(schema.manifest_sha256)) return false;
-    return ["native_original_no_update", "native_business_no_update"].every(name => has("trigger", name));
-  } catch { return false; } finally { db.close(); }
+    if (!has("table", "_pirate_linux_migrations") || !has("table", "_pirate_web2_schema")) return damaged;
+    // Check the snapshot a return would receive. An unreadable release still leaves a recovery copy.
+    const plan = await migrationPlan?.();
+    if (!plan?.migrations.length || !await madeByRelease(d1, plan)) return damaged;
+    if (!["native_original_no_update", "native_business_no_update"].every(name => has("trigger", name))) return damaged;
+    // Compare every object. Unlike the return transaction, this read has no temporary guard to exclude.
+    const whole = db.prepare(`SELECT 1 FROM _pirate_web2_schema WHERE singleton=1 AND schema_json=(
+      SELECT json_group_array(json_array(type,name,tbl_name,sql))
+      FROM (SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name,tbl_name))`).get() !== undefined &&
+      db.prepare("SELECT 1 FROM native_business_bindings WHERE original_digest IS NOT ?").get(digest) === undefined &&
+      db.prepare("PRAGMA foreign_key_check").get() === undefined;
+    return whole ? installationProblems(db, parsed, copy) : damaged;
+  } catch { return damaged; } finally { db.close(); }
 }
 
 /** An upgrade or a restore that is not finished. The database and the records can
@@ -269,12 +316,18 @@ async function reading<T>(file: FileHandle, use: (size: number, content: AsyncGe
 /** The files whose bytes the object store's index names, each with its object's
  * name, its length and the MD5 that the store made when it wrote the file. Also
  * those of unfinished uploads. */
-function blobs(db: DatabaseSync) {
+function blobs(db: DatabaseSync, setupKeys: Map<string, string>) {
   const has = (table: string) => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) !== undefined;
+  const whole = has("_mf_objects") ? db.prepare("SELECT blob_id AS id, key, size, etag AS md5 FROM _mf_objects WHERE blob_id IS NOT NULL").all() : [];
   const rows = [
-    ...has("_mf_objects") ? db.prepare("SELECT blob_id AS id, key, size, etag AS md5 FROM _mf_objects WHERE blob_id IS NOT NULL").all() : [],
+    ...whole,
     ...has("_mf_multipart_parts") ? db.prepare("SELECT blob_id AS id, coalesce(key, upload_id) AS key, size, checksum_md5 AS md5 FROM _mf_multipart_parts LEFT JOIN _mf_multipart_uploads USING(upload_id)").all() : [],
-  ].map(row => [String(row.id), { object: String(row.key), size: Number(row.size), md5: String(row.md5) }] as const);
+  ].map((row, i) => {
+    const id = String(row.id), object = String(row.key);
+    // Setups are single writes. A part of an unfinished upload cannot replace one.
+    if (i < whole.length && /^live\/[^/]+\/setup\//.test(object)) setupKeys.set(id, object);
+    return [id, { object, size: Number(row.size), md5: String(row.md5), whole: i < whole.length }] as const;
+  });
   assert(rows.every(([id]) => /^[0-9a-f]{1,128}$/.test(id)), "copy_object_index_invalid");
   return rows;
 }
@@ -290,9 +343,11 @@ export async function writeCommunityCopy(input: {
   /** The installation's folders. community-copy-files.ts names what is taken. */
   state: string; keys: string; setup: string;
   /** Files at paths that only the signed policy names, and the wallet of the drawing key. */
-  policy: { keys: string[]; tokens: string[]; drawing?: { key: string; wallet: string }; handshake?: { name: string; key: string; certificate: string } };
+  policy: ReturnType<typeof policyFiles>;
   /** Without it the files that must fit the site's configuration are only read by themselves. */
   about?: CopiedSite;
+  /** Without the installed release's plan a copy can only be incomplete. */
+  migrationPlan?: InstalledPlan;
   /** The setup record that only root can read. */
   steps: Buffer;
   readSpace?: ReadFilesystemSpace;
@@ -300,6 +355,14 @@ export async function writeCommunityCopy(input: {
   const { state, keys, setup } = input, work = join(state, copyWork());
   await privateDirectory(state);
   await privateDirectory(keys);
+  const { primary, handshake, drawing } = input.policy;
+  let primaryHost: HostIdentities | undefined;
+  if (primary) {
+    primaryHost = await hostIdentities(setup);
+    primaryFolder(primary, keys);
+    await verifiedPrimaryIdentity(primary);
+    assert(primaryHost.hostname === primary.hnsHostname, "hns_primary_selection_invalid");
+  }
   await clearCopyWork(state);
   await refuseUnfinished(state);
   const tokens = new Set(input.policy.tokens), removed: { path: string; reason: string }[] = [];
@@ -345,25 +408,34 @@ export async function writeCommunityCopy(input: {
   }
   await scan();
   await room();
-  const identities = await hostIdentities(setup), { addresses } = identities;
+  const identities = primaryHost ?? await hostIdentities(setup), { addresses } = identities;
 
   const writer = copyWriter(input.out, input.site, input.publicKey);
   let count = 0;
-  const { handshake, drawing } = input.policy;
   /** Names and paths of keys that are compared with another file, and their bytes as they went into the copy. */
-  const compared = new Set([...TOGETHER, ISSUER_KEY, ISSUER_PUBLIC, REGISTRATION, handshake?.key, handshake?.certificate]), bytes = new Map<string | undefined, Buffer>();
+  const compared = new Set([...TOGETHER, ISSUER_KEY, ISSUER_PUBLIC, BACKEND, REGISTRATION, handshake?.key, handshake?.certificate,
+    primary?.tlsKeyFile, primary?.tlsCertFile]), bytes = new Map<string | undefined, Buffer>();
   let attended = false;
   const unread = new Set<string>();
-  const add = (name: string, file: FileHandle, hash?: Hash) => reading(file, async (length, content) => {
+  const add = (name: string, file: FileHandle, hash?: Hash, parts?: Buffer[]) => reading(file, async (length, content) => {
     await writer.file(name, length, hash ? (async function* () {
-      for await (const part of content) { hash.update(part); yield part; }
+      for await (const part of content) { hash.update(part); parts?.push(part); yield part; }
     })() : content);
     count++;
   });
   const digests = new Map<string, string>();
+  // Remember the bytes sent, by immutable blob ID. A later round can replace the
+  // setup at the same key. A setup has a short title and a few identifiers.
+  const setups = new Map<string, StoredLiveSetup>();
+  const setupKeys = new Map<string, string>();
   async function addBlob(id: string, { name, file }: { name: string; file: FileHandle }) {
     const hash = createHash("md5");
-    await add(name, file, hash);
+    const parts: Buffer[] | undefined = setupKeys.has(id) && lengths.get(id)! <= 64 * 1024 ? [] : undefined;
+    await add(name, file, hash, parts);
+    if (parts) {
+      try { setups.set(id, JSON.parse(Buffer.concat(parts).toString("utf8"))); }
+      catch { /* Keep the archive. Report it below only if an order still needs this setup. */ }
+    }
     digests.set(id, hash.digest("hex"));
     copied.add(id);
   }
@@ -426,9 +498,10 @@ export async function writeCommunityCopy(input: {
       const { databases, files, blobFolders, leftOut } = await scan();
       if (round > 1) await room();
       const { held, release } = holdMoment(databases);
-      let named: Map<string, { object: string; size: number; md5: string }>, stored: Set<string>;
+      let named: Map<string, { object: string; size: number; md5: string; whole: boolean }>, stored: Set<string>;
       try {
-        named = new Map(held.filter(row => row.name.startsWith(`state/${OBJECTS}/`)).flatMap(row => blobs(row.db)));
+        setupKeys.clear();
+        named = new Map(held.filter(row => row.name.startsWith(`state/${OBJECTS}/`)).flatMap(row => blobs(row.db, setupKeys)));
         const wanted = [...named.keys()].filter(id => !copied.has(id) && !lost(id));
         if (round === 1 || wanted.length > FEW) {
           release();
@@ -454,13 +527,21 @@ export async function writeCommunityCopy(input: {
       const appCopy = join(work, String(application[0]![0]));
       // Without the disk of the media the store makes a new index at the first request, and
       // the site soon fills it again. Only the community's own rows say what was in the old one.
-      const unnamed = notIndexed(appCopy, stored, Date.now());
-      const recordWhole = await installationRecordWhole(appCopy);
+      const { unnamed, masters, orders } = requiredMedia(appCopy, stored, Date.now());
       const indexGone = !databases.some(row => row.name.startsWith(`state/${OBJECTS}/`)) && (blobFolders.length > 0 || unnamed.length > 0);
 
       await writer.file(STEPS, input.steps.length, [input.steps]); count++;
       for (const row of files) await addFile(row.name, row.path);
-      checkIssuer(bytes.get(ISSUER_KEY), bytes.get(ISSUER_PUBLIC));
+      const issuer = checkIssuer(bytes.get(ISSUER_KEY), bytes.get(ISSUER_PUBLIC));
+      if (!issuer) unread.add(ISSUER_PUBLIC);
+      const installation = await installationRecord(appCopy, { database: application[0]![1].name, files: bytes,
+        issuer, currentDigest: input.about?.runtimePolicyDigest }, input.migrationPlan);
+      if (primary) {
+        // These bytes can change after the first check. Never finish a copy with a different pair.
+        const pem = bytes.get(primary.tlsCertFile);
+        assert(pem && hash(pem) === primary.tlsCertSha256 && certificateFits(bytes.get(primary.tlsKeyFile), pem),
+          "hns_primary_identity_unavailable");
+      }
       for (const [number, row] of databases.entries()) {
         const copy = join(work, String(number));
         await add(row.name, await openSource(copy));
@@ -469,13 +550,28 @@ export async function writeCommunityCopy(input: {
       for (let blob; (blob = late.shift());) await addBlob(blob.id, blob);
       await refuseUnfinished(state); // One can have begun without the lock of setup.
       // A damaged file is copied as it is, because it is all there is.
-      const notComplete = [...new Map([...named].flatMap(([id, { object, size: length, md5 }]): [string, string][] =>
-        lost(id) ? [[object, "its file is missing on the server"]]
-          : lengths.get(id) !== length ? [[object, "its file has another length than the index says"]]
-          : /^[0-9a-f]{32}$/.test(md5) && digests.get(id) !== md5 ? [[object, "its file has other content than the index says"]] : []))]
-        .map(([object, reason]) => ({ object, reason }));
+      const damagedMedia = new Map<string, string>();
+      for (const [id, { object, size, md5, whole }] of named) {
+        if (lost(id)) damagedMedia.set(object, "its file is missing on the server");
+        else if (lengths.get(id) !== size) damagedMedia.set(object, "its file has another length than the index says");
+        else if (/^[0-9a-f]{32}$/.test(md5) && digests.get(id) !== md5)
+          damagedMedia.set(object, "its file has other content than the index says");
+        // A master is one acknowledged PUT. A part or a replacement at its key cannot stand in for it.
+        const master = masters.get(object);
+        if (master && whole && size > 0 && size === master.size && md5 === master.etag && digests.get(id) === md5)
+          masters.delete(object);
+      }
+      for (const object of masters.keys()) if (!damagedMedia.has(object))
+        damagedMedia.set(object, "the indexed audio is missing or differs from the accepted recording");
+      const notComplete = [...damagedMedia].map(([object, reason]) => ({ object, reason }));
       if (indexGone) notComplete.push({ object: `state/${OBJECTS}`, reason: "the index of all media is missing on the server" });
       for (const object of unnamed) notComplete.push({ object, reason: "the site's index of media does not name it" });
+      for (const [id, object] of setupKeys) {
+        const order = orders.get(object);
+        if (order && setupForOrder(setups.get(id) ?? null, order)) orders.delete(object);
+      }
+      for (const object of orders.keys()) if (!notComplete.some(row => row.object === object))
+        notComplete.push({ object, reason: "the Live setup is unreadable or does not match its paid order" });
       const media = notComplete.length;
       const renewed = files.some(row => row.name.startsWith("state/") && RENEWED.test(row.name.slice("state/".length)));
       if (renewed)
@@ -484,12 +580,13 @@ export async function writeCommunityCopy(input: {
       // Only an approved site that setup made has the proof. A request alone still waits for the owner.
       if (attended && there(APPROVED_INPUTS) || there(NEEDED_TO_POST[2]!)) for (const object of [APPROVED_INPUTS, ...NEEDED_TO_POST]) if (!there(object))
         notComplete.push({ object, reason: "it is missing on the server, and nobody can post without it" });
-      if (!recordWhole)
-        notComplete.push({ object: application[0]![1].name, reason: "the record of the installation is missing or damaged, and a return stops without it" });
+      if (typeof installation === "string") notComplete.push({ object: application[0]![1].name, reason: installation });
+      else notComplete.push(...installation);
       if (!registrationReads(bytes.get(REGISTRATION)))
         notComplete.push({ object: REGISTRATION, reason: "it is damaged or names no finished registration, and a return stops without one" });
       for (const object of unread) notComplete.push({ object, reason: "it is damaged, and a return stops with it" });
-      const { damaged, unchecked, nameless } = await damagedTogether(bytes, work, identities, input.about, renewed);
+      const { damaged, unchecked, nameless } = await damagedTogether(bytes, work, identities, input.about, renewed,
+        primary && { hostnameMode: "hns-primary", hostname: primary.hnsHostname });
       for (const object of damaged)
         if (!notComplete.some(row => row.object === object))
           notComplete.push({ object, reason: "it is damaged, and a site that comes back would not start or could not post with it" });

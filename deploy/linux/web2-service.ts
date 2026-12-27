@@ -6,7 +6,7 @@ import { CommunityError, insist } from "../../packages/community/common.ts";
 import { clearCopyWork } from "./community-copy.ts";
 import { pathToFileURL } from "node:url";
 import { fstatSync, writeFileSync } from "node:fs";
-import { realpath } from "node:fs/promises";
+import { readdir, realpath } from "node:fs/promises";
 import { relative, isAbsolute, join, dirname } from "node:path";
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -25,11 +25,11 @@ import {
 import { parseInstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
 import { readConsumedWeb2Original, requiresWeb2RecoveryOriginal } from "./web2-recovery-journal.ts";
 import type { HostedOriginPorts } from "../../apps/community-wizard/server/web2-hosted-origin.ts";
-import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
+import { checkSavedWeb2Selection, type Journal, type PrimaryChoice } from "../../apps/community-wizard/server/web2-journal.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { acceptStartHandover, scopeAfterStart } from "./web2-start-handover.ts";
 import { readOwnerLinkRequest } from "./web2-owner-link.ts";
-import { assertSharedDirectories } from "./shared-ingress.ts";
+import { assertSharedDirectories, manualEntrance, policyPrimary } from "./shared-ingress.ts";
 import { requireBootParent } from "./local-installation.ts";
 import {
   startPairedOperator,
@@ -80,8 +80,6 @@ import {
 
 import { openInstalledCommunityStorage, type CommunityPackageStorage } from "./community-release-bootstrap.ts";
 import { repairWeb2ConfigurationPins } from "./web2-configuration-pin-repair.ts";
-import { listenCommunityGenius } from "./community-genius-socket.ts";
-import type { CommunityGenius } from "./community-genius.ts";
 import { openInstalledCommunitySpeech, type CommunityPackageSpeech } from "./community-speech-bootstrap.ts";
 import { fetchCommunitySpeechSocket } from "./community-speech-socket.ts";
 import { openInstalledCommunityTelegram, type CommunityPackageTelegram } from "./community-telegram-bootstrap.ts";
@@ -137,7 +135,6 @@ export interface Web2BootstrapInputs {
     dist: string;
     installation: LinuxWeb2Installation;
     mediaStorage?: CommunityMediaStorage;
-    genius?: CommunityGenius;
     speechCredential?: CommunitySpeechCredential;
     speechService?: (request: Request) => Promise<Response>;
     telegram?: Web2TelegramSetup;
@@ -265,6 +262,18 @@ export async function waitForFreshWeb2ServiceResume<T>(
       signal?.throwIfAborted();
     }
   }
+}
+
+/** Binding and preparation both precede approval. Only an absent intent
+ * allows setup to reopen without a verified start, even if a file parses as null. */
+export async function requirePrimaryResume(
+  planDirectory: string, startRequired: boolean, state: LinuxWeb2Observation["state"] | null,
+) {
+  if (state === "running") return;
+  assert(!startRequired && (state === null || state === "prepared"), "hns_primary_resume_refused");
+  const saved = await readdir(planDirectory);
+  assert(!saved.includes("web2-start-intent.json") &&
+    (state !== null || !saved.includes("web2-original.json")), "hns_primary_resume_refused");
 }
 
 /** The setup port is available before enrollment exists. Only its
@@ -517,7 +526,10 @@ export async function createWeb2BootstrapInstallation(
                   scope,
                 );
               }
-              await installation.resumeOriginal(scope);
+              const observed = await installation.resumeOriginal(scope);
+              if (host.ingress?.tls?.kind === "hns-primary")
+                await requirePrimaryResume(host.planDirectory, Boolean(fence || host.activeUpgrade),
+                  observed === null ? null : observed.state);
             }
           }),
         {
@@ -545,15 +557,20 @@ export class Web2ServiceStartupFailure extends AggregateError {
     this.shutdownService = shutdownService;
   }
 }
+interface ServiceGuard {
+  homeMatched: boolean;
+  policyDigest: string | null;
+  primaryChoice?: PrimaryChoice;
+}
+
 /** Acquire the verified foreground lease without starting any listeners or jobs.
- * A service start passes the digest of the signed policy its guard read, or null
- * if the guard found none. Offline tools run no guard and omit it. */
+ * Offline tools run no service guard and omit it. */
 export async function openWeb2ServiceInputs(
   config: Web2LocalInstallationConfiguration,
   configurationFile: string,
   selectHostedOrigin?: SelectWeb2HostedOrigin,
   verificationScope?: InstalledArtifactVerificationScope,
-  guardedPolicyDigest?: string | null,
+  guarded?: ServiceGuard,
 ) {
   assert(config.schema === "pirate.web2-local-installation/1");
   assert.deepEqual(Object.keys(config).sort(), [
@@ -611,6 +628,8 @@ export async function openWeb2ServiceInputs(
   for (const path of [runtime.wizardDirectory, runtime.pairingNonceDirectory])
     await privateDirectory(path);
   assert(isAbsolute(configurationFile), "installed_web2_service_configuration_required");
+  // The backend can write boot evidence as soon as it takes the lease.
+  if (guarded) await checkSavedWeb2Selection(runtime.wizardDirectory, guarded.primaryChoice);
   const backendFile = join(dirname(configurationFile), "service-secrets/backend.json");
   const loaded: {
     createWeb2BootstrapInputs(backendFile: string, start?: Web2BootstrapStart): Promise<Web2BootstrapInputs>;
@@ -621,7 +640,7 @@ export async function openWeb2ServiceInputs(
     "genuine_web2_installed_backend_required",
   );
   const start: Web2BootstrapStart = {
-    serviceStart: guardedPolicyDigest !== undefined,
+    serviceStart: guarded !== undefined,
     verificationScope: scope,
   };
   let inputs: Web2BootstrapInputs;
@@ -644,14 +663,15 @@ export async function openWeb2ServiceInputs(
     );
     // The backend read its policy again. Continue only with the exact signed
     // record the guard checked. A policy that appeared since was never checked.
-    if (guardedPolicyDigest !== undefined)
+    if (guarded !== undefined)
       assert(
-        canonicalDigest(inputs.binding.policy) === guardedPolicyDigest,
+        canonicalDigest(inputs.binding.policy) === guarded.policyDigest,
         "web2_service_policy_changed",
       );
-    const redirect = inputs.binding.policy?.body?.ingress?.hnsRedirect;
-    if (redirect) {
-      await assertSharedDirectories(redirect, [
+    const ingress = inputs.binding.policy?.body?.ingress;
+    const entrance = ingress && manualEntrance(ingress);
+    if (entrance) {
+      await assertSharedDirectories(entrance, [
         dirname(configurationFile), dirname(config.runtimeProfileFile),
         runtime.wizardDirectory, runtime.pairingNonceDirectory,
       ]);
@@ -719,7 +739,7 @@ const WEB2_SERVICE_HOME_MISMATCH_STATUS =
 async function assertServiceDockerAccess(
   config: Web2LocalInstallationConfiguration,
   configurationFile: string,
-): Promise<{ homeMatched: boolean; policyDigest: string | null }> {
+): Promise<ServiceGuard> {
   assert(isAbsolute(configurationFile), "installed_web2_service_configuration_required");
   let backend: { bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy> };
   try {
@@ -733,7 +753,8 @@ async function assertServiceDockerAccess(
       return { homeMatched: false, policyDigest: null };
     throw error;
   }
-  const { target, nativeRuntimeDirectory } = verifyRecord(backend.bindingPolicy, config.trust);
+  const policy = verifyRecord(backend.bindingPolicy, config.trust);
+  const { target, nativeRuntimeDirectory } = policy;
   // Every Docker command requires this same exact match (backend-command.ts).
   // Refuse here, before pairing, instead of at the first command after it. A
   // target without a HOME is not compared. The Docker controller refuses it.
@@ -750,7 +771,9 @@ async function assertServiceDockerAccess(
     }
   }
   await assertWeb2DockerSocketAccess(target?.socket);
+  const primary = policyPrimary(policy);
   return {
+    primaryChoice: primary && { hostnameMode: "hns-primary", hostname: primary.hnsHostname },
     homeMatched: Boolean(signedHome),
     policyDigest: canonicalDigest(backend.bindingPolicy),
   };
@@ -770,7 +793,7 @@ export async function launchWeb2LocalInstallation(
     configurationFile,
     selectHostedOrigin,
     startupScope,
-    guarded.policyDigest,
+    guarded,
   );
   // Readable databases of a copy that a power cut ended. The start never waits for
   // this, and no failure in it reaches the start.
@@ -810,7 +833,6 @@ export async function launchWeb2LocalInstallation(
     ),
     secret = randomBytes(32);
   let storage: Awaited<ReturnType<typeof openInstalledCommunityStorage>> | undefined;
-  let genius: Awaited<ReturnType<typeof listenCommunityGenius>> | undefined;
   let speech: Awaited<ReturnType<typeof openInstalledCommunitySpeech>> | undefined;
   let telegram: Awaited<ReturnType<typeof openInstalledCommunityTelegram>> | undefined;
   let ensMirror:
@@ -824,11 +846,6 @@ export async function launchWeb2LocalInstallation(
         inputs.binding,
         inputs.communitySpeech,
       );
-      const { keyRef, keyGeneration, channel } = inputs.communitySpeech;
-      genius = await listenCommunityGenius(inputs.binding.policy.body.graph.readbackKeyFile, {
-        root: runtime.wizardDirectory, lease: inputs.binding.lease, installationId: runtime.installationId,
-        keyRef, keyGeneration, channel,
-      });
     }
     if (inputs.communityTelegram) {
       telegram = await openInstalledCommunityTelegram(
@@ -893,8 +910,10 @@ export async function launchWeb2LocalInstallation(
       // The attended setup shows its code in a terminal or in its private file.
       siteRuns: !(process.stdin.isTTY === true && process.stdout.isTTY === true) && !isPrivateOutputFile(1),
       assertHeld: () => inputs.binding.lease.assertHeld(),
-      beforeListen: () =>
-        installation.resumeOriginal(hadRenewalCutover ? undefined : startupScope),
+      beforeListen: async () => {
+        await installation.resumeOriginal(hadRenewalCutover ? undefined : startupScope);
+        await telegram?.start();
+      },
       createRuntime: (authorization) =>
         inputs.createWizard({
           directory: runtime.wizardDirectory,
@@ -902,7 +921,6 @@ export async function launchWeb2LocalInstallation(
           dist: execution.wizardDist,
           installation: installation.port,
           authorization,
-          ...(genius ? {genius: genius.setup} : {}),
           ...(storage ? {mediaStorage:storage.vault} : {}),
           ...(speech
             ? {
@@ -947,6 +965,7 @@ export async function launchWeb2LocalInstallation(
             finally { steps[name] = Math.round(performance.now() - began); }
           };
           try {
+            await telegram?.stop();
             // Stop and drain unattended IPNS renewal before ingress/storage/lease disposal.
             await step("renewal", () => ensMirror?.close());
             // Stop explicit service ingress first; closing only setup never does so.
@@ -954,7 +973,6 @@ export async function launchWeb2LocalInstallation(
             await step("setup", closeSetup);
             await step("renderer", closeRenderer);
             await step("telegram", () => telegram?.close());
-            await step("genius", () => genius?.close());
             await step("speech", () => speech?.close());
             await step("storage", () => storage?.close());
             await step("control", () => inputs.closeControl());
@@ -969,12 +987,12 @@ export async function launchWeb2LocalInstallation(
   } catch (error) {
     secret.fill(0);
     const cleanup = async () => {
+      await telegram?.stop();
       await ensMirror?.close();
       await installation.shutdownService();
       if (error instanceof PairedOperatorStartupFailure) await error.close();
       await closeRenderer();
       await telegram?.close();
-      await genius?.close();
       await speech?.close();
       await storage?.close();
       await inputs.closeControl();

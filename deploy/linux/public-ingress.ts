@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
-import { constants, readFileSync } from "node:fs";
+import {
+  closeSync, constants, mkdtempSync, openSync, readFileSync, rmdirSync, unlinkSync,
+} from "node:fs";
 import { lstat, open, readFile, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, normalize, join } from "node:path";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { request } from "node:https";
+import type { TLSSocket } from "node:tls";
 import { setTimeout as delay } from "node:timers/promises";
 import { httpsOrigin } from "../../packages/community/manifest-core.ts";
-import { canonical, CommunityError, exact, hashJson, hashText, object } from "../../packages/community/common.ts";
+import { bytes32, canonical, CommunityError, exact, hashJson, hashText, object } from "../../packages/community/common.ts";
 import { recoverTypedDataAddress, type Hex } from "viem";
 import {
   installationReadbackTypedData,
@@ -16,9 +19,11 @@ import {
   type Web2InstallationReadbackBinding,
 } from "../../packages/community/web2-installation-readback.ts";
 import type { Web2CommunityConfig } from "../../packages/community/web2-config-manifest.ts";
-import type { HnsRedirectTls } from "./hns-redirect-entrance.ts";
+import { profileDigest } from "./profile-canonical.ts";
+import { hnsEntranceTlsFrom, type HnsRedirectTls } from "./hns-redirect-entrance.ts";
 import {
-  assertSharedDirectories, authorityGuard, confirmSharedRedirect, HnsRedirectFault, INGRESS_START_MS,
+  assertSharedDirectories, authorityGuard, checkPrimaryIngress, confirmPrimary, manualEntrance, manualTls,
+  requireCanonicalTrust, requirePrimarySelection, confirmSharedRedirect, HnsRedirectFault, INGRESS_START_MS,
   ingressPortsInUse, openSharedIngressFiles, ownsIngressListeners, redirectFaultReason, redirectSites,
   reportRedirectDisabled, requireSharedPortAccess, sharedRedirectFrom, verifySharedListeners, withoutCapabilities,
 } from "./shared-ingress.ts";
@@ -36,6 +41,8 @@ import {
 import {
   createStaleSafeWaitingError,
   isStaleSafeError,
+  type Web2InstallationAuthorizationEvidence,
+  type Web2EnrollmentEvidence,
 } from "./web2-profile-authority.ts";
 
 type IngressTerminal = {
@@ -74,6 +81,7 @@ export interface PublicIngress {
   writer?: WriterIngress;
   tls:
     | { kind: "public-acme"; directory: string; email?: string }
+    | { kind: "hns-primary"; entrance: HnsRedirectTls }
     | { kind: "local-fixture-ca" };
 }
 const absolute = (value: unknown) => {
@@ -172,6 +180,10 @@ export function publicIngressFrom(value: unknown): PublicIngress {
       directory: t.directory,
       ...(typeof email === "string" ? { email } : {}),
     };
+  } else if (t.kind === "hns-primary") {
+    exact(t, ["kind", "entrance"]);
+    assert(!shared && !Object.hasOwn(row, "writer"), "hns_primary_selection_invalid");
+    tls = { kind: t.kind, entrance: hnsEntranceTlsFrom(t.entrance) };
   } else {
     exact(t, ["kind"]);
     assert(t.kind === "local-fixture-ca", "explicit_tls_mode_required");
@@ -192,15 +204,66 @@ export function publicIngressFrom(value: unknown): PublicIngress {
     httpsPort,
     tls,
   };
+  if (tls.kind === "hns-primary") requirePrimarySelection(ingress);
   if (shared) ingress.hnsRedirect = sharedRedirectFrom(row.hnsRedirect, ingress);
   if (Object.hasOwn(row, "writer")) ingress.writer = writerIngressFrom(row.writer, ingress);
   return ingress;
 }
 
+// The primary has five pinned inputs on descriptors 3..7. Each new launch
+// also gets its own empty directory on 8. Only the two local readbacks may
+// reach the app before this child's authority and served identity agree.
+// Match the escaped path before any query, like the app's URL.pathname.
+// Caddy's path() folds case and its uri.path placeholder decodes escapes.
+const primaryWait = [
+  "  @starting expression `!file({'root': '/proc/self/fd/8', 'try_files': ['ready']})" +
+    " && !(remote_ip('127.0.0.1') && method('GET')" +
+    " && {http.request.orig_uri}.matches('^/[.]well-known/pirate-(client|community)[.]json([?]|$)'))`",
+  "  handle @starting {",
+  "    respond 503",
+  "  }",
+  "",
+].join("\n");
+
+/** Per-start state only. A previous child's marker, including one left by
+ * a power cut, can never release another listener. Use the same open directory
+ * as the child and never walk a replacement directory to create the marker. */
+export function primaryStartupGate(directory: string) {
+  const path = mkdtempSync(join(directory, ".primary-"));
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  } catch (failure) {
+    rmdirSync(path);
+    throw failure;
+  }
+  const ready = `/proc/self/fd/${fd}/ready`;
+  let released = false, disposed = false;
+  return {
+    fd,
+    release() {
+      assert(!disposed && !released, "primary_start_already_settled");
+      const marker = openSync(ready, "wx", 0o600);
+      released = true;
+      closeSync(marker);
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      try {
+        if (released) unlinkSync(ready);
+      } finally {
+        closeSync(fd);
+        rmdirSync(path);
+      }
+    },
+  };
+}
+
 export function renderPublicIngress(value: unknown): string {
   const p = publicIngressFrom(value),
     q = JSON.stringify;
-  const shared = p.hnsRedirect;
+  const shared = manualEntrance(p), primary = p.tls.kind === "hns-primary";
   let issuer = "", siteTls = "";
   if (p.tls.kind === "public-acme") {
     if (shared) {
@@ -217,11 +280,13 @@ export function renderPublicIngress(value: unknown): string {
       if (p.tls.email) issuer += `\n  email ${q(p.tls.email)}`;
     }
   } else {
-    siteTls = "  tls internal\n";
+    siteTls = primary ? manualTls : "  tls internal\n";
   }
   const options = shared ? `  # signed ingress ${hash(canonical(p))}
-  auto_https disable_redirects
+  auto_https ${primary ? "off" : "disable_redirects"}
 ` : "";
+  const otherSites = primary ? "http://:80 {\n  respond 421\n}\n" :
+    p.hnsRedirect ? redirectSites(p, p.hnsRedirect) : "";
   const guard = shared ? authorityGuard(new URL(p.origin).hostname, p.httpsPort) +
     "  handle @wrongAuthority {\n    respond 421\n  }\n" : "";
   return `{
@@ -242,7 +307,7 @@ ${siteTls}${guard}  @private path /_operator /_operator/*
   handle @private {
     respond 404
   }
-  map {http.request.remote.host} {setup_peer} {
+${primary ? primaryWait : ""}  map {http.request.remote.host} {setup_peer} {
     127.0.0.1 loopback
     default external
   }
@@ -268,7 +333,7 @@ ${siteTls}${guard}  @private path /_operator /_operator/*
     }
   }
 }
-${shared ? redirectSites(p, shared) : ""}${p.writer ? writerSites(p, p.writer, siteTls) : ""}`;
+${otherSites}${p.writer ? writerSites(p, p.writer, siteTls) : ""}`;
 }
 
 /** Exact retained configuration; an existing file is re-synced, never replaced. */
@@ -279,10 +344,13 @@ export async function retainPublicIngress(
   const p = publicIngressFrom(value),
     bytes = Buffer.from(renderPublicIngress(p));
   await lease.assertHeld();
+  if (p.tls.kind === "hns-primary") {
+    await assertSharedDirectories(p.tls.entrance, [lease.directory, dirname(p.configurationFile)]);
+    await checkPrimaryIngress(p);
+  }
   await privateDirectory(p.dataDirectory);
   await privateDirectory(dirname(p.configurationFile));
-  // The bytes depend on the signed pins and not on the leaf, which each start
-  // checks. A leaf fault therefore never blocks this step.
+  // An optional redirect may be retained even when its leaf is unavailable.
   if (p.hnsRedirect)
     await assertSharedDirectories(p.hnsRedirect, [lease.directory, dirname(p.configurationFile)]);
   assert(
@@ -335,10 +403,12 @@ export async function startPublicIngress(
   value: unknown,
   lease: OperationLease,
   assertCurrent: () => Promise<unknown>,
+  communityId?: string,
+  readback?: PrimaryReadback,
 ) {
   const p = publicIngressFrom(value);
   try {
-    return await launchPublicIngress(p, lease, assertCurrent);
+    return await launchPublicIngress(p, lease, assertCurrent, communityId, readback);
   } catch (error) {
     // This type also means that no child remains. Uncertain custody has its own.
     if (!p.hnsRedirect || !(error instanceof HnsRedirectFault)) throw error;
@@ -363,13 +433,21 @@ async function launchPublicIngress(
   value: unknown,
   lease: OperationLease,
   assertCurrent: () => Promise<unknown>,
+  communityId?: string,
+  readback?: PrimaryReadback,
 ) {
   const p = publicIngressFrom(value);
   if (p.hnsRedirect && p.tls.kind === "public-acme") await requireSharedPortAccess();
   await retainPublicIngress(p, lease);
+  const entrance = manualEntrance(p);
+  if (p.tls.kind === "hns-primary") {
+    assert(communityId, "hns_primary_community_required");
+    assert(readback, "hns_primary_evidence_required");
+    await requireSharedPortAccess(true);
+  }
   // Shared starts verify the executable on the descriptor used for exec
   // after the last awaited authority check.
-  if (!p.hnsRedirect) {
+  if (!entrance) {
     assert(
       (await realpath(p.executable)) === p.executable &&
         hash(await readFile(p.executable)) === p.executableSha256,
@@ -384,13 +462,14 @@ async function launchPublicIngress(
     tlsMode: p.tls.kind,
   });
   await assertCurrent();
-  if (p.hnsRedirect) await lease.assertHeld();
-  const shared = p.hnsRedirect ? await openSharedIngressFiles(p, renderPublicIngress(p)) : undefined;
+  if (entrance) await lease.assertHeld();
+  const shared = entrance ? await openSharedIngressFiles(p, renderPublicIngress(p)) : undefined;
   const files = shared?.files ?? [];
   const closeFiles = () => Promise.all(files.map(file => file.close()));
   const [command, ...args] = shared
     ? withoutCapabilities("/proc/self/fd/7", ["run", "--config", "/proc/self/fd/6", "--adapter", "caddyfile"])
     : [p.executable, "run", "--config", p.configurationFile, "--adapter", "caddyfile"] as const;
+  let gate: ReturnType<typeof primaryStartupGate> | undefined;
   const launch = () => spawn(
     command,
     args,
@@ -403,15 +482,20 @@ async function launchPublicIngress(
         XDG_CONFIG_HOME: p.dataDirectory,
         TZ: "UTC",
       },
-      stdio: ["ignore", "inherit", "inherit", ...files.map(file => file.fd)],
+      stdio: ["ignore", "inherit", "inherit", ...files.map(file => file.fd), ...(gate ? [gate.fd] : [])],
     },
   );
   let child: ReturnType<typeof launch>;
   try {
+    if (p.tls.kind === "hns-primary") {
+      assert.equal(files.length, 5);
+      gate = primaryStartupGate(lease.directory);
+    }
     child = launch();
   } catch (error) {
-    await closeFiles();
-    throw shared ? new HnsRedirectFault(error) : error;
+    try { gate?.dispose(); }
+    finally { await closeFiles(); }
+    throw p.hnsRedirect ? new HnsRedirectFault(error) : error;
   }
   // Capture errors without an unhandled rejection while startup is journalling.
   const terminal = new Promise<IngressTerminal>((resolve) => {
@@ -419,6 +503,12 @@ async function launchPublicIngress(
     child.once("error", (error) =>
       resolve({ code: null, signal: null, error }),
     );
+  });
+  if (gate) void terminal.then(() => {
+    // Only a proven process exit can release its startup directory. A cleanup
+    // failure leaves a private, never reused directory for the operator.
+    try { gate?.dispose(); }
+    catch { console.error("primary_start_directory_cleanup_failed"); }
   });
   let identity: Awaited<ReturnType<typeof processIdentity>> = null;
   let birth: { pid: number; start: string; parent: number } | undefined;
@@ -483,9 +573,9 @@ async function launchPublicIngress(
     await authority(lease.record("public-ingress-process", {
       identity,
       configurationSha256: hash(renderPublicIngress(p)),
-      ...(p.hnsRedirect ? { hnsHostname: p.hnsRedirect.hnsHostname } : {}),
+      ...(entrance ? { hnsHostname: entrance.hnsHostname } : {}),
     }));
-    if (shared) {
+    if (shared && p.hnsRedirect) {
       const exit = new AbortController();
       void terminal.then(() => exit.abort(new Error("ingress_start_failed")));
       await confirmSharedRedirect(p, shared.peerCertSha256, exit.signal);
@@ -495,7 +585,7 @@ async function launchPublicIngress(
     } else {
       // A previous supervisor's ingress can still serve a valid HTTPS reply.
       // Check the listener of this child while it starts, before reporting ready.
-      const ports = p.tls.kind === "public-acme" ? [p.httpsPort, p.httpPort] : [p.httpsPort];
+      const ports = p.tls.kind !== "local-fixture-ca" ? [p.httpsPort, p.httpPort] : [p.httpsPort];
       const deadline = performance.now() + INGRESS_START_MS;
       for (;;) {
         assert(child.exitCode === null && child.signalCode === null, "ingress_start_failed");
@@ -505,6 +595,10 @@ async function launchPublicIngress(
         await delay(100);
       }
       assertOwnedChild();
+      if (p.tls.kind === "hns-primary") {
+        assert(shared && communityId && readback);
+        await verifyPrimary(communityId, shared.peerCertSha256, readback);
+      }
     }
     await authority(assertCurrent());
     await authority(lease.assertHeld());
@@ -512,6 +606,11 @@ async function launchPublicIngress(
       child.exitCode === null && child.signalCode === null,
       "ingress_start_failed",
     );
+    if (gate) {
+      // No yield between checking the final lifetime and releasing this child.
+      assertOwnedChild();
+      gate.release();
+    }
   } catch (error) {
     // Start intent stays durable on every failure. Clean only the child whose
     // actual lifetime was observed; uncertainty is retained, never retried here.
@@ -529,11 +628,35 @@ async function launchPublicIngress(
         stop: stopOwned,
       });
     }
-    if (shared && !refused && !(error instanceof HnsRedirectFault)) throw new HnsRedirectFault(error);
+    if (p.hnsRedirect && !refused && !(error instanceof HnsRedirectFault)) throw new HnsRedirectFault(error);
     throw error;
+  }
+  async function verifyPrimary(expected: string, peer: string, proof: PrimaryReadback) {
+    assertOwnedChild();
+    await verifySharedListeners(p, birth!.pid);
+    const signal = AbortSignal.timeout(INGRESS_START_MS);
+    if (proof.kind === "installation") {
+      assert(proof.probe, "hns_primary_evidence_required");
+      await inspectCommunityIngress(p, expected, true, signal, proof.probe, undefined, INGRESS_START_MS, peer);
+    } else {
+      assert(proof.kind === "client", "hns_primary_evidence_required");
+      await confirmPrimary(p, expected, peer, signal);
+    }
+    await verifySharedListeners(p, birth!.pid);
+    assertOwnedChild();
   }
   const captured = identity;
   return {
+    async recheckPrimary(expected: string, proof: PrimaryReadback) {
+      assert(p.tls.kind === "hns-primary" && expected === communityId, "hns_primary_community_changed");
+      const current = await openSharedIngressFiles(p, renderPublicIngress(p));
+      try {
+        requireCanonicalTrust(p);
+        await verifyPrimary(expected, current.peerCertSha256, proof);
+      } finally {
+        await Promise.all(current.files.map(file => file.close()));
+      }
+    },
     identity,
     terminal,
     /** The start read the redirect back. Without it, Web2 alone was started. */
@@ -557,6 +680,29 @@ export interface CommunityIngressInstallationProbe
   enrollmentId: Hex;
   configuration: Web2CommunityConfig;
   confirming?: boolean;
+}
+
+type PrimaryReadback = { kind: "client" } | { kind: "installation"; probe: CommunityIngressInstallationProbe };
+
+/** Use the latest authenticated enrollment. The immutable original plan can
+ * still carry installation authorization long after registration. */
+export function primaryReadback(
+  p: PublicIngress, communityId: string,
+  evidence: Pick<Web2InstallationAuthorizationEvidence, "schema" | "enrollmentId" | "configurationSha256">
+    | Pick<Web2EnrollmentEvidence, "schema" | "transactionHash" | "registrationBlockHash"> | undefined,
+  probe?: CommunityIngressInstallationProbe,
+): PrimaryReadback {
+  assert(p.tls.kind === "hns-primary" && evidence, "hns_primary_evidence_required");
+  if (evidence.schema === "pirate.linux-web2-enrollment-evidence/1") {
+    bytes32(evidence.transactionHash);
+    bytes32(evidence.registrationBlockHash);
+    return { kind: "client" };
+  }
+  assert(evidence.schema === "pirate.linux-web2-installation-authorization/1" &&
+    probe?.generation === 1 && probe.enrollmentId === bytes32(evidence.enrollmentId) &&
+    probe.configuration.communityId === communityId && probe.configuration.app.origin === p.origin &&
+    profileDigest(probe.configuration) === evidence.configurationSha256, "hns_primary_evidence_required");
+  return { kind: "installation", probe };
 }
 
 /** A real application response over verified upstream TLS, not a readiness flag. */
@@ -985,6 +1131,7 @@ export async function inspectCommunityIngress(
   installation?: CommunityIngressInstallationProbe,
   attemptObservation?: CommunityIngressAttemptObservation,
   requestTimeoutMs = 5000,
+  primaryPeer?: string,
 ) {
   if (attemptObservation) {
     attemptObservation.tlsEstablished = false;
@@ -992,6 +1139,9 @@ export async function inspectCommunityIngress(
     attemptObservation.socketTimeoutObserved = false;
     attemptObservation.emptyBootResponse = false;
   }
+  if (throughIngress) requireCanonicalTrust(ingress);
+  if (primaryPeer !== undefined)
+    assert(throughIngress && ingress.tls.kind === "hns-primary" && installation, "hns_primary_evidence_required");
   const bytes = throughIngress
     ? ingress.tls.kind === "local-fixture-ca"
       ? await readFile(
@@ -1016,6 +1166,7 @@ export async function inspectCommunityIngress(
     const req = request(
       {
         hostname: "127.0.0.1",
+        ...(primaryPeer !== undefined ? { agent: false as const } : {}),
         port: throughIngress ? ingress.httpsPort : Number(url.port),
         servername: throughIngress
           ? new URL(ingress.origin).hostname
@@ -1033,6 +1184,17 @@ export async function inspectCommunityIngress(
         signal,
       },
       (res) => {
+        if (primaryPeer !== undefined) {
+          // The opened leaf already passed the SAN and SPKI checks. Bind this
+          // exact challenge to its DER bytes as well as canonical TLS trust.
+          const socket = res.socket as TLSSocket;
+          const cert = socket.getPeerX509Certificate();
+          if (!socket.authorized || socket.getProtocol() !== "TLSv1.3" || !cert ||
+              hash(cert.raw) !== primaryPeer || res.statusCode !== 200 || res.headers.location !== undefined) {
+            req.destroy(new Error("hns_primary_readback_failed"));
+            return;
+          }
+        }
         if (attemptObservation) {
           attemptObservation.tlsEstablished = true;
           attemptObservation.httpStatus = res.statusCode ?? null;
@@ -1214,6 +1376,7 @@ export async function inspectCommunityCapabilities(
   requestTimeoutMs = CAPABILITY_REQUEST_TIMEOUT_MS,
   activation?: ActivationReadback,
 ): Promise<CommunityCapabilitiesObservation> {
+  requireCanonicalTrust(ingress);
   const nonce = randomBytes(32).toString("hex");
   const bytes =
     ingress.tls.kind === "local-fixture-ca"
@@ -1313,6 +1476,7 @@ export async function inspectCommunityHealth(
   signal?: AbortSignal,
   requestTimeoutMs = CAPABILITY_REQUEST_TIMEOUT_MS,
 ): Promise<CommunityHealthObservation> {
+  requireCanonicalTrust(ingress);
   const bytes =
     ingress.tls.kind === "local-fixture-ca"
       ? await readFile(

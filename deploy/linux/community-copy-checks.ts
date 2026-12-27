@@ -5,23 +5,30 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as pause } from "node:timers/promises";
 import { createWeb2ActivationJournal } from "../../apps/community-wizard/server/web2-activation-setup.ts";
 import { savedEnsMirror } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
-import { createWeb2Journal } from "../../apps/community-wizard/server/web2-journal.ts";
+import { createWeb2Journal, requireSavedWeb2Selection, type PrimaryChoice } from "../../apps/community-wizard/server/web2-journal.ts";
 import { createWeb2SigningJournal } from "../../apps/community-wizard/server/web2-signing-journal.ts";
 import { savedTelegramState } from "../../apps/community-wizard/server/web2-telegram-setup.ts";
+import { bytes32 } from "../../packages/community/common.ts";
+import type { Web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
 import { parsePolicyDocument } from "../../packages/community/hosted-enrollment.ts";
 import { APPROVED_INPUTS, NEEDED_TO_POST } from "./community-copy-files.ts";
-import { CHANGED, returnedActivation, returnedHost, returnedPublishing } from "./community-return-files.ts";
+import { CHANGED, returnedActivation, returnedHost, returnedJournal, returnedPublishing } from "./community-return-files.ts";
 import { copiedEnsAdmission, type EnsAdmission } from "./community-return-names.ts";
+import { canonicalDigest, canonicalPublicKeyIdentity, verifyRecord, type SignedRecord } from "./installed-records.ts";
+import type { Web2HostIssuerPublic } from "./web2-host-issuer.ts";
+import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { refusedApproval, type AttendedGate } from "./web2-attended-import.ts";
 import { certificateFits, requireHostIdentities, requireServerCertificate, requireServiceCredential, type HostIdentities } from "./web2-host-keys.ts";
-import { web2HostIssuerPublic } from "./web2-host-issuer.ts";
 
 /** What the site's signed policy and its configuration say, which its files must fit. */
 export interface CopiedSite {
   installationId: string; origin: string;
+  /** The policy verified by the service reader before the copy started. */
+  runtimePolicyDigest?: string;
   /** The enrollment policy that the Wizard starts with. */
   wizardPolicy?: unknown;
   /** Where the key service looks for the owner's approval, and whose signature it asks for. */
@@ -34,7 +41,9 @@ const WIZARD = "state/wizard/", ORIGINAL = "web2-wizard-original.json", INITIALI
   ACTIVATION = "web2-activation-sidecar.json", SELECTION = "web2-signing-selection.json";
 const SIGNING = ["web2-signing-initialized.json", "web2-signing-accepted.json", "web2-signing-sidecar.json"];
 const AUTHORITY = "state/inputs/upstream-ca.crt", CERTIFICATE = "state/inputs/server.crt", KEY = "state/inputs/server.key";
-const CREDENTIAL = NEEDED_TO_POST[0]!, IDENTITIES = "setup/public/identities.json";
+const CREDENTIAL = NEEDED_TO_POST[0]!;
+export const IDENTITIES = "setup/public/identities.json", ISSUER_PUBLIC = "keys/issuer/issuer-public.json";
+export const BACKEND = "state/service/service-secrets/backend.json";
 /** The files that are read together. */
 export const TOGETHER = new Set([...[ORIGINAL, INITIALIZED, ACTIVATION, SELECTION, ...SIGNING].map(name => WIZARD + name),
   AUTHORITY, CERTIFICATE, KEY, IDENTITIES, APPROVED_INPUTS, ...NEEDED_TO_POST]);
@@ -45,6 +54,58 @@ export const ENS_ADMISSION = /^(state\/wizard\/web2-ens-mirror-admission|keys\/e
 const json = (body: Buffer) => JSON.parse(body.toString("utf8")) as unknown;
 export const reads = (use: () => unknown) => { try { use(); return true; } catch { return false; } };
 
+export interface CopiedInstallation {
+  database: string;
+  files: ReadonlyMap<string | undefined, Buffer>;
+  issuer: Web2HostIssuerPublic | undefined;
+  currentDigest?: string;
+}
+
+/** Compare the signed installation with the bytes sent to the archive. Setup's
+ * identities may have changed since the first read used to check the keys. */
+export function installationProblems(db: DatabaseSync, original: Web2NativeOriginal,
+  { database, files, issuer, currentDigest }: CopiedInstallation) {
+  const problems: { object: string; reason: string }[] = [];
+  let identities: HostIdentities | undefined;
+  try { identities = json(files.get(IDENTITIES)!) as HostIdentities; } catch { /* Missing scope below. */ }
+  if (identities?.durableScope !== original.durableScope)
+    problems.push({ object: IDENTITIES, reason: "the copied durable scope is missing or differs from the signed installation" });
+
+  if (!issuer) return problems; // The writer already reports the unreadable issuer.
+  if (issuer.issuerDigest !== canonicalPublicKeyIdentity(original.trust)) {
+    problems.push({ object: ISSUER_PUBLIC, reason: "the issuer differs from the signed installation" });
+    return problems;
+  }
+
+  let policy: Web2RuntimeBindingPolicy;
+  try {
+    const { bindingPolicy } = json(files.get(BACKEND)!) as { bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy> };
+    policy = verifyRecord(bindingPolicy, issuer.trust);
+    assert(policy.installationId === original.record.body.installationId);
+    assert(!policy.privatePractice || !policy.privatePracticeTemplate);
+    if (currentDigest !== undefined) assert(canonicalDigest(policy) === currentDigest);
+  } catch {
+    problems.push({ object: BACKEND, reason: "the current runtime policy is missing or cannot be verified with the copied issuer" });
+    return problems;
+  }
+
+  const rewards = (policy.privatePractice ?? policy.privatePracticeTemplate)?.rewards;
+  if (rewards === undefined) return problems;
+  let programId: string;
+  try { programId = bytes32(rewards.profile.programId); } catch {
+    problems.push({ object: BACKEND, reason: "the signed rewards program ID is missing or invalid" });
+    return problems;
+  }
+  if (identities?.rewardsProgramId !== programId)
+    problems.push({ object: IDENTITIES, reason: "the copied rewards program ID differs from the signed runtime policy" });
+  // First use creates the only row. Profile revisions can retain an older hash.
+  if (!reads(() => {
+    const rows = db.prepare("SELECT program_id FROM reward_programs LIMIT 2").all();
+    assert(rows.length === 0 || rows.length === 1 && rows[0]!.program_id === programId);
+  })) problems.push({ object: database, reason: "the rewards program ID is unreadable or differs from the signed runtime policy" });
+  return problems;
+}
+
 const authorityWhole = (body: Buffer, { upstreamCaSha256 }: HostIdentities) => createHash("sha256").update(body).digest("hex") === upstreamCaSha256;
 
 /** Each by itself, and how a return, setup or the first start reads it. */
@@ -54,7 +115,6 @@ export const READ_ALONE: [name: RegExp, read: (body: Buffer, identities: HostIde
   [/^state\/wizard\/ens-mirror\/web2-ens-mirror-original\.json$/, body => savedEnsMirror(json(body))],
   [/^state\/wizard\/telegram-bot\/state\.json$/, body => savedTelegramState(body.toString("utf8"))],
   [/^setup\/public\/host-[a-f0-9]{16}\/provision\.json$/, body => returnedHost(body.toString("utf8"))],
-  [/^keys\/issuer\/issuer-public\.json$/, body => web2HostIssuerPublic(json(body))],
   [/^keys\/roles\/service-auth\.txt$/, body => requireServiceCredential(body)],
   [/^state\/inputs\/upstream-ca\.crt$/, (body, identities) => assert(authorityWhole(body, identities))],
 ];
@@ -89,7 +149,7 @@ async function opens<T>(work: string, files: [name: string, body: string | Buffe
  * checked. `files` holds their bytes as they went into the copy. `work` is a private folder of this copy: the
  * Wizard's own readers take a folder, so its records are laid there. No key is. */
 export async function damagedTogether(files: ReadonlyMap<string | undefined, Buffer>, work: string,
-  identities: HostIdentities, site: CopiedSite | undefined, renewed: boolean) {
+  identities: HostIdentities, site: CopiedSite | undefined, renewed: boolean, primaryChoice?: PrimaryChoice) {
   const damaged = new Set<string>(), unchecked = new Set<string>();
   /** The signed file of the .eth name, if a return would not find it whole. */
   let nameless: string | undefined;
@@ -111,9 +171,15 @@ export async function damagedTogether(files: ReadonlyMap<string | undefined, Buf
     return !answer || !("refused" in answer);
   }
   const there = (name: string) => files.has(WIZARD + name);
-  // An address that Pirate's own service gave out needs that service's keys here. Such a site is not made by setup.
   const original = files.get(WIZARD + ORIGINAL);
-  if (site?.wizardPolicy !== undefined && original && reads(() => assert(!(json(original) as { hostedOrigin?: unknown }).hostedOrigin))) {
+  let hosted = false;
+  if (original && !reads(() => {
+    const journal = returnedJournal(original.toString("utf8"));
+    requireSavedWeb2Selection(journal, primaryChoice);
+    hosted = Boolean(journal.hostedOrigin);
+  })) damaged.add(WIZARD + ORIGINAL);
+  // Hosted addresses need the issuer's keys for the full read, but still have to fit the host mode.
+  else if (site?.wizardPolicy !== undefined && original && !hosted) {
     const open = async (directory: string) => createWeb2Journal(directory, parsePolicyDocument(site.wizardPolicy),
       site.installationId, () => Math.floor(Date.now() / 1000));
     if (!await starts([ORIGINAL], open)) damaged.add(WIZARD + ORIGINAL);

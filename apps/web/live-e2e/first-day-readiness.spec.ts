@@ -173,6 +173,14 @@ const FIVE_MIN_STEPS = [
   25_000,
 ];
 
+async function installPausedClock(page: Page) {
+  // Pause on the empty page. A timestamp read from a running page can
+  // already be in the past by the time Playwright sends it back.
+  const now = Date.now();
+  await page.clock.install({ time: now - 60_000 });
+  await page.clock.pauseAt(now);
+}
+
 async function drainPageTasks(page: Page) {
   await page.evaluate(
     () =>
@@ -407,7 +415,7 @@ async function serve(page: Page, state: FixtureState) {
 }
 
 test("Karaoke backs off on a set clock, skips /attempt on retries, announces and focuses main when ready", async ({ page }) => {
-  await page.clock.install();
+  await installPausedClock(page);
   const state: FixtureState = {
     posts: [freshFeedPost],
     karaokePhase: "catalog_pending",
@@ -418,7 +426,6 @@ test("Karaoke backs off on a set clock, skips /attempt on retries, announces and
   await page.goto(`${origin}/#song-${freshPostId}`);
   const karaokeLink = page.getByRole("link", { name: "Karaoke", exact: true });
   await expect(karaokeLink).toBeVisible();
-  await page.clock.pauseAt(await page.evaluate(() => Date.now()));
   await karaokeLink.click();
 
   await expect(page.getByRole("heading", { name: "Getting Karaoke ready", level: 1 })).toBeVisible();
@@ -451,7 +458,7 @@ test("Karaoke backs off on a set clock, skips /attempt on retries, announces and
 });
 
 test("Karaoke shows calm non-polling pages for coming later and unavailable, and stops at 5 minutes with Try again", async ({ page }) => {
-  await page.clock.install();
+  await installPausedClock(page);
   const state: FixtureState = {
     posts: [freshFeedPost],
     karaokePhase: "karaoke_coming_tomorrow",
@@ -484,7 +491,6 @@ test("Karaoke shows calm non-polling pages for coming later and unavailable, and
   await page.goto(`${origin}/#song-${freshPostId}`);
   const link = page.getByRole("link", { name: "Karaoke", exact: true });
   await expect(link).toBeVisible();
-  await page.clock.pauseAt(await page.evaluate(() => Date.now()));
   const startCalls = counts.karaoke;
   await link.click();
   await expect(page.getByRole("heading", { name: "Getting Karaoke ready", level: 1 })).toBeVisible();
@@ -508,7 +514,7 @@ test("Karaoke shows calm non-polling pages for coming later and unavailable, and
 });
 
 test("Study hides on short-lyric songs everywhere and waits calmly on a set clock", async ({ page }) => {
-  await page.clock.install();
+  await installPausedClock(page);
   const state: FixtureState = {
     posts: [shortFeedPost, freshFeedPost],
     videos: [
@@ -553,7 +559,6 @@ test("Study hides on short-lyric songs everywhere and waits calmly on a set cloc
   await page.goto(`${origin}/#song-${freshPostId}`);
   const studyLink = page.getByRole("link", { name: "Study", exact: true });
   await expect(studyLink).toBeVisible();
-  await page.clock.pauseAt(await page.evaluate(() => Date.now()));
   await studyLink.click();
   await expect(page.getByRole("heading", { name: "Getting Study ready", level: 1 })).toBeVisible();
   await drainPageTasks(page);
@@ -603,7 +608,7 @@ test("song picker with no songs says so in one short sentence without speaking o
 });
 
 test("Use this song runs one loop without polling /proof, stops turning Next on timeout, and reaches ready", async ({ page }) => {
-  await page.clock.install();
+  await installPausedClock(page);
   const state: FixtureState = {
     posts: [freshFeedPost],
     karaokePhase: "ready",
@@ -614,7 +619,6 @@ test("Use this song runs one loop without polling /proof, stops turning Next on 
   await page.goto(`${origin}/#song-${freshPostId}`);
   const optionsButton = page.getByRole("button", { name: "Post options" });
   await expect(optionsButton).toBeVisible();
-  await page.clock.pauseAt(await page.evaluate(() => Date.now()));
   await optionsButton.click();
   await page.getByRole("menuitem", { name: "Use this song" }).click();
   await expect.poll(() => new URL(page.url()).hash).toBe("#/publish");

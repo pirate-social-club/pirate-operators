@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { communityGeniusSocket, communityDanceRendererSocket, communityPinSocket, communitySpeechSocket, communityTelegramSocket } from "./community-release-path.ts";
+import { dirname, join } from "node:path";
+import { communityDanceRendererSocket, communityPinSocket, communitySpeechSocket, communityTelegramSocket } from "./community-release-path.ts";
 import { SPEECH_RAISES, speechRaiseKeys, validateMaintenanceGraph } from "./web2-maintenance-transition.ts";
 export interface NativeBinding {name:string;service?:string;text?:string;file?:string;durable?:{service:string;className:string};d1?:boolean;r2?:boolean}
 export interface NativeGraph {
@@ -33,10 +34,44 @@ const binding=(v:NativeBinding)=>{
   if(v.durable!==undefined)return `(name=${q(v.name)},durableObjectNamespace=(serviceName=${q(v.durable.service)},className=${q(v.durable.className)}))`;
   assert(!/KEY|SECRET|TOKEN|PASSWORD/.test(v.name),"public_release_contains_secret_binding");return `(name=${q(v.name)},text=${q(v.text)})`;
 };
+/** Supplied separately by the installer, never by the release graph. The
+ * production launcher has no writer lifetime authority and leaves this off. */
+interface PrivateLiveRead { generation: number; originalDigest: string; feedOwner: string }
+
+function privateLiveBindings(g: NativeGraph, option: PrivateLiveRead, bootId: string) {
+  const { generation, originalDigest, feedOwner } = option;
+  assert(Number.isSafeInteger(generation) && generation > 0 && /^[a-f0-9]{64}$/.test(originalDigest) &&
+    /^[a-f0-9]{40}$/.test(feedOwner), "private_live_identity_required");
+  const setting = (name: string) => {
+    const entries = g.applicationBindings.filter(b => b.name === name);
+    assert(entries.length === 1 && entries[0]!.text, "private_live_setting_required");
+    return entries[0]!.text;
+  };
+  const liveSecrets = g.secretBindings.filter(b => b.name.startsWith("LIVE_"));
+  assert(liveSecrets.length === 1 && liveSecrets[0]!.name === "LIVE_SWARM_FEED_PRIVATE_KEY" &&
+    !g.applicationBindings.some(b => b.name === "LIVE_SWARM_POSTAGE_BATCH_ID"), "private_live_paid_only");
+  const identity = { bootId, generation, originalDigest, feedOwner, hostInstallationId: g.installationId,
+    durableScope: g.durableScope, nodeUrl: setting("LIVE_SWARM_NODE_URL"), gatewayUrl: setting("LIVE_SWARM_GATEWAY_URL"),
+    paidOwner: setting("LIVE_PAID_OWNER"), hostWallet: setting("LIVE_HOST_WALLET") };
+  return [
+    binding({ name: "COMMUNITY_LIVE_WRITER_SERVICE", service: "community-live-writer" }),
+    binding({ name: "NATIVE_LIVE_WRITER_JSON", text: q(identity) }),
+    // Without the private selector even the ordinary Bee URL must be absent.
+    ...g.applicationBindings.filter(b => b.name !== "LIVE_SWARM_NODE_URL").map(binding),
+  ];
+}
+
 /** Actual native services, not the diagnostic ledger. Unknown selected actors
  * or final Directory binding refuse; the caller supplies exact accepted bytes. */
-export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"cold-reconcile"="serve",bootId?:string,nativeOriginalFile?:string,runtimeSocket=g.socket,communityPins=false,communitySpeech=false,communityTelegram=false,communityDanceRenderer=false,nativeUpgradeFile?:string,upgradeJournalRoot?:string,communityGenius=false) {
+export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"cold-reconcile"="serve",bootId?:string,nativeOriginalFile?:string,runtimeSocket=g.socket,communityPins=false,communitySpeech=false,communityTelegram=false,communityDanceRenderer=false,nativeUpgradeFile?:string,upgradeJournalRoot?:string,privateLive?:PrivateLiveRead) {
   validateMaintenanceGraph(g);
+  const reserved = ["LIVE_PRIVATE_WRITER", "COMMUNITY_LIVE_WRITER_SERVICE", "NATIVE_LIVE_WRITER_JSON"];
+  const declared = [...g.applicationBindings, ...g.actors.flatMap(a => a.bindings)];
+  assert(![...declared, ...g.secretBindings].some(b => reserved.includes(b.name)) &&
+    !declared.some(b => b.service === "community-live-writer" || b.durable?.service === "community-live-writer") &&
+    !g.actors.some(a => a.service === "community-live-writer"), "reserved_private_live_binding");
+  if (privateLive !== undefined)
+    assert(privateLive && mode === "serve" && nativeOriginalFile, "private_live_original_required");
   const initialize=mode!=="serve";
   assert(runtimeSocket===g.socket || runtimeSocket.startsWith("/run/") && !runtimeSocket.split("/").includes(".."),"private_per_boot_control_socket_required");
   assert(initialize || (typeof bootId==="string" && /^[a-f0-9]{64}$/.test(bootId)),"fresh_actual_process_boot_identity_required");
@@ -122,14 +157,17 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
     assert(g.stateRoots.telegram!.startsWith("/"), "native_durable_root_required");
     services.push(disk("telegram-storage", g.stateRoots.telegram!));
   }
+  if (privateLive) {
+    const socket = join(dirname(g.readbackKeyFile), "community-live-writer.sock");
+    services.push('(name="community-live-writer",external=(address='+q("unix:"+socket)+',http=()))');
+  }
   if (communityPins) services.push('(name="community-pinner",external=(address='+q("unix:"+communityPinSocket(g.readbackKeyFile))+',http=()))');
-  if (communityGenius) services.push('(name="community-genius",external=(address='+q("unix:"+communityGeniusSocket(g.readbackKeyFile))+',http=()))');
   if (communitySpeech) services.push('(name="community-speech",external=(address='+q("unix:"+communitySpeechSocket(g.readbackKeyFile))+',http=()))');
   if (communityTelegram) services.push('(name="community-telegram",external=(address='+q("unix:"+communityTelegramSocket(g.readbackKeyFile))+',http=()))');
   if (communityDanceRenderer) services.push('(name="community-dance-renderer",external=(address='+q("unix:"+communityDanceRendererSocket(g.readbackKeyFile))+',http=()))');
-  assert(!g.applicationBindings.some(x=>["DB","MEDIA","JOBS","ASSETS","COMMUNITY_PIN_SERVICE","COMMUNITY_GENIUS_SERVICE","COMMUNITY_SPEECH_SERVICE","COMMUNITY_TELEGRAM_SERVICE","COMMUNITY_DANCE_RENDERER_SERVICE","COMMUNITY_DEPLOYMENT_PROFILE_JSON",
+  assert(!g.applicationBindings.some(x=>["DB","MEDIA","JOBS","ASSETS","COMMUNITY_PIN_SERVICE","COMMUNITY_SPEECH_SERVICE","COMMUNITY_TELEGRAM_SERVICE","COMMUNITY_DANCE_RENDERER_SERVICE","COMMUNITY_DEPLOYMENT_PROFILE_JSON",
     "NATIVE_APPLICATION_ORIGINAL_JSON","NATIVE_APPLICATION_UPGRADE_JSON","NATIVE_READBACK_KEY",...(telegramEnabled?["TELEGRAM_SIGNUP_FREE"]:[])].includes(x.name)));
-  assert(!g.secretBindings.some(x=>["NATIVE_APPLICATION_ORIGINAL_JSON","NATIVE_APPLICATION_UPGRADE_JSON","NATIVE_READBACK_KEY","COMMUNITY_PIN_SERVICE","COMMUNITY_GENIUS_SERVICE","COMMUNITY_SPEECH_SERVICE","COMMUNITY_TELEGRAM_SERVICE","COMMUNITY_DANCE_RENDERER_SERVICE","TELEGRAM_SIGNUP_FREE"].includes(x.name)),"reserved_native_authority_binding");
+  assert(!g.secretBindings.some(x=>["NATIVE_APPLICATION_ORIGINAL_JSON","NATIVE_APPLICATION_UPGRADE_JSON","NATIVE_READBACK_KEY","COMMUNITY_PIN_SERVICE","COMMUNITY_SPEECH_SERVICE","COMMUNITY_TELEGRAM_SERVICE","COMMUNITY_DANCE_RENDERER_SERVICE","TELEGRAM_SIGNUP_FREE"].includes(x.name)),"reserved_native_authority_binding");
   if(nativeOriginalFile)assert(nativeOriginalFile.startsWith("/"));
   if(nativeUpgradeFile)assert(nativeOriginalFile && nativeUpgradeFile.startsWith("/"),"native_upgrade_requires_original");
   services.push(worker("application","application.mjs",
@@ -138,13 +176,12 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
     +'(name="COMMUNITY_DEPLOYMENT_PROFILE_JSON",text='+q(g.directoryRuntimeBinding)+'),'
     +(telegramEnabled?doBinding("TELEGRAM_SIGNUP_FREE","application","TelegramSignupFreeState")+',':'')
     +(communityPins?'(name="COMMUNITY_PIN_SERVICE",service="community-pinner"),':'')
-    +(communityGenius?'(name="COMMUNITY_GENIUS_SERVICE",service="community-genius"),':'')
     +(communitySpeech?'(name="COMMUNITY_SPEECH_SERVICE",service="community-speech"),':'')
     +(communityTelegram?'(name="COMMUNITY_TELEGRAM_SERVICE",service="community-telegram"),':'')
     +(nativeOriginalFile?'(name="NATIVE_APPLICATION_ORIGINAL_JSON",text=embed '+q(nativeOriginalFile)+'),'
       +(nativeUpgradeFile?'(name="NATIVE_APPLICATION_UPGRADE_JSON",text=embed '+q(nativeUpgradeFile)+'),':'')
       +'(name="NATIVE_READBACK_KEY",text=embed '+q(g.readbackKeyFile)+'),':'')
-    +[...hold,...g.applicationBindings.map(binding),...g.secretBindings.map(x=>'(name='+q(x.name)+',text=embed '+q(x.path)+')')].join(","),
+    +[...hold,...(privateLive ? privateLiveBindings(g, privateLive, bootId!) : g.applicationBindings.map(binding)),...g.secretBindings.map(x=>'(name='+q(x.name)+',text=embed '+q(x.path)+')')].join(","),
     telegramEnabled?ns("application","TelegramSignupFreeState","telegram-signup-free-v1-"+scope):"",
     telegramEnabled?"telegram-storage":undefined,
     "egress"));

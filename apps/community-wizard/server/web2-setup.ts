@@ -1,3 +1,4 @@
+import { requireRedirectName } from "../../../deploy/linux/shared-ingress.ts";
 import { supportsOrdinarySignIn } from "../../../packages/community/ordinary-sign-in.ts";
 import type { RenewalConsentView } from "./web2-renewal-consent.ts";
 import {
@@ -91,8 +92,10 @@ import { ownerOnly } from "../../../packages/community/owner-policy.ts";
 import type { OwnerBudgetGrant } from "../../../packages/release/owner-grant.ts";
 import {
   createWeb2Journal,
+  requireSavedWeb2Selection,
   selectionClearable,
   web2Wire as wire,
+  type PrimaryChoice,
   type SelectionInput,
   type Phase,
 } from "./web2-journal.ts";
@@ -170,6 +173,38 @@ function inputAddress(value: unknown, role: "controller" | "publisher") {
   );
   return address(value.trim().toLowerCase());
 }
+function selectionRoles(body: Record<string, unknown>) {
+  return {
+    controller: inputAddress(body.controller, "controller"),
+    publisher: inputAddress(body.publisher, "publisher"),
+  };
+}
+
+// A partial primary choice must never fall through to a different origin.
+function hasPrimaryChoice(action: string, value: unknown) {
+  return value !== null && typeof value === "object" && (
+    Object.hasOwn(value, "hostnameMode") ||
+    ((action === "prepare" || action === "resume-prepare") && Object.hasOwn(value, "hostname"))
+  );
+}
+
+function primaryOrigin(body: Record<string, unknown>) {
+  insist(body.hostnameMode === "hns-primary", "hns_primary_selection_invalid");
+  try {
+    // Primary and redirect ingress use the same strict two-label name rules.
+    const hostname = requireRedirectName(body.hostname);
+    return { hostname, origin: httpsOrigin("https://" + hostname) };
+  } catch {
+    throw new CommunityError("hns_primary_selection_invalid");
+  }
+}
+
+function matchesPrimaryDns(dns: DnsView | undefined, hostname: string) {
+  return (dns?.serverHostname == null || dns.serverHostname === hostname) &&
+    (dns?.selection == null || dns.selection.hostname === hostname) &&
+    (dns?.verifiedHostname == null || dns.verifiedHostname === hostname);
+}
+
 export interface Web2WizardView {
   schema: "pirate.web2-wizard-view/1";
   revision: number;
@@ -263,6 +298,8 @@ export interface Web2WizardView {
    * observation are deliberately separate facts; null only where no DNS
    * module is configured. */
   dns: DnsView | null;
+  /** The host's selection only. It supplies no proof of control. */
+  primaryChoice?: PrimaryChoice;
   /** Optional additive ENS listener mirror state for verified ordinary Web2
    * communities. Null when no signed ENS mirror admission is configured. */
   ensMirror: Web2EnsMirrorView | null;
@@ -371,6 +408,8 @@ export interface Web2SetupInputs {
   /** Explicitly configured Handshake-capable DNS resolver for read-only zone checks. */
   handshakeResolver?: HandshakeDnsResolver;
   dns?: Web2DnsSetup;
+  /** From the installation's verified binding policy. */
+  primaryChoice?: Web2WizardView["primaryChoice"];
   /** Trusted host adapters, never supplied by the paired browser. */
   hostedOrigin?: HostedOriginPorts;
   /** Trusted persistent host identity; distinct from the Directory installation ID. */
@@ -412,7 +451,14 @@ export async function createWeb2Setup(
     "hosted_notice_changed",
     503,
   );
-  if (input.installation)
+  const primaryChoice = input.primaryChoice === undefined ? undefined : {
+    hostnameMode: "hns-primary" as const,
+    hostname: primaryOrigin(object(input.primaryChoice)).hostname,
+  };
+  if (primaryChoice)
+    insist(!input.hostedOrigin && !input.handshake && matchesPrimaryDns(input.dns?.snapshot(), primaryChoice.hostname),
+      "web2_original_selection_changed", 409);
+  if (input.installation || primaryChoice)
     insist(
       typeof input.hostInstallationId === "string" &&
         input.hostInstallationId.length > 0 &&
@@ -457,6 +503,7 @@ export async function createWeb2Setup(
       ports,
     );
   const { journal, save, checkInstallationPlan, checkObservation, enrollmentDraft } = store;
+  requireSavedWeb2Selection(journal, primaryChoice);
   const hosted = hostedOriginSetup(
     journal,
     save,
@@ -1056,6 +1103,7 @@ export async function createWeb2Setup(
       ...(publishingView?.live && room ? { postRoom: room } : {}),
       ...(publishingView?.live && backupCopy ? { backupCopy } : {}),
       dns: input.dns?.snapshot() ?? null,
+      ...(primaryChoice ? { primaryChoice } : {}),
       ensMirror:
         input.ensMirror && ensMirrorCache
           ? input.ensMirror.syncView(ensMirrorCache, ensMirrorSelection())
@@ -1191,6 +1239,9 @@ export async function createWeb2Setup(
     }
     return snapshot();
   }
+  function requiresPrimaryChoice(action: string) {
+    return primaryChoice !== undefined && (action === "prepare" || action === "resume-prepare");
+  }
   async function run(action: string, value: unknown) {
     const body = object(structuredClone(value));
     const revision = integer(body.revision, 0, Number.MAX_SAFE_INTEGER);
@@ -1202,6 +1253,31 @@ export async function createWeb2Setup(
     delete body.revision;
     if (action === "selection-clear") return clearSelection(body);
     requireSelectedController(action, body);
+    // Check intent before any preflight or the error path that saves the journal.
+    if (action === "prepare" && hasPrimaryChoice(action, body)) {
+      exact(body, ["controller", "publisher", "noticeAccepted", "hostnameMode", "hostname"]);
+      insist(body.noticeAccepted === true, "pilot_notice_required", 409);
+      const { hostname, origin } = primaryOrigin(body);
+      const roles = selectionRoles(body);
+      insist(
+        !journal.request && !journal.hostedOrigin && !input.handshake &&
+          (!primaryChoice || primaryChoice.hostname === hostname) &&
+          (ports?.expectedOrigin === undefined || ports.expectedOrigin === origin) &&
+          matchesPrimaryDns(input.dns?.snapshot(), hostname),
+        "web2_original_selection_changed",
+        409,
+      );
+      insist(
+        roles.controller !== roles.publisher && (!serverPublisher || roles.publisher === serverPublisher.address),
+        "web2_server_publisher_changed",
+        409,
+      );
+      // Only independent primary proof for this origin and community could
+      // admit preparation. Neither DNS control nor a hosted receipt supplies it.
+      throw new CommunityError("hns_primary_trust_unavailable", 503);
+    }
+    // An omitted pair must not fall through to DNS or hosted preparation.
+    insist(!requiresPrimaryChoice(action), "web2_original_selection_changed", 409);
     if (action === "identity-save") {
       insist(!journal.request && !Object.hasOwn(journal, "hostedOrigin") && journal.phase === "empty",
         "web2_original_selection_changed", 409);
@@ -1307,10 +1383,7 @@ export async function createWeb2Setup(
             origin: httpsOrigin(`https://${dnsState.verifiedHostname}`),
           };
         }
-        const roles = {
-          controller: inputAddress(body.controller, "controller"),
-          publisher: inputAddress(body.publisher, "publisher"),
-        };
+        const roles = selectionRoles(body);
         await requireVerifiedSpeech();
         await requireApprovalInputs();
         if (!journal.request) {
@@ -1398,7 +1471,9 @@ export async function createWeb2Setup(
         const binding = journal.hostedOrigin?.binding;
         const request = binding
           ? { ...selected, originOperationId: hashJson(binding) }
-          : selected;
+          : primaryChoice
+            ? { ...selected, ...primaryChoice, hostInstallationId: input.hostInstallationId! }
+            : selected;
         if (journal.request) {
           insist(
             canonical(request) === canonical(journal.request),
@@ -2084,6 +2159,11 @@ export async function createWeb2Setup(
             ? journal.request.origin
             : null;
         insist(liveOrigin, "web2_telegram_origin_required", 409);
+        // The setup-only fallback has no service loop. Never let it register
+        // a public webhook for a Handshake primary, even on a restored site.
+        insist(Boolean(primaryChoice) === Boolean(telegram.startPolling) &&
+          (!primaryChoice || liveOrigin === "https://" + primaryChoice.hostname),
+          "web2_telegram_delivery_unavailable", 503);
         outcome = await telegram.act(action, body, { origin: liveOrigin });
       } else {
         outcome = await telegram.act(action, body, {
@@ -2275,6 +2355,8 @@ export async function createWeb2Setup(
   }
   const sendAction = (action: string, value: unknown) => {
     if (reopenRequired) return Promise.reject(new CommunityError("web2_original_unreadable", 503));
+    if (action !== "prepare" && hasPrimaryChoice(action, value))
+      return Promise.reject(new CommunityError("invalid_fields"));
     if (action === "signing-preflight") return runSigningPreflight(value);
     if (busy)
       return Promise.reject(new CommunityError("web2_revision_changed", 409));
@@ -2310,7 +2392,7 @@ export async function createWeb2Setup(
     publishingAttachment: publishing.attachment,
     send: sendAction,
     async sendWithTime(action: string, value: unknown) {
-      await refreshPublishingDelivery();
+      if (!requiresPrimaryChoice(action) && !hasPrimaryChoice(action, value)) await refreshPublishingDelivery();
       const view = await sendAction(action, value);
       return { view, serverTimeSeconds: snapshotTimes.get(view) ?? clock() };
     },

@@ -405,7 +405,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     return fetch(input, init);
   };
   let committedGen = 0;
-  let capabilitiesRead = 0;
+  let capabilitiesRead: AbortController | undefined;
   let stagedCapabilities: {
     gen: number;
     caps: CommunityCapabilities | null;
@@ -484,7 +484,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!session() || settling()) return;
     await refreshSession({ keep: true });
   });
-  onCleanup(() => { setRestrictedSessionCheck(null); setSessionRecheck(null); setAccountRestricted(false); sessionRead++; bootGeneration++; capabilitiesRead++; danceAuthority.dispose(); });
+  onCleanup(() => { setRestrictedSessionCheck(null); setSessionRecheck(null); setAccountRestricted(false); sessionRead++; bootGeneration++; capabilitiesRead?.abort(); danceAuthority.dispose(); });
   createEffect(
     () => {
       const postId = unlistedPostId();
@@ -1580,16 +1580,25 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       if (!settling()) void refresh();
       return;
     }
+    // A slow answer still gets its full budget between chain checks.
+    if (capabilitiesRead) return;
     void refreshCapabilities(bootGeneration).then(() => {
       if (!chainWaiting() && !settling()) return refreshSession();
     });
   }, CHAIN_WAIT_MS);
   onCleanup(() => clearInterval(chainTimer));
   async function refreshCapabilities(gen: number) {
-    const request = ++capabilitiesRead;
+    capabilitiesRead?.abort();
+    const request = new AbortController();
+    capabilitiesRead = request;
+    const practice = opening() ? firstRead?.signal : undefined;
     let resolved: CommunityCapabilities | null = null;
     try {
-      const caps = await get<CommunityCapabilities>("/api/capabilities", opening() ? firstRead : undefined);
+      const caps = await limitedRequest(
+        (signal) => get<CommunityCapabilities>("/api/capabilities", { signal }),
+        readBudgetMs,
+        practice ? AbortSignal.any([practice, request.signal]) : request.signal,
+      );
       if (request !== capabilitiesRead || gen !== bootGeneration) return;
       resolved =
         caps &&
@@ -1607,8 +1616,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       }
       // Unknown or failed capabilities fail closed without blocking public reads.
       resolved = null;
+    } finally {
+      if (request === capabilitiesRead) capabilitiesRead = undefined;
     }
-    if (request !== capabilitiesRead || gen !== bootGeneration) return;
+    if (request.signal.aborted || gen !== bootGeneration) return;
     // The same answer again, while it waits, touches nothing that is open.
     if (resolved?.waiting && committedGen === gen && capabilitiesReady() &&
       JSON.stringify(resolved) === JSON.stringify(capabilities())) return;
@@ -1631,9 +1642,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       setOpeningCapabilities(caps);
   }
   function readPublic() {
-    // Give Home one budget for both public answers and any fallback feed.
+    // Share one startup budget across both public answers and any fallback feed.
     // Only the winning result can reach the state updates below.
-    return homeStartup && !boot() && !opening() && !settling()
+    return timedStartup && !boot() && !opening() && !settling()
       ? limitedRequest(readCommunity, readBudgetMs)
       : readCommunity();
   }
@@ -2245,11 +2256,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   // Owner-only publishing has no creator connection step. Preserved creator
   // connection routes stay on the server for the deferred integration.
 
+  // Home and these sign-in prompts wait for the community to be verified.
+  const timedStartup = !walletPage && !opening() && initialDance.kind === "none" &&
+    location.pathname === "/" && (view() === "home" || view() === "publish" || view() === "notifications");
   // Home's list and its code are asked for beside the settings, not after
   // them. Nothing of the list is shown until the settings say it may be.
-  const homeStartup = !walletPage && !opening() && initialDance.kind === "none" &&
-    location.pathname === "/" && view() === "home";
-  if (homeStartup) {
+  if (timedStartup && view() === "home") {
     void import("../media/home-feed.tsx").catch(() => undefined);
     const stop = new AbortController();
     const answer = earlyRead("/api/media/feed", stop.signal) ??
@@ -2600,8 +2612,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       !canOpenComposer()
     ) {
       return {
-        tone: "blocked",
-        title: "Not available here",
+        tone: capabilities() ? "blocked" : "retryable",
+        title: capabilities() ? "Not available here" : "Couldn’t load posting permissions",
         description:
           capabilities()?.upload === true && capabilities()?.publication === true
             ? "Sign in with the owner’s wallet to post songs."

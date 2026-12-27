@@ -1,4 +1,4 @@
-import { digest } from "../packages/protocol/index.ts";
+import { canonical, digest } from "../packages/protocol/index.ts";
 import {
   STUDY_POLICY,
   type StudyAttempt,
@@ -18,6 +18,7 @@ import {
   TELEGRAM_HISTORY_MS,
   TELEGRAM_OPEN_MS,
   actorKey,
+  sameActor,
   telegramCheck,
   type ChatActor,
 } from "../packages/telegram/contracts.ts";
@@ -33,7 +34,9 @@ import {
   type TelegramGrade,
   type TelegramTrialGradingPort,
 } from "../packages/telegram/grading.ts";
-import { trialDebitKey, trialExhaustedKey, trialQuotaKey } from "./telegram-trial-quota.ts";
+import type { TelegramStudyWork } from "../packages/telegram/work.ts";
+import { readTelegramSpeechJob } from "./telegram-job-privacy.ts";
+import { type TelegramTrialDebit, trialDebitKey, trialExhaustedKey, trialQuotaKey } from "./telegram-trial-quota.ts";
 
 const practiceFresh = (row: StudyLinePractice | undefined, now: number) =>
   typeof row?.lastPractisedAt === "number" &&
@@ -137,6 +140,51 @@ export class TelegramTrialLessons {
           : null,
     };
   }
+  /** Match a returned result while the original prompt and attempt still
+   * exist. Closing can retire a final result but must never award it. */
+  returnedGrade(record: TelegramTrialRecord) {
+    const { actor, id: lesson, state } = record;
+    const id = state.currentAttemptId, store = this.grants.store;
+    if (!id || state.status !== "active" ||
+        store.get(`return-assessed:${id}`) !== this.key(actor, lesson) ||
+        store.get(`lesson-pending:${actorKey(actor)}:${lesson}`) !== id)
+      return;
+    const view = this.view(record);
+    const key = `speech-job:${id}`;
+    const job = readTelegramSpeechJob<TelegramStudyWork>(store, key);
+    const debit = store.get<TelegramTrialDebit>(trialDebitKey(id));
+    if (
+      !job || (job.state !== "assessed" && job.state !== "settling") || job.id !== id || job.lessonId !== lesson ||
+      job.mode !== "trial" || job.grant !== null || job.retryOnRefusal ||
+      job.actor?.communityId !== actor.communityId || job.actor.botId !== actor.botId ||
+      job.actor.userId !== actor.userId || job.actor.chatId !== actor.chatId ||
+      !debit?.actor || !sameActor(debit.actor, job.actor) || debit.lessonId !== lesson ||
+      !Number.isSafeInteger(debit.day) || debit.day !== job.reservedDay
+    ) return;
+
+    // The job reader validates the stored grade. A state label on its own
+    // says nothing about the submission or its result.
+    const { grade, resolution, acceptedAt, finishedAt } = job;
+    if (
+      !grade || grade.correct !== (grade.matchKind !== "none") ||
+      grade.policyRevision !== record.policy || job.policy !== record.policy ||
+      job.submissionStarted !== true || !job.reservation?.started || job.failure !== null ||
+      resolution?.state !== "succeeded" || !/^0x[0-9a-f]{64}$/.test(resolution.evidenceDigest) ||
+      !Number.isSafeInteger(acceptedAt) || acceptedAt < view.startedAt ||
+      finishedAt === null || !Number.isSafeInteger(finishedAt) ||
+      finishedAt < acceptedAt || finishedAt > this.grants.now() ||
+      finishedAt >= view.startedAt + TELEGRAM_OPEN_MS
+    ) return;
+
+    const prompt = view.prompt;
+    if (
+      !prompt || job.songKey !== view.songKey || job.promptKey !== prompt.key ||
+      job.presentation !== prompt.presentation || job.take !== prompt.take ||
+      canonical(job.expected ?? null) !== canonical(prompt) ||
+      canonical(job.line ?? null) !== canonical(prompt.line)
+    ) return;
+    return job;
+  }
   reconcile(record: TelegramTrialRecord): TelegramTrialRecord {
     return this.grants.store.transaction(() => {
       const actor = record.actor,
@@ -171,7 +219,7 @@ export class TelegramTrialLessons {
     at: number,
     reason: "left" | "open_limit",
   ): TelegramTrialRecord {
-    const closed = {
+    const closed: TelegramTrialRecord = {
       ...record,
       revision: record.revision + 1,
       state: closeStudyLesson(
@@ -186,6 +234,18 @@ export class TelegramTrialLessons {
         reason,
       ),
     };
+    const saved = this.returnedGrade(record);
+    if (saved?.state === "assessed") {
+      // Cancel only application, preserving the outcome, finish time and debit until expiry.
+      this.grants.store.set(`speech-job:${saved.id}`, {
+        ...saved, state: "cancelled", voice: null,
+      });
+      this.grants.store.delete(`return-assessed:${saved.id}`);
+    } else if (saved?.state === "settling") {
+      // Only here can we still match the original prompt and attempt.
+      // Leave the job and its return marker intact across further copies.
+      closed.closedReceiptAttemptId = saved.id;
+    }
     this.grants.store.set(this.key(record.actor, record.id), closed);
     return closed;
   }
@@ -205,7 +265,10 @@ export class TelegramTrialLessons {
     const id = this.grants.store.get<string>(
       `trial-request:${actorKey(actor)}:${requestId}`,
     );
-    return id ? (this.record(actor, id).replaced ?? null) : null;
+    if (!id) return null;
+    const record = this.record(actor, id);
+    // A selection that finished this lesson did not replace another one.
+    return record.state.status === "completed" ? null : (record.replaced ?? null);
   }
   get(actor: ChatActor, id: string) {
     return this.view(this.reconcile(this.record(actor, id)));
@@ -355,7 +418,7 @@ export class TelegramTrialLessons {
       return this.get(actor, id);
     });
   }
-  apply(job: TelegramSpeechJob) {
+  apply(job: TelegramSpeechJob, songRequestId?: string) {
     const {
       actor,
       lessonId: id,
@@ -385,6 +448,14 @@ export class TelegramTrialLessons {
         durationMs,
         finishedAt,
       );
+      // If the reply is interrupted, the same tap must find this ending
+      // even though there is no longer an open lesson to resume.
+      if (songRequestId !== undefined && next.state.status === "completed") {
+        const key = `trial-request:${actorKey(actor)}:${songRequestId}`;
+        const previous = this.grants.store.get<string>(key);
+        telegramCheck(previous === undefined || previous === id, "telegram_request_conflict", 409);
+        this.grants.store.set(key, id);
+      }
       this.grants.store.set(this.key(actor, id), next);
       return this.view(this.reconcile(next));
     });

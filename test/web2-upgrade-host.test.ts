@@ -40,9 +40,12 @@ import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { signRecord } from "../deploy/linux/installed-records.ts";
+import { createRedirectLeaf } from "../deploy/linux/web2-host-keys.ts";
+import { canonicalDigest, signRecord } from "../deploy/linux/installed-records.ts";
 import { sshForwardingHint } from "../deploy/linux/operator-forwarding.ts";
+import { planDocument } from "../packages/community/hosted-enrollment.ts";
 import { uploadsLeave } from "../packages/community-media/room.ts";
+import { enrollmentPlan } from "./fixtures/wizard-operator-enrollment.ts";
 import { checkoutAccount } from "./fixtures/web2-shipment-root.ts";
 
 const run = promisify(execFile);
@@ -326,7 +329,7 @@ test("the service account's helper replaces whole files and follows no link", as
   assert.equal(await readFile(outside, "utf8"), "kept");
 });
 
-test("facts reports paid Live writer placement and Copy.release captures writer digests", async t => {
+async function installedSite(t: TestContext) {
   const base = await folder(t);
   await chmod(base, 0o700);
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
@@ -335,11 +338,310 @@ test("facts reports paid Live writer placement and Copy.release captures writer 
   const service = join(base, "service.json"), profile = join(base, "profile.json");
   const admission = join(base, "admission.json"), original = join(base, "web2-original.json");
   await mkdir(join(base, "service-secrets"), { mode: 0o700 });
-  await writeFile(profile, JSON.stringify({ frontPort: 4100, innerPort: 4101 }), { mode: 0o600 });
-  await writeFile(service, JSON.stringify({ trust, release: signed({ root: "/srv/old" }), runtimeProfileFile: profile }), { mode: 0o600 });
+  const selectWizard = (wizardDirectory: string) =>
+    writeFile(profile, JSON.stringify({ frontPort: 4100, innerPort: 4101, wizardDirectory }), { mode: 0o600 });
+  await selectWizard(join(base, "wizard"));
   await writeFile(admission, JSON.stringify(signed({ expiresAt: 1_900_000_000_000 })), { mode: 0o600 });
   await writeFile(original, JSON.stringify(signed({ draft: { enrollment: { communityId: "0x" + "aa".repeat(32) } } })), { mode: 0o600 });
 
+  const askFacts = async (live?: object, writerBeside = false, ingress = {}, origin = "https://community.example", generation = 1) => {
+    const root = generation === 1 ? "/srv/old" : "/srv/new";
+    await writeFile(service, JSON.stringify({ trust, release: signed({ root }), runtimeProfileFile: profile }), { mode: 0o600 });
+    await writeFile(join(base, "service-secrets/backend.json"), JSON.stringify({
+      wizardDirectory: join(base, "wizard"),
+      controlDirectory: join(base, "control"),
+      dns: { serverIpv4: "203.0.113.10" },
+      bindingPolicy: signed({
+        installationId: "site-1", origin, generation, expiresAt: 1_900_000_000_000,
+        bindingDirectory: base, currentAdmissionFile: admission,
+        graph: { releaseRoot: root, readbackKeyFile: join(base, "sockets/readback"), stateRoots: { database: join(base, "db") } },
+        target: {
+          resourceDirectory: join(base, "res"), stateRoot: join(base, "state"), maintenanceDirectory: join(base, "maint"),
+          docker: "/usr/bin/docker", dockerSha256: "d".repeat(64),
+          containers: [{ key: "app", name: "app", user: "1000:1000", argv: ["/bin/app"], network: "net", ports: [{ ip: "127.0.0.1", host: 8080, container: 8080 }] }],
+        },
+        ingress: writerBeside ? { writer: { writerHost: "writer.example", gatewayHost: "gateway.example", siteNetwork: "172.18.0.0/16", siteIpv4: "203.0.113.10" } } : ingress,
+        ...(live ? { live } : {}),
+      }),
+    }), { mode: 0o600 });
+    const going = run(process.execPath, [join(linux, "web2-upgrade-host-facts.ts"), "facts"]);
+    going.child.stdin!.end(JSON.stringify({ current: service }));
+    return JSON.parse((await going).stdout) as Record<string, unknown>;
+  };
+
+  return { base, askFacts, selectWizard };
+}
+
+// An interrupted preparation could forget a primary, accept a boolean as a
+// digest or keep the approval after changing only the unused rollover pin.
+test("primary Handshake preparation and the last check before shutdown compare every signed fact", async t => {
+  const { base, askFacts } = await installedSite(t);
+  const name = "site.hns-test", origin = "https://" + name;
+  const leaf = await createRedirectLeaf(base, name);
+  const allowedSpkiSha256 = [...leaf.allowedSpkiSha256, "b".repeat(64)];
+  const entrance = { ...leaf, allowedSpkiSha256 };
+  const ingress = {
+    schema: "pirate.linux-public-ingress/1", origin, upstreamServerName: name, upstream: "https://127.0.0.1:43443",
+    upstreamCaFile: "/config/root", upstreamCaSha256: "0".repeat(64), executable: "/tools/caddy", executableSha256: "1".repeat(64),
+    configurationFile: "/config/Caddyfile", dataDirectory: "/state/caddy", httpPort: 80, httpsPort: 443,
+    tls: { kind: "hns-primary", entrance },
+  };
+  const facts = await askFacts(undefined, false, ingress, origin);
+  const primary = { name, tlsCertSha256: leaf.tlsCertSha256, allowedSpkiSha256 };
+  const names = { hns: true, ens: false, primary };
+  const read = async (current: object, stage: "first" | "repeat" | "switch" | "interrupted" | "rolled_back") => {
+    const { stdout } = await run(python, ["-I", "-B", "-c", `
+import json, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import base, host, prepare, switch
+original, current, stage = json.loads(sys.argv[2])
+h = host.Host("site-1", "0" * 64)
+h.helper = lambda action, **options: current
+def unexpected(*args, **kwargs): raise AssertionError("unexpected write, approval or shutdown")
+h.arm = h.terminate = h.operation_file = h.run = unexpected
+if stage != "first":
+    h.done["facts"] = h.facts = original
+try:
+    if stage == "switch":
+        h.done.update(owner={}, candidate={"restartDeadlineAt": 2**52})
+        h.check_docker = lambda: None
+        switch.Switch(h, {"web": "web", "agent": "agent"}, unexpected).advance()
+    else:
+        step = prepare.Copy(h, None)
+        step.service_file = lambda: original["service"]
+        h.done["release"] = {"root": "/srv/new", "planDirectory": original["bindingDirectory"]}
+        h.clear_copies = h.check_docker = h.check_live = h.check_rewards = h.check_space = lambda: None
+        with tempfile.TemporaryDirectory() as directory:
+            h.state = Path(directory)
+            if stage == "repeat":
+                h.save = unexpected
+            if stage in ("interrupted", "rolled_back"):
+                h.done.update(window={}, candidate={}, owner={})
+                if stage == "rolled_back":
+                    h.save_stage("rolled_back")
+                    h.save_stage("ready")
+                attempt = h.attempt()
+            step.look()
+            saved = h.done if stage == "repeat" else json.loads((h.state / "steps.json").read_text())
+            if stage in ("interrupted", "rolled_back"):
+                assert saved["attempt"] > attempt and not {"window", "candidate", "owner"}.intersection(saved)
+            print(json.dumps(["prepared", saved["facts"]]))
+except base.Stop as stop:
+    print(json.dumps([stop.reason, stop.facts.get("checkedPrimary")]))
+`, parts, JSON.stringify([facts, current, stage])]);
+    return JSON.parse(stdout);
+  };
+  const placement = (host: string, pins: string[], address = facts.serverIpv4) => ({
+    ingressSha256: canonicalDigest(ingress),
+    records: [host + ". A " + address, ...pins.map(pin => "_443._tcp." + host + ". TLSA 3 1 1 " + pin)],
+  });
+  const changed = (change: object) => {
+    const next = { ...primary, ...change };
+    return { ...facts, names: { ...names, primary: next },
+      primaryPlacement: placement(next.name, Array.isArray(next.allowedSpkiSha256) ? next.allowedSpkiSha256 : []) };
+  };
+  for (const stage of ["first", "repeat", "switch"] as const) {
+    assert.deepEqual(await read(facts, stage), stage === "switch"
+      ? ["hns_primary_trust_unavailable", { ...primary, origin }] : ["prepared", facts]);
+    assert.deepEqual(facts.primaryPlacement, placement(name, allowedSpkiSha256));
+    for (const invalid of [
+      { ...facts, primaryPlacement: undefined }, { ...facts, primaryPlacement: placement(name, allowedSpkiSha256.slice(1)) },
+      { ...facts, primaryPlacement: placement("other.hns-test", allowedSpkiSha256) },
+      { ...facts, names: { hns: true, ens: false } }, { ...facts, hostnameMode: null },
+      ...[{ hns: 1 }, { hns: false }, { ens: 0 }, { primary: null }, { extra: false }].map(x => ({ ...facts, names: { ...names, ...x } })),
+      { ...facts, origin: origin + ":443" }, changed({ name: "other.hns-test" }), changed({ extra: true }),
+      { ...changed({ name: "site.localhost" }), origin: "https://site.localhost" },
+      changed({ tlsCertSha256: true }), changed({ tlsCertSha256: "A".repeat(64) }),
+      ...[[], [null], ["short"], [...allowedSpkiSha256, "c".repeat(64)], ["b".repeat(64), "b".repeat(64)]]
+        .map(pins => changed({ allowedSpkiSha256: pins })),
+    ]) assert.deepEqual(await read(invalid, stage), ["installed_facts_unexpected", null]);
+    if (stage === "first") continue;
+    for (const different of [
+      { ...facts, serverIpv4: "192.0.2.11", primaryPlacement: placement(name, allowedSpkiSha256, "192.0.2.11") },
+      { ...facts, primaryPlacement: { ...placement(name, allowedSpkiSha256), ingressSha256: "d".repeat(64) } },
+      changed({ tlsCertSha256: "a".repeat(64) }), changed({ allowedSpkiSha256: [...leaf.allowedSpkiSha256, "c".repeat(64)] }),
+      changed({ allowedSpkiSha256: [...allowedSpkiSha256].reverse() }),
+      { ...changed({ name: "other.hns-test" }), origin: "https://other.hns-test" },
+      await askFacts(undefined, false, { hnsRedirect: leaf }, origin), await askFacts(undefined, false, {}, origin),
+    ]) assert.deepEqual(await read(different, stage), ["installed_site_changed", null]);
+  }
+  // Connecting a bot or adding ENS invalidates the approval. A plain repeat
+  // must be able to record the new facts and start a fresh attempt.
+  for (const updated of [
+    { ...facts, telegram: { botId: "12345", generation: 1 } },
+    { ...facts, names: { ...names, ens: true } },
+  ]) {
+    assert.deepEqual(await read(updated, "switch"), ["installed_site_changed", null]);
+    for (const stage of ["interrupted", "rolled_back"] as const)
+      assert.deepEqual(await read(updated, stage), ["prepared", updated]);
+  }
+
+  // The host reads the prepared request again before offering it for approval.
+  const { stdout } = await run(python, ["-I", "-B", "-c", `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import base, host, prepare
+facts, ingress = json.loads(sys.argv[2])
+h = host.Host("site-1", "0" * 64)
+h.facts, h.done["candidate"] = facts, {}
+step = prepare.Copy(h, None)
+row = {"review": "/review", "requestSha256": "0" * 64}
+step.pass_config = lambda n: row
+policy = {"generation": 2, "installationId": h.id, "origin": facts["origin"], "ingress": ingress,
+          "target": {"dockerSha256": facts["dockerSha256"]}}
+for change in [{}, {"generation": 1}, {"origin": "https://other.hns-test"}, {"installationId": "other"},
+               {"ingress": dict(ingress, tls={"kind": "local-fixture-ca"})},
+               {"ingress": dict(ingress, upstreamCaFile="/other")}]:
+    h.get = lambda *args: json.dumps({"successorPolicyBody": {**policy, **change}})
+    try:
+        assert step.first() == row and not change, change
+    except base.Stop as stop:
+        assert change and stop.reason == "installed_site_changed", stop.reason
+print("checked request")
+`, parts, JSON.stringify([facts, ingress])]);
+  assert.equal(stdout.trim(), "checked request");
+  await writeFile(leaf.tlsCertFile, Buffer.concat([await readFile(leaf.tlsCertFile), Buffer.from("\n")]));
+  await assert.rejects(askFacts(undefined, false, ingress, origin), /hns_primary_identity_unavailable/);
+});
+
+// A primary must never be offered another name or mistaken for the optional redirect.
+test("primary Handshake upgrade facts keep the verified name and refuse unsupported upgrades", async t => {
+  const { base, askFacts, selectWizard } = await installedSite(t);
+  const name = "site.hns-test", origin = "https://" + name;
+  const entrance = await createRedirectLeaf(base, name);
+  const ingress = {
+    schema: "pirate.linux-public-ingress/1", origin, upstreamServerName: name, upstream: "https://127.0.0.1:43443",
+    upstreamCaFile: "/config/root", upstreamCaSha256: "0".repeat(64), executable: "/tools/caddy", executableSha256: "1".repeat(64),
+    configurationFile: "/config/Caddyfile", dataDirectory: "/state/caddy", httpPort: 80, httpsPort: 443,
+    tls: { kind: "hns-primary", entrance },
+  };
+  const facts = (change = {}) => askFacts(undefined, false, { ...ingress, ...change }, origin);
+  assert.deepEqual((await askFacts()).names, { hns: false, ens: false });
+  assert.deepEqual((await askFacts(undefined, false, { hnsRedirect: entrance })).names, { hns: true, ens: false });
+  const primary = await facts(), { tlsCertSha256, allowedSpkiSha256 } = entrance;
+  assert.deepEqual(primary.names, { hns: true, ens: false, primary: { name, tlsCertSha256, allowedSpkiSha256 } });
+  const { stdout } = await run(python, ["-I", "-B", "-c", `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import base, host
+h = host.Host("site-1", "0" * 64)
+h.helper = lambda action, **_: json.loads(sys.argv[2])
+h.facts = json.loads(sys.argv[2])
+try: h.verify_owner()
+except base.Stop as stop: print(stop.reason)`, parts, JSON.stringify(primary)]);
+  assert.equal(stdout.trim(), "hns_primary_trust_unavailable");
+  const wizard = join(base, "wizard"), journal = join(wizard, "web2-wizard-original.json");
+  await mkdir(wizard, { mode: 0o700 });
+  const roles = { controller: `0x${"4".repeat(40)}`, publisher: `0x${"5".repeat(40)}` } as const;
+  const site = { name: "Web2 community", origin };
+  const plan = planDocument((await enrollmentPlan(roles, site)).plan);
+  const ordinary = { ...site, ...roles };
+  const request = { ...ordinary, hostname: name, hostnameMode: "hns-primary", hostInstallationId: "site-1" };
+  for (const different of [ordinary, { ...request, hostname: "other.hns-test" },
+    { ...request, origin: "https://other.hns-test" }, { ...request, hostInstallationId: "site-2" }]) {
+    await writeFile(journal, JSON.stringify({ plan, request: different }), { mode: 0o600 });
+    await assert.rejects(facts(), /web2_original_selection_changed/);
+  }
+  await writeFile(journal, JSON.stringify({ plan, request }));
+  assert.deepEqual(await facts(), primary);
+  await assert.rejects(askFacts(undefined, false, {}, origin), /web2_original_selection_changed/);
+  // The service would read another request at the same URL. Even matching
+  // requests cannot make two different Wizard directories interchangeable.
+  const other = join(base, "other-wizard");
+  await mkdir(other, { mode: 0o700 });
+  await selectWizard(other);
+  for (const saved of [ordinary, request]) {
+    await writeFile(join(other, "web2-wizard-original.json"), JSON.stringify({ plan, request: saved }), { mode: 0o600 });
+    await assert.rejects(facts(), /web2_upgrade_wizard_directory_changed/);
+  }
+  await selectWizard(wizard);
+  await rm(journal);
+  await assert.rejects(facts({ hnsRedirect: entrance }), /hns_primary_selection_invalid/);
+  await assert.rejects(facts({ tls: { kind: "hns-primary", entrance: { ...entrance, allowedSpkiSha256: ["0".repeat(64)] } } }),
+    /hns_primary_identity_unavailable/);
+  await rm(entrance.tlsKeyFile);
+  await assert.rejects(facts(), /hns_primary_identity_unavailable/);
+  assert.deepEqual((await askFacts(undefined, false, { hnsRedirect: entrance })).names, { hns: true, ens: false });
+});
+
+// Trust is closed. Build both installed states ourselves. The offline command
+// model supplies approval and tool effects, including failures before completion.
+// A stale answer on either side must prevent a successful restart or repeat.
+test("primary Handshake upgrade checks both generations on rollback, reboot and repeat", async t => {
+  const { base, askFacts } = await installedSite(t);
+  const name = "site.hns-test", origin = "https://" + name;
+  const leaf = await createRedirectLeaf(base, name);
+  const entrance = { ...leaf, allowedSpkiSha256: [...leaf.allowedSpkiSha256, "c".repeat(64)] };
+  const ingress = {
+    schema: "pirate.linux-public-ingress/1", origin, upstreamServerName: name, upstream: "https://127.0.0.1:43443",
+    upstreamCaFile: "/config/root", upstreamCaSha256: "0".repeat(64), executable: "/tools/caddy", executableSha256: "1".repeat(64),
+    configurationFile: "/config/Caddyfile", dataDirectory: "/state/caddy", httpPort: 80, httpsPort: 443,
+    tls: { kind: "hns-primary", entrance },
+  };
+  const prior = await askFacts(undefined, false, ingress, origin);
+  const next = await askFacts(undefined, false, ingress, origin, 2);
+  const { stdout } = await run(python, ["-I", "-B", "-c", `
+import json, runpy, sys
+model = runpy.run_path(sys.argv[1])
+prior, successor = json.loads(sys.argv[2])
+command, web = model["command"], model["WEB"]
+def server(phase):
+    s = model["Server"](phases=model["ROTATED"], fail_at=phase, always=True)
+    s.id = prior["installationId"]
+    s.done["facts"] = s.facts = prior
+    s.done["place"] = {"root": successor["priorRoot"]}
+    s.answers, s.reads = [prior, successor], []
+    original = s.helper
+    def helper(action, **options):
+        if action != "facts":
+            return original(action, **options)
+        assert options["current"] == prior["service"]
+        s.reads.append(s.boot)
+        return s.answers[s.boot - 1]
+    s.helper = helper
+    return s
+
+for phase in [*model["ROTATED"], "starting", None]:
+    generation, code = (1, 4) if phase else (2, 0)
+    s = server(phase)
+    assert command(s) == code, (phase, s.said)
+    assert s.reads == [generation] and s.boot == generation and s.site_answers(), (phase, s.trace, s.reads)
+    s.restart()
+    assert command(s, "--continue") == code and s.reads == [generation, generation]
+    assert s.done["facts"] == prior and s.running == model["WHOLE"][generation - 1]
+    s.answers[generation - 1] = dict(s.answers[generation - 1], serverIpv4="192.0.2.33")
+    assert command(s, "--continue") == 5 and "installed_site_changed" in s.said, s.said
+
+    # A changed readback must not start either web unit. Reopening the record
+    # after the original identity is restored must finish the saved direction.
+    s = server(phase)
+    s.answers.reverse()
+    assert command(s) == 5 and web not in s.running and web not in s.on, (phase, s.said)
+    s.restart()
+    s.answers.reverse()
+    # Keep the correct generation, root and address. Change one field per boot.
+    installed = s.answers[generation - 1]
+    names, placement = installed["names"], installed["primaryPlacement"]
+    primary = names["primary"]
+    for changed in [
+        dict(installed, names=dict(names, primary=dict(primary, tlsCertSha256="a" * 64))),
+        dict(installed, names=dict(names, primary=dict(primary, allowedSpkiSha256=[primary["allowedSpkiSha256"][0], "b" * 64]))),
+        dict(installed, primaryPlacement=dict(placement, ingressSha256="d" * 64)),
+    ]:
+        s.answers[generation - 1] = changed
+        assert command(s, "--continue") == 5 and "installed_site_changed" in s.said, (phase, s.said)
+        assert web not in s.running and web not in s.on, phase
+        s.restart()
+    s.answers[generation - 1] = installed
+    assert command(s, "--continue") == code and s.boot == generation and s.site_answers(), s.said
+print("checked both directions")
+`, join(import.meta.dirname, "fixtures/web2-upgrade-host-model.py"), JSON.stringify([prior, next])]);
+  assert.equal(stdout.trim(), "checked both directions");
+});
+
+test("facts reports paid Live writer placement and Copy.release captures writer digests", async t => {
+  const { base, askFacts } = await installedSite(t);
   const paid = {
     schema: "pirate.web2-live-policy/1", enabled: true, hostWallet: "0x" + "11".repeat(20),
     swarmNodeUrl: "https://writer.example", swarmGatewayUrl: "https://gateway.example",
@@ -350,29 +652,6 @@ test("facts reports paid Live writer placement and Copy.release captures writer 
     swarmNodeUrl: "https://writer.example", swarmGatewayUrl: "https://gateway.example",
     feedKeyFile: "/run/live/feed", postageBatchId: "55".repeat(32),
   };
-  const askFacts = async (live?: object, writerBeside = false) => {
-    await writeFile(join(base, "service-secrets/backend.json"), JSON.stringify({
-      wizardDirectory: join(base, "wizard"),
-      controlDirectory: join(base, "control"),
-      dns: { serverIpv4: "203.0.113.10" },
-      bindingPolicy: signed({
-        installationId: "site-1", origin: "https://community.example", generation: 1, expiresAt: 1_900_000_000_000,
-        bindingDirectory: base, currentAdmissionFile: admission,
-        graph: { releaseRoot: "/srv/old", readbackKeyFile: join(base, "sockets/readback"), stateRoots: { database: join(base, "db") } },
-        target: {
-          resourceDirectory: join(base, "res"), stateRoot: join(base, "state"), maintenanceDirectory: join(base, "maint"),
-          docker: "/usr/bin/docker", dockerSha256: "d".repeat(64),
-          containers: [{ key: "app", name: "app", user: "1000:1000", argv: ["/bin/app"], network: "net", ports: [{ ip: "127.0.0.1", host: 8080, container: 8080 }] }],
-        },
-        ingress: writerBeside ? { writer: { writerHost: "writer.example", gatewayHost: "gateway.example", siteNetwork: "172.18.0.0/16", siteIpv4: "203.0.113.10" } } : {},
-        ...(live ? { live } : {}),
-      }),
-    }), { mode: 0o600 });
-    const going = run(process.execPath, [join(linux, "web2-upgrade-host-facts.ts"), "facts"]);
-    going.child.stdin!.end(JSON.stringify({ current: service }));
-    return JSON.parse((await going).stdout) as Record<string, unknown>;
-  };
-
   const cases: [string, object | undefined, boolean, string | null][] = [
     ["no live", undefined, false, null],
     ["fixed live", fixed, false, null],

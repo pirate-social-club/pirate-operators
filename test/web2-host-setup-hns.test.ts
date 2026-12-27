@@ -7,9 +7,10 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
 import type { Web2BootstrapRelease } from "../deploy/linux/installed-release.ts";
-import { renderPublicIngress } from "../deploy/linux/public-ingress.ts";
+import { requireCanonicalTrust } from "../deploy/linux/shared-ingress.ts";
+import { publicIngressFrom, renderPublicIngress } from "../deploy/linux/public-ingress.ts";
 import { runHostCompose } from "../deploy/linux/web2-host-compose-cli.ts";
-import { composeHost, composeLayout, type HostFacts } from "../deploy/linux/web2-host-compose.ts";
+import { composeHost, composeHostIngress, composeLayout, type HostFacts } from "../deploy/linux/web2-host-compose.ts";
 import { handshakeRecords } from "../apps/community-wizard/server/web2-handshake-records.ts";
 import { createHostIdentities, createRedirectLeaf, redirectRecords } from "../deploy/linux/web2-host-keys.ts";
 import { h, hostServicesFixture } from "./fixtures/web2-host-setup.ts";
@@ -35,15 +36,19 @@ ${code}`, program, ...args]);
   return JSON.parse(stdout);
 }
 
+function readChoices(file: string) {
+  return python(`
+try: print(json.dumps(m.load_choices(sys.argv[2])))
+except m.Stop as stop: print(json.dumps(stop.report))`, file);
+}
+
 test("the choices accept one optional Handshake name and refuse anything else", async t => {
   const base = await root(t), file = join(base, "choices.json");
   const chosen = { schema: "pirate.web2-host-setup/1", hostname: "community.example", serverIpv4, features: [],
     shipment: { directory: "/srv/shipment", sha256: "1".repeat(64) } };
   const load = async (change: object) => {
     await writeFile(file, JSON.stringify({ ...chosen, ...change }));
-    return python(`
-try: print(json.dumps(m.load_choices(sys.argv[2])))
-except m.Stop as stop: print(json.dumps(stop.report))`, file);
+    return readChoices(file);
   };
   const plain = await load({});
   assert(!("error" in plain) && !("hnsHostname" in plain));
@@ -53,6 +58,116 @@ except m.Stop as stop: print(json.dumps(stop.report))`, file);
     "https://club.18p", "club.18p/", "club.18p?x", "user@club.18p", "*.18p", "-club.18p", "club-.18p", "ab--c.18p", "192.0.2.1", "club.77",
     "club.0x7", "club.0xff", "::1", "[::1]", "club.localhost", "clüb.18p", "x".repeat(64) + ".18p", "community.example"])
     assert.deepEqual(await load({ hnsHostname }), { error: "choices_hns_hostname_invalid" }, String(hnsHostname));
+});
+
+const primaryChoice = { schema: "pirate.web2-host-setup/1", hostname: "site.hnstest", hostnameMode: "hns-primary",
+  serverIpv4, features: [], shipment: { directory: "/srv/shipment", sha256: "1".repeat(64) } };
+
+test("primary Handshake choices preserve one explicit origin without admitting it", async t => {
+  const base = await root(t), file = join(base, "choices.json");
+  const load = async (change: object) => {
+    await writeFile(file, JSON.stringify({ ...primaryChoice, ...change }));
+    return readChoices(file);
+  };
+  const plain = await load({ hostnameMode: undefined });
+  assert.equal(plain.hostname, "site.hnstest");
+  assert(!("hostnameMode" in plain || "hnsHostname" in plain));
+  const selected = await load({});
+  assert.deepEqual(selected, { ...plain, hostnameMode: "hns-primary" });
+
+  // Supply only synthetic leaf metadata to the structural composer. No key or listener exists.
+  const caddy = join(base, "caddy");
+  await writeFile(caddy, "fixture");
+  const { hostname, features, ports, serverIpv4: address } = selected;
+  const primary = { hnsHostname: hostname, tlsCertFile: "/manual/leaf", tlsKeyFile: "/manual/key",
+    tlsCertSha256: "2".repeat(64), allowedSpkiSha256: ["3".repeat(64)] };
+  const described = await composeHostIngress({ schema: "pirate.web2-host-facts/1", hostname, features, ports,
+    serverIpv4: address, paths: { state: base, caddy }, primary }, { hostname, upstreamCaSha256: "4".repeat(64) });
+  const ingress = publicIngressFrom(JSON.parse(JSON.stringify(described)));
+  assert.equal(ingress.origin, "https://site.hnstest");
+  assert.equal(ingress.upstreamServerName, "site.hnstest");
+  assert.deepEqual(ingress.tls, { kind: selected.hostnameMode, entrance: primary });
+  assert(!("hnsRedirect" in ingress));
+  assert.throws(() => requireCanonicalTrust(ingress), /hns_primary_trust_unavailable/);
+
+  for (const field of ["schema", "hostname", "serverIpv4", "shipment", "features"])
+    assert.equal((await load({ [field]: undefined })).error, "choices_fields_invalid", field);
+  for (const hostname of ["site", "sub.site.hnstest", "Site.hnstest", "site.hnstest.", "site.77", "site.0xff",
+    "site.localhost", "ab--c.hnstest", "site.xn--test", "site.hnstest:443", "https://site.hnstest"])
+    assert.ok((await load({ hostname })).error, hostname);
+  for (const change of [{ hostnameMode: true }, { hostnameMode: null }, { hostnameMode: "public-acme" },
+    { hnsHostname: hostname }, { hnsHostname: "other.hnstest" }, { ensMirrorAdmissionFile: "/manual/admission" }, { primary }])
+    assert.ok((await load(change)).error, JSON.stringify(change));
+  const both = { ensName: "other.eth", features: ["live"] };
+  for (const change of [{ hnsHostname: "other.hnstest" }, { ensMirrorAdmissionFile: "/manual/admission" }])
+    assert.deepEqual(await load({ ...both, ...change }), { error: "hns_primary_selection_invalid" });
+  for (const change of [{ primary }, { verified: true }])
+    assert.deepEqual(await load({ ...both, ...change }), { error: "choices_fields_invalid" });
+  assert.deepEqual(await load({ ...both, ensName: "other.example" }), { error: "choices_ens_name_invalid" });
+  assert.deepEqual(await load({ ...both, features: ["live", "live"] }), { error: "choices_features_invalid" });
+  assert.deepEqual(await load({ ensRpcUrl: "https://rpc.example" }), { error: "choices_ens_name_missing" });
+  await writeFile(file, JSON.stringify(primaryChoice).replace("{", '{"hostname":"other.hnstest",'));
+  assert.ok((await readChoices(file)).error);
+});
+
+for (const [label, selection] of [
+  ["", {}],
+  [" with .eth only", { ensName: "other.eth" }],
+  [" with Live only", { features: ["live"] }],
+  [" with .eth and Live", { ensName: "other.eth", features: ["live"] }],
+] as const) {
+  test(`primary Handshake choices${label} stop the setup command before it takes the recognition file`, async t => {
+    const base = await root(t), file = join(base, "choices.json"), marker = join(base, "recognition-key.json");
+    const choices = { ...primaryChoice, ...selection, recognition: { binding: join(base, "binding"), credentials: marker } };
+    await writeFile(marker, "untouched", { mode: 0o600 });
+    await writeFile(file, JSON.stringify(choices));
+    assert.deepEqual(await readChoices(file), { ...choices, drawingSender: false, installDocker: false,
+      ports: { front: 8789, inner: 8790, upstream: 29443 } });
+    for (const args of [[], ["--names"], ["--approve", "1".repeat(64)], ["--stop-attended"]]) {
+      await assert.rejects(run("/usr/bin/python3", ["-I", "-B", program, file, ...args]),
+        (failure: { code: number; stderr: string; stdout: string }) => {
+          assert.equal(failure.code, 1);
+          assert.equal(failure.stdout, "");
+          assert.deepEqual(JSON.parse(failure.stderr), { error: "hns_primary_trust_unavailable" });
+          return true;
+        });
+      assert.equal(await readFile(marker, "utf8"), "untouched");
+    }
+  });
+}
+
+test("interrupted setup keeps the exact hostname and mode and treats old records as ordinary", async t => {
+  const base = await root(t, "site-hnstest"), file = join(base, "site-hnstest/steps.json");
+  const ordinary = { hostname: primaryChoice.hostname, serverIpv4, features: [], drawingSender: false,
+    serviceUser: "operator", ports: { front: 8789, inner: 8790, upstream: 29443 },
+    shipment: primaryChoice.shipment.sha256, communityKey: null };
+  const primary = { ...ordinary, hostnameMode: "hns-primary" };
+  const redirect = { ...ordinary, hnsHostname: "other.hnstest" };
+  // Synthetic interruptions only. Read the fixed choices without running setup or granting trust.
+  const resume = async (saved: object, selection: object) => {
+    const bytes = JSON.stringify({ choices: saved });
+    await writeFile(file, bytes);
+    const result = await python(`
+class Machine(m.Host):
+    setup = Path(sys.argv[2])
+s = m.Setup(Machine(), json.loads(sys.argv[3]))
+try:
+    s.recorded()
+    print(json.dumps(s.fixed))
+except m.Stop as stop:
+    print(json.dumps(stop.report))`, base, JSON.stringify({ ...ordinary, ...selection, shipment: primaryChoice.shipment }));
+    assert.equal(await readFile(file, "utf8"), bytes);
+    return result;
+  };
+  assert.deepEqual(await resume(ordinary, {}), ordinary);
+  assert.deepEqual(await resume(redirect, { hnsHostname: redirect.hnsHostname }), redirect);
+  assert.deepEqual(await resume(primary, { hostnameMode: "hns-primary" }), primary);
+  const changed = { error: "choices_changed" };
+  assert.deepEqual(await resume(primary, {}), changed);
+  assert.deepEqual(await resume(primary, { hostnameMode: "public-acme" }), changed);
+  assert.deepEqual(await resume(ordinary, { hostnameMode: "hns-primary" }), changed);
+  assert.deepEqual(await resume({ ...primary, hostname: "other.hnstest" }, { hostnameMode: "hns-primary" }), changed);
+  assert.deepEqual(await resume(redirect, {}), changed);
 });
 
 test("setup records, requests and shows the name only when it was chosen", async t => {
@@ -202,6 +317,7 @@ test("a chosen name composes into the signed ingress, and without one nothing ch
   const now = Date.now();
   const compose = (change: Partial<HostFacts>) => composeHost({ facts: { ...facts, ...change }, services, identities, bootstrap, now,
     issuer: { issuerDigest: "4".repeat(64), trust: { keyId: "host", spki: "spki" } } });
+  await assert.rejects(compose({ primary: redirect.tls }), /hns_primary_trust_unavailable/);
   const plain = await compose({}), named = await compose({ redirect: redirect.tls });
   const ingress = named.provision.bindingPolicyBody.ingress!;
   assert.deepEqual(ingress.hnsRedirect, redirect.tls);

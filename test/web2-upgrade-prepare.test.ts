@@ -52,7 +52,7 @@ import {
 import { TEN_YEAR_OWNER_WINDOW_MS } from "../deploy/linux/web2-host-provision.ts";
 import type { Web2HostAdmission, Web2InstallPlan } from "../deploy/linux/web2-profile-authority.ts";
 import {
-  web2TargetDigest,
+  validateWeb2SuccessorFeatures, web2TargetDigest,
   type Web2RuntimeBindingPolicy,
 } from "../deploy/linux/web2-runtime-binding.ts";
 import {
@@ -1517,6 +1517,43 @@ async function createSyntheticFixture(
     cleanup,
   };
 }
+
+// A primary cannot be installed yet. Build the prior state directly. A
+// replacement at the same URL, even with the same leaf, must fail continuity
+// before trying to use the new files or reaching the independent trust gate.
+it("primary Handshake successor inherits the entire signed entrance before admission", async t => {
+  const outside = await mkdtemp(join(tmpdir(), "primary-leaf-"));
+  t.after(() => rm(outside, { recursive: true, force: true }));
+  const leaf = await sharedLeaf(outside), origin = "https://" + leaf.hnsHostname;
+  const entrance = { ...leaf, allowedSpkiSha256: [...leaf.allowedSpkiSha256, "b".repeat(64)] };
+  const fx = await createSyntheticFixture({ publicPorts: true });
+  t.after(() => fx.cleanup());
+  const { candidate } = fx.config;
+  const ingress: PublicIngress = { ...fx.priorPolicyBody.ingress, origin, upstreamServerName: leaf.hnsHostname,
+    tls: { kind: "hns-primary", entrance } };
+  const prior = { ...fx.priorPolicyBody, origin, ingress };
+  const { successorPolicyBody: next, successorBootstrapBody: release } = deriveWeb2SuccessorInputs({
+    sourceHead: GEN2_SOURCE_HEAD, sourceTree: CANDIDATE_TREE, installedReleaseRoot: candidate.installedReleaseRoot,
+    imageId: candidate.imageId, builtArtifacts: fx.primaryBuild.builtArtifacts, priorPolicy: prior,
+    originalPlan: fx.originalPlanBody, successorContainers: candidate.successorContainers,
+    issuedAt: candidate.issuedAt, expiresAt: fx.candidateExpiresAt,
+  });
+  assert.equal(next.generation, prior.generation + 1);
+  assert.equal(next.origin, origin);
+  assert.deepEqual(next.ingress, ingress);
+  await assert.rejects(validateWeb2SuccessorFeatures(prior, next, release), /hns_primary_trust_unavailable/);
+  const ordinary = { ...next, ingress: fx.priorPolicyBody.ingress };
+  await assert.rejects(validateWeb2SuccessorFeatures(prior, ordinary, release), /hns_primary_downgrade_refused/);
+  await assert.rejects(validateWeb2SuccessorFeatures(fx.priorPolicyBody, next, release), /hns_primary_binding_changed/);
+  for (const change of [
+    { hnsHostname: "other.hns-test" }, { tlsCertSha256: "0".repeat(64) },
+    { allowedSpkiSha256: [...entrance.allowedSpkiSha256].reverse() }, { allowedSpkiSha256: leaf.allowedSpkiSha256 },
+    { tlsCertFile: join(outside, "other.pem") }, { tlsKeyFile: join(outside, "other.key") },
+  ]) {
+    const altered: PublicIngress = { ...ingress, tls: { kind: "hns-primary", entrance: { ...entrance, ...change } } };
+    await assert.rejects(validateWeb2SuccessorFeatures(prior, { ...next, ingress: altered }, release), /hns_primary_binding_changed/);
+  }
+});
 
 describe("Web2 offline upgrade candidate preparation and reproducible build verification", () => {
   it("binds a 300 to 60 second maintenance change through both preparation passes", async (t) => {

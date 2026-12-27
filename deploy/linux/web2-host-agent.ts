@@ -38,6 +38,7 @@ import { validateAttendedGate, type AttendedGate } from "./web2-attended-import.
 import { startManagedKeyAgent, type Web2SigningAdmission } from "./managed-key-channel.ts";
 import { emittedAgentPath, upgradeSigningGuard } from "./web2-upgrade-agent.ts";
 import type { RegisteredPlanPolicy } from "./web2-plan-signing.ts";
+import { manualEntrance, requireCanonicalTrust } from "./shared-ingress.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
 import { web2TargetDigest, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { acquireWeb2ServiceControl } from "./web2-service-lease.ts";
@@ -464,8 +465,9 @@ export async function resolveWeb2HostAgentConfig(
     }
   }
   const capturedList = [...capturedRoots];
-  if (ingress.hnsRedirect) {
-    const { tlsCertFile, tlsKeyFile } = ingress.hnsRedirect;
+  const entrance = manualEntrance(ingress);
+  if (entrance) {
+    const { tlsCertFile, tlsKeyFile } = entrance;
     for (const dir of new Set([dirname(tlsCertFile), dirname(tlsKeyFile)])) {
       await assertDisjointFromRoots(dir, [
         ...capturedRoots, controlDirectory, agentDirectory, web2SigningDirectory,
@@ -476,6 +478,7 @@ export async function resolveWeb2HostAgentConfig(
       ]);
       capturedList.push(dir);
     }
+    if (ingress.tls.kind === "hns-primary") requireCanonicalTrust(ingress);
   }
   for (const privatePath of [
     controlDirectory,

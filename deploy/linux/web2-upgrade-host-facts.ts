@@ -7,6 +7,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseInstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
+import { checkSavedWeb2Selection } from "../../apps/community-wizard/server/web2-journal.ts";
+import { redirectRecords } from "./web2-host-keys.ts";
+import { policyPrimary, verifiedPrimaryIdentity } from "./shared-ingress.ts";
 import { hash } from "./backend-state.ts";
 import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
@@ -53,7 +56,14 @@ const actions = {
     const admission = verifyRecord(await readPrivateJSON<SignedRecord<{ expiresAt: number }>>(policy.currentAdmissionFile), boot.trust);
     const original = verifyRecord(await readPrivateJSON<SignedRecord<Web2InstallPlan>>(
       join(policy.bindingDirectory, "web2-original.json"), MAX), boot.trust);
-    const { frontPort, innerPort } = await readPrivateJSON<{ frontPort: number; innerPort: number }>(boot.runtimeProfileFile, MAX);
+    const primary = policyPrimary(policy);
+    const { frontPort, innerPort, wizardDirectory } = await readPrivateJSON<{
+      frontPort: number; innerPort: number; wizardDirectory: string;
+    }>(boot.runtimeProfileFile, MAX);
+    assert(typeof wizardDirectory === "string" && wizardDirectory === backend.wizardDirectory, "web2_upgrade_wizard_directory_changed");
+    await checkSavedWeb2Selection(wizardDirectory, primary && {
+      hostnameMode: "hns-primary", hostname: primary.hnsHostname,
+    }, policy.installationId);
     return {
       service: input.current, installationId: policy.installationId, origin: policy.origin, generation: policy.generation,
       nextGeneration: policy.generation + 1, priorRoot: bootstrap.root, priorExpiresAt: policy.expiresAt,
@@ -62,10 +72,19 @@ const actions = {
       databaseDirectory: policy.graph.stateRoots.database, maintenanceDirectory: policy.target.maintenanceDirectory,
       databaseCopies: UPGRADE_DATABASE_COPIES,
       socketDirectory: dirname(policy.graph.readbackKeyFile), docker: policy.target.docker, dockerSha256: policy.target.dockerSha256,
-      ports: [frontPort, innerPort], controlDirectory: backend.controlDirectory, telegram: web2TelegramPolicyIsWizardManaged(policy.telegram) ? await installedTelegram(backend.wizardDirectory) : null,
+      ports: [frontPort, innerPort], controlDirectory: backend.controlDirectory, telegram: web2TelegramPolicyIsWizardManaged(policy.telegram) ? await installedTelegram(wizardDirectory) : null,
       communityId: original.draft.enrollment.communityId, serverIpv4: backend.dns.serverIpv4,
+      // A missing identity must not turn a primary into an optional redirect.
+      ...(primary && {
+        hostnameMode: "hns-primary",
+        primaryPlacement: {
+          ingressSha256: canonicalDigest(policy.ingress),
+          records: redirectRecords(primary, backend.dns.serverIpv4),
+        },
+      }),
       names: {
-        hns: policy.ingress.hnsRedirect !== undefined,
+        hns: primary !== undefined || policy.ingress.hnsRedirect !== undefined,
+        ...(primary && { primary: { name: primary.hnsHostname, ...await verifiedPrimaryIdentity(primary) } }),
         ens: policy.ensMirrorAdmissionSha256 !== undefined || backend.ensMirrorAdmissionFile !== undefined,
       },
       writer: selectsPaidLive(policy.live) ? (policy.ingress.writer !== undefined ? "here" : "elsewhere") : null,

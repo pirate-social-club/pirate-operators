@@ -3,7 +3,9 @@ import { X509Certificate } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { hash } from "./backend-state.ts";
-import { spkiSha256OfCertificate } from "./hns-redirect-entrance.ts";
+import { primaryFolder } from "./community-copy-files.ts";
+import { policyPrimary, verifiedPrimaryIdentity } from "./shared-ingress.ts";
+import { spkiSha256OfCertificate, type HnsRedirectTls } from "./hns-redirect-entrance.ts";
 import { readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import { readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
 import { certificateFits, createRedirectLeaf, hostRedirect, redirectRecords } from "./web2-host-keys.ts";
@@ -15,8 +17,9 @@ import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
  * have added one, so no file of setup is asked. The public records of each name hold
  * a key, so a name comes back with that key: a new one would switch the name off. */
 export interface CopiedNames {
-  /** `folder` is below the keys, and null if the copy does not have the key, or one that does not fit. */
-  hns: { name: string; folder: string | null } | null;
+  /** Only a redirect can return without a matching pair below the keys folder. */
+  hns: { name: string; folder: string | null; primary?: never } |
+    { name: string; folder: string; primary: Pick<HnsRedirectTls, "tlsCertSha256" | "allowedSpkiSha256"> & { records?: string[] } } | null;
   /** As setup asks for it. `ensName` is null if the copy does not say the name. */
   ens: { ensName: string | null; ensKey?: { label: string; ipns: string }; ensRpcUrl?: string; publishedRootCid?: string } | null;
 }
@@ -56,12 +59,20 @@ export async function copiedLearning(opened: string): Promise<CopiedLearning | u
   return { releaseHash: learning.releaseHash, window: { quoteValidFrom, quoteValidUntil, ...(cutoff === undefined ? {} : { cutoff }) } };
 }
 
-export async function copiedNames(opened: string): Promise<CopiedNames> {
+export async function copiedNames(opened: string, serverIpv4?: string): Promise<CopiedNames> {
   const { trust, policy, ensAdmissionFile } = await copiedPolicy(opened), redirect = policy.ingress?.hnsRedirect;
-  return {
-    hns: redirect ? { name: redirect.hnsHostname, folder: await leafFolder(join(opened, "keys"), redirect.allowedSpkiSha256) } : null,
-    ens: await copiedEns(opened, policy, trust, ensAdmissionFile),
-  };
+  const primary = policyPrimary(policy), keys = join(opened, "keys");
+  let hns: CopiedNames["hns"] = null;
+  if (primary) {
+    const folder = primaryFolder(primary);
+    const identity = await verifiedPrimaryIdentity({ ...primary,
+      tlsKeyFile: join(keys, folder, "leaf.key"), tlsCertFile: join(keys, folder, "leaf.pem") });
+    hns = { name: primary.hnsHostname, folder, primary: { ...identity,
+      ...(serverIpv4 !== undefined && { records: redirectRecords(primary, serverIpv4) }) } };
+  } else if (redirect) {
+    hns = { name: redirect.hnsHostname, folder: await leafFolder(keys, redirect.allowedSpkiSha256) };
+  }
+  return { hns, ens: await copiedEns(opened, policy, trust, ensAdmissionFile) };
 }
 
 /** By its key, because an unused page of setup can have left another certificate. */
@@ -118,7 +129,9 @@ async function copiedEns(opened: string, policy: Web2RuntimeBindingPolicy, trust
 
 /** The certificate of the Handshake name in its place, and its records for the new
  * address. Without the old key it makes a new one, which needs a new TLSA record. */
-export async function returnedRedirect(keys: string, { name, folder }: NonNullable<CopiedNames["hns"]>, serverIpv4: string) {
+export async function returnedRedirect(keys: string, hns: NonNullable<CopiedNames["hns"]>, serverIpv4: string) {
+  assert(!hns.primary, "hns_primary_not_redirect");
+  const { name, folder } = hns;
   const redirects = join(keys, "redirects");
   if (!folder) {
     // Half of a pair, or the pair of another key, cannot serve the name.

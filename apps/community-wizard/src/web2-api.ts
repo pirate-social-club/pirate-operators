@@ -15,7 +15,10 @@ export interface Web2Snapshot {
   csrf: string;
   /** The action view: storage action replies carry their typed outcome here,
    * part of the public contract rather than a cast. */
-  view: Web2ActionView;
+  view: Web2ActionView & {
+    /** Intent only. The live runner does not yet supply a verified primary site. */
+    primaryChoice?: { hostnameMode: "hns-primary"; hostname: string };
+  };
   /** Remaining paired-session lifetime from X-Pirate-Session-Remaining-Seconds, when present. */
   sessionRemainingSeconds?: number;
   /** Server Unix time in seconds from X-Pirate-Server-Time-Seconds, when present. */

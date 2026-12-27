@@ -1,3 +1,4 @@
+import { liveSetupKey as key, setupForOrder, validSetup, type StoredLiveSetup } from "./community-live-setup.ts";
 import { asPayer, livePayerApi, payerSession, payerWrite } from "./live-payer.ts";
 import { requireReleased } from "./return-hold.ts";
 import { heldAfter, openedPayments, recordPaymentStep, reportedStep, requireNoneOnItsWay, secondStorage, type PaymentStep } from "./live-payment-hold.ts";
@@ -95,7 +96,6 @@ interface LiveAuthorityRuntime {
 }
 type LiveAuthority = () => Promise<LiveAuthorityRuntime>;
 
-type StoredLiveSetup = LiveSetupView & { paidOwner?: string };
 type StoredLiveBroadcast = LiveBroadcastView & {
   paidAdmission?: PurchaseBinding;
   authorId?: string;
@@ -110,9 +110,6 @@ const FILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** The only names a broadcast's playlists and media have, including a resumed camera's init. */
 const PUBLIC_FILE_NAME = /^(?:(?:live|master)\.m3u8|init(?:-r[1-9]\d{0,8})?\.m4s|segment-[1-9]\d{0,8}\.m4s)$/;
 
-function key(communityId: string, id: string) {
-  return `live/${communityId}/setup/${id}.json`;
-}
 function requestKey(communityId: string, accountId: string, requestId: string) {
   return `live/${communityId}/setup-request/${accountId}/${requestId}.json`;
 }
@@ -461,9 +458,8 @@ async function currentReservedSetup(
   const row = await next();
   if (!row || typeof row.setup_id !== "string" || !/^[a-f0-9-]{36}$/.test(row.setup_id)) return null;
   const setupId = row.setup_id;
-  const setup = validSetup(await readJson<StoredLiveSetup>(env.MEDIA, key(communityId, setupId)));
-  if (!setup || setup.paidOwner !== owner || setup.id !== setupId || setup.communityId !== communityId || setup.accountId !== accountId)
-    return null;
+  const setup = await readJson<StoredLiveSetup>(env.MEDIA, key(communityId, setupId));
+  if (!setupForOrder(setup, { setupId, communityId, accountId, owner })) return null;
   // Reuse the read-only quote and receipt checks without generating a share link.
   const status = await publicLivePayment(env.DB, {
     communityId, accountId, hostWallet, setupId, owner, order: row.nonce,
@@ -477,21 +473,8 @@ async function currentReservedSetup(
 function setupView(stored: StoredLiveSetup, nowMs: number): LiveSetupView {
   // Built field by field: setups stored before 2026-12-03 also carry the old
   // payment fields, which hosts no longer see.
-  const { schema, id, communityId, accountId, title, createdAtMs } = stored;
-  return { schema, id, communityId, accountId, title, replayHours: REPLAY_HOURS, createdAtMs, updatedAtMs: nowMs };
-}
-function validSetup(value: StoredLiveSetup | null): StoredLiveSetup | null {
-  if (
-    !value ||
-    value.schema !== LIVE_VERSION ||
-    typeof value.id !== "string" ||
-    typeof value.communityId !== "string" ||
-    typeof value.accountId !== "string" ||
-    typeof value.title !== "string" ||
-    typeof value.createdAtMs !== "number"
-  )
-    return null;
-  return value;
+  const { schema, id, communityId, accountId, title, replayHours, createdAtMs } = stored;
+  return { schema, id, communityId, accountId, title, replayHours, createdAtMs, updatedAtMs: nowMs };
 }
 function validBroadcast(value: StoredLiveBroadcast | null): StoredLiveBroadcast | null {
   if (
@@ -1280,7 +1263,8 @@ export async function communityLiveApi(
     insist(stored && stored.postId === postId, "live_broadcast_not_found", 404);
     if (!publicLive[2]) return reply({ broadcast: publicBroadcast(stored, env.PUBLIC_REPORT_URL, nowMs) });
     const path = publicLive[2]!;
-    const refusal = publicFileRefusal(stored, path, nowMs);
+    const privateRead = "LIVE_PRIVATE_WRITER" in env;
+    const refusal = publicFileRefusal(stored, path, privateRead ? now() : nowMs);
     if (refusal) throw refusal;
     const headers = publicFileHeaders(path);
     const playbackTransport = broadcastTransport(stored, configuredTransport);
@@ -1289,6 +1273,18 @@ export async function communityLiveApi(
         ? await playbackTransport.readPlaylist(stored)
         : await playbackTransport.readMedia(stored, path);
       insist(bytes, "live_media_not_found", 404);
+      if (privateRead) {
+        // Independent reads skip the shared playlist's final visibility check.
+        const current = (await visibleBroadcastAuthority(env.DB, context.communityId, "post_id", postId))?.broadcast;
+        insist(current && current.id === stored.id && current.communityId === context.communityId &&
+          current.postId === postId && current.mediaTransport === "swarm", "live_broadcast_not_found", 404);
+        const refused = publicFileRefusal(current, path, now());
+        if (refused) throw refused;
+        // A slower feed attempt can retire this writer while the winning
+        // read verifies its version or waits for the final visibility check.
+        insist(env.LIVE_PAID_OWNER && livePaidWriterMatches(playbackTransport, env, env.LIVE_PAID_OWNER),
+          "live_paid_writer_invalid", 503);
+      }
       const bodyBytes = new Uint8Array(bytes.byteLength);
       bodyBytes.set(bytes);
       return new Response(request.method === "HEAD" ? null : bodyBytes, { headers });
@@ -1412,13 +1408,9 @@ export async function communityLiveApi(
     const session = read
       ? await accountSession(request, env.DB, context)
       : await authenticatedWrite(request, env.DB, context);
-    const stored = validSetup(await readJson<StoredLiveSetup>(env.MEDIA, key(context.communityId, id)));
-    insist(
-      stored && stored.accountId === session.account_id && stored.communityId === context.communityId,
-      "live_setup_not_found",
-      404,
-    );
-    insist(stored.id === id, "live_setup_not_found", 404);
+    const stored = validSetup(await readJson<StoredLiveSetup>(env.MEDIA, key(context.communityId, id)),
+      { setupId: id, communityId: context.communityId, accountId: session.account_id });
+    insist(stored, "live_setup_not_found", 404);
     if (setupItem[2]) insist(request.method === "POST", "method_not_allowed", 405);
     if (setupItem[2] || paidStart || paidLiveSelected(env))
       requireSetupHost(env, session, livePorts, paidStart);
@@ -1526,7 +1518,7 @@ export async function communityLiveApi(
       state: "live",
       startedAtMs: nowMs,
       hostCapture: { id: captureId, lastAtMs: nowMs },
-      replayUntilMs: nowMs + stored.replayHours * 60 * 60 * 1000,
+      replayUntilMs: nowMs + current.replayHours * 60 * 60 * 1000,
       playlistPath: "live.m3u8",
       mediaTransport: configuredTransport
         ? "swarm"

@@ -51,8 +51,8 @@ import { openWeb2EnsMirrorOrDisable } from "./web2-ens-mirror.ts";
 import type { EnsListenerProvider } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
 import type { SpeechProbeTransport } from "./community-speech-credential.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
-import { reportRedirectDisabled, verifySharedBinding } from "./shared-ingress.ts";
-import { verifyPaidLiveRelease, web2TargetDigest } from "./web2-runtime-binding.ts";
+import { hasManualEntrance, policyPrimary, reportRedirectDisabled, verifySharedBinding } from "./shared-ingress.ts";
+import { verifyPaidLiveRelease, web2TargetDigest, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import {
   validateWeb2TelegramPolicy,
   web2TelegramPolicyIsWizardManaged,
@@ -138,6 +138,17 @@ function exactKeys(value: Record<string, unknown>, keys: string[]) {
   assert.deepEqual(Object.keys(value).sort(), [...keys].sort(), "production_web2_configuration_keys_changed");
 }
 
+/** Project intent from the verified policy only, without exposing entrance files or pins. */
+export function wizardPrimaryChoice(
+  policy: Pick<Web2RuntimeBindingPolicy, "origin" | "ingress" | "installationId"> & { graph: { installationId: string } },
+  installationId: string,
+): Web2SetupInputs["primaryChoice"] {
+  assert(installationId && policy.installationId === installationId && policy.graph?.installationId === installationId,
+    "production_install_binding_changed");
+  const primary = policyPrimary(policy);
+  return primary && { hostnameMode: "hns-primary", hostname: primary.hnsHostname };
+}
+
 export async function validateProductionWeb2BootstrapConfiguration(
   raw: unknown,
   selectHostedOrigin?: SelectWeb2HostedOrigin,
@@ -218,7 +229,7 @@ export async function validateProductionWeb2BootstrapConfiguration(
     bindingPolicy.installationId === cfg.installationId &&
     bindingPolicy.graph?.installationId === cfg.installationId,
     "production_install_binding_changed");
-  if (bindingPolicy.ingress && Object.hasOwn(bindingPolicy.ingress, "hnsRedirect")) {
+  if (bindingPolicy.ingress && hasManualEntrance(bindingPolicy.ingress)) {
     assert(cfg.canonicalIngress, "shared_ingress_binding_changed");
     // An admission path that leads nowhere exposes nothing. It switches the
     // mirror off later and must not stop the site here.
@@ -1072,6 +1083,7 @@ export async function createProductionWeb2BootstrapInputs(
               request,
             ));
         const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, speechCredential, speechService, telegram, dns, hostedOrigin: named, hostInstallationId: cfg.installationId,
+          primaryChoice: wizardPrimaryChoice(bindingPolicy, cfg.installationId),
           // Only this start's guard can supply the comparison. Missing evidence fails closed.
           serviceHomeMatched: input.serviceHomeMatched === true,
           ensMirror: ensMirror ?? undefined,

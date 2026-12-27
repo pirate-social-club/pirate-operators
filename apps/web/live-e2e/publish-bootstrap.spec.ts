@@ -242,3 +242,93 @@ test("publish route surfaces single actionable retry on failed first load, clear
     await srv.close();
   }
 });
+
+for (const replacement of ["damaged", "readable"]) {
+  test(`Delete video needs fresh confirmation after a ${replacement} replacement`, async ({ page }) => {
+    const srv = await startFixture({ failFeed: false, feedGate: null, profileStatus: 200, delayProfileMs: 0 });
+    try {
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await page.route("**/api/capabilities", async (route) => {
+        const response = await route.fetch();
+        await route.fulfill({ json: { ...await response.json(), publicVideo: true } });
+      });
+      await page.goto(srv.origin + "/#/publish");
+      const video = page.getByRole("button", { name: "Post a video", exact: true });
+      await expect(video).toBeVisible();
+
+      // Write through a separate IndexedDB connection between the two presses.
+      const cell = (revision?: number) => page.evaluate(async ({ communityId, accountId, revision, replacement }) => {
+        const db = await new Promise<IDBDatabase>((resolve, reject) => {
+          const request = indexedDB.open("pirate-community-composer-v1", 1);
+          request.onupgradeneeded = () => request.result.createObjectStore("records");
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+        try {
+          const key = JSON.stringify([communityId, accountId, "media"]);
+          const digest = async (data: ArrayBuffer) =>
+            Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", data)),
+              (byte) => byte.toString(16).padStart(2, "0")).join("");
+          if (revision) {
+            const bytes = new TextEncoder().encode("take " + revision).buffer;
+            const song = { communityId, songKey: "fixture", songRevision: 1, durationSamples: 480000, title: "Fixture" };
+            const intent = {
+              requestId: "take-" + revision, songKey: song.songKey, songRevision: 1,
+              startSample: 0, durationSamples: 240000, purpose: "public-feed", publicConsent: true,
+              bytes: bytes.byteLength, recordingSha256: await digest(bytes),
+            };
+            const value = {
+              accountId, communityId, song, intent, rating: "general", pending: null,
+              version: revision === 1 ? "unknown" : "pirate.media-attempt/1",
+              file: { encoding: "bytes/1", bytes, type: "video/mp4", name: "take.mp4", lastModified: 1 },
+              intentDigest: replacement === "damaged" ? "damaged" : await digest(new TextEncoder().encode(JSON.stringify(intent)).buffer),
+              status: { id: "fixture", purpose: "public-feed", state: "ready", canRetry: false, expiresAt: 2000000000000 },
+            };
+            await new Promise<void>((resolve, reject) => {
+              const tx = db.transaction("records", "readwrite");
+              tx.objectStore("records").put({ revision, value }, key);
+              tx.oncomplete = () => resolve();
+              tx.onabort = () => reject(tx.error);
+            });
+          }
+          return await new Promise((resolve, reject) => {
+            const read = db.transaction("records").objectStore("records").get(key);
+            read.onsuccess = () => resolve(read.result.value
+              ? [read.result.revision, new TextDecoder().decode(read.result.value.file.bytes)]
+              : null);
+            read.onerror = () => reject(read.error);
+          });
+        } finally {
+          db.close();
+        }
+      }, { communityId: COMMUNITY_ID, accountId: ACCOUNT_ID, revision, replacement });
+
+      await cell(1);
+      await video.click();
+      const warning = page.getByText("Your last video can’t be opened here.");
+      const start = page.getByRole("button", { name: "Start over", exact: true });
+      const confirm = page.getByRole("button", { name: "Delete video", exact: true });
+      await expect(warning).toBeVisible();
+      await start.click();
+      await expect(confirm).toBeVisible();
+      await cell(2);
+      await confirm.click();
+      await expect(confirm).toBeHidden();
+      if (replacement === "readable") {
+        await expect(page.getByText("Video uploaded", { exact: true })).toBeVisible();
+        await expect(warning).toBeHidden();
+        expect(await cell()).toEqual([2, "take 2"]);
+      } else {
+        await expect(start).toBeEnabled();
+        await expect(warning).toBeVisible();
+        expect(await cell()).toEqual([2, "take 2"]);
+        await start.click();
+        await confirm.click();
+        await expect(page.locator("[data-song-choice-screen]")).toBeVisible();
+        expect(await cell()).toBeNull();
+      }
+    } finally {
+      await srv.close();
+    }
+  });
+}

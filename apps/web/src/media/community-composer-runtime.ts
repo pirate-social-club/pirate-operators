@@ -395,6 +395,9 @@ export function createCommunityComposerRuntime(
     };
     const reconcile = async () => {
       if (!active() || !controller || main) return;
+      // Reopening the composer must not replace an unsaved form with a
+      // different song that another tab saved while this one was open.
+      if (!latest && drafting()) return;
       await run(
         async () => {
           const draft = await controller!.restore();
@@ -561,17 +564,9 @@ export function createCommunityComposerRuntime(
           setUploadProgress(null);
           try {
             const c = requireController();
-            let view: SongSubmissionView;
-            try {
-              view = await c.post(input, () => {
-                if (active()) setPublishing(true);
-              });
-            } catch (failure) {
-              owner.assert();
-              const accepted = c.current;
-              if (!accepted?.jobId || !accepted.submissionId) throw failure;
-              view = unread(accepted);
-            }
+            const view = await c.post(input, () => {
+              if (active()) setPublishing(true);
+            }, unread);
             owner.assert();
             return adopt(c.current!, view);
           } finally {

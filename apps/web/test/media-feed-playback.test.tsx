@@ -9,6 +9,7 @@ import { MEDIA_VERSION, type MediaFeedPage } from "../../../packages/community-m
 import { MediaHttpError, type MediaClient, type MediaFeedItem } from "../src/media/client.ts";
 import { FeedVideoPlayer } from "../src/media/feed-video-player.tsx";
 import { createKeptFeed, type KeptFeed } from "../src/media/kept-feed.ts";
+import { toast } from "../src/design-system.ts";
 import { MediaFeed } from "../src/media/MediaFeed.tsx";
 
 function deferred<T>() {
@@ -1271,7 +1272,39 @@ function videoIds(host: HTMLElement) {
 }
 
 for (const first of ["link", "feed"]) {
-  for (const answer of ["empty", 404, 410] as const) {
+  test(`a dance configuration conflict waits for a fresh shared video check (${first} first)`, async () => {
+    const kept = keepHome();
+    const shared = makeItem(1), other = makeItem(2);
+    const list: MediaFeedPage = { version: MEDIA_VERSION, items: [other, shared], cursor: null };
+    kept.keep(kept.reading(), list);
+    const notice = vi.spyOn(toast, "info");
+    const page = deferred<MediaFeedPage>(), link = deferred<MediaFeedPage>(), fresh = deferred<MediaFeedPage>();
+    let lookups = 0;
+    const { host } = mountFeed({
+      feed: () => page.promise,
+      linked: () => ++lookups === 1 ? link.promise : fresh.promise,
+    }, { linked: shared.id, kept });
+    await settle();
+    const conflict = () => link.reject(new MediaHttpError(409, "dance_private_configuration_changed"));
+    const rows = () => page.resolve(list);
+    for (const reply of first === "link" ? [conflict, rows] : [rows, conflict]) {
+      reply();
+      await settle();
+      expect(videoIds(host)).toEqual([]);
+      expect(kept.take()?.items).toEqual(list.items);
+    }
+    await vi.advanceTimersByTimeAsync(2_000);
+    await settle();
+    expect(lookups).toBe(2);
+    expect(videoIds(host)).toEqual([]);
+    fresh.resolve({ version: MEDIA_VERSION, items: [shared], cursor: null });
+    await settle();
+    expect(videoIds(host)).toEqual([shared.id, other.id]);
+    expect(kept.take()?.items).toEqual(list.items);
+    expect(notice).not.toHaveBeenCalled();
+  });
+
+  for (const answer of ["empty", 404, 409, 410] as const) {
     test(`Home omits a missing shared video from stale pages and Back (${answer}, ${first} first)`, async () => {
       const kept = keepHome();
       const shared = makeItem(1), other = makeItem(2), later = makeItem(3);

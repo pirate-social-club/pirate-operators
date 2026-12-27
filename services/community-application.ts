@@ -202,6 +202,7 @@ import type { LiveStartAdmission } from "./community-live-start.ts";
 import { heldAfterReturn, requireReleased, returnReleaseApi } from "./return-hold.ts";
 import type { UpgradeHold } from "./upgrade-hold.ts";
 import { configuredSwarmLiveTransport, createSwarmLiveTransport, type LiveConfigEnvironment, livePaidWriterMatches, paidLiveSelected, publicationConfiguration } from "./community-live-swarm.ts";
+import { privatePlaybackOrigin } from "./private-playback-origin.ts";
 import { adoptCuratedPublication } from "../packages/community/adopt-curated.ts";
 import {
   firstSongRuntime,
@@ -1327,6 +1328,7 @@ function dependencies(
 }
 function headers(
   env: Pick<KaraokeEnv, "KARAOKE_OPERATOR_ORIGIN"> &
+    { [privatePlaybackOrigin]?: string } &
     LiveConfigEnvironment &
     Pick<CommunityEnv, "NATIVE_APPLICATION_ORIGINAL_JSON">,
 ) {
@@ -1343,9 +1345,9 @@ function headers(
   }
   let liveGateway = "";
   try {
-    const liveConfig = publicationConfiguration(env);
-    if (liveConfig) {
-      const origin = new URL(liveConfig.gatewayUrl);
+    const gateway = env[privatePlaybackOrigin] ?? publicationConfiguration(env)?.gatewayUrl;
+    if (gateway) {
+      const origin = new URL(gateway);
       if (origin.protocol === "https:" || origin.protocol === "http:") {
         liveGateway = ` ${origin.origin}`;
       }

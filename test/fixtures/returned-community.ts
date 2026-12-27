@@ -1,6 +1,6 @@
 /** A site in the folders that setup gives it is lost, and its encrypted copy is
  * placed and permitted on a new server, with the real tools. */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createSocket } from "node:dgram";
@@ -59,6 +59,10 @@ export function composedPractice(policy: Web2RuntimeBindingPolicy, placed: { lea
   return composed;
 }
 
+export function copyReleaseFrom(file: string) {
+  return { migrationPlan: async (): Promise<ReturnMigrationPlan> => JSON.parse(await readFile(file, "utf8")) };
+}
+
 const FOLDERS = ["data", "plans", "admission", "wizard", "inputs", "service"];
 
 /** Returns the policy that setup makes on the new server. It names the new
@@ -66,6 +70,7 @@ const FOLDERS = ["data", "plans", "admission", "wizard", "inputs", "service"];
 export async function returnToNewServer(site: {
   root: string; hostname: string; trust: TrustAnchor; rpcUrl: string;
   addresses: Record<"publisher" | "operator" | "live-feed", string>;
+  durableScope: string;
   policy: Web2RuntimeBindingPolicy;
   about: CopiedSite;
   machine: Pick<Web2RuntimeBindingPolicy["target"], "daemonId" | "docker" | "dockerSha256" | "resourceDirectory" | "outputDirectory">;
@@ -87,8 +92,11 @@ export async function returnToNewServer(site: {
   await put(lost("keys/issuer/issuer-public.json"), { schema: "pirate.web2-host-issuer-public/1", trust: site.trust,
     issuerDigest: canonicalPublicKeyIdentity(site.trust) });
   const communityKey = `0x${"c".repeat(64)}` as const;
+  const rewards = (policy.privatePractice ?? policy.privatePracticeTemplate)?.rewards;
+  // Setup reserves an ID even when the site has no rewards policy.
+  const rewardsProgramId = rewards?.profile.programId ?? "0x" + randomBytes(32).toString("hex");
   await put(lost("setup/public/identities.json"), { schema: "pirate.web2-host-identities/1", hostname: site.hostname,
-    communityKey, communityId: directoryInstanceId(6343, communityKey), durableScope: "d".repeat(64), rewardsProgramId: "0x" + "e".repeat(64), addresses: site.addresses,
+    communityKey, communityId: directoryInstanceId(6343, communityKey), durableScope: site.durableScope, rewardsProgramId, addresses: site.addresses,
     upstreamCaSha256: createHash("sha256").update(await readFile(lost("state/inputs/upstream-ca.crt"))).digest("hex") });
   await put(lost("setup/public/host-0123456789abcdef/provision.json"), { dns: { serverIpv4: "127.0.0.4" }, rpcTransportUrl: site.rpcUrl });
   await put(lost("state/service/service-secrets/backend.json"), { bindingPolicy: signRecord(policy, site.trust,
@@ -97,6 +105,7 @@ export async function returnToNewServer(site: {
   const { privateKey, publicKey } = await createKey(join(root, "copy-key")), copy = join(root, "a.copy"), opened = join(root, "opened");
   const recipient = readPublicKey(await readFile(publicKey));
   const written = async (out: Writable) => (await writeCommunityCopy({ site: policy.installationId, publicKey: recipient,
+    ...copyReleaseFrom(policy.graph.migrationPlanFile),
     out, state: lost("state"), keys: lost("keys"), setup: lost("setup"), steps: Buffer.from("{}"), about: site.about,
     policy: { keys: [], tokens: [] }, readSpace: async () => ({ device: 1, free: 2 ** 50 }) })).notComplete;
   // Ways to fail: one digit of a record changed on the disk, the site would not start or could not post after
