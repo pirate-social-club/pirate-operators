@@ -49,12 +49,18 @@ export function outputLimit(stage: "write" | "verify", limit: number) {
   return stage === "write" ? 500 + 450 * limit : 900;
 }
 
-// Match the trial's reservation per request. One writer, one independent
-// check per question. A future inference host must enforce these bounds.
-export function englishMaxCents(inputNanoUsd: number, outputNanoUsd: number) {
-  const calls = 6;
-  const output = outputLimit("write", 5) + 5 * outputLimit("verify", 1);
-  const nanoUsd = calls * 8192 * inputNanoUsd + (output + calls * 124) * outputNanoUsd;
+// Reserve one bounded input and overhead for every possible request, even
+// when the writer later skips a note. Rates are integer nano-USD per token.
+export function englishMaxCents(inputNanoUsd: number, outputNanoUsd: number,
+  { maxQuestions, maxCalls }: { maxQuestions: number; maxCalls: number }) {
+  const writers = maxCalls - maxQuestions;
+  if (![inputNanoUsd, outputNanoUsd].every(n => Number.isSafeInteger(n) && n > 0) ||
+      ![maxQuestions, maxCalls].every(n => Number.isSafeInteger(n) && n >= 0) ||
+      writers > maxQuestions || writers < Math.ceil(maxQuestions / 8)) throw Error("trivia_price_invalid");
+  const output = writers * outputLimit("write", 0) +
+    maxQuestions * (outputLimit("write", 1) - outputLimit("write", 0) + outputLimit("verify", 1));
+  const nanoUsd = maxCalls * 8192 * inputNanoUsd + (output + maxCalls * 124) * outputNanoUsd;
+  if (!Number.isSafeInteger(nanoUsd)) throw Error("trivia_price_invalid");
   return Math.ceil(nanoUsd / 10_000_000);
 }
 

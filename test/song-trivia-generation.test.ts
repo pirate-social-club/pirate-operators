@@ -30,7 +30,7 @@ const second = {
 const explanation = "The ticket lets the narrator imagine that the move could still be undone.";
 const unused: Completion = async () => assert.fail("Unexpected model request");
 
-test("source preview and generation both skip empty, weak, untrusted, mismatched or full sets for free", async () => {
+test("source preview and generation both skip empty, weak, untrusted, mismatched or duplicated sets for free", async () => {
   for (const notes of [
     [], [radio], [{ ...ticket, support: "verified" as const }], [{ ...ticket, songId: 8 }],
     [{ ...ticket, text: "Nice song." }], [radio, { ...ticket, support: "community" as const, votes: 0 }],
@@ -281,7 +281,7 @@ test("complete checks hide missing evidence, reserve its slot and restore the sa
   assert.equal(absent.kind, "complete");
   assert.equal(absent.masterChanged, true);
   assert.equal(absent.quiz?.questions.length, 1);
-  assert.equal(absent.openSlots, 3);
+  assert.equal(absent.next.items.length, 2);
   assert.deepEqual(absent.next.absent, [state.items[1].id]);
   assert.deepEqual(planTriviaUpdate(absent.next, completeScan(2, [ticket])), { kind: "incomplete" });
   assert.deepEqual(planTriviaUpdate(absent.next, { ...completeScan(1), postRevision: "old" }), { kind: "incomplete" });
@@ -294,7 +294,7 @@ test("complete checks hide missing evidence, reserve its slot and restore the sa
   const gone = planTriviaUpdate(absent.next, completeScan(3, [ticket]));
   assert.equal(gone.kind, "complete");
   assert.equal(gone.next.items.length, 1);
-  assert.equal(gone.openSlots, 4);
+  assert.equal(gone.next.items.length, 1);
   assert.deepEqual(gone.removed, [state.items[1].id]);
   const lone = planTriviaUpdate(state, completeScan(1, [radio]));
   assert.equal(lone.kind, "complete");
@@ -302,13 +302,13 @@ test("complete checks hide missing evidence, reserve its slot and restore the sa
   for (const changed of [{ ...radio, votes: 0 }, { ...radio, text: radio.text + " Corrected." }]) {
     const update = planTriviaUpdate(state, completeScan(1, [ticket, changed]));
     assert.equal(update.kind, "complete");
-    assert.equal(update.openSlots, 4);
+    assert.equal(update.next.items.length, 1);
     assert.deepEqual(update.removed, [state.items[1].id]);
     assert.equal(update.offer?.maxQuestions ?? 0, changed.votes ? 1 : 0);
   }
 });
 
-test("a hidden question retains its slot and a full quiz never requests more", async () => {
+test("a hidden question remains reserved while new eligible evidence can extend a five-item set", async () => {
   const state = await originalQuiz();
   const more = [1, 2, 3].map(n => ({
     ...radio, annotationId: 100 + n, referentId: 40 + n, text: radio.text + " Note " + n,
@@ -320,8 +320,9 @@ test("a hidden question retains its slot and a full quiz never requests more", a
   const full = planTriviaUpdate({ ...state, items, hidden: [items[1].id] },
     completeScan(1, [extra, ...more, ticket, radio]));
   assert.equal(full.kind, "complete");
-  assert.equal(full.openSlots, 0);
-  assert.equal(full.offer, undefined);
+  assert.equal(full.next.items.length, 5);
+  assert.equal(full.offer?.maxQuestions, 1);
+  assert.deepEqual(full.next.hidden, [items[1].id]);
   assert.equal(full.quiz?.questions.length, 4);
   assert.ok(!full.quiz?.questions.some(item => item.referentId === radio.referentId));
 });
@@ -390,7 +391,7 @@ test("one overlong note cannot block a valid song, and confirming an offer is no
   assert.equal(once.kind, "complete");
   const twice = planTriviaUpdate(once.next, completeScan(2, []));
   assert.equal(twice.kind, "complete");
-  assert.equal(twice.openSlots, 4);
+  assert.equal(twice.next.items.length, 1);
   assert.deepEqual(twice.next.hidden, hidden.hidden);
   const unsupported = planTriviaUpdate(state, completeScan(1, [extra]));
   assert.equal(unsupported.kind, "complete");
@@ -409,4 +410,27 @@ test("one overlong note cannot block a valid song, and confirming an offer is no
   const manual = planTriviaUpdate(applied.next, completeScan(3, [ticket, extra]));
   assert.equal(manual.kind, "complete");
   assert.deepEqual(manual.removed, [state.items[1].id]);
+});
+
+test("large multibyte evidence splits by size and duplicate ideas across writers never reach another verifier", async () => {
+  const notes = Array.from({ length: 7 }, (_, n) => ({
+    ...ticket, referentId: 80 + n, annotationId: 200 + n, text: ticket.text + " " + "楽".repeat(1000) + n,
+  }));
+  const batch = { songId: 7, notes };
+  assert.deepEqual(previewTrivia(batch), { maxQuestions: 7, maxCalls: 14 });
+  let writers = 0, checks = 0;
+  const result = await generateTrivia(batch, async request => {
+    const body = JSON.parse(request.messages[1].content);
+    if (request.stage === "write") {
+      writers++;
+      assert.equal(body.notes.length, 1);
+      return { questions: [{ ...first, id: body.notes[0].id }] };
+    }
+    checks++;
+    return { answer: "ABCD"[body.choices.indexOf(first.choices[0])], reason: "ok", explanation, evidence: first.evidence };
+  });
+  assert.equal(writers, 7);
+  assert.equal(checks, 1);
+  assert.equal(result.accepted.length, 1);
+  assert.equal(result.rejected.length, 6);
 });

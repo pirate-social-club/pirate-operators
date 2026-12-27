@@ -1,3 +1,8 @@
+// A complete bounded read covers at most one question per distinct passage.
+export const triviaPageSize = 50;
+export const triviaPageCount = 3;
+export const triviaPassages = triviaPageSize * triviaPageCount;
+
 /** An ungraded quiz. Only numeric source IDs cross the service boundary.
  * The client constructs links itself and never renders provider markup. */
 export interface TriviaQuestion {
@@ -35,7 +40,7 @@ export function validTrivia(value: unknown): value is SongTrivia {
   const quiz = value as SongTrivia | null;
   const max = quiz && typeof quiz === "object" && "language" in quiz && quiz.language !== "en" ? 240 : 160;
   const playable = !!quiz && id(quiz.songId) && Array.isArray(quiz.questions) &&
-    quiz.questions.length > 0 && quiz.questions.length <= 5 &&
+    quiz.questions.length > 0 && quiz.questions.length <= triviaPassages &&
     quiz.questions.every(q => !!q && label(q.prompt, max) && Array.isArray(q.choices) &&
       q.choices.length === 4 && q.choices.every(choice => label(choice)) && new Set(q.choices).size === 4 &&
       Number.isInteger(q.answer) && q.answer >= 0 && q.answer < 4 &&

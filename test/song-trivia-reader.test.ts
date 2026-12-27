@@ -168,13 +168,13 @@ test("check, confirm, listen and recheck use one recording, revalidate changes a
   const missing = await checkTriviaSource(saved, 4, simulation(() => page([passage(1)])).provider, result.next);
   assert.equal(missing.kind, "complete");
   assert.equal(missing.quiz, undefined);
-  assert.equal(missing.openSlots, 3);
+  assert.equal(missing.next.items.length, 2);
   assert.deepEqual(missing.next.absent, [result.next.items[1].id]);
   const removed = passage(2, radio);
   removed.annotations[0].hidden = true;
   const hidden = await checkTriviaSource(saved, 5, simulation(() => page([passage(1), removed])).provider, result.next);
   assert.equal(hidden.kind, "complete");
-  assert.equal(hidden.openSlots, 4);
+  assert.equal(hidden.next.items.length, 1);
   assert.deepEqual(hidden.removed, [result.next.items[1].id]);
   assert.deepEqual(stages, ["write", "verify", "verify"]);
 });

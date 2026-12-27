@@ -169,5 +169,5 @@ export async function generateGeniusTrivia(
     if (data.next_page !== page + 1 && data.referents.length < 50) break;
   }
   const questions = annotated(songId, refs);
-  return questions.length ? { songId, questions: questions.slice(0, 5) } : null;
+  return questions.length ? { songId, questions } : null;
 }

@@ -44,7 +44,7 @@ export function triviaFixture() {
       evidence: q.evidence, reason: "ok", explanation: "The detail points to a way to stay connected." };
   };
   return Object.assign(f, { host: {
-    post, complete, maxCents: 32,
+    post, complete, inputNanoUsd: 8000, outputNanoUsd: 40000, dailyCents: 100,
     access: () => ({ role: f.role, actor: f.actor }),
     provider: {
       identify: async (value: string) => value === link ? 41 : null,

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { validTrivia, type VersionedTrivia, type TriviaQuestion } from "../packages/community/song-trivia.ts";
+import { triviaPassages, validTrivia, type VersionedTrivia, type TriviaQuestion } from "../packages/community/song-trivia.ts";
 import { completionRequest, draft, verdict } from "./song-trivia-prompts.ts";
 
 /** The caller supplies screened, permitted prose from one confirmed recording.
@@ -106,10 +106,13 @@ export function annotationRevision(note: Annotation): Revision {
 /** A corrupt scan must never be interpreted as an empty song. Keep
  * disqualified notes here so updates can distinguish them from absences. */
 export function indexAnnotations(songId: number, notes: readonly Annotation[]) {
+  if (notes.length > triviaPassages * 50) return;
+  const passages = new Set<number>();
   const known = new Map<number, Annotation>();
   for (const raw of notes) {
     if (raw.songId !== songId || !id(raw.annotationId) || !id(raw.referentId) ||
         typeof raw.text !== "string") return;
+    if (passages.add(raw.referentId).size > triviaPassages) return;
     // Preserve a too-long note as present. The per-note length check will
     // exclude it without dropping the remaining evidence for this song.
     const note = raw.text.length > 3000 ? raw : { ...raw, text: raw.text.replace(/[\t\r\n ]+/gu, " ").trim() };
@@ -123,12 +126,11 @@ export function indexAnnotations(songId: number, notes: readonly Annotation[]) {
 
 export function selectedAnnotations({ songId, notes, existing = [], rejected = [], reconsider = [] }: TriviaBatch) {
   const pool: { note: Annotation; source: Revision }[] = [];
-  const slots = 5 - existing.length;
-  if (!id(songId) || slots <= 0 || existing.some(row => row.source.songId !== songId)) return pool;
+  if (!id(songId) || existing.some(row => row.source.songId !== songId) ||
+      new Set(existing.map(row => row.id)).size !== existing.length) return pool;
   const known = indexAnnotations(songId, notes);
   if (!known) return pool;
   const used = existing.map(row => row.source);
-  let bytes = 0;
   for (const note of [...known.values()].filter(eligibleAnnotation).sort((a, b) =>
     rank[b.support] - rank[a.support] || b.votes - a.votes || a.annotationId - b.annotationId)) {
     const source = annotationRevision(note);
@@ -137,24 +139,57 @@ export function selectedAnnotations({ songId, notes, existing = [], rejected = [
         rejected.some(r => r.songId === songId && r.annotationId === annotationId &&
           r.referentId === referentId && r.contentHash === contentHash &&
           !(reconsider.includes(annotationId) && ["skipped", "failed_check", "ambiguous", "bad_premise", "giveaway", "invalid_reply"].includes(r.reason)))) continue;
-    const size = Buffer.byteLength(note.text);
-    if (bytes + size > 6000) continue;
-    bytes += size;
     used.push(source);
     pool.push({ note: { ...note }, source });
-    if (pool.length >= Math.max(8, 2 * slots)) break;
   }
   return pool;
 }
 
-function limits(pool: ReturnType<typeof selectedAnnotations>, occupied: number) {
-  const maxQuestions = occupied === 0 && pool.length === 1 && pool[0].note.support !== "artist"
-    ? 0 : Math.min(pool.length, Math.max(0, 5 - occupied));
-  return { maxQuestions, maxCalls: maxQuestions ? maxQuestions + 1 : 0 };
+type Pool = ReturnType<typeof selectedAnnotations>;
+
+// Split at the serialized input boundary, including JSON escapes. The eight
+// draft limit bounds one response. It does not limit a song or an update.
+function writingPlan(batch: TriviaBatch) {
+  const pool = selectedAnnotations(batch);
+  const existing = batch.existing ?? [];
+  if (!existing.length && pool.length === 1 && pool[0].note.support !== "artist") pool.length = 0;
+  const groups: Pool[] = [];
+  let group: Pool = [], size = 0;
+  for (const entry of pool) {
+    const bytes = Buffer.byteLength(JSON.stringify({ id: entry.note.annotationId, text: entry.note.text })) + 1;
+    if (group.length && (group.length >= 8 || size + bytes > 5500)) {
+      groups.push(group);
+      group = [];
+      size = 0;
+    }
+    group.push(entry);
+    size += bytes;
+  }
+  if (group.length) groups.push(group);
+  return { pool, groups };
 }
 
 export function previewTrivia(batch: TriviaBatch) {
-  return limits(selectedAnnotations(batch), batch.existing?.length ?? 0);
+  const { pool, groups } = writingPlan(batch);
+  return { maxQuestions: pool.length, maxCalls: pool.length + groups.length };
+}
+
+function writerPayload(group: Pool, existing: readonly Accepted[]) {
+  const payload = {
+    limit: group.length,
+    covered: [] as string[],
+    notes: group.map(({ note }) => ({ id: note.annotationId, text: note.text })),
+  };
+  // The local duplicate check always uses the complete history.
+  for (const row of existing) {
+    payload.covered.push(row.idea);
+    if (Buffer.byteLength(JSON.stringify(payload)) > 6000) {
+      payload.covered.pop();
+      break;
+    }
+  }
+  if (Buffer.byteLength(JSON.stringify(payload)) > 6000) throw Error("trivia_input_limit");
+  return payload;
 }
 
 type Draft = z.infer<typeof draft>;
@@ -189,47 +224,30 @@ function duplicate(previous: Accepted[], q: Draft) {
  * cancellation before every call. Never retry an uncertain completion here. */
 export async function generateTrivia(batch: TriviaBatch, complete: Completion): Promise<Result> {
   const { songId, existing = [] } = batch;
-  const pool = selectedAnnotations(batch);
-  const { maxQuestions } = limits(pool, existing.length);
+  const { pool, groups } = writingPlan(batch);
   const accepted: Accepted[] = [];
   const rejected: Rejection[] = [];
-  if (!maxQuestions) return { accepted, rejected };
-  const payload = {
-    limit: maxQuestions,
-    covered: existing.map(row => row.idea),
-    notes: pool.map(({ note }) => ({ id: note.annotationId, text: note.text })),
-  };
-  const response = await complete(completionRequest("write", payload, maxQuestions));
-  const envelope = z.strictObject({ questions: z.array(z.unknown()).max(12) }).safeParse(response);
-  // The host stores attempts separately from durable source rejections.
-  // Never re-quote the same skipped revision without an explicit request.
   const attempted = new Set<number>();
+  const invalid = new Set<number>();
   let unpaired: number | undefined;
-  function outcome(): Result {
-    if (accepted.length < maxQuestions) {
-      for (const { source } of pool) {
-        if (!accepted.some(a => a.source === source) && !rejected.some(r => r.annotationId === source.annotationId)) {
-          if (unpaired === source.annotationId || (attempted.size >= maxQuestions && !attempted.has(source.annotationId))) continue;
-          const reason = !envelope.success ? "invalid_reply" : attempted.has(source.annotationId) ? "failed_check" : "skipped";
-          rejected.push({ ...source, reason });
-        }
-      }
-    }
-    return { accepted, rejected, quiz: accepted.length && !existing.length ? englishQuiz(songId, accepted) : undefined };
-  }
-  if (!envelope.success) return outcome();
-
   const candidates: { q: Draft; note: Annotation; source: Revision }[] = [];
-  for (const raw of envelope.data.questions) {
-    const parsed = draft.safeParse(raw);
-    if (!parsed.success) continue;
-    const q = parsed.data;
-    const entry = pool.find(row => row.note.annotationId === q.id);
-    if (!entry || candidates.some(c => c.q.id === q.id)) continue;
-    attempted.add(q.id);
-    if (!usable(q, entry.note.text) || duplicate([...existing], q)) continue;
-    candidates.push({ q, ...entry });
-    if (candidates.length === maxQuestions) break;
+  for (const group of groups) {
+    const response = await complete(completionRequest("write", writerPayload(group, existing), group.length));
+    const envelope = z.strictObject({ questions: z.array(z.unknown()).max(12) }).safeParse(response);
+    if (!envelope.success) {
+      for (const entry of group) invalid.add(entry.source.annotationId);
+      continue;
+    }
+    for (const raw of envelope.data.questions) {
+      const parsed = draft.safeParse(raw);
+      if (!parsed.success) continue;
+      const q = parsed.data;
+      const entry = group.find(row => row.note.annotationId === q.id);
+      if (!entry || candidates.some(c => c.q.id === q.id)) continue;
+      attempted.add(q.id);
+      if (!usable(q, entry.note.text) || duplicate([...existing], q)) continue;
+      candidates.push({ q, ...entry });
+    }
   }
 
   for (const [i, { q, source, note }] of candidates.entries()) {
@@ -261,7 +279,13 @@ export async function generateTrivia(batch: TriviaBatch, complete: Completion): 
     unpaired = accepted[0].source.annotationId;
     accepted.length = 0;
   }
-  return outcome();
+  for (const { source } of pool) {
+    const id = source.annotationId;
+    if (id === unpaired || accepted.some(a => a.source === source) || rejected.some(r => r.annotationId === id)) continue;
+    const reason = invalid.has(id) ? "invalid_reply" : attempted.has(id) ? "failed_check" : "skipped";
+    rejected.push({ ...source, reason });
+  }
+  return { accepted, rejected, quiz: accepted.length && !existing.length ? englishQuiz(songId, accepted) : undefined };
 }
 
 /** Version the complete visible quiz, never an incremental generation result. */

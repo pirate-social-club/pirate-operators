@@ -1,3 +1,4 @@
+import { englishMaxCents } from "./song-trivia-prompts.ts";
 import { randomUUID } from "node:crypto";
 import type { AnnotationCheck, Confirmation, ManualTrivia } from "../packages/community/manual-trivia.ts";
 import type { VersionedTrivia } from "../packages/community/song-trivia.ts";
@@ -9,7 +10,9 @@ interface Simulation {
   post: Omit<TriviaPost, "reference">;
   provider: TriviaProvider;
   complete: Completion;
-  maxCents: number;
+  inputNanoUsd: number;
+  outputNanoUsd: number;
+  dailyCents: number;
   /** Return nothing if the session or the post revision is no longer valid. */
   access(): { role: "owner" | "publisher"; actor: string } | undefined;
 }
@@ -17,6 +20,7 @@ interface Simulation {
 type Plan = Extract<Awaited<ReturnType<typeof checkTriviaSource>>, { kind: "complete" }>;
 interface Pending {
   id: string;
+  maxCents: number;
   actor: string;
   post: TriviaPost;
   state: TriviaState;
@@ -27,7 +31,16 @@ interface Pending {
  * Never turn this into spend authority by supplying a live completion. */
 export function manualTrivia(host: Simulation): ManualTrivia {
   const { title, artist, postRevision } = host.post;
-  const { maxCents } = host;
+  // Model one day conservatively. An uncertain dispatch retains its entire
+  // reservation. Only a separate durable host could account for real spend.
+  let reserved = 0;
+  function price(offer: Pending["offer"]) {
+    try {
+      const cents = englishMaxCents(host.inputNanoUsd, host.outputNanoUsd, offer);
+      if (Number.isSafeInteger(host.dailyCents) && cents <= host.dailyCents - reserved) return cents;
+    } catch { /* invalid rate */ }
+    return undefined;
+  }
   let state: TriviaState | undefined, quiz: VersionedTrivia | undefined;
   let pending: Pending | undefined;
   let reading: AbortController | undefined;
@@ -79,11 +92,12 @@ export function manualTrivia(host: Simulation): ManualTrivia {
       if (previous && (!result.quiz || result.quiz.questions.length < previous.questions.length)) return "suppressed";
       if (result.quiz && result.quiz.questions.length > (previous?.questions.length ?? 0)) return "restored";
       if (!result.annotationCount) return "no-source";
-      return state ? result.openSlots ? "unchanged" : "full" : "unsuitable";
+      return state ? "unchanged" : "unsuitable";
     }
     if (access.role !== "owner" || !valid(version, access.actor, true)) return "eligible";
-    if (!Number.isSafeInteger(maxCents) || maxCents < 0) return "incomplete";
-    pending = { id: randomUUID(), actor: access.actor, post, state: result.next, offer: result.offer };
+    const maxCents = price(result.offer);
+    if (maxCents === undefined) return "incomplete";
+    pending = { maxCents, id: randomUUID(), actor: access.actor, post, state: result.next, offer: result.offer };
     return { quoteId: pending.id, songId: result.next.songId, title, artist, maxCents,
       maxQuestions: result.offer.maxQuestions, passages: result.passages };
   }
@@ -95,9 +109,15 @@ export function manualTrivia(host: Simulation): ManualTrivia {
     const version = epoch;
     const current = () => valid(version, held.actor, true);
     if (!current()) return invalidated();
+    if (price(held.offer) !== held.maxCents) return "stale";
     let remaining = held.offer.maxCalls;
     const result = await confirmTriviaSource(held.post, ++sequence, provider(), held.state, held.offer, async request => {
-      if (!current() || remaining-- < 1) throw Error("stale");
+      if (!current() || remaining < 1) throw Error("stale");
+      if (remaining === held.offer.maxCalls) {
+        if (price(held.offer) !== held.maxCents) throw Error("stale");
+        reserved += held.maxCents;
+      }
+      remaining--;
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         return await Promise.race([host.complete(request), new Promise<never>((_, reject) => {

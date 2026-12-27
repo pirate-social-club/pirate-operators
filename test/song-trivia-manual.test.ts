@@ -3,7 +3,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { manualTrivia } from "../services/song-trivia-manual.ts";
-import { triviaFixture } from "./fixtures/trivia-manual.ts";
+import { validTrivia } from "../packages/community/song-trivia.ts";
+import { englishMaxCents } from "../services/song-trivia-prompts.ts";
+import { passage, triviaFixture } from "./fixtures/trivia-manual.ts";
 
 test("only the checking owner may confirm once and only while the recording still agrees", async () => {
   const f = triviaFixture();
@@ -196,4 +198,97 @@ test("lost access during a check or before the first completion is distinct from
   assert.equal(await actions.confirm(offer.quoteId), "no-access");
   assert.equal(actions.view().allowed, false);
   assert.deepEqual(f.stages, []);
+});
+
+function extendedFixture() {
+  const f = triviaFixture();
+  function notes(count: number) {
+    return Array.from({ length: count }, (_, i) => passage(i + 2,
+      "During take " + (i + 2) + " the percussionist struck a hollow tube as a cue for a group of dancers waiting behind the stage curtain."));
+  }
+  f.notes = notes(9);
+  const sent: number[] = [];
+  const host: typeof f.host = { ...f.host, dailyCents: 400, complete: async request => {
+    const data = JSON.parse(request.messages[1].content);
+    f.stages.push(request.stage);
+    if (request.stage === "write") {
+      assert.ok(Buffer.byteLength(request.messages[1].content) <= 6000);
+      assert.equal(data.limit, data.notes.length);
+      const questions = data.notes.map(({ id }: { id: number }) => {
+        sent.push(id);
+        return { id, idea: "Cue " + id, question: "What was the signal for take " + (id - 1000) + "?",
+          choices: ["Dancer entrance " + id, "Bass section entry", "Lead section entry", "Drum section entry"],
+          answer: "A", evidence: "hollow tube as a cue" };
+      });
+      return { questions: [...questions, questions[0]] };
+    }
+    const correct = data.choices.findIndex((choice: string) => choice.startsWith("Dancer"));
+    return { answer: "ABCD"[correct], reason: "ok", evidence: "hollow tube as a cue",
+      explanation: "The performers could hear when to step into view." };
+  } };
+  return { f, host, notes, sent };
+}
+
+test("eligible passages set the English question count on creation and refresh across bounded requests", async () => {
+  const { f, host, notes, sent } = extendedFixture();
+  const service = manualTrivia(host);
+  const first = await service.check("41");
+  assert.ok(typeof first === "object");
+  assert.equal(first.maxQuestions, 9);
+  assert.equal(first.maxCents, englishMaxCents(8000, 40000, { maxQuestions: 9, maxCalls: 11 }));
+  assert.ok(first.maxCents > 100);
+  assert.equal(await service.confirm(first.quoteId), "applied");
+  assert.equal(f.stages.length, 11);
+  const original = service.view().quiz!;
+  assert.ok(validTrivia(original));
+  assert.equal(original.questions.length, 9);
+  assert.equal(original.language, "en");
+  assert.equal(validTrivia({ ...original, questions: [...original.questions, original.questions[8]] }), false);
+  f.notes = notes(16);
+  f.notes.push(passage(25, f.notes[0].annotations[0].body.plain));
+  const update = await service.check();
+  assert.ok(typeof update === "object");
+  assert.equal(update.maxQuestions, 7);
+  assert.equal(update.maxCents, englishMaxCents(8000, 40000, { maxQuestions: 7, maxCalls: 8 }));
+  assert.equal(await service.confirm(update.quoteId), "applied");
+  const revised = service.view().quiz!;
+  assert.ok(validTrivia(revised));
+  assert.equal(revised.questions.length, 16);
+  assert.deepEqual(revised.questions.slice(0, 9), original.questions);
+  assert.equal(await service.check(), "unchanged");
+  assert.equal(sent.length, 16);
+  assert.equal(new Set(sent).size, 16);
+  assert.equal(f.stages.length, 19);
+});
+
+test("a changed budget stops dispatch and a failed second writer retains the previous set and reservation", async () => {
+  const { f, host, notes } = extendedFixture();
+  host.dailyCents = 100;
+  const service = manualTrivia(host);
+  assert.equal(await service.check("41"), "incomplete");
+  host.dailyCents = 400;
+  const quote = await service.check("41");
+  assert.ok(typeof quote === "object");
+  host.dailyCents = quote.maxCents - 1;
+  assert.equal(await service.confirm(quote.quoteId), "stale");
+  assert.deepEqual(f.stages, []);
+  host.dailyCents = quote.maxCents * 2;
+  const next = await service.check("41");
+  assert.ok(typeof next === "object");
+  assert.equal(await service.confirm(next.quoteId), "applied");
+  const prior = service.view().quiz;
+  f.notes = notes(18);
+  const refresh = await service.check();
+  assert.ok(typeof refresh === "object");
+  const complete = host.complete;
+  let writers = 0;
+  host.complete = async request => {
+    if (request.stage === "write" && ++writers === 2) throw Error("interrupted");
+    return complete(request);
+  };
+  await assert.rejects(service.confirm(refresh.quoteId), /trivia_completion_failed/);
+  assert.equal(await service.confirm(refresh.quoteId), "stale");
+  assert.deepEqual(service.view().quiz, prior);
+  assert.equal(await service.check(), "incomplete");
+  assert.equal(writers, 2);
 });

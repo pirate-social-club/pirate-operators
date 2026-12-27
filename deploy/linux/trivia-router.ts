@@ -1,7 +1,11 @@
 import { readBoundedStream } from "../../packages/community/ipfs.ts";
 import { object } from "../../packages/community/common.ts";
 import type { RouterCheck, TriviaModel } from "../../packages/community/trivia-settings.ts";
-import { englishMaxCents } from "../../services/song-trivia-prompts.ts";
+// Preserve the old Wizard fixture's reference quote across upgrades. This
+// historical token sample never prices a generation request or an update.
+function setupSampleCents(input: number, output: number) {
+  return Math.ceil((49_152 * input + 7_994 * output) / 10_000_000);
+}
 
 // Only routes tested with the writer and solver. Never render vendor supplied
 // names or account labels, and never switch a saved model automatically.
@@ -49,7 +53,7 @@ function eligible(catalog: unknown, providers: unknown, now: number) {
     const p = endpoint.pricing;
     const input = nanoUsd(p?.prompt), output = nanoUsd(p?.completion);
     if (!input || !output || nanoUsd(p.request ?? "0") !== 0 || nanoUsd(p.internal_reasoning ?? "0") !== 0) continue;
-    models.push({ id, name, recommended: recommended && recent, maxCents: englishMaxCents(input, output) });
+    models.push({ id, name, recommended: recommended && recent, maxCents: setupSampleCents(input, output) });
   }
   return models;
 }

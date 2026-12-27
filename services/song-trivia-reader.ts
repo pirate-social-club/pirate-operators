@@ -1,3 +1,4 @@
+import { triviaPageSize as pageSize, triviaPageCount } from "../packages/community/song-trivia.ts";
 import { z } from "zod";
 import { checkRecording, type RecordingLookup } from "./song-trivia-source.ts";
 import { annotationRevision, selectedAnnotations, type Annotation, type Completion } from "./song-trivia-generation.ts";
@@ -20,7 +21,6 @@ export interface TriviaPost {
 
 const incomplete = { kind: "incomplete" } as const;
 class Declined extends Error {}
-const pageSize = 50;
 const id = z.number().int().positive();
 
 // The simulated contract deliberately requires positive visibility and
@@ -92,7 +92,7 @@ async function readBody(response: Response, signal: AbortSignal) {
 async function pages(songId: number, get: (path: string) => Promise<Record<string, unknown>>) {
   const seen = new Set<number>(), ids = new Set<number>();
   const notes: Annotation[] = [];
-  for (let page = 1; page <= 3; page++) {
+  for (let page = 1; page <= triviaPageCount; page++) {
     const data = await get("/referents?song_id=" + songId + "&per_page=" + pageSize + "&page=" + page);
     const refs = data.referents;
     if (!Array.isArray(refs) || refs.length > pageSize || (page > 1 && !refs.length) ||

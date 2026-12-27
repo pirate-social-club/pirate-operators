@@ -64,7 +64,7 @@ function evaluate(state: TriviaState, scan: AnnotationScan, purpose: "manual" | 
       !Number.isSafeInteger(state.sequence) || state.sequence < 0) return incomplete;
   if (scan.kind === "mismatch" || scan.songId !== state.songId || scan.postRevision !== state.postRevision) return mismatch;
   if (!state.postRevision || !Number.isSafeInteger(state.songId) || state.songId <= 0 ||
-      state.items.length > 5 || state.items.some(item => item.source.songId !== state.songId) ||
+      state.items.some(item => item.source.songId !== state.songId) ||
       new Set(state.items.map(item => item.id)).size !== state.items.length) return incomplete;
   const known = indexAnnotations(scan.songId, scan.notes);
   if (!known) return incomplete;
@@ -94,7 +94,7 @@ function evaluate(state: TriviaState, scan: AnnotationScan, purpose: "manual" | 
   const unpaired = limits.maxQuestions === 1 && selected[0]?.[1] !== "artist" &&
     !items.some(item => stillSupported(item, known));
   const offer: Offer | undefined = limits.maxQuestions && !unpaired ? { sequence: scan.sequence, fingerprint, ...limits } : undefined;
-  return { kind: "complete" as const, ...result, openSlots: 5 - items.length, removed, offer };
+  return { kind: "complete" as const, ...result, removed, offer };
 }
 
 /** Offline confirmation boundary. A future host must separately bind price,
