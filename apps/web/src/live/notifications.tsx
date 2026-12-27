@@ -1,7 +1,7 @@
 // The signed-in member's own list: a prize to claim, a reviewed dance, a video
 // that could not be posted
 // and, for the operator, work of the site that keeps failing.
-import { createSignal, onCleanup } from "solid-js";
+import { createMemo, createSignal, onCleanup, Show } from "solid-js";
 import { formatUnits } from "viem";
 import type { CommunityNotification, CommunityNotifications, MaintenanceJob } from "../api-contract.ts";
 import { liveStatusLocale } from "../live-status-locale.ts";
@@ -17,7 +17,8 @@ import { POST_ROOM_LOW } from "../../../../packages/community-media/room.ts";
 import { CommunityRequestError, get } from "./api.ts";
 import { isAccountRestricted, restrictedVideoFailedText } from "./account-restricted.ts";
 import { firstWeekNoticeRow } from "./first-week-notices.ts";
-import { notificationMark as mark, rememberNotifications, unseenNotifications } from "./notifications-seen.ts";
+import { matchesNotificationViewer, notificationMark as mark, rememberNotifications, unseenNotifications } from "./notifications-seen.ts";
+import { sameValues } from "./same-values.ts";
 import { recheckSessionOn401 } from "./session-recheck.ts";
 
 /** For the operator only. */
@@ -187,12 +188,26 @@ const ownerNotices = {
   },
 } as const;
 
-export function LiveNotifications(props: {
+interface NotificationsProps {
   communityId: string;
   authorId: string;
   /** Opens a dance page in place. Without it the row is an ordinary link. */
   openDance?: (href: string) => void;
-}) {
+}
+
+export function LiveNotifications(props: NotificationsProps) {
+  // Rows, in-flight reads and pending seen marks all belong to one viewer.
+  const viewer = createMemo(() => {
+    const { communityId, authorId } = props;
+    return communityId && authorId ? { communityId, authorId } : null;
+  }, { equals: (before, after) => sameValues(before, after) });
+  return <Show when={viewer()} keyed>
+    {(account) => notificationList(props, account)}
+  </Show>;
+}
+
+function notificationList(props: NotificationsProps, { communityId, authorId }: NotificationsProps) {
+  const isCurrent = () => props.communityId === communityId && props.authorId === authorId;
   const locale = liveStatusLocale();
   const notices = ownerNotices[locale];
   const [view, setView] = createSignal<NotificationsView>({ status: "loading" }, { ownedWrite: true });
@@ -200,13 +215,12 @@ export function LiveNotifications(props: {
   let active: AbortController | undefined;
   let disposed = false;
   let readAt = -Infinity;
-  let latestItems: readonly CommunityNotification[] = [];
+  let pending: readonly CommunityNotification[] | undefined;
   let latestItemsJson: string | undefined;
-  let unacknowledged = false;
   const acknowledge = () => {
-    if (disposed || !unacknowledged || document.visibilityState === "hidden") return;
-    unacknowledged = false;
-    rememberNotifications(props.communityId, props.authorId, latestItems);
+    if (disposed || !pending || !isCurrent() || document.visibilityState === "hidden") return;
+    rememberNotifications(communityId, authorId, pending);
+    pending = undefined;
   };
   const row = (item: CommunityNotification, unread: boolean): NotificationResult | null => {
     const shared = {
@@ -257,7 +271,7 @@ export function LiveNotifications(props: {
         ...shared,
         tone: "neutral",
         text: item.count === 1 ? `1 dance to review. It expires ${left}.` : `${item.count} dances to review. The first expires ${left}.`,
-        href: danceUrl(new URL(location.href), props.communityId, { kind: "queue" }).href,
+        href: danceUrl(new URL(location.href), communityId, { kind: "queue" }).href,
       };
     }
     if (item.kind === "video_failed")
@@ -271,7 +285,7 @@ export function LiveNotifications(props: {
       };
     if (item.kind === "dance_reviewed") {
       const passed = item.verdict === "pass",
-        href = danceUrl(new URL(location.href), props.communityId, { kind: "result", reviewId: item.id }).href,
+        href = danceUrl(new URL(location.href), communityId, { kind: "result", reviewId: item.id }).href,
         open = props.openDance;
       return {
         ...shared,
@@ -290,33 +304,33 @@ export function LiveNotifications(props: {
     active = controller;
     readAt = Date.now();
     if (!quiet) {
+      pending = undefined;
       latestItemsJson = undefined;
       setView({ status: "loading" });
     }
     try {
-      const { items } = await get<CommunityNotifications>("/api/notifications", {
+      const list = await get<CommunityNotifications>("/api/notifications", {
         timeoutMs: 15_000,
         signal: controller.signal,
       });
-      if (disposed || mine !== current || controller.signal.aborted) return;
+      if (disposed || mine !== current || controller.signal.aborted || !isCurrent()) return;
+      if (!matchesNotificationViewer(list, communityId, authorId)) {
+        pending = undefined;
+        latestItemsJson = undefined;
+        setView({ status: "failed", onRetry: () => void load() });
+        return;
+      }
+      const { items } = list;
       const visible = seen && document.visibilityState !== "hidden";
       const json = JSON.stringify(items);
       if (quiet && view().status === "ready" && json === latestItemsJson) {
-        if (visible && unacknowledged) {
-          unacknowledged = false;
-          rememberNotifications(props.communityId, props.authorId, items);
-        }
+        if (visible) acknowledge();
         return;
       }
-      const fresh = unseenNotifications(props.communityId, props.authorId, items);
-      latestItems = items;
+      const fresh = unseenNotifications(communityId, authorId, items);
       latestItemsJson = json;
-      if (visible) {
-        unacknowledged = false;
-        rememberNotifications(props.communityId, props.authorId, items);
-      } else {
-        unacknowledged = fresh.size > 0;
-      }
+      pending = visible || fresh.size > 0 ? items : undefined;
+      if (visible) acknowledge();
       setView({
         status: "ready",
         todos: [],
@@ -326,11 +340,11 @@ export function LiveNotifications(props: {
         }),
       });
     } catch (error) {
-      if (disposed || mine !== current || controller.signal.aborted) return;
+      if (disposed || mine !== current || controller.signal.aborted || !isCurrent()) return;
       if (seen) acknowledge();
       if (error instanceof CommunityRequestError && error.status === 401) {
         await recheckSessionOn401();
-        if (disposed || mine !== current) return;
+        if (disposed || mine !== current || !isCurrent()) return;
       }
       if (!quiet || view().status !== "ready") {
         latestItemsJson = undefined;

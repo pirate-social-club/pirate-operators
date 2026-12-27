@@ -87,7 +87,7 @@ async function member(page: Page, { host, origin, communityId, canonicalOrigin }
       Object.assign(owner.profile, { displayName: body.displayName, revision: 2 });
       return json({ schema: "pirate.community-profile-mutation/1", mutationId: body.mutationId, profile: owner.profile });
     }
-    if (action === "notifications") return json({ schema: "pirate.community-notifications/1", communityId,
+    if (action === "notifications") return json({ schema: "pirate.community-notifications/1", communityId, viewerAuthorId: authorId,
       items: [{ kind: "claim_ready", id: creditId, at: Date.now() - 3600000, amountAtomic: "180000", tokenDecimals: 6 }] });
     if (action === "rewards/offers") return json({ practiceOnly: true, offers: [] });
     if (action === "rewards/wallet") return json({ schema: "pirate.learner-wallet/1", accountId, address,

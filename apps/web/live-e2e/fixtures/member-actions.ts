@@ -135,7 +135,7 @@ export async function posting(page: Page, host: string, origin: string, canonica
       expect(method).toBe("GET");
       expect(url.search).toBe("");
       expect(h["x-media-account"]).toBeUndefined();
-      return json({ schema: "pirate.community-notifications/1", communityId, items: [] });
+      return json({ schema: "pirate.community-notifications/1", communityId, viewerAuthorId: authorId, items: [] });
     }
     if (action === "uploads" && method === "GET") return json({ uploads: [] });
     if (action === "uploads") {
