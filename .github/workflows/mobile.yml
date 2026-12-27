@@ -1,0 +1,402 @@
+name: Mobile apps
+# Reusable verification for per-community native Android and iOS scaffolding,
+# Node contract/auth and mounted server tests, generated Android builds and APK/AAB
+# release gates, and macOS Xcode 26 SwiftPM tests + unsigned iOS Simulator build.
+on:
+  workflow_call:
+    inputs:
+      always_run:
+        description: Run mobile jobs even when git diff detection sees no mobile changes
+        type: boolean
+        default: false
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  detect:
+    name: Detect mobile changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      required: ${{ steps.scope.outputs.required }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Check whether mobile-affecting files changed
+        id: scope
+        env:
+          ALWAYS_RUN: ${{ inputs.always_run }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$ALWAYS_RUN" == "true" || "$EVENT_NAME" == "workflow_dispatch" || -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]]; then
+            required=true
+          else
+            required=$(node harness/ci/mobile-paths.mjs check "$BASE_SHA" HEAD)
+          fi
+          case "$required" in
+            true|false) ;;
+            *) echo "Invalid required output: $required" >&2; exit 1 ;;
+          esac
+          printf 'required=%s\n' "$required" >> "$GITHUB_OUTPUT"
+
+  mobile-linux:
+    name: Mobile Node, mounted server, and Android release checks
+    needs: [detect]
+    if: needs.detect.outputs.required == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: foundry-rs/foundry-toolchain@v1
+        id: foundry
+        continue-on-error: true
+        with:
+          version: v1.9.0
+      - name: Retry pinned Foundry installation
+        if: steps.foundry.outcome == 'failure'
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - name: Install Node dependencies and compile contracts and Wizard assets
+        run: |
+          npm ci --ignore-scripts
+          npm ci --ignore-scripts --prefix apps/web
+          npm ci --ignore-scripts --prefix apps/community-wizard
+          forge build
+          npm run build --prefix apps/community-wizard
+      - name: Resolve media test tool cache key
+        id: ffmpeg-cache-key
+        timeout-minutes: 2
+        run: harness/ci/install-ci-deps.sh resolve-keys --profile ffmpeg
+      - name: Restore media test tool apt cache
+        id: ffmpeg-apt-cache
+        uses: actions/cache/restore@v4
+        timeout-minutes: 3
+        with:
+          path: ${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}
+          key: ${{ steps.ffmpeg-cache-key.outputs.apt_key }}
+      - name: Install media test tools
+        id: ffmpeg-install
+        timeout-minutes: 12
+        run: harness/ci/install-ci-deps.sh apt --profile ffmpeg --cache-dir "${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}"
+      - name: Strict type check all mobile TypeScript files
+        run: ./node_modules/.bin/tsc -p mobile/tsconfig.json
+      - name: Run mobile contract, init, auth, and serial mounted server suites
+        run: |
+          node --test \
+            mobile/test/scaffold-community-app.test.ts \
+            mobile/test/init-community-app.test.ts \
+            mobile/test/android-app.test.ts \
+            mobile/test/android-preview.test.ts \
+            mobile/test/mobile-auth.test.ts
+          # Both mounted server suites bind 127.0.0.1:8443 and must run serially.
+          node --test --test-concurrency=1 \
+            mobile/test/stage1-mounted-server.test.ts \
+            mobile/test/stage2-mounted-server.test.ts
+      - name: Verify deterministic mobile auth bridge bundle
+        run: |
+          node apps/web/scripts/build-mobile-auth.ts
+          git diff --exit-code services/mobile-auth-bridge.generated.ts
+      - name: Provision required Android SDK platform and build-tools 35.0.0
+        run: |
+          set -euo pipefail
+          COMPILE_SDK=$(grep -oE 'compileSdk\s*=\s*[0-9]+' mobile/templates/android/app/build.gradle.kts | awk '{print $NF}')
+          test -n "$COMPILE_SDK"
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platforms;android-${COMPILE_SDK}" "build-tools;35.0.0"
+      - name: Check the Android operator archive outside the checkout
+        run: |
+          set -euo pipefail
+          node mobile/scripts/package-android-kit.ts "$RUNNER_TEMP/pirate-android-kit.zip"
+          cd "$RUNNER_TEMP"
+          sha256sum -c pirate-android-kit.zip.sha256
+          unzip -q pirate-android-kit.zip
+          cd pirate-android
+          test "$(cat SOURCE_COMMIT)" = "$GITHUB_SHA"
+          sh android doctor
+      - name: Generate, build, and verify unsigned, signed, and opt-in debug Android artifacts
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/mobile-ci-alpha"
+          SIGN_DIR="${RUNNER_TEMP}/mobile-ci-signing"
+          OPTIN_INPUT_DIR="${RUNNER_TEMP}/mobile-ci-optin-input"
+          OPTIN_OUT_DIR="${RUNNER_TEMP}/mobile-ci-optin-out"
+          mkdir -m 0700 -p "$SIGN_DIR"
+          trap 'rm -rf "$SIGN_DIR"' EXIT
+
+          node mobile/scripts/scaffold-community-app.ts generate \
+            --input mobile/fixtures/communities/alpha/community-app.json \
+            --out-dir "$OUT_DIR" \
+            --platforms android
+          node mobile/scripts/scaffold-community-app.ts verify --out-dir "$OUT_DIR"
+
+          # Prepare disposable out-of-tree PKCS12 upload keystore outside any scaffold directory.
+          PIRATE_KEYTOOL_PASS=$(node -e 'process.stdout.write(require("node:crypto").randomBytes(24).toString("hex"))')
+          STORE_FILE="${SIGN_DIR}/upload.p12"
+          CERT_FILE="${RUNNER_TEMP}/upload-cert.der"
+          PIRATE_KEYTOOL_PASS="$PIRATE_KEYTOOL_PASS" keytool -genkeypair -noprompt -storetype PKCS12 \
+            -keystore "$STORE_FILE" -alias upload -keyalg RSA -keysize 2048 -validity 30 \
+            -dname "CN=Pirate CI Fixture, O=Pirate CI, C=US" \
+            -storepass:env PIRATE_KEYTOOL_PASS -keypass:env PIRATE_KEYTOOL_PASS
+          chmod 0600 "$STORE_FILE"
+          PIRATE_KEYTOOL_PASS="$PIRATE_KEYTOOL_PASS" keytool -exportcert -storetype PKCS12 \
+            -keystore "$STORE_FILE" -alias upload \
+            -storepass:env PIRATE_KEYTOOL_PASS -file "$CERT_FILE"
+          EXPECTED_SHA=$(node -e '
+            const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            const hex = crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex").toUpperCase();
+            process.stdout.write(hex.match(/.{2}/g).join(":"));
+          ' "$CERT_FILE")
+
+          (
+            cd "$OUT_DIR/android"
+            unset PIRATE_SIGNING_STORE_FILE PIRATE_SIGNING_STORE_PASSWORD PIRATE_SIGNING_KEY_ALIAS \
+              PIRATE_SIGNING_KEY_PASSWORD PIRATE_SIGNING_STORE_TYPE
+            ./gradlew --no-daemon --no-configuration-cache --max-workers 2 \
+              -Pkotlin.compiler.execution.strategy=in-process \
+              :app:assembleDebug :app:assembleDebugAndroidTest \
+              :app:assembleRelease :app:bundleRelease \
+              :app:testDebugUnitTest :app:lintRelease
+            node check-apk.mjs
+            node check-apk.mjs --release --aab --controls
+
+            PIRATE_SIGNING_STORE_FILE="$STORE_FILE" \
+            PIRATE_SIGNING_STORE_PASSWORD="$PIRATE_KEYTOOL_PASS" \
+            PIRATE_SIGNING_KEY_ALIAS="upload" \
+            PIRATE_SIGNING_KEY_PASSWORD="$PIRATE_KEYTOOL_PASS" \
+            ./gradlew --no-daemon --no-configuration-cache --max-workers 2 \
+              -Pkotlin.compiler.execution.strategy=in-process \
+              :app:assembleRelease :app:bundleRelease
+            unset PIRATE_SIGNING_STORE_FILE PIRATE_SIGNING_STORE_PASSWORD \
+              PIRATE_SIGNING_KEY_ALIAS PIRATE_SIGNING_KEY_PASSWORD PIRATE_SIGNING_STORE_TYPE
+
+            REPORT=$(node check-apk.mjs --release --signed --aab --controls)
+            echo "$REPORT"
+            PIRATE_EXPECTED_CERT_SHA256="$EXPECTED_SHA" node check-apk.mjs --release --signed --aab-only
+            node -e '
+              const assert = require("node:assert/strict");
+              const r = JSON.parse(process.argv[1]);
+              const expected = process.argv[2];
+              assert.equal(r.signingCertSha256, expected);
+              assert.equal(r.aabSigningCertSha256, expected);
+              assert.equal(r.release.controls, true);
+              assert.ok(r.release.dexClasses > 0 && r.release.aabDexClasses === r.release.dexClasses);
+            ' "$REPORT" "$EXPECTED_SHA"
+          )
+
+          # Exercise an operator's lost-folder recovery and a direct upgrade using the extracted kit.
+          (
+            CLI="$RUNNER_TEMP/pirate-android/android"
+            PREV="$RUNNER_TEMP/recovered-android"
+            NEXT="$RUNNER_TEMP/direct-android"
+            APK="$OUT_DIR/android/app/build/outputs/apk/release/app-release.apk"
+            PIRATE_SIGNING_STORE_PASSWORD="$PIRATE_KEYTOOL_PASS" sh "$CLI" recover \
+              --from-apk "$APK" --keystore "$STORE_FILE" --out "$PREV"
+            PIRATE_SIGNING_STORE_PASSWORD="$PIRATE_KEYTOOL_PASS" sh "$CLI" update --offline \
+              --from "$PREV" --out "$NEXT" --keystore "$STORE_FILE" \
+              --download-url https://downloads.example.org/alpha/ \
+              --icon mobile/fixtures/communities/alpha/icon-1024.png \
+              --support-url https://alpha.example.club/support --privacy-url https://alpha.example.club/privacy \
+              --notes 'New artwork & navigation'
+            sh "$CLI" verify --from "$NEXT"
+            test ! -e "$NEXT/app-release.aab"
+            cd "$NEXT/public"
+            sha256sum -c ./*.sha256
+            node -e '
+              const assert = require("node:assert/strict");
+              const info = require("./latest.json");
+              assert.equal(info.applicationId, "club.example.alpha.listener");
+              assert.equal(info.versionCode, 2);
+              assert.equal(info.signingCertSha256, process.argv[1]);
+              assert.equal(info.downloadUrl, "https://downloads.example.org/alpha/");
+            ' "$EXPECTED_SHA"
+          )
+
+          # Opt-in debug sign-in scaffold: verify debug APK check passes and both checker and Gradle refuse release signing.
+          mkdir -p "$OPTIN_INPUT_DIR"
+          cp mobile/fixtures/communities/alpha/icon-1024.png "$OPTIN_INPUT_DIR/"
+          cp mobile/fixtures/communities/alpha/adaptive-foreground.png "$OPTIN_INPUT_DIR/"
+          node -e '
+            const fs = require("node:fs");
+            const base = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            base.features.signIn = true;
+            base.mobileAuth = { callbackPath: "/mobile/callback", scopes: ["session:read"] };
+            fs.writeFileSync(process.argv[2], JSON.stringify(base, null, 2) + "\n");
+          ' mobile/fixtures/communities/alpha/community-app.json "${OPTIN_INPUT_DIR}/community-app.json"
+          node mobile/scripts/scaffold-community-app.ts generate \
+            --input "${OPTIN_INPUT_DIR}/community-app.json" \
+            --out-dir "$OPTIN_OUT_DIR" \
+            --platforms android
+          node mobile/scripts/scaffold-community-app.ts verify --out-dir "$OPTIN_OUT_DIR"
+          (
+            cd "$OPTIN_OUT_DIR/android"
+            unset PIRATE_SIGNING_STORE_FILE PIRATE_SIGNING_STORE_PASSWORD PIRATE_SIGNING_KEY_ALIAS \
+              PIRATE_SIGNING_KEY_PASSWORD PIRATE_SIGNING_STORE_TYPE
+            ./gradlew --no-daemon --no-configuration-cache --max-workers 2 \
+              -Pkotlin.compiler.execution.strategy=in-process \
+              :app:assembleDebug :app:assembleDebugAndroidTest
+            node check-apk.mjs
+
+            set +e
+            CHECK_ERR=$(node check-apk.mjs --release --signed --aab 2>&1)
+            CHECK_STATUS=$?
+            set -e
+            test "$CHECK_STATUS" -ne 0
+            grep -Fq "Sign-in is debug-only. Generate a signed-out release input." <<<"$CHECK_ERR"
+
+            set +e
+            GRADLE_ERR=$(
+              PIRATE_SIGNING_STORE_FILE="$STORE_FILE" \
+              PIRATE_SIGNING_STORE_PASSWORD="$PIRATE_KEYTOOL_PASS" \
+              PIRATE_SIGNING_KEY_ALIAS="upload" \
+              PIRATE_SIGNING_KEY_PASSWORD="$PIRATE_KEYTOOL_PASS" \
+              ./gradlew --no-daemon --no-configuration-cache --dry-run :app:assembleRelease 2>&1
+            )
+            GRADLE_STATUS=$?
+            set -e
+            test "$GRADLE_STATUS" -ne 0
+            grep -Fq "Sign-in is debug-only. Generate a signed-out release input." <<<"$GRADLE_ERR"
+          )
+          unset PIRATE_KEYTOOL_PASS PIRATE_SIGNING_STORE_FILE PIRATE_SIGNING_STORE_PASSWORD \
+            PIRATE_SIGNING_KEY_ALIAS PIRATE_SIGNING_KEY_PASSWORD PIRATE_SIGNING_STORE_TYPE
+          rm -rf "$SIGN_DIR"
+
+      - name: Build and inspect the offline Android preview
+        run: |
+          set -euo pipefail
+          PREVIEW_DIR="${RUNNER_TEMP}/mobile-android-preview"
+          node mobile/scripts/prepare-android-preview.ts --out-dir "$PREVIEW_DIR"
+          cd "$PREVIEW_DIR/android"
+          ./gradlew --no-daemon --no-configuration-cache --max-workers 2 :app:assembleDebug :app:testDebugUnitTest
+          node check-preview.mjs
+          if ./gradlew --no-daemon --no-configuration-cache --dry-run :app:assembleRelease > release-check.log 2>&1; then
+            echo "The offline preview must have no release variant"
+            exit 1
+          fi
+          grep -Fq "task 'assembleRelease' not found" release-check.log
+
+      - name: Keep the Android kit and checksum with this run
+        uses: actions/upload-artifact@v4
+        with:
+          name: pirate-android-kit
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/pirate-android-kit.zip
+            ${{ runner.temp }}/pirate-android-kit.zip.sha256
+
+  mobile-ios:
+    name: Mobile iOS Xcode 26 SwiftPM tests and Simulator build
+    needs: [detect]
+    if: needs.detect.outputs.required == 'true'
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Select Xcode 26+ and verify iOS 26+ SDK
+        run: |
+          set -euo pipefail
+          XCODE_APP=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [[ -z "$XCODE_APP" ]]; then
+            echo "Xcode 26+ not found under /Applications; available:" >&2
+            ls -d /Applications/Xcode*.app >&2 || true
+            exit 1
+          fi
+          sudo xcode-select -s "${XCODE_APP}/Contents/Developer"
+          xcodebuild -version
+          xcodebuild -showsdks
+          XCODE_VERSION=$(xcodebuild -version | sed -n 's/^Xcode \([0-9][0-9]*\).*/\1/p')
+          SIM_SDK_VERSION=$(xcrun --sdk iphonesimulator --show-sdk-version)
+          IOS_SDK_VERSION=$(xcrun --sdk iphoneos --show-sdk-version)
+          SIM_SDK_MAJOR=${SIM_SDK_VERSION%%.*}
+          IOS_SDK_MAJOR=${IOS_SDK_VERSION%%.*}
+          echo "Detected Xcode=${XCODE_VERSION} iphonesimulator=${SIM_SDK_VERSION} iphoneos=${IOS_SDK_VERSION}"
+          [[ "$XCODE_VERSION" =~ ^[0-9]+$ ]]
+          test "$XCODE_VERSION" -ge 26
+          [[ "$SIM_SDK_MAJOR" =~ ^[0-9]+$ ]]
+          test "$SIM_SDK_MAJOR" -ge 26
+          [[ "$IOS_SDK_MAJOR" =~ ^[0-9]+$ ]]
+          test "$IOS_SDK_MAJOR" -ge 26
+      - name: Generate and verify alpha iOS project
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/mobile-ci-alpha-ios"
+          node mobile/scripts/scaffold-community-app.ts generate \
+            --input mobile/fixtures/communities/alpha/community-app.json \
+            --out-dir "$OUT_DIR" \
+            --platforms ios
+          node mobile/scripts/scaffold-community-app.ts verify --out-dir "$OUT_DIR"
+      - name: Run PirateListenerCore SwiftPM unit and wire-vector tests
+        working-directory: ${{ runner.temp }}/mobile-ci-alpha-ios/ios
+        run: swift test
+      - name: Build generated SwiftUI app for iOS Simulator (unsigned)
+        working-directory: ${{ runner.temp }}/mobile-ci-alpha-ios/ios
+        run: |
+          set -euo pipefail
+          BUILD_DIR="${RUNNER_TEMP}/ios-sim-build"
+          xcodebuild \
+            -project PirateCommunityApp.xcodeproj \
+            -scheme PirateCommunityApp \
+            -configuration Release \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            CONFIGURATION_BUILD_DIR="$BUILD_DIR" \
+            build
+          APP_BUNDLE="${BUILD_DIR}/PirateCommunityApp.app"
+          test -d "$APP_BUNDLE"
+          plutil -lint "${APP_BUNDLE}/Info.plist"
+          plutil -lint "${APP_BUNDLE}/PrivacyInfo.xcprivacy"
+          cmp -s "PirateCommunityApp/PrivacyInfo.xcprivacy" "${APP_BUNDLE}/PrivacyInfo.xcprivacy"
+          cmp -s "PirateCommunityApp/Resources/community-app-config.json" "${APP_BUNDLE}/community-app-config.json"
+
+  mobile:
+    name: Require mobile checks when mobile files changed
+    if: always()
+    needs: [detect, mobile-linux, mobile-ios]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check mobile verification results
+        env:
+          REQUIRED: ${{ needs.detect.outputs.required }}
+          DETECT_RESULT: ${{ needs.detect.result }}
+          LINUX_RESULT: ${{ needs.mobile-linux.result }}
+          IOS_RESULT: ${{ needs.mobile-ios.result }}
+        run: |
+          set -euo pipefail
+          test "$DETECT_RESULT" = success
+          case "$REQUIRED" in
+            true)
+              test "$LINUX_RESULT" = success
+              test "$IOS_RESULT" = success
+              ;;
+            false)
+              ;;
+            *)
+              echo "Unexpected REQUIRED value: '${REQUIRED}'" >&2
+              exit 1
+              ;;
+          esac

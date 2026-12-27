@@ -15,6 +15,7 @@ export const STUDY_GRADER_V5_MIGRATION = "0028_study_grader_v5.sql";
 export const LIVE_AFTER_STUDY_MIGRATION = "0029_live.sql";
 export const LIVE_PAID_ORDERS_MIGRATION = "0031_live_paid_orders.sql";
 export const DRAWING_SENDER_MIGRATION = "0032_drawing_sender.sql";
+export const MOBILE_AUTH_MIGRATION = "0033_mobile_auth.sql";
 export const DANCE_MIGRATION = "0016_dance.sql";
 export const DANCE_CANONICAL_MIGRATION = "0017_dance_canonical_controls.sql";
 export const DANCE_PRIVATE_MIGRATION = "0022_dance_private_practice.sql";
@@ -53,6 +54,8 @@ export function communityMigrations(
     quicknet?: boolean;
     /** Only a Quicknet profile that names a drawingWallet. */
     drawingSender?: boolean;
+    /** Explicit Stage 2 opt-in mobile native auth tables. */
+    mobileAuth?: boolean;
   },
 ) {
   insist(
@@ -100,6 +103,7 @@ export function communityMigrations(
     .filter((p) => /^\d{4}_.+\.sql$/.test(p))
     .filter((p) => p !== "0030_quicknet.sql" || selected.quicknet)
     .filter((p) => p !== DRAWING_SENDER_MIGRATION || selected.drawingSender === true)
+    .filter((p) => p !== MOBILE_AUTH_MIGRATION || selected.mobileAuth === true)
     .filter((p) => p !== LIVE_AFTER_STUDY_MIGRATION || (selected.liveSwarm && selected.studyGraderV5))
     .filter((p) => p !== LIVE_PAID_ORDERS_MIGRATION || selected.livePaid === true)
     .filter((p) => p !== "0011_manual_rewards.sql" || selected.rewards)

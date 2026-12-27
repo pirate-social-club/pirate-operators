@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { dirname, join, normalize } from "node:path";
 import { parseTests, runTests } from "./lane-tests.mjs";
+import { hasMobileChanges } from "./mobile-paths.mjs";
 
 const PLAN = ".local/draft-tests.json";
 // Summed seconds of the tests chosen for being near. Two run at a time, so this
@@ -26,7 +27,7 @@ function select() {
       .split("\0")
       .filter(Boolean);
   // A pull request is checked out as its merge with its base, so the first parent is that base.
-  const changed = git("diff", "--name-only", "-z", "HEAD^1", "HEAD");
+  const changed = git("diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD");
 
   const importers = new Map();
   for (const file of git("ls-files", "-z", "--", "*.ts", "*.tsx", "*.js", "*.mjs", "*.cjs")) {
@@ -104,6 +105,7 @@ function select() {
     web: touches(/^apps\/web\//),
     wizard: touches(/^apps\/community-wizard\//),
     creator: touches(/^apps\/creator-spike\//),
+    mobile: hasMobileChanges(changed),
   };
   mkdirSync(".local", { recursive: true });
   writeFileSync(PLAN, JSON.stringify({ changed, files, whole, expected, filtered, left, outputs }, null, 2) + "\n");

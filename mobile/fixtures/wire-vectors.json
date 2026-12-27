@@ -1,0 +1,810 @@
+{
+  "schema": "pirate.mobile-listener-vectors/1",
+  "pinned": {
+    "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+    "canonicalOrigin": "https://alpha.example.club"
+  },
+  "bootstrapCases": [
+    {
+      "id": "valid_v1",
+      "expect": "accept",
+      "body": {
+        "schema": "pirate.community-client-config/1",
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "canonicalOrigin": "https://alpha.example.club",
+        "apiBase": "/api",
+        "protocolVersions": [1],
+        "defaultLanguage": "en",
+        "supportedLanguages": ["en"],
+        "mirrors": []
+      },
+      "expectedCommunityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      "expectedCanonicalOrigin": "https://alpha.example.club",
+      "expectedPublicVideo": false
+    },
+    {
+      "id": "valid_v1_with_public_video",
+      "expect": "accept",
+      "body": {
+        "schema": "pirate.community-client-config/1",
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "canonicalOrigin": "https://alpha.example.club",
+        "apiBase": "/api",
+        "protocolVersions": [1, 2],
+        "defaultLanguage": "en",
+        "supportedLanguages": ["en", "es"],
+        "mirrors": ["https://mirror.example.club"],
+        "publicVideo": true
+      },
+      "expectedCommunityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      "expectedCanonicalOrigin": "https://alpha.example.club",
+      "expectedPublicVideo": true
+    },
+    {
+      "id": "reject_fixture_mode",
+      "expect": "reject",
+      "errorCode": "invalid_client_bootstrap",
+      "body": {
+        "schema": "pirate.community-client-config/1",
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "canonicalOrigin": "https://alpha.example.club",
+        "apiBase": "/api",
+        "protocolVersions": [1],
+        "defaultLanguage": "en",
+        "supportedLanguages": ["en"],
+        "mirrors": [],
+        "fixture": true
+      }
+    },
+    {
+      "id": "reject_wrong_origin",
+      "expect": "reject",
+      "errorCode": "invalid_client_bootstrap",
+      "body": {
+        "schema": "pirate.community-client-config/1",
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "canonicalOrigin": "https://other.example.club",
+        "apiBase": "/api",
+        "protocolVersions": [1],
+        "defaultLanguage": "en",
+        "supportedLanguages": ["en"],
+        "mirrors": []
+      }
+    },
+    {
+      "id": "reject_wrong_community_id",
+      "expect": "reject",
+      "errorCode": "invalid_client_bootstrap",
+      "body": {
+        "schema": "pirate.community-client-config/1",
+        "communityId": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "canonicalOrigin": "https://alpha.example.club",
+        "apiBase": "/api",
+        "protocolVersions": [1],
+        "defaultLanguage": "en",
+        "supportedLanguages": ["en"],
+        "mirrors": []
+      }
+    },
+    {
+      "id": "reject_wrong_api_base",
+      "expect": "reject",
+      "errorCode": "invalid_client_bootstrap",
+      "body": {
+        "schema": "pirate.community-client-config/1",
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "canonicalOrigin": "https://alpha.example.club",
+        "apiBase": "/v2",
+        "protocolVersions": [1],
+        "defaultLanguage": "en",
+        "supportedLanguages": ["en"],
+        "mirrors": []
+      }
+    },
+    {
+      "id": "reject_missing_protocol_1",
+      "expect": "reject",
+      "errorCode": "invalid_client_bootstrap",
+      "body": {
+        "schema": "pirate.community-client-config/1",
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "canonicalOrigin": "https://alpha.example.club",
+        "apiBase": "/api",
+        "protocolVersions": [2],
+        "defaultLanguage": "en",
+        "supportedLanguages": ["en"],
+        "mirrors": []
+      }
+    },
+    {
+      "id": "reject_wrong_schema",
+      "expect": "reject",
+      "errorCode": "invalid_client_bootstrap",
+      "body": {
+        "schema": "pirate.community-client-config/2",
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "canonicalOrigin": "https://alpha.example.club",
+        "apiBase": "/api",
+        "protocolVersions": [1],
+        "defaultLanguage": "en",
+        "supportedLanguages": ["en"],
+        "mirrors": []
+      }
+    }
+  ],
+  "communityCases": [
+    {
+      "id": "valid_inline_posts_and_older",
+      "expect": "accept",
+      "body": {
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "name": "Alpha Sound Club",
+        "description": "Songs released by Alpha Sound Club.",
+        "lang": "en",
+        "dir": "ltr",
+        "revision": 1,
+        "avatarUrl": "/api/public/community/avatar.jpg",
+        "coverUrl": "/api/public/community/cover.jpg",
+        "older": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "posts": [
+          {
+            "manifest": {
+              "schema": "pirate.community-post/4",
+              "postId": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "authorId": "0x0101010101010101010101010101010101010101010101010101010101010101",
+              "title": "First Song",
+              "language": "en",
+              "rating": "general"
+            },
+            "audioUrl": "/api/public/posts/0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/audio",
+            "artworkUrl": "/api/public/posts/0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/artwork",
+            "postUrl": "/#song-0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "transactionHash": "0x9999999999999999999999999999999999999999999999999999999999999999",
+            "lyricsText": "Line one\nLine two"
+          },
+          {
+            "manifest": {
+              "schema": "pirate.community-post/4",
+              "postId": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "authorId": "0x0101010101010101010101010101010101010101010101010101010101010101",
+              "title": "Second Song",
+              "language": "en",
+              "rating": "general"
+            },
+            "audioUrl": "/api/public/posts/0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/audio",
+            "postUrl": "/#song-0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "transactionHash": "0x8888888888888888888888888888888888888888888888888888888888888888"
+          }
+        ]
+      },
+      "expectedSongIds": [
+        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      ],
+      "expectedRowCount": 2,
+      "expectedOlder": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "expectedAvatarUrl": "https://alpha.example.club/api/public/community/avatar.jpg",
+      "expectedCoverUrl": "https://alpha.example.club/api/public/community/cover.jpg",
+      "expectedNeedsFeedFallback": false
+    },
+    {
+      "id": "valid_absent_posts_triggers_feed_fallback",
+      "expect": "accept",
+      "body": {
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "name": "Alpha Sound Club",
+        "description": "Songs released by Alpha Sound Club.",
+        "lang": "en",
+        "dir": "ltr"
+      },
+      "expectedSongIds": [],
+      "expectedRowCount": 0,
+      "expectedOlder": null,
+      "expectedAvatarUrl": null,
+      "expectedCoverUrl": null,
+      "expectedNeedsFeedFallback": true
+    },
+    {
+      "id": "valid_empty_posts_no_fallback",
+      "expect": "accept",
+      "body": {
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "name": "Alpha Sound Club",
+        "description": "No songs yet.",
+        "lang": "en",
+        "dir": "ltr",
+        "posts": []
+      },
+      "expectedSongIds": [],
+      "expectedRowCount": 0,
+      "expectedOlder": null,
+      "expectedAvatarUrl": null,
+      "expectedCoverUrl": null,
+      "expectedNeedsFeedFallback": false
+    },
+    {
+      "id": "valid_ignores_untrusted_avatar_and_cover",
+      "expect": "accept",
+      "body": {
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "name": "Alpha Sound Club",
+        "description": "Strict image paths.",
+        "lang": "ar",
+        "dir": "rtl",
+        "avatarUrl": "https://evil.example/avatar.jpg",
+        "coverUrl": "/api/public/other/cover.jpg",
+        "posts": []
+      },
+      "expectedSongIds": [],
+      "expectedRowCount": 0,
+      "expectedOlder": null,
+      "expectedAvatarUrl": null,
+      "expectedCoverUrl": null,
+      "expectedNeedsFeedFallback": false
+    },
+    {
+      "id": "reject_wrong_community_id",
+      "expect": "reject",
+      "errorCode": "invalid_public_community",
+      "body": {
+        "communityId": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "name": "Wrong Club",
+        "description": "Mismatch",
+        "posts": []
+      }
+    },
+    {
+      "id": "reject_wrong_canonical_origin",
+      "expect": "reject",
+      "errorCode": "invalid_public_community",
+      "body": {
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "canonicalOrigin": "https://evil.example.club",
+        "name": "Alpha Sound Club",
+        "description": "Origin mismatch",
+        "posts": []
+      }
+    },
+    {
+      "id": "reject_mixed_community_inline_post",
+      "expect": "reject",
+      "errorCode": "invalid_public_feed",
+      "body": {
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "name": "Alpha Sound Club",
+        "description": "Mixed inline post",
+        "posts": [
+          {
+            "communityId": "0x2222222222222222222222222222222222222222222222222222222222222222",
+            "manifest": { "schema": "pirate.community-post/99" }
+          }
+        ]
+      }
+    }
+  ],
+  "feedCases": [
+    {
+      "id": "valid_post_versions_1_to_4_and_filters_unusable",
+      "expect": "accept",
+      "body": {
+        "schema": "pirate.community-feed/1",
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "older": "0x4444444444444444444444444444444444444444444444444444444444444444",
+        "posts": [
+          {
+            "manifest": {
+              "schema": "pirate.community-post/1",
+              "postId": "0x1010101010101010101010101010101010101010101010101010101010101010",
+              "authorId": "0x0101010101010101010101010101010101010101010101010101010101010101",
+              "title": "Post V1",
+              "language": "en",
+              "rating": "general"
+            },
+            "audioUrl": "/api/public/posts/0x1010101010101010101010101010101010101010101010101010101010101010/audio",
+            "artworkUrl": "https://evil.example/cover.png",
+            "postUrl": "/#song-0x1010101010101010101010101010101010101010101010101010101010101010",
+            "transactionHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          },
+          {
+            "manifest": {
+              "schema": "pirate.community-post/2",
+              "postId": "0x2020202020202020202020202020202020202020202020202020202020202020",
+              "authorId": "0x0101010101010101010101010101010101010101010101010101010101010101",
+              "title": "Post V2",
+              "language": "en",
+              "rating": "adult"
+            },
+            "audioUrl": "/api/public/posts/0x2020202020202020202020202020202020202020202020202020202020202020/audio",
+            "postUrl": "/#song-0x2020202020202020202020202020202020202020202020202020202020202020",
+            "transactionHash": "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2"
+          },
+          {
+            "manifest": {
+              "schema": "pirate.community-post/3",
+              "postId": "0x3030303030303030303030303030303030303030303030303030303030303030",
+              "authorId": "0x0101010101010101010101010101010101010101010101010101010101010101",
+              "title": "Post V3",
+              "language": "es",
+              "rating": "general"
+            },
+            "audioUrl": "https://alpha.example.club/api/public/posts/0x3030303030303030303030303030303030303030303030303030303030303030/audio",
+            "postUrl": "/#song-0x3030303030303030303030303030303030303030303030303030303030303030",
+            "transactionHash": "0xa3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3"
+          },
+          {
+            "manifest": {
+              "schema": "pirate.community-post/4",
+              "postId": "0x4444444444444444444444444444444444444444444444444444444444444444",
+              "authorId": "0x0101010101010101010101010101010101010101010101010101010101010101",
+              "title": "Post V4",
+              "language": "en",
+              "rating": "general",
+              "declarationSource": "operator_declared",
+              "automatedContent": "deferred"
+            },
+            "audioUrl": "/api/public/posts/0x4444444444444444444444444444444444444444444444444444444444444444/audio",
+            "artworkUrl": "/api/public/posts/0x4444444444444444444444444444444444444444444444444444444444444444/artwork",
+            "postUrl": "/#song-0x4444444444444444444444444444444444444444444444444444444444444444",
+            "transactionHash": "0xa4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4"
+          },
+          {
+            "manifest": {
+              "schema": "pirate.community-post/5",
+              "postId": "0x5050505050505050505050505050505050505050505050505050505050505050",
+              "authorId": "0x0101010101010101010101010101010101010101010101010101010101010101",
+              "title": "Future V5",
+              "language": "en",
+              "rating": "general"
+            },
+            "audioUrl": "/api/public/posts/0x5050505050505050505050505050505050505050505050505050505050505050/audio",
+            "transactionHash": "0xa5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+          },
+          {
+            "manifest": {
+              "schema": "pirate.community-post/4",
+              "postId": "0x6060606060606060606060606060606060606060606060606060606060606060",
+              "authorId": "0x0101010101010101010101010101010101010101010101010101010101010101",
+              "title": "Off-origin audio",
+              "language": "en",
+              "rating": "general"
+            },
+            "audioUrl": "https://other.example.club/api/public/posts/0x6060606060606060606060606060606060606060606060606060606060606060/audio",
+            "transactionHash": "0xa6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6"
+          }
+        ]
+      },
+      "expectedSongIds": [
+        "0x1010101010101010101010101010101010101010101010101010101010101010",
+        "0x2020202020202020202020202020202020202020202020202020202020202020",
+        "0x3030303030303030303030303030303030303030303030303030303030303030",
+        "0x4444444444444444444444444444444444444444444444444444444444444444"
+      ],
+      "expectedArtworkByPostId": {
+        "0x4444444444444444444444444444444444444444444444444444444444444444": "https://alpha.example.club/api/public/posts/0x4444444444444444444444444444444444444444444444444444444444444444/artwork"
+      },
+      "expectedRowCount": 6,
+      "expectedOlder": "0x4444444444444444444444444444444444444444444444444444444444444444"
+    },
+    {
+      "id": "reject_mixed_community_on_unusable_row",
+      "expect": "reject",
+      "errorCode": "invalid_public_feed",
+      "body": {
+        "schema": "pirate.community-feed/1",
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "posts": [
+          {
+            "communityId": "0x2222222222222222222222222222222222222222222222222222222222222222",
+            "manifest": { "schema": "pirate.community-post/99" }
+          }
+        ]
+      }
+    },
+    {
+      "id": "reject_mixed_origin_on_manifest",
+      "expect": "reject",
+      "errorCode": "invalid_public_feed",
+      "body": {
+        "schema": "pirate.community-feed/1",
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "posts": [
+          {
+            "manifest": {
+              "schema": "pirate.community-post/4",
+              "canonicalOrigin": "https://other.example.club",
+              "postId": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "authorId": "0x0101010101010101010101010101010101010101010101010101010101010101",
+              "title": "Spoofed",
+              "language": "en",
+              "rating": "general"
+            },
+            "audioUrl": "/api/public/posts/0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/audio",
+            "transactionHash": "0x9999999999999999999999999999999999999999999999999999999999999999"
+          }
+        ]
+      }
+    },
+    {
+      "id": "reject_wrong_feed_schema",
+      "expect": "reject",
+      "errorCode": "invalid_public_feed",
+      "body": {
+        "schema": "pirate.community-feed/2",
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "posts": []
+      }
+    },
+    {
+      "id": "reject_wrong_feed_community_id",
+      "expect": "reject",
+      "errorCode": "invalid_public_feed",
+      "body": {
+        "schema": "pirate.community-feed/1",
+        "communityId": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "posts": []
+      }
+    }
+  ],
+  "songPageCases": [
+    {
+      "id": "valid_page_with_next",
+      "after": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "seenCursors": [
+        "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      ],
+      "expect": "accept",
+      "body": {
+        "schema": "pirate.community-songs/1",
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "posts": [
+          {
+            "manifest": {
+              "schema": "pirate.community-post/4",
+              "postId": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "authorId": "0x0101010101010101010101010101010101010101010101010101010101010101",
+              "title": "Third Song",
+              "language": "en",
+              "rating": "general"
+            },
+            "audioUrl": "/api/public/posts/0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc/audio",
+            "transactionHash": "0x7777777777777777777777777777777777777777777777777777777777777777"
+          }
+        ],
+        "next": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      },
+      "expectedSongIds": [
+        "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      ],
+      "expectedNext": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    },
+    {
+      "id": "valid_final_page_null_next",
+      "after": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "seenCursors": [
+        "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      ],
+      "expect": "accept",
+      "body": {
+        "schema": "pirate.community-songs/1",
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "posts": [
+          {
+            "manifest": {
+              "schema": "pirate.community-post/4",
+              "postId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "authorId": "0x0101010101010101010101010101010101010101010101010101010101010101",
+              "title": "Fourth Song",
+              "language": "en",
+              "rating": "general"
+            },
+            "audioUrl": "/api/public/posts/0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd/audio",
+            "transactionHash": "0x6666666666666666666666666666666666666666666666666666666666666666"
+          }
+        ],
+        "next": null
+      },
+      "expectedSongIds": [
+        "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      ],
+      "expectedNext": null
+    },
+    {
+      "id": "reject_same_cursor_as_after",
+      "after": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "seenCursors": [
+        "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      ],
+      "expect": "reject",
+      "errorCode": "invalid_public_songs",
+      "body": {
+        "schema": "pirate.community-songs/1",
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "posts": [],
+        "next": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    {
+      "id": "reject_previously_seen_cursor",
+      "after": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "seenCursors": [
+        "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      ],
+      "expect": "reject",
+      "errorCode": "invalid_public_songs",
+      "body": {
+        "schema": "pirate.community-songs/1",
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "posts": [],
+        "next": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    {
+      "id": "reject_wrong_page_community_id",
+      "after": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "seenCursors": [
+        "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      ],
+      "expect": "reject",
+      "errorCode": "invalid_public_songs",
+      "body": {
+        "schema": "pirate.community-songs/1",
+        "communityId": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "posts": [],
+        "next": null
+      }
+    }
+  ],
+  "linkedSongCases": [
+    {
+      "id": "valid_linked_song",
+      "requestedPostId": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expect": "accept",
+      "body": {
+        "manifest": {
+          "schema": "pirate.community-post/4",
+          "postId": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "authorId": "0x0101010101010101010101010101010101010101010101010101010101010101",
+          "title": "Linked Song",
+          "language": "en",
+          "rating": "general"
+        },
+        "audioUrl": "/api/public/posts/0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/audio",
+        "transactionHash": "0x9999999999999999999999999999999999999999999999999999999999999999"
+      },
+      "expectedPostId": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "id": "reject_mismatched_post_id",
+      "requestedPostId": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expect": "reject",
+      "errorCode": "invalid_public_song",
+      "body": {
+        "manifest": {
+          "schema": "pirate.community-post/4",
+          "postId": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "authorId": "0x0101010101010101010101010101010101010101010101010101010101010101",
+          "title": "Different Song",
+          "language": "en",
+          "rating": "general"
+        },
+        "audioUrl": "/api/public/posts/0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/audio",
+        "transactionHash": "0x8888888888888888888888888888888888888888888888888888888888888888"
+      }
+    },
+    {
+      "id": "reject_mixed_community_linked_song",
+      "requestedPostId": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expect": "reject",
+      "errorCode": "invalid_public_feed",
+      "body": {
+        "communityId": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "manifest": {
+          "schema": "pirate.community-post/4",
+          "postId": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "authorId": "0x0101010101010101010101010101010101010101010101010101010101010101",
+          "title": "Wrong Community",
+          "language": "en",
+          "rating": "general"
+        },
+        "audioUrl": "/api/public/posts/0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/audio",
+        "transactionHash": "0x9999999999999999999999999999999999999999999999999999999999999999"
+      }
+    }
+  ],
+  "authorsCases": [
+    {
+      "id": "valid_authors",
+      "requestedIds": [
+        "0x0101010101010101010101010101010101010101010101010101010101010101",
+        "0x0202020202020202020202020202020202020202020202020202020202020202"
+      ],
+      "expect": "accept",
+      "body": {
+        "schema": "pirate.community-profile-list/1",
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "profiles": [
+          {
+            "schema": "pirate.community-profile/1",
+            "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+            "authorId": "0x0101010101010101010101010101010101010101010101010101010101010101",
+            "revision": 3,
+            "displayName": "Lead Vocal",
+            "bio": "Community publisher",
+            "avatarRef": "/api/public/authors/0x0101010101010101010101010101010101010101010101010101010101010101/media/avatar/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png",
+            "coverRef": null
+          },
+          {
+            "schema": "pirate.community-profile/1",
+            "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+            "authorId": "0x0202020202020202020202020202020202020202020202020202020202020202",
+            "revision": 0,
+            "displayName": null,
+            "bio": null,
+            "avatarRef": null,
+            "coverRef": null
+          }
+        ]
+      },
+      "expectedDisplayNamesByAuthorId": {
+        "0x0101010101010101010101010101010101010101010101010101010101010101": "Lead Vocal",
+        "0x0202020202020202020202020202020202020202020202020202020202020202": null
+      }
+    },
+    {
+      "id": "reject_duplicate_author",
+      "requestedIds": [
+        "0x0101010101010101010101010101010101010101010101010101010101010101",
+        "0x0202020202020202020202020202020202020202020202020202020202020202"
+      ],
+      "expect": "reject",
+      "errorCode": "invalid_public_authors",
+      "body": {
+        "schema": "pirate.community-profile-list/1",
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "profiles": [
+          {
+            "schema": "pirate.community-profile/1",
+            "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+            "authorId": "0x0101010101010101010101010101010101010101010101010101010101010101",
+            "revision": 1,
+            "displayName": "First",
+            "bio": null,
+            "avatarRef": null,
+            "coverRef": null
+          },
+          {
+            "schema": "pirate.community-profile/1",
+            "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+            "authorId": "0x0101010101010101010101010101010101010101010101010101010101010101",
+            "revision": 2,
+            "displayName": "Duplicate",
+            "bio": null,
+            "avatarRef": null,
+            "coverRef": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "reject_unrequested_author",
+      "requestedIds": [
+        "0x0101010101010101010101010101010101010101010101010101010101010101"
+      ],
+      "expect": "reject",
+      "errorCode": "invalid_public_authors",
+      "body": {
+        "schema": "pirate.community-profile-list/1",
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "profiles": [
+          {
+            "schema": "pirate.community-profile/1",
+            "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+            "authorId": "0x0202020202020202020202020202020202020202020202020202020202020202",
+            "revision": 1,
+            "displayName": "Unrequested",
+            "bio": null,
+            "avatarRef": null,
+            "coverRef": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "reject_wrong_community_id",
+      "requestedIds": [
+        "0x0101010101010101010101010101010101010101010101010101010101010101"
+      ],
+      "expect": "reject",
+      "errorCode": "invalid_public_authors",
+      "body": {
+        "schema": "pirate.community-profile-list/1",
+        "communityId": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "profiles": []
+      }
+    },
+    {
+      "id": "reject_bad_avatar_ref_traversal",
+      "requestedIds": [
+        "0x0101010101010101010101010101010101010101010101010101010101010101"
+      ],
+      "expect": "reject",
+      "errorCode": "invalid_public_authors",
+      "body": {
+        "schema": "pirate.community-profile-list/1",
+        "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "profiles": [
+          {
+            "schema": "pirate.community-profile/1",
+            "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+            "authorId": "0x0101010101010101010101010101010101010101010101010101010101010101",
+            "revision": 1,
+            "displayName": "Traversal",
+            "bio": null,
+            "avatarRef": "/api/public/%2f../secret.png",
+            "coverRef": null
+          }
+        ]
+      }
+    }
+  ],
+  "audioUrlCases": [
+    {
+      "id": "valid_relative_audio",
+      "postId": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "rawUrl": "/api/public/posts/0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/audio",
+      "expect": "accept",
+      "expectedUrl": "https://alpha.example.club/api/public/posts/0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/audio"
+    },
+    {
+      "id": "valid_same_origin_absolute_audio",
+      "postId": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "rawUrl": "https://alpha.example.club/api/public/posts/0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/audio",
+      "expect": "accept",
+      "expectedUrl": "https://alpha.example.club/api/public/posts/0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/audio"
+    },
+    {
+      "id": "reject_cross_origin_audio",
+      "postId": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "rawUrl": "https://other.example.club/api/public/posts/0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/audio",
+      "expect": "reject",
+      "errorCode": "invalid_audio_url"
+    },
+    {
+      "id": "reject_http_audio",
+      "postId": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "rawUrl": "http://alpha.example.club/api/public/posts/0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/audio",
+      "expect": "reject",
+      "errorCode": "invalid_audio_url"
+    },
+    {
+      "id": "reject_protocol_relative_audio",
+      "postId": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "rawUrl": "//alpha.example.club/api/public/posts/0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/audio",
+      "expect": "reject",
+      "errorCode": "invalid_audio_url"
+    },
+    {
+      "id": "reject_query_audio",
+      "postId": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "rawUrl": "/api/public/posts/0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/audio?x=1",
+      "expect": "reject",
+      "errorCode": "invalid_audio_url"
+    },
+    {
+      "id": "reject_wrong_post_audio",
+      "postId": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "rawUrl": "/api/public/posts/0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/audio",
+      "expect": "reject",
+      "errorCode": "invalid_audio_url"
+    },
+    {
+      "id": "reject_backslash_audio",
+      "postId": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "rawUrl": "/api/public/posts/0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/audio\\x",
+      "expect": "reject",
+      "errorCode": "invalid_audio_url"
+    }
+  ]
+}

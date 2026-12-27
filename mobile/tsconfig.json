@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "preserve",
+    "jsxImportSource": "@solidjs/web",
+    "allowJs": true,
+    "strict": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "skipLibCheck": true,
+    "types": ["node", "@cloudflare/workers-types", "../apps/web/node_modules/vite/client"],
+    "paths": {
+      "@/*": ["../apps/web/node_modules/@pirate/web-solid-ui/src/*"]
+    }
+  },
+  "include": [
+    "contracts/**/*.ts",
+    "scripts/**/*.ts",
+    "e2e/**/*.ts",
+    "test/**/*.ts"
+  ]
+}

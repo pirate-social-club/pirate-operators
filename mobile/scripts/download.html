@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="referrer" content="no-referrer">
+<title>{{name}} for Android</title>
+<style>
+:root{--accent:{{accent}};--ink:{{ink}};--line:#ffffff24;--sub:#bbbcc4}
+*{box-sizing:border-box}
+body{background:#111215;color:#fafafa;margin:0;font:16px/1.55 system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+main{max-width:1032px;width:90%;margin:auto}
+a{color:inherit;text-underline-offset:4px}
+header,footer,.brand,.link,.meta,.download{display:flex;align-items:center;gap:12px}
+header,footer{justify-content:space-between;padding:23px 0}
+header{border-bottom:1px solid var(--line)}
+.brand{font-weight:720;letter-spacing:-.03em;min-width:0;overflow-wrap:anywhere}
+.brand img{border-radius:11px;width:38px;height:38px}
+.link{font-size:14px;color:var(--sub);text-decoration:none;flex-shrink:0;gap:6px}
+.link:hover,footer a:hover{text-decoration:underline;color:white}
+.hero{display:grid;grid-template-columns:1.16fr 1fr;gap:4%;align-items:center;padding:60px 0 64px}
+.eyebrow,.meta,.tag{font:600 12px/1.5 ui-monospace,monospace;letter-spacing:.1em;text-transform:uppercase}
+.eyebrow,.tag{color:var(--sub)}
+.eyebrow:before{content:"";display:inline-block;background:var(--accent);width:9px;height:9px;border-radius:50%;margin-right:9px}
+h1{font-size:clamp(40px,5.6vw,76px);line-height:1.02;letter-spacing:-.057em;margin:18px 0;font-weight:760;overflow-wrap:anywhere;text-wrap:balance}
+p{margin:0;color:var(--sub)}
+.blurb{font-size:18px;max-width:390px;line-height:1.55;text-wrap:pretty}
+.download{margin:29px 0 14px;text-decoration:none;justify-content:center;border-radius:50px;background:var(--accent);color:var(--ink);padding:16px 26px;width:fit-content;letter-spacing:-.02em;font-weight:720;font-size:17px}
+.download:hover{filter:brightness(1.08)}
+[hidden],.empty:empty{display:none!important}
+.meta{gap:8px;letter-spacing:.01em;text-transform:none;color:var(--sub);font-size:13px;font-weight:500;flex-wrap:wrap}
+.meta span+span:before{content:"·";margin-right:8px}
+.art{position:relative;aspect-ratio:1.21;isolation:isolate;display:flex;align-items:center}
+.art:before{content:"";position:absolute;inset:0;z-index:-2;background:radial-gradient(ellipse,var(--accent),transparent 70%);opacity:.37;filter:blur(26px)}
+.disc{position:absolute;z-index:-1;right:0;width:72%;aspect-ratio:1;border-radius:50%;border:1px solid #ffffff47;background:repeating-radial-gradient(circle,transparent 0 2px,#ffffff1f 2.7px,#0008 3.5px),conic-gradient(#090a0e 3%,#545359 14%,#0a0b0d 23% 48%,#525053 62%,#090a0e 74%);box-shadow:0 26px 32px #0008}
+.disc:after{content:"";position:absolute;inset:28%;border-radius:50%;background:radial-gradient(circle,#151415 0 5%,var(--accent) 6%)}
+.cover{width:69%;aspect-ratio:1;border-radius:7px;overflow:hidden;transform:rotate(-7deg);background:#151619;box-shadow:0 30px 40px #0008,4px 0 6px #0006}
+.cover img{width:100%;height:100%;object-fit:cover}
+.cover:after{content:"";inset:0;position:absolute;border:1px solid #ffffff29;background:linear-gradient(125deg,#ffffff23,transparent 42%);border-radius:7px}
+h2{font-size:24px;letter-spacing:-.037em;margin:0 0 21px;line-height:1.25}
+section,.info{border-top:1px solid var(--line);padding:32px 0}
+ol{display:grid;grid-template-columns:repeat(3,1fr);padding:0;list-style:none;gap:32px;margin:0 0 8px}
+li{counter-increment:step}
+li:before{content:"0" counter(step);font:600 13px ui-monospace,monospace;display:block;margin:0 0 12px;color:var(--sub)}
+strong{font-weight:680;display:block;letter-spacing:-.015em;margin-bottom:7px}
+li p,.info p{font-size:15px}
+details{border-top:1px solid var(--line);padding:20px 0}
+summary{cursor:pointer;font-weight:620;letter-spacing:-.015em}
+details p{max-width:740px;margin:12px 0}
+code{overflow-wrap:anywhere;font-size:13px}
+.notes{white-space:pre-line;overflow-wrap:anywhere}
+footer{border-top:1px solid var(--line);flex-wrap:wrap;gap:18px;color:var(--sub);font-size:14px}
+footer a{text-decoration:none}
+footer a:first-child{margin-right:auto;overflow-wrap:anywhere}
+#status{background:#ffffff0c;border:1px solid var(--line);padding:12px 16px;margin-top:20px;border-radius:10px}
+.test{margin:24px 0 0;color:#fed993;font-size:14px}
+@media(max-width:740px){
+main{width:88%;max-width:520px}header{padding:16px 0}.brand{font-size:15px}.brand img{width:32px;height:32px}
+.hero{display:flex;flex-direction:column-reverse;align-items:stretch;padding:22px 0 32px;gap:18px}
+.art{width:68%;max-width:260px;margin:auto}.copy{text-align:center}
+h1{font-size:clamp(34px,10.8vw,56px);margin:12px 0}.blurb{font-size:16px;margin:auto}
+.download{width:100%;margin:22px 0 12px;padding:15px;font-size:16px}.meta{justify-content:center;font-size:12px}
+ol{grid-template-columns:1fr;gap:23px}li{position:relative;padding-left:38px}li:before{position:absolute;left:0;top:5px}
+section{padding:25px 0}footer{font-size:13px}.link{font-size:13px}
+}
+</style>
+</head>
+<body data-code="{{code}}" data-app="{{package}}">
+<main>
+<header>
+<div class="brand"><img alt="" src="{{icon}}">{{name}}</div>
+<a class="link" href="{{origin}}">Community <span aria-hidden="true">↗</span></a>
+</header>
+<p class="test empty">{{rehearsal}}</p>
+<div class="hero">
+<div class="copy">
+<div class="eyebrow">Android app</div>
+<h1>{{name}}</h1>
+<p class="blurb">Hear new releases, save your favorites and keep listening with your screen locked.</p>
+<div id="status" class="empty" role="status"></div>
+<a class="download" id="apk" href="./{{file}}" download="{{file}}">
+<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+<span>Download for Android</span></a>
+<div class="meta"><span>v{{version}} ({{code}})</span><span>{{size}}</span><span>Android 8+</span></div>
+</div>
+<div class="art" aria-hidden="true"><div class="disc"></div><div class="cover"><img alt="" src="{{icon}}"></div></div>
+</div>
+<section id="changes"><h2>What’s new in {{version}}</h2><p class="notes">{{notes}}</p></section>
+<section>
+<h2>Install on your phone</h2>
+<ol>
+<li><strong>Get the APK</strong><p>Open this page on your Android phone. Tap the download button and open the file when it’s ready.</p></li>
+<li><strong>Check the source</strong><p>If Android asks, allow this browser to install apps only if you trust this community. Keep Android’s safety checks on.</p></li>
+<li><strong>Install or update</strong><p>Confirm the app name, then tap Install or Update. You can turn off the browser’s install permission afterwards.</p></li>
+</ol>
+</section>
+<details><summary>How do I get updates?</summary>
+<p>New songs appear when the library refreshes. For app changes, open Community → About → Check for updates or return to this page. You choose when to install.</p>
+<p>Keep your current app installed so your bookmarks stay on the phone. If Android refuses the update or asks you to remove the app, stop and <a href="{{support}}">contact support</a>.</p>
+</details>
+<details><summary>Verify this download</summary>
+<p>Package<br><code>{{package}}</code></p>
+<p>APK SHA-256<br><code>{{hash}}</code></p>
+<p>Signing certificate SHA-256<br><code>{{certificate}}</code></p>
+<a href="./{{file}}.sha256" download>Download checksum</a>
+</details>
+<footer><a href="{{origin}}">{{host}} ↗</a><a href="{{support}}">Support</a><a href="{{privacy}}">Privacy policy</a></footer>
+</main>
+<script>
+const params = new URLSearchParams(location.hash.slice(1));
+const current = Number(params.get("installed"));
+const latest = Number(document.body.dataset.code);
+const button = document.getElementById("apk");
+const statusLine = document.getElementById("status");
+if (!document.querySelector(".notes").textContent.trim()) document.getElementById("changes").hidden = true;
+if (Number.isSafeInteger(current) && current > 0) {
+  if (params.get("app") !== document.body.dataset.app) {
+    statusLine.textContent = "This is a different app. Contact your community for the correct update.";
+    button.hidden = true;
+  } else if (current > latest) {
+    statusLine.textContent = "Your installed build is newer than this download. Keep your current app.";
+    button.hidden = true;
+  } else if (current === latest) {
+    statusLine.textContent = "You’re up to date. You have the latest build.";
+    button.hidden = true;
+  } else {
+    statusLine.textContent = "An update is available. You have build " + current + ". Install over your current app to keep your bookmarks.";
+    button.querySelector("span").textContent = "Download update";
+  }
+}
+</script>
+</body>
+</html>

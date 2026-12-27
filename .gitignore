@@ -7,3 +7,8 @@ out/
 cache/
 .env*
 !.env.example
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.pkcs12

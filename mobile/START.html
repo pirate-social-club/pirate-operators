@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Android releases · Pirate</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light;font-family:system-ui,sans-serif;color:#20201e;background:#f6f5ef}
+body{margin:auto;width:92%;max-width:1140px;line-height:1.55}
+header,nav,.row{display:flex;gap:12px;align-items:center;justify-content:space-between}
+header{border-bottom:1px solid #d4d4cb;padding:22px 0}
+strong{font-weight:700}
+header strong{display:flex;align-items:center;gap:10px;font-size:19px;letter-spacing:-.04em}
+.record{background:radial-gradient(circle,#16161a 0 7%,#ff7e51 9% 39%,#16161a 40%);border-radius:50%;width:35px;height:35px}
+header span,small,.num{font:600 12px/1.55 ui-monospace,monospace;letter-spacing:.045em;text-transform:uppercase}
+main{padding:48px 0 80px}
+h1,h2,p{margin:0}
+h1{font-size:clamp(34px,5vw,58px);letter-spacing:-.06em;font-weight:730;line-height:1.1}
+.intro{font-size:17px;max-width:680px;color:#555650;margin:15px 0 28px}
+a{color:inherit;text-underline-offset:3px}
+nav{background:#e6e5dd;border-radius:40px;width:fit-content;gap:2px;padding:4px;margin-bottom:26px}
+button{font:600 14px system-ui;color:inherit;background:none;border:0;border-radius:25px;cursor:pointer;padding:9px 17px}
+nav button[aria-pressed=true]{background:#1d1d1a;color:white}
+nav button:hover{box-shadow:inset 0 0 0 1px #777}
+.grid{display:grid;grid-template-columns:minmax(280px, .95fr) minmax(0,1.35fr);gap:32px;align-items:start}
+.settings{background:#fff;border:1px solid #deded6;border-radius:20px;padding:25px}
+h2{font-size:24px;letter-spacing:-.038em}
+p,li{color:#555650;font-size:15px}
+label{display:block;font-weight:630;font-size:14px;margin:18px 0 0}
+input,textarea{margin:7px 0 2px;padding:12px 14px;border:1px solid #d5d4cc;background:#fbfbf9;font:400 15px system-ui;border-radius:9px;width:100%;display:block;color:inherit}
+input:focus,textarea:focus,button:focus-visible{outline:3px solid #eb865a;outline-offset:2px}
+label span{color:#696965;font-weight:400}
+.helper{font-size:13px;margin:5px 0 0;line-height:1.5}
+aside{padding:16px 6px}
+aside strong{font-size:16px}
+aside p{margin-top:5px}
+.step{padding:0 0 23px;margin-bottom:20px;border-bottom:1px solid #d4d4cb}
+.step h3{font-size:18px;line-height:1.4;letter-spacing:-.023em;margin:0 0 7px;display:flex;align-items:center;gap:12px}
+.num{background:#ff9668;padding:4px 7px;border-radius:6px}
+.step p{margin:7px 0 0}
+.block{background:#20211f;border-radius:13px;padding:14px 16px 16px;margin-top:12px}
+.block .row{margin-bottom:13px}
+small{color:#adada4;font-size:11px}
+.block button{background:#3a3b39;color:white;font-size:13px;line-height:1;padding:8px 14px}
+.block button:hover{background:#53544f}
+pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;color:#f8f6ec;font:14px/1.6 ui-monospace,monospace}
+code{font: .94em ui-monospace,monospace}
+.todo{font-size:14px;border-left:3px solid #f58051;margin:14px 0 0;padding:5px 12px}
+details{margin:18px 0 0;font-size:14px}
+summary{font-weight:650;cursor:pointer}
+[hidden]{display:none!important}
+@media(max-width:760px){main{padding:30px 0}.grid{grid-template-columns:1fr;gap:8px}.settings{padding:20px}header{padding:16px 0}header span{font-size:10px}nav button{padding:9px 14px}pre{font-size:13px}}
+</style>
+</head>
+<body>
+<header><strong><i class="record"></i>Pirate</strong><span>Android · Operator kit</span></header>
+<main>
+<h1>Release your Android app</h1>
+<p class="intro">Turn a community music catalog into an Android app. Prepare the commands here, then run them in a terminal inside this kit. Your values stay on this page.</p>
+<noscript>Use the <a href="README.md">text guide</a> for all the commands when JavaScript is disabled.</noscript>
+<nav aria-label="Workflow"><button aria-pressed="true" id="first">First release</button><button aria-pressed="false" id="next">Update</button></nav>
+<div class="grid">
+<div>
+<div class="settings">
+<div id="new-fields">
+<h2>Community details</h2>
+<label>Community address<input id="origin" type="url" placeholder="https://music.example.org" spellcheck="false"></label>
+<p class="helper">Use the final HTTPS address with no path.</p>
+<label>App name <span>· optional</span><input id="name" maxlength="40" placeholder="Use community name"></label>
+<label>Logo path <span>· optional</span><input id="logo" placeholder="../logo.jpg"></label>
+<p class="helper">Leave blank to use the community avatar or a generated mark.</p>
+<label>Permanent download page<input id="site" type="url" placeholder="https://apps.example.org/android/" spellcheck="false"></label>
+<p class="helper">A directory on a static host you control. Keep the trailing slash and use the same address for future versions.</p>
+<label>Support page<input id="support" type="url" placeholder="https://music.example.org/help"></label>
+<label>App privacy policy<input id="privacy" type="url" placeholder="https://music.example.org/app-privacy"></label>
+</div>
+<div id="old-fields" hidden>
+<h2>Release folders</h2>
+<p class="helper">Use the latest signed folder. Keep the old copy intact. The kit will increment the patch version and build number.</p>
+<label>Previous release<input id="old" value="../v1"></label>
+<label>New release<input id="out" value="../v2"></label>
+</div>
+<label>Release notes <span>· optional</span><textarea id="notes" rows="3" maxlength="1500" placeholder="What changed for listeners?"></textarea></label>
+<details><summary>Signing key location</summary>
+<label>Path to the PKCS12 file<input id="key" placeholder="$HOME/community-signing/release.p12"></label>
+<p class="helper">Leave blank for the default. For a custom location enter the complete file path. Never put a password here.</p>
+<label>Alias<input id="alias" value="upload"></label>
+</details>
+</div>
+<aside><strong>Keep the signing key safe</strong>
+<p>Android needs the same signing identity for an update. Keep an encrypted backup and test recovery before the first release. Save every complete release folder separately.</p>
+<p><a href="README.md">Open the full guide and recovery steps ↗</a></p>
+</aside>
+</div>
+<div>
+<div id="steps" aria-live="polite"></div>
+<p>Commands are for Linux and macOS. Nothing runs automatically. This kit never publishes an app or asks for a password in the browser.</p>
+</div>
+</div>
+</main>
+<script>
+const el = id => document.getElementById(id);
+const value = id => el(id).value.trim();
+const quote = text => "'" + text.replaceAll("'", "'\\''") + "'";
+const option = (key,id) => value(id) ? " --" + key + " " + quote(value(id)) : "";
+const valid = id => {
+  try {
+    const raw = value(id), u = new URL(raw);
+    if(u.protocol !== "https:" || !u.hostname.includes(".") || u.username || u.password) return false;
+    if(id==="origin") return raw === u.origin || raw === u.origin + "/";
+    if(id==="site") return raw.endsWith("/") && !/[?#]/.test(raw) && raw !== new URL(value("origin")).origin + "/";
+    return true;
+  } catch {return false}
+};
+let updating = false;
+function render(){
+  el("first").setAttribute("aria-pressed", String(!updating));
+  el("next").setAttribute("aria-pressed", String(updating));
+  el("old-fields").hidden=!updating;
+  el("new-fields").hidden=updating;
+  const root = el("steps");
+  root.replaceChildren();
+  let n=0;
+  function step(title,description,cmd){
+    const wrap=document.createElement("div"); wrap.className="step";
+    const head=document.createElement("h3");
+    const number=document.createElement("span");number.className="num";number.textContent=String(++n).padStart(2,"0");
+    head.append(number,title);
+    const about=document.createElement("p");about.textContent=description;
+    wrap.append(head,about);root.append(wrap);
+    if(!cmd) return;
+    const box=document.createElement("div");box.className="block";
+    const bar=document.createElement("div");bar.className="row";
+    const tag=document.createElement("small");tag.textContent="Terminal";
+    const copy=document.createElement("button");copy.type="button";copy.textContent="Copy";
+    const pre=document.createElement("pre");pre.textContent=cmd;
+    copy.onclick=async()=>{
+      try{await navigator.clipboard.writeText(cmd);copy.textContent="Copied"}
+      catch{const range=document.createRange();range.selectNodeContents(pre);const s=getSelection();s.removeAllRanges();s.addRange(range);copy.textContent="Selected"}
+      setTimeout(()=>copy.textContent="Copy",2000)
+    };
+    bar.append(tag,copy);box.append(bar,pre);wrap.append(box)
+  }
+  function prompt(reason){
+    const p=document.createElement("p");p.className="todo";p.textContent=reason;root.append(p)
+  }
+  step("Check this computer","You need Node.js 24, a full JDK 17, unzip and the Android SDK. See README.md for installation.","sh android doctor");
+  const key=value("key")?quote(value("key")):'"$HOME/community-signing/release.p12"';
+  const alias=quote(value("alias")||"upload");
+  const sign=" --keystore "+key+" --alias "+alias;
+  const out=updating?value("out"):"../v1";
+  if(!updating){
+    if(!valid("origin"))return prompt("Add your community address to prepare the phone trial.");
+    step("Try the app","Connect an Android test phone with USB debugging enabled. The trial installs separately.",
+      "sh android test "+quote(value("origin"))+option("display-name","name")+option("icon","logo")+" --out ../trial\nadb devices\nadb install -r ../trial/app-test.apk");
+    if(!valid("site")||!valid("support")||!valid("privacy"))return prompt("Fill in the permanent download directory, support and privacy URLs to unlock the signing steps.");
+    if(!value("key"))step("Create a key once","Skip this if you already have a signing key. The password prompt appears in the terminal.",
+      '(set -eu\numask 077\nmkdir "$HOME/community-signing"\nkeytool -genkeypair -storetype PKCS12 -keystore '+key+' -alias '+alias+' -dname "CN=community_release" -keyalg RSA -keysize 2048 -validity 10000\n)');
+    step("Build the signed APK","Review the package ID in the trial record. It stays with the app for its lifetime.",
+      "sh android build --from ../trial --out ../v1"+sign+option("download-url","site")+option("support-url","support")+option("privacy-url","privacy")+option("notes","notes"));
+  } else {
+    if(!value("old")||!out||out===value("old")) return prompt("Choose distinct previous and new release folders.");
+    step("Check the live release","Confirm the hosted files still match this folder before using it as the basis for your update.",
+      "sh android verify --from "+quote(value("old"))+" --online");
+    step("Build the next version","Use the original key. The kit preserves your download URL, app identity and artwork.",
+      "sh android update --from "+quote(value("old"))+" --out "+quote(out)+sign+option("notes","notes"));
+  }
+  step("Check the package","Open the generated public/index.html and test the signed APK. Keep the entire release folder as a backup.",
+    "sh android verify --from "+quote(out));
+  step("Share the download page","Upload only the contents of "+out+"/public/ to the stable directory. Upload the APK and checksum first, then latest.json and index.html. Check the hosted copy before announcing it.",
+    "sh android verify --from "+quote(out)+" --online");
+}
+el("first").onclick=()=>{updating=false;render()};
+el("next").onclick=()=>{updating=true;render()};
+document.addEventListener("input",render);
+render();
+</script>
+</body>
+</html>
