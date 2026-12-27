@@ -100,6 +100,24 @@ test("a packed public refusal keeps its structured code when the body arrives", 
   }
 });
 
+const song = "/api/public/posts/" + postId;
+const triviaPaths = [song + "/trivia", "/private/trivia/" + postId];
+
+test("an anonymous alternate refuses public and private trivia before fetch", async () => {
+  const { get } = await load(service);
+  await get(song + "/proof");
+  expect(send).toHaveBeenCalledWith(service + song + "/proof", expect.objectContaining({ credentials: "omit" }));
+  expect(new Headers(send.mock.calls[0]![1]?.headers).has("authorization")).toBe(false);
+  for (const path of triviaPaths) await expect(get(path)).rejects.toThrow();
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+test("the phone classifies proof and karaoke as public reads but refuses both trivia paths", async () => {
+  const { phoneRead } = await import("../../../packages/community/phone-reads.ts");
+  for (const path of [song + "/proof", song + "/karaoke"]) expect(phoneRead(path)).toBe("json");
+  for (const path of triviaPaths) expect(phoneRead(path)).toBeUndefined();
+});
+
 test("an alternate gets no private reads, writes, disguised paths or private headers", async () => {
   const { get, post, putAudio } = await load(service);
   const { mediaClient } = await import("../src/media/client.ts");
@@ -243,6 +261,55 @@ test("a named chat Send queued at the address guard cannot leave under a replace
   } finally { delete window.pirateAddressGuard; }
 });
 
+function namedBoot(page: string, canonicalOrigin: string) {
+  const boot: import("../src/api-contract.ts").CommunityClientConfig = {
+    schema: "pirate.community-client-config/1", communityId: postId, canonicalOrigin, apiBase: "/api",
+    protocolVersions: [1], defaultLanguage: "en", supportedLanguages: ["en"], mirrors: [],
+    memberAccess: { authority: postId, generation: 2, origins: [page] },
+  };
+  sessionStorage.setItem("pirate.named-member.scope", JSON.stringify({
+    scope: JSON.stringify([page, postId, canonicalOrigin, 2, postId]), until: Date.now() + 60000,
+  }));
+  sessionStorage.setItem("pirate.named-member.token", "a".repeat(64));
+  return boot;
+}
+
+test("a confirmed named tab can read uploads but cannot send either trivia request", async () => {
+  const page = "https://member.invalid", canonicalOrigin = "https://community.invalid";
+  vi.stubGlobal("location", new URL(page));
+  const html = document.documentElement;
+  html.setAttribute("data-community-id", postId);
+  html.setAttribute("data-member-generation", "2");
+  html.setAttribute("data-community-origin", canonicalOrigin);
+  window.pirateAddressGuard = (transport, url, init) => transport(url, init);
+  try {
+    const { get } = await load(service);
+    const { configureNamedMember, resumeNamedSession } = await import("../src/live/member-service.ts");
+    expect(configureNamedMember(namedBoot(page, canonicalOrigin), () => import("../src/live/member-actions.ts"))).toBe(true);
+    resumeNamedSession();
+    send.mockResolvedValueOnce(Response.json({ communityId: postId, generation: 2, expiresInMs: 60000 }));
+    expect(await get("/api/session")).toMatchObject({ csrf: expect.any(String) });
+    send.mockClear();
+    await get("/api/uploads");
+    expect(send.mock.calls[0]![0]).toBe(service + "/api/named/actions/uploads");
+    expect(new Headers(send.mock.calls[0]![1]?.headers).get("authorization")).toBe("Bearer " + "a".repeat(64));
+    for (const path of [song + "/proof", song + "/karaoke"]) {
+      await get(path);
+      const [url, init] = send.mock.calls.at(-1)!;
+      expect(url).toBe(service + path);
+      expect(init?.credentials).toBe("omit");
+      expect(new Headers(init?.headers).has("authorization")).toBe(false);
+    }
+    for (const path of triviaPaths) await expect(get(path)).rejects.toThrow();
+    expect(send).toHaveBeenCalledTimes(3);
+  } finally {
+    delete window.pirateAddressGuard;
+    sessionStorage.clear();
+    for (const field of ["data-community-id", "data-member-generation", "data-community-origin"])
+      html.removeAttribute(field);
+  }
+});
+
 test.each(["logout", "address loss", "replacement", "removed grant", "expired grant", "refused session"] as const)(
   "a confirmed tab cancels named chat on %s but keeps it through renewal and confirmed Back", async change => {
     const page = "https://site.eth.limo", canonicalOrigin = "https://community.example";
@@ -256,15 +323,7 @@ test.each(["logout", "address loss", "replacement", "removed grant", "expired gr
     try {
       const { configureNamedMember, memberFetch, namedChatLease, resumeNamedSession } =
         await import("../src/live/member-service.ts");
-      const boot: Parameters<typeof configureNamedMember>[0] = {
-        schema: "pirate.community-client-config/1", communityId: postId, canonicalOrigin, apiBase: "/api",
-        protocolVersions: [1], defaultLanguage: "en", supportedLanguages: ["en"], mirrors: [],
-        memberAccess: { authority: postId, generation: 2, origins: [page] },
-      };
-      sessionStorage.setItem("pirate.named-member.scope", JSON.stringify({
-        scope: JSON.stringify([page, postId, canonicalOrigin, 2, postId]), until: Date.now() + 60000,
-      }));
-      sessionStorage.setItem("pirate.named-member.token", "a".repeat(64));
+      const boot = namedBoot(page, canonicalOrigin);
       expect(configureNamedMember(boot)).toBe(true);
       const read = async () => {
         const response = await memberFetch("/api/session", {}, async () =>
