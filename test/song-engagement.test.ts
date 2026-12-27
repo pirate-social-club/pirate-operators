@@ -681,3 +681,174 @@ test("the engagement bridge binds each song command across ordinary and named ac
     (SELECT count(*) FROM song_participants) AS participants`).first(), { receipts: 2, participants: 1 });
   assert.deepEqual([opens, verifies], [7, 6]);
 });
+
+// A service-only opt-in. The verifier and the independent store admission are
+// simulated here. Neither is installed by ordinary or named login.
+for (const enrollment of ["ordinary", "named"]) {
+  test(`${enrollment} song enrollment needs one receipt and fresh access for each later command`,
+    { timeout: 180_000 }, async t => {
+    const dir = await mkdtemp(join(tmpdir(), "song-members-"));
+    let runtime = persistence(join(dir, "original"));
+    t.after(async () => {
+      await runtime.dispose();
+      await rm(dir, { recursive: true, force: true });
+    });
+    const f = await web2FirstSongFixture({ runtime, http: true, memberOrigins: pages, authorizationVersion: 2 });
+    t.after(f.close);
+    const { fetch: call, env, db, configuration, deployment } = f.application;
+    const { communityId } = configuration();
+    const poster = await f.login(), other = await f.login("other");
+    await f.publish(poster);
+    const { posts } = await (await call("/api/feed")).json() as { posts: { manifest: { postId: string } }[] };
+    const { postId } = posts[0].manifest;
+    const path = "/api/posts/" + postId + "/engagement", namedPath = "/api/named/actions/" + path.slice(5);
+    const schema = await readFile("packages/community/song-engagement.sql", "utf8");
+    await db.batch(schema.split(";").map(part => part.trim()).filter(Boolean).map(sql => db.prepare(sql)));
+    const bearer = token(), end = Date.now() + 300_000;
+    await db.prepare(`INSERT INTO community_sessions
+      SELECT ?, community_id, ?, account_id, binding_id, ?, ? FROM community_sessions WHERE session_hash=?`)
+      .bind(hashText(bearer), "named-member:" + hashJson([deployment.planId, configuration(), pages[0]]),
+        "until:" + end + ":" + poster.session.mossAddress, end, hashText(poster.cookie.split("=")[1])).run();
+    const headers = { origin: pages[0], authorization: "Bearer " + bearer };
+    const ordinary = (account: typeof poster) => ({
+      read: () => success(call(path, { headers: { cookie: account.cookie } })),
+      send: (data: object) => account.write(path, "POST", JSON.stringify(data), { "content-type": "application/json" }),
+    });
+    const named = {
+      read: () => success(call(namedPath, { headers })),
+      send: (data: object) => call(namedPath, { method: "POST", headers: { ...headers, "content-type": "application/json" },
+        body: JSON.stringify(data) }),
+    };
+    const [first, next] = enrollment === "ordinary" ? [ordinary(poster), named] : [named, ordinary(poster)];
+    const authorId = (await first.read()).viewer!.authorId;
+    const account = await db.prepare("SELECT account_id FROM community_accounts WHERE author_id=?")
+      .bind(authorId).first<string>("account_id");
+    assert.ok(account);
+    const vote = { communityId, authorId, requestId: crypto.randomUUID(), kind: "vote", vote: "up", version: 0, commentId: null };
+    const comment = { communityId, authorId, requestId: crypto.randomUUID(), kind: "comment", parentId: null, body: "second" };
+    const count = () => env.DB.prepare("SELECT count(*) AS n FROM song_commands").first<number>("n");
+    let opens = 0, polls = 0, current = true;
+    const profile = { purpose: "song-engagement", communityId, scope: songEngagementScope(communityId),
+      appId: "offline-engagement", enabled: () => true, membership: { database: db, current: () => current } };
+    const verifier = () => songVerification(profile, {
+      async open() { return { id: "local-" + ++opens, launchUrl: "fixture://return" }; },
+      async subject() { polls++; return "123456789"; },
+    });
+    const prove = async (client: typeof named, data: object) => {
+      await success(client.send({ ...data, verification: "open" }));
+      assert.deepEqual(await success(client.send({ ...data, verification: "poll" })), { state: "complete" });
+    };
+
+    // A legacy binding has no enrollment receipt, even for this same subject.
+    if (enrollment === "ordinary") await db.prepare("INSERT INTO song_participants VALUES(?,?,?)")
+      .bind(communityId, account, hashJson(["song-engagement", communityId, "123456789"])).run();
+    env.SONG_ENGAGEMENT = verifier();
+    assert.equal((await first.read()).viewer?.access, "verify");
+    assert.equal((await first.send(vote)).status, 403);
+    const stale = { ...vote, requestId: crypto.randomUUID(), version: 1 };
+    await prove(first, stale);
+    assert.equal((await first.read()).viewer?.access, "verified");
+    assert.equal((await first.send(stale)).status, 409);
+    assert.equal((await first.send(comment)).status, 403);
+    await prove(first, vote);
+    assert.equal((await next.read()).viewer?.access, "verify");
+    assert.equal((await first.send(vote)).status, 403);
+    assert.equal((await first.read()).viewer?.access, "verified");
+    assert.equal((await next.send(vote)).status, 403);
+    assert.equal((await first.send({ ...vote, vote: "down" })).status, 403);
+    assert.equal((await first.send({ ...vote, requestId: crypto.randomUUID() })).status, 403);
+    assert.equal(await count(), 0);
+    const receipt = { requestId: vote.requestId, targetId: postId };
+    assert.deepEqual(await success(first.send(vote)), receipt);
+    assert.deepEqual(await success(first.send(vote)), receipt);
+    assert.equal((await first.read()).score, 1);
+
+    // Discard all pending proof state and use the same admitted store.
+    env.SONG_ENGAGEMENT = verifier();
+    const second = await success<{ requestId: string; targetId: string }>(next.send(comment));
+    assert.equal(second.requestId, comment.requestId);
+    assert.deepEqual(await success(first.send(comment)), second);
+    assert.equal((await next.read()).viewer?.access, "verified");
+    assert.equal((await first.read()).comments[0].id, second.targetId);
+    assert.equal((await next.send({ ...vote, requestId: crypto.randomUUID() })).status, 409);
+    assert.equal((await next.send({ ...comment, body: "different" })).status, 409);
+    assert.deepEqual(await success(next.send({ ...comment, verification: "open" })), { state: "complete" });
+    const renewed = ordinary(await f.login());
+    const change = { ...vote, requestId: crypto.randomUUID(), vote: "down", version: 1 };
+    await success(renewed.send(change));
+    assert.equal((await first.read()).score, -1);
+    assert.deepEqual([opens, polls, await count()], [2, 2, 3]);
+
+    const late = { ...comment, requestId: crypto.randomUUID() };
+    const block = () => db.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,'1')").bind(blockKey(account)).run();
+    const undo = () => db.prepare("DELETE FROM karaoke_state WHERE key=?").bind(blockKey(account)).run();
+    await block();
+    assert.equal((await first.read()).viewer?.access, "blocked");
+    assert.equal((await next.send(comment)).status, 403);
+    const stranger = ordinary(other);
+    const transfer = { ...late, authorId: (await stranger.read()).viewer!.authorId };
+    await prove(stranger, transfer);
+    assert.equal((await stranger.read()).viewer?.access, "blocked");
+    assert.equal((await stranger.send(transfer)).status, 403);
+    await undo();
+    assert.deepEqual(await success(next.send(vote)), receipt);
+
+    // Change authority after authentication and the membership lookup.
+    const during = async (mutate: () => Promise<unknown>, data = late) => {
+      let published = false, changed = false;
+      const response = await communityFetch(new Request(deployment.origin + namedPath, {
+        method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(data),
+      }), env, {
+        configuration: async () => configuration(),
+        freshConfiguration: async () => { published = true; return configuration(); },
+        settledConfiguration: async () => {
+          if (published && !changed) { changed = true; await mutate(); }
+          return configuration();
+        },
+        verifyLogin: async () => assert.fail("unexpected login"),
+        creatorHealth: async () => assert.fail("unexpected creator service"),
+      });
+      assert.ok(changed, await response.clone().text());
+      return response.status;
+    };
+    assert.equal(await during(block), 401);
+    await undo();
+    assert.equal(await during(async () => { current = false; }), 503);
+    assert.equal((await first.send(late)).status, 503);
+    current = true;
+    env.SONG_ENGAGEMENT = verifier();
+    assert.equal(await during(() => db.prepare("UPDATE song_memberships SET active=0").run(), comment), 409);
+    assert.equal((await first.send(late)).status, 403);
+    assert.equal((await next.send(vote)).status, 403);
+    await db.prepare("UPDATE song_memberships SET active=1").run();
+    const row = await db.prepare("SELECT * FROM song_memberships").first();
+    assert.ok(row);
+    assert.equal(await during(() => db.prepare("DELETE FROM song_memberships").run()), 409);
+    await db.prepare("INSERT INTO song_memberships VALUES(" + Object.keys(row).map(() => "?").join(",") + ")")
+      .bind(...Object.values(row)).run();
+    assert.equal(await during(() => db.prepare("DELETE FROM community_sessions WHERE session_hash=?")
+      .bind(hashText(bearer)).run()), 401);
+    assert.equal((await named.send(late)).status, 401);
+    const otherIssuer = { ...profile, appId: "different-application" };
+    env.SONG_ENGAGEMENT = songVerification(otherIssuer, {
+      async open() { return assert.fail("unexpected launch"); },
+      async subject() { return assert.fail("unexpected verification"); },
+    });
+    assert.equal((await ordinary(poster).send(late)).status, 403);
+    env.SONG_ENGAGEMENT = verifier();
+    assert.equal(await count(), 3);
+    assert.deepEqual([opens, polls], [3, 3]);
+
+    await runtime.dispose();
+    await cp(join(dir, "original"), join(dir, "copy"), { recursive: true });
+    runtime = persistence(join(dir, "copy"));
+    env.DB = await runtime.getD1Database("DB");
+    env.MEDIA = await runtime.getR2Bucket("MEDIA") as unknown as R2Bucket;
+    const copied = ordinary(poster);
+    assert.equal((await copied.read()).viewer?.access, "unavailable");
+    assert.equal((await copied.send(late)).status, 503);
+    assert.equal((await copied.send({ ...late, verification: "open" })).status, 503);
+    assert.deepEqual([opens, polls, await count()], [3, 3, 3]);
+    t.diagnostic("One admitted account across both routes. The copied store cannot enroll or write.");
+  });
+}
