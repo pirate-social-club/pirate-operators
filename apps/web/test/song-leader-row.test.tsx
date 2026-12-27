@@ -211,7 +211,7 @@ test.each(["button", "browser"])("board %s Back keeps both drafts and the pendin
   submit();
   submit();
   flush();
-  expect(page.proof).toHaveBeenCalledOnce();
+  await vi.waitFor(() => expect(page.proof).toHaveBeenCalledOnce());
   const original = location.href;
   const row = page.row()!;
   row.focus();
