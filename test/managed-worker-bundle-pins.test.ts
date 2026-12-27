@@ -20,6 +20,8 @@ test("managed Web2 Worker bundles match reviewed delivery digest pins using iden
   // and pass its output through preparedDeliveryModule.
   const work = await mkdtemp(join(tmpdir(), "pirate-worker-pins-"));
   try {
+    // Measure both bundles even if the first delivery pin needs review.
+    const bundles = [];
     for (const { kind, entry } of MANAGED_WEB2_WORKER_ENTRIES) {
       const built = await buildManagedWeb2WorkerBundle(entry);
       assert.equal(built.outputFiles?.length, 1);
@@ -27,6 +29,9 @@ test("managed Web2 Worker bundles match reviewed delivery digest pins using iden
       assert(original.length > 0, `${entry} bundle must be non-empty`);
 
       t.diagnostic(`${kind} bundle ${hashText(original)}`);
+      bundles.push({ kind, original });
+    }
+    for (const { kind, original } of bundles) {
       const delivered = preparedDeliveryModule(
         original,
         kind,
