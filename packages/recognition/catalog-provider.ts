@@ -125,14 +125,14 @@ export function acrCatalog(
     }
   });
   return {
-    receiptCopies(kind, r, receipt, enrollment) {
+    receiptCopies(kind, r, receipt) {
       // Only a successful, intact response can supply provider file rows.
       let data: unknown;
       try { data = providerJson(receipt).data; } catch { return []; }
       const rows = kind === "receipt:upload" ? [data] : data;
       if (!Array.isArray(rows)) return [];
-      return markedFiles(r, rows).filter(m => m.enrollment === enrollment)
-        .map(m => ({ fileId: m.file.fileId, uploadAttempt: m.uploadAttempt }));
+      return markedFiles(r, rows)
+        .map(m => ({ fileId: m.file.fileId, enrollment: m.enrollment, uploadAttempt: m.uploadAttempt }));
     },
     async find(r, signal, beforeSend, { current, earlier }): Promise<CatalogLookup> {
       const url = new URL(base);

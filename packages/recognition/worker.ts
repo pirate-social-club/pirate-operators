@@ -301,7 +301,7 @@ export async function advanceEnrollment(
       const expired = () => store.now() - ended.at >= REMOVAL_GIVEN_UP_AFTER_MS;
       if (expired()) return await leave();
 
-      const history = () => store.cleanupFiles(r!, deps.catalog, enrollment.current);
+      const history = () => store.cleanupFiles(r!, deps.catalog, enrollment);
       const { missing, removed, lastTried } = await history();
       // A failed response leaves just this ID open. Each additional file
       // still needs its own current marker, authorization and live claim.
@@ -362,18 +362,23 @@ export async function advanceEnrollment(
       }
       const rest = eligible.length ? (await list()).found : found;
       if (rest.outcome !== "none" || missing.size) return "waiting";
+      // Replay both fresh pages too. A mixed listing may have shown a
+      // matching sibling that disappeared before confirmation.
+      const { accounted, unresolved } = await history();
+      if (unresolved) return "waiting";
       const { last, possibleUploads } = await store.uploadHistory(r);
-      const unclear = !primary && ended.reason === "catalog_unclear";
       // A definite rejection settles only its own send. Earlier unanswered
       // sends still get the removal window, even if one left several IDs.
-      const rejectedRetry = unclear && possibleUploads.length > 0 && last?.receipt &&
-        uploadOutcome(last.receipt) === "rejected" && definitelyRefused(last.receipt);
+      const rejection = last?.receipt && uploadOutcome(last.receipt) === "rejected" ? last.receipt : null;
+      const definite = rejection && definitelyRefused(rejection);
+      const rejectedRetry = possibleUploads.length > 0 && definite;
       if (possibleUploads.length > 1 || rejectedRetry) {
-        const { accounted } = await history();
         if (possibleUploads.some(attempt => !accounted.has(attempt))) return "waiting";
       }
-      // A conflict remains uncertain even after all visible files are gone.
-      if (unclear && !rejectedRetry) return await leave();
+      // Releasing the gate cannot settle a conflict, even after all
+      // visible files are gone. Preserve the fallback for unclear failures.
+      if ((rejection && !definite) || (!primary && ended.reason === "catalog_unclear" && !rejectedRetry))
+        return await leave();
       if (rest.unproven || removed.size < possibleUploads.length)
         return ended.reason === "withdrawn" || removed.size ? "waiting" : await leave();
       r = await store.transition(r, "deleted", { fileId: primary });

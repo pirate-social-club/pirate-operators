@@ -425,19 +425,27 @@ export class RecognitionStore {
   }
   /** Remember confirmed copies across selection and acknowledged removals
    * across restarts. An ID in this history alone never authorizes a new removal. */
-  async cleanupFiles(r: Recording, catalog: RecognitionCatalog, enrollment: number) {
+  async cleanupFiles(r: Recording, catalog: RecognitionCatalog, enrollment: CatalogEnrollment) {
     const { results } = await this.database.withSession("first-primary")
       .prepare(`WITH ${RecognitionStore.own} SELECT event_id,kind,evidence_json FROM own
         WHERE kind IN ('processing','failed','deleting','receipt:delete','receipt:lookup','receipt:upload') ORDER BY event_id`)
       .bind(r.recording_id).all<{ event_id: number; kind: string; evidence_json: string }>();
     const missing = new Set<string>(), removed = new Set<string>();
+    const uncertain = new Set<string>(), earlier = new Set<string>();
     const lastTried = new Map<string, number>(), dispatch = new Map<string, number | null>();
     for (const row of results) {
       const { attempt, copies, fileId, receipt, trying } = JSON.parse(row.evidence_json);
       if (row.kind === "receipt:lookup" || row.kind === "receipt:upload") {
         // The answer can survive a stop before selection. Its file is still
         // owed even if the marker disagrees with the send or another answer.
-        for (const copy of catalog.receiptCopies?.(row.kind, r, receipt, enrollment) ?? []) {
+        for (const copy of catalog.receiptCopies?.(row.kind, r, receipt) ?? []) {
+          // A successful upload answers this dispatch even without an
+          // enrollment echo. A listing without it cannot identify a send.
+          if (row.kind === "receipt:lookup" && copy.enrollment !== enrollment.current) {
+            if (copy.enrollment !== null && enrollment.earlier.has(copy.enrollment)) earlier.add(copy.fileId);
+            else uncertain.add(copy.fileId);
+            continue;
+          }
           const prior = dispatch.get(copy.fileId);
           const consistent = (row.kind === "receipt:lookup" || attempt === copy.uploadAttempt) &&
             (prior === undefined || prior === copy.uploadAttempt);
@@ -457,7 +465,8 @@ export class RecognitionStore {
       } else missing.add(fileId);
     }
     const accounted = new Set([...removed].map(fileId => dispatch.get(fileId)));
-    return { missing, removed, lastTried, accounted };
+    const unresolved = [...uncertain].some(id => !earlier.has(id) && !removed.has(id));
+    return { missing, removed, lastTried, accounted, unresolved };
   }
   uploadOver(sentAt: number) {
     return this.now() - sentAt >= LONGEST_PAUSE_MS;
