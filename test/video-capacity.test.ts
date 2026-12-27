@@ -1772,7 +1772,7 @@ test("a waiting video whose song was withdrawn fails with that reason", async (t
   assert.equal((await f.service.status(id, actor)).state, "failed");
 });
 
-for (const end of ["expire", "publish"] as const)
+for (const end of ["expire", "publish", "damaged copy", "lost source", "permission lost"] as const)
   test(`interrupted conversion keeps every file accounted for across blocked retries and ${end}`, async (t) => {
     const f = await videos(t);
     const { id } = await f.reserve({ ...upload, requestId: "interrupted_video" });
@@ -1808,14 +1808,60 @@ for (const end of ["expire", "publish"] as const)
       assert.equal((await f.service.status(id, actor)).canRetry, true);
     };
     await blocked();
+    const processor = f.ports.processor!;
+    let renders = 0;
+    f.ports.processor = { render: (...args) => {
+      renders++;
+      return processor.render(...args);
+    } };
+    if (end === "damaged copy") {
+      const damaged = f.source.slice();
+      damaged[0] = damaged[0]! ^ 1;
+      await f.media.put(copy, damaged);
+    }
     const competing = await Promise.all([retry(), retry()]);
     assert.deepEqual(competing.map(r => r?.status).sort(), [200, 409]);
+    if (end === "lost source" || end === "permission lost") {
+      if (end === "lost source") await f.media.delete(source);
+      else f.revokePublic();
+      await f.service.process(id);
+      const status = await f.service.status(id, actor);
+      assert.equal(status.state, "failed");
+      assert.equal(status.error, end === "lost source" ? "media_source_missing" : "media_public_posting_not_permitted");
+      assert.equal(status.posted, undefined);
+      assert.equal(f.posts.broadcasts(), 0);
+      assert.equal(renders, 0);
+      assert.deepEqual(await files(), end === "lost source" ? [copy] : [source, copy].sort());
+      f.setNow(f.now() + 7 * 86_400_000);
+      await f.service.recover();
+      assert.deepEqual(await files(), []);
+      return;
+    }
+    if (end === "damaged copy") {
+      await f.service.process(id);
+      f.posts.mine();
+      await f.service.process(id);
+      const posted = await f.repository.get(id);
+      assert.equal(posted.state, "ready");
+      assert.equal(f.posts.broadcasts(), 1);
+      assert.equal(renders, 1);
+      assert.deepEqual(await files(), [posted.renditionKey]);
+      const restored = await f.media.get(posted.renditionKey!);
+      assert.ok(restored);
+      assert.deepEqual(new Uint8Array(await restored.arrayBuffer()), f.source);
+      f.setNow(f.now() + PUBLIC_RETENTION_MS);
+      f.service.ports.diskRoom = async () => POST_ROOM_LOW - 1;
+      await f.service.recover();
+      assert.deepEqual(await files(), []);
+      return;
+    }
     // Stop before publication again, after the worker could have made another copy.
     const balance = f.posts.client.getBalance;
     f.posts.client.getBalance = async () => 0n;
     await f.service.process(id);
     f.posts.client.getBalance = balance;
     await blocked();
+    assert.equal(renders, 0);
     assert.deepEqual(await files(), [source, copy].sort());
     assert.deepEqual(new Uint8Array(await reader.arrayBuffer()), f.source);
     if (end === "expire") {

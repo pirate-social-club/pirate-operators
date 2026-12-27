@@ -12,7 +12,7 @@
 //  9. Dances already shown count as new because a newer one was judged.
 import { expect, test } from "@playwright/test";
 import { origin as accountOrigin, serveAccounts } from "./account-fixture.ts";
-import { communityId, origin, serveCommunity as serve } from "./community-fixture.ts";
+import { catalogAuthorId, communityId, origin, ownerAuthorId, serveCommunity as serve } from "./community-fixture.ts";
 
 const passed = "0x" + "a".repeat(64);
 const hour = 3_600_000;
@@ -126,6 +126,78 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
     await expect(page).toHaveURL(`${origin}/wallet`);
     await expect(page.getByRole("heading", { name: "Wallet", exact: true })).toBeVisible();
     expect(state.events.filter((event) => event.path.endsWith("/claim"))).toEqual([]);
+  });
+
+// A blocked member can still read the same notice, but not their owner profile
+// or the recording. Only the mounted session read learns when access returns.
+for (const when of ["opening", "checking", "retrying", "changing accounts"] as const)
+  test(`failed recording needs a fresh check and a press after a block while ${when}`, async ({ page }) => {
+    const upload = { kind: "video_failed" as const, id: failedId, at: Date.now() - hour,
+      reason: "media_account_inactive" as const, retryUntil };
+    const { accountId } = await serve(page, true, false, true, "strict-origin", {
+      ...options(), notifications: [upload],
+    });
+    let blocked = when === "opening", switched = false, reads = 0;
+    const refusal = { status: 403, json: { error: "account_blocked" } };
+    await page.route(`${origin}/api/session`, route => {
+      reads++;
+      return route.fulfill({ json: {
+        authenticated: true, blocked, authorId: switched ? catalogAuthorId : ownerAuthorId,
+        mossAddress: "0x" + (switched ? "3" : "2").repeat(40),
+        csrf: switched ? "other-csrf" : "fixture-csrf", creator: null, pendingConnection: null,
+        publisher: true, liveHost: true, danceBootstrap: false, publicResults: "unavailable",
+      } });
+    });
+    await page.route(`${origin}/api/profile/owner`, route =>
+      blocked ? route.fulfill(refusal) : route.fallback());
+    await page.route(`${origin}/api/notifications`, route => switched
+      ? route.fulfill({ json: { schema: "pirate.community-notifications/1", communityId, items: [] } })
+      : route.fallback());
+    const calls: string[] = [];
+    await page.route(`${origin}/api/media/${failedId}**`, route => {
+      const request = route.request(), method = request.method();
+      calls.push(method + " " + request.headers()["x-media-account"]);
+      return route.fulfill(blocked ? refusal : { json: {
+        id: failedId, purpose: "public-feed", state: method === "GET" ? "failed" : "queued",
+        canRetry: method === "GET", expiresAt: retryUntil,
+      } });
+    });
+    await page.goto(origin + "/#/notifications");
+    const row = page.getByRole("list", { name: "Activity" }).getByRole("listitem");
+    const button = (name: string) => row.getByRole("button", { name, exact: true });
+    await expect(row).toContainText("Your video couldn’t be posted.");
+    const get = "GET " + accountId, post = "POST " + accountId;
+    if (!blocked) {
+      await expect(row).not.toContainText("Waiting for your profile");
+      if (when === "retrying") await button("Check recording").click();
+      blocked = true;
+      await button(when === "retrying" ? "Try again" : "Check recording").click();
+    }
+    await expect(button("Check access")).toBeVisible();
+    await expect(button("Try again")).toHaveCount(0);
+    const before = when === "opening" ? [] : when === "retrying" ? [get, post] : [get];
+    expect(calls).toEqual(before);
+    const previous = reads;
+    blocked = false;
+    switched = when === "changing accounts";
+    if (when === "opening" || when === "checking")
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    else await button("Check access").click();
+    await expect.poll(() => reads).toBeGreaterThan(previous);
+    if (switched) {
+      await expect(page.getByText("Nothing yet", { exact: true })).toBeVisible();
+      expect(calls).toEqual(before);
+      return;
+    }
+    await expect(button("Check recording")).toBeVisible();
+    await expect(row).not.toContainText("Waiting for your profile");
+    expect(calls).toEqual(before);
+    await button("Check recording").click();
+    await expect(button("Try again")).toBeVisible();
+    expect(calls).toEqual([...before, get]);
+    await button("Try again").click();
+    await expect(row).toContainText("Trying again.");
+    expect(calls).toEqual([...before, get, post]);
   });
 
 // The rows' links name the community. Way this can fail: the member is known
