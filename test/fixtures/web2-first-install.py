@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path
 import sys
+import shutil
 import tempfile
 
 spec = importlib.util.spec_from_file_location("setup", "deploy/linux/web2-host-setup-cli.py")
@@ -38,8 +39,18 @@ class Order(setup.Setup):
             "swarmNodeUrl": "https://writer.example", "swarmGatewayUrl": "https://gateway.example",
             "paidOwner": "0x" + "7" * 40}}
 
-    def node(self, script, flag, action, request_flag, request):
+    def node(self, script, flag, action, request_flag, request, installed=False):
         assert script == "web2-host-compose-cli.ts" and (flag, request_flag) == ("--action", "--request")
+        if action == "ens":
+            assert installed
+            self.trace.append(action)
+            print(json.dumps(dict(ens=request)), file=sys.__stdout__, flush=True)
+            reply = json.loads(input())
+            if "error" in reply:
+                raise setup.Stop(reply["error"])
+            if self.interrupt == "archive":
+                raise setup.Stop("fixture_after_archive")
+            return reply
         if action == "primary-trust":
             return {"state": "challenge-only"}  # Assume a future release with registrar pins.
         if action == "playback-attempt":
@@ -128,6 +139,12 @@ def witness(root, primary, live, mode):
                    services=dict(file=str(services), sha256=setup.sha256(services)))
     if primary:
         choices["hostnameMode"] = "hns-primary"
+    if mode == "member":
+        choices["ensName"] = "site.eth"
+        member = layout["member"]
+        layout["bootstrap"]["files"].update(member["files"])
+        layout["bootstrap"]["sourceHead"] = member["sourceHead"]
+        shutil.copytree(member["release"], root / "release")
     path = root / "choices"
     path.write_text(json.dumps(choices))
     if primary:
@@ -177,6 +194,11 @@ def witness(root, primary, live, mode):
         initial.done.update(verify=dict(plans=str(state / "plans"), release=str(root / "release")),
                             issuer=dict(issuerDigest="4" * 64, trust=dict(keyId="host", spki="fixture")),
                             identities=dict(identities=ids, redirect=dict(tls=layout["tls"])))
+    if mode == "member":
+        shutil.copytree(member["issuer"], initial.keys / "issuer")
+        initial.done["issuer"] = json.loads((initial.keys / "issuer/issuer-public.json").read_bytes())
+        (state / "phone").mkdir(mode=0o700)
+        (root / "phone-fixture").rename(state / "phone/address-ed25519.pkcs8.der")
     initial.done["install"] = True
     # Use the actual fixed choices and persisted selection on each subsequent invocation.
     initial.save("choices", initial.fixed)
@@ -199,6 +221,46 @@ def witness(root, primary, live, mode):
                 assert not {"credential", "agent_unit", "units", "ready"} & current.done.keys()
         assert (result, current.trace) == (expected, trace), (result, current.trace)
         return current
+
+    if mode == "member":
+        selection = initial.keys / "ens/member.json"
+        no_selection = journal.read_bytes()
+        run("host_setup_ens_member_required", ["ens"])
+        assert journal.read_bytes() == no_selection and not list(wizard.iterdir())
+        initial.write(selection, "{}")
+        run("host_setup_ens_member_invalid", ["ens"])
+        assert journal.read_bytes() == no_selection
+        initial.write(selection, json.dumps(member["selected"]))
+        key = state / "phone/address-ed25519.pkcs8.der"
+        key.rename(root / "away")
+        run("host_setup_ens_phone_changed", ["ens"])
+        assert journal.read_bytes() == no_selection
+        (root / "away").rename(key)
+        # Stop after packing but before setup can record the admission.
+        run("fixture_after_archive", ["ens"], interrupt="archive")
+        archive, = selection.parent.glob("*/page/car/site.car")
+        original = archive.read_bytes()
+        assert original and not list(wizard.iterdir())
+        first = run("awaiting_recognition_check", ["ens", "compose"])
+        saved = journal.read_bytes()
+        admission = Path(first.done["ens"]["admissionFile"])
+        receipt = json.loads(admission.read_bytes())["body"]["receipt"]
+        assert receipt["schema"] == "pirate.member-offline-check/1"
+        assert receipt["member"] == member["selected"]["body"] and receipt["carSha256"] == setup.sha256(archive)
+        assert first.done["ens"]["rootCid"] == receipt["rootCid"]
+        policy = json.loads((first.host / "provision.json").read_bytes())["bindingPolicyBody"]
+        assert policy["ingress"]["phone"] == member["phone"]
+        assert policy["ensMirrorAdmissionSha256"] == setup.sha256(admission)
+        listed = next(row["text"] for row in policy["graph"]["applicationBindings"] if row["name"] == "COMMUNITY_MIRRORS_JSON")
+        assert json.loads(listed) == [receipt["rootCid"]]
+        assert not list(wizard.iterdir()) and "attempts" not in first.done
+        initial.write(selection, json.dumps(member["changed"]))
+        run("host_setup_ens_member_changed", ["ens"])
+        assert journal.read_bytes() == saved and list(selection.parent.glob("*/page/car/site.car")) == [archive]
+        initial.write(selection, json.dumps(member["selected"]))
+        assert run("awaiting_recognition_check", ["ens", "compose"]).done == first.done
+        assert archive.read_bytes() == original
+        return
 
     if mode in ("services", "funding", "validFrom", "expiresAt", "metadata"):
         # A selection the composer rejects must still be correctable.

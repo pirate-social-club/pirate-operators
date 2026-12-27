@@ -3,6 +3,7 @@
 // reuse changed files. Exercise the real installer journal and ingress gate.
 import assert from "node:assert/strict";
 import "./fixtures/primary-service-key.ts"; // Disposable registrar pin only. No decision is issued.
+import { lowPortNamespace } from "./fixtures/low-port-namespace.ts";
 import { sharedLeaf } from "./fixtures/shared-ingress.ts";
 import type { ComposeRequest } from "../deploy/linux/web2-host-compose-cli.ts";
 import { execFile, spawn } from "node:child_process";
@@ -94,10 +95,18 @@ async function prepare(path: string) {
 }
 
 for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["primary", "base"], ["closed", "live"],
-  ["validFrom", "live"], ["expiresAt", "live"], ["metadata", "live"],
+  ["member", "live"], ["validFrom", "live"], ["expiresAt", "live"], ["metadata", "live"],
   ["services", "live"], ["funding", "live"], ["publisher", "live"], ["plan", "live"],
   ["receipt", "live"], ["before-prepare", "live"], ["after-prepare", "live"], ["saved-commitment", "live"]]) {
-  test(`first install order and recovery with ${mode} ${feature}`, { timeout: 30_000 }, async t => {
+  test(`first install order and recovery with ${mode} ${feature}`, { timeout: mode === "member" ? 150_000 : 30_000 }, async t => {
+    if (mode === "member" && process.getuid!() === 0) {
+      const run = await lowPortNamespace(t, 120000);
+      assert(run);
+      const report = await run(80, "--test", "--test-reporter=tap", "--test-name-pattern=with member live", import.meta.filename);
+      assert.match(report, /# pass 1/);
+      t.diagnostic(report);
+      return;
+    }
     const child = spawn("/usr/bin/python3", ["-I", "-B", "test/fixtures/web2-first-install.py", mode, feature]);
     t.after(() => { child.kill(); });
     const closed = once(child, "close");
@@ -105,7 +114,7 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
     child.stderr.on("data", chunk => { errors += chunk; });
     const lines = createInterface({ input: child.stdout });
     for await (const line of lines) {
-      const { request, root, hostname, provision, evidence, interruptPlan, validate } = JSON.parse(line);
+      const { request, root, hostname, provision, evidence, interruptPlan, validate, ens } = JSON.parse(line);
       if (interruptPlan) {
         // Fail the first file write after open. Leave the real filesystem in
         // exactly the state the installer must handle on its next invocation.
@@ -122,7 +131,15 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
         child.stdin.write(JSON.stringify({ error: "fixture_plan_write" }) + "\n");
         continue;
       }
-      const reply = validate ? await runHostCompose("validate-playback", validate).catch(error => ({ error: hostComposeError(error) }))
+      if (root && mode === "member") {
+        const base = await layout(root, hostname);
+        const { memberLayout } = await import("./fixtures/member-launcher.ts");
+        const member = await memberLayout(t, root, hostname, base.services.communityId);
+        child.stdin.write(JSON.stringify({ ...base, member }) + "\n");
+        continue;
+      }
+      const reply = ens ? await runHostCompose("ens", ens).catch(error => ({ error: hostComposeError(error) }))
+        : validate ? await runHostCompose("validate-playback", validate).catch(error => ({ error: hostComposeError(error) }))
         : evidence ? await runHostCompose("playback-attempt", evidence).catch(error => ({ error: hostComposeError(error) }))
         : provision ? await prepare(provision) : root ? await layout(root, hostname)
         : await compose(request, !["ordinary", "primary"].includes(mode)).catch(error => ({ error: hostComposeError(error) }));

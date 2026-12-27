@@ -151,7 +151,22 @@ try {
     }
     assert.fail("still closed after durable approval");
   };
-  if (mode === "retry-clock") {
+  if (mode === "phone-watch") {
+    const { watchUpload } = await import("./phone-watcher.ts");
+    const pageOrigin = "https://site.eth";
+    const phone = { ipv4: placement.ipv4, publicKey: "A".repeat(43), revision: 2, origins: [pageOrigin] };
+    await writeFile(join(f.root, "server.crt"), await readFile(p.upstreamCaFile), { mode: 0o600 });
+    const site = publicIngressFrom({ ...p, phone });
+    const edge = await launch(site);
+    let sequence = 4;
+    try {
+      await watchUpload(f, communityId, pageOrigin, async () => {
+        await acceptPrimaryApproval(site, ids, first.sign({ ...body, sequence: sequence++ }));
+        await opened();
+      }, () => rm(join(wizard, "primary-approval.json")), () => read("/"));
+      results.push("closed", "cancelled", "reopened");
+    } finally { await edge.stop(); }
+  } else if (mode === "retry-clock") {
     const { openPrimaryRecheck } = await import("../../apps/community-wizard/server/web2-primary-recheck.ts");
     const { createHostedEnrollmentClient } = await import("../../packages/community-setup/hosted-enrollment-client.ts");
     const epoch = setup.state.now * 1000;
