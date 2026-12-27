@@ -8,6 +8,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { request } from "node:https";
+import { PassThrough } from "node:stream";
 import type { TLSSocket } from "node:tls";
 import { setTimeout as delay } from "node:timers/promises";
 import { httpsOrigin } from "../../packages/community/manifest-core.ts";
@@ -527,6 +528,7 @@ async function launchPublicIngress(
     },
   );
   let child: ReturnType<typeof launch>;
+  const diagnostics = p.phone && new PassThrough();
   try {
     if (p.tls.kind === "hns-primary") {
       assert.equal(files.length, 5);
@@ -537,7 +539,7 @@ async function launchPublicIngress(
       }
     }
     child = launch();
-    if (phone) phone.observe(child.stderr!);
+    if (phone && diagnostics) phone.observe(child.stderr!.pipe(diagnostics));
   } catch (error) {
     try { await phone?.close(); gate?.dispose(); }
     finally { await closeFiles(); }
@@ -550,12 +552,25 @@ async function launchPublicIngress(
       resolve({ code: null, signal: null, error }),
     );
   });
-  if (gate) void terminal.then(async () => {
-    // Only a proven process exit can release its startup directory. A cleanup
-    // failure leaves a private, never reused directory for the operator.
-    try { if (phone) await phone.close(); gate?.dispose(); }
-    catch { console.error("primary_start_directory_cleanup_failed"); }
+  let draining: Promise<void> | undefined;
+  function drainPhone() {
+    if (!phone || draining) return draining;
+    // If custody remains uncertain, stop observing without closing the child's
+    // pipe. No later certificate line can append to the queue being flushed.
+    const ended = diagnostics && !diagnostics.readableEnded ? once(diagnostics, "end") : undefined;
+    if (diagnostics && !diagnostics.writableEnded) {
+      child.stderr!.unpipe(diagnostics).resume();
+      diagnostics.end();
+    }
+    return draining = Promise.resolve(ended).then(() => phone!.close());
+  }
+  // Exit drives the signal deadlines. Close also accounts for trailing stderr.
+  // Keep one cleanup even when the child exits before anyone calls stop.
+  const cleanup = gate && new Promise<void>(resolve => child.once("close", () => resolve())).then(async () => {
+    await drainPhone();
+    gate?.dispose();
   });
+  void cleanup?.catch(() => console.error("primary_start_directory_cleanup_failed"));
   let identity: Awaited<ReturnType<typeof processIdentity>> = null;
   let birth: { pid: number; start: string; parent: number } | undefined;
   function childLifetime() {
@@ -575,11 +590,27 @@ async function launchPublicIngress(
       "ingress_process_changed_custody_retained",
     );
   }
-  async function stopOwned() {
-    if (child.exitCode !== null || child.signalCode !== null)
-      return await terminal;
+  const exited = () => child.exitCode !== null || child.signalCode !== null;
+  let pendingStop: Promise<IngressTerminal> | undefined;
+  function stopOwned() {
+    return pendingStop ??= shutdown().finally(() => { pendingStop = undefined; });
+  }
+  async function shutdown() {
+    try {
+      let result: IngressTerminal;
+      try { gate?.closeMembers(); }
+      finally { result = await terminateOwned(); }
+      return result;
+    } finally {
+      // Never wait indefinitely for an unproved exit or release its gate.
+      if (child.pid && !exited()) await drainPhone();
+      if (!child.pid || exited()) await cleanup;
+    }
+  }
+  async function terminateOwned() {
+    if (exited()) return terminal;
     assertOwnedChild();
-    phone?.closeMembers();
+    if (!draining) phone?.closeMembers();
     child.kill("SIGTERM");
     const graceful = await Promise.race([
       terminal,
@@ -670,11 +701,11 @@ async function launchPublicIngress(
     // actual lifetime was observed; uncertainty is retained, never retried here.
     try {
       if (birth) await stopOwned();
-      else
-        assert(
-          !child.pid || child.exitCode !== null || child.signalCode !== null,
-          "ingress_identity_unavailable_custody_retained",
-        );
+      else {
+        if (child.pid && !exited()) await drainPhone();
+        assert(!child.pid || exited(), "ingress_identity_unavailable_custody_retained");
+        await cleanup;
+      }
     } catch (cleanup) {
       throw new IngressStartupFailure([error, cleanup], {
         pid: child.pid,
@@ -708,7 +739,7 @@ async function launchPublicIngress(
     checking = true;
     try {
       const reason = await primaryAdmission(p, ids);
-      if (reason === "hns_primary_approval_unreadable") return;
+      if (stopping || reason === "hns_primary_approval_unreadable") return;
       if (reason) {
         // Removing the marker stops new requests. Abort streams already
         // forwarded to the application before a later approval can reopen.
@@ -763,14 +794,13 @@ async function launchPublicIngress(
     },
     identity,
     terminal,
-    exited: () => child.exitCode !== null || child.signalCode !== null,
+    exited,
     /** The start read the redirect back. Without it, Web2 alone was started. */
     servesRedirect: () => Boolean(p.hnsRedirect) && child.exitCode === null && child.signalCode === null,
     async stop() {
       // Cleanup reduces our own child's authority even if the operation lease
       // was lost. Captured process identity remains mandatory; no lease release.
       stopping = true;
-      gate?.closeMembers();
       const result = await stopOwned();
       assert(
         captured && (await processIdentity(captured.hostPid)) === null,
