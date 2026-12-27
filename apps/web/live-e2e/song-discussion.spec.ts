@@ -16,6 +16,9 @@ test("a cold song link plays on the first tap and opens activities with zero rew
   expect(audioReads).toBe(0);
   await play.click();
   await expect(page.locator("[data-song-time]")).toBeVisible();
+  await expect.poll(() => audioReads).toBe(1);
+  await expect.poll(() => page.locator("[data-song-player] audio")
+    .evaluate((audio: HTMLAudioElement) => audio.currentTime)).toBeGreaterThan(0);
   expect(audioReads).toBe(1);
   await page.getByRole("button", { name: "Rewards, 0 activities" }).click({ timeout: 5000 });
   const sheet = page.getByRole("dialog", { name: "Rewards" });
