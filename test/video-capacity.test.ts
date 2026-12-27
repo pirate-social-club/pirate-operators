@@ -1771,3 +1771,71 @@ test("a waiting video whose song was withdrawn fails with that reason", async (t
   await f.service.recover();
   assert.equal((await f.service.status(id, actor)).state, "failed");
 });
+
+for (const end of ["expire", "publish"] as const)
+  test(`interrupted conversion keeps every file accounted for across blocked retries and ${end}`, async (t) => {
+    const f = await videos(t);
+    const { id } = await f.reserve({ ...upload, requestId: "interrupted_video" });
+    await f.service.upload(id, actor, f.source);
+    // The conversion committed just before the worker lost its reply.
+    const save = f.repository.save.bind(f.repository);
+    f.repository.save = async (record, changes, fence) => {
+      const saved = await save(record, changes, fence);
+      if (changes.renditionKey) {
+        f.repository.save = save;
+        throw Error("conversion reply lost");
+      }
+      return saved;
+    };
+    await f.service.process(id);
+    const converted = await f.repository.get(id);
+    assert.equal(converted.state, "publishing");
+    const source = converted.sourceKey!, copy = converted.renditionKey!;
+    const files = async () => (await f.media.list({ prefix: f.service.prefix(id) })).objects.map(o => o.key).sort();
+    assert.deepEqual(await files(), [source, copy].sort());
+    const reader = await f.media.get(copy);
+    assert.ok(reader);
+    const retry = () => f.http(`/api/media/${id}/retry`, actor, {
+      method: "POST", headers: { origin: "https://community.example", "x-media-account": actor.accountId },
+    });
+    const blocked = async () => {
+      f.service.ports.active = async () => false;
+      await f.service.process(id);
+      const failed = await f.repository.get(id);
+      assert.deepEqual([failed.state, failed.error], ["failed", "media_account_inactive"]);
+      assert.equal(f.posts.broadcasts(), 0);
+      f.service.ports.active = async () => true;
+      assert.equal((await f.service.status(id, actor)).canRetry, true);
+    };
+    await blocked();
+    const competing = await Promise.all([retry(), retry()]);
+    assert.deepEqual(competing.map(r => r?.status).sort(), [200, 409]);
+    // Stop before publication again, after the worker could have made another copy.
+    const balance = f.posts.client.getBalance;
+    f.posts.client.getBalance = async () => 0n;
+    await f.service.process(id);
+    f.posts.client.getBalance = balance;
+    await blocked();
+    assert.deepEqual(await files(), [source, copy].sort());
+    assert.deepEqual(new Uint8Array(await reader.arrayBuffer()), f.source);
+    if (end === "expire") {
+      f.setNow(f.now() + 7 * 86_400_000);
+      await f.service.recover();
+      assert.deepEqual(await files(), []);
+      assert.equal((await retry())?.status, 409);
+      return;
+    }
+    assert.equal((await retry())?.status, 200);
+    await f.service.process(id);
+    assert.equal((await retry())?.status, 409);
+    assert.deepEqual(await files(), [source, copy].sort());
+    f.posts.mine();
+    await f.service.process(id);
+    assert.equal((await f.repository.get(id)).state, "ready");
+    assert.equal(f.posts.broadcasts(), 1);
+    assert.deepEqual(await files(), [copy]);
+    f.setNow(f.now() + PUBLIC_RETENTION_MS);
+    f.service.ports.diskRoom = async () => POST_ROOM_LOW - 1;
+    await f.service.recover();
+    assert.deepEqual(await files(), []);
+  });

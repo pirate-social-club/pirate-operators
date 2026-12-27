@@ -40,9 +40,9 @@ test("a failed video is told once, to its author alone", { timeout: 240_000 }, a
   // A late failure is dated when it happened. No source path or account
   // facts leave the service. Once dropped, the same notice loses its offer.
   const failedAt = Date.now(), retryUntil = failedAt + 7 * 86_400_000;
-  await set(failed, "failed", { failedAt, sourceKey: "source/recording", videoPost: null });
+  await set(failed, "failed", { failedAt, sourceKey: "source/recording", videoPost: null, songTitle: "Second song" });
   const notice = { ...told.items[0], at: failedAt };
-  assert.deepEqual((await list(owner.cookie)).items, [{ ...notice, retryUntil }]);
+  assert.deepEqual((await list(owner.cookie)).items, [{ ...notice, retryUntil, uploadedAt: sealedAt, songTitle: "Second song" }]);
   assert.deepEqual((await list(other.cookie)).items, []);
   await set(failed, "failed", { filesDropped: true });
   assert.deepEqual((await list(owner.cookie)).items, [notice]);

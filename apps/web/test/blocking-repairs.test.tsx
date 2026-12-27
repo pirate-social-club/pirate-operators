@@ -351,19 +351,13 @@ test("mid-session block on Dance and Dance queue shows the restricted sentence w
 });
 
 test("failed video notice states the video failed because the account was restricted at the time, and restores recovery of that recording once unblocked", async () => {
-  vi.stubGlobal("fetch", async () =>
-    Response.json({
-      items: [
-        {
-          kind: "video_failed",
-          id: "11111111-1111-4111-8111-111111111111",
-          at: Date.now() - 60_000,
-          reason: "media_account_inactive",
-          retryUntil: Date.now() + 86_400_000,
-        },
-      ],
-    }),
-  );
+  const at = Date.now() - 60_000;
+  const items = [{
+    kind: "video_failed", id: "11111111-1111-4111-8111-111111111111",
+    at, reason: "media_account_inactive", retryUntil: at + 86_400_000,
+  }];
+  const read = vi.fn(async () => Response.json({ items }));
+  vi.stubGlobal("fetch", read);
   const host = document.body.appendChild(document.createElement("div"));
 
   // While blocked now: names the failed video + past-tense restriction, no /#/publish link.
@@ -375,10 +369,22 @@ test("failed video notice states the video failed because the account was restri
   expect(host.textContent).not.toContain("Post it again.");
   expect(host.querySelector('a[href="/#/publish"]')).toBeNull();
   expect(host.querySelector('button')).toBeNull();
+
+  // Same page, same response after the block ends.
+  setAccountRestricted(false);
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const clock = vi.spyOn(Date, "now").mockReturnValue(at + 180_000);
+  try {
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(host.querySelector("button")?.textContent).toBe("Check recording"));
+  } finally {
+    clock.mockRestore();
+    visibility.mockRestore();
+  }
   dispose();
 
-  // After unblocking the same recording can be checked, without opening a new draft.
-  setAccountRestricted(false);
+  // After reopening, the same recording can still be checked.
   host.replaceChildren();
   dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
   await vi.waitFor(() => expect(host.textContent).toContain(restrictedVideoFailedText("en")));

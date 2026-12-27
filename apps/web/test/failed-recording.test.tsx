@@ -93,3 +93,56 @@ for (const outcome of ["retained", "expired", "changed", "missing"] as const)
       controller.dispose();
     }
   });
+
+for (const scenario of ["two recordings", "late profile", "account change"] as const)
+  test(`failed recording choice stays with its owner and upload with ${scenario}`, async () => {
+    const at = Date.now() - 60_000, retryUntil = at + 86_400_000;
+    const items = ["First song", "Second song"].map((songTitle, i) => ({
+      kind: "video_failed", id: `${i + 1}1111111-1111-4111-8111-111111111111`,
+      at, retryUntil, reason: "media_account_inactive", songTitle, uploadedAt: at - (i + 1) * 600_000,
+    }));
+    let account: string | undefined = scenario === "late profile" ? undefined : "member";
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (url === "/api/notifications") return Response.json({ items });
+      const method = init?.method ?? "GET";
+      calls.push(`${method} ${url} ${new Headers(init?.headers).get("x-media-account")}`);
+      return Response.json({ id: url.split("/")[3], purpose: "public-feed", expiresAt: retryUntil,
+        state: method === "GET" ? "failed" : "queued", canRetry: method === "GET" });
+    });
+    const host = document.createElement("div");
+    const dispose = render(() => <LiveNotifications communityId="community" authorId="author"
+      csrf={() => "fixture-csrf"} mediaAccount={() => account} />, host);
+    try {
+      await vi.waitFor(() => expect(host.querySelectorAll("li")).toHaveLength(2));
+      const rows = [...host.querySelectorAll("li")];
+      if (scenario === "two recordings") {
+        for (const [i, item] of items.entries()) {
+          expect(rows[i]!.textContent).toContain(item.songTitle);
+          expect(rows[i]!.textContent).toContain(new Date(item.uploadedAt).toLocaleTimeString("en"));
+        }
+      }
+      const selected = rows[1]!, button = () => selected.querySelector("button");
+      if (scenario === "late profile") {
+        button()!.click();
+        expect(calls).toEqual([]);
+        account = "member";
+        await vi.waitFor(() => expect(button()?.textContent).toBe("Check recording"));
+      }
+      button()!.click();
+      await vi.waitFor(() => expect(button()?.textContent).toBe("Try again"));
+      const id = items[1]!.id, read = `GET /api/media/${id} member`;
+      expect(calls).toEqual([read]);
+      if (scenario === "account change") account = "other";
+      button()!.click();
+      if (scenario === "account change") {
+        await vi.waitFor(() => expect(button()?.textContent).not.toBe("Try again"));
+        expect(calls).toEqual([read]);
+      } else {
+        await vi.waitFor(() => expect(selected.textContent).toContain("Trying again."));
+        expect(calls).toEqual([read, `POST /api/media/${id}/retry member`]);
+      }
+    } finally {
+      dispose();
+    }
+  });
