@@ -110,7 +110,7 @@ export function createCommunityComposerRuntime(
     /** The error is of a post that did not go through, not of Edit song or a read.
      * A refused cover is not one: it is put right on the form. */
     const [postFailed, setPostFailed] = createSignal(false, { ownedWrite: true });
-    const [selectedId, setSelectedId] = createSignal<string>();
+    const [selectedId, setSelectedId] = createSignal<string | undefined>(undefined, { ownedWrite: true });
     const [draftVersion, setDraftVersion] = createSignal(0);
     const active = () =>
       !disposed &&
@@ -415,6 +415,9 @@ export function createCommunityComposerRuntime(
       // Reopening the composer must not replace an unsaved form with a
       // different song that another tab saved while this one was open.
       if (!latest && drafting()) return;
+      // Keep watching, but do not show the previous answer while reopening.
+      // The fresh handover selects the song and its actions together.
+      setSelectedId(undefined);
       await run(
         async () => {
           const draft = await controller!.restore();
@@ -432,8 +435,6 @@ export function createCommunityComposerRuntime(
             // Its earlier refusal is no longer the answer on this screen.
             observer.dismiss(draft.submissionId!);
             adopt(draft, view ?? unread(draft));
-          } else {
-            setSelectedId(undefined);
           }
         },
         // A song not sent for publishing yet is simply "not posted".

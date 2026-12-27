@@ -36,6 +36,7 @@ import { createPhoneLayout } from "../reference/src/features/shell/composing-sur
 
 /** A song saved in this browser, as the form's footer needs to know it. */
 export type SavedSong =
+  | { readonly kind: "checking" }
   /** Never sent for publishing: it can be posted, or edited. */
   | { readonly kind: "unposted"; /** The last try to post it failed. */ readonly failed: boolean; readonly startAgain: () => void }
   /** The publish request may have arrived and no job is known: the same request is sent again. */
@@ -156,8 +157,8 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
   const settled = () => {
     const saved = props.saved;
     if (!saved || saved.kind === "unposted") return undefined;
-    if (props.submit?.loading === true)
-      return { mark: "waiting" as const, title: SONG_PUBLISHING_TEXT, detail: UPLOAD_CHECK_PROCESSING_TEXT };
+    if (saved.kind === "checking" || props.submit?.loading === true)
+      return { mark: "waiting" as const, title: SONG_PUBLISHING_TEXT, detail: props.submit?.error || UPLOAD_CHECK_PROCESSING_TEXT };
     return {
       mark: "unknown" as const,
       title: SONG_UNCONFIRMED_HEADING,

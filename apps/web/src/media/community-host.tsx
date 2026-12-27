@@ -298,7 +298,8 @@ function CommunityHostView(
   // Once a job exists its own screen owns both the words and the actions.
   const saved = (): SavedSong | undefined => {
     const draft = r.record();
-    if (!draft || draft.jobId) return;
+    if (!draft) return;
+    if (draft.jobId) return { kind: "checking" };
     if (draft.pending === "seal") return { kind: "unconfirmed", another: r.another };
     return { kind: "unposted", failed: r.postFailed(), startAgain: edit };
   };
