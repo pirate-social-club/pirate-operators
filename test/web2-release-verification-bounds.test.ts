@@ -723,9 +723,14 @@ test(
   },
 );
 
-for (const scenario of ["authorization", "registration", "playback"] as const) test(
+for (const scenario of ["authorization", "registration", "playback", "replacement", "custody", "during", 56, 67, 68] as const) test(
   scenario === "playback" ? "private playback outage closes only Live across application startup, reader loss and restart" :
-  "runWeb2Native performs 1 inventory scan per native launch and restart with " + scenario,
+  scenario === "authorization" || scenario === "registration" ?
+    "runWeb2Native performs 1 inventory scan per native launch and restart with " + scenario :
+    "private playback outage protects " + (typeof scenario === "number" ? scenario + " runtime bytes" : {
+      replacement: "reader continuity across release and feed reads",
+      custody: "custody after a successful probe", during: "custody during a media response",
+    }[scenario]),
   { timeout: 60000 },
   async (t) => {
     // An authorization may be safe while the registration is still absent.
@@ -749,7 +754,12 @@ for (const scenario of ["authorization", "registration", "playback"] as const) t
     const stateBase = join(sandbox, "state");
     const maintenanceDir = join(sandbox, "maintenance");
     const admissionDir = join(sandbox, "admission");
-    const privateRunDir = await mkdtemp(join(runParentDir(), "pw2-launch-bounds-"));
+    const ordinary = scenario === "authorization" || scenario === "registration";
+    const length = typeof scenario === "number" ? scenario : 55;
+    const prefix = join(runParentDir(), length >= 67 ? "pw2-界-" : "pw2-");
+    const privateRunDir = await mkdtemp(ordinary ? join(runParentDir(), "pw2-launch-bounds-") :
+      prefix + "x".repeat(length - 6 - Buffer.byteLength(prefix)));
+    if (!ordinary) assert.equal(Buffer.byteLength(privateRunDir), length);
     await chmod(privateRunDir, 0o700);
     t.after(async () => {
       await rm(privateRunDir, { recursive: true, force: true });
@@ -882,9 +892,9 @@ process.on("SIGINT", shutdown);
       mode: 0o600,
     });
 
-    if (scenario === "playback") {
+    if (!ordinary) {
       const { playbackOutage } = await import("./fixtures/web2-playback-outage.ts");
-      return playbackOutage(t, launchConfigPath, launchConfig, f.sign);
+      return playbackOutage(t, launchConfigPath, launchConfig, f.sign, scenario);
     }
 
     const capture = captureVerificationEvents();

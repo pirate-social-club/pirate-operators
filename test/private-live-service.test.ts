@@ -61,6 +61,25 @@ function prepare(input: ReturnType<typeof installation>) {
   return preparePrivateLiveService(input as unknown as Parameters<typeof preparePrivateLiveService>[0]);
 }
 
+test("the supervised reader selector and private boot address change together", () => {
+  const plan = prepare(installation("/run/fixture", 1000));
+  const identity = { ...JSON.parse(plan.config).identity, bootId: "9".repeat(64) };
+  const { graph, bootId, privateLive } = plan.reader(JSON.stringify(identity));
+  function render(extra: object) {
+    const config = renderFullNativeConfig(graph, "serve", bootId, "/fixture/original",
+      "/run/fixture/boot-123456/serve.sock", false, false, false, false, undefined, undefined,
+      { ...privateLive, ...extra });
+    const value = /name="NATIVE_LIVE_WRITER_JSON",text=("(?:\\.|[^"\\])*")/.exec(config);
+    const address = /name="community-live-writer",external=\(address="unix:([^"]+)"/.exec(config);
+    assert(value && address);
+    return { address: address[1], binding: JSON.parse(JSON.parse(value[1]!)) };
+  }
+  assert.deepEqual(render({}), { address: "/run/fixture/private-live/community-live-writer.sock", binding: identity });
+  assert.deepEqual(render({ bootLocal: true }), { address: "/run/fixture/boot-123456/live.sock",
+    binding: { ...identity, bootLocal: true } });
+  for (const bootLocal of [false, null, undefined, 1, "true", {}]) assert.throws(() => render({ bootLocal }));
+});
+
 test("only matching installed authority yields an uninstalled peer unit for the private child", () => {
   const fixture = () => installation("/run/fixture", 1000);
   const plan = prepare(fixture());

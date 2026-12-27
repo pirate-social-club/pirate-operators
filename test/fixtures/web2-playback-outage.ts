@@ -21,7 +21,7 @@ import { nativeDigest } from "../../packages/community/native-business-binding.t
 import { web2ApplicationReleaseBody } from "../../packages/community/web2-native-business-binding.ts";
 
 export async function playbackOutage(t: TestContext, path: string, config: Web2LaunchConfiguration,
-  sign: <T>(body: T) => SignedRecord<T>) {
+  sign: <T>(body: T) => SignedRecord<T>, scenario: "playback" | "replacement" | "custody" | "during" | 56 | 67 | 68) {
   const runtime = config.privateRuntimeDirectory, folder = join(runtime, "private-live");
   const release = config.release.body, state = dirname(path);
   const feedKeyFile = join(state, "feed"), nodeAuthTokenFile = join(state, "writer");
@@ -79,15 +79,21 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
     const files = await readdir(join(runtime, added[0]!));
     assert(files.includes("initialize-readback.json") && !files.includes("serve-readback.json"));
   }
-  await writeFile(nodeAuthTokenFile, "e".repeat(64));
-  await refused(/private_live_custody_changed/);
-  await writeFile(nodeAuthTokenFile, writer);
-  await assert.rejects(lstat(join(runtime, "private-live.sock")), { code: "ENOENT" });
-  t.diagnostic("Changed writer custody prevented serve.");
+  if (scenario === 68) return refused(/private_live_runtime_path/);
+  if (scenario === "playback") {
+    await writeFile(nodeAuthTokenFile, "e".repeat(64));
+    await refused(/private_live_custody_changed/);
+    await writeFile(nodeAuthTokenFile, writer);
+    await assert.rejects(lstat(join(runtime, "private-live.sock")), { code: "ENOENT" });
+    t.diagnostic("Changed writer custody prevented serve.");
+  }
 
   const identity = { generation: 1, originalDigest, feedOwner: feedOwner.slice(2),
     hostInstallationId: graph.installationId, durableScope: graph.durableScope, nodeUrl, gatewayUrl, paidOwner, hostWallet };
   const media = "/bzz/" + "a".repeat(64) + "/", check = "/pirate-writer/identity";
+  const pointer = "/feeds/" + identity.feedOwner + "/" + "b".repeat(64);
+  const finish = Promise.withResolvers<void>();
+  let waiting = false;
   const reads: string[] = [], boots: string[] = [];
   let control: Socket | undefined, peer: Awaited<ReturnType<typeof startPrivateLivePeer>> | undefined;
   let offer: string | undefined, partial = false, failed = false, pending = 0;
@@ -115,7 +121,15 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
     boots.push(bootId);
     const raw = JSON.stringify({ ...identity, bootId });
     peer = await startPrivateLivePeer(folder, raw, async (url, signal) => {
+      if (url === pointer) return new Response(media, { headers: {
+        "swarm-feed-index": "0000000000000001", "swarm-feed-index-next": "0000000000000002",
+      } });
+      if (url === "/chunks/" + probeReference) return new Response(null, { status: 404 });
       if (url === media) {
+        if (waiting) {
+          pending++;
+          await finish.promise;
+        }
         if (failed) return new Response(null, { status: 503 });
         if (partial) return new Response(new ReadableStream({
           start(controller) {
@@ -144,7 +158,7 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
   });
   let previous = "";
   try {
-    for (const restart of [false, true]) {
+    for (const restart of scenario === "playback" ? [false, true] : [false]) {
       const run = await launch();
       try {
         let socket = "";
@@ -160,14 +174,19 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
         assert.match(app.bootId, /^[a-f0-9]{64}$/);
         assert.notEqual(app.bootId, previous);
         previous = app.bootId;
-        assert.equal(app.address, join(dirname(socket), "private-live", "community-live-writer.sock"));
+        assert(app.address.startsWith(dirname(socket) + "/") && !app.address.split("/").includes(".."));
+        const endpoint = await lstat(app.address);
+        assert(endpoint.isSocket() && endpoint.uid === process.getuid!() && (endpoint.mode & 0o777) === 0o600);
+        assert(Buffer.byteLength(app.address) <= 107);
+        if (typeof scenario === "number") assert.equal(app.address, join(dirname(socket), "live.sock"));
         const lifetime = hashJson({ ...identity, bootId: app.bootId });
-        const read = (method = "HEAD", path = check) => new Promise<{ status: number; body: string; id?: string }>((resolve, reject) => {
+        const read = (method = "HEAD", path = check) => new Promise<{ status: number; body: string; id?: string; reader?: string }>((resolve, reject) => {
           request({ socketPath: app.address, method, path, headers: { host: new URL(nodeUrl).host },
             agent: false, signal: AbortSignal.timeout(6000) }, res => {
             let body = "";
             res.on("data", chunk => { body += chunk; }).on("error", reject).once("end", () => {
-              resolve({ status: res.statusCode!, body, id: res.headers["x-pirate-writer-lifetime"] as string });
+              resolve({ status: res.statusCode!, body, id: res.headers["x-pirate-writer-lifetime"] as string,
+                reader: res.headers["x-pirate-reader-lifetime"] as string });
             });
           }).once("error", reject).end();
         });
@@ -180,13 +199,16 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
           const reader = await supply("healthy");
           assert.notEqual(reader, app.bootId);
           await until(async () => (await read()).status === 204, "reader did not recover");
-          assert.deepEqual(await read(), { status: 204, body: "", id: lifetime });
-          assert.deepEqual(await read("GET", media), { status: 200, body: reader, id: lifetime });
+          const { reader: headReader, ...head } = await read();
+          const { reader: mediaReader, ...get } = await read("GET", media);
+          assert.deepEqual(head, { status: 204, body: "", id: lifetime });
+          assert.deepEqual(get, { status: 200, body: reader, id: lifetime });
           assert.deepEqual(await site(socket), app);
+          return { headReader, mediaReader, expected: hashJson({ ...identity, bootId: reader }) };
         }
         await closed();
-        if (!restart) {
-          await once(supervisor.listen(join(runtime, "private-live.sock")), "listening");
+        if (!restart) await once(supervisor.listen(join(runtime, "private-live.sock")), "listening");
+        if (!restart && scenario === "playback") {
           for (const mode of ["stall", "wrong"] as const) {
             await supply(mode);
             await closed();
@@ -195,31 +217,68 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
           }
           t.diagnostic("Missing reader, stalled GET and wrong digest left the same site answering with Live closed.");
         }
-        await recover();
-        assert.equal((await read("POST", media)).status, 405);
-        assert.equal((await read("GET", "/")).status, 403);
-        partial = true;
-        const blocked = read("GET", media).then(r => r.status, () => 0);
-        await until(() => pending === 1, "no partial read");
-        assert.equal((await read()).status, 204);
-        assert.deepEqual(await site(socket), app);
-        if (!restart) {
+        let blocked: Promise<number> | undefined;
+        const first = await recover();
+        if (scenario === "replacement") {
+          // Simulate the application holding the completed bytes at its release
+          // check. The next HEAD and referenced GET must reveal replacement.
+          const completed = await read("GET", media);
+          const feedReply = await read("GET", pointer);
+          assert.equal(feedReply.body, media);
           control!.destroy();
-          await until(async () => (await read()).status === 503, "lost reader still answers");
-          await closed();
-          partial = false;
-          await recover();
-          assert([0, 503].includes(await blocked));
-          failed = true;
-          assert.equal((await read("GET", media)).status, 503);
-          await closed();
-          failed = false;
-          await recover();
-          t.diagnostic("Lost reader and failed Bee read each required a fresh probe on the same application boot.");
+          await until(async () => (await read()).status === 503, "reader not retired");
+          const next = await recover();
+          const final = await read(), referenced = await read("GET", feedReply.body);
+          assert.equal(final.status, 204);
+          assert.equal(referenced.status, 200);
+          assert.notEqual(completed.reader, final.reader, "replacement validated completed bytes");
+          assert.notEqual(feedReply.reader, referenced.reader, "feed crossed reader lifetimes");
+          assert.deepEqual([first.headReader, first.mediaReader, completed.reader, feedReply.reader],
+            Array(4).fill(first.expected));
+          assert.deepEqual([next.headReader, next.mediaReader, final.reader, referenced.reader],
+            Array(4).fill(next.expected));
+          assert.deepEqual(await read("GET", "/chunks/" + probeReference),
+            { status: 404, body: "", id: lifetime, reader: next.expected });
+        } else if (scenario === "custody" || scenario === "during") {
+          waiting = scenario === "during";
+          const held = waiting ? read("GET", media) : undefined;
+          if (held) await until(() => pending === 1, "media did not start");
+          assert(control && !control.destroyed);
+          await writeFile(nodeAuthTokenFile, "e".repeat(64));
+          try {
+            finish.resolve();
+            if (held) assert.equal((await held).status, 503, "changed custody released media");
+            await closed();
+            await until(() => !control, "changed custody retained control");
+          } finally {
+            await writeFile(nodeAuthTokenFile, writer);
+          }
+        } else if (scenario === "playback") {
+          assert.equal((await read("POST", media)).status, 405);
+          assert.equal((await read("GET", "/")).status, 403);
+          partial = true;
+          blocked = read("GET", media).then(r => r.status, () => 0);
+          await until(() => pending === 1, "no partial read");
+          assert.equal((await read()).status, 204);
+          assert.deepEqual(await site(socket), app);
+          if (!restart) {
+            control!.destroy();
+            await until(async () => (await read()).status === 503, "lost reader still answers");
+            await closed();
+            partial = false;
+            await recover();
+            assert([0, 503].includes(await blocked));
+            failed = true;
+            assert.equal((await read("GET", media)).status, 503);
+            await closed();
+            failed = false;
+            await recover();
+            t.diagnostic("Lost reader and failed Bee read each required a fresh probe on the same application boot.");
+          }
         }
         run.child.kill("SIGTERM");
         assert.equal(await run.done, 0);
-        if (restart) assert([0, 503].includes(await blocked));
+        if (restart) assert(blocked && [0, 503].includes(await blocked));
         await until(() => !control, "shutdown retained reader");
         await assert.rejects(site(socket));
         await assert.rejects(read());
@@ -233,8 +292,9 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
     assert.deepEqual(reads, boots);
     assert.equal(new Set(boots).size, boots.length);
     assert.deepEqual(await retained(), before);
-    t.diagnostic("Restart used a fresh boot and whole piece. Shutdown cancelled pending playback.");
+    if (scenario === "playback") t.diagnostic("Restart used a fresh boot and whole piece. Shutdown cancelled pending playback.");
   } finally {
+    finish.resolve();
     control?.destroy();
     await peer?.close();
     if (supervisor.listening) supervisor.close();
