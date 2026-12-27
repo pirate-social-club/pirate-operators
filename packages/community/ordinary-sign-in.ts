@@ -1,7 +1,9 @@
 import { zeroAddress, type Address } from "viem";
 import { createSiweMessage, parseSiweMessage } from "viem/siwe";
 
-export function ordinarySignInMessage(origin: string, address: Address, nonce: string, time: number) {
+export function ordinarySignInMessage(origin: string, address: Address, nonce: string, time: number,
+  member?: { service: string; communityId: string; generation: number },
+) {
   return createSiweMessage({
     address,
     chainId: 6343,
@@ -12,7 +14,8 @@ export function ordinarySignInMessage(origin: string, address: Address, nonce: s
     issuedAt: new Date(time),
     expirationTime: new Date(time + 300_000),
     statement:
-      "Sign in to this community. This does not join, create a creator wallet or authorize spending.",
+      "Sign in to this community. This does not join, create a creator wallet or authorize spending." +
+      (member ? ` Community ${member.communityId} at ${member.service}, generation ${member.generation}.` : ""),
   });
 }
 

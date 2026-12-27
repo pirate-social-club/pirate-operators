@@ -1,4 +1,4 @@
-import { expectedCommunityId, memberFetch, publicService } from "./member-service.ts";
+import { configureNamedMember, expectedCommunityId, forgetNamedSession, memberFetch, publicService } from "./member-service.ts";
 import "../abort-signal-any.ts";
 import { askBeforeLeaving, liveHolds } from "./live-hold.ts";
 import { createUnreadNotifications } from "./notifications-seen.ts";
@@ -562,7 +562,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   // starting sign-in would discard that answer. Capabilities may still load.
   // Only the community's own no takes the button away: a failed read of what it
   // offers is no answer, and without a button there is no way on.
-  const signInPossible = () => sessionReady() && capabilities()?.signIn !== false;
+  const [namedReady, setNamedReady] = createSignal(false);
+  const signInPossible = () => sessionReady() && (publicService ? namedReady() : capabilities()?.signIn !== false);
   const signInAvailable = () => Boolean(boot()) && signInPossible();
   const [danceSwitchPending, setDanceSwitchPending] = createSignal<
     string | null
@@ -1337,7 +1338,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     // The member stays as they were, so a draft or a camera is not torn down.
     // The server still checks every request made with the session we hold.
-    if (keep && unread && before) return;
+    if (keep && unread && before && !publicService) return;
+    if (publicService && unread && before) forgetNamedSession();
     appliedRead = request;
     setAccountInDoubt(false);
     const ready = next !== null || confirmedAnonymous;
@@ -1362,7 +1364,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setSession(next);
     if (!next) forgetEarlyReads();
     if (next) {
-      if (!settling()) rememberSession(next.mossAddress);
+      if (!publicService && !settling()) rememberSession(next.mossAddress);
       setSessionEnded(false);
     } else if (before && confirmedAnonymous) sessionLost();
     setSessionStatus(ready ? "ready" : "unavailable");
@@ -1439,6 +1441,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     if (options.clearPublic) {
       committedGen = 0;
+      if (publicService) {
+        setNamedReady(false);
+        forgetNamedSession();
+      }
       setBoot(null);
       setFeed(null);
       olderSongs.clear();
@@ -1732,6 +1738,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       });
     }
     committedGen = gen;
+    if (publicService) {
+      const approved = configureNamedMember(config);
+      setNamedReady(approved);
+      if (approved && !session() && sessionStatus() === "unavailable") setSessionStatus("ready");
+      if (!approved && session()) {
+        sessionRead++;
+        setSession(null);
+      }
+    }
     setBoot(config);
     setName(communityName);
     setReportUrl(typeof community.reportUrl === "string" ? community.reportUrl : undefined);
@@ -2000,6 +2015,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     );
     if (account?.status === "cancelled") throw new SignInCancelledByUser();
     if (!account?.address) throw new WalletOpenError();
+    const connectedAddress = account.address;
+    if (publicService && (second || (known && connectedAddress.toLowerCase() !== known.toLowerCase())))
+      throw new SignInAccountChangedError();
     let waitedForChain = false;
     const onWait = () => { waitedForChain = true; };
     // Plain SIWE, or the V4 sign-in: one SIWE text that is both the sign-in
@@ -2013,6 +2031,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       onWait,
     );
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
+    const confirmPage = async () => {
+      const { checkNamedChallenge } = await signInGuard.awaitActive(attempt, import("./named-challenge.ts"));
+      const current = await walletStep(attempt, mega.status());
+      if (!namedReady() || current.status !== "connected" || !("network" in current) ||
+          current.network !== "testnet" || current.address?.toLowerCase() !== connectedAddress.toLowerCase())
+        throw new SignInAccountChangedError();
+      checkNamedChallenge(challenge, connectedAddress);
+    };
+    if (publicService) await confirmPage();
     const signed = await walletPrompt(attempt, () =>
       mega.signMessage(challenge.message),
     );
@@ -2020,6 +2047,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (signed.status !== "success" || !signed.signature)
       throw new WalletOpenError();
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
+    if (publicService) await confirmPage();
     setSignInSheet("working");
     await onceChainAnswers(attempt, "working", () =>
       postSignIn(attempt, "/api/auth/verify", {
@@ -2155,7 +2183,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       if (sessionStatus() !== "ready") throw new Error(sessionRetryMessage);
       const existing = session();
       if (existing) {
-        rememberSession(existing.mossAddress);
+        if (!publicService) rememberSession(existing.mossAddress);
         setSignInSheet(null);
         return;
       }
@@ -2176,7 +2204,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const current = session();
     let declined = false;
     let secondAttempt = firstAttempt.second;
-    if (!secondAttempt && current?.publicResults === "off") {
+    if (!publicService && !secondAttempt && current?.publicResults === "off") {
       secondAttempt = true;
       const cleared = await signInGuard.awaitActive(
         attempt,
@@ -2249,7 +2277,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (settled.mossAddress.toLowerCase() !== signedAddress.toLowerCase()) {
       throw new SignInAccountChangedError();
     }
-    rememberSignIn(signedAddress);
+    if (!publicService) rememberSignIn(signedAddress);
     setSignInSheet(null);
     toast.success("Signed in");
   }
@@ -2985,8 +3013,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       toast.clear();
       // Before the answer: it can be lost although the server signed out.
       pendingVerification = undefined;
-      forgetSignIn();
+      if (!publicService) forgetSignIn();
       forgetEarlyReads();
+      if (publicService) setSession(null);
       await post("/api/logout", {}, current.csrf);
       setSession(null);
       setSessionEnded(false);
@@ -3001,6 +3030,22 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   };
   // The first answer about the session is no older than the page. Asking again
   // before it is there would only make the page wait for the second one.
+  if (publicService) {
+    // A named session cannot be renewed. Drop its local view on expiry even
+    // while an idle page has no reason to ask for another private read.
+    createEffect(session, current => {
+      if (!current?.expiresInMs) return;
+      const timer = setTimeout(() => {
+        if (session() !== current) return;
+        forgetNamedSession();
+        sessionRead++;
+        setSession(null);
+        sessionLost();
+      }, current.expiresInMs);
+      return () => clearTimeout(timer);
+    });
+    onCleanup(forgetNamedSession);
+  }
   const recheckDanceSession = () => {
     if (!walletPage && dancing().kind !== "none" && boot() && sessionReady() && !busy() &&
       !settling() && document.visibilityState !== "hidden") void refreshSession();
@@ -3750,8 +3795,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                   savedKaraokeHistory.clear();
                   toast.clear();
                   pendingVerification = undefined;
-                  forgetSignIn();
+                  if (!publicService) forgetSignIn();
                   forgetEarlyReads();
+                  if (publicService) setSession(null);
                   await post("/api/logout", {}, current.csrf);
                   setSession(null);
                   actionOwner.clear();

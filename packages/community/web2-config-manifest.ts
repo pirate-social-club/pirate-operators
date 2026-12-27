@@ -44,7 +44,7 @@ export interface Web2CommunityConfig {
   publisher: Address;
   operatorPayments: Address;
   learningRecords: Address;
-  app: { label: string; origin: string };
+  app: { label: string; origin: string; memberOrigins?: string[] };
   feed: { endpoint: string; signingKeyId: string };
   policies: {
     admission: { version: string; sha256: Hex };
@@ -81,7 +81,8 @@ export function parseWeb2Configuration(value: unknown): Web2CommunityConfig {
     feed = object(o.feed),
     policies = object(o.policies),
     admission = object(policies.admission);
-  exact(app, ["label", "origin"]);
+  const names = Object.hasOwn(app, "memberOrigins");
+  exact(app, names ? ["label", "origin", "memberOrigins"] : ["label", "origin"]);
   exact(feed, ["endpoint", "signingKeyId"]);
   exact(admission, ["version", "sha256"]);
   const policy = {
@@ -124,6 +125,24 @@ export function parseWeb2Configuration(value: unknown): Web2CommunityConfig {
     o.communityId === directoryInstanceId(chainId, key),
     "community_identity_mismatch",
   );
+  let memberOrigins: string[] | undefined;
+  if (names) {
+    // The registrar carries the list in revision one. Only the controller's
+    // second revision enables it, including the exact trusted gateway suffix.
+    insist(chainId === 6343 &&
+      Array.isArray(app.memberOrigins) && app.memberOrigins.length > 0 && app.memberOrigins.length <= 32,
+      "invalid_member_origins");
+    memberOrigins = app.memberOrigins.map(value => {
+      const page = httpsOrigin(value);
+      const host = new URL(page).hostname;
+      insist(page !== origin && host.length <= 253 && /[a-z]$/.test(host) &&
+        host.split(".").every(part => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part)),
+        "invalid_member_origin");
+      return page;
+    });
+    insist(new Set(memberOrigins).size === memberOrigins.length, "duplicate_member_origin");
+    Object.freeze(memberOrigins);
+  }
   insist(Array.isArray(o.publisherRevocations), "invalid_revocations");
   const revocations = o.publisherRevocations.map((value) => {
     const r = object(value);
@@ -156,7 +175,7 @@ export function parseWeb2Configuration(value: unknown): Web2CommunityConfig {
     publisher: address(o.publisher),
     operatorPayments: address(o.operatorPayments, true),
     learningRecords: address(o.learningRecords, true),
-    app: { label, origin },
+    app: { label, origin, ...(memberOrigins && { memberOrigins }) },
     feed: {
       endpoint: origin + "/api/feed",
       signingKeyId: text(feed.signingKeyId, 128),
@@ -225,6 +244,9 @@ export function advanceWeb2Configuration(
         first.postsContract === c.postsContract,
       "wrong_configuration_history",
     );
+  if (first && c.configurationRevision === 2)
+    insist(canonical(first.app.memberOrigins ?? []) === canonical(c.app.memberOrigins ?? []),
+      "named_member_origins_changed");
   const revocations = new Set(c.publisherRevocations.map(canonical));
   insist(
     revocations.size === c.publisherRevocations.length,

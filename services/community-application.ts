@@ -1,3 +1,4 @@
+import { memberAccess, namedMember } from "./named-member.ts";
 import { supportsOrdinarySignIn } from "../packages/community/ordinary-sign-in.ts";
 import { freeOutdatedNonce } from "./outdated-publisher-nonce.ts";
 import { earlierQuicknetPublisher, requireQuicknetAuthority } from "./quicknet-offchain-authority.ts";
@@ -3146,6 +3147,18 @@ async function communityFetchBusiness(
       (await (kept && ["/.well-known/pirate-client.json", openingCapabilitiesPath].includes(url.pathname)
         ? publicConfiguration(kept)
         : configuration()));
+    const named = web2 && !url.search && /^\/api\/named\/(challenge|verify|session|logout)$/.exec(url.pathname);
+    if (named && config.schema === "pirate.community-config/4" && config.app.memberOrigins?.length &&
+        config.configurationRevision > 2) insist(false, "named_member_revision_unsupported", 409);
+    if (named && memberAccess(config)) {
+      return await namedMember(request, named[1], env.DB, deployment.planId, security, reply,
+        async () => {
+          insist(ports.settledConfiguration, "community_authority_unavailable", 503);
+          const current = checkedConfiguration(await ports.settledConfiguration());
+          insist(!ports.onlySlow?.(), "community_authority_unavailable", 503);
+          return current;
+        }, ports.verifyLogin, ports.now ?? Date.now);
+    }
     /** The Dance runtime this release installed, or null when its inputs do
      * not verify. */
     const danceRuntime = () => resolveDanceRuntime(config);
@@ -3171,7 +3184,9 @@ async function communityFetchBusiness(
       url.pathname === "/.well-known/pirate-client.json"
     ) {
       const dance = await danceRuntime();
+      const access = web2 ? memberAccess(config) : undefined;
       const boot: CommunityClientConfig = {
+        ...(access && { memberAccess: access }),
         schema: "pirate.community-client-config/1",
         communityId: config.communityId,
         canonicalOrigin: config.app.origin,

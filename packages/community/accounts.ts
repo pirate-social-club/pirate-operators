@@ -202,6 +202,24 @@ export async function loginVerify(
   verify: VerifyLogin,
   time = Date.now(),
 ) {
+  const { sessionToken, ...result } = await completeLogin(db, context, id, signature, verify, time);
+  return { cookie: cookie(sessionToken), ...result };
+}
+
+/** The named page has a separate row scope. Its token never becomes a cookie. */
+export async function namedLoginVerify(
+  db: D1Database, context: AuthContext, id: string, signature: string, verify: VerifyLogin,
+  now: () => number,
+) {
+  insist(context.origin.startsWith("named-member:"), "wrong_login_scope", 403);
+  const { sessionToken } = await completeLogin(db, context, id, signature, verify, now(), now);
+  return { token: sessionToken };
+}
+
+async function completeLogin(
+  db: D1Database, context: AuthContext, id: string, signature: string, verify: VerifyLogin,
+  time: number, namedClock?: () => number,
+) {
   insist(
     /^[a-f0-9]{64}$/.test(id) &&
       /^0x[0-9a-f]+$/i.test(signature) &&
@@ -229,7 +247,7 @@ export async function loginVerify(
     401,
   );
   const c = { ...row, kind: row.kind ?? "siwe" };
-  insist(c.kind === "siwe" || c.kind === "sign-in-v4", "invalid_login");
+  insist(c.kind === "siwe" || (!namedClock && c.kind === "sign-in-v4"), "invalid_login");
   // A SIWE challenge never carries an authorization; only a V4 sign-in does.
   const signIn =
     c.kind === "sign-in-v4"
@@ -240,7 +258,7 @@ export async function loginVerify(
     "invalid_login_signature",
     401,
   );
-  time = Math.max(time, Date.now());
+  time = Math.max(time, (namedClock ?? Date.now)());
   const accountId = crypto.randomUUID(),
     bindingId = crypto.randomUUID();
   const sessionToken = token(),
@@ -279,7 +297,7 @@ export async function loginVerify(
               time + SIGN_IN_SESSION_S * 1000,
               (Number(signIn.signIn.issuedAt) + SIGN_IN_SESSION_S) * 1000,
             )
-          : time + SIGN_IN_SESSION_S * 1000,
+          : time + (namedClock ? 600 : SIGN_IN_SESSION_S) * 1000,
         c.subject,
         id,
         time,
@@ -353,7 +371,7 @@ export async function loginVerify(
     401,
   );
   return {
-    cookie: cookie(sessionToken),
+    sessionToken,
     csrf,
     // The row itself: meta.changes also counts what the learning triggers write.
     ...(signIn && result[3]!.results.length === 1
@@ -381,6 +399,20 @@ export async function accountSession(
     .find((x) => x.startsWith("__Host-community_session="))
     ?.slice(25);
   insist(value && /^[a-f0-9]{64}$/.test(value), "session_required", 401);
+  return readSession(db, context, value, time, evenBlocked);
+}
+
+export function namedAccountSession(
+  request: Request, db: D1Database, context: AuthContext, time: number, logout: boolean,
+) {
+  const token = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.get("authorization") ?? "");
+  insist(token && context.origin.startsWith("named-member:"), "session_required", 401);
+  return readSession(db, context, token[1], time, logout);
+}
+
+async function readSession(
+  db: D1Database, context: AuthContext, value: string, time: number, evenBlocked: boolean,
+): Promise<AccountSession> {
   const s = await db
     .prepare(
       `SELECT s.session_hash,s.account_id,s.binding_id,s.csrf_token,s.expires_at,
