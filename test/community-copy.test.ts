@@ -935,12 +935,13 @@ test("no copy without the community's own database, a key that setup made or a r
     CREATE TABLE media_stems(object_key TEXT,state TEXT,byte_length INTEGER,object_etag TEXT,sha256 TEXT,duration_ms INTEGER);
     CREATE TABLE community_media(state TEXT,purpose TEXT,expires_at INTEGER,ready_at INTEGER,body TEXT);
     CREATE TABLE live_broadcasts(community_id TEXT,broadcast_id TEXT,admission_state TEXT,broadcast_json TEXT);
-    CREATE TABLE live_swarm_publication_events(community_id TEXT,broadcast_id TEXT,sequence INTEGER,path TEXT); ${recordSchema}`);
+    CREATE TABLE live_swarm_publication_events(community_id TEXT,broadcast_id TEXT,sequence INTEGER,path TEXT,kind TEXT,status TEXT,byte_length INTEGER,ingest_sha256 TEXT); ${recordSchema}`);
   const video = (state: string, ready: number, body: object, purpose = "public-feed", expires = 9e15) =>
     `INSERT INTO community_media VALUES('${state}','${purpose}',${expires},${ready},'${JSON.stringify({ ...body,
       sourceBytes: song.length, recordingSha256: hashText(song).slice(2), rendition: { bytes: song.length, sha256: hashText(song).slice(2) } })}');`;
+  const parts = await replayParts(folder);
   const live = (id: string, state: string, body: object) => `INSERT INTO live_broadcasts VALUES('c','${id}','${state}','${JSON.stringify(body)}');
-    INSERT INTO live_swarm_publication_events VALUES('c','${id}',1,'init.m4s'),('c','${id}',2,'live.m3u8');`;
+    ${parts.map(p => `INSERT INTO live_swarm_publication_events VALUES('c','${id}',${p.sequence},'${p.path}','${p.kind}','confirmed',${p.bytes.length},'${p.digest}');`).join("")}`;
   // Nothing of these has to be there.
   await database(main, `INSERT INTO media_submissions VALUES('staging/open','uploading',4,NULL,'${hashText(song)}'); INSERT INTO media_stems(object_key,state) VALUES(NULL,'reserved');
     ${video("expired", old, {}, "public-feed", old)} ${video("ready", old, { renditionKey: "video/old", renditionTrimmed: true })}
@@ -976,10 +977,20 @@ test("no copy without the community's own database, a key that setup made or a r
   assert.deepEqual(await missing(), all, "a new index that the site has filled");
   await database(index, store("song/b"));
   assert.deepEqual(await missing(), all.filter(key => key !== "song/b"), "a song that was uploaded since");
-  await database(index, [...keys.filter(key => key !== "song/b"), ...lives.map(folder => `${folder}/swarm-version/00000001/init.m4s`)].map(store).join(""));
+  const versions = lives.flatMap(prefix => parts.map(p => ({ ...p, key: prefix + p.suffix })));
+  const versionRows = await Promise.all(versions.map(async ({ key, bytes, digest, sequence }, i) => {
+    const id = (keys.length + i).toString(16).padStart(2, "0");
+    await put(folder, { ["state/data/objects/media/blobs/" + id]: bytes });
+    const tag = createHash("md5").update(bytes).digest("hex");
+    return { sequence, sql: `INSERT INTO _mf_objects VALUES('${id}','${key}',${bytes.length},'${tag}','{"ingestsha256":"${digest}"}');` };
+  }));
+  await database(index, keys.filter(key => key !== "song/b").map(store).join("") +
+    versionRows.filter(row => row.sequence === 1).map(row => row.sql).join(""));
   assert.deepEqual(await missing(), [...lives].sort(), "a Live without all its files");
-  await database(index, lives.map(folder => store(`${folder}/swarm-version/00000002/live.m3u8`)).join(""));
+  await database(index, versionRows.filter(row => row.sequence > 1).map(row => row.sql).join(""));
   assert.deepEqual(await missing(), [], "all of it is there");
+  await database(index, "UPDATE _mf_objects SET blob_id=NULL,size=0 WHERE key='stem/a' OR key LIKE 'live/%'");
+  assert.deepEqual((await attempt()).notComplete.map(row => row.object).sort(), [...lives, "stem/a"].sort());
   assert.deepEqual((await readdir(join(folder, "state"))).filter(name => name.startsWith("copy-work")), []);
 });
 
@@ -1415,6 +1426,12 @@ test("archive checks the sealed Karaoke " + slot + " and its playback metadata",
       const track = (await returned.get(key))!;
       assert.deepEqual([track.size, track.etag, track.customMetadata?.sha256, await track.text()], [bytes.length, etag, sha256, bytes]);
     });
+    await media.delete(key);
+    assert.deepEqual((await copy()).problems, [key]);
+    for (const damaged of ["", bytes.slice(1)]) {
+      await save(damaged, sha256);
+      assert.deepEqual((await copy()).problems, [key]);
+    }
     await save(bytes, hashText("other"));
     const metadata = await copy();
     await save("replaced-" + slot, sha256);
@@ -1537,6 +1554,90 @@ test(`${scheduled ? "scheduled" : "manual"} copies need accepted audio until pos
     }],
     ["missing index row", changeIndex("DELETE FROM _mf_objects WHERE key=?")],
   ], /index/);
+});
+
+// Retain the ingest bytes. The feed payload replaces local paths with published references.
+async function replayParts(folder: string) {
+  const cwd = await mkdtemp(join(folder, "capture-"));
+  execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=size=64x64:rate=8", "-t", "2",
+    "-c:v", "libx264", "-threads", "1", "-g", "8", "-f", "hls", "-hls_time", "1", "-hls_segment_type", "fmp4",
+    "-hls_fmp4_init_filename", "init.m4s", "-start_number", "1", "-hls_segment_filename", "segment-%d.m4s", "live.m3u8"], { cwd });
+  return Promise.all(["init.m4s", "segment-1.m4s", "segment-2.m4s", "live.m3u8"].map(async (path, i) => {
+    const bytes = await readFile(join(cwd, path)), sequence = i + 1;
+    return { path, sequence, bytes, digest: createHash("sha256").update(bytes).digest("hex"),
+      kind: path === "live.m3u8" ? "playlist" : "media", suffix: "/swarm-version/0000000" + sequence + "/" + path };
+  }));
+}
+
+test("a retained replay needs the published playlist, initialization and every referenced segment", async t => {
+  const { folder, database } = await smallSite(t), copy = await archiveChecks(folder);
+  const parts = await replayParts(folder), broadcast = "live/c/broadcast/replay";
+  const until = Date.now() + 86_400_000;
+  await database(app, `${await readFile(join(root, "apps/community-wizard/infra/migrations/0029_live.sql"), "utf8")}
+    INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,admission_state,broadcast_json,created_at_ms,updated_at_ms)
+    VALUES('c','replay','s','a','p','slug','ended','{"replayUntilMs":${until}}',1,1);
+    ${parts.map(part => `INSERT INTO live_swarm_publication_events
+      (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,attempts,ingest_sha256)
+      VALUES('c','replay',${part.sequence},'${part.path}','${part.kind}','confirmed',${part.bytes.length},1,1,'${part.digest}');`).join("\n")}
+    ${recordSchema}`);
+  await withStore(folder, async media => {
+    const save = (part: typeof parts[number], bytes = part.bytes, digest = part.digest) =>
+      media.put(broadcast + part.suffix, new Uint8Array(bytes), { customMetadata: { ingestsha256: digest } });
+    for (const part of parts) await save(part);
+    const good = await copy();
+    assert.deepEqual(good.problems, []);
+    await withStore(good.opened, async returned => {
+      const cwd = await mkdtemp(join(folder, "play-"));
+      for (const part of parts) {
+        const file = (await returned.get(broadcast + part.suffix))!;
+        assert.equal(file.customMetadata?.ingestsha256, part.digest);
+        const bytes = Buffer.from(await file.arrayBuffer());
+        assert.deepEqual(bytes, part.bytes);
+        await writeFile(join(cwd, part.path), bytes);
+      }
+      execFileSync("ffmpeg", ["-v", "error", "-xerror", "-protocol_whitelist", "file", "-allowed_extensions", "ALL",
+        "-i", "live.m3u8", "-f", "null", "-"], { cwd });
+    });
+    const missed: string[] = [];
+    const check = async (label: string) => {
+      const { problems } = await copy();
+      if (problems.length !== 1 || problems[0] !== broadcast) missed.push(label);
+    };
+    for (const part of parts) {
+      await media.delete(broadcast + part.suffix);
+      await check(part.path + " missing");
+      await media.put(broadcast + part.suffix, new Uint8Array(part.bytes));
+      await check(part.path + " missing ingest metadata");
+      await save(part, Buffer.alloc(0));
+      await check(part.path + " empty");
+      await save(part, part.bytes.subarray(0, -1));
+      await check(part.path + " truncated");
+      const other = Buffer.from(part.bytes);
+      other[0] = other[0]! ^ 1;
+      await save(part, other, createHash("sha256").update(other).digest("hex"));
+      await check(part.path + " replaced");
+      await save(part);
+    }
+    const playlist = parts.at(-1)!;
+    const invalid = Buffer.from("#EXTM3U\n#EXT-X-ENDLIST\n"), digest = createHash("sha256").update(invalid).digest("hex");
+    await save(playlist, invalid, digest);
+    await database(app, `UPDATE live_swarm_publication_events SET byte_length=${invalid.length},ingest_sha256='${digest}' WHERE kind='playlist'`);
+    await check("playlist with no playable media");
+    await save(playlist);
+    await database(app, `UPDATE live_swarm_publication_events SET byte_length=${playlist.bytes.length},ingest_sha256='${playlist.digest}' WHERE kind='playlist'`);
+    // The object is intact but the publication evidence for the last segment is gone.
+    await database(app, "DELETE FROM live_swarm_publication_events WHERE path='segment-2.m4s'");
+    await check("unrecorded segment");
+    await database(app, "DELETE FROM live_swarm_publication_events WHERE kind='playlist'");
+    await check("unrecorded playlist");
+    await database(app, "DELETE FROM live_swarm_publication_events");
+    await check("empty journal");
+    await database(app, "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.replayLostAtMs',1)");
+    assert.deepEqual((await copy()).problems, []);
+    await database(app, `UPDATE live_broadcasts SET broadcast_json='{"replayUntilMs":1}'`);
+    assert.deepEqual((await copy()).problems, []);
+    assert.deepEqual(missed, []);
+  });
 });
 
 async function paidLiveSite(t: TestContext, id: string) {
