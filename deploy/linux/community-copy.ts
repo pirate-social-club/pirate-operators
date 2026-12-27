@@ -11,7 +11,7 @@ import { createPrivateKey, createPublicKey, type KeyObject } from "node:crypto";
 import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
 import type { D1Database } from "@cloudflare/workers-types";
-import { primaryFolder, type policyFiles, AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
+import { primaryFolder, type policyFiles, AGENT, APPROVED_INPUTS, postingRole, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { AUTHORITY, authorityWhole, BACKEND, damagedTogether, ENS_ADMISSION, IDENTITIES, installationProblems, ISSUER_PUBLIC, READ_ALONE, reads, TOGETHER, type CopiedInstallation, type CopiedSite } from "./community-copy-checks.ts";
 import { agrees, measureBlob, playable, replayEvent, type AcceptedMedia, type CopiedBlob, type IndexedBlob, type Replay } from "./community-copy-media.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
@@ -454,7 +454,7 @@ export async function writeCommunityCopy(input: {
   /** Names and paths of keys that are compared with another file, and their bytes as they went into the copy. */
   const compared = new Set([...TOGETHER, ISSUER_KEY, ISSUER_PUBLIC, BACKEND, REGISTRATION, handshake?.key, handshake?.certificate,
     primary?.tlsKeyFile, primary?.tlsCertFile]), bytes = new Map<string | undefined, Buffer>();
-  let attended = false;
+  let attended = false, manual = false;
   const unread = new Set<string>();
   const add = (name: string, file: FileHandle, measure?: ReturnType<typeof measureBlob>, parts?: Buffer[]) => reading(file, async (length, content) => {
     await writer.file(name, length, measure ? (async function* () {
@@ -509,7 +509,11 @@ export async function writeCommunityCopy(input: {
       if (key && !keyWhole(name, key, body)) throw new CopyRefused("copy_key_damaged", { path: name });
       for (const id of [name, path]) if (compared.has(id) || ENS_ADMISSION.test(id)) bytes.set(id, body);
       if (READ_ALONE.some(([pattern, read]) => pattern.test(name) && !reads(() => read(body)))) unread.add(name);
-      if (AGENT.test(name)) attended ||= asksForApproval(body);
+      if (AGENT.test(name)) {
+        const role = postingRole(body, join(keys, "roles/service-auth.txt"));
+        attended ||= role === "attended";
+        manual ||= role === "manual";
+      }
       await writer.file(name, body.length, [body]);
       count++;
       return;
@@ -652,8 +656,11 @@ export async function writeCommunityCopy(input: {
       // Setup supplies the credential before approval. A staged request with that
       // credential may still be waiting. Losing the agent file cannot turn off the installed gate.
       const configured = !!input.about?.approval && !renewed;
-      const [credential, , proof] = NEEDED_TO_POST;
-      const approved = carried.has(proof) || (configured || attended) && carried.has(APPROVED_INPUTS);
+      const [credential, request, proof] = NEEDED_TO_POST;
+      // Both delivery modes supply managed inputs. Only an explicit manual role
+      // with no attended evidence can use the two delivered files alone.
+      const manualDelivery = manual && !attended && !carried.has(request) && !carried.has(proof) && carried.has(credential);
+      const approved = carried.has(proof) || (attended || configured && !manualDelivery) && carried.has(APPROVED_INPUTS);
       if (approved || configured && !carried.has(credential)) {
         for (const object of [APPROVED_INPUTS, ...NEEDED_TO_POST]) if (!carried.has(object))
           notComplete.push({ object, reason: "it is missing on the server, and nobody can post without it" });

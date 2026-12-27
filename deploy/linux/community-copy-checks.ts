@@ -21,6 +21,7 @@ import { copiedEnsAdmission, type EnsAdmission } from "./community-return-names.
 import { canonicalDigest, canonicalPublicKeyIdentity, verifyRecord, type SignedRecord } from "./installed-records.ts";
 import type { Web2HostIssuerPublic } from "./web2-host-issuer.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+import { authenticateInstalledWeb2ManagedServiceInputs } from "./web2-managed-service-inputs.ts";
 import { refusedApproval, type AttendedGate } from "./web2-attended-import.ts";
 import { certificateFits, requireHostIdentities, requireServerCertificate, requireServiceCredential, type HostIdentities } from "./web2-host-keys.ts";
 
@@ -214,7 +215,15 @@ export async function damagedTogether(files: ReadonlyMap<string | undefined, Buf
   const [credential, request, proof] = NEEDED_TO_POST.map(name => files.get(name)), record = files.get(APPROVED_INPUTS);
   if (site?.approval && !renewed && credential && request && proof && record) {
     const names = { credential: CREDENTIAL, request: NEEDED_TO_POST[1]!, proof: NEEDED_TO_POST[2]!, record: APPROVED_INPUTS };
+    // verifyAttendedRole reads the proof with readPrivateJSON's default bound.
+    if (proof.length > 2 ** 20) damaged.add(names.proof);
     for (const part of refusedApproval(site.approval, site.installationId, { credential, request, proof, record })) damaged.add(names[part]);
+  } else if (site?.approval && !renewed && credential && record && !request && !proof) {
+    // Manual delivery binds its credential directly to the installed registration.
+    try {
+      const { r } = authenticateInstalledWeb2ManagedServiceInputs(JSON.parse(record.toString()), site.approval.inputsTrust, site.installationId);
+      if (r.credential.sha256 !== "0x" + createHash("sha256").update(credential).digest("hex")) damaged.add(CREDENTIAL);
+    } catch { damaged.add(APPROVED_INPUTS); }
   }
 
   // The .eth name itself is in another file, but the label of its key is only in the signed one.
