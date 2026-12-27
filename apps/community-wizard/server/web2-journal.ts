@@ -180,7 +180,7 @@ async function readOriginal(path: string): Promise<Journal> {
 
 /** Before taking the service lease, read only the selection. Opening the full
  * Wizard still validates the journal it actually uses, including hosted proofs. */
-export async function checkSavedWeb2Selection(directory: string, primaryChoice: PrimaryChoice | undefined) {
+export async function checkSavedWeb2Selection(directory: string, primaryChoice: PrimaryChoice | undefined, hostInstallationId?: string) {
   let journal: Journal;
   try {
     journal = await readOriginal(join(directory, "web2-wizard-original.json"));
@@ -189,6 +189,9 @@ export async function checkSavedWeb2Selection(directory: string, primaryChoice: 
     throw new CommunityError("web2_original_unreadable", 503);
   }
   requireSavedWeb2Selection(journal, primaryChoice);
+  if (hostInstallationId !== undefined && primaryChoice && journal.request)
+    insist(journal.request.hostnameMode === "hns-primary" && journal.request.hostInstallationId === hostInstallationId &&
+      journal.request.origin === "https://" + primaryChoice.hostname, "web2_original_selection_changed", 409);
 }
 
 export async function createWeb2Journal(

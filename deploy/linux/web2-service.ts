@@ -910,8 +910,10 @@ export async function launchWeb2LocalInstallation(
       // The attended setup shows its code in a terminal or in its private file.
       siteRuns: !(process.stdin.isTTY === true && process.stdout.isTTY === true) && !isPrivateOutputFile(1),
       assertHeld: () => inputs.binding.lease.assertHeld(),
-      beforeListen: () =>
-        installation.resumeOriginal(hadRenewalCutover ? undefined : startupScope),
+      beforeListen: async () => {
+        await installation.resumeOriginal(hadRenewalCutover ? undefined : startupScope);
+        await telegram?.start();
+      },
       createRuntime: (authorization) =>
         inputs.createWizard({
           directory: runtime.wizardDirectory,
@@ -963,6 +965,7 @@ export async function launchWeb2LocalInstallation(
             finally { steps[name] = Math.round(performance.now() - began); }
           };
           try {
+            await telegram?.stop();
             // Stop and drain unattended IPNS renewal before ingress/storage/lease disposal.
             await step("renewal", () => ensMirror?.close());
             // Stop explicit service ingress first; closing only setup never does so.
@@ -984,6 +987,7 @@ export async function launchWeb2LocalInstallation(
   } catch (error) {
     secret.fill(0);
     const cleanup = async () => {
+      await telegram?.stop();
       await ensMirror?.close();
       await installation.shutdownService();
       if (error instanceof PairedOperatorStartupFailure) await error.close();

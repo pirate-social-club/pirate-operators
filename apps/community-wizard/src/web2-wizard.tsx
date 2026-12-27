@@ -1557,7 +1557,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
           setTelegramCleanupAutoTried(true);
           setTelegramScreen("bot");
         } else {
-          setTelegramScreen("live");
+          setTelegramScreen(telegram()?.polling ? "bot" : "live");
         }
       } else if (outcome.state === "in-use") {
         setTelegramError({ message: "", settled: true, otherWebhook: outcome.otherWebhook });
@@ -1599,7 +1599,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
         setTelegramCleanupAutoTried(true);
         setTelegramScreen("bot");
       } else {
-        setTelegramScreen("live");
+        setTelegramScreen(telegram()?.polling ? "bot" : "live");
       }
       return;
     }
@@ -3075,6 +3075,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                 >
                   {(username) => (
                     <TelegramBotPage
+                      polling={telegram()?.polling}
                       changed={telegramChanged()}
                       deliveryOff={telegram()?.state === "disconnecting"}
                       pending={telegramPending()}
