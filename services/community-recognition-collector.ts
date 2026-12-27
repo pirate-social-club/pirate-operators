@@ -96,7 +96,8 @@ export async function runRecognitionCollector(ports: CatalogPublicationPorts, se
       if (response.status !== 200) discard(response);
       if ([408, 429, 500, 502, 503, 504].includes(response.status)) return undefined;
       insist(response.status === 200, "collector_unavailable", response.status);
-      const bytes = await readCanonicalBytes(response, 64 * 1024 + 128, deadline);
+      // A rejected body can still be waiting for its stream to cancel.
+      const bytes = await interruptible(deadline, () => readCanonicalBytes(response, 64 * 1024 + 128, deadline));
       return object(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
     } catch (error) {
       if (signal.aborted || deadline.aborted || error instanceof TypeError) return undefined;
@@ -123,19 +124,21 @@ export async function runRecognitionCollector(ports: CatalogPublicationPorts, se
       // Every abandoned attempt returns through backoff and a fresh read.
       backoff = backoff ? Math.min(3_200, backoff * 2) : 200;
       if (!claim) continue;
-      const config = await current(true);
-      if (!config) continue;
       const generation = integer(claim.generation, 1, Number.MAX_SAFE_INTEGER);
       const leaseUntil = integer(claim.leaseUntil, 1, Number.MAX_SAFE_INTEGER);
       if (leaseUntil <= Date.now()) continue;
+      const config = await current(true);
+      if (!config || leaseUntil <= Date.now()) continue;
       const wire = await authorizeCanonicalRequest(claim.wire, config);
       signal.throwIfAborted();
       insist(wire.payload.signer === selection.signer, "collector_wrong_role", 403);
       // Obtain the handler's opening read before crossing the dispatch
       // boundary. Only here can a temporary failure safely abandon the claim.
+      const expiry = wire.payload.expiresAt * 1000;
+      if (Date.now() >= Math.min(leaseUntil, expiry)) continue;
       const opening = await current(true);
       if (!opening) continue;
-      const id = hashJson(wire), now = Date.now(), expiry = wire.payload.expiresAt * 1000;
+      const id = hashJson(wire), now = Date.now();
       for (const [key, until] of dispatched) if (until <= now) dispatched.delete(key);
       if (dispatched.has(id) || now >= Math.min(leaseUntil, expiry)) continue;
       backoff = 0;
@@ -146,13 +149,20 @@ export async function runRecognitionCollector(ports: CatalogPublicationPorts, se
         deadline.throwIfAborted();
         if (Date.now() >= Math.min(leaseUntil, expiry)) throw lost;
       };
-      // The canonical handler may still be reconstructing intent when we
-      // stop. Fence the reservation itself as well as the outgoing answer.
+      // A detached handler may finish a local read after stop or lease
+      // turnover. Fence its closing authority read and any reservation.
+      const currentConfiguration = () => {
+        check();
+        return ports.currentConfiguration();
+      };
       const authorizeRecognition: CatalogPublicationPorts["authorizeRecognition"] = (operation, hash) => {
         check();
         return ports.authorizeRecognition(operation, hash);
       };
-      const local = Object.create(ports, { authorizeRecognition: { value: authorizeRecognition } });
+      const local = Object.create(ports, {
+        authorizeRecognition: { value: authorizeRecognition },
+        currentConfiguration: { value: currentConfiguration },
+      });
       let reply: Response | undefined;
       let body: ReadableStream<Uint8Array> | undefined;
       try {
@@ -160,6 +170,7 @@ export async function runRecognitionCollector(ports: CatalogPublicationPorts, se
         reply = await interruptible(deadline, () => communityCanonicalFetch(new Request(config.app.origin + canonicalPath, {
           method: "POST", headers: { "content-type": "application/json" }, body: canonical(wire), signal: deadline,
         }), local, "managed", opening));
+        check();
         await current();
         check();
         const audio = wire.payload.action === "audio" && reply.ok;
