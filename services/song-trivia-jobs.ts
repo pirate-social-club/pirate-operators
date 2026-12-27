@@ -9,7 +9,12 @@ type Access = { owner: boolean; genius: boolean; router: boolean; dailyCents: nu
 // Nothing here opens a socket, installs a worker or authorizes paid work.
 export function simulatedTriviaDay(communityId: string, access: () => Access) {
   const budget = { reserved: 0 };
-  const ready = () => access().genius && access().router;
+  const ready = () => {
+    try {
+      const { genius, router } = access();
+      return genius && router;
+    } catch { return false; }
+  };
   const revisions = new Map<string, ReturnType<typeof create>>();
   const posts = new Map<string, ReturnType<typeof create>>();
   function create(post: TriviaPublication, host: Simulation) {
@@ -24,6 +29,8 @@ export function simulatedTriviaDay(communityId: string, access: () => Access) {
     const service = manualTrivia({
       ...host,
       visibility: quiz => { if (current()) verified = quiz; },
+      get inputNanoUsd() { return host.inputNanoUsd; },
+      get outputNanoUsd() { return host.outputNanoUsd; },
       get dailyCents() { return access().dailyCents; },
       complete: request => host.complete(request),
       access: () => allowed() ? host.access() : undefined,

@@ -139,3 +139,23 @@ test("a failed refresh preserves supported questions and suppresses edited sourc
     assert.equal(record.study(), undefined);
   }
 });
+
+test("a rate increase after registration or during the confirmation read cannot spend an earlier quote", async () => {
+  for (const when of ["registered", "confirming"]) {
+    const { song, jobs } = setup(34);
+    const { record, event, f, host } = song("rates");
+    if (when === "registered") host.inputNanoUsd *= 2;
+    else {
+      const original = host.provider.send;
+      host.provider.send = async request => {
+        if (f.requests.length === 2) host.inputNanoUsd *= 2;
+        return original(request);
+      };
+    }
+    jobs.published(event);
+    await record.settled();
+    assert.deepEqual(f.stages, []);
+    assert.equal(jobs.reserved(), 0);
+    assert.equal(record.owner.read().state, "failed");
+  }
+});
