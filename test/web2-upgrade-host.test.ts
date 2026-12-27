@@ -330,6 +330,13 @@ test("the service account's helper replaces whole files and follows no link", as
 });
 
 async function installedSite(t: TestContext) {
+  const releases: string[] = [];
+  t.after(async () => {
+    if (releases.length) {
+      const { restoreWritable } = await import("./fixtures/web2-upgrade-installation.ts");
+      for (const root of releases) await restoreWritable(root);
+    }
+  });
   const base = await folder(t);
   await chmod(base, 0o700);
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
@@ -344,17 +351,29 @@ async function installedSite(t: TestContext) {
   await writeFile(admission, JSON.stringify(signed({ expiresAt: 1_900_000_000_000 })), { mode: 0o600 });
   await writeFile(original, JSON.stringify(signed({ draft: { enrollment: { communityId: "0x" + "aa".repeat(32) } } })), { mode: 0o600 });
 
-  const askFacts = async (live?: object, writerBeside = false, ingress = {}, origin = "https://community.example", generation = 1) => {
-    const root = generation === 1 ? "/srv/old" : "/srv/new";
-    await writeFile(service, JSON.stringify({ trust, release: signed({ root }), runtimeProfileFile: profile }), { mode: 0o600 });
-    await writeFile(join(base, "service-secrets/backend.json"), JSON.stringify({
+  const askFacts = async (live?: object, writerBeside = false, ingress = {}, origin = "https://community.example", generation = 1,
+    files?: Record<string, string>) => {
+    const root = files ? join(base, "release-" + generation) : generation === 1 ? "/srv/old" : "/srv/new";
+    const current = files ? join(base, "generation-" + generation, "service.json") : service;
+    let release;
+    if (files) {
+      const { createImmutableReleaseTree } = await import("./fixtures/web2-upgrade-installation.ts");
+      await mkdir(join(dirname(current), "service-secrets"), { recursive: true, mode: 0o700 });
+      releases.push(root);
+      release = await createImmutableReleaseTree(root, String(generation).repeat(40), "a".repeat(40), "sha256:" + "b".repeat(64),
+        {}, "gen" + generation, trust, privateKey.export({ format: "der", type: "pkcs8" }), undefined, files);
+    }
+    await writeFile(current, JSON.stringify({ trust, release: release ?? signed({ root }), runtimeProfileFile: profile }), { mode: 0o600 });
+    await writeFile(join(dirname(current), "service-secrets/backend.json"), JSON.stringify({
       wizardDirectory: join(base, "wizard"),
       controlDirectory: join(base, "control"),
       dns: { serverIpv4: "203.0.113.10" },
       bindingPolicy: signed({
         installationId: "site-1", origin, generation, expiresAt: 1_900_000_000_000,
         bindingDirectory: base, currentAdmissionFile: admission,
-        graph: { releaseRoot: root, readbackKeyFile: join(base, "sockets/readback"), stateRoots: { database: join(base, "db") } },
+        ...(release && { nativeRuntimeDirectory: join(base, "sockets"),
+          bootstrapArtifactDigest: release.body.artifactDigest, bootstrapSourceDigest: release.body.sourceDigest }),
+        graph: { ...(files && { durableScope: "7".repeat(64) }), releaseRoot: root, readbackKeyFile: join(base, "sockets/readback"), stateRoots: { database: join(base, "db") } },
         target: {
           resourceDirectory: join(base, "res"), stateRoot: join(base, "state"), maintenanceDirectory: join(base, "maint"),
           docker: "/usr/bin/docker", dockerSha256: "d".repeat(64),
@@ -365,7 +384,7 @@ async function installedSite(t: TestContext) {
       }),
     }), { mode: 0o600 });
     const going = run(process.execPath, [join(linux, "web2-upgrade-host-facts.ts"), "facts"]);
-    going.child.stdin!.end(JSON.stringify({ current: service }));
+    going.child.stdin!.end(JSON.stringify({ current }));
     return JSON.parse((await going).stdout) as Record<string, unknown>;
   };
 
@@ -639,6 +658,48 @@ for phase in [*model["ROTATED"], "starting", None]:
 print("checked both directions")
 `, join(import.meta.dirname, "fixtures/web2-upgrade-host-model.py"), JSON.stringify([prior, next])]);
   assert.equal(stdout.trim(), "checked both directions");
+});
+
+test("primary Handshake paid Live verifies its local writer before outage and on either return", async t => {
+  const { base, askFacts } = await installedSite(t);
+  const name = "site.hns-test", origin = "https://" + name, serviceIP = "203.0.113.10";
+  const entrance = await createRedirectLeaf(base, name);
+  const ingress = {
+    schema: "pirate.linux-public-ingress/1", origin, upstreamServerName: name, upstream: "https://127.0.0.1:43443",
+    upstreamCaFile: "/config/root", upstreamCaSha256: "0".repeat(64), executable: "/tools/caddy", executableSha256: "1".repeat(64),
+    configurationFile: "/config/Caddyfile", dataDirectory: "/state/caddy", httpPort: 80, httpsPort: 443,
+    tls: { kind: "hns-primary", entrance, placement: { ipv4: serviceIP, ipv6: null, hostFingerprint: "3".repeat(64) } },
+  };
+  const nodeAuthTokenFile = join(base, "swarm-auth.txt"), feedKeyFile = join(base, "live-feed.hex");
+  await writeFile(nodeAuthTokenFile, "d".repeat(64), { mode: 0o600 });
+  await writeFile(feedKeyFile, "0x" + "1".padStart(64, "0"), { mode: 0o600 });
+  const privateWriter = { serviceIP, serviceHash: sha256("d".repeat(64)), playbackHash: sha256("fixture-".repeat(5)),
+    feedOwner: "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf", probeReference: "4".repeat(64), probeSha256: sha256("whole piece") };
+  const paid = { schema: "pirate.web2-live-policy/1", enabled: true, hostWallet: "0x" + "11".repeat(20),
+    swarmNodeUrl: "https://writer.example", swarmGatewayUrl: "https://gateway.example", nodeAuthTokenFile,
+    feedKeyFile, paidOwner: "0x" + "22".repeat(20), gnosisRpcUrls: ["https://a.example", "https://b.example"] };
+  const live = { ...paid, privateWriter };
+  const files: Record<string, string> = {};
+  for (const file of ["bee-proxy.mjs", "viewer-pieces.mjs", "install-writer.py", "one_server.py", "writer_binding.py",
+    "private-live-service.ts", "private-live-peer.ts"])
+    files["source/deploy/bee-writer/" + file] = await readFile(join(linux, "../bee-writer", file), "utf8");
+  files["source/deploy/linux/private-live-installed.ts"] = await readFile(join(linux, "private-live-installed.ts"), "utf8");
+  const prior = await askFacts(live, false, ingress, origin, 1, files);
+  assert.equal(prior.writer, "here");
+  const next = await askFacts(live, false, ingress, origin, 2, files);
+  assert.equal(next.writer, "here");
+  const third = await askFacts(live, false, ingress, origin, 3, files);
+  assert.equal(third.writer, "here");
+  const changed = await askFacts({ ...paid, privateWriter: { ...privateWriter, playbackHash: "6".repeat(64) } }, false, ingress, origin, 2);
+  await assert.rejects(askFacts(paid, false, ingress, origin), /hns_primary_live_refused/);
+  await assert.rejects(askFacts(live, false, { ...ingress, writer: {} }, origin), /hns_primary_selection_invalid/);
+  await assert.rejects(askFacts({ ...paid, privateWriter: { ...privateWriter, serviceIP: "192.0.2.4" } }, false, ingress, origin));
+  const site = { id: "site-hns-test", serviceIP, serviceHash: privateWriter.serviceHash, playbackHash: privateWriter.playbackHash,
+    feedOwner: privateWriter.feedOwner.slice(2), allowedOrigins: [origin] };
+  const { stdout, stderr } = await run(python, ["-I", "-B", join(import.meta.dirname, "fixtures/private-live-upgrade.py"),
+    base, JSON.stringify([prior, next, third, changed, site]), process.execPath]);
+  t.diagnostic(stderr.trim());
+  assert.equal(stdout.trim(), "writer checked before stop, upgrade, restart, rollback and identity change");
 });
 
 test("facts reports paid Live writer placement and Copy.release captures writer digests", async t => {

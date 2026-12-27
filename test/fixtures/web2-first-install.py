@@ -1,0 +1,798 @@
+"""Exercise Setup.steps and its journal. The parent runs ingress or full composition.
+The host has no command runner, services, credentials or network.
+"""
+import contextlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import sys
+import shutil
+import tempfile
+
+spec = importlib.util.spec_from_file_location("setup", "deploy/linux/web2-host-setup-cli.py")
+setup = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(setup)
+
+
+class Host:
+    def __init__(self, root):
+        self.setup = self.keys = self.library = self.runtime = self.system = self.writer_etc = root
+        self.docker = self.socket = str(root / "unused")
+
+    def account(self, *args): pass
+    def own(self, path): pass
+    def identity(self): return {}
+    def low_ports_restricted(self): return False
+    def interactive(self): return False
+
+
+class Order(setup.Setup):
+    interrupt = False
+
+    def space(self): pass
+    def owned(self, adopt): pass
+
+    def writer_command(self, *args):
+        assert args == ("--status",)
+        return 0, {"status": "ready", "site": self.c["hostname"], "public": {
+            "swarmNodeUrl": "https://writer.example", "swarmGatewayUrl": "https://gateway.example",
+            "paidOwner": "0x" + "7" * 40}}
+
+    def node(self, script, flag, action, request_flag, request, installed=False):
+        assert script == "web2-host-compose-cli.ts" and (flag, request_flag) == ("--action", "--request")
+        if action in ("ens", "validate-member"):
+            assert installed
+            self.trace.append(action)
+            print(json.dumps(dict(ens=request, action=action, observedKey=self.observed_key)), file=sys.__stdout__, flush=True)
+            reply = json.loads(input())
+            if "error" in reply:
+                raise setup.Stop(reply["error"])
+            if action == "ens" and self.interrupt == "archive":
+                raise setup.Stop("fixture_after_archive")
+            return reply
+        if action == "primary-trust":
+            return {"state": "challenge-only"}  # Assume a future release with registrar pins.
+        if action == "playback-attempt":
+            print(json.dumps(dict(evidence=str(request))), file=sys.__stdout__, flush=True)
+            reply = json.loads(input())
+            if "error" in reply:
+                raise setup.Stop(reply["error"])
+            return reply
+        if action == "validate-playback":
+            # The ingress-only control has no installed release or full services.
+            if not (self.inbox / "bootstrap-body.json").exists():
+                return {"identities": self.done["identities"]["identities"], "servicesSha256": self.c["services"]["sha256"]}
+            print(json.dumps(dict(validate=request)), file=sys.__stdout__, flush=True)
+            reply = json.loads(input())
+            if "error" in reply:
+                self.trace.append(action)
+                raise setup.Stop(reply["error"])
+            return reply
+        assert action == "compose"
+        self.trace.append(action)
+        print(json.dumps({"request": request, "interruptPlan": self.interrupt == "plan"}), file=sys.__stdout__, flush=True)
+        reply = json.loads(input())
+        if "error" in reply:
+            raise setup.Stop(reply["error"])
+        if self.interrupt == "receipt":
+            raise setup.Stop("fixture_after_receipt")
+        return reply
+
+    def check(self): self.trace.append("check")
+    def preflight(self): self.trace.append("preflight")
+
+    def provision(self, action, flag=None, attempt=None):
+        if action == "status":
+            # Stand in for the provisioner's independent recomputation on a real host.
+            attempt = self.state / "provision/attempts/setup-1"
+            starts = [json.loads((attempt / f"start-{kind}.json").read_bytes()) for kind in ("bootstrap", "binding-policy")]
+            public = self.keys / "issuer/issuer-public.json"
+            issuer_digest = json.loads(public.read_bytes())["issuerDigest"] if public.exists() else "4" * 64
+            return dict(installationId=self.id, issuerDigest=issuer_digest, commitmentDigest="a" * 64,
+                        incompleteStarts=starts, reusableSignatures=[], signingPairs=[])
+        assert (action, flag) == ("prepare", "--attempt")
+        if self.interrupt == "before-prepare":
+            raise setup.Stop("fixture_before_prepare")
+        self.trace.append(attempt)
+        if (self.host / "provision.json").exists():
+            print(json.dumps(dict(provision=str(self.host / "provision.json"))), file=sys.__stdout__, flush=True)
+            return json.loads(input())
+        return {"attemptId": attempt, "commitmentDigest": "a" * 64, "dockerSocketGid": 1}
+
+    def save(self, name, result):
+        if name == "prepare" and self.interrupt == "after-prepare":
+            raise setup.Stop("fixture_after_prepare")
+        saved = super().save(name, result)
+        if name == "playback_intent" and self.interrupt == "intent":
+            raise setup.Stop("fixture_after_intent")
+        return saved
+
+    def step(self, name, action):
+        # Simulate external effects as journal markers. Never call a signer or an agent.
+        if name in ("signed", "temporary_agent", "provisioned", "credential", "agent_unit", "units", "ready"):
+            def marker():
+                if self.interrupt and name == "signed":
+                    raise setup.Stop("fixture_before_signing")
+                self.trace.append(name)
+                return True
+            return super().step(name, marker)
+        return super().step(name, action)
+
+    def attend(self):
+        self.trace.append("attend")
+
+
+def witness(root, primary, live, mode):
+    full = mode not in ("primary", "ordinary")
+    hostname = "club.77c" if full else "site.example"
+    ip = "192.0.2.1"
+    host = Host(root)
+    services = root / "services"
+    services.write_text(json.dumps({"live": {} if primary else {"swarmNodeUrl": "https://writer.example"}} if live else {}))
+    if full:
+        # The renderer needs the installed path. No directory or unit is created there.
+        host.runtime = setup.Host.runtime
+        print(json.dumps(dict(root=str(root), hostname=hostname)), file=sys.__stdout__, flush=True)
+        layout = json.loads(input())
+        services.write_text(json.dumps(layout["services"]))
+    choices = dict(schema="pirate.web2-host-setup/1", hostname=hostname, serverIpv4=ip, serviceUser="operator",
+                   shipment=dict(directory=str(root), sha256="1" * 64), features=["live"] if live else [],
+                   services=dict(file=str(services), sha256=setup.sha256(services)))
+    if primary:
+        choices["hostnameMode"] = "hns-primary"
+    if mode.startswith("member"):
+        choices["ensName"] = "site.eth"
+        member = layout["member"]
+        layout["bootstrap"]["files"].update(member["files"])
+        layout["bootstrap"]["sourceHead"] = member["sourceHead"]
+        shutil.copytree(member["release"], root / "release")
+    path = root / "choices"
+    path.write_text(json.dumps(choices))
+    if primary:
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            assert setup.main([str(path)], host) == 1
+        assert json.loads(errors.getvalue()) == {"error": "hns_primary_trust_unavailable"}
+
+    # Start at the measured layout boundary. Only the full case has a disposable TLS leaf.
+    initial = Order(host, setup.load_choices(path))
+    initial.root.mkdir()
+    initial.recorded()
+    wizard = root / "wizard"
+    wizard.mkdir(mode=0o700)
+    ids = dict(hostname=hostname, upstreamCaSha256="b" * 64, communityId="0x" + "c" * 64,
+               swarmTokenSha256="2" * 64, addresses={"live-feed": "0x" + "4" * 40})
+    tls = dict(hnsHostname=hostname, tlsCertFile=str(root / "tls/cert"), tlsKeyFile=str(root / "tls/leaf"),
+               tlsCertSha256="d" * 64, allowedSpkiSha256=["e" * 64])
+    if primary and live:
+        site = dict(serviceIP=ip, serviceHash=ids["swarmTokenSha256"], playbackHash="3" * 64,
+                    feedOwner="4" * 40, id=initial.id, allowedOrigins=["https://" + hostname])
+        for name, value in {
+            "sites": [site], "public": dict(sites=[site], writerHost="writer.example", gatewayHost="gateway.example"),
+            "playback-probe": dict(probeReference="5" * 64, probeSha256="6" * 64),
+        }.items():
+            (root / (name + ".json")).write_text(json.dumps(value))
+    initial.done.update(shipment=True, engine=dict(daemonId="fixture", gid=1), caddy=str(path),
+                        verify=dict(plans=str(root / "plans"), release=str(root)), clear=True,
+                        tools=str(root), image=True, folders=True, issuer={}, measure=dict(network="fixture", config={}),
+                        identities=dict(identities=ids, redirect=dict(tls=tls)))
+    if full:
+        state = root / "state"
+        state.mkdir(mode=0o700)
+        wizard.rename(state / "wizard")
+        wizard = state / "wizard"
+        inputs = state / "inputs"
+        inputs.mkdir(mode=0o700)
+        initial.write(inputs / "upstream-ca.crt", "fixture")
+        initial.write(inputs / "ingress-ca.pem", "fixture")
+        initial.write(Path(host.docker), "fixture")
+        ids.update(schema="pirate.web2-host-identities/1", communityKey="0x" + "a" * 64,
+                   durableScope="fixture", upstreamCaSha256=setup.sha256(inputs / "upstream-ca.crt"))
+        ids["addresses"]["publisher"] = "0x" + "1" * 40
+        initial.inbox.mkdir(mode=0o700)
+        (initial.root / "public").mkdir(mode=0o700)
+        initial.write(initial.inbox / "bootstrap-body.json", json.dumps(layout["bootstrap"]))
+        initial.write(initial.root / "public/identities.json", json.dumps(ids))
+        initial.done.update(verify=dict(plans=str(state / "plans"), release=str(root / "release")),
+                            issuer=dict(issuerDigest="4" * 64, trust=dict(keyId="host", spki="fixture")),
+                            identities=dict(identities=ids, redirect=dict(tls=layout["tls"])))
+    if mode.startswith("member"):
+        initial.done["identities"]["redirect"]["records"] = layout["records"]
+        shutil.copytree(member["issuer"], initial.keys / "issuer")
+        initial.done["issuer"] = json.loads((initial.keys / "issuer/issuer-public.json").read_bytes())
+        (state / "phone").mkdir(mode=0o700)
+        (root / "phone-fixture").rename(state / "phone/address-ed25519.pkcs8.der")
+    initial.done["install"] = True
+    # Use the actual fixed choices and persisted selection on each subsequent invocation.
+    initial.save("choices", initial.fixed)
+    journal = initial.root / "steps.json"
+    request = initial.root / "requests/compose.json"
+
+    def run(expected, trace, approve=None, interrupt=False, observed_key=False, **changes):
+        current = Order(host, {**setup.load_choices(path), **changes}, approve)
+        current.trace, current.interrupt = [], interrupt
+        current.observed_key = observed_key
+        result = "returned"
+        try:
+            current.recorded()
+            current.steps()
+        except setup.Stop as stop:
+            result = str(stop)
+            current.report = stop.report
+            if result == "private_live_attempt_incomplete":
+                assert stop.report["ready"] is False and "setup-1" in stop.report["next"]
+            if result == "private_live_installation_required":
+                assert stop.report["ready"] is False and "playback" in stop.report["next"]
+                assert not {"credential", "agent_unit", "units", "ready"} & current.done.keys()
+        if expected == "ens_mirror_config_invalid":
+            assert "issuing" not in json.loads(journal.read_bytes()).get("member", {}), (result, current.trace, "reserved")
+        assert (result, current.trace) == (expected, trace), (result, current.trace)
+        return current
+
+    if mode.startswith("member"):
+        selection = initial.keys / "ens/member.json"
+        if mode != "member":
+            initial.directory(selection.parent)
+            initial.write(selection, json.dumps(member["selected"]))
+            without_services = {k: v for k, v in choices.items() if k != "services"}
+            path.write_text(json.dumps(without_services))
+            keyed = {**without_services, "ensKey": member["ensKey"]}
+
+            def artifacts():
+                return {file: (file.stat().st_ino, file.stat().st_ctime_ns, setup.sha256(file))
+                        for pattern in ("*/page/car/site.car", "*/admission.json")
+                        for file in selection.parent.glob(pattern)}
+
+            if mode in ("member-visible", "member-empty"):
+                # An explicit key is valid in both cases. Only the observation changes.
+                visible = mode == "member-visible"
+                path.write_text(json.dumps(keyed))
+                run("fixture_after_archive", ["validate-member", "ens"], interrupt="archive", observed_key=visible)
+                pending = journal.read_bytes()
+                assert "ens" not in json.loads(pending)
+                snapshot = artifacts()
+                assert sorted(file.name for file in snapshot) == ["admission.json", "site.car"]
+                stopped = run("host_setup_ens_member_changed", ["ens"], observed_key=not visible)
+                assert "restore" in stopped.report["next"].lower()
+                assert journal.read_bytes() == pending and artifacts() == snapshot
+                assert not (state / "provision").exists()
+
+                admission = next(file for file in snapshot if file.name == "admission.json")
+                incomplete = json.loads(pending)
+                del incomplete["member"]["issuing"]
+                initial.write(journal, json.dumps(incomplete))
+                run("host_setup_ens_admission_changed", [], observed_key=visible)
+                assert json.loads(journal.read_bytes()) == incomplete and artifacts() == snapshot
+                initial.write(journal, pending)
+                admission.parent.rename(root / "missing")
+                run("host_setup_ens_admission_changed", [], observed_key=visible)
+                assert not artifacts() and journal.read_bytes() == pending
+                (root / "missing").rename(admission.parent)
+                assert artifacts() == snapshot
+                admission.rename(root / "held")
+                run("host_setup_ens_admission_changed", ["ens"], observed_key=visible)
+                assert not admission.exists() and journal.read_bytes() == pending
+                (root / "held").rename(admission)
+                assert setup.sha256(admission) == snapshot[admission][2]
+                snapshot = artifacts()
+
+                paused = run("awaiting_services", ["ens"], observed_key=visible)
+                assert paused.done["ens"]["content"] == ("ipns" if visible else "none")
+                assert paused.done["ens"]["admissionFile"] == str(admission)
+                assert run("awaiting_services", ["ens"], observed_key=visible).done == paused.done
+                assert artifacts() == snapshot and not (state / "provision").exists()
+                path.write_text(json.dumps({**choices, "ensKey": member["ensKey"]}))
+                first = run("awaiting_recognition_check", ["ens", "compose"], observed_key=visible)
+                assert first.done["ens"] == paused.done["ens"]
+                policy = json.loads((first.host / "provision.json").read_bytes())["bindingPolicyBody"]
+                assert policy["ensMirrorAdmissionSha256"] == setup.sha256(admission)
+                first.save("recognition", {"checkedSha256": first.saved["files"]["provision.json"]})
+                prepared = run("awaiting_review", ["ens", "compose", "check", "preflight", "setup-1"], observed_key=visible)
+                assert prepared.done["attempts"] == 1
+                path.write_text(json.dumps(choices))
+                run("inputs_changed_after_prepare", [])
+                path.write_text(json.dumps({**choices, "ensKey": member["ensKey"]}))
+                assert run("awaiting_review", ["compose"]).done == prepared.done
+                assert artifacts() == snapshot
+                return
+
+            if mode.startswith(("member-first-", "member-retry-")):
+                _, stage, field = mode.split("-")
+                key = member["ensKey"]
+                if stage == "retry":
+                    stopped = run("ens_key_not_named", ["validate-member", "ens"], observed_key=True)
+                    assert stopped.report["ipns"] == key["ipns"]
+                    assert set(stopped.done["member"]) == {"digest"}
+                before = journal.read_bytes()
+                valid = {**keyed, "ensRpcUrl": "https://rpc.example/"}
+                invalid = dict(valid)
+                if field == "rpc":
+                    invalid["ensRpcUrl"] += "a" * (513 - len(valid["ensRpcUrl"]))
+                elif field == "ipns":
+                    invalid["ensKey"] = {**key, "ipns": "k51" + "0" * 40}
+                else:
+                    invalid["ensKey"] = {**key, "label": {"self": "self", "dot": ".", "dots": ".."}[field]}
+                path.write_text(json.dumps(invalid))
+                run("ens_mirror_config_invalid", ["validate-member"], observed_key=True)
+                assert journal.read_bytes() == before and not artifacts() and not (state / "provision").exists()
+
+                path.write_text(json.dumps(valid))
+                if stage == "retry" and field == "self":
+                    initial.write(selection, json.dumps(member["changed"]))
+                    run("host_setup_ens_member_changed", ["validate-member"], observed_key=True)
+                    assert journal.read_bytes() == before and not artifacts()
+                    initial.write(selection, json.dumps(member["selected"]))
+                paused = run("awaiting_services", ["validate-member", "ens"], observed_key=True)
+                if stage == "retry":
+                    assert paused.done["member"]["digest"] == json.loads(before)["member"]["digest"]
+                snapshot = artifacts()
+                assert sorted(file.name for file in snapshot) == ["admission.json", "site.car"]
+                body = json.loads(Path(paused.done["ens"]["admissionFile"]).read_bytes())["body"]
+                assert body["ensConfig"]["expectedIpns"] == key["ipns"] and body["receipt"]["member"] == member["selected"]["body"]
+                path.write_text(json.dumps({**valid, "services": choices["services"]}))
+                first = run("awaiting_recognition_check", ["ens", "compose"], observed_key=True)
+                first.save("recognition", {"checkedSha256": first.saved["files"]["provision.json"]})
+                prepared = run("awaiting_review", ["ens", "compose", "check", "preflight", "setup-1"], observed_key=True)
+                assert prepared.done["attempts"] == 1 and artifacts() == snapshot
+                assert run("awaiting_review", ["compose"]).done == prepared.done and artifacts() == snapshot
+                return
+
+            if mode == "member-key":
+                stopped = run("ens_key_not_named", ["validate-member", "ens"], observed_key=True)
+                assert stopped.report["ipns"] == member["ensKey"]["ipns"] and not artifacts()
+                assert "ensKey" in stopped.report["next"] and "remove" not in stopped.report["next"]
+                path.write_text(json.dumps(keyed))
+                paused = run("awaiting_services", ["validate-member", "ens"], observed_key=True)
+                config = json.loads(Path(paused.done["ens"]["admissionFile"]).read_bytes())["body"]["ensConfig"]
+                assert config["expectedIpns"] == member["ensKey"]["ipns"] and config["allowCreate"] is False
+                snapshot = artifacts()
+                assert sorted(file.name for file in snapshot) == ["admission.json", "site.car"]
+                assert "attempts" not in paused.done
+                saved = journal.read_bytes()
+                missing = run("host_setup_ens_member_changed", ["ens"])
+                assert "restore" in missing.report["next"].lower() and journal.read_bytes() == saved
+                assert run("awaiting_services", ["ens"], observed_key=True).done == paused.done
+                assert artifacts() == snapshot
+                return
+
+            run("fixture_after_archive", ["validate-member", "ens"], interrupt="archive")
+            snapshot = artifacts()
+            assert sorted(file.name for file in snapshot) == ["admission.json", "site.car"]
+            pending = journal.read_bytes()
+            path.write_text(json.dumps(keyed))
+            run("host_setup_ens_admission_changed", ["ens"], observed_key=True)
+            assert journal.read_bytes() == pending and artifacts() == snapshot
+            path.write_text(json.dumps(without_services))
+            paused = run("awaiting_services", ["ens"])
+            saved = journal.read_bytes()
+            assert "attempts" not in paused.done and "playback_intent" not in paused.done
+            assert run("awaiting_services", ["ens"]).done == paused.done and artifacts() == snapshot
+            stopped = run("ens_key_not_named", ["ens"], observed_key=True)
+            assert stopped.report["ipns"] == member["ensKey"]["ipns"]
+            path.write_text(json.dumps(keyed))
+            try:
+                run("host_setup_ens_member_changed", [], observed_key=True)
+            finally:
+                assert artifacts() == snapshot, (len(snapshot), len(artifacts()))
+            assert "restore" in stopped.report["next"].lower() and "remove" not in stopped.report["next"]
+            path.write_text(json.dumps({k: v for k, v in without_services.items() if k != "ensName"}))
+            run("inputs_changed_after_prepare", [])
+            assert journal.read_bytes() == saved and not (state / "provision").exists()
+            admission = Path(paused.done["ens"]["admissionFile"])
+            admission.rename(root / "held")
+            path.write_text(json.dumps(without_services))
+            run("host_setup_ens_admission_changed", ["ens"])
+            assert not admission.exists() and journal.read_bytes() == saved
+            (root / "held").rename(admission)
+            snapshot = artifacts()
+            path.write_text(json.dumps(choices))
+            first = run("awaiting_recognition_check", ["ens", "compose"])
+            assert first.done["ens"] == paused.done["ens"] and artifacts() == snapshot
+            first.save("recognition", {"checkedSha256": first.saved["files"]["provision.json"]})
+            prepared = run("awaiting_review", ["ens", "compose", "check", "preflight", "setup-1"])
+            assert prepared.done["attempts"] == 1
+            saved = journal.read_bytes()
+            run("inputs_changed_after_prepare", [], ensKey=member["ensKey"])
+            assert run("awaiting_review", ["compose"]).done == prepared.done
+            assert journal.read_bytes() == saved and artifacts() == snapshot
+            return
+
+        no_selection = journal.read_bytes()
+        run("host_setup_ens_member_required", ["validate-member"])
+        assert journal.read_bytes() == no_selection and not list(wizard.iterdir())
+        initial.write(selection, "{}")
+        run("host_setup_ens_member_invalid", ["validate-member"])
+        assert journal.read_bytes() == no_selection
+        for field, error in (("otherSite", "host_setup_ens_member_changed"), ("otherKey", "host_setup_ens_phone_changed")):
+            initial.write(selection, json.dumps(member[field]))
+            run(error, ["validate-member"])
+            assert journal.read_bytes() == no_selection and not list(selection.parent.glob("*/page"))
+        initial.write(selection, json.dumps(member["selected"]))
+        key = state / "phone/address-ed25519.pkcs8.der"
+        key.rename(root / "away")
+        run("host_setup_ens_phone_changed", ["validate-member"])
+        assert journal.read_bytes() == no_selection
+        (root / "away").rename(key)
+        # Stop after packing but before setup can record the admission.
+        run("fixture_after_archive", ["validate-member", "ens"], interrupt="archive")
+        archive, = selection.parent.glob("*/page/car/site.car")
+        original = archive.read_bytes()
+        assert original and not list(wizard.iterdir())
+        pending = journal.read_bytes()
+        initial.write(selection, json.dumps(member["changed"]))
+        run("host_setup_ens_member_changed", ["ens"])
+        assert journal.read_bytes() == pending and list(selection.parent.glob("*/page/car/site.car")) == [archive]
+        initial.write(selection, json.dumps(member["selected"]))
+        first = run("awaiting_recognition_check", ["ens", "compose"])
+        saved = journal.read_bytes()
+        admission = Path(first.done["ens"]["admissionFile"])
+        receipt = json.loads(admission.read_bytes())["body"]["receipt"]
+        assert receipt["schema"] == "pirate.member-offline-check/1"
+        assert receipt["member"] == member["selected"]["body"] and receipt["carSha256"] == setup.sha256(archive)
+        assert first.done["ens"]["rootCid"] == receipt["rootCid"]
+        policy = json.loads((first.host / "provision.json").read_bytes())["bindingPolicyBody"]
+        assert policy["ingress"]["phone"] == member["phone"]
+        assert policy["ensMirrorAdmissionSha256"] == setup.sha256(admission)
+        listed = next(row["text"] for row in policy["graph"]["applicationBindings"] if row["name"] == "COMMUNITY_MIRRORS_JSON")
+        assert json.loads(listed) == [receipt["rootCid"]]
+        assert not list(wizard.iterdir()) and "attempts" not in first.done
+        initial.write(selection, json.dumps(member["changed"]))
+        run("host_setup_ens_member_changed", ["ens"])
+        assert journal.read_bytes() == saved and list(selection.parent.glob("*/page/car/site.car")) == [archive]
+        initial.write(selection, json.dumps(member["selected"]))
+        assert run("awaiting_recognition_check", ["ens", "compose"]).done == first.done
+        assert archive.read_bytes() == original
+        return
+
+    if mode in ("services", "funding", "validFrom", "expiresAt", "metadata", "closure", "freshness"):
+        # A selection the composer rejects must still be correctable.
+        before = journal.read_bytes()
+        original = services.read_bytes()
+        if mode in ("validFrom", "expiresAt"):
+            window = layout["services"]["publishingWindow"]
+            invalid = {"publishingWindow": {**window, mode: window[mode] * 1000}}
+            error = "host_setup_publishing_window_invalid"
+        elif mode == "closure":
+            signing = layout["services"]["signing"]
+            invalid = {"signing": {**signing, "closureSha256": signing["closureSha256"].removeprefix("0x")}}
+            error = "host_setup_closure_invalid"
+        elif mode == "freshness":
+            deployment = layout["services"]["deployment"]
+            age = int(deployment["freshness"]["maxSafeBlockAgeSeconds"])
+            assert age > 0
+            invalid = {"deployment": {**deployment, "freshness": {"maxSafeBlockAgeSeconds": str(age + 1)}}}
+            error = "host_setup_block_age_mismatch"
+        elif mode == "metadata":
+            invalid = {"managedInputsTrust": {**layout["services"]["managedInputsTrust"], "spki": "AA=="}}
+            error = "host_setup_trust_invalid"
+        elif mode == "services":
+            invalid = {"schema": "pirate.web2-host-services/2"}
+            error = "host_setup_services_schema_invalid"
+        else:
+            invalid = {"funding": {**layout["services"]["funding"], "publisherMinimumWei": "0"}}
+            error = "host_setup_funding_invalid"
+        services.write_text(json.dumps({**layout["services"], **invalid}))
+        run(error, ["validate-playback"], services=dict(file=str(services), sha256=setup.sha256(services)))
+        rejected = journal.read_bytes()
+        assert not (inputs / "probe-plan.json").exists() and not (state / "provision").exists()
+        assert not list((initial.root / "public").glob("host-*")) and not list(wizard.iterdir())
+        services.write_bytes(original)
+        if mode == "funding":
+            copy = initial.root / "public/identities.json"
+            initial.write(copy, json.dumps({**ids, "durableScope": "another"}))
+            run("private_live_identities_changed", ["validate-playback"])
+            assert journal.read_bytes() == before and not (inputs / "probe-plan.json").exists()
+            initial.write(copy, json.dumps(ids))
+        if mode in ("closure", "freshness"):
+            intent = run("fixture_after_intent", [], interrupt="intent")
+            pinned = journal.read_bytes()
+            replacement = {**layout["services"]["signing"], "closureSha256": "0x" + "6" * 64}
+            services.write_text(json.dumps({**layout["services"], "signing": replacement}))
+            run("inputs_changed_after_prepare", [], services=dict(file=str(services), sha256=setup.sha256(services)))
+            assert journal.read_bytes() == pinned and not Path(intent.done["playback_intent"]["host"]).exists()
+            services.write_bytes(original)
+        corrected = run("awaiting_recognition_check", ["compose"])
+        assert rejected == before and corrected.done["playback_intent"]["servicesSha256"] == setup.sha256(services)
+        assert (corrected.host / "receipt.json").is_file() and "attempts" not in corrected.done
+        return
+
+    if mode == "publisher":
+        # The public copy can change while the setup journal still names the original publisher.
+        copy = initial.root / "public/identities.json"
+        original = copy.read_bytes()
+        changed = {**ids, "addresses": {**ids["addresses"], "publisher": "0x" + "8" * 40}}
+        stopped = run("fixture_after_intent", [], interrupt="intent")
+        output = Path(stopped.done["playback_intent"]["host"])
+        pending = journal.read_bytes()
+        assert not output.exists() and not (inputs / "probe-plan.json").exists()
+        services_bytes = services.read_bytes()
+        services.write_bytes(services_bytes + b" ")
+        run("inputs_changed_after_prepare", [], services=dict(file=str(services), sha256=setup.sha256(services)))
+        assert journal.read_bytes() == pending
+        services.write_bytes(services_bytes)
+        initial.write(copy, json.dumps(changed))
+        run("private_live_identities_changed", ["compose"])
+        assert journal.read_bytes() == pending and not list(output.parent.glob("host-*")) and not list(wizard.iterdir())
+        assert not (inputs / "probe-plan.json").exists()
+        initial.write(copy, original)
+        run("fixture_after_receipt", ["compose"], interrupt="receipt")
+        published = {f.name: f.read_bytes() for f in output.iterdir()}
+        initial.write(copy, json.dumps(changed))
+        run("private_live_identities_changed", ["compose"])
+        assert journal.read_bytes() == pending and {f.name: f.read_bytes() for f in output.iterdir()} == published
+        initial.write(copy, original)
+        resumed = run("awaiting_recognition_check", ["compose"])
+        assert resumed.saved["review"]["addresses"] == ids["addresses"]
+        assert json.loads(published["private-live.json"])["identities"] == ids
+        assert json.loads(published["funding.json"])["accounts"][0]["address"] == ids["addresses"]["publisher"]
+        assert "attempts" not in resumed.done and not list(wizard.iterdir())
+        pinned = journal.read_bytes()
+        initial.write(copy, json.dumps(changed))
+        run("private_live_identities_changed", ["compose"])
+        assert journal.read_bytes() == pinned
+        initial.write(copy, original)
+        assert run("awaiting_recognition_check", ["compose"]).done == resumed.done
+        return
+
+    if mode == "plan":
+        plan = inputs / "probe-plan.json"
+        run("fixture_plan_write", ["compose"], interrupt="plan")
+        pending = journal.read_bytes()
+        output = Path(json.loads(pending)["playback_intent"]["host"])
+        assert not output.exists() and not list(wizard.iterdir())
+        assert not plan.exists(), ("partial plan published", plan.read_bytes())
+        # Never replace or repair an unexplained existing plan.
+        for data in (b"", b"[", b"[1]"):
+            initial.write(plan, data)
+            inode = plan.stat().st_ino
+            run("private_live_probe_plan_invalid", ["compose"])
+            assert plan.read_bytes() == data and plan.stat().st_ino == inode
+            assert not output.exists() and journal.read_bytes() == pending
+            plan.unlink()
+        first = run("awaiting_recognition_check", ["compose"])
+        assert json.loads(plan.read_bytes()) == [] and "attempts" not in first.done
+        # Reconstruct the published receipt with a valid preexisting empty plan.
+        initial.write(journal, pending)
+        initial.write(plan, b"[ ]")
+        inode = plan.stat().st_ino
+        recovered = run("awaiting_recognition_check", ["compose"])
+        assert recovered.done == first.done and plan.stat().st_ino == inode and plan.read_bytes() == b"[ ]"
+        recovered.save("recognition", {"checkedSha256": first.saved["files"]["provision.json"]})
+        paused = run("awaiting_review", ["compose", "check", "preflight", "setup-1"])
+        assert run("awaiting_review", ["compose"]).done == paused.done
+        assert paused.done["attempts"] == 1 and "review" not in paused.done and not list(wizard.iterdir())
+        return
+
+    if mode == "receipt":
+        run("fixture_after_receipt", ["compose"], interrupt=mode)
+        output = Path(json.loads(request.read_bytes())["output"])
+        saved = (output / "receipt.json").read_bytes()
+        pending = journal.read_bytes()
+        assert "playback" not in json.loads(pending)
+        original = services.read_bytes()
+        services.write_bytes(original + b" ")
+        run("inputs_changed_after_prepare", [], services=dict(file=str(services), sha256=setup.sha256(services)))
+        assert list(output.parent.glob("host-*")) == [output] and journal.read_bytes() == pending
+        services.write_bytes(original)
+        resumed = run("awaiting_recognition_check", ["compose"])
+        assert resumed.host == output and (output / "receipt.json").read_bytes() == saved
+        return
+
+    if mode == "saved-commitment":
+        first = run("awaiting_recognition_check", ["compose"])
+        first.save("recognition", {"checkedSha256": first.saved["files"]["provision.json"]})
+        paused = run("awaiting_review", ["compose", "check", "preflight", "setup-1"])
+        paused.save("prepare", {**paused.done["prepare"], "commitment": "b" * 64})
+        run("private_live_preparation_changed", ["compose"], "b" * 64, interrupt=True)
+        assert "review" not in json.loads(journal.read_bytes())
+        return
+
+    if mode in ("before-prepare", "after-prepare"):
+        first = run("awaiting_recognition_check", ["compose"])
+        first.save("recognition", {"checkedSha256": first.saved["files"]["provision.json"]})
+        before = mode == "before-prepare"
+        run("fixture_" + mode.replace("-", "_"), ["compose", "check", "preflight"] + ([] if before else ["setup-1"]),
+            interrupt=mode)
+        counted = json.loads(journal.read_bytes())
+        assert counted["attempts"] == 1 and "prepare" not in counted
+        if before:
+            assert not (state / "provision/commitment.json").exists()
+            run("private_live_attempt_incomplete", ["compose"], "a" * 64)
+            assert json.loads(journal.read_bytes()) == counted
+            return
+        attempt = state / "provision/attempts/setup-1"
+        evidence = {f.name: f.read_bytes() for f in attempt.iterdir()}
+        assert len(evidence) == 5
+        commitment = state / "provision/commitment.json"
+        for item, field, other in (
+            (commitment, "dockerSocketGid", 2),
+            (attempt / "attempt.json", "installationId", "another"),
+            (attempt / "request-bootstrap.json", "body", {}),
+            (attempt / "start-binding-policy.json", "candidateDigest", "b" * 64),
+        ):
+            saved = item.read_bytes()
+            initial.write(item, json.dumps({**json.loads(saved), field: other}))
+            run("private_live_attempt_incomplete", ["compose"], "a" * 64)
+            assert json.loads(journal.read_bytes()) == counted
+            initial.write(item, saved)
+        # Internally consistent substitution must still fail the independent status check.
+        original = {item: item.read_bytes() for item in [commitment, *attempt.iterdir()]}
+        for item, data in original.items():
+            initial.write(item, json.dumps({**json.loads(data), "commitmentDigest": "b" * 64}))
+        run("private_live_attempt_incomplete", ["compose"], "b" * 64)
+        assert json.loads(journal.read_bytes()) == counted
+        for item, data in original.items():
+            initial.write(item, data)
+        initial.write(journal, json.dumps({**counted, "recognition": {"checkedSha256": "b" * 64}}))
+        run("private_live_preparation_changed", ["compose"])
+        initial.write(journal, json.dumps(counted))
+        resumed = run("awaiting_review", ["compose"])
+        assert resumed.done["prepare"] == dict(host=str(first.host), attempt="setup-1", commitment="a" * 64)
+        assert resumed.done["attempts"] == 1 and not {"review", "signed", "ready"} & resumed.done.keys()
+        assert {f.name: f.read_bytes() for f in attempt.iterdir()} == evidence
+        run("approved_commitment_mismatch", ["compose"], "b" * 64)
+        return
+
+    if full:
+        # A missing current decision with retained history is not a fresh Wizard.
+        decision = wizard / "primary-approval.json"
+        initial.write(decision, json.dumps({"body": {"sequence": 1}}))
+        run("hns_primary_approval_damaged", ["validate-playback"])
+        archive = wizard / "primary-approval-1.json"
+        decision.rename(archive)
+        run("hns_primary_approval_missing", ["validate-playback"])
+        archive.unlink()
+        bootstrap = initial.inbox / "bootstrap-body.json"
+        inventory = json.loads(bootstrap.read_bytes())
+        del inventory["files"]["source/deploy/bee-writer/viewer-pieces.mjs"]
+        initial.write(bootstrap, json.dumps(inventory))
+        run("private_live_writer_inventory_missing", ["compose"])
+        initial.write(bootstrap, json.dumps(layout["bootstrap"]))
+        before_pin = journal.read_bytes()
+        first = run("awaiting_recognition_check", ["compose"])
+        output = first.host
+        receipt = output / "receipt.json"
+        saved = receipt.read_bytes()
+        # Simulate interruption between renaming the output and recording it.
+        initial.write(journal, before_pin)
+        recovered = run("awaiting_recognition_check", ["compose"])
+        assert recovered.done == first.done and receipt.read_bytes() == saved
+        files = first.saved["files"]
+        policy = json.loads((output / "provision.json").read_bytes())["bindingPolicyBody"]
+        assert policy["ingress"]["tls"]["kind"] == "hns-primary" and "writer" not in policy["ingress"]
+        assert policy["ingress"]["tls"]["placement"] == dict(ipv4=ip, ipv6=None, hostFingerprint=policy["hostFingerprint"])
+        assert policy["live"]["privateWriter"]["playbackHash"] == "3" * 64
+        assert json.loads((output / "private-live.json").read_bytes())["policy"] == policy
+        for name in ("private-live.json", "private-live-units.json", "provision.json"):
+            assert setup.sha256(output / name) == files[name]
+        assert not list(wizard.iterdir())
+        first.save("recognition", {"checkedSha256": files["provision.json"]})
+        paused = run("awaiting_review", ["compose", "check", "preflight", "setup-1"])
+        prepared = paused.done["prepare"]
+        run("awaiting_review", ["compose"])
+        run("approved_commitment_mismatch", ["compose"], "b" * 64)
+        run("choices_changed", [], features=[])
+        run("choices_changed", [], serverIpv4="192.0.2.2")
+        # A copied receipt, changed approval, or partial file must never permit attendance.
+        original = services.read_bytes()
+        services.write_bytes(original + b" ")
+        run("services_digest_mismatch", [])
+        run("inputs_changed_after_prepare", [], services=dict(file=str(services), sha256=setup.sha256(services)))
+        services.write_bytes(original)
+        receipt.unlink()
+        run("private_live_preparation_changed", ["compose"])
+        assert not receipt.exists()
+        initial.write(receipt, saved)
+        missing = output / "private-live-units.json"
+        units = missing.read_bytes()
+        missing.unlink()
+        run("private_live_preparation_changed", ["compose"])
+        initial.write(missing, units)
+        config = output / "private-live.json"
+        content = config.read_bytes()
+        initial.write(config, content + b" ")
+        altered = json.loads(saved)
+        altered["files"][config.name] = altered["review"]["playbackSha256"] = setup.sha256(config)
+        initial.write(receipt, json.dumps(altered))
+        run("private_live_preparation_changed", ["compose"])
+        initial.write(config, content)
+        initial.write(receipt, saved)
+        initial.write(journal, json.dumps({**paused.done, "prepare": {**prepared, "attempt": "setup-2"}}))
+        run("private_live_preparation_changed", ["compose"], prepared["commitment"])
+        initial.write(journal, json.dumps({k: v for k, v in paused.done.items() if k != "prepare"}))
+        start = state / "provision/attempts/setup-1/start-bootstrap.json"
+        event = start.read_bytes()
+        start.unlink()
+        run("private_live_attempt_incomplete", ["compose"], prepared["commitment"])
+        initial.write(start, event)
+        assert run("awaiting_review", ["compose"]).done == paused.done
+        interrupted = run("fixture_before_signing", ["compose"], prepared["commitment"], interrupt=True)
+        assert interrupted.done["review"] == prepared["commitment"] and "signed" not in interrupted.done
+        reviewed = journal.read_bytes()
+        initial.write(journal, json.dumps({**interrupted.done, "review": "b" * 64}))
+        run("approved_commitment_mismatch", ["compose"])
+        initial.write(journal, reviewed)
+        run("approved_commitment_mismatch", ["compose"], "b" * 64)
+        # A damaged delivery cannot change or authorize the reviewed attempt.
+        initial.write(decision, json.dumps({"body": {"sequence": 1}}))
+        run("fixture_before_signing", ["compose"], interrupt=True)
+        decision.unlink()
+        run("fixture_before_signing", ["compose"], interrupt=True)
+        assert journal.read_bytes() == reviewed
+        stopped = run("private_live_installation_required", ["compose", "signed", "temporary_agent", "provisioned"])
+        assert stopped.done["review"] == prepared["commitment"] and stopped.done["prepare"] == prepared
+        assert stopped.done["attempts"] == 1 and not {"credential", "agent_unit", "units", "ready"} & stopped.done.keys()
+        reviewed = journal.read_bytes()
+        initial.write(decision, json.dumps({"body": {"sequence": 1}}))
+        run("private_live_installation_required", ["compose"])
+        assert json.loads(decision.read_bytes()) == {"body": {"sequence": 1}}
+        decision.unlink()
+        run("private_live_installation_required", ["compose"])
+        assert journal.read_bytes() == reviewed and receipt.read_bytes() == saved and not list(wizard.iterdir())
+        return
+
+    before = journal.read_bytes()
+    if primary and live:
+        probe = root / "playback-probe.json"
+        original = probe.read_bytes()
+        probe.unlink()
+        run("hns_primary_live_refused", [])
+        probe.write_bytes(original)
+        run("hns_primary_approval_missing", ["compose"])
+        selected = request.read_bytes()
+        output = Path(json.loads(selected)["output"])
+        intended = json.loads(journal.read_bytes())
+        intent = intended.pop("playback_intent")
+        initial.done["playback_intent"] = intent
+        assert intended == json.loads(before) and intent["host"] == str(output)
+        assert intent["servicesSha256"] == setup.sha256(services)
+        before = journal.read_bytes()
+        assert not output.exists() and not list(wizard.iterdir())
+        run("hns_primary_approval_missing", ["compose"])
+        assert request.read_bytes() == selected and journal.read_bytes() == before
+        run("choices_changed", [], features=[])
+        # Interrupted delivery: only the current file survived. No signature or archive.
+        current = wizard / "primary-approval.json"
+        initial.write(current, json.dumps({"body": {"sequence": 1}}))
+        run("hns_primary_approval_damaged", ["compose"])
+        assert journal.read_bytes() == before and not output.exists()
+
+        # The old one-file receipt has no checked playback pair. Even if a host
+        # review exists it must now stop before reaching the signing step.
+        output.mkdir(mode=0o700)
+        provision = output / "provision.json"
+        initial.write(provision, "{}")
+        pin = setup.sha256(provision)
+        initial.write(output / "receipt.json", json.dumps({"files": {"provision.json": pin}, "review": {}}))
+        initial.save("recognition", {"checkedSha256": pin})
+        initial.save("attempts", 1)
+        initial.save("prepare", dict(host=str(output), attempt="setup-1", commitment="a" * 64))
+        initial.save("review", "a" * 64)
+        reviewed = journal.read_bytes()
+        run("private_live_preparation_changed", ["compose"])
+        current.unlink()
+        run("private_live_preparation_changed", ["compose"])
+        assert journal.read_bytes() == reviewed and not list(wizard.iterdir())
+        probe.write_text(json.dumps({**json.loads(original), "probeSha256": "9" * 64}))
+        run("inputs_changed_after_prepare", [])
+        probe.write_bytes(original)
+        initial.write(provision, "changed")
+        run("host_setup_composed_files_changed", ["compose"])
+        assert journal.read_bytes() == reviewed
+        return
+
+    # Ordinary Live and a primary without Live both reach the attended call
+    # after the review pause, without repeating preparation.
+    run("awaiting_recognition_check", ["compose"])
+    initial.save("recognition", {"checkedSha256": "f" * 64})
+    paused = run("awaiting_review", ["compose", "check", "preflight", "setup-1"])
+    prepared = paused.done["prepare"]
+    run("approved_commitment_mismatch", ["compose"], "b" * 64)
+    resumed = run("returned", ["compose", "signed", "temporary_agent", "provisioned", "credential",
+                               "agent_unit", "units", "ready", "attend"], prepared["commitment"])
+    assert resumed.done["prepare"] == prepared and resumed.done["attempts"] == 1
+    assert resumed.done["review"] == prepared["commitment"] and not list(wizard.iterdir())
+
+
+with tempfile.TemporaryDirectory(dir="/tmp") as folder, contextlib.redirect_stdout(io.StringIO()):
+    witness(Path(folder), sys.argv[1] != "ordinary", sys.argv[2] == "live", sys.argv[1])

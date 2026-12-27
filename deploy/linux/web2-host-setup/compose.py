@@ -344,10 +344,11 @@ class ComposeSteps(WriterSteps):
         return receipt
 
     def ens(self):
-        """Read where the ENS name points, pack its page and sign both. This is
-        repeated until the policy is prepared, because the name can change."""
+        """Recheck the name until preparation. A member page already admitted
+        for this installation can only be verified and reused."""
         chosen = self.ens_choice()
         if chosen is None:
+            require("member" not in self.done, "inputs_changed_after_prepare")
             require("prepare" not in self.done or "ens" not in self.done, "inputs_changed_after_prepare")
             if self.done.pop("ens", None):
                 self.write(self.root / "steps.json", json.dumps(self.done))
@@ -355,20 +356,79 @@ class ComposeSteps(WriterSteps):
         if "prepare" in self.done:
             require(self.done.get("ens", {}).get("chosen") == chosen, "inputs_changed_after_prepare")
             return
+        previous = self.done.get("ens") if "member" in self.done else None
+        restore = ("Keep the original ENS choices. Run setup again only after the name owner has "
+                   "verified or restored the original ENS pointer.")
+        if previous is not None:
+            require(previous["chosen"] == chosen, "host_setup_ens_member_changed", next=restore)
         print(json.dumps({"step": "ens"}), flush=True)
-        made = self.node("web2-host-compose-cli.ts", "--action", "ens", "--request", self.request("ens", {
+        request = {
             "installationId": self.id, "hostname": self.c["hostname"], **chosen, "identities": str(self.root / "public/identities.json"),
             "release": str(self.release), "bootstrap": str(self.inbox / "bootstrap-body.json"), "issuerDir": str(self.keys / "issuer"),
-            "directory": str(self.directory(self.keys / "ens"))}), installed=True)
+            "directory": str(self.directory(self.keys / "ens"))}
+        if "hostnameMode" in chosen:
+            # Verify before pinning, then bind every retry before archive publication.
+            request["selection"] = {"state": str(self.state), "serverIpv4": self.c["serverIpv4"],
+                                    "issuer": self.done["issuer"], "identities": self.done["identities"]["identities"]}
+
+            def validate_member():
+                return self.node("web2-host-compose-cli.ts", "--action", "validate-member",
+                                 "--request", self.request("ens", request), installed=True)
+
+            cached = "member" in self.done
+            member = self.step("member", validate_member)
+            request["selection"]["digest"] = member["digest"]
+            if previous is not None:
+                request["existingAdmission"] = previous["admissionFile"]
+            else:
+                # An interruption can leave the signed file ahead of the journal.
+                # This path only restricts issuance. The service verifies the file.
+                for folder in (self.keys / "ens").iterdir():
+                    if not re.fullmatch("[0-9a-f]{16}", folder.name):
+                        continue
+                    require(stat.S_ISDIR(folder.lstat().st_mode), "host_setup_ens_admission_changed")
+                    require("existingAdmission" not in request and "issuing" in member, "host_setup_ens_admission_changed")
+                    request["existingAdmission"] = str(folder / "admission.json")
+                if "existingAdmission" not in request:
+                    # Reserve one issuing call durably. Losing the entire folder
+                    # after that call is not permission to start another one.
+                    require("issuing" not in member, "host_setup_ens_admission_changed")
+                    if cached:
+                        # The step pinned the selection, but a lookup refusal can
+                        # leave new key or RPC choices to check against that digest.
+                        require(validate_member()["digest"] == member["digest"], "host_setup_ens_member_changed")
+                    self.save("member", {**member, "issuing": chosen})
+        made = self.node("web2-host-compose-cli.ts", "--action", "ens", "--request", self.request("ens", request), installed=True)
+        if ("selection" in request and "existingAdmission" not in request
+                and made["state"] in ("rpc_unavailable", "key_not_named", "key_differs")):
+            # These lookup results precede packing, so a first key can still be named.
+            self.save("member", member)
+        require(made["state"] != "pointer_changed", "host_setup_ens_member_changed", next=restore)
         if made["state"] == "rpc_unavailable":
-            raise Stop("ens_name_unread", ensName=made["ensName"], reason=made["reason"],
-                       next="Run setup again, or add ensName with another address in ensRpcUrl to the choices file." if self.brought("ens")
-                       else "Run setup again, or remove ensName from the choices file.")
+            if "member" in self.done:
+                advice = "Keep the member name and run setup again when the lookup is available."
+            elif self.brought("ens"):
+                advice = "Run setup again, or add ensName with another address in ensRpcUrl to the choices file."
+            else:
+                advice = "Run setup again, or remove ensName from the choices file."
+            raise Stop("ens_name_unread", ensName=made["ensName"], reason=made["reason"], next=advice)
         if made["state"] != "ready":
-            raise Stop("ens_" + made["state"], ensName=made["ensName"], ipns=made["ipns"],
-                       next="This name uses an IPNS key that the copy does not name. Add ensName, and that key as ensKey, to the choices file. "
-                            f"A key that setup and the Wizard made has the label pirate-{self.id}." if self.brought("ens")
-                       else "This name already uses an IPNS key. Name that key as ensKey in the choices file, or remove ensName.")
+            if "existingAdmission" in request:
+                advice = restore
+            elif "member" in self.done:
+                advice = "Keep the member name. Verify the current IPNS key and supply it as ensKey in the choices file."
+            elif self.brought("ens"):
+                advice = ("This name uses an IPNS key that the copy does not name. Add ensName, and that key as ensKey, to the choices file. "
+                          f"A key that setup and the Wizard made has the label pirate-{self.id}.")
+            else:
+                advice = "This name already uses an IPNS key. Name that key as ensKey in the choices file, or remove ensName."
+            raise Stop("ens_" + made["state"], ensName=made["ensName"], ipns=made["ipns"], next=advice)
+        if "selection" in request:
+            require(self.done["member"].get("issuing") == chosen, "host_setup_ens_member_changed", next=restore)
+        if previous is not None:
+            require(previous["content"] == made["content"], "host_setup_ens_member_changed", next=restore)
+            require(previous["rootCid"] == made["rootCid"] and previous["admissionFile"] == made["admissionFile"],
+                    "host_setup_ens_member_changed")
         self.save("ens", {"chosen": chosen, **made})
 
     def admission_file(self):
@@ -393,6 +453,25 @@ class ComposeSteps(WriterSteps):
         require(len(data) <= ADMISSION_LIMIT, "host_setup_ens_mirror_admission_unreadable")
         return hashlib.sha256(data).hexdigest()
 
+    def private_writer(self, public):
+        etc = self.h.writer_etc
+        made = self.done["identities"]["identities"]
+        try:
+            site, = json.loads((etc / "sites.json").read_bytes())
+            proxy = json.loads((etc / "public.json").read_bytes())
+            probe = json.loads((etc / "playback-probe.json").read_bytes())
+            writer = {"serviceIP": self.c["serverIpv4"], "serviceHash": made["swarmTokenSha256"],
+                      "playbackHash": site["playbackHash"], "feedOwner": made["addresses"]["live-feed"]}
+            expected = dict(writer, feedOwner=writer["feedOwner"].removeprefix("0x"), id=self.id[:54].rstrip("-"),
+                            allowedOrigins=["https://" + self.c["hostname"]])
+            require(site == expected and proxy["sites"] == [expected] and set(probe) == {"probeReference", "probeSha256"}
+                    and public["swarmNodeUrl"] == "https://" + proxy["writerHost"]
+                    and public["swarmGatewayUrl"] == "https://" + proxy["gatewayHost"], "live_writer_admission_changed")
+            return {"writerHost": proxy["writerHost"], "gatewayHost": proxy["gatewayHost"],
+                    "paidOwner": public["paidOwner"], "privateWriter": {**writer, **probe}}
+        except (OSError, ValueError, KeyError, TypeError):
+            raise Stop("hns_primary_live_refused", next="This site needs a separate local playback right and a known readable piece.") from None
+
     def compose(self):
         facts = self.facts()
         if self.admission_file():
@@ -400,21 +479,66 @@ class ComposeSteps(WriterSteps):
             facts["ensMirrorAdmissionSha256"] = self.admission()
         if "ens" in self.done:
             facts["ensMirrorRootCid"] = self.done["ens"]["rootCid"]
+        if "member" in self.done:
+            facts["memberSha256"] = self.done["member"]["digest"]
         services, text = self.root / "requests" / "services.json", self.services()
-        self.write(services, text, owned=True)
-        writer = self.writer(text)
-        if writer:
-            facts["writer"] = writer
+        if "primary" in facts and "live" in facts["features"]:
+            # Never send the legacy --site request: it replaces the playback right.
+            # No setup option issues this right. Require an existing local one.
+            require(self.writer_here(text), "hns_primary_live_refused",
+                    next="A Handshake primary needs a local writer with a private playback connection.")
+            facts["playback"] = self.private_writer(self.writer_ready())
+        else:
+            writer = self.writer(text)
+            if writer:
+                facts["writer"] = writer
         pin = self.c["services"]["sha256"]
         name = hashlib.sha256((json.dumps(facts, sort_keys=True) + pin).encode()).hexdigest()[:16]
         output = self.root / "public" / ("host-" + name)
         prior = self.done.get("prepare")
         require(prior is None or prior["host"] == str(output), "inputs_changed_after_prepare")
-        saved = self.node("web2-host-compose-cli.ts", "--action", "compose", "--request", self.request("compose", {
+        private = "playback" in facts and "returning" not in facts
+        pinned = self.done.get("playback")
+        require(pinned is None or private and pinned["host"] == str(output), "inputs_changed_after_prepare")
+        request = {
             "facts": facts, "services": str(services), "servicesSha256": pin, "identities": str(self.root / "public/identities.json"),
             "issuer": self.done["issuer"], "bootstrap": str(self.inbox / "bootstrap-body.json"), "output": str(output),
             # The reviewer approved one set of files. A later run only checks it.
-            **({"approved": True} if "provisioned" in self.done else {})}))
+            **({"approved": True} if "provisioned" in self.done else {})}
+        if private:
+            selected = self.done["identities"]["identities"]
+            request.update(playbackSetup="resume" if pinned or prior else "first", selectedIdentities=selected)
+            data = json.dumps([self.fixed, facts, self.done["issuer"], self.done["identities"]], sort_keys=True)
+            intent = {"host": str(output), "servicesSha256": pin, "digest": hashlib.sha256(data.encode()).hexdigest()}
+            require(self.done.get("playback_intent", intent) == intent, "inputs_changed_after_prepare")
+        self.write(services, text, owned=True)
+        if private and "playback_intent" not in self.done:
+            # A rejected selection can be corrected until publication becomes possible.
+            checked = self.node("web2-host-compose-cli.ts", "--action", "validate-playback", "--request",
+                                self.request("compose", request))
+            require(checked == {"identities": selected, "servicesSha256": pin}, "private_live_preparation_changed")
+            self.save("playback_intent", intent)
+        saved = self.node("web2-host-compose-cli.ts", "--action", "compose", "--request", self.request("compose", request))
+        if private:
+            # A receipt belongs to the service account. Keep an independent
+            # digest in the setup journal before recognition or host review.
+            reason = "private_live_preparation_changed"
+            require(pinned or not any(k in self.done for k in ("attempts", "prepare", "review", "signed", "provisioned")), reason)
+            files, review = saved["files"], saved["review"]
+            require(review.get("servicesSha256") == pin and review.get("communityId") == selected["communityId"]
+                    and review.get("addresses") == selected["addresses"], reason)
+            for name, field in (("provision.json", "provisionSha256"), ("private-live.json", "playbackSha256"),
+                                ("private-live-units.json", "playbackUnitsSha256")):
+                require(files.get(name) and files[name] == review.get(field), reason)
+            data = json.dumps([facts, pin, self.done["issuer"], self.done["identities"], saved], sort_keys=True)
+            expected = {"host": str(output), "digest": hashlib.sha256(data.encode()).hexdigest()}
+            require(self.step("playback", lambda: expected) == expected, reason)
+            if "attempts" in self.done or prior:
+                require(type(self.done.get("attempts")) is int and self.done["attempts"] == 1
+                        and self.done.get("recognition", {}).get("checkedSha256") == files["provision.json"], reason)
+            require(prior or not any(k in self.done for k in ("review", "signed", "temporary_agent", "provisioned")), reason)
+            require("signed" not in self.done or "review" in self.done, reason)
+            require("signed" in self.done or not any(k in self.done for k in ("temporary_agent", "provisioned")), reason)
         self.host = output
         return saved
 

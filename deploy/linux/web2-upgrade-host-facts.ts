@@ -4,20 +4,23 @@
  * private key and writes nothing. Root checks every answer, and gets only digests
  * of the units, because it never installs text from here. */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { constants, readFileSync } from "node:fs";
+import { access, lstat, open, readFile, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { privateKeyToAccount } from "viem/accounts";
 import { parseInstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
 import { checkSavedWeb2Selection } from "../../apps/community-wizard/server/web2-journal.ts";
 import { redirectRecords } from "./web2-host-keys.ts";
 import { primaryAdmission } from "./primary-admission.ts";
 import { policyPrimary, primaryLocalEndpoint } from "./shared-ingress.ts";
 import { hash } from "./backend-state.ts";
-import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
-import type { Web2BootstrapRelease } from "./installed-release.ts";
+import { probePrivatePlayback } from "./private-live-launcher.ts";
+import { canonicalDigest, readPrivateJSON, readPrivateText, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
+import { verifyWeb2BootstrapRelease, type Web2BootstrapRelease } from "./installed-release.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { requireNoFreeLive, requireSettledPaidLive } from "./web2-live-paid-state.ts";
-import { selectsPaidLive } from "./web2-live-release.ts";
+import { requirePrivateWriter, selectsPaidLive, validateWeb2LivePolicy } from "./web2-live-release.ts";
 import { requireNoOldRewardPayment } from "./web2-reward-payment-state.ts";
 import { renderSystemdSystemUnit, resolveSystemdBootExecStart } from "./web2-host-provision.ts";
 import { UPGRADE_DATABASE_COPIES } from "../../packages/community-media/room.ts";
@@ -48,6 +51,41 @@ const why = (error: unknown) => {
   return cause === "full" || cause === "busy" ? { why: cause } : {};
 };
 
+// The current reader can still answer after its control path disappears.
+// Inspect the listener without taking the socket's only connection.
+async function requirePlaybackRestart(runtime: string, original: Web2RuntimeBindingPolicy,
+  bootstrapFile: string, trust: TrustAnchor) {
+  const control = join(runtime, "private-live.sock");
+  assert.equal(await realpath(control), control);
+  const socket = await lstat(control);
+  assert(socket.isSocket() && socket.uid === process.getuid!() && (socket.mode & 0o777) === 0o600);
+  await access(control, constants.W_OK);
+  const sockets = await readFile("/proc/self/net/unix", "utf8");
+  // A connected stream can have the same name. Require a listening stream.
+  assert(sockets.split("\n").some(row =>
+    /^\S+\s+\S+\s+\S+\s+00010000\s+0001\s+01\s+\d+ (.+)$/.exec(row)?.[1] === control));
+
+  // A running reader may have loaded modules that have since disappeared.
+  // Check setup's signed tree afresh, even when both upgrade releases are newer.
+  const release = original.graph.releaseRoot;
+  // Refuse extra links before the private record reader can recover a temporary name.
+  assert.equal((await lstat(bootstrapFile)).nlink, 1);
+  const record = await readPrivateJSON<SignedRecord<Web2BootstrapRelease>>(bootstrapFile, MAX);
+  assert(record.body.root === release && record.body.artifactDigest === original.bootstrapArtifactDigest &&
+    record.body.sourceDigest === original.bootstrapSourceDigest);
+  await verifyWeb2BootstrapRelease(record, trust);
+
+  const node = join(release, "toolchain/node");
+  for (const path of [node, join(release, "source/deploy/bee-writer/private-live-service.ts")]) {
+    assert.equal(await realpath(path), path);
+    const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    try {
+      assert((await file.stat()).isFile() && (await file.read(Buffer.alloc(1))).bytesRead === 1);
+    } finally { await file.close(); }
+  }
+  await access(node, constants.X_OK);
+}
+
 const actions = {
   async facts(input: { current: string }) {
     const { boot, backend, bootstrap, policy } = await installed(input.current);
@@ -60,6 +98,20 @@ const actions = {
       join(policy.bindingDirectory, "web2-original.json"), MAX), boot.trust);
     const primary = policyPrimary(policy);
     const endpoint = primary && await primaryLocalEndpoint(primary);
+    const live = policy.live;
+    let localPlayback;
+    if (primary && live?.enabled) {
+      assert(selectsPaidLive(live) && policy.ingress.tls.kind === "hns-primary" &&
+        policy.ingress.tls.placement?.ipv4 === backend.dns.serverIpv4, "hns_primary_live_refused");
+      const writer = requirePrivateWriter(live.privateWriter, backend.dns.serverIpv4);
+      validateWeb2LivePolicy(live);
+      const { serviceIP, serviceHash, playbackHash, feedOwner } = writer;
+      const site = { id: primary.hnsHostname.replaceAll(".", "-").slice(0, 54).replace(/-+$/, ""),
+        serviceIP, serviceHash, playbackHash, feedOwner: feedOwner.slice(2), allowedOrigins: [policy.origin] };
+      localPlayback = { liveSha256: canonicalDigest(live), writerSha256: canonicalDigest({
+        sites: [site], writerHost: new URL(live.swarmNodeUrl).hostname, gatewayHost: new URL(live.swarmGatewayUrl).hostname,
+      }) };
+    } else if (selectsPaidLive(live)) assert(!live.privateWriter, "private_live_requires_primary");
     const { frontPort, innerPort, wizardDirectory } = await readPrivateJSON<{
       frontPort: number; innerPort: number; wizardDirectory: string;
     }>(boot.runtimeProfileFile, MAX);
@@ -83,6 +135,7 @@ const actions = {
         primaryAddress: endpoint.address,
         hostnameMode: "hns-primary",
         primaryPlacement: {
+          ...localPlayback,
           ingressSha256: canonicalDigest(policy.ingress),
           records: redirectRecords(primary, backend.dns.serverIpv4),
         },
@@ -92,9 +145,71 @@ const actions = {
         ...(endpoint && { primary: { name: endpoint.name, ...endpoint.identity } }),
         ens: policy.ensMirrorAdmissionSha256 !== undefined || backend.ensMirrorAdmissionFile !== undefined,
       },
-      writer: selectsPaidLive(policy.live) ? (policy.ingress.writer !== undefined ? "here" : "elsewhere") : null,
+      writer: selectsPaidLive(policy.live) ? (localPlayback || policy.ingress.writer !== undefined ? "here" : "elsewhere") : null,
       containers: policy.target.containers.map(({ key, name, user, argv, network, ports }) => ({ key, name, user, argv, network, ports })),
     };
+  },
+
+  // A running peer has already read its token. Check the next boot's
+  // files as the service account, then ask the current peer for the piece.
+  async "private-playback"(input: { current: string; stage: string; generation: number; liveSha256: string;
+    originalBootstrap: string; writerFiles: Record<string, string> }) {
+    try {
+      const { boot, backend, bootstrap, policy } = await installed(input.current);
+      const { live, nativeRuntimeDirectory, installationId, generation, graph } = policy;
+      assert(policyPrimary(policy) && generation === input.generation &&
+        selectsPaidLive(live) && canonicalDigest(live) === input.liveSha256);
+      const writer = requirePrivateWriter(live.privateWriter, backend.dns.serverIpv4);
+      const folder = join(policy.target.stateRoot, "private-playback");
+      const receipt = await readPrivateJSON<{ files: Record<string, string> }>(join(input.stage, "receipt.json"), MAX);
+      const raw = await readPrivateText(join(folder, "private-live.json"), MAX);
+      assert(hash(raw) === receipt.files["private-live.json"]);
+      const peer = JSON.parse(raw);
+      assert.deepEqual(peer.trust, boot.trust);
+      assert.deepEqual(peer.policy.live, live);
+      assert(peer.policy.installationId === installationId && peer.policy.origin === policy.origin &&
+        peer.policy.target.stateRoot === policy.target.stateRoot && peer.policy.bindingDirectory === policy.bindingDirectory &&
+        peer.policy.nativeRuntimeDirectory === nativeRuntimeDirectory && peer.policy.graph.durableScope === graph.durableScope);
+      // The retained peer pins its first writer. Neither the signed running
+      // release nor the proposed release can substitute a different set.
+      if (canonicalDigest(peer.writerFiles) !== canonicalDigest(input.writerFiles) ||
+        Object.entries(input.writerFiles).some(([name, pin]) => bootstrap.files["source/deploy/bee-writer/" + name] !== pin))
+        return { code: "private_live_writer_incompatible" };
+
+      // Match the launcher's exact bytes even before the first publication.
+      assert(live.nodeAuthTokenFile);
+      const feed = await readPrivateText(live.feedKeyFile, 4096);
+      assert(privateKeyToAccount(feed as `0x${string}`).address.toLowerCase() === writer.feedOwner &&
+        hash(await readPrivateText(live.nodeAuthTokenFile, 4096)) === writer.serviceHash);
+
+      // Root checks the full digests and startup stamp. The peer must also
+      // be able to reopen each dependency under the service account.
+      const library = "/opt/pirate-writer/";
+      // Match the installed reader even when a parent directory is a link.
+      const canonicalPaths = [...Object.keys(input.writerFiles).map(name => library + name), library + "node",
+        "/etc/systemd/system/pirate-writer-proxy.service"];
+      for (const path of canonicalPaths) assert.equal(await realpath(path), path);
+      for (const path of [...canonicalPaths, "/etc/pirate-writer/public.json", "/etc/pirate-writer/sites.json"]) {
+        const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+        try { await file.read(Buffer.alloc(1)); } finally { await file.close(); }
+      }
+
+      const token = (await readPrivateText(join(folder, "token"), 1026)).replace(/\r?\n$/, "");
+      assert(/^[\x21-\x7e]{32,1024}$/.test(token) && hash(token) === writer.playbackHash);
+      const directory = join(nativeRuntimeDirectory, "private-live");
+      const { bootId, originalDigest } = await readPrivateJSON<{ bootId: string; originalDigest: string }>(
+        join(directory, "reader.json"), 16_384);
+      assert([bootId, originalDigest].every(value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value)));
+      await probePrivatePlayback(directory, {
+        bootId, originalDigest, generation, hostInstallationId: installationId, durableScope: graph.durableScope,
+        feedOwner: writer.feedOwner.slice(2), nodeUrl: live.swarmNodeUrl, gatewayUrl: live.swarmGatewayUrl,
+        paidOwner: live.paidOwner.toLowerCase(), hostWallet: live.hostWallet.toLowerCase(),
+      }, writer);
+      await requirePlaybackRestart(nativeRuntimeDirectory, peer.policy, input.originalBootstrap, boot.trust);
+      return { code: null };
+    } catch {
+      return { code: "private_live_playback_unavailable" };
+    }
   },
 
   async "ens-page"(input: { current: string }) {

@@ -8,9 +8,10 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { parseMemberInstall, type Web2EnsMirrorConfig } from "../../apps/community-wizard/server/web2-ens-mirror-admission.ts";
 import { canonical, insist, object } from "../../packages/community/common.ts";
-import { hash, privateDirectory } from "./backend-state.ts";
+import { hash, privateDirectory, syncDirectory } from "./backend-state.ts";
 import { requireRedirectName } from "./shared-ingress.ts";
-import { readPrivateJSON, verifyRecord, type SignedRecord } from "./installed-records.ts";
+import { requirePhoneKey } from "./phone-address.ts";
+import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
 import { issueWeb2EnsMirrorAdmission } from "./web2-ens-mirror-admission-issuer.ts";
 import { readAdmittedCar, readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
@@ -24,6 +25,8 @@ export interface HostEnsRequest extends HostEnsNameRequest {
    * command issues a member selection. */
   hostnameMode?: "hns-primary";
   member?: SignedRecord<unknown>;
+  /** A member retry may only read this admission, never replace it. */
+  existingAdmission?: string;
   /** The installed release and its reviewed file list. */
   release: string;
   bootstrap: string;
@@ -34,12 +37,16 @@ export interface HostEnsRequest extends HostEnsNameRequest {
 
 export type HostEnsSetup =
   | Exclude<HostEnsName, { state: "ready" }>
+  | { state: "pointer_changed" }
   | { state: "ready"; ensName: string; content: "none" | "ipns" | "other"; admissionFile: string; rootCid: string };
 
 /** The admission signs the absolute archive path. A return must explain the
- * folder change from exactly the same inputs as the original setup. */
+ * folder change from exactly the same inputs as the original setup. For a
+ * member this commits the observation even before setup saves its journal.
+ * An explicit key alone cannot distinguish an empty name from a visible key. */
 export function hostEnsFolder(config: Web2EnsMirrorConfig, origin: string, communityId: string,
-  bootstrap: Web2BootstrapRelease, member?: ReturnType<typeof parseMemberInstall>) {
+  bootstrap: Web2BootstrapRelease, member?: { selection: ReturnType<typeof parseMemberInstall>;
+    content: Extract<HostEnsName, { state: "ready" }>["content"] }) {
   const kind = member ? "member" : "listener";
   return hash(canonical({ config: { ...config }, origin, communityId,
     inventorySha256: bootstrap.files[kind + "/inventory.json"],
@@ -47,10 +54,21 @@ export function hostEnsFolder(config: Web2EnsMirrorConfig, origin: string, commu
     sourceHead: bootstrap.sourceHead, ...(member && { member }) })).slice(0, 16);
 }
 
-export async function prepareHostEns(
-  request: HostEnsRequest,
-  readName: (request: HostEnsNameRequest) => Promise<HostEnsName> = hostEnsName,
-): Promise<HostEnsSetup> {
+/** A host-supplied signed selection. Only its public digest enters the setup journal. */
+export async function readSetupMember(directory: string, state: string, ipv4: string, trust: TrustAnchor, expected?: string) {
+  const signed = await readPrivateJSON<SignedRecord<unknown>>(join(directory, "member.json")).catch(error => {
+    throw Error(error.code === "ENOENT" ? "host_setup_ens_member_required" : "host_setup_ens_member_invalid");
+  });
+  let member: ReturnType<typeof parseMemberInstall>;
+  try { member = parseMemberInstall(verifyRecord(signed, trust)); }
+  catch { throw Error("host_setup_ens_member_invalid"); }
+  const digest = canonicalDigest(member);
+  insist(member.phone.ipv4 === ipv4 && (expected === undefined || expected === digest), "host_setup_ens_member_changed");
+  await requirePhoneKey(join(state, "ingress-data"), member.phone.publicKey);
+  return { signed, digest };
+}
+
+export async function checkHostEnsInputs(request: HostEnsRequest) {
   const bootstrap = await readPrivateJSON<Web2BootstrapRelease>(request.bootstrap, 16 * 1024 ** 2);
   const { installationId, communityId, issuerDir } = request;
   const origin = "https://" + request.hostname;
@@ -87,14 +105,32 @@ export async function prepareHostEns(
       member.packerSha256 === packerSha256 && member.version === await checkRelease(),
       "host_setup_ens_member_changed");
   }
+  return { bootstrap, issuer, member, checkRelease, bundle, packer, inventorySha256 };
+}
+
+export async function prepareHostEns(
+  request: HostEnsRequest,
+  readName: (request: HostEnsNameRequest) => Promise<HostEnsName> = hostEnsName,
+): Promise<HostEnsSetup> {
+  const { bootstrap, issuer, member, checkRelease, bundle, packer, inventorySha256 } = await checkHostEnsInputs(request);
+  const { installationId, communityId, issuerDir } = request;
+  const origin = "https://" + request.hostname;
   const name = await readName(request);
   if (name.state !== "ready") return name;
   const { ensName, content, config } = name;
   if (member) insist(member.ens === ensName && ensName === config.ens, "host_setup_ens_member_changed");
   await privateDirectory(request.directory);
   // The name of the folder covers every input, so another choice never reuses it.
-  const folder = join(request.directory, hostEnsFolder(config, origin, communityId, bootstrap, member));
+  const folderFor = (observed: typeof content) => join(request.directory, hostEnsFolder(config, origin, communityId,
+    bootstrap, member && { selection: member, content: observed }));
+  const folder = folderFor(content);
   const admissionFile = join(folder, "admission.json"), page = join(folder, "page"), carFile = join(page, "car/site.car");
+  if (request.existingAdmission !== undefined && (!member || admissionFile !== request.existingAdmission)) {
+    const kinds = ["none", "ipns", "other"] as const;
+    if (member && kinds.some(kind => join(folderFor(kind), "admission.json") === request.existingAdmission))
+      return { state: "pointer_changed" };
+    throw Error("host_setup_ens_admission_changed");
+  }
   const { trust } = issuer ?? await readWeb2HostIssuerPublic(issuerDir);
   const read = async () => {
     const saved = await readSignedWeb2EnsMirrorAdmission({ admissionFile, optional: true, trust, installationId, canonicalOrigin: origin });
@@ -109,6 +145,7 @@ export async function prepareHostEns(
   };
   const finished = await read();
   if (finished) return finished;
+  insist(request.existingAdmission === undefined, "host_setup_ens_admission_changed");
 
   // The admission is written last, so a folder without it is an interrupted run.
   await rm(folder, { recursive: true, force: true });
@@ -142,6 +179,8 @@ export async function prepareHostEns(
     carSha256: packed.carSha256, releaseManifestSha256: packed.releaseManifestSha256 }) + "\n", { flag: "wx", mode: 0o600 });
   await chmod(join(page, "car"), 0o700);
   await chmod(carFile, 0o600);
+  // Persist the member folder in its parent before the issuer syncs its contents.
+  if (member) await syncDirectory(request.directory);
   await issueWeb2EnsMirrorAdmission({ issuerDir, installationId, canonicalOrigin: origin, receiptFile, carFile, ensConfig: config,
     ...(member && { member: request.member }), outFile: admissionFile });
   const made = await read();

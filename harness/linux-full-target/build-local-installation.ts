@@ -40,10 +40,12 @@ export function installationEntryPoints(profile:CandidateBuildOptions["profile"]
     // web2-host-setup-cli.py runs these on a host that has only the shipment.
     "web2-host-compose-cli","web2-host-names-cli","web2-host-session-cli","web2-lifetime-preflight","web2-provisioning-preflight","docker-image-identity",
     // harness/community-copy.ts starts this one over SSH.
-    "web2-community-copy-cli"]
+    "web2-community-copy-cli",
+    // Import the disabled host peer without starting it.
+    "private-live-service"]
   :["local-install-main"];
  return files.map((file,index)=>{
-  const source="deploy/linux/"+file+".ts";
+  const source=(file==="private-live-service"?"deploy/bee-writer/":"deploy/linux/")+file+".ts";
   const name=index===0?"installed-entrypoint-import":"installed-"+file.replace(/^web2-/,"")+"-import";
   return {source,name,importArgs(output:string,loader:string){
    const url=pathToFileURL(join(output,"source",source)).href;
@@ -97,7 +99,7 @@ type Copied={source:string;output:string;sha256:string};
 /** Tracked files that every release carries as source. */
 export const isShippedSource=(p:string)=>p.startsWith("packages/") || p.startsWith("services/") ||
  p.startsWith("harness/linux-full-target/") || p.startsWith("deploy/linux/") ||
- /^deploy\/bee-writer\/(bee-proxy\.mjs|viewer-pieces\.mjs|install-writer\.py|one_server\.py|writer_binding\.py)$/.test(p) || p.startsWith("apps/community-wizard/server/") ||
+ /^deploy\/bee-writer\/(bee-proxy\.mjs|viewer-pieces\.mjs|private-live-(peer|service)\.ts|install-writer\.py|one_server\.py|writer_binding\.py)$/.test(p) || p.startsWith("apps/community-wizard/server/") ||
  // It pins the code of the hosted Workers. `community-upgrade` compares it between two releases.
  p==="harness/managed-configuration-delivery.ts" ||
  /^(package(-lock)?\.json|tsconfig[^/]*\.json)$/.test(p);

@@ -35,15 +35,15 @@ PARTS = {
     "download": "81b9e3a8c546c00c100797a4308d127c5c5017317e5b78160c57dacb312be6d8",
     "updates": "85ee3be9c5c8a7609c5b1c75874b515b9d51082ed22165135f9ff62ace2e5040",
     "choices": "63f82fe7a060d778f62713226c63987ff17fa008ead5ee2d58b88833c07d7174",
-    "host": "471cb451594fc6b682664c4d8030e0cddbf885c87d3e4dfe1cf5019751e3bda9",
-    "record": "dcbcf32ef027a98008b605634145db12e8e8a6f4edd890911f41dfd174029b89",
+    "host": "140bcf139e8670dfe3da5cd7787e1b7ca7f30d2d3f07cb2813463e9781a0c5ab",
+    "record": "bd75d2b9bf3a987e8fc512980583fe5a5e4c74ee786f437d2b9f7d5a561cd73c",
     "room": "892f0ab71c04e0486f6f625853acbe768156811450d06617413f7edcaa7147f1",
     "space": "85782d04676b703bf105c3590c8f9be37166b5393e71d437c091ec76c6dd33f9",
     "release": "67d0687e9ccb0a940d33dcc7c2b6368ce0235a599d89addf5112bfc3f33a8a56",
     "names": "1634f3f3edb5cf28f32dceb6aed4ce46027d6f5bcbe0175484821e000733ec8a",
     "writer": "07a0799338cb73023593f1b80628f5fe2b6ff894ac45ef8edc7b9cf12cf8f4d3",
-    "compose": "2e68ed479f34707bf23f30e1c935080ecbedf18a8abc82251d84c75691bc298a",
-    "approval": "2cf826024e42608503b741a80bd27f8349f2cfb8b1bb2426f416f0bd4146cd63",
+    "compose": "50b7bc191cbad14d8fddacbc0986d322f347afff6a9abd2325b70d3ce9f03643",
+    "approval": "df2b110076b172bf99f55f83eb09e94b98f731e13155a1fd6a8c2be4d334167b",
     "units": "f0642f10ef22ae0f4253244084c5111d1b8b8defec6eca3dc3069e39dc765e2a",
     "attended": "f87b13d115adfcf9cee494820e998a9b91d278c3517d0ba3a31e1510699f7934",
 }
@@ -190,16 +190,32 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
             self.names_back()
         if "signed" not in self.done:
             self.recognition()
+        if "playback" in self.done and "attempts" in self.done and "signed" not in self.done:
+            # The count is a reservation, never evidence of preparation or review.
+            verified = self.playback_attempt()
+            require(self.step("prepare", lambda: verified) == verified, "private_live_preparation_changed")
         if "prepare" not in self.done:
             self.check()
             self.preflight()
-        self.step("prepare", self.prepare)
-        self.step("review", self.review)
+        prepared = self.step("prepare", self.prepare)
+        if "playback" in self.done:
+            # An interrupted private setup never starts a second attempt.
+            require(self.done.get("attempts") == 1 and prepared["attempt"] == "setup-1",
+                    "private_live_preparation_changed")
+        reviewed = self.step("review", self.review)
+        if "playback" in self.done:
+            require(reviewed == prepared["commitment"] and self.approve in (None, reviewed),
+                    "approved_commitment_mismatch")
         self.step("signed", self.sign)
         if "returning" in self.c:
             self.step("return_permit", self.permit_return)
         self.step("temporary_agent", self.temporary_agent)
         self.step("provisioned", self.provisioned)
+        if "playback" in self.done:
+            # Staging cannot prove that either launch path has a working reader.
+            raise Stop("private_live_installation_required", ready=False,
+                       next="The site is closed. Setup still needs to install and verify the private playback right, "
+                            "configuration, socket and service before the Wizard can start.")
         self.step("credential", self.credential)
         self.step("agent_unit", lambda: self.agent("emit-unit"))
         self.step("units", self.install_units)
@@ -250,9 +266,9 @@ def main(args, host):
             if choices:
                 check_return_choice(choices)
             # Never take a recognition credential without its services file.
-            # The primary listener cannot share an installation with a writer.
+            # A primary still needs independent trust before any host step.
             if choices and choices.get("hostnameMode") == "hns-primary":
-                require(PRIMARY_REGISTRAR_SHA256 and "live" not in choices["features"]
+                require(PRIMARY_REGISTRAR_SHA256
                         and ("recognition" not in choices or "services" in choices),
                         "hns_primary_trust_unavailable")
             key = take_key(choices["recognition"]["credentials"]) if choices and "recognition" in choices else None

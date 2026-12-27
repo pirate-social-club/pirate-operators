@@ -12,6 +12,13 @@ test("primary admission survives a restart and closes on a move or rollback", { 
     ["prepared", "challenge", "approved", "restart", "moved", "reapproved", "rollback refused"]);
 });
 
+test("the approval watcher cancels a forwarded upload and reopens a fresh phone pool", { timeout: 60000 }, async t => {
+  const run = await lowPortNamespace(t, 50000, true);
+  if (!run) return t.skip("this host does not allow a private network namespace");
+  assert.deepEqual(await run(80, join(import.meta.dirname, "fixtures/primary-admission.ts"), "phone-watch"),
+    ["prepared", "closed", "cancelled", "reopened"]);
+});
+
 for (const mode of ["funded", "unfunded", "recovery"]) {
   test("primary listener uses current proof and durable delivery for " + mode, { timeout: 60000 }, async t => {
     const run = await lowPortNamespace(t, 50000);

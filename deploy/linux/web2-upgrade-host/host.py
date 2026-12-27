@@ -67,15 +67,20 @@ def valid_names(facts):
     if "hostnameMode" not in facts:
         return names.keys() == {"hns", "ens"} and "primaryPlacement" not in facts
     if (facts["hostnameMode"] != "hns-primary" or names.keys() != {"hns", "ens", "primary"}
-            or not names["hns"] or facts["writer"] is not None):
+            or not names["hns"] or facts["writer"] not in (None, "here")):
         return False
     primary = names["primary"]
     pins, name, placement = primary["allowedSpkiSha256"], primary["name"], facts["primaryPlacement"]
+    fields = {"ingressSha256", "records"}
+    if facts["writer"] == "here":
+        fields.update(("liveSha256", "writerSha256"))
+        if not all(HEX.fullmatch(placement[k]) for k in ("liveSha256", "writerSha256")):
+            return False
     return (primary.keys() == {"name", "tlsCertSha256", "allowedSpkiSha256"}
             and hns_name(primary["name"], None) and facts["origin"] == "https://" + primary["name"]
             and HEX.fullmatch(primary["tlsCertSha256"]) and type(pins) is list and 1 <= len(pins) <= 2
             and all(HEX.fullmatch(pin) for pin in pins) and len(set(pins)) == len(pins)
-            and placement.keys() == {"ingressSha256", "records"} and HEX.fullmatch(placement["ingressSha256"])
+            and placement.keys() == fields and HEX.fullmatch(placement["ingressSha256"])
             and placement["records"] == [f"{name}. A {facts['serverIpv4']}", *(f"_443._tcp.{name}. TLSA 3 1 1 {pin}" for pin in pins)])
 
 
@@ -547,6 +552,24 @@ class Host(Machine):
         update = (f"sudo tar -xf {archive} --strip-components=4 release/source/deploy/bee-writer && "
                   "sudo /usr/bin/python3 -I -B install-writer.py /etc/pirate-writer/choices.json .")
         expected = self.done.get("release", {}).get("writerFiles") or {}
+        if self.facts.get("hostnameMode") == "hns-primary":
+            # Refuse an incompatible shipment before suggesting a writer
+            # replacement. Either boot will still use the first peer's pins.
+            incompatible = "private_live_writer_incompatible"
+            unavailable = "private_live_playback_unavailable"
+            require(set(expected) == set(WRITER_FILES), incompatible)
+            try:
+                stage = json.loads((SETUP / self.id / "steps.json").read_bytes())["prepare"]["host"]
+                answer = self.helper("private-playback", current=self.facts["service"], stage=stage,
+                                     originalBootstrap=str(KEYS / self.id / "signed/bootstrap.json"),
+                                     generation=self.facts["generation"], liveSha256=self.facts["primaryPlacement"]["liveSha256"],
+                                     writerFiles=expected)
+            except (Stop, OSError, ValueError, KeyError, TypeError):
+                raise Stop(unavailable) from None
+            require(answer != {"code": incompatible}, incompatible,
+                    next="Keep the current writer. This release cannot use the same writer on upgrade and return.")
+            require(answer == {"code": None}, unavailable,
+                    next="Check the installed playback configuration, playback right and known piece before repeating.")
         if set(expected) != set(WRITER_FILES) or any(writer_digest(WRITER_LIB / name) != expected[name] for name in WRITER_FILES):
             raise Stop("live_writer_outdated", cause="files_differ", command=update,
                        next="Update the storage writer on this server first, when no Live is running and no replay is still being prepared: "
@@ -556,6 +579,16 @@ class Host(Machine):
                        next="The storage writer proxy on this server is not running, did not answer, or is not listening on port 17633. "
                             f"When no Live is running and no replay is still being prepared, run `{update}` in a separate empty folder (not the release folder, or check journalctl -u {WRITER_UNIT}), "
                             "then repeat this command. The site was not stopped.")
+        if self.facts.get("hostnameMode") == "hns-primary":
+            try:
+                admitted = json.loads((WRITER_ETC / "sites.json").read_bytes())
+                public = json.loads((WRITER_ETC / "public.json").read_bytes())
+                selected = {key: public[key] for key in ("sites", "writerHost", "gatewayHost")}
+                require(same(admitted, selected["sites"]) and
+                        canonical_digest(selected) == self.facts["primaryPlacement"]["writerSha256"],
+                        "live_writer_admission_changed")
+            except (OSError, ValueError, KeyError, TypeError):
+                raise Stop("live_writer_admission_changed") from None
         if not writer_stamp_matches():
             raise Stop("live_writer_outdated", cause="proxy_outdated", command=update,
                        next="The storage writer on this server still runs an older program. When no Live is running and no replay is still being prepared, "

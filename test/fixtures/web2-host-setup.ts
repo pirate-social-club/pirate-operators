@@ -33,7 +33,7 @@ export async function hostServicesFixture(communityId: Hex, features: string[]) 
   const publicity = "The recording stays private.";
   return {
     schema: "pirate.web2-host-services/1", communityId, chainRpcUrl: "https://rpc.example/rpc",
-    signing: { origin: "https://sign.example", closureSha256: "5".repeat(64) }, managedInputsTrust: fixture.host.trust,
+    signing: { origin: "https://sign.example", closureSha256: h("5") }, managedInputsTrust: fixture.host.trust,
     enrollment: { notice: "offline", policy },
     deployment: { freshness: { maxSafeBlockAgeSeconds: String(policy.maxSafeBlockAgeSeconds) },
       ipfsGateways: ["https://one.example", "https://two.example"], managedOrigin: "https://managed.example",
