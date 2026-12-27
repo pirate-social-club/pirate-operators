@@ -11,7 +11,7 @@ import type { ingressFixture } from "./linux-web2-installation.ts";
 
 // In the isolated namespace, drive the same HTTP entrance directly to hold
 // latency constant. The real Caddy checks run separately in the same fixture.
-export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, p: PublicIngress, communityId: string) {
+export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, p: PublicIngress, communityId: string, replayLimits = false) {
   const origin = "https://page.example", base = "/api/named/actions/uploads/" + randomUUID();
   const bearer = "Bearer " + "a".repeat(64);
   const total = 25 * 1024 * 1024;
@@ -55,7 +55,7 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
   });
   const pools = await applicationPools(p, () => {});
   const entrance = phoneActions(p, pools, communityId,
-    { idleMs: 1600, totalMs: 60000, controlMs: 1000 });
+    { idleMs: 1600, totalMs: replayLimits ? 3000 : 60000, controlMs: 1000 });
   const closing = phoneSite(p.phone!).includes(">Connection close");
   const server = createServer((req, res) => {
     if (closing && req.method === "PUT") res.setHeader("Connection", "close");
@@ -106,7 +106,64 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
   const piece = async (data: string, extra = {}, lose?: "middle" | "last") =>
     (await send(Buffer.from(data), "PUT", extra, lose)).status;
   const counts = (files: number, sealed: number) => assert.deepEqual([stored, posts], [files, sealed]);
+  async function limits() {
+    size = 6;
+    const start = async (data = "abc") => {
+      transfer = randomUUID();
+      offset = 0;
+      assert.equal(await piece(data), 204);
+      return transfer;
+    };
+    const slow = async (data: string) => (await send(Buffer.from(data), "PUT", {}, undefined, "slow")).status;
+    // A change between the first owner read and the last byte must release
+    // the old owner's slot before another request can use the account.
+    await start();
+    const changed = await send(Buffer.from("abc"), "PUT", {}, undefined, "change-owner");
+    assert.equal(changed.status, 409, "owner changed during live repeat");
+    owner = "fixture";
+    const held = await start();
+    await start();
+    transfer = randomUUID();
+    assert.equal(await piece("abc"), 429);
+    // One slot is idle. The other makes progress for two successive
+    // repeats, crossing the separate 3000 ms deadline during the second.
+    transfer = held;
+    assert.equal(await slow("abc"), 204);
+    assert.equal(await slow("abc"), 409, "repeats extended the total deadline");
+    offset = 3;
+    assert.equal(await piece("def"), 409);
+    assert.equal(abandoned, 3);
+
+    // Neither older bytes nor a known length mismatch keep a PUT alive.
+    size = 9;
+    await start();
+    offset = 3;
+    assert.equal(await piece("def"), 204);
+    offset = 0;
+    assert.equal(await slow("abc"), 409);
+    assert.equal(abandoned, 4);
+    await start("ab");
+    assert.equal(await slow("abc"), 409);
+    assert.equal(abandoned, 5);
+
+    // Both places must be available again. Lose two acknowledgements at
+    // a nonzero offset without writing that part to the application twice.
+    size = 6;
+    const before = puts;
+    await start();
+    await start("a");
+    offset = 1;
+    assert.equal(await piece("bcd"), 204);
+    assert.equal(await slow("bcd"), 204);
+    assert.equal(await piece("bcd"), 204);
+    assert.equal(await piece("bcx"), 409);
+    offset = 4;
+    assert.equal(await piece("ef"), 200);
+    assert.equal(puts, before + 2);
+    return { stored, bytes: last.toString() };
+  }
   try {
+    if (replayLimits) return await limits();
     let preflights = 0, until = 0;
     const body = Buffer.alloc(partBytes, 7);
     const start = performance.now();

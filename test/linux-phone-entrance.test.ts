@@ -13,3 +13,11 @@ test("one primary and anonymous phone entrance orders, renews, reports failure a
     t.diagnostic(JSON.stringify(result));
     t.diagnostic(JSON.stringify({ large, audience }));
   });
+
+test("live phone repeats respect ownership, idle time, the total deadline and account capacity",
+  { timeout: 30000 }, async t => {
+    const run = await lowPortNamespace(t, 25000);
+    if (!run) return t.skip("this host does not allow a private network namespace");
+    const result = await run(80, join(import.meta.dirname, "fixtures/phone-entrance.ts"), "replays");
+    assert.deepEqual(result, { stored: 1, bytes: "abcdef" });
+  });

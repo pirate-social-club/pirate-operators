@@ -31,7 +31,7 @@ const headers = { Origin: page, "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "emp
 const interfaces = (await readFile("/proc/net/dev", "utf8")).trim().split("\n").slice(2);
 assert.deepEqual(interfaces.map(line => line.split(":")[0].trim()), ["lo"]);
 const f = await ingressFixture();
-try {
+async function exercise() {
   // The fixture uses a self-signed application leaf as its own authority.
   await writeFile(join(f.root, "server.crt"), await readFile(f.ingress.upstreamCaFile), { mode: 0o600 });
   const entrance = await sharedLeaf(f.root, "DNS:" + name, name);
@@ -54,6 +54,10 @@ try {
   await placeCommunityReturn({ state: f.root, keys, setup, opened, copySha256: "f".repeat(64) });
   assert.deepEqual(await readFile(file), bytes);
   const p = ingress.publicIngressFrom({ ...primary, phone });
+  if (process.argv[2] === "replays") {
+    process.stdout.write(JSON.stringify(await phoneParts(f, p, post, true)));
+    return;
+  }
   assert(policyFiles({ origin: p.origin, ingress: p, graph: {} } as unknown as Web2RuntimeBindingPolicy).keys.includes(file));
   for (const invalid of [undefined, {}, { ...phone, ipv4: "127.0.0.1" }, { ...phone, ipv4: "::1" },
     { ...phone, ipv4: "10.0.0.1" }, { ...phone, origins: [] }, { ...phone, origins: ["*"] },
@@ -414,7 +418,8 @@ try {
     process.stdout.write(JSON.stringify({ issued: ca.state.issued, challenges: ca.state.challenges, persisted: true,
       metrics, large: selected.large, audience: { ...audience, refused } }));
   } finally { ca.close(); }
-} finally {
+}
+try { await exercise(); } finally {
   await f.close();
   await rm(f.root, { recursive: true, force: true });
 }
