@@ -18,6 +18,7 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
   let size = total, offset = 0, transfer = randomUUID(), auth = 200;
   let stored = 0, posts = 0, puts = 0, received = 0, connections = 0;
   let refusal = 0, abandoned = 0;
+  let owner = "fixture", checked: (() => void) | undefined;
   let last: Buffer = Buffer.alloc(0), loseLast: (() => void) | undefined;
   const before = process.memoryUsage.rss();
   let peak = before;
@@ -27,8 +28,12 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
     res.setHeader("Content-Type", "application/json");
     for (const field of ["save-data", "x-requested-with", "x-future", partHeader]) assert(!req.headers[field]);
     if (req.method === "OPTIONS") return void res.writeHead(204).end();
-    if (req.url?.endsWith("/profile/owner"))
-      return void res.writeHead(auth).end(JSON.stringify({ communityId, accountId: "fixture" }));
+    if (req.url?.endsWith("/profile/owner")) {
+      res.writeHead(auth).end(JSON.stringify({ communityId, accountId: owner }));
+      checked?.();
+      checked = undefined;
+      return;
+    }
     if (req.url?.endsWith("/seal")) {
       posts++;
       return void res.end("{}");
@@ -61,8 +66,8 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
   const address = server.address();
   assert(address && typeof address !== "string");
   const port = address.port;
-  function send(data: Buffer, method = "PUT", extra = {}, lose?: "middle" | "last") {
-    return new Promise<{ status: number; age: number; restart?: string }>((resolve, reject) => {
+  function send(data: Buffer, method = "PUT", extra = {}, lose?: "middle" | "last", replay?: "slow" | "change-owner") {
+    return new Promise<{ status: number; age: number; restart?: string; body: string }>((resolve, reject) => {
       const client = request({ host: "127.0.0.1", port, method, path: base + (method === "POST" ? "/seal" : "/audio"),
         signal: AbortSignal.timeout(5000), headers: { Origin: origin, ...(
           method === "OPTIONS" ? { "Access-Control-Request-Method": "PUT",
@@ -71,15 +76,28 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
               ...(method === "PUT" && { [partHeader]: [transfer, offset, size].join(" ") }),
               "Content-Length": data.length }), ...extra },
       }, res => {
-        res.resume();
+        let body = "";
+        res.on("data", chunk => { body += chunk; });
         res.once("end", () => resolve({
+          body,
           status: res.statusCode!, restart: String(res.headers["x-pirate-upload-restart"]),
           age: Number(res.headers["access-control-max-age"] ?? 0),
         }));
       });
-      client.once("error", error => lose ? resolve({ status: 0, age: 0 }) : reject(error));
+      client.once("error", error => lose ? resolve({ status: 0, age: 0, body: "" }) : reject(error));
       if (lose === "last") loseLast = () => { loseLast = undefined; client.destroy(Error("lost_answer")); };
-      if (lose === "middle") {
+      if (replay) {
+        const admitted = Promise.withResolvers<void>();
+        checked = admitted.resolve;
+        client.write(data.subarray(0, 1));
+        void admitted.promise.then(async () => {
+          if (replay === "change-owner") owner = "replacement";
+          else await delay(950);
+          client.write(data.subarray(1, 2));
+          await delay(replay === "slow" ? 950 : 50);
+          client.end(data.subarray(2));
+        }).catch(reject);
+      } else if (lose === "middle") {
         client.write(data.subarray(0, 1));
         setTimeout(() => client.destroy(Error("lost_body")), 80);
       } else client.end(data);
@@ -157,6 +175,14 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
     assert.equal(await piece("abc"), 204);
     offset = 3;
     assert.equal(await piece("def"), 200);
+    // A matching final piece starts before expiry and keeps progressing
+    // for longer than the 1600 ms receipt lifetime.
+    const completedPuts = puts;
+    const slow = await send(Buffer.from("def"), "PUT", {}, undefined, "slow");
+    assert.equal(slow.status, 200);
+    assert.equal(slow.body, '{"uploaded":true}');
+    assert.equal(await piece("deg"), 409);
+    assert.equal(puts, completedPuts);
     const beforeIdle = abandoned;
     transfer = randomUUID();
     offset = 0;
@@ -197,6 +223,10 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
     assert.equal(await piece("def"), 200);
     assert.equal(await piece("def"), 200);
     assert.equal(last.toString(), "abcdef");
+    const finished = puts;
+    const changed = await send(Buffer.from("def"), "PUT", {}, undefined, "change-owner");
+    assert.equal(changed.status, 409, "the old owner receipt survived a change during replay");
+    assert.equal(puts, finished);
     counts(files + 1, 2);
     assert.equal(preflights, 1);
     return metrics;
