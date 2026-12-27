@@ -45,15 +45,34 @@ available. Restoring access to the encrypted deployment state is required
 to remove the registrar key. Removal preserves the recorded approval binding
 even if the value in custody has changed. Rotate it in a separate update.
 
-The registrar uses `registrarInstallationTransport` for the table.
-A listed origin never retries through direct fetch. Keep its
-row in place during outages or rotation. Losing a whole row makes that
-origin unlisted. Treat an unavailable table as configuration failure.
+The Wizard sends `hostnameMode` set to `hns-primary` for primary preparation
+and redemption. A missing route stops preparation. The registrar records
+the selection in the preparation digest, so even a retry without that field
+cannot switch a prepared primary to ordinary HTTPS. Ordinary sites keep
+their original digest. Never infer the selection from a hostname suffix.
 
-Unlisted origins retain the ordinary HTTPS checks. There is no suffix test
-or separate Handshake intent flag. A name absent from public DNS will fail
-ordinary resolution. If the same name also works on public HTTPS, only the
-table selects Handshake verification. An origin match selects a transport.
+Before changing routes, compare the proposed package with the independently
+reviewed list of enrolled and installed primaries. Keep that list in
+`primary.installations` across outages. A route alone permits preparation
+before the enrollment ID exists. It cannot authorize registration or a new
+approval. Each installation entry needs the following fields.
+
+- Use the Wizard's exact `origin`, `communityId`, `installationId` and
+  `enrollmentId`. Each must be unique across the list.
+- Set `routeHash` to the 0x-prefixed SHA-256 of the canonical JSON object
+  containing just the reviewed `origin`, `endpoint`, `binding` and `serviceId`.
+  Review private practice separately.
+- Set `previousSequence` to zero for first approval or the current approval
+  sequence for a recheck. Use the intended `hostFingerprint`, `ipv4`, null
+  `ipv6` and leaf public key digest `spkiSha256`. Both fingerprints are
+  64 lowercase hex digits without a prefix.
+
+Package validation rejects a missing or changed route for a listed
+installation. A running registrar refuses new checks for that site while
+keeping saved approvals and unrelated ordinary HTTPS sites available.
+A move needs a new review of placement and the sequence it replaces.
+The site still compares the approval with its own placement on restart.
+
 The registrar still requires the exact installation, fresh publisher proof
 and controller commitment for the enrollment. The verifier authenticates
 the connected addresses and leaf SPKI digest together with the exact reply

@@ -68,6 +68,10 @@ export interface HostedRuntime {
   readConfiguration: (uri: string) => Promise<Response>;
   primary?: {
     listed(origin: string): boolean;
+    installation(origin: string): {
+      communityId: Hex; installationId: Hex; enrollmentId: Hex; previousSequence: number;
+      hostFingerprint: string; ipv4: string; ipv6: null; spkiSha256: string;
+    } | undefined;
     practice(origin: string): { learningRecords: Address; learningRecordsRuntimeHash: Hex } | undefined;
     sign(body: object): Promise<object>;
   };

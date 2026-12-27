@@ -24,14 +24,25 @@ function identity(e: Enrollment) {
     installationId: e.plan.profile.installationId, enrollmentId: e.id };
 }
 
-function requireObservation(check: Observation): asserts check is Observation & { observed: Readonly<ObservedPeer> } {
-  insist(check.observed && check.observed.ipv6 === null && /^[0-9a-f]{64}$/.test(check.hostFingerprint), refused, 503);
+export function requirePrimaryInstallation(r: HostedRuntime, e: Enrollment) {
+  const site = r.primary?.installation(e.plan.config.app.origin);
+  insist(site && site.enrollmentId === e.id && site.installationId === e.plan.profile.installationId &&
+    site.communityId === e.plan.profile.communityId, "hns_verifier_unavailable", 503);
+  return site;
+}
+
+function requireObservation(r: HostedRuntime, e: Enrollment, check: Observation, previous: number):
+  asserts check is Observation & { observed: Readonly<ObservedPeer> } {
+  const site = requirePrimaryInstallation(r, e);
+  insist(site.previousSequence === previous && site.hostFingerprint === check.hostFingerprint &&
+    check.observed && check.observed.ipv4 === site.ipv4 && check.observed.ipv6 === site.ipv6 &&
+    check.observed.spkiSha256 === site.spkiSha256, refused, 503);
 }
 
 // Sequence zero is immutable, including the original controller signature.
 // A competing redemption cannot replace its host after the check.
 export async function rememberInstallation(r: HostedRuntime, e: Enrollment, check: Checked) {
-  requireObservation(check);
+  requireObservation(r, e, check, 0);
   const id = e.plan.profile.installationId;
   const record = canonical(check.commitment);
   await r.db.prepare(`INSERT INTO hosted_primary(installation_id,enrollment_id,sequence,request_hash,record)
@@ -58,7 +69,7 @@ function outdated(sequence: number): never {
 }
 
 async function issue(r: HostedRuntime, e: Enrollment, check: Observation, previous: number, requestHash: string) {
-  requireObservation(check);
+  requireObservation(r, e, check, previous);
   const sequence = previous + 1;
   insist(Number.isSafeInteger(sequence), unavailable, 503);
   const approval = await r.primary!.sign({ schema: "pirate.hns-primary-approval/1", ...identity(e),
@@ -80,11 +91,12 @@ export async function registrationApproval(r: HostedRuntime, e: Enrollment,
   operation: { state: string; transactionHash: `0x${string}` | null } | undefined,
   checked: Checked | undefined,
   recover: (commitment: unknown, expected: Enrollment["plan"]["config"]) => Promise<Checked>) {
-  if (!r.primary?.listed(e.plan.config.app.origin) || !operation ||
+  if (!r.primary || !operation ||
       !["dispatched", "consumed"].includes(operation.state)) return;
   const row = await newest(r, e);
   if (!row) return;
   if (row.sequence > 0) return JSON.parse(row.record);
+  requirePrimaryInstallation(r, e);
   // A dispatch claim alone can precede an interrupted or lost submission.
   if (operation.state === "dispatched") {
     if (!operation.transactionHash) return;

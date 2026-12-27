@@ -209,7 +209,8 @@ export function createHostedEnrollmentClient(
           throw new CommunityError("hosted_readiness_unsupported", 404);
         // Keep the pending redemption and the usual status check before
         // retrying. Only these fixed diagnostics may reach the owner.
-        if (uncertainServerError && response.status === 503 && isVerifierReason(code))
+        if ((uncertainServerError || (path === "/prepare" && acceptPrimary)) &&
+            response.status === 503 && isVerifierReason(code))
           throw new CommunityError(code, 503);
         // Transient /status read failures (5xx or 408) stay failed as HTTP 503
         // hosted_status_unavailable so callers preserve the ambiguous journal
@@ -290,6 +291,7 @@ export function createHostedEnrollmentClient(
     const auth = {
       enrollmentId: e.id,
       controllerSignature: signature(controllerSignature),
+      ...(acceptPrimary && path === "/redeem" ? { hostnameMode: "hns-primary" } : {}),
       ...(installationCommitment === undefined
         ? {}
         : { installationCommitment }),
@@ -334,6 +336,7 @@ export function createHostedEnrollmentClient(
           "invalid_invite",
         );
       const value = await post("/prepare", {
+        ...(acceptPrimary ? { hostnameMode: "hns-primary" } : {}),
         ...(inviteToken === undefined ? {} : { inviteToken }),
         profile: web2ProfileDocument(plan.profile),
         config: plan.config,

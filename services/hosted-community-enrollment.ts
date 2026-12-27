@@ -11,7 +11,7 @@ import {
   jsonBody,
   object,
 } from "../packages/community/common.ts";
-import { primaryError, recheckPrimary, registrationApproval, rememberInstallation } from "./hosted-primary-approval.ts";
+import { primaryError, recheckPrimary, registrationApproval, rememberInstallation, requirePrimaryInstallation } from "./hosted-primary-approval.ts";
 import { VerifierFailure, isVerifierReason, observedPeer } from "../packages/community/hns-verifier-exchange.ts";
 import { preparePin, readBounded } from "../packages/community/ipfs.ts";
 import { validateWeb2Configuration } from "../packages/community/web2-config-manifest.ts";
@@ -183,7 +183,10 @@ async function checkPublisher(r: HostedRuntime, e: Enrollment, expected = e.plan
   url.searchParams.set("communityId", e.plan.profile.communityId);
   url.searchParams.set("installationId", e.plan.profile.installationId);
   url.searchParams.set("nonce", nonce);
-  insist(!r.primary?.listed(origin.origin) || r.readInstallation, "hns_verifier_unavailable", 503);
+  if (r.primary?.listed(origin.origin)) {
+    requirePrimaryInstallation(r, e);
+    insist(r.readInstallation, "hns_verifier_unavailable", 503);
+  }
   const transport = r.readInstallation ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
   let response: Response;
   try {
@@ -317,6 +320,13 @@ async function registrationState(r: HostedRuntime): Promise<"open" | "closed"> {
   }
 }
 
+// Preserve the ordinary preparation digest. For a primary, remember the
+// selection independently of the mutable route and installation tables.
+function preparationHash(e: Enrollment, primary: boolean) {
+  return hashText(canonical({ plan: e.plan.commitment, policy: e.policyHash, notice: e.noticeSha256,
+    ...(primary ? { hostnameMode: "hns-primary" } : {}) }));
+}
+
 export function createHostedEnrollmentService(input: HostedRuntime) {
   const r = ownHostedRuntime(input);
   return async function fetch(request: Request): Promise<Response> {
@@ -354,12 +364,16 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
         });
       }
       const body = await readHostedRequest(r, request);
+      const primaryRequested = (path === "/prepare" || path === "/redeem") && Object.hasOwn(body, "hostnameMode");
+      if (primaryRequested) insist(body.hostnameMode === "hns-primary", "invalid_fields");
+      const mode = primaryRequested ? ["hostnameMode"] : [];
       if (path === "/prepare") {
         exact(body, [
           "profile",
           "config",
           "uri",
           "noticeSha256",
+          ...mode,
           ...(Object.hasOwn(body, "inviteToken") ? ["inviteToken"] : []),
         ]);
         insist(typeof body.uri === "string", "invalid_prepare");
@@ -387,6 +401,8 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
           wei(r.policy.registrarRevision),
         );
         assertDeployment(r.policy, plan);
+        const primary = !!r.primary?.listed(plan.config.app.origin);
+        insist(!primaryRequested || primary, "hns_verifier_unavailable", 503);
         const pin = await preparePin(
           new TextEncoder().encode(canonical(plan.config)),
           "application/json",
@@ -404,14 +420,6 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
           "configuration_pin_unavailable",
           503,
         );
-        const ph = policyHash(r.policy),
-          requestHash = hashText(
-            canonical({
-              plan: plan.commitment,
-              policy: ph,
-              notice: r.policy.noticeSha256,
-            }),
-          );
         const candidate: Enrollment = {
           schema: "pirate.hosted-enrollment/1",
           id: hashText(
@@ -425,11 +433,11 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
             invite?.expires_at ?? Number.MAX_SAFE_INTEGER,
             now + r.policy.challengeSeconds,
           ),
-          policyHash: ph,
+          policyHash: policyHash(r.policy),
           noticeSha256: r.policy.noticeSha256,
           plan,
         };
-        let e = await savePreparation(r.db, candidate, requestHash, r.policy);
+        let e = await savePreparation(r.db, candidate, preparationHash(candidate, primary), r.policy);
         if (e.expiresAt <= r.now()) {
           // A registration that already reached the chain settles instead.
           // Only a sent one can have, so nothing else costs a chain read.
@@ -447,7 +455,8 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
           typedData: enrollmentTypedData(e),
         });
       }
-      exact(body, Object.hasOwn(body, "installationCommitment") ? ["enrollmentId", "controllerSignature", "installationCommitment"] : ["enrollmentId", "controllerSignature"]);
+      exact(body, ["enrollmentId", "controllerSignature", ...mode,
+        ...(Object.hasOwn(body, "installationCommitment") ? ["installationCommitment"] : [])]);
       const e = await authenticateHostedRequest(r, body, "setup");
       let checked: Awaited<ReturnType<typeof verifyHostedInstallation>> | undefined;
       if (path === "/redeem") {
@@ -458,10 +467,15 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
         );
         // Say why before the database guard, which can only fail generically.
         await requireActive(r.db, e, r.now());
+        const primary = !!r.primary?.listed(e.plan.config.app.origin);
+        const saved = await r.db.prepare("SELECT request_hash FROM hosted_preparations WHERE id=?")
+          .bind(e.id).first<{ request_hash: string }>();
+        insist((!primaryRequested || primary) && saved?.request_hash === preparationHash(e, primary),
+          "hns_verifier_unavailable", 503);
         await redeemEnrollment(r.db, e, r.now());
         await executeHostedOperation(r, e, "registration", undefined, async () => {
           checked = await verifyHostedInstallation(r, e, body.installationCommitment);
-          if (r.primary?.listed(e.plan.config.app.origin)) await rememberInstallation(r, e, checked);
+          if (primary) await rememberInstallation(r, e, checked);
         });
       }
       const status = await publicHostedStatus(r, e, "setup");

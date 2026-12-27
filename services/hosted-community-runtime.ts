@@ -1,4 +1,4 @@
-import { primaryConfiguration, primaryRuntime, type PrimaryConfiguration } from "./hosted-primary-runtime.ts";
+import { checkPrimaryRoutes, primaryConfiguration, primaryRuntime, type PrimaryConfiguration } from "./hosted-primary-runtime.ts";
 import { createPublicClient, http, type Hex } from "viem";
 import { readRetryingFetch } from "../packages/community/chain.ts";
 import { requireDedicatedManagedSigner } from "../packages/release/managed-publishing-admission.ts";
@@ -28,6 +28,14 @@ export interface HostedCommunityEnv extends PrimaryEnv {
   HOSTED_FUNDER_PRIVATE_KEY?: string;
 }
 export function hostedCommunityConfiguration(input: unknown): Readonly<HostedCommunityConfiguration> {
+  const config = parseConfiguration(input);
+  if (config.primary) checkPrimaryRoutes(config.primary);
+  return config;
+}
+
+// Refuse inconsistent packages above. If a running table loses a row, keep
+// ordinary sites and saved replies available and refuse new checks per site.
+function parseConfiguration(input: unknown): Readonly<HostedCommunityConfiguration> {
   const value = object(structuredClone(input));
   exact(value, ["schema", "policy", "rpcUrl", "configurationGateway", "schemaContext", ...("primary" in value ? ["primary"] : [])]);
   const schemaContext = ownHostedSchemaContext(value.schemaContext);
@@ -56,7 +64,7 @@ export function configuredHostedRuntime(env: HostedCommunityEnv): HostedRuntime 
     hashText(env.HOSTED_COMMUNITY_CONFIGURATION_JSON) === env.HOSTED_COMMUNITY_CONFIGURATION_SHA256,
     "hosted_configuration_unavailable", 503);
   let config: Readonly<HostedCommunityConfiguration>;
-  try { config = hostedCommunityConfiguration(JSON.parse(env.HOSTED_COMMUNITY_CONFIGURATION_JSON)); }
+  try { config = parseConfiguration(JSON.parse(env.HOSTED_COMMUNITY_CONFIGURATION_JSON)); }
   catch { insist(false, "hosted_configuration_unavailable", 503); }
   const policy = parsePolicyDocument(config.policy);
   insist(env.DB && typeof env.DB.prepare === "function", "hosted_database_unavailable", 503);
