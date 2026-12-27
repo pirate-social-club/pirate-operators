@@ -74,7 +74,7 @@ async function songPage(host: Host, owner: boolean) {
     expect(action.matches(":disabled,[aria-disabled=true],[data-disabled]")).toBe(true);
     expect(action.querySelector(".size-4")).toBeTruthy();
     const manual = vi.spyOn(host.store, "manual");
-    (action as HTMLElement).click();
+    key(action);
     flush();
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(manual).not.toHaveBeenCalled();
@@ -247,6 +247,13 @@ test("a lost completion reply keeps the full allowance reserved across recovery 
   expect(item("Generating trivia…")).toBeUndefined();
   expect(item("Refresh trivia")).toBeUndefined();
   expect(owner.node.textContent).not.toContain("Couldn’t generate trivia");
+  // The same Enter event selects an enabled item. Opening the form alone
+  // must not request another generation after an uncertain result.
+  key(item("Add trivia")!);
+  await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Genius.com URL"));
+  expect(host.jobCount()).toBe(1);
+  expect(host.source.requests).toHaveLength(reads);
+  expect(host.source.stages).toEqual(["write"]);
   owner.close();
   await lesson(host, host.post.postId, "none");
 });
