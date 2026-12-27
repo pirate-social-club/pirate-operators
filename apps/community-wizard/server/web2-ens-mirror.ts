@@ -1050,8 +1050,10 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     if (!published) return;
     // A return lists both pages without an upgrade proposal. Confirmation
     // still reopens both signed archives and checks the live source target.
-    if (!change && pages?.readReturned && !pages.retained && targetConflict &&
-        published.rootCid !== receipt.rootCid) return { from: published, keepPublished: false };
+    if (!change && pages?.readReturned && !pages.retained && published.rootCid !== receipt.rootCid &&
+        (targetConflict || transition?.observedOnly)) {
+      return { action: "return" as const, from: published, keepPublished: false };
+    }
     if (!change || change.to.rootCid !== receipt.rootCid) return;
     // Older pending transitions can also represent a lost manual reply.
     // Only a known observation can be cleared without a verified write.
@@ -1230,7 +1232,10 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
           const site = await readAdmission(verifiedSelection, source);
           insist(site.state === "admitted" && site.activeMirrors?.includes(source) &&
             site.activeMirrors.includes(receipt.rootCid) &&
-            (!transition || site.activeMirrors.includes(transition.from)), "ens_mirror_list_both_pages", 409);
+            // A return lists the published and waiting pages. The source
+            // of a settled earlier switch is outside that pair.
+            (confirmation.action === "return" || !transition || site.activeMirrors.includes(transition.from)),
+            "ens_mirror_list_both_pages", 409);
           // Recheck both signed archives, storage retention, key and actual
           // target. Confirmation neither writes a pointer nor extends its TTL.
           insist(await observeTarget(true), UNCONFIRMED, 409);

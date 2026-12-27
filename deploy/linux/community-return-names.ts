@@ -259,7 +259,9 @@ export async function returnedEnsSource(state: string, trust: TrustAnchor, curre
   const history = saved.transition;
   const change = history?.to === next.receipt.rootCid ? history : undefined;
   if (change) assert(change.toPin === canonicalDigest({ identity, ensMirrorAdmissionSha256, ipns }));
-  else assert(!history?.pending);
+  // A later installed pair can recheck an observed discrepancy on its
+  // published source. Never compose from it or infer a possible write settled.
+  else if (history?.pending) assert(!preparing && history.observedOnly);
   // A manual confirmation reserves the published destination and marks
   // its switch pending before dispatch. A bare reservation cannot prove it.
   const pending = saved.pendingWrite;
