@@ -397,9 +397,7 @@ export function MediaFeed(props: {
   // A restored row can reach the end on mount, before renew starts.
   // Reserve the first read for refreshing the page that owns the cursor.
   let busy = kept !== undefined,
-    gone = false,
     retried = false,
-    generation = 0,
     /** A stale page can repeat this video until the next fresh lookup. */
     missingLink: string | undefined,
     /** The linked video still has to be read. */
@@ -434,7 +432,6 @@ export function MediaFeed(props: {
     unread = undefined;
   }
   onCleanup(() => {
-    gone = true;
     reads.abort();
     cancelChoice();
     settled();
@@ -462,7 +459,7 @@ export function MediaFeed(props: {
    * last. After a few of those it stops, and its viewer can have it go on. */
   async function read(reset = false) {
     if (busy || (!reset && cursor === null)) return;
-    const readGen = generation;
+    const { signal } = reads;
     let failure: unknown;
     const first = reset || !items().length;
     // A link can be playing when the first ordinary page is retried.
@@ -478,12 +475,12 @@ export function MediaFeed(props: {
       end: "stopped" | "failed" = "stopped";
     // Both leave at once; the list alone does not stand in for a lost answer.
     const linkId = first && unlinked ? untrack(() => props.linked) : undefined;
-    const link = linkId ? readLinked(linkId, readGen) : undefined;
+    const link = linkId ? readLinked(linkId, signal) : undefined;
     const earlyLink = Boolean(link && (!openAt || openAt === linkId));
     link?.then(
       (got) => {
         const one = got[0];
-        if (!earlyLink || !one || gone || readGen !== generation || feedDone) return;
+        if (!earlyLink || !one || signal.aborted || feedDone) return;
         placed = one;
         seen.add(one.id);
         unlinked = false;
@@ -494,10 +491,10 @@ export function MediaFeed(props: {
     );
     try {
       for (let n = 0; n < PAGES && cursor !== null && !found.length; n++) {
-        const page = await props.client.feed(cursor, reads.signal);
+        const page = await props.client.feed(cursor, signal);
         // Resolve a conflicting row before deciding whether this page is empty.
         if (link && page.items.some(({ id }) => id === linkId)) await link;
-        if (gone || readGen !== generation) return;
+        if (signal.aborted) return;
         cursor = page.cursor;
         const listed = missingLink ? page.items.filter(({ id }) => id !== missingLink) : page.items;
         found = listed.filter(({ id }) => !seen.has(id));
@@ -512,32 +509,32 @@ export function MediaFeed(props: {
         }
       }
     } catch (error) {
-      if (gone || readGen !== generation) return;
+      if (signal.aborted) return;
       failure = error;
       end = "failed";
     }
     feedDone = true;
     try {
       linked = (await link)?.[0];
-      if (gone || readGen !== generation) return;
+      if (signal.aborted) return;
       if (link) unlinked = false;
       if (linked) linkSeen = true;
     } catch (error) {
-      if (gone || readGen !== generation) return;
+      if (signal.aborted) return;
       failure = error;
       end = "failed";
       found = [];
       cursor = undefined;
     }
     if (end === "failed" && !linked) {
-      if (gone || readGen !== generation) return;
+      if (signal.aborted) return;
       // The first list is tried once more by itself. A broadcast is on show
       // without it, and does not wait for that.
       if (first && !retried && !props.live && !permanentRefusal(failure) &&
           !(failure instanceof DOMException && failure.name === "TimeoutError")) {
         retried = true;
         await new Promise((done) => setTimeout(done, RETRY_MS));
-        if (gone || readGen !== generation) return;
+        if (signal.aborted) return;
         busy = false;
         return read(reset);
       }
@@ -552,15 +549,15 @@ export function MediaFeed(props: {
     setHasMore(cursor !== null);
     setReading(end);
     if (first && end === "failed" && !linked && !props.live)
-      openingFailure(failure, () => !gone && readGen === generation && state() === "failed" && !shown());
+      openingFailure(failure, () => !signal.aborted && state() === "failed" && !shown());
     if (choice?.restoring && !linked && !found.length) cancelChoice();
     if (asked && end !== "failed" && ordinary) props.kept?.keep(asked, ordinary);
   }
   /** The linked video, or nothing if it cannot be watched: then this says so,
    * and the others are there. Any other failure is thrown. */
-  async function readLinked(id: string, readGen: number) {
+  async function readLinked(id: string, signal: AbortSignal) {
     const missing = () => {
-      if (!gone && readGen === generation && id === props.linked) {
+      if (!signal.aborted && id === props.linked) {
         missingLink = id;
         props.kept?.drop(id);
         if (!linkSeen) toast.info("This video isn’t here.");
@@ -568,7 +565,7 @@ export function MediaFeed(props: {
       return [];
     };
     try {
-      const { items } = await props.client.linked!(id, reads.signal);
+      const { items } = await props.client.linked!(id, signal);
       return items.length ? items : missing();
     } catch (error) {
       if (error instanceof MediaHttpError) {
@@ -581,9 +578,8 @@ export function MediaFeed(props: {
   /** Reads what was kept again, behind it. The video on screen stays where it
    * is: whatever is new comes after it. */
   async function renew(msLeft: number) {
-    const readGen = generation;
+    const { signal } = reads;
     const asked = props.kept!.reading();
-    const over = () => gone || readGen !== generation;
     busy = true;
     setReading("now");
     setStale(false);
@@ -592,10 +588,10 @@ export function MediaFeed(props: {
     unread = setTimeout(reload, msLeft);
     let page;
     try {
-      page = await props.client.feed(undefined, reads.signal);
-      if (over()) return;
+      page = await props.client.feed(undefined, signal);
+      if (signal.aborted) return;
     } catch (error) {
-      if (over()) return;
+      if (signal.aborted) return;
       busy = false;
       if (refused(error)) empty();
       else setStale(true);
@@ -622,7 +618,7 @@ export function MediaFeed(props: {
       setPicture(undefined);
       setItems([]);
       await new Promise((done) => setTimeout(done));
-      if (over()) return;
+      if (signal.aborted) return;
       setItems(next);
     } else {
       const above = items()
@@ -643,7 +639,6 @@ export function MediaFeed(props: {
     void renew(Math.max(0, keptUntil - performance.now()));
   }
   function restartReads() {
-    generation++;
     reads.abort();
     reads = new AbortController();
   }
@@ -667,11 +662,19 @@ export function MediaFeed(props: {
     cursor = undefined;
     missingLink = undefined;
     unlinked = true;
-    busy = false;
     setStale(false);
     setItems([]);
     setHasMore(true);
-    void read(true);
+    if (!busy) return void read(true);
+    // Give the browser a turn to cancel the previous fetch. If the link
+    // changes again before the next frame, only the last one starts a list.
+    const { signal } = reads;
+    setReading("now");
+    requestAnimationFrame(() => {
+      if (signal.aborted) return;
+      busy = false;
+      void read(true);
+    });
   }
   onSettled(() => {
     if (kept) void renew(kept.msLeft);
