@@ -2,6 +2,7 @@
  * bytes that entered the stream with what the application accepted. */
 import { createHash } from "node:crypto";
 import type { SQLOutputValue } from "node:sqlite";
+import { validLiveEndpointUrl } from "../../services/community-live-swarm.ts";
 import { artworkType, MAX_ARTWORK_BYTES } from "../../packages/community/artwork-image.ts";
 import { limits, mediaPath, type Slot } from "../../packages/community-profile/validation.ts";
 
@@ -88,6 +89,14 @@ export interface Replay {
   final?: AcceptedMedia;
 }
 
+/** The installed viewer trims configuration and removes trailing slashes,
+ * then compares the gateway in the journal verbatim. */
+function savedGateway(value: SQLOutputValue) {
+  return typeof value === "string" && value.length <= 2048 && value === value.trim() &&
+    !/[\x00-\x1f\x7f]/.test(value) && !value.endsWith("/") &&
+    validLiveEndpointUrl(value, { allowLoopbackHttp: false });
+}
+
 /** A sealed viewer reads only the final slot. Live and pending viewers can
  * still use the latest confirmed playlist without a final publication. */
 export function replayEvent(replay: Replay, row: AcceptedMedia) {
@@ -99,7 +108,7 @@ export function replayEvent(replay: Replay, row: AcceptedMedia) {
           row.payload_sha256 !== final.final_payload_sha256 || !/^[0-9a-f]{16}$/.test(String(row.feed_index)) ||
           !/^[0-9a-f]{64}$/.test(String(row.payload_sha256)) || !/^[0-9a-f]{40}$/.test(String(final.feed_owner)) ||
           final.feed_topic !== createHash("sha256").update(`pirate-live/${row.community_id}/${row.broadcast_id}`).digest("hex") ||
-          typeof final.gateway_url !== "string" || !final.gateway_url || final.gateway_url.endsWith("/")) return;
+          !savedGateway(final.gateway_url)) return;
     }
     replay.playlist = String(row.key);
   } else if (replay.playlist && row.part === "media") {
