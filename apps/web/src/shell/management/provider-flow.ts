@@ -1,4 +1,4 @@
-import { createEffect, createSignal, onCleanup } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import type { RouterCheck, TriviaPreferences } from "../../../../../packages/community/trivia-settings.ts";
 import type { Mutation, Provider, ProviderPort, ProviderResult, ProviderSession, ProviderView } from "./provider-access.ts";
 
@@ -6,7 +6,8 @@ import type { Mutation, Provider, ProviderPort, ProviderResult, ProviderSession,
 export function providerLabel(source: () => ProviderPort | undefined, section: () => unknown) {
   const [value, setValue] = createSignal("Checking…");
   let revision = 0;
-  createEffect(() => [source(), section()] as const, ([port]) => {
+  const atList = createMemo(() => !section());
+  createEffect(() => [source(), atList()] as const, ([port]) => {
     const read = ++revision;
     setValue("Checking…");
     if (port) void port.read().then(
@@ -128,7 +129,16 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
     if (!editing && !value) { say("Enter a value to continue."); return; }
     const result = await session!.act(editing ? { op: "refresh", generation: generation() }
       : { op: "check", generation: generation(), secret: value });
-    if (!live || failed(result)) return;
+    if (!live) return;
+    const prior = quote();
+    if (editing && prior && result.state === "offline") {
+      // The service invalidates its old offer before checking a saved key.
+      // Keep the editor and amount, but never submit that stale check ID.
+      setQuote({ ...prior, checkId: "" });
+      say("Couldn’t refresh models. Refresh again before saving.");
+      return;
+    }
+    if (failed(result)) return;
     if (result.state !== "ok" || !result.checkId) return unavailable();
     if (kind === "genius") {
       await commit({ op: "save", generation: generation(), requestId: requestId(), checkId: result.checkId });
@@ -146,7 +156,10 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
     confirm: () => reset("disconnect"),
     cancel: () => reset("connected"),
     disconnect: () => run(() => commit({ op: "disconnect", generation: generation(), requestId: requestId() })),
-    save: (selection: Selection) => run(() => commit({ op: "save", generation: generation(),
-      requestId: requestId(), checkId: quote()!.checkId, ...selection })),
+    save(selection: Selection) {
+      const checkId = quote()?.checkId;
+      if (checkId) void run(() => commit({ op: "save", generation: generation(),
+        requestId: requestId(), checkId, ...selection }));
+    },
   };
 }

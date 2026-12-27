@@ -8,8 +8,8 @@ import { SetupHeading, SetupKeyForm, SetupShell } from "./setup-shell.tsx";
 // Isolated setup entry. No installed Wizard route supplies these capabilities.
 export function ProviderSetup(props: { providers: OwnerProviders; onBack(): void }) {
   const [section, select] = createSignal<Provider>();
-  const [genius, setGenius] = providerLabel(() => props.providers.genius, section);
-  const [router, setRouter] = providerLabel(() => props.providers.openrouter, section);
+  const [genius, setGenius] = providerLabel(() => section() ? undefined : props.providers.genius, section);
+  const [router, setRouter] = providerLabel(() => section() ? undefined : props.providers.openrouter, section);
   const back = () => select(undefined);
   const layout: ProviderLayout = {
     heading: title => <SetupHeading title={title} onBack={back} />,

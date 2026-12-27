@@ -28,6 +28,7 @@ export function RouterEditor(props: {
   check: RouterCheck;
   initial?: TriviaPreferences;
   editing: boolean;
+  expired?: boolean;
   busy: boolean;
   onRefresh(): void;
   onSave(value: TriviaPreferences & { maxCents: number }): void;
@@ -35,7 +36,9 @@ export function RouterEditor(props: {
   const [model, select] = createSignal(untrack(() => props.initial?.model ?? ""));
   const [amount, setAmount] = createSignal(untrack(() => ((props.initial?.dailyCents ?? 100) / 100).toFixed(2)));
   const [open, setOpen] = createSignal(false);
-  const selected = () => props.check.models.find(item => item.id === model());
+  const priced = () => ({ ...props.check, models: props.check.models.map(item =>
+    Number.isSafeInteger(item.questionCents) && (item.questionCents ?? 0) > 0 ? item : { ...item, questionCents: undefined }) });
+  const selected = () => priced().models.find(item => item.id === model());
   const limit = () => dailyLimit(amount());
   const problem = () => preferenceError(selected(), limit(), true);
   const funding = () => {
@@ -45,7 +48,7 @@ export function RouterEditor(props: {
     const issue = creditProblem(props.check, required);
     if (issue) return issue.action + ". At least " + dollars(required) + " must be available.";
   };
-  const blocked = () => props.busy || !!problem() || !!funding() || !Number.isSafeInteger(selected()?.questionCents) || (selected()?.questionCents ?? 0) < 1;
+  const blocked = () => !!props.expired || props.busy || !!problem() || !!funding() || selected()?.questionCents === undefined;
   function save() {
     const entry = selected(), dailyCents = limit();
     if (!entry || !dailyCents || open() || blocked()) return;
@@ -54,7 +57,7 @@ export function RouterEditor(props: {
   return <>
     <Balance check={props.check} />
     <Show when={funding()}>{reason => <p role="alert" class={alert}>{reason()}</p>}</Show>
-    <ModelPicker perQuestion check={props.check} model={model()} onModel={select} open={open()} onOpen={setOpen}
+    <ModelPicker perQuestion check={priced()} model={model()} onModel={select} open={open()} onOpen={setOpen}
       busy={props.busy} onRefresh={props.onRefresh} />
     <Show when={!open()}>
       <label class="flex flex-col gap-2 text-sm font-medium">
@@ -132,7 +135,7 @@ export function ProviderPage(props: {
         {quote => <>
           {heading(quote().editing ? "Edit model and limit" : "Connect OpenRouter")}
           <RouterEditor check={quote().check} initial={quote().editing ? settings() : undefined}
-            editing={quote().editing} busy={ui.busy()} onRefresh={ui.refresh} onSave={ui.save} />
+            editing={quote().editing} expired={!quote().checkId} busy={ui.busy()} onRefresh={ui.refresh} onSave={ui.save} />
           <button class={secondary + " self-start"} disabled={ui.busy()} onClick={ui.skip}>Skip</button>
         </>}
       </Match>

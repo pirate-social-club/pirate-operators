@@ -403,3 +403,56 @@ test("a late list response cannot undo the saved status in the sidebar", async (
   flush();
   expect(document.querySelector("aside")!.textContent).toContain("GeniusConnected");
 });
+
+test("an offline refresh disables the expired offer until the saved key is checked again", async () => {
+  const host = await setup();
+  await host.saveElsewhere();
+  mount(() => <Management providers={host.ports} start="openrouter" />);
+  await click("Edit model and limit");
+  await enter("1.75", "input[inputmode=decimal]");
+  host.state.offline = true;
+  await click("Refresh models");
+  await see("Couldn’t refresh");
+  expect(button("Save")?.disabled).toBe(true);
+  host.state.offline = false;
+  await click("Refresh models");
+  await click("Save");
+  await see("$1.75");
+  expect((await host.read()).openrouter.saved?.dailyCents).toBe(175);
+});
+
+test("a missing or invalid question price blocks a fresh save without persisting the key", async () => {
+  const host = await setup();
+  mount(() => <Management providers={host.ports} start="openrouter" />);
+  await router();
+  await choose();
+  host.state.question = undefined;
+  await click("Save");
+  await see("Refresh model pricing");
+  expect(button("Save")?.disabled).toBe(true);
+  expect((await host.read()).openrouter.saved).toBeNull();
+  await click("Refresh models");
+  host.state.question = 0;
+  await router();
+  await click("Model, Choose a model");
+  await row("Studio low");
+  expect(button("Save")?.disabled).toBe(true);
+  expect((await host.read()).openrouter.saved).toBeNull();
+});
+
+test("a second handle can skip and close without cancelling the first pending replacement", async () => {
+  const host = await setup();
+  await host.saveElsewhere();
+  mount(() => <Management providers={host.ports} start="openrouter" />);
+  await click("Replace key");
+  await router("fixture-new-key");
+  await choose();
+  const other = await host.ports.openrouter!.open();
+  await other.act({ op: "check", generation: 1, secret: "fixture-key" });
+  await other.act({ op: "skip", generation: 1 });
+  await other.dispose();
+  await click("Save");
+  await see("Connected");
+  expect(host.state.lastKey).toBe("replacement");
+  expect((await host.read()).openrouter.generation).toBe(2);
+});

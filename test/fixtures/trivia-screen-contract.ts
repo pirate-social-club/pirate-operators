@@ -9,7 +9,7 @@ export interface ScreenHost {
     balance: number | null;
     models: boolean;
     price: number;
-    question: number;
+    question: number | undefined;
     loseReply: boolean;
     pause: boolean;
     unavailable: boolean;
