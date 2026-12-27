@@ -1144,6 +1144,7 @@ test(`stop after saving a confirmation listing, copy ${returns ? "returns" : "st
   t.after(() => s.f.dispose());
   s.upload.push(lands(s, [() => {}, () => {}], lost), html(429));
   const song = await s.enrolled(), id = String((await recording(s)).recording_id);
+  const charges = await s.read("quota_charges");
   const [first, second] = s.f.files.entries();
   s.f.files.clear();
   s.clock.offset += minutes(11);
@@ -1168,6 +1169,9 @@ test(`stop after saving a confirmation listing, copy ${returns ? "returns" : "st
   s.f.files.set("other", { ...copy, user_defined: { ...copy.user_defined as Row, enrollment: 999999 } });
   await s.f.runRecording(id);
   assert.equal(s.sent.deletes, 1);
+  s.f.files.set("other", { ...copy, user_defined: { ...copy.user_defined as Row, namespace: `0x${"f".repeat(64)}` } });
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, s.sent.deletes, remaining(s)], ["deleting", 1, [72]]);
   s.f.files.clear();
   if (returns) s.f.files.set(...second!);
   await s.f.runRecording(id);
@@ -1177,6 +1181,7 @@ test(`stop after saving a confirmation listing, copy ${returns ? "returns" : "st
   await s.f.runRecording(id);
   assert.deepEqual([s.sent.deletes, notices(s), remaining(s)], returns ? [2, [], []] : [1, [song.id], []]);
   assert.deepEqual(await savedNotices(s), notices(s));
+  await checkSends(s, charges, 2);
 });
 
 for (const loss of [false, true])
@@ -1508,4 +1513,50 @@ test("mixed listing after 429 ignores another namespace, bucket and title", { ti
   await finishCleanup(s, id, []);
   assert.deepEqual([s.sent.deletes, await removals(s), remaining(s)], [1, [["71", 204]], []]);
   await checkSends(s, charges, 2);
+});
+
+for (const [field, initiallyMarked, interrupt] of [
+  ["namespace", true, false], ["recording_id", false, false], ["audio_sha256", false, true],
+] as const)
+test(`persistent foreign ${field} after 429${interrupt ? " and a stop after confirmation" : ""}`, { timeout: 180_000 }, async t => {
+  let armed = false, fault: ReturnType<typeof journalFault> | undefined;
+  const s = await stallFixture({ windowSeconds: DAYS, serviceDatabase(db) {
+    fault ??= journalFault(db, (_, values) => armed && values.includes("receipt:lookup"));
+    return fault.database;
+  } });
+  t.after(() => s.f.dispose());
+  s.upload.push(lands(s, [() => {}], lost), html(429));
+  const song = await s.enrolled(), id = String((await recording(s)).recording_id);
+  const charges = await s.read("quota_charges"), [first] = s.f.files.values();
+  assert.ok(first);
+  s.lookup.push(page());
+  s.clock.offset += minutes(11);
+  await s.f.runRecording(id);
+  const meta = first.user_defined as Row, different = `0x${"f".repeat(64)}`;
+  assert.notEqual(meta[field], different);
+  const foreign = { ...first, id: 72, acr_id: "custom-72", user_defined: { ...meta, [field]: different } };
+  s.f.files.set("foreign", foreign);
+  const mixed = page(first, initiallyMarked ? foreign : { ...foreign, user_defined: undefined });
+  const body = await mixed.clone().text();
+  s.lookup.push(mixed);
+  s.removal.answer = () => { armed = interrupt; return undefined; };
+  await cancel(s, song);
+  const pages = (await s.read("events")).filter(e => e.kind === "receipt:lookup").map(e => JSON.parse(String(e.evidence_json)).receipt.body);
+  assert.deepEqual(pages.slice(-2), [body, await page(foreign).text()]);
+  if (interrupt) {
+    assert.ok(fault?.fired());
+    assert.equal((await recording(s)).state, "deleting");
+    s.f.restart();
+    s.lookup.push(page());
+    await s.f.runRecording(id);
+    assert.equal(s.lookup.length, 0);
+  }
+  const prompt = (await recording(s)).state;
+  s.clock.offset += minutes(10);
+  s.f.restart();
+  await s.f.runRecording(id);
+  await s.f.runRecording(id);
+  assert.deepEqual([remaining(s), await removals(s), s.sent.deletes], [[72], [["71", 204]], 1]);
+  await checkSends(s, charges, 2);
+  assert.deepEqual([prompt, (await recording(s)).state, notices(s), await savedNotices(s)], ["deleted", "deleted", [], []]);
 });
