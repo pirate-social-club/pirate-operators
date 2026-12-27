@@ -3659,9 +3659,12 @@ test("primary Handshake service recovers its listener after registration", { tim
   const { request } = await import("node:https");
   const { setTimeout: pause } = await import("node:timers/promises");
   const offline = await renewalInstallation(), primary = { unavailable: false, badProbe: false, clientReads: [] as number[] };
+  // Node runs teardown hooks in registration order. Stop the listener
+  // before the harness removes its ready marker and lease directory.
+  let service: Awaited<ReturnType<typeof createInstallationHarness>>["firstService"];
+  t.after(() => service?.shutdownService());
   const h = await createInstallationHarness(t, { offline, primary });
-  const service = h.firstService;
-  t.after(() => service.shutdownService());
+  service = h.firstService;
   const { ingress } = h, { origin, tls } = ingress;
   assert(tls.kind === "hns-primary" && tls.placement);
   const { communityId, installationId, enrollmentId } = offline.draft.enrollment;
