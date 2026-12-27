@@ -294,7 +294,7 @@ test("complete checks hide missing evidence, reserve its slot and restore the sa
   const gone = planTriviaUpdate(absent.next, completeScan(3, [ticket]));
   assert.equal(gone.kind, "complete");
   assert.equal(gone.next.items.length, 1);
-  assert.equal(gone.next.items.length, 1);
+  assert.deepEqual(gone.next.absent, []);
   assert.deepEqual(gone.removed, [state.items[1].id]);
   const lone = planTriviaUpdate(state, completeScan(1, [radio]));
   assert.equal(lone.kind, "complete");
@@ -423,6 +423,7 @@ test("large multibyte evidence splits by size and duplicate ideas across writers
     const body = JSON.parse(request.messages[1].content);
     if (request.stage === "write") {
       writers++;
+      if (writers > 1) assert.ok(body.covered.includes(first.idea));
       assert.equal(body.notes.length, 1);
       return { questions: [{ ...first, id: body.notes[0].id }] };
     }

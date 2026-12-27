@@ -37,7 +37,8 @@ export function manualTrivia(host: Simulation): ManualTrivia {
   function price(offer: Pending["offer"]) {
     try {
       const cents = englishMaxCents(host.inputNanoUsd, host.outputNanoUsd, offer);
-      if (Number.isSafeInteger(host.dailyCents) && cents <= host.dailyCents - reserved) return cents;
+      if (Number.isSafeInteger(host.dailyCents) && host.dailyCents >= 0)
+        return cents <= host.dailyCents - reserved ? cents : "daily-limit" as const;
     } catch { /* invalid rate */ }
     return undefined;
   }
@@ -97,6 +98,7 @@ export function manualTrivia(host: Simulation): ManualTrivia {
     if (access.role !== "owner" || !valid(version, access.actor, true)) return "eligible";
     const maxCents = price(result.offer);
     if (maxCents === undefined) return "incomplete";
+    if (maxCents === "daily-limit") return maxCents;
     pending = { maxCents, id: randomUUID(), actor: access.actor, post, state: result.next, offer: result.offer };
     return { quoteId: pending.id, songId: result.next.songId, title, artist, maxCents,
       maxQuestions: result.offer.maxQuestions, passages: result.passages };

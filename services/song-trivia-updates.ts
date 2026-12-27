@@ -118,7 +118,7 @@ export async function applyTriviaUpdate(
   const { accepted, rejected } = await generateTrivia(batch, complete);
   const result = publish({
     ...fresh.next, items: [...fresh.next.items, ...accepted],
-    rejected: [...(fresh.next.rejected ?? []), ...rejected],
+    rejected: [...(fresh.next.rejected ?? []), ...rejected.filter(row => row.reason !== "invalid_reply")],
   }, known);
   return { kind: "applied" as const, ...result };
 }

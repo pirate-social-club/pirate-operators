@@ -4,7 +4,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { manualTrivia } from "../services/song-trivia-manual.ts";
 import { validTrivia } from "../packages/community/song-trivia.ts";
-import { englishMaxCents } from "../services/song-trivia-prompts.ts";
 import { passage, triviaFixture } from "./fixtures/trivia-manual.ts";
 
 test("only the checking owner may confirm once and only while the recording still agrees", async () => {
@@ -235,7 +234,7 @@ test("eligible passages set the English question count on creation and refresh a
   const first = await service.check("41");
   assert.ok(typeof first === "object");
   assert.equal(first.maxQuestions, 9);
-  assert.equal(first.maxCents, englishMaxCents(8000, 40000, { maxQuestions: 9, maxCalls: 11 }));
+  assert.equal(first.maxCents, 131);
   assert.ok(first.maxCents > 100);
   assert.equal(await service.confirm(first.quoteId), "applied");
   assert.equal(f.stages.length, 11);
@@ -249,7 +248,7 @@ test("eligible passages set the English question count on creation and refresh a
   const update = await service.check();
   assert.ok(typeof update === "object");
   assert.equal(update.maxQuestions, 7);
-  assert.equal(update.maxCents, englishMaxCents(8000, 40000, { maxQuestions: 7, maxCalls: 8 }));
+  assert.equal(update.maxCents, 97);
   assert.equal(await service.confirm(update.quoteId), "applied");
   const revised = service.view().quiz!;
   assert.ok(validTrivia(revised));
@@ -265,7 +264,7 @@ test("a changed budget stops dispatch and a failed second writer retains the pre
   const { f, host, notes } = extendedFixture();
   host.dailyCents = 100;
   const service = manualTrivia(host);
-  assert.equal(await service.check("41"), "incomplete");
+  assert.equal(await service.check("41"), "daily-limit");
   host.dailyCents = 400;
   const quote = await service.check("41");
   assert.ok(typeof quote === "object");
@@ -289,6 +288,26 @@ test("a changed budget stops dispatch and a failed second writer retains the pre
   await assert.rejects(service.confirm(refresh.quoteId), /trivia_completion_failed/);
   assert.equal(await service.confirm(refresh.quoteId), "stale");
   assert.deepEqual(service.view().quiz, prior);
-  assert.equal(await service.check(), "incomplete");
+  assert.equal(await service.check(), "daily-limit");
   assert.equal(writers, 2);
+});
+
+test("a malformed writer group stays eligible only on a fresh check", async () => {
+  const { f, host } = extendedFixture();
+  const complete = host.complete;
+  let groups = 0;
+  host.complete = async request => request.stage === "write" && ++groups === 2 ? null : complete(request);
+  const service = manualTrivia(host);
+  const first = await service.check("41");
+  assert.ok(typeof first === "object");
+  assert.equal(await service.confirm(first.quoteId), "applied");
+  assert.equal(service.view().quiz?.questions.length, 8);
+  assert.equal(await service.confirm(first.quoteId), "stale");
+  assert.equal(groups, 2);
+  const retry = await service.check();
+  assert.ok(typeof retry === "object");
+  assert.equal(retry.maxQuestions, 1);
+  assert.equal(await service.confirm(retry.quoteId), "applied");
+  assert.equal(service.view().quiz?.questions.length, 9);
+  assert.equal(f.stages.filter(stage => stage === "verify").length, 9);
 });

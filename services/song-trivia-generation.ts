@@ -89,7 +89,7 @@ function reconstructs(note: string, question: string, answer: string) {
 const rank = { artist: 3, verified: 2, community: 1, excluded: 0 };
 export function eligibleAnnotation(n: Annotation) {
   if (!id(n.referentId) || !id(n.annotationId) || !Number.isSafeInteger(n.votes) ||
-      !plain(n.text, 1400) || !["artist", "verified", "community"].includes(n.support) ||
+      !plain(n.text, 1400) || /[\uD800-\uDFFF]/u.test(n.text) || !["artist", "verified", "community"].includes(n.support) ||
       n.votes < 0 || (n.support === "community" && n.votes === 0)) return false;
   const chars = n.text.match(/[\p{L}\p{N}]/gu)?.length ?? 0;
   const spaced = n.text.split(/\s+/u).length;
@@ -157,7 +157,7 @@ function writingPlan(batch: TriviaBatch) {
   let group: Pool = [], size = 0;
   for (const entry of pool) {
     const bytes = Buffer.byteLength(JSON.stringify({ id: entry.note.annotationId, text: entry.note.text })) + 1;
-    if (group.length && (group.length >= 8 || size + bytes > 5500)) {
+    if (group.length && (group.length >= 8 || size + bytes > 4500)) {
       groups.push(group);
       group = [];
       size = 0;
@@ -174,15 +174,15 @@ export function previewTrivia(batch: TriviaBatch) {
   return { maxQuestions: pool.length, maxCalls: pool.length + groups.length };
 }
 
-function writerPayload(group: Pool, existing: readonly Accepted[]) {
+function writerPayload(group: Pool, ideas: readonly string[]) {
   const payload = {
     limit: group.length,
     covered: [] as string[],
     notes: group.map(({ note }) => ({ id: note.annotationId, text: note.text })),
   };
   // The local duplicate check always uses the complete history.
-  for (const row of existing) {
-    payload.covered.push(row.idea);
+  for (const idea of new Set(ideas)) {
+    payload.covered.push(idea);
     if (Buffer.byteLength(JSON.stringify(payload)) > 6000) {
       payload.covered.pop();
       break;
@@ -232,7 +232,8 @@ export async function generateTrivia(batch: TriviaBatch, complete: Completion): 
   let unpaired: number | undefined;
   const candidates: { q: Draft; note: Annotation; source: Revision }[] = [];
   for (const group of groups) {
-    const response = await complete(completionRequest("write", writerPayload(group, existing), group.length));
+    const ideas = [...candidates.map(c => c.q.idea).reverse(), ...existing.map(item => item.idea)];
+    const response = await complete(completionRequest("write", writerPayload(group, ideas), group.length));
     const envelope = z.strictObject({ questions: z.array(z.unknown()).max(12) }).safeParse(response);
     if (!envelope.success) {
       for (const entry of group) invalid.add(entry.source.annotationId);
