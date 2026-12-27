@@ -531,7 +531,10 @@ async function launchPublicIngress(
     if (p.tls.kind === "hns-primary") {
       assert.equal(files.length, 5);
       gate = primaryStartupGate(lease.directory);
-      if (p.phone) phone = await openPhoneEntrance(p, gate.fd, lease, communityId!);
+      if (p.phone) {
+        phone = await openPhoneEntrance(p, gate.fd, lease, communityId!);
+        phone.closeMembers();
+      }
     }
     child = launch();
     if (phone) phone.observe(child.stderr!);
@@ -658,6 +661,7 @@ async function launchPublicIngress(
       gate.challenge();
       if (!reason) {
         gate.release();
+        phone?.openMembers();
         members = true;
       } else console.warn({ event: "hns_primary_closed", reason });
     }
@@ -706,6 +710,9 @@ async function launchPublicIngress(
       const reason = await primaryAdmission(p, ids);
       if (reason === "hns_primary_approval_unreadable") return;
       if (reason) {
+        // Removing the marker stops new requests. Abort streams already
+        // forwarded to the application before a later approval can reopen.
+        if (members) phone?.closeMembers();
         gate.closeMembers();
         members = false;
         retryAt = 0;
@@ -723,6 +730,7 @@ async function launchPublicIngress(
         if (stopping || revision !== observed) return;
         assertOwnedChild();
         gate.release();
+        phone?.openMembers();
         members = true;
         retryAt = 0;
         pause = 2000;

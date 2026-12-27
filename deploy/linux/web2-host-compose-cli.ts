@@ -23,7 +23,7 @@ import {
   createDrawingSender, createHostIdentities, createRedirectLeaf, createServiceCredential, hostRedirect, redirectRecords, type HostIdentities,
 } from "./web2-host-keys.ts";
 import { hostEnsMirror, type HostEnsMirror } from "./web2-host-ens-mirror.ts";
-import { prepareHostEns, type HostEnsRequest } from "./web2-host-ens-setup.ts";
+import { checkHostEnsInputs, prepareHostEns, readSetupMember, type HostEnsRequest } from "./web2-host-ens-setup.ts";
 import { permitHostReturn, placeHostReturn, type PlaceReturn } from "./web2-host-return.ts";
 import { hostRecognitionCheck, type RecognitionRequest } from "./web2-host-recognition.ts";
 
@@ -92,6 +92,10 @@ async function composeInputs(request: ComposeRequest, now: number) {
 /** A finished set is checked and reused, so its approval window cannot move. */
 async function compose(request: ComposeRequest) {
   const { facts, output } = request;
+  if (facts.memberSha256 !== undefined) {
+    await readSetupMember(join(facts.paths.keys, "ens"), facts.paths.state, facts.serverIpv4,
+      request.issuer.trust, facts.memberSha256);
+  }
   await privateDirectory(dirname(output));
   const receipt = join(output, "receipt.json");
   let interrupted: { files: Record<string, string>; review: ComposeReview } | undefined;
@@ -260,9 +264,26 @@ export async function runHostCompose(action: string, requestFile: string): Promi
     return { identities, servicesSha256: request.servicesSha256 };
   }
   if (action === "compose") return compose(await readPrivateJSON<ComposeRequest>(requestFile, LIMIT));
-  if (action === "ens") {
+  if (action === "ens" || action === "validate-member") {
     // An upgrade names the community itself. It reads the installed plan.
-    const { identities, ...request } = await readPrivateJSON<HostEnsRequest & { identities?: string }>(requestFile);
+    const { identities, selection, ...request } = await readPrivateJSON<HostEnsRequest & { identities?: string;
+      selection?: { identities: HostIdentities; state: string; serverIpv4: string; issuer: HostIssuer; digest?: string };
+    }>(requestFile);
+    if (selection) {
+      assert(identities && request.hostnameMode === "hns-primary", "host_setup_ens_member_required");
+      const saved = await readPrivateJSON<HostIdentities>(identities);
+      assert(isDeepStrictEqual(saved, selection.identities), "host_setup_identities_changed");
+      const { signed, digest } = await readSetupMember(request.directory, selection.state, selection.serverIpv4,
+        selection.issuer.trust, selection.digest);
+      const named = { ...request, communityId: saved.communityId, member: signed };
+      if (action === "validate-member") {
+        await checkHostEnsInputs(named);
+        return { digest };
+      }
+      assert(selection.digest === digest, "host_setup_ens_member_changed");
+      return prepareHostEns(named);
+    }
+    assert(action === "ens" && !(identities && request.hostnameMode), "host_setup_ens_member_required");
     return prepareHostEns(identities === undefined ? request
       : { ...request, communityId: (await readPrivateJSON<HostIdentities>(identities)).communityId });
   }

@@ -49,6 +49,12 @@ async function readKey(file: string) {
   } finally { await fd.close(); }
 }
 
+/** Setup may check the installed key, but never create or replace it. */
+export async function requirePhoneKey(dataDirectory: string, expected: string) {
+  const installed = await readKey(phoneKeyFile(dataDirectory)).catch(() => undefined);
+  assert(installed?.publicKey === expected, "host_setup_ens_phone_changed");
+}
+
 /** Explicit provisioning only. A read or a restart can never replace a lost key. */
 export async function createPhoneKey(dataDirectory: string) {
   const file = phoneKeyFile(dataDirectory);

@@ -10,7 +10,8 @@ import { parseMemberInstall, type Web2EnsMirrorConfig } from "../../apps/communi
 import { canonical, insist, object } from "../../packages/community/common.ts";
 import { hash, privateDirectory } from "./backend-state.ts";
 import { requireRedirectName } from "./shared-ingress.ts";
-import { readPrivateJSON, verifyRecord, type SignedRecord } from "./installed-records.ts";
+import { requirePhoneKey } from "./phone-address.ts";
+import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
 import { issueWeb2EnsMirrorAdmission } from "./web2-ens-mirror-admission-issuer.ts";
 import { readAdmittedCar, readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
@@ -47,10 +48,21 @@ export function hostEnsFolder(config: Web2EnsMirrorConfig, origin: string, commu
     sourceHead: bootstrap.sourceHead, ...(member && { member }) })).slice(0, 16);
 }
 
-export async function prepareHostEns(
-  request: HostEnsRequest,
-  readName: (request: HostEnsNameRequest) => Promise<HostEnsName> = hostEnsName,
-): Promise<HostEnsSetup> {
+/** A host-supplied signed selection. Only its public digest enters the setup journal. */
+export async function readSetupMember(directory: string, state: string, ipv4: string, trust: TrustAnchor, expected?: string) {
+  const signed = await readPrivateJSON<SignedRecord<unknown>>(join(directory, "member.json")).catch(error => {
+    throw Error(error.code === "ENOENT" ? "host_setup_ens_member_required" : "host_setup_ens_member_invalid");
+  });
+  let member: ReturnType<typeof parseMemberInstall>;
+  try { member = parseMemberInstall(verifyRecord(signed, trust)); }
+  catch { throw Error("host_setup_ens_member_invalid"); }
+  const digest = canonicalDigest(member);
+  insist(member.phone.ipv4 === ipv4 && (expected === undefined || expected === digest), "host_setup_ens_member_changed");
+  await requirePhoneKey(join(state, "ingress-data"), member.phone.publicKey);
+  return { signed, digest };
+}
+
+export async function checkHostEnsInputs(request: HostEnsRequest) {
   const bootstrap = await readPrivateJSON<Web2BootstrapRelease>(request.bootstrap, 16 * 1024 ** 2);
   const { installationId, communityId, issuerDir } = request;
   const origin = "https://" + request.hostname;
@@ -87,6 +99,16 @@ export async function prepareHostEns(
       member.packerSha256 === packerSha256 && member.version === await checkRelease(),
       "host_setup_ens_member_changed");
   }
+  return { bootstrap, issuer, member, checkRelease, bundle, packer, inventorySha256 };
+}
+
+export async function prepareHostEns(
+  request: HostEnsRequest,
+  readName: (request: HostEnsNameRequest) => Promise<HostEnsName> = hostEnsName,
+): Promise<HostEnsSetup> {
+  const { bootstrap, issuer, member, checkRelease, bundle, packer, inventorySha256 } = await checkHostEnsInputs(request);
+  const { installationId, communityId, issuerDir } = request;
+  const origin = "https://" + request.hostname;
   const name = await readName(request);
   if (name.state !== "ready") return name;
   const { ensName, content, config } = name;

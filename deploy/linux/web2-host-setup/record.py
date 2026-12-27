@@ -48,7 +48,10 @@ class Record:
         if back and back["ensName"] and "ensMirrorAdmissionFile" not in self.c and given.get("ensName", back["ensName"]) == back["ensName"]:
             return {**{k: back[k] for k in fields if k in back}, **given}
         chosen = self.done.get("names", {}).get("ens")
-        return given or ({"ensName": chosen} if chosen else None)
+        selection = given or ({"ensName": chosen} if chosen else None)
+        if selection and "hostnameMode" in self.c and "returning" not in self.c:
+            selection["hostnameMode"] = self.c["hostnameMode"]
+        return selection
 
     def redirect(self):
         """The certificate and records of the Handshake name, from a copy, the choices file or the names page."""
@@ -86,7 +89,7 @@ class Record:
             if owned:
                 self.h.own(temporary)
             os.replace(temporary, path)
-            if path == self.root / "steps.json" and "playback_intent" in self.done:
+            if path == self.root / "steps.json" and ("playback_intent" in self.done or "member" in self.done):
                 # The next command can publish its own durable evidence.
                 directory = os.open(self.root, os.O_DIRECTORY | os.O_RDONLY)
                 try:

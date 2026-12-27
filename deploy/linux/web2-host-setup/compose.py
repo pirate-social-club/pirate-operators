@@ -348,6 +348,7 @@ class ComposeSteps(WriterSteps):
         repeated until the policy is prepared, because the name can change."""
         chosen = self.ens_choice()
         if chosen is None:
+            require("member" not in self.done, "inputs_changed_after_prepare")
             require("prepare" not in self.done or "ens" not in self.done, "inputs_changed_after_prepare")
             if self.done.pop("ens", None):
                 self.write(self.root / "steps.json", json.dumps(self.done))
@@ -356,10 +357,18 @@ class ComposeSteps(WriterSteps):
             require(self.done.get("ens", {}).get("chosen") == chosen, "inputs_changed_after_prepare")
             return
         print(json.dumps({"step": "ens"}), flush=True)
-        made = self.node("web2-host-compose-cli.ts", "--action", "ens", "--request", self.request("ens", {
+        request = {
             "installationId": self.id, "hostname": self.c["hostname"], **chosen, "identities": str(self.root / "public/identities.json"),
             "release": str(self.release), "bootstrap": str(self.inbox / "bootstrap-body.json"), "issuerDir": str(self.keys / "issuer"),
-            "directory": str(self.directory(self.keys / "ens"))}), installed=True)
+            "directory": str(self.directory(self.keys / "ens"))}
+        if "hostnameMode" in chosen:
+            # Verify before pinning, then bind every retry before archive publication.
+            request["selection"] = {"state": str(self.state), "serverIpv4": self.c["serverIpv4"],
+                                    "issuer": self.done["issuer"], "identities": self.done["identities"]["identities"]}
+            member = self.step("member", lambda: self.node("web2-host-compose-cli.ts", "--action", "validate-member",
+                                                          "--request", self.request("ens", request), installed=True))
+            request["selection"]["digest"] = member["digest"]
+        made = self.node("web2-host-compose-cli.ts", "--action", "ens", "--request", self.request("ens", request), installed=True)
         if made["state"] == "rpc_unavailable":
             raise Stop("ens_name_unread", ensName=made["ensName"], reason=made["reason"],
                        next="Run setup again, or add ensName with another address in ensRpcUrl to the choices file." if self.brought("ens")
@@ -369,6 +378,10 @@ class ComposeSteps(WriterSteps):
                        next="This name uses an IPNS key that the copy does not name. Add ensName, and that key as ensKey, to the choices file. "
                             f"A key that setup and the Wizard made has the label pirate-{self.id}." if self.brought("ens")
                        else "This name already uses an IPNS key. Name that key as ensKey in the choices file, or remove ensName.")
+        if "member" in self.done and "ens" in self.done:
+            previous = self.done["ens"]
+            require(previous["chosen"] == chosen and previous["rootCid"] == made["rootCid"]
+                    and previous["admissionFile"] == made["admissionFile"], "host_setup_ens_member_changed")
         self.save("ens", {"chosen": chosen, **made})
 
     def admission_file(self):
@@ -419,6 +432,8 @@ class ComposeSteps(WriterSteps):
             facts["ensMirrorAdmissionSha256"] = self.admission()
         if "ens" in self.done:
             facts["ensMirrorRootCid"] = self.done["ens"]["rootCid"]
+        if "member" in self.done:
+            facts["memberSha256"] = self.done["member"]["digest"]
         services, text = self.root / "requests" / "services.json", self.services()
         if "primary" in facts and "live" in facts["features"]:
             # Never send the legacy --site request: it replaces the playback right.

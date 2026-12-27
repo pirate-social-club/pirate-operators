@@ -45,6 +45,8 @@ export async function watchUpload(f: Awaited<ReturnType<typeof ingressFixture>>,
   }
   try {
     assert.equal(await read(), 503);
+    assert.equal(await send(), 503);
+    assert.equal(calls, 0);
     await approve();
     const pending = start();
     for (let i = 0; i < 100 && !bytes; i++) await delay(20);

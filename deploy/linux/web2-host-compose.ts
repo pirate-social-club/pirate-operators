@@ -65,6 +65,7 @@ export interface HostFacts {
   ensMirrorAdmissionSha256?: string;
   /** The page that setup packed itself, so the operator cannot list it. */
   ensMirrorRootCid?: string;
+  memberSha256?: string;
   /** The page where visitors report a post. Without one the site shows no Report. */
   reportUrl?: string;
   /** The optional Handshake name that redirects to this site. */
@@ -282,7 +283,7 @@ export function composeHostIngress(facts: HostIngressFacts, identities: IngressI
 }
 
 async function describeIngress(facts: HostIngressFacts, identities: IngressIdentity,
-  verified: VerifiedHost | undefined, firstSetup: boolean) {
+  verified: VerifiedHost | undefined, firstSetup: boolean, phone?: PublicIngress["phone"]) {
   const { paths, hostname } = facts;
   insist(facts.schema === "pirate.web2-host-facts/1" && identities.hostname === hostname, "host_setup_facts_invalid");
   const tls = selectHostTls(facts);
@@ -299,7 +300,7 @@ async function describeIngress(facts: HostIngressFacts, identities: IngressIdent
     upstreamServerName: hostname, upstreamCaFile: at("inputs", "upstream-ca.crt"), upstreamCaSha256: identities.upstreamCaSha256,
     executable: paths.caddy, executableSha256: await fileDigest(paths.caddy), configurationFile: at("Caddyfile"),
     dataDirectory: at("ingress-data"), httpPort: 80, httpsPort: 443,
-    tls,
+    tls, ...(phone && { phone }),
     ...(facts.redirect ? { hnsRedirect: facts.redirect } : {}),
     ...(facts.writer ? { writer: { writerHost: facts.writer.writerHost, gatewayHost: facts.writer.gatewayHost,
       siteNetwork: facts.writer.siteNetwork, siteIpv4: facts.serverIpv4 } } : {}),
@@ -432,6 +433,13 @@ export async function composeHost(input: {
     admissionSha256: facts.ensMirrorAdmissionSha256,
     trust: issuer.trust, installationId, origin, communityId: identities.communityId,
     sourceHead: bootstrap.sourceHead });
+  const member = ensMirror?.member;
+  if (!facts.returning && (member || facts.memberSha256 || (facts.primary && root))) {
+    insist(facts.primary && member && root && root === ensMirror?.rootCid &&
+      canonicalDigest(member) === facts.memberSha256 && member.phone.ipv4 === facts.serverIpv4 &&
+      member.inventorySha256 === bootstrap.files["member/inventory.json"] &&
+      member.packerSha256 === bootstrap.files["member/pack-member.mjs"], "host_setup_ens_member_changed");
+  }
   const release_ = { sourceHead: bootstrap.sourceHead, sourceTree: bootstrap.sourceTree, artifactDigest: bootstrap.artifactDigest,
     sourceDigest: bootstrap.sourceDigest, imageId: bootstrap.imageId };
   const applicationSource = "services/community-application.ts";
@@ -445,7 +453,7 @@ export async function composeHost(input: {
   };
   const hostFingerprint = await measuredHostFingerprint(facts);
   const ingress = await describeIngress(facts, identities, { identities, hostFingerprint },
-    input.firstSetup === true && !facts.returning);
+    input.firstSetup === true && !facts.returning, facts.returning ? undefined : member?.phone);
   if (ingress.tls.kind === "hns-primary")
     ingress.tls.placement = { ipv4: facts.serverIpv4, ipv6: null, hostFingerprint };
   requireCanonicalTrust(ingress);

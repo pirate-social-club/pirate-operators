@@ -41,14 +41,14 @@ class Order(setup.Setup):
 
     def node(self, script, flag, action, request_flag, request, installed=False):
         assert script == "web2-host-compose-cli.ts" and (flag, request_flag) == ("--action", "--request")
-        if action == "ens":
+        if action in ("ens", "validate-member"):
             assert installed
             self.trace.append(action)
-            print(json.dumps(dict(ens=request)), file=sys.__stdout__, flush=True)
+            print(json.dumps(dict(ens=request, action=action)), file=sys.__stdout__, flush=True)
             reply = json.loads(input())
             if "error" in reply:
                 raise setup.Stop(reply["error"])
-            if self.interrupt == "archive":
+            if action == "ens" and self.interrupt == "archive":
                 raise setup.Stop("fixture_after_archive")
             return reply
         if action == "primary-trust":
@@ -225,22 +225,31 @@ def witness(root, primary, live, mode):
     if mode == "member":
         selection = initial.keys / "ens/member.json"
         no_selection = journal.read_bytes()
-        run("host_setup_ens_member_required", ["ens"])
+        run("host_setup_ens_member_required", ["validate-member"])
         assert journal.read_bytes() == no_selection and not list(wizard.iterdir())
         initial.write(selection, "{}")
-        run("host_setup_ens_member_invalid", ["ens"])
+        run("host_setup_ens_member_invalid", ["validate-member"])
         assert journal.read_bytes() == no_selection
+        for field, error in (("otherSite", "host_setup_ens_member_changed"), ("otherKey", "host_setup_ens_phone_changed")):
+            initial.write(selection, json.dumps(member[field]))
+            run(error, ["validate-member"])
+            assert journal.read_bytes() == no_selection and not list(selection.parent.glob("*/page"))
         initial.write(selection, json.dumps(member["selected"]))
         key = state / "phone/address-ed25519.pkcs8.der"
         key.rename(root / "away")
-        run("host_setup_ens_phone_changed", ["ens"])
+        run("host_setup_ens_phone_changed", ["validate-member"])
         assert journal.read_bytes() == no_selection
         (root / "away").rename(key)
         # Stop after packing but before setup can record the admission.
-        run("fixture_after_archive", ["ens"], interrupt="archive")
+        run("fixture_after_archive", ["validate-member", "ens"], interrupt="archive")
         archive, = selection.parent.glob("*/page/car/site.car")
         original = archive.read_bytes()
         assert original and not list(wizard.iterdir())
+        pending = journal.read_bytes()
+        initial.write(selection, json.dumps(member["changed"]))
+        run("host_setup_ens_member_changed", ["ens"])
+        assert journal.read_bytes() == pending and list(selection.parent.glob("*/page/car/site.car")) == [archive]
+        initial.write(selection, json.dumps(member["selected"]))
         first = run("awaiting_recognition_check", ["ens", "compose"])
         saved = journal.read_bytes()
         admission = Path(first.done["ens"]["admissionFile"])
