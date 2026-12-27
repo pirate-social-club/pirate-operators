@@ -96,7 +96,7 @@ export async function openTriviaConnections(input: VaultInput & {
   function connection(kind: "genius" | "router") {
     let pending: Pending | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let sequence = 0;
+    let sequence = 0, skips = 0;
     function clear() {
       sequence++;
       clearTimeout(timer);
@@ -117,29 +117,30 @@ export async function openTriviaConnections(input: VaultInput & {
       const fields = (...keys: string[]) => exact(body, ["op", "generation", ...keys]);
       const { op, generation, checkId } = body;
       insist(Number.isSafeInteger(generation) && typeof generation === "number" && generation >= 0, stale, 409);
-      const turn = sequence;
+      const turn = sequence, initialSkips = skips;
       const slot = (await load())[kind];
       insist(slot.view.generation === generation, stale, 409);
       if (op === "skip") {
         fields();
         // Only a current page can invalidate an unfinished check. A write
         // past its last guard must finish before skip can report success.
+        skips++;
         clear();
         return update(input.lease, async (): Promise<Outcome> => {
           insist((await load())[kind].view.generation === generation, stale, 409);
           return { state: "ok" };
         });
       }
-      insist(turn === sequence, expired, 409);
       if (op === "check" || op === "refresh") {
         if (op === "check") fields("secret");
         else fields();
+        const entered = op === "check" ? secret(body.secret) : undefined;
+        const credential = slot.credential;
+        insist(entered || credential, "trivia_key_required", 409);
+        insist(initialSkips === skips, expired, 409);
         clear();
         const started = sequence;
-        const value = op === "check" ? secret(body.secret) : await vault.withKey(async key => {
-          insist(slot.credential, "trivia_key_required", 409);
-          return vault.unseal(key, kind, generation, slot.credential);
-        });
+        const value = entered ?? await vault.withKey(async key => vault.unseal(key, kind, generation, credential!));
         const ensureCurrent = () => {
           live();
           insist(started === sequence, expired, 409);
@@ -173,7 +174,10 @@ export async function openTriviaConnections(input: VaultInput & {
         const check = await verify(input.verifyKey, draft.bytes.toString());
         live();
         current(checkId, generation);
-        if (typeof check === "string") return { state: check };
+        if (typeof check === "string") {
+          if (check === "rejected") clear();
+          return { state: check };
+        }
         const { dailyCents, model } = body;
         const selected = check.models.find(item => item.id === model);
         const quoted = draft.check?.models.find(item => item.id === model);
@@ -195,7 +199,6 @@ export async function openTriviaConnections(input: VaultInput & {
         insist(Number.isSafeInteger(records.generation), invalid, 503);
         function guard() {
           live();
-          insist(turn === sequence, expired, 409);
           if (draft) current(checkId, view.generation - 1);
         }
         const record = await vault.withKey(async key => {
@@ -212,7 +215,9 @@ export async function openTriviaConnections(input: VaultInput & {
         await input.lease.assertHeld();
         guard();
         await vault.replace(record);
-        clear();
+        // A newer generation may already have a check while directory sync
+        // is finishing. Never wipe its pending credential.
+        if (sequence === turn || pending?.generation === generation) clear();
         return { state: "connection-saved" };
       });
     }
@@ -223,10 +228,12 @@ export async function openTriviaConnections(input: VaultInput & {
   return {
     genius: { read: async () => (await load()).genius.view, act: genius.act },
     openrouter: { read: async () => (await load()).router.view, act: router.act },
-    dispose() {
+    async dispose() {
       disposed = true;
       genius.clear();
       router.clear();
+      // A rename past the last guard cannot be recalled. Drain it on close.
+      await writers.get(input.lease);
     },
   };
 }

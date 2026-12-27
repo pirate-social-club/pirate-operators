@@ -85,6 +85,10 @@ test("Genius saves alone, check IDs cannot cross providers and skipping a replac
   await assert.rejects(r.act({ ...save, checkId: offer.checkId, ...preferences }), /trivia_check_expired/);
   await assert.rejects(g.act({ ...save, checkId: offer.checkId, ...preferences }), /invalid_fields/);
   await assert.rejects(f.bytes(), { code: "ENOENT" });
+  await assert.rejects(g.act({ op: "unknown", generation: 0 }), /unknown_trivia_action/);
+  await assert.rejects(g.act({ ...disconnect, generation: 0 }), /generation_changed/);
+  await assert.rejects(g.act({ op: "refresh", generation: 0 }), /trivia_key_required/);
+  await assert.rejects(g.act({ ...genius, secret: "invalid token" }), /trivia_key_invalid/);
   const confirm = { ...save, checkId: offer.checkId };
   assert.equal((await g.act(confirm)).state, "connection-saved");
   await assert.rejects(g.act(confirm), /generation_changed/);
@@ -97,6 +101,7 @@ test("Genius saves alone, check IDs cannot cross providers and skipping a replac
   await assert.rejects(g.act({ ...save, generation: 1, requestId: receipt("d"), checkId: replacement.checkId }), /expired/);
   assert.deepEqual(await g.read(), saved);
   const checked = await g.act({ ...genius, generation: 1 });
+  await assert.rejects(g.act({ ...save, generation: 1, checkId: checked.checkId }), /trivia_request_invalid/);
   await g.act({ ...save, generation: 1, requestId: receipt("d"), checkId: checked.checkId });
   assert.equal((await g.read()).generation, 2);
   privateResult(offer, await f.bytes(), await g.read());
@@ -305,4 +310,131 @@ test("a stale skip cannot invalidate a current replacement check", async t => {
   }
   assert.equal((await replacement).state, "ok");
   assert.equal((await g.read()).requestId, save.requestId);
+});
+
+test("refused keys expire, low credit blocks replacement but permits saved preference edits", async t => {
+  const f = await fixture(t);
+  const { openrouter: r } = await f.open();
+  const declined = await r.act(router);
+  const submit = { ...save, ...preferences, checkId: declined.checkId };
+  f.state.management = true;
+  assert.equal((await r.act(submit)).state, "rejected");
+  f.state.management = false;
+  await assert.rejects(r.act(submit), /expired/);
+  let offer = await r.act(router);
+  async function review(change: object = {}) {
+    offer = await r.act({ ...submit, checkId: offer.checkId, ...change });
+    assert.equal(offer.state, "review");
+  }
+  f.state.scope = false;
+  f.state.remaining = null;
+  await review();
+  f.state.scope = true;
+  f.state.remaining = 0.99;
+  await review();
+  f.state.remaining = 2;
+  await review({ dailyCents: 0 });
+  await review({ model: "unknown" });
+  assert.equal((await r.act({ ...submit, checkId: offer.checkId })).state, "connection-saved");
+  f.state.balance = 0;
+  const replace = await r.act({ ...router, generation: 1 });
+  const edit = { ...submit, requestId: receipt("c"), generation: 1, dailyCents: 200 };
+  assert.equal((await r.act({ ...edit, checkId: replace.checkId })).state, "review");
+  const refresh = await r.act({ op: "refresh", generation: 1 });
+  assert.equal((await r.act({ ...edit, checkId: refresh.checkId })).state, "connection-saved");
+  assert.equal((await r.read()).saved?.dailyCents, 200);
+});
+
+test("changing legacy OpenRouter first leaves the original Genius token usable and corruption fails closed", async t => {
+  const f = await fixture(t);
+  const legacy = await openCommunityTrivia(f.input);
+  const one = await legacy.act({ ...genius, op: "genius", requestId: receipt("e") });
+  const two = await legacy.act({ ...router, op: "router", checkId: one.checkId });
+  await legacy.act({ ...save, ...preferences, checkId: two.checkId });
+  legacy.dispose();
+  const { genius: g, openrouter: r } = await f.open();
+  await r.act(disconnect);
+  assert.equal((await g.act({ op: "refresh", generation: 1 })).state, "ok");
+  const bytes = await f.bytes();
+  const record = JSON.parse(bytes);
+  for (const broken of [bytes.slice(0, -1), JSON.stringify({ ...record, tag: "" }), JSON.stringify({ ...record, format: "unknown" })]) {
+    await writeFile(f.file, broken);
+    await assert.rejects(g.read());
+    await assert.rejects(g.act(disconnect));
+    assert.equal(await f.bytes(), broken);
+  }
+});
+
+test("two writers on one lease cannot both replace the same generation", async t => {
+  const f = await fixture(t);
+  const a = (await f.open()).genius, b = (await f.open()).genius;
+  const first = await a.act(genius), second = await b.act(genius);
+  const results = await Promise.allSettled([
+    a.act({ ...save, checkId: first.checkId }),
+    b.act({ ...save, checkId: second.checkId, requestId: receipt("b") }),
+  ]);
+  assert.equal(results.filter(result => result.status === "fulfilled").length, 1);
+  assert.equal((await a.read()).generation, 1);
+  assert.deepEqual(await a.read(), await b.read());
+});
+
+test("a new check after rename survives the previous writer finishing and disposal drains a committed write", async t => {
+  const f = await fixture(t);
+  const service = await f.open();
+  const g = service.genius;
+  const first = await g.act(genius);
+  const renamed = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  const rename = fs.promises.rename;
+  t.after(() => { fs.promises.rename = rename; syncBuiltinESMExports(); });
+  fs.promises.rename = async (source, target) => {
+    await rename(source, target);
+    if (target === f.file) {
+      fs.promises.rename = rename;
+      syncBuiltinESMExports();
+      renamed.resolve();
+      await finish.promise;
+    }
+  };
+  syncBuiltinESMExports();
+  const saving = g.act({ ...save, checkId: first.checkId });
+  await renamed.promise;
+  const second = await g.act({ ...genius, generation: 1 });
+  finish.resolve();
+  await saving;
+  await g.act({ ...save, checkId: second.checkId, generation: 1, requestId: receipt("c") });
+  const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  beforeRename(t, f.file, async () => { started.resolve(); await release.promise; });
+  const write = g.act({ ...disconnect, generation: 2 });
+  await started.promise;
+  const disposing = service.dispose();
+  release.resolve();
+  await disposing;
+  assert.equal((await (await f.open()).genius.read()).saved, null);
+  await write;
+});
+
+test("skipping a pending check during a disconnect cannot cancel the disconnect", async t => {
+  const f = await fixture(t);
+  const { genius: g } = await f.open();
+  const checked = await g.act(genius);
+  await g.act({ ...save, checkId: checked.checkId });
+  await g.act({ ...genius, generation: 1 });
+  const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const original = f.input.channel.withKey;
+  let calls = 0;
+  f.input.channel.withKey = async (ref, generation, action) => {
+    if (++calls === 3) {
+      started.resolve();
+      await release.promise;
+    }
+    return original(ref, generation, action);
+  };
+  const write = g.act(disconnect);
+  await started.promise;
+  const skip = assert.rejects(g.act({ op: "skip", generation: 1 }), /generation_changed/);
+  await g.read();
+  release.resolve();
+  await write;
+  await skip;
+  assert.equal((await g.read()).saved, null);
 });
