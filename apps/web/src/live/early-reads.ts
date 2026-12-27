@@ -31,9 +31,9 @@ function fetchCode(
 }
 
 const page = globalThis as { pirateEarlyReads?: EarlyReads };
-// Shared Live links need only public player metadata until someone taps to
-// chat. Elsewhere, skip these reads if the application has already asked.
-if (!page.pirateEarlyReads && !location.pathname.startsWith("/posts/")) {
+// Only the community origin serves a shared Live player. A separate member
+// page still needs its public configuration, even for an unsupported link.
+if (!page.pirateEarlyReads && (publicService || !location.pathname.startsWith("/posts/"))) {
   const reads: EarlyReads = (page.pirateEarlyReads = new Map());
   // Keep the origin and community together even if the markup changes.
   Object.defineProperties(reads, {
@@ -57,7 +57,7 @@ if (!page.pirateEarlyReads && !location.pathname.startsWith("/posts/")) {
     reads.set(path, Object.assign(state, { answer, stop, at: performance.now() }));
     return answer;
   };
-  ask("/api/session");
+  if (!publicService) ask("/api/session");
   ask("/.well-known/pirate-client.json");
   ask("/api/public/community");
   const settings = ask("/api/capabilities/opening");

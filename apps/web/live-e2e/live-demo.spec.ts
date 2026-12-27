@@ -1439,12 +1439,14 @@ test("Live chat connects host, guest and member across two broadcasts", async ({
       const endPath = "**/api/live/broadcast/*/end";
       const hold = latch();
       let accepted = 0;
+      // Keep interception active until BOTH replies arrive. Expiring the
+      // last handler while the other request is held lets Chromium resume it.
       await host.route(path, async route => {
         const response = await route.fetch();
         accepted = response.status();
         await hold.promise;
         await route.fulfill({ response });
-      }, { times: 1 });
+      });
       const order: string[] = [];
       const sent = host.waitForResponse(path).then(reply => { order.push("send"); return reply; });
       const ended = host.waitForResponse(endPath).then(reply => { order.push("end"); return reply; });
@@ -1459,7 +1461,7 @@ test("Live chat connects host, guest and member across two broadcasts", async ({
           await host.route(endPath, async route => {
             hold.resolve();
             try { await sent; } finally { await route.continue(); }
-          }, { times: 1 });
+          });
         }
         await endLive(host);
         expect((await ended).ok()).toBe(true);
@@ -1467,6 +1469,8 @@ test("Live chat connects host, guest and member across two broadcasts", async ({
         hold.resolve();
       }
       expect((await sent).ok()).toBe(true);
+      if (first === "send") await host.unroute(endPath);
+      await host.unroute(path);
       expect(order).toEqual(first === "send" ? ["send", "end"] : ["end", "send"]);
       await expect(host.locator("[data-live-ended]")).toBeVisible({ timeout: 30_000 });
       await expect(log(host)).toHaveCount(0);
