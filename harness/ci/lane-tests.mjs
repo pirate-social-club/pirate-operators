@@ -6,6 +6,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
+import { SOLO_FILES } from "./solo-files.mjs";
 
 const PLAN = ".local/lane-tests.json";
 // Kept from run to run by draft.yml: the files that failed last.
@@ -274,8 +275,8 @@ export async function runTests(entries, { repeat = 1, memory } = {}) {
   }
 
   const rows = [];
-  const next = async () => {
-    for (let batch = batches.shift(); batch; batch = batches.shift()) {
+  const next = async (queue) => {
+    for (let batch = queue.shift(); batch; batch = queue.shift()) {
       const began = Date.now();
       console.log(`started ${batch.entries.map(({ file }) => file).join(" ")}`);
       const { output, results } = await RUNNERS[batch.runner](KINDS[batch.kind], batch.entries, repeat);
@@ -304,7 +305,19 @@ export async function runTests(entries, { repeat = 1, memory } = {}) {
   };
   // Two root files at a time, as in the full suites. A browser start fills the machine itself.
   const width = batches.every(({ runner }) => runner === "node") ? 2 : 1;
-  await Promise.all(Array.from({ length: width }, next));
+  // Drain both workers before a real-time test, including each repetition.
+  // Keep failed-first ordering and ordinary parallelism on either side.
+  const parallel = [];
+  const drain = async () => {
+    if (parallel.length) await Promise.all(Array.from({ length: width }, () => next(parallel)));
+  };
+  for (const batch of batches) {
+    if (batch.entries.some(({ file }) => SOLO_FILES.has(file))) {
+      await drain();
+      await next([batch]);
+    } else parallel.push(batch);
+  }
+  await drain();
 
   const table = rows.map(({ file, only, cases, seconds, verdict }) =>
     `| \`${file}\`${only ? ` :: \`${only.replaceAll("|", "\\|")}\`` : ""} | ${verdict} | ${cases} | ${seconds} |\n`);
