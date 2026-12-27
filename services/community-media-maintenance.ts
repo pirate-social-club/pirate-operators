@@ -10,7 +10,12 @@ import {
 } from "./community-video-publication.ts";
 import { forgetVerifiedR2Audio } from "./community-public.ts";
 import type { CommunityMedia } from "./community-media.ts";
-import { MEDIA_LEASE_MS, renditionKeyForClaim } from "./community-media-jobs.ts";
+import {
+  intactRendition,
+  MEDIA_LEASE_MS,
+  renditionKeyForClaim,
+  writingRendition,
+} from "./community-media-jobs.ts";
 import { publicIpfsCacheKey } from "./public-ipfs-cache.ts";
 import { fetchPublicIpfs } from "../packages/community/ipfs.ts";
 import { CommunityError } from "../packages/community/common.ts";
@@ -396,7 +401,9 @@ export async function recoverCommunityMedia(
       ["receiving", "processing"].includes(record.state) &&
       (record.leaseUntil ?? 0) <= service.ports.now()
     ) {
+      let clearRendition = false;
       if (record.state === "processing" && record.publicationConsent) {
+        if (record.claim && writingRendition(record.claim)) continue;
         // Fence the expired worker before deleting anything. Keep its claim
         // durable until deletion succeeds, even if this sweep stops too.
         if (record.claim) {
@@ -409,12 +416,19 @@ export async function recoverCommunityMedia(
         }
         if (record.interruptedClaim) {
           const key = renditionKeyForClaim(service, record.id, record.interruptedClaim);
-          if (key !== record.renditionKey && key !== record.sourceKey) {
-            try {
-              await service.ports.bucket.delete(key);
-            } catch {
-              continue;
+          try {
+            // This claim's output can already be charged while still processing.
+            if (key !== record.sourceKey) await service.ports.bucket.delete(key);
+            clearRendition = key === record.renditionKey;
+            // The old delete may still be pending. Only a verified earlier
+            // copy can be handed to a new claim.
+            if (!clearRendition && record.renditionKey && record.renditionKey !== record.sourceKey &&
+              !(await intactRendition(service, record))) {
+              await service.ports.bucket.delete(record.renditionKey);
+              clearRendition = true;
             }
+          } catch {
+            continue;
           }
         }
       }
@@ -430,6 +444,7 @@ export async function recoverCommunityMedia(
             : "failed";
       const saved = await saveRecovery(service, record, {
         ...returned,
+        ...(clearRendition ? { renditionKey: undefined, rendition: undefined } : {}),
         ...(state === "failed" ? failedLimit(record, service.ports.now()) : {}),
         state,
         claim: undefined,

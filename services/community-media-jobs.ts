@@ -123,6 +123,19 @@ export const MEDIA_LEASE_MS = 120_000;
 export const renditionKeyForClaim = (service: CommunityMedia, id: string, claim: string) =>
   `${service.prefix(id)}rendition/${claim}.mp4`;
 
+// Queue delivery and the sweep can overlap on this host. Never finish
+// cleaning a claim while its write is still in flight.
+const writing = new Set<string>();
+export const writingRendition = (claim: string) => writing.has(claim);
+
+export async function intactRendition(service: CommunityMedia, record: MediaRecord) {
+  if (!record.renditionKey || !record.rendition) return false;
+  const copy = await service.ports.bucket.get(record.renditionKey);
+  const bytes = copy?.size === record.rendition.bytes
+    ? new Uint8Array(await copy.arrayBuffer()) : undefined;
+  return bytes?.byteLength === record.rendition.bytes && await sha256(bytes) === record.rendition.sha256;
+}
+
 export async function processCommunityMedia(
   service: CommunityMedia,
   id: string,
@@ -204,20 +217,15 @@ export async function processCommunityMedia(
     );
     // A block can leave a committed conversion behind. Verify the bytes
     // before giving up the processing lease and entering publication.
-    if (record.publicationConsent && record.rendition && record.renditionKey) {
-      const copy = await service.ports.bucket.get(record.renditionKey);
-      const bytes = copy?.size === record.rendition.bytes
-        ? new Uint8Array(await copy.arrayBuffer()) : undefined;
-      if (bytes?.byteLength === record.rendition.bytes && await sha256(bytes) === record.rendition.sha256) {
-        requireMedia(service.ports.now() < record.leaseUntil!, "media_processing_lease_expired", 409);
-        const resumed = await service.ports.repository.save(record, {
-          state: "publishing",
-          expiresAt: NO_LIMIT,
-          claim: undefined,
-          leaseUntil: undefined,
-        });
-        return await publish(service, resumed, times);
-      }
+    if (record.publicationConsent && await intactRendition(service, record)) {
+      requireMedia(service.ports.now() < record.leaseUntil!, "media_processing_lease_expired", 409);
+      const resumed = await service.ports.repository.save(record, {
+        state: "publishing",
+        expiresAt: NO_LIMIT,
+        claim: undefined,
+        leaseUntil: undefined,
+      });
+      return await publish(service, resumed, times);
     }
     requireMedia(service.ports.processor, "media_processor_unavailable", 503);
     const { processor } = service.ports;
@@ -238,27 +246,47 @@ export async function processCommunityMedia(
       "media_rendition_invalid",
       422,
     );
-    if (record.publicationConsent && record.renditionKey) {
+    if (record.publicationConsent && record.videoPost) {
       // A stored intent still names the original bytes. Never replace a
       // signed post or change the bytes of a pin that may have started.
       requireMedia(
-        !record.videoPost || (!record.videoPost.operation && !record.videoPost.transactionHash &&
-          record.videoPost.video.sha256 === "0x" + output.facts.sha256),
+        !record.videoPost.operation && !record.videoPost.transactionHash &&
+          record.videoPost.video.sha256 === "0x" + output.facts.sha256,
         "media_rendition_mismatch",
         422,
       );
-      requireMedia(service.ports.now() < record.leaseUntil!, "media_processing_lease_expired", 409);
-      // Delete while the old key is still tracked. If this stops here the
-      // source survives, and the next claim writes its own distinct key.
-      await service.ports.bucket.delete(record.renditionKey);
     }
-    const stored = await service.ports.bucket.put(outputKey, output.bytes, {
-      sha256: output.facts.sha256,
-      onlyIf: { etagDoesNotMatch: "*" },
-      httpMetadata: { contentType: "video/mp4" },
-    });
-    if (stored && record.publicationConsent && record.renditionKey)
+    if (record.publicationConsent && record.renditionKey) {
+      requireMedia(service.ports.now() < record.leaseUntil!, "media_processing_lease_expired", 409);
+      await service.ports.bucket.delete(record.renditionKey);
+      // Recovery may have fenced and cleaned this claim during the delete.
+      const current = await service.ports.repository.get(id);
+      requireMedia(current.revision === record.revision, "media_processing_lease_expired", 409);
+    }
+    if (record.publicationConsent) {
+      requireMedia(service.ports.now() < record.leaseUntil!, "media_processing_lease_expired", 409);
+      writing.add(claim);
+    }
+    let stored;
+    try {
+      stored = await service.ports.bucket.put(outputKey, output.bytes, {
+        sha256: output.facts.sha256,
+        onlyIf: { etagDoesNotMatch: "*" },
+        httpMetadata: { contentType: "video/mp4" },
+      });
+    } finally {
+      writing.delete(claim);
+    }
+    // A recovered conversion can have a ready time but no surviving key.
+    // Charge the actual replacement even if we stop before the failure
+    // commit and the first interrupted-claim removal is refused.
+    if (stored && record.publicationConsent && (record.renditionKey || record.readyAt !== undefined)) {
       replacement = output.facts;
+      record = await service.ports.repository.save(record, {
+        renditionKey: outputKey,
+        rendition: replacement,
+      });
+    }
     await service.usable(record);
     if (record.purpose === "public-feed") {
       requireMedia(

@@ -26,9 +26,13 @@ export async function reconcileMediaArtifact(
     kind === "source"
       ? current.sourceKey === key
       : current.renditionKey === key;
-  if (referenced() && !terminal(current)) return current;
+  // An acknowledged replacement can already be charged to this processing
+  // claim. It still needs the ordinary failure and claim release below.
+  if (!replacement && referenced() && !terminal(current)) return current;
   const expectedState = kind === "source" ? "receiving" : "processing";
   if (current.state === expectedState && current.claim === lease.claim) {
+    const missing = kind === "rendition" && current.publicationConsent &&
+      !replacement && current.renditionKey && !(await service.ports.bucket.head(current.renditionKey));
     const code =
       error instanceof Error && /^media_[a-z_]+$/.test(error.message)
         ? error.message
@@ -43,8 +47,8 @@ export async function reconcileMediaArtifact(
     try {
       current = await repository.save(current, {
         state: nextState,
-        // The damaged copy is gone. Hand its replacement to retry or eviction
-        // in the same revision that gives up this processing claim.
+        // A delete can succeed even if its reply or the next write fails.
+        ...(missing ? { renditionKey: undefined, rendition: undefined } : {}),
         ...(replacement ? { renditionKey: key, rendition: replacement } : {}),
         claim: undefined,
         leaseUntil: undefined,
