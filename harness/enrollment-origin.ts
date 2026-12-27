@@ -79,12 +79,13 @@ async function selection(value: unknown, io: OriginPorts) {
 type Binding = Awaited<ReturnType<typeof selection>>["binding"];
 type Pending = { nonce: number; requestHash: Hex };
 type Preview = { binding: Binding; before: WorkerState; pending: Pending | null; nonce: number; originalHash: Hex | null };
-type Safe = NonNullable<Awaited<ReturnType<typeof safeRegistration>>>;
+type Readback = Awaited<ReturnType<typeof safeRegistration>>;
+type Safe = NonNullable<Readback["registration"]>;
 type Witness = Awaited<ReturnType<typeof includedRegistration>> &
   { review: Hex; armedVersionId?: string; disarmedVersionId?: string };
 
 function diagnostic(state: Awaited<ReturnType<typeof ledger>>, limit: number,
-  observation: "unconfirmed" | "safe" | "unavailable", priorEvidence: string | null) {
+  observation: Readback["observation"], priorEvidence: string | null) {
   const { holds } = state;
   insist(holds, "registration_holds_missing");
   const otherPending = integer(state.competing, 0, Number.MAX_SAFE_INTEGER);
@@ -175,17 +176,16 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
     else insist(!await read("pending"), "registration_original_missing");
     if (state.original) await remember("original", { review, transactionHash: state.original.transactionHash });
     else insist(!await read("original"), "registration_original_missing");
-    const safe = await safeRegistration(io, state).catch(error => {
+    const { observation, registration: safe } = await safeRegistration(io, state, action === "diagnose").catch(error => {
       if (action !== "diagnose" || error instanceof CommunityError) throw error;
-      return undefined;
+      return { observation: "unavailable", registration: null } as const;
     });
     if (registration && safe) {
       insist(registration.review === review && registration.transactionHash === safe.transactionHash &&
         registration.blockHash === safe.blockHash && registration.nonce === safe.nonce, "safe_registration_changed");
     }
     if (action === "diagnose") {
-      const details = diagnostic(state, io.policy.maxBroadcastAttempts,
-        safe === undefined ? "unavailable" : safe ? "safe" : "unconfirmed",
+      const details = diagnostic(state, io.policy.maxBroadcastAttempts, observation,
         await priorEvidence(state.original?.transactionHash, registration));
       return { ...report(details.handoff.length ? "unresolved" : "confirmed"), diagnostic: details,
         pending: state.pending, originalHash: state.original?.transactionHash ?? null, registration: safe ?? undefined };

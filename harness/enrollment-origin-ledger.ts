@@ -176,25 +176,43 @@ export async function includedRegistration(io: LedgerPorts, current: Awaited<Ret
     blockHash: receipt.blockHash, communityId: observed.communityId };
 }
 
-export async function safeRegistration(io: LedgerPorts, current: Awaited<ReturnType<typeof ledger>>) {
+export async function safeRegistration(io: LedgerPorts, current: Awaited<ReturnType<typeof ledger>>, diagnose: boolean) {
   const tx = current.original;
-  if (!tx || current.state === "signed") return null;
+  const unconfirmed = { observation: "unconfirmed", registration: null } as const;
+  if (!tx || current.state === "signed") return unconfirmed;
   // A safe block that is too old settles nothing, and says nothing against the
   // registration either. Setup goes on with the inclusion.
   const safe = await safeView(io.client, io.policy, io.now).catch(error => {
     if (error instanceof CommunityError && error.code === "hosted_safe_view_unavailable") return null;
     throw error;
   });
-  if (!safe) return null;
+  if (!safe) return { observation: "unavailable", registration: null } as const;
   const observed = await observeWeb2Registration(io.client, tx);
-  if (observed.status === "pending") return null;
-  insist(observed.status === "consumed", "registration_reverted");
+  if (observed.status === "pending") return unconfirmed;
+  const awaiting = current.state === "dispatched";
+  if (!diagnose) {
+    insist(observed.status === "consumed", "registration_reverted");
+    if (awaiting) return unconfirmed;
+  }
   const { receipt } = observed;
-  if (receipt.blockNumber > safe.number || current.state === "dispatched") return null;
-  const saved = object(JSON.parse(String(current.receipt)));
-  insist(current.state === "consumed" && saved.transactionHash === tx.transactionHash &&
-    saved.blockHash === receipt.blockHash && saved.blockNumber === String(receipt.blockNumber) &&
-    (await io.client.getBlock({ blockNumber: safe.number })).hash === safe.hash, "registration_receipt_changed");
-  return { transactionHash: tx.transactionHash, nonce: tx.nonce, blockNumber: String(receipt.blockNumber),
-    blockHash: receipt.blockHash, communityId: observed.communityId, safeBlockNumber: String(safe.number), safeBlockHash: safe.hash };
+  if (receipt.blockNumber > safe.number) return unconfirmed;
+  // A safe observation may precede local reconciliation. Authenticate any
+  // provisional receipt too, but only a reconciled success can close.
+  insist(awaiting || current.state === observed.status, "registration_receipt_changed");
+  if (!awaiting || current.receipt !== null) {
+    let saved;
+    try { saved = object(JSON.parse(String(current.receipt))); }
+    catch (error) {
+      if (!diagnose) throw error;
+      throw new CommunityError("registration_receipt_changed");
+    }
+    insist(saved.transactionHash === tx.transactionHash && saved.blockHash === receipt.blockHash &&
+      saved.blockNumber === String(receipt.blockNumber), "registration_receipt_changed");
+  }
+  insist((await io.client.getBlock({ blockNumber: safe.number })).hash === safe.hash, "registration_receipt_changed");
+  if (observed.status === "reverted") return { observation: "reverted", registration: null } as const;
+  if (awaiting) return { observation: "awaiting-reconciliation", registration: null } as const;
+  return { observation: "safe", registration: { transactionHash: tx.transactionHash, nonce: tx.nonce,
+    blockNumber: String(receipt.blockNumber), blockHash: receipt.blockHash, communityId: observed.communityId,
+    safeBlockNumber: String(safe.number), safeBlockHash: safe.hash } } as const;
 }
