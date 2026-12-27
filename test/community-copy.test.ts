@@ -1131,7 +1131,8 @@ for (const fault of ["missing video", "prepared", "refused", "complete"])
     } finally { journal.close(); }
     await put(folder, { [videoJournal]: await readFile(first.file) });
     const { opened, done } = await copyAndOpen(folder, roomy, { keys: [], tokens: [] }, await mkdtemp(join(folder, "next-")));
-    assert.deepEqual(done.notComplete.map(row => row.object), fault === "complete" ? [] : [videoJournal]);
+    assert.deepEqual(done.notComplete, []);
+    assert.equal(Reflect.get(done, "carriedVideoHolds") ?? 0, fault === "complete" ? 0 : 1);
     if (fault === "complete") return;
     const again = await returnedVideo(t, opened);
     const second = await again.start();
@@ -1180,10 +1181,14 @@ async function disputedPost(t: TestContext, fault: string, song = false) {
     }
   });
   const first = await returnedVideo(t, (await copy()).opened);
-  const next = async () => {
+  const next = async (loss = true) => {
     await put(folder, { [mediaDb]: await readFile(first.application), [videoJournal]: await readFile(first.file) });
     const result = await copy();
-    assert.deepEqual(await readFile(marker), before);
+    if (loss) assert.deepEqual(await readFile(marker), before);
+    else {
+      assert.notDeepEqual(await readFile(marker), before);
+      assert.equal(JSON.parse(await readFile(marker, "utf8")).createdAt, result.done.createdAt);
+    }
     return result;
   };
   return { first, next };
@@ -1194,10 +1199,30 @@ for (const loss of [false, true])
     const { first, next } = await disputedPost(t, "prepared");
     changeDb(first.application, db => db.exec("INSERT INTO community_media SELECT * FROM community_media"));
     if (loss) changeDb(first.file, db => db.prepare("DELETE FROM funded_pins WHERE operation_id=?").run(videoId("manifest")));
-    const { done } = await next();
-    assert.deepEqual(done.notComplete.map(row => row.object), [videoJournal]);
-    assert.match(done.notComplete[0].reason, /carried holds: 1\b/);
-    assert.match(done.notComplete[0].reason, new RegExp("new losses: " + Number(loss) + "\\b"));
+    const { done } = await next(loss);
+    assert.deepEqual(done.notComplete.map(row => row.object), loss ? [videoJournal] : []);
+    assert.equal(Reflect.get(done, "carriedVideoHolds"), 1);
+    if (loss) {
+      assert.match(done.notComplete[0].reason, /new losses: 1\b/);
+      assert.match(done.notComplete[0].reason, new RegExp("manifest.*" + videoId("manifest")));
+    }
+  });
+
+for (const scheduled of [false, true])
+  test(`published video ${scheduled ? "scheduled" : "manual"} copy separates a carried hold from a later lost manifest`, async t => {
+    const { first } = await disputedPost(t, "missing video");
+    await checkCopies(t, scheduled, [
+      ["carried", async (folder, db) => {
+        videoRows(db, "ready", published);
+        await put(folder, { [videoJournal]: await readFile(first.file) });
+        return undefined;
+      }, 1],
+      ["new loss", async (folder, db) => {
+        videoRows(db, "ready", published);
+        changeDb(join(folder, videoJournal), pins => pins.prepare("DELETE FROM funded_pins WHERE operation_id=?").run(videoId("manifest")));
+        return videoJournal;
+      }, 1],
+    ], new RegExp("manifest.*" + videoId("manifest")));
   });
 
 async function offlineRemovals(site: Awaited<ReturnType<typeof returnedVideo>>) {
@@ -2199,7 +2224,7 @@ test("a copy must contain the current signed runtime policy even if the previous
 });
 
 type CopyFixture = (folder: string, db: DatabaseSync) => Promise<string | undefined>;
-async function checkCopies(t: TestContext, scheduled: boolean, changes: readonly (readonly [string, string | CopyFixture])[], reason?: RegExp, upgraded = false) {
+async function checkCopies(t: TestContext, scheduled: boolean, changes: readonly (readonly [string, string | CopyFixture, number?])[], reason?: RegExp, upgraded = false) {
   const { folder } = await smallSite(t);
   const one = "state/data/db/one.sqlite", path = join(folder, one), original = await readFile(path);
   const marker = join(folder, "state", LAST_COMPLETE_COPY);
@@ -2211,7 +2236,7 @@ set -- \${@: -1}
 exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${folder}" "$6" "$7"
 `, { mode: 0o700 });
   let good = "", goodBytes: Buffer;
-  for (const [label, prepare] of changes) {
+  for (const [label, prepare, carried] of changes) {
     await writeFile(path, original);
     const db = new DatabaseSync(path);
     let change: string | undefined;
@@ -2244,6 +2269,10 @@ exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${f
     const opened = join(place, "opened");
     const report = await openCopy({ copy: result.copy, privateKeyFile: privateKey, folder: opened });
     assert.deepEqual(report.notComplete, result.notComplete, label);
+    if (carried !== undefined) {
+      assert.equal(result.carriedVideoHolds, carried, label);
+      assert.equal(Reflect.get(report, "carriedVideoHolds"), carried, label);
+    }
     for (const name of [ISSUER_PUBLIC, ISSUER_KEY, BACKEND, identitiesFile]) {
       if (existsSync(join(folder, name))) assert.deepEqual(await readFile(join(opened, name)), await readFile(join(folder, name)), label);
       else assert(!existsSync(join(opened, name)), label);
