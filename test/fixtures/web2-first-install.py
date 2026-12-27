@@ -224,6 +224,8 @@ def witness(root, primary, live, mode):
             if result == "private_live_installation_required":
                 assert stop.report["ready"] is False and "playback" in stop.report["next"]
                 assert not {"credential", "agent_unit", "units", "ready"} & current.done.keys()
+        if expected == "ens_mirror_config_invalid":
+            assert "issuing" not in json.loads(journal.read_bytes()).get("member", {}), (result, current.trace, "reserved")
         assert (result, current.trace) == (expected, trace), (result, current.trace)
         return current
 
@@ -292,6 +294,47 @@ def witness(root, primary, live, mode):
                 path.write_text(json.dumps({**choices, "ensKey": member["ensKey"]}))
                 assert run("awaiting_review", ["compose"]).done == prepared.done
                 assert artifacts() == snapshot
+                return
+
+            if mode.startswith(("member-first-", "member-retry-")):
+                _, stage, field = mode.split("-")
+                key = member["ensKey"]
+                if stage == "retry":
+                    stopped = run("ens_key_not_named", ["validate-member", "ens"], observed_key=True)
+                    assert stopped.report["ipns"] == key["ipns"]
+                    assert set(stopped.done["member"]) == {"digest"}
+                before = journal.read_bytes()
+                valid = {**keyed, "ensRpcUrl": "https://rpc.example/"}
+                invalid = dict(valid)
+                if field == "rpc":
+                    invalid["ensRpcUrl"] += "a" * (513 - len(valid["ensRpcUrl"]))
+                elif field == "ipns":
+                    invalid["ensKey"] = {**key, "ipns": "k51" + "0" * 40}
+                else:
+                    invalid["ensKey"] = {**key, "label": {"self": "self", "dot": ".", "dots": ".."}[field]}
+                path.write_text(json.dumps(invalid))
+                run("ens_mirror_config_invalid", ["validate-member"], observed_key=True)
+                assert journal.read_bytes() == before and not artifacts() and not (state / "provision").exists()
+
+                path.write_text(json.dumps(valid))
+                if stage == "retry" and field == "self":
+                    initial.write(selection, json.dumps(member["changed"]))
+                    run("host_setup_ens_member_changed", ["validate-member"], observed_key=True)
+                    assert journal.read_bytes() == before and not artifacts()
+                    initial.write(selection, json.dumps(member["selected"]))
+                paused = run("awaiting_services", ["validate-member", "ens"], observed_key=True)
+                if stage == "retry":
+                    assert paused.done["member"]["digest"] == json.loads(before)["member"]["digest"]
+                snapshot = artifacts()
+                assert sorted(file.name for file in snapshot) == ["admission.json", "site.car"]
+                body = json.loads(Path(paused.done["ens"]["admissionFile"]).read_bytes())["body"]
+                assert body["ensConfig"]["expectedIpns"] == key["ipns"] and body["receipt"]["member"] == member["selected"]["body"]
+                path.write_text(json.dumps({**valid, "services": choices["services"]}))
+                first = run("awaiting_recognition_check", ["ens", "compose"], observed_key=True)
+                first.save("recognition", {"checkedSha256": first.saved["files"]["provision.json"]})
+                prepared = run("awaiting_review", ["ens", "compose", "check", "preflight", "setup-1"], observed_key=True)
+                assert prepared.done["attempts"] == 1 and artifacts() == snapshot
+                assert run("awaiting_review", ["compose"]).done == prepared.done and artifacts() == snapshot
                 return
 
             if mode == "member-key":

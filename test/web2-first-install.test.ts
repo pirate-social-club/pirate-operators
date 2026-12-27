@@ -97,6 +97,8 @@ async function prepare(path: string) {
 for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["primary", "base"], ["closed", "live"],
   ["member", "live"], ["member-pause", "live"], ["member-key", "live"],
   ["member-visible", "live"], ["member-empty", "live"],
+  ...["first", "retry"].flatMap(stage => ["self", "dot", "dots", "ipns", "rpc"].map(field =>
+    [`member-${stage}-${field}`, "live"])),
   ["validFrom", "live"], ["expiresAt", "live"], ["metadata", "live"],
   ["closure", "live"], ["freshness", "live"],
   ["services", "live"], ["funding", "live"], ["publisher", "live"], ["plan", "live"],
@@ -118,9 +120,11 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
     const lines = createInterface({ input: child.stdout });
     let firstValidation = true;
     let hasKey = false;
+    let lookups = 0;
     for await (const line of lines) {
       const { request, root, hostname, provision, evidence, interruptPlan, validate, ens, action, observedKey } = JSON.parse(line);
       hasKey = observedKey === true;
+      lookups = 0;
       if (interruptPlan) {
         // Fail the first file write after open. Leave the real filesystem in
         // exactly the state the installer must handle on its next invocation.
@@ -140,7 +144,10 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
       if (root && mode.startsWith("member")) {
         const base = await layout(root, hostname);
         const { memberLayout } = await import("./fixtures/member-launcher.ts");
-        const member = await memberLayout(t, root, hostname, base.services.communityId, () => hasKey);
+        const member = await memberLayout(t, root, hostname, base.services.communityId, () => {
+          lookups++;
+          return hasKey;
+        });
         const { redirectRecords } = await import("../deploy/linux/web2-host-keys.ts");
         const records = redirectRecords(base.tls, member.phone.ipv4);
         child.stdin.write(JSON.stringify({ ...base, member, records }) + "\n");
@@ -170,6 +177,7 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
         : evidence ? await runHostCompose("playback-attempt", evidence).catch(error => ({ error: hostComposeError(error) }))
         : provision ? await prepare(provision) : root ? await layout(root, hostname)
         : await compose(request, !["ordinary", "primary"].includes(mode)).catch(error => ({ error: hostComposeError(error) }));
+      if (ens && action === "validate-member") assert.equal(lookups, 0);
       child.stdin.write(JSON.stringify(reply) + "\n");
     }
     assert.deepEqual(await closed, [0, null], errors);
