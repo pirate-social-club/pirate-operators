@@ -409,6 +409,15 @@ test("deferred 503 restart keeps the original 3/4 and retries only explicitly wi
   expect(JSON.stringify(completed)).toBe(original);
   await press(host, "Stop");
   await vi.waitFor(() => expect(attemptRequests).toBe(1));
+  // Refused before a take: the card stays, says why, and can be recorded again.
+  await vi.waitFor(() =>
+    expect(host.querySelector('[role="alert"]')?.textContent?.trim()).toBe(
+      "Speech is busy. Try again in a minute.",
+    ),
+  );
+  expect(host.textContent).toContain("Current account line");
+  expect(host.textContent).not.toContain("Incorrect");
+  expect([...host.querySelectorAll("button")].some((each) => each.textContent?.trim() === "Record")).toBe(true);
   expect(starts).toHaveLength(2);
   expect(abandons).toBe(1);
   expect(enrollmentRequests).toBe(0);

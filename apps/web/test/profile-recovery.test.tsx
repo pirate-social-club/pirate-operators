@@ -62,12 +62,11 @@ test.each([401, 403])(
       const settings = [...unavailable!.querySelectorAll("a")].filter(
         (link) => link.textContent?.trim() === "Settings",
       );
-      expect(settings).toHaveLength(1);
-      const destination = new URL(settings[0]!.href);
-      expect(destination.origin).toBe(location.origin);
-      expect(destination.pathname).toBe("/");
-      expect(destination.search).toBe(location.search);
-      expect(destination.hash).toBe("#/settings");
+      expect(settings).toHaveLength(0);
+      const actions = [...unavailable!.querySelectorAll("button")].map(
+        (node) => node.textContent?.trim(),
+      );
+      expect(actions).toEqual(["Try again", "Sign out"]);
     }
     click("Fixture restore authority");
     await vi.waitFor(() => expect(state().dataset.ownerPresent).toBe("true"));

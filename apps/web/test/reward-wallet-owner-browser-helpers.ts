@@ -47,6 +47,6 @@ export async function reviewQuoted(page: Page) {
   await expect(
     dialog.getByRole("button", { name: "Send 0.028 test USDm", exact: true }),
   ).toBeVisible();
-  await expect(dialog.getByText("0.002 USDm reserved")).toBeVisible();
+  await expect(dialog.getByText("Up to 0.002 USDm")).toBeVisible();
   return dialog;
 }

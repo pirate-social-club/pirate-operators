@@ -203,7 +203,7 @@ async function reviewWith(change: (saved: WalletSponsoredSendRecord) => void) {
     await vi.waitFor(() => expect(button("Send 12.4 test USDm")?.disabled).toBe(false));
     button("Send 12.4 test USDm")!.click();
   };
-  await vi.waitFor(() => expect(text()).toContain("0.02 test USDm reserved"));
+  await vi.waitFor(() => expect(text()).toContain("Up to 0.02 USDm"));
   return { send, approved };
 }
 
@@ -215,7 +215,7 @@ test("another tab's quote is shown on Review before it is signed", async () => {
     saved.intent.quote.expiresAt -= 60_000;
   });
   await send();
-  await vi.waitFor(() => expect(text()).toContain("0.07 test USDm reserved"));
+  await vi.waitFor(() => expect(text()).toContain("Up to 0.07 USDm"));
   expect(text()).toContain("Another tab prepared this send. Check the fee.");
   expect(approved).toEqual([]);
   await send();

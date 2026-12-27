@@ -1292,7 +1292,8 @@ test("a paid stream that was never published starts again with the same storage"
   await ui.end();
   await advance();
   expect(ending(ui.host)).toMatchObject({ success: false, post: null });
-  expect(ending(ui.host).text).toContain("You can use your storage again.");
+  expect(ending(ui.host).text).toContain("No replay was saved.");
+  expect(ending(ui.host).text).not.toContain("storage");
   const button = (label: string) => [...ui.host.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
   button("Start again")!.click();
   await advance();
@@ -2036,7 +2037,7 @@ test("a camera that is missing or in use is not taken for a refusal", async () =
     ["NotAllowedError", "Camera is off"],
     ["NotFoundError", "No camera found"],
     ["OverconstrainedError", "No camera found"],
-    ["NotReadableError", "Your camera is in use by another app"],
+    ["NotReadableError", "Couldn’t start the camera"],
   ] as const) {
     const host = document.body.appendChild(document.createElement("div"));
     const failing: LiveBroadcastPorts = {

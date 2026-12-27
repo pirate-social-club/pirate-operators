@@ -29,7 +29,8 @@ afterEach(() => {
 test.each([
   ["NoRoom", "alert", "النشر غير ممكن الآن. حاول لاحقًا."],
   ["TooManyUnfinished", "alert", "هناك الكثير من الفيديوهات أو الرقصات غير المكتملة. اسحب فيديو من Settings، ضمن Your videos. تُزال الرقصات غير المكتملة بعد يومين."],
-  ["UploadStopped", "status", "توقّف الرفع. الفيديو محفوظ هنا."],
+  // The heading, then its line.
+  ["UploadStopped", "status", "توقّف الرفعالفيديو محفوظ هنا."],
 ] as const)("%s", async (name, role, words) => {
   await mediaErrorsLoaded;
   const story = stories[name] as unknown as {

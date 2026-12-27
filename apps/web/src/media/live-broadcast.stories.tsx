@@ -2,9 +2,9 @@ import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, userEvent, waitFor, within } from "storybook/test";
 import { inArabic } from "../../test/story-language.ts";
 import { Toaster } from "../design-system.ts";
-import { TransactionLink } from "./live-storage-payment.tsx";
+import { transactionHref } from "./live-storage-payment.tsx";
 import { LiveBroadcastFlow, type LiveBroadcastPorts } from "./live-broadcast.tsx";
-import type { LiveBroadcastView, LivePublicationView, LiveSetupView } from "../../../../packages/community/live.ts";
+import type { ActiveLiveHost, LiveBroadcastView, LivePublicationView, LiveSetupView } from "../../../../packages/community/live.ts";
 
 const createdAt = Date.UTC(2026, 10, 28, 12, 0, 0);
 const setup: LiveSetupView = {
@@ -80,16 +80,17 @@ function ports(): LiveBroadcastPorts {
   };
 }
 
-type Failure = "no-camera" | "camera-busy" | "switch" | "upload" | "reconnecting" | "encoder" | "no-replay" | "takeover" | "expired" | "ended" | "camera" | "start";
+type Failure = "no-camera" | "camera-busy" | "switch" | "upload" | "reconnecting" | "encoder" | "no-replay" | "takeover" | "expired" | "ended" | "camera" | "start" | "resume" | "resume-encoder";
+/** The page before was closed or reloaded, and the server still holds its live. */
+const resumable: ActiveLiveHost = { id: broadcast.id, title: broadcast.title, revision: 1, interrupted: true };
 function LiveBroadcastFixture(props: { failure?: Failure; paid?: boolean }) {
   return (
     <main class="min-h-dvh w-full bg-background text-foreground md:grid md:place-items-center md:p-8">
       <h1 class="sr-only">Broadcast studio</h1>
       <LiveBroadcastFlow onClose={() => undefined}
-        initialSetup={props.failure ? setup : undefined}
-        purchaseLink={props.paid
-          ? () => <TransactionLink label="Purchase" hash={"0x" + "6".repeat(64)} />
-          : undefined}
+        initialSetup={props.failure && !props.failure.startsWith("resume") ? setup : undefined}
+        paymentHref={props.paid ? transactionHref("0x" + "6".repeat(64)) : undefined}
+        resumeHost={props.failure?.startsWith("resume") ? resumable : undefined}
         ports={{
           ...ports(),
           ...(props.failure === "camera" ? { openPreview: () => Promise.reject(new Error("NotAllowedError")) } : {}),
@@ -101,6 +102,7 @@ function LiveBroadcastFixture(props: { failure?: Failure; paid?: boolean }) {
             if (options?.facingMode === "environment") throw new Error("NotReadableError");
             return fixtureStream();
           } } : {}),
+          ...(props.failure?.startsWith("resume") ? { active: async () => resumable, resume: async () => broadcast } : {}),
           ...(props.failure === "start" ? { goLive: () => Promise.reject(new Error("unavailable")) } : {}),
           ...(props.failure === "no-replay" ? {
             endBroadcast: async () => ({ ...broadcast, state: "ended" as const, publication: publication(false) }),
@@ -109,7 +111,7 @@ function LiveBroadcastFixture(props: { failure?: Failure; paid?: boolean }) {
             startCapture: async (input) => ({ ...await ports().startCapture(input), error: Promise.reject(new Error("offline")) }),
           } : {}),
           checkCapture: async () => {
-            if (props.failure === "encoder") throw new Error("live_capture_capability_unavailable");
+            if (props.failure === "encoder" || props.failure === "resume-encoder") throw new Error("live_capture_capability_unavailable");
           },
           heartbeat: async () => {
             if (props.failure === "reconnecting") throw new Error("offline");
@@ -304,7 +306,7 @@ export const NoReplay: Story = {
     await userEvent.click(start);
     await canvas.findByText("You are live");
     await endLive(canvas);
-    await canvas.findByText("No replay was saved. You can use your storage again.");
+    await canvas.findByText("No replay was saved.");
     await expect(canvas.getByRole("button", { name: "Start again" })).toBeEnabled();
     await expect(canvas.queryByRole("link", { name: "View post" })).toBeNull();
   },
@@ -388,9 +390,21 @@ export const EndConfirm: Story = {
   },
 };
 export const EndConfirmDesktop: Story = { ...EndConfirm, name: "End live? desktop", globals: { viewport: { value: "liveDesktop" } } };
+/** Back after the page was closed or reloaded: the same live goes on. */
+export const ResumeLive: Story = {
+  name: "Resume live", globals: { viewport: { value: "livePhone" } }, args: { failure: "resume" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByRole("heading", { name: "Saturday studio session" })).toBeVisible();
+    await expect(canvas.getByText("Live stopped. Resume within 30 seconds.")).toBeVisible();
+    await waitFor(() => expect(canvas.getByRole("button", { name: "Resume live" })).toBeEnabled());
+    await expect(canvas.queryByRole("button", { name: "Go live" })).toBeNull();
+  },
+};
+export const ResumeLiveDesktop: Story = { ...ResumeLive, name: "Resume live desktop", globals: { viewport: { value: "liveDesktop" } } };
 export const CameraOff: Story = {
   name: "Camera is off", globals: { viewport: { value: "livePhone" } }, args: { failure: "camera" },
-  play: ending("camera", "Camera is off", "Allow camera and microphone, then try again.", "Try again"),
+  play: ending("camera", "Camera is off", "Allow camera and microphone in your browser.", "Try again"),
 };
 export const CameraOffDesktop: Story = { ...CameraOff, name: "Camera is off desktop", globals: { viewport: { value: "liveDesktop" } } };
 export const NoCamera: Story = {
@@ -399,7 +413,7 @@ export const NoCamera: Story = {
 };
 export const CameraBusy: Story = {
   name: "Camera in use", globals: { viewport: { value: "livePhone" } }, args: { failure: "camera-busy" },
-  play: ending("camera-busy", "Your camera is in use by another app", "Close it there, then try again.", "Try again"),
+  play: ending("camera-busy", "Couldn’t start the camera", "Close other apps using it.", "Try again"),
 };
 export const CouldNotStart: Story = {
   name: "Couldn’t go live", globals: { viewport: { value: "livePhone" } }, args: { failure: "start" },
@@ -426,9 +440,46 @@ export const CaptureUnavailable: Story = {
   globals: { viewport: { value: "livePhone" } },
   args: { failure: "encoder", paid: true },
   play: async (context) => {
-    await ending("encoder", "Can’t stream from this browser", "Don’t pay again.", "Close")!(context);
-    await expect(within(context.canvasElement).getByRole("link", { name: /Purchase transaction/ })).toHaveAttribute(
+    await ending("encoder", "Can’t stream from this browser", "Don’t pay again. Open it on another device with this account.", "Close")!(context);
+    await expect(within(context.canvasElement).getByRole("link", { name: "View payment" })).toHaveAttribute(
       "href", "https://gnosisscan.io/tx/0x" + "6".repeat(64),
     );
+  },
+};
+export const CaptureUnavailableDesktop: Story = {
+  ...CaptureUnavailable, name: "Unsupported browser after checkout desktop", globals: { viewport: { value: "liveDesktop" } },
+};
+export const CaptureUnavailableArabic: Story = {
+  ...CaptureUnavailable, name: "Unsupported browser after checkout, Arabic", beforeEach: inArabic,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const start = await canvas.findByRole("button", { name: "بدء البث" });
+    await waitFor(() => expect(start).toBeEnabled());
+    await userEvent.click(start);
+    await expect(await canvas.findByRole("heading", { name: "لا يمكن البث من هذا المتصفح" })).toBeVisible();
+    await expect(canvas.getByText("لا تدفع مرة أخرى. افتحه على جهاز آخر بهذا الحساب.")).toBeVisible();
+    await expect(canvas.getByRole("link", { name: "عرض الدفعة" })).toBeVisible();
+  },
+};
+/** Back to a paid live, on a browser that can't stream. The server names no payment here. */
+export const ResumeUnavailable: Story = {
+  name: "Unsupported browser on resume", globals: { viewport: { value: "livePhone" } }, args: { failure: "resume-encoder" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const resume = await canvas.findByRole("button", { name: "Resume live" });
+    await waitFor(() => expect(resume).toBeEnabled());
+    await userEvent.click(resume);
+    await expect(await canvas.findByRole("heading", { name: "Can’t stream from this browser" })).toBeVisible();
+    await expect(canvas.getByText("Don’t pay again. Open it on another device with this account.")).toBeVisible();
+    await expect(canvas.queryByRole("link", { name: "View payment" })).toBeNull();
+  },
+};
+export const CameraOffArabic: Story = {
+  ...CameraOff, name: "Camera is off, Arabic", beforeEach: inArabic,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByRole("heading", { name: "الكاميرا متوقفة" })).toBeVisible();
+    await expect(canvas.getByText("اسمح بالكاميرا والميكروفون في متصفحك.")).toBeVisible();
+    await expect(canvas.getByRole("button", { name: "حاول مرة أخرى" })).toBeVisible();
   },
 };

@@ -689,7 +689,7 @@ test("an unsupported host can share a reservation but cannot start or spend it",
   const before = calls.length;
   await start.click();
   await expect(page.getByRole("alert")).toContainText("Can’t stream from this browser");
-  await expect(page.getByRole("link", {name: "Purchase transaction"}))
+  await expect(page.getByRole("link", {name: "View payment"}))
     .toHaveAttribute("href", "https://gnosisscan.io/tx/" + purchase);
   await expect(start).toHaveCount(0);
   expect(calls.slice(before).filter(call => call.includes(" POST "))).toEqual([]);

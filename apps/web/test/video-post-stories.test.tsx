@@ -28,6 +28,7 @@ const HEADINGS: Record<string, string> = {
   TooManyUnfinished: "Video",
   NoRoomTriedAgain: "Video",
   UploadedThenLeaves: "Video",
+  Uploaded: "Video",
   NextAfterUpload: "Song",
   SongTakesNoVideos: "Video",
   UploadRanOut: "Video",
@@ -359,7 +360,7 @@ test("another tab's unfinished video stays, and the one chosen here waits on its
 
   await first.post();
   await vi.waitFor(() => expect(first.root.textContent).toContain("Your last video isn’t finished."), { timeout: 5_000 });
-  expect(first.root.textContent).not.toContain("Your video has uploaded.");
+  expect(first.root.textContent).not.toContain("Video uploaded");
   expect(saved()).toBe("second.mp4");
   expect(host.reserved).toHaveLength(1);
   // Longer than the page waits before it looks at an upload again.
@@ -379,7 +380,7 @@ test("Start over in one tab leaves a newer video of another tab posted and saved
   host.slow = true;
   await first.post();
   await first.press("Stop");
-  await vi.waitFor(() => expect(first.root.textContent).toContain("Stopped. Your video is saved here."), { timeout: 5_000 });
+  await vi.waitFor(() => expect(first.root.textContent).toContain("Upload stopped"), { timeout: 5_000 });
   host.slow = false;
   // Another tab finishes that one, and then posts the next.
   const second = mount();
@@ -406,7 +407,7 @@ test("Start over in one tab leaves the same video posted when another tab has fi
   host.slow = true;
   await first.post();
   await first.press("Stop");
-  await vi.waitFor(() => expect(first.root.textContent).toContain("Stopped. Your video is saved here."), { timeout: 5_000 });
+  await vi.waitFor(() => expect(first.root.textContent).toContain("Upload stopped"), { timeout: 5_000 });
   host.slow = false;
   const second = mount();
   await second.press("Try again");
@@ -414,7 +415,7 @@ test("Start over in one tab leaves the same video posted when another tab has fi
   expect(host.reserved).toHaveLength(1);
 
   await first.press("Start over");
-  await vi.waitFor(() => expect(first.root.textContent).toContain("Your video has uploaded."), { timeout: 5_000 });
+  await vi.waitFor(() => expect(first.root.textContent).toContain("Video uploaded"), { timeout: 5_000 });
   expect(host.withdrawn).toEqual([]);
   expect(saved()).toBe("first.mp4");
   await vi.waitFor(() => expect(first.left).toHaveBeenCalledWith(false), { timeout: 10_000 });
@@ -426,7 +427,7 @@ test("a video that another tab finished and let go is posted here too, not sent 
   host.slow = true;
   await first.post();
   await first.press("Stop");
-  await vi.waitFor(() => expect(first.root.textContent).toContain("Stopped. Your video is saved here."), { timeout: 5_000 });
+  await vi.waitFor(() => expect(first.root.textContent).toContain("Upload stopped"), { timeout: 5_000 });
   host.slow = false;
   const second = mount();
   await second.press("Try again");

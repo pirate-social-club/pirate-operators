@@ -1,7 +1,7 @@
 // Paper Flows/Wallet/Send, for a send made in the wallet itself. The page never
 // learns recipient or amount, so the words name neither.
 import { Match, Show, Switch } from "solid-js";
-import { Button } from "../../design-system.ts";
+import { Button, IconArrowSquareOut, Type } from "../../design-system.ts";
 import { liveStatusLocale, liveStatusLocaleAttrs } from "../../live-status-locale.ts";
 import { ErrorState, type ErrorStateTone } from "../../ui/error-state.tsx";
 import type { HostedSendOutcome } from "../hosted-send.ts";
@@ -42,6 +42,9 @@ export function HostedSendStatus(props: {
     props.submitting ? (props.asked ? "asked" : "opening") : screenOf(props.outcome);
   const shown = () => SCREENS[screen()];
   const line = () => shown().line;
+  const hash = () => (props.submitting ? undefined : props.outcome?.hash);
+  /** A failed send says one line, and its transaction opens from the end of it. */
+  const inLine = () => (screen() === "failed" ? hash() : undefined);
   return (
     <div class="flex flex-1 flex-col gap-4" {...liveStatusLocaleAttrs(locale)}>
       <div class="flex flex-1 flex-col justify-center" role="status">
@@ -50,17 +53,34 @@ export function HostedSendStatus(props: {
           headingLevel="h2"
           tone={shown().tone}
           title={t(shown().title)}
-          description={line() && t(line()!)}
+          description={line() && !inLine() ? t(line()!) : undefined}
         >
-          <Show when={!props.submitting && props.outcome?.hash}>
-            {(hash) => (
+          <Show when={inLine()}>
+            {(sent) => (
+              <Type class="text-muted-foreground">
+                {t("sendFailedLine")}{" "}
+                <a
+                  aria-label={t("sendTransaction")}
+                  class="inline-flex size-6 items-center justify-center rounded align-middle text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  href={props.transactionUrl(sent())}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <IconArrowSquareOut aria-hidden="true" class="size-4" />
+                </a>
+              </Type>
+            )}
+          </Show>
+          <Show when={!inLine() && hash()}>
+            {(sent) => (
               <a
-                class="text-base underline underline-offset-4"
-                href={props.transactionUrl(hash())}
+                class="inline-flex items-center gap-1.5 whitespace-nowrap text-base underline underline-offset-4"
+                href={props.transactionUrl(sent())}
                 target="_blank"
                 rel="noopener noreferrer"
               >
                 {t("sendTransaction")}
+                <IconArrowSquareOut aria-hidden="true" class="size-4 shrink-0" />
               </a>
             )}
           </Show>

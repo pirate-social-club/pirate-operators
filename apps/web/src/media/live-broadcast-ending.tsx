@@ -1,4 +1,3 @@
-import type { JSX } from "@solidjs/web";
 import { Match, Show, Switch } from "solid-js";
 import { Button, buttonVariants, IconCheckCircle, IconWarningCircle, IconX, Spinner, Type } from "../design-system.ts";
 import { liveStatusLocaleAttrs, type LocaleCode } from "../live-status-locale.ts";
@@ -47,12 +46,13 @@ export function LiveEnding(props: Omit<LiveEndingText, "action"> & {
   readonly action?: string;
   readonly onAction?: () => void;
   /** A second button, under the main one. */
-  readonly other?: { readonly action: string; readonly onAction: () => void };
+  readonly other?: { readonly action: string } & (
+    | { readonly onAction: () => void; readonly href?: undefined }
+    /** Opens beside this page. */
+    | { readonly href: string });
   /** The main button opens this instead. */
   readonly href?: string;
   readonly onClose: (trigger: HTMLButtonElement) => void;
-  /** Something the host may still need, such as the purchase. */
-  readonly children?: JSX.Element;
 }) {
   const names = liveHostCatalog(props.locale ?? "en");
   const words = () => props.locale ? liveStatusLocaleAttrs(props.locale) : undefined;
@@ -95,7 +95,6 @@ export function LiveEnding(props: Omit<LiveEndingText, "action"> & {
           <Type as="h2" class="text-xl font-semibold leading-7" variant="h2">{props.title}</Type>
           <Type as="p" class="text-base leading-6 text-muted-foreground" variant="body">{props.line}</Type>
         </div>
-        {props.children}
       </div>
       <Show when={props.action}>
         <footer class={props.phone
@@ -107,7 +106,17 @@ export function LiveEnding(props: Omit<LiveEndingText, "action"> & {
             {(href) => <a ref={focus} class={`${buttonVariants()} h-12 w-full rounded-xl`} href={href()}>{props.action}</a>}
           </Show>
           <Show when={props.other}>
-            {(other) => <Button class="h-12 w-full rounded-xl" lang={words()?.lang} dir={words()?.dir} onClick={other().onAction} type="button" variant="outline">{other().action}</Button>}
+            {(other) => {
+              const link = () => other().href;
+              const press = () => { const next = other(); if (next.href === undefined) next.onAction(); };
+              return (
+                <Show when={link()} fallback={
+                  <Button class="h-12 w-full rounded-xl" lang={words()?.lang} dir={words()?.dir} onClick={press} type="button" variant="outline">{other().action}</Button>
+                }>
+                  {(href) => <a class={`${buttonVariants({ variant: "outline" })} h-12 w-full rounded-xl`} href={href()} target="_blank" rel="noopener noreferrer">{other().action}</a>}
+                </Show>
+              );
+            }}
           </Show>
         </footer>
       </Show>

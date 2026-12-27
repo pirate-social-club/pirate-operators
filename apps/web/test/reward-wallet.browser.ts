@@ -160,7 +160,7 @@ test("hosted Send is explicit navigation; reload/history never replays a transfe
   const errors = await fixture(page);
   await page.getByRole("button", { name: "Send", exact: true }).click();
   let dialog = page.getByRole("dialog", { name: "Send test USDm" });
-  await expect(dialog.getByText("Choose who to pay and how much in your wallet.")).toBeVisible();
+  await expect(dialog.getByText("Choose who and how much in your wallet.")).toBeVisible();
   await dialog.getByRole("button", { name: "Continue in wallet", exact: true }).click();
   await expect(
     dialog.getByText("Check your wallet before you send again."),
@@ -433,7 +433,7 @@ test("a wallet that never answers can be left, and Send then says it was asked",
   await expect(dialog.getByText(/You asked your wallet to send on .*2026/)).toBeVisible();
   await dialog.getByRole("button", { name: "Dismiss", exact: true }).click();
   await expect(dialog.getByText(/You asked your wallet to send/)).toHaveCount(0);
-  await expect(dialog.getByText("Choose who to pay and how much in your wallet.")).toBeVisible();
+  await expect(dialog.getByText("Choose who and how much in your wallet.")).toBeVisible();
   await page.reload();
   await send.click();
   await expect(go).toBeVisible();

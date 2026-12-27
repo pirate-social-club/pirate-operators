@@ -1421,7 +1421,7 @@ test("intentional owner-profile refusal remains unavailable rather than an inven
     "Couldn’t load this profile",
   );
   await expect(page.locator("[data-profile-layout]")).toHaveCount(0);
-  await page.getByRole("link", { name: "Settings", exact: true }).click();
+  await expect(page.getByRole("link", { name: "Settings", exact: true })).toHaveCount(0);
   await expect(
     page.getByRole("button", { name: "Sign out", exact: true }),
   ).toBeEnabled();

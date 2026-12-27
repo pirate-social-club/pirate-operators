@@ -274,7 +274,7 @@ describe("Paper parity 2026-12-07: Profile (BCR-0/BOB-0) and Settings (EHX-0)", 
     }
   });
 
-  test("renders a profile that did not load with ErrorState recoverable glyph and working Try again", async () => {
+  test("renders a profile that did not load with a red mark and Try again", async () => {
     const host = mount(() => {
       const integration = makeProfileIntegration({ unavailable: true });
       return (
@@ -300,7 +300,7 @@ describe("Paper parity 2026-12-07: Profile (BCR-0/BOB-0) and Settings (EHX-0)", 
     const alert = host.querySelector('[role="alert"]');
     expect(alert?.textContent).toContain("Couldn’t load this profile");
     expect(
-      host.querySelector('[data-status-glyph="recoverable"]'),
+      host.querySelector('[data-status-glyph="failed"]'),
     ).not.toBeNull();
   });
 

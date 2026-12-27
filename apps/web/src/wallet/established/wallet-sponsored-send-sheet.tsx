@@ -1,4 +1,5 @@
 // Ported from pinned Flows/Wallet/Send; provenance and service departures: docs/archive/lanes/v1/v1-wallet-owner-parity-20261111.md.
+import type { JSX } from "@solidjs/web";
 import {
   createEffect,
   createMemo,
@@ -65,6 +66,16 @@ const FINAL = ["confirmed", "cancelled", "reverted", "abandoned"];
 
 const short = (address: string) =>
   `${address.slice(0, 6)}…${address.slice(-4)}`;
+
+/** One line of the review: its name at the start, its value at the end. */
+function ReviewRow(props: { label: string; children: JSX.Element }) {
+  return (
+    <div class="flex items-start justify-between gap-6 border-b border-border-soft py-3 last:border-b-0">
+      <dt class="shrink-0 text-muted-foreground">{props.label}</dt>
+      <dd class="min-w-0 break-words text-end">{props.children}</dd>
+    </div>
+  );
+}
 
 /** The day only when it was not today. */
 const askedAt = (value: number) => {
@@ -796,7 +807,8 @@ function SponsoredSendSheet(
             <Show
               when={earlierSend()}
               fallback={
-                <ModalDescription>
+                // Under the close button, so it needs no room beside it.
+                <ModalDescription class="-me-14">
                   <span {...words}>{network.feeDescription}</span>
                 </ModalDescription>
               }
@@ -983,27 +995,24 @@ function SponsoredSendSheet(
           </Match>
           <Match when={step() === "review"}>
             <div class="flex flex-col gap-4">
-              <dl class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm">
-                <dt>Amount</dt>
-                <dd>
+              <dl class="text-sm">
+                <ReviewRow label="Amount">
                   {(() => {
                     const check = amountCheck();
                     return check.ok ? format(check.atomic) : "Invalid";
                   })()}
-                </dd>
-                <dt>From</dt>
-                <dd>{short(sender()?.address ?? props.walletAddress)}</dd>
-                <dt>To</dt>
+                </ReviewRow>
+                <ReviewRow label="From">{short(sender()?.address ?? props.walletAddress)}</ReviewRow>
                 {/* Shown whole: this is the last chance to check it. */}
-                <dd class="break-all">
-                  {recipient()}
-                </dd>
-                <dt>Network</dt>
-                <dd>{network.label}</dd>
-                <dt>Fee</dt>
-                <dd>
-                  {`${formatUnits(BigInt(quote()!.fee.reserveAtomic), quote()!.fee.decimals)} ${quote()!.fee.symbol} reserved`}
-                </dd>
+                <ReviewRow label="To">{recipient()}</ReviewRow>
+                <ReviewRow label="Network">{network.label}</ReviewRow>
+                <ReviewRow label="Fee">
+                  <span {...words}>
+                    {walletStatusMessage(locale, "sendFeeLimit", {
+                      amount: `${formatUnits(BigInt(quote()!.fee.reserveAtomic), quote()!.fee.decimals)} ${quote()!.fee.symbol.replace(/^test /u, "")}`,
+                    })}
+                  </span>
+                </ReviewRow>
               </dl>
               <Button disabled={busy()} onClick={() => void confirm()}>
                 {(() => {

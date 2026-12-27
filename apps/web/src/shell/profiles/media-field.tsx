@@ -63,7 +63,7 @@ export function ProfileMediaField(props: {
       }
       class="flex flex-col gap-3 border-t border-border-soft pt-4"
     >
-      <Type as="h4" variant="body-strong">
+      <Type as="h3" variant="body-strong">
         Avatar and cover
       </Type>
       <Show
