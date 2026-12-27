@@ -19,6 +19,7 @@ import {
   UNREGISTERED_OWNER_POLICY_VERSION,
 } from "../packages/community/owner-policy.ts";
 import { LIVE_MIN_SESSION_MS } from "../packages/community/live.ts";
+import { communityProfilesApi } from "../services/community-profiles.ts";
 import { communityLiveApi, liveFeedPosts } from "../services/community-live.ts";
 import { communityFetch, communityScheduled, type CommunityDependencies, type CommunityEnv } from "../services/community-application.ts";
 import { firstSong } from "../services/first-song-profile.ts";
@@ -255,8 +256,29 @@ test("live publication requires the designated host wallet and the post URL read
     );
     assert.equal(publicMedia!.status, 200);
     assert.equal(await publicMedia!.text(), "fixture-cmaf-segment");
+    // Two people sending once a second overrun a disconnected viewer's window.
+    for (let i = 0; i < 52; i++) {
+      clockOffset = (1 + Math.floor(i / 2)) * 1050;
+      assert.equal((await sendChat(i % 2 ? ownerHeaders : learnerHeaders,
+        { requestId: crypto.randomUUID(), text: String(i) }))!.status, 200);
+    }
+    const back = await readChat(all.cursor);
+    assert.equal(back.reset, true);
+    assert.deepEqual(back.messages.map(m => m.text), Array.from({ length: 50 }, (_, i) => String(i + 2)));
+    const block = await communityProfilesApi(new Request(
+      context.origin + "/api/profile/operator/block/" + visible.messages[0].authorId,
+      { method: "POST", headers: jsonHeaders(ownerHeaders), body: JSON.stringify({ blocked: true }) },
+    ), {
+      db: community.db, context, freshController: async () => publisher.address,
+      publicPosts: async () => { throw new Error("No feed needed"); },
+    });
+    assert.equal(block!.status, 200);
+    assert.equal((await sendChat(learnerHeaders))!.status, 403);
+    const filtered = await readChat(back.cursor);
+    assert.equal(filtered.reset, true);
+    assert.deepEqual(filtered.messages, back.messages.filter(m => m.isHost));
     clockOffset = 41_000;
-    assert.equal((await sendChat(learnerHeaders))!.status, 404);
+    assert.equal((await sendChat(ownerHeaders))!.status, 404);
     assert.equal(Object.hasOwn((await (await withChat())!.json()) as object, "chat"), false);
     clockOffset = 0;
     const ended = await call(

@@ -13,6 +13,7 @@ import {
   MountedCommunityProfiles,
 } from "../shell/profiles/mounted-routes.tsx";
 import { accountRestrictedSentence, isAccountRestricted, isCheckingAccountRestricted, setAccountRestricted, setRestrictedSessionCheck } from "./account-restricted.ts";
+import type { ChatAuth } from "./live-chat-client.ts";
 import { setSessionRecheck } from "./session-recheck.ts";
 import { render } from "@solidjs/web";
 import {
@@ -176,8 +177,8 @@ const LazyPublicVideoFeedSection = lazy(
   () => import("../media/public-video-feed-section.tsx"),
   { export: "PublicVideoFeedSection" },
 );
-const LazyLiveWatchPage = lazy(() => import("../media/live-watch.tsx"), {
-  export: "LiveWatchPage",
+const LazyLiveWatchPage = lazy(() => import("./live-chat-watch.tsx"), {
+  export: "LiveChatWatchPage",
 });
 const LazyLivePayerPage = lazy(() => import("./live-payer.tsx"), {
   export: "LivePayerPage",
@@ -246,21 +247,33 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
   const slug = /^\/posts\/([a-z0-9][a-z0-9-]{1,80})\/?$/.exec(location.pathname)?.[1];
   if (slug) {
     if (publicService) return <UnavailablePage title={liveUnavailable} />;
-    return (
+    // A shared watch link stays public. Only a tap mounts the session and
+    // sign-in flow, alongside the player so it never has to start again.
+    const [requested, request] = createSignal(false);
+    const [connected, connect] = createSignal<ChatAuth>();
+    const chatAuth: ChatAuth = {
+      csrf: () => connected()?.csrf() ?? "",
+      signingIn: () => requested() && (!connected() || !!connected()?.signingIn?.()),
+      signIn: () => connected() ? connected()!.signIn() : request(true),
+    };
+    return <>
       <DeferredFeatureBoundary
         feature="Live watch"
         loadingFallback={null}
         exitLabel="Back to community"
         onExit={() => location.assign("/#/community")}
       >
-        <LazyLiveWatchPage slug={slug} onBack={() => location.assign("/#/community")} />
+        <LazyLiveWatchPage slug={slug} chatAuth={chatAuth} onBack={() => location.assign("/#/community")} />
       </DeferredFeatureBoundary>
-    );
+      <Show when={requested()}>
+        <CommunityPage integrations={props.integrations} onChatAuth={auth => connect(auth)} />
+      </Show>
+    </>;
   }
   return <CommunityPage integrations={props.integrations} />;
 }
 
-function CommunityPage(props: { integrations?: ShellIntegrations }) {
+function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (auth: ChatAuth) => void }) {
   const walletPage = isWalletPage(location.pathname);
   const initialPractice = activityRoute(new URL(location.href));
   const initialDance = danceRoute(new URL(location.href));
@@ -2297,7 +2310,18 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   // Initial boot does not hold the user-action busy flag so startup never spins Post.
   // It starts once the page is built: a read writes state as it begins.
-  queueMicrotask(() => void refresh());
+  const chatAuth: ChatAuth = {
+    csrf: () => session()?.csrf ?? "",
+    signingIn: () => settling(),
+    signIn: () => void startFreshSignIn(),
+  };
+  queueMicrotask(async () => {
+    await refresh();
+    if (props.onChatAuth) {
+      props.onChatAuth(chatAuth);
+      if (!session()) await startFreshSignIn();
+    }
+  });
   createEffect(
     () => notOpen(),
     (closed) => {
@@ -2338,7 +2362,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }));
   const showsPage = () => gate().kind === "page";
   const feedRefreshTimer = setInterval(() => {
-    if (walletPage || !boot() || !feed()) return;
+    if (props.onChatAuth || walletPage || !boot() || !feed()) return;
     if (
       practiceOpen() || document.visibilityState === "hidden" ||
       !["home", "community", "songs"].includes(view())
@@ -3910,6 +3934,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             onExit={() => navigateInApp("/#/community")}
           >
             <LazyLiveWatchPage
+              chatAuth={chatAuth}
               besideSidebar
               postId={postId()}
               song={linkedSong()?.state}
@@ -3920,6 +3945,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           </DeferredFeatureBoundary>
         )}
       </Show>
+      {signInLayer()}
+      </SongPlaybackProvider>
+    </CommunityAppShell>
+  );
+  const signInLayer = () => (
       <Show when={signInSheet() !== null || signInSheetLoaded()}>
         <DeferredFeatureBoundary
           feature="Sign in"
@@ -3947,9 +3977,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           />
         </DeferredFeatureBoundary>
       </Show>
-      </SongPlaybackProvider>
-    </CommunityAppShell>
   );
+  if (props.onChatAuth) return signInLayer();
   // Only the batched author labels support anonymous cross-origin reads.
   // Resolve unsupported links before mounting their pages, even during boot.
   const unavailable = () => {

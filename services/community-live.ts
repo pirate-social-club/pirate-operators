@@ -843,7 +843,7 @@ async function sharedPublicPlaylist(
 export async function findLiveBroadcastBySlug(
   db: D1Database, bucket: R2Bucket, communityId: string, slug: string,
 ): Promise<StoredLiveBroadcast | null> {
-  const row = await storedBySlug(db, bucket, communityId, slug);
+  const { stored: row } = await storedBySlug(db, bucket, communityId, slug);
   return row && Object.hasOwn(row, "paidAdmission") ? hostView(row) : row;
 }
 
@@ -852,12 +852,12 @@ async function storedBySlug(
   bucket: R2Bucket,
   communityId: string,
   slug: string,
-): Promise<StoredLiveBroadcast | null> {
+) {
   insist(/^[a-z0-9][a-z0-9-]{1,80}$/.test(slug), "invalid_request", 400);
   const authority = await visibleBroadcastAuthority(db, communityId, "slug", slug);
   const legacy = authority ? null : await legacyBroadcastBySlug(bucket, communityId, slug);
   if (legacy) await adoptLegacyBroadcast(db, legacy);
-  return authority?.broadcast ?? legacy;
+  return { stored: authority?.broadcast ?? legacy, admitted: authority?.admissionState === "live" };
 }
 
 /** List admitted broadcasts, carrying forward publicly admitted pre-authority R2 rows.
@@ -1278,17 +1278,21 @@ export async function communityLiveApi(
   const livePorts = await resolveLivePorts(env, authority);
   const configuredTransport = livePorts.liveTransport;
 
-  function metadata(stored: StoredLiveBroadcast) {
+  function metadata(stored: StoredLiveBroadcast, admitted: boolean) {
     const broadcast = publicBroadcast(stored, env.PUBLIC_REPORT_URL, nowMs);
+    if (!admitted || !chatOpen(stored, now())) {
+      closeLiveChat(env.DB, stored);
+      return reply({ broadcast });
+    }
     if (!request.headers.has(CHAT_HEADER) || !liveHostWallet(env) ||
-        stored.communityId !== context.communityId || !chatOpen(stored, now())) return reply({ broadcast });
+        stored.communityId !== context.communityId) return reply({ broadcast });
     return reply({ broadcast, chat: chatWindow(request, env.DB, stored) });
   }
   if (publicLiveSlug) {
     insist(request.method === "GET", "method_not_allowed", 405);
-    const stored = await storedBySlug(env.DB, env.MEDIA, context.communityId, publicLiveSlug[1]!);
+    const { stored, admitted } = await storedBySlug(env.DB, env.MEDIA, context.communityId, publicLiveSlug[1]!);
     insist(stored && stored.slug === publicLiveSlug[1], "live_broadcast_not_found", 404);
-    return metadata(stored);
+    return metadata(stored, admitted);
   }
 
   if (publicLive) {
@@ -1299,7 +1303,7 @@ export async function communityLiveApi(
     if (legacyStored) await adoptLegacyBroadcast(env.DB, legacyStored);
     const stored = visibleAuthority?.broadcast ?? legacyStored;
     insist(stored && stored.postId === postId, "live_broadcast_not_found", 404);
-    if (!publicLive[2]) return metadata(stored);
+    if (!publicLive[2]) return metadata(stored, visibleAuthority?.admissionState === "live");
     const path = publicLive[2]!;
     const privateRead = "LIVE_PRIVATE_WRITER" in env;
     const refusal = publicFileRefusal(stored, path, privateRead ? now() : nowMs);

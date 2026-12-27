@@ -1,0 +1,121 @@
+import { createSignal } from "solid-js";
+import {
+  CHAT_HEADER, CHAT_LENGTH, CHAT_WINDOW, type LiveChatMessage, type LiveChatUpdate,
+} from "../../../../packages/community/live-chat.ts";
+import type { PublicLiveBroadcastView } from "../../../../packages/community/live.ts";
+import { readPublicLiveBroadcast } from "../media/live-client.ts";
+import { fallbackUserName } from "../shell/fallback-name.ts";
+import { recheckSessionOn401 } from "./session-recheck.ts";
+
+export interface ChatAuth {
+  csrf: () => string;
+  signIn: () => void;
+  signingIn?: () => boolean;
+}
+
+function valid(update: unknown): update is LiveChatUpdate {
+  const value = update as Partial<LiveChatUpdate> | undefined;
+  return typeof value?.cursor === "string" && /^[a-z0-9.-]{1,80}$/.test(value.cursor) &&
+    typeof value.reset === "boolean" && Array.isArray(value.messages) && value.messages.length <= CHAT_WINDOW &&
+    value.messages.every(m => m && typeof m.id === "string" && typeof m.authorId === "string" &&
+      typeof m.name === "string" && typeof m.text === "string" && typeof m.isHost === "boolean" &&
+      (m.avatar === undefined || (typeof m.avatar === "string" && m.avatar.startsWith("/api/public/"))));
+}
+
+export function createLiveChat(auth: ChatAuth) {
+  const [messages, setMessages] = createSignal<LiveChatMessage[]>([]);
+  const [rejected, setRejected] = createSignal("");
+  let post = "", cursor = "start", revision = 0, sending = false;
+  let retry: { token: string; text: string; requestId: string } | undefined;
+  function access(): "signing-in" | "ready" | "signed-out" {
+    if (auth.signingIn?.()) return "signing-in";
+    const token = auth.csrf();
+    return token && rejected() !== token ? "ready" : "signed-out";
+  }
+  function clear() {
+    revision++;
+    post = "";
+    retry = undefined;
+    cursor = "start";
+    setMessages([]);
+  }
+  function apply(update: LiveChatUpdate) {
+    cursor = update.cursor;
+    if (!update.reset && !update.messages.length) return;
+    setMessages(previous => {
+      const merged = new Map((update.reset ? [] : previous).map(m => [m.id, m]));
+      for (const m of update.messages)
+        merged.set(m.id, m.name ? m : { ...m, name: fallbackUserName(m.authorId) });
+      return [...merged.values()].slice(-CHAT_WINDOW);
+    });
+  }
+
+  // A send's reply includes everything since our cursor. Don't allow a
+  // slower poll to overwrite it, but always make an end invalidate a send.
+  function read() {
+    const at = ++revision;
+    return { cursor, receive(broadcast: PublicLiveBroadcastView, update: unknown) {
+      if (at !== revision) return;
+      if (broadcast.state !== "live" || !valid(update)) return clear();
+      if (post !== broadcast.postId) {
+        clear();
+        if (!update.reset) return;
+        post = broadcast.postId;
+      }
+      if (!sending) apply(update);
+    } };
+  }
+  async function send(raw: string): Promise<"sent" | "failed" | "too-fast"> {
+    const text = raw.trim(), token = auth.csrf(), target = post;
+    if (!target || !text || text.length > CHAT_LENGTH || sending || access() !== "ready") return "failed";
+    sending = true;
+    try {
+      if (retry?.token !== token || retry.text !== text)
+        retry = { token, text, requestId: crypto.randomUUID() };
+      const response = await fetch("/api/live-chat/" + target, {
+        method: "POST", mode: "same-origin", credentials: "same-origin", signal: AbortSignal.timeout(8000),
+        headers: { "content-type": "application/json", "x-csrf-token": token, [CHAT_HEADER]: cursor },
+        body: JSON.stringify({ requestId: retry.requestId, text }),
+      });
+      if (response.status === 429) return "too-fast";
+      if (response.status === 401 || response.status === 403) {
+        setRejected(token);
+        void recheckSessionOn401();
+      }
+      if (!response.ok) return "failed";
+      const reply = await response.json() as { message?: LiveChatMessage; chat?: unknown };
+      if (target !== post || !valid(reply.chat) || !reply.message?.id || auth.csrf() !== token) return "failed";
+      revision++;
+      apply(reply.chat);
+      retry = undefined;
+      return "sent";
+    } catch {
+      // Keep the request id if the service accepted it and the reply was lost.
+      return "failed";
+    } finally {
+      sending = false;
+    }
+  }
+  return { messages, access, signIn: () => auth.signIn(), send, read, clear };
+}
+
+export function hostChat(auth: ChatAuth) {
+  const chat = createLiveChat(auth);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let generation = 0;
+  function dispose() {
+    generation++;
+    clearTimeout(timer);
+    chat.clear();
+  }
+  function onGoLive({ postId }: { postId: string }) {
+    dispose();
+    const current = generation;
+    async function poll() {
+      const view = await readPublicLiveBroadcast(postId, fetch, chat).catch(() => undefined);
+      if (generation === current && view?.state !== "ended") timer = setTimeout(poll, 2000);
+    }
+    void poll();
+  }
+  return { chat, onGoLive, dispose };
+}
