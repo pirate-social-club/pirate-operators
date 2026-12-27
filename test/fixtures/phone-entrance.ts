@@ -38,7 +38,7 @@ try {
   const opened = join(f.root, "opened"), keys = join(f.root, "keys"), setup = join(f.root, "setup");
   for (const dir of ["state/phone", "state/wizard", "setup/public", "keys"])
     await mkdir(join(opened, dir), { recursive: true, mode: 0o700 });
-  for (const dir of [keys, join(setup, "public")]) await mkdir(dir, { recursive: true, mode: 0o700 });
+  for (const dir of [keys, join(setup, "public"), ...["maintenance", "plans", "wizard", "service"].map(name => join(f.root, name))]) await mkdir(dir, { recursive: true, mode: 0o700 });
   await writeFile(join(opened, "state", key), bytes, { mode: 0o600 });
   await writeFile(join(opened, "setup/public/identities.json"), "{}");
   await writeFile(join(opened, "state/wizard/web2-wizard-original.json"), JSON.stringify({
