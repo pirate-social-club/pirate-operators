@@ -2,8 +2,7 @@ import { flush } from "solid-js";
 import { expect, test, vi } from "vitest";
 import { ProviderSetup } from "../../community-wizard/src/setup/provider-setup.tsx";
 import { Management } from "../src/shell/management/provider-management-fixture.tsx";
-import { StudyingRouteView } from "../src/study/studying-route-view.tsx";
-import { createStoryLessonClient, createStoryRecorder, storyLessonPayload } from "../src/study/studying-story-fixtures.ts";
+import { key, item, lesson, songPage } from "./trivia-song-actions.tsx";
 import { integrationFixture } from "./trivia-integration-fixture.ts";
 import { savedReadiness } from "./trivia-readiness.ts";
 import { setup, cleanup, mount, click, enter, row, wait, see, genius, router, choose } from "./trivia-screen-actions.ts";
@@ -71,22 +70,58 @@ test("saved setup survives reopen and sends an accepted post to ungraded Study e
   await restart();
   expect(song.composer.triviaReady()).toBe(false);
   expect(song.study(postId)!.questions[0]).toEqual(question);
-  const attempt = vi.fn(async (): Promise<never> => { throw Error("Unexpected attempt"); });
-  const start = vi.fn(async () => {});
-  const client = createStoryLessonClient({
-    loadLesson: async () => ({ ...storyLessonPayload, post_id: postId }), submitAttempt: attempt,
-  });
-  mount(() => <StudyingRouteView postId={postId} client={client} trivia={song.study}
-    recorder={{ ...createStoryRecorder(), start }} feedback={{ unlock: vi.fn(), play: vi.fn(), dispose: vi.fn() }} />);
-  await wait(() => expect(document.body.textContent).toContain(question.prompt));
-  const press = (label: string) => [...document.querySelectorAll("button")].find(b => b.textContent?.trim() === label)!.click();
-  press(question.choices[question.answer]);
-  await wait(() => expect(document.body.textContent).toContain("Correct"));
-  press("Next");
-  await wait(() => expect(document.body.textContent).toContain(storyLessonPayload.exercises[0].prompt_text));
-  expect(attempt).not.toHaveBeenCalled();
-  expect(start).not.toHaveBeenCalled();
+  await lesson(song, postId, "correct");
   expect(song.source.stages).toHaveLength(3);
+});
+
+test("only an owner submission adds a quiz and a refresh under the saved policy", async () => {
+  const { song, disconnect, restart } = await configured();
+  expect((await song.postSong("")).view.status).toBe("published");
+  await wait(() => expect(song.post.postId).toBeTruthy());
+  expect(song.events).toEqual([]);
+  const owner = await songPage(song, true);
+  await owner.menu();
+  key(item("Add trivia")!);
+  const dialog = () => document.querySelector('[role="dialog"]');
+  await wait(() => expect(dialog()?.textContent).toContain("Genius.com URL"));
+  const url = dialog()!.querySelector("input")!;
+  const generate = dialog()!.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+  expect(generate.disabled).toBe(true);
+  url.value = song.source.link;
+  url.dispatchEvent(new Event("input", { bubbles: true }));
+  flush();
+  await wait(() => expect(generate.disabled).toBe(false));
+  expect(song.jobCount()).toBe(0);
+  generate.click();
+  await wait(() => expect(dialog()).toBeNull());
+  await owner.pending();
+  const [add] = song.store.queued();
+  expect(song.store.reserved()).toBe(0);
+  owner.close();
+  await restart();
+  await song.run(add);
+  expect(song.store.reserved()).toBe(34);
+  const page = await songPage(song, true);
+  await page.menu();
+  key(item("Refresh trivia")!);
+  await wait(() => expect(song.store.queued()).toHaveLength(1));
+  const [refresh] = song.store.queued();
+  expect(refresh).not.toBe(add);
+  await song.run(refresh);
+  await wait(() => expect(page.node.textContent).toContain("No new annotations"));
+  expect(song.store.reserved()).toBe(34);
+  page.close();
+  await disconnect("genius");
+  const blocked = await songPage(song, true);
+  await blocked.menu();
+  key(item("Refresh trivia")!);
+  flush();
+  await wait(() => expect(document.querySelector('[role="menu"]')).toBeNull());
+  expect(song.jobCount()).toBe(2);
+  expect(song.store.queued()).toEqual([]);
+  expect(song.source.stages).toHaveLength(3);
+  blocked.close();
+  await lesson(song, song.post.postId, "skip");
 });
 
 test("one saved daily limit covers distinct posts and a restart without double reservation", async () => {

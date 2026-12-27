@@ -3,9 +3,7 @@ import { render, type JSX } from "@solidjs/web";
 import { flush } from "solid-js";
 import { afterEach, expect, vi } from "vitest";
 import type { ScreenHost } from "../../../test/fixtures/trivia-screen-contract.ts";
-// Load the Node 24 host under Node conditions, outside the browser module graph.
-const { openScreenHost }: { openScreenHost(): Promise<ScreenHost> } =
-  createRequire(import.meta.url)("../../../test/fixtures/trivia-screen-host.ts");
+
 export const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
@@ -14,6 +12,9 @@ afterEach(async () => {
 });
 
 export async function setup() {
+  // Load the Node 24 host under Node conditions, outside the browser module graph.
+  const { openScreenHost }: { openScreenHost(): Promise<ScreenHost> } =
+    createRequire(import.meta.url)("../../../test/fixtures/trivia-screen-host.ts");
   const host = await openScreenHost();
   vi.stubGlobal("fetch", vi.fn(async () => { throw Error("Unexpected network"); }));
   cleanup.push(async () => {
@@ -23,13 +24,17 @@ export async function setup() {
   return host;
 }
 
-export function mount(view: () => JSX.Element) {
+export function mountFixture(view: () => JSX.Element) {
   const root = document.createElement("div");
   document.body.append(root);
   const dispose = render(view, root);
   const close = () => { if (root.isConnected) { dispose(); root.remove(); } };
   cleanup.push(close);
-  return close;
+  return { node: root, close };
+}
+
+export function mount(view: () => JSX.Element) {
+  return mountFixture(view).close;
 }
 
 export const content = () => document.querySelector("main")!;
