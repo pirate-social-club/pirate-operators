@@ -9,7 +9,7 @@ import type { D1Database } from "@cloudflare/workers-types";
 import { getAddress, type Hex } from "viem";
 import { accountSession, authenticatedWrite, type AuthContext } from "../packages/community/accounts.ts";
 import { CommunityError, jsonBody } from "../packages/community/common.ts";
-import { isCanonicalSharedLabel, requireNonzeroBytes32 } from "../packages/community-names/v4-codec.ts";
+import { isCanonicalTldLabel, requireNonzeroBytes32 } from "../packages/community-names/v4-codec.ts";
 import {
   importEd25519PrivateKey,
   parseEd25519PrivateKeyDer,
@@ -252,7 +252,7 @@ export async function pirateNamesCommunityProxyApi(
     let queryTld: string | undefined;
     if (rawTldParam !== null && rawTldParam !== "") {
       const normalized = rawTldParam.trim().toLowerCase();
-      if (!isCanonicalSharedLabel(normalized, 1)) {
+      if (!isCanonicalTldLabel(normalized)) {
         return reply({ error: "invalid_tld", message: "invalid tld query parameter" }, 400);
       }
       queryTld = normalized;
@@ -300,7 +300,7 @@ export async function pirateNamesCommunityProxyApi(
           return reply({ error: "request_conflict", message: "tld must be a string" }, 400);
         }
         const normalized = body.tld.trim().toLowerCase();
-        if (!isCanonicalSharedLabel(normalized, 1)) {
+        if (!isCanonicalTldLabel(normalized)) {
           return reply({ error: "request_conflict", message: "invalid tld" }, 400);
         }
         bodyTld = normalized;
@@ -327,6 +327,7 @@ export async function pirateNamesCommunityProxyApi(
         aud: config.audience,
         communityId: ports.context.communityId,
         subjectId: session.account_id,
+        authorId: session.author_id,
         recipient: getAddress(session.wallet),
         iat,
         exp: iat + config.tokenLifetimeSeconds,

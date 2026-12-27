@@ -36,12 +36,37 @@ export const SHARED_IDENTITY_DOMAINS = Object.freeze({
   token: keccak256(stringToHex("pirate.name-token/1")),
 });
 
-export function isCanonicalSharedLabel(label: string, minLength = 1): boolean {
+export function isCanonicalSharedLabel(
+  label: string,
+  minLength = 1,
+  options?: { allowEmojiPunycode?: boolean },
+): boolean {
   if (typeof label !== "string" || label.length < minLength || label.length > 63) return false;
   if (/[^a-z0-9-]/.test(label)) return false;
   if (label.startsWith("-") || label.endsWith("-")) return false;
-  if (label.length >= 4 && label[2] === "-" && label[3] === "-") return false;
+  if (label.length >= 4 && label[2] === "-" && label[3] === "-") {
+    return Boolean(options?.allowEmojiPunycode && label.startsWith("xn--") && label.length > 4);
+  }
   return true;
+}
+
+export function isCanonicalTldLabel(tld: string): boolean {
+  if (typeof tld !== "string" || tld.length < 1 || tld.length > 63) return false;
+  if (/[^a-z0-9-]/.test(tld)) return false;
+  if (tld.startsWith("-") || tld.endsWith("-")) return false;
+  if (tld.length >= 4 && tld[2] === "-" && tld[3] === "-") {
+    return tld.startsWith("xn--") && tld.length > 4;
+  }
+  return true;
+}
+
+export function requireCanonicalTldLabel(tld: string): string {
+  requireV4(
+    isCanonicalTldLabel(tld),
+    "label_invalid",
+    "expected canonical lowercase ASCII or xn-- punycode TLD label (1-63 chars)",
+  );
+  return tld;
 }
 
 export function requireCanonicalSharedLabel(label: string, minLength = 1): string {
@@ -90,7 +115,7 @@ export function requireUint64(value: bigint, positive = false, code = "invalid_u
 }
 
 export function sharedNamespaceIdFor(tld: string): Hex {
-  requireCanonicalSharedLabel(tld);
+  requireCanonicalTldLabel(tld);
   return keccak256(
     encodeAbiParameters(
       [{ type: "bytes32" }, { type: "bytes32" }],

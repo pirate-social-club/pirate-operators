@@ -1,10 +1,10 @@
 // Idempotent CLI for SharedNameRegistryV4 TLD admission, 30-day attestation refresh,
 // and safe pre-cutover verification when moving a TLD that carries `club.<tld>`.
-// Dry-run by default: prints exact checks and calldata without touching chain or DNS.
-// Execution requires explicit `--execute` and refuses mainnet (4326) unless `--allow-mainnet`.
-import { readFileSync } from "node:fs";
-import { realpathSync } from "node:fs";
-import { resolve } from "node:path";
+// Dry-run by default across ALL subcommands (including `prepare-move` — zero writes to DNS or chain).
+// Execution requires `--execute` and is unconditionally forbidden on mainnet (chainId 4326),
+// where this tool only prints verified calldata for offline/hardware signing and refuses mainnet admin keys in env.
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { createPublicClient, createWalletClient, defineChain, http, type Address, type Hex } from "viem";
@@ -17,6 +17,7 @@ import {
   planTldAdmission,
   planTldRefresh,
   prepareLiveTldMove,
+  type HnsContinuityVerificationInput,
   type PlannedRegistryAction,
   type RegistryCallerRole,
 } from "../packages/community-names/tld-admission.ts";
@@ -59,11 +60,52 @@ function makeRoleSubmitter(opts: {
   };
 }
 
+async function observeHnsForCli(raw: Record<string, unknown>, tld: string): Promise<HnsContinuityVerificationInput> {
+  const hsdRaw = raw.hsd as { nodeUrl?: string; apiKey?: string; expectedNetwork?: string } | undefined;
+  if (!hsdRaw || typeof hsdRaw.nodeUrl !== "string" || (hsdRaw.expectedNetwork !== "main" && hsdRaw.expectedNetwork !== "regtest")) {
+    throw new Error("invalid_config: hsd { nodeUrl, expectedNetwork } is required to verify Handshake ownership before admission or refresh");
+  }
+  if (!Array.isArray(raw.authorityEndpoints) || raw.authorityEndpoints.length === 0) {
+    throw new Error("invalid_config: authorityEndpoints is required to verify live authoritative DNSSEC");
+  }
+  const hsd = new HsdRpcClient({
+    nodeUrl: hsdRaw.nodeUrl,
+    apiKey: process.env.PIRATE_HSD_API_KEY ?? hsdRaw.apiKey,
+    expectedNetwork: hsdRaw.expectedNetwork,
+  });
+  const nowSec = Math.floor(Date.now() / 1000);
+  const [parentObservation, holder, zoneHealth] = await Promise.all([
+    hsd.observeParent(tld, nowSec),
+    observeHsdTldHolder(hsd, tld),
+    probeAuthoritativeZoneHealth({
+      endpoints: raw.authorityEndpoints as Array<{ host: string; port: number; delegatedAddress?: string }>,
+      allowLocalForwardingOverride: Boolean(raw.allowLocalForwardingOverride),
+      zone: `${tld}.`,
+      requiredPayloads: [{ name: `${tld}.`, type: "NS" }],
+      nowSeconds: nowSec,
+    }),
+  ]);
+  return {
+    network: hsdRaw.expectedNetwork,
+    ...(typeof raw.expectedHolderId === "string" && raw.expectedHolderId.trim()
+      ? { expectedHolderAddress: raw.expectedHolderId.trim() }
+      : {}),
+    ...(typeof raw.expectedHolderAddress === "string" && raw.expectedHolderAddress.trim()
+      ? { expectedHolderAddress: raw.expectedHolderAddress.trim() }
+      : {}),
+    observedHolderAddress: holder?.holderAddress ?? null,
+    expectedNsTargets: (raw.expectedNsTargets as string[]) ?? [],
+    expectedGlueAddresses: (raw.expectedGlueAddresses as string[]) ?? [],
+    parentObservation,
+    zoneHealth,
+  };
+}
+
 async function runCli(): Promise<void> {
   const [command, ...rest] = process.argv.slice(2);
   if (!command || !["admit", "refresh", "prepare-move"].includes(command)) {
     throw new Error(
-      "usage: node harness/hns-tld-admission-cli.ts <admit|refresh|prepare-move> --config <path.json> [--execute] [--allow-mainnet]",
+      "usage: node harness/hns-tld-admission-cli.ts <admit|refresh|prepare-move> --config <path.json> [--execute] [--force-policy] [--save-holder <path.json>]",
     );
   }
   const { values } = parseArgs({
@@ -71,7 +113,8 @@ async function runCli(): Promise<void> {
     options: {
       config: { type: "string" },
       execute: { type: "boolean" },
-      "allow-mainnet": { type: "boolean" },
+      "force-policy": { type: "boolean" },
+      "save-holder": { type: "string" },
     },
   });
   if (!values.config) {
@@ -83,7 +126,9 @@ async function runCli(): Promise<void> {
     const pdnsRaw = raw.pdns as { apiBaseUrl: string; apiKey?: string; serverId?: string };
     const apiKey = process.env.PIRATE_PDNS_API_KEY ?? pdnsRaw.apiKey ?? "";
     if (!apiKey) throw new Error("pdns apiKey required (config or PIRATE_PDNS_API_KEY)");
+    const dryRun = !values.execute;
     const result = await prepareLiveTldMove({
+      dryRun,
       tld: String(raw.tld),
       entranceHostname: String(raw.entranceHostname),
       entranceIpv4: (raw.entranceIpv4 as string[]) ?? [],
@@ -95,10 +140,11 @@ async function runCli(): Promise<void> {
       nameservers: (raw.nameservers as string[]) ?? [],
       glue: (raw.glue as never) ?? [],
       newServerEndpoints: (raw.newServerEndpoints as never) ?? [],
+      ...(Array.isArray(raw.oldServerEndpoints) ? { oldServerEndpoints: raw.oldServerEndpoints as never } : {}),
       allowLocalForwardingOverride: Boolean(raw.allowLocalForwardingOverride),
     });
     process.stdout.write(`${jsonStringifyBigInt(result)}\n`);
-    if (!result.cutoverReady) process.exitCode = 1;
+    if (!dryRun && !result.cutoverReady) process.exitCode = 1;
     return;
   }
 
@@ -108,8 +154,14 @@ async function runCli(): Promise<void> {
   const maxAgeSeconds = Number(raw.maxSourceAgeSeconds ?? DEFAULT_MAX_SOURCE_AGE_SECONDS);
   const sourceOptions = { source, expectedSourceSha256, rpcUrl, maxAgeSeconds };
 
-  if (values.execute && source.chainId === 4326 && !values["allow-mainnet"]) {
-    throw new Error("mainnet_execution_refused: pass --allow-mainnet explicitly after review");
+  // Mainnet is strictly read-only: refuse both --execute and mainnet admin keys in environment variables.
+  if (source.chainId === 4326) {
+    if (values.execute) {
+      throw new Error("mainnet_execution_forbidden: mainnet commands only print verified calldata for external signing");
+    }
+    if (process.env.PIRATE_REGISTRY_ADMIN_KEY) {
+      throw new Error("mainnet_admin_key_forbidden: never place a mainnet admin key in PIRATE_REGISTRY_ADMIN_KEY");
+    }
   }
 
   const keys: Partial<Record<RegistryCallerRole, Hex>> = {
@@ -119,12 +171,23 @@ async function runCli(): Promise<void> {
   };
 
   if (command === "admit") {
+    if (
+      typeof raw.pirateFeeBps !== "number" ||
+      !Number.isInteger(raw.pirateFeeBps) ||
+      raw.pirateFeeBps < 0 ||
+      raw.pirateFeeBps > 10_000
+    ) {
+      throw new Error("invalid_config: pirateFeeBps is required as an explicit integer number in 0..10000 (no default)");
+    }
+    const pirateFeeBps = raw.pirateFeeBps;
+    const tld = String(raw.tld).trim().toLowerCase();
+    const hnsVerification = await observeHnsForCli(raw, tld);
     const scope = raw.scope as Record<string, unknown>;
     const plan = await planTldAdmission(sourceOptions, {
-      tld: String(raw.tld),
+      tld,
       operator: raw.operator as Address,
       payee: raw.payee as Address,
-      pirateFeeBps: Number(raw.pirateFeeBps ?? 10_000),
+      pirateFeeBps,
       maxAuthorityLifetimeSeconds: BigInt(String(raw.maxAuthorityLifetimeSeconds ?? 30 * 86400)),
       attestationLifetimeSeconds: BigInt(String(raw.attestationLifetimeSeconds ?? 30 * 86400)),
       annualRenewalPrice: BigInt(String(raw.annualRenewalPrice)),
@@ -144,6 +207,8 @@ async function runCli(): Promise<void> {
           }
         : {}),
       ...(raw.rulesPerBatch !== undefined ? { rulesPerBatch: Number(raw.rulesPerBatch) } : {}),
+      ...(values["force-policy"] ? { forceUpdateOpenedPolicy: true } : {}),
+      hnsVerification,
       authorizationHash: raw.authorizationHash as Hex,
       evidenceHash: raw.evidenceHash as Hex,
       scope: {
@@ -156,6 +221,15 @@ async function runCli(): Promise<void> {
         totalClaimLimit: BigInt(String(scope.totalClaimLimit)),
       },
     });
+    if (values["save-holder"] && plan.observedHolderAddress) {
+      const outPath = values["save-holder"];
+      mkdirSync(dirname(outPath), { recursive: true });
+      writeFileSync(
+        outPath,
+        `${JSON.stringify({ tld, expectedHolderAddress: plan.observedHolderAddress, observedAtIso: new Date().toISOString() }, null, 2)}\n`,
+        { mode: 0o600 },
+      );
+    }
     if (values.execute && plan.status === "ready" && plan.actions.length > 0) {
       const receipts = await executePlannedRegistryActions(
         plan.actions,
@@ -164,40 +238,25 @@ async function runCli(): Promise<void> {
       process.stdout.write(`${jsonStringifyBigInt({ dryRun: false, plan, receipts })}\n`);
     } else {
       process.stdout.write(`${jsonStringifyBigInt({ dryRun: true, plan })}\n`);
+      if (plan.status === "blocked") process.exitCode = 1;
     }
     return;
   }
 
   // command === "refresh"
-  const hsdRaw = raw.hsd as { nodeUrl: string; apiKey?: string; expectedNetwork: "main" | "regtest" };
-  const hsd = new HsdRpcClient({
-    nodeUrl: hsdRaw.nodeUrl,
-    apiKey: process.env.PIRATE_HSD_API_KEY ?? hsdRaw.apiKey,
-    expectedNetwork: hsdRaw.expectedNetwork,
-  });
   const tld = String(raw.tld).trim().toLowerCase();
-  const nowSec = Math.floor(Date.now() / 1000);
-  const [parentObservation, holder, zoneHealth] = await Promise.all([
-    hsd.observeParent(tld, nowSec),
-    observeHsdTldHolder(hsd, tld),
-    probeAuthoritativeZoneHealth({
-      endpoints: raw.authorityEndpoints as Array<{ host: string; port: number; delegatedAddress?: string }>,
-      allowLocalForwardingOverride: Boolean(raw.allowLocalForwardingOverride),
-      zone: `${tld}.`,
-      requiredPayloads: [{ name: `${tld}.`, type: "NS" }],
-      nowSeconds: nowSec,
-    }),
-  ]);
+  const hnsVerification = await observeHnsForCli(raw, tld);
+  const expectedHolder = hnsVerification.expectedHolderAddress ?? "";
   const plan = await planTldRefresh(sourceOptions, {
     tld,
-    network: hsdRaw.expectedNetwork,
+    network: hnsVerification.network,
     expectedAuthorizationHash: raw.expectedAuthorizationHash as Hex,
-    expectedHolderId: String(raw.expectedHolderId ?? ""),
-    observedHolderId: holder?.holderId ?? null,
-    expectedNsTargets: (raw.expectedNsTargets as string[]) ?? [],
-    expectedGlueAddresses: (raw.expectedGlueAddresses as string[]) ?? [],
-    parentObservation,
-    zoneHealth,
+    expectedHolderId: expectedHolder,
+    observedHolderId: hnsVerification.observedHolderAddress,
+    expectedNsTargets: hnsVerification.expectedNsTargets,
+    expectedGlueAddresses: hnsVerification.expectedGlueAddresses,
+    parentObservation: hnsVerification.parentObservation,
+    zoneHealth: hnsVerification.zoneHealth,
     ...(raw.renewBeforeExpirySeconds !== undefined
       ? { renewBeforeExpirySeconds: BigInt(String(raw.renewBeforeExpirySeconds)) }
       : {}),

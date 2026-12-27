@@ -20,6 +20,7 @@ import {
   type Hex,
   type TransactionSerialized,
 } from "viem";
+import { visualLabelLength } from "./name-label.ts";
 import {
   addrKey,
   decodeRdata,
@@ -28,6 +29,7 @@ import {
   dnsRecordRelativeName,
   DNS_TYPES,
   requireCanonicalSharedLabel,
+  requireCanonicalTldLabel,
   requireNonzeroAddress,
   requireNonzeroBytes32,
   requireUint64,
@@ -322,7 +324,7 @@ export function prepareSharedClaimV4(
   }
   const minLen = Number(quote.minFreeLabelLength);
   requireV4(Number.isInteger(minLen) && minLen >= 1 && minLen <= 63, "v4_policy");
-  requireV4(input.label.length >= minLen, "invalid_label", `label shorter than minFreeLabelLength (${minLen})`);
+  requireV4(visualLabelLength(input.label) >= minLen, "invalid_label", `label shorter than minFreeLabelLength (${minLen})`);
   requireV4(
     authority.issuanceEnabled &&
       !authority.migrationRequired &&
@@ -559,10 +561,12 @@ export async function resolveSharedNameV4(
   requireV4(/^[a-zA-Z0-9.-]+$/.test(name), "label_invalid", "expected ASCII DNS name");
   const labels = (name.endsWith(".") ? name.slice(0, -1) : name).toLowerCase().split(".");
   requireV4(labels.length >= 2, "label_invalid", "name requires label and TLD");
-  labels.forEach((part) => requireCanonicalSharedLabel(part));
   const tld = labels.at(-1)!;
   const label = labels.at(-2)!;
   const relative = labels.slice(0, -2).join(".");
+  requireCanonicalTldLabel(tld);
+  requireCanonicalSharedLabel(label);
+  labels.slice(0, -2).forEach((part) => requireCanonicalSharedLabel(part));
   const v = await verifySharedSourceV4(options);
   const ns = await resolutionNamespaceContext(v, tld, proofs);
   const { namespaceId } = ns.context;
@@ -659,7 +663,7 @@ export async function resolveSharedNamesV4(
   proofs: V4NamespaceProofPort,
 ) {
   const tld = input.tld.toLowerCase().replace(/\.$/, "");
-  requireCanonicalSharedLabel(tld);
+  requireCanonicalTldLabel(tld);
   const dnsTypes = input.dnsTypes ?? DNS_TYPES;
   const textKeys = input.textKeys ?? [];
   const coinTypes = input.coinTypes ?? [60n];

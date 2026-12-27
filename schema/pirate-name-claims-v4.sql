@@ -8,11 +8,12 @@ CREATE TABLE IF NOT EXISTS pirate_v4_claims (
   request_id TEXT NOT NULL PRIMARY KEY CHECK(length(request_id)=66 AND substr(request_id,1,2)='0x' AND substr(request_id,3) NOT GLOB '*[^0-9a-f]*'),
   namespace_id TEXT NOT NULL CHECK(length(namespace_id)=66 AND substr(namespace_id,1,2)='0x'),
   community_id TEXT NOT NULL CHECK(length(community_id)=66 AND substr(community_id,1,2)='0x'),
-  tld TEXT NOT NULL CHECK(length(tld) BETWEEN 1 AND 63),
-  label TEXT NOT NULL CHECK(length(label) BETWEEN 8 AND 63 AND label NOT GLOB '*[^a-z0-9-]*' AND substr(label,1,1)<>'-' AND substr(label,-1)<>'-' AND substr(label,3,2)<>'--'),
+  tld TEXT NOT NULL CHECK(length(tld) BETWEEN 1 AND 63 AND tld NOT GLOB '*[^a-z0-9-]*' AND substr(tld,1,1)<>'-' AND substr(tld,-1)<>'-' AND (substr(tld,3,2)<>'--' OR substr(tld,1,4)='xn--')),
+  label TEXT NOT NULL CHECK(length(label) BETWEEN 1 AND 63 AND label NOT GLOB '*[^a-z0-9-]*' AND substr(label,1,1)<>'-' AND substr(label,-1)<>'-' AND (substr(label,3,2)<>'--' OR substr(label,1,4)='xn--')),
   generation TEXT NOT NULL CHECK(length(generation) BETWEEN 1 AND 20 AND generation NOT GLOB '*[^0-9]*' AND generation<>'0'),
   recipient TEXT NOT NULL CHECK(length(recipient)=42),
   subject_id TEXT NOT NULL CHECK(length(subject_id) BETWEEN 1 AND 128),
+  author_id TEXT CHECK(author_id IS NULL OR (length(author_id)=66 AND substr(author_id,1,2)='0x' AND substr(author_id,3) NOT GLOB '*[^0-9a-f]*')),
   idempotency_key TEXT NOT NULL CHECK(length(idempotency_key) BETWEEN 16 AND 128 AND idempotency_key NOT GLOB '*[^a-zA-Z0-9_-]*'),
   source_sha256 TEXT NOT NULL CHECK(length(source_sha256)=64 AND source_sha256 NOT GLOB '*[^0-9a-f]*'),
   request_hash TEXT NOT NULL UNIQUE CHECK(length(request_hash)=66 AND substr(request_hash,1,2)='0x'),
@@ -28,7 +29,7 @@ CREATE TABLE IF NOT EXISTS pirate_v4_claims (
 -- expired-unconsumed or superseded by a newer Released generation.
 CREATE TABLE IF NOT EXISTS pirate_v4_active_slots (
   namespace_id TEXT NOT NULL CHECK(length(namespace_id)=66 AND substr(namespace_id,1,2)='0x'),
-  label TEXT NOT NULL CHECK(length(label) BETWEEN 8 AND 63),
+  label TEXT NOT NULL CHECK(length(label) BETWEEN 1 AND 63),
   request_id TEXT NOT NULL UNIQUE REFERENCES pirate_v4_claims(request_id),
   generation TEXT NOT NULL CHECK(length(generation) BETWEEN 1 AND 20 AND generation NOT GLOB '*[^0-9]*'),
   revision INTEGER NOT NULL CHECK(revision>=1),
@@ -41,7 +42,7 @@ CREATE TABLE IF NOT EXISTS pirate_v4_active_slots (
 CREATE TABLE IF NOT EXISTS pirate_v4_slot_releases (
   request_id TEXT NOT NULL PRIMARY KEY REFERENCES pirate_v4_claims(request_id),
   namespace_id TEXT NOT NULL CHECK(length(namespace_id)=66 AND substr(namespace_id,1,2)='0x'),
-  label TEXT NOT NULL CHECK(length(label) BETWEEN 8 AND 63),
+  label TEXT NOT NULL CHECK(length(label) BETWEEN 1 AND 63),
   reason TEXT NOT NULL CHECK(reason IN ('expired_unconsumed','released_generation','policy_revision_superseded')),
   superseded_by_request_id TEXT NOT NULL UNIQUE REFERENCES pirate_v4_claims(request_id),
   evidence_digest TEXT NOT NULL CHECK(length(evidence_digest)=66 AND substr(evidence_digest,1,2)='0x'),
@@ -151,6 +152,19 @@ CREATE TABLE IF NOT EXISTS pirate_v4_account_claim_releases (
   evidence_digest TEXT NOT NULL CHECK(length(evidence_digest)=66 AND substr(evidence_digest,1,2)='0x'),
   released_at_ms INTEGER NOT NULL CHECK(released_at_ms>=0),
   PRIMARY KEY(request_id, kind)
+);
+-- @statement
+-- Persistent community TLD registry: holds configured TLDs, display order, and open/closed claim state.
+-- Read by the claim server, DNS zone updater, and profile host so state survives restarts.
+CREATE TABLE IF NOT EXISTS pirate_v4_tlds (
+  tld TEXT NOT NULL PRIMARY KEY CHECK(length(tld) BETWEEN 1 AND 63 AND tld NOT GLOB '*[^a-z0-9-]*' AND substr(tld,1,1)<>'-' AND substr(tld,-1)<>'-' AND (substr(tld,3,2)<>'--' OR substr(tld,1,4)='xn--')),
+  namespace_id TEXT NOT NULL UNIQUE CHECK(length(namespace_id)=66 AND substr(namespace_id,1,2)='0x'),
+  sort_order INTEGER NOT NULL CHECK(sort_order>=0),
+  claims_enabled INTEGER NOT NULL CHECK(claims_enabled IN (0,1)),
+  authorization_json TEXT CHECK(authorization_json IS NULL OR json_valid(authorization_json)),
+  zone_policy_json TEXT CHECK(zone_policy_json IS NULL OR json_valid(zone_policy_json)),
+  special_rules_json TEXT CHECK(special_rules_json IS NULL OR json_valid(special_rules_json)),
+  updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms>=0)
 );
 -- @statement
 CREATE TRIGGER IF NOT EXISTS pirate_v4_claims_no_update BEFORE UPDATE ON pirate_v4_claims BEGIN SELECT RAISE(ABORT,'v4_claim_immutable'); END;

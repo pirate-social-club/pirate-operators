@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFil
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import type { D1Database } from "@cloudflare/workers-types";
 import type { Hex } from "viem";
 import {
   applyParentAndZoneObservation,
@@ -34,7 +35,16 @@ import {
   type ZonePublishReceipt,
 } from "../packages/community-names/pirate-zone-publisher.ts";
 import type { V4NamespaceProofPort } from "../packages/community-names/v4-claims.ts";
-import { isCanonicalSharedLabel, requireNonzeroBytes32, V4RegistryError } from "../packages/community-names/v4-codec.ts";
+import {
+  listStoredTlds,
+  openReadOnlyClaimsDb,
+  readHostedOwnersFromClaimsDb,
+} from "../packages/community-names/tld-store.ts";
+import {
+  isCanonicalTldLabel,
+  requireNonzeroBytes32,
+  V4RegistryError,
+} from "../packages/community-names/v4-codec.ts";
 import {
   parseSharedRegistrySourceV4,
   sharedSourceSha256V4,
@@ -75,6 +85,8 @@ export interface ZoneSyncConfig {
   mode: "once" | "interval";
   intervalSeconds: number;
   tld: string;
+  /** Path to the claims SQLite database (required when `zonePolicy.defaultProfileHost` is configured and no hostedOwners/claimsDb port is injected). */
+  claimsDbPath?: string;
   rpcUrl: string;
   source: SharedRegistrySourceV4;
   expectedSourceSha256: string;
@@ -115,7 +127,15 @@ export interface ZoneSyncCycleResult {
 export interface MultiTldZoneSyncConfig {
   mode: "once" | "interval";
   intervalSeconds: number;
+  claimsDbPath?: string;
   zones: ZoneSyncConfig[];
+}
+
+export interface ZoneSyncErrorResult {
+  schema: "pirate.v4-zone-sync-cycle/1";
+  status: "error";
+  tld: string;
+  error: string;
 }
 
 function assertObject(value: unknown, label: string): Record<string, unknown> {
@@ -154,8 +174,13 @@ export function parseZoneSyncConfig(raw: unknown): ZoneSyncConfig {
     throw new Error("invalid_config: intervalSeconds must be an integer between 1 and 86400");
   }
   const tld = typeof obj.tld === "string" ? obj.tld.trim().toLowerCase() : "pirate";
-  if (!isCanonicalSharedLabel(tld, 1)) {
+  if (!isCanonicalTldLabel(tld)) {
     throw new Error(`invalid_config: invalid tld ${tld}`);
+  }
+  const claimsDbPath =
+    obj.claimsDbPath === undefined ? undefined : String(obj.claimsDbPath).trim();
+  if (claimsDbPath !== undefined && claimsDbPath.length === 0) {
+    throw new Error("invalid_config: claimsDbPath cannot be empty");
   }
   const rpcUrl = parseHttpUrl(obj.rpcUrl, "rpcUrl");
   const source = parseSharedRegistrySourceV4(obj.source);
@@ -365,6 +390,7 @@ export function parseZoneSyncConfig(raw: unknown): ZoneSyncConfig {
     mode,
     intervalSeconds,
     tld,
+    ...(claimsDbPath !== undefined ? { claimsDbPath } : {}),
     rpcUrl,
     source,
     expectedSourceSha256,
@@ -387,7 +413,12 @@ export function parseMultiZoneSyncConfig(raw: unknown): MultiTldZoneSyncConfig {
   const obj = assertObject(raw, "config");
   if (!Array.isArray(obj.zones)) {
     const single = parseZoneSyncConfig(obj);
-    return { mode: single.mode, intervalSeconds: single.intervalSeconds, zones: [single] };
+    return {
+      mode: single.mode,
+      intervalSeconds: single.intervalSeconds,
+      ...(single.claimsDbPath ? { claimsDbPath: single.claimsDbPath } : {}),
+      zones: [single],
+    };
   }
   if (obj.zones.length === 0) {
     throw new Error("invalid_config: zones must contain at least one TLD configuration");
@@ -400,9 +431,15 @@ export function parseMultiZoneSyncConfig(raw: unknown): MultiTldZoneSyncConfig {
   if (!Number.isSafeInteger(intervalSeconds) || intervalSeconds < 1 || intervalSeconds > 86_400) {
     throw new Error("invalid_config: intervalSeconds must be an integer between 1 and 86400");
   }
+  const claimsDbPath =
+    obj.claimsDbPath === undefined ? undefined : String(obj.claimsDbPath).trim();
+  if (claimsDbPath !== undefined && claimsDbPath.length === 0) {
+    throw new Error("invalid_config: claimsDbPath cannot be empty");
+  }
   const shared: Record<string, unknown> = {
     mode,
     intervalSeconds,
+    ...(claimsDbPath !== undefined ? { claimsDbPath } : {}),
     ...(obj.rpcUrl !== undefined ? { rpcUrl: obj.rpcUrl } : {}),
     ...(obj.source !== undefined ? { source: obj.source } : {}),
     ...(obj.expectedSourceSha256 !== undefined ? { expectedSourceSha256: obj.expectedSourceSha256 } : {}),
@@ -432,7 +469,12 @@ export function parseMultiZoneSyncConfig(raw: unknown): MultiTldZoneSyncConfig {
     seenTlds.add(parsed.tld);
     return parsed;
   });
-  return { mode, intervalSeconds, zones };
+  return {
+    mode,
+    intervalSeconds,
+    ...(claimsDbPath !== undefined ? { claimsDbPath } : {}),
+    zones,
+  };
 }
 
 export interface ZoneSyncRunnerPorts {
@@ -447,6 +489,8 @@ export interface ZoneSyncRunnerPorts {
   ) => Promise<AuthoritativeZoneHealth>;
   /** Optional provider returning app-claimed lowercase label -> lowercase owner wallet for default profile DNS. */
   hostedOwners?: () => Promise<ReadonlyMap<string, string> | undefined>;
+  /** Optional claims D1 database for reading active app-claimed holders directly. */
+  claimsDb?: D1Database;
   nowSeconds?: () => number;
   initialLifecycle?: DsLifecycleRecord;
 }
@@ -493,7 +537,32 @@ export class SignedZoneSyncRunner {
     this.config = parseZoneSyncConfig(ports.config);
     this.#nowSeconds = ports.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
     this.#pdns = ports.pdnsClient ?? new PowerDnsClient(this.config.pdns);
-    this.#hostedOwners = ports.hostedOwners;
+    if (ports.hostedOwners) {
+      this.#hostedOwners = ports.hostedOwners;
+    } else if (ports.claimsDb) {
+      const db = ports.claimsDb;
+      const targetTld = this.config.tld;
+      this.#hostedOwners = () => readHostedOwnersFromClaimsDb(db, targetTld);
+    } else if (this.config.claimsDbPath) {
+      const dbPath = this.config.claimsDbPath;
+      const targetTld = this.config.tld;
+      // Validate read-only access and required claims tables (including pirate_v4_tlds) at startup.
+      const startupCheck = openReadOnlyClaimsDb(dbPath);
+      startupCheck.close();
+      this.#hostedOwners = async () => {
+        const handle = openReadOnlyClaimsDb(dbPath);
+        try {
+          return handle.readHostedOwners(targetTld);
+        } finally {
+          handle.close();
+        }
+      };
+    }
+    if (this.config.zonePolicy.defaultProfileHost && !this.#hostedOwners) {
+      throw new Error(
+        "invalid_config: zonePolicy.defaultProfileHost requires claimsDbPath, claimsDb, or hostedOwners port",
+      );
+    }
 
     const hsdClient = this.config.hsd
       ? new HsdRpcClient({
@@ -836,27 +905,169 @@ export interface MultiTldZoneSyncPorts {
     tld: string,
   ) => ((requiredPayloads: Array<{ name: string; type: QueryDnsType }>, nowSeconds: number) => Promise<AuthoritativeZoneHealth>) | undefined;
   hostedOwnersForTld?: (tld: string) => Promise<ReadonlyMap<string, string> | undefined>;
+  claimsDb?: D1Database;
   nowSeconds?: () => number;
 }
 
+interface ActiveIntervalSpec {
+  intervalMs: number;
+  runImmediately?: boolean;
+  maxCycles?: number;
+  onCycle?: (tld: string, result: ZoneSyncCycleResult) => void | Promise<void>;
+  onError?: (tld: string, error: unknown) => void | Promise<void>;
+  loops: Map<string, RunningZoneSyncLoop>;
+  stopped: boolean;
+}
+
+/** Derive a StaticZonePolicy for a newly discovered TLD from the community's own settings
+ * (its nameserver pattern, server glue IP, and fixed profile host address/TLSA pin), merging
+ * optional extra records from `pirate_v4_tlds.zone_policy_json` (such as records from a live move). */
+export function deriveZonePolicyForTld(
+  basePolicy: StaticZonePolicy,
+  baseTld: string,
+  targetTld: string,
+  extraOverrideJson?: string | null,
+): StaticZonePolicy {
+  const fromSuffix = `.${baseTld.trim().toLowerCase().replace(/\.$/, "")}.`;
+  const toSuffix = `.${targetTld.trim().toLowerCase().replace(/\.$/, "")}.`;
+  const targetZone = `${targetTld.trim().toLowerCase().replace(/\.$/, "")}.`;
+  const rewriteHost = (fqdn: string): string => {
+    const norm = normalizeFqdn(fqdn);
+    if (norm.endsWith(fromSuffix)) {
+      return `${norm.slice(0, -fromSuffix.length)}${toSuffix}`;
+    }
+    return norm;
+  };
+  let extra: Partial<StaticZonePolicy> = {};
+  if (extraOverrideJson && extraOverrideJson.trim().length > 0) {
+    const parsed = JSON.parse(extraOverrideJson) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`invalid_zone_policy_json for ${targetTld}: must be a JSON object`);
+    }
+    extra = parsed as Partial<StaticZonePolicy>;
+  }
+  const nameservers =
+    Array.isArray(extra.nameservers) && extra.nameservers.length > 0
+      ? extra.nameservers.map((ns) => normalizeFqdn(String(ns)))
+      : basePolicy.nameservers.map(rewriteHost);
+  const glue =
+    Array.isArray(extra.glue)
+      ? extra.glue.map((g) => ({ ...g, name: normalizeFqdn(g.name) }))
+      : basePolicy.glue.map((g) => ({ ...g, name: rewriteHost(g.name) }));
+  const defaultProfileHost = extra.defaultProfileHost ?? basePolicy.defaultProfileHost;
+  return {
+    zone: targetZone,
+    nameservers,
+    glue,
+    ...(Array.isArray(extra.extraStaticRrsets) ? { extraStaticRrsets: extra.extraStaticRrsets } : {}),
+    delegations: Array.isArray(extra.delegations) ? extra.delegations : [],
+    ...(Array.isArray(extra.retireDelegations) ? { retireDelegations: extra.retireDelegations } : {}),
+    ...(Array.isArray(extra.reservedLabels) ? { reservedLabels: extra.reservedLabels } : {}),
+    ...(defaultProfileHost ? { defaultProfileHost } : {}),
+    ...(extra.nsec3Param ?? basePolicy.nsec3Param ? { nsec3Param: extra.nsec3Param ?? basePolicy.nsec3Param } : {}),
+  };
+}
+
 /** Coordinates one independent SignedZoneSyncRunner per configured TLD.
- * Additional TLDs are added purely through configuration without code changes. */
+ * Additional TLDs added to the shared `pirate_v4_tlds` table are discovered automatically
+ * at the start of every round and derived from the community's settings without restarting. */
 export class MultiTldZoneSyncRunner {
   readonly #runners = new Map<string, SignedZoneSyncRunner>();
   readonly #ports: Omit<MultiTldZoneSyncPorts, "config">;
   readonly #intervalSeconds: number;
+  readonly #claimsDbPath?: string;
+  readonly #baseConfig?: ZoneSyncConfig;
+  readonly #activeIntervals = new Set<ActiveIntervalSpec>();
 
   constructor(ports: MultiTldZoneSyncPorts) {
     const { config, ...rest } = ports;
     this.#ports = rest;
     this.#intervalSeconds = config.intervalSeconds;
+    this.#claimsDbPath = config.claimsDbPath;
+    this.#baseConfig = config.zones[0];
+    if (this.#claimsDbPath) {
+      // Fail closed at startup if the claims database is unreadable or missing required tables (e.g. pirate_v4_tlds).
+      const startupCheck = openReadOnlyClaimsDb(this.#claimsDbPath);
+      startupCheck.close();
+    }
     for (const zoneCfg of config.zones) {
       this.addZone(zoneCfg);
     }
   }
 
+  /** Load any newly persisted TLDs from `pirate_v4_tlds`, derive their zone policy from the
+   * community's base settings (merging optional `zone_policy_json` extra records), and attach
+   * them as active zone runners without restarting. One malformed row never stops other TLDs. */
+  async refreshZonesFromClaimsDb(
+    onRowError?: (tld: string, error: unknown) => void | Promise<void>,
+  ): Promise<string[]> {
+    if (!this.#baseConfig) return [];
+    let rows;
+    if (this.#ports.claimsDb) {
+      rows = await listStoredTlds(this.#ports.claimsDb);
+    } else if (this.#claimsDbPath) {
+      const handle = openReadOnlyClaimsDb(this.#claimsDbPath);
+      try {
+        rows = handle.listTlds();
+      } finally {
+        handle.close();
+      }
+    } else {
+      return [];
+    }
+    const added: string[] = [];
+    for (const row of rows) {
+      if (this.#runners.has(row.tld)) continue;
+      try {
+        const zonePolicy = deriveZonePolicyForTld(
+          this.#baseConfig.zonePolicy,
+          this.#baseConfig.tld,
+          row.tld,
+          row.zonePolicyJson,
+        );
+        let hsdCfg = this.#baseConfig.hsd;
+        if (hsdCfg && row.authorizationJson) {
+          const authObj = JSON.parse(row.authorizationJson) as { namespaceAuthorizationHash?: unknown };
+          if (typeof authObj.namespaceAuthorizationHash === "string" && /^0x[0-9a-fA-F]{64}$/.test(authObj.namespaceAuthorizationHash)) {
+            hsdCfg = {
+              ...hsdCfg,
+              expectedNamespaceAuthorizationHash: authObj.namespaceAuthorizationHash as Hex,
+            };
+          }
+        }
+        const authorityProbe = this.#baseConfig.authorityProbe
+          ? {
+              endpoints: this.#baseConfig.authorityProbe.endpoints,
+              ...(this.#baseConfig.authorityProbe.allowLocalForwardingOverride !== undefined
+                ? { allowLocalForwardingOverride: this.#baseConfig.authorityProbe.allowLocalForwardingOverride }
+                : {}),
+              ...(this.#baseConfig.authorityProbe.minRrsigMarginSeconds !== undefined
+                ? { minRrsigMarginSeconds: this.#baseConfig.authorityProbe.minRrsigMarginSeconds }
+                : {}),
+            }
+          : undefined;
+        this.addZone({
+          ...this.#baseConfig,
+          tld: row.tld,
+          zonePolicy,
+          ...(hsdCfg ? { hsd: hsdCfg } : {}),
+          ...(authorityProbe ? { authorityProbe } : {}),
+          ...(this.#claimsDbPath ? { claimsDbPath: this.#claimsDbPath } : {}),
+        });
+        added.push(row.tld);
+      } catch (rowError) {
+        await onRowError?.(row.tld, rowError);
+      }
+    }
+    return added;
+  }
+
   addZone(zoneCfg: ZoneSyncConfig): SignedZoneSyncRunner {
-    const parsed = parseZoneSyncConfig(zoneCfg);
+    const mergedCfg =
+      !zoneCfg.claimsDbPath && this.#claimsDbPath
+        ? { ...zoneCfg, claimsDbPath: this.#claimsDbPath }
+        : zoneCfg;
+    const parsed = parseZoneSyncConfig(mergedCfg);
     if (this.#runners.has(parsed.tld)) {
       throw new Error(`duplicate_zone_runner: ${parsed.tld}`);
     }
@@ -872,9 +1083,23 @@ export class MultiTldZoneSyncRunner {
       ...(this.#ports.observeParent ? { observeParent: this.#ports.observeParent } : {}),
       ...(probeZoneHealth ? { probeZoneHealth } : {}),
       ...(this.#ports.hostedOwnersForTld ? { hostedOwners: () => this.#ports.hostedOwnersForTld!(parsed.tld) } : {}),
+      ...(this.#ports.claimsDb ? { claimsDb: this.#ports.claimsDb } : {}),
       ...(this.#ports.nowSeconds ? { nowSeconds: this.#ports.nowSeconds } : {}),
     });
     this.#runners.set(parsed.tld, runner);
+    for (const spec of this.#activeIntervals) {
+      if (spec.stopped || spec.loops.has(parsed.tld)) continue;
+      spec.loops.set(
+        parsed.tld,
+        runner.startInterval({
+          intervalMs: spec.intervalMs,
+          ...(spec.runImmediately !== undefined ? { runImmediately: spec.runImmediately } : {}),
+          ...(spec.maxCycles !== undefined ? { maxCycles: spec.maxCycles } : {}),
+          onCycle: (res) => spec.onCycle?.(parsed.tld, res),
+          onError: (err) => spec.onError?.(parsed.tld, err),
+        }),
+      );
+    }
     return runner;
   }
 
@@ -892,10 +1117,29 @@ export class MultiTldZoneSyncRunner {
     return runner.runOnce();
   }
 
-  async runOnceAll(): Promise<Record<string, ZoneSyncCycleResult>> {
-    const out: Record<string, ZoneSyncCycleResult> = {};
+  /** Run one sync cycle across every TLD independently; a failure on one TLD (or one malformed
+   * row in `pirate_v4_tlds`) is recorded and never prevents subsequent TLDs from syncing. */
+  async runOnceAll(): Promise<Record<string, ZoneSyncCycleResult | ZoneSyncErrorResult>> {
+    const out: Record<string, ZoneSyncCycleResult | ZoneSyncErrorResult> = {};
+    await this.refreshZonesFromClaimsDb((tld, error) => {
+      out[tld] = {
+        schema: "pirate.v4-zone-sync-cycle/1",
+        status: "error",
+        tld,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    });
     for (const [tld, runner] of this.#runners) {
-      out[tld] = await runner.runOnce();
+      try {
+        out[tld] = await runner.runOnce();
+      } catch (error) {
+        out[tld] = {
+          schema: "pirate.v4-zone-sync-cycle/1",
+          status: "error",
+          tld,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
     }
     return out;
   }
@@ -907,25 +1151,73 @@ export class MultiTldZoneSyncRunner {
     onCycle?: (tld: string, result: ZoneSyncCycleResult) => void | Promise<void>;
     onError?: (tld: string, error: unknown) => void | Promise<void>;
   } = {}): RunningZoneSyncLoop {
-    const loops: RunningZoneSyncLoop[] = [];
+    const spec: ActiveIntervalSpec = {
+      intervalMs: options.intervalMs ?? this.#intervalSeconds * 1000,
+      runImmediately: options.runImmediately,
+      maxCycles: options.maxCycles,
+      onCycle: options.onCycle,
+      onError: options.onError,
+      loops: new Map<string, RunningZoneSyncLoop>(),
+      stopped: false,
+    };
+    this.#activeIntervals.add(spec);
     for (const [tld, runner] of this.#runners) {
-      loops.push(
+      spec.loops.set(
+        tld,
         runner.startInterval({
-          intervalMs: options.intervalMs ?? this.#intervalSeconds * 1000,
-          ...(options.runImmediately !== undefined ? { runImmediately: options.runImmediately } : {}),
-          ...(options.maxCycles !== undefined ? { maxCycles: options.maxCycles } : {}),
-          onCycle: (res) => options.onCycle?.(tld, res),
-          onError: (err) => options.onError?.(tld, err),
+          intervalMs: spec.intervalMs,
+          ...(spec.runImmediately !== undefined ? { runImmediately: spec.runImmediately } : {}),
+          ...(spec.maxCycles !== undefined ? { maxCycles: spec.maxCycles } : {}),
+          onCycle: (res) => spec.onCycle?.(tld, res),
+          onError: (err) => spec.onError?.(tld, err),
         }),
       );
     }
-    const done = Promise.all(loops.map((l) => l.done)).then(() => {});
+
+    // Discover newly added TLDs from `pirate_v4_tlds` immediately and at the start of every round.
+    let discoveryTimer: ReturnType<typeof setInterval> | null = null;
+    const runDiscovery = () => {
+      if (spec.stopped) return;
+      void this.refreshZonesFromClaimsDb((tld, err) => spec.onError?.(tld, err)).catch((err) => {
+        void spec.onError?.("_claims_db", err);
+      });
+    };
+    if (this.#claimsDbPath || this.#ports.claimsDb) {
+      runDiscovery();
+      discoveryTimer = setInterval(runDiscovery, spec.intervalMs);
+      discoveryTimer.unref?.();
+    }
+
+    let stopResolve!: () => void;
+    const stopSignal = new Promise<void>((resolveStop) => {
+      stopResolve = resolveStop;
+    });
+    const done = (async () => {
+      if (spec.maxCycles !== undefined) {
+        await Promise.all(Array.from(spec.loops.values(), (l) => l.done));
+      } else {
+        await stopSignal;
+      }
+      if (discoveryTimer) {
+        clearInterval(discoveryTimer);
+        discoveryTimer = null;
+      }
+      await Promise.all(Array.from(spec.loops.values(), (l) => l.done));
+      this.#activeIntervals.delete(spec);
+    })();
     return {
       stop: async () => {
-        await Promise.all(loops.map((l) => l.stop()));
+        spec.stopped = true;
+        if (discoveryTimer) {
+          clearInterval(discoveryTimer);
+          discoveryTimer = null;
+        }
+        await Promise.all(Array.from(spec.loops.values(), (l) => l.stop()));
+        stopResolve();
+        await done;
       },
       done,
-      cycleCount: () => loops.reduce((sum, l) => sum + l.cycleCount(), 0),
+      cycleCount: () => Array.from(spec.loops.values()).reduce((sum, l) => sum + l.cycleCount(), 0),
     };
   }
 }
@@ -955,59 +1247,30 @@ async function runCli(): Promise<void> {
   if (merged.hsd && typeof merged.hsd === "object" && !Array.isArray(merged.hsd) && process.env.PIRATE_ZONE_HSD_API_KEY) {
     merged.hsd = { ...(merged.hsd as Record<string, unknown>), apiKey: process.env.PIRATE_ZONE_HSD_API_KEY };
   }
-
-  if (Array.isArray(merged.zones)) {
-    const multiConfig = parseMultiZoneSyncConfig(merged);
-    const multiRunner = new MultiTldZoneSyncRunner({ config: multiConfig });
-    if (multiConfig.mode === "once") {
-      const results = await multiRunner.runOnceAll();
-      process.stdout.write(`${JSON.stringify(results, null, 2)}\n`);
-      return;
-    }
-    const loop = multiRunner.startInterval({
-      onCycle: (tld, result) => {
-        process.stdout.write(`${JSON.stringify({ tld, ...result })}\n`);
-      },
-      onError: (tld, error) => {
-        console.error(JSON.stringify({ event: "zone_sync_cycle_error", tld, message: error instanceof Error ? error.message : String(error) }));
-      },
-    });
-    const handleSignal = (signal: string) => {
-      void loop.stop().then(
-        () => {
-          process.stdout.write(`${JSON.stringify({ event: "zone_sync_stopped", signal, cycles: loop.cycleCount() })}\n`);
-          process.exit(0);
-        },
-        (err: unknown) => {
-          console.error(err instanceof Error ? err.message : String(err));
-          process.exit(1);
-        },
-      );
-    };
-    process.once("SIGINT", () => handleSignal("SIGINT"));
-    process.once("SIGTERM", () => handleSignal("SIGTERM"));
-    await loop.done;
-    return;
+  if (process.env.PIRATE_CLAIMS_DB_PATH && !merged.claimsDbPath) {
+    merged.claimsDbPath = process.env.PIRATE_CLAIMS_DB_PATH;
   }
 
-  const config = parseZoneSyncConfig(merged);
-  const runner = new SignedZoneSyncRunner({ config });
-
-  if (config.mode === "once") {
-    const result = await runner.runOnce();
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  // Always run through MultiTldZoneSyncRunner (for both single-TLD and multi-TLD configs)
+  // so newly admitted TLDs in `pirate_v4_tlds` are picked up automatically on every round.
+  const multiConfig = parseMultiZoneSyncConfig(merged);
+  const multiRunner = new MultiTldZoneSyncRunner({ config: multiConfig });
+  if (multiConfig.mode === "once") {
+    const results = await multiRunner.runOnceAll();
+    const out = !Array.isArray(merged.zones) && multiConfig.zones.length === 1 && Object.keys(results).length === 1
+      ? results[multiConfig.zones[0]!.tld]
+      : results;
+    process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
     return;
   }
-
-  const loop = runner.startInterval({
-    onCycle: (result) => {
-      process.stdout.write(`${JSON.stringify(result)}\n`);
+  const loop = multiRunner.startInterval({
+    onCycle: (tld, result) => {
+      process.stdout.write(`${JSON.stringify({ tld, ...result })}\n`);
     },
-    onError: (error) => {
-      console.error(JSON.stringify({ event: "zone_sync_cycle_error", message: error instanceof Error ? error.message : String(error) }));
+    onError: (tld, error) => {
+      console.error(JSON.stringify({ event: "zone_sync_cycle_error", tld, message: error instanceof Error ? error.message : String(error) }));
     },
   });
-
   const handleSignal = (signal: string) => {
     void loop.stop().then(
       () => {

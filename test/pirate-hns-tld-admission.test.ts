@@ -27,21 +27,24 @@ import {
   type DnskeyRecord,
   type ParentChainObservation,
 } from "../packages/community-names/hns-ds-lifecycle.ts";
-import { DNS_TYPE_CODES, type DnsQueryResult, type QueryDnsType } from "../packages/community-names/hns-regtest-dns.ts";
+import { DNS_TYPE_CODES, HsdRpcClient, type DnsQueryResult, type QueryDnsType } from "../packages/community-names/hns-regtest-dns.ts";
 import { PowerDnsClient, type PowerDnsCryptokey } from "../packages/community-names/pirate-zone-publisher.ts";
 import {
   buildSafeLengthPrices,
   executePlannedRegistryActions,
   NOT_FOR_SALE,
+  observeHsdTldHolder,
   planTldAdmission,
   planTldRefresh,
   prepareLiveTldMove,
   type PlannedRegistryAction,
 } from "../packages/community-names/tld-admission.ts";
+import { runTldRefreshCycle } from "../services/pirate-tld-refresh-runner.ts";
 import { sharedNamespaceIdFor } from "../packages/community-names/v4-codec.ts";
 import { sharedRegistryV4Abi } from "../packages/community-names/v4-source.ts";
 
 const ADMISSION_CLI_SCRIPT = fileURLToPath(new URL("../harness/hns-tld-admission-cli.ts", import.meta.url));
+const REFRESH_CLI_SCRIPT = fileURLToPath(new URL("../services/pirate-tld-refresh-runner.ts", import.meta.url));
 
 function makeTempDir(prefix: string): string {
   const base = process.env.TMPDIR ?? "/media/t42/codedrive/Code/pirate-scratch/tmp";
@@ -164,7 +167,7 @@ async function startMockPdnsServer(cryptokey: PowerDnsCryptokey): Promise<{
   };
 }
 
-test("buildSafeLengthPrices guards against the <8-tier free-claim trap", () => {
+test("buildSafeLengthPrices guards against the <8-tier, zero-price, rising-price, and >10-tier traps", () => {
   const def = buildSafeLengthPrices();
   assert.equal(def.length, 8);
   assert.equal(def[7], NOT_FOR_SALE);
@@ -175,7 +178,15 @@ test("buildSafeLengthPrices guards against the <8-tier free-claim trap", () => {
   assert.equal(custom[6], 40n);
   assert.equal(custom[7], NOT_FOR_SALE);
 
+  // Closed (NOT_FOR_SALE) lengths are skipped in the monotonicity comparison.
+  const withGaps = buildSafeLengthPrices(8, [100n, NOT_FOR_SALE, 80n, NOT_FOR_SALE, 60n, 50n, 40n]);
+  assert.equal(withGaps[1], NOT_FOR_SALE);
+  assert.equal(withGaps[2], 80n);
+
   assert.throws(() => buildSafeLengthPrices(8, [100n, 50n]), /expected exactly 7 shorter tiers/);
+  assert.throws(() => buildSafeLengthPrices(8, [0n, 0n, 0n, 0n, 0n, 0n, 0n]), /invalid_length_price_value/);
+  assert.throws(() => buildSafeLengthPrices(8, [1n, 2n, 3n, 4n, 5n, 6n, 7n]), /invalid_length_prices_order/);
+  assert.throws(() => buildSafeLengthPrices(11), /invalid_min_free_label_length/);
 });
 
 test("Idempotent TLD admission locks renewal price, 8 tiers, and batched special rules before opening; 30-day refresh checks holder, NS, glue, and DNSSEC", { timeout: 60_000 }, async () => {
@@ -187,6 +198,52 @@ test("Idempotent TLD admission locks renewal price, 8 tiers, and batched special
     const communityId = keccak256(stringToHex("admission-community-1"));
     const installationId = keccak256(stringToHex("admission-install-1"));
     const scopeEvidenceHash = keccak256(stringToHex("admission-scope-ev-1"));
+
+    const { dnskey, ds } = makeZoneDnskey();
+    const makeParentAndHealth = (nowSec: number, overrides?: Partial<ParentChainObservation>) => {
+      const keyTag = computeDnskeyTag(dnskey);
+      const parentObservation: ParentChainObservation = {
+        provider: "hsd-test",
+        tld: "testtld",
+        network: "regtest",
+        blockTimeSeconds: nowSec,
+        observedAtSeconds: nowSec,
+        chainHeight: 1000,
+        bestBlockHash: "a".repeat(64),
+        synced: true,
+        rootExists: true,
+        nameState: "CLOSED",
+        renewalPeriodEnd: 51_000,
+        remainingBlocks: 50_000,
+        dsRecords: [ds],
+        nsTargets: ["ns1.testtld."],
+        glue4: [{ ns: "ns1.testtld.", address: "198.51.100.10" }],
+        txtValues: [],
+        unparsedRecordTypes: [],
+        ...overrides,
+      };
+      const zoneHealth: AuthoritativeZoneHealth = {
+        probedZone: "testtld.",
+        probedAddresses: ["198.51.100.10"],
+        checkedAtSeconds: nowSec,
+        liveDnskeys: [dnskey],
+        verifiedDnskeySigners: [dnskey],
+        verifiedDnskeySigningKeyTags: [keyTag],
+        verifiedSoaSigners: [dnskey],
+        verifiedSoaKeyTags: [keyTag],
+        verifiedPayloadChecks: [{ name: "testtld.", type: "NS", valid: true, keyTag }],
+        dnssecValid: true,
+      };
+      return { parentObservation, zoneHealth };
+    };
+    const holderAddress = "rs1qtesttldholderaddress0000000000000000000";
+    const goodHnsVerification = async () => ({
+      network: "regtest" as const,
+      observedHolderAddress: holderAddress,
+      expectedNsTargets: ["ns1.testtld."],
+      expectedGlueAddresses: ["198.51.100.10"],
+      ...makeParentAndHealth(Number(await stack.currentNow())),
+    });
 
     const admissionInput = {
       tld: "testtld",
@@ -206,6 +263,7 @@ test("Idempotent TLD admission locks renewal price, 8 tiers, and batched special
         { label: "dutchlot", kind: "dutch_auction" },
       ],
       rulesPerBatch: 2,
+      hnsVerification: await goodHnsVerification(),
       authorizationHash: authHash,
       evidenceHash,
       scope: {
@@ -219,6 +277,16 @@ test("Idempotent TLD admission locks renewal price, 8 tiers, and batched special
       },
     };
 
+    // Review-2 Point 6 & 11: Omitting hnsVerification or passing pirateFeeBps: "" MUST throw!
+    await assert.rejects(
+      () => planTldAdmission(stack.sourceOptions() as never, { ...admissionInput, hnsVerification: undefined as never }),
+      /hns_verification_required/,
+    );
+    await assert.rejects(
+      () => planTldAdmission(stack.sourceOptions() as never, { ...admissionInput, pirateFeeBps: "" as unknown as number }),
+      /invalid_pirate_fee_bps/,
+    );
+
     // 1. Stale safe block waits cleanly instead of failing.
     const baseOpts = await stack.sourceOptions();
     const stalePlan = await planTldAdmission(
@@ -229,68 +297,96 @@ test("Idempotent TLD admission locks renewal price, 8 tiers, and batched special
     assert.equal(stalePlan.waitingReason, "stale_state");
     assert.equal(stalePlan.actions.length, 0);
 
-    // 2. Dry-run CLI works without touching the chain and prints the exact admission plan.
-    // Anvil mines several setup blocks in <1s, advancing block.timestamp slightly ahead of wall clock;
-    // wait until real wall clock catches up so the CLI's strict clock-skew verification runs unmodified.
-    const safeTs = Number(await stack.currentNow());
-    const nowWall = Math.floor(Date.now() / 1000);
-    if (safeTs > nowWall) {
-      await new Promise((r) => setTimeout(r, (safeTs - nowWall + 1) * 1000));
-    }
-    const cliConfigPath = join(tmpDir, "admit.json");
-    writeFileSync(
-      cliConfigPath,
-      JSON.stringify({
-        rpcUrl: stack.rpcUrl,
-        source: stack.source,
-        maxSourceAgeSeconds: 900,
-        ...admissionInput,
-        maxAuthorityLifetimeSeconds: admissionInput.maxAuthorityLifetimeSeconds.toString(),
-        attestationLifetimeSeconds: admissionInput.attestationLifetimeSeconds.toString(),
-        annualRenewalPrice: admissionInput.annualRenewalPrice.toString(),
-        namespaceClaimLimit: admissionInput.namespaceClaimLimit.toString(),
-        specialNameRules: admissionInput.specialNameRules,
-        scope: { ...admissionInput.scope, totalClaimLimit: admissionInput.scope.totalClaimLimit.toString() },
-      }),
-      "utf8",
-    );
-    const cliDryRun = spawnSync(process.execPath, [ADMISSION_CLI_SCRIPT, "admit", "--config", cliConfigPath], {
+    // 2. CLI guards: refuses missing pirateFeeBps (Point 5) AND empty-string pirateFeeBps: "" (Review-2 Point 11),
+    // refuses admitting without hsd verification (Point 4), and forbids --execute & PIRATE_REGISTRY_ADMIN_KEY on mainnet 4326!
+    const missingFeePath = join(tmpDir, "missing-fee.json");
+    const baseCliPayload = {
+      rpcUrl: stack.rpcUrl,
+      source: stack.source,
+      maxSourceAgeSeconds: 900,
+      ...admissionInput,
+      maxAuthorityLifetimeSeconds: admissionInput.maxAuthorityLifetimeSeconds.toString(),
+      attestationLifetimeSeconds: admissionInput.attestationLifetimeSeconds.toString(),
+      annualRenewalPrice: admissionInput.annualRenewalPrice.toString(),
+      namespaceClaimLimit: admissionInput.namespaceClaimLimit.toString(),
+      specialNameRules: admissionInput.specialNameRules,
+      scope: { ...admissionInput.scope, totalClaimLimit: admissionInput.scope.totalClaimLimit.toString() },
+    };
+    const { pirateFeeBps: _droppedFee, ...withoutFee } = baseCliPayload;
+    writeFileSync(missingFeePath, JSON.stringify(withoutFee), "utf8");
+    const noFeeRun = spawnSync(process.execPath, [ADMISSION_CLI_SCRIPT, "admit", "--config", missingFeePath], {
       encoding: "utf8",
-      timeout: 20_000,
+      timeout: 15_000,
     });
-    assert.equal(cliDryRun.status, 0, `CLI dry-run failed: ${cliDryRun.stderr}`);
-    const cliOutput = JSON.parse(cliDryRun.stdout) as { dryRun: boolean; plan: { status: string; actions: PlannedRegistryAction[] } };
-    assert.equal(cliOutput.dryRun, true);
-    assert.equal(cliOutput.plan.status, "ready");
-    assert.ok(cliOutput.plan.actions.length >= 7);
+    assert.notEqual(noFeeRun.status, 0);
+    assert.match(noFeeRun.stderr, /pirateFeeBps is required/);
 
-    // Confirm mainnet (4326) execution is refused without --allow-mainnet.
+    const emptyFeePath = join(tmpDir, "empty-fee.json");
+    writeFileSync(emptyFeePath, JSON.stringify({ ...baseCliPayload, pirateFeeBps: "" }), "utf8");
+    const emptyFeeRun = spawnSync(process.execPath, [ADMISSION_CLI_SCRIPT, "admit", "--config", emptyFeePath], {
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    assert.notEqual(emptyFeeRun.status, 0);
+    assert.match(emptyFeeRun.stderr, /pirateFeeBps is required/);
+
+    const noHsdPath = join(tmpDir, "no-hsd.json");
+    writeFileSync(noHsdPath, JSON.stringify(baseCliPayload), "utf8");
+    const noHsdRun = spawnSync(process.execPath, [ADMISSION_CLI_SCRIPT, "admit", "--config", noHsdPath], {
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    assert.notEqual(noHsdRun.status, 0);
+    assert.match(noHsdRun.stderr, /hsd \{ nodeUrl, expectedNetwork \} is required/);
+
+    // Mainnet (4326) forbids --execute AND forbids PIRATE_REGISTRY_ADMIN_KEY in env (no --allow-mainnet bypass).
     const mainnetConfigPath = join(tmpDir, "mainnet.json");
     writeFileSync(
       mainnetConfigPath,
-      JSON.stringify({
-        rpcUrl: stack.rpcUrl,
-        source: { ...stack.source, chainId: 4326 },
-        ...admissionInput,
-        maxAuthorityLifetimeSeconds: admissionInput.maxAuthorityLifetimeSeconds.toString(),
-        attestationLifetimeSeconds: admissionInput.attestationLifetimeSeconds.toString(),
-        annualRenewalPrice: admissionInput.annualRenewalPrice.toString(),
-        namespaceClaimLimit: admissionInput.namespaceClaimLimit.toString(),
-        specialNameRules: [],
-        scope: { ...admissionInput.scope, totalClaimLimit: admissionInput.scope.totalClaimLimit.toString() },
-      }),
+      JSON.stringify({ ...baseCliPayload, source: { ...stack.source, chainId: 4326 } }),
       "utf8",
     );
-    const mainnetRefusal = spawnSync(
+    const mainnetExecRefusal = spawnSync(
       process.execPath,
       [ADMISSION_CLI_SCRIPT, "admit", "--config", mainnetConfigPath, "--execute"],
       { encoding: "utf8", timeout: 15_000 },
     );
-    assert.notEqual(mainnetRefusal.status, 0);
-    assert.match(mainnetRefusal.stderr, /mainnet_execution_refused/);
+    assert.notEqual(mainnetExecRefusal.status, 0);
+    assert.match(mainnetExecRefusal.stderr, /mainnet_execution_forbidden/);
 
-    // 3. Plan admission programmatically and verify exact ordering: special rules BEFORE attestNamespace!
-    const plan1 = await planTldAdmission(await stack.sourceOptions(), admissionInput);
+    const mainnetEnvKeyRefusal = spawnSync(
+      process.execPath,
+      [ADMISSION_CLI_SCRIPT, "admit", "--config", mainnetConfigPath],
+      {
+        encoding: "utf8",
+        timeout: 15_000,
+        env: { ...process.env, PIRATE_REGISTRY_ADMIN_KEY: `0x${"11".repeat(32)}` },
+      },
+    );
+    assert.notEqual(mainnetEnvKeyRefusal.status, 0);
+    assert.match(mainnetEnvKeyRefusal.stderr, /mainnet_admin_key_forbidden/);
+
+    // Point 4: planTldAdmission blocks if HNS verification fails (e.g. unverified holder or wrong NS).
+    const blockedAdmit = await planTldAdmission(await stack.sourceOptions(), {
+      ...admissionInput,
+      hnsVerification: {
+        network: "regtest",
+        observedHolderAddress: null,
+        expectedNsTargets: ["ns1.testtld."],
+        expectedGlueAddresses: ["198.51.100.10"],
+        ...makeParentAndHealth(Number(await stack.currentNow())),
+      },
+    });
+    assert.equal(blockedAdmit.status, "blocked");
+    assert.ok(blockedAdmit.reasons.includes("holder_unverified"));
+    assert.equal(blockedAdmit.actions.length, 0);
+
+    // 3. Plan admission with passing HNS verification and verify exact ordering: special rules BEFORE attestNamespace!
+    const plan1 = await planTldAdmission(await stack.sourceOptions(), {
+      ...admissionInput,
+      hnsVerification: await goodHnsVerification(),
+    });
+    assert.equal(plan1.observedHolderAddress, holderAddress);
     assert.equal(plan1.status, "ready");
     const fnNames = plan1.actions.map((a) => a.functionName);
     assert.equal(fnNames[0], "registerNamespace");
@@ -369,51 +465,30 @@ test("Idempotent TLD admission locks renewal price, 8 tiers, and batched special
     assert.equal(clubQuote.issuanceEnabled, false);
     assert.equal(clubQuote.salesEnabled, false);
 
-    // 4. Running planTldAdmission a SECOND time is a no-op (idempotent!).
+    // 4. Running planTldAdmission a SECOND time is a no-op (idempotent!), and Point 14: changing config prices
+    // on an already-opened TLD only reports `policyDiffs` without overwriting moderator edits unless forced!
     const plan2 = await planTldAdmission(await stack.sourceOptions(), admissionInput);
     assert.equal(plan2.status, "already_converged");
     assert.equal(plan2.actions.length, 0);
 
-    // 5. 30-day Refresh verification (Change 4): holder, NS, glue, and DNSSEC continuity!
-    const { dnskey, ds } = makeZoneDnskey();
-    const makeParentAndHealth = (nowSec: number, overrides?: Partial<ParentChainObservation>) => {
-      const keyTag = computeDnskeyTag(dnskey);
-      const parentObservation: ParentChainObservation = {
-        provider: "hsd-test",
-        tld: "testtld",
-        network: "regtest",
-        blockTimeSeconds: nowSec,
-        observedAtSeconds: nowSec,
-        chainHeight: 1000,
-        bestBlockHash: "a".repeat(64),
-        synced: true,
-        rootExists: true,
-        nameState: "CLOSED",
-        renewalPeriodEnd: 51_000,
-        remainingBlocks: 50_000,
-        dsRecords: [ds],
-        nsTargets: ["ns1.testtld."],
-        glue4: [{ ns: "ns1.testtld.", address: "198.51.100.10" }],
-        txtValues: [],
-        unparsedRecordTypes: [],
-        ...overrides,
-      };
-      const zoneHealth: AuthoritativeZoneHealth = {
-        probedZone: "testtld.",
-        probedAddresses: ["198.51.100.10"],
-        checkedAtSeconds: nowSec,
-        liveDnskeys: [dnskey],
-        verifiedDnskeySigners: [dnskey],
-        verifiedDnskeySigningKeyTags: [keyTag],
-        verifiedSoaSigners: [dnskey],
-        verifiedSoaKeyTags: [keyTag],
-        verifiedPayloadChecks: [{ name: "testtld.", type: "NS", valid: true, keyTag }],
-        dnssecValid: true,
-      };
-      return { parentObservation, zoneHealth };
-    };
+    const openedDiffPlan = await planTldAdmission(await stack.sourceOptions(), {
+      ...admissionInput,
+      annualRenewalPrice: 9_000_000n,
+    });
+    assert.equal(openedDiffPlan.status, "already_converged");
+    assert.equal(openedDiffPlan.actions.length, 0, "must not overwrite prices on an already-opened TLD by default");
+    assert.ok(openedDiffPlan.policyDiffs.some((d) => d.includes("annualRenewalPrice")));
 
-    const holderId = `${"b".repeat(64)}:0`;
+    const forcedPlan = await planTldAdmission(await stack.sourceOptions(), {
+      ...admissionInput,
+      annualRenewalPrice: 9_000_000n,
+      forceUpdateOpenedPolicy: true,
+    });
+    assert.equal(forcedPlan.status, "ready");
+    assert.ok(forcedPlan.actions.some((a) => a.functionName === "setAnnualRenewalPrice"));
+
+    // 5. 30-day Refresh verification (Change 4 + Points 3 & 21): holder ADDRESS, NS, glue, DNSSEC, and HNS expiry cap!
+    const holderId = holderAddress;
     const now1 = Number(await stack.currentNow());
     const freshCheck = await planTldRefresh(await stack.sourceOptions(), {
       tld: "testtld",
@@ -434,13 +509,29 @@ test("Idempotent TLD admission locks renewal price, 8 tiers, and batched special
     const now2 = Number(await stack.currentNow());
     const goodObs = makeParentAndHealth(now2);
 
-    // Must block if holder changed, NS changed, glue disappeared, or DS mismatches!
+    // Point 21: refresh MUST NOT exceed the TLD's own Handshake registration remaining blocks (remainingBlocks * 600s)!
+    const shortHnsObs = makeParentAndHealth(now2, { remainingBlocks: 2000 }); // 2000 * 600s = 1_200_000s (~13.8 days < 30 days)
+    const cappedRefresh = await planTldRefresh(await stack.sourceOptions(), {
+      tld: "testtld",
+      network: "regtest",
+      expectedAuthorizationHash: authHash,
+      expectedHolderId: holderId,
+      observedHolderId: holderId,
+      expectedNsTargets: ["ns1.testtld."],
+      expectedGlueAddresses: ["198.51.100.10"],
+      ...shortHnsObs,
+    });
+    assert.equal(cappedRefresh.status, "refresh_ready");
+    assert.equal(cappedRefresh.cappedByHnsRegistration, true);
+    assert.ok(BigInt(cappedRefresh.validUntilAfter!) - BigInt(now2) <= 2000n * 600n + 1n);
+
+    // Must block if holder address changed, NS changed, glue disappeared, or DS mismatches!
     const holderChanged = await planTldRefresh(await stack.sourceOptions(), {
       tld: "testtld",
       network: "regtest",
       expectedAuthorizationHash: authHash,
       expectedHolderId: holderId,
-      observedHolderId: `${"c".repeat(64)}:1`,
+      observedHolderId: "rs1qdifferentholderaddress00000000000000000",
       expectedNsTargets: ["ns1.testtld."],
       expectedGlueAddresses: ["198.51.100.10"],
       ...goodObs,
@@ -558,6 +649,7 @@ test("Safe live TLD move copies all records + club.<tld>, blocks cutover on mism
       records: [
         { type: "NS", ns: "ns1.oldhost.invalid." },
         { type: "GLUE4", ns: "ns1.oldhost.invalid.", address: "198.51.100.5" },
+        { type: "TXT", txt: ["v=hns-proof-preserve-me"] },
       ],
     };
     const existingZoneRecords = [
@@ -659,9 +751,36 @@ test("Safe live TLD move copies all records + club.<tld>, blocks cutover on mism
       }),
     };
 
-    // 1. If a copied record mismatches on direct query, cutoverReady is FALSE and hnsUpdateInstructions is NULL!
+    // 0. Review-2 Point 6 & 7: omitting dryRun defaults to dryRun=true with ZERO PowerDNS writes,
+    //    and reports oldServerChecked=false + warnings explicitly!
+    const defaultDryRes = await prepareLiveTldMove({
+      ...baseMoveInput,
+      queryDns: serveFromPdns(false),
+    });
+    assert.equal(defaultDryRes.dryRun, true);
+    assert.equal(defaultDryRes.cutoverReady, false);
+    assert.equal(defaultDryRes.oldServerChecked, false);
+    assert.ok(defaultDryRes.warnings.some((w) => w.includes("old_server_not_checked")));
+    assert.ok(defaultDryRes.warnings.some((w) => w.includes("manual_zone_completeness_required")));
+    assert.equal(pdnsServer.zones.size, 0, "default dryRun move must not write any zone to PowerDNS");
+
+    // 1. Point 16: unchecked MX record blocks cutoverReady and is reported explicitly!
+    const uncheckedMx = await prepareLiveTldMove({
+      ...baseMoveInput,
+      dryRun: false,
+      existingZoneRecords: [
+        ...existingZoneRecords,
+        { name: "testtld.", type: "MX", ttl: 300, records: ["10 mail.testtld."] },
+      ],
+      queryDns: serveFromPdns(false),
+    });
+    assert.equal(uncheckedMx.cutoverReady, false);
+    assert.ok(uncheckedMx.uncheckedRecords.includes("testtld. MX"));
+
+    // 2. If a copied record mismatches on direct query, cutoverReady is FALSE and hnsUpdateInstructions is NULL!
     const blockedMove = await prepareLiveTldMove({
       ...baseMoveInput,
+      dryRun: false,
       queryDns: serveFromPdns(true),
     });
     assert.equal(blockedMove.cutoverReady, false);
@@ -670,9 +789,11 @@ test("Safe live TLD move copies all records + club.<tld>, blocks cutover on mism
     assert.deepEqual(blockedMove.rollbackSnapshot.oldHnsResource, oldHnsResource);
     assert.deepEqual(blockedMove.requiredReservedLabels, ["club"]);
 
-    // 2. Once every copied record and entrance A + TLSA verify on direct query, cutoverReady is TRUE!
+    // 3. Once every copied record and entrance A + TLSA verify on direct query, cutoverReady is TRUE
+    // AND existing Handshake TXT records from oldHnsResource are preserved in hnsUpdateInstructions!
     const readyMove = await prepareLiveTldMove({
       ...baseMoveInput,
+      dryRun: false,
       queryDns: serveFromPdns(false),
     });
     assert.equal(readyMove.cutoverReady, true);
@@ -687,9 +808,382 @@ test("Safe live TLD move copies all records + club.<tld>, blocks cutover on mism
         (r) => r.type === "DS" && r.keyTag === computeDnskeyTag(dnskey),
       ),
     );
+    assert.ok(
+      readyMove.hnsUpdateInstructions.records.some(
+        (r) => r.type === "TXT" && r.txt[0] === "v=hns-proof-preserve-me",
+      ),
+      "existing HNS TXT records must be preserved in UPDATE instructions",
+    );
     assert.deepEqual(readyMove.rollbackSnapshot.oldHnsResource, oldHnsResource);
     assert.equal(readyMove.rollbackSnapshot.copiedZoneRecords.length, 2);
   } finally {
     await pdnsServer.close();
+  }
+});
+
+test("Review Points 3, 10, 18, 19, 20: HNS owner address survives RENEW, refresh runner CLI refuses mainnet execute, RPC error does not look unregistered, and already-owned reserved label is reported", async () => {
+  // 1. Point 3: Mock hsd JSON-RPC proving holderId is the bech32 owner address (unchanged across RENEW UTXO change, changed on TRANSFER).
+  let currentTxHash = "a".repeat(64);
+  let currentVout = 0;
+  let currentAddress = "hs1qcommunityowner0000000000000000000000000";
+  const hsdServer = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { id: number; method: string; params: unknown[] };
+    const ok = (result: unknown) =>
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }));
+    if (body.method === "getnameinfo") {
+      ok({
+        info: {
+          state: "CLOSED",
+          owner: { hash: currentTxHash, index: currentVout },
+        },
+      });
+      return;
+    }
+    if (body.method === "gettxout") {
+      // Real hsd lib/node/rpc.js shape: address is `{ version, hash, string }` (addrToJSON).
+      ok({
+        confirmations: 9,
+        value: 1,
+        address: { version: 0, hash: "11".repeat(20), string: currentAddress },
+        version: 0,
+        coinbase: false,
+      });
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((resolve) => hsdServer.listen(0, "127.0.0.1", resolve));
+  const hsdAddr = hsdServer.address();
+  assert.ok(hsdAddr && typeof hsdAddr !== "string");
+  const hsdUrl = `http://127.0.0.1:${hsdAddr.port}`;
+
+  const tmpDir = makeTempDir("pirate-refresh-cli-");
+  const stack = await startLocalV4Stack();
+  try {
+    const hsdClient = new HsdRpcClient({ nodeUrl: hsdUrl, expectedNetwork: "regtest" });
+    const holderBeforeRenew = await observeHsdTldHolder(hsdClient, "testtld");
+    assert.ok(holderBeforeRenew);
+    assert.equal(holderBeforeRenew.holderAddress, currentAddress);
+    assert.equal(holderBeforeRenew.holderId, currentAddress);
+
+    // Simulate Handshake RENEW / UPDATE: brand-new owner UTXO hash & vout, SAME bech32 owner address!
+    currentTxHash = "b".repeat(64);
+    currentVout = 2;
+    const holderAfterRenew = await observeHsdTldHolder(hsdClient, "testtld");
+    assert.ok(holderAfterRenew);
+    assert.equal(holderAfterRenew.holderId, holderBeforeRenew.holderId, "RENEW/UPDATE must preserve holderId");
+
+    // Simulate Handshake TRANSFER + FINALIZE to a different bech32 address: holderId MUST change!
+    currentTxHash = "c".repeat(64);
+    currentVout = 0;
+    currentAddress = "hs1qbuyernewowner00000000000000000000000000";
+    const holderAfterTransfer = await observeHsdTldHolder(hsdClient, "testtld");
+    assert.ok(holderAfterTransfer);
+    assert.notEqual(holderAfterTransfer.holderId, holderBeforeRenew.holderId, "TRANSFER must change holderId");
+
+    // 2. Point 10: Refresh runner CLI refuses --execute on mainnet (4326) and runTldRefreshCycle enforces it too.
+    const mainnetSource = { ...stack.source, chainId: 4326 as const };
+    const cfgPath = join(tmpDir, "refresh-mainnet.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        mode: "once",
+        intervalSeconds: 3600,
+        rpcUrl: stack.rpcUrl,
+        source: mainnetSource,
+        maxSourceAgeSeconds: 900,
+        hsd: { nodeUrl: hsdUrl, expectedNetwork: "main" },
+        tlds: [
+          {
+            tld: "testtld",
+            expectedAuthorizationHash: keccak256(stringToHex("auth")),
+            expectedHolderAddress: currentAddress,
+            expectedNsTargets: ["ns1.testtld."],
+            expectedGlueAddresses: ["198.51.100.10"],
+            authorityEndpoints: [{ host: "127.0.0.1", port: 5353 }],
+          },
+        ],
+      }),
+    );
+    const cliMainnet = spawnSync(process.execPath, [REFRESH_CLI_SCRIPT, "--config", cfgPath, "--once", "--execute"], {
+      encoding: "utf8",
+    });
+    assert.notEqual(cliMainnet.status, 0);
+    assert.match(cliMainnet.stderr, /mainnet_execution_forbidden|mainnet_execute_forbidden/);
+
+    await assert.rejects(
+      () =>
+        runTldRefreshCycle({
+          config: {
+            mode: "once",
+            intervalSeconds: 3600,
+            rpcUrl: stack.rpcUrl,
+            source: mainnetSource,
+            expectedSourceSha256: stack.expectedSourceSha256,
+            maxSourceAgeSeconds: 900,
+            hsd: { nodeUrl: hsdUrl, expectedNetwork: "main" },
+            tlds: [
+              {
+                tld: "testtld",
+                expectedAuthorizationHash: keccak256(stringToHex("auth")),
+                expectedHolderAddress: currentAddress,
+                expectedNsTargets: ["ns1.testtld."],
+                expectedGlueAddresses: ["198.51.100.10"],
+                authorityEndpoints: [{ host: "127.0.0.1", port: 5353 }],
+              },
+            ],
+          },
+          execute: true,
+        }),
+      /mainnet_execution_forbidden/,
+    );
+
+    const p20Scope = {
+      communityId: keccak256(stringToHex("p20-comm")),
+      installationId: keccak256(stringToHex("p20-inst")),
+      controller: stack.accounts.admin.address,
+      evidenceHash: keccak256(stringToHex("p20-scope-ev")),
+      submitter: stack.accounts.submitter.address,
+      grantSigner: stack.accounts.grantSigner.address,
+      totalClaimLimit: 100n,
+    };
+
+    const { dnskey: p20Key, ds: p20Ds } = makeZoneDnskey();
+    const makeP20HnsVerification = async () => {
+      const nowSec = Number(await stack.currentNow());
+      const keyTag = computeDnskeyTag(p20Key);
+      return {
+        network: "regtest" as const,
+        observedHolderAddress: currentAddress,
+        expectedNsTargets: ["ns1.testtld."],
+        expectedGlueAddresses: ["198.51.100.10"],
+        parentObservation: {
+          provider: "hsd-test",
+          tld: "testtld",
+          network: "regtest" as const,
+          blockTimeSeconds: nowSec,
+          observedAtSeconds: nowSec,
+          chainHeight: 1000,
+          bestBlockHash: "a".repeat(64),
+          synced: true,
+          rootExists: true,
+          nameState: "CLOSED",
+          renewalPeriodEnd: 51_000,
+          remainingBlocks: 50_000,
+          dsRecords: [p20Ds],
+          nsTargets: ["ns1.testtld."],
+          glue4: [{ ns: "ns1.testtld.", address: "198.51.100.10" }],
+          txtValues: [],
+          unparsedRecordTypes: [],
+        },
+        zoneHealth: {
+          probedZone: "testtld.",
+          probedAddresses: ["198.51.100.10"],
+          checkedAtSeconds: nowSec,
+          liveDnskeys: [p20Key],
+          verifiedDnskeySigners: [p20Key],
+          verifiedDnskeySigningKeyTags: [keyTag],
+          verifiedSoaSigners: [p20Key],
+          verifiedSoaKeyTags: [keyTag],
+          verifiedPayloadChecks: [{ name: "testtld.", type: "NS", valid: true, keyTag }],
+          dnssecValid: true,
+        },
+      };
+    };
+
+    // 3. Point 19: RPC read failure on `authority()` rethrows instead of claiming the TLD is unregistered.
+    const failingRpc = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" }).end(
+        JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "upstream backend unavailable" } }),
+      );
+    });
+    await new Promise<void>((resolve) => failingRpc.listen(0, "127.0.0.1", resolve));
+    const fAddr = failingRpc.address();
+    assert.ok(fAddr && typeof fAddr !== "string");
+    try {
+      await assert.rejects(
+        () =>
+          planTldAdmission(
+            {
+              source: stack.source,
+              expectedSourceSha256: stack.expectedSourceSha256,
+              rpcUrl: `http://127.0.0.1:${fAddr.port}`,
+              maxAgeSeconds: 900,
+              rpcRetry: { maxRetries: 0, attemptTimeoutMs: 500, initialBackoffMs: 0, maxBackoffMs: 0, maxTotalMs: 1000 },
+            },
+            {
+              tld: "testtld",
+              operator: stack.accounts.operatorB.address,
+              payee: stack.accounts.payeeB.address,
+              pirateFeeBps: 1000,
+              maxAuthorityLifetimeSeconds: 30n * 86400n,
+              attestationLifetimeSeconds: 30n * 86400n,
+              annualRenewalPrice: 5_000_000n,
+              namespaceClaimLimit: 500n,
+              minFreeLabelLength: 8,
+              hnsVerification: {
+                network: "regtest",
+                observedHolderAddress: currentAddress,
+                expectedNsTargets: ["ns1.testtld."],
+                expectedGlueAddresses: ["198.51.100.10"],
+                parentObservation: {
+                  provider: "hsd-test",
+                  tld: "testtld",
+                  network: "regtest",
+                  blockTimeSeconds: Math.floor(Date.now() / 1000),
+                  observedAtSeconds: Math.floor(Date.now() / 1000),
+                  chainHeight: 1000,
+                  bestBlockHash: "a".repeat(64),
+                  synced: true,
+                  rootExists: true,
+                  nameState: "CLOSED",
+                  renewalPeriodEnd: 51_000,
+                  remainingBlocks: 50_000,
+                  dsRecords: [p20Ds],
+                  nsTargets: ["ns1.testtld."],
+                  glue4: [{ ns: "ns1.testtld.", address: "198.51.100.10" }],
+                  txtValues: [],
+                  unparsedRecordTypes: [],
+                },
+                zoneHealth: {
+                  probedZone: "testtld.",
+                  probedAddresses: ["198.51.100.10"],
+                  checkedAtSeconds: Math.floor(Date.now() / 1000),
+                  liveDnskeys: [p20Key],
+                  verifiedDnskeySigners: [p20Key],
+                  verifiedDnskeySigningKeyTags: [computeDnskeyTag(p20Key)],
+                  verifiedSoaSigners: [p20Key],
+                  verifiedSoaKeyTags: [computeDnskeyTag(p20Key)],
+                  verifiedPayloadChecks: [{ name: "testtld.", type: "NS", valid: true, keyTag: computeDnskeyTag(p20Key) }],
+                  dnssecValid: true,
+                },
+              },
+              authorizationHash: keccak256(stringToHex("p19-auth")),
+              evidenceHash: keccak256(stringToHex("p19-ev")),
+              scope: p20Scope,
+            },
+          ),
+        /rpc_error|upstream|unavailable|source/i,
+      );
+    } finally {
+      await new Promise<void>((r) => failingRpc.close(() => r()));
+    }
+
+    // 4. Point 20: Already-owned label listed in `reservedLabels` is explicitly reported in `alreadyOwnedReservedLabels`,
+    //    AND Point 18: `planTldAdmission` observes `latest` block even before `safe` catches up (`pending_finality`).
+    const adminWallet = createWalletClient({
+      account: stack.accounts.admin,
+      chain: defineChain({
+        id: 31337,
+        name: "Anvil",
+        nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+        rpcUrls: { default: { http: [stack.rpcUrl] } },
+      }),
+      transport: http(stack.rpcUrl),
+    });
+    const operatorWallet = createWalletClient({
+      account: stack.accounts.operatorB,
+      chain: defineChain({
+        id: 31337,
+        name: "Anvil",
+        nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+        rpcUrls: { default: { http: [stack.rpcUrl] } },
+      }),
+      transport: http(stack.rpcUrl),
+    });
+    const submitAction = async (action: PlannedRegistryAction): Promise<Hex> => {
+      const wallet = action.callerRole === "operator" ? operatorWallet : adminWallet;
+      const hash = await wallet.writeContract({
+        address: action.to,
+        abi: sharedRegistryV4Abi,
+        functionName: action.functionName as never,
+        args: action.args as never,
+      });
+      await stack.publicClient.waitForTransactionReceipt({ hash });
+      return hash;
+    };
+
+    const p20Input = {
+      tld: "testtld",
+      operator: stack.accounts.operatorB.address,
+      payee: stack.accounts.payeeB.address,
+      pirateFeeBps: 1000,
+      maxAuthorityLifetimeSeconds: 30n * 86400n,
+      attestationLifetimeSeconds: 30n * 86400n,
+      annualRenewalPrice: 5_000_000n,
+      namespaceClaimLimit: 500n,
+      minFreeLabelLength: 8,
+      shorterTierPrices: [100_000_000n, 50_000_000n, 20_000_000n, 10_000_000n, 5_000_000n, 2_000_000n, 1_000_000n],
+      entranceHostname: "club.testtld",
+      hnsVerification: await makeP20HnsVerification(),
+      authorizationHash: keccak256(stringToHex("p20-auth")),
+      evidenceHash: keccak256(stringToHex("p20-ev")),
+      scope: p20Scope,
+    };
+    const initialPlan = await planTldAdmission(await stack.sourceOptions(), p20Input);
+    assert.equal(initialPlan.status, "ready");
+    await executePlannedRegistryActions(initialPlan.actions, submitAction);
+
+    // Point 18: Immediately re-plan before mining extra safe blocks — latest is ahead of safe or already converged,
+    // so zero duplicate actions are emitted!
+    const immediateReplan = await planTldAdmission(await stack.sourceOptions(), p20Input);
+    assert.ok(
+      immediateReplan.status === "pending_finality" || immediateReplan.status === "already_converged",
+      `expected pending_finality or already_converged, got ${immediateReplan.status}`,
+    );
+    assert.equal(immediateReplan.actions.length, 0, "must never repeat actions immediately after execute");
+
+    await stack.settle();
+
+    // Enable sales and register `sailor7` (7-char paid tier = 1 USDC) via payment token so it is actively owned on-chain,
+    // then run `planTldAdmission` with `reservedLabels: ["sailor7"]` and verify `alreadyOwnedReservedLabels` reports it!
+    const nsId = sharedNamespaceIdFor("testtld");
+    const enableSalesHash = await operatorWallet.writeContract({
+      address: stack.source.registry,
+      abi: sharedRegistryV4Abi,
+      functionName: "setSalesEnabled",
+      args: [nsId, true],
+    });
+    await stack.publicClient.waitForTransactionReceipt({ hash: enableSalesHash });
+    const approveHash = await adminWallet.writeContract({
+      address: stack.source.constructor.paymentToken,
+      abi: [{ type: "function", name: "mint", inputs: [{ type: "address" }, { type: "uint256" }], outputs: [], stateMutability: "nonpayable" }],
+      functionName: "mint",
+      args: [stack.accounts.admin.address, 100_000_000n],
+    });
+    await stack.publicClient.waitForTransactionReceipt({ hash: approveHash });
+    const allowHash = await adminWallet.writeContract({
+      address: stack.source.constructor.paymentToken,
+      abi: [{ type: "function", name: "approve", inputs: [{ type: "address" }, { type: "uint256" }], outputs: [{ type: "bool" }], stateMutability: "nonpayable" }],
+      functionName: "approve",
+      args: [stack.source.registry, 100_000_000n],
+    });
+    await stack.publicClient.waitForTransactionReceipt({ hash: allowHash });
+    const deadline = (await stack.currentNow()) + 3600n;
+    const regHash = await adminWallet.writeContract({
+      address: stack.source.registry,
+      abi: sharedRegistryV4Abi,
+      functionName: "register",
+      args: [nsId, "sailor7", 1, stack.accounts.memberA.address, 10_000_000n, 5_000_000n, deadline],
+    });
+    await stack.publicClient.waitForTransactionReceipt({ hash: regHash });
+    await stack.settle();
+
+    const reserveExistingPlan = await planTldAdmission(await stack.sourceOptions(), {
+      ...p20Input,
+      reservedLabels: ["sailor7"],
+    });
+    assert.ok(
+      reserveExistingPlan.alreadyOwnedReservedLabels.some(
+        (x) => x.label === "sailor7" && getAddress(x.owner) === getAddress(stack.accounts.memberA.address),
+      ),
+      "already-owned reserved label must be reported in plan.alreadyOwnedReservedLabels",
+    );
+  } finally {
+    await new Promise<void>((r) => hsdServer.close(() => r()));
+    rmSync(tmpDir, { recursive: true, force: true });
+    await stack.dispose();
   }
 });

@@ -18,7 +18,7 @@ import {
   type KeyObject,
 } from "node:crypto";
 import { createSecureContext, type SecureContext } from "node:tls";
-import { isCanonicalSharedLabel } from "./v4-codec.ts";
+import { isCanonicalSharedLabel, isCanonicalTldLabel } from "./v4-codec.ts";
 
 export interface ProfileHostKeyMaterial {
   readonly privateKeyPem: string;
@@ -141,7 +141,7 @@ export function parseProfileHostname(rawHostname: string): { label: string; tld:
   const parts = cleaned.split(".");
   if (parts.length !== 2) return null;
   const [label, tld] = parts as [string, string];
-  if (!isCanonicalSharedLabel(label, 1) || !isCanonicalSharedLabel(tld, 1)) return null;
+  if (!isCanonicalSharedLabel(label, 1, { allowEmojiPunycode: true }) || !isCanonicalTldLabel(tld)) return null;
   if (!/[a-z]/.test(tld) || /^0x[0-9a-f]*$/.test(tld) || tld === "localhost") return null;
   return { label, tld, hostname: `${label}.${tld}` };
 }
@@ -199,7 +199,8 @@ export function mintExactNameCertificate(options: {
     throw new Error(`invalid_cert_validity_days: ${String(validityDays)}`);
   }
   const nowMs = options.nowMs ?? Date.now();
-  const validFromMs = nowMs - 5 * 60 * 1000;
+  // Start certificates two days back so visitors with slightly skewed clocks never see CERT_NOT_YET_VALID.
+  const validFromMs = nowMs - 2 * 24 * 60 * 60 * 1000;
   const validToMs = nowMs + validityDays * 24 * 60 * 60 * 1000;
 
   const privateKey = options.privateKey ?? createPrivateKey(options.keyMaterial.privateKeyPem);

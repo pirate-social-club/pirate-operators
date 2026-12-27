@@ -1,8 +1,16 @@
 // Idempotent SharedNameRegistryV4 TLD admission, 30-day attestation refresh
-// (with Handshake holder + nameserver + DNSSEC continuity verification), and
-// safe pre-cutover verification for moving a live TLD that carries `club.<tld>`.
+// (with Handshake holder address + nameserver + DNSSEC continuity verification),
+// and safe pre-cutover verification for moving a live TLD that carries `club.<tld>`.
 import { createHash } from "node:crypto";
-import { encodeFunctionData, getAddress, hashTypedData, keccak256, stringToHex, type Address, type Hex } from "viem";
+import {
+  encodeFunctionData,
+  getAddress,
+  hashTypedData,
+  keccak256,
+  stringToHex,
+  type Address,
+  type Hex,
+} from "viem";
 import {
   applyParentAndZoneObservation,
   createInitialDsLifecycle,
@@ -25,6 +33,7 @@ import {
   type QueryDnsType,
 } from "./hns-regtest-dns.ts";
 import {
+  buildSignedZonePlan,
   normalizeFqdn,
   probeAuthoritativeZoneHealth,
   publishSignedZone,
@@ -46,6 +55,7 @@ import {
   encodeAAAA,
   encodeTLSA,
   isCanonicalSharedLabel,
+  isCanonicalTldLabel,
   requireNonzeroAddress,
   requireNonzeroBytes32,
   sharedNamespaceIdFor,
@@ -58,10 +68,13 @@ import {
 } from "./v4-source.ts";
 
 export const NOT_FOR_SALE = (1n << 256n) - 1n;
+export const MAX_LENGTH_TIERS = 10;
 export const MAX_AUTHORITY_LIFETIME_SECONDS = 30n * 86400n;
 export const DEFAULT_ADMISSION_MIN_FREE_LENGTH = 8;
 export const DEFAULT_RENEW_BEFORE_EXPIRY_SECONDS = 7n * 86400n;
+export const HNS_BLOCK_TARGET_SECONDS = 600n;
 const ZERO_DIGEST = `0x${"0".repeat(64)}` as Hex;
+const NAMESPACE_UNKNOWN_SELECTOR = keccak256(stringToHex("NamespaceUnknown()")).slice(0, 10).toLowerCase();
 
 export type RegistryCallerRole = "admin" | "operator" | "refresher";
 
@@ -92,10 +105,26 @@ export interface PlannedRegistryAction {
   readonly reason: string;
 }
 
+export interface HnsContinuityVerificationInput {
+  network: "main" | "regtest";
+  /** Expected Handshake TLD owner address (`hs1...` / `rs1...`). Required for refresh; optional on first admit (recorded if omitted). */
+  expectedHolderAddress?: string;
+  /** Observed Handshake TLD owner address (`hs1...` / `rs1...`) read from the current owner output. */
+  observedHolderAddress: string | null;
+  expectedNsTargets: readonly string[];
+  expectedGlueAddresses: readonly string[];
+  parentObservation: ParentChainObservation;
+  zoneHealth: AuthoritativeZoneHealth;
+  minRemainingHnsBlocks?: number;
+  maxObservationAgeSeconds?: number;
+  dsApplyOptions?: ApplyObservationOptions;
+}
+
 export interface TldAdmissionInput {
   tld: string;
   operator: Address;
   payee: Address;
+  /** Platform fee share in basis points (0..10000). Must be explicit — no default. */
   pirateFeeBps: number;
   /** Max lifetime per attestation/refresh (1..30 days). */
   maxAuthorityLifetimeSeconds: bigint;
@@ -105,10 +134,10 @@ export interface TldAdmissionInput {
   annualRenewalPrice: bigint;
   /** Total namespace free-claim cap. */
   namespaceClaimLimit: bigint;
-  /** Minimum free label length (default 8). */
+  /** Minimum free label length (default 8; max 10 tiers). */
   minFreeLabelLength?: number;
-  /** Optional prices for lengths 1..(minFreeLabelLength-1). The final tier (length >= minFreeLabelLength)
-   * is ALWAYS written as NOT_FOR_SALE so free claims stay open. */
+  /** Optional prices for lengths 1..(minFreeLabelLength-1). Must follow contract rules:
+   * each finite tier > 0, <= uint128.max, monotonically non-increasing; final tier is ALWAYS NOT_FOR_SALE. */
   shorterTierPrices?: readonly bigint[];
   /** Entrance hostname if this TLD also carries the community's app (e.g. `club.testtld`).
    * Its label is automatically closed with `setPremiumPrices(..., NOT_FOR_SALE)` BEFORE the TLD opens. */
@@ -120,6 +149,11 @@ export interface TldAdmissionInput {
   specialNameRules?: readonly SpecialNameRule[];
   /** Maximum labels per on-chain batch call (default 50). */
   rulesPerBatch?: number;
+  /** When true, allows updating price/reserved policy even on an already-opened TLD.
+   * When false (default), an already-opened TLD only reports differences in `policyDiffs` without overwriting moderator edits. */
+  forceUpdateOpenedPolicy?: boolean;
+  /** Live Handshake ownership, NS, glue, and DNSSEC verification (required before opening a TLD). */
+  hnsVerification: HnsContinuityVerificationInput;
   /** Namespace authority hash & evidence hash for `attestNamespace`. */
   authorizationHash: Hex;
   evidenceHash: Hex;
@@ -135,35 +169,52 @@ export interface TldAdmissionInput {
   };
 }
 
+export interface AlreadyOwnedReservedLabel {
+  readonly label: string;
+  readonly tokenId: string;
+  readonly status: "active" | "grace";
+  readonly owner: Address;
+}
+
 export interface TldAdmissionPlan {
   readonly schema: "pirate.v4-tld-admission-plan/1";
-  readonly status: "ready" | "already_converged" | "waiting_fresh_source";
+  readonly status: "ready" | "already_converged" | "pending_finality" | "blocked" | "waiting_fresh_source";
   readonly tld: string;
   readonly namespaceId: Hex;
   readonly chainId?: number;
   readonly registry?: Address;
   readonly safeBlockNumber?: string;
   readonly safeBlockHash?: Hex;
+  readonly observedHolderAddress?: string;
   readonly reservedLabels: string[];
   readonly specialNameRules: Array<{
     label: string;
     kind: string;
     onChainEffect: "NOT_FOR_SALE";
   }>;
+  readonly alreadyOwnedReservedLabels: AlreadyOwnedReservedLabel[];
+  readonly policyDiffs: string[];
+  readonly pendingFinalitySteps: string[];
+  readonly reasons: string[];
   readonly lengthPrices: string[];
   readonly annualRenewalPrice: string;
   readonly actions: PlannedRegistryAction[];
   readonly waitingReason?: "stale_state";
 }
 
-/** Build the 8-tier (or minFreeLabelLength-tier) length-price schedule with the final tier
- * strictly equal to NOT_FOR_SALE so free claims on longer labels are never accidentally closed. */
+/** Build the length-price schedule matching V4 `_setLengthPrices` rules exactly:
+ *  - Between 1 and 10 tiers (`MAX_LENGTH_TIERS`),
+ *  - Every finite shorter tier MUST be strictly positive (`> 0`), `<= uint128.max`, and monotonically non-increasing
+ *    (`NOT_FOR_SALE` tiers are skipped in the monotonicity check),
+ *  - Final tier (length >= `minFreeLabelLength`) is ALWAYS `NOT_FOR_SALE` so free claims stay open. */
 export function buildSafeLengthPrices(
   minFreeLabelLength = DEFAULT_ADMISSION_MIN_FREE_LENGTH,
   shorterTierPrices?: readonly bigint[],
 ): bigint[] {
-  if (!Number.isInteger(minFreeLabelLength) || minFreeLabelLength < 1 || minFreeLabelLength > 63) {
-    throw new Error(`invalid_min_free_label_length: ${String(minFreeLabelLength)}`);
+  if (!Number.isInteger(minFreeLabelLength) || minFreeLabelLength < 1 || minFreeLabelLength > MAX_LENGTH_TIERS) {
+    throw new Error(
+      `invalid_min_free_label_length: must be an integer between 1 and ${MAX_LENGTH_TIERS}, got ${String(minFreeLabelLength)}`,
+    );
   }
   const maxPaid = (1n << 128n) - 1n;
   const tiers: bigint[] = [];
@@ -173,10 +224,24 @@ export function buildSafeLengthPrices(
         `invalid_length_prices: expected exactly ${minFreeLabelLength - 1} shorter tiers before NOT_FOR_SALE, got ${shorterTierPrices.length}`,
       );
     }
-    for (const p of shorterTierPrices) {
-      if (p !== NOT_FOR_SALE && (p < 0n || p > maxPaid)) {
-        throw new Error(`invalid_length_price_value: ${p.toString()}`);
+    let lastFinite = NOT_FOR_SALE;
+    for (let i = 0; i < shorterTierPrices.length; i++) {
+      const p = shorterTierPrices[i]!;
+      if (p === NOT_FOR_SALE) {
+        tiers.push(NOT_FOR_SALE);
+        continue;
       }
+      if (p <= 0n || p > maxPaid) {
+        throw new Error(
+          `invalid_length_price_value: tier ${i + 1} must be NOT_FOR_SALE or in 1..uint128.max, got ${p.toString()}`,
+        );
+      }
+      if (p > lastFinite) {
+        throw new Error(
+          `invalid_length_prices_order: tier ${i + 1} (${p.toString()}) exceeds shorter tier (${lastFinite.toString()})`,
+        );
+      }
+      lastFinite = p;
       tiers.push(p);
     }
   } else {
@@ -185,6 +250,9 @@ export function buildSafeLengthPrices(
     }
   }
   tiers.push(NOT_FOR_SALE);
+  if (tiers.length > MAX_LENGTH_TIERS) {
+    throw new Error(`invalid_length_prices: length exceeds ${MAX_LENGTH_TIERS} tiers`);
+  }
   return tiers;
 }
 
@@ -204,15 +272,122 @@ function encodeAction(
   return { step, functionName, callerRole, to, args, calldata, reason };
 }
 
-/** Inspect on-chain SharedNameRegistryV4 state and compute the minimal idempotent
- * action list to admit a TLD, reserve its entrance label, lock its renewal price &
- * 8-tier price schedule, attest the namespace, and authorize the community scope. */
+function isNamespaceUnknownRevert(error: unknown): boolean {
+  const visited = new Set<unknown>();
+  let cur: unknown = error;
+  while (cur !== null && cur !== undefined && !visited.has(cur)) {
+    visited.add(cur);
+    if (typeof cur === "object") {
+      const rec = cur as Record<string, unknown>;
+      for (const field of [rec.message, rec.details, rec.shortMessage, rec.data]) {
+        if (typeof field === "string") {
+          const lower = field.toLowerCase();
+          if (lower.includes("namespaceunknown") || lower.includes(NAMESPACE_UNKNOWN_SELECTOR)) {
+            return true;
+          }
+        }
+      }
+      cur = rec.cause;
+    } else if (typeof cur === "string") {
+      const lower = cur.toLowerCase();
+      return lower.includes("namespaceunknown") || lower.includes(NAMESPACE_UNKNOWN_SELECTOR);
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
+/** Shared Handshake ownership (bech32 address), NS, glue, and DNSSEC verification used by BOTH
+ * `planTldAdmission` (before opening) and `planTldRefresh` (before 30-day refresh). */
+export function verifyHnsContinuity(
+  tld: string,
+  input: HnsContinuityVerificationInput,
+  requireExpectedHolderMatch: boolean,
+): { ok: boolean; reasons: string[]; observedHolderAddress: string | null; observedNs: string[] } {
+  const reasons: string[] = [];
+  const parent = input.parentObservation;
+
+  if (!parent.synced) reasons.push("hns_node_unsynced");
+  if (!parent.rootExists || parent.nameState !== "CLOSED") reasons.push("hns_root_not_closed");
+  if (parent.tld.toLowerCase() !== tld) reasons.push("hns_tld_mismatch");
+  const minHnsBlocks = input.minRemainingHnsBlocks ?? 144;
+  if (parent.remainingBlocks !== null && parent.remainingBlocks <= 0) {
+    reasons.push("hns_tld_expired");
+  } else if (parent.remainingBlocks !== null && parent.remainingBlocks < minHnsBlocks) {
+    reasons.push("hns_tld_near_expiry");
+  }
+
+  const observedHolder = input.observedHolderAddress?.trim().toLowerCase() || null;
+  const expectedHolder = input.expectedHolderAddress?.trim().toLowerCase() || "";
+  if (!observedHolder) {
+    reasons.push("holder_unverified");
+  } else if (requireExpectedHolderMatch) {
+    if (!expectedHolder) reasons.push("expected_holder_missing");
+    else if (observedHolder !== expectedHolder) reasons.push("holder_changed");
+  } else if (expectedHolder && observedHolder !== expectedHolder) {
+    reasons.push("holder_changed");
+  }
+
+  const expectedNs = Array.from(new Set(input.expectedNsTargets.map(normalizeFqdn))).sort();
+  // On Handshake, in-bailiwick nameservers are carried in GLUE4/GLUE6 records (while out-of-bailiwick NS
+  // targets are carried in NS records); combine all of them to determine the effective delegated NS set.
+  const observedNs = Array.from(
+    new Set([
+      ...parent.nsTargets.map(normalizeFqdn),
+      ...parent.glue4.map((g) => normalizeFqdn(g.ns)),
+      ...(parent.glue6 ?? []).map((g) => normalizeFqdn(g.ns)),
+    ]),
+  ).sort();
+  if (
+    expectedNs.length === 0 ||
+    expectedNs.length !== observedNs.length ||
+    expectedNs.some((ns, i) => ns !== observedNs[i])
+  ) {
+    reasons.push("nameserver_changed");
+  }
+
+  const observedGlue = new Set([
+    ...parent.glue4.map((g) => g.address.trim().toLowerCase()),
+    ...(parent.glue6 ?? []).map((g) => g.address.trim().toLowerCase()),
+    ...(parent.synth4 ?? []).map((ip) => ip.trim().toLowerCase()),
+    ...(parent.synth6 ?? []).map((ip) => ip.trim().toLowerCase()),
+  ]);
+  for (const expectedIp of input.expectedGlueAddresses) {
+    if (!observedGlue.has(expectedIp.trim().toLowerCase())) {
+      reasons.push(`glue_missing:${expectedIp}`);
+    }
+  }
+
+  const zone = `${tld}.`;
+  let lifecycle = createInitialDsLifecycle(tld, input.network);
+  if (input.zoneHealth.liveDnskeys.length > 0) {
+    lifecycle = recordIssuedKeyset(lifecycle, zone, input.zoneHealth.liveDnskeys, input.zoneHealth.checkedAtSeconds);
+  }
+  lifecycle = applyParentAndZoneObservation(lifecycle, parent, input.zoneHealth, {
+    minCommittedTreeDepth: 0,
+    ...(input.dsApplyOptions ?? {}),
+  });
+  const evalNow = Math.max(parent.observedAtSeconds, input.zoneHealth.checkedAtSeconds);
+  const dsEval = evaluateDsDelegationState(lifecycle, evalNow, input.maxObservationAgeSeconds ?? 300);
+  if (!input.zoneHealth.dnssecValid) reasons.push("zone_dnssec_invalid");
+  if (!dsEval.parentDsMatchesLiveDnskey) reasons.push("parent_ds_mismatch");
+  if (dsEval.delegationSecurity !== "secure") {
+    reasons.push(`ds_state_${dsEval.delegationSecurity}`);
+  }
+
+  return { ok: reasons.length === 0, reasons, observedHolderAddress: observedHolder, observedNs };
+}
+
+/** Inspect on-chain SharedNameRegistryV4 state (at both safe and latest blocks) and compute the
+ * minimal idempotent action list to admit a TLD, lock renewal price & 8-tier price schedule,
+ * write batched reserved/special rules BEFORE opening, attest the namespace, and authorize scope. */
 export async function planTldAdmission(
   sourceOptions: SharedV4SourceOptions,
   input: TldAdmissionInput,
 ): Promise<TldAdmissionPlan> {
   const tld = input.tld.trim().toLowerCase().replace(/\.$/, "");
-  if (!isCanonicalSharedLabel(tld, 1)) {
+  if (!isCanonicalTldLabel(tld)) {
     throw new Error(`invalid_tld: ${input.tld}`);
   }
   const namespaceId = sharedNamespaceIdFor(tld);
@@ -230,7 +405,7 @@ export async function planTldAdmission(
   requireNonzeroBytes32(input.scope.installationId, "invalid_installation_id");
   requireNonzeroBytes32(input.scope.evidenceHash, "invalid_scope_evidence_hash");
 
-  if (!Number.isInteger(input.pirateFeeBps) || input.pirateFeeBps < 0 || input.pirateFeeBps > 10_000) {
+  if (typeof input.pirateFeeBps !== "number" || !Number.isInteger(input.pirateFeeBps) || input.pirateFeeBps < 0 || input.pirateFeeBps > 10_000) {
     throw new Error(`invalid_pirate_fee_bps: ${String(input.pirateFeeBps)}`);
   }
   if (input.maxAuthorityLifetimeSeconds <= 0n || input.maxAuthorityLifetimeSeconds > MAX_AUTHORITY_LIFETIME_SECONDS) {
@@ -253,9 +428,7 @@ export async function planTldAdmission(
   const minFreeLabelLength = input.minFreeLabelLength ?? DEFAULT_ADMISSION_MIN_FREE_LENGTH;
   const desiredLengthPrices = buildSafeLengthPrices(minFreeLabelLength, input.shorterTierPrices);
 
-  // Merge entrance hostname + reservedLabels + open-list specialNameRules into one canonical per-label map.
-  // Reserved names (nobody can take) and any unknown rule kinds fail closed via `setPremiumPrices(..., NOT_FOR_SALE)`.
-  // No pricing or auction write paths exist yet.
+  // Merge entrance hostname + reservedLabels + open-list specialNameRules.
   const rulesByLabel = new Map<string, { label: string; kind: string }>();
   const putRule = (label: string, kind: string) => {
     const existing = rulesByLabel.get(label);
@@ -264,7 +437,6 @@ export async function planTldAdmission(
     }
     rulesByLabel.set(label, { label, kind });
   };
-
   if (input.entranceHostname) {
     const parsedEntrance = parseEntranceHostname(input.entranceHostname);
     if (parsedEntrance.tld === tld) {
@@ -284,9 +456,7 @@ export async function planTldAdmission(
       throw new Error(`invalid_special_rule_label: ${String(rawRule.label)}`);
     }
     const kind = String(rawRule.kind ?? "").trim().toLowerCase();
-    if (!kind) {
-      throw new Error(`invalid_special_rule_kind: ${cleaned}`);
-    }
+    if (!kind) throw new Error(`invalid_special_rule_kind: ${cleaned}`);
     putRule(cleaned, kind);
   }
   const normalizedRules = Array.from(rulesByLabel.values()).sort((a, b) => a.label.localeCompare(b.label));
@@ -296,6 +466,39 @@ export async function planTldAdmission(
     kind: r.kind,
     onChainEffect: "NOT_FOR_SALE" as const,
   }));
+
+  // Verify Handshake ownership, NS, glue, and DNSSEC BEFORE opening (required; never skip unchecked).
+  if (!input.hnsVerification) {
+    throw new Error(
+      "hns_verification_required: live Handshake holder, NS, glue, and DNSSEC verification is required before opening a TLD",
+    );
+  }
+  const hnsCheck = verifyHnsContinuity(tld, input.hnsVerification, false);
+  const observedHolderAddress = hnsCheck.observedHolderAddress ?? undefined;
+  let cappedAttestationLifetime = input.attestationLifetimeSeconds;
+  if (!hnsCheck.ok) {
+    return {
+      schema: "pirate.v4-tld-admission-plan/1",
+      status: "blocked",
+      tld,
+      namespaceId,
+      ...(observedHolderAddress ? { observedHolderAddress } : {}),
+      reservedLabels,
+      specialNameRules: specialNameRulesSummary,
+      alreadyOwnedReservedLabels: [],
+      policyDiffs: [],
+      pendingFinalitySteps: [],
+      reasons: hnsCheck.reasons,
+      lengthPrices: desiredLengthPrices.map((p) => p.toString()),
+      annualRenewalPrice: input.annualRenewalPrice.toString(),
+      actions: [],
+    };
+  }
+  const remBlocks = input.hnsVerification.parentObservation.remainingBlocks;
+  if (remBlocks !== null) {
+    const hnsRemSec = BigInt(Math.max(0, remBlocks)) * HNS_BLOCK_TARGET_SECONDS;
+    if (cappedAttestationLifetime > hnsRemSec) cappedAttestationLifetime = hnsRemSec;
+  }
 
   let v: Awaited<ReturnType<typeof verifySharedSourceV4>>;
   try {
@@ -307,8 +510,13 @@ export async function planTldAdmission(
         status: "waiting_fresh_source",
         tld,
         namespaceId,
+        ...(observedHolderAddress ? { observedHolderAddress } : {}),
         reservedLabels,
         specialNameRules: specialNameRulesSummary,
+        alreadyOwnedReservedLabels: [],
+        policyDiffs: [],
+        pendingFinalitySteps: [],
+        reasons: ["stale_state"],
         lengthPrices: desiredLengthPrices.map((p) => p.toString()),
         annualRenewalPrice: input.annualRenewalPrice.toString(),
         actions: [],
@@ -321,17 +529,51 @@ export async function planTldAdmission(
   const registry = v.source.registry;
   const now = v.checkTime();
   const actions: PlannedRegistryAction[] = [];
+  const policyDiffs: string[] = [];
+  const pendingFinalitySteps: string[] = [];
+  const alreadyOwnedReservedLabels: AlreadyOwnedReservedLabel[] = [];
   let step = 0;
 
-  let authority: AuthorityStateV4 | null = null;
-  try {
-    const rawAuth = (await v.reader.read(registry, v.abi, "authority", [namespaceId])) as AuthorityStateV4;
-    if (rawAuth.tld && rawAuth.tld.length > 0) authority = rawAuth;
-  } catch {
-    authority = null;
+  // Read helper at "latest" block so back-to-back `--execute` calls within safe-block lag
+  // never repeat transactions already mined at latest!
+  const readLatest = async <T>(functionName: string, args: readonly unknown[]): Promise<T> =>
+    (await v.reader.client.readContract({
+      address: registry,
+      abi: v.abi,
+      functionName,
+      args,
+      blockTag: "latest",
+    } as never)) as T;
+
+  const readAuthoritySafeOrLatest = async (atLatest: boolean): Promise<AuthorityStateV4 | null> => {
+    try {
+      const rawAuth = atLatest
+        ? await readLatest<AuthorityStateV4>("authority", [namespaceId])
+        : ((await v.reader.read(registry, v.abi, "authority", [namespaceId])) as AuthorityStateV4);
+      return rawAuth.tld && rawAuth.tld.length > 0 ? rawAuth : null;
+    } catch (error) {
+      // ONLY an explicit contract NamespaceUnknown() revert means unregistered; rethrow all RPC/network errors!
+      if (isNamespaceUnknownRevert(error)) return null;
+      throw error;
+    }
+  };
+
+  const safeAuthority = await readAuthoritySafeOrLatest(false);
+  const latestAuthority = await readAuthoritySafeOrLatest(true);
+  // Effective state uses latest to prevent duplicate execution within safe-block delay.
+  const authority = latestAuthority ?? safeAuthority;
+  const isRegistered = authority !== null;
+  const isAlreadyOpened = Boolean(authority?.opened);
+
+  if (safeAuthority === null && latestAuthority !== null) {
+    pendingFinalitySteps.push("registerNamespace");
   }
 
-  const isRegistered = authority !== null;
+  const readEffective = async <T>(functionName: string, args: readonly unknown[]): Promise<T> =>
+    latestAuthority !== null
+      ? readLatest<T>(functionName, args)
+      : ((await v.reader.read(registry, v.abi, functionName, args)) as T);
+
   if (!isRegistered) {
     actions.push(
       encodeAction(
@@ -352,59 +594,81 @@ export async function planTldAdmission(
       ),
     );
   } else {
-    const saleCfg = (await v.reader.read(registry, v.abi, "saleConfig", [namespaceId])) as {
+    const saleCfg = await readEffective<{
       operator: Address;
       payee: Address;
       annualRenewalPrice: bigint;
       pirateFeeBps: number;
       salesEnabled: boolean;
-    };
+    }>("saleConfig", [namespaceId]);
     if (saleCfg.annualRenewalPrice !== input.annualRenewalPrice) {
+      if (isAlreadyOpened && !input.forceUpdateOpenedPolicy) {
+        policyDiffs.push(
+          `annualRenewalPrice differs on opened TLD: on-chain=${saleCfg.annualRenewalPrice.toString()}, config=${input.annualRenewalPrice.toString()}`,
+        );
+      } else {
+        actions.push(
+          encodeAction(
+            ++step,
+            "setAnnualRenewalPrice",
+            "operator",
+            registry,
+            [namespaceId, input.annualRenewalPrice],
+            `lock annualRenewalPrice=${input.annualRenewalPrice.toString()} before claims`,
+          ),
+        );
+      }
+    }
+  }
+
+  // Length prices: enforce full tier schedule ending in NOT_FOR_SALE.
+  const currentLengthPrices = isRegistered ? await readEffective<readonly bigint[]>("lengthPrices", [namespaceId]) : [];
+  const lengthPricesMatch =
+    currentLengthPrices.length === desiredLengthPrices.length &&
+    currentLengthPrices.every((p, idx) => p === desiredLengthPrices[idx]);
+  if (!lengthPricesMatch) {
+    if (isAlreadyOpened && !input.forceUpdateOpenedPolicy) {
+      policyDiffs.push(
+        `lengthPrices differ on opened TLD: on-chain=[${currentLengthPrices.map(String).join(",")}], config=[${desiredLengthPrices.map(String).join(",")}]`,
+      );
+    } else {
       actions.push(
         encodeAction(
           ++step,
-          "setAnnualRenewalPrice",
+          "setLengthPrices",
           "operator",
           registry,
-          [namespaceId, input.annualRenewalPrice],
-          `lock annualRenewalPrice=${input.annualRenewalPrice.toString()} before claims`,
+          [namespaceId, desiredLengthPrices],
+          `set ${desiredLengthPrices.length}-tier length prices ending with NOT_FOR_SALE so ${minFreeLabelLength}L+ free claims stay open`,
         ),
       );
     }
   }
 
-  // Always check & write the full 8-tier length-price array ending in NOT_FOR_SALE.
-  const currentLengthPrices = isRegistered
-    ? ((await v.reader.read(registry, v.abi, "lengthPrices", [namespaceId])) as readonly bigint[])
-    : [];
-  const lengthPricesMatch =
-    currentLengthPrices.length === desiredLengthPrices.length &&
-    currentLengthPrices.every((p, idx) => p === desiredLengthPrices[idx]);
-  if (!lengthPricesMatch) {
-    actions.push(
-      encodeAction(
-        ++step,
-        "setLengthPrices",
-        "operator",
-        registry,
-        [namespaceId, desiredLengthPrices],
-        `set ${desiredLengthPrices.length}-tier length prices ending with NOT_FOR_SALE so ${minFreeLabelLength}L+ free claims stay open`,
-      ),
-    );
-  }
-
-  // Apply reserved names (entrance label + reservedLabels + unknown special rule kinds) in batches
-  // via `setPremiumPrices(..., NOT_FOR_SALE)` BEFORE opening the TLD!
+  // Reserved names (entrance + reservedLabels + unknown special rules): check ownership AND apply NOT_FOR_SALE in batches BEFORE opening.
   const pendingNotForSale: string[] = [];
   for (const rule of normalizedRules) {
     if (!isRegistered) {
       pendingNotForSale.push(rule.label);
-    } else {
-      const [isSet, currentPrice] = (await v.reader.read(registry, v.abi, "premiumPriceOf", [
-        namespaceId,
-        rule.label,
-      ])) as readonly [boolean, bigint];
-      if (!isSet || currentPrice !== NOT_FOR_SALE) {
+      continue;
+    }
+    const [[isSet, currentPrice], [tokenId, generation, tokenStatus]] = await Promise.all([
+      readEffective<readonly [boolean, bigint]>("premiumPriceOf", [namespaceId, rule.label]),
+      readEffective<readonly [bigint, bigint, number]>("currentToken", [namespaceId, rule.label]),
+    ]);
+    if ((tokenStatus === 1 || tokenStatus === 2) && generation > 0n) {
+      const owner = getAddress(await readEffective<Address>("effectiveOwner", [tokenId]));
+      alreadyOwnedReservedLabels.push({
+        label: rule.label,
+        tokenId: tokenId.toString(),
+        status: tokenStatus === 1 ? "active" : "grace",
+        owner,
+      });
+    }
+    if (!isSet || currentPrice !== NOT_FOR_SALE) {
+      if (isAlreadyOpened && !input.forceUpdateOpenedPolicy) {
+        policyDiffs.push(`reserved label "${rule.label}" is not NOT_FOR_SALE on opened TLD`);
+      } else {
         pendingNotForSale.push(rule.label);
       }
     }
@@ -425,13 +689,13 @@ export async function planTldAdmission(
 
   // Configure free-claim policy.
   const currentPolicy = isRegistered
-    ? ((await v.reader.read(registry, v.abi, "policy", [namespaceId])) as {
+    ? await readEffective<{
         totalClaimLimit: bigint;
         totalClaims: bigint;
         revision: bigint;
         minFreeLabelLength: number;
         configured: boolean;
-      })
+      }>("policy", [namespaceId])
     : null;
   if (
     !currentPolicy ||
@@ -451,14 +715,14 @@ export async function planTldAdmission(
     );
   }
 
-  // Attest (or refresh) namespace authority AFTER reservations, renewal price, and 8-tier prices are set.
+  // Attest (or refresh) namespace authority AFTER reservations, renewal price, and length prices are set.
   let expectedAuthRevision = authority?.revision ?? 0n;
   if (!authority || authority.revision === 0n || !authority.issuanceEnabled) {
     if (authority && authority.authorizationHash !== ZERO_DIGEST && authority.authorizationHash !== input.authorizationHash) {
       throw new Error("namespace_authorization_hash_mismatch: existing TLD uses a different authorizationHash; explicit rebind required");
     }
     const observedAt = authority && authority.observedAt > now ? authority.observedAt : now;
-    const validUntil = observedAt + input.attestationLifetimeSeconds;
+    const validUntil = observedAt + cappedAttestationLifetime;
     actions.push(
       encodeAction(
         ++step,
@@ -466,7 +730,7 @@ export async function planTldAdmission(
         "admin",
         registry,
         [namespaceId, input.authorizationHash, input.evidenceHash, observedAt, validUntil, true, ZERO_DIGEST],
-        `attest and open .${tld} for ${input.attestationLifetimeSeconds.toString()}s`,
+        `attest and open .${tld} for ${cappedAttestationLifetime.toString()}s`,
       ),
     );
     expectedAuthRevision = (authority?.revision ?? 0n) + 1n;
@@ -474,9 +738,12 @@ export async function planTldAdmission(
     if (authority.authorizationHash !== input.authorizationHash) {
       throw new Error("namespace_authorization_hash_mismatch: existing TLD uses a different authorizationHash; explicit rebind required");
     }
+    if (safeAuthority && latestAuthority && latestAuthority.revision > safeAuthority.revision) {
+      pendingFinalitySteps.push("attestNamespace");
+    }
     if (authority.validUntil <= now) {
       const observedAt = now > authority.observedAt ? now : authority.observedAt + 1n;
-      const validUntil = observedAt + input.attestationLifetimeSeconds;
+      const validUntil = observedAt + cappedAttestationLifetime;
       actions.push(
         encodeAction(
           ++step,
@@ -492,7 +759,7 @@ export async function planTldAdmission(
             authority.revision,
             authority.freshnessVersion,
           ],
-          `refresh lapsed .${tld} attestation for ${input.attestationLifetimeSeconds.toString()}s`,
+          `refresh lapsed .${tld} attestation for ${cappedAttestationLifetime.toString()}s`,
         ),
       );
     }
@@ -510,8 +777,12 @@ export async function planTldAdmission(
   };
   const expectedScopeHash = hashTypedData(scopeAuthorizationTypedDataV4(v.abi, v.preparationSource, scopeAuth));
   const currentScope = isRegistered
-    ? ((await v.reader.read(registry, v.abi, "scope", [namespaceId, input.scope.communityId])) as ScopeStateV4)
+    ? await readEffective<ScopeStateV4>("scope", [namespaceId, input.scope.communityId])
     : null;
+  const safeScope =
+    safeAuthority !== null
+      ? ((await v.reader.read(registry, v.abi, "scope", [namespaceId, input.scope.communityId])) as ScopeStateV4)
+      : null;
   const scopeMatches =
     currentScope !== null &&
     currentScope.enabled &&
@@ -521,6 +792,9 @@ export async function planTldAdmission(
     getAddress(currentScope.submitter) === submitter &&
     getAddress(currentScope.grantSigner) === grantSigner &&
     currentScope.totalClaimLimit === input.scope.totalClaimLimit;
+  if (scopeMatches && (!safeScope || safeScope.revision < currentScope.revision)) {
+    pendingFinalitySteps.push("authorizeScope");
+  }
   if (!scopeMatches) {
     actions.push(
       encodeAction(
@@ -535,63 +809,117 @@ export async function planTldAdmission(
   }
 
   await v.finish();
+  const status =
+    actions.length > 0
+      ? "ready"
+      : pendingFinalitySteps.length > 0
+        ? "pending_finality"
+        : "already_converged";
   return {
     schema: "pirate.v4-tld-admission-plan/1",
-    status: actions.length === 0 ? "already_converged" : "ready",
+    status,
     tld,
     namespaceId,
     chainId: v.source.chainId,
     registry,
     safeBlockNumber: v.reader.block.number.toString(),
     safeBlockHash: v.reader.block.hash,
+    ...(observedHolderAddress ? { observedHolderAddress } : {}),
     reservedLabels,
     specialNameRules: specialNameRulesSummary,
+    alreadyOwnedReservedLabels,
+    policyDiffs,
+    pendingFinalitySteps,
+    reasons: [],
     lengthPrices: desiredLengthPrices.map((p) => p.toString()),
     annualRenewalPrice: input.annualRenewalPrice.toString(),
     actions,
   };
 }
 
-// --- 30-day Refresh with Holder & Nameserver Continuity Verification ---
+// --- 30-day Refresh with Handshake Owner Address & Nameserver Continuity Verification ---
 
 export interface ObservedHnsHolder {
-  /** Stable identifier of the Handshake TLD owner (e.g. `owner.hash:owner.index` or custody key/covenant identity). */
-  holderId: string;
+  /** Stable Handshake bech32 owner address (unchanged across REGISTER, UPDATE, RENEW, FINALIZE; changes only on transfer). */
+  readonly holderAddress: string;
+  /** Alias matching `holderAddress`. */
+  readonly holderId: string;
+  /** Latest UTXO outpoint (`txid:index`) for audit logging only — never compared for continuity. */
+  readonly outpoint: string;
 }
 
-/** Query hsd `getnameinfo` to extract the current Handshake TLD owner UTXO/identity. */
+function extractHsdAddressString(raw: unknown): string | undefined {
+  if (typeof raw === "string" && raw.trim().length > 0) return raw.trim().toLowerCase();
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const str = (raw as { string?: unknown }).string;
+    if (typeof str === "string" && str.trim().length > 0) return str.trim().toLowerCase();
+  }
+  return undefined;
+}
+
+/** Query hsd `getnameinfo` + `gettxout` (with `getrawtransaction` fallback) to read the Handshake
+ * TLD owner's bech32 address. Handles real hsd JSON responses where `address` is
+ * `{ version, hash, string }` (hsd `lib/node/rpc.js` `addrToJSON`). Using the address rather
+ * than `owner.hash:owner.index` avoids false `holder_changed` failures after routine UPDATE or RENEW. */
 export async function observeHsdTldHolder(hsd: HsdRpcClient, tld: string): Promise<ObservedHnsHolder | null> {
   const info = (await hsd.node("getnameinfo", [tld.trim().toLowerCase()])) as {
     info?: { state?: string; owner?: { hash?: string; index?: number } };
   } | null;
   const owner = info?.info?.owner;
   if (!owner || typeof owner.hash !== "string" || typeof owner.index !== "number") return null;
-  return { holderId: `${owner.hash.toLowerCase()}:${owner.index}` };
+  const hash = owner.hash.toLowerCase();
+  const index = owner.index;
+
+  let address: string | undefined;
+  try {
+    const utxo = (await hsd.node("gettxout", [hash, index])) as {
+      address?: unknown;
+      scriptPubKey?: { address?: unknown; addresses?: unknown[] };
+    } | null;
+    address =
+      extractHsdAddressString(utxo?.address) ??
+      extractHsdAddressString(utxo?.scriptPubKey?.address) ??
+      extractHsdAddressString(utxo?.scriptPubKey?.addresses?.[0]);
+  } catch {
+    address = undefined;
+  }
+  if (!address) {
+    try {
+      const tx = (await hsd.node("getrawtransaction", [hash, true])) as {
+        vout?: Array<{ address?: unknown; scriptPubKey?: { address?: unknown; addresses?: unknown[] } }>;
+      } | null;
+      const vout = tx?.vout?.[index];
+      address =
+        extractHsdAddressString(vout?.address) ??
+        extractHsdAddressString(vout?.scriptPubKey?.address) ??
+        extractHsdAddressString(vout?.scriptPubKey?.addresses?.[0]);
+    } catch {
+      address = undefined;
+    }
+  }
+  if (!address) return null;
+  return {
+    holderAddress: address,
+    holderId: address,
+    outpoint: `${hash}:${index}`,
+  };
 }
 
 export interface TldRefreshInput {
   tld: string;
   network: "main" | "regtest";
   expectedAuthorizationHash: Hex;
-  /** Expected Handshake TLD holder identity (must still match observed holder before refreshing). */
+  /** Expected Handshake TLD owner address (`hs1...` / `rs1...`). */
   expectedHolderId: string;
-  /** Observed Handshake TLD holder identity from hsd. */
+  /** Observed Handshake TLD owner address from `observeHsdTldHolder`. */
   observedHolderId: string | null;
-  /** Expected authoritative NS targets on the Handshake parent (normalized FQDNs). */
   expectedNsTargets: readonly string[];
-  /** Expected IPv4/IPv6 glue addresses on the Handshake parent. */
   expectedGlueAddresses: readonly string[];
-  /** Live parent chain observation from hsd. */
   parentObservation: ParentChainObservation;
-  /** Live cryptographic DNSSEC health probe of the authoritative zone. */
   zoneHealth: AuthoritativeZoneHealth;
-  /** Minimum remaining HNS renewal blocks required before refreshing (default 144 ~= 1 day). */
   minRemainingHnsBlocks?: number;
-  /** Refresh when fewer than this many seconds remain on `authority.validUntil` (default 7 days). */
   renewBeforeExpirySeconds?: bigint;
-  /** Requested new validity window in seconds (capped by `authority.maxAuthorityLifetime` <= 30 days). */
   refreshLifetimeSeconds?: bigint;
-  /** Max allowed age for parent and zone observations (default 300s). */
   maxObservationAgeSeconds?: number;
   dsApplyOptions?: ApplyObservationOptions;
 }
@@ -604,98 +932,51 @@ export interface TldRefreshPlan {
   readonly validUntilBefore?: string;
   readonly remainingSeconds?: string;
   readonly validUntilAfter?: string;
+  readonly cappedByHnsRegistration?: boolean;
   readonly reasons: string[];
   readonly actions: PlannedRegistryAction[];
 }
 
-/** Verify TLD holder continuity, authoritative nameserver continuity, and DNSSEC DS chain
- * before planning an idempotent 30-day `refreshNamespace` transaction. */
+/** Verify Handshake owner address continuity, authoritative nameserver continuity, DNSSEC DS chain,
+ * and remaining Handshake registration window before planning an idempotent `refreshNamespace`. */
 export async function planTldRefresh(
   sourceOptions: SharedV4SourceOptions,
   input: TldRefreshInput,
 ): Promise<TldRefreshPlan> {
   const tld = input.tld.trim().toLowerCase().replace(/\.$/, "");
-  if (!isCanonicalSharedLabel(tld, 1)) {
+  if (!isCanonicalTldLabel(tld)) {
     throw new Error(`invalid_tld: ${input.tld}`);
   }
   const namespaceId = sharedNamespaceIdFor(tld);
   requireNonzeroBytes32(input.expectedAuthorizationHash, "invalid_authorization_hash");
 
-  const reasons: string[] = [];
-  const parent = input.parentObservation;
-
-  // 1. Verify parent HNS node sync & closed root state.
-  if (!parent.synced) reasons.push("hns_node_unsynced");
-  if (!parent.rootExists || parent.nameState !== "CLOSED") reasons.push("hns_root_not_closed");
-  if (parent.tld.toLowerCase() !== tld) reasons.push("hns_tld_mismatch");
-  const minHnsBlocks = input.minRemainingHnsBlocks ?? 144;
-  if (parent.remainingBlocks !== null && parent.remainingBlocks < minHnsBlocks) {
-    reasons.push("hns_tld_near_expiry");
-  }
-
-  // 2. Verify same TLD holder!
-  const expectedHolder = input.expectedHolderId.trim().toLowerCase();
-  const observedHolder = input.observedHolderId?.trim().toLowerCase() ?? null;
-  if (!expectedHolder) {
-    reasons.push("expected_holder_missing");
-  } else if (!observedHolder) {
-    reasons.push("holder_unverified");
-  } else if (observedHolder !== expectedHolder) {
-    reasons.push("holder_changed");
-  }
-
-  // 3. Verify TLD still points at the exact same authoritative nameservers and glue!
-  const expectedNs = Array.from(new Set(input.expectedNsTargets.map(normalizeFqdn))).sort();
-  const observedNs = Array.from(new Set(parent.nsTargets.map(normalizeFqdn))).sort();
-  if (
-    expectedNs.length === 0 ||
-    expectedNs.length !== observedNs.length ||
-    expectedNs.some((ns, i) => ns !== observedNs[i])
-  ) {
-    reasons.push("nameserver_changed");
-  }
-  const observedGlue = new Set([
-    ...parent.glue4.map((g) => g.address.trim().toLowerCase()),
-    ...(parent.glue6 ?? []).map((g) => g.address.trim().toLowerCase()),
-    ...(parent.synth4 ?? []).map((ip) => ip.trim().toLowerCase()),
-    ...(parent.synth6 ?? []).map((ip) => ip.trim().toLowerCase()),
-  ]);
-  for (const expectedIp of input.expectedGlueAddresses) {
-    if (!observedGlue.has(expectedIp.trim().toLowerCase())) {
-      reasons.push(`glue_missing:${expectedIp}`);
-    }
-  }
-
-  // 4. Verify live authoritative DNSSEC health and parent DS match!
-  const zone = `${tld}.`;
-  let lifecycle = createInitialDsLifecycle(tld, input.network);
-  if (input.zoneHealth.liveDnskeys.length > 0) {
-    lifecycle = recordIssuedKeyset(lifecycle, zone, input.zoneHealth.liveDnskeys, input.zoneHealth.checkedAtSeconds);
-  }
-  lifecycle = applyParentAndZoneObservation(lifecycle, parent, input.zoneHealth, {
-    minCommittedTreeDepth: 0,
-    ...(input.dsApplyOptions ?? {}),
-  });
-  const evalNow = Math.max(parent.observedAtSeconds, input.zoneHealth.checkedAtSeconds);
-  const dsEval = evaluateDsDelegationState(lifecycle, evalNow, input.maxObservationAgeSeconds ?? 300);
-  if (!input.zoneHealth.dnssecValid) reasons.push("zone_dnssec_invalid");
-  if (!dsEval.parentDsMatchesLiveDnskey) reasons.push("parent_ds_mismatch");
-  if (dsEval.delegationSecurity !== "secure") {
-    reasons.push(`ds_state_${dsEval.delegationSecurity}`);
-  }
-
-  if (reasons.length > 0) {
+  const continuity = verifyHnsContinuity(
+    tld,
+    {
+      network: input.network,
+      expectedHolderAddress: input.expectedHolderId,
+      observedHolderAddress: input.observedHolderId,
+      expectedNsTargets: input.expectedNsTargets,
+      expectedGlueAddresses: input.expectedGlueAddresses,
+      parentObservation: input.parentObservation,
+      zoneHealth: input.zoneHealth,
+      minRemainingHnsBlocks: input.minRemainingHnsBlocks,
+      maxObservationAgeSeconds: input.maxObservationAgeSeconds,
+      dsApplyOptions: input.dsApplyOptions,
+    },
+    true,
+  );
+  if (!continuity.ok) {
     return {
       schema: "pirate.v4-tld-refresh-plan/1",
       status: "blocked",
       tld,
       namespaceId,
-      reasons,
+      reasons: continuity.reasons,
       actions: [],
     };
   }
 
-  // 5. Inspect SharedNameRegistryV4 authority at safe block.
   let v: Awaited<ReturnType<typeof verifySharedSourceV4>>;
   try {
     v = await verifySharedSourceV4(sourceOptions);
@@ -769,10 +1050,41 @@ export async function planTldRefresh(
       ? authority.maxAuthorityLifetime
       : MAX_AUTHORITY_LIFETIME_SECONDS;
   const requestedLifetime = input.refreshLifetimeSeconds ?? maxLifetime;
-  const effectiveLifetime = requestedLifetime <= maxLifetime ? requestedLifetime : maxLifetime;
+  let effectiveLifetime = requestedLifetime <= maxLifetime ? requestedLifetime : maxLifetime;
+
+  // Never refresh past the TLD's own Handshake registration window!
+  let cappedByHnsRegistration = false;
+  if (input.parentObservation.remainingBlocks !== null) {
+    const hnsRemainingSeconds = BigInt(Math.max(0, input.parentObservation.remainingBlocks)) * HNS_BLOCK_TARGET_SECONDS;
+    if (hnsRemainingSeconds <= 0n) {
+      return {
+        schema: "pirate.v4-tld-refresh-plan/1",
+        status: "blocked",
+        tld,
+        namespaceId,
+        reasons: ["hns_tld_expired"],
+        actions: [],
+      };
+    }
+    if (effectiveLifetime > hnsRemainingSeconds) {
+      effectiveLifetime = hnsRemainingSeconds;
+      cappedByHnsRegistration = true;
+    }
+  }
+
   const observedAt = now > authority.observedAt ? now : authority.observedAt + 1n;
   const computedValidUntil = observedAt + effectiveLifetime;
-  const validUntil = computedValidUntil >= authority.validUntil ? computedValidUntil : authority.validUntil;
+  if (computedValidUntil < authority.validUntil) {
+    return {
+      schema: "pirate.v4-tld-refresh-plan/1",
+      status: "blocked",
+      tld,
+      namespaceId,
+      reasons: ["hns_registration_shorter_than_current_valid_until"],
+      actions: [],
+    };
+  }
+  const validUntil = computedValidUntil;
   if (validUntil - observedAt > authority.maxAuthorityLifetime) {
     return {
       schema: "pirate.v4-tld-refresh-plan/1",
@@ -784,13 +1096,14 @@ export async function planTldRefresh(
     };
   }
 
+  const parent = input.parentObservation;
   const evidenceHash = keccak256(
     stringToHex(
       JSON.stringify({
         schema: "pirate.v4-refresh-evidence/1",
         tld,
-        holderId: observedHolder,
-        nsTargets: observedNs,
+        holderAddress: continuity.observedHolderAddress,
+        nsTargets: continuity.observedNs,
         parentBlockHash: parent.bestBlockHash,
         parentHeight: parent.chainHeight,
         ds: parent.dsRecords.map(formatDsString).sort(),
@@ -813,7 +1126,7 @@ export async function planTldRefresh(
       authority.revision,
       authority.freshnessVersion,
     ],
-    `refresh .${tld} attestation until ${validUntil.toString()} after verifying holder, NS, and DNSSEC`,
+    `refresh .${tld} attestation until ${validUntil.toString()} after verifying holder address, NS, and DNSSEC`,
   );
 
   return {
@@ -824,15 +1137,18 @@ export async function planTldRefresh(
     validUntilBefore: authority.validUntil.toString(),
     remainingSeconds: remaining.toString(),
     validUntilAfter: validUntil.toString(),
+    ...(cappedByHnsRegistration ? { cappedByHnsRegistration: true } : {}),
     reasons: [],
     actions: [action],
   };
 }
 
-// --- Change 5: Safe Live TLD Move (preserving club.<tld> and all existing records) ---
+// --- Change 5: Safe Live TLD Move (dry-run by default, full record checks, TXT preservation, old-server diff) ---
 
 export interface PrepareLiveTldMoveInput {
   tld: string;
+  /** When true (default in CLI without --execute), performs ZERO writes to PowerDNS and prints the dry-run plan. */
+  dryRun?: boolean;
   /** Live community entrance hostname on this TLD (e.g. `club.testtld`). */
   entranceHostname: string;
   entranceIpv4: readonly string[];
@@ -842,7 +1158,7 @@ export interface PrepareLiveTldMoveInput {
   entranceTtl?: number;
   /** Every existing record copied from the previous authoritative server (retained for rollback). */
   existingZoneRecords: readonly ZoneRrset[];
-  /** Previous Handshake TLD resource records (retained verbatim so cutover can be undone). */
+  /** Previous Handshake TLD resource records (TXT records preserved into new HNS UPDATE; full resource kept for rollback). */
   oldHnsResource: HsdResource;
   /** Target PowerDNS client & static nameserver/glue policy for the new server. */
   pdns: PowerDnsClient;
@@ -850,6 +1166,8 @@ export interface PrepareLiveTldMoveInput {
   glue: Array<{ name: string; type: "A" | "AAAA"; address: string; ttl?: number }>;
   /** Direct endpoints of the new authoritative server to query before asking the owner for Handshake UPDATE. */
   newServerEndpoints: Array<{ host: string; port: number; delegatedAddress?: string }>;
+  /** Optional endpoints of the old authoritative server to compare `existingZoneRecords` against before cutover. */
+  oldServerEndpoints?: Array<{ host: string; port: number }>;
   allowLocalForwardingOverride?: boolean;
   /** Optional injectable DNS wire query function for tests. */
   queryDns?: (options: {
@@ -868,26 +1186,34 @@ export interface PrepareLiveTldMoveInput {
   nowSeconds?: number;
 }
 
+export type HnsUpdateRecord =
+  | { type: "NS"; ns: string }
+  | { type: "GLUE4"; ns: string; address: string }
+  | { type: "GLUE6"; ns: string; address: string }
+  | { type: "DS"; keyTag: number; algorithm: number; digestType: number; digest: string }
+  | { type: "TXT"; txt: string[] };
+
 export interface LiveTldMoveResult {
   readonly schema: "pirate.v4-live-tld-move/1";
+  readonly dryRun: boolean;
   readonly tld: string;
   readonly zone: string;
   readonly entranceHostname: string;
   readonly requiredReservedLabels: string[];
   readonly cutoverReady: boolean;
   readonly verifiedRecordCount: number;
+  readonly uncheckedRecords: string[];
+  readonly oldServerChecked: boolean;
+  readonly oldServerDiffs: string[];
+  readonly warnings: string[];
   readonly mismatches: string[];
+  readonly plannedRrsets: ZoneRrset[];
   readonly newZonePolicy: StaticZonePolicy;
   readonly newDsRecords: DsRecord[];
-  /** Non-null ONLY when every copied record AND entrance A/AAAA/TLSA verified on the new server. */
+  /** Non-null ONLY when dryRun is false AND every copied record + entrance A/AAAA/TLSA verified on the new server with zero unchecked types. */
   readonly hnsUpdateInstructions: {
     readonly tld: string;
-    readonly records: Array<
-      | { type: "NS"; ns: string }
-      | { type: "GLUE4"; ns: string; address: string }
-      | { type: "GLUE6"; ns: string; address: string }
-      | { type: "DS"; keyTag: number; algorithm: number; digestType: number; digest: string }
-    >;
+    readonly records: HnsUpdateRecord[];
   } | null;
   /** Complete rollback package preserving the old Handshake records and copied zone records. */
   readonly rollbackSnapshot: {
@@ -930,12 +1256,27 @@ function extractObservedValues(res: DnsQueryResult, ownerFqdn: string, type: Que
   return Array.from(new Set(out)).sort();
 }
 
-/** Prepare a safe move of a live TLD carrying `club.<tld>` onto a new PowerDNS server:
- * 1. Copies every existing zone record PLUS the entrance's A/AAAA and TLSA.
- * 2. Reserves the entrance label in the new zone policy (and lists it for on-chain reservation before opening).
- * 3. Queries the new authoritative server directly until every answer matches with DNSSEC.
- * 4. Only then emits the Handshake UPDATE instructions while retaining the full rollback snapshot. */
+function extractPreservedHnsTxtRecords(oldResource: HsdResource): Array<{ type: "TXT"; txt: string[] }> {
+  const out: Array<{ type: "TXT"; txt: string[] }> = [];
+  for (const rawRec of oldResource.records ?? []) {
+    if (!rawRec || typeof rawRec !== "object") continue;
+    const rec = rawRec as { type?: unknown; txt?: unknown };
+    if (String(rec.type ?? "").toUpperCase() === "TXT" && Array.isArray(rec.txt)) {
+      out.push({ type: "TXT", txt: rec.txt.map(String) });
+    }
+  }
+  return out;
+}
+
+/** Prepare a safe move of a live TLD carrying `club.<tld>` onto a new PowerDNS server.
+ * Defaults to `dryRun: true` (ZERO mutations on PowerDNS) unless `dryRun: false` is explicitly set.
+ * When `dryRun: false`, writes the zone to PowerDNS, verifies every copied record + entrance A/AAAA/TLSA
+ * directly (blocking cutover if any record type cannot be checked or mismatches, or if `oldServerEndpoints`
+ * shows a diff against `existingZoneRecords`), preserves existing HNS TXT records in the UPDATE instructions,
+ * explicitly warns when `oldServerEndpoints` was omitted and that unlisted records cannot be enumerated via
+ * direct queries, and retains the full rollback snapshot. */
 export async function prepareLiveTldMove(input: PrepareLiveTldMoveInput): Promise<LiveTldMoveResult> {
+  const dryRun = input.dryRun !== false;
   const tld = input.tld.trim().toLowerCase().replace(/\.$/, "");
   const parsedEntrance = parseEntranceHostname(input.entranceHostname);
   if (parsedEntrance.tld !== tld) {
@@ -1004,13 +1345,95 @@ export async function prepareLiveTldMove(input: PrepareLiveTldMoveInput): Promis
     reservedLabels: requiredReservedLabels,
   };
 
-  // Provision / update the new PowerDNS server without touching Handshake yet.
-  const publishReceipt = await publishSignedZone(input.pdns, newZonePolicy, [], { deletionPolicy: "managed-only" });
-
-  // Query every copied record AND entrance A/AAAA/TLSA directly on every new server endpoint!
+  const compiledPlan = buildSignedZonePlan(newZonePolicy, []);
   const checkableTypes = new Set<QueryDnsType>(["A", "AAAA", "CNAME", "TXT", "NS", "TLSA", "DS"]);
   const toVerify = extraStaticRrsets.filter((rr) => checkableTypes.has(rr.type as QueryDnsType));
-  const mismatches: string[] = [];
+  const uncheckedRecords = extraStaticRrsets
+    .filter((rr) => !checkableTypes.has(rr.type as QueryDnsType))
+    .map((rr) => `${rr.name} ${rr.type}`);
+
+  const rollbackBody = { tld, oldHnsResource: input.oldHnsResource, copiedZoneRecords };
+  const rollbackSha256 = createHash("sha256").update(JSON.stringify(rollbackBody)).digest("hex");
+
+  const runDirectQuery = async (ep: { host: string; port: number }, name: string, type: QueryDnsType) => {
+    if (input.queryDns) {
+      return input.queryDns({ host: ep.host, port: ep.port, name, type, rd: false, dnssecOk: true });
+    }
+    let res = await queryDnsUdp({ host: ep.host, port: ep.port, name, type, rd: false, dnssecOk: true });
+    if (res.tc) {
+      res = await queryDnsTcp({ host: ep.host, port: ep.port, name, type, rd: false, dnssecOk: true });
+    }
+    return res;
+  };
+
+  // Optional comparison of the caller-supplied `existingZoneRecords` against live old authoritative server(s).
+  const oldServerChecked = Boolean(input.oldServerEndpoints && input.oldServerEndpoints.length > 0);
+  const warnings: string[] = [];
+  if (!oldServerChecked) {
+    warnings.push(
+      "old_server_not_checked: oldServerEndpoints was not supplied, so existingZoneRecords was not compared against the live old authoritative server",
+    );
+  }
+  warnings.push(
+    "manual_zone_completeness_required: direct DNS queries cannot enumerate unlisted records missing from existingZoneRecords; verify the full old zone export before cutover",
+  );
+  const oldServerDiffs: string[] = [];
+  if (oldServerChecked && input.oldServerEndpoints) {
+    for (const rr of copiedZoneRecords) {
+      if (!checkableTypes.has(rr.type as QueryDnsType)) continue;
+      const qType = rr.type as QueryDnsType;
+      const expectedValues = canonicalizeExpectedRecordValues(qType, rr.records).map((v) =>
+        qType === "TXT" ? v : v.toLowerCase(),
+      );
+      for (const ep of input.oldServerEndpoints) {
+        const res = await runDirectQuery(ep, rr.name, qType);
+        const observed = extractObservedValues(res, rr.name, qType);
+        if (res.rcode !== "NOERROR" || observed.length !== expectedValues.length || observed.some((v, i) => v !== expectedValues[i])) {
+          oldServerDiffs.push(
+            `old ${ep.host}:${ep.port} ${rr.name} ${qType}: supplied=[${expectedValues.join(",")}], live=[${observed.join(",")}] (rcode=${res.rcode})`,
+          );
+        }
+      }
+    }
+  }
+
+  // Dry-run stops BEFORE making any write requests to PowerDNS!
+  if (dryRun) {
+    return {
+      schema: "pirate.v4-live-tld-move/1",
+      dryRun: true,
+      tld,
+      zone,
+      entranceHostname: parsedEntrance.hostname,
+      requiredReservedLabels,
+      cutoverReady: false,
+      verifiedRecordCount: 0,
+      uncheckedRecords,
+      oldServerChecked,
+      oldServerDiffs,
+      warnings,
+      mismatches: [
+        ...uncheckedRecords.map((r) => `unchecked_record_type: ${r}`),
+        ...oldServerDiffs,
+      ],
+      plannedRrsets: compiledPlan.rrsets,
+      newZonePolicy,
+      newDsRecords: [],
+      hnsUpdateInstructions: null,
+      rollbackSnapshot: {
+        ...rollbackBody,
+        sha256: rollbackSha256,
+      },
+    };
+  }
+
+  // Execute: provision / update the new PowerDNS server without touching Handshake yet.
+  const publishReceipt = await publishSignedZone(input.pdns, newZonePolicy, [], { deletionPolicy: "managed-only" });
+
+  const mismatches: string[] = [
+    ...uncheckedRecords.map((r) => `unchecked_record_type: ${r}`),
+    ...oldServerDiffs,
+  ];
 
   const health = input.probeZoneHealth
     ? await input.probeZoneHealth({
@@ -1032,20 +1455,10 @@ export async function prepareLiveTldMove(input: PrepareLiveTldMoveInput): Promis
   let verifiedRecordCount = 0;
   for (const expected of toVerify) {
     const qType = expected.type as QueryDnsType;
-    const expectedValues = expected.records.map((v) =>
-      qType === "TXT" ? v : v.toLowerCase(),
-    ).sort();
+    const expectedValues = expected.records.map((v) => (qType === "TXT" ? v : v.toLowerCase())).sort();
     let allEndpointsMatched = true;
     for (const ep of input.newServerEndpoints) {
-      let res: DnsQueryResult;
-      if (input.queryDns) {
-        res = await input.queryDns({ host: ep.host, port: ep.port, name: expected.name, type: qType, rd: false, dnssecOk: true });
-      } else {
-        res = await queryDnsUdp({ host: ep.host, port: ep.port, name: expected.name, type: qType, rd: false, dnssecOk: true });
-        if (res.tc) {
-          res = await queryDnsTcp({ host: ep.host, port: ep.port, name: expected.name, type: qType, rd: false, dnssecOk: true });
-        }
-      }
+      const res = await runDirectQuery(ep, expected.name, qType);
       if (res.rcode !== "NOERROR" || !res.aa || res.ra) {
         allEndpointsMatched = false;
         mismatches.push(`${ep.host}:${ep.port} ${expected.name} ${qType}: bad flags/rcode (${res.rcode}, aa=${res.aa}, ra=${res.ra})`);
@@ -1062,10 +1475,13 @@ export async function prepareLiveTldMove(input: PrepareLiveTldMoveInput): Promis
     if (allEndpointsMatched) verifiedRecordCount += 1;
   }
 
-  const cutoverReady = mismatches.length === 0 && verifiedRecordCount === toVerify.length;
-  const rollbackBody = { tld, oldHnsResource: input.oldHnsResource, copiedZoneRecords };
-  const rollbackSha256 = createHash("sha256").update(JSON.stringify(rollbackBody)).digest("hex");
+  const cutoverReady =
+    mismatches.length === 0 &&
+    uncheckedRecords.length === 0 &&
+    oldServerDiffs.length === 0 &&
+    verifiedRecordCount === toVerify.length;
 
+  const preservedTxtRecords = extractPreservedHnsTxtRecords(input.oldHnsResource);
   const hnsUpdateInstructions = cutoverReady
     ? {
         tld,
@@ -1083,19 +1499,26 @@ export async function prepareLiveTldMove(input: PrepareLiveTldMoveInput): Promis
             digestType: ds.digestType,
             digest: ds.digest,
           })),
+          ...preservedTxtRecords,
         ],
       }
     : null;
 
   return {
     schema: "pirate.v4-live-tld-move/1",
+    dryRun: false,
     tld,
     zone,
     entranceHostname: parsedEntrance.hostname,
     requiredReservedLabels,
     cutoverReady,
     verifiedRecordCount,
+    uncheckedRecords,
+    oldServerChecked,
+    oldServerDiffs,
+    warnings,
     mismatches,
+    plannedRrsets: compiledPlan.rrsets,
     newZonePolicy,
     newDsRecords: publishReceipt.dsRecords,
     hnsUpdateInstructions,

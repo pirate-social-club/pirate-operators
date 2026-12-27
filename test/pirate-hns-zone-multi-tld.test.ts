@@ -29,6 +29,7 @@ import {
   encodeRRset,
   encodeTLSA,
   RRTYPE,
+  sharedNamespaceIdFor,
 } from "../packages/community-names/v4-codec.ts";
 import { sharedSourceSha256V4 } from "../packages/community-names/v4-source.ts";
 import { PirateNameClaimService } from "../services/pirate-name-claim-service.ts";
@@ -497,6 +498,84 @@ test("Slice 1: multi-TLD zone publisher synthesizes default A/AAAA/TLSA, cleans 
     assert.equal(res3.status, "synced");
     assert.ok(hasRr("thirdtld.", "captain3.thirdtld.", "A", "198.51.100.10"));
     assert.ok(hasRr("thirdtld.", "_443._tcp.captain3.thirdtld.", "TLSA", `3 1 1 ${sampleSpki}`));
+
+    // 8. Review-2 Point 4: Running `startInterval()` permanently automatically discovers a brand-new TLD
+    //    written to `pirate_v4_tlds` with `zone_policy_json = NULL` (deriving its zone from base settings),
+    //    AND one malformed `zone_policy_json` row in `pirate_v4_tlds` never stops other TLDs!
+    const tld4 = await stack.admitTld({
+      tld: "fourthtld",
+      authTag: "fourthtld-epoch-1",
+      scopeTag: "fourthtld-scope-1",
+    });
+    proofsByTld.set("fourthtld", makeProofs(tld4.authHash, tld4.scopeAuth.evidenceHash));
+    const svc4 = makeClaimSvc("fourthtld", tld4.scopeAuth);
+    const claimFourth = await svc4.claimFreeName(
+      { subjectId: "member-1", recipient: stack.accounts.memberA.address },
+      { idempotencyKey: "slice1-tld4-member-a", label: "anchor04" },
+    );
+    assert.equal(claimFourth.state, "consumed");
+
+    const singleConfig = parseMultiZoneSyncConfig({
+      mode: "interval",
+      intervalSeconds: 1,
+      rpcUrl: stack.rpcUrl,
+      source: stack.source,
+      expectedSourceSha256: stack.expectedSourceSha256,
+      pdns: { apiBaseUrl: pdnsServer.baseUrl, apiKey: "multi-zone-key" },
+      publishOptions: { deletionPolicy: "authoritative-full-zone" },
+      tld: "testtld",
+      zonePolicy: {
+        zone: "testtld.",
+        nameservers: ["ns1.testtld."],
+        glue: [{ name: "ns1.testtld.", type: "A", address: "198.51.100.10" }],
+        defaultProfileHost: {
+          ipv4Addresses: ["198.51.100.10"],
+          tlsaSpkiSha256: [sampleSpki],
+          ttl: 300,
+        },
+      },
+    });
+    const dynamicRunner = new MultiTldZoneSyncRunner({
+      config: singleConfig,
+      claimsDb: stack.db,
+      proofsForTld: (tld) => proofsByTld.get(tld),
+      sourceOptionsForTld: () => sourceOptionsForTest,
+      pdnsClientForTld: () => pdnsClient,
+    });
+    const syncedDynamic = new Set<string>();
+    const rowErrors: string[] = [];
+    const dynLoop = dynamicRunner.startInterval({
+      intervalMs: 40,
+      onCycle: (tld) => { syncedDynamic.add(tld); },
+      onError: (tld) => { rowErrors.push(tld); },
+    });
+    try {
+      // Insert ONE malformed row AND ONE valid row (`fourthtld`, with NULL zone_policy_json!) while loop is running!
+      await stack.db
+        .prepare(
+          `INSERT INTO pirate_v4_tlds(tld, namespace_id, sort_order, claims_enabled, zone_policy_json, updated_at_ms)
+           VALUES(?,?,?,?,?,?)`,
+        )
+        .bind("badrowtld", sharedNamespaceIdFor("badrowtld"), 0, 1, "[1,2,3]", Date.now())
+        .run();
+      await stack.db
+        .prepare(
+          `INSERT INTO pirate_v4_tlds(tld, namespace_id, sort_order, claims_enabled, zone_policy_json, updated_at_ms)
+           VALUES(?,?,?,?,?,?)`,
+        )
+        .bind("fourthtld", tld4.namespaceId, 1, 1, null, Date.now())
+        .run();
+      const deadline = Date.now() + 8_000;
+      while (!syncedDynamic.has("fourthtld") && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.ok(syncedDynamic.has("fourthtld"), "permanent interval updater must discover and sync fourthtld from pirate_v4_tlds");
+      assert.ok(rowErrors.includes("badrowtld"), "malformed row error must be reported without stopping valid TLDs");
+      assert.ok(hasRr("fourthtld.", "anchor04.fourthtld.", "A", "198.51.100.10"));
+      assert.ok(hasRr("fourthtld.", "_443._tcp.anchor04.fourthtld.", "TLSA", `3 1 1 ${sampleSpki}`));
+    } finally {
+      await dynLoop.stop();
+    }
   } finally {
     await pdnsServer.close();
     await stack.dispose();

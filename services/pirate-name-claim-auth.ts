@@ -34,6 +34,7 @@ export interface ClaimAuthTokenPayload {
   aud: string;
   communityId: Hex;
   subjectId: string;
+  authorId?: Hex;
   recipient: Address;
   iat: number;
   exp: number;
@@ -41,6 +42,7 @@ export interface ClaimAuthTokenPayload {
 
 export interface VerifiedClaimSubject {
   subjectId: string;
+  authorId?: Hex;
   recipient: Address;
 }
 
@@ -223,12 +225,16 @@ export async function signEd25519ClaimAuthToken(
   const headerB64 = utf8ToBase64Url(
     JSON.stringify({ alg: "EdDSA", typ: CLAIM_TOKEN_TYP, kid: keyId }),
   );
+  if (payload.authorId !== undefined) {
+    requireNonzeroBytes32(payload.authorId, "invalid_author_id");
+  }
   const payloadB64 = utf8ToBase64Url(
     JSON.stringify({
       iss: payload.iss,
       aud: payload.aud,
       communityId: payload.communityId.toLowerCase(),
       subjectId: payload.subjectId,
+      ...(payload.authorId !== undefined ? { authorId: payload.authorId.toLowerCase() } : {}),
       recipient: getAddress(payload.recipient),
       iat: payload.iat,
       exp: payload.exp,
@@ -373,10 +379,17 @@ export function createEd25519TokenVerifier(
     } catch {
       throw new ClaimAuthError("invalid bearer token recipient");
     }
+    let authorId: Hex | undefined;
+    if (parsedPayload.authorId !== undefined) {
+      if (typeof parsedPayload.authorId !== "string" || !/^0x[0-9a-f]{64}$/i.test(parsedPayload.authorId)) {
+        throw new ClaimAuthError("invalid bearer token authorId");
+      }
+      authorId = parsedPayload.authorId.toLowerCase() as Hex;
+    }
     const scopedSubjectId = `${issuerEntry.issuer}:${parsedPayload.subjectId}`;
     if (scopedSubjectId.length > 128) {
       throw new ClaimAuthError("scoped subjectId exceeds maximum length");
     }
-    return { subjectId: scopedSubjectId, recipient };
+    return { subjectId: scopedSubjectId, ...(authorId ? { authorId } : {}), recipient };
   };
 }

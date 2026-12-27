@@ -12,7 +12,9 @@
 //    rejecting forged body fields like `recipient`.
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import {
   createWalletClient,
@@ -30,6 +32,8 @@ import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
 import { verifyLoginOffline } from "../harness/login-verifier.ts";
 import { loginChallenge, loginVerify } from "../packages/community/accounts.ts";
 import { validateConfig } from "../packages/community/config-manifest.ts";
+import { parseNameLabel, parseTldLabel } from "../packages/community-names/name-label.ts";
+import { openReadOnlyClaimsDb } from "../packages/community-names/tld-store.ts";
 import { NOT_FOR_SALE } from "../packages/community-names/tld-admission.ts";
 import type { V4ScopeProofPort } from "../packages/community-names/v4-claims.ts";
 import { sharedNameKeyFor, sharedNamespaceIdFor, sharedTokenIdFor } from "../packages/community-names/v4-codec.ts";
@@ -50,7 +54,47 @@ import type {
 } from "../services/pirate-name-claim-service.ts";
 import { communityRuntime } from "./community-runtime.ts";
 
-test("Slice 2: multi-TLD claim server, pre-sign special-rule refusal, policyRevision auto-resign, lapsed allowance recovery, and proxy forwarding", { timeout: 90_000 }, async () => {
+test("Shared emoji/display label parser counts visual characters (never bytes), restores emoji colour, and validates xn-- TLDs", () => {
+  const wave = parseNameLabel("🌊");
+  assert.deepEqual(wave, { ascii: "xn--qg8h", display: "🌊\ufe0f", visualLength: 1, isEmoji: true });
+  assert.deepEqual(parseNameLabel("xn--qg8h"), wave);
+  // Point 26: heart and keycap keep colour presentation (U+FE0F) without a table; tone and flags stay clean.
+  assert.deepEqual(parseNameLabel("❤️"), { ascii: "xn--qei", display: "❤️", visualLength: 1, isEmoji: true });
+  assert.deepEqual(parseNameLabel("❤"), { ascii: "xn--qei", display: "❤️", visualLength: 1, isEmoji: true });
+  assert.deepEqual(parseNameLabel("xn--qei"), { ascii: "xn--qei", display: "❤️", visualLength: 1, isEmoji: true });
+  assert.deepEqual(parseNameLabel("👍🏽"), { ascii: "xn--on8h5e", display: "👍🏽", visualLength: 1, isEmoji: true });
+  assert.deepEqual(parseNameLabel("🇳🇱"), { ascii: "xn--p77hd", display: "🇳🇱", visualLength: 1, isEmoji: true });
+  assert.deepEqual(parseNameLabel("1️⃣"), { ascii: "xn--1-2sn", display: "1️⃣", visualLength: 1, isEmoji: true });
+  assert.deepEqual(parseNameLabel("xn--1-2sn"), { ascii: "xn--1-2sn", display: "1️⃣", visualLength: 1, isEmoji: true });
+  const combo = parseNameLabel("night🌊");
+  assert.deepEqual(combo, { ascii: "xn--night-5d93d", display: "night🌊\ufe0f", visualLength: 6, isEmoji: true });
+
+  // Browser-refused ZWJ emoji, non-emoji scripts, and URL delimiters MUST be refused.
+  assert.equal(parseNameLabel("👨‍👩‍👧"), null);
+  assert.equal(parseNameLabel("🏴‍☠️"), null);
+  assert.equal(parseNameLabel("а"), null);
+  assert.equal(parseNameLabel("بحر"), null);
+  assert.equal(parseNameLabel("ab--cd"), null);
+  assert.equal(parseNameLabel("night?owl"), null);
+  assert.equal(parseNameLabel("night#owl"), null);
+
+  // Point 27: TLDs allow valid xn-- punycode and refuse query/hash/percent/broken xn--.
+  assert.equal(parseTldLabel("xn--qg8h"), "xn--qg8h");
+  assert.equal(parseTldLabel("🌊"), "xn--qg8h");
+  assert.equal(parseTldLabel("pirate"), "pirate");
+  assert.equal(parseTldLabel("ab--cd"), null);
+  assert.equal(parseTldLabel("har?bor"), null);
+  assert.equal(parseTldLabel("har#bor"), null);
+  assert.equal(parseTldLabel("%68arbor"), null);
+  assert.equal(parseTldLabel("xn--zzzzzzzz"), null);
+});
+
+test("Slice 2: multi-TLD claim server, persistent pirate_v4_tlds across restart, concurrent multi-TLD claims, old-DB refusal, pre-sign refusals, policyRevision auto-resign, lapsed allowance recovery, and proxy forwarding", { timeout: 90_000 }, async () => {
+  const tmpBase = process.env.TMPDIR ?? "/media/t42/codedrive/Code/pirate-scratch/tmp";
+  mkdirSync(tmpBase, { recursive: true });
+  const tmpDir = mkdtempSync(join(tmpBase, "pirate-s2-persist-"));
+  const sqlitePath = join(tmpDir, "claims.sqlite");
+  const oldSchemaPath = join(tmpDir, "old-claims.sqlite");
   const stack = await startLocalV4Stack();
   const runtime = await communityRuntime();
   const issuer = generateKeyPairSync("ed25519");
@@ -155,8 +199,7 @@ test("Slice 2: multi-TLD claim server, pre-sign special-rule refusal, policyRevi
       return { ...base, maxAgeSeconds: 900 };
     };
 
-    const server = await startPirateNameClaimServer({
-      config: {
+    const serverConfig = {
         host: "127.0.0.1",
         port: 0,
         tld: "testtld",
@@ -187,7 +230,7 @@ test("Slice 2: multi-TLD claim server, pre-sign special-rule refusal, policyRevi
             },
           },
         ],
-        sqlitePath: ":memory:",
+        sqlitePath,
         rpcUrl: stack.rpcUrl,
         source: stack.source,
         expectedSourceSha256: stack.expectedSourceSha256,
@@ -202,7 +245,44 @@ test("Slice 2: multi-TLD claim server, pre-sign special-rule refusal, policyRevi
           issuers: [{ issuer: "community-multi", communityId, publicKeyPem: issuerPubPem, keyId: "k1" }],
         },
         suggestMaxAttempts: 6,
-      },
+      };
+
+    // Point 25: existing claims DB with old table CHECK constraints must refuse to start!
+    {
+      const oldDb = new DatabaseSync(oldSchemaPath);
+      oldDb.exec(`
+        CREATE TABLE pirate_v4_claims (request_id TEXT PRIMARY KEY, label TEXT CHECK(length(label) BETWEEN 8 AND 63));
+        CREATE TABLE pirate_v4_active_slots (label TEXT CHECK(length(label) BETWEEN 8 AND 63));
+        CREATE TABLE pirate_v4_slot_releases (reason TEXT CHECK(reason IN ('expired_unconsumed','released_generation')));
+        CREATE TABLE pirate_v4_nonce_releases (reason TEXT CHECK(reason IN ('expired_unconsumed')));
+        CREATE TABLE pirate_v4_account_claim_releases (reason TEXT CHECK(reason IN ('expired_unconsumed')));
+      `);
+      oldDb.close();
+      await assert.rejects(
+        () =>
+          startPirateNameClaimServer({
+            config: { ...serverConfig, sqlitePath: oldSchemaPath },
+            proofsByTld: {
+              testtld: makeProofs(tld1.authHash, tld1.scopeAuth.evidenceHash),
+              secondtld: makeProofs(tld2.authHash, tld2.scopeAuth.evidenceHash),
+            },
+            sourceOptions,
+            signGrant: async (td) => {
+          if (failGrantOnce) {
+            failGrantOnce = false;
+            throw new Error("injected_grant_outage_p8");
+          }
+          return stack.accounts.grantSigner.signTypedData(td as never);
+        },
+            submitterAddress: stack.accounts.submitter.address,
+            signSubmitterTx: async (tx) => (await stack.accounts.submitter.signTransaction(tx)) as TransactionSerializedEIP1559,
+          }),
+        /claims_schema_outdated/,
+      );
+    }
+
+    let server = await startPirateNameClaimServer({
+      config: serverConfig,
       proofsByTld: {
         testtld: makeProofs(tld1.authHash, tld1.scopeAuth.evidenceHash),
         secondtld: makeProofs(tld2.authHash, tld2.scopeAuth.evidenceHash),
@@ -285,20 +365,32 @@ test("Slice 2: multi-TLD claim server, pre-sign special-rule refusal, policyRevi
       }
       assert.equal(grantSignCount, signCountBefore, "refused special/reserved names must NEVER trigger grant signing");
 
-      // 4. Member 1 claims one 8L+ free name on BOTH testtld and secondtld!
-      const claimTld1 = (await (await fetch(`${server.url}/api/pirate-names/claims`, {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${tokenA}` },
-        body: JSON.stringify({ idempotencyKey: "s2-m1-tld1-000001", label: "sailor01", tld: "testtld" }),
-      })).json()) as PirateClaimView;
+      // Emoji 1-char / 8-byte punycode (`xn--qg8h` / `🌊`) MUST NEVER pass the 8-char free check!
+      const emojiByteTrap = await fetch(`${server.url}/api/pirate-names/quote?label=xn--qg8h&tld=testtld`, {
+        headers: { authorization: `Bearer ${tokenA}` },
+      });
+      assert.equal(emojiByteTrap.status, 422, "8-byte 1-emoji punycode must be refused as < 8 visual chars");
+
+      // 4. Point 11: Member 1 claims one 8L+ free name on BOTH testtld and secondtld CONCURRENTLY
+      // sharing ONE submitter account -> BOTH settle 200 consumed without 503 nonce collision!
+      const [resTld1, resTld2] = await Promise.all([
+        fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${tokenA}` },
+          body: JSON.stringify({ idempotencyKey: "s2-m1-tld1-000001", label: "sailor01", tld: "testtld" }),
+        }),
+        fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${tokenA}` },
+          body: JSON.stringify({ idempotencyKey: "s2-m1-tld2-000001", label: "sailor01", tld: "secondtld" }),
+        }),
+      ]);
+      assert.equal(resTld1.status, 200);
+      assert.equal(resTld2.status, 200);
+      const claimTld1 = (await resTld1.json()) as PirateClaimView;
+      const claimTld2 = (await resTld2.json()) as PirateClaimView;
       assert.equal(claimTld1.state, "consumed");
       assert.equal(claimTld1.tld, "testtld");
-
-      const claimTld2 = (await (await fetch(`${server.url}/api/pirate-names/claims`, {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${tokenA}` },
-        body: JSON.stringify({ idempotencyKey: "s2-m1-tld2-000001", label: "sailor01", tld: "secondtld" }),
-      })).json()) as PirateClaimView;
       assert.equal(claimTld2.state, "consumed");
       assert.equal(claimTld2.tld, "secondtld");
 
@@ -380,13 +472,30 @@ test("Slice 2: multi-TLD claim server, pre-sign special-rule refusal, policyRevi
       assert.equal(((await refusedResign.json()) as Record<string, unknown>).error, "name_reserved");
       assert.equal(grantSignCount, signBeforeRefusedResign);
 
-      // 6. Closing claims on testtld leaves secondtld open!
-      server.setClaimsEnabled("testtld", false);
+      // 6. Point 7: Closing claims on testtld persists in pirate_v4_tlds across a full server restart!
+      await server.setClaimsEnabled("testtld", false);
+      await server.close();
+      server = await startPirateNameClaimServer({
+        config: serverConfig,
+        proofsByTld: {
+          testtld: makeProofs(tld1.authHash, tld1.scopeAuth.evidenceHash),
+          secondtld: makeProofs(tld2.authHash, tld2.scopeAuth.evidenceHash),
+          thirdtld: makeProofs(tld3.authHash, tld3.scopeAuth.evidenceHash),
+        },
+        sourceOptions,
+        signGrant: async (td) => {
+          grantSignCount += 1;
+          return stack.accounts.grantSigner.signTypedData(td as never);
+        },
+        submitterAddress: stack.accounts.submitter.address,
+        signSubmitterTx: async (tx) => (await stack.accounts.submitter.signTransaction(tx)) as TransactionSerializedEIP1559,
+        afterBroadcast: async () => { await stack.settle(); },
+      });
       const closedQuote = (await (await fetch(`${server.url}/api/pirate-names/quote?label=openname1&tld=testtld`, {
         headers: { authorization: `Bearer ${tokenC}` },
       })).json()) as PirateClaimQuoteView;
       assert.equal(closedQuote.eligible, false);
-      assert.equal(closedQuote.reason, "claims_closed");
+      assert.equal(closedQuote.reason, "claims_closed", "closed TLD MUST stay closed after restart");
 
       const closedSuggest = await fetch(`${server.url}/api/pirate-names/suggest?tld=testtld`, {
         headers: { authorization: `Bearer ${tokenC}` },
@@ -420,7 +529,7 @@ test("Slice 2: multi-TLD claim server, pre-sign special-rule refusal, policyRevi
       });
       await stack.publicClient.waitForTransactionReceipt({ hash: txTransfer });
       await stack.settle();
-      server.setClaimsEnabled("testtld", true);
+      await server.setClaimsEnabled("testtld", true);
       const afterTransferClaim = await fetch(`${server.url}/api/pirate-names/claims`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${tokenA}` },
@@ -500,7 +609,7 @@ test("Slice 2: multi-TLD claim server, pre-sign special-rule refusal, policyRevi
       await stack.publicClient.waitForTransactionReceipt({ hash: txRefresh3 });
       await stack.settle();
 
-      server.addTld(
+      await server.addTld(
         {
           tld: "thirdtld",
           authorization: tld3.scopeAuth,
@@ -515,6 +624,28 @@ test("Slice 2: multi-TLD claim server, pre-sign special-rule refusal, policyRevi
         },
         { proofs: makeProofs(tld3.authHash, tld3.scopeAuth.evidenceHash) },
       );
+
+      // Verify thirdtld ALSO survives a server restart purely from pirate_v4_tlds!
+      await server.close();
+      server = await startPirateNameClaimServer({
+        config: serverConfig,
+        proofsByTld: {
+          testtld: makeProofs(tld1.authHash, tld1.scopeAuth.evidenceHash),
+          secondtld: makeProofs(tld2.authHash, tld2.scopeAuth.evidenceHash),
+          thirdtld: makeProofs(tld3.authHash, tld3.scopeAuth.evidenceHash),
+        },
+        sourceOptions,
+        signGrant: async (td) => {
+          if (failGrantOnce) {
+            failGrantOnce = false;
+            throw new Error("injected_grant_outage_p8");
+          }
+          return stack.accounts.grantSigner.signTypedData(td as never);
+        },
+        submitterAddress: stack.accounts.submitter.address,
+        signSubmitterTx: async (tx) => (await stack.accounts.submitter.signTransaction(tx)) as TransactionSerializedEIP1559,
+        afterBroadcast: async () => { await stack.settle(); },
+      });
 
       // 9. Test same-origin community proxy forwarding `/tlds`, `?tld=thirdtld`, and POST `{ idempotencyKey, label, tld }`!
       const authCtx = { communityId, origin: firstSong.origin };
@@ -588,11 +719,84 @@ test("Slice 2: multi-TLD claim server, pre-sign special-rule refusal, policyRevi
       assert.equal(proxyClaim.tld, "thirdtld");
       assert.equal(proxyClaim.label, "captain3");
       assert.equal(proxyClaim.recipient, getAddress(browserUser.address));
+
+      // Review-2 Point 3: Verify proxy signed `author_id` into the bearer token and claim server stored it!
+      const storedClaim = openReadOnlyClaimsDb(sqlitePath);
+      try {
+        const hit = storedClaim.findClaimedName("thirdtld", "captain3");
+        assert.ok(hit && hit.authorId && /^0x[0-9a-f]{64}$/.test(hit.authorId), "proxy must persist author_id on pirate_v4_claims");
+      } finally {
+        storedClaim.close();
+      }
+
+      // Review-2 Point 8: When member 1's claim is superseded by a policy revision and member 2 takes
+      // the same label, retrying member 1's original idempotencyKey MUST return 409 `name_taken` (NOT 404 `not_found`)!
+      const thirdSvc = server.services.get("thirdtld")!;
+      failGrantOnce = true;
+      const m1First = await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${await mint("member-p8-first", stack.accounts.memberA.address)}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ idempotencyKey: "p8-first-member-key", label: "lighthouse", tld: "thirdtld" }),
+      });
+      assert.equal(m1First.status, 503);
+      // Raise policyRevision on thirdtld via operator reserved-name batch.
+      const bumpTx = await adminWallet.writeContract({
+        address: stack.source.registry,
+        abi: sharedRegistryV4Abi,
+        functionName: "setPremiumPrices",
+        args: [tld3.namespaceId, ["otherres8"], [NOT_FOR_SALE]],
+      });
+      await stack.publicClient.waitForTransactionReceipt({ hash: bumpTx });
+      await stack.settle();
+      // Member 2 claims `lighthouse` now that member 1's old-revision slot is superseded!
+      const m2Claim = await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${await mint("member-p8-second", stack.accounts.holderC.address)}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ idempotencyKey: "p8-second-member-key", label: "lighthouse", tld: "thirdtld" }),
+      });
+      assert.equal(m2Claim.status, 200);
+      assert.equal(((await m2Claim.json()) as PirateClaimView).state, "consumed");
+      // Now member 1 retries their original idempotencyKey -> MUST receive 409 `name_taken`!
+      const m1Retry = await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${await mint("member-p8-first", stack.accounts.memberA.address)}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ idempotencyKey: "p8-first-member-key", label: "lighthouse", tld: "thirdtld" }),
+      });
+      assert.equal(m1Retry.status, 409);
+      assert.equal(((await m1Retry.json()) as Record<string, unknown>).error, "name_taken");
+      void thirdSvc;
     } finally {
       await server.close();
+    }
+
+    // Verify separate read-only Unix user access (0444 file in 0555 dir) works after server closes (DELETE journal mode).
+    chmodSync(sqlitePath, 0o444);
+    chmodSync(tmpDir, 0o555);
+    try {
+      const ro = openReadOnlyClaimsDb(sqlitePath);
+      try {
+        assert.deepEqual(ro.listTlds().map((t) => t.tld), ["testtld", "secondtld", "thirdtld"]);
+        const owners = ro.readHostedOwners("thirdtld");
+        assert.equal(owners.get("captain3"), browserUser.address.toLowerCase());
+      } finally {
+        ro.close();
+      }
+    } finally {
+      chmodSync(tmpDir, 0o755);
+      chmodSync(sqlitePath, 0o644);
     }
   } finally {
     await runtime.dispose();
     await stack.dispose();
+    rmSync(tmpDir, { recursive: true, force: true });
   }
 });

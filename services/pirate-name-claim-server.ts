@@ -22,12 +22,20 @@ import { HsdRpcClient } from "../packages/community-names/hns-regtest-dns.ts";
 import type { ScopeAuthorizationV4, SharedV4Timing, V4ScopeProofPort } from "../packages/community-names/v4-claims.ts";
 import {
   isCanonicalSharedLabel,
+  isCanonicalTldLabel,
   parseEvmDelegation,
   requireNonzeroAddress,
   requireNonzeroBytes32,
   requireUint64,
   sharedNamespaceIdFor,
 } from "../packages/community-names/v4-codec.ts";
+import {
+  assertClaimsSchemaUpToDate,
+  listStoredTlds,
+  seedStoredTld,
+  setStoredTldClaimsEnabled,
+  upsertStoredTld,
+} from "../packages/community-names/tld-store.ts";
 import {
   parseSharedRegistrySourceV4,
   sharedRegistryV4Build,
@@ -79,10 +87,12 @@ export function loadClaimsSchemaStatements(): string[] {
     .filter(Boolean);
 }
 
-/** Execute `schema/pirate-name-claims-v4.sql` idempotently against any D1Database. */
+/** Execute `schema/pirate-name-claims-v4.sql` idempotently against any D1Database
+ * and refuse to start if an existing database retains outdated table CHECK constraints. */
 export async function bootstrapClaimsSchema(db: D1Database): Promise<void> {
   const statements = loadClaimsSchemaStatements();
   await db.batch(statements.map((sql) => db.prepare(sql)));
+  await assertClaimsSchemaUpToDate(db);
 }
 
 function normalizeSqliteRow<T>(row: unknown): T | null {
@@ -157,7 +167,10 @@ export function openClaimsSqliteD1(sqlitePath: string): {
   const sqlite = new DatabaseSync(trimmed);
   sqlite.exec("PRAGMA foreign_keys = ON;");
   if (trimmed !== ":memory:") {
-    sqlite.exec("PRAGMA journal_mode = WAL;");
+    // Use rollback-journal (DELETE) mode rather than WAL so separate unprivileged Unix users
+    // (the DNS updater and the profile host) can open this file read-only without needing
+    // directory write permission to create or lock a WAL `-shm` file.
+    sqlite.exec("PRAGMA journal_mode = DELETE;");
     sqlite.exec("PRAGMA busy_timeout = 5000;");
   }
 
@@ -320,7 +333,7 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     throw new Error("invalid_config: port must be an integer between 0 and 65535");
   }
   const tld = typeof obj.tld === "string" ? obj.tld.trim().toLowerCase() : "pirate";
-  if (!isCanonicalSharedLabel(tld, 1)) {
+  if (!isCanonicalTldLabel(tld)) {
     throw new Error(`invalid_config: invalid tld ${tld}`);
   }
   const sqlitePath = obj.sqlitePath === undefined ? undefined : String(obj.sqlitePath).trim();
@@ -453,7 +466,7 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
       : firstRawTld && typeof firstRawTld.tld === "string"
         ? firstRawTld.tld.trim().toLowerCase()
         : tld;
-  if (!isCanonicalSharedLabel(primaryTld, 1)) {
+  if (!isCanonicalTldLabel(primaryTld)) {
     throw new Error(`invalid_config: invalid tld ${primaryTld}`);
   }
   const authorization = parseAuthorization(
@@ -554,7 +567,7 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     parsedTlds = obj.tlds.map((rawEntry, idx) => {
       const e = assertObject(rawEntry, `tlds[${idx}]`);
       const entryTld = typeof e.tld === "string" ? e.tld.trim().toLowerCase() : "";
-      if (!isCanonicalSharedLabel(entryTld, 1)) {
+      if (!isCanonicalTldLabel(entryTld)) {
         throw new Error(`invalid_config: invalid tlds[${idx}].tld ${entryTld}`);
       }
       if (seen.has(entryTld)) {
@@ -733,6 +746,26 @@ async function readBoundedBody(req: IncomingMessage, maxBytes: number): Promise<
   return chunks.length > 0 ? Buffer.concat(chunks) : undefined;
 }
 
+function serializeAuthForStore(auth: ScopeAuthorizationV4): string {
+  return JSON.stringify({
+    ...auth,
+    namespaceAuthorizationRevision: auth.namespaceAuthorizationRevision.toString(),
+  });
+}
+
+function parseStoredAuth(json: string): ScopeAuthorizationV4 {
+  const raw = JSON.parse(json) as Record<string, unknown>;
+  return {
+    namespaceId: raw.namespaceId as Hex,
+    communityId: raw.communityId as Hex,
+    installationId: raw.installationId as Hex,
+    controller: raw.controller as Address,
+    namespaceAuthorizationHash: raw.namespaceAuthorizationHash as Hex,
+    namespaceAuthorizationRevision: BigInt(String(raw.namespaceAuthorizationRevision)),
+    evidenceHash: raw.evidenceHash as Hex,
+  };
+}
+
 export interface RunningClaimServer {
   server: Server;
   host: string;
@@ -741,11 +774,11 @@ export interface RunningClaimServer {
   service: PirateNameClaimService;
   services: ReadonlyMap<string, PirateNameClaimService>;
   listTlds: () => PirateTldSummaryView[];
-  setClaimsEnabled: (tld: string, enabled: boolean) => void;
+  setClaimsEnabled: (tld: string, enabled: boolean) => Promise<void>;
   addTld: (
     tldConfig: PirateClaimServerTldConfig,
     overrides?: { proofs?: V4ScopeProofPort; sourceOptions?: () => Promise<SharedV4SourceOptions> },
-  ) => PirateNameClaimService;
+  ) => Promise<PirateNameClaimService>;
   close: () => Promise<void>;
 }
 
@@ -802,10 +835,10 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
 
     const registerTldEntry = (
       entryCfg: PirateClaimServerTldConfig,
-      overrides?: { proofs?: V4ScopeProofPort; sourceOptions?: () => Promise<SharedV4SourceOptions> },
+      overrides?: { proofs?: V4ScopeProofPort; sourceOptions?: () => Promise<SharedV4SourceOptions>; sortOrder?: number },
     ): PirateNameClaimService => {
       const normalizedTld = entryCfg.tld.trim().toLowerCase();
-      if (!isCanonicalSharedLabel(normalizedTld, 1)) {
+      if (!isCanonicalTldLabel(normalizedTld)) {
         throw new Error(`invalid_config: invalid tld ${entryCfg.tld}`);
       }
       if (servicesMap.has(normalizedTld)) {
@@ -841,13 +874,14 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           ...(options.suggestGenerateCandidate ? { generateCandidate: options.suggestGenerateCandidate } : {}),
         },
       });
-      const order = tldEntries.length;
+      const order = overrides?.sortOrder ?? tldEntries.length;
       tldEntries.push({
         tld: normalizedTld,
         service: svc,
         claimsEnabled: entryCfg.claimsEnabled ?? true,
         order,
       });
+      tldEntries.sort((a, b) => a.order - b.order || a.tld.localeCompare(b.tld));
       servicesMap.set(normalizedTld, svc);
       return svc;
     };
@@ -868,8 +902,49 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
             },
           ];
 
-    for (const item of initialTldConfigs) {
-      registerTldEntry(item);
+    // Seed configured TLDs into persistent `pirate_v4_tlds` without clobbering existing persisted state
+    // (so a TLD closed or added before restart stays closed or present after restart!).
+    const configByTld = new Map<string, PirateClaimServerTldConfig>();
+    for (let i = 0; i < initialTldConfigs.length; i++) {
+      const item = initialTldConfigs[i]!;
+      const normalized = item.tld.trim().toLowerCase();
+      configByTld.set(normalized, item);
+      await seedStoredTld(db, {
+        tld: normalized,
+        sortOrder: i,
+        claimsEnabled: item.claimsEnabled ?? true,
+        authorizationJson: serializeAuthForStore(item.authorization),
+        specialRulesJson: item.specialNameRules ? JSON.stringify(item.specialNameRules) : null,
+        nowMs: options.nowMs?.() ?? Date.now(),
+      });
+    }
+
+    const storedTlds = await listStoredTlds(db);
+    for (const row of storedTlds) {
+      const cfgMatch = configByTld.get(row.tld);
+      if (cfgMatch) {
+        registerTldEntry(
+          {
+            ...cfgMatch,
+            claimsEnabled: row.claimsEnabled,
+          },
+          { sortOrder: row.sortOrder },
+        );
+      } else if (row.authorizationJson) {
+        const storedAuth = parseStoredAuth(row.authorizationJson);
+        const storedRules = row.specialRulesJson
+          ? (JSON.parse(row.specialRulesJson) as SpecialNameRule[])
+          : undefined;
+        registerTldEntry(
+          {
+            tld: row.tld,
+            authorization: storedAuth,
+            claimsEnabled: row.claimsEnabled,
+            ...(storedRules ? { specialNameRules: storedRules } : {}),
+          },
+          { sortOrder: row.sortOrder },
+        );
+      }
     }
     const service = tldEntries[0]!.service;
 
@@ -1064,13 +1139,29 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       service,
       services: servicesMap,
       listTlds: () => tldEntries.map((e) => ({ tld: e.tld, claimsEnabled: e.claimsEnabled, order: e.order })),
-      setClaimsEnabled(targetTld: string, enabled: boolean) {
+      async setClaimsEnabled(targetTld: string, enabled: boolean) {
         const normalized = targetTld.trim().toLowerCase();
         const entry = tldEntries.find((e) => e.tld === normalized);
         if (!entry) throw new Error(`unknown_tld: ${targetTld}`);
+        await setStoredTldClaimsEnabled(db, normalized, enabled, options.nowMs?.() ?? Date.now());
         entry.claimsEnabled = enabled;
       },
-      addTld: registerTldEntry,
+      async addTld(
+        tldConfig: PirateClaimServerTldConfig,
+        overrides?: { proofs?: V4ScopeProofPort; sourceOptions?: () => Promise<SharedV4SourceOptions> },
+      ) {
+        const nextOrder = tldEntries.length > 0 ? Math.max(...tldEntries.map((e) => e.order)) + 1 : 0;
+        const svc = registerTldEntry(tldConfig, { ...overrides, sortOrder: nextOrder });
+        await upsertStoredTld(db, {
+          tld: tldConfig.tld,
+          sortOrder: nextOrder,
+          claimsEnabled: tldConfig.claimsEnabled ?? true,
+          authorizationJson: serializeAuthForStore(tldConfig.authorization),
+          specialRulesJson: tldConfig.specialNameRules ? JSON.stringify(tldConfig.specialNameRules) : null,
+          nowMs: options.nowMs?.() ?? Date.now(),
+        });
+        return svc;
+      },
       close,
     };
   } catch (error) {

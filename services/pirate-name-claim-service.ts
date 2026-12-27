@@ -24,6 +24,7 @@ import {
 } from "viem";
 import { parseWeb2RegistrationTransaction } from "../packages/community/web2-registration-chain.ts";
 import { hashJson, jsonBody } from "../packages/community/common.ts";
+import { parseNameLabel } from "../packages/community-names/name-label.ts";
 import { NOT_FOR_SALE, type SpecialNameRule } from "../packages/community-names/tld-admission.ts";
 import {
   claimTypedDataV4,
@@ -38,6 +39,7 @@ import {
 } from "../packages/community-names/v4-claims.ts";
 import {
   isCanonicalSharedLabel,
+  isCanonicalTldLabel,
   requireNonzeroAddress,
   requireNonzeroBytes32,
   sharedNamespaceIdFor,
@@ -51,6 +53,7 @@ import {
 
 export interface PirateClaimSubject {
   subjectId: string;
+  authorId?: Hex;
   recipient: Address;
 }
 
@@ -166,6 +169,7 @@ interface StoredClaimRow {
   generation: string;
   recipient: Address;
   subject_id: string;
+  author_id?: Hex | null;
   idempotency_key: string;
   source_sha256: string;
   request_hash: Hex;
@@ -325,6 +329,75 @@ const DEFAULT_SUGGEST_RATE_LIMIT: SuggestRateLimitConfig = Object.freeze({
 });
 const MAX_SUGGEST_RATE_BUCKETS = 4096;
 
+// Serialize ONLY submitter nonce acquisition + sendRawTransaction per (chainId, submitterAddress) so concurrent
+// claims across multiple TLDs queue cleanly and release immediately once accepted into the mempool.
+// Receipt polling happens outside the lock; waiting more than 10s in line returns 503 Retry-After.
+const DEFAULT_SUBMITTER_QUEUE_TIMEOUT_MS = 10_000;
+const submitterQueues = new Map<string, Promise<void>>();
+async function withSubmitterLock<T>(
+  chainId: number,
+  submitter: Address,
+  fn: () => Promise<T>,
+  queueTimeoutMs = DEFAULT_SUBMITTER_QUEUE_TIMEOUT_MS,
+): Promise<T> {
+  const key = `${chainId}:${getAddress(submitter).toLowerCase()}`;
+  const prev = submitterQueues.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => current);
+  submitterQueues.set(key, tail);
+
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const acquired = await Promise.race([
+    prev.then(() => true),
+    new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        resolve(false);
+      }, queueTimeoutMs);
+    }),
+  ]);
+  if (timer) clearTimeout(timer);
+
+  if (!acquired || timedOut) {
+    // Release our queue slot once the predecessor completes so subsequent waiters are never stalled.
+    void prev.then(() => {
+      release();
+      if (submitterQueues.get(key) === tail) {
+        submitterQueues.delete(key);
+      }
+    });
+    throw new PirateClaimServiceError(
+      "service_unavailable",
+      503,
+      "submitter queue busy; retry shortly",
+      5,
+    );
+  }
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (submitterQueues.get(key) === tail) {
+      submitterQueues.delete(key);
+    }
+  }
+}
+
+const NONCE_CONTENTION_RETRY_DELAYS_MS = [120, 250, 400, 600, 800, 1000, 1200];
+
+function isRetryableNonceContentionError(error: unknown): boolean {
+  if (!(error instanceof PirateClaimServiceError) || error.status !== 503) return false;
+  return (
+    error.message.includes("submitter nonce is still reserved") ||
+    error.message.includes("chain pending nonce lags") ||
+    error.message.includes("failed to persist signed transaction artifact")
+  );
+}
+
 export class PirateNameClaimService {
   readonly config: PirateClaimServiceConfig;
   readonly namespaceId: Hex;
@@ -400,7 +473,7 @@ export class PirateNameClaimService {
     };
   }
 
-  async #findPolicySupersededChild(requestId: Hex): Promise<StoredClaimRow | null> {
+  async #findPolicySupersededChild(requestId: Hex, expectedSubjectId?: string): Promise<StoredClaimRow | null> {
     const rel = await this.config.db
       .prepare(
         `SELECT superseded_by_request_id FROM pirate_v4_slot_releases
@@ -409,7 +482,15 @@ export class PirateNameClaimService {
       .bind(requestId)
       .first<{ superseded_by_request_id: Hex }>();
     if (!rel) return null;
-    return this.#findById(rel.superseded_by_request_id);
+    const child = await this.#findById(rel.superseded_by_request_id);
+    if (child && expectedSubjectId !== undefined && child.subject_id !== expectedSubjectId) {
+      throw new PirateClaimServiceError(
+        "name_taken",
+        409,
+        "label was claimed by another member after policy revision",
+      );
+    }
+    return child;
   }
 
   async hasRequest(requestId: Hex): Promise<boolean> {
@@ -470,21 +551,26 @@ export class PirateNameClaimService {
   }
 
   async quoteLabel(label: string, recipient?: Address): Promise<PirateClaimQuoteView> {
-    if (!isCanonicalSharedLabel(label, 8)) {
-      throw new PirateClaimServiceError("invalid_label", 422, "eligible free .pirate label requires 8-63 canonical chars");
+    const parsedLabel = parseNameLabel(label);
+    if (!parsedLabel || parsedLabel.visualLength < 8) {
+      throw new PirateClaimServiceError("invalid_label", 422, "eligible free label requires 8-63 visual chars");
     }
+    if (parsedLabel.isEmoji) {
+      throw new PirateClaimServiceError("invalid_label", 422, "emoji labels require the upgraded emoji-aware registry");
+    }
+    const canonicalLabel = parsedLabel.ascii;
     try {
       const opts = await this.config.sourceOptions();
       const quoted = await quoteScopeClaim(
         opts,
-        { tld: this.config.tld, label, authorization: this.config.authorization },
+        { tld: this.config.tld, label: canonicalLabel, authorization: this.config.authorization },
         this.config.proofs,
       );
       const q = quoted.snapshot.quote;
-      const specialRule = this.#checkSpecialNameRule(label);
+      const specialRule = this.#checkSpecialNameRule(canonicalLabel);
       let reason: string | undefined;
       let specialRuleKind: string | undefined;
-      if (label.length < q.minFreeLabelLength) reason = "invalid_label";
+      if (parsedLabel.visualLength < q.minFreeLabelLength) reason = "invalid_label";
       else if (q.status !== 0 && q.status !== 3) reason = "name_taken";
       else if (
         q.reservedFor !== "0x0000000000000000000000000000000000000000" &&
@@ -502,8 +588,8 @@ export class PirateNameClaimService {
       return {
         schema: "pirate.v4-name-quote/1",
         tld: this.config.tld,
-        label,
-        name: `${label}.${this.config.tld}`,
+        label: canonicalLabel,
+        name: `${canonicalLabel}.${this.config.tld}`,
         eligible: reason === undefined,
         ...(reason ? { reason } : {}),
         ...(specialRuleKind ? { specialRuleKind } : {}),
@@ -864,16 +950,18 @@ export class PirateNameClaimService {
     const canonicalRecipient = getAddress(subject.recipient);
     const recipientLower = canonicalRecipient.toLowerCase();
 
+    const canonicalAuthorId =
+      subject.authorId && /^0x[0-9a-f]{64}$/i.test(subject.authorId) ? subject.authorId.toLowerCase() : null;
     const stmts: D1PreparedStatement[] = [
       this.config.db
         .prepare(
-          `INSERT INTO pirate_v4_claims(request_id, namespace_id, community_id, tld, label, generation, recipient, subject_id,
+          `INSERT INTO pirate_v4_claims(request_id, namespace_id, community_id, tld, label, generation, recipient, subject_id, author_id,
             idempotency_key, source_sha256, request_hash, prepared_digest, prepared_json, max_gas_wei, created_at_ms)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .bind(
           requestId, this.namespaceId, prepared.claim.communityId, this.config.tld, prepared.claim.label, generation,
-          canonicalRecipient, subject.subjectId, idempotencyKey, selectionSha256,
+          canonicalRecipient, subject.subjectId, canonicalAuthorId, idempotencyKey, selectionSha256,
           prepared.requestHash, preparedDigest, preparedJson, maxGasWei.toString(), nowMs,
         ),
     ];
@@ -1342,7 +1430,7 @@ export class PirateNameClaimService {
     }
   }
 
-  async #broadcastAndWait(
+  async #broadcastOnly(
     row: StoredClaimRow,
     signedTx: StoredSignedTx,
     prepared: PreparedSharedClaimV4,
@@ -1371,11 +1459,6 @@ export class PirateNameClaimService {
         if (!existingTx && !existingReceipt) throw sendError;
         state = "acknowledged";
       }
-      const receipt = await client.waitForTransactionReceipt({ hash: signedTx.hash });
-      if (receipt.status !== "success") {
-        throw new PirateClaimServiceError("service_unavailable", 503, "claimFreeName transaction reverted");
-      }
-      if (this.config.afterBroadcast) await this.config.afterBroadcast(signedTx.hash);
       return true;
     } finally {
       const payload = { transactionHash: signedTx.hash, state };
@@ -1397,6 +1480,15 @@ export class PirateNameClaimService {
     }
   }
 
+  async #waitForReceipt(signedTx: StoredSignedTx, opts: SharedV4SourceOptions): Promise<void> {
+    const client = createPublicClient({ transport: http(opts.rpcUrl, { retryCount: 0 }) });
+    const receipt = await client.waitForTransactionReceipt({ hash: signedTx.hash, pollingInterval: 500 });
+    if (receipt.status !== "success") {
+      throw new PirateClaimServiceError("service_unavailable", 503, "claimFreeName transaction reverted");
+    }
+    if (this.config.afterBroadcast) await this.config.afterBroadcast(signedTx.hash);
+  }
+
   async #resignForPolicyRevision(
     row: StoredClaimRow,
     prepared: PreparedSharedClaimV4,
@@ -1407,7 +1499,7 @@ export class PirateNameClaimService {
     if (resignDepth >= 3) {
       throw new PirateClaimServiceError("authority_changed", 503, "policy revision changed repeatedly during claim");
     }
-    const alreadySuperseded = await this.#findPolicySupersededChild(row.request_id);
+    const alreadySuperseded = await this.#findPolicySupersededChild(row.request_id, subjectId);
     if (alreadySuperseded) {
       return this.#drivePersistedClaim(alreadySuperseded, subjectId, resignDepth + 1);
     }
@@ -1434,7 +1526,7 @@ export class PirateNameClaimService {
       this.#findRecipientClaim(recipient),
     ]);
     if (!activeSlot || activeSlot.request_id !== row.request_id) {
-      const child = await this.#findPolicySupersededChild(row.request_id);
+      const child = await this.#findPolicySupersededChild(row.request_id, subjectId);
       if (child) return this.#drivePersistedClaim(child, subjectId, resignDepth + 1);
       throw new PirateClaimServiceError("name_taken", 409, "label reservation moved while re-signing for policy revision");
     }
@@ -1472,7 +1564,7 @@ export class PirateNameClaimService {
       this.config.timing,
     );
     const { row: newRow } = await this.#persistOriginal(
-      { subjectId: row.subject_id, recipient },
+      { subjectId: row.subject_id, ...(row.author_id ? { authorId: row.author_id } : {}), recipient },
       derivedKey,
       quoted.selectionSha256,
       nextPrepared,
@@ -1488,7 +1580,7 @@ export class PirateNameClaimService {
   async #drivePersistedClaim(row: StoredClaimRow, subjectId: string, resignDepth = 0): Promise<PirateClaimView> {
     let activeRow = row;
     for (let hop = 0; hop < 5; hop++) {
-      const child = await this.#findPolicySupersededChild(activeRow.request_id);
+      const child = await this.#findPolicySupersededChild(activeRow.request_id, subjectId);
       if (!child) break;
       activeRow = child;
     }
@@ -1528,19 +1620,54 @@ export class PirateNameClaimService {
       return this.reconcileClaim(activeRow.request_id, subjectId);
     }
 
-    const signedTx = await this.#ensureSignedTx(activeRow, prepared, grantSignature, opts);
-    if (!signedTx) {
-      return this.reconcileClaim(activeRow.request_id, subjectId);
-    }
-    try {
-      await this.#broadcastAndWait(activeRow, signedTx, prepared, opts);
-    } catch (broadcastErr) {
-      const afterFailOpts = await this.config.sourceOptions();
-      const postFailState = await this.#readCurrentTokenAndPolicy(afterFailOpts, activeRow.label).catch(() => null);
-      if (postFailState && postFailState.policyRevision > prepared.claim.policyRevision) {
-        return this.#resignForPolicyRevision(activeRow, prepared, postFailState.policyRevision, subjectId, resignDepth);
+    // Hold the submitter lock ONLY for nonce acquisition + sendRawTransaction so mempool-accepted
+    // transactions release the queue immediately; receipt confirmation runs outside the lock.
+    const broadcastResult = await (async (): Promise<StoredSignedTx | { resigned: PirateClaimView } | null> => {
+      try {
+        const acceptedTx = await withSubmitterLock(prepared.source.chainId, this.config.submitterAddress, async () => {
+          let signedTx: StoredSignedTx | null = null;
+          for (let attempt = 0; ; attempt++) {
+            try {
+              signedTx = await this.#ensureSignedTx(activeRow, prepared, grantSignature, opts);
+              break;
+            } catch (nonceErr) {
+              if (!isRetryableNonceContentionError(nonceErr) || attempt >= NONCE_CONTENTION_RETRY_DELAYS_MS.length) {
+                throw nonceErr;
+              }
+              const checkNow = await this.#currentNowSec(opts);
+              if (checkNow > prepared.submitBy || checkNow > prepared.claim.deadline) {
+                return null;
+              }
+              await new Promise((r) => setTimeout(r, NONCE_CONTENTION_RETRY_DELAYS_MS[attempt]!));
+            }
+          }
+          if (!signedTx) return null;
+          const sent = await this.#broadcastOnly(activeRow, signedTx, prepared, opts);
+          return sent ? signedTx : null;
+        });
+        if (acceptedTx) {
+          await this.#waitForReceipt(acceptedTx, opts);
+        }
+        return acceptedTx;
+      } catch (broadcastErr: unknown) {
+        const afterFailOpts = await this.config.sourceOptions();
+        const postFailState = await this.#readCurrentTokenAndPolicy(afterFailOpts, activeRow.label).catch(() => null);
+        if (postFailState && postFailState.policyRevision > prepared.claim.policyRevision) {
+          return {
+            resigned: await this.#resignForPolicyRevision(
+              activeRow,
+              prepared,
+              postFailState.policyRevision,
+              subjectId,
+              resignDepth,
+            ),
+          };
+        }
+        throw broadcastErr;
       }
-      throw broadcastErr;
+    })();
+    if (broadcastResult && typeof broadcastResult === "object" && "resigned" in broadcastResult) {
+      return broadcastResult.resigned;
     }
     return this.reconcileClaim(activeRow.request_id, subjectId);
   }
@@ -1557,9 +1684,15 @@ export class PirateNameClaimService {
     ) {
       throw new PirateClaimServiceError("request_conflict", 400, "invalid idempotencyKey");
     }
-    if (!isCanonicalSharedLabel(input.label, 8)) {
-      throw new PirateClaimServiceError("invalid_label", 422, "eligible free .pirate label requires 8-63 canonical chars");
+    const parsedInputLabel = parseNameLabel(input.label);
+    if (!parsedInputLabel || parsedInputLabel.visualLength < 8) {
+      throw new PirateClaimServiceError("invalid_label", 422, "eligible free label requires 8-63 visual chars");
     }
+    if (parsedInputLabel.isEmoji) {
+      throw new PirateClaimServiceError("invalid_label", 422, "emoji labels require the upgraded emoji-aware registry");
+    }
+    const canonicalInputLabel = parsedInputLabel.ascii;
+    input = { idempotencyKey: input.idempotencyKey, label: canonicalInputLabel };
     const recipient = requireNonzeroAddress(subject.recipient, "invalid_address");
     try {
       const existing = await this.#findByIdempotency(subject.subjectId, input.idempotencyKey);
@@ -1669,7 +1802,7 @@ export class PirateNameClaimService {
         this.config.timing,
       );
       const { row } = await this.#persistOriginal(
-        { subjectId: subject.subjectId, recipient },
+        { subjectId: subject.subjectId, ...(subject.authorId ? { authorId: subject.authorId } : {}), recipient },
         input.idempotencyKey,
         quoted.selectionSha256,
         localPrepared,
@@ -1852,7 +1985,7 @@ function selectTldEntry(entries: readonly PirateTldRouteEntry[], requestedTld: s
     return entries[0]!;
   }
   const normalized = requestedTld.trim().toLowerCase();
-  if (!isCanonicalSharedLabel(normalized, 1)) {
+  if (!isCanonicalTldLabel(normalized)) {
     throw new PirateClaimServiceError("invalid_tld", 400, "invalid tld parameter");
   }
   const match = entries.find((e) => e.tld === normalized);

@@ -485,6 +485,17 @@ function verifyRuntimeBytecode(code: Hex, source: SharedRegistrySourceV4): void 
   );
 }
 
+// Process-level cache of verified immutable V4 contract deployments so bytecode,
+// creation tx, and deployment block verification run once per process instead of on every read.
+// Keyed unambiguously by JSON tuple of (rpcUrl, chainId, registry, selectionSha256,
+// deployment.blockHash, deployment.transactionHash, runtimeTemplateSha256).
+const MAX_VERIFIED_V4_DEPLOYMENTS = 128;
+const verifiedV4Deployments = new Set<string>();
+
+export function clearVerifiedV4DeploymentCache(): void {
+  verifiedV4Deployments.clear();
+}
+
 export async function verifySharedSourceV4(options: SharedV4SourceOptions) {
   const source = parseSharedRegistrySourceV4(options.source);
   Object.freeze(source.deployment);
@@ -492,22 +503,21 @@ export async function verifySharedSourceV4(options: SharedV4SourceOptions) {
   Object.freeze(source);
   const selectionSha256 = sha256Hex(JSON.stringify(source));
   requireV4(selectionSha256 === options.expectedSourceSha256, "source_mismatch", "selected V4 profile differs");
-  const abi = structuredClone(options.abi ?? sharedRegistryV4Abi);
-  requireV4(sha256Hex(JSON.stringify(abi)) === source.abiSha256, "abi_mismatch", "compiled V4 ABI differs");
+  const abi = options.abi ? structuredClone(options.abi) : sharedRegistryV4Abi;
+  if (options.abi) {
+    requireV4(sha256Hex(JSON.stringify(abi)) === source.abiSha256, "abi_mismatch", "compiled V4 ABI differs");
+  }
   const initCode = options.initCode ?? sharedRegistryV4InitCode;
-  requireV4(
-    typeof initCode === "string" &&
-      initCode.length === 2 + 2 * sharedRegistryV4Build.initCodeBytes &&
-      /^0x[0-9a-f]+$/.test(initCode) &&
-      sha256Hex(hexToBytes(initCode)) === sharedRegistryV4Build.initCodeSha256,
-    "source_mismatch",
-    "compiled V4 creation code differs",
-  );
-  const calldata = encodeDeployData({
-    abi,
-    bytecode: initCode,
-    args: [source.constructor.admin, source.constructor.paymentToken, source.constructor.treasury],
-  });
+  if (options.initCode) {
+    requireV4(
+      typeof initCode === "string" &&
+        initCode.length === 2 + 2 * sharedRegistryV4Build.initCodeBytes &&
+        /^0x[0-9a-f]+$/.test(initCode) &&
+        sha256Hex(hexToBytes(initCode)) === sharedRegistryV4Build.initCodeSha256,
+      "source_mismatch",
+      "compiled V4 creation code differs",
+    );
+  }
   const maxAge = options.maxAgeSeconds;
   requireV4(Number.isSafeInteger(maxAge) && maxAge > 0 && maxAge <= 5400, "source_invalid", "invalid V4 safe-block age");
   const now = options.now ?? (() => BigInt(Math.floor(Date.now() / 1000)));
@@ -526,83 +536,108 @@ export async function verifySharedSourceV4(options: SharedV4SourceOptions) {
   const blockNumber = BigInt(source.deployment.blockNumber);
   requireV4(blockNumber <= reader.block.number, "source_unconfirmed", "V4 deployment newer than safe block");
   const { registry, deployment } = source;
-  const [code, version, token, receipt] = await Promise.all([
-    reader.getCode(registry),
-    reader.read(registry, abi, "PROTOCOL_VERSION"),
-    reader.read(registry, abi, "paymentToken"),
-    reader.client.getTransactionReceipt({ hash: deployment.transactionHash }),
+  const deploymentCacheKey = JSON.stringify([
+    options.rpcUrl,
+    source.chainId,
+    registry,
+    selectionSha256,
+    deployment.blockHash,
+    deployment.transactionHash,
+    sharedRegistryV4Build.runtimeTemplateSha256,
   ]);
-  checkTime();
-  verifyRuntimeBytecode(code, source);
-  requireV4(
-    version === 4 && typeof token === "string" && getAddress(token) === source.constructor.paymentToken,
-    "source_mismatch",
-    "V4 protocol version or renewal token differs",
-  );
-  let block: Awaited<ReturnType<typeof canonicalReceiptTransaction>>["block"];
-  let tx: Awaited<ReturnType<typeof canonicalReceiptTransaction>>["transaction"];
-  try {
-    ({ block, transaction: tx } = await canonicalReceiptTransaction(reader.client, {
-      hash: deployment.transactionHash,
-      receipt,
-      head: reader.block.number,
-    }));
-  } catch (error) {
-    if (error instanceof CanonicalTransactionError) {
-      throw new V4RegistryError("deployment_mismatch", "V4 deployment transaction or receipt differs");
-    }
-    throw error;
-  }
-  requireV4(
-    block.number === blockNumber &&
-      block.hash === deployment.blockHash &&
-      tx.hash === deployment.transactionHash &&
-      tx.blockHash === block.hash &&
-      tx.blockNumber === blockNumber &&
-      tx.to === null &&
-      tx.value === 0n &&
-      tx.input === calldata &&
-      typeof tx.from === "string" &&
-      Number.isSafeInteger(tx.nonce) &&
-      tx.nonce >= 0 &&
-      getContractAddress({ from: tx.from, nonce: BigInt(tx.nonce) }) === registry &&
-      receipt.status === "success" &&
-      receipt.transactionHash === deployment.transactionHash &&
-      receipt.blockNumber === blockNumber &&
-      receipt.blockHash === block.hash &&
-      typeof receipt.contractAddress === "string" &&
-      getAddress(receipt.contractAddress) === registry,
-    "deployment_mismatch",
-    "V4 deployment transaction or receipt differs",
-  );
-  const finish = async () => {
+
+  if (!verifiedV4Deployments.has(deploymentCacheKey)) {
+    const calldata = encodeDeployData({
+      abi,
+      bytecode: initCode,
+      args: [source.constructor.admin, source.constructor.paymentToken, source.constructor.treasury],
+    });
+    const [code, version, token, receipt] = await Promise.all([
+      reader.getCode(registry),
+      reader.read(registry, abi, "PROTOCOL_VERSION"),
+      reader.read(registry, abi, "paymentToken"),
+      reader.client.getTransactionReceipt({ hash: deployment.transactionHash }),
+    ]);
     checkTime();
-    const [chainId, safe, confirmed, creation, currentCode] = await Promise.all([
-      reader.client.getChainId(),
-      reader.client.getBlock({ blockNumber: reader.block.number }),
-      reader.client.getBlock({ blockTag: "safe" }),
+    verifyRuntimeBytecode(code, source);
+    requireV4(
+      version === 4 && typeof token === "string" && getAddress(token) === source.constructor.paymentToken,
+      "source_mismatch",
+      "V4 protocol version or renewal token differs",
+    );
+    let block: Awaited<ReturnType<typeof canonicalReceiptTransaction>>["block"];
+    let tx: Awaited<ReturnType<typeof canonicalReceiptTransaction>>["transaction"];
+    try {
+      ({ block, transaction: tx } = await canonicalReceiptTransaction(reader.client, {
+        hash: deployment.transactionHash,
+        receipt,
+        head: reader.block.number,
+      }));
+    } catch (error) {
+      if (error instanceof CanonicalTransactionError) {
+        throw new V4RegistryError("deployment_mismatch", "V4 deployment transaction or receipt differs");
+      }
+      throw error;
+    }
+    requireV4(
+      block.number === blockNumber &&
+        block.hash === deployment.blockHash &&
+        tx.hash === deployment.transactionHash &&
+        tx.blockHash === block.hash &&
+        tx.blockNumber === blockNumber &&
+        tx.to === null &&
+        tx.value === 0n &&
+        tx.input === calldata &&
+        typeof tx.from === "string" &&
+        Number.isSafeInteger(tx.nonce) &&
+        tx.nonce >= 0 &&
+        getContractAddress({ from: tx.from, nonce: BigInt(tx.nonce) }) === registry &&
+        receipt.status === "success" &&
+        receipt.transactionHash === deployment.transactionHash &&
+        receipt.blockNumber === blockNumber &&
+        receipt.blockHash === block.hash &&
+        typeof receipt.contractAddress === "string" &&
+        getAddress(receipt.contractAddress) === registry,
+      "deployment_mismatch",
+      "V4 deployment transaction or receipt differs",
+    );
+    const [creation, currentCode] = await Promise.all([
       reader.client.getBlock({ blockNumber }),
       reader.getCode(registry),
     ]);
     requireV4(
-      chainId === source.chainId &&
-        safe.number === reader.block.number &&
+      creation.number === blockNumber && creation.hash === deployment.blockHash,
+      "source_unconfirmed",
+      "V4 deployment block is not canonical",
+    );
+    requireV4(keccak256(currentCode) === source.runtimeCodeHash, "code_mismatch", "V4 code changed");
+    if (verifiedV4Deployments.size >= MAX_VERIFIED_V4_DEPLOYMENTS) {
+      const oldest = verifiedV4Deployments.values().next().value;
+      if (oldest !== undefined) verifiedV4Deployments.delete(oldest);
+    }
+    verifiedV4Deployments.add(deploymentCacheKey);
+  }
+
+  const finish = async () => {
+    checkTime();
+    const [safe, confirmed] = await Promise.all([
+      reader.client.getBlock({ blockNumber: reader.block.number }),
+      reader.client.getBlock({ blockTag: "safe" }),
+    ]);
+    requireV4(
+      safe.number === reader.block.number &&
         safe.hash === reader.block.hash &&
         safe.timestamp === reader.block.timestamp &&
         confirmed.number !== null &&
         confirmed.hash !== null &&
         confirmed.number >= safe.number &&
         confirmed.timestamp >= safe.timestamp &&
-        (confirmed.number !== safe.number || (confirmed.hash === safe.hash && confirmed.timestamp === safe.timestamp)) &&
-        creation.number === blockNumber &&
-        creation.hash === deployment.blockHash,
+        (confirmed.number !== safe.number || (confirmed.hash === safe.hash && confirmed.timestamp === safe.timestamp)),
       "source_unconfirmed",
       "V4 source block is no longer canonical",
     );
-    requireV4(keccak256(currentCode) === source.runtimeCodeHash, "code_mismatch", "V4 code changed");
     checkTime();
   };
-  await finish();
   return {
     source,
     abi,

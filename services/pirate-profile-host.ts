@@ -1,38 +1,62 @@
-// Standalone cookie-free, sign-in-free HTTPS profile host for `<username>.<tld>`.
+// Standalone cookie-free, sign-in-free profile host for `<username>.<tld>`.
 //
-// Security invariants (REVIEW.md changes 1 & 3):
+// Security and runtime invariants:
 //  1. Uses ONE fixed ECDSA P-256 keypair and mints exact-name self-signed X.509 v3
-//     certificates per `<label>.<tld>` via TLS SNI (no wildcard SAN), so every name
-//     on every TLD verifies both hostname match and the same `TLSA 3 1 1 <spkiSha256>`.
-//  2. Never accepts or sets cookies and exposes no sign-in or write routes.
-//  3. Never resolves a profile directly from an on-chain wallet address (defeating
-//     ERC-721 transfer deanonymization). A name opens a member's profile ONLY when
-//     that member claimed (or accepted) `(tld, label)` in the community app, the chain
-//     still reports that member's wallet as the active owner of that exact token, and
-//     the community's public profile read returns an unblocked profile. Everything else
-//     renders a plain page carrying only the name and a link back to the community.
-import { createHash, X509Certificate } from "node:crypto";
-import type { IncomingMessage, ServerResponse } from "node:http";
-import { createServer, type Server } from "node:https";
-import { connect as tlsConnect, checkServerIdentity, type TLSSocket } from "node:tls";
+//     certificates per `<label>.<tld>` (never wildcard SAN), so every name on every TLD
+//     verifies both hostname match and the identical `TLSA 3 1 1 <spkiSha256>`.
+//  2. Supports two modes:
+//     - `standalone-tls`: terminates TLS 1.3 directly with SNI exact-name certs.
+//     - `caddy-loopback`: binds strictly on loopback (127.0.0.1 / ::1), serving plain HTTP
+//       profile pages for Caddy reverse-proxy AND a separate loopback `get_certificate` HTTP
+//       endpoint (`GET /cert/<secret>?server_name=<label>.<tld>`) returning cert+key PEM for
+//       Caddy's port 443 TLS (returning 204 for names that do not belong to this community and
+//       403 when the secret path does not match).
+//  3. Never accepts or sets cookies, exposes no sign-in or write routes, and serves HTML only.
+//  4. Never resolves a profile from an on-chain wallet address (defeating ERC-721 transfer
+//     deanonymization). Lookup takes `(tld, label)` from the read-only claims DB (carrying the
+//     claimant's `author_id` signed into the claim token) and queries the community site's public
+//     author API (`/api/public/authors/<author>` and `/activity`) without ever opening the
+//     community's database.
+//  5. Caches on-chain ownership per `(tld, label)` for 60s, falling back to the last confirmed
+//     answer for up to 15 minutes during chain outages with a 30s outage cooldown so visitors
+//     get immediate cached answers while the chain is down.
+//  6. Reads configured TLDs dynamically from the shared `pirate_v4_tlds` table when backed by a claims DB.
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { readFileSync, realpathSync } from "node:fs";
+import { createServer as createHttpServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
+import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
+import { resolve } from "node:path";
+import type { TLSSocket } from "node:tls";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import type { D1Database } from "@cloudflare/workers-types";
 import { getAddress, type Address, type Hex } from "viem";
 import {
   ExactNameCertCache,
+  loadProfileHostKeyPair,
   parseProfileHostname,
   type ProfileHostKeyMaterial,
 } from "../packages/community-names/profile-host-certs.ts";
+import { openReadOnlyClaimsDb } from "../packages/community-names/tld-store.ts";
 import {
   isCanonicalSharedLabel,
+  isCanonicalTldLabel,
   sharedNameKeyFor,
   sharedNamespaceIdFor,
   sharedTokenIdFor,
   V4RegistryError,
 } from "../packages/community-names/v4-codec.ts";
 import {
+  parseSharedRegistrySourceV4,
+  sharedSourceSha256V4,
   verifySharedSourceV4,
   type SharedV4SourceOptions,
 } from "../packages/community-names/v4-source.ts";
+
+export const DEFAULT_OWNERSHIP_CACHE_TTL_MS = 60_000;
+export const DEFAULT_OWNERSHIP_STALE_GRACE_MS = 15 * 60_000;
+export const DEFAULT_OWNERSHIP_OUTAGE_COOLDOWN_MS = 30_000;
+export const DEFAULT_PROFILE_HOST_MAX_SOURCE_AGE_SECONDS = 900;
 
 export interface MemberProfilePostSummary {
   readonly postId: string;
@@ -53,15 +77,12 @@ export interface MemberProfileSummary {
 export interface ClaimedNameLink {
   readonly tld: string;
   readonly label: string;
-  /** Wallet address of the member who claimed (or accepted) this name in the app. */
   readonly claimedWallet: Address;
-  /** Community author ID (random, stored only in the community's own DB). */
   readonly authorId: string;
-  /** Optional exact on-chain tokenId minted for this claim so a later generation never inherits an older link. */
   readonly tokenId?: string;
 }
 
-/** Small interface isolating the profile host from v1-owned community DB/profile files.
+/** Lookup boundary isolating the profile host from v1-owned community DB/profile files.
  * Lookup takes `(tld, label)` and NEVER a wallet address. */
 export interface ProfileHostLookupPort {
   findClaimedName(tld: string, label: string): Promise<ClaimedNameLink | null>;
@@ -81,12 +102,23 @@ export interface ProfileHostChainPort {
   observeOwnership(tld: string, label: string): Promise<OnChainNameOwnership>;
 }
 
+export type ProfileHostMode = "standalone-tls" | "caddy-loopback";
+
 export interface ProfileHostConfig {
+  mode?: ProfileHostMode;
   host?: string;
   port?: number;
+  /** Dedicated loopback port for Caddy `tls { get_certificate http ... }` in `caddy-loopback` mode. */
+  certPort?: number;
+  /** Shared secret segment placed in the `get_certificate` URL path (`/cert/<secret>`) so other
+   * local processes cannot fetch the private key. Auto-generated when omitted in programmatic tests;
+   * required in CLI settings for `caddy-loopback` mode. */
+  certSecret?: string;
   communityName: string;
   communityOrigin: string;
-  allowedTlds: readonly string[];
+  allowedTlds?: readonly string[];
+  /** Optional path to the shared claims SQLite DB to read `pirate_v4_tlds` dynamically. */
+  claimsDbPath?: string;
   /** Exact `<label>.<tld>` hostnames excluded from profile serving (e.g. `club.<tld>`). */
   excludedHostnames?: readonly string[];
   keyMaterial: ProfileHostKeyMaterial;
@@ -110,9 +142,14 @@ export interface ProfileHostResolution {
 }
 
 export interface RunningProfileHost {
-  readonly server: Server;
+  readonly mode: ProfileHostMode;
+  readonly server: HttpsServer | HttpServer;
   readonly host: string;
   readonly port: number;
+  /** Present in `caddy-loopback` mode: loopback-only HTTP endpoint for Caddy `get_certificate`. */
+  readonly certServer?: HttpServer;
+  readonly certPort?: number;
+  readonly certUrl?: string;
   readonly spkiSha256: string;
   readonly tlsaRecord: string;
   addTld(tld: string): void;
@@ -127,6 +164,11 @@ function normalizeOrigin(origin: string): string {
     throw new Error(`invalid_community_origin: ${origin}`);
   }
   return url.origin;
+}
+
+function isLoopbackHost(host: string): boolean {
+  const cleaned = host.trim().toLowerCase();
+  return cleaned === "127.0.0.1" || cleaned === "::1" || cleaned === "localhost";
 }
 
 function escapeHtml(text: string): string {
@@ -154,13 +196,14 @@ function renderPlainPageHtml(view: ProfileHostResolution): string {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
 <title>${safeName}</title>
 <style>
-  body{font-family:system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1.25rem;color:#111;background:#fafafa}
-  main{background:#fff;border:1px solid #e5e5e5;border-radius:12px;padding:2rem}
+  body{font-family:system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1.25rem;color:#f4f4f6;background:#0b0c0e}
+  main{background:#15181d;border:1px solid #272c35;border-radius:12px;padding:2rem}
   h1{margin:0 0 .75rem;font-size:1.5rem;word-break:break-all}
-  p{margin:.5rem 0;color:#555;line-height:1.5}
-  a{color:#0f52ba;text-decoration:none;font-weight:500}
+  p{margin:.5rem 0;color:#9ea6b4;line-height:1.5}
+  a{color:#7cb2ff;text-decoration:none;font-weight:500}
   a:hover{text-decoration:underline}
 </style>
 </head>
@@ -197,17 +240,19 @@ function renderProfilePageHtml(view: ProfileHostResolution): string {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
 <title>${safeDisplay} (${safeName})</title>
 <style>
-  body{font-family:system-ui,sans-serif;max-width:44rem;margin:3rem auto;padding:0 1.25rem;color:#111;background:#fafafa}
-  main{background:#fff;border:1px solid #e5e5e5;border-radius:12px;padding:2rem}
+  body{font-family:system-ui,sans-serif;max-width:44rem;margin:3rem auto;padding:0 1.25rem;color:#f4f4f6;background:#0b0c0e}
+  main{background:#15181d;border:1px solid #272c35;border-radius:12px;padding:2rem}
   h1{margin:0;font-size:1.75rem;word-break:break-word}
-  .handle{margin:.25rem 0 1rem;color:#666;font-family:monospace;word-break:break-all}
-  .bio{margin:1rem 0;line-height:1.55;white-space:pre-wrap}
-  ul{padding-left:1.25rem;line-height:1.7}
-  a{color:#0f52ba;text-decoration:none;font-weight:500}
+  .handle{margin:.25rem 0 1rem;color:#9ea6b4;font-family:monospace;word-break:break-all}
+  .bio{margin:1rem 0;line-height:1.55;white-space:pre-wrap;color:#d6dbe4}
+  h2{font-size:1.1rem;color:#d6dbe4;margin-top:1.75rem}
+  ul{padding-left:1.25rem;line-height:1.7;color:#9ea6b4}
+  a{color:#7cb2ff;text-decoration:none;font-weight:500}
   a:hover{text-decoration:underline}
-  footer{margin-top:2rem;padding-top:1rem;border-top:1px solid #eee}
+  footer{margin-top:2rem;padding-top:1rem;border-top:1px solid #272c35}
 </style>
 </head>
 <body>
@@ -222,11 +267,82 @@ function renderProfilePageHtml(view: ProfileHostResolution): string {
 </html>`;
 }
 
-/** Real SharedNameRegistryV4 ownership reader for the profile host (safe block verified). */
+export interface ProfileChainCacheOptions {
+  /** Freshness window per `(tld, label)` in ms (default 60s). Set 0 to disable caching. */
+  freshTtlMs?: number;
+  /** Maximum age of a prior confirmed answer served during a chain outage in ms (default 15m). */
+  staleGraceMs?: number;
+  /** Cooldown window after an upstream failure during which saved answers are served immediately
+   * without waiting for another failed RPC call (default 30s). */
+  outageCooldownMs?: number;
+  maxEntries?: number;
+  nowMs?: () => number;
+}
+
+/** Wrap any ProfileHostChainPort with a 60s fresh cache, 15m outage grace fallback,
+ * and 30s immediate-fallback circuit-breaker cooldown after an upstream failure. */
+export function createCachedProfileChainPort(
+  inner: ProfileHostChainPort,
+  options: ProfileChainCacheOptions = {},
+): ProfileHostChainPort & { clearCache(): void } {
+  const freshTtlMs = options.freshTtlMs ?? DEFAULT_OWNERSHIP_CACHE_TTL_MS;
+  const staleGraceMs = options.staleGraceMs ?? DEFAULT_OWNERSHIP_STALE_GRACE_MS;
+  const outageCooldownMs = options.outageCooldownMs ?? DEFAULT_OWNERSHIP_OUTAGE_COOLDOWN_MS;
+  const maxEntries = options.maxEntries ?? 4096;
+  const nowMs = options.nowMs ?? Date.now;
+  const cache = new Map<string, { value: OnChainNameOwnership; confirmedAtMs: number }>();
+  let outageUntilMs = 0;
+
+  return {
+    clearCache() {
+      cache.clear();
+      outageUntilMs = 0;
+    },
+    async observeOwnership(tld: string, label: string): Promise<OnChainNameOwnership> {
+      const key = `${tld.trim().toLowerCase()}|${label.trim().toLowerCase()}`;
+      const now = nowMs();
+      const existing = cache.get(key);
+      if (existing && freshTtlMs > 0 && now - existing.confirmedAtMs < freshTtlMs) {
+        return existing.value;
+      }
+      if (
+        outageCooldownMs > 0 &&
+        now < outageUntilMs &&
+        existing &&
+        staleGraceMs > 0 &&
+        now - existing.confirmedAtMs <= staleGraceMs
+      ) {
+        return existing.value;
+      }
+      try {
+        const fresh = await inner.observeOwnership(tld, label);
+        outageUntilMs = 0;
+        if (cache.size >= maxEntries) {
+          const oldest = cache.keys().next().value;
+          if (oldest !== undefined) cache.delete(oldest);
+        }
+        cache.set(key, { value: fresh, confirmedAtMs: now });
+        return fresh;
+      } catch (error) {
+        if (outageCooldownMs > 0) {
+          outageUntilMs = now + outageCooldownMs;
+        }
+        if (existing && staleGraceMs > 0 && now - existing.confirmedAtMs <= staleGraceMs) {
+          return existing.value;
+        }
+        throw error;
+      }
+    },
+  };
+}
+
+/** Real SharedNameRegistryV4 ownership reader for the profile host (safe block verified,
+ * with per-name 60s cache and 15m outage fallback by default). */
 export function createV4ProfileChainPort(
   sourceOptions: () => Promise<SharedV4SourceOptions>,
-): ProfileHostChainPort {
-  return {
+  cacheOptions: ProfileChainCacheOptions = {},
+): ProfileHostChainPort & { clearCache(): void } {
+  const rawPort: ProfileHostChainPort = {
     async observeOwnership(tld: string, label: string): Promise<OnChainNameOwnership> {
       const normalizedTld = tld.trim().toLowerCase();
       const normalizedLabel = label.trim().toLowerCase();
@@ -269,78 +385,28 @@ export function createV4ProfileChainPort(
       };
     },
   };
+  return createCachedProfileChainPort(rawPort, cacheOptions);
 }
 
-/** In-memory test double for ProfileHostLookupPort (takes `(tld, label)` and never a wallet). */
-export class InMemoryProfileHostLookup implements ProfileHostLookupPort {
-  readonly #claims = new Map<string, ClaimedNameLink>();
-  readonly #profiles = new Map<string, MemberProfileSummary>();
-  readonly #blockedAuthors = new Set<string>();
-
-  #key(tld: string, label: string): string {
-    return `${tld.trim().toLowerCase()}|${label.trim().toLowerCase()}`;
-  }
-
-  registerClaimedName(link: ClaimedNameLink): void {
-    const tld = link.tld.trim().toLowerCase();
-    const label = link.label.trim().toLowerCase();
-    this.#claims.set(this.#key(tld, label), {
-      ...link,
-      tld,
-      label,
-      claimedWallet: getAddress(link.claimedWallet),
-    });
-  }
-
-  setProfile(authorId: string, profile: MemberProfileSummary): void {
-    this.#profiles.set(authorId, structuredClone(profile));
-  }
-
-  setBlocked(authorId: string, blocked: boolean): void {
-    if (blocked) this.#blockedAuthors.add(authorId);
-    else this.#blockedAuthors.delete(authorId);
-  }
-
-  async findClaimedName(tld: string, label: string): Promise<ClaimedNameLink | null> {
-    return this.#claims.get(this.#key(tld, label)) ?? null;
-  }
-
-  async readPublicProfile(authorId: string): Promise<MemberProfileSummary | null> {
-    if (this.#blockedAuthors.has(authorId)) return null;
-    return this.#profiles.get(authorId) ?? null;
-  }
-
-  /** Helper returning lowercase label -> lowercase claimedWallet map for a TLD (for zone sync). */
-  hostedOwnersForTld(tld: string): Map<string, string> {
-    const normalizedTld = tld.trim().toLowerCase();
-    const out = new Map<string, string>();
-    for (const link of this.#claims.values()) {
-      if (link.tld === normalizedTld && !this.#blockedAuthors.has(link.authorId)) {
-        out.set(link.label, link.claimedWallet.toLowerCase());
-      }
-    }
-    return out;
-  }
-}
-
-/** Adapter bridging `schema/pirate-name-claims-v4.sql` active claims with an injected
- * subject->authorId resolver and public profile reader (without importing v1 files). */
+/** Adapter bridging `schema/pirate-name-claims-v4.sql` active claims with a public profile reader.
+ * Uses `pirate_v4_claims.author_id` directly when stored by the claim proxy, falling back to an
+ * optional injected `resolveAuthorIdBySubject` only for legacy rows without `author_id`. */
 export function createClaimDbProfileLookup(options: {
   db: D1Database;
-  resolveAuthorIdBySubject: (subjectId: string) => Promise<string | null>;
+  resolveAuthorIdBySubject?: (subjectId: string) => Promise<string | null>;
   readPublicProfile: (authorId: string) => Promise<MemberProfileSummary | null>;
 }): ProfileHostLookupPort {
   return {
     async findClaimedName(tld: string, label: string): Promise<ClaimedNameLink | null> {
       const normalizedTld = tld.trim().toLowerCase();
       const normalizedLabel = label.trim().toLowerCase();
-      if (!isCanonicalSharedLabel(normalizedTld, 1) || !isCanonicalSharedLabel(normalizedLabel, 1)) {
+      if (!isCanonicalTldLabel(normalizedTld) || !isCanonicalSharedLabel(normalizedLabel, 1, { allowEmojiPunycode: true })) {
         return null;
       }
       const namespaceId = sharedNamespaceIdFor(normalizedTld);
       const row = await options.db
         .prepare(
-          `SELECT c.subject_id, c.recipient, c.generation, o.state
+          `SELECT c.subject_id, c.author_id, c.recipient, c.generation, o.state
            FROM pirate_v4_active_slots s
            JOIN pirate_v4_claims c ON c.request_id = s.request_id
            LEFT JOIN pirate_v4_claim_observations o ON o.request_id = c.request_id AND o.state = 'consumed'
@@ -348,9 +414,11 @@ export function createClaimDbProfileLookup(options: {
            LIMIT 1`,
         )
         .bind(namespaceId, normalizedLabel)
-        .first<{ subject_id: string; recipient: string; generation: string; state: string | null }>();
+        .first<{ subject_id: string; author_id: string | null; recipient: string; generation: string; state: string | null }>();
       if (!row || row.state !== "consumed") return null;
-      const authorId = await options.resolveAuthorIdBySubject(row.subject_id);
+      const authorId =
+        (typeof row.author_id === "string" && row.author_id.length > 0 ? row.author_id : null) ??
+        (options.resolveAuthorIdBySubject ? await options.resolveAuthorIdBySubject(row.subject_id) : null);
       if (!authorId) return null;
       const tokenId = sharedTokenIdFor(
         sharedNameKeyFor(namespaceId, normalizedLabel),
@@ -368,9 +436,136 @@ export function createClaimDbProfileLookup(options: {
   };
 }
 
-/** Resolve `(tld, label)` to either a verified member profile or a plain page.
- * Throws `V4RegistryError("stale_state")` if the chain safe block is stale so the
- * HTTP handler returns a retryable 503 instead of guessing. */
+/** Query the community site's public author endpoints (`/api/public/authors/<author>/activity`
+ * and `/api/public/authors/<author>`). Blocked members, removed posts, and visibility rules
+ * stay owned solely by the community site — the profile host never opens the community database. */
+export async function fetchCommunityPublicProfile(
+  authorId: string,
+  options: {
+    siteBaseUrl: string;
+    communityOrigin: string;
+    fetch?: typeof fetch;
+    timeoutMs?: number;
+  },
+): Promise<MemberProfileSummary | null> {
+  if (!/^0x[0-9a-f]{64}$/i.test(authorId)) return null;
+  const normalizedAuthor = authorId.toLowerCase();
+  const base = options.siteBaseUrl.replace(/\/+$/, "");
+  const doFetch = options.fetch ?? ((input: string | URL | Request, init?: RequestInit) => globalThis.fetch(input, init));
+  const timeoutMs = options.timeoutMs ?? 5_000;
+
+  const mapProfileFields = (
+    rawProfile: Record<string, unknown>,
+    posts: MemberProfilePostSummary[],
+  ): MemberProfileSummary => {
+    const avatarRef = typeof rawProfile.avatarRef === "string" ? rawProfile.avatarRef : null;
+    const coverRef = typeof rawProfile.coverRef === "string" ? rawProfile.coverRef : null;
+    return {
+      displayName: typeof rawProfile.displayName === "string" ? rawProfile.displayName : null,
+      bio: typeof rawProfile.bio === "string" ? rawProfile.bio : null,
+      avatarUrl: avatarRef ? safeRelativeOrHttpsHref(options.communityOrigin, avatarRef) : null,
+      coverUrl: coverRef ? safeRelativeOrHttpsHref(options.communityOrigin, coverRef) : null,
+      posts,
+    };
+  };
+
+  // Prefer `/api/public/authors/<author>/activity?limit=20` which returns both public profile
+  // and current public songs in one request (404 when blocked/missing).
+  const activityRes = await doFetch(
+    `${base}/api/public/authors/${encodeURIComponent(normalizedAuthor)}/activity?limit=20`,
+    {
+      method: "GET",
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { accept: "application/json" },
+    },
+  );
+  if (activityRes.status === 404) return null;
+  if (activityRes.status === 200) {
+    const payload = (await activityRes.json()) as {
+      profile?: Record<string, unknown>;
+      items?: Array<{
+        manifest?: { postId?: string; title?: string; publishedAt?: string };
+        artist?: string;
+        postUrl?: string;
+      }>;
+    };
+    if (!payload.profile || typeof payload.profile !== "object") {
+      throw new Error("invalid_public_author_activity_payload");
+    }
+    const posts: MemberProfilePostSummary[] = Array.isArray(payload.items)
+      ? payload.items
+          .filter((item) => item?.manifest?.postId && item?.manifest?.title && item?.postUrl)
+          .map((item) => ({
+            postId: String(item.manifest!.postId),
+            title: String(item.manifest!.title),
+            ...(typeof item.artist === "string" && item.artist ? { artist: item.artist } : {}),
+            postUrl: String(item.postUrl),
+            ...(typeof item.manifest!.publishedAt === "string" ? { publishedAt: item.manifest!.publishedAt } : {}),
+          }))
+      : [];
+    return mapProfileFields(payload.profile, posts);
+  }
+
+  // Fallback to `/api/public/authors/<author>` if `/activity` returned 503 (e.g. catalogue temporarily unavailable).
+  const authorRes = await doFetch(
+    `${base}/api/public/authors/${encodeURIComponent(normalizedAuthor)}`,
+    {
+      method: "GET",
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { accept: "application/json" },
+    },
+  );
+  if (authorRes.status === 404) return null;
+  if (authorRes.status !== 200) {
+    throw new Error(`community_public_profile_http_${authorRes.status}`);
+  }
+  const rawProfile = (await authorRes.json()) as Record<string, unknown>;
+  return mapProfileFields(rawProfile, []);
+}
+
+/** Production profile-host lookup: reads claimed `(tld, label) -> (claimedWallet, authorId, tokenId)`
+ * read-only from the claims SQLite DB and reads public profile/posts from the community site's
+ * public HTTP API (`/api/public/authors/<author>` and `/activity`). Never opens the community DB. */
+export function createCommunityApiProfileHostLookup(options: {
+  claimsDbPath: string;
+  communityOrigin: string;
+  siteBaseUrl?: string;
+  fetch?: typeof fetch;
+  timeoutMs?: number;
+}): ProfileHostLookupPort {
+  const communityOrigin = normalizeOrigin(options.communityOrigin);
+  const siteBaseUrl = (options.siteBaseUrl ?? communityOrigin).replace(/\/+$/, "");
+  return {
+    async findClaimedName(tld: string, label: string): Promise<ClaimedNameLink | null> {
+      const claims = openReadOnlyClaimsDb(options.claimsDbPath);
+      try {
+        const hit = claims.findClaimedName(tld, label);
+        if (!hit || !hit.authorId) return null;
+        return {
+          tld: hit.tld,
+          label: hit.label,
+          claimedWallet: hit.claimedWallet,
+          authorId: hit.authorId,
+          tokenId: hit.tokenId,
+        };
+      } finally {
+        claims.close();
+      }
+    },
+    async readPublicProfile(authorId: string): Promise<MemberProfileSummary | null> {
+      return fetchCommunityPublicProfile(authorId, {
+        siteBaseUrl,
+        communityOrigin,
+        fetch: options.fetch,
+        timeoutMs: options.timeoutMs,
+      });
+    },
+  };
+}
+
+/** Resolve `(tld, label)` to either a verified member profile or a plain page. */
 export async function resolveProfileHostView(options: {
   tld: string;
   label: string;
@@ -427,26 +622,65 @@ const SECURITY_HEADERS: Record<string, string> = {
     "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
 };
 
-/** Start the standalone HTTPS profile host with exact-name certificates minted from one fixed key. */
+/** Start the standalone profile host in either `standalone-tls` mode (direct TLS 1.3 with exact-name
+ * SNI certs) or `caddy-loopback` mode (loopback plain HTTP + dedicated loopback Caddy `get_certificate` HTTP endpoint). */
 export async function startPirateProfileHost(config: ProfileHostConfig): Promise<RunningProfileHost> {
+  const mode: ProfileHostMode = config.mode ?? "standalone-tls";
+  const listenHost = config.host ?? "127.0.0.1";
+  const listenPort = config.port ?? 0;
+  if (mode === "caddy-loopback" && !isLoopbackHost(listenHost)) {
+    throw new Error(`caddy_loopback_requires_loopback_host: refused non-loopback host ${listenHost}`);
+  }
   const communityOrigin = normalizeOrigin(config.communityOrigin);
   const communityName = config.communityName.trim();
   if (!communityName) throw new Error("invalid_community_name");
-  const allowedTlds = new Set<string>();
+
+  const staticAllowedTlds = new Set<string>();
+  const validateTld = (raw: string): string => {
+    const tld = raw.trim().toLowerCase().replace(/^\./, "");
+    if (!isCanonicalTldLabel(tld) || !/[a-z]/.test(tld) || tld === "localhost") {
+      throw new Error(`invalid_allowed_tld: ${raw}`);
+    }
+    return tld;
+  };
   const setAllowedTlds = (tlds: readonly string[]) => {
     const next = new Set<string>();
-    for (const raw of tlds) {
-      const tld = raw.trim().toLowerCase().replace(/^\./, "");
-      if (!isCanonicalSharedLabel(tld, 1) || !/[a-z]/.test(tld) || tld === "localhost") {
-        throw new Error(`invalid_allowed_tld: ${raw}`);
-      }
-      next.add(tld);
-    }
-    if (next.size === 0) throw new Error("allowed_tlds_required");
-    allowedTlds.clear();
-    for (const t of next) allowedTlds.add(t);
+    for (const raw of tlds) next.add(validateTld(raw));
+    staticAllowedTlds.clear();
+    for (const t of next) staticAllowedTlds.add(t);
   };
-  setAllowedTlds(config.allowedTlds);
+  if (config.allowedTlds && config.allowedTlds.length > 0) {
+    setAllowedTlds(config.allowedTlds);
+  }
+
+  // Merge static allowedTlds with live TLDs persisted in `pirate_v4_tlds` (when claimsDbPath is configured).
+  // Startup validates schema & read access strictly; runtime refreshes retain the last known DB TLD set on transient errors.
+  let lastKnownDbTlds = new Set<string>();
+  const readAllowedTlds = (strict = false): Set<string> => {
+    const merged = new Set<string>(staticAllowedTlds);
+    if (config.claimsDbPath) {
+      try {
+        const handle = openReadOnlyClaimsDb(config.claimsDbPath);
+        try {
+          const nextDbTlds = new Set<string>();
+          for (const row of handle.listTlds()) {
+            nextDbTlds.add(row.tld);
+            merged.add(row.tld);
+          }
+          lastKnownDbTlds = nextDbTlds;
+        } finally {
+          handle.close();
+        }
+      } catch (err) {
+        if (strict) throw err;
+        for (const tld of lastKnownDbTlds) merged.add(tld);
+      }
+    }
+    return merged;
+  };
+  if (readAllowedTlds(true).size === 0) {
+    throw new Error("allowed_tlds_required: provide allowedTlds or a claimsDbPath containing pirate_v4_tlds");
+  }
 
   const excluded = new Set<string>();
   for (const raw of config.excludedHostnames ?? []) {
@@ -461,13 +695,24 @@ export async function startPirateProfileHost(config: ProfileHostConfig): Promise
     validityDays: config.certValidityDays,
     nowMs: config.nowMs,
   });
-
   const staleRetryAfterSeconds = config.staleRetryAfterSeconds ?? 15;
-  // Default fallback cert for Node's createServer signature (SNICallback handles every real host).
-  const firstTld = Array.from(allowedTlds)[0]!;
-  const fallbackCert = certCache.getOrMint(`profile.${firstTld}`).minted.certPem;
 
-  const send = (res: ServerResponse, status: number, contentType: string, body: string, headOnly: boolean, extra?: Record<string, string>) => {
+  const isAllowedHostname = (hostname: string): { label: string; tld: string; hostname: string } | null => {
+    const parsed = parseProfileHostname(hostname);
+    if (!parsed) return null;
+    if (excluded.has(parsed.hostname)) return null;
+    if (!readAllowedTlds().has(parsed.tld)) return null;
+    return parsed;
+  };
+
+  const send = (
+    res: ServerResponse,
+    status: number,
+    contentType: string,
+    body: string,
+    headOnly: boolean,
+    extra?: Record<string, string>,
+  ) => {
     const buf = Buffer.from(body, "utf8");
     res.writeHead(status, {
       ...SECURITY_HEADERS,
@@ -478,250 +723,321 @@ export async function startPirateProfileHost(config: ProfileHostConfig): Promise
     res.end(headOnly ? undefined : buf);
   };
 
-  const server = createServer(
-    {
-      key: config.keyMaterial.privateKeyPem,
-      cert: fallbackCert,
-      minVersion: "TLSv1.3",
-      SNICallback(servername, cb) {
-        try {
-          const parsed = parseProfileHostname(servername);
-          if (!parsed || !allowedTlds.has(parsed.tld) || excluded.has(parsed.hostname)) {
-            cb(new Error("unrecognized_profile_sni"));
-            return;
-          }
-          const { context } = certCache.getOrMint(parsed.hostname);
-          cb(null, context);
-        } catch (error) {
-          cb(error instanceof Error ? error : new Error(String(error)));
-        }
-      },
-    },
-    async (req: IncomingMessage, res: ServerResponse) => {
-      const headOnly = req.method === "HEAD";
-      try {
-        if (req.method !== "GET" && req.method !== "HEAD") {
-          send(res, 405, "application/json; charset=utf-8", JSON.stringify({ error: "method_not_allowed" }), headOnly);
-          return;
-        }
+  const handleProfileRequest = async (req: IncomingMessage, res: ServerResponse) => {
+    const headOnly = req.method === "HEAD";
+    try {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        send(res, 405, "text/plain; charset=utf-8", "Method Not Allowed", headOnly);
+        return;
+      }
+      const host = parseHostHeaderHostname(req.headers.host);
+      if (mode === "standalone-tls") {
         const socket = req.socket as TLSSocket;
         const sni = typeof socket.servername === "string" ? parseProfileHostname(socket.servername)?.hostname ?? null : null;
-        const host = parseHostHeaderHostname(req.headers.host);
         if (!sni || !host || sni !== host) {
-          send(res, 421, "application/json; charset=utf-8", JSON.stringify({ error: "misdirected_request" }), headOnly);
+          send(res, 421, "text/plain; charset=utf-8", "Misdirected Request", headOnly);
           return;
         }
-        const parsed = parseProfileHostname(host);
-        if (!parsed || !allowedTlds.has(parsed.tld) || excluded.has(parsed.hostname)) {
-          send(res, 404, "application/json; charset=utf-8", JSON.stringify({ error: "not_found" }), headOnly);
-          return;
-        }
-        const url = new URL(req.url ?? "/", `https://${parsed.hostname}`);
-        if (url.pathname !== "/" && url.pathname !== "/.well-known/pirate-profile.json") {
-          send(res, 404, "application/json; charset=utf-8", JSON.stringify({ error: "not_found" }), headOnly);
-          return;
-        }
-        const view = await resolveProfileHostView({
-          tld: parsed.tld,
-          label: parsed.label,
-          communityName,
-          communityOrigin,
-          lookup: config.lookup,
-          chain: config.chain,
-        });
-        const acceptHeader = (req.headers.accept ?? "").toLowerCase();
-        const wantsJson =
-          url.pathname === "/.well-known/pirate-profile.json" ||
-          (acceptHeader.includes("application/json") && !acceptHeader.includes("text/html"));
-        if (wantsJson) {
-          send(res, 200, "application/json; charset=utf-8", JSON.stringify(view), headOnly);
-          return;
-        }
-        const html = view.kind === "profile" ? renderProfilePageHtml(view) : renderPlainPageHtml(view);
-        send(res, 200, "text/html; charset=utf-8", html, headOnly);
-      } catch (error) {
-        if (error instanceof V4RegistryError && error.code === "stale_state") {
-          send(
-            res,
-            503,
-            "application/json; charset=utf-8",
-            JSON.stringify({ error: "stale_state", message: "waiting for fresh safe block" }),
-            headOnly,
-            { "retry-after": String(staleRetryAfterSeconds) },
-          );
-          return;
-        }
-        send(
-          res,
-          503,
-          "application/json; charset=utf-8",
-          JSON.stringify({ error: "service_unavailable" }),
-          headOnly,
-        );
+      } else if (!host) {
+        send(res, 400, "text/plain; charset=utf-8", "Invalid Host", headOnly);
+        return;
       }
-    },
-  );
+      const parsed = isAllowedHostname(host);
+      if (!parsed) {
+        send(res, 404, "text/plain; charset=utf-8", "Not Found", headOnly);
+        return;
+      }
+      const url = new URL(req.url ?? "/", `https://${parsed.hostname}`);
+      if (url.pathname !== "/") {
+        send(res, 404, "text/plain; charset=utf-8", "Not Found", headOnly);
+        return;
+      }
+      const view = await resolveProfileHostView({
+        tld: parsed.tld,
+        label: parsed.label,
+        communityName,
+        communityOrigin,
+        lookup: config.lookup,
+        chain: config.chain,
+      });
+      const html = view.kind === "profile" ? renderProfilePageHtml(view) : renderPlainPageHtml(view);
+      send(res, 200, "text/html; charset=utf-8", html, headOnly);
+    } catch (error) {
+      if (error instanceof V4RegistryError && error.code === "stale_state") {
+        send(res, 503, "text/plain; charset=utf-8", "Waiting for fresh safe block", headOnly, {
+          "retry-after": String(staleRetryAfterSeconds),
+        });
+        return;
+      }
+      send(res, 503, "text/plain; charset=utf-8", "Service Unavailable", headOnly, {
+        "retry-after": String(staleRetryAfterSeconds),
+      });
+    }
+  };
 
-  server.requestTimeout = 15_000;
-  server.headersTimeout = 5_000;
-  server.keepAliveTimeout = 5_000;
+  let mainServer: HttpsServer | HttpServer;
+  let certServer: HttpServer | undefined;
+  let certPort: number | undefined;
+  let certUrl: string | undefined;
+  let resolvedCertSecret: string | undefined;
 
-  const listenHost = config.host ?? "127.0.0.1";
-  const listenPort = config.port ?? 0;
+  if (mode === "standalone-tls") {
+    const firstTld = Array.from(readAllowedTlds())[0]!;
+    const fallbackCert = certCache.getOrMint(`profile.${firstTld}`).minted.certPem;
+    mainServer = createHttpsServer(
+      {
+        key: config.keyMaterial.privateKeyPem,
+        cert: fallbackCert,
+        minVersion: "TLSv1.3",
+        SNICallback(servername, cb) {
+          try {
+            const parsed = isAllowedHostname(servername);
+            if (!parsed) {
+              cb(new Error("unrecognized_profile_sni"));
+              return;
+            }
+            const { context } = certCache.getOrMint(parsed.hostname);
+            cb(null, context);
+          } catch (error) {
+            cb(error instanceof Error ? error : new Error(String(error)));
+          }
+        },
+      },
+      handleProfileRequest,
+    );
+  } else {
+    if (config.certSecret !== undefined) {
+      const cleaned = config.certSecret.trim();
+      if (cleaned.length < 16 || /[\s/?#%\\]/.test(cleaned)) {
+        throw new Error("invalid_cert_secret: certSecret must be at least 16 URL-safe characters");
+      }
+      resolvedCertSecret = cleaned;
+    } else {
+      resolvedCertSecret = randomBytes(16).toString("hex");
+    }
+    const expectedCertPath = `/cert/${encodeURIComponent(resolvedCertSecret)}`;
+    const expectedPathBuf = Buffer.from(expectedCertPath, "utf8");
+
+    mainServer = createHttpServer(handleProfileRequest);
+    // Dedicated loopback-only HTTP server implementing Caddy `tls { get_certificate http ... }`.
+    // Caddy passes `?server_name=<hostname>` and treats 204 as "no certificate for this name".
+    // Requires the configured secret path segment so arbitrary local processes cannot fetch the private key.
+    certServer = createHttpServer((req, res) => {
+      if (req.method !== "GET") {
+        res.writeHead(405, { "cache-control": "no-store" }).end();
+        return;
+      }
+      const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+      const actualPathBuf = Buffer.from(reqUrl.pathname, "utf8");
+      if (
+        actualPathBuf.byteLength !== expectedPathBuf.byteLength ||
+        !timingSafeEqual(actualPathBuf, expectedPathBuf)
+      ) {
+        res.writeHead(403, { "cache-control": "no-store" }).end();
+        return;
+      }
+      const serverName = reqUrl.searchParams.get("server_name") ?? "";
+      const parsed = isAllowedHostname(serverName);
+      if (!parsed) {
+        res.writeHead(204, { "cache-control": "no-store" }).end();
+        return;
+      }
+      const { minted } = certCache.getOrMint(parsed.hostname);
+      const pemBundle = `${minted.certPem}${config.keyMaterial.privateKeyPem}`;
+      const buf = Buffer.from(pemBundle, "utf8");
+      res.writeHead(200, {
+        "content-type": "application/x-pem-file",
+        "content-length": String(buf.byteLength),
+        "cache-control": "no-store",
+      });
+      res.end(buf);
+    });
+    certServer.requestTimeout = 5_000;
+    certServer.headersTimeout = 3_000;
+  }
+
+  mainServer.requestTimeout = 15_000;
+  mainServer.headersTimeout = 5_000;
+  mainServer.keepAliveTimeout = 5_000;
+
   await new Promise<void>((resolveListen, rejectListen) => {
-    server.once("error", rejectListen);
-    server.listen(listenPort, listenHost, () => {
-      server.off("error", rejectListen);
+    mainServer.once("error", rejectListen);
+    mainServer.listen(listenPort, listenHost, () => {
+      mainServer.off("error", rejectListen);
       resolveListen();
     });
   });
-  const addr = server.address();
+  const addr = mainServer.address();
   if (!addr || typeof addr === "string") {
+    mainServer.close();
     throw new Error("profile_host_bind_failed");
   }
 
+  if (certServer) {
+    try {
+      await new Promise<void>((resolveListen, rejectListen) => {
+        certServer!.once("error", rejectListen);
+        certServer!.listen(config.certPort ?? 0, listenHost, () => {
+          certServer!.off("error", rejectListen);
+          resolveListen();
+        });
+      });
+      const cAddr = certServer.address();
+      if (!cAddr || typeof cAddr === "string") throw new Error("profile_host_cert_bind_failed");
+      certPort = cAddr.port;
+      certUrl = `http://${cAddr.address}:${cAddr.port}/cert/${encodeURIComponent(resolvedCertSecret!)}`;
+    } catch (err) {
+      mainServer.closeAllConnections();
+      mainServer.close();
+      throw err;
+    }
+  }
+
   return {
-    server,
+    mode,
+    server: mainServer,
     host: addr.address,
     port: addr.port,
+    ...(certServer ? { certServer, certPort, certUrl } : {}),
     spkiSha256: config.keyMaterial.spkiSha256,
     tlsaRecord: config.keyMaterial.tlsaRecord,
     addTld(tld: string) {
-      const normalized = tld.trim().toLowerCase().replace(/^\./, "");
-      if (!isCanonicalSharedLabel(normalized, 1) || !/[a-z]/.test(normalized) || normalized === "localhost") {
-        throw new Error(`invalid_allowed_tld: ${tld}`);
-      }
-      allowedTlds.add(normalized);
+      staticAllowedTlds.add(validateTld(tld));
     },
     setAllowedTlds,
-    allowedTlds: () => Array.from(allowedTlds),
-    close: () =>
-      new Promise<void>((resolveClose, rejectClose) => {
-        server.closeAllConnections();
-        server.close((err) => (err ? rejectClose(err) : resolveClose()));
-      }),
+    allowedTlds: () => Array.from(readAllowedTlds()),
+    close: async () => {
+      if (certServer) {
+        await new Promise<void>((resolveClose, rejectClose) => {
+          certServer!.closeAllConnections();
+          certServer!.close((err) => (err ? rejectClose(err) : resolveClose()));
+        });
+      }
+      await new Promise<void>((resolveClose, rejectClose) => {
+        mainServer.closeAllConnections();
+        mainServer.close((err) => (err ? rejectClose(err) : resolveClose()));
+      });
+    },
   };
 }
 
-export interface DaneHttpsResult {
-  status: number;
-  headers: Record<string, string>;
-  body: string;
-  peerSpkiSha256: string;
-  peerSan: string | undefined;
-  tlsProtocol: string | null;
+// --- Standalone runnable CLI entrypoint ---
+
+export function isMainEntrypoint(
+  argv1: string | undefined = process.argv[1],
+  moduleUrl: string = import.meta.url,
+): boolean {
+  if (typeof argv1 !== "string" || argv1.length === 0) return false;
+  try {
+    return realpathSync(resolve(argv1)) === realpathSync(fileURLToPath(moduleUrl));
+  } catch {
+    return false;
+  }
 }
 
-/** Handshake/DANE HTTPS client helper: connects to a resolved IP, enforces TLS 1.3,
- * verifies exact hostname identity (`tls.checkServerIdentity`), verifies the peer SPKI
- * SHA-256 matches the DNSSEC-verified `TLSA 3 1 1` record, and reads the HTTP response. */
-export async function fetchDaneVerifiedHttps(options: {
-  connectHost: string;
-  connectPort: number;
-  hostname: string;
-  expectedTlsaRecords: readonly string[];
-  path?: string;
-  accept?: string;
-  hostHeader?: string;
-  timeoutMs?: number;
-}): Promise<DaneHttpsResult> {
-  const parsed = parseProfileHostname(options.hostname);
-  if (!parsed) throw new Error(`invalid_hostname: ${options.hostname}`);
-  const expectedPins = new Set(
-    options.expectedTlsaRecords
-      .map((raw) => raw.trim().toLowerCase().replace(/\s+/g, " "))
-      .filter((r) => r.startsWith("3 1 1 "))
-      .map((r) => r.slice("3 1 1 ".length)),
-  );
-  if (expectedPins.size === 0) {
-    throw new Error("dane_tlsa_pin_required");
+async function runCli(): Promise<void> {
+  const { values } = parseArgs({
+    options: { config: { type: "string" } },
+  });
+  const configPath = values.config ?? process.env.PIRATE_PROFILE_HOST_CONFIG_PATH;
+  if (!configPath) {
+    throw new Error("usage: node services/pirate-profile-host.ts --config <path.json>");
+  }
+  const raw = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>;
+  const mode = (raw.mode ?? "caddy-loopback") as ProfileHostMode;
+  if (mode !== "standalone-tls" && mode !== "caddy-loopback") {
+    throw new Error(`invalid_config: unsupported mode ${String(mode)}`);
+  }
+  const keyPem =
+    process.env.PIRATE_PROFILE_HOST_KEY_PEM ??
+    (typeof raw.keyFilePath === "string" ? readFileSync(raw.keyFilePath, "utf8") : undefined);
+  if (!keyPem) {
+    throw new Error("invalid_config: keyFilePath or PIRATE_PROFILE_HOST_KEY_PEM is required");
+  }
+  const keyMaterial = loadProfileHostKeyPair(keyPem);
+  const source = parseSharedRegistrySourceV4(raw.source);
+  const expectedSourceSha256 = sharedSourceSha256V4(source);
+  const rpcUrl = String(raw.rpcUrl ?? "");
+  const maxAgeSeconds = Number(raw.maxSourceAgeSeconds ?? DEFAULT_PROFILE_HOST_MAX_SOURCE_AGE_SECONDS);
+  if ((source.chainId === 6343 || source.chainId === 4326) && maxAgeSeconds < DEFAULT_PROFILE_HOST_MAX_SOURCE_AGE_SECONDS) {
+    throw new Error(`invalid_config: maxSourceAgeSeconds must be >= ${DEFAULT_PROFILE_HOST_MAX_SOURCE_AGE_SECONDS} on MegaETH`);
+  }
+  const claimsDbPath = String(raw.claimsDbPath ?? process.env.PIRATE_CLAIMS_DB_PATH ?? "").trim();
+  if (!claimsDbPath) {
+    throw new Error("invalid_config: claimsDbPath is required");
+  }
+  const communityOrigin = String(raw.communityOrigin ?? "").trim();
+  if (!communityOrigin) {
+    throw new Error("invalid_config: communityOrigin is required");
+  }
+  const siteBaseUrl = typeof raw.siteBaseUrl === "string" && raw.siteBaseUrl.trim() ? raw.siteBaseUrl.trim() : communityOrigin;
+
+  let certPort: number | undefined;
+  let certSecret: string | undefined;
+  if (mode === "caddy-loopback") {
+    if (typeof raw.certPort !== "number" || !Number.isInteger(raw.certPort) || raw.certPort < 1 || raw.certPort > 65535) {
+      throw new Error("invalid_config: caddy-loopback mode requires a fixed integer certPort (1..65535)");
+    }
+    certPort = raw.certPort;
+    certSecret = (process.env.PIRATE_PROFILE_HOST_CERT_SECRET ?? (typeof raw.certSecret === "string" ? raw.certSecret : "")).trim();
+    if (certSecret.length < 16) {
+      throw new Error("invalid_config: caddy-loopback mode requires certSecret (or PIRATE_PROFILE_HOST_CERT_SECRET) of at least 16 chars");
+    }
   }
 
-  return new Promise<DaneHttpsResult>((resolve, reject) => {
-    const socket = tlsConnect({
-      host: options.connectHost,
-      port: options.connectPort,
-      servername: parsed.hostname,
-      rejectUnauthorized: false, // Self-signed DANE-EE leaf; we verify identity + SPKI pin explicitly below!
-      minVersion: "TLSv1.3",
-      ALPNProtocols: ["http/1.1"],
-    });
-    const timer = setTimeout(() => {
-      socket.destroy(new Error("dane_https_timeout"));
-    }, options.timeoutMs ?? 10_000);
+  const running = await startPirateProfileHost({
+    mode,
+    host: typeof raw.host === "string" ? raw.host : "127.0.0.1",
+    port: raw.port !== undefined ? Number(raw.port) : 8790,
+    ...(certPort !== undefined ? { certPort } : {}),
+    ...(certSecret !== undefined ? { certSecret } : {}),
+    communityName: String(raw.communityName ?? ""),
+    communityOrigin,
+    ...(Array.isArray(raw.allowedTlds) ? { allowedTlds: raw.allowedTlds.map(String) } : {}),
+    claimsDbPath,
+    ...(Array.isArray(raw.excludedHostnames) ? { excludedHostnames: raw.excludedHostnames.map(String) } : {}),
+    keyMaterial,
+    lookup: createCommunityApiProfileHostLookup({ claimsDbPath, communityOrigin, siteBaseUrl }),
+    chain: createV4ProfileChainPort(
+      async () => ({ source, expectedSourceSha256, rpcUrl, maxAgeSeconds }),
+      {
+        ...(raw.cacheFreshTtlMs !== undefined ? { freshTtlMs: Number(raw.cacheFreshTtlMs) } : {}),
+        ...(raw.cacheStaleGraceMs !== undefined ? { staleGraceMs: Number(raw.cacheStaleGraceMs) } : {}),
+        ...(raw.cacheOutageCooldownMs !== undefined ? { outageCooldownMs: Number(raw.cacheOutageCooldownMs) } : {}),
+      },
+    ),
+  });
 
-    const fail = (err: Error) => {
-      clearTimeout(timer);
-      socket.destroy();
-      reject(err);
-    };
+  process.stdout.write(
+    `${JSON.stringify({
+      event: "profile_host_started",
+      mode: running.mode,
+      host: running.host,
+      port: running.port,
+      ...(running.certPort ? { certPort: running.certPort } : {}),
+      tlsaRecord: running.tlsaRecord,
+      allowedTlds: running.allowedTlds(),
+    })}\n`,
+  );
+  const handleSignal = (signal: string) => {
+    void running.close().then(
+      () => {
+        process.stdout.write(`${JSON.stringify({ event: "profile_host_stopped", signal })}\n`);
+        process.exit(0);
+      },
+      (err: unknown) => {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      },
+    );
+  };
+  process.once("SIGINT", () => handleSignal("SIGINT"));
+  process.once("SIGTERM", () => handleSignal("SIGTERM"));
+}
 
-    socket.once("error", fail);
-    socket.once("secureConnect", () => {
-      try {
-        const peer = socket.getPeerCertificate(true);
-        if (!peer || !peer.raw || peer.raw.length === 0) {
-          throw new Error("dane_missing_peer_cert");
-        }
-        const hostErr = checkServerIdentity(parsed.hostname, peer);
-        if (hostErr) {
-          throw new Error(`dane_hostname_mismatch: ${hostErr.message}`);
-        }
-        const x509 = new X509Certificate(peer.raw);
-        if (x509.checkHost(parsed.hostname, { wildcards: false, subject: "never" }) === undefined) {
-          throw new Error(`dane_exact_hostname_mismatch: ${parsed.hostname}`);
-        }
-        const spkiDer = x509.publicKey.export({ format: "der", type: "spki" });
-        if (!spkiDer || spkiDer.length === 0) {
-          throw new Error("dane_missing_peer_spki");
-        }
-        const peerSpkiSha256 = createHash("sha256").update(spkiDer).digest("hex");
-        if (!expectedPins.has(peerSpkiSha256)) {
-          throw new Error(`dane_tlsa_mismatch: peer=${peerSpkiSha256}`);
-        }
-
-        const reqPath = options.path ?? "/";
-        const hostHdr = options.hostHeader ?? parsed.hostname;
-        const acceptHdr = options.accept ?? "text/html, application/xhtml+xml";
-        socket.write(
-          `GET ${reqPath} HTTP/1.1\r\nHost: ${hostHdr}\r\nAccept: ${acceptHdr}\r\nConnection: close\r\n\r\n`,
-        );
-
-        const chunks: Buffer[] = [];
-        socket.on("data", (chunk: Buffer) => chunks.push(chunk));
-        socket.once("end", () => {
-          clearTimeout(timer);
-          const raw = Buffer.concat(chunks).toString("utf8");
-          const sep = raw.indexOf("\r\n\r\n");
-          if (sep === -1) {
-            reject(new Error("dane_malformed_http_response"));
-            return;
-          }
-          const headerBlock = raw.slice(0, sep).split("\r\n");
-          const statusMatch = /^HTTP\/1\.[01]\s+(\d{3})\b/.exec(headerBlock[0] ?? "");
-          if (!statusMatch) {
-            reject(new Error("dane_malformed_http_status"));
-            return;
-          }
-          const headers: Record<string, string> = {};
-          for (const line of headerBlock.slice(1)) {
-            const idx = line.indexOf(":");
-            if (idx > 0) {
-              headers[line.slice(0, idx).trim().toLowerCase()] = line.slice(idx + 1).trim();
-            }
-          }
-          resolve({
-            status: Number(statusMatch[1]),
-            headers,
-            body: raw.slice(sep + 4),
-            peerSpkiSha256,
-            peerSan: peer.subjectaltname,
-            tlsProtocol: socket.getProtocol(),
-          });
-        });
-      } catch (err) {
-        fail(err instanceof Error ? err : new Error(String(err)));
-      }
-    });
+if (isMainEntrypoint()) {
+  runCli().catch((error: unknown) => {
+    console.error(error instanceof Error ? error.stack : String(error));
+    process.exitCode = 1;
   });
 }

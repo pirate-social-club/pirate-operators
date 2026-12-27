@@ -229,6 +229,11 @@ export function buildSignedZonePlan(
 ): ZonePlanResult {
   const zone = normalizeFqdn(policy.zone);
   const defaultProfileHost = normalizeDefaultProfileHost(policy.defaultProfileHost);
+  if (defaultProfileHost && defaultProfileHost.hostedOwnerByLabel === undefined) {
+    throw new Error(
+      "default_profile_host_requires_hosted_owner_list: hostedOwnerByLabel is required when defaultProfileHost is enabled",
+    );
+  }
   const byKey = new Map<string, ZoneRrset>();
   const addRrset = (rrset: ZoneRrset) => {
     const name = normalizeFqdn(rrset.name);
@@ -318,8 +323,10 @@ export function buildSignedZonePlan(
       continue;
     }
     const hasCustomRouting =
-      dnsTypes.includes("A") || dnsTypes.includes("AAAA") || dnsTypes.includes("CNAME");
-    const hasCustomTlsa = dnsTypes.includes("TLSA");
+      dnsTypes.includes("A") ||
+      dnsTypes.includes("AAAA") ||
+      dnsTypes.includes("CNAME") ||
+      dnsTypes.includes("TLSA");
 
     let emittedAny = false;
     for (const type of dnsTypes) {
@@ -342,12 +349,11 @@ export function buildSignedZonePlan(
     }
 
     if (defaultProfileHost && !hasCustomRouting) {
-      const expectedHolder = defaultProfileHost.hostedOwnerByLabel?.get(label)?.toLowerCase();
+      const expectedHolder = defaultProfileHost.hostedOwnerByLabel!.get(label)?.toLowerCase();
       const holderEligible =
-        defaultProfileHost.hostedOwnerByLabel === undefined ||
-        (expectedHolder !== undefined &&
-          entry.holder !== undefined &&
-          entry.holder.toLowerCase() === expectedHolder);
+        expectedHolder !== undefined &&
+        entry.holder !== undefined &&
+        entry.holder.toLowerCase() === expectedHolder;
       if (holderEligible) {
         const rawTtl =
           entry.maxTtlSeconds !== undefined
@@ -365,7 +371,7 @@ export function buildSignedZonePlan(
             addRrset({ name: owner, type: "AAAA", ttl, records: defaultProfileHost.ipv6Addresses });
             emittedAny = true;
           }
-          if (!hasCustomTlsa && defaultProfileHost.tlsaRecords.length > 0) {
+          if (defaultProfileHost.tlsaRecords.length > 0) {
             addRrset({ name: tlsaOwner, type: "TLSA", ttl, records: defaultProfileHost.tlsaRecords });
             emittedAny = true;
           }

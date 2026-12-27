@@ -10,8 +10,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { connect as tlsConnect } from "node:tls";
 import { createWalletClient, defineChain, http, keccak256, stringToHex, type Hex, type TransactionSerializedEIP1559 } from "viem";
@@ -29,12 +31,23 @@ import { sharedRegistryV4Abi } from "../packages/community-names/v4-source.ts";
 import { openClaimsSqliteD1 } from "../services/pirate-name-claim-server.ts";
 import { PirateNameClaimService } from "../services/pirate-name-claim-service.ts";
 import {
+  createCachedProfileChainPort,
   createClaimDbProfileLookup,
+  createCommunityApiProfileHostLookup,
   createV4ProfileChainPort,
-  fetchDaneVerifiedHttps,
-  InMemoryProfileHostLookup,
   startPirateProfileHost,
 } from "../services/pirate-profile-host.ts";
+import { upsertStoredTld } from "../packages/community-names/tld-store.ts";
+import { verifyLoginOffline } from "../harness/login-verifier.ts";
+import { accountSession, loginChallenge, loginVerify } from "../packages/community/accounts.ts";
+import { blockKey } from "../packages/community/blocks.ts";
+import { communityProfilesApi } from "../services/community-profiles.ts";
+import { communityRuntime } from "./community-runtime.ts";
+import { privateKeyToAccount } from "viem/accounts";
+import {
+  fetchDaneVerifiedHttps,
+  InMemoryProfileHostLookup,
+} from "./helpers/profile-host-test-helpers.ts";
 
 function makeTempDir(prefix: string): string {
   const base = process.env.TMPDIR ?? "/media/t42/codedrive/Code/pirate-scratch/tmp";
@@ -55,6 +68,8 @@ test("Exact-name X.509 v3 certificates from one fixed key verify in both Node an
     for (const hostname of hosts) {
       const minted = mintExactNameCertificate({ hostname, keyMaterial });
       assert.equal(minted.spkiSha256, keyMaterial.spkiSha256);
+      // Point 23: certificate notBefore must start ~2 days back to tolerate visitor clock skew.
+      assert.ok(Date.now() - minted.validFromMs >= 47 * 3600 * 1000, "cert validFrom must be backdated ~2 days");
 
       const x509 = new X509Certificate(minted.certPem);
       assert.equal(x509.checkHost(hostname, { wildcards: false, subject: "never" }), hostname);
@@ -205,13 +220,17 @@ test("Standalone profile host serves verified app-claimed profiles over DANE TLS
     assert.equal(dbLink?.tokenId, c1.receipt!.tokenId);
 
     let simulateStale = false;
-    const chain = createV4ProfileChainPort(async () => {
-      const base = await stack.sourceOptions();
-      if (simulateStale) {
-        return { ...base, maxAgeSeconds: 10, now: () => base.now!() + 500n };
-      }
-      return { ...base, maxAgeSeconds: 900 };
-    });
+    let chainNowMs = Date.now();
+    const chain = createV4ProfileChainPort(
+      async () => {
+        const base = await stack.sourceOptions();
+        if (simulateStale) {
+          return { ...base, maxAgeSeconds: 10, now: () => base.now!() + 500n };
+        }
+        return { ...base, maxAgeSeconds: 900 };
+      },
+      { freshTtlMs: 60_000, staleGraceMs: 15 * 60_000, nowMs: () => chainNowMs },
+    );
 
     const keyMaterial = generateProfileHostKeyPair();
     const profileHost = await startPirateProfileHost({
@@ -245,7 +264,16 @@ test("Standalone profile host serves verified app-claimed profiles over DANE TLS
         assert.match(res.body, /https:\/\/club\.testtld\/posts\/post-1/);
       }
 
-      // 2. Unknown route returns 404; mismatched Host vs SNI returns 421; wrong TLSA pin fails client verification.
+      // 2. Unknown route & removed /.well-known/pirate-profile.json return 404; mismatched Host vs SNI returns 421.
+      const wellKnownRes = await fetchDaneVerifiedHttps({
+        connectHost: profileHost.host,
+        connectPort: profileHost.port,
+        hostname: "sailor01.testtld",
+        expectedTlsaRecords: [profileHost.tlsaRecord],
+        path: "/.well-known/pirate-profile.json",
+      });
+      assert.equal(wellKnownRes.status, 404, "removed brand well-known JSON endpoint must return 404");
+
       const loginRes = await fetchDaneVerifiedHttps({
         connectHost: profileHost.host,
         connectPort: profileHost.port,
@@ -330,6 +358,8 @@ test("Standalone profile host serves verified app-claimed profiles over DANE TLS
       });
       await stack.publicClient.waitForTransactionReceipt({ hash: txTransfer });
       await stack.settle();
+      // Advance past 60s ownership cache TTL so transfer is re-read from chain.
+      chainNowMs += 65_000;
 
       const afterTransfer = await fetchDaneVerifiedHttps({
         connectHost: profileHost.host,
@@ -365,8 +395,32 @@ test("Standalone profile host serves verified app-claimed profiles over DANE TLS
       assert.ok(!blockedRes.body.includes("Harbor DJ"));
       lookup.setBlocked("author-rand-01", false);
 
-      // 7. Stale safe block returns 503 with Retry-After instead of serving stale data.
+      // 7. Point 6: 60s fresh cache + 15m stale grace fallback during chain outage, then 503 Retry-After past 15m!
+      // First confirm `sailor01.secondtld` fresh into cache at chainNowMs.
+      chain.clearCache();
+      const confirmedFresh = await fetchDaneVerifiedHttps({
+        connectHost: profileHost.host,
+        connectPort: profileHost.port,
+        hostname: "sailor01.secondtld",
+        expectedTlsaRecords: [profileHost.tlsaRecord],
+      });
+      assert.equal(confirmedFresh.status, 200);
+      assert.match(confirmedFresh.body, /Harbor DJ/);
+
+      // Chain goes stale/unreachable: within 15m grace (+5m), last confirmed profile stays live!
       simulateStale = true;
+      chainNowMs += 5 * 60_000;
+      const graceRes = await fetchDaneVerifiedHttps({
+        connectHost: profileHost.host,
+        connectPort: profileHost.port,
+        hostname: "sailor01.secondtld",
+        expectedTlsaRecords: [profileHost.tlsaRecord],
+      });
+      assert.equal(graceRes.status, 200, "confirmed ownership must survive outage up to 15 minutes");
+      assert.match(graceRes.body, /Harbor DJ/);
+
+      // Past 15m grace (+16m total), fail closed with 503 Retry-After!
+      chainNowMs += 11 * 60_000;
       const staleRes = await fetchDaneVerifiedHttps({
         connectHost: profileHost.host,
         connectPort: profileHost.port,
@@ -376,6 +430,7 @@ test("Standalone profile host serves verified app-claimed profiles over DANE TLS
       assert.equal(staleRes.status, 503);
       assert.equal(staleRes.headers["retry-after"], "20");
       simulateStale = false;
+      chain.clearCache();
 
       // 8. Adding a 3rd TLD (`thirdtld`) via runtime settings alone works with the exact same key & TLSA!
       const c4 = await svc3.claimFreeName(
@@ -403,9 +458,10 @@ test("Standalone profile host serves verified app-claimed profiles over DANE TLS
       assert.match(thirdRes.body, /data-profile-kind="profile"/);
       assert.match(thirdRes.body, /Harbor DJ/);
 
-      // 9. Lapsed name (past 365d expiry) immediately renders the plain page!
+      // 9. Lapsed name (past 365d expiry) immediately renders the plain page once cache refreshes!
       await stack.testClient.increaseTime({ seconds: 366 * 86400 });
       await stack.settle();
+      chain.clearCache();
       const lapsedRes = await fetchDaneVerifiedHttps({
         connectHost: profileHost.host,
         connectPort: profileHost.port,
@@ -414,11 +470,334 @@ test("Standalone profile host serves verified app-claimed profiles over DANE TLS
       });
       assert.equal(lapsedRes.status, 200);
       assert.match(lapsedRes.body, /data-profile-kind="plain"/);
+
+      // 10. Point 8: Caddy loopback mode (loopback-only plain HTTP + get_certificate HTTP PEM endpoint).
+      await assert.rejects(
+        () =>
+          startPirateProfileHost({
+            mode: "caddy-loopback",
+            host: "0.0.0.0",
+            communityName: "Sound Harbor",
+            communityOrigin: "https://club.testtld",
+            allowedTlds: ["testtld"],
+            keyMaterial,
+            lookup,
+            chain,
+          }),
+        /caddy_loopback_requires_loopback_host/,
+      );
+      const caddyMode = await startPirateProfileHost({
+        mode: "caddy-loopback",
+        host: "127.0.0.1",
+        communityName: "Sound Harbor",
+        communityOrigin: "https://club.testtld",
+        allowedTlds: ["testtld", "secondtld"],
+        excludedHostnames: ["club.testtld"],
+        keyMaterial,
+        lookup,
+        chain,
+      });
+      try {
+        assert.ok(caddyMode.certUrl);
+        assert.match(caddyMode.certUrl, /\/cert\/[a-zA-Z0-9_-]{16,}/);
+        // Point 9: Missing or wrong secret path MUST be refused 403 (never hands out private key).
+        const noSecret = await fetch(`http://${caddyMode.host}:${caddyMode.certPort}/?server_name=mariner2.testtld`);
+        assert.equal(noSecret.status, 403);
+        const wrongSecret = await fetch(`http://${caddyMode.host}:${caddyMode.certPort}/cert/wrongsecret000000?server_name=mariner2.testtld`);
+        assert.equal(wrongSecret.status, 403);
+
+        // Point 1: Caddy sends `?server_name=<hostname>`, gets 200 PEM for ours and 204 for unknown/excluded names.
+        const certOk = await fetch(`${caddyMode.certUrl}?server_name=mariner2.testtld`);
+        assert.equal(certOk.status, 200);
+        assert.equal(certOk.headers.get("content-type"), "application/x-pem-file");
+        const pemText = await certOk.text();
+        assert.match(pemText, /-----BEGIN CERTIFICATE-----/);
+        assert.match(pemText, /-----BEGIN PRIVATE KEY-----/);
+        const parsedCert = new X509Certificate(pemText);
+        assert.equal(parsedCert.checkHost("mariner2.testtld", { wildcards: false, subject: "never" }), "mariner2.testtld");
+        assert.equal((await fetch(`${caddyMode.certUrl}?server_name=club.testtld`)).status, 204);
+        assert.equal((await fetch(`${caddyMode.certUrl}?server_name=foo.unknown`)).status, 204);
+
+        // Plain HTTP loopback profile request (as forwarded by Caddy reverse_proxy).
+        // Use node:http request() so custom Host header is sent verbatim (fetch strips Host).
+        const httpRes = await new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }>(
+          (resolveReq, rejectReq) => {
+            const req = httpRequest(
+              {
+                host: caddyMode.host,
+                port: caddyMode.port,
+                path: "/",
+                method: "GET",
+                headers: { host: "mariner2.testtld" },
+              },
+              (res) => {
+                const chunks: Buffer[] = [];
+                res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+                res.on("end", () =>
+                  resolveReq({
+                    status: res.statusCode ?? 0,
+                    headers: res.headers,
+                    body: Buffer.concat(chunks).toString("utf8"),
+                  }),
+                );
+              },
+            );
+            req.on("error", rejectReq);
+            req.end();
+          },
+        );
+        assert.equal(httpRes.status, 200);
+        assert.equal(httpRes.headers["set-cookie"], undefined);
+        assert.match(httpRes.body, /data-profile-kind="plain"|data-profile-kind="profile"/);
+        assert.match(httpRes.body, /mariner2\.testtld/);
+      } finally {
+        await caddyMode.close();
+      }
     } finally {
       await profileHost.close();
     }
   } finally {
     sqlite.close();
     await stack.dispose();
+  }
+});
+
+test("Profile host reads public community author API (real migrations + blocks), works read-only on 0444/0555 claims DB, refuses missing pirate_v4_tlds, and applies 30s outage cooldown", async () => {
+  // Point 10: Verify 30s immediate-fallback circuit breaker during chain outages!
+  let fakeClockMs = 1_000_000;
+  let chainCalls = 0;
+  let chainDown = false;
+  const cachedPort = createCachedProfileChainPort(
+    {
+      async observeOwnership() {
+        chainCalls += 1;
+        if (chainDown) throw new Error("rpc_down");
+        return { active: true, holder: "0x1111111111111111111111111111111111111111", tokenId: 1n };
+      },
+    },
+    { freshTtlMs: 60_000, staleGraceMs: 15 * 60_000, outageCooldownMs: 30_000, nowMs: () => fakeClockMs },
+  );
+  // Seed cache for two names.
+  await cachedPort.observeOwnership("testtld", "sailor01");
+  await cachedPort.observeOwnership("testtld", "mariner2");
+  assert.equal(chainCalls, 2);
+  // Expire 60s fresh TTL, bring chain down: first request hits chain once and sets 30s outage cooldown.
+  fakeClockMs += 65_000;
+  chainDown = true;
+  const fallback1 = await cachedPort.observeOwnership("testtld", "sailor01");
+  assert.equal(fallback1.active, true);
+  assert.equal(chainCalls, 3);
+  // Second name during the 30s cooldown MUST return saved answer immediately WITHOUT calling chain again!
+  fakeClockMs += 5_000;
+  const fallback2 = await cachedPort.observeOwnership("testtld", "mariner2");
+  assert.equal(fallback2.active, true);
+  assert.equal(chainCalls, 3, "during 30s outage cooldown, cached answer must be returned immediately without probing down chain");
+  // After 30s cooldown expires, it probes again (and recovers when chain comes back).
+  fakeClockMs += 31_000;
+  chainDown = false;
+  await cachedPort.observeOwnership("testtld", "sailor01");
+  assert.equal(chainCalls, 4);
+
+  // Point 3: Verify createCommunityApiProfileHostLookup against REAL community migrations + communityProfilesApi!
+  const tmpDir = makeTempDir("pirate-profile-api-");
+  const claimsDir = join(tmpDir, "claims");
+  mkdirSync(claimsDir, { recursive: true });
+  const claimsDbPath = join(claimsDir, "claims.sqlite");
+  const badDbPath = join(tmpDir, "missing-tlds.sqlite");
+
+  const keyMaterial = generateProfileHostKeyPair();
+  const writer = openClaimsSqliteD1(claimsDbPath);
+  const runtime = await communityRuntime({ profiles: true });
+  try {
+    const communityId = keccak256(stringToHex("comm-profile-api"));
+    const communityOrigin = "https://club.testtld";
+    const authCtx = { communityId, origin: communityOrigin };
+    const memberWallet = privateKeyToAccount(`0x${"42".repeat(32)}`);
+    const ch = await loginChallenge(runtime.db, authCtx, memberWallet.address);
+    const sig = await memberWallet.signMessage({ message: ch.message });
+    const ver = await loginVerify(runtime.db, authCtx, ch.id, sig, verifyLoginOffline);
+    const cookie = ver.cookie.split(";")[0]!;
+    const sess = await accountSession(new Request(communityOrigin, { headers: { cookie } }), runtime.db, authCtx);
+
+    const profilePorts = {
+      db: runtime.db,
+      context: authCtx,
+      publicPosts: async (
+        authorId: string,
+        page: (songs: readonly { postId: string; transactionHash: string }[]) => Promise<readonly string[]>,
+      ) => {
+        const postId = "0x" + "ab".repeat(32);
+        const transactionHash = `0x${"cd".repeat(32)}`;
+        await page([{ postId, transactionHash }]);
+        return {
+          communityId,
+          posts: [
+            {
+              manifest: {
+                schema: "pirate.song-manifest/1" as const,
+                postId,
+                authorId,
+                title: "Evening Dub",
+                language: "en",
+                rating: "clean" as const,
+                publishedAt: "2026-12-28T00:00:00Z",
+              },
+              artist: "Sound System",
+              audioUrl: `/api/public/posts/${postId}/audio`,
+              postUrl: `/#song-${postId}`,
+              transactionHash,
+            },
+          ],
+        };
+      },
+    };
+
+    // Save real profile through real communityProfilesApi!
+    const saveRes = await communityProfilesApi(
+      new Request(`${communityOrigin}/api/profile/owner`, {
+        method: "PUT",
+        headers: {
+          origin: communityOrigin,
+          cookie,
+          "x-csrf-token": ver.csrf,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          mutationId: "11111111-1111-4111-8111-111111111111",
+          expectedRevision: 0,
+          displayName: "Harbor Selector",
+          bio: "Live dub sets.",
+          avatarRef: null,
+          coverRef: null,
+        }),
+      }),
+      profilePorts as never,
+    );
+    assert.equal(saveRes?.status, 200);
+
+    await writer.bootstrap();
+    await upsertStoredTld(writer.db, { tld: "testtld", sortOrder: 0, claimsEnabled: true });
+    const nsId = sharedNamespaceIdFor("testtld");
+    const reqId = keccak256(stringToHex("req-ro-0001"));
+    const nowMs = Date.now();
+    await writer.db
+      .prepare(
+        `INSERT INTO pirate_v4_claims(
+           request_id, namespace_id, community_id, tld, label, generation, recipient, subject_id, author_id,
+           idempotency_key, source_sha256, request_hash, prepared_digest, prepared_json, max_gas_wei, created_at_ms
+         ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .bind(
+        reqId,
+        nsId,
+        communityId,
+        "testtld",
+        "sailor01",
+        "1",
+        memberWallet.address,
+        `community-issuer:${sess.account_id}`,
+        sess.author_id,
+        "idem-ro-00000001",
+        "a".repeat(64),
+        keccak256(stringToHex("reqhash-ro-0001")),
+        keccak256(stringToHex("prep-ro-0001")),
+        "{}",
+        "1000000000000",
+        nowMs,
+      )
+      .run();
+    await writer.db
+      .prepare(
+        `INSERT INTO pirate_v4_active_slots(namespace_id, label, request_id, generation, revision, updated_at_ms) VALUES(?,?,?,?,?,?)`,
+      )
+      .bind(nsId, "sailor01", reqId, "1", 1, nowMs)
+      .run();
+    await writer.db
+      .prepare(
+        `INSERT INTO pirate_v4_claim_observations(request_id, observation_digest, state, observation_json, created_at_ms) VALUES(?,?,?,?,?)`,
+      )
+      .bind(reqId, keccak256(stringToHex("obs-ro-0001")), "consumed", '{"state":"consumed"}', nowMs)
+      .run();
+
+    // Create a DB missing `pirate_v4_tlds` and verify startup refuses it loudly!
+    const bad = new DatabaseSync(badDbPath);
+    bad.exec("CREATE TABLE pirate_v4_claims (request_id TEXT PRIMARY KEY);");
+    bad.close();
+
+    const apiFetch: typeof fetch = async (input, init) => {
+      const req = new Request(typeof input === "string" ? input : input instanceof URL ? input.toString() : input, init);
+      const res = await communityProfilesApi(req, profilePorts as never);
+      return res ?? new Response("Not Found", { status: 404 });
+    };
+
+    await assert.rejects(
+      () =>
+        startPirateProfileHost({
+          communityName: "Sound Harbor",
+          communityOrigin,
+          claimsDbPath: badDbPath,
+          keyMaterial,
+          lookup: createCommunityApiProfileHostLookup({ claimsDbPath: badDbPath, communityOrigin, fetch: apiFetch }),
+          chain: { async observeOwnership() { return { active: false }; } },
+        }),
+      /claims_schema_missing_tables/,
+    );
+
+    // Close claim writer, then lock claims DB to 0444 inside a 0555 directory (simulating another Unix user with read-only access).
+    writer.close();
+    chmodSync(claimsDbPath, 0o444);
+    chmodSync(claimsDir, 0o555);
+
+    const lookup = createCommunityApiProfileHostLookup({ claimsDbPath, communityOrigin, fetch: apiFetch });
+    const found = await lookup.findClaimedName("testtld", "sailor01");
+    assert.ok(found, "createCommunityApiProfileHostLookup must resolve author_id on 0444/0555 read-only claims DB");
+    assert.equal(found.authorId, sess.author_id);
+    assert.equal(found.claimedWallet, memberWallet.address);
+
+    const profile = await lookup.readPublicProfile(found.authorId);
+    assert.equal(profile?.displayName, "Harbor Selector");
+    assert.equal(profile?.bio, "Live dub sets.");
+    assert.equal(profile?.posts.length, 1);
+    assert.equal(profile?.posts[0]!.title, "Evening Dub");
+
+    // Block member using the real community blocks store -> community public API hides name, bio, and media
+    // (matching the community site's own public visibility rule: "A blocked account's name, text and pictures are hidden").
+    await runtime.db
+      .prepare("INSERT OR REPLACE INTO karaoke_state(key, value) VALUES(?, ?)")
+      .bind(blockKey(sess.account_id), JSON.stringify({ at: Date.now() }))
+      .run();
+    const blockedProfile = await lookup.readPublicProfile(found.authorId);
+    assert.ok(blockedProfile, "blocked member matches community public API response");
+    assert.equal(blockedProfile.displayName, null, "blocked member displayName must be hidden");
+    assert.equal(blockedProfile.bio, null, "blocked member bio must be hidden");
+    assert.equal(blockedProfile.avatarUrl, null, "blocked member avatar must be hidden");
+    assert.equal(blockedProfile.coverUrl, null, "blocked member cover must be hidden");
+
+    // Missing/unknown authorId returns 404 -> null (plain page).
+    assert.equal(await lookup.readPublicProfile(`0x${"99".repeat(32)}`), null);
+
+    const roHost = await startPirateProfileHost({
+      communityName: "Sound Harbor",
+      communityOrigin,
+      claimsDbPath,
+      keyMaterial,
+      lookup,
+      chain: {
+        async observeOwnership() {
+          return { active: true, holder: memberWallet.address, tokenId: BigInt(found.tokenId!) };
+        },
+      },
+    });
+    try {
+      assert.deepEqual(roHost.allowedTlds(), ["testtld"]);
+    } finally {
+      await roHost.close();
+    }
+  } finally {
+    try { chmodSync(claimsDir, 0o755); } catch {}
+    try { chmodSync(claimsDbPath, 0o644); } catch {}
+    writer.close();
+    await runtime.dispose();
+    rmSync(tmpDir, { recursive: true, force: true });
   }
 });
