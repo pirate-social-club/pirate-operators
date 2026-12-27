@@ -2507,6 +2507,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
         ? [
             { label: v.communityAddress.kind === "hns" ? "Verified Handshake TLD" : "Verified ENS name", value: v.communityAddress.name },
             { label: "Sign-in and posting", value: v.selection!.origin },
+            ...(v.selection!.memberOrigins ?? []).map(value => ({
+              label: "Allow member sign-in and trust code served by this site", value,
+            })),
           ]
         : [{ label: "Address", value: new URL(v.selection!.origin).host }]),
     ];

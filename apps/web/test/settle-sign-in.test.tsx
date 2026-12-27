@@ -484,6 +484,12 @@ test("missing communityId falls back to full refresh", async () => {
   expect(times("/api/session")).toBe(3);
 });
 
+// Settings can show the button before the initial refresh enables it.
+function enabledSettingsSignIn() {
+  const action = button("Sign in");
+  return action?.matches(":enabled") ? action : undefined;
+}
+
 // Adapted from the earlier test that checked fallback to full refresh with
 // "Signed in": returning another account from /api/session must never finish as
 // a silent account swap. signInOnce stops on the mismatch without remembering
@@ -514,7 +520,7 @@ test("mismatched session address stops without Signed in, remembering, or extra 
     },
     "/#/settings",
   );
-  (await until(() => button("Sign in"))).click();
+  (await until(enabledSettingsSignIn)).click();
   await until(
     () =>
       bodyText().includes("Another account is signed in.") &&
@@ -718,7 +724,7 @@ test("V4 second verify stops on mismatched session address without running a thi
     },
     "/#/settings",
   );
-  (await until(() => button("Sign in"))).click();
+  (await until(enabledSettingsSignIn)).click();
   await until(
     () =>
       bodyText().includes("Another account is signed in.") &&
@@ -826,7 +832,7 @@ test("V4 second verify recovers session 2 CSRF on final refresh after one 500", 
     },
     "/#/settings",
   );
-  (await until(() => button("Sign in"))).click();
+  (await until(enabledSettingsSignIn)).click();
   await until(() => bodyText().includes("Signed in") && Boolean(button("Sign out")));
   expect(times("/api/auth/verify")).toBe(2);
   expect(times(CONFIG)).toBe(2);

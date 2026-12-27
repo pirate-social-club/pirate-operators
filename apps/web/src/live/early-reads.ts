@@ -4,7 +4,7 @@
 // session is known. Here only the community's settings are looked at: a
 // community without rewards is not asked for them.
 import type { EarlyReads } from "./early-read.ts";
-import { expectedCommunityId, memberFetch, publicService } from "./member-service.ts";
+import { communityOrigin, expectedCommunityId, memberFetch, memberGeneration, publicService } from "./member-service.ts";
 
 /** Fetches the code of the page this address names beside the application's own,
  * and runs none of it. The build writes the names of the files on this script. */
@@ -38,6 +38,8 @@ if (!page.pirateEarlyReads) {
   Object.defineProperties(reads, {
     publicService: { value: publicService || null },
     expectedCommunityId: { value: expectedCommunityId },
+    memberGeneration: { value: memberGeneration },
+    communityOrigin: { value: communityOrigin },
   });
   const ask = (path: string, when?: Promise<unknown>) => {
     const stop = new AbortController();
@@ -56,7 +58,7 @@ if (!page.pirateEarlyReads) {
     reads.set(path, Object.assign(state, { answer, stop, at: performance.now() }));
     return answer;
   };
-  ask("/api/session");
+  if (!publicService) ask("/api/session");
   ask("/.well-known/pirate-client.json");
   ask("/api/public/community");
   const settings = ask("/api/capabilities/opening");

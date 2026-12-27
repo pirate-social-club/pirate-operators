@@ -240,6 +240,7 @@ export interface Web2WizardView {
         communityId: Hex;
         installationId: Hex;
         configurationUri: string;
+        memberOrigins?: string[];
       });
   challenge: unknown | null;
   approvalBlock?: "web2_signed_home_required" | "web2_storage_check_required" | "web2_speech_check_required";
@@ -351,6 +352,8 @@ export interface Web2SetupInputs {
   publishingDelivery?(): Promise<"waiting" | OwnerBudgetGrant>;
   /** Optional CSPRNG pre-assigned community key from the signed host policy. */
   preassignedCommunityKey?: Hex;
+  /** Optional exact pages to show for approval when preparing a verified name. */
+  memberOrigins?: string[];
   /** Optional on-chain check refusing an already-registered pre-assigned ID. */
   checkCommunityUnregistered?(communityId: Hex): Promise<void>;
   /** Optional post-enrollment rev-2 Study, Karaoke, and Dance activation port. */
@@ -462,6 +465,7 @@ export async function createWeb2Setup(
       "web2_host_identity_required",
       503,
     );
+  const memberOrigins = input.memberOrigins?.slice();
   const template = structuredClone(input.deployment),
     configuration = structuredClone(input.configuration);
   exact(object(template), [
@@ -509,6 +513,9 @@ export async function createWeb2Setup(
     input.hostInstallationId,
     preassignedCommunityKey,
   );
+  if (journal.hostedOrigin && journal.plan && memberOrigins)
+    insist(canonical(memberOrigins) === canonical(journal.plan.config.app.memberOrigins ?? []),
+      "named_member_revision_unsupported", 409);
   const retainedKey = journal.plan?.profile.communityKey ?? journal.hostedOrigin?.binding.communityKey;
   if (preassignedCommunityKey !== undefined && retainedKey !== undefined) {
     insist(
@@ -1127,6 +1134,9 @@ export async function createWeb2Setup(
               communityId: journal.plan.config.communityId,
               installationId: journal.plan.config.installationId,
               configurationUri: journal.plan.uri,
+              ...(journal.plan.config.app.memberOrigins && {
+                memberOrigins: [...journal.plan.config.app.memberOrigins],
+              }),
             }
           : null,
       challenge: block ? null : journal.prepared?.typedData ?? null,
@@ -1482,6 +1492,7 @@ export async function createWeb2Setup(
             selected,
             binding?.communityKey ?? preassignedCommunityKey,
             binding?.installationId,
+            binding ? memberOrigins : undefined,
           );
           journal.request = request;
           journal.plan = wire(planDocument(plan));

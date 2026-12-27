@@ -16,6 +16,7 @@ import type { HostIdentities } from "./web2-host-keys.ts";
 const BACK: Record<CopyRoot, RegExp[]> = {
   state: [
     ...DATABASES,
+    /^phone\/address-ed25519\.pkcs8\.der$/,
     /^data\/objects\/([\w.-]+\/)*[\w.-]+$/,
     /^inputs\/((publisher|operator|live-feed|drawing)\.hex|readback\.key|server\.(key|crt)|upstream-ca\.crt)$/,
     // The key agent gives out the publishing credential only with the approval of these inputs beside them.

@@ -89,6 +89,7 @@ export interface SignInChallenge {
 }
 /** A V4 session ends no later than its sign-in can still be relayed. */
 export const SIGN_IN_SESSION_S = 30 * 86400;
+const NAMED_SESSION_MS = 12 * 60 * 60 * 1000;
 /**
  * Without a V4 configuration the challenge is exactly the SIWE message. With
  * one, an account whose public results are off is also given only that
@@ -202,6 +203,24 @@ export async function loginVerify(
   verify: VerifyLogin,
   time = Date.now(),
 ) {
+  const { sessionToken, ...result } = await completeLogin(db, context, id, signature, verify, time);
+  return { cookie: cookie(sessionToken), ...result };
+}
+
+/** The named page has a separate row scope. Its token never becomes a cookie. */
+export async function namedLoginVerify(
+  db: D1Database, context: AuthContext, id: string, signature: string, verify: VerifyLogin,
+  now: () => number,
+) {
+  insist(context.origin.startsWith("named-member:"), "wrong_login_scope", 403);
+  const { sessionToken } = await completeLogin(db, context, id, signature, verify, now(), now);
+  return { token: sessionToken, expiresInMs: NAMED_SESSION_MS };
+}
+
+async function completeLogin(
+  db: D1Database, context: AuthContext, id: string, signature: string, verify: VerifyLogin,
+  time: number, namedClock?: () => number,
+) {
   insist(
     /^[a-f0-9]{64}$/.test(id) &&
       /^0x[0-9a-f]+$/i.test(signature) &&
@@ -229,7 +248,7 @@ export async function loginVerify(
     401,
   );
   const c = { ...row, kind: row.kind ?? "siwe" };
-  insist(c.kind === "siwe" || c.kind === "sign-in-v4", "invalid_login");
+  insist(c.kind === "siwe" || (!namedClock && c.kind === "sign-in-v4"), "invalid_login");
   // A SIWE challenge never carries an authorization; only a V4 sign-in does.
   const signIn =
     c.kind === "sign-in-v4"
@@ -240,12 +259,14 @@ export async function loginVerify(
     "invalid_login_signature",
     401,
   );
-  time = Math.max(time, Date.now());
+  time = Math.max(time, (namedClock ?? Date.now)());
   const accountId = crypto.randomUUID(),
     bindingId = crypto.randomUUID();
   const sessionToken = token(),
     sessionHash = hashText(sessionToken),
-    csrf = token();
+    // A named row is unreachable by cookies and has no CSRF secret. Reserve
+    // its unused field for the immutable end of the ordinary login window.
+    csrf = namedClock ? `until:${time + SIGN_IN_SESSION_S * 1000}:${c.subject}` : token();
   const open =
     "EXISTS(SELECT 1 FROM login_challenges WHERE challenge_id=? AND consumed=0 AND expires_at>?)";
   const statements = [
@@ -279,7 +300,7 @@ export async function loginVerify(
               time + SIGN_IN_SESSION_S * 1000,
               (Number(signIn.signIn.issuedAt) + SIGN_IN_SESSION_S) * 1000,
             )
-          : time + SIGN_IN_SESSION_S * 1000,
+          : time + (namedClock ? NAMED_SESSION_MS : SIGN_IN_SESSION_S * 1000),
         c.subject,
         id,
         time,
@@ -353,7 +374,7 @@ export async function loginVerify(
     401,
   );
   return {
-    cookie: cookie(sessionToken),
+    sessionToken,
     csrf,
     // The row itself: meta.changes also counts what the learning triggers write.
     ...(signIn && result[3]!.results.length === 1
@@ -366,6 +387,14 @@ export async function loginVerify(
 export interface BlockedAccess {
   evenBlocked?: boolean;
 }
+// Only the exact, internally dispatched request carries this authority.
+// Clones and outgoing requests cannot inherit it through headers.
+const actions = /* @__PURE__ */ new WeakMap<Request, { context: AuthContext; session: AccountSession }>();
+export const isMemberAction = (request: Request) => actions.has(request);
+export function bindMemberAction(request: Request, context: AuthContext, session: AccountSession) {
+  actions.set(request, { context, session });
+}
+
 export async function accountSession(
   request: Request,
   db: D1Database,
@@ -374,6 +403,12 @@ export async function accountSession(
   { evenBlocked = false }: BlockedAccess = {},
 ): Promise<AccountSession> {
   insist(new URL(request.url).origin === context.origin, "wrong_host", 403);
+  const action = actions.get(request);
+  if (action) {
+    insist(context.communityId === action.context.communityId && context.origin === action.context.origin &&
+      action.session.expires_at > time, "session_required", 401);
+    return action.session;
+  }
   const value = request.headers
     .get("cookie")
     ?.split(";")
@@ -381,6 +416,40 @@ export async function accountSession(
     .find((x) => x.startsWith("__Host-community_session="))
     ?.slice(25);
   insist(value && /^[a-f0-9]{64}$/.test(value), "session_required", 401);
+  return readSession(db, context, value, time, evenBlocked);
+}
+
+export async function namedAccountSession(
+  request: Request, db: D1Database, context: AuthContext, time: number, logout: boolean, renew = true,
+) {
+  const token = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.get("authorization") ?? "");
+  insist(token && context.origin.startsWith("named-member:"), "session_required", 401);
+  const session = await readSession(db, context, token[1], time, logout);
+  if (logout) return session;
+  const bound = /^until:([0-9]+):(0x[0-9a-f]{40})$/.exec(session.csrf_token);
+  const end = Number(bound?.[1]);
+  insist(bound?.[2] === session.wallet && Number.isSafeInteger(end) && end > time, "session_required", 401);
+  if (!renew) return session;
+  // Never recreate a row, renew after expiry or shorten a concurrent renewal.
+  // The checked account and binding must still own this exact session.
+  const renewed = await db.prepare(
+    `UPDATE community_sessions SET expires_at=MIN(?, MAX(expires_at, ?))
+     WHERE session_hash=? AND community_id=? AND community_origin=? AND expires_at>?
+       AND account_id=? AND binding_id=? AND csrf_token=?
+       AND EXISTS (SELECT 1 FROM credential_bindings WHERE account_id=? AND binding_id=?
+         AND namespace='moss' AND network=6343 AND subject=?)
+       AND NOT ${isBlocked("community_sessions.account_id")}
+     RETURNING expires_at`,
+  ).bind(end, time + NAMED_SESSION_MS, session.session_hash, context.communityId, context.origin, time,
+    session.account_id, session.binding_id, session.csrf_token, session.account_id,
+    session.binding_id, session.wallet).first<{ expires_at: number }>();
+  insist(renewed, "session_required", 401);
+  return { ...session, expires_at: renewed.expires_at };
+}
+
+async function readSession(
+  db: D1Database, context: AuthContext, value: string, time: number, evenBlocked: boolean,
+): Promise<AccountSession> {
   const s = await db
     .prepare(
       `SELECT s.session_hash,s.account_id,s.binding_id,s.csrf_token,s.expires_at,
@@ -406,7 +475,7 @@ export async function authenticatedWrite(
   requestOrigin(request, context.origin);
   const s = await accountSession(request, db, context, undefined, access);
   insist(
-    equalTokens(request.headers.get("x-csrf-token") ?? "", s.csrf_token),
+    isMemberAction(request) || equalTokens(request.headers.get("x-csrf-token") ?? "", s.csrf_token),
     "csrf_required",
     403,
   );
