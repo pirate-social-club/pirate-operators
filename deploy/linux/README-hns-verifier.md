@@ -33,6 +33,18 @@ Keep `HOSTED_PRIMARY_KEYS` in hosted enrollment custody. Its JSON contains
 the independent hex `requestKey` and `answerKey`. This approval key is
 separate from all chain keys and never enters the verifier.
 
+For a site enabling private practice, include a reviewed `practice` object
+on its route with `learningRecords` and `learningRecordsRuntimeHash` from
+the activation template, both in lowercase hex with a `0x` prefix. Without
+those pins the registrar refuses new revision 2 approvals. Enrollment still
+requires revision 1. A recheck verifies the original registration and the
+safe successor, then challenges the publisher against that exact revision.
+
+A missing approval secret leaves ordinary enrollment and saved replies
+available. Restoring access to the encrypted deployment state is required
+to remove the registrar key. Removal preserves the recorded approval binding
+even if the value in custody has changed. Rotate it in a separate update.
+
 The registrar uses `registrarInstallationTransport` for the table.
 A listed origin never retries through direct fetch. Keep its
 row in place during outages or rotation. Losing a whole row makes that

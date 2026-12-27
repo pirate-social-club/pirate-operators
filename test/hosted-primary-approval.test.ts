@@ -202,6 +202,10 @@ test("a private registration survives lost signing, controller rechecks and over
   await publish(current);
   await worker.restart({ primaryConfiguration: configuration });
   await refused(next, "unauthorized");
+  await worker.restart({ primaryConfiguration: { ...configuration, routes: [
+    { ...route, practice: { ...practice, learningRecordsRuntimeHash: publicId() } },
+  ] } });
+  await refused(next, "unauthorized");
   assert.equal(reads, count);
   await worker.restart({ primaryConfiguration: pinned });
   const stale = await recheck(next);
@@ -213,6 +217,9 @@ test("a private registration survives lost signing, controller rechecks and over
   assert.equal(fourth.status, 200, JSON.stringify(fourth));
   const active = body(fourth.body.primaryApproval);
   assert.deepEqual(active, { ...signed, ...observed, issuedAt: active.issuedAt, sequence: 4, hostFingerprint: f.state.hostFingerprint });
+  await worker.restart({ primaryKeys: JSON.stringify({ routes: keys.routes }) });
+  const withoutSigner = await recheck(await move(4));
+  assert.deepEqual(withoutSigner, { status: 503, body: { error: "hns_primary_check_unavailable" } });
   const afterMove = reads;
   for (const primaryKeys of [null, "{"]) {
     await worker.restart({ primaryKeys });

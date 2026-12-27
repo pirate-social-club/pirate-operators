@@ -172,8 +172,9 @@ export async function publicHostedStatus(r: HostedRuntime, e: Enrollment, purpos
  * HTTPS site immediately before the registrar signs or broadcasts registration.
  * The response is not evidence transported across time: it must be a fresh
  * no-store readback from the enrollment's exact origin, and every validated
- * configuration field must equal the configuration committed in the enrollment. */
-async function checkPublisher(r: HostedRuntime, e: Enrollment) {
+ * configuration field must equal the enrollment for registration, or the
+ * safe authorized configuration for a later recheck. */
+async function checkPublisher(r: HostedRuntime, e: Enrollment, expected = e.plan.config) {
   const origin = new URL(e.plan.config.app.origin);
   insist(origin.protocol === "https:", "installation_origin_not_https", 409);
   const url = new URL("/.well-known/pirate-community.json", origin);
@@ -230,7 +231,7 @@ async function checkPublisher(r: HostedRuntime, e: Enrollment) {
     throw new CommunityError("installation_readback_invalid", 503);
   }
   insist(
-    canonical(installed) === canonical(e.plan.config),
+    canonical(installed) === canonical(expected),
     "installation_configuration_mismatch",
     409,
   );
@@ -325,7 +326,7 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
         try {
           const body = await jsonBody(request, 40 * 1024);
           await assertHostedSchema(r.db, r.schemaContext);
-          return hostedResponse(await recheckPrimary(r, body, e => checkPublisher(r, e)));
+          return hostedResponse(await recheckPrimary(r, body, (e, expected) => checkPublisher(r, e, expected)));
         } catch (error) {
           const failure = primaryError(error);
           const reply = hostedResponse({ error: failure.code, ...failure.details }, failure.status);

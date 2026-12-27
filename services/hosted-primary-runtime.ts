@@ -1,6 +1,7 @@
 import { isCanonicalSharedLabel } from "../packages/community-names/v4-codec.ts";
 import { Buffer } from "node:buffer";
-import { exact, hashJson, insist, object, text } from "../packages/community/common.ts";
+import { address } from "../packages/community/manifest-core.ts";
+import { bytes32, exact, hashJson, insist, object, text } from "../packages/community/common.ts";
 import { verifierKeys } from "../packages/community/hns-verifier-exchange.ts";
 import { registrarInstallationTransport } from "./hns-verifier-client.ts";
 
@@ -15,7 +16,11 @@ export function primaryConfiguration(input: unknown) {
   insist(Array.isArray(row.routes) && row.routes.length > 0 && row.routes.length <= 8, invalid);
   const routes = row.routes.map(value => {
     const route = object(value);
-    exact(route, ["origin", "endpoint", "binding", "serviceId"]);
+    exact(route, ["origin", "endpoint", "binding", "serviceId", ...("practice" in route ? ["practice"] : [])]);
+    const pin = "practice" in route ? object(route.practice) : undefined;
+    if (pin) exact(pin, ["learningRecords", "learningRecordsRuntimeHash"]);
+    const practice = pin && Object.freeze({ learningRecords: address(pin.learningRecords),
+      learningRecordsRuntimeHash: bytes32(pin.learningRecordsRuntimeHash) });
     const origin = text(route.origin, 261), endpoint = text(route.endpoint, 300);
     const binding = text(route.binding, 64), serviceId = text(route.serviceId, 36);
     const site = new URL(origin), target = new URL(endpoint);
@@ -27,7 +32,7 @@ export function primaryConfiguration(input: unknown) {
       target.protocol === "https:" && endpoint === target.origin + "/check" &&
       hostname(target.hostname) && target.hostname !== site.hostname &&
       /^HNS_[A-Z0-9_]+$/.test(binding) && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(serviceId), invalid);
-    return Object.freeze({ origin, endpoint, binding, serviceId });
+    return Object.freeze({ origin, endpoint, binding, serviceId, ...(practice ? { practice } : {}) });
   });
   for (const field of ["origin", "binding", "serviceId"] as const)
     insist(new Set(routes.map(route => route[field])).size === routes.length, invalid);
@@ -35,22 +40,31 @@ export function primaryConfiguration(input: unknown) {
 }
 
 export type PrimaryConfiguration = ReturnType<typeof primaryConfiguration>;
+function keyDocument(input: unknown) {
+  return object(JSON.parse(text(input, 16384)));
+}
+
+function routeKeys(secrets: Record<string, unknown>, binding: string) {
+  const pair = object(secrets[binding]);
+  exact(pair, ["requestKey", "answerKey"]);
+  const requestKey = text(pair.requestKey), answerKey = text(pair.answerKey);
+  verifierKeys({ requestKey, answerKey });
+  for (const [name, other] of Object.entries(secrets)) {
+    if (name === binding || !other || typeof other !== "object") continue;
+    const values = [Reflect.get(other, "requestKey"), Reflect.get(other, "answerKey")];
+    insist(!values.includes(requestKey) && !values.includes(answerKey), invalid);
+  }
+  return { requestKey, answerKey };
+}
+
+// Provisioning requires the complete set. A running Worker only needs
+// the keys for the selected operation.
 export function primarySecrets(config: PrimaryConfiguration, input: unknown) {
-  const keys = object(JSON.parse(text(input, 16384)));
+  const keys = keyDocument(input);
   exact(keys, ["privateKey", "routes"]);
   const secrets = object(keys.routes);
   exact(secrets, config.routes.map(route => route.binding));
-  const used = new Set<string>();
-  const routes = config.routes.map(route => {
-    const pair = object(secrets[route.binding]);
-    exact(pair, ["requestKey", "answerKey"]);
-    const requestKey = text(pair.requestKey), answerKey = text(pair.answerKey);
-    verifierKeys({ requestKey, answerKey });
-    insist(!used.has(requestKey) && !used.has(answerKey), invalid);
-    used.add(requestKey);
-    used.add(answerKey);
-    return { ...route, requestKey, answerKey };
-  });
+  const routes = config.routes.map(route => ({ ...route, ...routeKeys(secrets, route.binding) }));
   return { privateKey: keys.privateKey, routes };
 }
 
@@ -60,17 +74,25 @@ export function primaryRuntime(config: PrimaryConfiguration, env: {
 }) {
   const { keyId, spki, routes } = config;
   const listed = (origin: string) => routes.some(route => route.origin === origin);
-  const keys = primarySecrets(config, env.HOSTED_PRIMARY_KEYS);
-  const readInstallation = registrarInstallationTransport(keys.routes.map(route => ({
-    kind: "hns-primary", origin: route.origin, endpoint: route.endpoint,
-    requestKey: route.requestKey, answerKey: route.answerKey,
-    binding: env[route.binding as `HNS_${string}`],
-  })));
+  // Select from the public table even when custody is unavailable. Only
+  // the private transport reads credentials, after selecting its route.
+  const readInstallation = registrarInstallationTransport(routes.map(route => {
+    let pair: ReturnType<typeof routeKeys> | undefined;
+    const credentials = () => pair ??= routeKeys(object(keyDocument(env.HOSTED_PRIMARY_KEYS).routes), route.binding);
+    return {
+      kind: "hns-primary" as const, origin: route.origin, endpoint: route.endpoint,
+      get requestKey() { return credentials().requestKey; },
+      get answerKey() { return credentials().answerKey; },
+      get binding() { return env[route.binding as `HNS_${string}`]; },
+    };
+  }));
   // A temporarily unavailable approval key must not lose a registration or
   // prevent retrieval of a previously signed approval.
   const primary = Object.freeze({
     listed,
+    practice: (origin: string) => routes.find(route => route.origin === origin)?.practice,
     async sign(body: object) {
+      const keys = keyDocument(env.HOSTED_PRIMARY_KEYS);
       const privateKey = await crypto.subtle.importKey("pkcs8",
         new Uint8Array(Buffer.from(text(keys.privateKey, 256), "base64")), "Ed25519", false, ["sign"]);
       const publicKey = await crypto.subtle.importKey("spki",

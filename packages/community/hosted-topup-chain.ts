@@ -66,7 +66,11 @@ export interface HostedRuntime {
   funder: HostedSigner;
   /** Retrieve public immutable configuration bytes through the selected pin service. */
   readConfiguration: (uri: string) => Promise<Response>;
-  primary?: { listed(origin: string): boolean; sign(body: object): Promise<object> };
+  primary?: {
+    listed(origin: string): boolean;
+    practice(origin: string): { learningRecords: Address; learningRecordsRuntimeHash: Hex } | undefined;
+    sign(body: object): Promise<object>;
+  };
   /** A listed origin can only use its configured private verifier. */
   readInstallation?: typeof fetch;
 }

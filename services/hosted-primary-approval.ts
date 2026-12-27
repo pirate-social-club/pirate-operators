@@ -1,8 +1,12 @@
+import { keccak256, zeroAddress } from "viem";
+import { learningResultsV5Abi } from "../packages/protocol/generated/learning-results-v5.ts";
+import { preparePin } from "../packages/community/ipfs.ts";
+import { observeWeb2Registration } from "../packages/community/web2-registration-chain.ts";
 import { verifyAccountTypedData } from "../packages/community/account-signature-verifier.ts";
-import { bytes32, canonical, CommunityError, exact, hashJson, insist, object, text } from "../packages/community/common.ts";
+import { bytes32, canonical, CommunityError, exact, hashJson, hashText, insist, object, text } from "../packages/community/common.ts";
 import { assertDeployment, assertFreshBlock, safeView, signature, type Enrollment } from "../packages/community/hosted-enrollment.ts";
-import { loadEnrollment } from "../packages/community/hosted-enrollment-store.ts";
-import type { HostedRuntime } from "../packages/community/hosted-topup-chain.ts";
+import { allOperations, loadEnrollment } from "../packages/community/hosted-enrollment-store.ts";
+import { unsignedOperation, type HostedRuntime } from "../packages/community/hosted-topup-chain.ts";
 import type { ObservedPeer } from "../packages/community/hns-verifier-exchange.ts";
 import { directoryV3Abi, web2Binding } from "../packages/community/web2-directory.ts";
 import type { Web2InstallationPlanCommitment } from "../packages/community/web2-installation-commitment.ts";
@@ -58,7 +62,8 @@ async function issue(r: HostedRuntime, e: Enrollment, check: Observation, previo
   const sequence = previous + 1;
   insist(Number.isSafeInteger(sequence), unavailable, 503);
   const approval = await r.primary!.sign({ schema: "pirate.hns-primary-approval/1", ...identity(e),
-    hostFingerprint: check.hostFingerprint, ...check.observed, issuedAt: r.now(), sequence });
+    hostFingerprint: check.hostFingerprint, ...check.observed, issuedAt: r.now(), sequence })
+    .catch(() => { throw new CommunityError(unavailable, 503); });
   // D1 executes the comparison and append in one statement. Only return a
   // committed record, including when another attempt won the same request.
   await r.db.prepare(`INSERT INTO hosted_primary(installation_id,enrollment_id,sequence,request_hash,record)
@@ -111,6 +116,36 @@ function parseRequest(body: Record<string, unknown>) {
   } catch { throw new CommunityError(unauthorized, 409); }
 }
 
+// Reprove the original registration from its own receipt. Revision two
+// may add the reviewed learning contract and change nothing else.
+async function practiceSuccessor(r: HostedRuntime, e: Enrollment, blockNumber: bigint) {
+  const { profile, config } = e.plan;
+  const pin = r.primary!.practice(config.app.origin);
+  insist(pin && config.configurationRevision === 1 && config.learningRecords === zeroAddress, unauthorized, 409);
+  const op = (await allOperations(r.db, e.id)).find(row => row.kind === "registration");
+  insist(op?.raw && op.tx_hash, unavailable, 503);
+  const original = await observeWeb2Registration(r.client, {
+    ...unsignedOperation(op), schema: "pirate.web2-directory-original/3", plan: e.plan,
+    rawTransaction: op.raw, transactionHash: op.tx_hash,
+  });
+  insist(original.status === "consumed" && original.receipt.blockNumber <= blockNumber, unavailable, 503);
+  const address = pin.learningRecords;
+  const code = await r.client.getCode({ address, blockNumber });
+  insist(code && code !== "0x" && keccak256(code) === pin.learningRecordsRuntimeHash, unauthorized, 409);
+  const call = { address, abi: learningResultsV5Abi, blockNumber } as const;
+  const [communityId, directory, runtime, admitted] = await Promise.all([
+    r.client.readContract({ ...call, functionName: "communityId" }),
+    r.client.readContract({ ...call, functionName: "directory" }),
+    r.client.readContract({ ...call, functionName: "directoryRuntimeHash" }),
+    r.client.readContract({ ...call, functionName: "isAdmitted" }),
+  ]);
+  insist(communityId === profile.communityId && directory.toLowerCase() === profile.directory &&
+    runtime === profile.directoryCodeHash && admitted, unauthorized, 409);
+  const expected = { ...config, configurationRevision: 2, learningRecords: address };
+  const { uri } = await preparePin(new TextEncoder().encode(canonical(expected)), "application/json");
+  return { expected, uri };
+}
+
 async function authorize(r: HostedRuntime, request: ReturnType<typeof parseRequest>) {
   const { message, controllerSignature } = request;
   const e = await loadEnrollment(r.db, message.enrollmentId);
@@ -121,14 +156,21 @@ async function authorize(r: HostedRuntime, request: ReturnType<typeof parseReque
   const safe = await safeView(r.client, r.policy, r.now);
   const call = { address: profile.directory, abi: directoryV3Abi,
     args: [profile.communityId], blockNumber: safe.number } as const;
-  const [community, binding] = await Promise.all([
+  const [community, binding, origin] = await Promise.all([
     r.client.readContract({ ...call, functionName: "getCommunity" }),
     r.client.readContract({ ...call, functionName: "getBinding" }),
+    r.client.readContract({ ...call, functionName: "getOrigin" }),
   ]);
+  const current = community.configuration, revision = community.configurationRevision;
   insist(canonical(binding) === canonical(web2Binding(profile)) &&
-    community.configuration.controller.toLowerCase() === config.controller &&
-    community.configuration.publisher.toLowerCase() === config.publisher &&
-    community.configuration.sha256Digest === hashJson(config), unauthorized, 409);
+    origin.sha256Digest === hashText(config.app.origin) && origin.revision === 1n && origin.controllerRevision === 1n &&
+    current.controller.toLowerCase() === config.controller && current.publisher.toLowerCase() === config.publisher &&
+    current.operatorPayments.toLowerCase() === config.operatorPayments && (revision === 1n || revision === 2n),
+    unauthorized, 409);
+  const { expected, uri } = revision === 1n ? { expected: config, uri: e.plan.uri } :
+    await practiceSuccessor(r, e, safe.number);
+  insist(current.learningRecords.toLowerCase() === expected.learningRecords &&
+    current.sha256Digest === hashJson(expected) && current.uri === uri, unauthorized, 409);
   const valid = await verifyAccountTypedData(r.client, {
     address: config.controller, signature: controllerSignature, blockNumber: safe.number,
     data: {
@@ -144,11 +186,11 @@ async function authorize(r: HostedRuntime, request: ReturnType<typeof parseReque
   insist((await r.client.getBlock({ blockNumber: safe.number })).hash === safe.hash, unavailable, 503);
   assertFreshBlock(safe, r.policy, r.now());
   insist(valid, unauthorized, 409);
-  return e;
+  return { e, expected };
 }
 
 export async function recheckPrimary(r: HostedRuntime, body: Record<string, unknown>,
-  observe: (e: Enrollment) => Promise<Observation>) {
+  observe: (e: Enrollment, expected: Enrollment["plan"]["config"]) => Promise<Observation>) {
   const request = parseRequest(body);
   const { enrollmentId, previousSequence, validUntil, hostFingerprint } = request.message;
   const result = (primaryApproval: unknown) => ({ schema: "pirate.hns-primary-recheck-result/1", enrollmentId, primaryApproval });
@@ -157,7 +199,7 @@ export async function recheckPrimary(r: HostedRuntime, body: Record<string, unkn
   if (saved) return result(saved);
   const now = BigInt(r.now());
   insist(validUntil > now && validUntil <= now + 90n * 86400n, expired, 409);
-  const e = await authorize(r, request);
+  const { e, expected } = await authorize(r, request);
   const row = await newest(r, e);
   insist(row && row.sequence > 0, unauthorized, 409);
   if (row.sequence !== Number(previousSequence)) {
@@ -165,7 +207,7 @@ export async function recheckPrimary(r: HostedRuntime, body: Record<string, unkn
     if (concurrent) return result(concurrent);
     outdated(row.sequence);
   }
-  const check = await observe(e);
+  const check = await observe(e, expected);
   insist("0x" + check.hostFingerprint === hostFingerprint, refused, 503);
   insist(validUntil > BigInt(r.now()), expired, 409);
   return result(await issue(r, e, check, row.sequence, requestHash));

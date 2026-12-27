@@ -65,17 +65,19 @@ export async function managedCustody(projectId: string, clean: Record<string, st
   return { read, state: await read("/runner", "PIRATE_WIZARD_STATE_PASSWORD") };
 }
 
+async function storedResource(directory: string, prefix: string, material: string, name: string) {
+  const relative = prefix + "/managed/" + name + ".json";
+  const bytes = await readPrivateText(join(directory, ".alchemy/state", relative), 4 * 1024 * 1024);
+  return object(JSON.parse(unseal(bytes, material, "alchemy-state:" + relative)));
+}
+
 // A matching public version alone cannot prove completion after a lost reply.
 // Join both live resources and the exact encrypted output before advancing.
 // Returns true when the last change of the service broke off. Alchemy then holds
 // the state it wanted, and the last confirmed one as `old`.
 export async function checkStoredService(directory: string, target: OriginPorts["target"],
   pkg: StockPackage, material: string, observed: WorkerState) {
-  async function load(name: string) {
-    const relative = target.prefix + "/managed/" + name + ".json";
-    const bytes = await readPrivateText(join(directory, ".alchemy/state", relative), 4 * 1024 * 1024);
-    return object(JSON.parse(unseal(bytes, material, "alchemy-state:" + relative)));
-  }
+  const load = (name: string) => storedResource(directory, target.prefix, material, name);
   const db = await load("HostedDatabase"), service = await load("HostedService");
   const output = await load("__stack_output__");
   const attr = object(service.attr), database = object(db.attr), env = object(object(service.props).env);
@@ -99,6 +101,21 @@ export async function checkStoredService(directory: string, target: OriginPorts[
   return interrupted;
 }
 
+// Removing the registrar must preserve the installed approval secret even
+// during a custody rotation. The plan below still requires an exact noop.
+function installedApproval(service: Record<string, unknown>) {
+  const name = "HOSTED_PRIMARY_KEYS";
+  insist(Array.isArray(service.bindings), "unexpected_binding_set");
+  const matches = service.bindings.map(object).filter(row => row.sid === name);
+  insist(matches.length === 1, "unexpected_binding_set");
+  const entries = object(matches[0]!.data).bindings;
+  insist(Array.isArray(entries) && entries.length === 1, "unexpected_binding_set");
+  const value = object(entries[0]).text;
+  insist(typeof value === "string" && value.length >= 32 &&
+    same(entries, [{ name, type: "secret_text", text: value }]), "unexpected_binding_set");
+  return value;
+}
+
 async function environment(change: Change) {
   const { target, armed, clean, pkg, custody } = change;
   insist(clean.PATH && clean.TMPDIR, "operator_environment_required");
@@ -110,7 +127,16 @@ async function environment(change: Change) {
     MANAGED_WEB2_PLAN_ID: pkg.identity.planId, MANAGED_WEB2_PACKAGE_DIGEST: target.packageDigest,
     PIRATE_WIZARD_STATE_PASSWORD: custody.state,
   };
-  if (pkg.configuration.primary) env.HOSTED_PRIMARY_KEYS = await custody.read("/services/hosted-enrollment", "HOSTED_PRIMARY_KEYS");
+  if (pkg.configuration.primary) {
+    if (armed) env.HOSTED_PRIMARY_KEYS = await custody.read("/services/hosted-enrollment", "HOSTED_PRIMARY_KEYS");
+    else {
+      const service = await storedResource(change.directory, target.prefix, custody.state, "HostedService");
+      const installed = installedApproval(service);
+      if (service.status === "updating")
+        insist(installedApproval(object(service.old)) === installed, "unexpected_binding_update");
+      env.HOSTED_PRIMARY_KEYS = installed;
+    }
+  }
   if (armed) {
     const material = await custody.read("/services/hosted-enrollment", target.registrarReference);
     insist(/^0x[a-f0-9]{64}(?![\s\S])/.test(material) &&
