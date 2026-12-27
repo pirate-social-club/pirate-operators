@@ -1624,6 +1624,7 @@ for (const width of [390, 1280]) {
       // The chat shares the row with the camera. Hiding it gives the camera
       // exactly the space it had before Start.
       expect(before!.width).toBeCloseTo(760, 0);
+      expect(Math.abs(before!.width / before!.height - 16 / 9)).toBeLessThan(0.02);
       const chat = page.locator("section[data-live-chat]");
       await expect(chat).toBeVisible();
       const panel = (await chat.boundingBox())!;
