@@ -2543,11 +2543,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
         ? [
             { label: v.communityAddress.kind === "hns" ? "Verified Handshake TLD" : "Verified ENS name", value: v.communityAddress.name },
             { label: "Sign-in and posting", value: v.selection!.origin },
-            ...(v.selection!.memberOrigins ?? []).map(value => ({
-              label: "Allow member sign-in and trust code served by this site", value,
-            })),
           ]
         : [{ label: "Address", value: new URL(v.selection!.origin).host }]),
+      ...(v.selection!.memberOrigins ?? []).map(value => ({
+        label: "Allow member sign-in and trust code served by this site", value,
+      })),
     ];
     const f = failure();
     if (kind === "register") rows.push({ label: "Connected wallet", value: v.selection!.controller });
