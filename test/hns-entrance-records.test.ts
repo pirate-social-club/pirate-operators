@@ -2726,6 +2726,7 @@ test("registrar Handshake readback requires fresh independent delegation and the
     const older = nowSeconds - 1200;
     const lag = "b".repeat(64);
     const gate = Promise.withResolvers<void>();
+    const serviceGate = Promise.withResolvers<void>();
     async function source(address: string) {
       const credential = randomBytes(24).toString("hex");
       const expected = "Basic " + Buffer.from("x:" + credential).toString("base64");
@@ -2744,6 +2745,7 @@ test("registrar Handshake readback requires fresh independent delegation and the
           return;
         }
         if (state.mode === "hold") await gate.promise;
+        if (state.mode === "service hold") await serviceGate.promise;
         if (state.mode === "redirect") return res.writeHead(307, { Location: "/other" }).end();
         if (state.mode === "down") return res.writeHead(503).end("unavailable");
         if (state.mode === "stall") {
@@ -2755,7 +2757,7 @@ test("registrar Handshake readback requires fresh independent delegation and the
         const transcript = [
           ["getblockchaininfo", [], { chain: "main", blocks: height, bestblockhash: tip, verificationprogress: 1 }],
           ["getblockheader", [tip, true], { height, hash: tip, time: state.time }],
-          ["getnameinfo", ["example", true], { info: { state: "CLOSED" } }],
+          ["getnameinfo", ["example", true], { info: state.mode === "absent" ? null : { state: "CLOSED" } }],
           ["getnameresource", ["example", true], { records: state.records }],
         ] as const;
         const entry = transcript.find(([method, params]) => body === JSON.stringify({ method, params }));
@@ -2945,6 +2947,68 @@ test("registrar Handshake readback requires fresh independent delegation and the
       assert.equal(await wire.send(now, id), 200);
       assert.equal(requests.length, before + 2);
       assert.equal(await wire.send(now, id), 403);
+    });
+
+    await t.test("private verifier admits only the registrar under public load and bounds each site and the machine", async t => {
+      const { privateVerifier } = await import("./fixtures/private-verifier.ts");
+      const service = await privateVerifier(t, dir, options, challenge);
+      const start = requests.length;
+      const initial = calls();
+      await service.refuseStrangers();
+      assert.equal(calls(), initial);
+      await verify(service.worker);
+      assert.equal(requests.length, start + 1);
+      service.checkPublicLoad();
+
+      const retry = (readInstallation: typeof fetch) => f.post("/redeem", registrationAuth,
+        createHostedEnrollmentService({ ...f.runtime, readInstallation }));
+      const refusal = async (error: string, transport = service.read) => {
+        assert.deepEqual(await retry(transport), { status: 503, body: { error } });
+        assert.equal(f.state.registrarSignatures, 0);
+        assert.equal(f.state.sendCount, 0);
+        assert.equal(requests.length, start + 1);
+        assert.deepEqual(await allOperations(f.db, e.id), []);
+      };
+      const prior = calls();
+      for (const missing of service.missing) await refusal("hns_verifier_unavailable", missing);
+      assert.equal(service.directCalls(), 0);
+      assert.equal(calls(), prior);
+      b.state.mode = "down";
+      await refusal("hns_verifier_unavailable");
+      b.state.mode = "ok";
+      b.state.records.reverse();
+      try { await refusal("hns_sources_disagree"); }
+      finally { b.state.records.reverse(); }
+      b.state.mode = "absent";
+      await refusal("hns_sources_disagree");
+      a.state.mode = "absent";
+      await refusal("hns_name_missing");
+      a.state.mode = "ok";
+      b.state.mode = "service hold";
+      const blocked = b.state.calls;
+      const pending = [service.check(), service.check()];
+      const arrived = async (n: number) => {
+        const end = Date.now() + 2500;
+        while (b.state.calls < blocked + n && Date.now() < end) await delay(10);
+        assert.equal(b.state.calls, blocked + n);
+      };
+      try {
+        await arrived(2);
+        await refusal("hns_verifier_busy");
+        pending.push(service.checkOther());
+        await arrived(3);
+        assert.equal(await service.checkOther(), "hns_verifier_busy");
+        assert.equal(b.state.calls, blocked + 3);
+      } finally {
+        b.state.mode = "ok";
+        serviceGate.resolve();
+        await Promise.allSettled(pending);
+      }
+      // The second name has no records on these authorities.
+      assert.deepEqual(await Promise.all(pending), ["ok", "ok", "hns_name_missing"]);
+      await verify(service.read);
+      assert.equal(requests.length, start + 4);
+      assert.deepEqual(faults, []);
     });
 
     await t.test("workerd checks a fresh authenticated answer before the existing approval gate", async () => {
