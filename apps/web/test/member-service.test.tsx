@@ -109,3 +109,31 @@ test.each(["", "http://service.invalid", "//service.invalid", service + "/", ser
     expect(send).not.toHaveBeenCalled();
   },
 );
+
+test("an open page retries a missed renewal within its lease and stops when closed or expired", async () => {
+  vi.useFakeTimers();
+  try {
+    const policy = await import("../src/live/member-service.ts");
+    const renew = vi.fn().mockRejectedValueOnce(new TypeError("offline")).mockResolvedValue(undefined);
+    const ended = vi.fn();
+    const close = policy.keepNamedSession(600_000, renew, ended);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(renew).toHaveBeenCalledTimes(1);
+    expect(ended).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(renew).toHaveBeenCalledTimes(2);
+    close();
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(renew).toHaveBeenCalledTimes(2);
+    expect(ended).not.toHaveBeenCalled();
+    const disconnected = vi.fn().mockRejectedValue(new TypeError("offline"));
+    policy.keepNamedSession(600_000, disconnected, ended);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(ended).toHaveBeenCalledTimes(1);
+    const count = disconnected.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(disconnected).toHaveBeenCalledTimes(count);
+  } finally {
+    vi.useRealTimers();
+  }
+});

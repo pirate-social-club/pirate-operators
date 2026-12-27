@@ -216,8 +216,11 @@ for (const change of ["removal", "generation", "move", "community"]) {
 
 test("the installed page transport signs in, keeps public reads anonymous and forgets on reload and lost logout", async t => {
   const { current, send, origin } = await fixture(t, [page]);
+  // The fixture routes requests to the mounted application. Actual ingress
+  // under the numeric destination is a separate deployment requirement.
+  const destination = "https://192.0.2.44";
   const attributes = new Map([
-    ["data-community-service", origin], ["data-community-id", current.communityId], ["data-member-generation", "2"],
+    ["data-community-origin", origin], ["data-community-service", destination], ["data-community-id", current.communityId], ["data-member-generation", "2"],
   ]);
   Object.assign(globalThis, { location: new URL(page), document: {
     documentElement: { getAttribute: (name: string) => attributes.get(name) ?? null },
@@ -228,7 +231,7 @@ test("the installed page transport signs in, keeps public reads anonymous and fo
   let calls = 0, loseLogout = false;
   const transport = async (url: string, init: RequestInit) => {
     calls++;
-    assert.equal(new URL(url).origin, origin);
+    assert.equal(new URL(url).origin, destination);
     assert.equal(new URL(url).search, "");
     assert.equal(init.credentials, "omit");
     assert.equal(init.redirect, "error");
@@ -243,6 +246,8 @@ test("the installed page transport signs in, keeps public reads anonymous and fo
   };
   const load = async (visit: number) => {
     const module = await import(new URL("../apps/web/src/live/member-service.ts?visit=" + visit, import.meta.url).href);
+    assert.equal(module.configureNamedMember({ ...boot, canonicalOrigin: destination }), false);
+    assert.equal(module.configureNamedMember({ ...boot, memberAccess: { generation: 3, origins: [page] } }), false);
     assert.ok(module.configureNamedMember(boot));
     return (path: string, body?: object): Promise<Response> => module.memberFetch(path, body === undefined
       ? { headers: { accept: "application/json" } }
@@ -250,6 +255,10 @@ test("the installed page transport signs in, keeps public reads anonymous and fo
   };
   const ask = await load(1);
   const { message, id } = await (await ask("/api/auth/challenge", { address })).json() as { message: string; id: string };
+  const { checkNamedChallenge } = await import(new URL("../apps/web/src/live/named-challenge.ts", import.meta.url).href);
+  assert.ok(message.includes(origin) && !message.includes(destination));
+  checkNamedChallenge({ id, message }, address);
+  assert.throws(() => checkNamedChallenge({ id, message: message.replace(origin, destination) }, address));
   const answer = await ask("/api/auth/verify", { id, signature: await wallet.signMessage({ message }) });
   assert.deepEqual(await answer.json(), { authenticated: true });
   assert.equal((await ask("/api/session")).status, 200);
@@ -295,4 +304,32 @@ test("a selected name carries the opt-in unchanged from registration through the
   assert.deepEqual(original.app, { label: name.name, origin: off.state.origin });
   assert.equal(canonical(parseWeb2Configuration(original)), canonical(original));
   assert.equal(hashJson(parseWeb2Configuration(original)), hashJson(original));
+});
+
+test("session read renews a live named login until the ordinary lifetime, never past it", async t => {
+  const { login, named, state, db } = await fixture(t, [page]);
+  const { token } = await login();
+  const began = state.time;
+  const read = async () => {
+    const response = await named("session", {}, token);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("set-cookie"), null);
+    return await response.json() as { expiresAt: number; authorId: string; generation: number };
+  };
+  const first = await read();
+  assert.equal(first.expiresAt, began + 600_000);
+  assert.equal(first.generation, 2);
+  state.time += 350_000;
+  const second = await read();
+  assert.equal(second.authorId, first.authorId);
+  assert.equal(second.expiresAt, state.time + 600_000);
+  state.time += 350_000;
+  assert.equal((await read()).authorId, first.authorId);
+  // Skip the intervening open-page reads by advancing only the rolling expiry.
+  const end = began + 30 * 86400_000;
+  await db.prepare("UPDATE community_sessions SET expires_at=?").bind(end - 1).run();
+  state.time = end - 1000;
+  assert.equal((await read()).expiresAt, end);
+  state.time = end;
+  assert.equal((await named("session", {}, token)).status, 401);
 });
