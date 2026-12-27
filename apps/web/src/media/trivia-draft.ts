@@ -46,9 +46,13 @@ export function withTriviaDraft(store: SongStorage, formLink: () => string): Son
         const value = song.editing && removed ? savedGeniusLink(removed) : formLink();
         if (value) save(song, value);
       } else if (key(prior) !== key(song)) {
-        // Carry a link through our own cover or artist save, never through
-        // an unrelated revision found on a subsequent read.
-        if (prior.bodyDigest === song.bodyDigest && (prior.choiceRevision === song.choiceRevision ||
+        // Confirmed upload cleanup drops the submission and revision but
+        // preserves every other part of the draft key.
+        const cleanedUp = prior.submissionId && !song.submissionId &&
+          key({ ...prior, choiceRevision: undefined }) === key(song);
+        // Never carry a link to an unrelated revision found on a later read.
+        if (prior.bodyDigest === song.bodyDigest && (
+            cleanedUp || prior.choiceRevision === song.choiceRevision ||
             prior.pending === "artist" || prior.pending === "cover" ||
             (!prior.choiceRevision && song.choiceRevision === "initial"))) {
           save(song, savedGeniusLink(prior));
