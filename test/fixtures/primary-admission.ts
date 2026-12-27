@@ -229,7 +229,6 @@ try {
       if (mode === "first") delivery = first.sign({ ...body, sequence: 1 });
       if (mode === "first" || mode === "current") members = "closed";
     }
-    holdListener = mode === "delayed";
     if (mode === "matching") delivery = current;
     if (mode === "newer" || mode === "interrupted") delivery = newer;
     let interruptedRequest: object | undefined;
@@ -252,6 +251,7 @@ try {
         assert.equal(event.path, mode === "slow" ? "/status" : "/primary-recheck");
         if (mode === "slow") await delay(30100);
         else posts.push({ at: Date.now(), bytes: event.bytes });
+        assert.deepEqual(JSON.parse(await readFile(queuePath, "utf8")).request, interruptedRequest);
         assert.equal(messages.length, 2);
       } finally {
         if (child.exitCode === null) { child.kill("SIGKILL"); await once(child, "exit"); }
@@ -262,6 +262,7 @@ try {
         enrollmentId: ids.enrollmentId, primaryApproval: next.sign({ ...body, sequence: 5 }) });
     }
     const listener = await launch();
+    holdListener = mode === "delayed";
     const mount = async () => {
       const web2 = await setup.open(options);
       const server = createWizardServer(undefined, "", { infisical: false, cloudflare: false },
