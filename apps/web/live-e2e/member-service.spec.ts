@@ -337,7 +337,7 @@ function memberCase(separate: boolean, first: "early" | "entry") {
       waiting = latch();
       configRead = latch();
       const tab = link ? await Promise.all([
-        context.waitForEvent("page"), link.click({ button: "middle" }),
+        context.waitForEvent("page"), link.click({ button: "middle", delay: 50 }),
       ]).then(([opened]) => opened) : await context.newPage();
       try {
         if (!link) await tab.goto(site + path, { waitUntil: "commit" });
@@ -466,6 +466,12 @@ function memberCase(separate: boolean, first: "early" | "entry") {
       // opening the author in a background tab with a real middle click.
       await expect.poll(() => audio.evaluate((el: HTMLAudioElement) => el.ended)).toBe(true);
       await expect(page.getByRole("button", { name: "Play Tone", exact: true })).toBeVisible();
+      // The download can take browser focus. Confirm the author link is
+      // still the target before pressing and releasing the middle button.
+      await page.bringToFront();
+      await authorLink.focus();
+      await expect(authorLink).toBeFocused();
+      await expect(authorLink).toHaveAttribute("href", "/#profile-" + catalogAuthorId);
       await direct("/#profile-" + catalogAuthorId, profileUnavailable, authorLink);
       await authorLink.click();
       await expect(page).toHaveURL(site + "/#profile-" + catalogAuthorId);
