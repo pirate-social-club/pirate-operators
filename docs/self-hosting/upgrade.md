@@ -70,9 +70,22 @@ An upgrade cannot change or remove a name that the site has.
 
 ## Change the page at an installed ENS name
 
-An ordinary upgrade keeps renewing the published page. To prepare the new release’s page under the same name, add `--update-ens-page` to the upgrade command. To propose the previous approved page during a later upgrade, use `--previous-ens-page`. Keep the flag when repeating the command before the switch begins. Omitting it drops the proposal and requires a fresh review. Use only one of these options or `--names`.
+An ordinary upgrade keeps renewing the published page. Older installed commands reject the page options with `usage`. Start with a plain check of the intended release. Use the same commit or folder, release digest and site for both commands.
 
-Compare the ENS name, IPNS key, both roots and both admission digests on the owner approval page. Approval installs the choice. The published page keeps renewing until the owner chooses Publish in Settings. Both roots stay listed. If a reply is lost, check the target in Settings before confirming the same page again. A different key or an unexpected target needs investigation. Keep both archives and the publication record.
+```sh
+sudo community-upgrade COMMIT RELEASE_DIGEST --check
+sudo community-upgrade COMMIT RELEASE_DIGEST --update-ens-page
+```
+
+The check installs the release’s command and shows an ordinary plan. It stops before owner approval or a site switch. Do not complete an ordinary upgrade in between. That would use up this release. The second command discards the checked plan and asks for a fresh review of the page change.
+
+Compare the ENS name, IPNS key, both roots and both admission digests on the owner approval page. Approval installs the choice. The published page keeps renewing until the owner chooses Publish update in Settings. Both roots stay listed. Keep both archives and the publication record.
+
+If an unexpected target pauses renewal before a switch, check the name in Settings. Once the published page is back, choose Confirm published page to resume renewal. This leaves the update waiting. If a switch may already have been sent, check the target and confirm that same update instead. A different key or unknown target needs investigation.
+
+To return to the previous selection during a later upgrade, use `--previous-ens-page` in place of `--update-ens-page`. If the new page is still waiting, the review offers to keep the published page. No publication is needed in that case. If the new page was already published, choose Publish update after the approved return.
+
+Keep the chosen flag when repeating the command before the switch begins. Omitting it drops the proposal and requires a fresh review. Use only one of these options or `--names`.
 
 The site lists up to 16 different roots. A new root needs a free slot. If the list is full, repeat without `--update-ens-page` to keep the published page renewing. A reviewed return to the previous listed page still works at the limit. No selection is removed. Publish is available only when the running site lists the page.
 

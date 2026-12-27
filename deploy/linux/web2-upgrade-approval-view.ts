@@ -311,17 +311,20 @@ export function describeUpgrade(input: {
   const page = next.target.ensPageChange;
   const changingPage = !!page && page.generation === next.generation;
   if (changingPage) {
-    const { from, to, action } = page;
+    const { from, to, action, keepPublished } = page;
     const listed = mirrors(prior);
-    if (page.priorPolicyDigest !== profileDigest(prior) || from.sha256 !== prior.ensMirrorAdmissionSha256 ||
+    if ((keepPublished && (action !== "previous" || page.publicationPin !== prior.target.ensPageChange?.publicationPin)) ||
+      page.priorPolicyDigest !== profileDigest(prior) || from.sha256 !== prior.ensMirrorAdmissionSha256 ||
       to.sha256 !== next.ensMirrorAdmissionSha256 || from.sha256 === to.sha256 || from.rootCid === to.rootCid ||
       !listed.includes(from.rootCid) || (action === "previous"
         ? !same(prior.target.ensPageChange?.from, to) || !listed.includes(to.rootCid) || !same(listed, mirrors(next))
         : action !== "replace" || listed.includes(to.rootCid) || to.sourceCommit !== nextRelease.sourceHead ||
           !same([...listed, to.rootCid], mirrors(next)))) unexplained("target.ensPageChange");
-    add("ENS page", `Prepare the ${action === "previous" ? "previous" : "new"} page for ${words(page.ens, "ens")}. The current page keeps renewing until you choose Publish.`);
+    add("ENS page", keepPublished
+      ? `Keep the published page for ${words(page.ens, "ens")} and cancel the waiting update. No Publish is needed.`
+      : `Prepare the ${action === "previous" ? "previous" : "new"} page for ${words(page.ens, "ens")}. The current page keeps renewing until you choose Publish.`);
     details.push({ label: "IPNS", text: words(page.ipns, "ipns") });
-    for (const [label, record] of [["Current", from], ["Proposed", to]] as const)
+    for (const [label, record] of [[keepPublished ? "Waiting" : "Current", from], [keepPublished ? "Published" : "Proposed", to]] as const)
       for (const [field, value] of [["root", record.rootCid], ["admission SHA-256", record.sha256],
         ["commit", record.sourceCommit], ["archive SHA-256", record.carSha256], ["manifest SHA-256", record.releaseManifestSha256]] as const)
         details.push({ label: label + " " + field, text: words(value, "ensPageChange") });

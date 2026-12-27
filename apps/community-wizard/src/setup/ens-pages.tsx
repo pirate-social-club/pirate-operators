@@ -175,7 +175,8 @@ export function EnsPage(
                 size="lg"
                 variant={lead() === "publish" ? "default" : "outline"}
               >
-                {failure() ? "Try again" : props.content ? "Publish update" : "Publish"}
+                {props.targetIssue === "prior-update" ? "Confirm published page" :
+                  failure() ? "Try again" : props.content ? "Publish update" : "Publish"}
               </Button>
             </Show>
             <Show when={canCheck()}>

@@ -88,7 +88,9 @@ export function ensRenewalAlert(view: Web2EnsMirrorView): string | undefined {
   if (!view.published) return undefined;
   if (view.targetIssue) {
     const issue = {
-      "prior-update": "The previous page needs confirmation. Open the last update and confirm it before publishing another.",
+      "prior-update": view.canConfirmCurrent
+        ? "The name points to the published page again. Confirm it to resume renewal. The update will still wait."
+        : "The previous page needs confirmation. Open the last update and confirm it before publishing another.",
       previous: "The name points to the previous page.",
       destination: "The new page is visible, but publication is unconfirmed.",
       other: "The name points to an unexpected page. Check the target before publishing.",
@@ -120,6 +122,7 @@ export interface EnsPublishInput {
   expectedEns: string;
   expectedRootCid: string;
   expectedCarSha256: string;
+  expectedWaitingRootCid?: string;
 }
 
 export interface EnsPageState {
@@ -138,14 +141,16 @@ export interface EnsPageState {
 /** Null without a name: it is chosen in host setup and never entered here. */
 export function ensPageState(view: Web2EnsMirrorView | null | undefined): EnsPageState | null {
   if (!view?.ens) return null;
-  const page = view.checkedListener;
+  const waiting = view.canConfirmCurrent ? view.checkedListener : null;
+  const page = waiting ? view.published : view.checkedListener;
   const outcome = view.check?.outcome;
   // Keep the retry for a previously published page during an outage.
   // Publish always rechecks the running site before using storage.
   const retry = view.published?.rootCid === page?.rootCid;
   const blocked: EnsBlocked | undefined = !page
     ? "page-missing"
-    : view.mirrorAdmission === "pending" || (view.mirrorAdmission === "unavailable" && !retry)
+    : (waiting && !view.activeMirrors?.includes(page.rootCid)) ||
+        view.mirrorAdmission === "pending" || (view.mirrorAdmission === "unavailable" && (!retry || waiting))
       ? "update-pending"
       : !view.storageReady
         ? "storage-missing"
@@ -153,7 +158,7 @@ export function ensPageState(view: Web2EnsMirrorView | null | undefined): EnsPag
   const attention = ensRenewalNeedsOwner(view);
   // Publishing the same page again renews it at once.
   const due = view.targetIssue
-    ? view.targetIssue === "previous" || view.targetIssue === "destination"
+    ? !!waiting || view.targetIssue === "previous" || view.targetIssue === "destination"
     : !view.published || attention || view.published.rootCid !== page?.rootCid;
   const renewal = ensRenewalAlert(view);
   const renewalCode = view.published && view.renewal?.lastErrorCode;
@@ -173,6 +178,7 @@ export function ensPageState(view: Web2EnsMirrorView | null | undefined): EnsPag
             expectedEns: view.ens,
             expectedRootCid: page.rootCid,
             expectedCarSha256: page.carSha256,
+            ...(waiting && { expectedWaitingRootCid: waiting.rootCid }),
           },
         }
       : {}),

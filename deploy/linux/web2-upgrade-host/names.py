@@ -111,6 +111,8 @@ class Names:
             if page == "previous":
                 require(choice.get("previous"), "ens_previous_page_missing")
                 return {"ensPageChange": {"action": page, "file": choice["previous"]["file"], "sha256": choice["previous"]["sha256"]}}
+            require(not choice.get("waiting"), "web2_upgrade_ens_page_changed",
+                    next="Publish the waiting page or use --previous-ens-page to review keeping the published page.")
             require(not choice["full"], "web2_upgrade_ens_mirrors_full",
                     next="All 16 mirror slots are in use. Repeat without --update-ens-page to keep renewing the current page, "
                          "or use --previous-ens-page to review a listed previous page if available.")

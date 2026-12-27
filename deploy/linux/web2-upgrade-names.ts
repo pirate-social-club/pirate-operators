@@ -107,6 +107,7 @@ export interface EnsPageChange {
   ens: string;
   ipns: string;
   publicationPin: string;
+  keepPublished?: true;
   from: Page;
   to: Page;
 }
@@ -134,7 +135,7 @@ async function readPage(input: InstalledPage, file: unknown, sha256: unknown) {
 
 /** The journal can identify a publication only under its original signed pin.
  * The Wizard separately checks the live key and target before every switch. */
-async function publishedPage(input: InstalledPage) {
+async function publishedPage(input: InstalledPage, allowWaiting: boolean) {
   const { prior, trust, wizardDirectory, admissionFile } = input;
   const { installationId, origin, publisherCustody, ensMirrorAdmissionSha256 } = prior;
   const state = await readEnsState(wizardDirectory);
@@ -146,18 +147,29 @@ async function publishedPage(input: InstalledPage) {
   const { ens, keyLabel, expectedIpns, allowCreate, rpcUrl } = admission.ensConfig;
   const identity = canonicalDigest({ trust, installationId, origin, publisherCustody });
   const communityId = admission.receipt.expectedCommunityId;
+  // A reviewed choice may still be waiting for Publish. In that case only
+  // its exact signed source can be selected, under the original journal pin.
+  const waiting = published.rootCid !== page.rootCid;
+  let live = page;
+  if (waiting) {
+    const last = prior.target.ensPageChange;
+    insist(allowWaiting && last && last.publicationPin === publicationPin && last.ipns === ipns &&
+      last.ens === ens && last.communityId === communityId && isDeepStrictEqual(last.to, page), changed, 409);
+    live = last.from;
+  }
+  const listed = extractConfiguredMirrors(prior.graph);
   insist(ens && state.ens === ens && state.canonicalOrigin === origin && state.communityId === communityId &&
-    publicationPin === canonicalDigest({ identity, ensMirrorAdmissionSha256, ipns }) &&
-    published.rootCid === page.rootCid && published.carSha256 === page.carSha256 && published.sourceCommit === page.sourceCommit &&
+    publicationPin === canonicalDigest({ identity, ensMirrorAdmissionSha256: live.sha256, ipns }) &&
+    published.rootCid === live.rootCid && published.carSha256 === live.carSha256 && published.sourceCommit === live.sourceCommit &&
     (expectedIpns === ipns || (!expectedIpns && allowCreate && state.createdIpns === ipns)) &&
-    extractConfiguredMirrors(prior.graph).includes(page.rootCid), changed, 409);
-  return { page, publicationPin, communityId, ens, keyLabel, ipns, rpcUrl, created: state.createdIpns === ipns };
+    listed.includes(page.rootCid) && listed.includes(live.rootCid), changed, 409);
+  return { page, publicationPin, communityId, ens, keyLabel, ipns, rpcUrl, waiting, created: state.createdIpns === ipns };
 }
 
 export async function ensPageChoice(input: InstalledPage) {
-  const { ens, keyLabel, ipns, rpcUrl } = await publishedPage(input);
+  const { ens, keyLabel, ipns, rpcUrl, waiting } = await publishedPage(input, true);
   const previous = input.prior.target.ensPageChange?.from;
-  return { ensName: ens, ensKey: { label: keyLabel, ipns }, ensRpcUrl: rpcUrl,
+  return { waiting, ensName: ens, ensKey: { label: keyLabel, ipns }, ensRpcUrl: rpcUrl,
     full: extractConfiguredMirrors(input.prior.graph).length >= MAX_MIRRORS,
     ...(previous && { previous: { file: previous.file, sha256: previous.sha256 } }) };
 }
@@ -166,7 +178,7 @@ export async function reviewEnsPageChange(input: InstalledPage, request: EnsPage
   release: Web2BootstrapRelease, expectedCommunity: string) {
   exact(object(request), ["action", "file", "sha256"]);
   const { action, file, sha256 } = request, { prior } = input;
-  const { page: from, publicationPin, communityId, ens, ipns, keyLabel, rpcUrl, created } = await publishedPage(input);
+  const { page: from, publicationPin, communityId, ens, ipns, keyLabel, rpcUrl, created, waiting } = await publishedPage(input, action === "previous");
   const { admission, page: to } = await readPage(input, file, sha256);
   const config = admission.ensConfig, listed = extractConfiguredMirrors(prior.graph);
   insist(communityId.toLowerCase() === expectedCommunity.toLowerCase() && admission.receipt.expectedCommunityId === communityId &&
@@ -188,7 +200,7 @@ export async function reviewEnsPageChange(input: InstalledPage, request: EnsPage
     insist(file === join(folder, "admission.json") && admission.carFile === join(folder, "page/car/site.car"), changed, 409);
   }
   const change: EnsPageChange = { action, generation: prior.generation + 1, priorPolicyDigest: canonicalDigest(prior),
-    communityId, ens, ipns, publicationPin, from, to };
+    communityId, ens, ipns, publicationPin, ...(waiting && { keepPublished: true }), from, to };
   return { change, mirrors: mergePreservedMirrors([listed], to.rootCid) };
 }
 
