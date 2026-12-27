@@ -107,7 +107,7 @@ export function ConnectTelegramPage(props: ConnectTelegramPageProps) {
 }
 
 export interface TelegramBotPageProps {
-  polling?: "connected" | "declined" | "conflict";
+  polling?: "connected" | "declined" | "conflict" | "stopped";
   /** The bot's username, with or without "@". */
   username: string;
   onBack?: () => void;
@@ -139,6 +139,7 @@ export function TelegramBotPage(props: ParentProps<TelegramBotPageProps>) {
       return props.tokenMissing
         ? { before: `Couldn’t disconnect ${name()}. Revoke it in `, link: BOTFATHER, after: "." }
         : `Couldn’t disconnect ${name()}.`;
+    if (props.polling === "stopped") return "The site isn’t receiving Telegram messages.";
     if (props.polling === "declined") return TELEGRAM_ERRORS.rejected;
     if (props.polling === "conflict") return "Another connection is using this bot. Stop it and reconnect.";
     if (!cleaning()) return undefined;

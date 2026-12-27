@@ -34,7 +34,7 @@ import {
  * true`) until every active and uncertain candidate webhook deletion confirms.
  * No secret ever appears in `state.json`, views, or outcomes. */
 export interface Web2TelegramBotView {
-  polling?: TelegramPollingState["polling"];
+  polling?: TelegramPollingState["polling"] | "stopped";
   state: "disconnected" | "pending" | "connected" | "disconnecting";
   generation: number;
   botId?: string;
@@ -215,10 +215,9 @@ function dedupeCleanups(entries: PendingCleanup[]): PendingCleanup[] {
   return ordered;
 }
 
-function webhookPlace(raw: string, ownOrigin: string): string {
+function webhookPlace(raw: string): string {
   try {
-    const url = new URL(raw);
-    return url.origin === ownOrigin ? url.host + url.pathname : url.host;
+    return new URL(raw).hostname;
   } catch {
     return "another address";
   }
@@ -780,7 +779,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
           return {
             state: "in-use",
             candidate,
-            otherWebhook: webhookPlace(hook.url, new URL(webhookUrl).origin),
+            otherWebhook: webhookPlace(hook.url),
           };
         }
       }
@@ -912,7 +911,11 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
     return {
       state: state.state,
       generation: state.generation,
-      ...(primaryOrigin && state.polling ? { polling: state.polling } : {}),
+      ...(primaryOrigin && state.state === "connected" ? {
+        polling: state.polling === "declined" || state.polling === "conflict"
+          ? state.polling
+          : polling && polling.reading() ? "connected" as const : "stopped" as const,
+      } : {}),
       ...(state.botId ? { botId: state.botId } : {}),
       ...(state.username ? { username: state.username } : {}),
       ...(state.state === "connected" && state.pendingCandidate
@@ -1078,7 +1081,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         if (hook.state === "declined") return { action, state: "declined" };
         if (hook.state === "unavailable") return { action, state: "unavailable" };
         if (hook.url && hook.url !== webhookUrl)
-          return { action, state: "in-use", botId: verified.botId, username: verified.username, otherWebhook: webhookPlace(hook.url, origin) };
+          return { action, state: "in-use", botId: verified.botId, username: verified.username, otherWebhook: webhookPlace(hook.url) };
       }
 
       // Reconcile any uncertain staged candidate before superseding it so a
@@ -1511,7 +1514,8 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
 
   const polling = primaryOrigin && telegramPolling(input.directory, async (ports, signal) => {
     const state = await loadState();
-    if (state.state !== "connected" || state.polling !== "connected" ||
+    if (state.state !== "connected" ||
+        (state.polling !== "connected" && state.polling !== "conflict" && state.polling !== "declined") ||
         !state.botId || !await hasActiveSecrets(state)) return;
     const token = await readValidGenerationToken(state.generation, state.botId);
     if (!token) return;
@@ -1520,7 +1524,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
       if (!secret) return;
       try {
         await pollTelegram({
-          ...ports, signal, clock, state, origin: primaryOrigin, transport,
+          session: ports, signal, clock, state, origin: primaryOrigin, transport,
           apiBase: apiOrigin + "/bot" + token.toString("utf8") + "/",
           secret: secret.toString("utf8"),
           async save(change) {

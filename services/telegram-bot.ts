@@ -32,7 +32,7 @@ import {
   type TelegramOutbox,
 } from "./telegram-outbox.ts";
 import { laterToken } from "./telegram-token-change.ts";
-import { TelegramReceiptPending } from "./telegram-study.ts";
+import { claimTelegramControl, TelegramReceiptPending } from "./telegram-study.ts";
 import { telegramScanDue } from "./telegram-store.ts";
 
 export const MAX_UPDATE_TRIES = 5;
@@ -235,13 +235,11 @@ export class TelegramBot {
     } catch (error) {
       return Response.json(
         {
-          error:
-            error instanceof TelegramError
-              ? error.code
-              : "telegram_update_invalid",
+          // A failed journal write must be retried by either transport.
+          error: error instanceof TelegramError ? error.code : "telegram_unavailable",
         },
         {
-          status: error instanceof TelegramError ? error.status : 400,
+          status: error instanceof TelegramError ? error.status : 503,
           headers: privateHeaders(),
         },
       );
@@ -492,19 +490,14 @@ export class TelegramBot {
         current.retryAt > grants.now()
       )
         return false;
-      if (control) {
-        const controlKey = `control:${actorKey(update.actor)}`,
-          last = grants.store.get<number>(controlKey) ?? -1;
-        if (last > update.id) {
-          grants.store.set(key, {
-            ...current,
-            state: "complete",
-            update: scrubTerminalUpdate(current.update),
-          });
-          grants.store.delete(`update-ready:${key}`);
-          return false;
-        }
-        grants.store.set(controlKey, update.id);
+      if (control && !claimTelegramControl(grants, update.actor, update.id)) {
+        grants.store.set(key, {
+          ...current,
+          state: "complete",
+          update: scrubTerminalUpdate(current.update),
+        });
+        grants.store.delete(`update-ready:${key}`);
+        return false;
       }
       const nextTries = (current.tries ?? 0) + 1;
       if (nextTries > MAX_UPDATE_TRIES) {

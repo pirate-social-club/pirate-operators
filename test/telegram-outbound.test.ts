@@ -383,7 +383,22 @@ test("chat ordering survives a restart but an old high number cannot silence a n
 
 test("a lower /stop works after a quiet week and fences an earlier song choice", async t => {
   const f = await fixture(t);
-  await f.bot.choose();
+  // The guest bot has no account row before the first song.
+  await f.bot.command("/start");
+  const home = f.bot.sent.find(row => row.message.kind === "text" && row.message.home);
+  assert(home && home.message.kind === "text");
+  const button = home.message.buttons!.flat().find(item => item.data);
+  assert(button?.data);
+  const chosen = await f.bot.webhook({
+    update_id: 2,
+    callback_query: {
+      id: "choose-song", from: { id: Number(actor.userId) }, data: button.data,
+      message: { message_id: home.messageId, chat: { id: Number(actor.userId), type: "private" },
+        from: { id: Number(actor.botId), is_bot: true } },
+    },
+  });
+  assert.equal(chosen.status, 200);
+  await f.bot.bot.tick();
   const lesson = f.bot.study.session(actor).view.id;
   await f.bot.webhook(f.bot.message("/songs", 900000));
   await f.bot.bot.tick();

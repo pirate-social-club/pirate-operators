@@ -33,6 +33,20 @@ import { laterToken } from "./telegram-token-change.ts";
 import { telegramWorkAuthorityLost } from "./telegram-work-claim.ts";
 import { readTelegramSpeechJob } from "./telegram-job-privacy.ts";
 
+// Telegram can restart its sequence at a lower number after a quiet week.
+// Keep the numeric key for in-flight equality checks. An older installation
+// has no timestamp, so its number cannot order a newly arriving command.
+// Call inside the same transaction as the command or stop.
+export function claimTelegramControl(grants: TelegramGrants, actor: ChatActor, id: number) {
+  const owner = actorKey(actor), now = grants.now();
+  const at = grants.store.get<number>("control-at:" + owner);
+  if (typeof at === "number" && now >= at && now - at < 86_400_000 &&
+      (grants.store.get<number>("control:" + owner) ?? -1) > id) return false;
+  grants.store.set("control:" + owner, id);
+  grants.store.set("control-at:" + owner, now);
+  return true;
+}
+
 /** The durable link identifies the association. Its version is from linking. */
 function sameLinkedGrant(
   stored: TelegramGrant | null | undefined,
@@ -170,10 +184,8 @@ export class TelegramStudyService {
     const grants = this.options.grants;
     return grants.store.transaction(() => {
       grants.binding(actor);
-      const controlKey = `control:${actorKey(actor)}`;
-      if ((grants.store.get<number>(controlKey) ?? -1) > updateId) return null;
       // A song picked before this must not start after it.
-      grants.store.set(controlKey, updateId);
+      if (!claimTelegramControl(grants, actor, updateId)) return null;
       const id = grants.store.get<string>(`active-session:${actorKey(actor)}`),
         session = id
           ? grants.store.get<TelegramStudySession>(this.sessionKey(actor, id))

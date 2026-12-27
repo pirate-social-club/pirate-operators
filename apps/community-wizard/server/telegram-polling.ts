@@ -4,6 +4,7 @@ import { readJson } from "../../../packages/telegram/security.ts";
 
 export interface TelegramPollingPorts {
   assertHeld(): Promise<void>;
+  wait?(ms: number, signal: AbortSignal): Promise<void>;
   deliver(request: Request): Promise<Response>;
 }
 
@@ -13,25 +14,35 @@ export interface TelegramPollingState {
   lastRefusal?: { updateId: number; status: number };
 }
 
+interface PollingSession extends Required<TelegramPollingPorts> {
+  held: boolean;
+  lost: boolean;
+  retryAt: number;
+}
+
+// Only temporary I/O failures allow another ownership check. A missing,
+// replaced or invalid lease must end this reader.
+const readErrors = new Set(["EIO", "EINTR", "EAGAIN", "EBUSY", "EMFILE", "ENFILE", "ENOMEM", "ESTALE", "ETIMEDOUT"]);
+
 // The installation lease excludes other processes. Also refuse a second loop
 // opened under the same lease, including through another setup handle.
 const active = new Set<string>();
 export function telegramPolling(
   directory: string,
-  run: (ports: TelegramPollingPorts, signal: AbortSignal) => Promise<void>,
+  run: (ports: PollingSession, signal: AbortSignal) => Promise<void>,
 ) {
-  let owner: TelegramPollingPorts | undefined;
+  let owner: PollingSession | undefined;
   let controller: AbortController | undefined;
   let running: Promise<void> | undefined;
 
   function resume() {
-    if (!owner || running) return;
+    if (!owner || owner.lost || running) return;
     controller = new AbortController();
     const { signal } = controller;
     running = run(owner, signal).catch(() => {
       // Never log transport errors. They can contain the Bot API URL.
       if (!signal.aborted) console.error("telegram_polling_stopped");
-    });
+    }).finally(() => { running = undefined; });
   }
   async function pause() {
     controller?.abort();
@@ -39,10 +50,29 @@ export function telegramPolling(
     running = undefined;
   }
   async function startPolling(ports: TelegramPollingPorts) {
-    await ports.assertHeld();
+    const session: PollingSession = {
+      held: false, lost: false, retryAt: 0,
+      deliver: ports.deliver,
+      wait: ports.wait ?? ((ms, signal) => delay(ms, undefined, { signal })),
+      async assertHeld() {
+        try {
+          await ports.assertHeld();
+          session.held = true;
+        } catch (error) {
+          session.held = false;
+          session.lost = !readErrors.has((error as NodeJS.ErrnoException)?.code ?? "");
+          throw error;
+        }
+      },
+    };
+    try {
+      await session.assertHeld();
+    } catch (error) {
+      if (session.lost) throw error;
+    }
     insist(!active.has(directory), "telegram_polling_active", 409);
     active.add(directory);
-    owner = ports;
+    owner = session;
     resume();
     let stopping: Promise<void> | undefined;
     return () => stopping ??= (async () => {
@@ -51,7 +81,8 @@ export function telegramPolling(
       active.delete(directory);
     })();
   }
-  return { startPolling, pause, resume };
+  const reading = () => Boolean(owner?.held && running && !controller?.signal.aborted);
+  return { startPolling, pause, resume, reading };
 }
 
 const timeout = 30;
@@ -63,7 +94,8 @@ type BotReply = {
   parameters?: { retry_after?: number };
 };
 
-export async function pollTelegram(input: TelegramPollingPorts & {
+export async function pollTelegram(input: {
+  session: PollingSession;
   origin: string;
   apiBase: string;
   secret: string;
@@ -73,7 +105,7 @@ export async function pollTelegram(input: TelegramPollingPorts & {
   state: TelegramPollingState;
   save(change: TelegramPollingState): Promise<void>;
 }) {
-  const { signal, clock, state } = input;
+  const { signal, clock, state, session } = input;
   let next = state.nextUpdate;
   let backoff = 1000;
   let emptyDelay = 1000;
@@ -94,9 +126,9 @@ export async function pollTelegram(input: TelegramPollingPorts & {
   }
 
   async function handle(update: { update_id: number; callback_query?: { id?: string } }) {
-    await input.assertHeld();
+    await session.assertHeld();
     signal.throwIfAborted();
-    const response = await input.deliver(new Request(input.origin + "/api/telegram/webhook", {
+    const response = await session.deliver(new Request(input.origin + "/api/telegram/webhook", {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -112,9 +144,12 @@ export async function pollTelegram(input: TelegramPollingPorts & {
     if (!response.ok) {
       // Only a definitive refusal of this message can be passed over.
       // Wrong credentials, missing routes and alarm failures must retry.
-      insist([400, 403, 409, 413].includes(response.status) &&
-        /^telegram_(update_|callback_|voice_|identity_|private_chat_|forwarded_message_|body_too_large)/.test(body.error ?? ""),
-        "telegram_delivery_failed");
+      insist(
+        (response.status === 400 && (body.error === "telegram_update_invalid" || body.error === "telegram_identity_invalid")) ||
+        (response.status === 409 && body.error === "telegram_update_conflict") ||
+        (response.status === 413 && body.error === "telegram_body_too_large"),
+        "telegram_delivery_failed",
+      );
       return { lastRefusal: { updateId, status: response.status } };
     }
     if (body.method === "answerCallbackQuery") {
@@ -122,7 +157,7 @@ export async function pollTelegram(input: TelegramPollingPorts & {
       insist(typeof id === "string" && id === update.callback_query?.id, "telegram_callback_invalid");
       // Webhooks send this in the HTTP response. With polling the answer is
       // a separate, time-limited courtesy and cannot undo an accepted receipt.
-      await input.assertHeld();
+      await session.assertHeld();
       signal.throwIfAborted();
       await call("answerCallbackQuery", { callback_query_id: id }).catch(() => undefined);
     } else {
@@ -131,9 +166,12 @@ export async function pollTelegram(input: TelegramPollingPorts & {
     return {};
   }
 
+  // A Wizard action can interrupt a delay. Preserve the remaining pause
+  // for this reader only. A fresh service start tries immediately.
+  if (!session.held) await session.wait(backoff, signal);
+  const remaining = session.retryAt - performance.now();
+  if (state.polling !== "connected" && remaining > 0) await session.wait(remaining, signal);
   while (!signal.aborted) {
-    await input.assertHeld();
-    signal.throwIfAborted();
     // A bot silent for a week may restart at a random lower number. After
     // the queue retention window, ask for the oldest outstanding item.
     const age = next ? clock() - next.at : -1;
@@ -141,24 +179,33 @@ export async function pollTelegram(input: TelegramPollingPorts & {
       age >= 0 && age < maxAgeSeconds ? next.offset : 0;
     let wait = 0;
     try {
+      await session.assertHeld();
+      signal.throwIfAborted();
       const started = performance.now();
       const { reply, status } = await call("getUpdates", {
         offset, timeout, limit: 1, allowed_updates: ["message", "callback_query"],
       });
       signal.throwIfAborted();
       if (status === 401 || status === 404 || status === 409) {
-        await input.save({ polling: status === 409 ? "conflict" : "declined" });
-        return;
+        const warning = status === 409 ? "conflict" : "declined";
+        wait = warning === "declined" ? 900_000 : state.polling === "conflict" ? 300_000 : 60_000;
+        session.retryAt = performance.now() + wait;
+        if (state.polling !== warning) await input.save({ polling: warning });
+        await session.wait(wait, signal);
+        continue;
       }
       const retry = reply.parameters?.retry_after;
       if (typeof retry === "number" && Number.isFinite(retry))
         wait = Math.min(86_400, retry) * 1000;
       insist(status === 200 && reply.ok === true && Array.isArray(reply.result) &&
         reply.result.length <= 1, "telegram_poll_unavailable");
-      if (reply.result.length) {
-        const update = reply.result[0];
+      const update = reply.result[0];
+      if (reply.result.length)
         insist(Number.isSafeInteger(update?.update_id) && update.update_id >= offset &&
           update.update_id < Number.MAX_SAFE_INTEGER, "telegram_update_invalid");
+      if (state.polling !== "connected") await input.save({ polling: "connected" });
+      session.retryAt = 0;
+      if (update) {
         const change = await handle(update);
         signal.throwIfAborted();
         const nextUpdate = { offset: update.update_id + 1, at: clock() };
@@ -177,10 +224,15 @@ export async function pollTelegram(input: TelegramPollingPorts & {
       }
       backoff = 1000;
     } catch {
-      if (signal.aborted) return;
+      if (signal.aborted || session.lost) return;
       wait = Math.max(wait, backoff);
+      // A network error during a warning is not proof of recovery.
+      if (session.held && state.polling !== "connected") {
+        wait = Math.max(wait, state.polling === "declined" ? 900_000 : 300_000);
+        session.retryAt = performance.now() + wait;
+      }
       backoff = Math.min(backoff * 2, 60_000);
     }
-    if (wait) await delay(wait, undefined, { signal });
+    if (wait) await session.wait(wait, signal);
   }
 }
