@@ -98,13 +98,15 @@ function spaceLimit(
   const code = "media_capacity_full";
   const kept = accountId !== undefined && accountId === quota?.owner ? 0 : OWNER_ROOM;
   // The free space already misses what is stored, but not what is arriving now,
-  // nor the copies that are still to be made. A reservation promises nothing.
+  // nor the copies that are still to be made. Processing already reserves a
+  // full copy. After withdrawal only the pending replacement can still arrive.
   return quota?.room !== undefined
     ? {
         code,
         sql: `(SELECT coalesce(sum(CASE WHEN state='receiving'
-          THEN json_extract(body,'$.sourceBytes') ELSE 0 END + ?),0) FROM community_media
-          WHERE community_id=? AND ${unconverted}) + ? <= ?`,
+          THEN json_extract(body,'$.sourceBytes') ELSE 0 END
+          + CASE WHEN ${unconverted} THEN ? ELSE json_extract(body,'$.rendition.bytes') END),0)
+          FROM community_media WHERE community_id=? AND (${unconverted} OR ${reservedCopy})) + ? <= ?`,
         values: [MAX_MEDIA_BYTES, communityId, sourceBytes + MAX_MEDIA_BYTES + kept, quota.room],
       }
     : {
