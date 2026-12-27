@@ -115,6 +115,7 @@ async function setup(t: TestContext, content = bytes, token = "offline-fixture")
     elsewhere: "",
     accepted: token,
     asked: [] as string[],
+    refuseAdd: false,
     loseAdd: false,
     loseRemove: false,
     list: undefined as undefined | (() => Response),
@@ -124,6 +125,7 @@ async function setup(t: TestContext, content = bytes, token = "offline-fixture")
     const url = new URL(req.url);
     if (url.pathname === "/api/v0/add") {
       provider.adds++;
+      if (provider.refuseAdd) return new Response("full", { status: 402 });
       provider.retained = true;
       if (provider.loseAdd) throw Error("lost add");
       return Response.json({ Hash: cid });
@@ -1281,6 +1283,49 @@ test("a failed add cannot be charged to another owner or exclude a live shared r
   assert.equal(f.provider.removals, 1);
   assert.equal(f.provider.adds, 2);
 });
+
+// Identical bytes cannot prove which purchase succeeded. Only the closed
+// refusal can be ruled out, and only while its evidence still agrees.
+for (const fault of ["worker", "operator", "pending", "empty", "timeout", "missing", "damaged", "result", "intent", "request"])
+  test(`ordinary restart after a refused add and a lost reply: ${fault}`, async t => {
+    const f = await setup(t);
+    f.provider.refuseAdd = true;
+    assert.deepEqual(await (await f.run()).json(), { state: "refused" });
+    if (fault !== "pending") assert.deepEqual(await (await f.run(post, true)).json(), { removed: true });
+    assert.equal(f.provider.retained, false);
+    f.provider.refuseAdd = false;
+    f.provider.loseAdd = true;
+    assert.equal((await f.run(second)).status, 202);
+    const holds = f.reservations();
+    await f.pins.close();
+    const id = hashJson(videoPinScope(config, post, "video"));
+    const db = new DatabaseSync(f.journalPath);
+    try {
+      const change = (field: string, value: string | null) =>
+        assert.equal(db.prepare(`UPDATE funded_pins SET ${field}=? WHERE operation_id=?`).run(value, id).changes, 1);
+      if (fault === "empty") change("provider_receipt_json", canonical({ status: 402, bodySha256: hashText("") }));
+      if (fault === "timeout") change("provider_receipt_json", canonical({ status: 408, bodySha256: hashText("timeout") }));
+      if (fault === "missing") change("provider_receipt_json", null);
+      if (fault === "damaged") change("provider_receipt_json", "{");
+      if (fault === "result") change("result_json", canonical({ ...intent, retained: true }));
+      if (fault === "intent") change("intent_json", canonical({ ...intent, byteLength: bytes.length + 1 }));
+      if (fault === "request") change("request_hash", hashText("another request"));
+    } finally { db.close(); }
+    const closed = fault === "worker" || fault === "operator";
+    if (fault !== "worker") {
+      const { attachment, deployment } = await mountedRelease(f, true);
+      const { operatorCheck } = await import("./fixtures/pin-operator.ts");
+      const check = await operatorCheck(dirname(dirname(f.journalPath)), f, installationId,
+        { configuration: config, deployment }, attachment, second);
+      assert.deepEqual(await check(), { state: closed ? "confirmed" : "shared_root" });
+    }
+    await f.restart();
+    assert.equal((await f.run(second)).status, closed ? 200 : 202);
+    if (closed) assert.equal(f.reservations().filter(r => r.status === "settled").length, 3);
+    else assert.deepEqual(f.reservations(), holds);
+    assert.equal(f.provider.adds, 2);
+    assert.equal(f.provider.removals, 0);
+  });
 
 test("ordinary uncertain readback cannot settle from a later purchase of identical bytes", async t => {
   const f = await setup(t);
