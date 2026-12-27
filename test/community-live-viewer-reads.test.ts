@@ -257,6 +257,23 @@ test("playback never asks this service for segments, and a direct request costs 
   }
 });
 
+test("phone viewers can read the same verified live and sealed pieces through the service", { timeout: 40_000 }, async t => {
+  const live = await start(t);
+  const phone = () => live.read("live.m3u8", { headers: { "x-pirate-live-playlist": "relative" } });
+  await live.publish([...media, ["live.m3u8", playlist(1)]]);
+  const ordinary = await live.read();
+  assert.ok(ordinary.body.includes(GATEWAY + "/bzz/"));
+  assert.equal((await phone()).body, playlist(1));
+  assert.equal((await live.read("init.m4s")).body, "init");
+  assert.equal((await live.read("segment-1.m4s")).body, "first");
+  await live.publish([["segment-2.m4s", "second"], ["live.m3u8", playlist(2, true)]], true);
+  assert.equal((await phone()).body, playlist(2, true));
+  assert.equal((await live.read("segment-2.m4s")).body, "second");
+  assert.ok((await live.read()).body.includes(GATEWAY + "/bzz/"));
+  await live.authority("unpublished", {});
+  assert.equal((await phone()).status, 404);
+});
+
 test("a shared playlist needs no directory read, and nothing else goes without one", { timeout: 40_000 }, async t => {
   const live = await start(t);
   await live.publish([...media, ["live.m3u8", playlist(1, true)]], true);

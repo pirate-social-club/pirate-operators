@@ -1634,7 +1634,7 @@ for (const status of [403, 404]) test("a community " + status + " with stalled J
   expect(visitor.reads).not.toContain(probe);
 });
 
-for (const delay of ["headers", "body", "expired", "ended", "short"] as const)
+for (const delay of ["headers", "body", "expired", "ended", "short", "return", "pause", "gateway"] as const)
   test("packed Live with independent payer and " + delay, async ({ page, browser }) => {
     test.setTimeout(100_000);
     await packedLive(page, browser, async target => { await phone(target, host); },

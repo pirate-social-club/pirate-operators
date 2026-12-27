@@ -1,5 +1,6 @@
 import { expect, type Browser, type Page } from "@playwright/test";
-import { randomUUID } from "node:crypto";
+import { captureExpired } from "../../../../services/community-live-health.ts";
+import { createHash, randomUUID } from "node:crypto";
 import { liveBroadcastView, liveSetupView, ownerAuthorId, policy, type LiveFixtureBroadcast } from "../community-fixture.ts";
 import { wallet, invite, handle, payer, purchase, amount, postage, review, walletSignature } from "./live-wallet.ts";
 import { holdFirstStart } from "./live-delay.ts";
@@ -8,7 +9,7 @@ const button = (page: Page, name: string) => page.getByRole("button", { name, ex
 
 export async function packedLive(page: Page, browser: Browser, pack: (target: Page) => Promise<void>,
   { host, origin, communityId, canonicalOrigin }: Record<"host" | "origin" | "communityId" | "canonicalOrigin", string>,
-  delay: "headers" | "body" | "expired" | "ended" | "short") {
+  delay: "headers" | "body" | "expired" | "ended" | "short" | "return" | "pause" | "gateway") {
   const authority = "0x" + "a".repeat(64), token = "c".repeat(64);
   const scope = JSON.stringify([host, communityId, canonicalOrigin, 2, authority]);
   const setup = liveSetupView({ id: randomUUID(), communityId, accountId: randomUUID(), title: "Evening session", createdAtMs: Date.now() });
@@ -19,9 +20,34 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
   const records: LiveFixtureBroadcast[] = [], captures = new Set<string>();
   let setups = 0, reserves = 0, issued = 0, starts = 0, beats = 0, paid = false, lost = false, ends = 0;
   const files = new Map<string, Buffer>();
+  let liveRemainingMs = delay === "short" ? 86399000 : delay === "return" ? 86460000 : 2592000000;
+  let pauseMs = 0;
+  const gateway = "https://playback.invalid";
+  const objects = new Map<string, Buffer>();
+  const liveSequences = new Set<number>(), replayReads = new Set<string>();
+  function published(file: string, ended: boolean) {
+    const body = files.get(file)!;
+    if (delay !== "gateway") return body;
+    if (ended) replayReads.add(file);
+    if (file !== "live.m3u8") return body;
+    const text = body.toString();
+    expect(text.includes("#EXT-X-ENDLIST")).toBe(ended);
+    if (!ended) liveSequences.add(text.match(/segment-\d+\.m4s/g)!.length);
+    return Buffer.from(text.replace(/init\.m4s|segment-\d+\.m4s/g, name => {
+      const piece = files.get(name)!;
+      const url = gateway + "/bzz/" + createHash("sha256").update(piece).digest("hex") + "/";
+      objects.set(url, piece);
+      return url;
+    }));
+  }
   async function open(target: Page, hosting: boolean) {
     target.setDefaultTimeout(15_000);
     await pack(target);
+    if (delay === "gateway") await target.route(gateway + "/**", async route => {
+      const body = objects.get(route.request().url());
+      expect(body).toBeDefined();
+      await route.fulfill({ body, contentType: "video/mp4", headers: { "access-control-allow-origin": host } });
+    });
     await target.route(origin + "/**", async route => {
       const r = route.request(), path = new URL(r.url()).pathname, method = r.method(), h = await r.allHeaders();
       expect(h.cookie || h.referer).toBeFalsy();
@@ -36,12 +62,12 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
         if (path === sponsorUrl) return json({ funding: { ...terms, phase: paid ? "preparing" : "review",
           transactions: paid ? [{ kind: "purchase", href: "https://gnosisscan.io/tx/" + purchase }] : [] } });
         const row = records[0];
-        if (row && path === "/api/public/live-post/" + liveBroadcastView(row).slug)
+        if (row && (path === "/api/public/live-post/" + liveBroadcastView(row).slug || path === "/api/public/live/" + row.postId))
           return json({ broadcast: { ...liveBroadcastView(row), communityId } });
         if (row && path.startsWith("/api/public/live/" + row.postId + "/")) {
           const file = path.split("/").pop()!;
           expect(files.has(file)).toBeTruthy();
-          return route.fulfill({ headers, body: files.get(file)!, contentType: file.endsWith("m3u8") ? "application/vnd.apple.mpegurl" : "video/mp4" });
+          return route.fulfill({ headers, body: published(file, row.state === "ended"), contentType: file.endsWith("m3u8") ? "application/vnd.apple.mpegurl" : "video/mp4" });
         }
         return route.fallback();
       }
@@ -71,7 +97,7 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
         expect(h.authorization).toBe("Bearer " + token);
       }
       if (path === "/api/named/session") return json({ authenticated: true, csrf: "", communityId, generation: 2,
-        expiresAt: Date.now() + 43200000, expiresInMs: 43200000, liveRemainingMs: delay === "short" ? 86399000 : 2592000000,
+        expiresAt: Date.now() + 43200000, expiresInMs: 43200000, liveRemainingMs,
         mossAddress: "0x" + "9".repeat(40), authorId: ownerAuthorId, publisher: false, livePaid: true, liveHost: true,
         publicResults: "unavailable", creator: null, pendingConnection: null });
       if (path.endsWith("/live/active")) return json({ active: null });
@@ -92,8 +118,10 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
       if (path.endsWith("/go-live")) {
         starts++;
         expect(paid).toBe(true);
-        if (!records.length) records.push({ id: randomUUID(), setupId: setup.id, postId: "0x" + "5".repeat(64),
-          title: setup.title, state: "live", startedAtMs: Date.now(), replayUntilMs: Date.now() + 86400000, files });
+        const prior = records[0], now = Date.now() + pauseMs;
+        if (!prior || (!files.size && captureExpired({ id: prior.id, lastAtMs: prior.startedAtMs }, now)))
+          records.unshift({ id: randomUUID(), setupId: setup.id, postId: "0x" + (prior ? "6" : "5").repeat(64),
+            title: setup.title, state: "live", startedAtMs: now, replayUntilMs: now + 86400000, files });
       }
       const row = records[0];
       if (!row) return json({}, 404);
@@ -116,7 +144,9 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
     sessionStorage.setItem("pirate.named-member.scope", JSON.stringify({ scope, until: Date.now() + 43200000 }));
     sessionStorage.setItem("pirate.named-member.token", token);
   }, { scope, token });
-  if (delay !== "short") await holdFirstStart(page, delay);
+  const local = delay === "return" && await wallet(page);
+  if (delay === "pause") await page.clock.install();
+  if (delay !== "short") await holdFirstStart(page, delay === "pause" || delay === "return" || delay === "gateway" ? "headers" : delay);
   await page.goto(host + "/#/publish");
   if (delay === "short") {
     await expect(page.getByText(/Your sign-in ends soon/)).toBeVisible();
@@ -139,6 +169,23 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
   }
   const link = await copy("Copy link");
   expect(link).toBe(host + "/#/live-invite/" + invite);
+  const localPay = page.getByRole("link", { name: "Pay", exact: true });
+  async function shortReturn() {
+    liveRemainingMs = 86399000;
+    await page.reload();
+    await expect(page.getByText(/Your sign-in ends soon/)).toBeVisible();
+    await expect(localPay).toHaveCount(0);
+    await expect(button(page, "Copy link")).toHaveCount(0);
+    await expect(button(page, "Copy payment link")).toHaveCount(0);
+    expect([setups, starts]).toEqual([1, 0]);
+  }
+  if (local) {
+    await expect(localPay).toHaveAttribute("href", link);
+    await shortReturn();
+    liveRemainingMs = 86460000;
+    await page.reload();
+    await expect(localPay).toHaveAttribute("href", link);
+  }
   const tab = await browser.newPage({ viewport: { width: 390, height: 844 }, serviceWorkers: "block" });
   try {
     await open(tab, false);
@@ -149,6 +196,14 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
     await button(tab, "Reserve").click();
     await expect(button(tab, "Pay")).toBeEnabled();
     await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    if (local) {
+      await expect(localPay).toHaveAttribute("href", host + "/#/live-payment/" + handle);
+      await shortReturn();
+      liveRemainingMs = 2592000000;
+      await page.reload();
+      await expect(localPay).toHaveAttribute("href", host + "/#/live-payment/" + handle);
+      expect(local.sends()).toEqual([]);
+    }
     const payment = await copy("Copy payment link");
     expect(payment).toBe(host + "/#/live-payment/" + handle);
     expect(tab.url()).toBe(payment);
@@ -177,6 +232,16 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
     await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
     await button(page, "Open camera").click();
     await button(page, "Go live").click();
+    if (delay === "pause") {
+      await expect.poll(() => records.length).toBe(1);
+      pauseMs = 41000;
+      await page.clock.fastForward(pauseMs);
+      await page.evaluate(() => window.dispatchEvent(new Event("late-start")));
+      await expect.poll(() => starts > 1 || button(page, "Try again").isVisible()).toBe(true);
+      expect([starts, records.length, files.size, beats]).toEqual([1, 1, 0, 0]);
+      await expect(page.getByText(/Don’t pay again/)).toBeVisible();
+      await button(page, "Try again").click();
+    }
     if (delay === "ended" || delay === "expired") {
       await expect(page.getByText(/Don’t pay again/)).toBeVisible({ timeout: 16000 });
       await page.evaluate(() => window.dispatchEvent(new Event("late-start")));
@@ -184,14 +249,28 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
     } else {
       await expect(button(page, "End live")).toBeVisible({ timeout: 16000 });
       await expect.poll(() => beats > 1 && files.has("segment-2.m4s"), { timeout: 20000 }).toBe(true);
+      const position = () => tab.locator("video").first().evaluate((el: HTMLVideoElement) => el.currentTime);
+      const room = host + liveBroadcastView(records[0]!).postPath;
+      if (delay === "gateway") {
+        await tab.goto(room);
+        await expect.poll(position, { timeout: 15000 }).toBeGreaterThan(0);
+        const at = await position();
+        await expect.poll(position, { timeout: 15000 }).toBeGreaterThan(at + 2);
+        await expect.poll(() => liveSequences.size, { timeout: 15000 }).toBeGreaterThan(1);
+        await tab.goto("about:blank");
+      }
       await button(page, "End live").click();
       await page.getByRole("dialog", { name: "End live?" }).getByRole("button", { name: "End live", exact: true }).click();
       await expect.poll(() => ends, { timeout: 20000 }).toBe(1);
-      await tab.goto(host + liveBroadcastView(records[0]!).postPath);
-      await expect.poll(() => tab.locator("video").first().evaluate((el: HTMLVideoElement) => el.currentTime), { timeout: 15000 }).toBeGreaterThan(0);
+      await tab.goto(room);
+      await expect.poll(position, { timeout: 15000 }).toBeGreaterThan(0);
+      if (delay === "gateway") {
+        expect(replayReads.has("init.m4s") && replayReads.has("segment-1.m4s")).toBe(true);
+        console.log("Live sequences", [...liveSequences], "replay", [...replayReads]);
+      }
     }
     expect([...captures][0]).toMatch(/^[0-9a-f-]{36}$/);
-    expect([setups, reserves, issued, starts, records.length, captures.size]).toEqual([1, 1, 1, 2, 1, 1]);
+    expect([setups, reserves, issued, starts, records.length, captures.size]).toEqual([1, 1, 1, 2, delay === "pause" ? 2 : 1, 1]);
     expect(sends()).toHaveLength(2);
     console.log("Packed Live", { delay, setups, reserves, issued, starts, beats, files: files.size, ends });
   } finally { await tab.close(); }

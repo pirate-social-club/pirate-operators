@@ -31,6 +31,7 @@ const headers = { Origin: page, "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "emp
 const interfaces = (await readFile("/proc/net/dev", "utf8")).trim().split("\n").slice(2);
 assert.deepEqual(interfaces.map(line => line.split(":")[0].trim()), ["lo"]);
 const f = await ingressFixture();
+const slowEnd = process.argv[2] === "end";
 async function exercise() {
   // The fixture uses a self-signed application leaf as its own authority.
   await writeFile(join(f.root, "server.crt"), await readFile(f.ingress.upstreamCaFile), { mode: 0o600 });
@@ -87,11 +88,11 @@ async function exercise() {
   issuer.ca = ca.directory;
   automation.renew_interval = "2s";
   const namedCa = await readFile(entrance.tlsCertFile);
-  function read(path = api, fields: Record<string, string | string[] | undefined> = headers, method = "GET", host = ip, sni = "", localAddress?: string) {
+  function read(path = api, fields: Record<string, string | string[] | undefined> = headers, method = "GET", host = ip, sni = "", localAddress?: string, body?: string) {
     return new Promise<{ status: number; body: string; headers: IncomingHttpHeaders; serial: string }>((resolve, reject) => {
       request({ hostname: "127.0.0.1", servername: sni, port: 443, path, method, agent: false, localAddress,
         ca: sni ? namedCa : ca.ca, checkServerIdentity: (_, peer) => checkServerIdentity(sni || ip, peer),
-        headers: { Host: host, ...fields }, signal: AbortSignal.timeout(4000) }, res => {
+        headers: { Host: host, ...fields }, signal: AbortSignal.timeout(body ? 42000 : 4000) }, res => {
         const socket = res.socket as TLSSocket;
         assert(socket.authorized);
         const serial = socket.getPeerX509Certificate()!.serialNumber;
@@ -99,7 +100,7 @@ async function exercise() {
         res.on("data", chunk => { body += chunk; });
         res.once("error", reject);
         res.once("end", () => resolve({ status: res.statusCode!, body, headers: res.headers, serial }));
-      }).once("error", reject).end();
+      }).once("error", reject).end(body);
     });
   }
   const named = () => read("/", {}, "GET", name, name);
@@ -117,7 +118,7 @@ async function exercise() {
     const gate = ingress.primaryStartupGate(f.lease.directory);
     assert("openPhoneEntrance" in ingress && typeof ingress.openPhoneEntrance === "function");
     const reads = site.phone && await ingress.openPhoneEntrance(site, gate.fd, f.lease, post, timings?.observe,
-      { idleMs: 900, totalMs: 5000, controlMs: 1200 });
+      slowEnd ? undefined : { idleMs: 900, totalMs: 5000, controlMs: 1200 });
     const [command, ...args] = withoutCapabilities("/proc/self/fd/7", ["run", "--config", "-"]);
     const child = spawn(command, args, {
       cwd: p.dataDirectory, env: { HOME: f.root, XDG_CONFIG_HOME: f.root, XDG_DATA_HOME: f.root },
@@ -186,6 +187,53 @@ async function exercise() {
   });
 
   try {
+    if (slowEnd) {
+      ca.state.failing = false;
+      await start(async release => {
+        await until(async () => !!ca.state.issued && (await read()).status === 503);
+        const id = "11111111-1111-4111-8111-111111111111";
+        const end = "/api/named/actions/live/broadcast/" + id + "/end";
+        let ends = 0, last = "", sealed = false;
+        f.setApplicationHandler(async (req, res) => {
+          if (req.url === end) {
+            ends++;
+            assert.equal(req.method, "POST");
+            assert.equal(req.headers["x-live-capture"], id);
+            assert.equal(req.headers.origin, page);
+            let body = "";
+            for await (const chunk of req) body += chunk;
+            assert.equal(body, "{}");
+            await delay(18000);
+            last = "last piece";
+            await delay(12000);
+            sealed = true;
+            return void res.writeHead(200, { "Content-Type": "application/json", "Access-Control-Allow-Origin": page })
+              .end(JSON.stringify({ broadcast: { id, state: "ended" } }));
+          }
+          assert(sealed && !req.headers.authorization);
+          if (req.url === live + "/live.m3u8") {
+            assert.equal(req.headers["x-pirate-live-playlist"], "relative");
+            return void res.writeHead(200, { "Content-Type": "application/vnd.apple.mpegurl" })
+              .end("#EXTM3U\n#EXTINF:2,\nsegment-1.m4s\n#EXT-X-ENDLIST\n");
+          }
+          assert.equal(req.url, live + "/segment-1.m4s");
+          res.writeHead(200, { "Content-Type": "video/mp4" }).end(last);
+        });
+        release();
+        const result = await read(end, { ...headers, Authorization: "Bearer " + "1".repeat(64),
+          "Content-Type": "application/json", "X-Live-Capture": id }, "POST", ip, "", undefined, "{}");
+        assert.equal(result.status, 200, "End lost its response");
+        assert.equal(result.headers["access-control-allow-origin"], page);
+        const { broadcast } = JSON.parse(result.body);
+        assert.equal(broadcast.id, id);
+        const playlist = await read(live + "/live.m3u8");
+        assert.match(playlist.body, /segment-1\.m4s\n#EXT-X-ENDLIST/);
+        const piece = await read(live + "/segment-1.m4s");
+        assert.equal(piece.status, 200);
+        process.stdout.write(JSON.stringify({ ends, state: broadcast.state, replay: piece.body }));
+      });
+      return;
+    }
     await start(async release => {
       release();
       assert.equal((await named()).body, "named page");
