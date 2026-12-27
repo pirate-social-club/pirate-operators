@@ -125,7 +125,8 @@ export function SongPage(
         (!session.operator && session.authorId !== song.manifest.authorId)) return null;
     return {
       communityId: props.communityId, postId: song.manifest.postId, transactionHash: song.transactionHash,
-      title: song.manifest.title, artist: song.artist, authorId: session.authorId, operator: !!session.operator,
+      title: song.manifest.title, artist: song.artist, publisherId: song.manifest.authorId,
+      actorId: session.authorId, operator: !!session.operator,
     };
   }, { equals: (before, after) => sameValues(before, after) });
   const management = createMemo(() => {

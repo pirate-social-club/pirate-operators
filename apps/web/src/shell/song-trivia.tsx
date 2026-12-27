@@ -149,14 +149,23 @@ export function ManagedSongTrivia(props: {
   const actions = props.actions;
   const [view, setView] = createSignal(actions.view());
   const [notice, setNotice] = createSignal("");
-  onCleanup(actions.cancel);
+  createEffect(() => props.managing, open => {
+    if (open) {
+      setView(actions.view());
+      setNotice("");
+    }
+  });
   async function refresh<T>(work: () => Promise<T>) {
     const before = view();
-    const outcome = await work();
-    const after = actions.view();
-    setView(after);
     setNotice("");
-    if (!before.hidden && !after.hidden && before.linked && outcome !== "applied" &&
+    let outcome: T, after: ReturnType<ManualTrivia["view"]>;
+    try {
+      outcome = await work();
+    } finally {
+      after = actions.view();
+      setView(after);
+    }
+    if (after.allowed && !before.hidden && !after.hidden && before.linked && outcome !== "applied" &&
         outcome !== "suppressed" && outcome !== "restored" && outcome !== "mismatch" &&
         before.quiz?.revision !== after.quiz?.revision) {
       const lost = before.quiz?.questions.some(q => !after.quiz?.questions.some(next => next.id === q.id));
@@ -172,6 +181,7 @@ export function ManagedSongTrivia(props: {
       <Show when={view().quiz} keyed>{quiz => <SongTriviaQuiz data={quiz} />}</Show>
     }>
       <SongTriviaControls
+        allowed={view().allowed}
         notice={notice()}
         hasQuiz={view().linked}
         hidden={view().hidden}
@@ -179,7 +189,7 @@ export function ManagedSongTrivia(props: {
         onHide={hidden => refresh(() => actions.hide(hidden))}
         onAdd={view().owner ? quote => refresh(() => actions.confirm(quote.quoteId)) : undefined}
         onCancel={actions.cancel}
-        onDone={() => { actions.cancel(); setNotice(""); props.onDone(); }}
+        onDone={() => { actions.cancel(); setView(actions.view()); setNotice(""); props.onDone(); }}
       />
     </Show>
   );
@@ -188,6 +198,7 @@ export function ManagedSongTrivia(props: {
 /** Only an explicit source check reads Genius.
  * Create quiz and Add questions confirm one specific quote. */
 export function SongTriviaControls(props: {
+  allowed?: boolean;
   notice?: string;
   initial?: AnnotationCheck;
   initialSource?: string;
@@ -199,6 +210,7 @@ export function SongTriviaControls(props: {
   onAdd?: (quote: TriviaQuote) => Promise<void | Confirmation | { noQuestions: true; spentCents: number }>;
   onDone: () => void;
 }) {
+  onCleanup(() => props.onCancel?.());
   const [source, setSource] = createSignal(props.initialSource ?? "");
   const [emptyCost, setEmptyCost] = createSignal<number>();
   const [result, setResult] = createSignal<AnnotationCheck | "empty" | "created" | "added" | undefined>(props.initial);
@@ -213,7 +225,7 @@ export function SongTriviaControls(props: {
   const message = () => {
     if (checking()) return props.hasQuiz ? "Checking for updates…" : "Checking source…";
     if (adding()) return "Preparing questions…";
-    if (result() === "no-access") return "You no longer have permission to manage this song.";
+    if (props.allowed === false || result() === "no-access") return "You no longer have permission to manage this song.";
     if (result() === "incomplete") return "Couldn’t finish checking Genius. Try again.";
     if (result() === "needs-id") return "Couldn’t verify that link. Enter the numeric Genius song ID.";
     if (result() === "mismatch") return props.hasQuiz
@@ -224,7 +236,8 @@ export function SongTriviaControls(props: {
     if (result() === "stale") return "This offer is no longer current. Check Genius again.";
     if (result() === "empty") return "Not enough questions passed the check.";
     if (result() === "genius-unavailable") return "Genius is disconnected. The community owner can reconnect it in Community setup.";
-    if (result() === "eligible" || (offer() && !props.onAdd)) return "Only the community owner can create this quiz.";
+    if (result() === "eligible" || (offer() && !props.onAdd)) return props.hasQuiz
+      ? "Only the community owner can add questions." : "Only the community owner can create this quiz.";
     if (result() === "daily-limit") return "The daily limit has been reached.";
     if (result() === "depleted") return "Out of credit. Open Song trivia in Management.";
     if (result() === "declined") return "OpenRouter declined the key. Check Community setup.";
@@ -246,7 +259,7 @@ export function SongTriviaControls(props: {
   };
   let pending = false;
   async function act(action: "hide" | "check" | "add") {
-    if (pending || (props.hidden && action !== "hide")) return;
+    if (pending || props.allowed === false || (props.hidden && action !== "hide")) return;
     const existing = props.hasQuiz;
     const quote = offer();
     if ((action === "check" && quote) || (action !== "check" && !props.onAdd)) return;
@@ -299,7 +312,7 @@ export function SongTriviaControls(props: {
         <h2 class="text-lg font-semibold">Manage trivia</h2>
         <Button type="button" variant="ghost" size="sm" onClick={props.onDone} disabled={busy()}>Done</Button>
       </div>
-      <Show when={!props.hasQuiz && !props.hidden}>
+      <Show when={props.allowed !== false && !props.hasQuiz && !props.hidden}>
         <label class="flex min-w-0 flex-col gap-2 text-sm font-medium">
           Genius song URL or ID
           <input class="min-h-11 w-full rounded-xl border border-border bg-background px-3 text-base"
@@ -320,7 +333,7 @@ export function SongTriviaControls(props: {
         </label>
       </Show>
       <div role="status" class="text-muted-foreground">
-        <Show when={props.hidden} fallback={
+        <Show when={props.allowed !== false && props.hidden} fallback={
           <>
             <Show when={offer()} keyed>
               {quote => (
@@ -337,7 +350,7 @@ export function SongTriviaControls(props: {
       </div>
       <Show when={error()}><p role="alert" class="text-destructive-text">{error()}</p></Show>
       <div class="flex flex-wrap gap-2">
-        <Show when={!props.hidden && result() !== "full"}>
+        <Show when={props.allowed !== false && !props.hidden && result() !== "full"}>
           <Show when={offer()} fallback={
             <Button type="button" size="sm" variant="outline" loading={checking()} disabled={busy() || (!props.hasQuiz && !source().trim())}
               onClick={() => void act("check")}>

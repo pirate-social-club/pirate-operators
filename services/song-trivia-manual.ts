@@ -46,6 +46,9 @@ export function manualTrivia(host: Simulation): ManualTrivia {
     const access = host.access();
     return !!actor && !hidden && epoch === version && actor === access?.actor && (!owner || access.role === "owner");
   }
+  function invalidated() {
+    return host.access()?.actor ? "stale" as const : "no-access" as const;
+  }
   function save(result: Pick<Plan, "next" | "quiz">) {
     state = result.next;
     quiz = result.quiz;
@@ -66,7 +69,7 @@ export function manualTrivia(host: Simulation): ManualTrivia {
     const version = epoch;
     const post = { title, artist, postRevision, reference: state ? String(state.songId) : reference ?? "" };
     const result = await checkTriviaSource(post, ++sequence, provider(), state);
-    if (!valid(version, access.actor)) return "stale";
+    if (!valid(version, access.actor)) return invalidated();
     if (result.kind === "invalid") return "unresolved";
     if (result.kind === "needs_id") return "needs-id";
     if (result.kind !== "complete") return failure(result.kind);
@@ -91,7 +94,7 @@ export function manualTrivia(host: Simulation): ManualTrivia {
     cancel(); // Consume synchronously. Even a failed re-read needs a new check.
     const version = epoch;
     const current = () => valid(version, held.actor, true);
-    if (!current()) return "stale";
+    if (!current()) return invalidated();
     let remaining = held.offer.maxCalls;
     const result = await confirmTriviaSource(held.post, ++sequence, provider(), held.state, held.offer, async request => {
       if (!current() || remaining-- < 1) throw Error("stale");
@@ -104,14 +107,15 @@ export function manualTrivia(host: Simulation): ManualTrivia {
         clearTimeout(timer);
       }
     }).catch(() => {
-      if (!current()) return { kind: "stale" } as const;
+      if (!current()) return { kind: "stale", plan: undefined } as const;
       throw Error("trivia_completion_failed");
     });
-    if (!current()) return "stale";
+    if (!current()) return invalidated();
     if (result.kind === "stale") {
-      if (state && "plan" in result && result.plan) save(result.plan);
+      if (state && result.plan) save(result.plan);
       return "stale";
     }
+    if (result.kind === "needs_id") return "needs-id";
     if (result.kind !== "applied") return failure(result.kind);
     const added = result.next.items.length > held.state.items.length;
     // A first attempt with no winners did not establish a source. A
@@ -124,11 +128,12 @@ export function manualTrivia(host: Simulation): ManualTrivia {
     check, confirm, cancel,
     view() {
       const access = host.access();
-      return { owner: access?.role === "owner", linked: !!state, hidden,
-        quiz: access && !hidden && quiz ? structuredClone(quiz) : undefined };
+      return { allowed: !!access?.actor, owner: !!access?.actor && access.role === "owner", linked: !!state, hidden,
+        quiz: access?.actor && !hidden && quiz ? structuredClone(quiz) : undefined };
     },
     async hide(value) {
-      if (host.access()?.role !== "owner" || !state) throw Error("trivia_unavailable");
+      const access = host.access();
+      if (!access?.actor || access.role !== "owner" || !state) throw Error("trivia_unavailable");
       cancel();
       hidden = value;
     },

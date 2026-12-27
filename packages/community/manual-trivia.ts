@@ -15,11 +15,11 @@ export type AnnotationCheck =
   | "eligible" | "genius-unavailable" | "no-source" | "unsuitable" | "unresolved" | "unchanged" | "daily-limit" | "depleted" | "declined" | "full"
   | TriviaQuote;
 
-export type Confirmation = "applied" | "stale" | "incomplete" | "genius-unavailable" | "mismatch" | "empty";
+export type Confirmation = "needs-id" | "no-access" | "applied" | "stale" | "incomplete" | "genius-unavailable" | "mismatch" | "empty";
 
 /** One post revision. The trusted host decides access on each action. */
 export interface ManualTrivia {
-  view(): { owner: boolean; linked: boolean; hidden: boolean; quiz?: VersionedTrivia };
+  view(): { allowed: boolean; owner: boolean; linked: boolean; hidden: boolean; quiz?: VersionedTrivia };
   check(reference?: string): Promise<AnnotationCheck>;
   confirm(quoteId: string): Promise<Confirmation>;
   hide(hidden: boolean): Promise<void>;

@@ -191,7 +191,7 @@ export async function confirmTriviaSource(
   post: TriviaPost, sequence: number, provider: TriviaProvider, state: TriviaState,
   offer: Parameters<typeof applyTriviaUpdate>[2], complete: Completion,
 ) {
-  if (!offer || offer.sequence !== state.sequence) return { kind: "stale" } as const;
+  if (!offer || offer.sequence !== state.sequence) return { kind: "stale", plan: undefined } as const;
   const scan = await read(post, sequence, provider, state);
   if (scan.kind !== "complete") return scan;
   return applyTriviaUpdate(state, scan, offer, complete);

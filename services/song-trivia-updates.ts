@@ -104,7 +104,7 @@ function evaluate(state: TriviaState, scan: AnnotationScan, purpose: "manual" | 
 export async function applyTriviaUpdate(
   state: TriviaState, scan: AnnotationScan, confirmed: Offer | undefined, complete: Completion,
 ) {
-  const stale = { kind: "stale" } as const;
+  const stale = { kind: "stale", plan: undefined } as const;
   if (!confirmed || confirmed.sequence !== state.sequence) return stale;
   // A confirmation re-read is not an independent manual removal check.
   const fresh = evaluate(state, scan, "confirm");

@@ -10,6 +10,13 @@ import { ManagedSongTrivia } from "../src/shell/song-trivia.tsx";
 test("manual link check, cancel, create, play and free visibility updates", async () => {
   const f = triviaFixture();
   const actions = manualTrivia(f.host);
+  const originalCheck = actions.check;
+  let lastId = "";
+  actions.check = async reference => {
+    const result = await originalCheck(reference);
+    if (typeof result === "object") lastId = result.quoteId;
+    return result;
+  };
   const [manage, setManage] = createSignal(true);
   const root = document.createElement("div");
   document.body.append(root);
@@ -30,10 +37,13 @@ test("manual link check, cancel, create, play and free visibility updates", asyn
     click("Check source");
     await see("Create quiz");
     enter("41");
+    expect(lastId).not.toBe("");
+    expect(await actions.confirm(lastId)).toBe("stale");
     expect(button("Create quiz")).toBeUndefined();
     click("Check source");
     await see("Create quiz");
     click("Cancel");
+    expect(await actions.confirm(lastId)).toBe("stale");
     expect(button("Create quiz")).toBeUndefined();
     click("Check source");
     await see("2 usable annotations");
@@ -51,14 +61,13 @@ test("manual link check, cancel, create, play and free visibility updates", asyn
     await see("Trivia is hidden");
     click("Show trivia");
     await see("Check for updates");
-    const original = f.notes[1].annotations[0].body.plain;
     f.notes[1].annotations[0].body.plain += " Edited.";
     click("Check for updates");
     await see("Some questions are no longer supported");
     expect(button("Add questions")).toBeDefined();
-    click("Cancel");
-    f.notes[1].annotations[0].body.plain = original;
-    click("Done");
+    setManage(false);
+    flush();
+    expect(await actions.confirm(lastId)).toBe("stale");
     expect(root.querySelector('[aria-label="Song trivia"]')).toBeNull();
     expect(f.stages).toEqual(["write", "verify", "verify"]);
   } finally {
@@ -97,3 +106,35 @@ test("one missing source hides the quiz and returning evidence restores it witho
     root.remove();
   }
 });
+
+for (const action of ["Hide trivia", "Check for updates"]) {
+  test("lost access during " + action + " clears the view without claiming evidence was removed", async () => {
+    const f = triviaFixture();
+    let allowed = true;
+    const actions = manualTrivia({ ...f.host, access: () => allowed ? f.host.access() : undefined });
+    const quote = await actions.check("41");
+    if (typeof quote !== "object") throw Error("Expected a quote");
+    expect(await actions.confirm(quote.quoteId)).toBe("applied");
+    const [manage, setManage] = createSignal(true);
+    const root = document.createElement("div");
+    document.body.append(root);
+    const dispose = render(() => <ManagedSongTrivia actions={actions} managing={manage()} onDone={() => setManage(false)} />, root);
+    const button = (text: string) => [...root.querySelectorAll("button")].find(b => b.textContent?.trim() === text);
+    try {
+      flush();
+      allowed = false;
+      const count = f.requests.length;
+      button(action)!.click();
+      await vi.waitFor(() => { flush(); expect(button("Hide trivia")).toBeUndefined(); });
+      expect(root.textContent).not.toContain("no longer supported");
+      if (action === "Check for updates") expect(root.textContent).toContain("no longer have permission");
+      expect(f.requests.length).toBe(count);
+      button("Done")!.click();
+      flush();
+      expect(root.querySelector('[aria-label="Song trivia"]')).toBeNull();
+    } finally {
+      dispose();
+      root.remove();
+    }
+  });
+}

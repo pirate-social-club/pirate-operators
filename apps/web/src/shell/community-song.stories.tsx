@@ -481,7 +481,7 @@ export const TriviaChangedBeforeConfirmation: Story = {
   parameters: { controls: { disable: true } },
   render: () => <ShellCompositionPreview scenario="song-detail" songTrivia={song =>
     song.postId === "a" ? {
-      view: () => ({ owner: true, linked: false, hidden: false }),
+      view: () => ({ allowed: true, owner: true, linked: false, hidden: false }),
       check: async reference => reference === "41" ? exampleQuote : "needs-id",
       confirm: async () => "stale",
       hide: async () => {},

@@ -131,3 +131,69 @@ test("leaving during a read aborts the transport and prevents late effects", asy
   assert.equal(actions.view().linked, false);
   assert.deepEqual(f.stages, []);
 });
+
+test("an edited passage needs a second offer and an update preserves the other question", async () => {
+  const f = triviaFixture();
+  const actions = manualTrivia(f.host);
+  const first = await actions.check(f.link);
+  assert.ok(typeof first === "object");
+  assert.equal(await actions.confirm(first.quoteId), "applied");
+  const before = actions.view().quiz!;
+  f.notes[1].annotations[0].body.plain += " Edited.";
+  const update = await actions.check();
+  assert.ok(typeof update === "object");
+  assert.equal(update.maxQuestions, 1);
+  assert.equal(actions.view().quiz, undefined);
+  assert.deepEqual(f.stages, ["write", "verify", "verify"]);
+  assert.equal(await actions.confirm(update.quoteId), "applied");
+  const after = actions.view().quiz!;
+  assert.deepEqual(after.questions[0], before.questions[0]);
+  assert.notEqual(after.questions[1].id, before.questions[1].id);
+  assert.notEqual(after.revision, before.revision);
+  assert.deepEqual(f.stages, ["write", "verify", "verify", "write", "verify"]);
+});
+
+test("a mismatch suppresses an existing quiz and a successful check restores the same revision", async () => {
+  const f = triviaFixture();
+  let different = false;
+  const actions = manualTrivia({ ...f.host, provider: {
+    ...f.host.provider,
+    send: request => different ? Promise.resolve(Response.json({
+      meta: { status: 200 }, response: { song: { id: 41, title: "Last Train (Live)", primary_artist: { name: "Harbor Lights" } } },
+    })) : f.host.provider.send(request),
+  } });
+  const first = await actions.check("41");
+  assert.ok(typeof first === "object");
+  assert.equal(await actions.confirm(first.quoteId), "applied");
+  const initial = actions.view().quiz!;
+  different = true;
+  assert.equal(await actions.check(), "mismatch");
+  assert.equal(actions.view().quiz, undefined);
+  different = false;
+  assert.equal(await actions.check(), "restored");
+  assert.deepEqual(actions.view().quiz, initial);
+  assert.deepEqual(f.stages, ["write", "verify", "verify"]);
+});
+
+test("lost access during a check or before the first completion is distinct from changed notes", async () => {
+  const f = triviaFixture();
+  let allowed = true, revoke = false;
+  const actions = manualTrivia({ ...f.host,
+    access: () => allowed ? f.host.access() : undefined,
+    provider: { ...f.host.provider, send: async request => {
+      const response = await f.host.provider.send(request);
+      if (revoke && request.url.includes("/referents")) allowed = false;
+      return response;
+    } },
+  });
+  revoke = true;
+  assert.equal(await actions.check("41"), "no-access");
+  allowed = true;
+  revoke = false;
+  const offer = await actions.check("41");
+  assert.ok(typeof offer === "object");
+  revoke = true;
+  assert.equal(await actions.confirm(offer.quoteId), "no-access");
+  assert.equal(actions.view().allowed, false);
+  assert.deepEqual(f.stages, []);
+});

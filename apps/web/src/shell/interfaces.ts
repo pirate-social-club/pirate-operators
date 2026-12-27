@@ -82,7 +82,9 @@ export interface ShellIntegrations {
     transactionHash: string;
     title: string;
     artist: string;
-    authorId: string;
+    publisherId: string;
+    actorId: string;
+    operator: boolean;
   }) => ManualTrivia | undefined;
   /** Opens the video composer with this song. Absent where nobody may post a video. */
   useSong?: (postId: string) => void;
