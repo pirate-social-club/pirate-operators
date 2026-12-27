@@ -16,10 +16,13 @@ export interface LedgerPorts {
 export interface Selected {
   plan: Web2RegistrationPlan;
   enrollmentId: Hex;
+  primary: boolean | null;
 }
 
 export async function ledger(io: LedgerPorts, selected: Selected) {
-  const { policy: p } = io, { enrollmentId: id, plan } = selected;
+  const { policy: p } = io, { enrollmentId: id, plan, primary } = selected;
+  // Disarm can reach observation after removal even when selection failed.
+  insist(typeof primary === "boolean", "host_selection_changed");
   const rows = await io.query(`SELECT s.version, s.budget_namespace,
     p.body, p.policy, p.request_hash AS preparation_hash, p.invite_id,
     e.community_id, e.installation_id, e.allowance_id, e.invite_id AS redeemed_invite,
@@ -50,6 +53,7 @@ export async function ledger(io: LedgerPorts, selected: Selected) {
       prepared.plan.commitment === plan.commitment && prepared.policyHash === policyHash(p) && prepared.noticeSha256 === p.noticeSha256 &&
       row.policy === canonical(policyDocument(p)) && row.preparation_hash === hashJson({
         plan: plan.commitment, policy: policyHash(p), notice: p.noticeSha256,
+        ...(primary ? { hostnameMode: "hns-primary" } : {}),
       }), "preparation_changed");
   }
   if (row.community_id !== null) {

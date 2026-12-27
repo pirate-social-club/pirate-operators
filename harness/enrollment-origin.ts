@@ -4,11 +4,13 @@ import { join } from "node:path";
 import type { Hex } from "viem";
 import { createJSON, installationReference, privateDirectory } from "../deploy/linux/backend-state.ts";
 import { readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
+import { publicIngressFrom } from "../deploy/linux/public-ingress.ts";
 import { canonical, exact, hashJson, hashText, insist, object } from "../packages/community/common.ts";
 import { assertDeployment, policyHash } from "../packages/community/hosted-enrollment.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 import { parseWeb2ProfileDocument } from "../packages/community/web2-directory.ts";
 import { prepareWeb2Registration } from "../packages/community/web2-registration-chain.ts";
+import { primaryRuntime, type PrimaryConfiguration } from "../services/hosted-primary-runtime.ts";
 import { ledger, preflight, includedRegistration, safeRegistration, type LedgerPorts } from "./enrollment-origin-ledger.ts";
 
 /** `interrupted` after a change that broke off. Alchemy holds an unfinished state
@@ -16,9 +18,21 @@ import { ledger, preflight, includedRegistration, safeRegistration, type LedgerP
  * key. No saved state has it, so only a removal of the key goes on from here. */
 export interface WorkerState { versionId: string; armed: boolean; interrupted?: "broken" | "emptied" }
 export interface OriginPorts extends LedgerPorts {
+  primary: PrimaryConfiguration | null;
   target: { prefix: string; accountId: string; databaseId: string; workerId: string; packageDigest: Hex };
   inspect(): Promise<WorkerState>;
   change(armed: boolean, before: WorkerState, authorize: () => Promise<void>): Promise<void>;
+}
+
+// Use the Worker's public listing without verifier credentials. A disagreement
+// must still allow removal under an existing review, even after an interruption.
+function selectedPrimary(primary: OriginPorts["primary"], ingress: unknown, origin: string) {
+  try {
+    const signed = publicIngressFrom(ingress);
+    const listed = primary !== null && primaryRuntime(primary, {}).primary.listed(origin);
+    if (signed.origin === origin && (signed.tls.kind === "hns-primary") === listed) return listed;
+  } catch { /* Missing or malformed authority cannot select either digest. */ }
+  return null;
 }
 
 async function selection(value: unknown, io: OriginPorts) {
@@ -58,7 +72,7 @@ async function selection(value: unknown, io: OriginPorts) {
       typeof host.expiresAt === "number" && Number.isSafeInteger(host.expiresAt) && host.expiresAt > now,
       "host_policy_inactive");
   }
-  return { binding, plan, enrollmentId, live };
+  return { binding, plan, enrollmentId, live, primary: selectedPrimary(io.primary, host.ingress, config.app.origin) };
 }
 
 type Binding = Awaited<ReturnType<typeof selection>>["binding"];
@@ -82,6 +96,7 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
   insist(["plan","arm-service","observe","observe-inclusion","disarm"].includes(action) && (action === "plan") === (reviewed === undefined),
     "origin_action_invalid");
   const selected = await selection(input, io), { binding } = selected;
+  if (action !== "disarm") insist(selected.primary !== null, "host_selection_changed");
   async function read<T>(name: string) {
     try { return await readPrivateJSON<T>(join(directory, name + ".json")); }
     catch (error) {
