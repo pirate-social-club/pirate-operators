@@ -958,3 +958,121 @@ test("a song the service has cancelled ends on the site and can be posted again"
     assert.equal((await drive(s.f, (await s.song()).jobId, 0)).phase, "published");
   } finally { await s.f.dispose(); }
 });
+
+const removals = async (s: StallFixture) => (await s.read("events")).filter(e => e.kind === "receipt:delete").map(e => {
+  const { fileId, receipt } = JSON.parse(String(e.evidence_json));
+  return [fileId, receipt.status];
+});
+const savedNotices = async (s: StallFixture) => (await s.read("gate_events")).filter(e => e.reason === "catalog_file_left").map(e => e.holder);
+
+// A refusal on the third send and a receipt for the second can hide the first.
+// Only a distinct file with the current marker can account for the other send.
+for (const late of [true, false])
+test(`two unanswered uploads before cancellation, first file ${late ? "appears late" : "never appears"}`, { timeout: 180_000 }, async t => {
+  const s = await stallFixture({ windowSeconds: DAYS });
+  t.after(() => s.f.dispose());
+  s.upload.push(lands(s, [() => {}], lost), lands(s, [row => { row.id = 72; row.acr_id = "custom-72"; }], lost), html(429));
+  const song = await s.enrolled(), id = String((await recording(s)).recording_id);
+  const hidden: Row[] = [];
+  for (const expected of [71, 72]) {
+    assert.deepEqual(remaining(s), [expected]);
+    hidden.push([...s.f.files.values()][0]!);
+    s.f.files.clear();
+    s.clock.offset += minutes(11);
+    s.f.restart();
+    await s.f.runRecording(id);
+  }
+  assert.deepEqual([(await recording(s)).state, s.sent.uploads], ["pending", 3]);
+  const charges = await s.read("quota_charges");
+  await cancel(s, song);
+  s.f.files.set("second", hidden[1]!);
+  s.removal.answer = () => {
+    s.f.files.delete("second");
+    s.f.flags.outage = true;
+    return new Response(null, { status: 204 });
+  };
+  await s.f.runRecording(id);
+  assert.deepEqual(await removals(s), [["72", 204]]);
+  delete s.removal.answer;
+  s.f.flags.outage = false;
+  s.clock.offset += minutes(8);
+  s.f.restart();
+  await s.f.runRecording(id);
+  const atEight = (await recording(s)).state;
+  s.clock.offset += minutes(1);
+  s.f.restart();
+  const first = hidden[0]!;
+  s.f.files.set("unrelated", { ...first, user_defined: { ...first.user_defined as Row, enrollment: 999999 } });
+  await s.f.runRecording(id);
+  assert.equal(s.sent.deletes, 1);
+  s.f.files.clear();
+  if (late) s.f.files.set("first", first);
+  await s.f.runRecording(id);
+  const atNine = [(await recording(s)).state, remaining(s), notices(s)];
+  s.clock.offset += minutes(2);
+  s.f.restart();
+  await s.f.runRecording(id);
+  await s.f.runRecording(id);
+  assert.deepEqual([atEight, atNine, await removals(s), notices(s)],
+    ["deleting", [late ? "deleted" : "deleting", [], []], late ? [["72", 204], ["71", 204]] : [["72", 204]], late ? [] : [song.id]]);
+  assert.deepEqual([(await recording(s)).state, await savedNotices(s), s.sent.uploads, s.sent.deletes],
+    ["deleted", notices(s), 3, late ? 2 : 1]);
+  assert.deepEqual(await s.read("quota_charges"), charges);
+});
+
+// A persistent 503 must leave its own ID open without starving another file.
+// Run once with the selected file first and once without a selection.
+for (const primary of [true, false])
+test(`failed ${primary ? "primary" : "first listed"} removal still allows the second receipt`, { timeout: 180_000 }, async t => {
+  const s = await stallFixture({ windowSeconds: DAYS });
+  t.after(() => s.f.dispose());
+  s.upload.push(lands(s, [() => {}, () => {}], primary ? lost : () => html(409)));
+  const song = await s.enrolled(), id = String((await recording(s)).recording_id);
+  if (primary) {
+    await s.f.runRecording(id);
+    s.identify.push(heard("another-song"));
+    await s.f.runRecording(id);
+  } else s.clock.offset += minutes(61);
+  assert.deepEqual([(await recording(s)).state, (await recording(s)).provider_file_id], ["failed", primary ? "71" : null]);
+  s.removal.answer = file => file === "71" ? html(503) : undefined;
+  const charges = await s.read("quota_charges");
+  await s.f.runShared(song.id);
+  await s.f.runRecording(id);
+  const firstPass = await removals(s);
+  s.clock.offset += minutes(8);
+  s.f.restart();
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, notices(s)], ["deleting", []]);
+  const before = await removals(s);
+  s.clock.offset += minutes(3);
+  s.f.restart();
+  await s.f.runRecording(id);
+  await s.f.runRecording(id);
+  assert.deepEqual([firstPass, before, remaining(s)], [[["71", 503], ["72", 204]], [["71", 503], ["72", 204], ["71", 503]], [71]]);
+  assert.deepEqual([(await recording(s)).state, await removals(s), notices(s), await savedNotices(s)], ["deleted", before, [song.id], [song.id]]);
+  assert.deepEqual(await s.read("quota_charges"), charges);
+});
+
+test("a failed first removal cannot extend a lease to remove another copy", { timeout: 180_000 }, async t => {
+  const s = await stallFixture({ windowSeconds: DAYS });
+  t.after(() => s.f.dispose());
+  s.upload.push(lands(s, [() => {}, () => {}], () => html(409)));
+  const song = await s.enrolled(), id = String((await recording(s)).recording_id);
+  s.clock.offset += minutes(61);
+  await s.f.runShared(song.id);
+  s.removal.answer = () => {
+    s.clock.offset += minutes(4);
+    return html(503);
+  };
+  await s.f.runRecording(id);
+  assert.deepEqual([s.sent.deletes, remaining(s)], [1, [71, 72]]);
+  const second = [...s.f.files.values()][1]!;
+  (second.user_defined as Row).enrollment = 999999;
+  delete s.removal.answer;
+  s.f.restart();
+  await s.f.runRecording(id);
+  assert.deepEqual([s.sent.deletes, remaining(s), notices(s)], [2, [72], []]);
+  s.clock.offset += minutes(7);
+  await s.f.runRecording(id);
+  assert.deepEqual([s.sent.deletes, remaining(s), notices(s), await savedNotices(s)], [2, [72], [song.id], [song.id]]);
+});
