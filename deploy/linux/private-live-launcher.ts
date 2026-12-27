@@ -37,43 +37,52 @@ export async function openPrivatePlayback(runtime: string, identity: Identity,
         }
       });
     });
-    const reader = { ...identity, bootId };
-    const lifetime = hashJson(reader);
-    const current = async () => {
+    const check = await probePrivatePlayback(directory, { ...identity, bootId }, probe, () => {
       assert(!control.destroyed && !control.readableEnded, "private_live_peer_lost");
-      const raw = await readPrivateText(join(directory, "reader.json"), 16_384);
-      assert.deepEqual(JSON.parse(raw), reader, "private_live_identity_changed");
-    };
-    async function read(method: "HEAD" | "GET") {
-      await current();
-      const reply = await new Promise<import("node:http").IncomingMessage>((resolve, reject) => {
-        request({ socketPath: join(directory, "community-live-writer.sock"), agent: false, method,
-          signal: AbortSignal.timeout(5_000), headers: { host: new URL(identity.nodeUrl).host },
-          path: method === "HEAD" ? "/pirate-writer/identity" : "/bzz/" + probe.probeReference + "/",
-        }, resolve).once("error", reject).end();
-      });
-      try {
-        assert(reply.statusCode === (method === "GET" ? 200 : 204) &&
-          reply.headers["x-pirate-writer-lifetime"] === lifetime, "private_live_probe_refused");
-        const digest = createHash("sha256");
-        let size = 0;
-        for await (const chunk of reply) {
-          size += chunk.length;
-          assert(size <= 16 * 1024 * 1024);
-          digest.update(chunk);
-        }
-        assert(reply.complete && (method === "HEAD" || (size > 0 && digest.digest("hex") === probe.probeSha256)),
-          "private_live_probe_changed");
-      } finally { reply.destroy(); }
-      await current();
-    }
-    const check = () => read("HEAD");
-    await check();
-    await read("GET");
-    await check();
+    });
     return { bootId, lost, check, close };
   } catch (error) {
     await close();
     throw error;
   }
+}
+
+// An upgrade checks the running reader without opening a second control
+// connection. Both paths require the same lifetime around the whole GET.
+export async function probePrivatePlayback(directory: string, reader: Identity & { bootId: string },
+  probe: Pick<PrivateWriter, "probeReference" | "probeSha256">, connected?: () => void) {
+  const lifetime = hashJson(reader);
+  const current = async () => {
+    connected?.();
+    const raw = await readPrivateText(join(directory, "reader.json"), 16_384);
+    assert.deepEqual(JSON.parse(raw), reader, "private_live_identity_changed");
+  };
+  async function read(method: "HEAD" | "GET") {
+    await current();
+    const reply = await new Promise<import("node:http").IncomingMessage>((resolve, reject) => {
+      request({ socketPath: join(directory, "community-live-writer.sock"), agent: false, method,
+        signal: AbortSignal.timeout(5_000), headers: { host: new URL(reader.nodeUrl).host },
+        path: method === "HEAD" ? "/pirate-writer/identity" : "/bzz/" + probe.probeReference + "/",
+      }, resolve).once("error", reject).end();
+    });
+    try {
+      assert(reply.statusCode === (method === "GET" ? 200 : 204) &&
+        reply.headers["x-pirate-writer-lifetime"] === lifetime, "private_live_probe_refused");
+      const digest = createHash("sha256");
+      let size = 0;
+      for await (const chunk of reply) {
+        size += chunk.length;
+        assert(size <= 16 * 1024 * 1024);
+        digest.update(chunk);
+      }
+      assert(reply.complete && (method === "HEAD" || (size > 0 && digest.digest("hex") === probe.probeSha256)),
+        "private_live_probe_changed");
+    } finally { reply.destroy(); }
+    await current();
+  }
+  const check = () => read("HEAD");
+  await check();
+  await read("GET");
+  await check();
+  return check;
 }

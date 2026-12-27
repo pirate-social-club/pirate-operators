@@ -12,7 +12,8 @@ import { redirectRecords } from "./web2-host-keys.ts";
 import { primaryAdmission } from "./primary-admission.ts";
 import { policyPrimary, primaryLocalEndpoint } from "./shared-ingress.ts";
 import { hash } from "./backend-state.ts";
-import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
+import { probePrivatePlayback } from "./private-live-launcher.ts";
+import { canonicalDigest, readPrivateJSON, readPrivateText, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
@@ -109,6 +110,49 @@ const actions = {
       writer: selectsPaidLive(policy.live) ? (localPlayback || policy.ingress.writer !== undefined ? "here" : "elsewhere") : null,
       containers: policy.target.containers.map(({ key, name, user, argv, network, ports }) => ({ key, name, user, argv, network, ports })),
     };
+  },
+
+  // A running peer has already read its token. Check the next boot's
+  // files as the service account, then ask the current peer for the piece.
+  async "private-playback"(input: { current: string; stage: string; generation: number; liveSha256: string;
+    writerFiles: Record<string, string> }) {
+    try {
+      const { boot, backend, bootstrap, policy } = await installed(input.current);
+      const { live, nativeRuntimeDirectory, installationId, generation, graph } = policy;
+      assert(policyPrimary(policy) && generation === input.generation &&
+        selectsPaidLive(live) && canonicalDigest(live) === input.liveSha256);
+      const writer = requirePrivateWriter(live.privateWriter, backend.dns.serverIpv4);
+      const folder = join(policy.target.stateRoot, "private-playback");
+      const receipt = await readPrivateJSON<{ files: Record<string, string> }>(join(input.stage, "receipt.json"), MAX);
+      const raw = await readPrivateText(join(folder, "private-live.json"), MAX);
+      assert(hash(raw) === receipt.files["private-live.json"]);
+      const peer = JSON.parse(raw);
+      assert.deepEqual(peer.trust, boot.trust);
+      assert.deepEqual(peer.policy.live, live);
+      assert(peer.policy.installationId === installationId && peer.policy.origin === policy.origin &&
+        peer.policy.target.stateRoot === policy.target.stateRoot && peer.policy.bindingDirectory === policy.bindingDirectory &&
+        peer.policy.nativeRuntimeDirectory === nativeRuntimeDirectory && peer.policy.graph.durableScope === graph.durableScope);
+      // The retained peer pins its first writer. Neither the signed running
+      // release nor the proposed release can substitute a different set.
+      if (canonicalDigest(peer.writerFiles) !== canonicalDigest(input.writerFiles) ||
+        Object.entries(input.writerFiles).some(([name, pin]) => bootstrap.files["source/deploy/bee-writer/" + name] !== pin))
+        return { code: "private_live_writer_incompatible" };
+
+      const token = (await readPrivateText(join(folder, "token"), 1026)).replace(/\r?\n$/, "");
+      assert(/^[\x21-\x7e]{32,1024}$/.test(token) && hash(token) === writer.playbackHash);
+      const directory = join(nativeRuntimeDirectory, "private-live");
+      const { bootId, originalDigest } = await readPrivateJSON<{ bootId: string; originalDigest: string }>(
+        join(directory, "reader.json"), 16_384);
+      assert([bootId, originalDigest].every(value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value)));
+      await probePrivatePlayback(directory, {
+        bootId, originalDigest, generation, hostInstallationId: installationId, durableScope: graph.durableScope,
+        feedOwner: writer.feedOwner.slice(2), nodeUrl: live.swarmNodeUrl, gatewayUrl: live.swarmGatewayUrl,
+        paidOwner: live.paidOwner.toLowerCase(), hostWallet: live.hostWallet.toLowerCase(),
+      }, writer);
+      return { code: null };
+    } catch {
+      return { code: "private_live_playback_unavailable" };
+    }
   },
 
   async "primary-approval"(input: { current: string }) {

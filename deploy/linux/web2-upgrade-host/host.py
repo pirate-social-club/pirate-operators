@@ -552,6 +552,23 @@ class Host(Machine):
         update = (f"sudo tar -xf {archive} --strip-components=4 release/source/deploy/bee-writer && "
                   "sudo /usr/bin/python3 -I -B install-writer.py /etc/pirate-writer/choices.json .")
         expected = self.done.get("release", {}).get("writerFiles") or {}
+        if self.facts.get("hostnameMode") == "hns-primary":
+            # Refuse an incompatible shipment before suggesting a writer
+            # replacement. Either boot will still use the first peer's pins.
+            incompatible = "private_live_writer_incompatible"
+            unavailable = "private_live_playback_unavailable"
+            require(set(expected) == set(WRITER_FILES), incompatible)
+            try:
+                stage = json.loads((SETUP / self.id / "steps.json").read_bytes())["prepare"]["host"]
+                answer = self.helper("private-playback", current=self.facts["service"], stage=stage,
+                                     generation=self.facts["generation"], liveSha256=self.facts["primaryPlacement"]["liveSha256"],
+                                     writerFiles=expected)
+            except (Stop, OSError, ValueError, KeyError, TypeError):
+                raise Stop(unavailable) from None
+            require(answer != {"code": incompatible}, incompatible,
+                    next="Keep the current writer. This release cannot use the same writer on upgrade and return.")
+            require(answer == {"code": None}, unavailable,
+                    next="Check the installed playback configuration, playback right and known piece before repeating.")
         if set(expected) != set(WRITER_FILES) or any(writer_digest(WRITER_LIB / name) != expected[name] for name in WRITER_FILES):
             raise Stop("live_writer_outdated", cause="files_differ", command=update,
                        next="Update the storage writer on this server first, when no Live is running and no replay is still being prepared: "
