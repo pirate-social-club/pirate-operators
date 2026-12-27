@@ -67,11 +67,12 @@ function privateLiveBindings(g: NativeGraph, option: PrivateLiveRead, bootId: st
  * or final Directory binding refuse; the caller supplies exact accepted bytes. */
 export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"cold-reconcile"="serve",bootId?:string,nativeOriginalFile?:string,runtimeSocket=g.socket,communityPins=false,communitySpeech=false,communityTelegram=false,communityDanceRenderer=false,nativeUpgradeFile?:string,upgradeJournalRoot?:string,privateLive?:PrivateLiveRead) {
   validateMaintenanceGraph(g);
-  const reserved = ["LIVE_PRIVATE_WRITER", "COMMUNITY_LIVE_WRITER_SERVICE", "NATIVE_LIVE_WRITER_JSON"];
+  const reserved = ["LIVE_PRIVATE_WRITER", "COMMUNITY_LIVE_WRITER_SERVICE", "COMMUNITY_LIVE_AUTHOR_SERVICE", "NATIVE_LIVE_WRITER_JSON"];
+  const privateService = (name?: string) => name === "community-live-writer" || name === "community-live-author";
   const declared = [...g.applicationBindings, ...g.actors.flatMap(a => a.bindings)];
   assert(![...declared, ...g.secretBindings].some(b => reserved.includes(b.name)) &&
-    !declared.some(b => b.service === "community-live-writer" || b.durable?.service === "community-live-writer") &&
-    !g.actors.some(a => a.service === "community-live-writer"), "reserved_private_live_binding");
+    !declared.some(b => privateService(b.service) || privateService(b.durable?.service)) &&
+    !g.actors.some(a => privateService(a.service)), "reserved_private_live_binding");
   if (privateLive !== undefined)
     assert(privateLive && mode === "serve" && nativeOriginalFile, "private_live_original_required");
   const initialize=mode!=="serve";
