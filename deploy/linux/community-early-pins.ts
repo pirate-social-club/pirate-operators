@@ -13,6 +13,7 @@ import {
   removalImpossible,
   removeRoot,
   sharedRoot,
+  videoHold,
 } from "./community-video-pins.ts";
 import { pinRefusalStatus } from "./pin-refusal.ts";
 
@@ -116,6 +117,15 @@ export async function removeSongPin(
     `SELECT f.state,f.provider_receipt_json,f.result_json,json_extract(f.intent_json,'$.uri') AS uri,c.generation FROM funded_pins f
      LEFT JOIN pin_credentials c ON c.operation_id=f.operation_id WHERE f.operation_id=?`,
   ).bind(id).first<{ state: string; provider_receipt_json: string | null; result_json: string | null; uri: string; generation: number | null }>();
+  // The request names a job and role, never a URI. Without its purchase
+  // there is no way to exclude a shared file protected for a posted song.
+  const held = await db.prepare("SELECT 1 FROM pin_returned_doubt WHERE operation_id=?").bind(videoHold.purchase + id).first();
+  insist(!held, "video_unpin_pending", 503);
+  if (!row) {
+    // A lost journal can leave the vault without any token history at all.
+    insist(!input.vault.isReturning() && !await db.prepare("SELECT 1 FROM pin_returned_files WHERE song=1 LIMIT 1").first(),
+      "video_unpin_pending", 503);
+  }
   const definitelyUnstored =
     row !== null &&
     row.result_json === null &&
@@ -123,7 +133,7 @@ export async function removeSongPin(
   if (!done && row && row.state !== "prepared" && !definitelyUnstored) {
     const uri = ipfsUri(row.uri);
     // The same recording may belong to another song or video that stays.
-    if (!await sharedRoot(db, id, uri, input.vault.isReturning())) {
+    if (!await sharedRoot(db, id, uri, input.vault.isReturning(), true)) {
       insist(row.generation, "community_pin_generation_unknown", 409);
       let settled = row.state === "confirmed";
       if (!settled) {

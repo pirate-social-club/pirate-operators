@@ -2578,9 +2578,12 @@ for (const scheduled of [false, true]) {
         failed("video/expired", { expiresAt: Date.now() - 1 });
         failed("video/dropped", { filesDropped: true });
         failed("video/exhausted", { attempts: 3, error: "media_video_invalid" });
-        failed("video/signed", { videoPost: { operation: "used" } });
+        // Signing rules out Retry and requires both purchases, even if the
+        // post never made it onto the chain. Only the local original is absent.
+        failed("video/signed", { videoPost: { ...published, transactionHash: undefined, operation: { retryAt: null } } });
         failed("");
         if (!loss) {
+          await storedVideo(folder, "complete");
           await put(folder, { "state/data/objects/media/blobs/0a": "video", "state/data/objects/media/blobs/0b": "{}" });
           await mkdir(join(folder, index, ".."), { recursive: true });
         }

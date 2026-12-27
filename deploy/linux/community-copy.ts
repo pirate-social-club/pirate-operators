@@ -13,7 +13,7 @@ import { backup, DatabaseSync } from "node:sqlite";
 import type { D1Database } from "@cloudflare/workers-types";
 import { primaryFolder, type policyFiles, AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { BACKEND, damagedTogether, ENS_ADMISSION, IDENTITIES, installationProblems, ISSUER_PUBLIC, READ_ALONE, reads, TOGETHER, type CopiedInstallation, type CopiedSite } from "./community-copy-checks.ts";
-import { PIN_JOURNAL, videoPinReport } from "./community-copy-video.ts";
+import { PIN_JOURNAL, publishedPinReport } from "./community-copy-video.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { recordCompleteCopy } from "./community-copy-status.ts";
 import { sqliteD1 } from "./d1-sqlite.ts";
@@ -539,7 +539,7 @@ export async function writeCommunityCopy(input: {
       const installation = await installationRecord(appCopy, { database: application[0]![1].name, files: bytes,
         issuer, currentDigest: input.about?.runtimePolicyDigest }, input.migrationPlan);
       const journal = databases.findIndex(row => row.name === "state/" + PIN_JOURNAL);
-      const pins = typeof installation === "string" ? undefined : videoPinReport(appCopy,
+      const pins = typeof installation === "string" ? undefined : publishedPinReport(appCopy,
         journal < 0 ? undefined : join(work, String(journal)), installation.installationId, installation.config, ANSWERED);
       if (primary) {
         // These bytes can change after the first check. Never finish a copy with a different pair.
@@ -609,7 +609,10 @@ export async function writeCommunityCopy(input: {
           notComplete.push({ object: named(handshake.key), reason: `the key of the Handshake name ${handshake.name} does not fit its certificate` });
       }
       // Also in the copy itself, because nobody may have read the answer of this run.
-      const holds = pins?.carried ? { carriedVideoHolds: pins.carried } : {};
+      const holds = {
+        ...(pins?.carried ? { carriedVideoHolds: pins.carried } : {}),
+        ...(pins?.carriedSongs ? { carriedSongHolds: pins.carriedSongs } : {}),
+      };
       const report = { notComplete, leftOut: [...leftOut, ...removed] }, text = Buffer.from(JSON.stringify({ ...report, ...holds }));
       await writer.file(REPORT, text.length, [text]); count++;
       // The machine that pulls reads a short answer, in which no list of media hides a file

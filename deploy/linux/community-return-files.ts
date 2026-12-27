@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { hash, privateDirectory, syncDirectory } from "./backend-state.ts";
 import { DATABASES, RENEWED, type CopyRoot } from "./community-copy-files.ts";
-import { keepMissingVideoPins, PIN_JOURNAL } from "./community-copy-video.ts";
+import { keepMissingPublishedPins, PIN_JOURNAL } from "./community-copy-video.ts";
 import { videoHold } from "./community-video-pins.ts";
 import { RETURNED_TOKENS, type ReturnedTokens } from "./community-media-storage.ts";
 import { RETURN_GUARD } from "./maintenance-guard.ts";
@@ -371,7 +371,7 @@ export async function placeCommunityReturn(input: {
     written[root].push(target);
     count++;
   }
-  const journal = await keepMissingVideoPins(input.state, names.state);
+  const journal = await keepMissingPublishedPins(input.state, names.state);
   if (journal) written.state.push(journal);
   // With only one token ever, the first one of this server has its number already.
   const highest = lastToken(join(opened, "state"), names.state), last = highest > 1 ? highest : 0;

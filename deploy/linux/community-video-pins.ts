@@ -59,7 +59,8 @@ const HELD_MS = 5_000;
 // The original row may be missing or name a different file. Keep every
 // address the application bound to the same operation across returns.
 export const returnedFilesSchema = `CREATE TABLE IF NOT EXISTS pin_returned_files(
-  operation_id TEXT NOT NULL, uri TEXT NOT NULL, PRIMARY KEY(operation_id, uri)
+  operation_id TEXT NOT NULL, uri TEXT NOT NULL, song INTEGER NOT NULL DEFAULT 0,
+  after_generation INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(operation_id, uri)
 );`;
 
 export const videoPinSchema = `${returnedFilesSchema}
@@ -189,14 +190,26 @@ async function unknownBucket(db: D1Database, id: string): Promise<never> {
 /** A held purchase owns the address from the application, never the one
  * from its disputed row. An unbound root still forbids deletion, but cannot
  * take over responsibility for the last real reference. */
-export async function sharedRoot(db: D1Database, id: string, uri: string, returned: boolean) {
-  if (await hasDoubt(db, videoHold.root(uri))) {
-    const owner = await db.prepare(`SELECT 1 FROM pin_returned_files f
-      JOIN pin_returned_doubt d ON d.operation_id=? || f.operation_id
-      WHERE f.operation_id<>? AND f.uri=?`).bind(videoHold.purchase, id, uri).first();
-    insist(owner, "video_unpin_pending", 503);
-    return true;
-  }
+async function heldRoot(db: D1Database, id: string, uri: string) {
+  if (!await hasDoubt(db, videoHold.root(uri))) return false;
+  // Token rotations stay in one bucket. Only an explicit give-up separates
+  // the held file from a later purchase, even across another return.
+  const { results } = await db.prepare(`SELECT f.song, f.after_generation,
+      (SELECT COALESCE(max(through),0) FROM pin_buckets_gone WHERE through < c.generation) AS own
+    FROM pin_returned_files f JOIN pin_returned_doubt d ON d.operation_id=? || f.operation_id
+    JOIN pin_credentials c ON c.operation_id=?
+    WHERE f.operation_id<>? AND f.uri=?`).bind(videoHold.purchase, id, id, uri)
+    .all<{ song: number; after_generation: number; own: number }>();
+  insist(results.length, "video_unpin_pending", 503);
+  const owners = results.filter(row => row.after_generation === row.own);
+  return owners.some(row => row.song) ? "song" : owners.length ? "video" : false;
+}
+
+export async function sharedRoot(db: D1Database, id: string, uri: string, returned: boolean, endingSong = false) {
+  const held = await heldRoot(db, id, uri);
+  // A song with lost evidence cannot settle an unfinished job's cleanup.
+  insist(!endingSong || held !== "song", "video_unpin_pending", 503);
+  if (held) return true;
   const { results } = await db.prepare(
     `SELECT f.provider_receipt_json,f.result_json,other.bucket,
        (SELECT bucket FROM pin_storage_buckets WHERE operation_id=?) AS own
@@ -231,7 +244,7 @@ export async function removeRoot(
   const now = input.now ?? Date.now;
   // Song withdrawals also reach this function. Never delete a root that
   // a posted video still owns, even if its funded row was lost.
-  insist(!await hasDoubt(db, videoHold.root("ipfs://" + cid)), "video_unpin_pending", 503);
+  insist(!await heldRoot(db, id, "ipfs://" + cid), "video_unpin_pending", 503);
   if (input.vault.isReturning()) {
     const bucket = await db.prepare("SELECT bucket FROM pin_storage_buckets WHERE operation_id=?").bind(id).first<string>("bucket");
     if (!bucket || bucket !== bucketOf(token)) return unknownBucket(db, id);
