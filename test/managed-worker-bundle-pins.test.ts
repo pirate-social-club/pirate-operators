@@ -27,7 +27,8 @@ test("managed Web2 Worker bundles match reviewed delivery digest pins using iden
       const original = built.outputFiles![0]!.text;
       assert(original.length > 0, `${entry} bundle must be non-empty`);
       originals.set(kind, original);
-      t.diagnostic(`${kind} bundle ${hashText(original)}`);
+      const symbol = /([a-zA-Z_$][\w$]*) as default\b/.exec(original.slice(original.lastIndexOf("export{")))?.[1];
+      t.diagnostic(`${kind} bundle ${hashText(original)} default ${symbol}`);
     }
     for (const { kind } of MANAGED_WEB2_WORKER_ENTRIES) {
       const original = originals.get(kind)!;

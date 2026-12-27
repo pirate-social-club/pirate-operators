@@ -121,7 +121,16 @@ test("without approval the anonymous bootstrap and existing refusal and cookie b
 test("only controller revisions can list exact named HTTPS pages and preflight just the private calls", async t => {
   const { send, current, named } = await fixture(t, [page, other]);
   assert.deepEqual(parseWeb2Configuration(current), current);
-  assert.throws(() => parseWeb2Configuration({ ...current, configurationRevision: 1 }));
+  // Registration carries exactly the same list but cannot grant sign-in.
+  current.configurationRevision = 1;
+  assert.deepEqual(parseWeb2Configuration(current), current);
+  assert.equal((await named("challenge", { address })).status, 403);
+  assert.equal((await (await send(client)).json() as Record<string, unknown>).memberAccess, undefined);
+  current.configurationRevision = 3;
+  const unsupported = await named("challenge", { address });
+  assert.equal(unsupported.status, 409);
+  assert.deepEqual(await unsupported.json(), { error: "named_member_revision_unsupported" });
+  current.configurationRevision = 2;
   for (const invalid of ["null", "*", "https://*.eth", "http://site.eth", "https://192.0.2.1",
     "https://[::1]", "https://2130706433", "https://a@site.eth", page + "/", page + "?a", page + "#a"])
     assert.throws(() => parseWeb2Configuration({ ...current, app: { ...current.app, memberOrigins: [invalid] } }));
@@ -254,4 +263,36 @@ test("the installed page transport signs in, keeps public reads anonymous and fo
   await assert.rejects(ask("/api/logout", {}));
   assert.equal((await ask("/api/session")).status, 401);
   assert.equal(calls, before + 1);
+});
+
+test("a selected name carries the opt-in unchanged from registration through the controller proposal", async t => {
+  const { hostedOriginFixture } = await import("./fixtures/web2-hosted-origin.ts");
+  const { web2ActivationProposal } = await import("../apps/community-wizard/server/web2-activation-setup.ts");
+  const { canonical, hashJson } = await import("../packages/community/common.ts");
+  const setup = await hostedOriginFixture(t);
+  const name = { kind: "ens", name: "site.eth" };
+  const origins = [other, page];
+  Object.assign(setup.inputs, { memberOrigins: origins });
+  await setup.restart();
+  const prepared = await setup.prepare(name);
+  assert.deepEqual((prepared.selection as { memberOrigins?: string[] }).memberOrigins, origins);
+  const registration = JSON.parse(setup.preparations[0]).config;
+  assert.deepEqual(registration.app.memberOrigins, origins);
+  await setup.send("authorize", { signature: "0x01" });
+  await assert.rejects(setup.send("installation-prepare"), /stop before host effects/);
+  const draft = setup.drafts[0];
+  assert.deepEqual(draft.configuration, registration);
+  const { sidecar, rev2Bytes } = await web2ActivationProposal(draft, {
+    learningRecords: a("7"), danceVerdicts: a("9"), communityId: registration.communityId,
+    directoryAddress: registration.directory,
+  }, setup.state.now);
+  const expected = { ...registration, configurationRevision: 2, learningRecords: a("7") };
+  assert.equal(new TextDecoder().decode(rev2Bytes), canonical(expected));
+  assert.equal(sidecar.configurationSha256, hashJson(expected));
+  const off = await hostedOriginFixture(t);
+  await off.prepare(name);
+  const original = JSON.parse(off.preparations[0]).config;
+  assert.deepEqual(original.app, { label: name.name, origin: off.state.origin });
+  assert.equal(canonical(parseWeb2Configuration(original)), canonical(original));
+  assert.equal(hashJson(parseWeb2Configuration(original)), hashJson(original));
 });
