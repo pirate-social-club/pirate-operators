@@ -147,6 +147,7 @@ export async function processCommunityMedia(
   const outputKey = renditionKeyForClaim(service, id, claim);
   const times = new StageTimes();
   let input: Uint8Array | undefined;
+  let replacement: MediaRecord["rendition"];
   try {
     const song = await service.usable(record);
     if (record.purpose === "public-feed") {
@@ -251,11 +252,13 @@ export async function processCommunityMedia(
       // source survives, and the next claim writes its own distinct key.
       await service.ports.bucket.delete(record.renditionKey);
     }
-    await service.ports.bucket.put(outputKey, output.bytes, {
+    const stored = await service.ports.bucket.put(outputKey, output.bytes, {
       sha256: output.facts.sha256,
       onlyIf: { etagDoesNotMatch: "*" },
       httpMetadata: { contentType: "video/mp4" },
     });
+    if (stored && record.publicationConsent && record.renditionKey)
+      replacement = output.facts;
     await service.usable(record);
     if (record.purpose === "public-feed") {
       requireMedia(
@@ -301,6 +304,7 @@ export async function processCommunityMedia(
       outputKey,
       "rendition",
       error,
+      replacement,
     );
     const code =
       error instanceof Error && /^media_[a-z_]+$/.test(error.message)

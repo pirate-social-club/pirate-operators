@@ -18,6 +18,7 @@ export async function reconcileMediaArtifact(
   key: string,
   kind: "source" | "rendition",
   error: unknown,
+  replacement?: MediaRecord["rendition"],
 ): Promise<MediaRecord> {
   const repository = service.ports.repository;
   let current = await repository.get(lease.id); // An unavailable read must throw.
@@ -42,6 +43,9 @@ export async function reconcileMediaArtifact(
     try {
       current = await repository.save(current, {
         state: nextState,
+        // The damaged copy is gone. Hand its replacement to retry or eviction
+        // in the same revision that gives up this processing claim.
+        ...(replacement ? { renditionKey: key, rendition: replacement } : {}),
         claim: undefined,
         leaseUntil: undefined,
         ...returned,
