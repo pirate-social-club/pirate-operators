@@ -473,8 +473,8 @@ async function currentReservedSetup(
 function setupView(stored: StoredLiveSetup, nowMs: number): LiveSetupView {
   // Built field by field: setups stored before 2026-12-03 also carry the old
   // payment fields, which hosts no longer see.
-  const { schema, id, communityId, accountId, title, createdAtMs } = stored;
-  return { schema, id, communityId, accountId, title, replayHours: REPLAY_HOURS, createdAtMs, updatedAtMs: nowMs };
+  const { schema, id, communityId, accountId, title, replayHours, createdAtMs } = stored;
+  return { schema, id, communityId, accountId, title, replayHours, createdAtMs, updatedAtMs: nowMs };
 }
 function validBroadcast(value: StoredLiveBroadcast | null): StoredLiveBroadcast | null {
   if (

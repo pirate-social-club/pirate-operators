@@ -1,5 +1,5 @@
 import { LIVE_VERSION, type LiveSetupView } from "../packages/community/live.ts";
-import { replayHours } from "./community-live-receipt.ts";
+import { maxSavedReplayHours, replayHours } from "./community-live-receipt.ts";
 
 export type StoredLiveSetup = LiveSetupView & { paidOwner?: string };
 type SetupScope = { setupId: string; communityId: string; accountId: string };
@@ -17,14 +17,15 @@ export function validSetup(value: StoredLiveSetup | null, expected?: SetupScope)
     typeof value.communityId !== "string" ||
     typeof value.accountId !== "string" ||
     typeof value.title !== "string" ||
-    // Older setups omit the duration. The host view supplies the fixed replay window.
-    (value.replayHours !== undefined && value.replayHours !== replayHours) ||
+    (value.replayHours !== undefined && (!Number.isInteger(value.replayHours) ||
+      value.replayHours < 1 || value.replayHours > maxSavedReplayHours)) ||
     typeof value.createdAtMs !== "number"
   )
     return null;
   if (expected && (value.id !== expected.setupId || value.communityId !== expected.communityId ||
     value.accountId !== expected.accountId)) return null;
-  return value;
+  // Setups written before the duration was recorded omit it.
+  return value.replayHours === undefined ? { ...value, replayHours } : value;
 }
 
 /** The saved setup must still belong to the host and writer of the paid order. */
