@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { rootCertificates } from "node:tls";
+import { bytes32 } from "../../packages/community/common.ts";
 import { hash } from "../../deploy/linux/backend-state.ts";
 import { signRecord } from "../../deploy/linux/installed-records.ts";
 import type { PrimaryIdentity } from "../../deploy/linux/primary-admission.ts";
@@ -23,6 +24,7 @@ export async function checkPublication(f: Awaited<ReturnType<typeof ingressFixtu
   const { origin, installationId, ingress } = binding;
   assert(ingress.tls.kind === "hns-primary");
   const { tlsCertFile } = ingress.tls.entrance;
+  assert(ingress.tls.placement);
   const wizard = join(f.root, "config/wizard"), caFile = join(f.root, "ingress-ca.pem");
   const issuer = await readFile(join(selected.issuerDir, "issuer-ed25519.pkcs8.der"));
   const sign = <T>(body: T) => signRecord(body, trust, issuer);
@@ -40,6 +42,7 @@ export async function checkPublication(f: Awaited<ReturnType<typeof ingressFixtu
   const { receipt, ensConfig } = JSON.parse(await readFile(admissionFile, "utf8")).body;
   const rootCid = receipt.rootCid;
   const results: string[] = [], reads: string[] = [];
+  const approval = join(wizard, "primary-approval.json");
   f.setApplicationHandler((req, res) => {
     if (req.headers["x-pirate-ens-mirror"] === "1")
       reads.push([req.method, req.headers.host, req.url, req.headers.accept].join(" "));
@@ -47,8 +50,9 @@ export async function checkPublication(f: Awaited<ReturnType<typeof ingressFixtu
       canonicalOrigin: origin, mirrors: [ordinary.rootCid, rootCid] }));
   });
   const provider = syntheticProvider(rootCid, ordinary.rootCid, siteKeyLabel(installationId), true);
-  const selection = { origin, communityId };
+  const selection = { origin, communityId: bytes32(communityId) };
   const policy = { ...binding, schema: "pirate.web2-runtime-binding-policy/1" as const, bindingDirectory: f.root,
+    hostFingerprint: ingress.tls.placement.hostFingerprint,
     publisherCustody: { keyReference: "fixture", publisher: "fixture", generation: 1 } };
   await mkdir(join(wizard, "ens-mirror"), { mode: 0o700 });
   await writeFile(join(wizard, "ens-mirror/filebase-ipns.token"), "invented-token", { mode: 0o600 });
@@ -78,9 +82,14 @@ export async function checkPublication(f: Awaited<ReturnType<typeof ingressFixtu
     const member = await open();
     try {
       reads.length = 0;
-      const result = await member.setup.act("ens-publish", { confirmPublish: true,
+      const publish = () => member.setup.act("ens-publish", { confirmPublish: true,
         expectedEns: ensConfig.ens, expectedRootCid: rootCid, expectedCarSha256: receipt.carSha256 }, selection);
-      assert.equal(result.state, "published");
+      await rename(approval, approval + ".held");
+      await assert.rejects(publish(), /ens_mirror_admission_required/);
+      assert.deepEqual(provider.calls, []);
+      assert.deepEqual(reads, []);
+      await rename(approval + ".held", approval);
+      assert.equal((await publish()).state, "published");
       assert(reads.length >= 2);
       assert.deepEqual(provider.writes, ["/ipfs/" + rootCid]);
       results.push("published");
@@ -101,7 +110,6 @@ export async function checkPublication(f: Awaited<ReturnType<typeof ingressFixtu
       await plan("other-host");
       await refused("wrong installation refused");
       await plan(installationId);
-      const approval = join(wizard, "primary-approval.json");
       await rename(approval, approval + ".held");
       await refused("missing approval refused");
       await rename(approval + ".held", approval);

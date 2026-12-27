@@ -25,6 +25,9 @@ import {
   type SignedRecord,
   type TrustAnchor,
 } from "./installed-records.ts";
+import { primaryAdmission, primaryCa } from "./primary-admission.ts";
+import { policyPrimary } from "./shared-ingress.ts";
+import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import type {
   Web2RuntimeBindingInputs,
   Web2RuntimeBindingPolicy,
@@ -255,7 +258,8 @@ export function deriveWeb2EnsMirrorSuccessorInputs(
 
 function createCanonicalClientBootstrapTransport(input: {
   expectedOrigin: string;
-  ingress: { port: number; caFile: string };
+  port: number;
+  readCa(): Promise<Buffer>;
 }): (request: Request) => Promise<Response> {
   const expectedOrigin = httpsOrigin(input.expectedOrigin);
   return async (request: Request) => {
@@ -267,12 +271,12 @@ function createCanonicalClientBootstrapTransport(input: {
       "web2_ens_mirror_readback_url_invalid",
       400,
     );
-    const ca = await readFile(input.ingress.caFile);
+    const ca = await input.readCa();
     return new Promise<Response>((resolve, reject) => {
       const call = httpsRequest(
         {
           hostname: "127.0.0.1",
-          port: input.ingress.port,
+          port: input.port,
           servername: url.hostname,
           ca,
           agent: false,
@@ -395,11 +399,35 @@ export async function openProductionWeb2EnsMirror(input: MirrorBinding & {
   await mkdir(stateDirectory, { recursive: true, mode: 0o700 });
   await privateDirectory(stateDirectory);
 
+  const { expectedCommunityId } = admission.receipt;
   const clientTransport =
     input.clientBootstrapTransport ??
     createCanonicalClientBootstrapTransport({
       expectedOrigin: bindingPolicy.origin,
-      ingress: input.canonicalIngress,
+      port: input.canonicalIngress.port,
+      async readCa() {
+        const { ingress, installationId, bindingDirectory } = bindingPolicy;
+        if (ingress?.tls?.kind !== "hns-primary") return readFile(input.canonicalIngress.caFile);
+
+        // The primary permits loopback client probes even while closed.
+        // Recheck approval against the installed identity before every read.
+        insist("signedPolicy" in input && policyPrimary(bindingPolicy) &&
+          installationId === input.installationId && ingress.httpsPort === input.canonicalIngress.port &&
+          ingress.tls.placement?.hostFingerprint === bindingPolicy.hostFingerprint,
+          "hns_primary_binding_changed", 409);
+        const plan = verifyRecord(await readPrivateJSON<SignedRecord<Web2InstallPlan>>(
+          join(bindingDirectory, "web2-original.json")), input.trust);
+        const { draft } = plan;
+        insist(plan.schema === "pirate.linux-web2-install-plan/1" && plan.installationId === installationId &&
+          draft.origin === bindingPolicy.origin && draft.enrollment.communityId === expectedCommunityId,
+          "hns_primary_binding_changed", 409);
+        const refusal = await primaryAdmission(ingress, { communityId: draft.enrollment.communityId,
+          installationId: draft.configuration.installationId, enrollmentId: draft.enrollment.enrollmentId }, true);
+        if (refusal) throw new CommunityError(refusal, 409);
+        const ca = await primaryCa(ingress);
+        insist(ca, "hns_primary_trust_unavailable", 409);
+        return ca;
+      },
     });
 
   const mirrorAdmission = createOriginMirrorAdmissionVerifier({
