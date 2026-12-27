@@ -122,20 +122,40 @@ function serialized<T>(action: () => Promise<T>) {
 function checkReplacement(saved: string | undefined, bytes: string, sequence: number) {
   if (!saved || saved === bytes) return;
   let prior: Approval;
-  try { prior = checked(JSON.parse(saved)); } catch { return; }
+  try {
+    const parsed = JSON.parse(saved);
+    prior = checked(parsed);
+    if (encode(parsed) === bytes) return;
+  } catch { return; }
   assert(sequence > prior.sequence, "hns_primary_approval_older");
 }
 
-async function publish(dir: string, bytes: string, sequence: number, complete: boolean) {
+/** The installed service holds the lease. Never remove an active writer's
+ * private staging file or a different kind of Wizard artifact. */
+export function clearPrimaryWrites(p: PublicIngress) {
+  return serialized(async () => {
+    const dir = directory(p);
+    await privateDirectory(dir);
+    for (const name of await readdir(dir))
+      if (/^\.primary-[0-9a-f-]{36}$|^\.unfinished-\.primary-[0-9a-f-]{36}\.[0-9a-f-]{36}$/.test(name))
+        await unlink(join(dir, name));
+  });
+}
+
+async function replace(dir: string, path: string, bytes: string) {
   const pending = join(dir, ".primary-" + randomUUID());
   try {
     await writePrivateFileOnce(pending, Buffer.from(bytes));
-    await rename(pending, join(dir, current));
+    await rename(pending, path);
     await syncDirectory(dir);
-    // Only a cut before this point allows local recovery. A subsequent
-    // deletion or rollback of current must close the site.
-    if (!complete) await writePrivateFileOnce(join(dir, committed(sequence)), Buffer.from(hash(bytes)));
   } finally { await unlink(pending).catch(() => {}); }
+}
+
+async function publish(dir: string, bytes: string, sequence: number, complete: boolean) {
+  await replace(dir, join(dir, current), bytes);
+  // Only a cut before this point allows local recovery. A subsequent
+  // deletion or rollback of current must close the site.
+  if (!complete) await writePrivateFileOnce(join(dir, committed(sequence)), Buffer.from(hash(bytes)));
 }
 
 /** No network, clock expiry or inherited readiness. Never fall back to an
@@ -190,13 +210,20 @@ export function acceptPrimaryApproval(p: PublicIngress, ids: PrimaryIdentity, va
     const saved = present ? await readPrivateText(join(dir, current), 8192) : undefined;
     checkReplacement(saved, bytes, body.sequence);
     const file = join(dir, archive(body.sequence));
-    if (body.sequence > latest) await writePrivateFileOnce(file, Buffer.from(bytes));
-    assert.equal(await readPrivateText(file, 8192), bytes, "hns_primary_approval_older");
     const published = body.sequence === latest && complete;
     if (published) {
+      // The commit digest must agree before replacing either damaged copy.
       assert.equal(await readPrivateText(join(dir, committed(latest)), 64), hash(bytes), "hns_primary_approval_older");
-      if (saved === bytes) return;
-    }
+      const prior = await readPrivateText(file, 8192).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      if (prior !== bytes) {
+        checkReplacement(prior, bytes, body.sequence);
+        await replace(dir, file, bytes);
+      }
+    } else if (body.sequence > latest) await writePrivateFileOnce(file, Buffer.from(bytes));
+    assert.equal(await readPrivateText(file, 8192), bytes, "hns_primary_approval_older");
+    if (published && saved === bytes) return;
     await publish(dir, bytes, body.sequence, published);
     assert.equal(await readPrivateText(join(dir, current), 8192), bytes);
   });

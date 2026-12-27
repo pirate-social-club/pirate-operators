@@ -88,7 +88,7 @@ export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, 
   const own = [...new Set([input.serverIpv4, ...Object.values(networkInterfaces()).flatMap((rows) => rows ?? [])
     .filter((row) => !row.internal).map((row) => row.address)])];
   const old = [...new Set(hosts.map((row) => row.dns.serverIpv4))];
-  assert(!(await otherSites({ ...look, hostname: input.hostname, own, old })).length, "community_return_old_site_answers");
+  assert(!(await otherSites({ ...look, hostname: input.hostname, own, old, primaryPins: names.hns?.primary?.allowedSpkiSha256 })).length, "community_return_old_site_answers");
 
   const returned = join(input.state, "returned"), file = join(returned, "site.json");
   const saved = await readPrivateJSON<ReturnedSite>(file).catch((error: NodeJS.ErrnoException) => {

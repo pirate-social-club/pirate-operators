@@ -20,7 +20,7 @@ import {
 } from "../../packages/community/web2-installation-readback.ts";
 import type { Web2CommunityConfig } from "../../packages/community/web2-config-manifest.ts";
 import {
-  primaryAdmission, primaryCa, primaryIdentity, primaryPlacement, type PrimaryIdentity, type PrimaryPlacement,
+  clearPrimaryWrites, primaryAdmission, primaryCa, primaryIdentity, primaryPlacement, type PrimaryIdentity, type PrimaryPlacement,
 } from "./primary-admission.ts";
 import { profileDigest } from "./profile-canonical.ts";
 import { hnsEntranceTlsFrom, type HnsRedirectTls } from "./hns-redirect-entrance.ts";
@@ -487,7 +487,10 @@ async function launchPublicIngress(
   // Values come only from the authenticated plan, never the parent environment.
   const ids = p.tls.kind === "hns-primary" && readback && primaryIdentity(readback.kind === "installation"
     ? { ...readback.probe.configuration, enrollmentId: readback.probe.enrollmentId } : readback.identity!);
-  if (ids) assert.equal(ids.communityId, communityId, "hns_primary_community_changed");
+  if (ids) {
+    assert.equal(ids.communityId, communityId, "hns_primary_community_changed");
+    await clearPrimaryWrites(p);
+  }
   const shared = entrance ? await openSharedIngressFiles(p, renderPublicIngress(p)) : undefined;
   const files = shared?.files ?? [];
   const closeFiles = () => Promise.all(files.map(file => file.close()));
@@ -681,7 +684,7 @@ async function launchPublicIngress(
   // A delivered approval can arrive while the same listener is answering
   // challenges. Recheck the live child and its authority before releasing it.
   let stopping = false, checking = false;
-  let latest = readback, revision = 0;
+  let latest = readback, revision = 0, retryAt = 0, pause = 2000;
   async function refresh() {
     if (!gate || !ids || stopping || checking) return;
     checking = true;
@@ -691,7 +694,9 @@ async function launchPublicIngress(
       if (reason) {
         gate.closeMembers();
         members = false;
-      } else if (!members && latest) {
+        retryAt = 0;
+        pause = 2000;
+      } else if (!members && latest && performance.now() >= retryAt) {
         const observed = revision;
         await checkPrimaryIngress(p);
         // Registration or an activation can finish without another Wizard
@@ -705,10 +710,14 @@ async function launchPublicIngress(
         assertOwnedChild();
         gate.release();
         members = true;
+        retryAt = 0;
+        pause = 2000;
       }
     } catch {
-      gate.closeMembers();
-      members = false;
+      // Keep verifying admission every second. Only the more expensive
+      // attempt to open a closed listener needs to back off.
+      retryAt = performance.now() + pause;
+      pause = Math.min(30_000, pause * 2);
     } finally { checking = false; }
   }
   const watch = gate && setInterval(() => void refresh(), 1000);
@@ -718,7 +727,6 @@ async function launchPublicIngress(
     async recheckPrimary(expected: string, proof: PrimaryReadback) {
       assert(p.tls.kind === "hns-primary" && expected === communityId, "hns_primary_community_changed");
       const observed = ++revision;
-      latest = undefined;
       const current = await openSharedIngressFiles(p, renderPublicIngress(p));
       try {
         requireCanonicalTrust(p);
@@ -733,6 +741,7 @@ async function launchPublicIngress(
     },
     identity,
     terminal,
+    exited: () => child.exitCode !== null || child.signalCode !== null,
     /** The start read the redirect back. Without it, Web2 alone was started. */
     servesRedirect: () => Boolean(p.hnsRedirect) && child.exitCode === null && child.signalCode === null,
     async stop() {

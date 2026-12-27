@@ -329,7 +329,10 @@ def upgrade(folder, digest, flags, site, units=None):
             print(json.dumps({"error": "interrupted", "stage": stage, "next": f"The {'new' if stage == 'done' else 'old'} version is started, "
                               "but it has not answered yet. Repeat the command to look again."}), file=sys.stderr, flush=True)
             return 5
-        if ok and not h.reachable():
+        reachable = h.reachable() if ok else False
+        if ok and reachable is None:
+            say(warning="public_address_not_checked", next="The site answers on this server. Check its Handshake address from another network.")
+        elif ok and not reachable:
             say(warning="public_address_not_reached", next="The site answers on this server, but not at its public address from here. "
                 "Some routers never allow that. Open the site from another network.")
         why = h.done.get("refused") if stage == "rolled_back" else None
