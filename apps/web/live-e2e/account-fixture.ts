@@ -371,6 +371,7 @@ export async function serveAccounts(page: Page) {
     firstLesson: original,
     url: `${origin}/?study=${song.postId}`,
     lessonUrl: (id: string) => `${origin}/?study=${song.postId}&lesson=${id}`,
+    currentAuthorId: () => cookie && authorIds[cookie],
     /** The cookie now belongs to this account, as after another tab signs in. */
     signedInAs(account: Account | null) {
       cookie = account;

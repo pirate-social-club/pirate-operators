@@ -307,3 +307,57 @@ test.each(["first read", "send", "retry", "late More", "public"])("discussion 40
     expect(writes).toHaveLength(phase === "send" ? 1 : 0);
   }
 });
+
+// The old song's delayed page may identify a different viewer even after
+// navigation has loaded a matching thread. It cannot invalidate the new song.
+test("a changed viewer on an obsolete More response leaves the current song alone", async () => {
+  const account = { authorId: "0x" + "e".repeat(64), csrf: "fixture" } as CommunitySessionView;
+  const [selected, select] = createSignal(postId);
+  const next = "0x" + "f".repeat(64);
+  const check = vi.fn(async () => {});
+  setSessionRecheck(check);
+  const writes: string[] = [];
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let started = false, answered = false;
+  vi.stubGlobal("fetch", async (path: string, options: RequestInit) => {
+    if (options.method === "POST") writes.push(String(options.body));
+    const page = { communityId, postId: selected(), score: 0, viewerVote: null, voteVersion: 0,
+      comments: [], commentCount: 1, nextCursor: "next" };
+    if (path.includes("?cursor=")) {
+      started = true;
+      await held;
+      answered = true;
+      return Response.json({ ...page, viewer: { authorId, access: "verified" }, nextCursor: null });
+    }
+    return Response.json({ ...page, viewer: { authorId: account.authorId, access: "verified" } });
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  dispose = render(() => (
+    <CommunityPages view="song" hash={"#song-" + selected()} name="Community" communityId={communityId}
+      feed={{ posts: [{ ...song, manifest: { ...song.manifest, postId: selected() } }] } as never}
+      settling={false} busy={false} error={false} study karaoke publisher={false} canSignIn rewards={false}
+      offers={null} session={account} context={() => { throw new Error("unexpected feature"); }}
+      onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+  ), host);
+  const input = () => host.querySelector<HTMLInputElement>('input[aria-label="Add a comment"]');
+  const more = () => [...host.querySelectorAll("button")].find(button => button.textContent.trim() === "More comments");
+  await vi.waitFor(() => expect(more()?.disabled).toBe(false));
+  more()!.click();
+  await vi.waitFor(() => expect(started).toBe(true));
+  select(next);
+  flush();
+  await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
+  input()!.value = "New song draft";
+  input()!.dispatchEvent(new Event("input", { bubbles: true }));
+  flush();
+  release();
+  await vi.waitFor(() => expect(answered).toBe(true));
+  flush();
+  expect(input()?.value).toBe("New song draft");
+  expect(input()?.readOnly).toBe(false);
+  expect(more()?.disabled).toBe(false);
+  expect(check).not.toHaveBeenCalled();
+  expect(writes).toEqual([]);
+});
