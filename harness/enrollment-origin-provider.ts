@@ -158,7 +158,7 @@ export async function originProvider(directory: string, input: unknown, rebuild:
     const observed = { versionId: start.versionId, armed };
     return registrationState(await checkStoredService(directory, target, pkg, custody.state, observed), version.bindings, scope, observed);
   }
-  return { policy, target, inspect, now: () => Math.floor(Date.now() / 1000),
+  return { policy, primary: configuration.primary ?? null, target, inspect, now: () => Math.floor(Date.now() / 1000),
     client: createPublicClient({ cacheTime: 0, transport: http(configuration.rpcUrl, {
       retryCount: 0, timeout: 10000, fetchOptions: { redirect: "error" },
     }) }),

@@ -34,7 +34,8 @@ test("operator reads the packaged Worker's exact preparation for each signed ent
       hostPolicy: host.sign({ ...policy, ingress: registrationIngress(origin, primary) }) };
     let state = { versionId: "before", armed: false };
     const changes: boolean[] = [];
-    const simulated: OriginPorts = {
+    const ports: OriginPorts = {
+      primary: pkg.configuration.primary ?? null,
       policy: f.policy, now: f.runtime.now, client: f.runtime.client,
       target: { prefix: pkg.prefix, accountId: "fixture", databaseId: "db", workerId: "worker", packageDigest: worker.pkg.profileHash },
       inspect: async () => state,
@@ -46,7 +47,6 @@ test("operator reads the packaged Worker's exact preparation for each signed ent
         state = { versionId: randomUUID(), armed };
       },
     };
-    const ports = { ...simulated, primary: pkg.configuration.primary ?? null };
     const journal = await mkdtemp(join(root, "journal-"));
     const { review, binding } = await runOrigin(journal, input, ports, "plan");
     const run = (action: string) => runOrigin(journal, input, ports, action, review);

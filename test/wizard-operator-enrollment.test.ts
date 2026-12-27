@@ -14,7 +14,7 @@ import { runOrigin, settledService, type OriginPorts, type WorkerState } from ".
 import { canonical, hashJson } from "../packages/community/common.ts";
 import { enrollmentDocument, policyDocument, policyHash } from "../packages/community/hosted-enrollment.ts";
 import { web2ProfileDocument } from "../packages/community/web2-directory.ts";
-import { signer } from "./fixtures/origin-signer.ts";
+import { registrationIngress, signer } from "./fixtures/origin-signer.ts";
 import { enrollmentOf, enrollmentPlan, registrar } from "./fixtures/wizard-operator-enrollment.ts";
 
 const NONCE = 7;
@@ -75,7 +75,7 @@ async function enrollmentService(t: TestContext) {
     call: async () => ({ data: plan.profile.communityId }),
   } as unknown as PublicClient;
   const io: OriginPorts = {
-    policy, client, now: () => now,
+    primary: null, policy, client, now: () => now,
     target: { prefix: "fixture", accountId: "account", databaseId: "database", workerId: "worker", packageDigest: `0x${"a".repeat(64)}` },
     async query() {
       if (world.offline) throw Error("database unavailable");
@@ -103,6 +103,7 @@ async function enrollmentService(t: TestContext) {
   const input = {
     hostInstallationId: HOST, trust: host.trust,
     hostPolicy: host.sign({ schema: "pirate.web2-runtime-binding-policy/1", installationId: HOST, graph: { installationId: HOST },
+      ingress: registrationIngress(config.app.origin),
       target: { installationId: HOST }, origin: config.app.origin, issuedAt: 1, expiresAt: now * 1_000 + 1_000_000 }),
     preparation: { profile: web2ProfileDocument(plan.profile), config, uri: plan.uri, noticeSha256: policy.noticeSha256 },
   };

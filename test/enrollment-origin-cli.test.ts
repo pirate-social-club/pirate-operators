@@ -7,6 +7,7 @@ import test from "node:test";
 import { signRecord } from "../deploy/linux/installed-records.ts";
 import { canonical, hashText, publicId } from "../packages/community/common.ts";
 import { allOperations } from "../packages/community/hosted-enrollment-store.ts";
+import { registrationIngress } from "./fixtures/origin-signer.ts";
 import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
 import { seal } from "../apps/managed-moderation/protected-data.ts";
 import { enrollmentBindingState } from "../harness/enrollment-origin-provider.ts";
@@ -79,6 +80,7 @@ async function registrationPorts(f: Awaited<ReturnType<typeof hostedFixture>>, l
   const sign = (selected: typeof selection) => signRecord({
     schema: "pirate.web2-runtime-binding-policy/1", installationId: hostInstallationId,
     graph: { installationId: hostInstallationId }, target: { installationId: hostInstallationId },
+    ingress: registrationIngress(selected.config.app.origin),
     origin: selected.config.app.origin, publisherCustody: { publisher: selected.config.publisher },
     preassignedCommunityKey: selected.profile.communityKey, issuedAt: 1, expiresAt: Number.MAX_SAFE_INTEGER,
   }, trust, keys.privateKey.export({ format: "der", type: "pkcs8" }));
@@ -87,7 +89,7 @@ async function registrationPorts(f: Awaited<ReturnType<typeof hostedFixture>>, l
   let current = { versionId: randomUUID().toString(), armed: false };
   let updates = 0;
   const ports: OriginPorts = {
-    policy: f.policy, client: f.runtime.client, now: f.runtime.now,
+    primary: null, policy: f.policy, client: f.runtime.client, now: f.runtime.now,
     target: { prefix: worker.pkg.profile.prefix, accountId: "disposable", workerId: "worker",
       databaseId: "database", packageDigest: worker.pkg.profileHash },
     inspect: async () => current,
