@@ -17,7 +17,7 @@ import { sharedLeaf } from "./shared-ingress.ts";
 import { FILES, policyFiles } from "../../deploy/linux/community-copy-files.ts";
 import { placeCommunityReturn } from "../../deploy/linux/community-return-files.ts";
 import { namedTransfer, phoneReads } from "./phone-reads.ts";
-import { phoneLive } from "./phone-live.ts";
+import { phoneLive, upstreamTimings } from "./phone-live.ts";
 import { phoneIssuer } from "./phone-issuer.ts";
 
 const ip = "192.0.2.1", page = "https://page.example", name = "upstream.test";
@@ -101,12 +101,13 @@ try {
     }
     assert.fail("fixture condition timed out " + JSON.stringify(ca.state));
   }
+  let timings: ReturnType<typeof upstreamTimings> | undefined;
   async function start(check: (release: () => void, pid: number) => Promise<void>, shortTimeout = false,
     site = p, text = config, adapted = json) {
     const { files } = await openSharedIngressFiles(site, text);
     const gate = ingress.primaryStartupGate(f.lease.directory);
     assert("openPhoneEntrance" in ingress && typeof ingress.openPhoneEntrance === "function");
-    const reads = site.phone && await ingress.openPhoneEntrance(site, gate.fd, f.lease, post);
+    const reads = site.phone && await ingress.openPhoneEntrance(site, gate.fd, f.lease, post, timings?.observe);
     const [command, ...args] = withoutCapabilities("/proc/self/fd/7", ["run", "--config", "-"]);
     const child = spawn(command, args, {
       cwd: p.dataDirectory, env: { HOME: f.root, XDG_CONFIG_HOME: f.root, XDG_DATA_HOME: f.root },
@@ -286,6 +287,34 @@ try {
       assert.equal(ca.state.issued, 2);
       assert.equal(ca.state.challenges, 2);
       try { await phoneReads(f, read, ca.ca, namedCa); } catch (error) { phoneFailure = error; }
+
+      // An interrupted media response must not become a complete cache hit.
+      let broken: import("node:net").Socket | undefined, closed = false;
+      f.setApplicationHandler(async (req, res) => {
+        if (req.url === "/") return void res.end("named page");
+        res.writeHead(200, { "Content-Type": "video/mp4", "Content-Length": 8,
+          "Cache-Control": "private, max-age=60", ETag: '"part"' });
+        if (!broken) {
+          broken = req.socket;
+          res.write("abcd");
+          await delay(25);
+          return void res.destroy();
+        }
+        assert.notEqual(req.socket, broken);
+        req.socket.once("close", () => { closed = true; });
+        res.end("abcdefgh");
+      });
+      const partial = await read(video).catch(() => undefined);
+      assert(!partial || partial.status === 502);
+      assert.equal((await read(video)).body, "abcdefgh");
+      assert(!closed);
+      const moved = p.upstreamCaFile + ".away";
+      await rename(p.upstreamCaFile, moved);
+      try {
+        await until(async () => closed);
+        assert.equal((await read(video)).status, 503);
+        assert.equal((await named()).body, "named page");
+      } finally { await rename(moved, p.upstreamCaFile); }
     });
     type Transfer = Awaited<ReturnType<typeof namedTransfer>>;
     let selected!: Transfer, ordinary!: Transfer;
@@ -331,9 +360,10 @@ try {
       phoneFailure = error;
     }
     await writeFile(p.configurationFile, config);
+    timings = upstreamTimings();
     await start(async (release, pid) => {
       release();
-      audience = await phoneLive(f, read, ca.ca, pid);
+      audience = await phoneLive(f, read, ca.ca, pid, timings!);
     });
     if (phoneFailure) throw phoneFailure;
     process.stdout.write(JSON.stringify({ issued: ca.state.issued, challenges: ca.state.challenges, persisted: true,

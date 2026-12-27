@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { checkServerIdentity } from "node:tls";
 import { LIVE_AUDIO_BITRATE, LIVE_VIDEO_BITRATE } from "../../packages/community/live.ts";
 import type { ingressFixture } from "./linux-web2-installation.ts";
+import type { PhoneTiming } from "../../deploy/linux/phone-entrance.ts";
 import type { Read } from "./phone-reads.ts";
 
 const ip = "192.0.2.1", name = "upstream.test", shared = "127.0.0.2";
@@ -14,7 +15,37 @@ const live = "/api/public/live/0x" + "ab".repeat(32) + "/";
 const period = 2000, bytes = (LIVE_AUDIO_BITRATE + LIVE_VIDEO_BITRATE) * period / 8000;
 const viewers = 50, rounds = 20;
 
-export async function phoneLive(f: Awaited<ReturnType<typeof ingressFixture>>, read: Read, ca: Buffer, pid: number) {
+// The fixture, upstream and entrance share a monotonic clock. The viewer ID
+// stops at the bridge. Nothing about the measurement is sent to the application.
+export function upstreamTimings() {
+  const byViewer = new Map<string, PhoneTiming>();
+  let opened = 0, reused = 0, totalMs = 0, maxMs = 0;
+  return {
+    observe(req: IncomingMessage, timing: PhoneTiming) {
+      if (timing.reused) reused++;
+      else {
+        opened++;
+        totalMs += timing.opening;
+        maxMs = Math.max(maxMs, timing.opening);
+      }
+      const id = req.headers["x-fixture-viewer"];
+      if (id !== undefined) byViewer.set(id + ":" + req.url, timing);
+    },
+    take(index: number, file: string) {
+      const key = index + ":" + live + file;
+      const timing = byViewer.get(key);
+      byViewer.delete(key);
+      return timing;
+    },
+    summary() { return { opened, reused, meanMs: totalMs / Math.max(1, opened), maxMs }; },
+  };
+}
+
+export async function phoneLive(f: Awaited<ReturnType<typeof ingressFixture>>, read: Read, ca: Buffer, pid: number,
+  upstream: ReturnType<typeof upstreamTimings>) {
+  const before = f.handshakes();
+  const summary = () => ({ handshakes: f.handshakes() - before, ...upstream.summary() });
+  let slowest: object | undefined;
   const peak = { nodeKiB: 0, caddyKiB: 0, nodeFiles: 0, caddyFiles: 0, pieces: 0, roundMs: 0 };
   function sample() {
     const proc = "/proc/" + pid;
@@ -58,7 +89,7 @@ export async function phoneLive(f: Awaited<ReturnType<typeof ingressFixture>>, r
     async function fetchFile(file: string, slow = false) {
       const response = await new Promise<IncomingMessage>((resolve, reject) => {
         const req = get({ host: "127.0.0.1", localAddress, servername: "", ca, agent, path: live + file,
-          headers: { ...headers, Host: ip }, checkServerIdentity: (_, cert) => checkServerIdentity(ip, cert),
+          headers: { ...headers, Host: ip, "X-Fixture-Viewer": String(index) }, checkServerIdentity: (_, cert) => checkServerIdentity(ip, cert),
           signal: AbortSignal.timeout(4000) }, res => {
           if (req.reusedSocket) reused++;
           resolve(res);
@@ -78,7 +109,7 @@ export async function phoneLive(f: Awaited<ReturnType<typeof ingressFixture>>, r
       }
       return body;
     }
-    return { agent, fetchFile };
+    return { agent, fetchFile, index };
   });
 
   async function page() {
@@ -102,12 +133,16 @@ export async function phoneLive(f: Awaited<ReturnType<typeof ingressFixture>>, r
       await delay(tick - performance.now());
       const watching = phones.map(async phone => {
         const playlist = await phone.fetchFile("live.m3u8");
+        const playlistMs = performance.now() - tick;
         const next = playlist.trim().split("\n").at(-1)!;
         assert.equal(next, segment());
         await phone.fetchFile(next, true);
         const elapsed = performance.now() - tick;
+        const timing = { sequence, elapsed, playlistMs,
+          playlist: upstream.take(phone.index, "live.m3u8"), piece: upstream.take(phone.index, next) };
+        if (Math.ceil(elapsed) > peak.roundMs) slowest = timing;
         peak.roundMs = Math.max(peak.roundMs, Math.ceil(elapsed));
-        assert(elapsed <= period, "piece late " + JSON.stringify({ sequence, elapsed, peak }));
+        assert(elapsed <= period, "piece late " + JSON.stringify({ ...timing, peak, upstream: summary() }));
       });
       if (sequence > rounds / 2) watching.push(page());
       const results = await Promise.allSettled(watching);
@@ -122,6 +157,9 @@ export async function phoneLive(f: Awaited<ReturnType<typeof ingressFixture>>, r
     for (const phone of phones) phone.agent.destroy();
   }
 
+  const connections = summary();
+  assert(connections.reused > 0 && connections.handshakes < viewers * rounds);
+  console.error("Live connections", JSON.stringify({ connections, slowest, peak }));
   // Hold the admitted responses until the excess viewer has a retryable
   // refusal. The named site must still work during admission and after it.
   const release = Promise.withResolvers<void>(), full = Promise.withResolvers<void>();
@@ -152,5 +190,5 @@ export async function phoneLive(f: Awaited<ReturnType<typeof ingressFixture>>, r
   await delay(1000);
   assert.equal((await watch(199)).body, "piece");
   assert.equal((await read("/", {}, "GET", name, name)).body, "named page");
-  return { viewers, pieces, bytes, reused, peak, refused: statuses.filter(status => status === 503).length + 1 };
+  return { viewers, pieces, bytes, reused, peak, connections, slowest, refused: statuses.filter(status => status === 503).length + 1 };
 }

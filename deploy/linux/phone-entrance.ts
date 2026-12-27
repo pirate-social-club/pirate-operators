@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { request } from "node:https";
+import { Agent, request } from "node:https";
+import { watch } from "node:fs";
+import { basename, dirname } from "node:path";
+import { checkServerIdentity } from "node:tls";
 import { once } from "node:events";
 import { openRegularNoSymlinkFile } from "./hns-redirect-entrance.ts";
 import { pipeline } from "node:stream/promises";
@@ -189,17 +192,62 @@ async function sendRange(res: ServerResponse, source: IncomingMessage, range: st
   await pipeline(slice(), res);
 }
 
-async function forward(p: PublicIngress, ca: Buffer, req: IncomingMessage, res: ServerResponse,
-  path: string, kind: string) {
+export type PhoneTiming = {
+  wait: number; pool: number; opening: number; application: number; sending: number; reused: boolean;
+};
+type Observe = (req: IncomingMessage, timing: PhoneTiming) => void;
+
+// One verified upstream per launch. No TLS sessions survive a socket, and
+// no socket survives a change to the installed authority or leaf.
+function applicationPool(p: PublicIngress, ca: Buffer, observe?: Observe) {
+  const stopped = new AbortController();
+  let leaf: string | undefined, expires = Infinity;
+  const agent = new Agent({
+    keepAlive: true, maxTotalSockets: 114, maxSockets: 114, maxFreeSockets: 64,
+    timeout: 4000, maxCachedSessions: 0, ca, servername: p.upstreamServerName,
+    checkServerIdentity(host, cert) {
+      const error = checkServerIdentity(host, cert);
+      if (error || (leaf && cert.fingerprint256 !== leaf)) {
+        close();
+        return error ?? Error("phone_certificate_changed");
+      }
+      leaf = cert.fingerprint256;
+      expires = Date.parse(cert.valid_to);
+    },
+  });
+  const inputs = watch(dirname(p.upstreamCaFile), (_, name) => {
+    if (!name || name === basename(p.upstreamCaFile) || name === "server.crt") close();
+  });
+  inputs.on("error", close);
+  function close() {
+    if (stopped.signal.aborted) return;
+    inputs.close();
+    stopped.abort();
+    agent.destroy();
+  }
+  return {
+    agent, observe, close, signal: stopped.signal,
+    check() {
+      if (!(Date.now() < expires)) close();
+      stopped.signal.throwIfAborted();
+    },
+  };
+}
+type Pool = ReturnType<typeof applicationPool>;
+
+async function forward(p: PublicIngress, pool: Pool, req: IncomingMessage, res: ServerResponse,
+  path: string, kind: string, queued: number) {
   const binary = kind === "image" || kind === "segment" || kind === "audio" || kind === "video";
   const range = binary && kind !== "image" && req.headers.range;
   const validator = binary && req.headers["if-none-match"];
   const controller = new AbortController();
   res.once("close", () => controller.abort());
-  const signal = binary ? controller.signal : AbortSignal.any([controller.signal, AbortSignal.timeout(60000)]);
+  const signal = AbortSignal.any([pool.signal, controller.signal, ...(binary ? [] : [AbortSignal.timeout(60000)])]);
   async function open() {
+    pool.check();
+    const admitted = pool.observe ? performance.now() : 0;
     const upstream = request(p.upstream, {
-      ca, servername: p.upstreamServerName, path, method: req.method, agent: false,
+      path, method: req.method, agent: pool.agent,
       signal, timeout: 20000,
       headers: {
         Host: new URL(p.origin).host, "X-Pirate-Setup-Peer": "external", "Accept-Encoding": "identity",
@@ -208,11 +256,24 @@ async function forward(p: PublicIngress, ca: Buffer, req: IncomingMessage, res: 
         ...(range && req.headers["if-range"] && { "If-Range": req.headers["if-range"] }),
       },
     });
+    let assigned = admitted, ready = admitted;
+    if (pool.observe) upstream.once("socket", socket => {
+      assigned = ready = performance.now();
+      if (!upstream.reusedSocket) socket.once("secureConnect", () => { ready = performance.now(); });
+    });
     upstream.once("timeout", () => upstream.destroy(Error("phone_read_timeout")));
     const pending = once(upstream, "response");
     upstream.on("error", () => {}); // A downstream disconnect can also abort after headers.
     upstream.end();
     const [response] = await pending as [IncomingMessage];
+    const observe = pool.observe;
+    if (observe) {
+      const headers = performance.now();
+      res.once("finish", () => observe(req, {
+        wait: admitted - queued, pool: assigned - admitted, opening: ready - assigned,
+        application: headers - ready, sending: performance.now() - headers, reused: upstream.reusedSocket,
+      }));
+    }
     return response;
   }
   let reply = await open();
@@ -279,8 +340,9 @@ async function forward(p: PublicIngress, ca: Buffer, req: IncomingMessage, res: 
   } finally { reply.destroy(); }
 }
 
-async function serve(p: PublicIngress, ca: Buffer, communityId: string, limits: ReturnType<typeof readLimits>,
+async function serve(p: PublicIngress, pool: Pool, communityId: string, limits: ReturnType<typeof readLimits>,
   req: IncomingMessage, res: ServerResponse) {
+  if (pool.signal.aborted) return refuse(res, 503);
   const phone = p.phone!, path = req.url!, kind = phoneRead(path), h = req.headers;
   const proof = kind === "proof";
   const origin = h.origin;
@@ -306,6 +368,7 @@ async function serve(p: PublicIngress, ca: Buffer, communityId: string, limits: 
   if (typeof peer !== "string" || !peer) return refuse(res, 403);
   const acquire = proof ? limits.proof :
     kind === "audio" || kind === "video" || kind === "segment" ? limits.playback : limits.short;
+  const queued = pool.observe ? performance.now() : 0;
   if (!await acquire(peer, res) || res.destroyed) return;
   if (proof) {
     const nonce = /^\?nonce=([0-9a-f]{64})$/.exec(path.slice(path.indexOf("?")))?.[1];
@@ -319,30 +382,35 @@ async function serve(p: PublicIngress, ca: Buffer, communityId: string, limits: 
     res.writeHead(204, { "Access-Control-Allow-Methods": method, "Access-Control-Allow-Headers": "Accept, Range, If-Range, If-None-Match" });
     return void res.end();
   }
-  await forward(p, ca, req, res, path, kind);
+  await forward(p, pool, req, res, path, kind, queued);
 }
 
 /** The supervisor already holds this launch's private directory. Only the
  * child inherits it as fd 8. No additional network port or persistent socket. */
-export async function openPhoneEntrance(p: PublicIngress, fd: number, lease: OperationLease, communityId: string) {
+export async function openPhoneEntrance(p: PublicIngress, fd: number, lease: OperationLease, communityId: string,
+  observe?: Observe) {
   assert(p.tls.kind === "hns-primary" && p.phone);
   const file = await openRegularNoSymlinkFile(p.upstreamCaFile, 2 ** 20, "ingress_upstream_trust_changed");
   const ca = await file.readFile().finally(() => file.close());
   assert.equal(hash(ca), p.upstreamCaSha256);
   const watch = certificateWatch(p.phone.ipv4, lease);
   const limits = readLimits();
+  const pool = applicationPool(p, ca, observe);
   const server = createServer({ maxHeaderSize: 8192, headersTimeout: 5000, requestTimeout: 10000 }, (req, res) => {
     watch.served();
     res.setTimeout(25000, () => res.destroy());
-    void serve(p, ca, communityId, limits, req, res).catch(() => {
+    void serve(p, pool, communityId, limits, req, res).catch(() => {
       if (!res.headersSent) refuse(res, 502);
       else res.destroy();
     });
   });
-  await once(server.listen("/proc/self/fd/" + fd + "/phone.sock"), "listening");
+  try { await once(server.listen("/proc/self/fd/" + fd + "/phone.sock"), "listening"); }
+  catch (error) { pool.close(); throw error; }
   return {
     observe: watch.observe,
+    closeMembers: pool.close,
     async close() {
+      pool.close();
       const closed = once(server, "close");
       server.close();
       server.closeAllConnections();

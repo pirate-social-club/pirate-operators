@@ -546,6 +546,7 @@ async function launchPublicIngress(
     if (child.exitCode !== null || child.signalCode !== null)
       return await terminal;
     assertOwnedChild();
+    phone?.closeMembers();
     child.kill("SIGTERM");
     const graceful = await Promise.race([
       terminal,
