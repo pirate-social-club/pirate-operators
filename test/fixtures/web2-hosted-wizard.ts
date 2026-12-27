@@ -81,6 +81,9 @@ import {
   createCommunityMediaStorage,
   type CommunityMediaStorage,
 } from "../../deploy/linux/community-media-storage.ts";
+import { listenCommunityGenius } from "../../deploy/linux/community-genius-socket.ts";
+import { openCommunityTrivia, type CommunityTrivia } from "../../deploy/linux/community-trivia.ts";
+import type { CommunityGenius } from "../../deploy/linux/community-genius.ts";
 import {
   createCommunitySpeechCredential,
   type CommunitySpeechCredential,
@@ -138,6 +141,8 @@ export async function hostedWizardFixture(
     missingCustody?: boolean;
     /** False only to test fail-closed refusal when no speech vault is configured. */
     speech?: boolean;
+    genius?: (request: Request) => Promise<Response>;
+    trivia?: { send: (request: Request) => Promise<Response>; now: () => number; available: () => boolean };
     /** The site came back from its copy, with these files in its old bucket. */
     returnedRoots?: string[];
     /** False where the test drives speech verification itself; defaults to
@@ -190,6 +195,8 @@ export async function hostedWizardFixture(
   let server: ReturnType<typeof createWizardServer> | undefined;
   let paired: Awaited<ReturnType<typeof startPairedOperator>> | undefined;
   let factory: Web2BootstrapInputs | undefined;
+  let trivia: Awaited<ReturnType<typeof listenCommunityGenius>> | undefined;
+  const closeTrivia = async () => { await trivia?.close(); trivia = undefined; };
   let fixtureMediaClose: (() => Promise<void>) | undefined;
   const closeChain = () => options.productionEntry ? Promise.resolve() : chain.close();
   async function stopPaired() {
@@ -495,6 +502,7 @@ export async function hostedWizardFixture(
       );
       await writeFile(join(directory, "media-keys", "master"), randomBytes(32), { mode: 0o600 });
       await writeFile(join(directory, "media-keys", "speech-master"), randomBytes(32), { mode: 0o600 });
+      if (options.trivia) await writeFile(join(directory, "media-keys", "trivia-master"), randomBytes(32), { mode: 0o600 });
       const mediaAuthKey = randomBytes(32);
       const mediaAgent = await startManagedKeyAgent({
         socket: join(directory, "media-agent", "key.sock"),
@@ -509,6 +517,12 @@ export async function hostedWizardFixture(
             path: join(directory, "media-keys", "master"),
             bytes: 32,
           },
+          ...(options.trivia ? [{
+            ref: "community-trivia",
+            generation: 1,
+            path: join(directory, "media-keys", "trivia-master"),
+            bytes: 32 as const,
+          }] : []),
           {
             ref: "community-speech",
             generation: 1,
@@ -847,6 +861,8 @@ export async function hostedWizardFixture(
       },
       transport,
       mediaStorage: undefined as CommunityMediaStorage | undefined,
+      genius: undefined as CommunityGenius | undefined,
+      trivia: undefined as CommunityTrivia | undefined,
       speechCredential: undefined as CommunitySpeechCredential | undefined,
       telegram: undefined as Web2TelegramSetup | undefined,
       dns: undefined as import("../../apps/community-wizard/server/web2-dns-setup.ts").Web2DnsSetup | undefined,
@@ -968,6 +984,24 @@ export async function hostedWizardFixture(
           openRemovals: () => (options.returnedRoots ?? []).map((root) => "ipfs://" + root),
           send: filebaseTransport,
         });
+        if (options.trivia) {
+          inputs.trivia = await openCommunityTrivia({
+            root: directory, lease: fixtureMedia.mediaLease,
+            channel: { withKey: (ref, generation, use) => {
+              if (!options.trivia!.available()) throw Error("unavailable");
+              return fixtureMedia!.mediaChannel.withKey(ref, generation, use);
+            } },
+            installationId: hostInstallationId, keyRef: "community-trivia", keyGeneration: 1,
+            send: options.trivia.send, now: options.trivia.now,
+          });
+        }
+        if (options.genius) {
+          trivia = await listenCommunityGenius(join(directory, "readback.key"), {
+            root: directory, lease: fixtureMedia.mediaLease, channel: fixtureMedia.mediaChannel,
+            installationId: hostInstallationId, keyRef: "community-speech", keyGeneration: 1, send: options.genius,
+          });
+          inputs.genius = trivia.setup;
+        }
         inputs.speechCredential?.dispose();
         inputs.speechCredential =
           options.speech === false
@@ -1212,6 +1246,8 @@ export async function hostedWizardFixture(
     };
     const stopServer = async () => {
       await setup?.settled();
+      await closeTrivia();
+      inputs.trivia?.dispose();
       await stopPaired();
       if (server?.listening) {
         server.closeAllConnections();
@@ -1430,7 +1466,7 @@ export async function hostedWizardFixture(
   } catch (error) {
     server?.closeAllConnections();
     server?.close();
-    const results = await Promise.allSettled([stopPaired(), mf.dispose(), closeChain(), fixtureMediaClose?.()]);
+    const results = await Promise.allSettled([stopPaired(), closeTrivia(), mf.dispose(), closeChain(), fixtureMediaClose?.()]);
     await recordNative(
       results.every((r) => r.status === "fulfilled")
         ? "closed"

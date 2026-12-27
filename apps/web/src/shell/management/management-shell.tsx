@@ -24,6 +24,9 @@ export type ManagementSection =
   | "rewards"
   | "elevenlabs"
   | "storage"
+  | "genius"
+  | "openrouter"
+  | "trivia"
   | "telegram";
 
 export interface ManagementSectionItem {
@@ -31,7 +34,7 @@ export interface ManagementSectionItem {
   readonly label: string;
   /** Things waiting for the owner. Zero is left out. */
   readonly count?: number;
-  /** How the setting stands, shown only in the phone's list. */
+  /** The phone shows this status. The desktop also shows the owner’s trivia credit. */
   readonly value?: string;
 }
 
@@ -49,6 +52,8 @@ export interface ManagementShellProps {
   readonly active: ManagementSection | null;
   /** Names a page inside a section, such as one song. */
   readonly title?: string;
+  /** A question replacing the section heading, with its own desktop Cancel. */
+  readonly question?: string;
   /** A short mark beside the heading, such as "Test money". */
   readonly badge?: string;
   readonly onSection: (section: ManagementSection) => void;
@@ -85,7 +90,7 @@ function SectionList(props: Pick<ManagementShellProps, "groups" | "onSection">) 
               >
                 <span class="min-w-0 flex-1 truncate font-medium">{item.label}</span>
                 <Show when={item.count || item.value}>
-                  <span class="truncate text-muted-foreground">{item.count || item.value}</span>
+                  <span class="truncate tabular-nums text-muted-foreground">{item.count || item.value}</span>
                 </Show>
                 <IconCaretRight class="size-5 shrink-0 text-muted-foreground" />
               </button>
@@ -105,7 +110,7 @@ function SectionList(props: Pick<ManagementShellProps, "groups" | "onSection">) 
  */
 export function ManagementShell(props: ManagementShellProps) {
   const heading = () =>
-    props.title ??
+    props.question ?? props.title ??
     props.groups.flatMap((group) => group.items).find((item) => item.id === props.active)?.label ??
     props.communityName;
   return (
@@ -141,8 +146,8 @@ export function ManagementShell(props: ManagementShellProps) {
                     onClick={() => props.onSection(item.id)}
                   >
                     <span class="min-w-0 flex-1 truncate">{item.label}</span>
-                    <Show when={item.count}>
-                      <span class="text-sm text-muted-foreground">{item.count}</span>
+                    <Show when={item.count || ((item.id === "trivia" || item.id === "genius" || item.id === "openrouter") && item.value)}>
+                      <span class="shrink-0 text-sm tabular-nums text-muted-foreground">{item.count || item.value}</span>
                     </Show>
                   </button>
                 </li>

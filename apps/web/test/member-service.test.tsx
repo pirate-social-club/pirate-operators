@@ -75,6 +75,15 @@ test("the static destination stays fixed across answers, paths, storage and late
   expect(() => publicPlaybackAccess(audio, "0x" + "b".repeat(64))).toThrow();
 });
 
+test("a named page cannot read private trivia status or send session headers to the public song", async () => {
+  const { get } = await load(service);
+  await expect(get(`/private/trivia/${postId}`)).rejects.toThrow();
+  await expect(get(`/api/public/posts/${postId}/trivia`, {
+    headers: { "x-csrf-token": "refuse" },
+  })).rejects.toThrow();
+  expect(send).not.toHaveBeenCalled();
+});
+
 test("an alternate gets no private reads, writes, disguised paths or private headers", async () => {
   const { get, post, putAudio } = await load(service);
   const { mediaClient } = await import("../src/media/client.ts");

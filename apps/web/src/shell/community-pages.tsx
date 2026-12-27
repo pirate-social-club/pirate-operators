@@ -40,6 +40,7 @@ const LazyFallbackAccountPage = lazy(loadFallbackAccountPage, {
 
 export interface CommunityPagesProps {
   view: AppView;
+  trivia?: boolean;
   hash: string;
   name: string;
   description?: string;

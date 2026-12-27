@@ -1,3 +1,4 @@
+import { geniusURL } from "../../../../../packages/community/trivia-jobs.ts";
 // The song form's fields (Paper ZTS-0): cover and title together, then the
 // audio with its instrumental and vocals as three related rows, then lyrics.
 // The title is prefilled from the recording's tags or its file name and stays
@@ -29,6 +30,7 @@ import type { SongFlowRuntime } from "../reference/src/features/posts/post-compo
 
 /** What the community lets this person post. */
 export interface CommunityReleaseUI {
+  trivia?: { value(): string; change(value: string): void };
   authorized(): boolean;
   policy(): string;
   issue(): string;
@@ -277,6 +279,9 @@ export function SongStep(props: {
         </Show>
       </section>
 
+      <Show when={props.release?.trivia}>
+        {binding => <GeniusLinkField binding={binding()} locked={audioLocked() || props.runtime?.locked === true} />}
+      </Show>
       <section>
         <FieldLabel htmlFor="song-lyrics" label="Lyrics" />
         <Textarea
@@ -346,6 +351,24 @@ export function SongStep(props: {
       </Show>
     </div>
   );
+}
+
+function GeniusLinkField(props: { binding: NonNullable<CommunityReleaseUI["trivia"]>; locked: boolean }) {
+  const [left, setLeft] = createSignal(false);
+  const wrong = () => left() && props.binding.value().trim() !== "" && !geniusURL(props.binding.value());
+  return <section>
+    <FieldLabel htmlFor="song-genius" label="Genius.com URL" />
+    <Input id="song-genius" inputmode="url" autocomplete="off" maxlength={1024}
+      disabled={props.locked} value={props.binding.value()} onBlur={() => setLeft(true)}
+      aria-invalid={wrong() ? "true" : undefined} aria-describedby={wrong() ? "song-genius-error" : undefined}
+      class={wrong() ? "border-destructive" : undefined}
+      onInput={event => { setLeft(false); props.binding.change(event.currentTarget.value); }} />
+    <Show when={wrong()}>
+      <Type as="p" id="song-genius-error" variant="caption" class="mt-2 text-destructive-text" role="alert">
+        Use the URL of one song on Genius.com.
+      </Type>
+    </Show>
+  </section>;
 }
 
 const AUDIO_REQUIRED_ID = "song-audio-required";

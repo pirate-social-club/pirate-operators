@@ -1,3 +1,4 @@
+import type { OwnerTrivia } from "../../../../packages/community/trivia-jobs.ts";
 import type { ContentAction } from "./reference/content-overflow-menu.tsx";
 import type { JSX } from "@solidjs/web";
 import type { CommunityFeed, CommunitySessionView } from "../api-contract.ts";
@@ -74,6 +75,17 @@ export interface ShellIntegrations {
   danceSongSwitch?: ShellDanceSongSwitch;
   /** Controller-only POST /api/operator/songs/:postId/title and /withdraw. */
   songOperator?: ShellSongOperator;
+  /** An authorized, revision-specific binding. No installed host provides it. */
+  songTrivia?: (song: {
+    communityId: string;
+    postId: string;
+    transactionHash: string;
+    title: string;
+    artist: string;
+    publisherId: string;
+    actorId: string;
+    operator: boolean;
+  }) => OwnerTrivia | undefined;
   /** Opens the video composer with this song. Absent where nobody may post a video. */
   useSong?: (postId: string) => void;
   /** Reads the public videos and asks before one is removed. It shows none. */

@@ -28,7 +28,7 @@ const song = {
   transactionHash: "0x" + "c".repeat(64),
 } as unknown as PublicSongView;
 
-async function songPage(without: string[] | undefined, viewer: string | null) {
+async function songPage(without: string[] | undefined, viewer: string | null, post = song, trivia = false) {
   const root = document.createElement("div");
   document.body.append(root);
   dispose.push(
@@ -36,8 +36,8 @@ async function songPage(without: string[] | undefined, viewer: string | null) {
       () => (
         <CommunityPages
           view="song" hash={"#song-" + postId} name="Community" communityId="community"
-          feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
-          study karaoke songsWithoutKaraoke={without} publisher={false} canSignIn rewards={false}
+          feed={{ posts: [post] } as never} settling={false} busy={false} error={false}
+          study karaoke trivia={trivia} songsWithoutKaraoke={without} publisher={false} canSignIn rewards={false}
           offers={null}
           session={viewer ? ({ authorId: viewer } as CommunitySessionView) : null}
           context={() => { throw new Error("unexpected feature"); }}
@@ -79,4 +79,29 @@ test("the author reads it in Arabic, from right to left", async () => {
   const words = page.root.querySelector('p[lang="ar"]');
   expect(words?.getAttribute("dir")).toBe("rtl");
   expect(words?.textContent).toContain("الكاريوكي غير متاح لهذه الأغنية.");
+});
+
+test("a song with an artist does not look for an unconfigured quiz", async () => {
+  const read = vi.fn();
+  vi.stubGlobal("fetch", read);
+  try {
+    await songPage(undefined, null, { ...song, artist: "Harbor Ensemble" });
+    expect(read).not.toHaveBeenCalledWith(`/api/public/posts/${postId}/trivia`);
+    expect(read.mock.calls.some(([url]) => String(url).endsWith("/trivia"))).toBe(false);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+test("even a configured song keeps questions and source links inside the private Study flow", async () => {
+  const read = vi.fn();
+  vi.stubGlobal("fetch", read);
+  try {
+    const { root } = await songPage(undefined, null, { ...song, artist: "Harbor Ensemble" }, true);
+    expect(root.textContent).not.toMatch(/Next question|Play again|Correct answer|Trivia:/);
+    expect(root.querySelector('a[href^="https://genius.com/"]')).toBeNull();
+    expect(read.mock.calls.some(([url]) => String(url).endsWith("/trivia"))).toBe(false);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

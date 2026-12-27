@@ -60,6 +60,8 @@ import {
 } from "./setup/setup-pages.tsx";
 import { DifferentWalletPage, RegisterApprovalPage } from "./setup/wallet-pages.tsx";
 import { CommunityNameStep } from "./web2-identity.tsx";
+import type { TriviaOutcome } from "../../../deploy/linux/community-trivia.ts";
+import { PairedTrivia } from "./setup/paired-trivia.tsx";
 import { SpeechPage } from "./setup/speech-pages.tsx";
 import { saveRefusal, type SaveRefusal } from "./setup/save-refusal.ts";
 import { askedActivationUntil, keepAskedActivation, keepSentActivation, sentActivation, type SentActivation } from "./setup/sent-activation.ts";
@@ -248,7 +250,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
   /** What waited for the owner when they left Settings. It does not open Settings again. */
   const [needsLeft, setNeedsLeft] = createSignal<readonly OwnerNeed[]>([]);
   /** The page open above Settings, for the rows that have no other state of their own. */
-  const [settingsDetail, setSettingsDetail] = createSignal<"storage" | "wallet" | "room" | "backup">();
+  const [settingsDetail, setSettingsDetail] = createSignal<"storage" | "wallet" | "room" | "backup" | "trivia">();
   const [telegramScreen, setTelegramScreen] = createSignal<"auto" | "live" | "connect" | "bot">("auto");
   const [telegramReplacing, setTelegramReplacing] = createSignal(false);
   const [telegramToken, setTelegramToken] = createSignal("");
@@ -336,6 +338,37 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     media()?.state === "saved" &&
     media()?.observation?.outcome !== "declined" &&
     !media()?.configurationMissing;
+  async function changeTrivia(body: Record<string, unknown>): Promise<TriviaOutcome> {
+    if (busy() || view()?.busy) throw Error("trivia_busy");
+    setBusy(true);
+    try {
+      const snap = await send("trivia-setup", body);
+      setSnapshot(snap);
+      const result = snap.view.outcome;
+      if (result?.action !== "trivia-setup") throw Error("trivia_reply_invalid");
+      return result;
+    } catch (error) {
+      if (isWeb2SessionEnded(error)) setFailure({ kind: "session-ended" });
+      else {
+        try {
+          const latest = await api.state();
+          setSnapshot(latest);
+          const connection = latest.view.trivia;
+          if (connection && typeof body.generation === "number" && connection.generation === body.generation + 1 &&
+              typeof body.requestId === "string" && connection.requestId === body.requestId)
+            return { action: "trivia-setup", state: "connection-saved" };
+          if (connection?.generation !== body.generation)
+            leaveDetail();
+        } catch (lost) {
+          if (isWeb2SessionEnded(lost)) setFailure({ kind: "session-ended" });
+        }
+      }
+      if ((error as { code?: string })?.code === "trivia_check_expired") throw error;
+      throw Error("trivia_unconfirmed");
+    } finally {
+      setBusy(false);
+    }
+  }
   const speech = () => view()?.speechCredential;
   const speechBusy = () => busy() || Boolean(view()?.busy);
   const speechKey = createSpeechKey({
@@ -2903,8 +2936,21 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                           </Show>
                         </SettingsGroup>
                       </Show>
-                      <Show when={speech() || media() || telegram()}>
+                      <Show when={speech() || media() || telegram() || view()?.trivia || view()?.triviaUnavailable}>
                         <SettingsGroup label="Connections">
+                          <Show when={view()?.triviaUnavailable}>
+                            <p class="px-4 py-3 text-sm text-muted-foreground">Song trivia is unavailable.</p>
+                          </Show>
+                          <Show when={view()?.trivia}>
+                            {connection => (
+                              <SettingsRow
+                                name="Song trivia"
+                                kind="Genius and OpenRouter"
+                                onOpen={() => setSettingsDetail("trivia")}
+                                value={{ text: connection().saved ? "Saved, off" : "Not connected" }}
+                              />
+                            )}
+                          </Show>
                           <Show when={speech()}>
                             {(key) => (
                               <SettingsRow
@@ -2963,6 +3009,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                   </Show>
                 }
               >
+                <Match when={settingsDetail() === "trivia" && view()?.trivia}>
+                  {connection => <PairedTrivia view={connection()} send={changeTrivia} onLeave={leaveDetail} />}
+                </Match>
                 <Match when={settingsDetail() === "storage" && media()}>
                   {(storage) => (
                     <StorageStatusPage

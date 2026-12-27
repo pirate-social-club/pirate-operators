@@ -11,6 +11,10 @@ import {
 } from "./dance-queue.tsx";
 import type { CommunitySettings, CommunitySettingsActions, ConnectionId } from "./community-settings.ts";
 import { ManagementShell, type ManagementGroup, type ManagementSection } from "./management-shell.tsx";
+import type { OwnerProviders } from "./provider-access.ts";
+import { onProviderRevoked, providerLabel } from "./provider-flow.ts";
+import { ProviderPage, type DisconnectQuestion } from "./provider-screen.tsx";
+import { TriviaSettings, triviaSidebar, type TriviaConnection } from "./trivia-settings.tsx";
 import { createRewardsPages, type RewardsPagesProps } from "./rewards-pages.tsx";
 import {
   AddressPage,
@@ -26,6 +30,10 @@ import {
 export interface CommunityManagementProps extends RewardsPagesProps {
   readonly communityId: string;
   readonly settings: CommunitySettings;
+  /** Only the owner host may supply these page capabilities. */
+  readonly providers?: OwnerProviders;
+  /** Legacy preview only. */
+  readonly trivia?: TriviaConnection;
   readonly actions: CommunitySettingsActions;
   readonly section: ManagementSection | null;
   readonly dances: readonly QueuedDance[];
@@ -45,6 +53,10 @@ export interface CommunityManagementProps extends RewardsPagesProps {
 export function CommunityManagement(props: CommunityManagementProps) {
   const [danceId, setDanceId] = createSignal<string | null>(null);
   const rewards = createRewardsPages(props);
+  const [question, setQuestion] = createSignal<DisconnectQuestion>();
+  onProviderRevoked(() => props.section, () => props.providers, () => props.onSection(null));
+  const [tokenStatus, setTokenStatus] = providerLabel(() => props.providers?.genius, () => props.section === "genius");
+  const [keyStatus, setKeyStatus] = providerLabel(() => props.providers?.openrouter, () => props.section === "openrouter");
   /** A link being edited ("new" for an added one), or a key being replaced. */
   const [linkId, setLinkId] = createSignal<string | null>(null);
   const [replacing, setReplacing] = createSignal(false);
@@ -86,6 +98,9 @@ export function CommunityManagement(props: CommunityManagementProps) {
           { id: "elevenlabs", label: "ElevenLabs", value: state(connections.elevenlabs) },
           { id: "storage", label: "Storage", value: state(connections.storage) },
           { id: "telegram", label: "Telegram", value: connections.telegram ?? state(false) },
+          ...(props.providers?.genius ? [{ id: "genius" as const, label: "Genius", value: tokenStatus() }] : []),
+          ...(props.providers?.openrouter ? [{ id: "openrouter" as const, label: "OpenRouter", value: keyStatus() }] : []),
+          ...(!props.providers && props.trivia ? [{ id: "trivia" as const, label: "OpenRouter", value: triviaSidebar(props.trivia) }] : []),
         ],
       },
     ];
@@ -99,6 +114,7 @@ export function CommunityManagement(props: CommunityManagementProps) {
   };
 
   function leavePages() {
+    question()?.cancel();
     setDanceId(null);
     rewards.leave();
     setLinkId(null);
@@ -142,6 +158,7 @@ export function CommunityManagement(props: CommunityManagementProps) {
             groups={groups()}
             active={props.section}
             title={pageTitle()}
+            question={question()?.title}
             badge={
               props.testMoney && props.section === "rewards" && !pageTitle() ? "Test money" : undefined
             }
@@ -150,7 +167,8 @@ export function CommunityManagement(props: CommunityManagementProps) {
               props.onSection(section);
             }}
             onBack={() => {
-              if (pageTitle()) leavePages();
+              if (question()) question()!.cancel();
+              else if (pageTitle()) leavePages();
               else props.onSection(null);
             }}
             onExit={props.onExit}
@@ -203,6 +221,15 @@ export function CommunityManagement(props: CommunityManagementProps) {
                     onDisconnectTelegram={props.actions.disconnectTelegram}
                   />
                 )}
+              </Match>
+              <Match when={props.section === "genius" && props.providers?.genius} keyed>
+                {port => <ProviderPage port={port} onQuestion={setQuestion} kind="genius" onStatus={setTokenStatus} onLeave={() => props.onSection(null)} />}
+              </Match>
+              <Match when={props.section === "openrouter" && props.providers?.openrouter} keyed>
+                {port => <ProviderPage port={port} onQuestion={setQuestion} kind="openrouter" onStatus={setKeyStatus} onLeave={() => props.onSection(null)} />}
+              </Match>
+              <Match when={props.section === "trivia" && !props.providers && props.trivia}>
+                {connection => <TriviaSettings connection={connection()} />}
               </Match>
               <Match when={props.section === "rewards"}>
                 <rewards.Page />

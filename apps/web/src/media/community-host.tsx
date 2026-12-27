@@ -444,6 +444,7 @@ function CommunityHostView(
         saved={saved()}
         onClose={events.close}
         release={{
+          trivia: r.triviaReady() ? { value: r.geniusLink, change: value => { if (lease.active()) r.setGeniusLink(value); } } : undefined,
           authorized: () => capability().allowed,
           policy,
           issue,

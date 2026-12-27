@@ -124,6 +124,7 @@ const longTitleFeed: CommunityFeed = {
  */
 export function ShellCompositionPreview(props: {
   scenario: ShellCompositionCase;
+  songTrivia?: ShellIntegrations["songTrivia"];
   activity?: ProfileActivityDependencies;
   onAction?: (name: string) => void;
 }) {
@@ -139,7 +140,7 @@ export function ShellCompositionPreview(props: {
     if (props.scenario === "community-visitor") return "community";
     return props.scenario === "settings" ? "settings" : "home";
   };
-  const session = () =>
+  const session = (): CommunitySessionView | null => props.songTrivia ? { ...account, operator: true } :
     [
       "community-empty",
       "community-loading",
@@ -159,6 +160,7 @@ export function ShellCompositionPreview(props: {
       : account;
   const projection = createMemo<ShellIntegrations>(() => ({
     version: 1,
+    songTrivia: props.songTrivia,
     ...(props.scenario === "profile-loaded"
       ? {
           profile: {
@@ -192,6 +194,10 @@ export function ShellCompositionPreview(props: {
       : {}),
   }));
   const currentFeed = (): CommunityFeed | null => {
+    if (props.songTrivia) return {
+      ...feed, posts: [{ ...feed.posts[0]!, artist: "Harbor Lights",
+        manifest: { ...feed.posts[0]!.manifest, title: "Last train" } }],
+    };
     if (
       props.scenario === "community-loading" ||
       props.scenario === "community-initial-error" ||

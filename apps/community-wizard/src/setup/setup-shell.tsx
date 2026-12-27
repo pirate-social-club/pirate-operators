@@ -50,6 +50,8 @@ export const SetupNav = createContext<{
 export interface SetupShellProps {
   /** Current step in the left list. Omit for centred pages (code, waits, status). */
   step?: RailStep;
+  /** Keep a growing form at the same top edge between checks. */
+  alignTop?: boolean;
   /** Draw content over the page, such as the wallet window. */
   overlay?: JSX.Element;
   /** Explicit direction for RTL views. Language tags stay on localized text only. */
@@ -69,7 +71,7 @@ export function SetupShell(props: ParentProps<SetupShellProps>) {
       <Show
         when={props.step}
         fallback={
-          <main class="flex flex-1 items-center justify-center px-5 py-5 lg:p-12">
+          <main class={cn("flex flex-1 justify-center px-5 py-5 lg:p-12", props.alignTop ? "items-start" : "items-center")}>
             <div class="flex w-[440px] max-w-full flex-col gap-7">{props.children}</div>
           </main>
         }

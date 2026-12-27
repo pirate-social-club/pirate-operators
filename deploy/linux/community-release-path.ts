@@ -19,3 +19,6 @@ export const communityTelegramSocket = (readbackKeyFile: string) =>
  * actor without TCP ports, public URLs, or outbound egress. */
 export const communityDanceRendererSocket = (readbackKeyFile: string) =>
   join(dirname(readbackKeyFile), "community-dance-renderer.sock");
+
+export const communityGeniusSocket = (readbackKeyFile: string) =>
+  join(dirname(readbackKeyFile), "community-genius.sock");

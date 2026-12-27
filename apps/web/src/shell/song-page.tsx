@@ -1,5 +1,6 @@
 import { memberFetch, publicService } from "../live/member-service.ts";
-import { createSignal, For, onCleanup, Show, type Accessor } from "solid-js";
+import { sameValues } from "../live/same-values.ts";
+import { createMemo, createSignal, For, onCleanup, Show, type Accessor } from "solid-js";
 import { publicReport } from "../../../../packages/community/public-report.ts";
 import { Button, buttonVariants, toast } from "../design-system.ts";
 import { wordsAttrs } from "../live-status-locale.ts";
@@ -18,6 +19,7 @@ import {
   SongOperatorDialog,
   type SongOperatorAction,
 } from "./song-operator-dialog.tsx";
+import { watchTrivia, TriviaAction } from "./trivia-action.tsx";
 import { songPageText } from "./song-page-locale.ts";
 
 /** "1 in 2", in lowest terms. Nothing from 99 in 100: "999999 in 1000000" helps nobody. */
@@ -93,7 +95,7 @@ async function showReceipt(postId: string) {
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 30_000);
   } catch {
-    toast.error("Couldn’t load the publication receipt.");
+    toast.error("Couldn’t load the public record.");
   }
 }
 
@@ -107,6 +109,24 @@ export function SongPage(
     props.feed?.posts.find(
       (song) => song.manifest.postId === props.hash.slice(6),
     );
+  const triviaHost = createMemo(() => props.integrations?.songTrivia);
+  const target = createMemo(() => {
+    const song = post(), session = props.session;
+    if (!triviaHost() || !song?.artist || !session || session.blocked || props.settling || props.sessionPending ||
+        props.feed?.communityId !== props.communityId || (session.communityId && session.communityId !== props.communityId) ||
+        !session.operator) return null;
+    return {
+      communityId: props.communityId, postId: song.manifest.postId, transactionHash: song.transactionHash,
+      title: song.manifest.title, artist: song.artist, publisherId: song.manifest.authorId,
+      actorId: session.authorId, operator: !!session.operator,
+    };
+  }, { equals: (before, after) => sameValues(before, after) });
+  const management = createMemo(() => {
+    const song = target();
+    const actions = song && triviaHost()?.(song);
+    return actions && song ? { actions, song } : null;
+  }, { equals: (before, after) => sameValues(before, after) });
+  const trivia = watchTrivia(() => management()?.actions);
   const report = (postId: string): ContentAction[] => {
     const { reportUrl } = publicReport(props.reportUrl);
     return reportUrl
@@ -291,16 +311,17 @@ export function SongPage(
                   ]
                 : []),
               {
-                label: "Publication receipt",
+                label: "Public record",
                 run: () => void showReceipt(cardPost()!.id),
               },
               ...report(cardPost()!.id),
               ...(props.integrations?.songOperator
                 ? [
                     { label: "Edit song", run: () => editSong("title") },
+                    ...trivia.menu(),
                     { label: "Withdraw song", run: () => editSong("withdraw") },
                   ]
-                : []),
+                : trivia.menu()),
             ]
           : undefined
       }
@@ -322,6 +343,7 @@ export function SongPage(
               />
             )}
           </Show>
+          <TriviaAction binding={trivia} />
           <Show when={karaokeNotice()}>
             {(words) => (
               <p

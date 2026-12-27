@@ -312,7 +312,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
             href={canonicalSongProofHref(canonicalOrigin, manifest().postId)}
             rel="external"
           >
-            Publication receipt
+            Public record
           </a>
         </div>
         <SongContentFrame
