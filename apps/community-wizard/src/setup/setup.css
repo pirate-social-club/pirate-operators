@@ -19,6 +19,9 @@
 @source "../../node_modules/@pirate/web-solid-ui/src/components/feedback/spinner";
 @source "../../node_modules/@pirate/web-solid-ui/src/components/forms/input";
 @source "../../node_modules/@pirate/web-solid-ui/src/components/forms/text-field";
+@source "../../node_modules/@pirate/web-solid-ui/src/components/overlays/dialog-presentation.tsx";
+@source "../../node_modules/@pirate/web-solid-ui/src/components/overlays/sheet/sheet.tsx";
+@source "../../node_modules/@pirate/web-solid-ui/src/patterns/overlays/modal/modal.tsx";
 @source "../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/community-avatar";
 @source "../../node_modules/@pirate/web-solid-ui/src/patterns/identity/pirate-brand-mark";
 

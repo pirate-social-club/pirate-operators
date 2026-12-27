@@ -3,7 +3,7 @@ import { createEffect, createSignal, Match, Show, Switch, untrack } from "solid-
 import {
   creditProblem, dailyLimit, dollars, preferenceError, routerCredit, type RouterCheck, type TriviaPreferences,
 } from "../../../../../packages/community/trivia-settings.ts";
-import { Button } from "../../design-system-home.ts";
+import { Button, Modal, ModalContent, ModalFooter, ModalHeader, ModalTitle } from "../../design-system.ts";
 import { KeyField } from "../connection-key.tsx";
 import { ModelPicker } from "../trivia-model-picker.tsx";
 import type { Provider, ProviderPort } from "./provider-access.ts";
@@ -92,7 +92,7 @@ export interface ProviderLayout {
   heading(title: string, line?: LinkLine, back?: () => void): JSX.Element;
 }
 export interface DisconnectQuestion {
-  title: string;
+  title?: string;
   cancel(): void;
 }
 
@@ -106,16 +106,12 @@ export function ProviderPage(props: {
   const genius = kind === "genius";
   const name = providerNames[kind];
   const title = "Disconnect " + name + "?";
-  let returning = false;
-  const cancel = () => {
-    if (ui.busy() || ui.page() !== "disconnect") return;
-    returning = true;
-    ui.cancel();
-  };
-  createEffect(() => ui.page() === "disconnect", open => {
+  let trigger: HTMLButtonElement | undefined;
+  let cancel: HTMLElement | undefined;
+  createEffect(ui.confirming, open => {
     if (!open || !props.onQuestion) return;
     const question = props.onQuestion;
-    question({ title, cancel });
+    question({ cancel: ui.cancel });
     return () => question(undefined);
   });
   const label = genius ? "Client access token" : "OpenRouter key";
@@ -128,34 +124,23 @@ export function ProviderPage(props: {
   };
   const connected = () => ui.page() === "connected";
   const typing = () => ui.page() === "entry";
-  const heading = (title: string, help?: LinkLine) => props.layout ? props.layout.heading(title, help) : help &&
+  const heading = (title: string, help?: LinkLine) => props.layout
+    ? props.layout.heading(title, help, () => ui.confirming() ? ui.cancel() : props.onLeave())
+    : help &&
     <p class="text-sm text-muted-foreground">{help.before}
       <a class="font-medium text-primary-text underline underline-offset-4" href={help.link.href} target="_blank" rel="noreferrer">{help.link.label}</a>
       {help.after}</p>;
   const other = () => <Show when={ui.saved()} fallback={
     <Show when={props.layout}><Button type="button" size="lg" variant="outline" disabled={ui.busy()} onClick={ui.skip}>Skip</Button></Show>
   }>
-    <Button type="button" size="lg" variant="outline" disabled={ui.busy() || !connected()} onClick={ui.confirm}>Disconnect</Button>
+    <Button type="button" size="lg" variant="outline" disabled={ui.busy() || !connected()} onClick={event => {
+      trigger = event.currentTarget;
+      ui.confirm();
+    }}>Disconnect</Button>
   </Show>;
 
   return <Switch>
     <Match when={ui.page() === "loading"}>{heading(name)}<p role="status">Checking…</p></Match>
-    <Match when={ui.page() === "disconnect"}>
-      {props.layout?.heading(title, undefined, cancel)}
-      <div class="flex flex-wrap justify-end gap-3 outline-none" role="group" aria-label={title} tabindex={-1}
-        ref={el => queueMicrotask(() => {
-          if (!el.isConnected) return;
-          const cancel = el.querySelector<HTMLButtonElement>("button:first-child:not(:last-child)");
-          const back = el.closest("main")?.parentElement?.querySelector<HTMLButtonElement>('button[aria-label="Back"]');
-          const target = [cancel, back].find(button => button && button.getClientRects().length);
-          (target ?? el).focus();
-        })}>
-        <Show when={!props.layout}>
-          <Button type="button" class="max-md:hidden" size="lg" variant="outline" disabled={ui.busy()} onClick={cancel}>Cancel</Button>
-        </Show>
-        <Button type="button" size="lg" variant="destructive" disabled={ui.busy()} onClick={ui.disconnect}>Disconnect</Button>
-      </div>
-    </Match>
     <Match when={ui.page() === "unconfirmed"}>
       {heading(name)}
       <p class={alert} role="alert">{ui.message()}</p>
@@ -164,7 +149,7 @@ export function ProviderPage(props: {
     <Match when={typing() || connected() || ui.page() === "models"}>
       {heading(ui.saved() ? name : "Connect " + name, typing() ? line : undefined)}
       <KeyField label={label} state={typing() ? ui.saved() ? "replacing" : "empty" : connected() ? "saved" : "checked"}
-        takeFocus={() => { const restore = returning; returning = false; return restore; }} busy={ui.busy()} focusOrigin={ui.focusOrigin} value={ui.secret()} ending={ui.ending()}
+        busy={ui.busy()} focusOrigin={ui.focusOrigin} value={ui.secret()} ending={ui.ending()}
         checkedEnding={ui.quote()?.ending} onInput={ui.enter} onReplace={ui.replace}
         onKeep={ui.saved() ? ui.keep : undefined} error={typing() && ui.refused() ? ui.message() : undefined}
         notice={typing() && !ui.refused() ? ui.message() : undefined} />
@@ -189,6 +174,26 @@ export function ProviderPage(props: {
               onClick={ui.check}>{genius ? "Save" : "Check"}</Button>
           </Show>
         </div>
+      </Show>
+      <Show when={ui.confirming()}>
+        <Modal open onOpenChange={open => { if (!open) ui.cancel(); }}>
+          <ModalContent mobileSide="bottom" hideCloseButton
+            class="gap-5 pb-[calc(env(safe-area-inset-bottom)+1.5rem)] md:max-w-[440px]"
+            onOpenAutoFocus={event => {
+              event.preventDefault();
+              cancel?.focus({ preventScroll: true });
+            }}
+            onCloseAutoFocus={event => {
+              event.preventDefault();
+              if (!ui.confirming() && trigger?.isConnected) trigger.focus({ preventScroll: true });
+            }}>
+            <ModalHeader class="pe-0 max-md:text-center"><ModalTitle>{title}</ModalTitle></ModalHeader>
+            <ModalFooter class="gap-3 max-md:flex-col-reverse">
+              <Button ref={(el: HTMLElement) => { cancel = el; }} size="lg" variant="outline" disabled={ui.busy()} onClick={ui.cancel}>Cancel</Button>
+              <Button size="lg" variant="destructive" loading={ui.busy()} onClick={ui.disconnect}>Disconnect</Button>
+            </ModalFooter>
+          </ModalContent>
+        </Modal>
       </Show>
     </Match>
   </Switch>;

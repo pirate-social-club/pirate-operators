@@ -30,7 +30,7 @@ export function providerLabel(source: () => ProviderPort | undefined, selected: 
   return [value, (text: string) => { revision++; setValue(text); }] as const;
 }
 
-type Page = "loading" | "entry" | "connected" | "models" | "disconnect" | "unconfirmed";
+type Page = "loading" | "entry" | "connected" | "models" | "unconfirmed";
 type Quote = { checkId: string; check: RouterCheck; editing: boolean; ending?: string };
 type Selection = TriviaPreferences & { maxCents: number };
 
@@ -41,6 +41,7 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
   const [message, say] = createSignal("");
   const [refused, setRefused] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
+  const [confirming, setConfirming] = createSignal(false);
   const [secret, setSecret] = createSignal("");
   let live = true, pending = false;
   let origin: Element | null = null;
@@ -224,9 +225,16 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
     skip: () => discard("leave"),
     keep: () => discard("keep"),
     replace: () => discard("replace"),
-    confirm: () => { if (!pending && page() === "connected") reset("disconnect"); },
-    cancel: () => { if (!pending && page() === "disconnect") reset("connected"); },
-    disconnect: () => run(() => commit({ op: "disconnect", generation: generation(), requestId: requestId() })),
+    confirming,
+    confirm: () => { if (!pending && page() === "connected") setConfirming(true); },
+    cancel: () => { if (!pending) setConfirming(false); },
+    disconnect: () => {
+      if (!confirming() || page() !== "connected") return;
+      return run(async () => {
+        try { await commit({ op: "disconnect", generation: generation(), requestId: requestId() }); }
+        finally { if (live) setConfirming(false); }
+      });
+    },
   };
 }
 
