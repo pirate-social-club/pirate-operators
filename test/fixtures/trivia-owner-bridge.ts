@@ -138,7 +138,9 @@ export async function ownerBridge(t: TestContext) {
     return { status: response.status, ...JSON.parse(text) };
   }
   function effects() {
-    return { ...server.ledger(), calls: server.state.calls, sends: server.f.requests.length };
+    const { jobs, cents } = server.ledger();
+    assert(typeof jobs === "number" && typeof cents === "number");
+    return { jobs, cents, calls: server.state.calls, sends: server.f.requests.length };
   }
   function snapshot() {
     const file = join(installation.connections.root, "community-trivia", "jobs.db");
@@ -146,7 +148,10 @@ export async function ownerBridge(t: TestContext) {
     try {
       const rows = ["trivia_posts", "trivia_intents", "trivia_jobs"].map(table =>
         store.prepare("SELECT * FROM " + table + " ORDER BY rowid").all());
-      return { rows: hashText(JSON.stringify(rows)), effects: effects(), settings: server.state.reads, quotes, wakes };
+      const visible = store.prepare(`SELECT json_extract(snapshot,'$.quiz') AS quiz
+        FROM trivia_posts WHERE active=1 AND community=? AND post=?`).get(communityId, id)?.quiz;
+      const quiz = typeof visible === "string" ? hashText(visible) : undefined;
+      return { quiz, rows: hashText(JSON.stringify(rows)), effects: effects(), settings: server.state.reads, quotes, wakes };
     } finally { store.close(); }
   }
   return {

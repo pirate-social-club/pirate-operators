@@ -64,9 +64,10 @@ function OwnerCheck(props: { owner: PendingCheck; page: Page; current: () => boo
   const [access, setAccess] = createSignal(true);
   const [open, setOpen] = createSignal(false);
   const [checking, setChecking] = createSignal(false);
-  const [kind, setKind] = createSignal<Kind>(owner.kind);
+  const initial = owner.uncertain ? "result" : owner.kind;
+  const [kind, setKind] = createSignal<Kind>(initial);
   const [phase, setPhase] = createSignal<"held" | "running" | "done" | "failed">("held");
-  const [message, setMessage] = createSignal<string>(owner.notify ? words[owner.kind][0] : "");
+  const [message, setMessage] = createSignal<string>(owner.notify ? words[initial][0] : "");
   let token = 0, reading = false, terminal = owner.uncertain;
   let opaque = !request || !/^[0-9a-f]{32}$/.test(request) || !/^[0-9a-f]{64}$/.test(revision);
   onCleanup(() => { token++; });
@@ -106,7 +107,9 @@ function OwnerCheck(props: { owner: PendingCheck; page: Page; current: () => boo
       if (exact && result.status === 403) {
         result = await owner.read(post);
         if (!active() || !record(result)) return;
-        opaque = result.status === 200 && result.state === "held" && result.revision !== revision;
+        // Even a plain "none" on a newer revision permanently retires
+        // the old request ID here. It does not prove the old job failed.
+        opaque = result.status === 200 && result.revision !== revision;
         if (result.status === 200 && !opaque) return;
       }
       if (result.status === 403 || result.status === 401) {
@@ -117,7 +120,8 @@ function OwnerCheck(props: { owner: PendingCheck; page: Page; current: () => boo
       }
       if (result.status !== 200 || terminal) return;
       if (opaque) {
-        if (result.state === "held" && !result.hold) setKind("result");
+        const unadmitted = result.state === "held" && typeof result.hold === "string" && /^[a-f0-9]{64}$/.test(result.hold);
+        if (!unadmitted) setKind("result");
         return;
       }
       if (result.request !== request || result.revision !== revision) return;

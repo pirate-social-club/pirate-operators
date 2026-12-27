@@ -69,6 +69,7 @@ async function exercise(canvasElement: HTMLElement, title: string, explanation: 
     await userEvent.click(dialog.getByRole("button", { name: "Close" }));
     await waitFor(() => expect(page.queryByRole("dialog")).toBeNull());
     await open();
+    await waitFor(() => expect(page.getByRole("dialog").contains(canvasElement.ownerDocument.activeElement)).toBe(true));
     await userEvent.keyboard("{Escape}");
     await waitFor(() => expect(page.queryByRole("dialog")).toBeNull());
 }

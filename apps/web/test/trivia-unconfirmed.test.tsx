@@ -149,6 +149,49 @@ for (const cause of ["close", "viewer", "revision", "revoked"] as const) {
   });
 }
 
+test("an edited song with no current receipt can only be inspected, never sent the stale request again", async () => {
+  const current = { status: 200, revision: "e".repeat(64), state: "none" };
+  const replies = [{ status: 403 }, current, { ...current, state: "running", request: "f".repeat(32) }];
+  const read = vi.fn<PendingCheck["read"]>(async () => replies.shift());
+  const page = show({ ...target, read, kind: "request" });
+  await page.open();
+  for (let i = 0; i < 2; i++) {
+    check().click();
+    flush();
+    await vi.waitFor(() => expect(check().disabled).toBe(false));
+    expect(dialog()!.textContent).toContain("Result not confirmed");
+  }
+  expect(read.mock.calls).toEqual([
+    ["post", { op: "receipt", revision: target.revision, request: target.request }], ["post"], ["post"],
+  ]);
+  expect(document.body.textContent).not.toContain(target.request);
+});
+
+test("an unidentified hold requires proof before treating the request as unadmitted", async () => {
+  const held = { status: 200, state: "held", revision: target.revision };
+  const replies = [{ ...held, hold: "c".repeat(64) }, { ...held, hold: "unknown" }];
+  const read = vi.fn<PendingCheck["read"]>(async () => replies.shift());
+  const page = show({ ...target, request: undefined, read, kind: "request" });
+  await page.open();
+  for (const title of ["Request not confirmed", "Result not confirmed"]) {
+    check().click();
+    flush();
+    await vi.waitFor(() => expect(check().disabled).toBe(false));
+    expect(dialog()!.textContent).toContain(title);
+    expect(document.body.textContent).not.toContain("c".repeat(64));
+  }
+  expect(read.mock.calls).toEqual([["post"], ["post"]]);
+});
+
+test("a terminal dispatch always warns about possible credit use", async () => {
+  const read = vi.fn(async () => null);
+  const page = show({ ...target, read, kind: "request", uncertain: true, notify: true });
+  expect(page.node.textContent).toContain("Result not confirmed");
+  await page.open();
+  expect(dialog()!.textContent).toContain("This may have used OpenRouter credit.");
+  expect(read).not.toHaveBeenCalled();
+});
+
 test("a terminal uncertain answer survives contradictions, a held edit and an absent receipt", async () => {
   const exact = { status: 200, request: target.request, revision: target.revision };
   const replies = [

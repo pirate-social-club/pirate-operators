@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { blockKey } from "../packages/community/blocks.ts";
+import { passage } from "./fixtures/trivia-manual.ts";
 import { ownerBridge } from "./fixtures/trivia-owner-bridge.ts";
 
 const options = { timeout: 180_000 };
@@ -107,6 +108,24 @@ test("lost admit before delivery stays prepared, admission before loss returns o
   assert.deepEqual(await send(receipt), result);
   assert.equal(b.effects().calls, 3);
   assert.equal(b.effects().cents, 34);
+  // Losing a later Refresh response must not withdraw either valid question.
+  const { quiz } = b.snapshot();
+  assert.ok(quiz);
+  b.server.f.notes.push(passage(3, "The clock stopped during a power cut. Its hands stayed at midnight so everyone would remember the evening."));
+  b.server.state.fail = true;
+  const next = await send({ op: "prepare", revision });
+  const pendingRefresh = { revision, request: next.request };
+  assert.equal((await send({ ...pendingRefresh, op: "admit" })).state, "running");
+  await b.wake();
+  await b.restart();
+  const held = b.snapshot();
+  assert.equal(held.quiz, quiz);
+  assert.equal(held.effects.calls, 4);
+  assert.ok(held.effects.cents > after.cents);
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual(await send({ ...pendingRefresh, op: "receipt" }), { ...pendingRefresh, status: 200, state: "uncertain" });
+  }
+  assert.deepEqual(b.snapshot(), held);
   await b.app.revokePublisher();
   assert.equal((await send(receipt)).status, 403);
 });
@@ -151,6 +170,12 @@ test("a transfer during settings read cannot leave an intent and a lost Director
   const { controller, member } = b.app;
   const { revision } = await b.read(controller);
   const prepare = { op: "prepare", revision, url: b.url };
+  // Lose authority inside the host after the entry check and first settings
+  // read. A later fresh viewer must not discover an unauthorized intent.
+  b.server.pauseRead(async () => { b.offline(true); });
+  assert.equal((await b.read(controller, prepare)).status, 503);
+  b.offline(false);
+  assert.equal((await b.read(controller)).state, "none");
   b.server.pauseRead(b.app.transfer);
   assert.equal((await b.read(controller, prepare)).status, 403);
   assert.equal((await b.read(member)).state, "none");
@@ -158,6 +183,9 @@ test("a transfer during settings read cannot leave an intent and a lost Director
   assert.equal((await b.read(member, { ...prepare, op: "admit", request })).state, "running");
   b.offline(true);
   assert.equal((await b.read(member)).status, 503);
+  await assert.rejects(b.wake());
+  b.offline(false);
+  b.server.pauseRead(async () => { b.offline(true); });
   await assert.rejects(b.wake());
   b.offline(false);
   assert.equal(b.server.phase(), "queued");
