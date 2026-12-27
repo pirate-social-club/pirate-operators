@@ -81,12 +81,11 @@ export function TriviaAction(props: { binding: ReturnType<typeof watchTrivia> })
         }
         return <Modal open onOpenChange={open => { if (!open) ui.close(); }}>
           <ModalContent>
-            <form class="contents" onSubmit={submit}>
+            <form class="contents" onSubmit={submit} onFocusOut={() => setTouched(true)}>
               <ModalHeader><ModalTitle>Add trivia</ModalTitle></ModalHeader>
               <TextField value={value()} onChange={setValue}>
                 <TextFieldLabel>Genius.com URL</TextFieldLabel>
-                <TextFieldInput inputmode="url" autocomplete="off" maxlength={1024}
-                  onBlur={() => setTouched(true)} aria-invalid={invalid() ? "true" : undefined} />
+                <TextFieldInput inputmode="url" autocomplete="off" maxlength={1024} />
                 <Show when={invalid()}><p role="alert">Use the URL of one song on Genius.com.</p></Show>
               </TextField>
               <ModalFooter><Button type="submit" disabled={!geniusURL(value())}>Generate</Button></ModalFooter>
