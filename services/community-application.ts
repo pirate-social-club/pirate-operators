@@ -8,6 +8,7 @@ import { memberAccess, namedAction, namedMember, namedSocket } from "./named-mem
 import { supportsOrdinarySignIn } from "../packages/community/ordinary-sign-in.ts";
 import { freeOutdatedNonce } from "./outdated-publisher-nonce.ts";
 import { earlierQuicknetPublisher, requireQuicknetAuthority } from "./quicknet-offchain-authority.ts";
+import { launchSongBoard, type LaunchAuthority } from "./launch-leaderboard-host.ts";
 import { publicReport } from "../packages/community/public-report.ts";
 import {
   isRetryableMediaRenderError,
@@ -433,6 +434,8 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv, UpgradeHold
 }
 export interface CommunityDependencies {
   deployment?: CommunityDeploymentProfile;
+  /** No installed source. Only a private verified replay can supply this route. */
+  launchLeaderboard?: LaunchAuthority;
   /** Fresh canonical read for asynchronous publication fences; no request memo. */
   freshConfiguration?(check?: CollectorCheck):Promise<CommunityConfig>;
   /** The chain's answer now, also where this request reads on a kept one. */
@@ -1778,6 +1781,16 @@ async function communityFetchBusiness(
       communityId: deployment.directoryProfile.communityId,
       origin: deployment.origin,
     };
+    const board = web2 && /^\/api\/posts\/(0x[0-9a-f]{64})\/leaderboard$/.exec(url.pathname);
+    if (web2 && board) {
+      insist(ports.launchLeaderboard, "not_found", 404);
+      insist(request.method === "GET", "method_not_allowed", 405);
+      insist(!url.search && !request.body, "invalid_request", 400);
+      const origin = request.headers.get("origin");
+      insist(origin === null || origin === deployment.origin, "wrong_origin", 403);
+      return reply(await launchSongBoard(request, env.DB, deployment, bytes32(board[1]),
+        ports.launchLeaderboard, ports.now ?? Date.now));
+    }
     const publicReads = ports.publicReads ?? {
       client: megaethReadClient(undefined, deployment.rpcUrl),
       profile: publicPostsProfile(deployment),

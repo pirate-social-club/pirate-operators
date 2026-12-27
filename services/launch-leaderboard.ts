@@ -1,5 +1,5 @@
 import { zeroAddress, zeroHash, type Address, type Hex } from "viem";
-import { bytes32, insist } from "../packages/community/common.ts";
+import { bytes32, canonical, insist } from "../packages/community/common.ts";
 import { RECORDS_EPOCH_START, periodOf, type SongKey } from "../packages/protocol/records.ts";
 import { D1Store } from "./storage.ts";
 
@@ -39,6 +39,8 @@ interface Snapshot {
   complete: boolean;
   evaluatedAt: number;
   postId?: Hex;
+  /** When supplied, require exact agreement in the same read used to rank. */
+  replay?: readonly LaunchObservation[];
   viewer: Address | null;
   handles: ReadonlyMap<string, string | null>;
 }
@@ -153,6 +155,21 @@ export function launchLeaderboard(
     });
   }
 
+  async function songCredits(postId?: Hex, replay?: readonly LaunchObservation[]) {
+    const rows = (await credits()).filter(row => postId === undefined || row.postId === postId);
+    if (replay !== undefined) {
+      const expected = new Map<string, string>();
+      for (const item of replay) {
+        const row = credit(item, config);
+        insist(row.postId === postId && !expected.has(key(row)), "invalid_song_replay");
+        expected.set(key(row), canonical(row));
+      }
+      insist(rows.length === expected.size && rows.every(row => expected.get(key(row)) === canonical(row)),
+        "unreconciled_song");
+    }
+    return rows;
+  }
+
   async function pending(): Promise<LaunchReference[]> {
     return (await credits()).filter(row => row.outcome === "pending").map(({ activity, id }) => ({ activity, id }));
   }
@@ -164,8 +181,7 @@ export function launchLeaderboard(
         "incomplete_leaderboard");
       if (view.postId !== undefined) bytes32(view.postId);
       const days = new Map<Address, Set<number>>();
-      for (const row of await credits()) {
-        if (view.postId !== undefined && row.postId !== view.postId) continue;
+      for (const row of await songCredits(view.postId, view.replay)) {
         if (view.handles.get(row.learner) === null) continue;
         if (row.outcome === "pending") return { kind: "unavailable" };
         if (row.outcome !== "qualified" || row.at === null ||
@@ -179,7 +195,10 @@ export function launchLeaderboard(
       return { kind: "unavailable" };
     }
   }
-  return { reconcile, pending, read };
+  async function confirmReplay(postId: Hex, replay: readonly LaunchObservation[]) {
+    await songCredits(bytes32(postId), replay);
+  }
+  return { reconcile, pending, read, confirmReplay };
 }
 
 // Same ordering and viewer week as the launch page, without converting
