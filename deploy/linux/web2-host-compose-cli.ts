@@ -23,6 +23,7 @@ import {
   createDrawingSender, createHostIdentities, createRedirectLeaf, createServiceCredential, hostRedirect, redirectRecords, type HostIdentities,
 } from "./web2-host-keys.ts";
 import { hostEnsMirror, type HostEnsMirror } from "./web2-host-ens-mirror.ts";
+import { validateHostEnsConfig } from "./web2-host-ens-name.ts";
 import { checkHostEnsInputs, prepareHostEns, readSetupMember, type HostEnsRequest } from "./web2-host-ens-setup.ts";
 import { permitHostReturn, placeHostReturn, type PlaceReturn } from "./web2-host-return.ts";
 import { hostRecognitionCheck, type RecognitionRequest } from "./web2-host-recognition.ts";
@@ -279,6 +280,7 @@ export async function runHostCompose(action: string, requestFile: string): Promi
       const named = { ...request, communityId: saved.communityId, member: signed };
       if (action === "validate-member") {
         await checkHostEnsInputs(named);
+        validateHostEnsConfig(named);
         return { digest };
       }
       assert(selection.digest === digest, "host_setup_ens_member_changed");

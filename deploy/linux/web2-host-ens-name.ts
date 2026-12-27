@@ -28,20 +28,26 @@ export type HostEnsName =
 /** Unique to the site, because one Filebase account can hold several sites. */
 export const siteKeyLabel = (installationId: string) => "pirate-" + installationId;
 
-export async function hostEnsName(
-  request: HostEnsNameRequest,
-  read: typeof readEnsContent = readEnsContent,
-): Promise<HostEnsName> {
+/** Check the same choices before reserving admission and before reading ENS. */
+export function validateHostEnsConfig(request: HostEnsNameRequest) {
   const { ensKey } = request;
   const ensName = canonicalEnsName(request.ensName);
   insist(ensName === request.ensName, "host_setup_ens_name_invalid");
-  const config = validateEnsMirrorConfig({
+  return validateEnsMirrorConfig({
     rpcUrl: request.ensRpcUrl ?? DEFAULT_ENS_RPC_URL,
     keyLabel: ensKey?.label ?? siteKeyLabel(request.installationId),
     ...(ensKey ? { expectedIpns: ensKey.ipns } : {}),
     allowCreate: !ensKey,
     ens: ensName,
   });
+}
+
+export async function hostEnsName(
+  request: HostEnsNameRequest,
+  read: typeof readEnsContent = readEnsContent,
+): Promise<HostEnsName> {
+  const config = validateHostEnsConfig(request);
+  const { ensKey, ensName } = request;
   let content: EnsContent;
   try {
     content = await read({ ens: ensName, rpcUrl: config.rpcUrl });

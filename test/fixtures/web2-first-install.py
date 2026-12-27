@@ -342,7 +342,7 @@ def witness(root, primary, live, mode):
                 assert stopped.report["ipns"] == member["ensKey"]["ipns"] and not artifacts()
                 assert "ensKey" in stopped.report["next"] and "remove" not in stopped.report["next"]
                 path.write_text(json.dumps(keyed))
-                paused = run("awaiting_services", ["ens"], observed_key=True)
+                paused = run("awaiting_services", ["validate-member", "ens"], observed_key=True)
                 config = json.loads(Path(paused.done["ens"]["admissionFile"]).read_bytes())["body"]["ensConfig"]
                 assert config["expectedIpns"] == member["ensKey"]["ipns"] and config["allowCreate"] is False
                 snapshot = artifacts()

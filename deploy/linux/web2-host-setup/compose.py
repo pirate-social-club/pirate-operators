@@ -370,8 +370,13 @@ class ComposeSteps(WriterSteps):
             # Verify before pinning, then bind every retry before archive publication.
             request["selection"] = {"state": str(self.state), "serverIpv4": self.c["serverIpv4"],
                                     "issuer": self.done["issuer"], "identities": self.done["identities"]["identities"]}
-            member = self.step("member", lambda: self.node("web2-host-compose-cli.ts", "--action", "validate-member",
-                                                          "--request", self.request("ens", request), installed=True))
+
+            def validate_member():
+                return self.node("web2-host-compose-cli.ts", "--action", "validate-member",
+                                 "--request", self.request("ens", request), installed=True)
+
+            cached = "member" in self.done
+            member = self.step("member", validate_member)
             request["selection"]["digest"] = member["digest"]
             if previous is not None:
                 request["existingAdmission"] = previous["admissionFile"]
@@ -388,6 +393,10 @@ class ComposeSteps(WriterSteps):
                     # Reserve one issuing call durably. Losing the entire folder
                     # after that call is not permission to start another one.
                     require("issuing" not in member, "host_setup_ens_admission_changed")
+                    if cached:
+                        # The step pinned the selection, but a lookup refusal can
+                        # leave new key or RPC choices to check against that digest.
+                        require(validate_member()["digest"] == member["digest"], "host_setup_ens_member_changed")
                     self.save("member", {**member, "issuing": chosen})
         made = self.node("web2-host-compose-cli.ts", "--action", "ens", "--request", self.request("ens", request), installed=True)
         if ("selection" in request and "existingAdmission" not in request
