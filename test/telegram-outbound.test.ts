@@ -1,7 +1,7 @@
 // An unconfirmed deletion, a lost answer, an early offset, a second poller,
 // a rejected update, or an unanswered button can strand or duplicate a chat.
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -457,4 +457,124 @@ test("a stopped polling service never appears connected in Settings", async t =>
   assert.match(telegramValue(await f.setup.read()).text, /Connected/);
   await stop();
   assert.doesNotMatch(telegramValue(await f.setup.read()).text, /Connected/);
+});
+
+// An alarm can run a week after receipt. Neither a late command nor a late
+// stop can renew the previous sequence, even if it runs first after restart.
+for (const queued of ["/songs", "/stop"]) {
+  test("a queued " + queued + " keeps its arrival time across a quiet week and restart", async t => {
+    const source = await botFixture();
+    t.after(source.dispose);
+    await source.choose();
+    const lesson = source.study.session(actor).view.id;
+    assert.equal((await source.webhook(source.message(queued, 900000))).status, 200);
+    const snapshot = source.database.prepare("SELECT key,value FROM telegram_journal").all() as
+      { key: string; value: string }[];
+    const restarted = await botFixture({ snapshot });
+    t.after(restarted.dispose);
+    restarted.advance(7 * 86_400_000 + 1);
+    await restarted.bot.tick();
+    assert(restarted.sent.some(row => row.message.kind === "text"));
+    const before = restarted.sent.length;
+    await restarted.webhook(restarted.message("/start", 100));
+    await restarted.bot.tick();
+    assert(restarted.sent.slice(before).some(row => row.message.kind === "text" && row.message.home));
+    await restarted.webhook(restarted.message("/stop", 101));
+    await restarted.bot.tick();
+    assert.equal(restarted.trial.get(actor, lesson).status, "abandoned");
+    const afterStop = restarted.sent.length;
+    await restarted.webhook(restarted.message("/songs", 99));
+    await restarted.bot.tick();
+    assert.equal(restarted.sent.length, afterStop);
+  });
+}
+
+test("a late high-numbered stop cannot replace a newer sequence or end its lesson", async t => {
+  const f = await botFixture();
+  t.after(f.dispose);
+  await f.webhook(f.message("/stop", 900000));
+  f.advance(7 * 86_400_000 + 1);
+  // Process the new arrival before the older pending stop.
+  await f.webhook(f.message("/start", 100));
+  await f.bot.processUpdate("update:" + actor.communityId + ":" + actor.botId + ":100");
+  const lesson = await f.study.start(actor, "song-one", "100");
+  await f.bot.tick();
+  assert.equal(f.trial.get(actor, lesson.id).status, "active");
+  const before = f.sent.length;
+  await f.webhook(f.message("/songs", 101));
+  await f.bot.tick();
+  assert(f.sent.slice(before).some(row => row.message.kind === "text" && row.message.home));
+});
+
+// Force the real atomic rename to fail even on a runner that can write
+// through read-only permission bits. Restore the last committed file before
+// Settings reads it, just as after a write failure with no space left.
+async function blockStateWrite(setup: Setup) {
+  const saved = setup.statePath + ".saved";
+  await rename(setup.statePath, saved);
+  await mkdir(setup.statePath, { mode: 0o700 });
+  return async () => {
+    await rmdir(setup.statePath);
+    await rename(saved, setup.statePath);
+  };
+}
+
+for (const status of [401, 409]) {
+  test("a failed warning write keeps the " + status + " warning and remaining delay through a check", async t => {
+    const f = await fixture(t);
+    await f.connect();
+    const { waits, wait } = retryClock();
+    let restore!: () => Promise<void>;
+    f.api.next = async () => {
+      if (f.polls.length === 1) {
+        restore = await blockStateWrite(f.setup);
+        return new Response(null, { status });
+      }
+      return ok([]);
+    };
+    await f.start(f.setup, wait);
+    await until(() => waits.length === 1);
+    await restore();
+    const ms = status === 401 ? 900_000 : 60_000;
+    assert.equal(waits[0]!.ms, ms);
+    assert.equal(JSON.parse(await readFile(f.setup.statePath, "utf8")).polling, "connected");
+    assert.equal(telegramValue(await f.setup.read()).warning, true);
+    assert.equal((await f.setup.act("telegram-check", {}, { origin })).state,
+      status === 401 ? "declined" : "unavailable");
+    await until(() => waits.length === 2);
+    assert(waits[0]!.signal.aborted);
+    assert(waits[1]!.ms > 0 && waits[1]!.ms <= ms);
+    assert.equal(f.polls.length, 1);
+    assert.equal(telegramValue(await f.setup.read()).warning, true);
+    waits[1]!.finish();
+    await until(() => waits.length === 3);
+    assert.deepEqual(f.polls.map(p => p.offset), [0, 0]);
+    assert.equal(telegramValue(await f.setup.read()).text, "Connected");
+  });
+}
+
+test("a failed offset write leaves the receipt replayable without a second job", async t => {
+  const f = await fixture(t);
+  await f.connect();
+  const { waits, wait } = retryClock();
+  let restore!: () => Promise<void>;
+  const webhook = f.bot.webhook;
+  f.bot.webhook = async (...args) => {
+    const response = await webhook(...args);
+    if (f.delivered.length === 1) restore = await blockStateWrite(f.setup);
+    return response;
+  };
+  f.api.next = async ({ offset }) => offset === 0 ? ok([f.bot.message("/help", 92)]) : undefined;
+  await f.start(f.setup, wait);
+  await until(() => waits.length === 1);
+  await restore();
+  assert.equal(JSON.parse(await readFile(f.setup.statePath, "utf8")).nextUpdate, undefined);
+  assert.deepEqual(f.polls.map(p => p.offset), [0]);
+  await f.bot.bot.tick();
+  assert.equal(f.bot.sent.length, 1);
+  waits[0]!.finish();
+  await until(() => f.polls.length === 3);
+  assert.deepEqual(f.polls.map(p => p.offset), [0, 0, 93]);
+  await f.bot.bot.tick();
+  assert.equal(f.bot.sent.length, 1);
 });
