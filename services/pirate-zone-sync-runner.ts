@@ -27,19 +27,23 @@ import {
   probeAuthoritativeZoneHealth,
   projectV4ClaimsForZone,
   publishSignedZone,
+  type DefaultProfileHostPolicy,
   type PowerDnsConfig,
   type PublishZoneOptions,
   type StaticZonePolicy,
   type ZonePublishReceipt,
 } from "../packages/community-names/pirate-zone-publisher.ts";
 import type { V4NamespaceProofPort } from "../packages/community-names/v4-claims.ts";
-import { isCanonicalSharedLabel, requireNonzeroBytes32 } from "../packages/community-names/v4-codec.ts";
+import { isCanonicalSharedLabel, requireNonzeroBytes32, V4RegistryError } from "../packages/community-names/v4-codec.ts";
 import {
   parseSharedRegistrySourceV4,
   sharedSourceSha256V4,
   type SharedRegistrySourceV4,
   type SharedV4SourceOptions,
 } from "../packages/community-names/v4-source.ts";
+
+export const DEFAULT_MAX_SOURCE_AGE_SECONDS = 900;
+export const MIN_PUBLIC_NETWORK_SOURCE_AGE_SECONDS = 900;
 
 export interface ZoneSyncHsdConfig {
   nodeUrl: string;
@@ -87,6 +91,9 @@ export interface ZoneSyncConfig {
 
 export interface ZoneSyncCycleResult {
   schema: "pirate.v4-zone-sync-cycle/1";
+  status: "synced" | "waiting_fresh_source";
+  waitingReason?: "stale_state";
+  retryAfterSeconds?: number;
   cycle: number;
   startedAtIso: string;
   finishedAtIso: string;
@@ -103,6 +110,12 @@ export interface ZoneSyncCycleResult {
   lifecycle: DsLifecycleRecord;
   evaluation?: EvaluatedDsSecurityView;
   observationError?: string;
+}
+
+export interface MultiTldZoneSyncConfig {
+  mode: "once" | "interval";
+  intervalSeconds: number;
+  zones: ZoneSyncConfig[];
 }
 
 function assertObject(value: unknown, label: string): Record<string, unknown> {
@@ -151,9 +164,14 @@ export function parseZoneSyncConfig(raw: unknown): ZoneSyncConfig {
   if (!/^[0-9a-f]{64}$/.test(expectedSourceSha256) || expectedSourceSha256 !== computedSourceSha) {
     throw new Error("invalid_config: expectedSourceSha256 does not match parsed V4 source");
   }
-  const maxSourceAgeSeconds = Number(obj.maxSourceAgeSeconds ?? 300);
+  const maxSourceAgeSeconds = Number(obj.maxSourceAgeSeconds ?? DEFAULT_MAX_SOURCE_AGE_SECONDS);
   if (!Number.isSafeInteger(maxSourceAgeSeconds) || maxSourceAgeSeconds < 1 || maxSourceAgeSeconds > 5400) {
     throw new Error("invalid_config: maxSourceAgeSeconds must be an integer between 1 and 5400");
+  }
+  if ((source.chainId === 6343 || source.chainId === 4326) && maxSourceAgeSeconds < MIN_PUBLIC_NETWORK_SOURCE_AGE_SECONDS) {
+    throw new Error(
+      `invalid_config: maxSourceAgeSeconds must be >= ${MIN_PUBLIC_NETWORK_SOURCE_AGE_SECONDS} on MegaETH networks`,
+    );
   }
   const enumerateFromChain = obj.enumerateFromChain !== undefined ? Boolean(obj.enumerateFromChain) : obj.labels === undefined;
   const labels = Array.isArray(obj.labels)
@@ -182,6 +200,30 @@ export function parseZoneSyncConfig(raw: unknown): ZoneSyncConfig {
   if (!Array.isArray(rawPolicy.nameservers) || rawPolicy.nameservers.length === 0) {
     throw new Error("invalid_config: zonePolicy.nameservers must be a non-empty array");
   }
+  let defaultProfileHost: DefaultProfileHostPolicy | undefined;
+  if (rawPolicy.defaultProfileHost !== undefined) {
+    const rawHost = assertObject(rawPolicy.defaultProfileHost, "zonePolicy.defaultProfileHost");
+    const parseStringArray = (val: unknown, label: string): string[] | undefined => {
+      if (val === undefined) return undefined;
+      if (!Array.isArray(val)) throw new Error(`invalid_config: ${label} must be an array`);
+      return val.map((item) => String(item).trim()).filter(Boolean);
+    };
+    const ipv4Addresses = parseStringArray(rawHost.ipv4Addresses, "zonePolicy.defaultProfileHost.ipv4Addresses");
+    const ipv6Addresses = parseStringArray(rawHost.ipv6Addresses, "zonePolicy.defaultProfileHost.ipv6Addresses");
+    const tlsaSpkiSha256 = parseStringArray(rawHost.tlsaSpkiSha256, "zonePolicy.defaultProfileHost.tlsaSpkiSha256");
+    const tlsaRecords = parseStringArray(rawHost.tlsaRecords, "zonePolicy.defaultProfileHost.tlsaRecords");
+    const ttl = rawHost.ttl === undefined ? undefined : Number(rawHost.ttl);
+    if (ttl !== undefined && (!Number.isSafeInteger(ttl) || ttl <= 0 || ttl > 86400)) {
+      throw new Error("invalid_config: zonePolicy.defaultProfileHost.ttl must be an integer between 1 and 86400");
+    }
+    defaultProfileHost = {
+      ...(ipv4Addresses ? { ipv4Addresses } : {}),
+      ...(ipv6Addresses ? { ipv6Addresses } : {}),
+      ...(tlsaSpkiSha256 ? { tlsaSpkiSha256 } : {}),
+      ...(tlsaRecords ? { tlsaRecords } : {}),
+      ...(ttl !== undefined ? { ttl } : {}),
+    };
+  }
   const zonePolicy: StaticZonePolicy = {
     zone: policyZone,
     ...(rawPolicy.expectedNamespaceId !== undefined ? { expectedNamespaceId: rawPolicy.expectedNamespaceId as Hex } : {}),
@@ -199,6 +241,7 @@ export function parseZoneSyncConfig(raw: unknown): ZoneSyncConfig {
     ...(Array.isArray(rawPolicy.reservedLabels)
       ? { reservedLabels: rawPolicy.reservedLabels.map(String) }
       : {}),
+    ...(defaultProfileHost ? { defaultProfileHost } : {}),
     ...(typeof rawPolicy.nsec3Param === "string" ? { nsec3Param: rawPolicy.nsec3Param } : {}),
   };
 
@@ -337,6 +380,61 @@ export function parseZoneSyncConfig(raw: unknown): ZoneSyncConfig {
   };
 }
 
+/** Parse either a multi-TLD `{ zones: [...] }` settings object or a legacy single-TLD config.
+ * Shared top-level fields (`rpcUrl`, `source`, `expectedSourceSha256`, `maxSourceAgeSeconds`,
+ * `pdns`, `hsd`, `mode`, `intervalSeconds`) are inherited by each zone entry unless overridden. */
+export function parseMultiZoneSyncConfig(raw: unknown): MultiTldZoneSyncConfig {
+  const obj = assertObject(raw, "config");
+  if (!Array.isArray(obj.zones)) {
+    const single = parseZoneSyncConfig(obj);
+    return { mode: single.mode, intervalSeconds: single.intervalSeconds, zones: [single] };
+  }
+  if (obj.zones.length === 0) {
+    throw new Error("invalid_config: zones must contain at least one TLD configuration");
+  }
+  const mode = obj.mode ?? "once";
+  if (mode !== "once" && mode !== "interval") {
+    throw new Error("invalid_config: mode must be 'once' or 'interval'");
+  }
+  const intervalSeconds = Number(obj.intervalSeconds ?? 60);
+  if (!Number.isSafeInteger(intervalSeconds) || intervalSeconds < 1 || intervalSeconds > 86_400) {
+    throw new Error("invalid_config: intervalSeconds must be an integer between 1 and 86400");
+  }
+  const shared: Record<string, unknown> = {
+    mode,
+    intervalSeconds,
+    ...(obj.rpcUrl !== undefined ? { rpcUrl: obj.rpcUrl } : {}),
+    ...(obj.source !== undefined ? { source: obj.source } : {}),
+    ...(obj.expectedSourceSha256 !== undefined ? { expectedSourceSha256: obj.expectedSourceSha256 } : {}),
+    ...(obj.maxSourceAgeSeconds !== undefined ? { maxSourceAgeSeconds: obj.maxSourceAgeSeconds } : {}),
+    ...(obj.pdns !== undefined ? { pdns: obj.pdns } : {}),
+    ...(obj.hsd !== undefined ? { hsd: obj.hsd } : {}),
+    ...(obj.publishOptions !== undefined ? { publishOptions: obj.publishOptions } : {}),
+    ...(obj.dsLifecycle !== undefined ? { dsLifecycle: obj.dsLifecycle } : {}),
+  };
+  const seenTlds = new Set<string>();
+  const zones: ZoneSyncConfig[] = obj.zones.map((item, idx) => {
+    const entry = assertObject(item, `zones[${idx}]`);
+    const merged: Record<string, unknown> = {
+      ...shared,
+      ...entry,
+      ...(shared.dsLifecycle && entry.dsLifecycle
+        ? { dsLifecycle: { ...(shared.dsLifecycle as Record<string, unknown>), ...(entry.dsLifecycle as Record<string, unknown>) } }
+        : {}),
+      ...(shared.hsd && entry.hsd
+        ? { hsd: { ...(shared.hsd as Record<string, unknown>), ...(entry.hsd as Record<string, unknown>) } }
+        : {}),
+    };
+    const parsed = parseZoneSyncConfig(merged);
+    if (seenTlds.has(parsed.tld)) {
+      throw new Error(`invalid_config: duplicate TLD in zones list: ${parsed.tld}`);
+    }
+    seenTlds.add(parsed.tld);
+    return parsed;
+  });
+  return { mode, intervalSeconds, zones };
+}
+
 export interface ZoneSyncRunnerPorts {
   config: ZoneSyncConfig;
   proofs?: V4NamespaceProofPort;
@@ -347,6 +445,8 @@ export interface ZoneSyncRunnerPorts {
     requiredPayloads: Array<{ name: string; type: QueryDnsType }>,
     nowSeconds: number,
   ) => Promise<AuthoritativeZoneHealth>;
+  /** Optional provider returning app-claimed lowercase label -> lowercase owner wallet for default profile DNS. */
+  hostedOwners?: () => Promise<ReadonlyMap<string, string> | undefined>;
   nowSeconds?: () => number;
   initialLifecycle?: DsLifecycleRecord;
 }
@@ -383,6 +483,7 @@ export class SignedZoneSyncRunner {
     requiredPayloads: Array<{ name: string; type: QueryDnsType }>,
     nowSeconds: number,
   ) => Promise<AuthoritativeZoneHealth>;
+  readonly #hostedOwners?: () => Promise<ReadonlyMap<string, string> | undefined>;
   readonly #nowSeconds: () => number;
   #lifecycle: DsLifecycleRecord;
   #cycleCounter = 0;
@@ -392,6 +493,7 @@ export class SignedZoneSyncRunner {
     this.config = parseZoneSyncConfig(ports.config);
     this.#nowSeconds = ports.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
     this.#pdns = ports.pdnsClient ?? new PowerDnsClient(this.config.pdns);
+    this.#hostedOwners = ports.hostedOwners;
 
     const hsdClient = this.config.hsd
       ? new HsdRpcClient({
@@ -496,17 +598,72 @@ export class SignedZoneSyncRunner {
     const startedMs = Date.now();
     const cycle = ++this.#cycleCounter;
     try {
-      const snapshot = await projectV4ClaimsForZone({
-        sourceOptions: await this.#sourceOptions(),
-        tld: this.config.tld,
-        ...(this.config.labels ? { labels: this.config.labels } : {}),
-        enumerateFromChain: this.config.enumerateFromChain,
-        proofs: this.#proofs,
-      });
+      let snapshot;
+      try {
+        snapshot = await projectV4ClaimsForZone({
+          sourceOptions: await this.#sourceOptions(),
+          tld: this.config.tld,
+          ...(this.config.labels ? { labels: this.config.labels } : {}),
+          enumerateFromChain: this.config.enumerateFromChain,
+          proofs: this.#proofs,
+        });
+      } catch (error) {
+        // Stale safe-block answers on MegaETH are a reason to wait, not a fatal sync error.
+        if (error instanceof V4RegistryError && error.code === "stale_state") {
+          const finishedMs = Date.now();
+          return {
+            schema: "pirate.v4-zone-sync-cycle/1",
+            status: "waiting_fresh_source",
+            waitingReason: "stale_state",
+            retryAfterSeconds: this.config.intervalSeconds,
+            cycle,
+            startedAtIso: new Date(startedMs).toISOString(),
+            finishedAtIso: new Date(finishedMs).toISOString(),
+            durationMs: finishedMs - startedMs,
+            projection: {
+              tld: this.config.tld,
+              coverage: this.config.enumerateFromChain ? "complete" : "partial",
+              blockNumber: "0",
+              blockHash: `0x${"0".repeat(64)}`,
+              coveredLabelCount: 0,
+              activeRecordCount: 0,
+            },
+            publish: {
+              zone: this.config.zonePolicy.zone,
+              action: "unchanged",
+              serial: 0,
+              coverage: this.config.enumerateFromChain ? "complete" : "partial",
+              activeKeyTags: [],
+              dsRecords: [],
+              dnskeys: [],
+              publishedClaimedLabels: [],
+              preservedDelegations: [],
+              preservedUnlistedDelegations: [],
+              preservedUncoveredOwners: [],
+              collisionRejections: [],
+              changedRrsetCount: 0,
+            },
+            lifecycle: this.lifecycle,
+          };
+        }
+        throw error;
+      }
+
+      const hostedOwnerByLabel = this.#hostedOwners ? await this.#hostedOwners() : undefined;
+      const effectivePolicy: StaticZonePolicy =
+        this.config.zonePolicy.defaultProfileHost && hostedOwnerByLabel
+          ? {
+              ...this.config.zonePolicy,
+              defaultProfileHost: {
+                ...this.config.zonePolicy.defaultProfileHost,
+                hostedOwnerByLabel,
+              },
+            }
+          : this.config.zonePolicy;
 
       const publish = await publishSignedZone(
         this.#pdns,
-        this.config.zonePolicy,
+        effectivePolicy,
         snapshot,
         this.config.publishOptions,
       );
@@ -572,6 +729,7 @@ export class SignedZoneSyncRunner {
       const finishedMs = Date.now();
       return {
         schema: "pirate.v4-zone-sync-cycle/1",
+        status: "synced",
         cycle,
         startedAtIso: new Date(startedMs).toISOString(),
         finishedAtIso: new Date(finishedMs).toISOString(),
@@ -668,6 +826,110 @@ export class SignedZoneSyncRunner {
   }
 }
 
+export interface MultiTldZoneSyncPorts {
+  config: MultiTldZoneSyncConfig;
+  proofsForTld?: (tld: string) => V4NamespaceProofPort | undefined;
+  sourceOptionsForTld?: (tld: string) => (() => Promise<SharedV4SourceOptions>) | undefined;
+  pdnsClientForTld?: (tld: string) => PowerDnsClient | undefined;
+  observeParent?: (tld: string, nowSeconds: number) => Promise<ParentChainObservation>;
+  probeZoneHealthForTld?: (
+    tld: string,
+  ) => ((requiredPayloads: Array<{ name: string; type: QueryDnsType }>, nowSeconds: number) => Promise<AuthoritativeZoneHealth>) | undefined;
+  hostedOwnersForTld?: (tld: string) => Promise<ReadonlyMap<string, string> | undefined>;
+  nowSeconds?: () => number;
+}
+
+/** Coordinates one independent SignedZoneSyncRunner per configured TLD.
+ * Additional TLDs are added purely through configuration without code changes. */
+export class MultiTldZoneSyncRunner {
+  readonly #runners = new Map<string, SignedZoneSyncRunner>();
+  readonly #ports: Omit<MultiTldZoneSyncPorts, "config">;
+  readonly #intervalSeconds: number;
+
+  constructor(ports: MultiTldZoneSyncPorts) {
+    const { config, ...rest } = ports;
+    this.#ports = rest;
+    this.#intervalSeconds = config.intervalSeconds;
+    for (const zoneCfg of config.zones) {
+      this.addZone(zoneCfg);
+    }
+  }
+
+  addZone(zoneCfg: ZoneSyncConfig): SignedZoneSyncRunner {
+    const parsed = parseZoneSyncConfig(zoneCfg);
+    if (this.#runners.has(parsed.tld)) {
+      throw new Error(`duplicate_zone_runner: ${parsed.tld}`);
+    }
+    const proofs = this.#ports.proofsForTld?.(parsed.tld);
+    const sourceOptions = this.#ports.sourceOptionsForTld?.(parsed.tld);
+    const pdnsClient = this.#ports.pdnsClientForTld?.(parsed.tld);
+    const probeZoneHealth = this.#ports.probeZoneHealthForTld?.(parsed.tld);
+    const runner = new SignedZoneSyncRunner({
+      config: parsed,
+      ...(proofs ? { proofs } : {}),
+      ...(sourceOptions ? { sourceOptions } : {}),
+      ...(pdnsClient ? { pdnsClient } : {}),
+      ...(this.#ports.observeParent ? { observeParent: this.#ports.observeParent } : {}),
+      ...(probeZoneHealth ? { probeZoneHealth } : {}),
+      ...(this.#ports.hostedOwnersForTld ? { hostedOwners: () => this.#ports.hostedOwnersForTld!(parsed.tld) } : {}),
+      ...(this.#ports.nowSeconds ? { nowSeconds: this.#ports.nowSeconds } : {}),
+    });
+    this.#runners.set(parsed.tld, runner);
+    return runner;
+  }
+
+  tlds(): string[] {
+    return Array.from(this.#runners.keys());
+  }
+
+  getRunner(tld: string): SignedZoneSyncRunner | undefined {
+    return this.#runners.get(tld.trim().toLowerCase());
+  }
+
+  async runOnce(tld: string): Promise<ZoneSyncCycleResult> {
+    const runner = this.getRunner(tld);
+    if (!runner) throw new Error(`unknown_zone_tld: ${tld}`);
+    return runner.runOnce();
+  }
+
+  async runOnceAll(): Promise<Record<string, ZoneSyncCycleResult>> {
+    const out: Record<string, ZoneSyncCycleResult> = {};
+    for (const [tld, runner] of this.#runners) {
+      out[tld] = await runner.runOnce();
+    }
+    return out;
+  }
+
+  startInterval(options: {
+    intervalMs?: number;
+    runImmediately?: boolean;
+    maxCycles?: number;
+    onCycle?: (tld: string, result: ZoneSyncCycleResult) => void | Promise<void>;
+    onError?: (tld: string, error: unknown) => void | Promise<void>;
+  } = {}): RunningZoneSyncLoop {
+    const loops: RunningZoneSyncLoop[] = [];
+    for (const [tld, runner] of this.#runners) {
+      loops.push(
+        runner.startInterval({
+          intervalMs: options.intervalMs ?? this.#intervalSeconds * 1000,
+          ...(options.runImmediately !== undefined ? { runImmediately: options.runImmediately } : {}),
+          ...(options.maxCycles !== undefined ? { maxCycles: options.maxCycles } : {}),
+          onCycle: (res) => options.onCycle?.(tld, res),
+          onError: (err) => options.onError?.(tld, err),
+        }),
+      );
+    }
+    const done = Promise.all(loops.map((l) => l.done)).then(() => {});
+    return {
+      stop: async () => {
+        await Promise.all(loops.map((l) => l.stop()));
+      },
+      done,
+      cycleCount: () => loops.reduce((sum, l) => sum + l.cycleCount(), 0),
+    };
+  }
+}
+
 async function runCli(): Promise<void> {
   const { values } = parseArgs({
     options: {
@@ -692,6 +954,40 @@ async function runCli(): Promise<void> {
   }
   if (merged.hsd && typeof merged.hsd === "object" && !Array.isArray(merged.hsd) && process.env.PIRATE_ZONE_HSD_API_KEY) {
     merged.hsd = { ...(merged.hsd as Record<string, unknown>), apiKey: process.env.PIRATE_ZONE_HSD_API_KEY };
+  }
+
+  if (Array.isArray(merged.zones)) {
+    const multiConfig = parseMultiZoneSyncConfig(merged);
+    const multiRunner = new MultiTldZoneSyncRunner({ config: multiConfig });
+    if (multiConfig.mode === "once") {
+      const results = await multiRunner.runOnceAll();
+      process.stdout.write(`${JSON.stringify(results, null, 2)}\n`);
+      return;
+    }
+    const loop = multiRunner.startInterval({
+      onCycle: (tld, result) => {
+        process.stdout.write(`${JSON.stringify({ tld, ...result })}\n`);
+      },
+      onError: (tld, error) => {
+        console.error(JSON.stringify({ event: "zone_sync_cycle_error", tld, message: error instanceof Error ? error.message : String(error) }));
+      },
+    });
+    const handleSignal = (signal: string) => {
+      void loop.stop().then(
+        () => {
+          process.stdout.write(`${JSON.stringify({ event: "zone_sync_stopped", signal, cycles: loop.cycleCount() })}\n`);
+          process.exit(0);
+        },
+        (err: unknown) => {
+          console.error(err instanceof Error ? err.message : String(err));
+          process.exit(1);
+        },
+      );
+    };
+    process.once("SIGINT", () => handleSignal("SIGINT"));
+    process.once("SIGTERM", () => handleSignal("SIGTERM"));
+    await loop.done;
+    return;
   }
 
   const config = parseZoneSyncConfig(merged);

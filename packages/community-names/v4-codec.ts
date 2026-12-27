@@ -152,9 +152,16 @@ export const textKey = (key: string): Hex =>
 export const contenthashKey = (): Hex =>
   keccak256(encodeAbiParameters([{ type: "string" }], ["contenthash"]));
 
-export const RRTYPE = { A: 1, CNAME: 5, TXT: 16, AAAA: 28 } as const;
+export const RRTYPE = { A: 1, CNAME: 5, TXT: 16, AAAA: 28, TLSA: 52 } as const;
 export type DnsType = keyof typeof RRTYPE;
 export const DNS_TYPES = Object.keys(RRTYPE) as DnsType[];
+
+/** Canonical relative owner name in SharedNameRegistryV4 for a DNS RR type.
+ * HTTPS port-443 TLSA records live under `_443._tcp` relative to the SLD (or sub-label). */
+export function dnsRecordRelativeName(type: DnsType, relative = ""): string {
+  if (type !== "TLSA") return relative;
+  return relative.length > 0 ? `_443._tcp.${relative}` : "_443._tcp";
+}
 
 export interface RRset {
   ttl: number;
@@ -316,6 +323,49 @@ export function decodeName(rdata: Uint8Array): string {
   return `${labels.join(".")}.`;
 }
 
+export function encodeTLSA(value: string): Uint8Array {
+  const parts = value.trim().split(/\s+/);
+  requireV4(parts.length >= 4, "record_malformed", `invalid TLSA record: ${value}`);
+  const parseByte = (raw: string, field: string): number => {
+    requireV4(/^\d+$/.test(raw), "record_malformed", `invalid TLSA ${field}: ${raw}`);
+    const n = Number(raw);
+    requireV4(Number.isSafeInteger(n) && n >= 0 && n <= 255, "record_malformed", `out-of-range TLSA ${field}: ${raw}`);
+    return n;
+  };
+  const usage = parseByte(parts[0]!, "usage");
+  const selector = parseByte(parts[1]!, "selector");
+  const matchingType = parseByte(parts[2]!, "matchingType");
+  const hex = parts.slice(3).join("").toLowerCase();
+  requireV4(hex.length >= 2 && hex.length % 2 === 0 && /^[0-9a-f]+$/.test(hex), "record_malformed", `invalid TLSA hex: ${value}`);
+  if (matchingType === 1) {
+    requireV4(hex.length === 64, "record_malformed", "TLSA matchingType 1 (SHA-256) requires 32 bytes");
+  } else if (matchingType === 2) {
+    requireV4(hex.length === 128, "record_malformed", "TLSA matchingType 2 (SHA-512) requires 64 bytes");
+  }
+  const assoc = hexToBytes(`0x${hex}`);
+  const out = new Uint8Array(3 + assoc.length);
+  out[0] = usage;
+  out[1] = selector;
+  out[2] = matchingType;
+  out.set(assoc, 3);
+  return out;
+}
+
+export function decodeTLSA(rdata: Uint8Array): string {
+  requireV4(rdata.length >= 4, "record_malformed", "TLSA RDATA must be at least 4 bytes");
+  const usage = rdata[0]!;
+  const selector = rdata[1]!;
+  const matchingType = rdata[2]!;
+  const assoc = rdata.subarray(3);
+  if (matchingType === 1) {
+    requireV4(assoc.length === 32, "record_malformed", "TLSA matchingType 1 (SHA-256) must have 32-byte digest");
+  } else if (matchingType === 2) {
+    requireV4(assoc.length === 64, "record_malformed", "TLSA matchingType 2 (SHA-512) must have 64-byte digest");
+  }
+  const hex = bytesToHex(assoc).slice(2);
+  return `${usage} ${selector} ${matchingType} ${hex}`;
+}
+
 export function encodeRdata(type: DnsType, value: string): Uint8Array {
   switch (type) {
     case "A":
@@ -326,6 +376,8 @@ export function encodeRdata(type: DnsType, value: string): Uint8Array {
       return encodeTXT([value]);
     case "CNAME":
       return encodeName(value);
+    case "TLSA":
+      return encodeTLSA(value);
   }
 }
 
@@ -339,6 +391,8 @@ export function decodeRdata(type: DnsType, rdata: Uint8Array): string | string[]
       return decodeTXT(rdata);
     case "CNAME":
       return decodeName(rdata);
+    case "TLSA":
+      return decodeTLSA(rdata);
   }
 }
 

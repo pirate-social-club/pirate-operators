@@ -25,6 +25,7 @@ import {
   decodeRdata,
   decodeRRset,
   dnsKey,
+  dnsRecordRelativeName,
   DNS_TYPES,
   requireCanonicalSharedLabel,
   requireNonzeroAddress,
@@ -583,7 +584,7 @@ export async function resolveSharedNameV4(
   requireV4(tokenNamespace === namespaceId && getAddress(holder) !== ZERO_ADDRESS, "identity_mismatch");
   const dns: Partial<Record<DnsType, { ttl: number; values: (string | string[])[] }>> = {};
   for (const type of dnsTypes ?? DNS_TYPES) {
-    const raw = await readV4<Hex>(v, "record", [tokenId, dnsKey(relative, RRTYPE[type])]);
+    const raw = await readV4<Hex>(v, "record", [tokenId, dnsKey(dnsRecordRelativeName(type, relative), RRTYPE[type])]);
     if (raw === "0x") continue;
     const set = decodeRRset(raw);
     dns[type] = { ttl: set.ttl, values: set.rdatas.map((val) => decodeRdata(type, val)) };
@@ -630,6 +631,8 @@ export interface ResolvedBatchEntryV4 {
   label: string;
   name: string;
   usableUntil: bigint;
+  /** Remaining usable lifetime in seconds at the verified observation timestamp. */
+  maxTtlSeconds: number;
   token: { tokenId: bigint; generation: bigint; holder: Address; expiry: bigint; recordVersion: bigint };
   records: {
     dns: Partial<Record<DnsType, { ttl: number; values: (string | string[])[] }>>;
@@ -729,7 +732,7 @@ export async function resolveSharedNamesV4(
     requireV4(tokenNamespace === namespaceId && getAddress(holder) !== ZERO_ADDRESS, "identity_mismatch");
     const dns: Partial<Record<DnsType, { ttl: number; values: (string | string[])[] }>> = {};
     for (const type of dnsTypes) {
-      const raw = await readV4<Hex>(v, "record", [tokenId, dnsKey("", RRTYPE[type])]);
+      const raw = await readV4<Hex>(v, "record", [tokenId, dnsKey(dnsRecordRelativeName(type, ""), RRTYPE[type])]);
       if (raw === "0x") continue;
       const set = decodeRRset(raw);
       dns[type] = { ttl: set.ttl, values: set.rdatas.map((val) => decodeRdata(type, val)) };
@@ -756,6 +759,7 @@ export async function resolveSharedNamesV4(
       label,
       name: `${label}.${tld}`,
       usableUntil,
+      maxTtlSeconds: 0,
       token: { tokenId, generation, holder: getAddress(holder), expiry, recordVersion },
       records: { dns, text, addr },
     });
@@ -767,8 +771,10 @@ export async function resolveSharedNamesV4(
   const filtered: ResolvedBatchEntryV4[] = [];
   for (const entry of activeEntries) {
     if (now >= entry.usableUntil) continue;
+    const remaining = Number(entry.usableUntil - now);
+    entry.maxTtlSeconds = remaining;
     for (const set of Object.values(entry.records.dns)) {
-      if (set) set.ttl = Math.min(set.ttl, Number(entry.usableUntil - now));
+      if (set) set.ttl = Math.min(set.ttl, remaining);
     }
     filtered.push(entry);
   }
