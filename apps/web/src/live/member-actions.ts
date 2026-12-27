@@ -1,3 +1,4 @@
+import { showUploadWait } from "../media/upload-wait.ts";
 import { actionPrefix, memberAction, partBytes, partHeader } from "../../../../packages/community/member-actions.ts";
 
 type Tab = { token: string; marker: string; until: number };
@@ -21,41 +22,56 @@ export async function postFromPage(service: string, path: string, init: RequestI
   const guard = window.pirateAddressGuard!;
   // Keep each request inside the shared listener's five-minute write
   // deadline. A continuation is acknowledged only by the entrance.
-  const file = route.upload && init.body instanceof Blob && init.body.size > partBytes ? init.body : null;
+  const file = route.upload && init.body instanceof Blob ? init.body : null;
   const transfer = file && crypto.randomUUID();
-  let offset = 0, notice: HTMLElement | undefined;
+  let offset = 0, pause = 500, deadline = 0, hide: (() => void) | undefined;
+  const active = () => current() === tab && tab.until > Date.now();
   try {
     for (;;) {
+      if (!active()) throw new Error("Sign in again to continue.");
       if (file) headers.set(partHeader, [transfer, offset, file.size].join(" "));
       const response = await guard((url, options) => {
-        if (current() !== tab || tab.until <= Date.now()) throw new Error("Sign in again to continue.");
+        if (!active()) throw new Error("Sign in again to continue.");
         return send(url, options);
       }, service + target, {
-        method, headers, body: file ? file.slice(offset, offset + partBytes) : init.body, signal: init.signal, mode: "cors", credentials: "omit",
-        cache: "no-store", redirect: "error", referrerPolicy: "no-referrer",
-      });
-      if (file && response.status === 204 && offset + partBytes < file.size) {
-        notice?.remove();
-        notice = undefined;
+        method, headers, body: file ? file.slice(offset, offset + partBytes) : init.body,
+        signal: init.signal, mode: "cors", credentials: "omit", cache: "no-store",
+        redirect: "error", referrerPolicy: "no-referrer",
+      }).catch(() => null);
+      init.signal?.throwIfAborted();
+      if (file && response?.status === 204 && offset + partBytes < file.size) {
+        hide?.();
+        hide = undefined;
         offset += partBytes;
+        pause = 500;
+        deadline = 0;
         continue;
       }
-      // Only repeat a refusal issued before admission. The composer owns
-      // reconciliation after any error with a possibly stored file.
-      if (!route.upload || response.status !== 429 ||
-          (await response.clone().json().catch(() => null) as { error?: string } | null)?.error !== "member_upload_busy") return response;
-      if (!notice) {
-        notice = document.createElement("div");
-        notice.setAttribute("role", "status");
-        notice.style.cssText = "position:fixed;inset:1rem 1rem auto;z-index:9999;padding:1rem;background:#202020;color:white";
-        notice.textContent = "All available upload slots are in use. Waiting to send your file.";
-        document.body.appendChild(notice);
+      const busy = response?.status === 429 && file &&
+        (await response.clone().json().catch(() => null) as { error?: string } | null)?.error === "member_upload_busy";
+      // Only repeat an identified part. Never retry a reservation or seal.
+      if (!file || !active() || (response && !busy && ![408, 502, 503, 504].includes(response.status))) {
+        if (response) return response;
+        throw new Error();
       }
-      await new Promise(resolve => setTimeout(resolve, 2000));
-      init.signal?.throwIfAborted();
+      deadline ||= Date.now() + 90000;
+      if (Date.now() + pause >= deadline) {
+        if (response) return response;
+        throw new Error();
+      }
+      hide ??= showUploadWait();
+      await new Promise<void>((resolve, reject) => {
+        const stop = () => { clearTimeout(timer); reject(init.signal?.reason); };
+        const timer = setTimeout(() => {
+          init.signal?.removeEventListener("abort", stop);
+          resolve();
+        }, pause);
+        init.signal?.addEventListener("abort", stop, { once: true });
+      });
+      pause = Math.min(10000, pause * 2);
     }
   } catch {
     init.signal?.throwIfAborted();
     throw new TypeError("Community service unavailable");
-  } finally { notice?.remove(); }
+  } finally { hide?.(); }
 }

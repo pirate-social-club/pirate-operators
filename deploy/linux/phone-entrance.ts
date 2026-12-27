@@ -38,7 +38,10 @@ export function phoneSite({ ipv4 }: PhoneAddress) {
     respond @proxyAuth 403
     respond @upgrade 403
     respond @wrongTarget 403
-    header @upload >Connection close
+    header @upload {
+      match status 4xx 5xx
+      Connection close
+    }
     reverse_proxy @upload unix//proc/self/fd/8/upload.sock {
       header_up Host ${ipv4}
       header_up X-Phone-Peer {http.request.remote.host}

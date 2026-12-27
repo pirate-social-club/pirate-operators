@@ -6,7 +6,7 @@ const upload = "uploads/" + id, stem = upload + "/stems/(instrumental|vocals)";
 const media = "media/" + id, song = "media/songs/" + post;
 const json = "application/json", account = "x-media-account", revision = "x-pirate-song-revision";
 const mib = 1024 * 1024;
-export const partBytes = 256 * 1024, partHeader = "x-pirate-upload";
+export const partBytes = 2 * mib, partHeader = "x-pirate-upload";
 const partPattern = new RegExp("^" + id + " (0|[1-9][0-9]{0,7}) [1-9][0-9]{0,7}$");
 function rule(method: string, path: string, type = "", field = "", limit = type ? 65536 : 0, login = false) {
   return { method, path: new RegExp("^" + (login ? "/api/named/" : actionPrefix) + path + "$"),
@@ -51,15 +51,14 @@ export function memberAction(path: string, method: string, headers: Headers, ent
   // discarded before dispatch and never become application authority.
   for (const key of headers.keys()) {
     if (entrance && route.upload && !preflight && key === partHeader && partPattern.test(headers.get(key)!)) continue;
+    if (!entrance && key === "x-pirate-setup-peer" && headers.get(key) === "external") continue;
     if (!preflight && fields.includes(key)) continue;
     if (preflight && (key === "access-control-request-method" || key === "access-control-request-headers")) continue;
-    if (key.startsWith("sec-ch-ua") || [
-      "origin", "host", "connection", "accept", "accept-language", "accept-encoding", "content-length",
-      "transfer-encoding", "user-agent", "pragma", "cache-control", "priority", "dnt", "te", "sec-gpc",
-      "sec-fetch-mode", "sec-fetch-site", "sec-fetch-dest", "x-forwarded-for", "x-forwarded-host",
-      "x-forwarded-proto", "x-phone-peer", "x-pirate-setup-peer", "cf-connecting-ip", "cf-ray", "cf-visitor",
-    ].includes(key)) continue;
-    return;
+    if (key.startsWith("x-pirate-") || [
+      "cookie", "proxy-authorization", "authorization", "content-encoding", "content-type",
+      "idempotency-key", "x-csrf-token", "x-media-account", "x-study-account", "x-dance-account",
+      "x-live-payer", "range", "upgrade",
+    ].includes(key)) return;
   }
   if (preflight) {
     const names = headers.get("access-control-request-headers")?.toLowerCase().split(",").map(n => n.trim());

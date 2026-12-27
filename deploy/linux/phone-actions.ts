@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import type { ClientRequest, IncomingMessage, ServerResponse } from "node:http";
-import { request } from "node:https";
+import { Agent, request } from "node:https";
 import { actionPrefix, memberAction, partHeader, partBytes } from "../../packages/community/member-actions.ts";
 import type { PublicIngress } from "./public-ingress.ts";
 
@@ -34,7 +35,10 @@ interface Transfer {
   upstream: ClientRequest;
   done: Promise<Reply>;
   received: number;
-  receiving: boolean;
+  partPending: boolean;
+  owner: string;
+  total: number;
+  hashes: Map<number, string>;
   idle: NodeJS.Timeout;
   release: () => void;
 }
@@ -42,6 +46,12 @@ interface Transfer {
 export function phoneActions(p: PublicIngress, ca: Buffer, communityId: string,
   times: ActionTimes = { idleMs: 90000, totalMs: 3600000, controlMs: 25000 }) {
   const accounts = new Map<string, number>(), transfers = new Map<string, Transfer>();
+  const agent = new Agent({ keepAlive: true, maxFreeSockets: 8 });
+  // A lost final response can be read again for one idle period. Never
+  // retain file bytes, a live request or the bearer in this cache.
+  const receipts = new Map<string, {
+    owner: string; total: number; offset: number; hash: string; reply: Reply; until: number;
+  }>();
   let active = 0;
   async function serve(req: IncomingMessage, res: ServerResponse, fileSocket: boolean) {
     const path = req.url!, method = req.method!, headers = new Headers();
@@ -66,7 +76,7 @@ export function phoneActions(p: PublicIngress, ca: Buffer, communityId: string,
     res.setHeader("X-Content-Type-Options", "nosniff");
     const connect = (target: string, verb: string, fields: string[]) => {
       const upstream = request(p.upstream, {
-        ca, servername: p.upstreamServerName, path: target, method: verb, agent: false,
+        ca, servername: p.upstreamServerName, path: target, method: verb, agent,
         headers: {
           Host: new URL(p.origin).host, "X-Pirate-Setup-Peer": "external", "Accept-Encoding": "identity",
           Origin: origin, ...Object.fromEntries(fields.map(key => [key, headers.get(key)!])),
@@ -100,31 +110,53 @@ export function phoneActions(p: PublicIngress, ca: Buffer, communityId: string,
       upstream.end();
       const reply = await done;
       if (preflight && reply.status === 204) {
+        res.setHeader("Access-Control-Max-Age", "600");
         res.setHeader("Access-Control-Allow-Methods", route.method);
         res.setHeader("Access-Control-Allow-Headers", req.headers["access-control-request-headers"]!);
       }
       return send(reply);
     }
 
-    // Check the exact session before touching bytes, including each continuation.
+    const part = headers.get(partHeader)?.split(" ");
+    const offset = part ? Number(part[1]) : 0, total = part ? Number(part[2]) : limit;
+    const length = Number(headers.get("content-length"));
+    if (total > limit || offset >= total || (part && (length > partBytes || offset + length > total)))
+      return refuse(413);
+    const identity = createHash("sha256").update(JSON.stringify([
+      origin, path, ...route.fields.map(k => headers.get(k)), part?.[0],
+    ])).digest("hex");
+
+    // Check even an exact replay before reading its bytes or serving its receipt.
     const check = connect(actionPrefix + "profile/owner", "GET", ["authorization"]);
     res.once("close", () => check.upstream.destroy());
     check.upstream.end();
     const owner = await check.done;
-    if (owner.status !== 200) return refuse(owner.status);
+    if (owner.status !== 200) {
+      if ([401, 403, 409].includes(owner.status)) {
+        transfers.get(identity)?.release();
+        receipts.delete(identity);
+      }
+      return refuse(owner.status);
+    }
     if (res.destroyed) return;
     const account = JSON.parse(owner.bytes.toString());
     assert(account.communityId === communityId && typeof account.accountId === "string" && account.accountId);
-    const key = account.accountId;
-    const part = headers.get(partHeader)?.split(" ");
-    const offset = part ? Number(part[1]) : 0, total = part ? Number(part[2]) : limit;
-    if (total > limit || offset >= total) return refuse(413);
-    const identity = JSON.stringify([origin, path, key, ...route.fields.map(k => headers.get(k)), part?.[0], total]);
+    const key: string = account.accountId;
+    for (const [id, entry] of receipts) if (entry.until <= Date.now()) receipts.delete(id);
+    const receipt = part && receipts.get(identity);
     let flow = part && transfers.get(identity);
-    if (!offset) {
-      if (flow) return refuse(409);
+    if ((receipt && receipt.owner !== key) || (flow && flow.owner !== key)) {
+      flow?.release();
+      receipts.delete(identity);
+      return refuse(409);
+    }
+    if ((receipt && (receipt.total !== total || receipt.offset !== offset)) ||
+        (flow && (flow.total !== total || flow.received < offset)) ||
+        (!receipt && !flow && offset)) return refuse(409);
+    if (flow?.partPending) return refuse(503);
+    if (!flow && !receipt) {
       const count = accounts.get(key) ?? 0;
-      if (count >= 2 || active >= 4) {
+      if (count >= 2 || active >= 8) {
         res.setHeader("Retry-After", "2");
         return refuse(429, "member_upload_busy");
       }
@@ -146,37 +178,74 @@ export function phoneActions(p: PublicIngress, ca: Buffer, communityId: string,
         if (remaining) accounts.set(key, remaining);
         else accounts.delete(key);
       }
-      flow = { upstream, done, received: 0, receiving: false, idle, release };
+      flow = { upstream, done, received: 0, owner: key, total, hashes: new Map(), partPending: false, idle, release };
       if (part) transfers.set(identity, flow);
       void done.then(release, release);
     }
-    if (!flow || flow.receiving || flow.received !== offset) return refuse(409);
-    const transfer = flow;
-    transfer.receiving = true;
-    const disconnect = () => transfer.release();
-    res.once("close", disconnect);
-    const write = async () => {
-      for await (const chunk of req) {
-        transfer.received += chunk.length;
-        if (transfer.received > total || (part && transfer.received - offset > partBytes)) {
-          refuse(413);
-          return;
+
+    // Older callers send a single stream, without the part protocol.
+    if (!part) {
+      const transfer = flow!;
+      res.once("close", transfer.release);
+      const stream = async () => {
+        for await (const chunk of req) {
+          transfer.received += chunk.length;
+          if (transfer.received > limit) return refuse(413);
+          transfer.idle.refresh();
+          if (!transfer.upstream.write(chunk)) await once(transfer.upstream, "drain");
         }
-        transfer.idle.refresh();
-        if (!transfer.upstream.write(chunk)) await once(transfer.upstream, "drain");
+        transfer.upstream.end();
+        return transfer.done;
+      };
+      const reply = await Promise.race([stream(), transfer.done]);
+      if (reply) send(reply);
+      return;
+    }
+    // A dropped request discards just its unfinished part. The upstream PUT
+    // stays open until the original deadline or a period without progress.
+    if (flow) flow.partPending = true;
+    try {
+      const buffer = Buffer.allocUnsafe(length || Math.min(partBytes, total - offset));
+      let size = 0;
+      for await (const chunk of req) {
+        if (size + chunk.length > buffer.length) return refuse(413);
+        chunk.copy(buffer, size);
+        size += chunk.length;
+        if (flow && offset === flow.received && transfers.get(identity) === flow) flow.idle.refresh();
       }
-      if (part && transfer.received < total) {
-        if (transfer.received === offset) return refuse(400);
-        transfer.receiving = false;
-        res.off("close", disconnect);
+      if (!size || (length && size !== length)) return refuse(400);
+      const bytes = buffer.subarray(0, size);
+      const hash = createHash("sha256").update(bytes).digest("hex");
+      if (receipt) return hash === receipt.hash ? send(receipt.reply) : refuse(409);
+      if (!flow || transfers.get(identity) !== flow) return refuse(409);
+      if (offset < flow.received) {
+        if (flow.hashes.get(offset) !== hash) return refuse(409);
         res.writeHead(204).end();
         return;
       }
-      transfer.upstream.end();
-      return transfer.done;
-    };
-    const reply = await Promise.race([write(), transfer.done]);
-    if (reply) send(reply);
+      if (flow.hashes.size >= 256) return refuse(413);
+      flow.hashes.set(offset, hash);
+      flow.received += size;
+      if (flow.received < total) {
+        if (!flow.upstream.write(bytes)) {
+          const early = await Promise.race([once(flow.upstream, "drain").then(() => undefined), flow.done]);
+          if (early) return send(early);
+        }
+        res.writeHead(204).end();
+        return;
+      }
+      flow.upstream.end(bytes);
+      const reply = await flow.done;
+      if (receipts.size >= 128) receipts.delete(receipts.keys().next().value!);
+      receipts.set(identity, { owner: key, total, offset, hash, reply, until: Date.now() + times.idleMs });
+      if (!res.destroyed) send(reply);
+    } finally {
+      if (flow) flow.partPending = false;
+    }
   }
-  return { serve, close() { for (const flow of transfers.values()) flow.release(); } };
+  return { serve, close() {
+    for (const flow of transfers.values()) flow.release();
+    receipts.clear();
+    agent.destroy();
+  } };
 }

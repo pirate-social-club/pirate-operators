@@ -102,6 +102,7 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
     const metrics = { elapsedMs: Math.round(performance.now() - start), partBytes,
       preflights, connections, rssDelta: peak - before, peak };
     console.error("Phone transfer", JSON.stringify(metrics));
+    assert.equal(connections < 4, true);
     assert.equal(received, total);
     assert(last.every(byte => byte === 7));
     counts(1, 0);
@@ -144,7 +145,6 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
     assert.equal(await piece("cd"), 409);
     counts(2, 2);
     assert.equal(preflights, 1);
-    assert.equal(connections < 4, true);
     return metrics;
   } finally {
     entrance.close();
