@@ -206,6 +206,68 @@ test("only permitted moderation is shown and deletion waits for the server", asy
   await expect(page.getByRole("button", { name: "Comments, 0" })).toBeVisible();
 });
 
+for (const label of ["Delete", "Remove"]) {
+  test(`lost ${label} waits for the same permission without locking the draft`, async ({ page }) => {
+    await serveCommunity(page, true, false, false, "strict-origin", { songs: true, operator: true });
+    const kind = label.toLowerCase();
+    const row = { ...second, authorId: label === "Delete" ? ownerAuthorId : "0x" + "b".repeat(64) };
+    const writes: string[] = [];
+    let state = "allowed";
+    await page.route(origin + post, route => {
+      const request = route.request();
+      if (request.method() === "GET") {
+        const comments = state === "missing" ? [first] : [first, { ...row, moderation: state === "allowed" ? kind : null }];
+        return route.fulfill({ json: { ...member, comments, commentCount: comments.length } });
+      }
+      writes.push(request.postData()!);
+      if (writes.length === 1) {
+        state = "revoked";
+        return route.abort("failed");
+      }
+      state = "missing";
+      return route.fulfill({ json: { requestId: request.postDataJSON().requestId, targetId: row.id } });
+    });
+    await page.goto(songUrl);
+    const draft = page.getByRole("textbox", { name: "Add a comment" });
+    const options = page.getByRole("button", { name: "Comment options" });
+    const retry = page.getByRole("button", { name: "Retry change" });
+    const uncertain = page.getByText(/Couldn’t confirm your change/);
+    await draft.fill("Keep this draft");
+    await options.click();
+    await page.getByRole("menuitem", { name: label }).click();
+    const checkUnlocked = async () => {
+      await expect(uncertain).toBeVisible();
+      await expect(options).toHaveCount(0);
+      await expect(retry).toHaveCount(0);
+      await expect(draft).toHaveValue("Keep this draft");
+      await expect(draft).toBeEditable();
+      await expect(page.getByRole("button", { name: "Send comment" })).toBeEnabled();
+      await expect(page.getByText(/Couldn’t save this change/)).toHaveCount(0);
+      expect(writes).toHaveLength(1);
+    };
+    await checkUnlocked();
+    await expect(page.getByText(row.body)).toBeVisible();
+    expect(JSON.parse(writes[0]!)).toEqual({ communityId, authorId: ownerAuthorId, kind,
+      commentId: row.id, requestId: expect.any(String) });
+    for (state of ["missing", "allowed"]) {
+      await page.evaluate(() => { location.hash = "/songs"; });
+      await expect(page.getByRole("heading", { name: "Your songs" })).toBeVisible();
+      await page.goBack();
+      if (state === "missing") {
+        await checkUnlocked();
+        await expect(page.getByText(row.body)).toHaveCount(0);
+      }
+    }
+    await expect(retry).toBeEnabled();
+    expect(writes).toHaveLength(1);
+    await retry.click();
+    await expect(uncertain).toHaveCount(0);
+    await expect(draft).toBeEditable();
+    await expect(draft).toHaveValue("Keep this draft");
+    expect(writes).toEqual([writes[0], writes[0]]);
+  });
+}
+
 test("a foreign thread cannot enable posting and a stale vote refreshes without replay", async ({ page }) => {
   await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
   const writes: unknown[] = [];
@@ -316,7 +378,8 @@ for (const participation of [false, "true", true]) {
   });
 }
 
-for (const action of ["vote", "reply", "retry sign-in", "cancel sign-in", "switch during sign-in",
+for (const action of ["vote", "reply", "vote after 404", "vote after 405", "vote after 503",
+  "retry sign-in", "cancel sign-in", "switch during sign-in",
   "switch after failed connection", "retry failed connection", "choose another account"]) {
   test(`visitor on row 26 after sign-in: ${action}`, async ({ page }) => {
     const state = await serveAccounts(page);
@@ -338,7 +401,9 @@ for (const action of ["vote", "reply", "retry sign-in", "cancel sign-in", "switc
     await page.route(accountsOrigin + anonymous + "**", route => route.fulfill({
       json: { ...(new URL(route.request().url()).search ? { ...paged, comments: [target] } : firstPage), participation: true },
     }));
-    let failRead = action === "reply";
+    const interrupted = action.startsWith("vote after ");
+    const status = interrupted ? Number(action.slice(-3)) : 503;
+    let failRead = action === "reply" || interrupted;
     await page.route(accountsOrigin + post + "**", route => {
       const request = route.request();
       if (request.method() === "POST") {
@@ -348,7 +413,7 @@ for (const action of ["vote", "reply", "retry sign-in", "cancel sign-in", "switc
       }
       if (failRead) {
         failRead = false;
-        return route.fulfill({ status: 503, json: {} });
+        return route.fulfill({ status, json: {} });
       }
       if (!new URL(request.url()).search) return route.fulfill({ json: { ...firstPage, viewer } });
       expect(new URL(request.url()).searchParams.get("cursor")).toBe(rows[24]!.id);
@@ -377,6 +442,16 @@ for (const action of ["vote", "reply", "retry sign-in", "cancel sign-in", "switc
       if (request.url() === accountsOrigin + "/api/auth/challenge") challenges.push(request.postDataJSON().address);
     });
     await up.click();
+    if (interrupted) {
+      const retry = page.getByRole("button", { name: "Retry comments" });
+      await expect(page.getByText(/Couldn’t load comments/)).toBeVisible();
+      await expect(up).toHaveCount(0);
+      await retry.click();
+      await expect(up).toBeEnabled();
+      await expect(up).toHaveAttribute("aria-pressed", "false");
+      expect(writes).toEqual([]);
+      await up.click();
+    }
     const keep = page.getByRole("dialog", { name: "Sign in" }).getByRole("button", { name: "Continue", exact: true });
     if (choose) {
       await expect(keep).toBeVisible();

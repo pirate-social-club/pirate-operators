@@ -90,6 +90,60 @@ test.each(["cancel", ...invalidated, "unverified", "changed version", "verified"
   },
 );
 
+// The sign-in callback can finish after the recovery GET. Neither should
+// start command verification for a vote made before the interruption.
+test("late sign-in confirmation cannot turn Retry comments into a vote", async () => {
+  const [viewer, setViewer] = createSignal<CommunitySessionView | null>(null);
+  let confirm!: (author: string) => void;
+  const signedIn = new Promise<string>(resolve => { confirm = resolve; });
+  const verify = vi.fn(async (_scope: { command?: unknown }) => true);
+  const writes: unknown[] = [];
+  let failed = false;
+  vi.stubGlobal("fetch", async (path: string, options: RequestInit) => {
+    const anonymous = path.includes("/public/");
+    if (options.method === "POST") {
+      const command = JSON.parse(String(options.body));
+      writes.push(command);
+      return Response.json({ requestId: command.requestId, targetId: postId });
+    }
+    if (!anonymous && !failed) {
+      failed = true;
+      return Response.json({}, { status: 503 });
+    }
+    return Response.json({ communityId, postId, participation: true, score: 0,
+      viewer: anonymous ? null : { authorId, access: "verified" }, viewerVote: null,
+      voteVersion: anonymous ? 0 : 7, comments: [], commentCount: 0, nextCursor: null });
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  dispose = render(() => (
+    <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+      feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+      study karaoke publisher={false} canSignIn rewards={false} offers={null} session={viewer()}
+      signInForSong={() => { setViewer({ authorId, csrf: "fixture" } as CommunitySessionView); return signedIn; }}
+      integrations={{ version: 1, verifySongEngagement: verify }}
+      context={() => { throw new Error("unexpected feature"); }}
+      onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+  ), host);
+  const up = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
+  const retry = () => [...host.querySelectorAll("button")].find(button => button.textContent.trim() === "Retry comments");
+  await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+  up()!.click();
+  await vi.waitFor(() => expect(retry()?.disabled).toBe(false));
+  retry()!.click();
+  await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+  confirm(authorId);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  flush();
+  expect(verify).not.toHaveBeenCalled();
+  expect(writes).toEqual([]);
+  up()!.click();
+  await vi.waitFor(() => expect(writes).toHaveLength(1));
+  expect(verify).toHaveBeenCalledOnce();
+  expect(verify.mock.calls[0]![0].command).toEqual(writes[0]);
+  expect(writes[0]).toMatchObject({ kind: "vote", version: 7, vote: "up", commentId: null, authorId });
+});
+
 // A lost response can leave a committed comment behind. Cancellation or
 // re-verification must not send anything until the user retries the same command.
 test.each([false, true])("verify after a lost comment response before retrying the original request, refused retry: %s", async refused => {
