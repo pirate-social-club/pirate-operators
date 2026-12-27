@@ -6,14 +6,13 @@ import {
   createOriginMirrorAdmissionVerifier,
   createWeb2EnsMirrorSetup,
   mergePreservedMirrors,
-  parseCheckedListenerReceipt,
   validateEnsMirrorConfig,
-  type CheckedListenerReceipt,
   type EnsListenerProvider,
   type EnsMirrorRenewalSchedulerOptions,
   type Web2EnsMirrorConfig,
   type Web2EnsMirrorSetup,
 } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
+import { parseCheckedPageReceipt } from "../../apps/community-wizard/server/web2-ens-mirror-admission.ts";
 import { CommunityError, exact, insist, object, text } from "../../packages/community/common.ts";
 import { httpsOrigin } from "../../packages/community/manifest-core.ts";
 import { hash, privateDirectory, privateFile, type OperationLease } from "./backend-state.ts";
@@ -41,7 +40,7 @@ export interface Web2EnsMirrorAdmission {
   schema: "pirate.web2-ens-mirror-admission/1";
   installationId: string;
   canonicalOrigin: string;
-  receipt: CheckedListenerReceipt;
+  receipt: ReturnType<typeof parseCheckedPageReceipt>;
   carFile: string;
   ensConfig: Web2EnsMirrorConfig;
 }
@@ -79,7 +78,7 @@ export function validateWeb2EnsMirrorAdmission(
     "web2_ens_mirror_admission_pin_mismatch",
     409,
   );
-  const receipt = parseCheckedListenerReceipt(row.receipt);
+  const receipt = parseCheckedPageReceipt(row.receipt);
   insist(
     receipt.canonicalOrigin === canonicalOrigin,
     "web2_ens_mirror_admission_pin_mismatch",
@@ -92,6 +91,9 @@ export function validateWeb2EnsMirrorAdmission(
     409,
   );
   const ensConfig = validateEnsMirrorConfig(row.ensConfig);
+  if (receipt.schema === "pirate.member-offline-check/1")
+    insist(receipt.member.installationId === installationId && receipt.member.ens === ensConfig.ens,
+      "web2_ens_mirror_admission_pin_mismatch", 409);
   return {
     schema: "pirate.web2-ens-mirror-admission/1",
     installationId,
@@ -307,6 +309,10 @@ export async function openProductionWeb2EnsMirror(input: {
     canonicalOrigin: input.bindingPolicy.origin,
   });
   if (!admission) return undefined;
+  if (admission.receipt.schema === "pirate.member-offline-check/1") {
+    insist(expectedSha256 && extractConfiguredMirrors(input.bindingPolicy.graph).includes(admission.receipt.rootCid),
+      "web2_ens_mirror_admission_pin_mismatch", 409);
+  }
 
   const stateDirectory = join(input.wizardDirectory, "ens-mirror");
   await privateDirectory(input.wizardDirectory);

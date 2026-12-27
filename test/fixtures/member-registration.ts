@@ -2,7 +2,7 @@
 // this offline process. No approval is supplied and member access stays shut.
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { join } from "node:path";
 import type { Web2RuntimeBindingPolicy } from "../../deploy/linux/web2-runtime-binding.ts";
@@ -54,7 +54,7 @@ try {
   results.push("closed");
 
   const installer = await memberInstall(t, communityId);
-  const { admissionFile, rootCid } = await installer.install();
+  const { admissionFile, rootCid, admission } = await installer.install();
   const installationId = installer.selected.installationId;
   const bindingPolicy = { installationId, origin, ingress: primaryIngress, preassignedCommunityKey,
     ensMirrorAdmissionSha256: hash(await readFile(admissionFile)),
@@ -72,6 +72,15 @@ try {
   await assert.rejects(setup.open({ ...selected, preassignedCommunityKey: undefined }));
   await assert.rejects(setup.open({ ...selected, memberOrigins: ["https://other.eth"] }));
   assert.deepEqual([setup.attempts, setup.pins, setup.preparations], [[], [], []]);
+  // A previously good read cannot authorize a different archive at pin time.
+  const interrupted = await hostedOriginFixture(t);
+  interrupted.inputs.checkCommunityUnregistered = setup.inputs.checkCommunityUnregistered;
+  const pending = await interrupted.open(selected);
+  const car = await readFile(admission.carFile);
+  await writeFile(admission.carFile, "replaced");
+  await assert.rejects(prepare(pending), /ens_mirror_car_digest_mismatch/);
+  assert.deepEqual([interrupted.attempts, interrupted.pins, interrupted.preparations], [[], [], []]);
+  await writeFile(admission.carFile, car);
   const transport = setup.inputs.transport!;
   setup.inputs.transport = async (...args) => {
     assert.equal(setup.pins.length, 1);

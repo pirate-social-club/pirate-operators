@@ -1,7 +1,11 @@
 // Build as the checkout owner, as the browser does. Building as root here
 // would leave Vite's temporary folder inaccessible to other tests.
 import assert from "node:assert/strict";
-import { readdir, readFile, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { dirname, join } from "node:path";
+import { hostEnsName } from "../../deploy/linux/web2-host-ens-name.ts";
+import { prepareHostEns } from "../../deploy/linux/web2-host-ens-setup.ts";
+import { readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dashKey, memberInstall } from "./member-install.ts";
 import { communityId } from "./web2-host-ens.ts";
 
@@ -40,7 +44,24 @@ try {
   assert.equal(f.reads(), reads, "invalid inputs must stop before name lookup");
   assert.deepEqual(await readdir(f.request.directory), before);
   assert.equal(await f.packed(), 0);
-  process.stdout.write(JSON.stringify({ rootCid: made.rootCid, budget }));
+  // With both packers present, omitting the member selection still makes
+  // the ordinary release's checked, read-only listener.
+  await rename(f.at("release/listener"), f.at("stand-in"));
+  const built = execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import { buildListenerBundle } from "./scripts/build-listener-bundle.ts";
+    console.log(JSON.stringify(await buildListenerBundle({ sourceCommit: process.argv[1], outDir: process.argv[2] })));
+  `, budget.sourceCommit, f.at("release/listener")], { cwd: "apps/web", encoding: "utf8" });
+  const listener = JSON.parse(built.trim().split("\n").at(-1)!);
+  await f.bootstrap({ ...f.files, "listener/inventory.json": listener.inventorySha256,
+    "listener/pack-listener.mjs": listener.packerSha256 });
+  const ordinary = await prepareHostEns(f.request, input => hostEnsName(input, async () => ({ kind: "none" })));
+  assert.equal(ordinary.state, "ready");
+  assert.notEqual(ordinary.rootCid, made.rootCid);
+  const dir = dirname(ordinary.admissionFile);
+  assert.equal(JSON.parse(await readFile(ordinary.admissionFile, "utf8")).body.receipt.schema, "pirate.listener-offline-check/1");
+  const listenerBudget = JSON.parse(await readFile(join(dir, "page/budget.json"), "utf8"));
+  assert(listenerBudget.totalGzipBytes <= 100000);
+  process.stdout.write(JSON.stringify({ rootCid: made.rootCid, budget, listenerBytes: listenerBudget.totalGzipBytes }));
 } finally {
   for (const remove of cleanup) await remove();
 }

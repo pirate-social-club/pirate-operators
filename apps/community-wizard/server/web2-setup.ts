@@ -477,7 +477,7 @@ export async function createWeb2Setup(
       "web2_host_identity_required",
       503,
     );
-  const memberOrigins = input.memberOrigins?.slice();
+  const hostedMemberOrigins = input.memberOrigins?.slice();
   const template = structuredClone(input.deployment),
     configuration = structuredClone(input.configuration);
   exact(object(template), [
@@ -498,6 +498,22 @@ export async function createWeb2Setup(
     input.preassignedCommunityKey !== undefined
       ? bytes32(input.preassignedCommunityKey.toLowerCase())
       : undefined;
+  // Only the checked host page supplies a primary's origins. Revision one
+  // carries them for approval, with member access still off.
+  const readMemberPage = input.ensMirror?.readMemberPage;
+  const page = await readMemberPage?.();
+  const ingress = input.primaryIngress;
+  if (ingress) insist(primaryChoice && ingress.tls.kind === "hns-primary" &&
+    ingress.origin === "https://" + primaryChoice.hostname, "web2_original_selection_changed", 409);
+  if (page || ingress?.phone || (primaryChoice && hostedMemberOrigins)) {
+    insist(primaryChoice && ingress?.phone && page && preassignedCommunityKey && !hostedMemberOrigins &&
+      !input.ensMirrorDown && page.installationId === input.hostInstallationId &&
+      page.canonicalOrigin === ingress.origin && page.generation === 2 &&
+      page.expectedCommunityId === directoryInstanceId(policy.deployment.chainId, preassignedCommunityKey) &&
+      ingress.tls.kind === "hns-primary" && ingress.tls.placement?.ipv4 === page.phone.ipv4 &&
+      canonical(page.phone) === canonical(ingress.phone), "named_member_page_required", 409);
+  }
+  const primaryMemberOrigins = page?.phone.origins.slice();
   const requiredController =
     input.controller === undefined ? undefined : inputAddress(input.controller, "controller");
   const signingOrigin=input.signingOrigin === undefined ? null : httpsOrigin(input.signingOrigin);
@@ -525,8 +541,9 @@ export async function createWeb2Setup(
     input.hostInstallationId,
     preassignedCommunityKey,
   );
-  if (journal.hostedOrigin && journal.plan && memberOrigins)
-    insist(canonical(memberOrigins) === canonical(journal.plan.config.app.memberOrigins ?? []),
+  if (journal.plan && (primaryChoice || (journal.hostedOrigin && hostedMemberOrigins)))
+    insist(canonical((primaryChoice ? primaryMemberOrigins : hostedMemberOrigins) ?? []) ===
+      canonical(journal.plan.config.app.memberOrigins ?? []),
       "named_member_revision_unsupported", 409);
   const retainedKey = journal.plan?.profile.communityKey ?? journal.hostedOrigin?.binding.communityKey;
   if (preassignedCommunityKey !== undefined && retainedKey !== undefined) {
@@ -549,9 +566,6 @@ export async function createWeb2Setup(
     journal.pending = "redeem";
     await save();
   }
-  const ingress = input.primaryIngress;
-  if (ingress) insist(primaryChoice && ingress.tls.kind === "hns-primary" &&
-    ingress.origin === "https://" + primaryChoice.hostname, "web2_original_selection_changed", 409);
   let primaryApproval: PrimaryRefusal | undefined, deliveryFault: PrimaryRefusal | undefined;
   let recheck: Awaited<ReturnType<typeof openPrimaryRecheck>> | undefined;
   let lastStatusQueue: typeof recheck;
@@ -1741,7 +1755,7 @@ export async function createWeb2Setup(
             selected,
             binding?.communityKey ?? preassignedCommunityKey,
             binding?.installationId,
-            binding ? memberOrigins : undefined,
+            binding ? hostedMemberOrigins : primaryMemberOrigins,
           );
           journal.request = request;
           journal.plan = wire(planDocument(plan));
@@ -1755,6 +1769,14 @@ export async function createWeb2Setup(
           await save();
           const plan = parsePlan(journal.plan);
           await hosted.requireCurrent();
+          if (readMemberPage) {
+            const current = await readMemberPage();
+            insist(ingress?.phone && canonical(current) === canonical(page) &&
+              canonical(current.phone) === canonical(ingress.phone) &&
+              canonical(current.phone.origins) === canonical(plan.config.app.memberOrigins) &&
+              current.expectedCommunityId === plan.config.communityId && current.canonicalOrigin === plan.config.app.origin,
+              "named_member_page_required", 409);
+          }
           await pinRegistered(plan);
           await hosted.requireCurrent();
           journal.prepared = await client.prepare(plan);
