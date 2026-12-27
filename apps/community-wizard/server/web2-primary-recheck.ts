@@ -93,9 +93,11 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
   let verified = false;
   let supersededNonce: string | undefined;
   let challenge: ReturnType<typeof typed> | null = null;
+  let retryWritePending = false;
   async function save(next: Saved) {
     await file.write(next);
     saved = next;
+    retryWritePending = false;
     challenge = null;
   }
   // A verified mismatch invalidates older work even when the disk is
@@ -161,7 +163,13 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
     receive: (ids: PrimaryIdentity, approval: unknown) => Promise<void>) {
     const { request } = saved;
     if (!request || saved.state === "unsent") return;
-    if (saved.retryAt > Date.now()) return;
+    if (saved.retryAt > Date.now()) {
+      if (retryWritePending) {
+        await file.write(saved);
+        retryWritePending = false;
+      }
+      return;
+    }
     if (saved.state !== "checking") {
       const reply = await client.recheck(request);
       if (reply.kind === "approval") {
@@ -178,7 +186,11 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
         await status();
         return;
       } else if (reply.kind !== "outdated") {
-        await save({ ...saved, state: reply.kind, retryAt: retryTime(reply.retryAfter, fallback) });
+        // Honor the deadline immediately, even if the file is temporarily
+        // unwritable. Only the timing changes before a successful write.
+        saved = { ...saved, retryAt: retryTime(reply.retryAfter, fallback) };
+        retryWritePending = true;
+        await save({ ...saved, state: reply.kind });
         return;
       }
       // A conflict is only a hint. Wait for a signed status before asking
