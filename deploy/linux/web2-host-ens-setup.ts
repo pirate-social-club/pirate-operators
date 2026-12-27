@@ -25,6 +25,8 @@ export interface HostEnsRequest extends HostEnsNameRequest {
    * command issues a member selection. */
   hostnameMode?: "hns-primary";
   member?: SignedRecord<unknown>;
+  /** A member retry may only read this admission, never replace it. */
+  existingAdmission?: string;
   /** The installed release and its reviewed file list. */
   release: string;
   bootstrap: string;
@@ -117,6 +119,8 @@ export async function prepareHostEns(
   // The name of the folder covers every input, so another choice never reuses it.
   const folder = join(request.directory, hostEnsFolder(config, origin, communityId, bootstrap, member));
   const admissionFile = join(folder, "admission.json"), page = join(folder, "page"), carFile = join(page, "car/site.car");
+  if (request.existingAdmission !== undefined)
+    insist(member && admissionFile === request.existingAdmission, "host_setup_ens_admission_changed");
   const { trust } = issuer ?? await readWeb2HostIssuerPublic(issuerDir);
   const read = async () => {
     const saved = await readSignedWeb2EnsMirrorAdmission({ admissionFile, optional: true, trust, installationId, canonicalOrigin: origin });
@@ -131,6 +135,7 @@ export async function prepareHostEns(
   };
   const finished = await read();
   if (finished) return finished;
+  insist(request.existingAdmission === undefined, "host_setup_ens_admission_changed");
 
   // The admission is written last, so a folder without it is an interrupted run.
   await rm(folder, { recursive: true, force: true });

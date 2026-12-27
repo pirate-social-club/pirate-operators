@@ -247,7 +247,11 @@ def witness(root, primary, live, mode):
                 config = json.loads(Path(paused.done["ens"]["admissionFile"]).read_bytes())["body"]["ensConfig"]
                 assert config["expectedIpns"] == member["ensKey"]["ipns"] and config["allowCreate"] is False
                 snapshot = artifacts()
-                assert len(snapshot) == 2 and "attempts" not in paused.done
+                assert sorted(file.name for file in snapshot) == ["admission.json", "site.car"]
+                assert "attempts" not in paused.done
+                saved = journal.read_bytes()
+                missing = run("host_setup_ens_member_changed", ["ens"])
+                assert "restore" in missing.report["next"].lower() and journal.read_bytes() == saved
                 assert run("awaiting_services", ["ens"], observed_key=True).done == paused.done
                 assert artifacts() == snapshot
                 return
@@ -255,6 +259,11 @@ def witness(root, primary, live, mode):
             run("fixture_after_archive", ["validate-member", "ens"], interrupt="archive")
             snapshot = artifacts()
             assert sorted(file.name for file in snapshot) == ["admission.json", "site.car"]
+            pending = journal.read_bytes()
+            path.write_text(json.dumps(keyed))
+            run("host_setup_ens_admission_changed", ["ens"], observed_key=True)
+            assert journal.read_bytes() == pending and artifacts() == snapshot
+            path.write_text(json.dumps(without_services))
             paused = run("awaiting_services", ["ens"])
             saved = journal.read_bytes()
             assert "attempts" not in paused.done and "playback_intent" not in paused.done

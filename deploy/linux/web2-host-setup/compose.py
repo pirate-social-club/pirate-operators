@@ -344,8 +344,8 @@ class ComposeSteps(WriterSteps):
         return receipt
 
     def ens(self):
-        """Read where the ENS name points, pack its page and sign both. This is
-        repeated until the policy is prepared, because the name can change."""
+        """Recheck the name until preparation. A member page already admitted
+        for this installation can only be verified and reused."""
         chosen = self.ens_choice()
         if chosen is None:
             require("member" not in self.done, "inputs_changed_after_prepare")
@@ -356,6 +356,11 @@ class ComposeSteps(WriterSteps):
         if "prepare" in self.done:
             require(self.done.get("ens", {}).get("chosen") == chosen, "inputs_changed_after_prepare")
             return
+        previous = self.done.get("ens") if "member" in self.done else None
+        restore = ("Keep the original ENS choices. Run setup again only after the name owner has "
+                   "verified or restored the original ENS pointer.")
+        if previous is not None:
+            require(previous["chosen"] == chosen, "host_setup_ens_member_changed", next=restore)
         print(json.dumps({"step": "ens"}), flush=True)
         request = {
             "installationId": self.id, "hostname": self.c["hostname"], **chosen, "identities": str(self.root / "public/identities.json"),
@@ -368,20 +373,46 @@ class ComposeSteps(WriterSteps):
             member = self.step("member", lambda: self.node("web2-host-compose-cli.ts", "--action", "validate-member",
                                                           "--request", self.request("ens", request), installed=True))
             request["selection"]["digest"] = member["digest"]
+            if previous is not None:
+                request["existingAdmission"] = previous["admissionFile"]
+            else:
+                # An interruption can leave the signed file ahead of the journal.
+                # This path only restricts issuance. The service verifies the file.
+                for folder in (self.keys / "ens").iterdir():
+                    if not re.fullmatch("[0-9a-f]{16}", folder.name):
+                        continue
+                    require(stat.S_ISDIR(folder.lstat().st_mode), "host_setup_ens_admission_changed")
+                    pending = folder / "admission.json"
+                    try:
+                        pending.lstat()
+                    except FileNotFoundError:
+                        continue
+                    require("existingAdmission" not in request, "host_setup_ens_admission_changed")
+                    request["existingAdmission"] = str(pending)
         made = self.node("web2-host-compose-cli.ts", "--action", "ens", "--request", self.request("ens", request), installed=True)
         if made["state"] == "rpc_unavailable":
-            raise Stop("ens_name_unread", ensName=made["ensName"], reason=made["reason"],
-                       next="Run setup again, or add ensName with another address in ensRpcUrl to the choices file." if self.brought("ens")
-                       else "Run setup again, or remove ensName from the choices file.")
+            if "member" in self.done:
+                advice = "Keep the member name and run setup again when the lookup is available."
+            elif self.brought("ens"):
+                advice = "Run setup again, or add ensName with another address in ensRpcUrl to the choices file."
+            else:
+                advice = "Run setup again, or remove ensName from the choices file."
+            raise Stop("ens_name_unread", ensName=made["ensName"], reason=made["reason"], next=advice)
         if made["state"] != "ready":
-            raise Stop("ens_" + made["state"], ensName=made["ensName"], ipns=made["ipns"],
-                       next="This name uses an IPNS key that the copy does not name. Add ensName, and that key as ensKey, to the choices file. "
-                            f"A key that setup and the Wizard made has the label pirate-{self.id}." if self.brought("ens")
-                       else "This name already uses an IPNS key. Name that key as ensKey in the choices file, or remove ensName.")
-        if "member" in self.done and "ens" in self.done:
-            previous = self.done["ens"]
-            require(previous["chosen"] == chosen and previous["rootCid"] == made["rootCid"]
-                    and previous["admissionFile"] == made["admissionFile"], "host_setup_ens_member_changed")
+            if "existingAdmission" in request:
+                advice = restore
+            elif "member" in self.done:
+                advice = "Keep the member name. Verify the current IPNS key and supply it as ensKey in the choices file."
+            elif self.brought("ens"):
+                advice = ("This name uses an IPNS key that the copy does not name. Add ensName, and that key as ensKey, to the choices file. "
+                          f"A key that setup and the Wizard made has the label pirate-{self.id}.")
+            else:
+                advice = "This name already uses an IPNS key. Name that key as ensKey in the choices file, or remove ensName."
+            raise Stop("ens_" + made["state"], ensName=made["ensName"], ipns=made["ipns"], next=advice)
+        if previous is not None:
+            require(previous["content"] == made["content"], "host_setup_ens_member_changed", next=restore)
+            require(previous["rootCid"] == made["rootCid"] and previous["admissionFile"] == made["admissionFile"],
+                    "host_setup_ens_member_changed")
         self.save("ens", {"chosen": chosen, **made})
 
     def admission_file(self):
