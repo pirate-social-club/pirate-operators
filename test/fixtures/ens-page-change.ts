@@ -62,8 +62,7 @@ export async function builtPages(t: { after(fn: () => Promise<void>): void },
   for (const path of [wizard, folder, controlDirectory]) await mkdir(path, { mode: 0o700 });
   await writeFile(join(folder, "filebase-ipns.token"), "invented-token", { mode: 0o600 });
   let now = 1_800_000_000;
-  const session = (first: string, data = wizard) => {
-    const provider = syntheticProvider(first, first);
+  const session = (first: string, data = wizard, provider = syntheticProvider(first, first)) => {
     async function act(policy: Web2RuntimeBindingPolicy, page: Awaited<ReturnType<typeof build>>,
       action: "publish" | "renew" | "refuse" | ((setup: Web2EnsMirrorSetup) => Promise<string>),
       active = extractConfiguredMirrors(policy.graph)) {

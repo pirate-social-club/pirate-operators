@@ -3560,9 +3560,9 @@ describe("Web2 owner upgrade approval", () => {
       assert.equal(kept.ensMirrorAdmissionSha256, a.sha256);
       assert.deepEqual(extractConfiguredMirrors(kept.graph), full);
       await writePrivateFile(join(dirname(stay.path), "filebase-ipns.token"), "invented-token");
-      const choice = pair.session(a.rootCid, dirname(dirname(stay.path)));
+      const choice = pair.session(a.rootCid, dirname(dirname(stay.path)), provider);
       assert.equal(await choice.act(kept, a, "renew"), "renewed");
-      assert.deepEqual(choice.provider.writes, ["/ipfs/" + a.rootCid]);
+      assert.deepEqual(choice.provider.writes, Array(6).fill("/ipfs/" + a.rootCid));
       assert.equal(JSON.parse(await readFile(stay.path, "utf8")).published.ipns, ipns);
     });
 
@@ -3605,6 +3605,12 @@ describe("Web2 owner upgrade approval", () => {
     provider.restore();
     await assert.rejects(confirmA(), /unconfirmed/);
     provider.changeTarget();
+    const send = provider.fetcher;
+    provider.fetcher = async (request, init) =>
+      new URL(request instanceof Request ? request.url : request).pathname.endsWith("/pin/ls")
+        ? Response.json({ Keys: {} }) : send(request, init);
+    await assert.rejects(confirmA(), /unconfirmed/);
+    provider.fetcher = send;
     const original = await readFile(a.body.carFile);
     await writeFile(a.body.carFile, "changed");
     await assert.rejects(confirmA(), /unconfirmed|verify_published_admission/);
@@ -3612,9 +3618,9 @@ describe("Web2 owner upgrade approval", () => {
     assert.equal(await journal(), held);
     assert.equal(await confirmA(), "confirmed");
     assert.deepEqual(JSON.parse(await journal()).published, JSON.parse(held).published);
-    assert.deepEqual(writes, Array(5).fill("/ipfs/" + a.rootCid));
-    assert.equal(await act(active, b, "renew"), "renewed");
     assert.deepEqual(writes, Array(6).fill("/ipfs/" + a.rootCid));
+    assert.equal(await act(active, b, "renew"), "renewed");
+    assert.deepEqual(writes, Array(7).fill("/ipfs/" + a.rootCid));
     provider.dropReply();
     await assert.rejects(act(active, b, "publish"), /ens_mirror_write_unconfirmed_check_provider/);
     assert.equal(JSON.parse(await journal()).transition.pending, true);
@@ -3623,7 +3629,7 @@ describe("Web2 owner upgrade approval", () => {
     await assert.rejects(confirmA(), /unconfirmed/);
     await back.sync();
     await assert.rejects(back.command("--previous-ens-page"), { stderr: /web2_upgrade_ens_page_changed/ });
-    assert.equal(writes.length, 7);
+    assert.equal(writes.length, 8);
     assert.equal(await act(active, b, "publish"), "published");
     assert.equal(await act(active, b, "renew"), "renewed");
     await back.sync();

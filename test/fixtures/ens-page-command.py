@@ -86,7 +86,7 @@ def handoff(base):
     assert flags == {"--check"}
     program = cli.install(folder, digest)
     assert cli.COMMAND.resolve() == program
-    current = load(cli.COMMAND)
+    current = load(cli.COMMAND.resolve())
     current.LIBRARY, current.OPEN = cli.LIBRARY, base / "community-open"
     return current, args
 
