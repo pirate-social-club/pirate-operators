@@ -22,6 +22,7 @@ export interface MemberInventory {
   protocolVersions: number[];
   packing: typeof PACKING;
   loader: string;
+  checker: string;
   early: string;
   entry: string;
   hints: Record<string, string[]>;
@@ -48,7 +49,7 @@ export async function readAssets(root: string) {
 
 export function memberBudget(inventory: MemberInventory, files: Map<string, Buffer>) {
   const { loader, early, entry, hints, styles, initial } = inventory;
-  for (const path of [loader, early, entry, ...styles, ...Object.values(hints).flat().map(file => "/" + file)]) {
+  for (const path of [loader, inventory.checker, early, entry, ...styles, ...Object.values(hints).flat().map(file => "/" + file)]) {
     if (!files.has(path)) throw new Error("member_asset_missing");
   }
   const budget = initialBudget(initial.map(path => {
@@ -126,7 +127,7 @@ ${waiting}
 ${inventory.initial.map(path => `<link rel="modulepreload" href="${path}" crossorigin="anonymous">`).join("\n")}
 ${inventory.styles.map(path => `<link rel="preload" href="${path}" as="style">`).join("\n")}
 <script id="member-loader" type="module" fetchpriority="high" src="${inventory.loader}" data-entry="${inventory.entry}"
- data-early="${inventory.early}" data-styles="${inventory.styles.join(" ")}" ${hints}></script>
+ data-checker="${inventory.checker}" data-early="${inventory.early}" data-styles="${inventory.styles.join(" ")}" ${hints}></script>
 </head>
 <body data-document-version="2">
 <main id="member-status" data-video-feed="loading" aria-busy="true">

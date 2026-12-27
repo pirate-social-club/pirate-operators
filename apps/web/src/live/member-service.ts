@@ -5,6 +5,8 @@ import type { EarlyReads } from "./early-read.ts";
 
 declare global {
   interface Window {
+    /** Undefined on the synchronous path, including during a tap. */
+    pirateMediaWait?: (tap?: HTMLMediaElement) => Promise<void> | undefined;
     pirateAddressGuard?: (send: typeof fetch, input: RequestInfo | URL, options?: RequestInit) => Promise<Response>;
   }
 }
@@ -275,6 +277,14 @@ function sendMemberRequest(path: string, init: RequestInit, transport = fetch) {
     headers, signal: init.signal, cache: "no-store",
     credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
   });
+}
+
+export const videoLink = (id: string) => `${location.origin}/#video-${id}`;
+
+// A named page serves the share link. The playback path exists only at
+// the fetching address, which must stay out of reports and the clipboard.
+export function videoReportLink(item: { id: string; playbackUrl: string }) {
+  return publicService ? videoLink(item.id) : new URL(item.playbackUrl, location.origin).href;
 }
 
 /** Keep the path in the feed for sharing. Only the player needs the service. */

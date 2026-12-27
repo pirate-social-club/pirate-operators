@@ -7,6 +7,7 @@ import { namedHost } from "../../../packages/community/named-host.ts";
 const html = { ...document.documentElement.dataset };
 const communityId = html.communityId!, origin = html.communityService!, revisionFloor = Number(html.addressRevision);
 const storageKey = "pirate.address/" + communityId;
+const loader = { ...document.getElementById("member-loader")!.dataset };
 const status = document.getElementById("member-status")!;
 const message = status.querySelector("p")!;
 status.querySelector("button")!.onclick = () => location.reload();
@@ -49,15 +50,18 @@ function stop() {
   document.body.replaceChildren(status);
 }
 
+let checker: typeof import("./member-verify.ts") | undefined;
+let tries = 0;
 async function verify(signature: Uint8Array<ArrayBuffer>, bytes: Uint8Array<ArrayBuffer>) {
   const key = addressBinary(html.addressKey, 32);
   try {
     const publicKey = await crypto.subtle.importKey("raw", key, "Ed25519", false, ["verify"]);
     return await crypto.subtle.verify("Ed25519", publicKey, signature, bytes);
-  } catch (error) {
-    if (!(error instanceof DOMException && error.name === "NotSupportedError")) throw error;
-    const { ed25519 } = await import("@noble/curves/ed25519");
-    return ed25519.verify(signature, bytes, key, { zip215: false });
+  } catch {
+    // A rejected import can live in the module map for the entire document.
+    // Keep successful imports, but give each failed download a fresh URL.
+    checker ??= await import(/* @vite-ignore */ loader.checker! + "?attempt=" + ++tries);
+    return checker!.ed25519.verify(signature, bytes, key, { zip215: false });
   }
 }
 
@@ -70,10 +74,10 @@ function floor() {
 }
 
 async function prove() {
-  if (location.protocol !== "https:" || !namedHost(location.hostname) || !Number.isSafeInteger(revisionFloor) || revisionFloor < 2) throw new Error("named_page_required");
-  const nonce = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, "0")).join("");
-  let response: Response, text: string;
+  if (location.protocol !== "https:" || !namedHost(location.hostname) || !Number.isSafeInteger(revisionFloor) || revisionFloor < 2) return false;
+  let response: Response, text: string, nonce: string;
   try {
+    nonce = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, "0")).join("");
     response = await fetch(origin + addressPath + "?nonce=" + nonce, {
       mode: "cors", credentials: "omit", redirect: "error", cache: "no-store",
       referrerPolicy: "no-referrer", signal: AbortSignal.timeout(10_000),
@@ -85,13 +89,25 @@ async function prove() {
     // who holds the address. Keep the current document and try again.
     return false;
   }
+  // A proxy can also close a streamed body without a length to compare.
+  if (!text.trim() || (text.trimStart().startsWith("{") && !text.trimEnd().endsWith("}"))) return false;
   if (response.redirected ||
       response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json" ||
       response.headers.get("cache-control") !== "no-store") throw new Error("invalid_address_response");
-  // A proxy can also close a streamed body without a length to compare.
-  if (!text.trim() || (text.trimStart().startsWith("{") && !text.trimEnd().endsWith("}"))) return false;
   const value = JSON.parse(text);
-  const revision = await checkAddressAnswer(value, { origin, communityId, nonce, minimum: floor() }, verify);
+  // The checker returning false disproves the answer. A checker that could
+  // not run says nothing, even with a complete answer in hand.
+  let unavailable = false;
+  let revision: number;
+  try {
+    revision = await checkAddressAnswer(value, { origin, communityId, nonce, minimum: floor() }, async (signature, bytes) => {
+      try { return await verify(signature, bytes); }
+      catch (error) { unavailable = true; throw error; }
+    });
+  } catch (error) {
+    if (unavailable) return false;
+    throw error;
+  }
   if (stopped || revision < floor()) throw new Error("stale_address");
   highest = revision;
   try { localStorage.setItem(storageKey, String(highest)); } catch { /* In memory only. */ }
@@ -175,7 +191,18 @@ function start() {
   status.querySelector<HTMLElement>("[data-feed-skeleton]")!.hidden = false;
   message.parentElement!.hidden = true;
   window.pirateAddressGuard = guarded;
-  const loader = document.getElementById("member-loader")!.dataset;
+  window.pirateMediaWait = tap => {
+    if (!stopped && !checking && performance.now() < expires) return;
+    // Give the element its user gesture now, without asking the service
+    // for a byte. Keep that same element for the eventual source and play.
+    if (!stopped && tap?.paused && (!tap.src || tap.error)) {
+      tap.removeAttribute("src");
+      tap.load();
+      void tap.play().catch(() => {});
+      tap.pause();
+    }
+    return confirmAddress();
+  };
   const load = (src: string, required: boolean) => {
     const script = document.createElement("script");
     script.type = "module";

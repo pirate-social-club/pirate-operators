@@ -2,6 +2,7 @@ import { afterEach, expect, test, vi } from "vitest";
 
 const service = "https://service.invalid";
 const postId = "0x" + "a".repeat(64);
+const video = { id: "clip", playbackUrl: "/api/media/clip/playback" };
 const audio = `/api/public/posts/${postId}/audio`;
 const send = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
   Response.json({ apiBase: "https://other.invalid" }),
@@ -39,6 +40,8 @@ test("ordinary member reads and writes keep their page paths and credential mode
     ["/api/auth/challenge", "same-origin", "same-origin"],
     ["/api/media/feed?cursor=next", "omit", "same-origin"],
   ]);
+  const { videoReportLink } = await import("../src/live/member-service.ts");
+  expect(videoReportLink(video)).toBe(location.origin + video.playbackUrl);
   expect(publicPlaybackAccess(audio).playback_url).toBe(location.origin + audio);
   expect(() => publicPlaybackAccess(service + audio)).toThrow();
   for (const path of [service + "/api/session", "//other.invalid/api/session", "/\\other.invalid/api/feed"])
@@ -69,6 +72,8 @@ test("the static destination stays fixed across answers, paths, storage and late
   ]);
   for (const [, init] of send.mock.calls)
     expect(init).toMatchObject({ credentials: "omit", redirect: "error", referrerPolicy: "no-referrer" });
+  const { videoReportLink } = await import("../src/live/member-service.ts");
+  expect(videoReportLink(video)).toBe(location.origin + "/#video-" + video.id);
   expect(publicPlaybackAccess(audio, postId).playback_url).toBe(service + audio);
   for (const input of [service + audio, "https://other.invalid" + audio, audio + "?extra", "/api/session"])
     expect(() => publicPlaybackAccess(input, postId)).toThrow();

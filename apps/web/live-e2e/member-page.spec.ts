@@ -535,11 +535,19 @@ test("new songs and a playback retry wait for the current proof", async ({ page 
   }
   await page.goto(host + "/#/community");
   await expect(page.locator("[data-community-page]")).toBeVisible();
+  await page.evaluate(() => {
+    const play = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function (this: HTMLMediaElement) {
+      if (this instanceof HTMLAudioElement && !this.src && navigator.userActivation.isActive)
+        this.dataset.tapped = "yes";
+      return play.call(this);
+    };
+  });
   const tap = (name: string) => () => page.getByRole("button", { name, exact: true }).tap();
   await whileUnconfirmed(page, visitor, media, "online", tap("Play Track 0"));
   await expect(page.getByText("Retry playback")).toBeVisible();
   await whileUnconfirmed(page, visitor, media, "online", tap("Retry playback"));
-  await expect.poll(() => page.locator("audio").evaluateAll(elements =>
+  await expect.poll(() => page.locator('audio[data-tapped="yes"]').evaluateAll(elements =>
     elements.some(el => (el as HTMLAudioElement).currentTime > 0))).toBe(true);
   await whileUnconfirmed(page, visitor, media, "online", tap("Play Track 1"));
   expect(media.at(-1)).toBe(posts[1].audioUrl);
