@@ -80,7 +80,7 @@ async function compose(request: ComposeRequest) {
     if (request.playbackSetup === "resume") {
       const { bindingPolicyBody: policy } = await readPrivateJSON<{ bindingPolicyBody: Web2RuntimeBindingPolicy }>(
         join(output, "provision.json"), LIMIT);
-      assert(policy.ingress?.tls.kind === "hns-primary" &&
+      assert(policy?.ingress?.tls?.kind === "hns-primary" &&
         policy.ingress.tls.placement?.hostFingerprint === await measuredHostFingerprint(facts),
         "private_live_preparation_changed");
       await checkPrimaryIngress(policy.ingress);

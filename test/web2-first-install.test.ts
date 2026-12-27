@@ -45,7 +45,15 @@ async function layout(root: string, hostname: string) {
 async function compose(path: string, full: boolean) {
   if (full) {
     assert.deepEqual(await runHostCompose("primary-trust", path), { state: "challenge-only" });
-    return runHostCompose("compose", path);
+    const saved = await runHostCompose("compose", path);
+    // The same inputs must still fail the strict ingress check after a
+    // successful preparation, including after a host review or a retry.
+    const request: ComposeRequest = JSON.parse(await readFile(path, "utf8"));
+    const { policy, identities } = JSON.parse(await readFile(join(request.output, "private-live.json"), "utf8"));
+    const damaged = existsSync(join(request.facts.paths.state, "wizard/primary-approval.json"));
+    await assert.rejects(composeHostIngress(request.facts, identities, { identities, hostFingerprint: policy.hostFingerprint }),
+      damaged ? /hns_primary_approval_damaged/ : /hns_primary_approval_missing/);
+    return saved;
   }
   const { facts, output }: ComposeRequest = JSON.parse(await readFile(path, "utf8"));
   if (existsSync(join(output, "receipt.json"))) return runHostCompose("compose", path);

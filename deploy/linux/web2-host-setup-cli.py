@@ -42,7 +42,7 @@ PARTS = {
     "release": "67d0687e9ccb0a940d33dcc7c2b6368ce0235a599d89addf5112bfc3f33a8a56",
     "names": "1634f3f3edb5cf28f32dceb6aed4ce46027d6f5bcbe0175484821e000733ec8a",
     "writer": "07a0799338cb73023593f1b80628f5fe2b6ff894ac45ef8edc7b9cf12cf8f4d3",
-    "compose": "0203d78204599fdcf9b53f33e761095e4b662b453d2a542ea1bed02e3d577a67",
+    "compose": "09cffa999447839171e46efb0dc380950c7aeeae00e8b8e09e9a90819fa91400",
     "approval": "2cf826024e42608503b741a80bd27f8349f2cfb8b1bb2426f416f0bd4146cd63",
     "units": "c7f4c72194acf10a6565fde2b6bf19f22e7f58b0149771089ed7e503301171bc",
     "attended": "f87b13d115adfcf9cee494820e998a9b91d278c3517d0ba3a31e1510699f7934",
@@ -193,10 +193,14 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
         if "prepare" not in self.done:
             self.check()
             self.preflight()
-        self.step("prepare", self.prepare)
+        prepared = self.step("prepare", self.prepare)
+        if "playback" in self.done:
+            # An interrupted private setup never starts a second attempt.
+            require(self.done.get("attempts") == 1 and prepared["attempt"] == "setup-1",
+                    "private_live_preparation_changed")
         reviewed = self.step("review", self.review)
         if "playback" in self.done:
-            require(reviewed == self.done["prepare"]["commitment"] and self.approve in (None, reviewed),
+            require(reviewed == prepared["commitment"] and self.approve in (None, reviewed),
                     "approved_commitment_mismatch")
         self.step("signed", self.sign)
         if "returning" in self.c:

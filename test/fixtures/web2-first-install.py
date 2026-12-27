@@ -78,6 +78,8 @@ def witness(root, primary, live, full):
     services = root / "services"
     services.write_text(json.dumps({"live": {} if primary else {"swarmNodeUrl": "https://writer.example"}} if live else {}))
     if full:
+        # The renderer needs the installed path. No directory or unit is created there.
+        host.runtime = setup.Host.runtime
         print(json.dumps(dict(root=str(root), hostname=hostname)), file=sys.__stdout__, flush=True)
         layout = json.loads(input())
         services.write_text(json.dumps(layout["services"]))
@@ -222,10 +224,15 @@ def witness(root, primary, live, full):
         initial.write(receipt, saved)
         initial.write(journal, json.dumps({**paused.done, "prepare": {**prepared, "attempt": "setup-2"}}))
         run("private_live_preparation_changed", ["compose"], prepared["commitment"])
+        initial.write(journal, json.dumps({k: v for k, v in paused.done.items() if k != "prepare"}))
+        run("private_live_attempt_incomplete", ["compose"], prepared["commitment"])
         initial.write(journal, json.dumps(paused.done))
         interrupted = run("fixture_before_signing", ["compose"], prepared["commitment"], interrupt=True)
         assert interrupted.done["review"] == prepared["commitment"] and "signed" not in interrupted.done
         reviewed = journal.read_bytes()
+        initial.write(journal, json.dumps({**interrupted.done, "review": "b" * 64}))
+        run("approved_commitment_mismatch", ["compose"])
+        initial.write(journal, reviewed)
         run("approved_commitment_mismatch", ["compose"], "b" * 64)
         # A damaged delivery cannot change or authorize the reviewed attempt.
         initial.write(decision, json.dumps({"body": {"sequence": 1}}))

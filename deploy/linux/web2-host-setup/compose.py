@@ -428,11 +428,11 @@ class ComposeSteps(WriterSteps):
         private = "playback" in facts and "returning" not in facts
         pinned = self.done.get("playback")
         require(pinned is None or private and pinned["host"] == str(output), "inputs_changed_after_prepare")
-        mode = "resume" if pinned else "first"
+        mode = "resume" if pinned or prior else "first"
         saved = self.node("web2-host-compose-cli.ts", "--action", "compose", "--request", self.request("compose", {
             "facts": facts, "services": str(services), "servicesSha256": pin, "identities": str(self.root / "public/identities.json"),
             "issuer": self.done["issuer"], "bootstrap": str(self.inbox / "bootstrap-body.json"), "output": str(output),
-            **({"playbackSetup": mode} if private and (pinned or prior is None) else {}),
+            **({"playbackSetup": mode} if private else {}),
             # The reviewer approved one set of files. A later run only checks it.
             **({"approved": True} if "provisioned" in self.done else {})}))
         if private:
@@ -448,10 +448,10 @@ class ComposeSteps(WriterSteps):
             expected = {"host": str(output), "digest": hashlib.sha256(data.encode()).hexdigest()}
             require(self.step("playback", lambda: expected) == expected, reason)
             if prior:
-                require(prior["attempt"] == f"setup-{self.done['attempts']}" and
-                        self.done.get("recognition", {}).get("checkedSha256") == files["provision.json"], reason)
+                require(self.done.get("recognition", {}).get("checkedSha256") == files["provision.json"], reason)
             else:
-                require("attempts" not in self.done, "private_live_attempt_incomplete")
+                require(not any(k in self.done for k in ("attempts", "review", "signed", "provisioned")),
+                        "private_live_attempt_incomplete")
         self.host = output
         return saved
 
