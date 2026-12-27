@@ -67,12 +67,16 @@ export function triviaStep(store: ReturnType<typeof triviaStore>, id: string, po
           throw new TriviaFault("provider");
         }
         active();
-        const seen = new Set(plan.quiz?.questions.map(q => q.id));
-        const added = result.quiz?.questions.filter(q => !seen.has(q.id)).length ?? 0;
+        // An unchanged fingerprint preserves all retained items, even if
+        // the free scan temporarily hid a lone question without artist support.
+        const added = result.quiz ? result.next.items.length - plan.next.items.length : 0;
         const snapshot = previous || result.next.items.length ? { next: result.next, quiz: result.quiz } : undefined;
         store.finish(ticket, snapshot, added);
       } catch (error) {
-        store.stop(ticket, checked);
+        // A failed storage transaction leaves its last committed phase for
+        // explicit recovery. A second write could incorrectly consume it.
+        if (error instanceof TriviaFault && error.code !== "storage" && error.code !== "fenced")
+          store.stop(ticket, checked);
         throw error;
       }
     },

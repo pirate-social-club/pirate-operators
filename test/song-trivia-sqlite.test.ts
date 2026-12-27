@@ -11,7 +11,7 @@ import * as Effect from "effect/Effect";
 import { transition } from "../services/song-trivia-machine.ts";
 import { triviaStore } from "../services/song-trivia-sqlite.ts";
 import { triviaStep } from "../services/song-trivia-step.ts";
-import { passage, triviaFixture } from "./fixtures/trivia-manual.ts";
+import { passage, reply, song, triviaFixture } from "./fixtures/trivia-manual.ts";
 
 function setup(t: TestContext, limit = 100) {
   const dir = mkdtempSync(join(tmpdir(), "trivia-"));
@@ -19,7 +19,7 @@ function setup(t: TestContext, limit = 100) {
   const f = triviaFixture();
   const post = { communityId: "group", postId: "post", submissionId: "submission", order: 1,
     title: f.host.post.title, artist: f.host.post.artist, postRevision: "revision" };
-  const policy = { ready: true, ownerId: "operator", dailyCents: limit, model: "simulator",
+  const policy = { genius: true, router: true, ownerId: "operator", dailyCents: limit, model: "simulator",
     inputNanoUsd: 8000, outputNanoUsd: 40000, now: Date.UTC(2026, 11, 27) };
   const handles: DatabaseSync[] = [];
   t.after(() => {
@@ -39,9 +39,9 @@ function setup(t: TestContext, limit = 100) {
 
 test("a lost publication reply and restart replay one result, without source material or a retained URL", async t => {
   const { post, f, db, store, open, run, policy } = setup(t);
-  policy.ready = false;
+  policy.router = false;
   assert.throws(() => store.published(post, f.link));
-  policy.ready = true;
+  policy.router = true;
   for (const url of ["", "41", "https://other.invalid/lyrics"]) assert.throws(() => store.published(post, url));
   assert.throws(() => store.published({ ...post, submissionId: "other" }, f.link));
   const id = store.published(post, f.link + "?secret=marker#private");
@@ -84,6 +84,7 @@ test("invalid transitions and a busy database cannot dispatch", async t => {
   };
   await assert.rejects(run(id));
   lock.db.exec("ROLLBACK");
+  assert.equal(store.phase(id), "reading");
   assert.equal(store.reserved(), 0);
   assert.deepEqual(f.stages, []);
   store.recover();
@@ -136,7 +137,10 @@ test("dispatched crash, lost completion reply and busy final commit are terminal
       return reply;
     };
     await assert.rejects(run(id));
-    if (fault === "busy") other.db.exec("ROLLBACK");
+    if (fault === "busy") {
+      other.db.exec("ROLLBACK");
+      assert.equal(other.store.phase(id), "dispatched");
+    }
     if (db.isOpen) db.close();
     const next = open();
     next.store.recover();
@@ -184,7 +188,7 @@ test("owner revocation, exact prices and UTC day are checked before each complet
         return complete(request);
       };
     } else if (fault === "owner") policy.ownerId = "changed";
-    else if (fault === "connection") policy.ready = false;
+    else if (fault === "connection") policy.router = false;
     else if (fault === "rate") policy.inputNanoUsd++;
     else policy.model = "replacement";
     await assert.rejects(run(id));
@@ -228,21 +232,19 @@ test("incomplete refresh preserves the quiz, mismatch suppresses it, withdrawal 
   f.host.provider.send = async request => {
     const response = await send(request);
     if (!request.url.includes("/songs/")) return response;
-    const body = await response.json();
-    body.response.song.title = "Other recording";
-    return Response.json(body);
+    return reply({ song: { ...song, title: "Other recording" } });
   };
   await assert.rejects(run(store.manual(post, "operator", "mismatch")));
   assert.equal(open().store.study(post), undefined);
   assert.equal(store.status(post).linked, true);
   f.host.provider.send = async request => {
     const response = await send(request);
-    if (request.url.includes("/referents")) policy.ready = false;
+    if (request.url.includes("/referents")) policy.router = false;
     return response;
   };
   await assert.rejects(run(store.manual(post, "operator", "lapsed")));
   assert.equal(store.study(post), undefined);
-  policy.ready = true;
+  policy.router = true;
   f.host.provider.send = send;
   f.notes.push(passage(3, "A red light on the tower indicates the ferry has departed. The beacon changes color once it is clear of the harbor."));
   await run(store.manual(post, "operator", "restore"));
@@ -330,4 +332,99 @@ test("queued work is discoverable after all handles close and stale workers cann
   await next.run(secondId);
   assert.equal(next.store.reserved(), 34);
   assert.equal(other.reserved(), 0);
+});
+
+test("a replacement alongside one retained question counts only the new acceptance", async t => {
+  const { store, post, f, run, open } = setup(t);
+  await run(store.published(post, f.link));
+  const initial = store.study(post)!;
+  f.notes[1].annotations[0].body.plain += " Corrected.";
+  await run(store.manual(post, "operator", "replace"));
+  const next = open().store;
+  const quiz = next.study(post)!;
+  assert.equal(quiz.questions.length, 2);
+  assert.equal(quiz.questions[0].id, initial.questions[0].id);
+  assert.notEqual(quiz.questions[1].id, initial.questions[1].id);
+  assert.deepEqual(next.status(post), { state: "added", linked: true, count: 1 });
+});
+
+test("manual refusals bind busy requests only after validation and a failed Add consumes auto", async t => {
+  const { store, f, post, run, policy, open } = setup(t);
+  const add = (key: string, link = f.link) => store.manual(post, "operator", key, link);
+  policy.genius = false;
+  assert.throws(() => add("retry"), /denied/);
+  policy.genius = true;
+  const id = add("retry");
+  assert.throws(() => add("blocked"), /busy/);
+  assert.throws(() => add("blocked", "https://genius.com/songs/41"), /invalid/);
+  policy.inputNanoUsd = 0;
+  assert.throws(() => add("bad-rate"), /invalid/);
+  policy.inputNanoUsd = 8000;
+  f.host.complete = async () => ({ questions: [] });
+  await run(id);
+  assert.equal(store.status(post).linked, false);
+  assert.throws(() => open().store.published(post, f.link), /invalid/);
+  assert.throws(() => add("blocked"), /busy/);
+  assert.equal(store.phase(add("bad-rate")), "queued");
+});
+
+test("crossing midnight on the last reply publishes and keeps only the original day charged", async t => {
+  const { post, store, policy, f, run } = setup(t, 34);
+  const today = policy.now;
+  const complete = f.host.complete;
+  f.host.complete = async request => {
+    const answer = await complete(request);
+    if (f.stages.length === 3) policy.now += 86_400_000;
+    return answer;
+  };
+  await run(store.published(post, f.link));
+  assert.equal(store.study(post)?.questions.length, 2);
+  assert.equal(store.reserved(), 0);
+  const other = { ...post, postId: "second", submissionId: "more" };
+  store.register(other);
+  await run(store.published(other, f.link));
+  assert.equal(store.reserved(), 34);
+  policy.now = today;
+  assert.equal(store.reserved(), 34);
+});
+
+test("a changed model, rate, withdrawal or lost access after dispatch fences the next call", async t => {
+  for (const reason of ["model", "rates", "withdraw", "owner", "genius", "router"]) {
+    const { post, f, store, policy } = setup(t);
+    const id = store.manual(post, "operator", "click", f.link);
+    const complete = f.host.complete;
+    f.host.complete = async request => {
+      assert.equal((request as typeof request & { model: string }).model, "simulator");
+      const reply = await complete(request);
+      if (reason === "model") policy.model = "different";
+      if (reason === "rates") policy.inputNanoUsd++;
+      if (reason === "withdraw") store.withdraw(post);
+      if (reason === "owner") policy.ownerId = "changed";
+      if (reason === "genius") policy.genius = false;
+      if (reason === "router") policy.router = false;
+      return reply;
+    };
+    const fault = await Effect.runPromise(Effect.flip(triviaStep(store, id, f.host)));
+    assert.equal(fault.code, reason === "withdraw" ? "fenced" : "denied");
+    assert.deepEqual(f.stages, ["write"]);
+    assert.equal(store.phase(id), "uncertain");
+    assert.equal(store.reserved(), 34);
+    assert.equal(store.study(post), undefined);
+  }
+});
+
+test("a single rolled-back write leaves the claim for recovery even when the next transaction can proceed", async t => {
+  const { post, f, db, store, run } = setup(t);
+  const id = store.published(post, f.link);
+  db.exec(`CREATE TRIGGER refuse_reservation BEFORE UPDATE OF amount ON trivia_jobs
+    BEGIN SELECT RAISE(ROLLBACK, 'fixture write failure'); END`);
+  const fault = await Effect.runPromise(Effect.flip(triviaStep(store, id, f.host)));
+  assert.equal(fault.code, "storage");
+  assert.equal(store.phase(id), "reading");
+  assert.equal(db.isTransaction, false);
+  assert.deepEqual(f.stages, []);
+  db.exec("DROP TRIGGER refuse_reservation");
+  store.recover();
+  await run(id);
+  assert.equal(store.phase(id), "done");
 });

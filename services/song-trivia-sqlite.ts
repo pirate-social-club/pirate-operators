@@ -10,7 +10,7 @@ import type { TriviaState } from "./song-trivia-updates.ts";
 
 interface Binding extends TriviaPublication { title: string; artist: string; order: number }
 interface Policy {
-  ready: boolean; ownerId?: string; dailyCents: number; now: number;
+  genius: boolean; router: boolean; ownerId?: string; dailyCents: number; now: number;
   model: string; inputNanoUsd: number; outputNanoUsd: number;
 }
 interface Revision {
@@ -19,7 +19,7 @@ interface Revision {
 interface Job {
   id: string; binding: string; digest: string; owner: string | null; reference: string | null;
   phase: Phase; token: string | null; model: string; input: number; output: number;
-  day: number | null; amount: number; calls: number; max_calls: number; added: number;
+  day: number | null; fingerprint: string | null; max_questions: number; amount: number; calls: number; max_calls: number; added: number;
 }
 export interface Snapshot { next: TriviaState; quiz?: VersionedTrivia }
 export interface Claim {
@@ -46,11 +46,19 @@ function decode(row: Revision): Snapshot | undefined {
     requireJob(next.postRevision === post.postRevision && positive(next.songId) && positive(next.sequence) &&
       next.sequence <= row.sequence && Array.isArray(next.items) &&
       [next.hidden, next.absent, next.rejected].every(list => !list || Array.isArray(list)), "corrupt");
+    const ids = new Set(next.items.map(item => item.id));
+    const omitted = new Set([...(next.absent ?? []), ...(next.hidden ?? [])]);
+    const source = (s: TriviaState["items"][number]["source"]) =>
+      s.songId === next.songId && positive(s.referentId) && positive(s.annotationId) && /^[a-f0-9]{64}$/u.test(s.contentHash);
+    requireJob(ids.size === next.items.length && [...omitted].every(id => ids.has(id)) &&
+      next.items.every(item => source(item.source) && text(item.idea) && /^[a-f0-9]{64}$/u.test(item.id)) &&
+      (next.rejected ?? []).every(entry => source(entry) && text(entry.reason)), "corrupt");
     const all = next.items.length ? englishQuiz(next.songId, next.items) : undefined;
+    const allowed = all?.questions.filter((_, i) => !omitted.has(next.items[i].id));
     if (quiz !== undefined) {
       requireJob(quiz.language === "en" && validTrivia(quiz) && quiz.songId === next.songId &&
-        quiz.revision === next.masterRevision && quiz.questions.every(q =>
-          all?.questions.some(item => JSON.stringify(item) === JSON.stringify(q))), "corrupt");
+        quiz.revision === next.masterRevision && quiz.revision === hash([quiz.songId, quiz.questions]) &&
+        quiz.questions.every(q => allowed?.some(item => JSON.stringify(item) === JSON.stringify(q))), "corrupt");
     }
     return { next, quiz };
   } catch { throw new TriviaFault("corrupt"); }
@@ -93,7 +101,7 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
       db.exec("COMMIT");
       return result;
     } catch (error) {
-      db.exec("ROLLBACK");
+      if (db.isOpen && db.isTransaction) db.exec("ROLLBACK");
       throw error;
     }
   }
@@ -152,19 +160,21 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
     const digest = hash([key, owner, reference]);
     const accepted = write(() => {
       const row = current(key), p = policy();
-      requireJob(row && p.ready && (!owner || p.ownerId === owner), "denied");
+      requireJob(row && p.genius && p.router && (!owner || p.ownerId === owner), "denied");
       const prior = db.prepare("SELECT digest FROM trivia_jobs WHERE id=?").get(id);
       if (prior) {
         requireJob(prior.digest === digest, "invalid");
         return true;
       }
-      requireJob(!db.prepare("SELECT 1 FROM trivia_busy WHERE id=?").get(id), "busy");
+      const refused = db.prepare("SELECT digest FROM trivia_busy WHERE id=?").get(id);
+      if (refused) throw new TriviaFault(refused.digest === digest ? "busy" : "invalid");
+      requireJob(text(p.model) && positive(p.inputNanoUsd) && positive(p.outputNanoUsd) &&
+        Number.isSafeInteger(p.dailyCents) && p.dailyCents >= 0, "invalid");
       requireJob((owner !== null || !row.automatic) && (reference ? !row.snapshot : !!row.snapshot), "invalid");
       if (db.prepare("SELECT 1 FROM trivia_jobs WHERE binding=? AND " + active).get(key)) {
         if (owner) db.prepare("INSERT INTO trivia_busy VALUES(?,?)").run(id, digest);
         return false;
       }
-      requireJob(text(p.model) && positive(p.inputNanoUsd) && positive(p.outputNanoUsd), "invalid");
       db.prepare(`INSERT INTO trivia_jobs(id,binding,community,digest,owner,reference,phase,model,input,output)
         VALUES(?,?,?,?,?,?,'queued',?,?,?)`)
         .run(id, key, community, digest, owner, reference ?? null, p.model, p.inputNanoUsd, p.outputNanoUsd);
@@ -210,7 +220,7 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
   }
   function access(row: Job) {
     const p = policy();
-    requireJob(p.ready && (!row.owner || p.ownerId === row.owner), "denied");
+    requireJob(p.genius && p.router && (!row.owner || p.ownerId === row.owner), "denied");
     return p;
   }
   function reserved(bucket = day(policy().now)) {
@@ -235,13 +245,18 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
       const total = reserved(bucket);
       requireJob(Number.isSafeInteger(p.dailyCents) && p.dailyCents >= total, "budget");
       if (row.phase === "reading") {
-        const cents = englishMaxCents(row.input, row.output, quote);
+        requireJob(/^[a-f0-9]{64}$/u.test(quote.fingerprint), "invalid");
+        let cents: number;
+        try { cents = englishMaxCents(row.input, row.output, quote); }
+        catch { throw new TriviaFault("invalid"); }
         requireJob(positive(cents) && cents <= p.dailyCents - total, "budget");
         save(row.binding, checked);
         move(row, "reserve");
         db.prepare(`UPDATE trivia_jobs SET day=?,amount=?,fingerprint=?,max_calls=?,max_questions=?,calls=1
           WHERE id=?`).run(bucket, cents, quote.fingerprint, quote.maxCalls, quote.maxQuestions, row.id);
       } else {
+        requireJob(row.fingerprint === quote.fingerprint && row.max_calls === quote.maxCalls &&
+          row.max_questions === quote.maxQuestions, "fenced");
         requireJob(row.day === bucket && row.calls < row.max_calls, "budget");
         move(row, "call");
         db.prepare("UPDATE trivia_jobs SET calls=calls+1 WHERE id=?").run(row.id);
@@ -301,7 +316,7 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
     switch (row?.phase) {
       case "queued": case "reading": case "dispatched": return { state: "running", linked };
       case "done": return row.added ? { state: "added", count: Number(row.added), linked } : { state: "unchanged", linked };
-      case "failed": case "uncertain": case "stale": return { state: "failed", linked };
+      case "failed": case "uncertain": return { state: "failed", linked };
       default: return { state: "idle", linked };
     }
   }
