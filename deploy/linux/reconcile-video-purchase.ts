@@ -4,7 +4,6 @@ import {
   canonical,
   exact,
   hashJson,
-  hashText,
   insist,
   integer,
   object,
@@ -91,9 +90,6 @@ export async function competingVideoPurchase(
   // the independent outcome needed to distinguish a removal from a keep.
   if (!hasInventory || !await db.prepare("SELECT 1 FROM sqlite_schema WHERE name='video_pin_removed'").first())
     return true;
-  // The member withdrawal flag is only for the owner list. An active
-  // refused post is marked lost at placement. For every terminal reason
-  // require the independent matching completion and refusal below.
   const proof = db.prepare(`SELECT f.provider_receipt_json, f.request_hash, f.grant_hash, h.period, a.source
     FROM funded_pins f JOIN video_pin_removals r USING(operation_id)
     JOIN video_pin_removed d USING(operation_id)
@@ -106,7 +102,7 @@ export async function competingVideoPurchase(
       AND h.status='reserved' AND h.actual IS NULL
       AND NOT EXISTS(SELECT 1 FROM pin_removals_impossible k WHERE k.operation_id=f.operation_id)
       AND NOT EXISTS(SELECT 1 FROM pin_returned_files other WHERE other.operation_id=f.operation_id AND other.uri<>?)
-      AND (a.operation_id IS NULL OR (a.intent=f.intent_json AND a.lost=0 AND a.role=?))`);
+      AND (a.operation_id IS NULL OR (a.intent=f.intent_json AND a.lost=0 AND a.withdrawn=1 AND a.role=?))`);
   const expected = canonical(intent), role = intent.mediaType === "video/mp4" ? "video" : "manifest";
   for (const row of results) {
     const refused = await proof.bind(row.operation_id, expected, intent.uri, role).first<{
@@ -175,10 +171,10 @@ export async function reconcileVideoPurchase(
       JOIN pin_returned_files a USING(operation_id) JOIN pin_returned_doubt USING(operation_id)
       JOIN pin_credentials c USING(operation_id) JOIN pin_storage_buckets b USING(operation_id)
       JOIN pin_adds_sent s USING(operation_id)
-      WHERE r.operation_id=? AND a.source=? AND a.role=? AND a.lost=1 AND a.intent=? AND r.request_hash=?
+      WHERE r.operation_id=? AND a.lost=1 AND a.intent=? AND r.request_hash=?
         AND c.generation=r.generation AND b.bucket=r.bucket AND s.sent_at=r.sent_at
         AND r.provider_receipt_json IS ? AND c.generation>COALESCE((SELECT max(through) FROM pin_buckets_gone),0)`)
-      .bind(id, scope.postId, scope.role, row.intent_json, row.request_hash, row.provider_receipt_json).first<{ bucket: string }>();
+      .bind(id, row.intent_json, row.request_hash, row.provider_receipt_json).first<{ bucket: string }>();
     insist(saved && (!returnedIntent || returnedIntent === row.intent_json), "video_pin_outcome_unknown", 503);
     bucket = saved.bucket;
   }
@@ -281,19 +277,6 @@ export async function reconcileVideoPurchase(
     return { state: "refused" } as const;
   if (await competingVideoPurchase(db, id, scope, intent, hasInventory))
     return { state: "shared_root" } as const;
-  // A copy cannot name posts created on the original after the snapshot.
-  // The journal stores only a status and a body digest. Recognize an exact
-  // single-root add acknowledgement for this dispatch, never a lookup alone.
-  if (bucket === undefined && scope.role !== "hidden" && row.result_json === null &&
-    await db.prepare("SELECT 1 FROM sqlite_schema WHERE name='pin_returned_doubt'").first() &&
-    await db.prepare("SELECT 1 FROM pin_returned_doubt WHERE operation_id=?").bind(id).first())
-    return { state: "pending" } as const;
-  if (bucket !== undefined && row.result_json === null) {
-    const body = JSON.stringify({ Hash: cid });
-    if (![body, body + "\n"].some(raw =>
-      row.provider_receipt_json === canonical({ status: 200, bodySha256: hashText(raw) })))
-      return { state: "pending" } as const;
-  }
   // Reconcile mode reads the journal and fetches the content independently.
   // No upload payload is available to this command.
   const result = await vault.useToken(

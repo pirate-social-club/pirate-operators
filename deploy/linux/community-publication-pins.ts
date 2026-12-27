@@ -500,10 +500,7 @@ export async function openCommunityPinExecutor(
         }
         return { state: "uncertain" };
       }
-      // A returned video with no application association cannot use an
-      // ordinary restart to bypass the captured-dispatch checks.
-      if (returnedDoubt && (prior?.state === "prepared" ||
-        ((role === "video" || role === "manifest") && prior?.result_json === null)))
+      if (returnedDoubt && prior?.state === "prepared")
         return { state: "uncertain" };
       const hadPriorDispatch = prior !== null && prior.state !== "prepared";
       const active = await input.vault.status();
@@ -722,12 +719,6 @@ export async function openCommunityPinExecutor(
                 ) {
                   await noteStorageWait(operationId, false);
                 }
-              }
-              // Video retention and gateway reads must finish before settlement.
-              // Keep the add response intact for the operation receipt.
-              if (role !== undefined && !isAdd && response.ok && response.status !== 200) {
-                await response.body?.cancel();
-                throw Error("pin_readback_unconfirmed");
               }
               return response;
             },

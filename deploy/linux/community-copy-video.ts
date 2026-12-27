@@ -168,14 +168,6 @@ export async function saveReturnedPins(state: string, names: string[]) {
       VALUES(?,?,?,?,?,?,?) ON CONFLICT(operation_id,uri) DO UPDATE SET
       source=excluded.source, role=excluded.role, intent=excluded.intent,
       lost=max(lost,excluded.lost), withdrawn=max(withdrawn,excluded.withdrawn)`);
-    // Keep an established video identity across placements. Only a bare
-    // purchase or the same post and role may acquire a missing intent.
-    const dispute = pins.prepare(`UPDATE pin_returned_files
-      SET lost=1, withdrawn=max(withdrawn,?), intent=coalesce(intent,?)
-      WHERE operation_id=? AND uri=?
-        AND NOT (role='purchase' AND source=operation_id AND intent IS NULL)
-        AND (source<>? OR role<>? OR (intent IS NOT NULL AND intent<>?))`);
-    const disableReadback = pins.prepare("DELETE FROM pin_returned_readbacks WHERE operation_id=?");
     const doubt = pins.prepare("INSERT OR IGNORE INTO pin_returned_doubt VALUES(?)");
     const incomplete = () => save.run("*", "", "", "", null, 0, 0);
     if (missingKept || (names.includes("returned/placed.json") &&
@@ -210,6 +202,8 @@ export async function saveReturnedPins(state: string, names: string[]) {
         const confirmed = confirmedPurchases(pins, record.body.installationId);
         for (const item of purchases(db, record.body.draft.configuration)) {
           const { id, source, role, intent } = item;
+          const lost = item.active && !!intent && !confirmed(item);
+          if (lost && item.publishing && capture) capture.run(id, item.grant, canonical(intent), record.body.installationId);
           // A kept summary needs two completions and at least one kept file.
           // Check each remaining completion against its own intent below.
           if (item.postKept && role === "video") {
@@ -230,16 +224,6 @@ export async function saveReturnedPins(state: string, names: string[]) {
             incomplete();
             kept.run(id);
           }
-          if (intent && (role === "video" || role === "manifest") &&
-            dispute.run(Number(!!item.withdrawn), canonical(intent), id, ipfsUri(intent.uri), source, role, canonical(intent)).changes) {
-            // Never reinstate this permission. The lost flag also prevents a
-            // later matching placement from capturing the dispatch again.
-            disableReadback.run(id);
-            doubt.run(id);
-            continue;
-          }
-          const lost = item.active && !!intent && !confirmed(item);
-          if (lost && item.publishing && capture) capture.run(id, item.grant, canonical(intent), record.body.installationId);
           save.run(id, intent ? ipfsUri(intent.uri) : item.address ?? "", source, role, intent ? canonical(intent) : null,
             Number(lost), Number(!!item.withdrawn));
           if (lost) {
