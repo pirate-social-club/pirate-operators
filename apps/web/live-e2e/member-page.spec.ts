@@ -1633,10 +1633,14 @@ for (const status of [403, 404]) test("a community " + status + " with stalled J
   expect(visitor.reads).not.toContain(probe);
 });
 
-import { practice } from "./fixtures/member-practice.ts";
+import { practice, withWorklet } from "./fixtures/member-practice.ts";
 for (const activity of ["study", "sing", "missing", "dance"] as const)
   test("packed signed-in practice " + activity, async ({ page }) => {
     test.setTimeout(75000);
-    await phone(page, host);
-    await practice(page, host, origin, canonicalOrigin, communityId, activity);
+    const visit = async (browserPage: Page) => {
+      await phone(browserPage, host);
+      await practice(browserPage, host, origin, canonicalOrigin, communityId, activity);
+    };
+    if (activity === "sing") await withWorklet(site, host, visit);
+    else await visit(page);
   });

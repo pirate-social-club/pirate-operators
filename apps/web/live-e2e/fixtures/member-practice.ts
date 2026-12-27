@@ -1,4 +1,8 @@
-import { expect, type Page } from "@playwright/test";
+import { execFileSync } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { createServer } from "node:https";
+import { join } from "node:path";
+import { chromium, expect, type Page } from "@playwright/test";
 import { createHash, randomUUID } from "node:crypto";
 import { fixtureInstrumentalWav } from "../../karaoke-e2e/fixture.ts";
 import { fixtureOwner } from "../account-fixture.ts";
@@ -14,6 +18,41 @@ const ticketId = hex("a"), proof = "e".repeat(64);
 const accountId = "11111111-1111-4111-8111-111111111111";
 const line = { lineId: hex("4"), ordinal: 1, text: "Across the water", startMs: 0, endMs: 1400, words: [] };
 
+// Chromium loads AudioWorklets outside Playwright routes. Serve only the
+// packed scripts over isolated loopback TLS so the real script-src applies.
+export async function withWorklet(site: string, host: string, run: (page: Page) => Promise<void>) {
+  const pem = execFileSync("openssl", [
+    "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+    "-nodes", "-subj", "/CN=localhost", "-days", "1", "-keyout", "-", "-out", "-",
+  ], { stdio: ["ignore", "pipe", "ignore"] });
+  const name = new URL(host).hostname;
+  const local = createServer({ key: pem, cert: pem }, async (req, res) => {
+    const file = req.url ?? "";
+    const bytes = req.headers.host === name && /^\/app\/(?:[\w-]+\/)*[\w.-]+\.js$/.test(file)
+      && await readFile(join(site, file)).catch(() => null);
+    if (!bytes) return void res.writeHead(404).end();
+    res.writeHead(200, { "Content-Type": "text/javascript" }).end(bytes);
+  });
+  await new Promise<void>((resolve, reject) => {
+    local.once("error", reject);
+    local.listen(0, "127.0.0.1", resolve);
+  });
+  try {
+    const { port } = local.address() as { port: number };
+    const browser = await chromium.launch({ args: [
+      "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", "--no-proxy-server",
+      "--host-resolver-rules=MAP " + name + " 127.0.0.1:" + port + ", MAP * ~NOTFOUND",
+    ] });
+    try {
+      await run(await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 390, height: 844 },
+        serviceWorkers: "block", ignoreHTTPSErrors: true }));
+    } finally { await browser.close(); }
+  } finally {
+    local.closeAllConnections();
+    local.close();
+  }
+}
+
 export async function practice(page: Page, host: string, origin: string, canonicalOrigin: string,
   communityId: string, activity: "study" | "sing" | "missing" | "dance") {
   page.setDefaultTimeout(12000);
@@ -23,11 +62,6 @@ export async function practice(page: Page, host: string, origin: string, canonic
   await page.addInitScript(({ scope, token }) => {
     sessionStorage.setItem("pirate.named-member.scope", JSON.stringify({ scope, until: Date.now() + 3600000 }));
     sessionStorage.setItem("pirate.named-member.token", token);
-    const load = AudioWorklet.prototype.addModule;
-    AudioWorklet.prototype.addModule = async function (url, options) {
-      const script = await (await fetch(url)).blob();
-      return load.call(this, URL.createObjectURL(script), options);
-    };
   }, { scope, token });
   const song = { chainId: 6343, postsContract: hex("1", 40), postId, communityId, lyricRevision: 1 };
   const lessonId = randomUUID(), attemptId = randomUUID();
@@ -39,9 +73,11 @@ export async function practice(page: Page, host: string, origin: string, canonic
     progress: { total: 1, resolved: 0, mastered: 0, presentations: 0, presentationCap: 3, firstPassGraded: 0, firstPassCorrect: 0 },
     qualification: "not_evaluated",
   };
+  const completed = { ...lesson, status: "completed", current: null, completedAt: Date.now(), completionReason: "all_resolved",
+    progress: { ...lesson.progress, resolved: 1, mastered: 1, presentations: 1, firstPassGraded: 1, firstPassCorrect: 1 } };
   const attempt = { attemptId, line: lesson.current.line, lesson: { lessonId, presentationNumber: 1, takeNumber: 1 } };
   const ticket = { ticket: { body: { ticketId } }, socketUrl: canonicalOrigin.replace("https:", "wss:") + "/attempt", proof };
-  const counts = { lessons: 0, answers: 0, tickets: 0, sockets: 0, frames: 0, scores: 0, captures: 0, guides: 0, clips: 0 };
+  const counts = { lessons: 0, answers: 0, tickets: 0, sockets: 0, frames: 0, scores: 0, finishes: 0, captures: 0, guides: 0, clips: 0 };
   const { privateCapture, publicityPolicyHash } = danceCaptureV2Fixture();
   const { captureHash: _, consent: ignored, ...base } = privateCapture;
   const now = Date.now(), referenceId = randomUUID();
@@ -71,7 +107,11 @@ export async function practice(page: Page, host: string, origin: string, canonic
     counts.sockets++;
     expect(socket.url()).toBe(origin.replace("https:", "wss:") + "/attempt?ticketId=" + ticketId + "&proof=" + proof);
     socket.onMessage(message => {
-      if (typeof message !== "string" && ++counts.frames === 8) {
+      if (typeof message === "string") {
+        if (JSON.parse(message).type === "finish") counts.finishes++;
+        return;
+      }
+      if (++counts.frames === 8) {
         counts.scores++;
         socket.send(JSON.stringify({ type: "line_scores", latestLineId: line.lineId,
           lineScores: [{ lineId: line.lineId, scoredLineIndex: 0, score: 0.82, uncertain: false }] }));
@@ -130,9 +170,10 @@ export async function practice(page: Page, host: string, origin: string, canonic
       expect(Number(h["x-study-duration-ms"])).toBeGreaterThan(900);
       counts.answers++;
       return json({ attempt: { ...attempt, state: "assessed", grade: { correct: true, heardTranscript: line.text, matchKind: "exact" } },
-        lesson: { ...lesson, status: "completed", current: null, completedAt: Date.now(), completionReason: "all_resolved",
-          progress: { ...lesson.progress, resolved: 1, mastered: 1, presentations: 1, firstPassGraded: 1, firstPassCorrect: 1 } } });
+        lesson: completed });
     }
+    if (action === "study/lessons/" + lessonId) return json(counts.answers ? completed : lesson);
+    if (action === "study/lessons/" + lessonId + "/publication") return json({ state: "private" });
     if (action === "karaoke/posts/" + postId + "/instrumental")
       return activity === "missing" ? json({ error: "public_song_not_found" }, 404)
         : route.fulfill({ contentType: "audio/mpeg", body: fixtureInstrumentalWav(4000), headers });
@@ -144,7 +185,7 @@ export async function practice(page: Page, host: string, origin: string, canonic
     }
     if (action === "karaoke/attempt" && search === "?postId=" + postId) {
       expect(h["x-study-account"]).toBe(address);
-      if (counts.scores) return json({ state: "finished", record: { consented: false, consent: null, publication: null },
+      if (counts.scores && counts.finishes) return json({ state: "finished", record: { consented: false, consent: null, publication: null },
         result: { body: { ticketId, status: "completed", summary: { scoreBps: 8200 }, lines: [], unmeasuredCount: 0,
           presentation: { finalScore: 0.82, lyricsScore: 0.88, timingScore: null, timingTrend: "on_time",
             scoredLineCount: 1, uncertainLineCount: 0, bestCombo: 1 } } } });
@@ -175,7 +216,7 @@ export async function practice(page: Page, host: string, origin: string, canonic
       owner: false, cursor: null, choices: [{ ...target, durationMs: 6000, title: "Dance 1", playback: "ready", recordingAllowed: true }] });
     if (action === "dance/latest") return json(null);
     if (action === "dance/reference") return json({ target, url: canonicalOrigin + playback, expiresAt: now + 90000, renewAt: now + 60000 });
-    if (path === "/api/named/actions" + playback && movie) {
+    if (action === playback.slice(5) && movie) {
       counts.clips++;
       return route.fulfill({ body: movie, contentType: "video/mp4", headers });
     }
@@ -232,7 +273,7 @@ export async function practice(page: Page, host: string, origin: string, canonic
         await expect.poll(() => counts.frames, { timeout: 15000 }).toBeGreaterThan(7);
         await expect.poll(() => page.locator(".live-karaoke-overlay audio").first().evaluate((a: HTMLAudioElement) => a.currentTime)).toBeGreaterThan(0.1);
         await expect(page.getByText("Great work!", { exact: true }).first()).toBeVisible({ timeout: 15000 });
-        expect([counts.tickets, counts.sockets, counts.scores]).toEqual([1, 1, 1]);
+        expect([counts.tickets, counts.sockets, counts.scores, counts.finishes]).toEqual([1, 1, 1, 1]);
       }
     }
   } finally {
