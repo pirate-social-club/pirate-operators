@@ -598,7 +598,11 @@ export async function createWeb2Setup(
           return;
         }
         if (queued) await file.clear().catch(() => {});
-      } else if (floor && recheck?.floor !== floor && enrollmentStep(journal) === "registered" &&
+      } else if (floor && recheck?.floor === floor) {
+        // Retry even before startup or when the registrar is unreachable.
+        try { await recheck.flushMismatch(); }
+        catch { deliveryFault = "hns_primary_approval_damaged"; }
+      } else if (floor && enrollmentStep(journal) === "registered" &&
           input.serviceHomeMatched !== false && (!requiredController || requiredController === journal.request?.controller)) {
         // Save the highest signed placement even before a restored site can
         // request a replacement. Only the prompt and delivery need startup.

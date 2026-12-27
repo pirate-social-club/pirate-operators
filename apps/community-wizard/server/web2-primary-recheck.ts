@@ -98,6 +98,14 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
     saved = next;
     challenge = null;
   }
+  // A verified mismatch invalidates older work even when the disk is
+  // read-only. Only this transition can take effect before its write.
+  let mismatchPending = false;
+  async function flushMismatch() {
+    if (!mismatchPending) return;
+    await file.write(saved);
+    mismatchPending = false;
+  }
   function view(): PrimaryRecheckView {
     if (saved.state === "unsent" || (!saved.request && !verified)) return { ipv4, state: "checking", challenge: null };
     if (!saved.request && (!challenge || Number(challenge.message.validUntil) <= now())) {
@@ -129,7 +137,11 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
     // conflict can retire that request and ask for a new signature.
     if (sequence < Math.max(saved.sequence, saved.newest)) return;
     if (saved.request && saved.state !== "checking" && saved.state !== "unsent") {
-      if (sequence > Math.max(saved.sequence, saved.newest)) await save({ ...saved, newest: sequence });
+      if (sequence > Math.max(saved.sequence, saved.newest)) {
+        saved = { ...saved, newest: sequence };
+        mismatchPending = true;
+      }
+      await flushMismatch();
       return;
     }
     if (saved.state === "checking" && sequence === saved.sequence) return;
@@ -137,10 +149,12 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
       verified = false;
       challenge = null;
       const unsent = saved.state === "unsent" ? saved.request : null;
-      await save({ ...saved, state: saved.request && !unsent ? "outdated" : "required",
-        sequence, request: null, retryAt: 0, newest: 0 });
+      saved = { ...saved, state: saved.request && !unsent ? "outdated" : "required",
+        sequence, request: null, retryAt: 0, newest: 0 };
+      mismatchPending = true;
       if (unsent) supersededNonce = unsent.message.nonce;
     }
+    await flushMismatch();
     verified = eligible;
   }
   async function deliver(client: ReturnType<typeof createHostedEnrollmentClient>, status: () => Promise<unknown>) {
@@ -174,7 +188,7 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
     await status();
   }
   return {
-    floor, view, submit, prepareDispatch, deliver, mismatch,
+    floor, view, submit, prepareDispatch, deliver, mismatch, flushMismatch,
     unsent: () => saved.state === "unsent",
     superseded: (nonce: unknown) => nonce === supersededNonce,
     checkStatus(approval: unknown) {
