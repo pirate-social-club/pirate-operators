@@ -279,6 +279,17 @@ test.each([
   },
 );
 
+test("changing the owner while the export code opens sends no private request", async () => {
+  const api = fixture(), app = mount();
+  app.history.remember(lessonId, "post-a");
+  await vi.waitFor(() => expect(app.history.available()).toBe(true));
+  const pending = observe(app.history.download());
+  app.setOwner({ ...privateOwner, accountId: otherUUID });
+  expect((await pending).ok).toBe(false);
+  expect(api.requests).toEqual([]);
+  expectNoFiles(api);
+});
+
 test("same wallet with replaced private UUID cannot rebind or dispatch the old saved selection", async () => {
   const api = fixture(),
     app = mount();

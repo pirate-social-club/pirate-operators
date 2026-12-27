@@ -1,7 +1,6 @@
 // App-owned saved-history producer. Retains identity metadata, never a disposed
 // Study client/action. Same-origin cookies and the server own private authority.
 import { createEffect, createSignal, onCleanup } from "solid-js";
-import { learningRequest } from "../karaoke/operator-learning-http.ts";
 import { recheckSessionOn401 } from "../live/session-recheck.ts";
 
 export interface StudyHistorySession {
@@ -104,6 +103,9 @@ export function createSavedStudyHistory(
       const selected = saved();
       const current = () => active && saved() === selected && available();
       if (!selected || !current())
+        throw new Error("Private history is unavailable for this account.");
+      const { learningRequest } = await import("../karaoke/operator-learning-http.ts");
+      if (!current())
         throw new Error("Private history is unavailable for this account.");
       const history = await learningRequest<{
         schema?: string;

@@ -1,10 +1,6 @@
 // App-owned original-ticket history. No activity client, private body, audio or
 // credential is retained with metadata. Cookies/server guards own authority.
 import { createEffect, createSignal, onCleanup } from "solid-js";
-import {
-  isLearningAuthorityLoss,
-  learningRequest,
-} from "./operator-learning-http.ts";
 import { recheckSessionOn401 } from "../live/session-recheck.ts";
 
 export interface KaraokeHistoryTicket {
@@ -172,6 +168,9 @@ export function createSavedKaraokeHistory(
         saved() === selected &&
         available();
       if (!selected || !auth || !current())
+        throw new Error("Private history is unavailable for this account.");
+      const { isLearningAuthorityLoss, learningRequest } = await import("./operator-learning-http.ts");
+      if (!current())
         throw new Error("Private history is unavailable for this account.");
       const history = await learningRequest<{
         schema?: string;

@@ -1,4 +1,4 @@
-import { memberFetch } from "../live/member-service.ts";
+import { memberFetch, publicService } from "../live/member-service.ts";
 import { STUDY_SPEECH_BUSY_MESSAGE } from "./studying-recording-policy.ts";
 import { practiceReadSignal } from "../live/practice-read.ts";
 import { chainWaitCode, chainWaitWords } from "../live/chain-wait.ts";
@@ -214,7 +214,7 @@ export function createStudyClient(
     signal: practiceReadSignal(),
     headers: { accept: "application/json" },
   });
-  /** The account is asked for beside the lesson. The server compares the session
+  /** On the cookie site the account is asked for beside the lesson. The server compares the session
    * with the cookie and the token this request came with, so nothing begins for
    * another account; a sign-in in another tab meanwhile shows only here. A good
    * answer counts for a lesson that was already open and came first. After a new
@@ -222,7 +222,9 @@ export function createStudyClient(
   let asked: { readonly answer: Promise<Response>; readonly older: boolean } | undefined;
   async function beside<T>(lesson: Promise<T>) {
     asked = undefined;
-    if (!firstPrivateOpen) return lesson;
+    // A named session check renews the expiry captured by the lesson request.
+    // Leave it to remember() after the lesson settles and before exposing it.
+    if (!firstPrivateOpen || publicService) return lesson;
     const early = askSession();
     let answered = false;
     const done = () => { answered = true; };
