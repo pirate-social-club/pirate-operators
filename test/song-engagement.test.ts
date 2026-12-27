@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { communityFetch } from "../services/community-application.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 
 import { cp, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -87,16 +88,16 @@ test("a published song has one public thread without private viewer state", { ti
   env.SONG_ENGAGEMENT = async () => null;
   assert.equal((await read(poster)).viewer?.access, "verify");
   assert.equal((await send(poster, up)).status, 403);
-  env.SONG_ENGAGEMENT = async scope => ({ ...scope, accountId: "another", subject: hashText("opaque") });
+  env.SONG_ENGAGEMENT = async scope => ({ ...scope, accountId: "another", expiresAt: Date.now() + 60_000, subject: hashText("opaque") });
   assert.equal((await send(poster, up)).status, 503);
-  env.SONG_ENGAGEMENT = async scope => ({ ...scope, action: "read", subject: hashText("opaque") });
+  env.SONG_ENGAGEMENT = async scope => ({ ...scope, action: "read", expiresAt: Date.now() + 60_000, subject: hashText("opaque") });
   assert.equal((await send(poster, up)).status, 503);
   env.SONG_ENGAGEMENT = async () => { throw Error("service offline"); };
   assert.equal((await read(poster)).viewer?.access, "unavailable");
   let collision = false;
   // Simulated provider only. No launch URL, claim or client attestation.
   env.SONG_ENGAGEMENT = async scope => ({
-    ...scope, subject: hashText(collision ? accountId : scope.accountId),
+    ...scope, expiresAt: Date.now() + 60_000, subject: hashText(collision ? accountId : scope.accountId),
   });
   assert.equal((await read(poster)).viewer?.access, "verified");
   assert.equal((await send(reader, up)).status, 403);
@@ -132,6 +133,8 @@ test("a published song has one public thread without private viewer state", { ti
   const [root, repeated] = await Promise.all([write(poster, original), write(poster, original)]);
   assert.deepEqual(root, repeated);
   const reply = request(second.authorId, comment("🎵".repeat(1000), root.targetId));
+  // Drop the first reply. Recovery must use the same command and target.
+  assert.equal((await send(reader, reply)).status, 200);
   const response = await write(reader, reply);
   assert.equal((await send(reader, { ...reply, body: "changed" })).status, 409);
   await write(reader, request(second.authorId, vote("up", 0, root.targetId)));
@@ -162,6 +165,55 @@ test("a published song has one public thread without private viewer state", { ti
     assert.deepEqual(await success(Promise.resolve(view)), await read(poster));
     assert.deepEqual(await success(call(named, { method: "POST", headers: { ...headers, "content-type": "application/json" },
       body: JSON.stringify(original) })), root);
+    if (index === 0) {
+      const verify = env.SONG_ENGAGEMENT;
+      const snapshot = () => db.prepare(`SELECT
+        (SELECT count(*) FROM song_commands) AS receipts,
+        (SELECT count(*) FROM song_participants) AS participants,
+        (SELECT count(*) FROM song_comments) AS comments,
+        (SELECT body FROM song_comments WHERE id=?) AS original`).bind(root.targetId).first();
+      for (const [change, expected] of [
+        ["controller", 403], ["page", 403], ["generation", 403], ["scope", 409],
+        ["unavailable", 503], ["cancel", 409], ["expiry", 503],
+      ] as const) {
+        await t.test("pending command loses authority on " + change, async () => {
+          const before = await snapshot(), abort = new AbortController();
+          const current = structuredClone(configuration());
+          const ordinary = change === "controller" || change === "cancel" || change === "expiry";
+          const command = change === "controller"
+            ? request(controller.authorId, { kind: "remove", commentId: root.targetId })
+            : request(ordinary ? controller.authorId : author.authorId, comment("pending"));
+          let checked = false, time = Date.now();
+          env.SONG_ENGAGEMENT = async scope => {
+            checked = true;
+            if (change === "controller") current.controller = current.publisher;
+            if (change === "page") current.app.memberOrigins = pages.slice(1);
+            if (change === "generation") current.configurationRevision++;
+            if (change === "scope") current.app.label += " changed";
+            if (change === "cancel") abort.abort();
+            return { ...scope, subject: hashText(scope.accountId), expiresAt: time + 1000 };
+          };
+          const authority = async () => {
+            if (checked && change === "expiry") time += 1000;
+            return current;
+          };
+          const result = await communityFetch(new Request(deployment.origin + (ordinary ? path : named), {
+            method: "POST", signal: abort.signal, body: JSON.stringify(command),
+            headers: { "content-type": "application/json", ...(ordinary
+              ? { origin: deployment.origin, cookie: owner.cookie, "x-csrf-token": owner.session.csrf } : headers) },
+          }), env, {
+            configuration: authority, freshConfiguration: authority, settledConfiguration: authority,
+            onlySlow: () => checked && change === "unavailable", now: () => time,
+            verifyLogin: async () => assert.fail("unexpected login"),
+            creatorHealth: async () => assert.fail("unexpected creator service"),
+          });
+          assert.ok(checked, await result.clone().text());
+          assert.deepEqual(await snapshot(), before, change + " must not commit a command or effect");
+          assert.equal(result.status, expected);
+        });
+      }
+      env.SONG_ENGAGEMENT = verify;
+    }
     const change = request(author.authorId, vote(index === 1 ? "down" : "up", 3 + index));
     assert.deepEqual(await success(call(named, { method: "POST", headers: { ...headers, "content-type": "application/json" },
       body: JSON.stringify(change) })), { requestId: change.requestId, targetId: postId });
