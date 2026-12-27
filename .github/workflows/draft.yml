@@ -239,6 +239,7 @@ jobs:
           LANE: ${{ inputs.lane }}
           TESTS: ${{ inputs.tests }}
           REPEAT: ${{ inputs.repeat }}
+          MACHINE: 1/${{ inputs.machines || '1' }}
         run: node harness/ci/lane-tests.mjs select
       - name: Restore what failed last in this lane
         if: steps.named.outputs.has_browser == 'true'
