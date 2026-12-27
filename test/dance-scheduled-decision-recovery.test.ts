@@ -912,7 +912,7 @@ async function setupScheduledRecoveryFixture(t: {
   const learnerC = await signIn(learnerCAcct);
   const learnerD = await signIn(learnerDAcct);
 
-  async function recordAndSubmit(
+  async function recordTake(
     user: Awaited<ReturnType<typeof signIn>>,
     opts: { showPubliclyIfPassed: boolean },
   ) {
@@ -999,18 +999,21 @@ async function setupScheduledRecoveryFixture(t: {
     assert.equal(upTake.status, 200);
     await drainJobs();
 
+    const body = JSON.stringify({
+      commandId: `cmd-sub-${seq}`,
+      captureId: capture.captureId,
+      mediaId: takeMedia.id,
+      recordingSha256: `0x${takeSha}`,
+      showPubliclyIfPassed: opts.showPubliclyIfPassed,
+      ...(persisted && { publicationConsent: VIDEO_CONSENT }),
+    });
+    return { capture, takeMedia, body };
+  }
+
+  async function recordAndSubmit(user: Awaited<ReturnType<typeof signIn>>, opts: { showPubliclyIfPassed: boolean }) {
+    const { capture, takeMedia, body } = await recordTake(user, opts);
     const submitRes = await apiCall("/api/dance/reviews", {
-      method: "POST",
-      user,
-      contentType: "application/json",
-      body: JSON.stringify({
-        commandId: `cmd-sub-${seq}`,
-        captureId: capture.captureId,
-        mediaId: takeMedia.id,
-        recordingSha256: `0x${takeSha}`,
-        showPubliclyIfPassed: opts.showPubliclyIfPassed,
-        ...(persisted && { publicationConsent: VIDEO_CONSENT }),
-      }),
+      method: "POST", user, contentType: "application/json", body,
     });
     assert.equal(
       submitRes.status,
@@ -1067,6 +1070,7 @@ async function setupScheduledRecoveryFixture(t: {
     getReleaseStagePutCalls: () => releaseStagePutCalls,
     close, jobs, postingAttempts: () => postingAttempts,
     apiCall,
+    recordTake,
     recordAndSubmit,
     postVerdict,
   };
@@ -1143,6 +1147,74 @@ async function tickTwice(f: ReturnedSite, publishing = false) {
     for (const job of f.jobs.splice(0)) await f.dance.process(job);
   }
 }
+
+test("Submit replay for a copied unsubmitted recording cannot authorize sharing on Pass", async t => {
+  const { site, original, copy } = await returnFixture(t);
+  const { capture, takeMedia, body } = await site.recordTake(site.learnerA, { showPubliclyIfPassed: true });
+  const id = capture.captureId;
+  const submit = (f: ReturnedSite) => f.apiCall("/api/dance/reviews", {
+    method: "POST", user: f.learnerA, contentType: "application/json", body,
+  });
+  await site.close();
+  const snapshot = await copy(original, "before-submit");
+  const continuing = await site.reopen(original);
+  assert.equal((await submit(continuing)).status, 200);
+  assert.equal((await memberReview(continuing, id)).publicationChoice.showPubliclyIfPassed, true);
+  await continuing.close();
+
+  const f = await site.reopen(await copy(snapshot, "returned", "6".repeat(64)));
+  for (let i = 0; i < 2; i++) assert.equal((await submit(f)).status, 200);
+  const awaiting = await memberReview(f, id);
+  assert.equal((await f.apiCall(`/api/media/${takeMedia.id}/playback`, { user: f.learnerA })).status, 200);
+  assert.equal((await f.postVerdict(id, "replayed-pass", "pass")).status, 200);
+  await tickTwice(f);
+  const passed = await memberReview(f, id);
+  assert.equal(passed.canonical?.verdict, "pass");
+  assert.equal(f.getReleaseStagePutCalls(), 0, "replaying Submit must not revive a copied yes");
+  assert.equal(awaiting.publicationChoice.showPubliclyIfPassed, false);
+  assert.deepEqual(await publicClips(f), []);
+  const token = passed.publicationChoice.renewalToken;
+  assert.ok(token);
+  assert.equal((await visibility(f, id, "renew-replayed", passed.revision, true, token)).status, 200);
+  await tickTwice(f);
+  assert.equal(f.getReleaseStagePutCalls(), 1);
+  assert.equal((await publicClips(f)).length, 1);
+  assert.equal(f.publishCallsFor(id), 1);
+});
+
+test("twenty older held Dance videos leave a storage turn for the next member", async t => {
+  const { site, original, copy } = await returnFixture(t, true);
+  const older: string[] = [];
+  for (const user of [site.learnerA, site.learnerB, site.learnerC, site.learnerD]) {
+    for (let i = 0; i < 5; i++) {
+      const { reviewId } = await site.recordAndSubmit(user, { showPubliclyIfPassed: true });
+      assert.equal((await site.postVerdict(reviewId, `waiting-pass-${older.length}`, "pass")).status, 200);
+      older.push(reviewId);
+    }
+  }
+  const next = crypto.randomUUID();
+  const waiting = await site.db.prepare(`UPDATE community_media SET body=json_set(body,'$.waitingSince',?)
+    WHERE state='publishing'`).bind(site.nowMs() - 1).run();
+  assert.equal(waiting.meta.changes, 20);
+  // Another member's ordinary clip at the tail of the same storage queue.
+  await site.db.prepare(`INSERT INTO community_media(id,community_id,account_id,request_id,revision,state,purpose,expires_at,ready_at,body)
+    SELECT ?1,community_id,?2,?1,revision,state,purpose,expires_at,ready_at,
+      json_set(body,'$.id',?1,'$.accountId',?2,'$.requestId',?1,'$.waitingSince',?3)
+    FROM community_media WHERE state='publishing' LIMIT 1`).bind(next, "waiting-member", site.nowMs()).run();
+  await site.close();
+  const f = await site.reopen(await copy(original, "returned", "7".repeat(64)));
+  await f.dance.tick();
+  assert.ok(f.jobs.some(job => job.mediaId === next), "the next member must get a storage turn");
+  for (const job of f.jobs.splice(0)) await f.dance.process(job);
+  assert.equal(f.postingAttempts(), 1);
+  const held = await memberReview(f, older[0]!);
+  assert.ok(held.publicationChoice.renewalToken);
+  assert.equal((await visibility(f, older[0]!, "restore-turn", held.revision, true, held.publicationChoice.renewalToken)).status, 200);
+  await f.dance.tick();
+  const winner = await f.db.prepare("SELECT released_media_id FROM dance_private_video_releases WHERE review_id=?")
+    .bind(older[0]!).first<string>("released_media_id");
+  assert.ok(f.jobs.some(job => job.mediaId === winner), "a renewed winner must return to storage");
+});
 
 test("a copied yes cannot stage on Pass, repeated return or replay until the learner renews that clip", async t => {
   const { site, original, copy } = await returnFixture(t);
