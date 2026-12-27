@@ -3574,6 +3574,17 @@ function CommunityPage(props: {
     shown: () => !walletPage && !practiceOpen() &&
       (view() === "community" || (view() === "home" && !fullScreenHome())),
   });
+  // A named song can be reached from Home without remounting the application.
+  // Keep the callback stable through sign-in and load the sheet only on a command.
+  type SongCheck = ReturnType<typeof import("../shell/song-verification.tsx").createSongVerification>;
+  const [songCheck, setSongCheck] = createSignal<SongCheck>();
+  const verifyMemberSong: NonNullable<ShellIntegrations["verifySongEngagement"]> = async scope => {
+    const { createSongVerification } = await import("../shell/song-verification.tsx");
+    if (!appOwner || scope.signal.aborted || !namedReady()) return false;
+    const check = songCheck() ?? runWithOwner(appOwner, () => createSongVerification("member"));
+    setSongCheck(check);
+    return check.verify(scope);
+  };
   if (props.createBoard) {
     songBoard = props.createBoard(() => {
       if (view() !== "song" || walletPage || practiceOpen() || paymentPage() || !showsPage() ||
@@ -3958,6 +3969,8 @@ function CommunityPage(props: {
                 danceNavigation: danceNavigation(),
                 danceSongSwitch: danceSongSwitch(),
                 songOperator: songOperator(),
+                verifySongEngagement: props.integrations?.verifySongEngagement ??
+                  (namedReady() && window.pirateAddressGuard && !props.createBoard ? verifyMemberSong : undefined),
                 songLeaderboard: songBoard?.navigation,
                 useSong: videoPublishing() ? (postId) => openVideoComposer(postId) : undefined,
                 communityMembership: shellMembership(),
@@ -4215,6 +4228,7 @@ function CommunityPage(props: {
       <NotOpenYet slow={notOpenSlow()} checking={publicRefreshing()} onCheck={() => void refresh()} />
     }>
       {songBoard ? <songBoard.Surfaces>{appShell()}</songBoard.Surfaces> : appShell()}
+      <Show when={songCheck()} keyed>{check => <check.Sheet />}</Show>
     </Show>
   );
   return publicService ? (

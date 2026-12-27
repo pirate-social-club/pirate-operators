@@ -1125,7 +1125,9 @@ sudo sha256sum /var/lib/pirate-web2-operator/*.json
 
 Those are two more fields of the same object in `choices.json`. Change nothing else there except the ENS fields, because setup refuses other changed choices.
 
-Setup compares the recognition key with the profile before anything is signed. A mistake there could not be corrected after registration. The operator sends the key to the server’s memory, straight from Infisical. Before that, the administrator logs in to the server with the account in `ADMIN_DESTINATION` and stays logged in until setup has started. Without an open login of that account, Ubuntu removes the file as soon as it has been sent. `IDENTIFY_HOST` is the host in the binding.
+Before sending the recognition key, check the address mode in `choices.json`. The optional `hnsHostname` above redirects to `hostname`. If `hostnameMode` is `hns-primary`, stop here and do not send the key. This release lacks the trusted registrar pin for a primary Handshake name. Even with `services`, setup refuses with `hns_primary_trust_unavailable` before it touches the key file. Wait for a release with independently reviewed registrar trust. Do not change the mode to get past the check.
+
+Setup compares the recognition key with the profile before anything is signed. A mistake there could not be corrected after registration. The administrator logs in to the server with the account in `ADMIN_DESTINATION`, checks that `/dev/shm/recognition-key.json` is absent (even a broken symbolic link counts as occupied) and keeps the login open through cleanup. If the path is occupied, stop. The operator then sends the key straight from Infisical to the server’s memory. `IDENTIFY_HOST` is the host in the binding.
 
 ```sh
 (
@@ -1136,7 +1138,9 @@ infisical secrets get ACRCLOUD_ACCESS_KEY --projectId "$PROJECT_ID" --env stagin
 )
 ```
 
-The administrator then runs setup at once. It reads the key once and removes the file before anything else, whatever the result.
+The administrator then runs setup at once. Setup checks the choices and registrar trust for a primary name first. An early refusal can leave the file untouched. Once setup reads the key, it removes the file before continuing, even if a later step fails. If removal fails, setup reports `recognition_credentials_not_removed`.
+
+If the transfer or setup stops early, or removal fails, wait until both have stopped. Without displaying the contents or following links, the administrator checks `/dev/shm/recognition-key.json`. If a file remains, remove it only after confirming it is the private, single-link regular file that account staged for this attempt. Verify that the path no longer exists. If unsure or unable to remove it, stop and resolve this before retrying. Never rely on logout for cleanup.
 
 ```sh
 sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json </dev/null
@@ -1146,7 +1150,7 @@ Redirecting stdin from `/dev/null` makes setup stop cleanly at `awaiting_review`
 
 | It stops with | What to do |
 | --- | --- |
-| `awaiting_recognition_check` | There was no key file. Every run removes it, also one that stops, and the server removes it when the last login of the account that sent it ends. Keep one open, send the key again and rerun |
+| `awaiting_recognition_check` | Setup still needs the key for this profile. Check the mode and file path as above, keep the login open, send a fresh copy and rerun |
 | `host_setup_recognition_access_key_raw_sha256`, `host_setup_recognition_access_key_mismatch` | The binding has the wrong key digest. Make the binding, the evidence, the profile and `services.json` again |
 | `preflight_refused` | Correct the listed check and rerun. `endpoint_reachability` means that [the registration service](#registration-service) does not answer, normally because it has not been created yet. The missing storage and speech keys are expected and are not listed |
 | `waiting_for_current_block` | The newest block is too old. Rerun after a minute |

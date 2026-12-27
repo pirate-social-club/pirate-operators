@@ -1,6 +1,8 @@
 // An unconfirmed deletion, a lost answer, an early offset, a second poller,
 // a rejected update, or an unanswered button can strand or duplicate a chat.
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { mkdir, mkdtemp, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -417,6 +419,41 @@ test("a legacy chat number without a time cannot silence a new command", async t
   f.bot.store.set("control:" + actorKey(actor), 900000);
   await f.bot.command("/start");
   assert(f.bot.sent.some(row => row.message.kind === "text" && row.message.home));
+});
+
+test("one failed state read after setup resumes one reader at the saved offset", async t => {
+  const f = await fixture(t);
+  await f.connect();
+  const saved = JSON.parse(await readFile(f.setup.statePath, "utf8"));
+  saved.nextUpdate = { offset: 72, at: Math.floor(Date.now() / 1000) };
+  await writeFile(f.setup.statePath, JSON.stringify(saved));
+
+  // Reconciliation succeeds. Only the reader's first open of this state file fails.
+  const open = fs.promises.open;
+  let reads = 0;
+  fs.promises.open = async (...args) => {
+    if (args[0] === f.setup.statePath && ++reads === 2)
+      throw Object.assign(new Error("read failed"), { code: "EIO" });
+    return open(...args);
+  };
+  syncBuiltinESMExports();
+  t.after(() => { fs.promises.open = open; syncBuiltinESMExports(); });
+
+  const owner = await f.open();
+  const { waits, wait } = retryClock();
+  const stop = await f.start(owner, wait);
+  await until(() => waits.length === 1);
+  assert.equal(waits[0]!.ms, 1000);
+  assert.equal(f.polls.length, 0);
+  assert.equal((await owner.read()).polling, "stopped");
+  await assert.rejects(f.start(), /telegram_polling_active/);
+  waits[0]!.finish();
+  await until(() => f.polls.length === 1);
+  assert.equal((await owner.read()).polling, "connected");
+  await stop();
+  assert.deepEqual(f.polls.map(p => p.offset), [72]);
+  assert.equal(f.api.aborted, 1);
+  assert.deepEqual(JSON.parse(await readFile(owner.statePath, "utf8")), saved);
 });
 
 test("an unreadable lease pauses fetching, a proven loss stops it and Settings follows the reader", async t => {

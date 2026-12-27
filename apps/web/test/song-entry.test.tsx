@@ -1,6 +1,10 @@
+// @vitest-environment-options {"url":"https://member.invalid/"}
+// A guest's first vote must survive sign-in and a held thread without
+// bypassing the address guard, sending before readback or sending twice.
 // Exercise the automatic entry. A linked song can lose either input at boot,
 // Back can replace the draft, and a launch or late poll must never approve it.
 import { afterEach, expect, test, vi } from "vitest";
+import { ordinarySignInMessage } from "../../../packages/community/ordinary-sign-in.ts";
 import type { SongLeaderboardSource } from "../src/shell/interfaces.ts";
 
 const qr = vi.hoisted(() => vi.fn(async (_url: string, _options: { width: number; margin: number }) => "data:image/png;base64,AA=="));
@@ -24,21 +28,47 @@ afterEach(() => {
   dispose?.();
   dispose = undefined;
   qr.mockClear();
+  vi.doUnmock("@megaeth-labs/wallet-sdk");
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   document.body.replaceChildren();
   history.replaceState(null, "", "/");
 });
 
-async function mount(mode: "desktop" | "board" | "phone" | "disabled" | "unsafe") {
+async function mount(mode: "desktop" | "board" | "phone" | "disabled" | "unsafe" | "member") {
   vi.resetModules();
   const root = document.body.appendChild(document.createElement("div"));
   root.id = "app";
   history.replaceState(null, "", "/#song-" + postId);
   const original = location.href;
+  const member = mode === "member";
+  const address = `0x${"6".repeat(40)}` as const;
+  const service = "https://service.invalid";
+  const canonicalOrigin = member ? "https://community.invalid" : location.origin;
+  const engagement = "/api/named/actions/posts/" + postId + "/engagement";
+  const guarded: string[] = [];
+  if (member) {
+    vi.stubGlobal("pirateEarlyReads", Object.assign(new Map(), {
+      publicService: service, expectedCommunityId: communityId, communityOrigin: canonicalOrigin,
+      memberGeneration: 2,
+    }));
+    const guard: NonNullable<Window["pirateAddressGuard"]> = (send, url, options) => {
+      if (String(url).startsWith(service + engagement))
+        guarded.push((options?.method ?? "GET") + new URL(String(url)).search);
+      return send(url, options);
+    };
+    vi.stubGlobal("pirateAddressGuard", guard);
+    let connected = false;
+    vi.doMock("@megaeth-labs/wallet-sdk", () => ({ mega: {
+      initialise: async () => {},
+      status: async () => connected ? { status: "connected", address, network: "testnet" } : { status: "disconnected" },
+      connect: async () => { connected = true; return { status: "connected", address }; },
+      signMessage: async () => ({ status: "success", signature: "simulated" }),
+    } }));
+  }
   const requests: Record<string, unknown>[] = [], events: string[] = [];
   const comments: object[] = [];
-  let verified = false;
+  let verified = false, voted = false;
   let complete!: () => void;
   const poll = new Promise<void>(resolve => { complete = resolve; });
   const openApp = vi.fn();
@@ -49,18 +79,25 @@ async function mount(mode: "desktop" | "board" | "phone" | "disabled" | "unsafe"
     scope, verified: true as const, expiresAt: Date.now() + 60_000, read,
   }));
   const transport: typeof fetch = async (path, options) => {
-    if (String(path) !== "/api/posts/" + postId + "/engagement") throw new Error("Unexpected verification path");
+    if (String(path) !== (member ? service + engagement : "/api/posts/" + postId + "/engagement"))
+      throw new Error("Unexpected verification path");
     const command = JSON.parse(String(options?.body));
     requests.push(command);
     events.push(command.verification ?? "send");
     if (command.verification === "open") return Response.json(verified ? { state: "complete" }
-      : { state: "pending", launchUrl: mode === "unsafe" ? link + "&extra=unexpected" : link });
+      : { state: "pending", launchUrl: member
+        ? "veros://verify?" + new URLSearchParams({ sessionId: "offline", key: btoa("0".repeat(32)), action: "verify" })
+        : mode === "unsafe" ? link + "&extra=unexpected" : link });
     if (command.verification === "poll") {
       await poll; // Ignore abort deliberately.
       verified = true;
       return Response.json({ state: "complete" });
     }
     if (command.verification === "cancel") return Response.json({ state: "cancelled" });
+    if (member) {
+      voted = true;
+      return Response.json({ requestId: command.requestId, targetId: postId });
+    }
     const targetId = String(comments.length + 1);
     comments.push({ id: targetId, parentId: null, body: command.body, authorId, handle: null,
       createdAt: 1800000000000, score: 0, viewerVote: null, voteVersion: 0, moderation: null });
@@ -70,7 +107,8 @@ async function mount(mode: "desktop" | "board" | "phone" | "disabled" | "unsafe"
     const url = new URL(String(path), location.href);
     switch (url.pathname) {
       case "/.well-known/pirate-client.json":
-        return Response.json({ schema: "pirate.community-client-config/1", communityId, canonicalOrigin: location.origin,
+        return Response.json({ schema: "pirate.community-client-config/1", communityId, canonicalOrigin,
+          ...(member && { memberAccess: { authority: id("7"), generation: 2, origins: [location.origin] } }),
           apiBase: "/api", protocolVersions: [5], defaultLanguage: "en", supportedLanguages: ["en"], mirrors: [] });
       case "/api/public/community": return Response.json({ communityId, name: "Harbor", posts: [], livePosts: [] });
       case "/api/feed": return Response.json({ schema: "pirate.community-feed/1", communityId, posts: [] });
@@ -81,8 +119,25 @@ async function mount(mode: "desktop" | "board" | "phone" | "disabled" | "unsafe"
           practice: { chainId: scope.chainId, postsContract: scope.posts } });
       case "/api/capabilities":
         return Response.json({ schema: "pirate.community-capabilities/1", signIn: true, policyVersion: "fixture" });
+      case "/api/named/challenge":
+        return Response.json({ id: "a".repeat(64), message: ordinarySignInMessage(location.origin, address,
+          "b".repeat(64), Date.now(), { service: canonicalOrigin, communityId, generation: 2 }) });
+      case "/api/named/verify":
+        return Response.json({ token: "c".repeat(64), expiresInMs: 60_000 });
+      case "/api/named/session":
+        return Response.json({ authenticated: true, communityId, authorId, mossAddress: address, generation: 2,
+          expiresInMs: 60_000, creator: null, pendingConnection: null, publicResults: "on", publisher: false });
+      case "/api/public/posts/" + postId + "/engagement":
+        return Response.json({ communityId, postId, viewer: null, participation: true, score: 0,
+          viewerVote: null, voteVersion: 0, comments: [], commentCount: 0, nextCursor: null });
+      case engagement:
+        if (options?.method === "POST") return transport(path, options);
+        if (!url.search) return Response.json({ error: "song_discussion_temporarily_unavailable" }, { status: 503 });
+        if (requests.length) events.push(verified ? "verified" : "verify");
+        return Response.json({ communityId, postId, viewer: { authorId, access: verified ? "verified" : "verify" },
+          score: voted ? 1 : 0, viewerVote: voted ? "up" : null, voteVersion: voted ? 1 : 0 });
       case "/api/session":
-        return Response.json({ authenticated: true, communityId, authorId, csrf: "fixture", mossAddress: "0x" + "6".repeat(40),
+        return Response.json({ authenticated: true, communityId, authorId, csrf: "fixture", mossAddress: address,
           creator: null, pendingConnection: null, publicResults: "off", publisher: false });
       case "/api/posts/" + postId + "/engagement":
         if (options?.method === "POST") {
@@ -97,7 +152,7 @@ async function mount(mode: "desktop" | "board" | "phone" | "disabled" | "unsafe"
   };
   vi.stubGlobal("fetch", fetchPage);
   vi.stubGlobal("scrollTo", vi.fn());
-  if (mode !== "disabled") {
+  if (!member && mode !== "disabled") {
     const { songSimulations } = await import("../src/live/song-entry.ts");
     if (mode === "phone") vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Android");
     songSimulations.set(root, {
@@ -116,8 +171,35 @@ async function mount(mode: "desktop" | "board" | "phone" | "disabled" | "unsafe"
     const form = input().form!;
     for (let i = 0; i < 2; i++) form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
   };
-  return { root, original, requests, events, complete, openApp, source, read, fill, submit };
+  return { root, original, requests, events, guarded, complete, openApp, source, read, fill, submit };
 }
+
+test("an admitted named page verifies the first upvote while comments are held", async () => {
+  const page = await mount("member");
+  const up = () => page.root.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
+  await soon(() => expect(up()?.disabled).toBe(false));
+  expect(page.requests).toEqual([]);
+  expect(page.guarded).toEqual([]);
+  expect(dialog()).toBeNull();
+  const button = up()!;
+  button.click();
+  button.click();
+  await soon(() => expect(page.events).toEqual(["open", "poll"]));
+  await soon(() => expect(dialog()?.querySelector("img")).toBeTruthy());
+  expect(input()).toBeNull();
+  expect(page.guarded.slice(-4)).toEqual(["GET", "GET?view=vote", "POST", "POST"]);
+  page.complete();
+  await soon(() => expect(up()?.getAttribute("aria-pressed")).toBe("true"));
+  const command = { kind: "vote", commentId: null, vote: "up", version: 0, authorId, communityId,
+    requestId: page.requests[0]!.requestId };
+  expect(command.requestId).toEqual(expect.any(String));
+  expect(page.requests).toEqual([{ ...command, verification: "open" }, { ...command, verification: "poll" }, command]);
+  expect(page.events).toEqual(["open", "poll", "verified", "send", "verified"]);
+  expect(page.guarded.slice(-5)).toEqual(["GET", "GET?view=vote", "POST", "GET", "GET?view=vote"]);
+  expect(input()).toBeNull();
+  expect(dialog()).toBeNull();
+  expect(location.href).toBe(page.original);
+});
 
 test("linked song, board Back, desktop scan and the next comment share one mounted discussion", async () => {
   const page = await mount("desktop");
