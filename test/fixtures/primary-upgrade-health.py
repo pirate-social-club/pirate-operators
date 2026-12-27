@@ -1,11 +1,14 @@
 """The model owns the units and switch. The real host probes the approved
 listener inside the private network namespace, including on a repeat."""
+import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import socket
 import sys
+import tempfile
 from unittest import mock
 
 model = runpy.run_path(str(Path(__file__).with_name("web2-upgrade-host-model.py")))
@@ -69,4 +72,64 @@ steps.append("rolled back")
 old.facts = dict(prior, names=dict(prior["names"], primary=dict(prior["names"]["primary"], tlsCertSha256="f" * 64)))
 assert not old.site_up()
 steps.append("wrong leaf refused")
+
+history = runpy.run_path(str(Path(__file__).with_name("web2-upgrade-clean-model.py")))
+
+
+def cleanup(folder, case):
+    site = history["Site"](folder)
+    running = site.row("5")
+    facts = running["facts"]
+    facts["origin"] = prior["origin"]
+    if case != "ordinary":
+        for key in ("hostnameMode", "names", "primaryCertificate", "primaryPlacement"):
+            facts[key] = prior[key]
+        facts["primaryAddress"] = "127.0.0.1"
+    if case == "wrong leaf":
+        other = Path(sys.argv[3]).read_bytes()
+        facts["primaryCertificate"] = other.decode()
+        facts["names"] = dict(prior["names"], primary=dict(prior["names"]["primary"],
+                              tlsCertSha256=hashlib.sha256(other).hexdigest()))
+    (site.state("5") / "steps.json").write_text(json.dumps(running))
+    site.backup("gen5-to-gen6", "future")
+    unknown = site.top / "releases/unrecorded"
+    site.tree(unknown, {"keep": 12})
+    early = case == "low space"
+    if early:
+        pending = site.row("only")
+        del pending["facts"]
+        (site.state("only") / "steps.json").write_text(json.dumps(pending))
+    before = site.everything()
+    lookups.clear()
+    # Even ordinary trust in the live leaf must not rescue a wrong primary pin.
+    trust = {"SSL_CERT_FILE": sys.argv[2]} if case in ("ordinary", "wrong leaf") else {}
+    with (site.server("only" if early else "5", real_health=True) as h,
+          mock.patch.dict(os.environ, trust), mock.patch.object(socket, "getaddrinfo", local)):
+        if early:
+            assert h.facts is None and "facts" not in h.done
+            busy = site.top / "downloads" / site.commit("only")
+            def space():
+                model["base"].require(not site.whole("3"), "disk_space_insufficient")
+            history["prepare"].Copy(h, busy).room(space)
+            assert busy.exists() and site.whole("only")
+        else:
+            ok = clean.clean(h)
+            assert ok == (case != "wrong leaf"), (case, lookups, site.out.getvalue())
+    assert lookups and set(lookups) == {"127.0.0.1"}, (case, lookups)
+    if case == "wrong leaf":
+        assert site.everything() == before
+        return
+    assert not site.root("3").exists() and not site.backup_path("gen3-to-gen4", "4").exists()
+    assert all(site.whole(name) for name in ("1", "4", "5"))
+    assert (unknown / "keep").read_bytes() == b"x" * 12
+    assert (site.top / "maintenance/restore-preserved/x").is_dir()
+    for backup in (site.backup_path("gen4-to-gen5", "5"), site.backup_path("gen5-to-gen6", "future")):
+        assert (backup / "database.sqlite").read_bytes() == b"x" * 9000
+        assert (backup / "web2-pre-migration-backup.json").read_bytes() == b"x" * 10
+
+
+for case in ("ordinary", "primary", "wrong leaf", "low space"):
+    with tempfile.TemporaryDirectory() as folder:
+        cleanup(folder, case)
+    steps.append("cleanup " + case)
 print(json.dumps(steps))

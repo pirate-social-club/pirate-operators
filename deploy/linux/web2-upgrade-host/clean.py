@@ -51,7 +51,7 @@ class Clean:
         if any(row.get("stage") in INSTALLED and row["facts"]["nextGeneration"] > facts["nextGeneration"] for row in rows.values()):
             return False
         plans = Path(facts["bindingDirectory"])
-        if h.present(*(plans / name for name in JOURNALS)) or not (healthy(facts["origin"], "127.0.0.1") or healthy(facts["origin"])):
+        if h.present(*(plans / name for name in JOURNALS)) or not healthy(facts):
             return False
         last = json.loads(h.get(plans / "web2-upgrade-completed.json"))
         if last["generation"] != facts["nextGeneration"]:

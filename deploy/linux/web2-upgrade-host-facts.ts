@@ -102,7 +102,7 @@ const actions = {
     assert(policyPrimary(policy) && ingress.tls.kind === "hns-primary" &&
       ingress.tls.placement?.ipv4 === backend.dns.serverIpv4 && ingress.tls.placement.hostFingerprint === policy.hostFingerprint,
       "hns_primary_binding_changed");
-    await verifiedPrimaryIdentity(ingress.tls.entrance);
+    await primaryLocalEndpoint(ingress.tls.entrance);
     const { draft } = verifyRecord(await readPrivateJSON<SignedRecord<Web2InstallPlan>>(
       join(policy.bindingDirectory, "web2-original.json"), MAX), boot.trust);
     return { reason: await primaryAdmission(ingress, { communityId: draft.enrollment.communityId,

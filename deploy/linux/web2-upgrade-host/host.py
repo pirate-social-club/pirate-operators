@@ -112,7 +112,15 @@ def port_free(port):
     return True
 
 
-def healthy(origin, address=None, primary=None):
+def healthy(facts):
+    """Probe the running site, including when the next upgrade has no facts yet."""
+    origin = facts["origin"]
+    if facts.get("hostnameMode") == "hns-primary":
+        return healthy_at(origin, facts.get("primaryAddress", "127.0.0.1"), facts)
+    return healthy_at(origin, "127.0.0.1") or healthy_at(origin)
+
+
+def healthy_at(origin, address=None, primary=None):
     """The community itself must answer, not only its public listener. With an
     address, ask there, under the site's own name and certificate."""
     site = urlsplit(origin)
@@ -592,10 +600,7 @@ class Host(Machine):
 
     def site_up(self):
         """One check, on this server first."""
-        origin = self.facts["origin"]
-        if self.facts.get("hostnameMode") == "hns-primary":
-            return healthy(origin, self.facts.get("primaryAddress", "127.0.0.1"), self.facts)
-        return healthy(origin, "127.0.0.1") or healthy(origin)
+        return healthy(self.facts)
 
     def site_answers(self):
         """On this server first: behind some routers a server cannot reach its own
@@ -611,7 +616,7 @@ class Host(Machine):
         """Only a warning, because this server may not be able to tell."""
         if self.facts.get("hostnameMode") == "hns-primary":
             return None
-        return healthy(self.facts["origin"])
+        return healthy_at(self.facts["origin"])
 
     def arm(self):
         """Only what the owner has signed goes on, so it never opens a page. Exit 1
