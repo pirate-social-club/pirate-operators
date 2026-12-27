@@ -3654,7 +3654,7 @@ test("primary Handshake service recovers its listener after registration", { tim
     assert.match(tap, /# pass 1\b/);
     return;
   }
-  const { issue } = await import("./fixtures/primary-service-key.ts");
+  const { issue, trust: registrar } = await import("./fixtures/primary-service-key.ts");
   const { acceptPrimaryApproval } = await import("../deploy/linux/primary-admission.ts");
   const { request } = await import("node:https");
   const { setTimeout: pause } = await import("node:timers/promises");
@@ -3713,6 +3713,34 @@ test("primary Handshake service recovers its listener after registration", { tim
   assert.equal(await read(), 503);
   primary.unavailable = false;
   await wait(async () => await read() === 200);
+  // Supply the upgrade command with the same signed records as the running service.
+  const { trust, bootstrap, policy } = offline.binding;
+  const current = join(h.root, "service.json"), runtimeProfileFile = join(h.root, "profile.json");
+  const wizardDirectory = join(h.planDir, "wizard");
+  const save = (file: string, value: object) => writeFile(file, JSON.stringify(value), { mode: 0o600 });
+  await mkdir(join(h.root, "service-secrets"), { mode: 0o700 });
+  await save(current, { trust, release: bootstrap, runtimeProfileFile });
+  await save(runtimeProfileFile, { wizardDirectory, frontPort: 4100, innerPort: 4101 });
+  await save(join(h.root, "service-secrets/backend.json"), {
+    bindingPolicy: policy, wizardDirectory, controlDirectory: h.firstLease.directory, dns: { serverIpv4: tls.placement.ipv4 },
+  });
+  const preflight = async (expected: "unreadable" | "approved") => {
+    const before = await h.docker.readState();
+    await promisify(execFile)("/usr/bin/python3", ["-I", "-B", join(import.meta.dirname, "fixtures/primary-upgrade-preflight.py"),
+      current, h.installationId, expected, process.execPath, preload],
+    { env: { ...process.env, TEST_REGISTRAR_SPKI: registrar.spki } });
+    assert.deepEqual(await h.docker.readState(), before);
+    assert.deepEqual(await processes(), [original]);
+    assert.deepEqual(await processIdentity(original.hostPid), original);
+  };
+  await preflight("approved");
+  const approval = join(wizardDirectory, "primary-approval.json");
+  await chmod(approval, 0);
+  try {
+    await preflight("unreadable");
+    assert.equal(await read(), 200);
+  } finally { await chmod(approval, 0o600); }
+  assert.equal(await read(), 200);
   primary.unavailable = true;
   assert.equal((await service.status(h.selection)).state, "unavailable");
   assert.equal(await read(), 200);
