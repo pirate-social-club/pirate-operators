@@ -21,7 +21,7 @@ interface Approval extends PrimaryIdentity, PrimaryPlacement {
   sequence: number;
 }
 export type PrimaryRefusal = "hns_primary_approval_missing" | "hns_primary_approval_damaged" |
-  "hns_primary_approval_mismatch" | "hns_primary_approval_older";
+  "hns_primary_approval_mismatch" | "hns_primary_approval_older" | "hns_primary_approval_unreadable";
 
 export function primaryPlacement(value: unknown): PrimaryPlacement {
   const row = object(value);
@@ -78,7 +78,7 @@ function checked(value: unknown) {
   exact(object(body), ["schema", "origin", "communityId", "installationId", "enrollmentId", "hostFingerprint",
     "ipv4", "ipv6", "spkiSha256", "issuedAt", "sequence"]);
   assert(body.schema === "pirate.hns-primary-approval/1" && Number.isSafeInteger(body.issuedAt) &&
-    body.issuedAt > 0 && body.issuedAt <= Math.floor(Date.now() / 1000) &&
+    body.issuedAt > 0 &&
     Number.isSafeInteger(body.sequence) && body.sequence > 0);
   return body;
 }
@@ -96,69 +96,108 @@ const directory = (p: PublicIngress) => join(dirname(p.configurationFile), "wiza
 const current = "primary-approval.json";
 const archive = (n: number) => "primary-approval-" + n + ".json";
 const encode = (value: unknown) => canonicalProfile(value) + "\n";
+const committed = (n: number) => "primary-approval-" + n + ".done";
 async function history(dir: string) {
   await privateDirectory(dir);
   const names = await readdir(dir);
   let latest = 0;
   for (const name of names) {
-    const found = /^primary-approval-([1-9][0-9]*)[.]json$/.exec(name);
+    const found = /^primary-approval-([1-9][0-9]*)[.](json|done)$/.exec(name);
     if (found) latest = Math.max(latest, Number(found[1]));
   }
-  return { latest, present: names.includes(current) };
+  return { latest, present: names.includes(current), complete: names.includes(committed(latest)) };
+}
+
+// The installed service owns the operation lease. Serialize delivery and
+// local recovery so the watch cannot race a publication in the same service.
+let writing = Promise.resolve();
+function serialized<T>(action: () => Promise<T>) {
+  const result = writing.then(action);
+  writing = result.then(() => {}, () => {});
+  return result;
+}
+
+// Never replace a valid newer current file even if its archive was lost.
+// A malformed current file cannot lower the numbered history's floor.
+function checkReplacement(saved: string | undefined, bytes: string, sequence: number) {
+  if (!saved || saved === bytes) return;
+  let prior: Approval;
+  try { prior = checked(JSON.parse(saved)); } catch { return; }
+  assert(sequence > prior.sequence, "hns_primary_approval_older");
+}
+
+async function publish(dir: string, bytes: string, sequence: number, complete: boolean) {
+  const pending = join(dir, ".primary-" + randomUUID());
+  try {
+    await writePrivateFileOnce(pending, Buffer.from(bytes));
+    await rename(pending, join(dir, current));
+    await syncDirectory(dir);
+    // Only a cut before this point allows local recovery. A subsequent
+    // deletion or rollback of current must close the site.
+    if (!complete) await writePrivateFileOnce(join(dir, committed(sequence)), Buffer.from(hash(bytes)));
+  } finally { await unlink(pending).catch(() => {}); }
 }
 
 /** No network, clock expiry or inherited readiness. Never fall back to an
  * earlier approval, even if it happens to match this address again. */
-export async function primaryAdmission(p: PublicIngress, ids: PrimaryIdentity): Promise<PrimaryRefusal | null> {
-  const dir = directory(p);
-  try {
-    const { latest, present } = await history(dir);
-    if (!present) return "hns_primary_approval_missing";
-    const bytes = await readPrivateText(join(dir, current), 8192);
-    const signed = JSON.parse(bytes);
-    const body = checked(signed);
-    if (body.sequence < latest) return "hns_primary_approval_older";
-    if (body.sequence !== latest || bytes !== encode(signed) ||
-      bytes !== await readPrivateText(join(dir, archive(latest)), 8192)) return "hns_primary_approval_damaged";
-    if (!await matches(p, ids, body)) return "hns_primary_approval_mismatch";
-    // Complete a rename whose writer was interrupted before the directory sync.
-    await syncDirectory(dir);
-    return null;
-  } catch { return "hns_primary_approval_damaged"; }
+export function primaryAdmission(p: PublicIngress, ids: PrimaryIdentity, readOnly = false) {
+  return serialized(async (): Promise<PrimaryRefusal | null> => {
+    const dir = directory(p);
+    try {
+      const { latest, present, complete } = await history(dir);
+      if (!latest) return present ? "hns_primary_approval_damaged" : "hns_primary_approval_missing";
+      const bytes = await readPrivateText(join(dir, archive(latest)), 8192);
+      const signed = JSON.parse(bytes), body = checked(signed);
+      assert(body.sequence === latest && bytes === encode(signed));
+      const saved = present ? await readPrivateText(join(dir, current), 8192) : undefined;
+      if (!complete && !readOnly) {
+        checkReplacement(saved, bytes, latest);
+        if (!await matches(p, ids, body)) return "hns_primary_approval_mismatch";
+        await publish(dir, bytes, latest, false);
+        assert.equal(await readPrivateText(join(dir, current), 8192), bytes);
+      } else {
+        if (saved === undefined) return "hns_primary_approval_missing";
+        if (saved !== bytes) {
+          if (checked(JSON.parse(saved)).sequence < latest) return "hns_primary_approval_older";
+          return "hns_primary_approval_damaged";
+        }
+        if (!complete) return "hns_primary_approval_damaged";
+        if (!await matches(p, ids, body)) return "hns_primary_approval_mismatch";
+      }
+      assert.equal(await readPrivateText(join(dir, committed(latest)), 64), hash(bytes));
+      return null;
+    } catch (error) {
+      const { code, syscall } = error as NodeJS.ErrnoException;
+      if (code === "ENOENT") return "hns_primary_approval_missing";
+      if (syscall && code && !["ENOTDIR", "EISDIR", "ELOOP", "ENAMETOOLONG"].includes(code)) {
+        console.warn({ event: "hns_primary_approval_unreadable", code });
+        return "hns_primary_approval_unreadable";
+      }
+      return "hns_primary_approval_damaged";
+    }
+  });
 }
 
-// The installed service owns the operation lease. Serialize two replies from
-// the same service (for example a redemption and its settlement read).
-let writing = Promise.resolve();
 export function acceptPrimaryApproval(p: PublicIngress, ids: PrimaryIdentity, value: unknown) {
   const candidate = structuredClone(value);
   const identity = primaryIdentity(ids);
-  const write = writing.then(async () => {
+  return serialized(async () => {
     const body = checked(candidate);
     assert(await matches(p, identity, body), "hns_primary_approval_mismatch");
     const dir = directory(p), bytes = encode(candidate);
-    const { latest, present } = await history(dir);
+    const { latest, present, complete } = await history(dir);
     assert(body.sequence >= latest, "hns_primary_approval_older");
-    if (present) {
-      const existing = await readPrivateText(join(dir, current), 8192);
-      let prior: Approval | undefined;
-      try { prior = checked(JSON.parse(existing)); } catch { /* Keep the immutable sequence floor. */ }
-      if (prior) {
-        assert(body.sequence > prior.sequence || existing === bytes, "hns_primary_approval_older");
-        if (existing === bytes && await primaryAdmission(p, identity) === null) return;
-      }
-    }
+    const saved = present ? await readPrivateText(join(dir, current), 8192) : undefined;
+    checkReplacement(saved, bytes, body.sequence);
     const file = join(dir, archive(body.sequence));
     if (body.sequence > latest) await writePrivateFileOnce(file, Buffer.from(bytes));
     assert.equal(await readPrivateText(file, 8192), bytes, "hns_primary_approval_older");
-    const pending = join(dir, ".primary-" + randomUUID());
-    try {
-      await writePrivateFileOnce(pending, Buffer.from(bytes));
-      await rename(pending, join(dir, current));
-      await syncDirectory(dir);
-    } finally { await unlink(pending).catch(() => {}); }
-    assert.equal(await primaryAdmission(p, identity), null, "hns_primary_approval_damaged");
+    const published = body.sequence === latest && complete;
+    if (published) {
+      assert.equal(await readPrivateText(join(dir, committed(latest)), 64), hash(bytes), "hns_primary_approval_older");
+      if (saved === bytes) return;
+    }
+    await publish(dir, bytes, body.sequence, published);
+    assert.equal(await readPrivateText(join(dir, current), 8192), bytes);
   });
-  writing = write.catch(() => {});
-  return write;
 }

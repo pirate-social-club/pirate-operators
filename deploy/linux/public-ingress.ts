@@ -424,10 +424,11 @@ export async function startPublicIngress(
   assertCurrent: () => Promise<unknown>,
   communityId?: string,
   readback?: PrimaryReadback,
+  currentProof?: () => Promise<PrimaryReadback>,
 ) {
   const p = publicIngressFrom(value);
   try {
-    return await launchPublicIngress(p, lease, assertCurrent, communityId, readback);
+    return await launchPublicIngress(p, lease, assertCurrent, communityId, readback, currentProof);
   } catch (error) {
     // This type also means that no child remains. Uncertain custody has its own.
     if (!p.hnsRedirect || !(error instanceof HnsRedirectFault)) throw error;
@@ -454,6 +455,7 @@ async function launchPublicIngress(
   assertCurrent: () => Promise<unknown>,
   communityId?: string,
   readback?: PrimaryReadback,
+  currentProof?: () => Promise<PrimaryReadback>,
 ) {
   const p = publicIngressFrom(value);
   if (p.hnsRedirect && p.tls.kind === "public-acme") await requireSharedPortAccess();
@@ -679,21 +681,27 @@ async function launchPublicIngress(
   // A delivered approval can arrive while the same listener is answering
   // challenges. Recheck the live child and its authority before releasing it.
   let stopping = false, checking = false;
+  let latest = readback, revision = 0;
   async function refresh() {
     if (!gate || !ids || stopping || checking) return;
     checking = true;
     try {
       const reason = await primaryAdmission(p, ids);
+      if (reason === "hns_primary_approval_unreadable") return;
       if (reason) {
         gate.closeMembers();
         members = false;
-      } else if (!members) {
+      } else if (!members && latest) {
+        const observed = revision;
         await checkPrimaryIngress(p);
-        await verifyPrimary(ids.communityId, shared!.peerCertSha256, readback!);
+        // Registration or an activation can finish without another Wizard
+        // observation. Ask the owner for its current authenticated proof.
+        const proof = currentProof ? await currentProof() : latest;
+        await verifyPrimary(ids.communityId, shared!.peerCertSha256, proof);
         await assertCurrent();
-        if (await primaryAdmission(p, ids)) return;
         await lease.assertHeld();
-        if (stopping) return;
+        if (await primaryAdmission(p, ids)) return;
+        if (stopping || revision !== observed) return;
         assertOwnedChild();
         gate.release();
         members = true;
@@ -709,10 +717,14 @@ async function launchPublicIngress(
   return {
     async recheckPrimary(expected: string, proof: PrimaryReadback) {
       assert(p.tls.kind === "hns-primary" && expected === communityId, "hns_primary_community_changed");
+      const observed = ++revision;
+      latest = undefined;
       const current = await openSharedIngressFiles(p, renderPublicIngress(p));
       try {
         requireCanonicalTrust(p);
         await verifyPrimary(expected, current.peerCertSha256, proof);
+        if (observed !== revision) return false;
+        latest = proof;
         await refresh();
         return members;
       } finally {

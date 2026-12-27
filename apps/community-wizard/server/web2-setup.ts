@@ -301,6 +301,7 @@ export interface Web2WizardView {
   /** The host's selection only. It supplies no proof of control. */
   primaryChoice?: PrimaryChoice;
   primaryApproval?: PrimaryRefusal;
+  primaryDeliveryFailed?: boolean;
   /** Optional additive ENS listener mirror state for verified ordinary Web2
    * communities. Null when no signed ENS mirror admission is configured. */
   ensMirror: Web2EnsMirrorView | null;
@@ -537,7 +538,7 @@ export async function createWeb2Setup(
   const ingress = input.primaryIngress;
   if (ingress) insist(primaryChoice && ingress.tls.kind === "hns-primary" &&
     ingress.origin === "https://" + primaryChoice.hostname, "web2_original_selection_changed", 409);
-  let primaryApproval: PrimaryRefusal | undefined;
+  let primaryApproval: PrimaryRefusal | undefined, deliveryFault: PrimaryRefusal | undefined;
   async function refreshPrimary() {
     primaryApproval = ingress && journal.plan && journal.prepared
       ? await primaryAdmission(ingress, { ...journal.plan.config, enrollmentId: journal.prepared.enrollmentId }) ?? undefined
@@ -545,10 +546,15 @@ export async function createWeb2Setup(
   }
   await refreshPrimary();
   const registrar = createHostedEnrollmentClient(policy, input.transport, clock, ingress && (async (status, approval) => {
-    try { await acceptPrimaryApproval(ingress, status, approval); }
-    catch { throw new CommunityError("hns_primary_approval_invalid", 503); }
+    await acceptPrimaryApproval(ingress, status, approval);
+    deliveryFault = undefined;
     await refreshPrimary();
-  }));
+  }), error => {
+    const message = error instanceof Error ? error.message : "";
+    deliveryFault = message === "hns_primary_approval_mismatch" || message === "hns_primary_approval_older"
+      ? message : "hns_primary_approval_damaged";
+    console.warn({ event: "hns_primary_delivery_refused", reason: deliveryFault });
+  });
   const settlement = createRegistrationSettlement(async () => {
     insist(journal.prepared && journal.controllerSignature, "web2_prepare_required", 409);
     return registrar.status(journal.prepared, journal.controllerSignature);
@@ -582,6 +588,27 @@ export async function createWeb2Setup(
     status: async (...args) => observed(await registrar.status(...args)),
   };
   if (unfunded() && ["consumed", "reverted"].includes(registrationOf(journal)?.state ?? "")) settlement.resume();
+  // Settlement can end before name verification, and funded enrollments
+  // need no background settlement. Continue status reads independently.
+  // Once admitted, check only local files so a later refusal resumes intake.
+  let attempts = 0, reading: Promise<void> | undefined;
+  async function checkPrimaryStatus() {
+    await refreshPrimary();
+    if (primaryApproval && journal.prepared && journal.controllerSignature) {
+      try {
+        await registrar.status(journal.prepared, journal.controllerSignature);
+      } finally {
+        if (primaryApproval) primaryWatch.backOff(++attempts);
+      }
+      if (primaryApproval) return;
+    }
+    attempts = 0;
+    primaryWatch.schedule();
+  }
+  const primaryWatch = createBackgroundRead(() => {
+    reading = checkPrimaryStatus();
+    return reading;
+  }, input.settlementReadMs);
   const publishing = await createWeb2PublishingSetup(directoryInput, {
     hostInstallationId: input.hostInstallationId,
     publisher: input.publisherProof,
@@ -1117,7 +1144,8 @@ export async function createWeb2Setup(
       ...(publishingView?.live && backupCopy ? { backupCopy } : {}),
       dns: input.dns?.snapshot() ?? null,
       ...(primaryChoice ? { primaryChoice } : {}),
-      ...(primaryApproval ? { primaryApproval } : {}),
+      ...(primaryApproval ? { primaryApproval: deliveryFault ?? primaryApproval } : {}),
+      ...(deliveryFault && !primaryApproval ? { primaryDeliveryFailed: true } : {}),
       ensMirror:
         input.ensMirror && ensMirrorCache
           ? input.ensMirror.syncView(ensMirrorCache, ensMirrorSelection())
@@ -2379,6 +2407,7 @@ export async function createWeb2Setup(
     active = task.catch(() => {});
     return task;
   };
+  if (ingress) primaryWatch.schedule();
   return {
     snapshot,
     refreshPublishingDelivery,
@@ -2400,8 +2429,10 @@ export async function createWeb2Setup(
       return { view, serverTimeSeconds: snapshotTimes.get(view) ?? clock() };
     },
     async settled() {
+      primaryWatch.stop();
       settlement.stop();
       activationWatch.stop();
+      await reading?.catch(() => {});
       await active;
     },
   };

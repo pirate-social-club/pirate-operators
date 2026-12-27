@@ -1387,18 +1387,19 @@ export async function createWeb2Installation(
         if (actual === null) edge = undefined;
         else assert(sameProcess(edge.identity, actual), "original_ingress_identity_unavailable");
       }
-      let proof: ReturnType<typeof primaryReadback> | undefined;
-      if (primary) {
+      const currentProof = async () => {
         const { evidence } = await authorize(body.draft, body.planId, body.generation);
         // Only the original installation can precede registration.
         const probe = !selected.activeUpgrade && evidence.schema === "pirate.linux-web2-installation-authorization/1"
           ? await installationProbe(body, body) : undefined;
-        proof = primaryReadback(ingress, communityId, evidence, probe);
+        const proof = primaryReadback(ingress, communityId, evidence, probe);
         if (proof.kind === "client") proof.identity = { communityId,
           installationId: body.draft.configuration.installationId, enrollmentId: body.draft.enrollment.enrollmentId };
-        if (edge) await edge.recheckPrimary(communityId, proof);
-      }
-      if (!edge) edge = await startPublicIngress(ingress, lease, check, communityId, proof);
+        return proof;
+      };
+      const proof = primary ? await currentProof() : undefined;
+      if (edge && proof) await edge.recheckPrimary(communityId, proof);
+      if (!edge) edge = await startPublicIngress(ingress, lease, check, communityId, proof, primary ? currentProof : undefined);
     } catch (error) {
       if (error instanceof IngressStartupFailure) ingressFailure = error;
       return ingressRefused(error);

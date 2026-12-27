@@ -2522,14 +2522,18 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
       <SetupNav value={nav}>
         <Show when={view()?.primaryApproval}>{reason => (
           <p role="status" class="mx-auto max-w-lg p-4 text-center">
-            The site is closed. {{
+            {reason() !== "hns_primary_approval_unreadable" && "The site is closed. "}{{
               hns_primary_approval_missing: "Waiting for the registrar to approve this Handshake address.",
-              hns_primary_approval_mismatch: "The saved approval belongs to another site, server, address or certificate key.",
-              hns_primary_approval_damaged: "The saved registrar approval could not be verified.",
+              hns_primary_approval_mismatch: "The approval belongs to another site, server, address or certificate key.",
+              hns_primary_approval_damaged: "The registrar approval could not be verified or saved.",
+              hns_primary_approval_unreadable: "Could not read the approval. Trying again.",
               hns_primary_approval_older: "A newer registrar approval is required.",
             }[reason()]}
           </p>
         )}</Show>
+        <Show when={view()?.primaryDeliveryFailed}>
+          <p role="status">The latest approval was refused. The saved approval is still valid.</p>
+        </Show>
         <Switch fallback={<WaitPage kind="resuming" />}>
           <Match when={failure()?.kind === "connection-lost"}>
             <StatusPage kind="connection-lost" onAction={() => window.location.reload()} />

@@ -103,7 +103,7 @@ const actions = {
     const { draft } = verifyRecord(await readPrivateJSON<SignedRecord<Web2InstallPlan>>(
       join(policy.bindingDirectory, "web2-original.json"), MAX), boot.trust);
     return { reason: await primaryAdmission(ingress, { communityId: draft.enrollment.communityId,
-      installationId: draft.configuration.installationId, enrollmentId: draft.enrollment.enrollmentId }) };
+      installationId: draft.configuration.installationId, enrollmentId: draft.enrollment.enrollmentId }, true) };
   },
 
   // The upgrade tool asks this too, but only once the site has stopped. By then
@@ -174,13 +174,14 @@ const actions = {
   // The installed unit can name a release older than the active one, if an
   // earlier upgrade did not replace it. The caller then refuses.
   async "web-unit"(input: {
-    service: string; bootstrap: string; unit: Omit<Parameters<typeof renderSystemdSystemUnit>[0], "execStart">;
+    service: string; bootstrap: string; previous?: boolean;
+    unit: Omit<Parameters<typeof renderSystemdSystemUnit>[0], "execStart" | "previousUnit">;
   }) {
     const { boot, bootstrap } = await installed(input.service);
     const next = verifyRecord(await readPrivateJSON<SignedRecord<Web2BootstrapRelease>>(input.bootstrap, MAX), boot.trust);
-    const digest = (release: Web2BootstrapRelease) => hash(renderSystemdSystemUnit({
-      ...input.unit, execStart: resolveSystemdBootExecStart(release, input.service).execStart }));
-    return { old: digest(bootstrap), new: digest(next) };
+    const digest = (release: Web2BootstrapRelease, previousUnit = false) => hash(renderSystemdSystemUnit({
+      ...input.unit, previousUnit, execStart: resolveSystemdBootExecStart(release, input.service).execStart }));
+    return { old: digest(bootstrap, input.previous), new: digest(next) };
   },
 };
 

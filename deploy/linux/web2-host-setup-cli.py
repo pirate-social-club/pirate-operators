@@ -24,6 +24,9 @@ import types
 
 SELF = "source/deploy/linux/web2-host-setup-cli.py"
 FOLDER = "web2-host-setup"
+# The standalone launcher has no Node runtime or release files yet. A release
+# with reviewed registrar pins must bind their module here as part of setup.
+PRIMARY_REGISTRAR_SHA256 = None
 # In load order. The digest of this file, which the operator compares, covers
 # every part. test/web2-host-setup-attended.test.ts prints the current values.
 PARTS = {
@@ -82,7 +85,10 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
 
     def program(self):
         folder = SELF.removesuffix("-cli.py")
-        return {SELF: sha256(__file__), **{f"{folder}/{name}.py": pin for name, pin in PARTS.items()}}
+        files = {SELF: sha256(__file__), **{f"{folder}/{name}.py": pin for name, pin in PARTS.items()}}
+        if PRIMARY_REGISTRAR_SHA256 and self.c.get("hostnameMode") == "hns-primary":
+            files["source/packages/community-setup/primary-registrar.ts"] = PRIMARY_REGISTRAR_SHA256
+        return files
 
     def main(self, stop_attended=False):
         self.h.check()
@@ -214,7 +220,8 @@ def main(args, host):
             # Never take a recognition credential without its services file.
             # The primary listener cannot share an installation with a writer.
             if choices and choices.get("hostnameMode") == "hns-primary":
-                require("live" not in choices["features"] and ("recognition" not in choices or "services" in choices),
+                require(PRIMARY_REGISTRAR_SHA256 and "live" not in choices["features"]
+                        and ("recognition" not in choices or "services" in choices),
                         "hns_primary_trust_unavailable")
             key = take_key(choices["recognition"]["credentials"]) if choices and "recognition" in choices else None
         finally:

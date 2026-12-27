@@ -377,7 +377,8 @@ class Host(Machine):
             if answer != {"reason": None}:
                 reason = answer.get("reason") if isinstance(answer, dict) else None
                 if reason not in ("hns_primary_approval_missing", "hns_primary_approval_damaged",
-                                  "hns_primary_approval_mismatch", "hns_primary_approval_older"):
+                                  "hns_primary_approval_mismatch", "hns_primary_approval_older",
+                                  "hns_primary_approval_unreadable"):
                     reason = "hns_primary_trust_unavailable"
                 raise Stop(reason, checkedPrimary={**self.facts["names"]["primary"], "origin": self.facts["origin"]})
         self.operation_file()

@@ -326,7 +326,7 @@ async function readOptionalPrivateJSON<T>(path: string): Promise<T | null> {
  * committed with, if any. */
 async function readEmittedUnitSelection(
   path: string,
-): Promise<Pick<CommitmentRecord, "dockerSocketGid" | "unitRuntimeDirectory"> | null> {
+): Promise<(Pick<CommitmentRecord, "dockerSocketGid" | "unitRuntimeDirectory"> & { unitSha256: string }) | null> {
   let unit: string;
   try {
     const file = await privateFile(path, 65536);
@@ -342,6 +342,7 @@ async function readEmittedUnitSelection(
   const group = /^SupplementaryGroups=(.*)$/m.exec(unit);
   const runtime = /^RuntimeDirectory=(.*)$/m.exec(unit);
   return {
+    unitSha256: createHash("sha256").update(unit).digest("hex"),
     ...(group ? { dockerSocketGid: assertDockerSocketGid(Number(group[1])) } : {}),
     ...(runtime ? { unitRuntimeDirectory: "/run/" + runtime[1] } : {}),
   };
@@ -466,6 +467,8 @@ export function renderSystemdSystemUnit(input: {
   /** Native runtime directory under /run that systemd recreates on each start.
    * Absent renders the unit that earlier releases committed. */
   runtimeDirectory?: string;
+  /** Only to reproduce a unit committed before the file limit was added. */
+  previousUnit?: boolean;
 }): string {
   assertUnitName(input.unitName);
   assertNonRootServiceUser(input.serviceUser);
@@ -490,6 +493,7 @@ export function renderSystemdSystemUnit(input: {
     "",
     "[Service]",
     "Type=simple",
+    ...(input.previousUnit ? [] : ["LimitNOFILE=65536"]),
     `User=${input.serviceUser}`,
     ...(input.dockerSocketGid === undefined
       ? []
@@ -523,6 +527,7 @@ export function validateSystemdSystemUnit(
     keyAgentUnit?: string;
     dockerSocketGid?: number;
     runtimeDirectory?: string;
+    previousUnit?: boolean;
   },
 ): string {
   assert(
@@ -542,6 +547,7 @@ export async function verifySystemdSystemUnitEnabled(
     emittedUnitPath: string;
     dockerSocketGid?: number;
     runtimeDirectory?: string;
+    previousUnit?: boolean;
   },
 ): Promise<SystemdUnitEnablementProof> {
   const { path: systemDir, scope } = assertSystemdSystemDirectory(config.systemDirectory);
@@ -567,6 +573,7 @@ export async function verifySystemdSystemUnitEnabled(
     keyAgentUnit,
     dockerSocketGid: expected.dockerSocketGid,
     runtimeDirectory: expected.runtimeDirectory,
+    previousUnit: expected.previousUnit,
   });
   const linkStat = await lstat(symlinkPath);
   assert(linkStat.isSymbolicLink(), "web2_provision_systemd_enablement_symlink_required");
@@ -605,6 +612,7 @@ export async function emitAndCheckSystemdSystemUnit(input: {
   execStart: string;
   dockerSocketGid?: number;
   runtimeDirectory?: string;
+  previousUnit?: boolean;
   writePrivateUnit: boolean;
 }): Promise<SystemdUnitEnablementProof | SystemdUnitPendingStatus> {
   const { path: systemDir, scope } = assertSystemdSystemDirectory(input.config.systemDirectory);
@@ -617,6 +625,7 @@ export async function emitAndCheckSystemdSystemUnit(input: {
     execStart: input.execStart,
     dockerSocketGid: input.dockerSocketGid,
     runtimeDirectory: input.runtimeDirectory,
+    previousUnit: input.previousUnit,
   });
   const unitSha256 = validateSystemdSystemUnit(rendered, {
     installationId: input.installationId,
@@ -626,6 +635,7 @@ export async function emitAndCheckSystemdSystemUnit(input: {
     keyAgentUnit,
     dockerSocketGid: input.dockerSocketGid,
     runtimeDirectory: input.runtimeDirectory,
+    previousUnit: input.previousUnit,
   });
   const emittedUnitPath = join(absPath(input.provisionStateDirectory), input.config.unitName);
   let emittedStatus: "created" | "reused" | undefined;
@@ -663,6 +673,7 @@ export async function emitAndCheckSystemdSystemUnit(input: {
       emittedUnitPath,
       dockerSocketGid: input.dockerSocketGid,
       runtimeDirectory: input.runtimeDirectory,
+      previousUnit: input.previousUnit,
     });
     return { ...proof, ...(emittedStatus ? { emittedStatus } : {}) };
   } catch (error) {
@@ -1267,7 +1278,8 @@ async function preflight(
   };
 
   const localInstallationPath = join(absPath(d.serviceDirectory), "web2-local-installation.json");
-  let systemdSpec: { execStart: string; unitSha256: string } | null = null;
+  let unitInputs: Parameters<typeof renderSystemdSystemUnit>[0] | undefined;
+  let emittedDigest: string | undefined;
   let dockerSocketGid: number | undefined;
   let unitRuntimeDirectory: string | undefined;
   if (cfg.systemd) {
@@ -1277,9 +1289,10 @@ async function preflight(
     // unit without one stays without one and read-only status needs no Docker.
     const readLiveGid = () =>
       readDockerSocketGid(absPath(targetObj.socket, "web2_provision_docker_socket_invalid"));
-    const committed =
-      priorDurable ??
-      (await readEmittedUnitSelection(join(d.provisionStateDirectory, assertUnitName(cfg.systemd.unitName))));
+    const emitted = priorDurable ? null :
+      await readEmittedUnitSelection(join(d.provisionStateDirectory, assertUnitName(cfg.systemd.unitName)));
+    emittedDigest = emitted?.unitSha256;
+    const committed = priorDurable ?? emitted;
     if (committed) {
       dockerSocketGid = committed.dockerSocketGid;
       if (dockerSocketGid !== undefined && createDirs) {
@@ -1297,7 +1310,7 @@ async function preflight(
       if (targetObj.socket !== undefined) dockerSocketGid = await readLiveGid();
       unitRuntimeDirectory = absPath(d.nativeRuntimeDirectory);
     }
-    const rendered = renderSystemdSystemUnit({
+    unitInputs = {
       installationId: cfg.installationId,
       unitName: cfg.systemd.unitName,
       serviceUser: cfg.systemd.serviceUser,
@@ -1305,17 +1318,7 @@ async function preflight(
       execStart,
       dockerSocketGid,
       runtimeDirectory: unitRuntimeDirectory,
-    });
-    const unitSha256 = validateSystemdSystemUnit(rendered, {
-      installationId: cfg.installationId,
-      unitName: cfg.systemd.unitName,
-      execStart,
-      serviceUser: cfg.systemd.serviceUser,
-      keyAgentUnit: cfg.systemd.keyAgentUnit,
-      dockerSocketGid,
-      runtimeDirectory: unitRuntimeDirectory,
-    });
-    systemdSpec = { execStart, unitSha256 };
+    };
   }
 
   const bootstrapCandidateDigest = canonicalDigest(cfg.bootstrapBody);
@@ -1330,19 +1333,36 @@ async function preflight(
     ingressExecutableSha256: execActual,
     ...(serverCertSha256 ? { serverCertSha256 } : {}),
   });
-  const runtimeBindingDigest = canonicalDigest({
-    runtimeProfile: runtimeProfileBody,
-    ...(systemdSpec ? { systemd: systemdSpec } : {}),
-  });
-  const commitmentDigest = canonicalDigest({
-    schema: "pirate.web2-host-provision-commitment/1",
-    installationId: cfg.installationId,
-    issuerDigest,
-    bootstrapCandidateDigest,
-    bindingPolicyCandidateDigest,
-    tlsBindingDigest,
-    runtimeBindingDigest,
-  });
+  // Never change a previously approved unit on a retry. Its complete
+  // commitment, including the exact historical bytes, must still match.
+  function commitment(previousUnit: boolean) {
+    const unit = unitInputs && { ...unitInputs, previousUnit };
+    const systemdSpec = unit ? {
+      execStart: unit.execStart,
+      unitSha256: validateSystemdSystemUnit(renderSystemdSystemUnit(unit), unit),
+    } : null;
+    const runtimeBindingDigest = canonicalDigest({
+      runtimeProfile: runtimeProfileBody,
+      ...(systemdSpec ? { systemd: systemdSpec } : {}),
+    });
+    const commitmentDigest = canonicalDigest({
+      schema: "pirate.web2-host-provision-commitment/1",
+      installationId: cfg.installationId,
+      issuerDigest,
+      bootstrapCandidateDigest,
+      bindingPolicyCandidateDigest,
+      tlsBindingDigest,
+      runtimeBindingDigest,
+    });
+    return { systemdSpec, runtimeBindingDigest, commitmentDigest };
+  }
+  const expected = priorDurable?.commitmentDigest ?? cfg.priorCommitment;
+  const current = commitment(false);
+  const previousUnit = Boolean(unitInputs && (expected
+    ? current.commitmentDigest !== expected && commitment(true).commitmentDigest === expected
+    : emittedDigest && current.systemdSpec?.unitSha256 !== emittedDigest));
+  const { commitmentDigest, runtimeBindingDigest, systemdSpec } = previousUnit ? commitment(true) : current;
+  if (emittedDigest) assert.equal(systemdSpec?.unitSha256, emittedDigest, "web2_provision_existing_material_mismatch");
   assert(commitmentDigest !== issuerDigest, "web2_provision_issuer_commitment_conflated");
 
   if (priorDurable) {
@@ -1374,6 +1394,7 @@ async function preflight(
     runtimeBindingDigest,
     runtimeProfileBody,
     systemdSpec,
+    previousUnit,
     dockerSocketGid,
     unitRuntimeDirectory,
     backendPath,
@@ -1495,6 +1516,7 @@ export async function runWeb2HostProvision(
             execStart: state.systemdSpec.execStart,
             dockerSocketGid: state.dockerSocketGid,
             runtimeDirectory: state.unitRuntimeDirectory,
+            previousUnit: state.previousUnit,
             writePrivateUnit: false,
           })
         : null;
@@ -1826,6 +1848,7 @@ export async function runWeb2HostProvision(
           execStart: state.systemdSpec.execStart,
           dockerSocketGid: state.dockerSocketGid,
           runtimeDirectory: state.unitRuntimeDirectory,
+          previousUnit: state.previousUnit,
           writePrivateUnit: true,
         })
       : null;

@@ -16,6 +16,7 @@ import type { HostIdentities } from "./web2-host-keys.ts";
 const BACK: Record<CopyRoot, RegExp[]> = {
   state: [
     /^wizard\/primary-approval(-[1-9][0-9]*)?\.json$/,
+    /^wizard\/primary-approval-[1-9][0-9]*\.done$/,
     ...DATABASES,
     /^data\/objects\/([\w.-]+\/)*[\w.-]+$/,
     /^inputs\/((publisher|operator|live-feed|drawing)\.hex|readback\.key|server\.(key|crt)|upstream-ca\.crt)$/,
