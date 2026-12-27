@@ -400,6 +400,15 @@ function CommunityHostView(
         saved={saved()}
         onClose={events.close}
         release={{
+          get trivia() {
+            if (!lease.active() || !capability().allowed || !r.triviaReady()) return;
+            return {
+              value: r.geniusLink,
+              change(value: string) {
+                if (lease.active() && capability().allowed) r.setGeniusLink(value);
+              },
+            };
+          },
           authorized: () => capability().allowed,
           policy,
           issue,
