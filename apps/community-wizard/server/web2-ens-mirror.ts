@@ -28,10 +28,11 @@ import {
   classifyEnsPublishOutage,
   COMMIT_HEX_RE,
   createOriginMirrorAdmissionVerifier,
-  parseCheckedListenerReceipt,
+  parseCheckedPageReceipt,
   SHA256_HEX_RE,
   validateEnsMirrorConfig,
   type CheckedListenerReceipt,
+  type CheckedMemberReceipt,
   type EnsCheckOutcome,
   type EnsListenerProvider,
   type EnsPublishOutageCode,
@@ -225,7 +226,7 @@ export interface Web2EnsMirrorInputs {
     useIpnsToken<T>(action: (token: string) => Promise<T>): Promise<T>;
   };
   checkedListener: {
-    receipt: CheckedListenerReceipt;
+    receipt: CheckedListenerReceipt | CheckedMemberReceipt;
     /** Refuse a missing local archive before probing the running site. */
     checkArchive?(): Promise<void>;
     loadCar(): Promise<Uint8Array>;
@@ -438,8 +439,10 @@ export const ensMirrorOverdue = (published: { publishedAt: number } | null, nowS
  * host then runs without the mirror, so nothing is published. The damaged file
  * stays as it is for the operator. */
 export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
-  const receipt = parseCheckedListenerReceipt(input.checkedListener.receipt);
+  const receipt = parseCheckedPageReceipt(input.checkedListener.receipt);
   const ensConfig = validateEnsMirrorConfig(input.ensConfig);
+  if (receipt.schema === "pirate.member-offline-check/1")
+    insist(input.verifyAdmission && receipt.member.ens === ensConfig.ens, "named_member_page_required", 409);
   const provider: {
     publishEnsListener: typeof publishEnsListener;
     republishEnsListener: typeof republishEnsListener;
@@ -1750,6 +1753,15 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
   });
 
   return {
+    ...(receipt.schema === "pirate.member-offline-check/1" && {
+      async readMemberPage() {
+        await input.verifyAdmission!();
+        const car = await input.checkedListener.loadCar();
+        insist(createHash("sha256").update(car).digest("hex") === receipt.carSha256,
+          "ens_mirror_car_digest_mismatch", 409);
+        return structuredClone(receipt.member);
+      },
+    }),
     read,
     readAfterAction,
     syncView,
