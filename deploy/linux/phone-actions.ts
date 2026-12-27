@@ -167,10 +167,18 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     // Check even an exact replay before reading its bytes or serving its receipt.
     const ownerPath = actionPrefix + "profile/owner";
     const ownerRoute = memberAction(ownerPath, "GET", new Headers({ authorization: headers.get("authorization")! }))!;
-    const check = connect(ownerPath, "GET", ownerRoute.fields, ownerRoute.answer);
-    res.once("close", () => check.upstream.destroy());
-    check.upstream.end();
-    const owner = await check.done;
+    const checkOwner = () => {
+      const check = connect(ownerPath, "GET", ownerRoute.fields, ownerRoute.answer);
+      res.once("close", () => check.upstream.destroy());
+      check.upstream.end();
+      return check.done;
+    };
+    function accountId(reply: Reply): string {
+      const account = JSON.parse(reply.bytes.toString());
+      assert(account.communityId === communityId && typeof account.accountId === "string" && account.accountId);
+      return account.accountId;
+    }
+    const owner = await checkOwner();
     if (signal.aborted) return;
     if (owner.status !== 200) {
       if ([401, 403, 409].includes(owner.status)) {
@@ -180,9 +188,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       return refuse(owner.status);
     }
     if (res.destroyed) return;
-    const account = JSON.parse(owner.bytes.toString());
-    assert(account.communityId === communityId && typeof account.accountId === "string" && account.accountId);
-    const key: string = account.accountId;
+    const key = accountId(owner);
     let flow = part && transfers.get(identity);
     // The first caller may still be waiting for the application.
     if (flow && flow.owner === key && flow.received === flow.total) {
@@ -274,6 +280,10 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     }
     // A dropped request discards just its unfinished part. The upstream PUT
     // stays open until the original deadline or a period without progress.
+    // A replay has no live transfer. Its own receipt stays available while
+    // the body progresses. Never restart a removed or replaced timer.
+    const replay = receipt && (offset === receipt.offset || offset === receipt.received) ? outcome : undefined;
+    replay?.expiry.refresh();
     if (flow) flow.partPending = true;
     try {
       const buffer = Buffer.allocUnsafe(length || Math.min(partBytes, total - offset));
@@ -283,6 +293,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
         chunk.copy(buffer, size);
         size += chunk.length;
         if (flow && offset === flow.received && transfers.get(identity) === flow) flow.idle.refresh();
+        if (replay && outcomes.get(identity) === replay) replay.expiry.refresh();
       }
       if (signal.aborted) return;
       if (!size || (length && size !== length)) return refuse(400);
@@ -293,10 +304,21 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       const saved = latest?.receipt;
       if (receipt && saved !== receipt) return refuse(409);
       if (saved) {
-        if (offset === saved.offset && hash === saved.hash) return send(saved.reply);
         // An early reply can arrive after the last acknowledgement.
-        if (offset === saved.received && offset < total) return send(saved.reply);
-        return refuse(409);
+        if (!(offset === saved.offset && hash === saved.hash) && !(offset === saved.received && offset < total))
+          return refuse(409);
+        if (receipt) {
+          // A slow replay may outlive the account that started it.
+          const current = await checkOwner();
+          if (signal.aborted || res.destroyed) return;
+          if (outcomes.get(identity) !== latest) return refuse(409);
+          const status = current.status === 200 && accountId(current) !== key ? 409 : current.status;
+          if (status !== 200) {
+            if ([401, 403, 409].includes(status)) forget(identity);
+            return refuse(status);
+          }
+        }
+        return send(saved.reply);
       }
       if (flow && latest) {
         res.setHeader(restartHeader, "1");
