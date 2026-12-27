@@ -23,6 +23,10 @@ import type { Hex } from "viem";
 // from the exact unapplied schema. Runtime never repairs or initializes a DB.
 export const HOSTED_SCHEMA_SHA256 =
   "0xc8cd02e64c342f7daedc0a26b8a86ce9801f9aaeffac604de4589c81b2655a61";
+// Optional append-only history. Sequence zero is the checked installation
+// commitment. Keep the original migration and fingerprint byte-for-byte.
+const primaryTable = "CREATE TABLE hosted_primary(installation_id TEXT NOT NULL,enrollment_id TEXT NOT NULL REFERENCES hosted_enrollments(id),sequence INTEGER NOT NULL CHECK(sequence>=0),request_hash TEXT NOT NULL UNIQUE,record TEXT NOT NULL,PRIMARY KEY(installation_id,sequence))";
+export const primaryMigration = { name: "0002_hosted_primary.sql", sql: primaryTable + ";\n" };
 /** Private package context; never part of policy or an HTTP/signature envelope. */
 export interface HostedSchemaContext {
   readonly schema: "pirate.hosted-schema-alchemy/1";
@@ -33,10 +37,11 @@ export function ownHostedSchemaContext(input: unknown): HostedSchemaContext {
   const value = object(structuredClone(input));
   exact(value, ["schema", "table", "migrations"]);
   insist(value.schema === "pirate.hosted-schema-alchemy/1" && value.table === "__alchemy_migrations" &&
-    Array.isArray(value.migrations) && value.migrations.length === 1, "hosted_schema_mismatch", 503);
-  const migrations = value.migrations.map(row => {
+    Array.isArray(value.migrations) && [1, 2].includes(value.migrations.length), "hosted_schema_mismatch", 503);
+  const migrations = value.migrations.map((row, index) => {
     const entry = object(row); exact(entry, ["name", "hash"]);
-    insist(entry.name === "0001_hosted_enrollment.sql" && typeof entry.hash === "string" &&
+    insist(entry.name === (index === 0 ? "0001_hosted_enrollment.sql" : primaryMigration.name) &&
+      (index === 0 || entry.hash === hashText(primaryMigration.sql).slice(2)) && typeof entry.hash === "string" &&
       /^[0-9a-f]{64}(?![\s\S])/.test(entry.hash), "hosted_schema_mismatch", 503);
     return Object.freeze({ name: entry.name, hash: entry.hash });
   });
@@ -75,7 +80,10 @@ export async function assertHostedSchema(db: D1Database, context?: HostedSchemaC
         typeof row.applied_at === "string" && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?![\s\S])/.test(row.applied_at);
     }), "hosted_schema_mismatch", 503);
   }
-  const shape = rows.results.filter(row => !isInternal(row) && (!selected || row.name !== selected.table)).map((r) => ({
+  const primary = selected?.migrations.length === 2 ? rows.results.find(r => r.name === "hosted_primary") : undefined;
+  if (selected?.migrations.length === 2)
+    insist(primary?.type === "table" && primary.sql === primaryTable, "hosted_schema_mismatch", 503);
+  const shape = rows.results.filter(r => r !== primary).filter(row => !isInternal(row) && (!selected || row.name !== selected.table)).map((r) => ({
     name: r.name,
     type: r.type,
     sql: r.sql.replace(/\s+/g, " ").trim(),

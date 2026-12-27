@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { access, constants, lstat, readdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import type { HnsRedirectTls } from "./hns-redirect-entrance.ts";
+import { phoneKeyFile } from "./phone-address.ts";
 import { policyPrimary } from "./shared-ingress.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 
@@ -54,6 +55,7 @@ export const RENEWED = /^(wizard\/web2-renewal-[a-z0-9-]+\.json|plans\/web2-rene
 
 export const FILES: Record<CopyRoot, RegExp[]> = {
   state: [
+    /^phone\/address-ed25519\.pkcs8\.der$/,
     /^wizard\/primary-approval(-[1-9][0-9]*)?\.json$/,
     /^wizard\/primary-approval-[1-9][0-9]*\.done$/,
     /^installation-owner\.json$/,
@@ -132,7 +134,7 @@ export const leftOutReason = (root: CopyRoot, path: string) => LEFT_OUT[root].fi
  * owns it by now: what it holds would be missed without a word. The runtime names the folder
  * of each store after its key in full-native-config.ts, which ends with the site's scope. */
 const OURS: Record<CopyRoot, RegExp> = {
-  state: /^(data|(admission|inputs|plans|provision|returned|service|wizard)(\/.+)?)$|^data\/(db|objects|jobs|scheduler|operator|telegram|readiness|dance-renderer)$|\/(miniflare-[\w-]+|[\w-]+-[0-9a-f]{64}|blobs)$/,
+  state: /^(data|(admission|inputs|phone|plans|provision|returned|service|wizard)(\/.+)?)$|^data\/(db|objects|jobs|scheduler|operator|telegram|readiness|dance-renderer)$|\/(miniflare-[\w-]+|[\w-]+-[0-9a-f]{64}|blobs)$/,
   keys: /^(agent|drawing|ens|gen-[\w-]+|issuer|names|redirects?|roles|signed)(\/.+)?$/,
   setup: /^(public|requests)(\/.+)?$/,
 };
@@ -195,6 +197,7 @@ export function policyFiles(policy: Pick<Web2RuntimeBindingPolicy, "origin" | "g
     ...(redirect && { handshake: { name: redirect.hnsHostname, key: redirect.tlsKeyFile, certificate: redirect.tlsCertFile } }),
     ...(rewards && { drawing: { key: rewards.drawingKeyFile!, wallet: rewards.profile.drawingWallet! } }),
     keys: present([
+      ...(primary && policy.ingress?.phone ? [phoneKeyFile(policy.ingress.dataDirectory)] : []),
       graph.readbackKeyFile, graph.tls?.keyFile, graph.tls?.certificateFile,
       ...(graph.secretBindings ?? []).filter(row => KEY_BINDINGS.has(row.name)).map(row => row.path),
       ...practice.flatMap(row => [row?.learning?.karaokeOperator?.signerKeyFile, row?.learning?.karaokeOperator?.operatorKeyFile,

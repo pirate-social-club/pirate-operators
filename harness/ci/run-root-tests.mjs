@@ -11,11 +11,10 @@ import { pipeline } from "node:stream/promises";
 import { run } from "node:test";
 import { junit, spec } from "node:test/reporters";
 import { fileURLToPath } from "node:url";
+import { SOLO_FILES } from "./solo-files.mjs";
 
 const MAX_SHARDS = 16;
 const MAX_CONCURRENCY = 8;
-// Real-time latency tests must not compete with a neighbour file on the same shard.
-const SOLO_FILES = new Set(["test/community-live-slow-chain.test.ts"]);
 
 async function main() {
   // Deterministic LPT bin-packing across 1..total shards using timing hints.

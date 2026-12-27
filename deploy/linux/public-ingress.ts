@@ -30,6 +30,9 @@ import {
   ingressPortsInUse, openSharedIngressFiles, ownsIngressListeners, redirectFaultReason, redirectSites,
   reportRedirectDisabled, requireSharedPortAccess, sharedRedirectFrom, verifySharedListeners, withoutCapabilities,
 } from "./shared-ingress.ts";
+import { phoneAddressFrom, type PhoneAddress } from "./phone-address.ts";
+import { openPhoneEntrance, phoneSite } from "./phone-entrance.ts";
+export { openPhoneEntrance };
 import { writerIngressFrom, writerSites, type WriterIngress } from "./writer-ingress.ts";
 import {
   dropUnfinishedName,
@@ -82,6 +85,7 @@ export interface PublicIngress {
   httpsPort: number;
   hnsRedirect?: HnsRedirectTls;
   writer?: WriterIngress;
+  phone?: PhoneAddress;
   tls:
     | { kind: "public-acme"; directory: string; email?: string }
     | { kind: "hns-primary"; entrance: HnsRedirectTls; placement?: PrimaryPlacement }
@@ -116,6 +120,7 @@ export function publicIngressFrom(value: unknown): PublicIngress {
     "httpsPort",
     "tls",
     ...(shared ? ["hnsRedirect"] : []),
+    ...(Object.hasOwn(row, "phone") ? ["phone"] : []),
     ...(Object.hasOwn(row, "writer") ? ["writer"] : []),
   ]);
   assert(row.schema === "pirate.linux-public-ingress/1");
@@ -210,6 +215,10 @@ export function publicIngressFrom(value: unknown): PublicIngress {
     tls,
   };
   if (tls.kind === "hns-primary") requirePrimarySelection(ingress);
+  if (Object.hasOwn(row, "phone")) {
+    assert(tls.kind === "hns-primary", "phone_primary_required");
+    ingress.phone = phoneAddressFrom(row.phone);
+  }
   if (shared) ingress.hnsRedirect = sharedRedirectFrom(row.hnsRedirect, ingress);
   if (Object.hasOwn(row, "writer")) ingress.writer = writerIngressFrom(row.writer, ingress);
   return ingress;
@@ -302,7 +311,7 @@ export function renderPublicIngress(value: unknown): string {
     siteTls = primary ? manualTls : "  tls internal\n";
   }
   const options = shared ? `  # signed ingress ${hash(canonical(p))}
-  auto_https ${primary ? "off" : "disable_redirects"}
+  auto_https ${primary && !p.phone ? "off" : "disable_redirects"}${p.phone ? "\n  default_sni " + p.phone.ipv4 : ""}
 ` : "";
   const otherSites = primary ? "http://:80 {\n  respond 421\n}\n" :
     p.hnsRedirect ? redirectSites(p, p.hnsRedirect) : "";
@@ -317,12 +326,13 @@ ${options}${p.tls.kind === "local-fixture-ca" ? "  default_bind 127.0.0.1\n" : "
   https_port ${p.httpsPort}
   storage file_system ${q(p.dataDirectory)}
   servers {
-    strict_sni_host on
+    strict_sni_host ${p.phone ? `insecure_off
+    protocols h1 h2` : "on"}
   }
 ${issuer}
 }
 ${q(p.origin)} {
-${siteTls}${guard}  @private path /_operator /_operator/*
+${siteTls}${guard}  @private path /_operator /_operator/*${p.phone ? " /api/named/actions/*" : ""}
   handle @private {
     respond 404
   }
@@ -352,7 +362,7 @@ ${primary ? primaryWait : ""}  map {http.request.remote.host} {setup_peer} {
     }
   }
 }
-${otherSites}${p.writer ? writerSites(p, p.writer, siteTls) : ""}`;
+${otherSites}${p.phone ? phoneSite(p.phone) : ""}${p.writer ? writerSites(p, p.writer, siteTls) : ""}`;
 }
 
 /** Exact retained configuration; an existing file is re-synced, never replaced. */
@@ -498,6 +508,7 @@ async function launchPublicIngress(
     ? withoutCapabilities("/proc/self/fd/7", ["run", "--config", "/proc/self/fd/6", "--adapter", "caddyfile"])
     : [p.executable, "run", "--config", p.configurationFile, "--adapter", "caddyfile"] as const;
   let gate: ReturnType<typeof primaryStartupGate> | undefined;
+  let phone: Awaited<ReturnType<typeof openPhoneEntrance>> | undefined;
   const launch = () => spawn(
     command,
     args,
@@ -512,7 +523,7 @@ async function launchPublicIngress(
         ...(ids ? { PRIMARY_ENROLLMENT: ids.enrollmentId, PRIMARY_COMMUNITY: ids.communityId,
           PRIMARY_INSTALLATION: ids.installationId } : {}),
       },
-      stdio: ["ignore", "inherit", "inherit", ...files.map(file => file.fd), ...(gate ? [gate.fd] : [])],
+      stdio: ["ignore", "inherit", phone ? "pipe" : "inherit", ...files.map(file => file.fd), ...(gate ? [gate.fd] : [])],
     },
   );
   let child: ReturnType<typeof launch>;
@@ -520,10 +531,12 @@ async function launchPublicIngress(
     if (p.tls.kind === "hns-primary") {
       assert.equal(files.length, 5);
       gate = primaryStartupGate(lease.directory);
+      if (p.phone) phone = await openPhoneEntrance(p, gate.fd, lease, communityId!);
     }
     child = launch();
+    if (phone) phone.observe(child.stderr!);
   } catch (error) {
-    try { gate?.dispose(); }
+    try { await phone?.close(); gate?.dispose(); }
     finally { await closeFiles(); }
     throw p.hnsRedirect ? new HnsRedirectFault(error) : error;
   }
@@ -534,10 +547,10 @@ async function launchPublicIngress(
       resolve({ code: null, signal: null, error }),
     );
   });
-  if (gate) void terminal.then(() => {
+  if (gate) void terminal.then(async () => {
     // Only a proven process exit can release its startup directory. A cleanup
     // failure leaves a private, never reused directory for the operator.
-    try { gate?.dispose(); }
+    try { if (phone) await phone.close(); gate?.dispose(); }
     catch { console.error("primary_start_directory_cleanup_failed"); }
   });
   let identity: Awaited<ReturnType<typeof processIdentity>> = null;
@@ -563,6 +576,7 @@ async function launchPublicIngress(
     if (child.exitCode !== null || child.signalCode !== null)
       return await terminal;
     assertOwnedChild();
+    phone?.closeMembers();
     child.kill("SIGTERM");
     const graceful = await Promise.race([
       terminal,

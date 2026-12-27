@@ -1,3 +1,4 @@
+import { isMemberAction } from "../packages/community/accounts.ts";
 import type {
   MediaActor,
   MediaIntent,
@@ -121,6 +122,7 @@ export async function communityMediaApi(
             postId!,
             body.interval,
             body.dance_intent,
+            isMemberAction(request) ? request.headers.get("x-pirate-song-revision") : null,
           ),
           { headers },
         );

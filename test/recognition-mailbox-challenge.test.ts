@@ -1,0 +1,126 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { hashJson } from "../packages/community/common.ts";
+import { signCanonicalRequest, type CanonicalWireRequest } from "../packages/recognition/canonical-protocol.ts";
+import { runRecognitionCollector } from "../services/community-recognition-collector.ts";
+import { workerMailbox } from "./fixtures/recognition-mailbox-requests.ts";
+import { song } from "./fixtures/recognition-songs.ts";
+
+for (const mode of ["stall", "nonfinal chunk"]) {
+  test("the short answer challenge releases a loop after a " + mode, { timeout: 30_000 }, async t => {
+    const f = await song(t, { named: true });
+    const config = f.host.configuration, ports = f.host.ports.catalog!;
+    const sign = () => signCanonicalRequest(f.inputs.signer, config, "read", { jobId: f.jobId });
+    const first = await sign(), later = await sign();
+    const { selection } = await workerMailbox(t, f.service, f);
+    const stop = new AbortController(), started = Promise.withResolvers<void>(), answered = Promise.withResolvers<void>();
+    const cleanup = Promise.withResolvers<void>();
+    let polls = 0, leaseUntil = 0, pulls = 0, cancelled = 0, proofs = 0, challenging = false;
+    const answers: string[] = [];
+    const publisher = new Proxy(ports.publisher, { get(target, key) {
+      const method = Reflect.get(target, key);
+      if (key !== "signTypedData") return method;
+      return (...args: unknown[]) => {
+        if (challenging) proofs++;
+        return method.apply(target, args);
+      };
+    } });
+    const site = runRecognitionCollector({ ...ports, publisher }, selection, async request => {
+      const [, , , , verb, path, id] = new URL(request.url).pathname.split("/");
+      if (verb === "challenge") {
+        if (path === "answer" && id === hashJson(first)) {
+          challenging = true;
+          return new Response(new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (++pulls === 1) {
+                started.resolve();
+                if (mode === "nonfinal chunk") {
+                  // Expire between read and delivery, before the next timer turn.
+                  const now = Date.now;
+                  t.mock.method(Date, "now", () => Math.max(leaseUntil, now()));
+                  controller.enqueue(new Uint8Array([123]));
+                }
+              }
+            },
+            cancel() { cancelled++; return cleanup.promise; },
+          }, { highWaterMark: 0 }));
+        }
+        if (polls >= 3) challenging = false;
+        return Response.json({ nonce: hashJson(crypto.randomUUID()), expiresAt: Date.now() + 5_000 });
+      }
+      if (verb === "collect") {
+        polls++;
+        if (polls === 1) {
+          leaseUntil = Date.now() + 1_500;
+          return Response.json({ wire: first, generation: 1, leaseUntil });
+        }
+        // Both siblings remain in their original long polls. Only the
+        // abandoned loop can collect this distinct question in time.
+        if (polls === 4) return Response.json({ wire: later, generation: 1, leaseUntil: Date.now() + 3_000 });
+        return new Promise<Response>(resolve => request.signal.addEventListener("abort",
+          () => resolve(new Response(null, { status: 204 })), { once: true }));
+      }
+      await request.arrayBuffer();
+      answers.push(path!);
+      answered.resolve();
+      return new Response(null, { status: 204 });
+    }, stop.signal);
+    try {
+      const exited = site.then(() => assert.fail("collector exited early"));
+      await Promise.race([started.promise, exited]);
+      await Promise.race([answered.promise, exited, delay(3_500)]);
+      t.diagnostic(JSON.stringify({ mode, pulls, cancelled, proofs, polls, answers: answers.length }));
+      assert.deepEqual({ pulls, cancelled, proofs, answers }, { pulls: 1, cancelled: 1, proofs: 0, answers: [hashJson(later)] });
+    } finally {
+      cleanup.resolve();
+      stop.abort();
+      await site;
+    }
+    assert.equal(f.offline.mock.callCount(), 0);
+  });
+}
+
+test("a single collector upload renews on accepted frames beyond the first lease", { timeout: 45_000 }, async t => {
+  const f = await song(t, { named: true });
+  const worker = await workerMailbox(t, f.service, f, 1_600);
+  type Claim = { wire: CanonicalWireRequest; generation: number; leaseUntil: number };
+  const claimed = Promise.withResolvers<Claim>(), finished = Promise.withResolvers<number>();
+  const stop = new AbortController();
+  let uploads = 0, chunks = 0, beyond = false;
+  const site = runRecognitionCollector(f.host.ports.catalog!, worker.selection, async request => {
+    const verb = new URL(request.url).pathname.split("/")[4];
+    if (verb === "upload") {
+      uploads++;
+      const claim = await claimed.promise;
+      const paced = request.body!.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+        async transform(chunk, controller) {
+          if (++chunks === 2 || chunks === 3) await delay(900);
+          if (Date.now() > claim.leaseUntil) beyond = true;
+          controller.enqueue(chunk);
+        },
+      }));
+      const result = await worker.send(new Request(request, { body: paced, duplex: "half" } as RequestInit));
+      finished.resolve(result.status);
+      return result;
+    }
+    const result = await worker.send(request);
+    if (verb === "collect" && result.status === 200) claimed.resolve(await result.clone().json() as Claim);
+    return result;
+  }, stop.signal);
+  try {
+    const exited = site.then(() => assert.fail("collector exited early"));
+    const audio = await Promise.race([worker.client.audio(f.intent), exited]);
+    assert.deepEqual(audio, f.audio);
+    assert.equal(await Promise.race([finished.promise, exited]), 200);
+    assert.equal(uploads, 1);
+    assert.ok(beyond);
+    const state = await worker.progress(await claimed.promise);
+    t.diagnostic(JSON.stringify({ chunks, uploads, beyond, state }));
+    assert.deepEqual(state, { active: 0, sent: f.audio.length, reading: false, uploading: false, pending: 0, waits: 0 });
+    assert.equal(f.offline.mock.callCount(), 0);
+  } finally {
+    stop.abort();
+    await site;
+  }
+});

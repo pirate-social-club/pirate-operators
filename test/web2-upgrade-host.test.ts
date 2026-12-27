@@ -275,8 +275,8 @@ test("the owner's SSH line is complete although sudo drops the address", async (
   ], { env: { PATH: process.env.PATH, SSH_CONNECTION: connection } })).stdout);
   const line = ({ destination, port }: { destination: string; port: number }) =>
     sshForwardingHint(4100, { PIRATE_SSH_DESTINATION: destination, PIRATE_SSH_PORT: String(port) }).command;
-  assert.equal(line(await login("198.51.100.7 50000 203.0.113.9 22")), "ssh -L 4100:127.0.0.1:4100 operator@203.0.113.9");
-  assert.equal(line(await login("2001:db8::7 50000 2001:db8::9 2222")), "ssh -L 4100:127.0.0.1:4100 -p 2222 operator@[2001:db8::9]");
+  assert.equal(line(await login("198.51.100.7 50000 203.0.113.9 22")), "ssh -L localhost:4100:127.0.0.1:4100 operator@203.0.113.9");
+  assert.equal(line(await login("2001:db8::7 50000 2001:db8::9 2222")), "ssh -L localhost:4100:127.0.0.1:4100 -p 2222 operator@[2001:db8::9]");
   assert.equal(await login("198.51.100.7 50000 $(reboot) 22"), null);
 });
 

@@ -21,6 +21,7 @@ import { readFile, mkdir, rename, writeFile } from "node:fs/promises";
 import { Miniflare } from "miniflare";
 import { sha256, hashTypedData, parseTransaction, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import type { CommunityQueueJob } from "../../services/community-private-dance.ts";
 import { communityRuntime } from "../community-runtime.ts";
 import { canonicalHttpFixture } from "./canonical-http.ts";
 import {
@@ -99,9 +100,9 @@ import {
   type SignedServiceRequest,
 } from "../../packages/moderation/pairing.ts";
 
-export async function web2FirstSongFixture(options: { runtime?: Miniflare; localStorage?: boolean; song?: {title:string; audio:Uint8Array<ArrayBuffer>; instrumental:Uint8Array<ArrayBuffer>; vocals:Uint8Array<ArrayBuffer>}; http?: boolean; authorizationVersion?: 1 | 2; contractController?: boolean; ownerWindowSeconds?:number; managedGate?:boolean; historyLimit?:number; evidenceDirectory?:string; lyrics?:string; nativeOriginal?: boolean; allowsDerivatives?: boolean; limits?: OwnerBudgetGrant["limits"] } = {}) {
+export async function web2FirstSongFixture(options: { memberOrigins?: string[]; runtime?: Miniflare; localStorage?: boolean; song?: {title:string; audio:Uint8Array<ArrayBuffer>; instrumental:Uint8Array<ArrayBuffer>; vocals:Uint8Array<ArrayBuffer>}; http?: boolean; authorizationVersion?: 1 | 2; contractController?: boolean; ownerWindowSeconds?:number; managedGate?:boolean; historyLimit?:number; evidenceDirectory?:string; lyrics?:string; nativeOriginal?: boolean; allowsDerivatives?: boolean; limits?: OwnerBudgetGrant["limits"] } = {}) {
   const evidenceDirectory=options.evidenceDirectory ?? ".local/web2-owner-signing-implementation/completion";
-  const community = await communityRuntime({ runtime: options.runtime }),
+  const community = await communityRuntime({ runtime: options.runtime, profiles: !!options.memberOrigins }),
     mf = new Miniflare({
       modules: true,
       script: "export default {fetch(){throw Error('unused')}}",
@@ -213,7 +214,11 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
         journal.restoreAnchorSha256,
       )
       .run();
-    chain = await web2SongChain(recognition,{contractController:options.contractController,historyLimit:options.historyLimit,evidenceDirectory:evidenceDirectory+"/first-song"});
+    chain = await web2SongChain(recognition,{memberOrigins:options.memberOrigins,contractController:options.contractController,historyLimit:options.historyLimit,evidenceDirectory:evidenceDirectory+"/first-song"});
+    if (options.memberOrigins) {
+      await chain.publishRevision(config => ({ ...config, configurationRevision: 2 }));
+      await chain.rpc("anvil_mine", ["0x40", "0x0"]);
+    }
     if (options.song) await chain.rpc("evm_setIntervalMining", [1]);
     const c = chain;
     const deployment = c.deployment,
@@ -262,7 +267,7 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
       restarts = 0;
     const originalBeforeRestart = new Map<string, string>(),
       wakes: RecognitionWake[] = [],
-      jobs: Array<{ jobId: string }> = [],
+      jobs: CommunityQueueJob[] = [],
       files = new Map<string, Record<string, unknown>>(),
       sentPins: Array<{ uri: string; type: string; text: string }> = [];
     const basePinTransport = async (request: Request) => {
@@ -557,7 +562,7 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
       DB: community.db,
       MEDIA: community.media,
       JOBS: {
-        send: async (job: { jobId: string }) => {
+        send: async (job: CommunityQueueJob) => {
           jobs.push(job);
         },
       },
@@ -945,6 +950,17 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
       );
       assert.equal(sealed.status, 202, await sealed.clone().text());
       const { jobId } = (await sealed.json()) as { jobId: string };
+      return finishPublication(jobId, submissionId, { deliver, restart, stopAfterLostPin, stopAfterLostBroadcast,
+        stopWhenHeld, stopAtPendingRecording, stopWhenPostUnconfirmed });
+    }
+    async function finishPublication(jobId: string, submissionId: string, {
+      deliver, restart, stopAfterLostPin, stopAfterLostBroadcast, stopWhenHeld, stopAtPendingRecording,
+      stopWhenPostUnconfirmed,
+    }: {
+      deliver?: (jobId: string, run: () => Promise<void>) => Promise<void>;
+      restart?: boolean; stopAfterLostPin?: boolean; stopAfterLostBroadcast?: boolean;
+      stopWhenHeld?: boolean; stopAtPendingRecording?: boolean; stopWhenPostUnconfirmed?: boolean;
+    } = {}) {
       let job: PublicationJob = await loadJob(community.db, jobId);
       for (
         let round = 0;
@@ -1067,7 +1083,7 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
     return {
       // Actual selected application fixture; callers may join further runtimes
       // without a second server, authority mock or publishing attachment.
-      application: { env, deployment, grant, fetch: call, configuration: c.current, db: community.db,
+      application: { env, deployment, grant, jobs, fetch: call, configuration: c.current, db: community.db,
         /** One complete Directory read through the counted gateway. */
         liveConfiguration: current },
       /** Hooks for what the installed community pinner is told. */
@@ -1078,6 +1094,7 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
       close,
       login,
       publish,
+      finishPublication,
       reserve,
       restartLocalPinner: startLocal,
       replaceStorage: async (again?: { last: number }) => { assert(replaceStorage); await replaceStorage(again); },

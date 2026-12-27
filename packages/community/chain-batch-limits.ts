@@ -226,8 +226,9 @@ export function batchLimitsAsStatus(
 export function batchedReadClient(
   observe?: (method: string, ms: number) => void,
   rpcUrl = "https://carrot.megaeth.com/rpc",
+  send?: typeof fetch,
 ): PublicClient {
-  const reads = readBatchingFetch(readRetryingFetch(batchLimitsAsStatus()));
+  const reads = readBatchingFetch(readRetryingFetch(batchLimitsAsStatus(send)));
   return createPublicClient({
     transport: http(rpcUrl, {
       // viem's own retry would also resend submissions; it stays disabled.

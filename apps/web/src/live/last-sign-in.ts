@@ -1,7 +1,9 @@
+import { expectedCommunityId } from "./member-service.ts";
+
 /** The wallet address that last signed in here with this browser, or that
  * someone signed out. It proves nothing and signs nobody in: it only tells
  * whether the wallet may remember somebody else's account. */
-const KEY = "last-sign-in";
+const KEY = expectedCommunityId ? "last-sign-in:" + expectedCommunityId : "last-sign-in";
 const SIGNED_OUT = "signed-out";
 
 /** The wallet remembers `address`. Ask before using it when another account

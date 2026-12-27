@@ -63,7 +63,7 @@ const port = Number(process.env.PIRATE_WIZARD_PORT ?? 8789);
 if (!Number.isInteger(port) || port < 1 || port > 65535)
   throw new Error("Invalid loopback port");
 server.listen(port, "127.0.0.1", () =>
-  console.log(`Community wizard: http://127.0.0.1:${port}`),
+  console.log(`Community wizard: http://localhost:${port}`),
 );
 let stopping = false;
 async function stop() {

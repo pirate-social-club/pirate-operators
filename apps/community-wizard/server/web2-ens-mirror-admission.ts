@@ -1,3 +1,4 @@
+import { phoneAddressFrom } from "../../../deploy/linux/phone-address.ts";
 import type { Hex } from "viem";
 import { normalize } from "viem/ens";
 import {
@@ -92,7 +93,7 @@ export const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 export const COMMIT_HEX_RE = /^[0-9a-f]{40}$/;
 const MAX_CLIENT_CONFIG_BYTES = 65_536;
 const CLIENT_CONFIG_TIMEOUT_MS = 10_000;
-const MAX_MIRRORS = 16;
+export const MAX_MIRRORS = 16;
 
 export function canonicalBareCid(
   value: unknown,
@@ -151,24 +152,58 @@ export function canonicalEnsName(value: unknown): string {
   }
 }
 
-export function parseCheckedListenerReceipt(
-  value: unknown,
-): CheckedListenerReceipt {
+/** The host approves these public inputs together, before running a packer.
+ * A gateway is optional and must be named explicitly, never inferred. */
+export function parseMemberInstall(value: unknown) {
   const row = object(value);
-  exact(row, [
-    "schema",
-    "canonicalOrigin",
-    "expectedCommunityId",
-    "sourceCommit",
-    "rootCid",
-    "carSha256",
-    "releaseManifestSha256",
-  ]);
-  insist(
-    row.schema === "pirate.listener-offline-check/1",
-    "ens_mirror_receipt_invalid",
-    400,
-  );
+  exact(row, ["schema", "installationId", "canonicalOrigin", "expectedCommunityId", "ens", "phone",
+    "generation", "sourceCommit", "version", "inventorySha256", "packerSha256"]);
+  const code = "ens_member_install_invalid";
+  const { sourceCommit, version, inventorySha256, packerSha256 } = row;
+  const phone = phoneAddressFrom(row.phone);
+  const ens = canonicalEnsName(row.ens);
+  const canonicalOrigin = httpsOrigin(row.canonicalOrigin);
+  const installationId = text(row.installationId, 256);
+  const expectedCommunityId = bytes32(row.expectedCommunityId);
+  insist(row.schema === "pirate.member-install/1" && installationId && row.generation === 2 &&
+    phone.revision >= 2 && row.ens === ens &&
+    phone.origins.every(page => page !== canonicalOrigin &&
+      (page === "https://" + ens || page === "https://" + ens + ".limo")) &&
+    typeof sourceCommit === "string" && COMMIT_HEX_RE.test(sourceCommit) &&
+    typeof version === "string" && version.endsWith("+" + sourceCommit.slice(0, 8)) &&
+    typeof inventorySha256 === "string" && SHA256_HEX_RE.test(inventorySha256) &&
+    typeof packerSha256 === "string" && SHA256_HEX_RE.test(packerSha256), code);
+  return { schema: "pirate.member-install/1" as const, installationId, canonicalOrigin, expectedCommunityId,
+    ens, phone, generation: 2 as const, sourceCommit, version, inventorySha256, packerSha256 };
+}
+
+export type CheckedMemberReceipt = Omit<CheckedListenerReceipt, "schema"> & {
+  schema: "pirate.member-offline-check/1";
+  member: ReturnType<typeof parseMemberInstall>;
+};
+
+const receiptFields = ["schema", "canonicalOrigin", "expectedCommunityId", "sourceCommit",
+  "rootCid", "carSha256", "releaseManifestSha256"];
+
+export function parseCheckedListenerReceipt(value: unknown): CheckedListenerReceipt {
+  const row = object(value);
+  exact(row, receiptFields);
+  insist(row.schema === "pirate.listener-offline-check/1", "ens_mirror_receipt_invalid", 400);
+  return { schema: row.schema, ...checkedFields(row) };
+}
+
+export function parseCheckedPageReceipt(value: unknown): CheckedListenerReceipt | CheckedMemberReceipt {
+  const row = object(value);
+  if (row.schema !== "pirate.member-offline-check/1") return parseCheckedListenerReceipt(row);
+  exact(row, [...receiptFields, "member"]);
+  const member = parseMemberInstall(row.member);
+  const fields = checkedFields(row);
+  insist(member.canonicalOrigin === fields.canonicalOrigin && member.expectedCommunityId === fields.expectedCommunityId &&
+    member.sourceCommit === fields.sourceCommit, "ens_mirror_receipt_invalid", 400);
+  return { schema: row.schema, member, ...fields };
+}
+
+function checkedFields(row: Record<string, unknown>) {
   const canonicalOrigin = httpsOrigin(row.canonicalOrigin);
   const expectedCommunityId = bytes32(row.expectedCommunityId);
   insist(
@@ -189,7 +224,6 @@ export function parseCheckedListenerReceipt(
     400,
   );
   return {
-    schema: "pirate.listener-offline-check/1",
     canonicalOrigin,
     expectedCommunityId,
     sourceCommit: row.sourceCommit,

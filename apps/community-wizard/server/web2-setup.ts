@@ -1,5 +1,9 @@
-import { acceptPrimaryApproval, primaryAdmission, requireCanonicalTrust, type PrimaryRefusal } from "../../../deploy/linux/primary-admission.ts";
-import type { PublicIngress } from "../../../deploy/linux/public-ingress.ts";
+import { openPrimaryRecheck, readPrimaryRecheck, type PrimaryRecheckView } from "./web2-primary-recheck.ts";
+import {
+  acceptPrimaryApproval, primaryAdmission, primaryIdentity, primaryRecheckFile, primarySequence,
+  requireCanonicalTrust, type PrimaryIdentity, type PrimaryRefusal,
+} from "../../../deploy/linux/primary-admission.ts";
+import { inspectCommunityIngress, type PublicIngress } from "../../../deploy/linux/public-ingress.ts";
 import { requireRedirectName } from "../../../deploy/linux/shared-ingress.ts";
 import { supportsOrdinarySignIn } from "../../../packages/community/ordinary-sign-in.ts";
 import type { RenewalConsentView } from "./web2-renewal-consent.ts";
@@ -242,6 +246,7 @@ export interface Web2WizardView {
         communityId: Hex;
         installationId: Hex;
         configurationUri: string;
+        memberOrigins?: string[];
       });
   challenge: unknown | null;
   approvalBlock?: "web2_signed_home_required" | "web2_storage_check_required" | "web2_speech_check_required";
@@ -300,7 +305,10 @@ export interface Web2WizardView {
   dns: DnsView | null;
   /** The host's selection only. It supplies no proof of control. */
   primaryChoice?: PrimaryChoice;
+  /** The expected community answered on the local member route. */
+  primaryReady?: boolean;
   primaryApproval?: PrimaryRefusal;
+  primaryRecheck?: PrimaryRecheckView;
   primaryDeliveryFailed?: boolean;
   /** Optional additive ENS listener mirror state for verified ordinary Web2
    * communities. Null when no signed ENS mirror admission is configured. */
@@ -355,6 +363,8 @@ export interface Web2SetupInputs {
   publishingDelivery?(): Promise<"waiting" | OwnerBudgetGrant>;
   /** Optional CSPRNG pre-assigned community key from the signed host policy. */
   preassignedCommunityKey?: Hex;
+  /** Optional exact pages to show for approval when preparing a verified name. */
+  memberOrigins?: string[];
   /** Optional on-chain check refusing an already-registered pre-assigned ID. */
   checkCommunityUnregistered?(communityId: Hex): Promise<void>;
   /** Optional post-enrollment rev-2 Study, Karaoke, and Dance activation port. */
@@ -403,6 +413,8 @@ export interface Web2SetupInputs {
   /** Optional additive ENS listener mirror adapter (ordinary Web2 only). */
   ensMirror?: Web2EnsMirrorSetup;
   ensMirrorDown?: boolean;
+  /** Recheck the pinned page without opening publication state. */
+  readMemberPageForRecovery?: Web2EnsMirrorSetup["readMemberPage"];
   /** From the signed policy, never from the browser. */
   handshake?: Web2HandshakeRecords | null;
   /** Explicitly configured Handshake-capable DNS resolver for read-only zone checks. */
@@ -467,6 +479,7 @@ export async function createWeb2Setup(
       "web2_host_identity_required",
       503,
     );
+  const hostedMemberOrigins = input.memberOrigins?.slice();
   const template = structuredClone(input.deployment),
     configuration = structuredClone(input.configuration);
   exact(object(template), [
@@ -487,6 +500,22 @@ export async function createWeb2Setup(
     input.preassignedCommunityKey !== undefined
       ? bytes32(input.preassignedCommunityKey.toLowerCase())
       : undefined;
+  // Only the checked host page supplies a primary's origins. Revision one
+  // carries them for approval, with member access still off.
+  const readMemberPage = input.ensMirrorDown ? input.readMemberPageForRecovery : input.ensMirror?.readMemberPage;
+  const page = await readMemberPage?.();
+  const ingress = input.primaryIngress;
+  if (ingress) insist(primaryChoice && ingress.tls.kind === "hns-primary" &&
+    ingress.origin === "https://" + primaryChoice.hostname, "web2_original_selection_changed", 409);
+  if (page || ingress?.phone || (primaryChoice && hostedMemberOrigins)) {
+    insist(primaryChoice && ingress?.phone && page && preassignedCommunityKey && !hostedMemberOrigins &&
+      (!input.ensMirrorDown || !input.ensMirror) && page.installationId === input.hostInstallationId &&
+      page.canonicalOrigin === ingress.origin && page.generation === 2 &&
+      page.expectedCommunityId === directoryInstanceId(policy.deployment.chainId, preassignedCommunityKey) &&
+      ingress.tls.kind === "hns-primary" && ingress.tls.placement?.ipv4 === page.phone.ipv4 &&
+      canonical(page.phone) === canonical(ingress.phone), "named_member_page_required", 409);
+  }
+  const primaryMemberOrigins = page?.phone.origins.slice();
   const requiredController =
     input.controller === undefined ? undefined : inputAddress(input.controller, "controller");
   const signingOrigin=input.signingOrigin === undefined ? null : httpsOrigin(input.signingOrigin);
@@ -505,6 +534,11 @@ export async function createWeb2Setup(
     );
   const { journal, save, checkInstallationPlan, checkObservation, enrollmentDraft } = store;
   requireSavedWeb2Selection(journal, primaryChoice);
+  // A publisher outage can preserve a selection, never create one.
+  function requireExistingMemberPlan() {
+    if (page && input.ensMirrorDown) insist(journal.plan, "named_member_page_required", 409);
+  }
+  requireExistingMemberPlan();
   const hosted = hostedOriginSetup(
     journal,
     save,
@@ -514,6 +548,10 @@ export async function createWeb2Setup(
     input.hostInstallationId,
     preassignedCommunityKey,
   );
+  if (journal.plan && (primaryChoice || (journal.hostedOrigin && hostedMemberOrigins)))
+    insist(canonical((primaryChoice ? primaryMemberOrigins : hostedMemberOrigins) ?? []) ===
+      canonical(journal.plan.config.app.memberOrigins ?? []),
+      "named_member_revision_unsupported", 409);
   const retainedKey = journal.plan?.profile.communityKey ?? journal.hostedOrigin?.binding.communityKey;
   if (preassignedCommunityKey !== undefined && retainedKey !== undefined) {
     insist(
@@ -535,19 +573,143 @@ export async function createWeb2Setup(
     journal.pending = "redeem";
     await save();
   }
-  const ingress = input.primaryIngress;
-  if (ingress) insist(primaryChoice && ingress.tls.kind === "hns-primary" &&
-    ingress.origin === "https://" + primaryChoice.hostname, "web2_original_selection_changed", 409);
   let primaryApproval: PrimaryRefusal | undefined, deliveryFault: PrimaryRefusal | undefined;
-  async function refreshPrimary() {
-    primaryApproval = ingress && journal.plan && journal.prepared
-      ? await primaryAdmission(ingress, { ...journal.plan.config, enrollmentId: journal.prepared.enrollmentId }) ?? undefined
-      : undefined;
+  let recheck: Awaited<ReturnType<typeof openPrimaryRecheck>> | undefined;
+  let lastStatusQueue: typeof recheck;
+  let opening: PrimaryRecheckView | undefined;
+  let primaryReady = false;
+  const installationReady = () => !input.returned || journal.observation?.state === "running";
+  let refreshing = Promise.resolve();
+  // A settlement read and a paired submission may finish together. Order
+  // their local checks and writes without holding the queue over a status RPC.
+  function serializePrimary(action: () => Promise<void>) {
+    const next = refreshing.then(action);
+    refreshing = next.catch(() => {});
+    return next;
   }
+  // A verified observation can precede both the first queue write and the
+  // numbered archive. Keep it for this enrollment until local recovery.
+  let retained: { ids: PrimaryIdentity; sequence: number; retry?: unknown } | undefined;
+  async function receiveApproval(ids: PrimaryIdentity, approval: unknown) {
+    insist(ingress && journal.prepared?.enrollmentId === ids.enrollmentId &&
+      journal.plan?.config.communityId === ids.communityId && journal.plan.config.installationId === ids.installationId,
+      "hosted_status_context_changed", 409);
+    const sequence = primarySequence(ingress, ids, approval);
+    insist(sequence >= (retained?.sequence ?? 0), "hns_primary_approval_older");
+    try {
+      // A failed open leaves no live queue. Read its bound minimum before
+      // accepting either a fresh status or a deferred reply, without creating a file.
+      const minimum = recheck?.minimum() ?? (await readPrimaryRecheck(ingress, journal, ids)).minimum;
+      insist(sequence >= minimum, "hns_primary_approval_older");
+      await acceptPrimaryApproval(ingress, ids, approval);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "";
+      if (reason === "hns_primary_approval_mismatch") {
+        retained = { ids, sequence };
+        await recheck?.mismatch(sequence, installationReady());
+      } else if (reason !== "hns_primary_approval_older") {
+        retained = { ids, sequence, retry: structuredClone(approval) };
+      }
+      throw error;
+    }
+    retained = undefined;
+    deliveryFault = undefined;
+  }
+  function refreshPrimary() {
+    return serializePrimary(async () => {
+      if (!ingress || !journal.plan || !journal.prepared) {
+        primaryApproval = undefined;
+        retained = undefined;
+        recheck = undefined;
+        opening = undefined;
+        primaryReady = false;
+        return;
+      }
+      const { communityId, installationId } = journal.plan.config;
+      const ids = { communityId, installationId, enrollmentId: journal.prepared.enrollmentId };
+      if (retained && canonical(retained.ids) !== canonical(ids)) {
+        retained = undefined;
+        recheck = undefined;
+      }
+      if (retained?.retry) {
+        // Retry the same signed bytes through normal intake even if the
+        // next status is absent or stale. Never dispatch while unresolved.
+        try { await receiveApproval(ids, retained.retry); }
+        catch (error) {
+          if (error instanceof Error && error.message === "hns_primary_approval_older") {
+            // A recovered queue can supersede a reply held during the outage.
+            retained = undefined;
+            deliveryFault = "hns_primary_approval_older";
+          } else deliveryFault = "hns_primary_approval_damaged";
+        }
+      }
+      let floor = 0;
+      primaryApproval = await primaryAdmission(ingress, ids, false, sequence => { floor = sequence; }) ?? undefined;
+      if (primaryApproval || !installationReady()) primaryReady = false;
+      if (primaryApproval) opening = undefined;
+      if (!primaryApproval) {
+        let queued: boolean;
+        try {
+          queued = Boolean(recheck || opening) || (await readPrimaryRecheck(ingress, journal, ids)).present;
+        } catch {
+          primaryApproval = "hns_primary_approval_unreadable";
+          primaryReady = false;
+          return;
+        }
+        retained = undefined;
+        lastStatusQueue = undefined;
+        const file = primaryRecheckFile(ingress);
+        if (queued) deliveryFault = undefined;
+        recheck = undefined;
+        opening = undefined;
+        // The numbered approval now survives on its own. A returned site
+        // must still finish the installation before it can open.
+        if (!installationReady()) {
+          if (queued) await file.clear().catch(() => {});
+          return;
+        }
+        // The identity routes can answer even while members get 503. Check
+        // the member route on first approval and on every paired read, even
+        // when this installation has never needed a replacement request.
+        try {
+          await inspectCommunityIngress(ingress, communityId, true, AbortSignal.timeout(3000));
+          primaryReady = true;
+        } catch {
+          primaryReady = false;
+          if (queued) opening = { ipv4: requireCanonicalTrust(ingress)!.ipv4, state: "opening", challenge: null };
+          return;
+        }
+        if (queued) await file.clear().catch(() => {});
+      } else if (floor && recheck?.floor === floor) {
+        // Retry even before startup or when the registrar is unreachable.
+        try { await recheck.flushMismatch(); }
+        catch { deliveryFault = "hns_primary_approval_damaged"; }
+      } else if (floor && enrollmentStep(journal) === "registered" &&
+          input.serviceHomeMatched !== false && (!requiredController || requiredController === journal.request?.controller)) {
+        // Save the highest signed placement even before a restored site can
+        // request a replacement. Only the prompt and delivery need startup.
+        try {
+          recheck = await openPrimaryRecheck(ingress, journal, ids, floor, clock, input.settlementReadMs);
+        } catch {
+          // A failed private read must not stop the service or prompt the
+          // owner for a second signature. Keep reading local state and status.
+          primaryApproval = "hns_primary_approval_unreadable";
+          recheck = undefined;
+        }
+        if (recheck && retained && !retained.retry) {
+          // Persist a previously observed mismatch, but require a fresh
+          // confirmation before offering a challenge or a first send.
+          try { await recheck.mismatch(retained.sequence, false); }
+          catch { deliveryFault = "hns_primary_approval_damaged"; }
+        }
+      }
+    });
+  }
+  const replacement = () => !retained?.retry && installationReady() && primaryApproval === "hns_primary_approval_mismatch" &&
+    enrollmentStep(journal) === "registered" ? recheck : undefined;
   await refreshPrimary();
   const registrar = createHostedEnrollmentClient(policy, input.transport, clock, ingress && (async (status, approval) => {
-    await acceptPrimaryApproval(ingress, status, approval);
-    deliveryFault = undefined;
+    await serializePrimary(() => receiveApproval(primaryIdentity(status), approval));
     await refreshPrimary();
   }), error => {
     const message = error instanceof Error ? error.message : "";
@@ -595,20 +757,50 @@ export async function createWeb2Setup(
   async function checkPrimaryStatus() {
     await refreshPrimary();
     if (primaryApproval && journal.prepared && journal.controllerSignature) {
+      const queue = replacement();
+      const status = () => registrar.status(journal.prepared!, journal.controllerSignature!);
       try {
-        await registrar.status(journal.prepared, journal.controllerSignature);
+        if (queue?.pending()) {
+          if (queue.unsent()) {
+            // Status may replace the intent with a newer challenge or accept
+            // the right placement directly. Never dispatch the old intent.
+            await status();
+            await refreshPrimary();
+            await serializePrimary(async () => {
+              if (queue === replacement()) await queue.prepareDispatch();
+            });
+          }
+          if (queue === replacement()) await queue.deliver(registrar, status, (ids, approval) =>
+            serializePrimary(async () => {
+              if (queue === replacement()) await receiveApproval(ids, approval);
+            }));
+          await refreshPrimary();
+          attempts = 0;
+        } else {
+          lastStatusQueue = queue;
+          await status();
+        }
       } finally {
-        if (primaryApproval) primaryWatch.backOff(++attempts);
+        const pending = replacement();
+        if (pending?.pending()) primaryWatch.schedule(pending.delay());
+        else if (primaryApproval) primaryWatch.backOff(++attempts);
       }
       if (primaryApproval) return;
     }
     attempts = 0;
-    primaryWatch.schedule();
+    primaryWatch.schedule(opening ? 1500 : undefined);
   }
-  const primaryWatch = createBackgroundRead(() => {
-    reading = checkPrimaryStatus();
+  function readPrimary() {
+    reading ??= checkPrimaryStatus().finally(() => { reading = undefined; });
     return reading;
-  }, input.settlementReadMs);
+  }
+  function readPrimaryBriefly() {
+    return Promise.race([
+      readPrimary().catch(() => {}),
+      new Promise(resolve => setTimeout(resolve, 1000).unref()),
+    ]);
+  }
+  const primaryWatch = createBackgroundRead(readPrimary, input.settlementReadMs);
   const publishing = await createWeb2PublishingSetup(directoryInput, {
     hostInstallationId: input.hostInstallationId,
     publisher: input.publisherProof,
@@ -1079,7 +1271,15 @@ export async function createWeb2Setup(
   }
   /** Runs before each state read. An action in progress reads it itself. */
   async function refreshRegistrationService() {
-    if (!busy && ingress) await refreshPrimary();
+    if (!busy && ingress) {
+      await refreshPrimary();
+      const queue = replacement();
+      if (queue && !queue.pending() && (queue !== lastStatusQueue || reading)) {
+        // A slow registrar leaves the checking page visible. Only a verified
+        // answer can enable the button, even after this state read returns.
+        await readPrimaryBriefly();
+      }
+    }
     if (!busy && needsRegistrar()) await registrarOpen();
   }
   const postingWallet = input.publishing
@@ -1119,6 +1319,7 @@ export async function createWeb2Setup(
     const block = enrollmentStep(journal) === "approve" ? approvalBlock() : undefined;
     const renewal = block ? undefined : approvalRenewal();
     const publishingView = publishing.snapshot(nowSeconds);
+    const primaryRecheck = opening ?? replacement()?.view();
     const view: Web2WizardView = structuredClone({
       schema: "pirate.web2-wizard-view/1",
       revision: journal.revision,
@@ -1143,8 +1344,10 @@ export async function createWeb2Setup(
       ...(publishingView?.live && room ? { postRoom: room } : {}),
       ...(publishingView?.live && backupCopy ? { backupCopy } : {}),
       dns: input.dns?.snapshot() ?? null,
-      ...(primaryChoice ? { primaryChoice } : {}),
-      ...(primaryApproval ? { primaryApproval: deliveryFault ?? primaryApproval } : {}),
+      ...(primaryChoice ? { primaryChoice, primaryReady } : {}),
+      ...(primaryApproval ? { primaryApproval: primaryApproval === "hns_primary_approval_unreadable"
+        ? primaryApproval : deliveryFault ?? primaryApproval } : {}),
+      ...(primaryRecheck ? { primaryRecheck } : {}),
       ...(deliveryFault && !primaryApproval ? { primaryDeliveryFailed: true } : {}),
       ensMirror:
         input.ensMirror && ensMirrorCache
@@ -1175,6 +1378,9 @@ export async function createWeb2Setup(
               communityId: journal.plan.config.communityId,
               installationId: journal.plan.config.installationId,
               configurationUri: journal.plan.uri,
+              ...(journal.plan.config.app.memberOrigins && {
+                memberOrigins: [...journal.plan.config.app.memberOrigins],
+              }),
             }
           : null,
       challenge: block ? null : journal.prepared?.typedData ?? null,
@@ -1293,6 +1499,24 @@ export async function createWeb2Setup(
       409,
     );
     delete body.revision;
+    if (action === "primary-recheck") {
+      busy = true;
+      try {
+        await refreshPrimary();
+        const queue = replacement();
+        insist(queue && enrollmentStep(journal) === "registered", "web2_revision_changed", 409);
+        await serializePrimary(async () => {
+          insist(replacement() === queue, "web2_revision_changed", 409);
+          await queue.submit(body);
+          attempts = 0;
+        });
+        // Share the background read. Return a pending view on slow status,
+        // but still report a promptly confirmed change to the paired caller.
+        await readPrimaryBriefly();
+        insist(!queue.superseded(body.nonce), "web2_revision_changed", 409);
+      } finally { busy = false; }
+      return snapshot();
+    }
     if (action === "selection-clear") return clearSelection(body);
     requireSelectedController(action, body);
     // Check intent before any preflight or the error path that saves the journal.
@@ -1322,6 +1546,7 @@ export async function createWeb2Setup(
         "web2_original_selection_changed", 409);
     }
     if (requiresPrimaryChoice(action) && ingress) {
+      requireExistingMemberPlan();
       try { requireCanonicalTrust(ingress); }
       catch { throw new CommunityError("hns_primary_trust_unavailable", 503); }
     }
@@ -1538,6 +1763,7 @@ export async function createWeb2Setup(
             selected,
             binding?.communityKey ?? preassignedCommunityKey,
             binding?.installationId,
+            binding ? hostedMemberOrigins : primaryMemberOrigins,
           );
           journal.request = request;
           journal.plan = wire(planDocument(plan));
@@ -1551,6 +1777,14 @@ export async function createWeb2Setup(
           await save();
           const plan = parsePlan(journal.plan);
           await hosted.requireCurrent();
+          if (readMemberPage) {
+            const current = await readMemberPage();
+            insist(ingress?.phone && canonical(current) === canonical(page) &&
+              canonical(current.phone) === canonical(ingress.phone) &&
+              canonical(current.phone.origins) === canonical(plan.config.app.memberOrigins) &&
+              current.expectedCommunityId === plan.config.communityId && current.canonicalOrigin === plan.config.app.origin,
+              "named_member_page_required", 409);
+          }
           await pinRegistered(plan);
           await hosted.requireCurrent();
           journal.prepared = await client.prepare(plan);
@@ -2412,7 +2646,10 @@ export async function createWeb2Setup(
     active = task.catch(() => {});
     return task;
   };
-  if (ingress) primaryWatch.schedule();
+  if (ingress) {
+    const pending = replacement();
+    primaryWatch.schedule(pending?.pending() ? pending.delay() : opening ? 1500 : undefined);
+  }
   return {
     snapshot,
     refreshPublishingDelivery,

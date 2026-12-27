@@ -1,0 +1,112 @@
+// Closed wire protocol shared by the packed page, phone entrance and application.
+// No feature router, prefix or server capability can grant a new method.
+export const actionPrefix = "/api/named/actions/";
+const id = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", post = "0x[0-9a-f]{64}";
+const upload = "uploads/" + id, stem = upload + "/stems/(instrumental|vocals)";
+const media = "media/" + id, song = "media/songs/" + post;
+const mib = 1024 * 1024;
+export const partBytes = 2 * mib, partHeader = "x-pirate-upload";
+const partPattern = new RegExp("^" + id + " (0|[1-9][0-9]{0,7}) [1-9][0-9]{0,7}$");
+
+export const restartHeader = "x-pirate-upload-restart";
+export const temporaryUploadStatus = (status: number) => status === 408 || status === 429 || status >= 500;
+
+const uuid = new RegExp("^" + id + "$");
+const account = { "x-media-account": uuid };
+const json = { "content-type": /^application\/json$/ };
+const audio = { "content-type": /^audio\/mpeg$/ };
+const jsonAnswer = { type: "application/json", fields: ["date", "retry-after"], limit: mib };
+interface Options {
+  query?: string;
+  request?: Record<string, RegExp>;
+  limit?: number;
+  answer?: typeof jsonAnswer;
+  connection?: "http" | { upload: string };
+  login?: "public" | "session";
+  evenBlocked?: true;
+}
+function rule(method: string, path: string, options: Options = {}) {
+  const { query = "", limit = 0, answer = jsonAnswer, connection = "http", login } = options;
+  const request: Record<string, RegExp> = { ...options.request };
+  if (login !== "public") request.authorization = /^Bearer [a-f0-9]{64}$/;
+  return { method, path: new RegExp("^" + (login ? "/api/named/" : actionPrefix) + path + query + "$"),
+    request, limit, answer, connection, evenBlocked: options.evenBlocked };
+}
+const write = { request: json, limit: 65536 };
+const routes = [
+  rule("POST", "(challenge|verify)", { ...write, login: "public" }),
+  rule("POST", "(session|logout)", { ...write, login: "session" }),
+  rule("GET", "profile/owner"),
+  rule("GET", "profile/owner/mutations/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"),
+  rule("PUT", "profile/owner", { request: json, limit: 7 * mib, connection: { upload: "profile/owner" } }),
+  rule("GET", "rewards/offers"),
+  // A restriction leaves notices and already won prizes available.
+  rule("GET", "notifications", { evenBlocked: true }),
+  rule("GET", "rewards/wallet", { evenBlocked: true }),
+  rule("GET", "rewards/credits", { query: "\\?limit=100(?:&cursor=[a-zA-Z0-9_-]{8,128})?",
+    request: { "x-pirate-reward-owner": uuid }, evenBlocked: true }),
+  rule("POST", "rewards/credits/[a-zA-Z0-9_-]{8,128}/claim", { ...write, evenBlocked: true }),
+  rule("POST", "rewards/claim-verification-intents", { ...write, evenBlocked: true }),
+  rule("POST", "rewards/verification-intents/[a-zA-Z0-9_-]{8,128}/complete", { ...write, evenBlocked: true }),
+  rule("GET", "uploads"),
+  rule("POST", "uploads", { request: { ...json, "idempotency-key": uuid }, limit: 65536 }),
+  rule("GET", upload),
+  rule("PUT", upload + "/audio", { request: audio, limit: 25 * mib, connection: { upload: "uploads/*/audio" } }),
+  rule("PUT", upload + "/artist", write),
+  rule("PUT", upload + "/artwork", { request: { "content-type": /^image\/jpeg$/ }, limit: 2 * mib,
+    connection: { upload: "uploads/*/artwork" } }),
+  rule("DELETE", upload + "/artwork"),
+  rule("GET", upload + "/stems"),
+  rule("POST", stem, write),
+  rule("PUT", stem, { request: audio, limit: 25 * mib, connection: { upload: "uploads/*/stems/*" } }),
+  rule("POST", upload + "/seal", write),
+  rule("GET", "jobs/publication%3A" + id, { request: { "x-pirate-posting-steps": /^1$/ } }),
+  rule("POST", "jobs/publication%3A" + id + "/resume", write),
+  rule("GET", "media", { query: "(?:\\?cursor=(?:[a-zA-Z0-9]|%2B|%2F|%3D){1,255})?", request: account }),
+  rule("GET", "media/capability", { query: "\\?songKey=" + post + "&songRevision=[1-9][0-9]{0,15}" }),
+  rule("GET", song),
+  rule("POST", song + "/preflight", { request: { ...json, "x-pirate-song-revision": /^[1-9]\d{0,15}$/ }, limit: 8192 }),
+  rule("POST", "media", { request: { ...json, ...account }, limit: 8192 }),
+  rule("GET", media, { request: account }),
+  rule("PUT", media + "/upload", { request: { "content-type": /^video\/(mp4|quicktime)$/, ...account },
+    limit: 32 * mib, connection: { upload: "media/*/upload" } }),
+  rule("POST", media + "/retry", { request: account }),
+  rule("DELETE", media, { query: "(?:\\?unless=held)?", request: account }),
+];
+
+// Socket selection only. Admission still needs the complete rule below.
+export const uploadPaths = () => routes.flatMap(({ connection }) =>
+  connection === "http" ? [] : [actionPrefix + connection.upload]);
+
+export function memberAction(path: string, method: string, headers: Headers, entrance = false) {
+  const preflight = method === "OPTIONS";
+  const verb = preflight ? headers.get("access-control-request-method") : method;
+  const route = routes.find(r => r.method === verb && r.path.test(path));
+  if (!route || /[\\#\x00-\x20]/.test(path)) return;
+  const fields = Object.keys(route.request), upload = route.connection !== "http";
+  // Only these application fields travel. Platform and proxy metadata are
+  // discarded before dispatch and never become application authority.
+  for (const key of headers.keys()) {
+    if (entrance && upload && !preflight && key === partHeader && partPattern.test(headers.get(key)!)) continue;
+    if (!entrance && key === "x-pirate-setup-peer" && headers.get(key) === "external") continue;
+    if (!preflight && fields.includes(key)) continue;
+    if (preflight && (key === "access-control-request-method" || key === "access-control-request-headers")) continue;
+    if (key.startsWith("x-pirate-") || [
+      "cookie", "proxy-authorization", "authorization", "content-encoding", "content-type",
+      "idempotency-key", "x-csrf-token", "x-media-account", "x-study-account", "x-dance-account",
+      "x-live-payer", "range", "upgrade",
+    ].includes(key)) return;
+  }
+  if (preflight) {
+    const names = headers.get("access-control-request-headers")?.toLowerCase().split(",").map(n => n.trim());
+    if (!names) return;
+    if (entrance && upload && names.includes(partHeader)) names.splice(names.indexOf(partHeader), 1);
+    if (names.sort().join() !== fields.sort().join()) return;
+  } else {
+    for (const field of fields) {
+      const value = headers.get(field);
+      if (value === null || !route.request[field]!.test(value)) return;
+    }
+  }
+  return { ...route, fields, upload };
+}

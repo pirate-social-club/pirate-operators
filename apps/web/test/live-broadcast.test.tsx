@@ -2,8 +2,9 @@
 // on Resume when it expires during a write, or have an older read restore a
 // stale revision and start a second poll. Leaving setup must stop retries.
 import { render } from "@solidjs/web";
-import { flush } from "solid-js";
+import { flush, onCleanup } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
+import { hostChat } from "../src/live/live-chat-client.ts";
 import { LiveUploadRejected } from "../src/media/live-client.ts";
 import { LiveBroadcastFlow, type LiveBroadcastPorts } from "../src/media/live-broadcast.tsx";
 import { Toaster, toast } from "../src/design-system.ts";
@@ -370,7 +371,7 @@ async function pressEnd(host: HTMLElement) {
 }
 
 async function mountMobileLive(overrides: Partial<LiveBroadcastPorts> = {}, initialSetup?: LiveSetupView,
-  beforeStart?: (host: HTMLElement) => Promise<void>, start = "Go live") {
+  beforeStart?: (host: HTMLElement) => Promise<void>, start = "Go live", live?: ReturnType<typeof hostChat>) {
   stubPhoneViewport();
   // The page before this one may have said that its live is still open.
   toast.clear();
@@ -411,7 +412,11 @@ async function mountMobileLive(overrides: Partial<LiveBroadcastPorts> = {}, init
   };
 
   const host = document.body.appendChild(document.createElement("div"));
-  dispose = render(() => <><LiveBroadcastFlow initialSetup={initialSetup} ports={ports} onClose={() => {}} /><Toaster /></>, host);
+  dispose = render(() => {
+    if (live) onCleanup(live.dispose);
+    return <><LiveBroadcastFlow initialSetup={initialSetup} ports={ports} onClose={() => {}}
+      chat={live?.chat} onGoLive={live?.onGoLive} /><Toaster /></>;
+  }, host);
   await advance();
 
   if (!initialSetup) {
@@ -1303,6 +1308,187 @@ test("a paid stream that was never published starts again with the same storage"
   expect(goLive.mock.calls).toEqual([[sampleSetup.id], [sampleSetup.id]]);
   expect(ui.host.textContent).toContain("You are live");
 });
+
+const nextPost = { ...sampleBroadcast, id: "broadcast-2", postId: "0x" + "2".repeat(64) };
+const publicChat = (broadcast: LiveBroadcastView) =>
+  Response.json({ broadcast, chat: { cursor: "start", reset: true, messages: [] } });
+
+async function mountHostChat(overrides: Partial<LiveBroadcastPorts> = {}) {
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  const live = hostChat({ csrf: () => "token", signIn: vi.fn() });
+  const ui = await mountMobileLive({
+    openPreview: async () => fakeStream([new FakeTrack("video", "front"), new FakeTrack("audio", "mic")]),
+    goLive: vi.fn<LiveBroadcastPorts["goLive"]>()
+      .mockResolvedValueOnce({ setup: sampleSetup, broadcast: sampleBroadcast })
+      .mockResolvedValue({ setup: sampleSetup, broadcast: nextPost }),
+    endBroadcast: async () => swarmEnd({}),
+    ...overrides,
+  }, sampleSetup, undefined, "Go live", live);
+  const field = () => ui.host.querySelector<HTMLInputElement>('input[name="live-chat"]')!;
+  const write = (text: string) => {
+    field().value = text;
+    field().dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+  };
+  const send = async () => {
+    field().form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await advance();
+  };
+  const press = async (label: string) => {
+    [...ui.host.querySelectorAll("button")].find(button => button.textContent?.trim() === label)!.click();
+    await advance();
+  };
+  const retry = async () => {
+    await ui.end();
+    await advance();
+    await press("Start again");
+    await press("Go live");
+  };
+  return { ...ui, field, write, send, press, retry };
+}
+
+test("host chat stops reading an unpublished post through End and the mounted retry preview", async () => {
+  const http = vi.fn<typeof fetch>(async () => new Response(null, { status: 404 }));
+  vi.stubGlobal("fetch", http);
+  const ui = await mountHostChat();
+  expect(http.mock.calls.map(([url]) => url)).toEqual(["/api/public/live/" + sampleBroadcast.postId]);
+  await ui.end();
+  await advance(6_000);
+  expect(ending(ui.host).text).toContain("No replay was saved.");
+  const endedReads = http.mock.calls.length;
+  await ui.press("Start again");
+  await advance(6_000);
+  expect(ui.video()).toBeTruthy();
+  expect([endedReads, http.mock.calls.length]).toEqual([1, 1]);
+  await ui.press("Go live");
+  await advance(2_000);
+  expect(http.mock.calls.slice(1).map(([url]) => url)).toEqual(Array(2).fill("/api/public/live/" + nextPost.postId));
+});
+
+test("host chat ignores a pending public read that arrives after private End", async () => {
+  let finish!: (reply: Response) => void;
+  const http = vi.fn<typeof fetch>(() => new Promise<Response>(resolve => { finish = resolve; }));
+  vi.stubGlobal("fetch", http);
+  const ui = await mountHostChat();
+  await ui.end();
+  await advance();
+  await ui.press("Start again");
+  finish(publicChat(sampleBroadcast));
+  await advance(6_000);
+  expect(http).toHaveBeenCalledTimes(1);
+});
+
+test("host chat leaves a failed draft on the unpublished post and sends only new text on retry", async () => {
+  const http = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(null, { status: 404 }))
+    .mockResolvedValueOnce(publicChat(nextPost)).mockResolvedValueOnce(new Response(null, { status: 429 }));
+  vi.stubGlobal("fetch", http);
+  const ui = await mountHostChat();
+  ui.write("Old draft");
+  await ui.send();
+  expect(ui.host.querySelector("#live-chat-problem")).toBeTruthy();
+  await ui.retry();
+  expect([ui.field().value, !!ui.host.querySelector("#live-chat-problem")]).toEqual(["", false]);
+  expect(http).toHaveBeenCalledTimes(2);
+  ui.write("New message");
+  await ui.send();
+  const writes = http.mock.calls.filter(([, init]) => init?.method === "POST");
+  expect(writes.map(([url, init]) => [url, JSON.parse(String(init?.body)).text]))
+    .toEqual([["/api/live-chat/" + nextPost.postId, "New message"]]);
+});
+
+test("host chat keeps a late send from locking or changing the next post's draft", async () => {
+  let finish!: (reply: Response) => void;
+  const http = vi.fn<typeof fetch>().mockResolvedValueOnce(publicChat(sampleBroadcast))
+    .mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }))
+    .mockResolvedValueOnce(publicChat(nextPost));
+  vi.stubGlobal("fetch", http);
+  const ui = await mountHostChat();
+  ui.write("First post");
+  await ui.send();
+  expect(ui.field().readOnly).toBe(true);
+  await ui.retry();
+  expect(ui.field().readOnly).toBe(false);
+  ui.write("Keep this");
+  finish(new Response(null, { status: 429 }));
+  await advance();
+  expect(ui.field().value).toBe("Keep this");
+  expect(ui.host.querySelector("#live-chat-problem")).toBeNull();
+  expect(http).toHaveBeenCalledTimes(3);
+});
+
+async function mountResumableChat() {
+  const active = vi.fn<NonNullable<LiveBroadcastPorts["active"]>>(async () => null);
+  const ui = await mountHostChat({ active, resume: async () => sampleBroadcast });
+  const interrupt = async () => {
+    const session = await ui.startCapture.mock.results[0]!.value;
+    ui.startCapture.mockResolvedValueOnce({ ...session, error: new Promise<void>(() => {}) });
+    active.mockResolvedValue({ ...interrupted, id: sampleBroadcast.id });
+    ui.failUpload(new LiveUploadRejected(400));
+    await advance();
+  };
+  const resume = async () => {
+    await ui.press("Resume live");
+    await ui.press("Resume live");
+  };
+  return { ...ui, interrupt, resume };
+}
+
+test("host chat retains the draft when a new capture resumes the same post", async () => {
+  vi.stubGlobal("fetch", async () => publicChat(sampleBroadcast));
+  const ui = await mountResumableChat();
+  ui.write("Still here");
+  await ui.interrupt();
+  await ui.resume();
+  expect(ui.field().value).toBe("Still here");
+});
+
+test.each(["before Resume", "after Resume", "lost"] as const)(
+  "host chat keeps one accepted message for an interrupted Send with the reply %s", async timing => {
+    const message = { id: "1", authorId: "host", name: "host.example", isHost: true, text: "Still live" };
+    const accepted = { cursor: "a.1", reset: true, messages: [message] };
+    let deliver!: (response: Response) => void, lose!: (error: Error) => void;
+    const pending = new Promise<Response>((resolve, reject) => { deliver = resolve; lose = reject; });
+    // The service has already appended the message when the segment fails.
+    const http = vi.fn<typeof fetch>().mockResolvedValueOnce(publicChat(sampleBroadcast))
+      .mockReturnValueOnce(pending)
+      .mockResolvedValueOnce(Response.json({ broadcast: sampleBroadcast, chat: accepted }))
+      .mockResolvedValueOnce(Response.json({ message, chat: { cursor: "a.1", reset: false, messages: [] } }));
+    vi.stubGlobal("fetch", http);
+    const ui = await mountResumableChat();
+    ui.write(message.text);
+    await ui.send();
+    expect(ui.field().readOnly).toBe(true);
+    await ui.interrupt();
+    expect(ui.host.textContent).toContain("Live stopped");
+    await advance(5_000);
+    expect(http).toHaveBeenCalledTimes(2);
+
+    const reply = () => deliver(Response.json({ message, chat: accepted }));
+    if (timing === "before Resume") reply();
+    if (timing === "lost") lose(new Error("reply lost"));
+    await advance();
+    await ui.resume();
+    expect(http).toHaveBeenCalledTimes(3);
+    if (timing === "after Resume") {
+      expect(ui.field().readOnly).toBe(true);
+      reply();
+      await advance();
+    }
+    if (timing === "lost") {
+      expect(ui.field().value).toBe(message.text);
+      expect(ui.host.querySelector("#live-chat-problem")).toBeTruthy();
+      await ui.send();
+    }
+    const writes = http.mock.calls.filter(([, init]) => init?.method === "POST");
+    expect(writes).toHaveLength(timing === "lost" ? 2 : 1);
+    const ids = writes.map(([, init]) => JSON.parse(String(init?.body)).requestId);
+    expect(ids[0]).toBeTruthy();
+    expect(new Set(ids).size).toBe(1);
+    expect(writes.every(([url]) => url === "/api/live-chat/" + sampleBroadcast.postId)).toBe(true);
+    expect([...ui.host.querySelectorAll("[data-live-chat-message] bdi")].map(node => node.textContent)).toEqual([message.text]);
+    expect([ui.field().value, ui.field().readOnly, !!ui.host.querySelector("#live-chat-problem")]).toEqual(["", false, false]);
+  },
+);
 
 test("an End reply that does not say what was published is checked before anything is promised", async () => {
   const readBroadcast = vi.fn<LiveBroadcastPorts["readBroadcast"]>()

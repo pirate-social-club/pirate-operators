@@ -2,6 +2,7 @@ import { afterEach, expect, test, vi } from "vitest";
 
 const service = "https://service.invalid";
 const postId = "0x" + "a".repeat(64);
+const video = { id: "clip", playbackUrl: "/api/media/clip/playback" };
 const audio = `/api/public/posts/${postId}/audio`;
 const send = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
   Response.json({ apiBase: "https://other.invalid" }),
@@ -39,6 +40,8 @@ test("ordinary member reads and writes keep their page paths and credential mode
     ["/api/auth/challenge", "same-origin", "same-origin"],
     ["/api/media/feed?cursor=next", "omit", "same-origin"],
   ]);
+  const { videoReportLink } = await import("../src/live/member-service.ts");
+  expect(videoReportLink(video)).toBe(location.origin + video.playbackUrl);
   expect(publicPlaybackAccess(audio).playback_url).toBe(location.origin + audio);
   expect(() => publicPlaybackAccess(service + audio)).toThrow();
   for (const path of [service + "/api/session", "//other.invalid/api/session", "/\\other.invalid/api/feed"])
@@ -69,10 +72,32 @@ test("the static destination stays fixed across answers, paths, storage and late
   ]);
   for (const [, init] of send.mock.calls)
     expect(init).toMatchObject({ credentials: "omit", redirect: "error", referrerPolicy: "no-referrer" });
+  const { videoReportLink } = await import("../src/live/member-service.ts");
+  expect(videoReportLink(video)).toBe(location.origin + "/#video-" + video.id);
   expect(publicPlaybackAccess(audio, postId).playback_url).toBe(service + audio);
   for (const input of [service + audio, "https://other.invalid" + audio, audio + "?extra", "/api/session"])
     expect(() => publicPlaybackAccess(input, postId)).toThrow();
   expect(() => publicPlaybackAccess(audio, "0x" + "b".repeat(64))).toThrow();
+});
+
+// Returning a generic status at headers would lose the distinction between
+// a missing song and a gateway 404, or a policy conflict and a missing clip.
+test("a packed public refusal keeps its structured code when the body arrives", async () => {
+  document.documentElement.setAttribute("data-community-origin", "https://community.eth");
+  try {
+    const { get } = await load(service);
+    const { mediaClient } = await import("../src/media/client.ts");
+    send.mockResolvedValueOnce(Response.json({ error: "public_song_not_found" }, { status: 404 }));
+    await expect(get("/api/public/posts/" + postId)).rejects.toMatchObject({
+      status: 404, code: "public_song_not_found",
+    });
+    send.mockResolvedValueOnce(Response.json({ error: "dance_private_configuration_changed" }, { status: 409 }));
+    await expect(mediaClient(() => "").linked("00000000-0000-4000-8000-000000000001")).rejects.toMatchObject({
+      status: 409, code: "dance_private_configuration_changed",
+    });
+  } finally {
+    document.documentElement.removeAttribute("data-community-origin");
+  }
 });
 
 test("an alternate gets no private reads, writes, disguised paths or private headers", async () => {
@@ -109,3 +134,58 @@ test.each(["", "http://service.invalid", "//service.invalid", service + "/", ser
     expect(send).not.toHaveBeenCalled();
   },
 );
+
+test("an open page retries a missed renewal within its lease and stops when closed or expired", async () => {
+  vi.useFakeTimers();
+  try {
+    const policy = await import("../src/live/member-service.ts");
+    const renew = vi.fn().mockRejectedValueOnce(new TypeError("offline")).mockResolvedValue(undefined);
+    const ended = vi.fn();
+    const close = policy.keepNamedSession(600_000, renew, ended);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(renew).toHaveBeenCalledTimes(1);
+    expect(ended).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(renew).toHaveBeenCalledTimes(2);
+    close();
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(renew).toHaveBeenCalledTimes(2);
+    expect(ended).not.toHaveBeenCalled();
+    const disconnected = vi.fn().mockRejectedValue(new TypeError("offline"));
+    policy.keepNamedSession(600_000, disconnected, ended);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(ended).toHaveBeenCalledTimes(1);
+    const count = disconnected.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(disconnected).toHaveBeenCalledTimes(count);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a refused application stream restarts its pieces, a lost final body repeats just the last one", async () => {
+  const { postFromPage } = await import("../src/live/member-actions.ts");
+  const tab = { token: "a".repeat(64), marker: "fixture", until: Date.now() + 60_000 };
+  const file = new Blob([new Uint8Array(2097153)], { type: "audio/mpeg" });
+  const parts: string[] = [];
+  const transport: typeof fetch = async (_, init) => {
+    parts.push(new Headers(init?.headers).get("x-pirate-upload")!);
+    if (parts.length === 1 || parts.length === 3) return new Response(null, { status: 204 });
+    if (parts.length === 2) return Response.json({ error: "temporary" }, {
+      status: 503, headers: { "x-pirate-upload-restart": "1" },
+    });
+    if (parts.length === 4) return new Response(new ReadableStream({
+      start(stream) { stream.error(new TypeError("truncated")); },
+    }));
+    return Response.json({ uploaded: true });
+  };
+  window.pirateAddressGuard = (send, url, init) => send(url, init);
+  try {
+    const reply = await postFromPage(service, "/api/uploads/11111111-1111-4111-8111-111111111111/audio", {
+      method: "PUT", body: file, headers: { "x-csrf-token": tab.marker },
+    }, transport, tab, () => tab);
+    expect(await reply.json()).toEqual({ uploaded: true });
+    const id = parts[0]!.split(" ")[0];
+    expect(parts).toEqual([0, 2097152, 0, 2097152, 2097152].map(offset => [id, offset, file.size].join(" ")));
+  } finally { delete window.pirateAddressGuard; }
+});

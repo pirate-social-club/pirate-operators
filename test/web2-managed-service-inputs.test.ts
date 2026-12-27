@@ -135,14 +135,18 @@ test("signing helper accepts only the exact public loopback entry query and emit
       "cross-origin-opener-policy": "unsafe-none",
       "permissions-policy": 'publickey-credentials-get=(self "https://account.megaeth.com"), publickey-credentials-create=(self "https://account.megaeth.com")',
     };
-    for (const path of ["/operator-signing" + query, "/assets/helper-fixture.js"]) {
+    const local = "?openerOrigin=" + encodeURIComponent("http://localhost:43123");
+    for (const path of ["/operator-signing" + query, "/operator-signing" + local, "/assets/helper-fixture.js"]) {
       const response = await f.fetch(path); assert.equal(response.status, 200);
       for (const [name, value] of Object.entries(expected)) assert.equal(response.headers.get(name), value, name);
     }
     const head = await f.fetch("/operator-signing" + query, { method: "HEAD" }); assert.equal(head.status, 200); assert.equal(await head.text(), "");
     for (const tail of ["", "?", query + "&openerOrigin=" + encodeURIComponent("http://127.0.0.1:43124"), query + "&nonce=private",
       "?%6fpenerOrigin=" + encodeURIComponent("http://127.0.0.1:43123"), "?openerOrigin=http://127.0.0.1:43123",
-      "?openerOrigin=" + encodeURIComponent("http://localhost:43123"), "?openerOrigin=" + encodeURIComponent("http://[::1]:43123"),
+      ...["localhost.", "LOCALHOST", "localhost.example", "user@localhost", "127.1", "[::1]"].map(host =>
+        "?openerOrigin=" + encodeURIComponent("http://" + host + ":43123")),
+      ...["", ":0", ":80", ":043123", ":65536", ":43123/", ":43123\n"].map(port =>
+        "?openerOrigin=" + encodeURIComponent("http://localhost" + port)),
       "?openerOrigin=" + encodeURIComponent("http://127.0.0.1"), "?openerOrigin=" + encodeURIComponent("http://127.0.0.1:0"),
       "?openerOrigin=" + encodeURIComponent("http://127.0.0.1:65536"), "?openerOrigin=" + encodeURIComponent("http://127.0.0.1:43123/"),
       "?openerOrigin=" + encodeURIComponent("http://127.0.0.1:43123\n"), query.replace(/%3A/g, "%3a")]) {

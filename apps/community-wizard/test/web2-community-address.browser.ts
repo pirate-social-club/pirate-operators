@@ -243,7 +243,7 @@ async function selectDomain(page: Page) {
 test("explicit primary choice reaches prepare and matching DNS proof cannot admit it", async ({ page, start }) => {
   const f = await start([], true);
   const primary = { hostname: "audio.example", hostnameMode: "hns-primary" };
-  // Only the fixture supplies the choice. Leave the prepare request and its handler untouched.
+  // Only the fixture supplies the choice. The real prepare handler decides whether to admit it.
   await page.route("**/api/web2/dns-check", async (route) => {
     const response = await route.fetch();
     const json = await response.json();
@@ -253,13 +253,22 @@ test("explicit primary choice reaches prepare and matching DNS proof cannot admi
   await selectDomain(page);
   const revision = f.web2.snapshot().revision;
   const saved = await readFile(f.journal);
+  // Chromium can discard the body as setup handles the refusal. Read it before delivery.
+  const prepare = f.local + "/api/web2/prepare";
+  let refusal: unknown;
+  await page.route(prepare, async (route) => {
+    const response = await route.fetch({ maxRedirects: 0, maxRetries: 0 });
+    refusal = await response.json();
+    await route.fulfill({ response });
+  }, { times: 1 });
   const [reply] = await Promise.all([
-    page.waitForResponse("**/api/web2/prepare"),
+    page.waitForResponse(prepare),
     button(page, "Connect wallet").click(),
   ]);
+  expect(reply.request().method()).toBe("POST");
   expect(reply.request().postDataJSON()).toEqual({ revision, ...roles, ...primary });
   expect(reply.status()).toBe(503);
-  expect(await reply.json()).toMatchObject({ code: "hns_primary_trust_unavailable" });
+  expect(refusal).toMatchObject({ code: "hns_primary_trust_unavailable" });
   expect(await readFile(f.journal)).toEqual(saved);
   expect(f.web2.snapshot().selection).toBeNull();
   expect(f.attempts).toHaveLength(0);

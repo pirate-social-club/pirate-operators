@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createSignal, lazy, onCleanup, Show } from "solid-js";
+import { videoLink, videoReportLink } from "../live/member-service.ts";
 import { publicReport } from "../../../../packages/community/public-report.ts";
 import { reportContent, shareCommunityLink } from "../shell/reference/community-share.ts";
 import type { PublicLivePostView, PublicSongView } from "../api-contract.ts";
@@ -180,15 +181,11 @@ export function HomeFeed(props: {
             : undefined
         }
         onShare={(item) =>
-          void shareCommunityLink(`${location.origin}/#video-${item.id}`, item.title)
+          void shareCommunityLink(videoLink(item.id), item.title)
         }
         onReport={
           reportUrl()
-            ? (item) =>
-                void reportContent(
-                  reportUrl()!,
-                  new URL(item.playbackUrl, location.origin).href,
-                )
+            ? (item) => void reportContent(reportUrl()!, videoReportLink(item))
             : undefined
         }
         onBrowse={() => props.navigate("/#/community")}

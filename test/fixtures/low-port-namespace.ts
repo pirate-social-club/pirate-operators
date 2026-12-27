@@ -11,7 +11,7 @@ const execute = promisify(execFile);
 
 /** Null only when an ordinary user may not make the namespace. As root, a missing
  * right fails the test, so the CI worker never loses this coverage. */
-export async function lowPortNamespace(t: TestContext, timeout: number) {
+export async function lowPortNamespace(t: TestContext, timeout: number, phoneAddress = false) {
   const namespaces = ["--net", "--mount"];
   const identity: string[] = [];
   const env = { ...process.env };
@@ -43,6 +43,7 @@ export async function lowPortNamespace(t: TestContext, timeout: number) {
     const child = await execute("/usr/bin/unshare", [...namespaces, "/bin/sh", "-ec", `
 echo ${floor} > /proc/sys/net/ipv4/ip_unprivileged_port_start
 ip link set lo up
+${phoneAddress ? "ip addr add 192.0.2.1/32 dev lo" : ""}
 exec /usr/bin/setpriv --inh-caps=-all,+net_bind_service --ambient-caps=-all,+net_bind_service "$@"`,
     "boot", ...identity, process.execPath, ...process.execArgv.filter(flag => !flag.startsWith("--test")), fixture, ...args,
     ], { env, timeout, maxBuffer: 2 ** 22 }).catch(error => {

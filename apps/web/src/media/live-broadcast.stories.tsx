@@ -1,5 +1,7 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
+import { untrack } from "solid-js";
 import { expect, userEvent, waitFor, within } from "storybook/test";
+import { localChat } from "../../test/live-chat-fixture.ts";
 import { inArabic } from "../../test/story-language.ts";
 import { Toaster } from "../design-system.ts";
 import { transactionHref } from "./live-storage-payment.tsx";
@@ -83,11 +85,13 @@ function ports(): LiveBroadcastPorts {
 type Failure = "no-camera" | "camera-busy" | "switch" | "upload" | "reconnecting" | "encoder" | "no-replay" | "takeover" | "expired" | "ended" | "camera" | "start" | "resume" | "resume-encoder";
 /** The page before was closed or reloaded, and the server still holds its live. */
 const resumable: ActiveLiveHost = { id: broadcast.id, title: broadcast.title, revision: 1, interrupted: true };
-function LiveBroadcastFixture(props: { failure?: Failure; paid?: boolean }) {
+function LiveBroadcastFixture(props: { failure?: Failure; paid?: boolean; chat?: boolean | "full" }) {
+  const local = localChat({ as: "harbor.pirate", full: untrack(() => props.chat === "full") });
   return (
     <main class="min-h-dvh w-full bg-background text-foreground md:grid md:place-items-center md:p-8">
       <h1 class="sr-only">Broadcast studio</h1>
       <LiveBroadcastFlow onClose={() => undefined}
+        chat={props.chat ? local.chat : undefined}
         initialSetup={props.failure && !props.failure.startsWith("resume") ? setup : undefined}
         paymentHref={props.paid ? transactionHref("0x" + "6".repeat(64)) : undefined}
         resumeHost={props.failure?.startsWith("resume") ? resumable : undefined}
@@ -164,6 +168,7 @@ const meta = {
     viewport: {
       options: {
         livePhone: { name: "Live phone", styles: { width: "390px", height: "844px" } },
+        liveSideways: { name: "Live phone held sideways", styles: { width: "568px", height: "320px" } },
         liveLow: { name: "Live low window", styles: { width: "1280px", height: "480px" } },
         liveDesktop: { name: "Live desktop", styles: { width: "1280px", height: "900px" } },
       },
@@ -213,9 +218,11 @@ export const MobileLive: Story = {
   globals: { viewport: { value: "livePhone" } },
   play: async ({ canvasElement }) => {
     const canvas = await goLive(canvasElement);
-    // Only the picture, the running time, the camera switch, the microphone and End live.
+    // Only the picture, the running time, End live, the camera switch and the microphone.
     await expect(canvas.getAllByRole("button").map(button => button.getAttribute("aria-label") ?? button.textContent))
-      .toEqual(["Flip camera", "Turn microphone off", "End live"]);
+      .toEqual(["End live", "Flip camera", "Turn microphone off"]);
+    // End live is small and at the top, beside the running time.
+    await expect(canvas.getByRole("button", { name: "End live" }).getBoundingClientRect().bottom).toBeLessThan(80);
     await expect(canvas.getByRole("timer")).toHaveTextContent("Live 12:36");
     await expect(canvas.queryByRole("heading", { name: "Saturday studio session" })).toBeNull();
     await expect(canvas.queryByText(/post link/i)).toBeNull();
@@ -481,5 +488,81 @@ export const CameraOffArabic: Story = {
     await expect(await canvas.findByRole("heading", { name: "الكاميرا متوقفة" })).toBeVisible();
     await expect(canvas.getByText("اسمح بالكاميرا والميكروفون في متصفحك.")).toBeVisible();
     await expect(canvas.getByRole("button", { name: "حاول مرة أخرى" })).toBeVisible();
+  },
+};
+
+// Live chat (Paper Flows/Live/Chat, a2OD9). It never leaves the page here.
+const labels = (canvas: ReturnType<typeof within>) =>
+  canvas.getAllByRole("button").map((button: HTMLElement) => button.getAttribute("aria-label") ?? button.textContent);
+/** The chat comes with the live. */
+export const MobileChat: Story = {
+  name: "Mobile chat", globals: { viewport: { value: "livePhone" } }, args: { chat: true },
+  play: async ({ canvasElement }) => {
+    const canvas = await goLive(canvasElement);
+    await expect(within(canvas.getByRole("log", { name: "Chat" })).getByText("Host")).toBeVisible();
+    // End live stands where it does without a chat.
+    await expect(labels(canvas)).toEqual(["End live", "Flip camera", "Turn microphone off", "Hide chat"]);
+    const end = canvas.getByRole("button", { name: "End live" }).getBoundingClientRect();
+    await expect(end.bottom).toBeLessThan(80);
+  },
+};
+export const MobileChatWriting: Story = {
+  ...MobileChat, name: "Mobile chat, writing",
+  play: async ({ canvasElement }) => {
+    const canvas = await goLive(canvasElement);
+    const field = canvas.getByRole("textbox", { name: "Say something" });
+    await userEvent.type(field, "Thanks for coming, everyone{Enter}");
+    await expect(await within(canvas.getByRole("log", { name: "Chat" })).findByText("Thanks for coming, everyone")).toBeVisible();
+    await expect(canvas.getAllByText("Host")).toHaveLength(2);
+    await userEvent.type(field, "Next one is new");
+    await expect(canvas.getByRole("button", { name: "Send" })).toBeVisible();
+  },
+};
+/** The camera's picture is the same element before and after, so it never stops. */
+export const MobileChatHidden: Story = {
+  ...MobileChat, name: "Mobile chat, hidden",
+  play: async ({ canvasElement }) => {
+    const canvas = await goLive(canvasElement);
+    const video = canvasElement.querySelector("video"), end = canvas.getByRole("button", { name: "End live" }), top = end.getBoundingClientRect().top;
+    await userEvent.click(canvas.getByRole("button", { name: "Hide chat" }));
+    await expect(await canvas.findByRole("button", { name: "Show chat" })).toBeVisible();
+    await expect(canvas.queryByRole("log")).toBeNull();
+    await expect(canvasElement.querySelector("video")).toBe(video);
+    await expect(end.getBoundingClientRect().top).toBe(top);
+  },
+};
+/** A small phone held sideways, with the longest chat: every control can still be pressed. */
+export const SidewaysChat: Story = {
+  name: "Sideways chat", globals: { viewport: { value: "liveSideways" } }, args: { chat: "full" },
+  play: async ({ canvasElement }) => {
+    const canvas = await goLive(canvasElement);
+    await expect(canvas.getByRole("log", { name: "Chat" }).querySelectorAll("[data-live-chat-message]")).toHaveLength(50);
+  },
+};
+export const DesktopChat: Story = {
+  ...MobileChat, name: "Desktop chat", globals: { viewport: { value: "liveDesktop" } },
+  play: async ({ canvasElement }) => {
+    const canvas = await goLive(canvasElement);
+    await expect(canvas.getByRole("region", { name: "Chat" })).toBeVisible();
+    await expect(labels(canvas)).toEqual(["Turn microphone off", "Hide chat", "End live"]);
+  },
+};
+export const DesktopChatWriting: Story = {
+  ...DesktopChat, name: "Desktop chat, writing",
+  play: async ({ canvasElement }) => {
+    const canvas = await goLive(canvasElement);
+    await userEvent.type(canvas.getByRole("textbox", { name: "Say something" }), "Thanks for coming");
+    await expect(canvas.getByRole("button", { name: "Send" })).toBeVisible();
+  },
+};
+export const DesktopChatHidden: Story = {
+  ...DesktopChat, name: "Desktop chat, hidden",
+  play: async ({ canvasElement }) => {
+    const canvas = await goLive(canvasElement);
+    const video = canvasElement.querySelector("video");
+    await userEvent.click(canvas.getByRole("button", { name: "Hide chat" }));
+    await expect(await canvas.findByRole("button", { name: "Show chat" })).toBeVisible();
+    await expect(canvas.queryByRole("region", { name: "Chat" })).toBeNull();
+    await expect(canvasElement.querySelector("video")).toBe(video);
   },
 };

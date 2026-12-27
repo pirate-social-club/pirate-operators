@@ -71,6 +71,9 @@ export function withInstalledPaidLive(
       ...ports, liveOrderQuote, liveWriter,
       liveStartAdmission: {
         ...admission,
+        async paymentSeen(order) {
+          return !!await source.observe(order, null);
+        },
         async canOffer(binding, order) {
           // A previously issued link can outlive the writer, a price change,
           // or a mined payment which the host has not yet observed.

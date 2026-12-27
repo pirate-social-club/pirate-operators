@@ -1,10 +1,9 @@
 import { publicService } from "../live/member-service.ts";
 import { songArtworkSrc } from "./song-artwork.ts";
 
-// Relative covers would hit the file host. An image cannot refuse redirects,
-// so keep the music icon until the separate service supports artwork reads.
+// Only the packed member page can fetch and decode these paths safely.
 export const memberSongArtworkSrc: typeof songArtworkSrc =
-  publicService ? () => undefined : songArtworkSrc;
+  publicService && !globalThis.window?.pirateAddressGuard ? () => undefined : songArtworkSrc;
 
 /** Browser UI port. Public community audio has no fabricated bearer lifetime. */
 export interface SongPlaybackGrant {

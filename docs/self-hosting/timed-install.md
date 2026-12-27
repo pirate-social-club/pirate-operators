@@ -206,7 +206,7 @@ echo 'Unattended-Upgrade::Automatic-Reboot "false";' | sudo tee /etc/apt/apt.con
 sudo cat "$(sudo jq -er .attended.output "$SETUP/steps.json")"
 ```
 
-The owner runs `ssh -N -L "$PORT:127.0.0.1:$PORT" <their login>`, with the port from the administrator, and opens the link in a new tab. The administrator marks what the owner does, or the owner calls it out.
+The owner runs `ssh -N -L "localhost:$PORT:127.0.0.1:$PORT" <their login>`, with the port from the administrator, and opens the link in a new tab. The administrator marks what the owner does, or the owner calls it out.
 
 | Mark | From | To |
 | --- | --- | --- |

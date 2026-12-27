@@ -1,4 +1,4 @@
-import { memberFetch } from "../live/member-service.ts";
+import { memberFetch, videoReportLink } from "../live/member-service.ts";
 import { createEffect, onCleanup, untrack } from "solid-js";
 import {
   MEDIA_VERSION,
@@ -160,7 +160,7 @@ export function PublicVideoFeedSection(props: {
           ? [{
               label: "Report",
               run: () =>
-                void reportContent(url, new URL(item.playbackUrl, location.origin).href),
+                void reportContent(url, videoReportLink(item)),
             }]
           : []),
       ];

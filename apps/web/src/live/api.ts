@@ -1,4 +1,4 @@
-import { memberFetch } from "./member-service.ts";
+import { memberFetch, permanentRefusal } from "./member-service.ts";
 import type {
   CommunityCapabilities,
   CommunityDanceCapability,
@@ -63,6 +63,7 @@ export async function get<T>(
     timeoutMs?: number;
     headers?: Record<string, string>;
     signal?: AbortSignal;
+    onRefusal?: (status: number) => void;
   } = {},
 ): Promise<T> {
   const early = options.headers || options.timeoutMs ? undefined : earlyRead(path, options.signal);
@@ -84,8 +85,9 @@ export async function get<T>(
       : {}),
   }));
   if (!response.ok) {
+    if (options.onRefusal && permanentRefusal(response)) options.onRefusal(response.status);
     rejectAuthentication(response, path);
-    const error = (await response.json().catch(() => ({}))) as {
+    const error = (await response.json().catch(() => null) ?? {}) as {
       error?: string;
     };
     // The server's code and status reach the page, which decides what to show.

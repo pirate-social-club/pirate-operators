@@ -43,6 +43,8 @@ export async function servePairedPage(input: {
   dist: string;
   ssh?: { destination: string; port: number };
   clock?: PairedOperatorClock;
+  /** Only for an upgrade with an older signing window. */
+  numericOpener?: boolean;
   integrations(authorize: Authorize): NonNullable<Parameters<typeof createWizardServer>[3]>;
 }) {
   const { directory, dist, frontPort } = input;
@@ -70,10 +72,11 @@ export async function servePairedPage(input: {
       };
     },
   });
+  const origin = input.numericOpener ? "http://127.0.0.1:" + frontPort : paired.origin;
   async function writeAccess(code: string) {
     const hint = sshForwardingHint(frontPort, input.ssh
       ? { PIRATE_SSH_DESTINATION: input.ssh.destination, PIRATE_SSH_PORT: String(input.ssh.port) } : {});
-    await replacePrivateFile(directory, OWNER_ACCESS_FILE, forwardingOutput(hint, code));
+    await replacePrivateFile(directory, OWNER_ACCESS_FILE, forwardingOutput({ ...hint, url: origin }, code));
   }
   let renewal: ReturnType<typeof setInterval> | undefined;
   const close = async () => {
@@ -93,5 +96,5 @@ export async function servePairedPage(input: {
   };
   renewal = setInterval(() => void renew().catch(() => {}), 15_000);
   renewal.unref();
-  return { origin: paired.origin, accessFile: join(directory, OWNER_ACCESS_FILE), renew, close };
+  return { origin, accessFile: join(directory, OWNER_ACCESS_FILE), renew, close };
 }

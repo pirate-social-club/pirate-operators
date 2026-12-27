@@ -1209,14 +1209,14 @@ The owner uses one computer, one browser and one tab from here to the end. Pairi
    PORT='<port from the administrator>'
    SSH_DESTINATION='<you@your-server>'
    ssh -N -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -o ExitOnForwardFailure=yes \
-     -L "$PORT:127.0.0.1:$PORT" "$SSH_DESTINATION"
+     -L "localhost:$PORT:127.0.0.1:$PORT" "$SSH_DESTINATION"
    ```
 
-3. The owner pastes the link into the address bar of a new tab. A click in webmail only shows a page that says so. The link connects by itself, and the Wizard opens on “Name your community”. The recorded start and pairing took 27 seconds.
+3. The owner pastes the whole link beginning with `http://localhost:PORT/` into the address bar of a new tab. Keep the port and the part after `#` exactly as given. A click in webmail only shows a page that says so. The link connects by itself, and the Wizard opens on “Name your community”. The recorded start and pairing took 27 seconds.
 4. The administrator confirms the pairing on the server.
 
    ```sh
-   curl --silent --output /dev/null --write-out '%{http_code}\n' --max-time 5 "http://127.0.0.1:$FRONT_PORT/"
+   curl --silent --output /dev/null --write-out '%{http_code}\n' --max-time 5 --ipv4 "http://localhost:$FRONT_PORT/"
    sudo find "$STATE/pairing" -type f -name 'paired-*.json' | wc -l
    ```
 
@@ -1847,6 +1847,8 @@ sudo community-open
 ```
 
 The site keeps running. The command prints the `ssh` line and `readThisFile`. Only root can read that file, so open it with `sudo cat`. It holds the same `ssh` line and a link. Send both to the owner privately. The owner runs the line on their own computer, leaves it running, and pastes the link into the address bar of a new tab. The Wizard opens on the finished page, or on Settings when something there waits for the owner.
+
+The link starts with `http://localhost:PORT/`. An older installation can still give you a numeric loopback link. Use the address exactly as printed. The two spellings have separate browser sessions.
 
 The link works once and for 24 hours, or until the site restarts. A new link ends an earlier unused one. A browser that is connected stays connected until the link is used, because only one browser can be connected at a time. Add `--site NAME` if the server has more than one community.
 

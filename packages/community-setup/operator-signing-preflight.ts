@@ -111,7 +111,7 @@ function checkedLoopbackOpener(value: unknown): string {
   insist(
     parsed.origin === value &&
       parsed.protocol === "http:" &&
-      parsed.hostname === "127.0.0.1" &&
+      (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1") &&
       /^[1-9][0-9]{0,4}$/.test(parsed.port) &&
       Number(parsed.port) <= 65535,
     "operator_signing_opener_invalid",

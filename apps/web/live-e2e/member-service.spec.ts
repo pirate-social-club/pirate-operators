@@ -462,6 +462,10 @@ function memberCase(separate: boolean, first: "early" | "entry") {
     expect(page.context().pages().map((tab) => tab.url())).toEqual([site + "/#song-" + catalogPostId]);
 
     if (service !== site) {
+      // Finish the one-second song and its download interaction before
+      // opening the author in a background tab with a real middle click.
+      await expect.poll(() => audio.evaluate((el: HTMLAudioElement) => el.ended)).toBe(true);
+      await expect(page.getByRole("button", { name: "Play Tone", exact: true })).toBeVisible();
       await direct("/#profile-" + catalogAuthorId, profileUnavailable, authorLink);
       await authorLink.click();
       await expect(page).toHaveURL(site + "/#profile-" + catalogAuthorId);

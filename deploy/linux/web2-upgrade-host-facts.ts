@@ -25,6 +25,7 @@ import { requireNoOldRewardPayment } from "./web2-reward-payment-state.ts";
 import { renderSystemdSystemUnit, resolveSystemdBootExecStart } from "./web2-host-provision.ts";
 import { UPGRADE_DATABASE_COPIES } from "../../packages/community-media/room.ts";
 import { postRoomAfterUpgrade } from "./community-post-room.ts";
+import { ensPageChoice } from "./web2-upgrade-names.ts";
 import { installedTelegram } from "./web2-upgrade-telegram.ts";
 import { web2TelegramPolicyIsWizardManaged } from "./web2-telegram-release.ts";
 
@@ -209,6 +210,12 @@ const actions = {
     } catch {
       return { code: "private_live_playback_unavailable" };
     }
+  },
+
+  async "ens-page"(input: { current: string }) {
+    const { boot, backend, policy } = await installed(input.current);
+    return ensPageChoice({ trust: boot.trust, prior: policy, wizardDirectory: backend.wizardDirectory,
+      admissionFile: backend.ensMirrorAdmissionFile });
   },
 
   async "primary-approval"(input: { current: string }) {

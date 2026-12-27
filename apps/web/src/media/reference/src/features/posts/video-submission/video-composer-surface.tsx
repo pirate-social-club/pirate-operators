@@ -1,3 +1,4 @@
+import { waitingToUpload } from "../../../../../upload-wait.ts";
 import { createEffect, createSignal, Show, untrack } from "solid-js";
 import {
   ActionFooterShell,
@@ -430,7 +431,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
           submitting={busy()}
           submitLabel={
             busy() && submittedFromReview()
-              ? progress().replace("video…", "video") || "Uploading video"
+              ? waitingToUpload() ? "Waiting to upload…" : progress().replace("video…", "video") || "Uploading video"
               : submittedFromReview() && record()
                 ? "Try upload again"
                 : "Post"
@@ -640,7 +641,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
             >
               <Spinner class="size-14 text-primary" decorative size="lg" />
               <Type as="h2" variant="h3">
-                Uploading
+                {waitingToUpload() ? "Waiting to upload…" : "Uploading"}
               </Type>
             </div>
           </Show>

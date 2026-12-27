@@ -33,14 +33,17 @@ test("the owner opens one link, enters both names and sees what to set", async (
   }, { readEns: (async ({ ensName }: { ensName: string }) => ({ state, ensName })) as unknown as typeof hostEnsName });
   try {
     const link = /^Then open (\S+)$/m.exec(await readFile(served.accessFile, "utf8"))![1]!;
-    // Another site than 127.0.0.1 for the browser, as webmail is.
+    expect(new URL(link).origin).toBe("http://localhost:" + frontPort);
+    // A link from another local port also needs a fresh tab, even on the same site.
     const mail = createServer((_, reply) => { reply.setHeader("Content-Type", "text/html"); reply.end(`<a href="${link}">Link</a>`); });
     await new Promise<void>((resolve) => mail.listen(0, "127.0.0.1", resolve));
     try {
-      await page.goto(`http://localhost:${(mail.address() as AddressInfo).port}/`);
-      await page.getByRole("link", { name: "Link" }).click();
-      await expect(page.getByRole("heading", { name: "Paste the link into the address bar" })).toBeVisible();
-      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+      for (const host of ["localhost", "127.0.0.1"]) {
+        await page.goto(`http://${host}:${(mail.address() as AddressInfo).port}/`);
+        await page.getByRole("link", { name: "Link" }).click();
+        await expect(page.getByRole("heading", { name: "Paste the link into the address bar" })).toBeVisible();
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+      }
     } finally { mail.closeAllConnections(); mail.close(); }
     await page.goto("about:blank");
     await page.goto(link);
