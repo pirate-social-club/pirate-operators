@@ -1,4 +1,4 @@
-import { memberFetch } from "../live/member-service.ts";
+import { memberFetch, permanentRefusal } from "../live/member-service.ts";
 import { liveStatusLocale } from "../live-status-locale.ts";
 import { recheckSessionOn401 } from "../live/session-recheck.ts";
 import { ShownError } from "../ui/readable-error.ts";
@@ -137,6 +137,7 @@ export function mediaClient(
     path: string,
     init: RequestInit = {},
     credentials: RequestCredentials = "same-origin",
+    onRefusal?: (status: number) => void,
   ): Promise<T> {
     const headers = new Headers(init.headers);
     if (init.method && !["GET", "HEAD"].includes(init.method))
@@ -147,6 +148,7 @@ export function mediaClient(
       credentials,
     }, transport);
     if (response.status === 401 && credentials === "same-origin") void recheckSessionOn401();
+    if (credentials === "omit" && permanentRefusal(response)) onRefusal?.(response.status);
     // Retain the HTTP authentication status independently of body decoding.
     // Structured policy refusals keep their original code. Intermediary HTML,
     // empty bodies and rejected/malformed JSON must still produce an auth hold.
@@ -203,8 +205,9 @@ export function mediaClient(
       const signal = outer ? AbortSignal.any([outer, limit.signal]) : limit.signal;
       const stop = () => clearTimeout(timer);
       outer?.addEventListener("abort", stop, { once: true });
+      let refused: number | undefined;
       try {
-        const answer = send<T>(target, { ...req, signal }, credentials);
+        const answer = send<T>(target, { ...req, signal }, credentials, status => { refused = status; });
         // Author operations still save late receipts after the owner leaves.
         if (credentials === "same-origin") return await answer;
         // A public read may have started before this call and ignore its signal.
@@ -215,6 +218,11 @@ export function mediaClient(
         return await Promise.race([answer, stopped]);
       } catch (error) {
         timedOut = limit.signal.aborted;
+        // Keep a decoded policy code when available. A stalled or broken
+        // public body cannot erase the status received at headers.
+        if (refused && !outer?.aborted && !(error instanceof MediaHttpError))
+          throw new MediaHttpError(refused, refused === 401 || refused === 403
+            ? "media_authentication_required" : "media_service_unavailable");
         throw error;
       } finally {
         stop();

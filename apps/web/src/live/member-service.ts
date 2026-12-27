@@ -277,6 +277,8 @@ function sendMemberRequest(path: string, init: RequestInit, transport = fetch) {
         // Preserve the status even when the entrance sends a plain or cut refusal.
         if ((options?.method ?? "GET") !== "GET" || response.status < 400 || response.status >= 500) return response;
         const json = response.headers.get("content-type")?.includes("application/json");
+        // Public readers need the status before a slow error body can time out.
+        if (json && permanentRefusal(response) && publicRead(path)) return response;
         return json && await response.clone().json().catch(() => null)
           ? response : Response.json({}, { status: response.status });
       } catch {

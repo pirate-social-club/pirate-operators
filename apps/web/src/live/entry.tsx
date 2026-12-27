@@ -394,6 +394,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   let bootGeneration = 0;
   const videos = homeVideoList();
   onCleanup(videos.dispose);
+  function discardMemberReads() {
+    forgetEarlyReads();
+    videos.discard();
+  }
   /** The settings and the community, asked for while the page was built. */
   let earlyPublic: ReturnType<typeof readPublic> | undefined;
   let committedGen = 0;
@@ -795,7 +799,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   /** A personal page or an activity says so itself; elsewhere it is a toast. */
   function sessionLost() {
-    forgetEarlyReads();
+    discardMemberReads();
     setSessionEnded(true);
     queueMicrotask(() => {
       if (gate().kind !== "signed-out" && gateRoute() !== "songs" && !practiceOpen()) toast.info("You were signed out");
@@ -1245,7 +1249,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   // Bound the whole response, including its body and transports that ignore abort.
   async function limitedRequest<T>(
-    send: (signal: AbortSignal) => Promise<T>,
+    send: (signal: AbortSignal, onRefusal: (status: number) => void) => Promise<T>,
     budget = SIGN_IN_REQUEST_TIMEOUT_MS,
     parent?: AbortSignal,
   ): Promise<T> {
@@ -1259,8 +1263,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const stopped = new Promise<never>((_, reject) => {
       limit.signal.addEventListener("abort", () => reject(limit.signal.reason), { once: true });
     });
+    let refused: number | undefined;
     try {
-      return await Promise.race([send(limit.signal), stopped]);
+      return await Promise.race([send(limit.signal, status => { refused = status; }), stopped]);
+    } catch (error) {
+      // A deadline or a temporary failure of the other opening read must
+      // not turn a known refusal into an automatic retry.
+      if (refused && !parent?.aborted && !permanentRefusal(error))
+        throw new CommunityRequestError("Couldn’t load the community.", refused);
+      throw error;
     } finally {
       clearTimeout(timer);
       parent?.removeEventListener("abort", cancel);
@@ -1608,7 +1619,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     let reason: unknown;
     try {
       const caps = await limitedRequest(
-        (signal) => get<CommunityCapabilities>("/api/capabilities", { signal }),
+        (signal, onRefusal) => get<CommunityCapabilities>("/api/capabilities", { signal, onRefusal }),
         readBudgetMs,
         practice ? AbortSignal.any([practice, request.signal]) : request.signal,
       );
@@ -1665,7 +1676,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       ? limitedRequest(readCommunity, readBudgetMs)
       : readCommunity();
   }
-  async function readCommunity(signal?: AbortSignal) {
+  async function readCommunity(signal?: AbortSignal, onRefusal?: (status: number) => void) {
     // If either parallel read fails, stop its sibling before offering retry.
     const pair = new AbortController();
     const parent = signal ?? (!settling() && opening() ? firstRead?.signal : undefined);
@@ -1673,8 +1684,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     function publicRead<T>(path: string) {
       current.throwIfAborted();
       return !signal && settling()
-        ? limitedRequest((signal) => get<T>(path, { signal }), SIGN_IN_REQUEST_TIMEOUT_MS, current)
-        : get<T>(path, { signal: current });
+        ? limitedRequest((signal, onRefusal) => get<T>(path, { signal, onRefusal }), SIGN_IN_REQUEST_TIMEOUT_MS, current)
+        : get<T>(path, { signal: current, onRefusal });
     }
     const [config, community] = await Promise.all([
       publicRead<CommunityClientConfig>("/.well-known/pirate-client.json"),
@@ -2148,8 +2159,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const attempt = signInGuard.start();
     if (signInSheet() !== "failed") pendingVerification = undefined;
     sessionRead++;
-    forgetEarlyReads();
-    videos.discard();
+    discardMemberReads();
     invalidateDance();
     composerRuntime.invalidate();
     toast.clear();
@@ -3041,7 +3051,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       // Before the answer: it can be lost although the server signed out.
       pendingVerification = undefined;
       if (!publicService) forgetSignIn();
-      forgetEarlyReads();
+      discardMemberReads();
       if (publicService) setSession(null);
       await post("/api/logout", {}, current.csrf);
       setSession(null);
@@ -3843,7 +3853,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                   toast.clear();
                   pendingVerification = undefined;
                   if (!publicService) forgetSignIn();
-                  forgetEarlyReads();
+                  discardMemberReads();
                   if (publicService) setSession(null);
                   await post("/api/logout", {}, current.csrf);
                   setSession(null);
