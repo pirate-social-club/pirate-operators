@@ -1,5 +1,4 @@
 import { createRequire } from "node:module";
-import { TextEncoder as NodeTextEncoder } from "node:util";
 import { createSignal, flush } from "solid-js";
 import { expect, test, vi } from "vitest";
 import { cleanup, mountFixture } from "./trivia-screen-actions.ts";
@@ -40,9 +39,9 @@ interface Host {
 }
 for (const lost of ["before delivery", "after dispatch", "after completion"] as const) {
   test("Check again and close after a lost reply " + lost, async () => {
-    // jsdom encodes into its window's Uint8Array. The Node UnixFS importer
-    // validates chunks against Node's constructor when preparing the song.
-    vi.stubGlobal("TextEncoder", NodeTextEncoder);
+    // Vitest installs the window's Uint8Array but keeps Node's TextEncoder.
+    // UnixFS must recognize the encoder's bytes as a chunk in this test.
+    vi.stubGlobal("Uint8Array", new TextEncoder().encode().constructor);
     const { privateFixture } = createRequire(import.meta.url)("../../../test/fixtures/trivia-private-host.ts") as {
       privateFixture(t: { after(fn: () => Promise<void>): void }): Promise<Host>;
     };
