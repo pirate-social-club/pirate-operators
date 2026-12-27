@@ -24,11 +24,16 @@ async function pack(root: string, communityId: string, canonical: string, public
     console.log(JSON.stringify(await buildMemberBundle({ sourceCommit: process.argv[1], outDir: process.argv[2] })));
   `, sourceCommit, bundle], { cwd: "apps/web", encoding: "utf8" });
   const { version, inventorySha256 } = JSON.parse(built.trim().split("\n").at(-1)!);
-  const receipt = JSON.parse(execFileSync(process.execPath, [join(bundle, "pack-member.mjs"),
+  const run = (out: string, publicKey: string) => JSON.parse(execFileSync(process.execPath, [join(bundle, "pack-member.mjs"),
     "--bundle", bundle, "--out-dir", out, "--inventory-sha256", inventorySha256,
     "--source-commit", sourceCommit, "--version", version, "--canonical-origin", canonical,
     "--community-id", communityId, "--service", service, "--generation", "2", "--revision", "2",
     "--public-key", publicKey], { cwd: root, env: { PATH: "" }, encoding: "utf8" }));
+  const receipt = run(out, publicKey);
+  assert.equal(receipt.publicKey, publicKey);
+  // A disposable pack only. The site below still uses the actual generated value.
+  const dashed = "-" + publicKey.slice(1);
+  assert.equal(run(join(root, "dash"), dashed).publicKey, dashed);
   assert.equal(receipt.service, service);
   assert.equal(receipt.communityId, communityId);
   return { site: join(out, "site"), rootCid: receipt.rootCid as string };
