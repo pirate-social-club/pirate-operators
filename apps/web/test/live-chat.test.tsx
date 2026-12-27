@@ -177,3 +177,30 @@ test("a previous host send and end cannot change the next broadcast", async () =
   flush();
   expect(host.chat.messages().map(m => m.id)).toEqual(["1"]);
 });
+
+test.each(["replacement", "logout", "room"] as const)("named chat cancels a pending private reply on %s", async change => {
+  const late = pendingReply(), lease = new AbortController();
+  let marker = "first";
+  const transport = vi.fn<typeof fetch>().mockReturnValueOnce(late.answer);
+  const chat = createLiveChat({ csrf: () => marker, signIn: vi.fn() }, undefined, {
+    fetch: transport, lease: () => ({ signal: lease.signal, until: Date.now() + 60000 }),
+  });
+  const leave = watchLiveChat({ postId }, chat);
+  stop.push(leave);
+  await readPublicLiveBroadcast(postId, async () => Response.json({ broadcast, chat: start }));
+  flush();
+  const result = chat.send("Hi");
+  expect(transport).toHaveBeenCalledOnce();
+  const signal = transport.mock.calls[0]![1]!.signal!;
+  expect(signal.aborted).toBe(false);
+  if (change === "room") chat.clear();
+  else {
+    marker = change === "logout" ? "" : "second";
+    lease.abort();
+  }
+  expect(signal.aborted).toBe(true);
+  late.finish(Response.json({ message: second, chat: next }));
+  expect(await result).toBe("failed");
+  flush();
+  expect(chat.messages().map(m => m.id)).toEqual(change === "room" ? [] : ["1"]);
+});

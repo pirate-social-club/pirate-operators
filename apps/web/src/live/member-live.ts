@@ -1,7 +1,7 @@
-import { actionPrefix, memberAction } from "../../../../packages/community/member-actions.ts";
+import { actionPrefix, chatCursor, memberAction } from "../../../../packages/community/member-actions.ts";
 import { recheckSessionOn401 as refreshSession } from "./session-recheck.ts";
-import { phoneRead } from "../../../../packages/community/member-reads.ts";
-import { memberFetch, memberGeneration, namedGrant, publicService } from "./member-service.ts";
+import { liveMetadata, phoneRead } from "../../../../packages/community/member-reads.ts";
+import { memberFetch, memberGeneration, namedChatLease, namedGrant, publicService } from "./member-service.ts";
 
 // Separate from member login and from the wallet's payment recovery data.
 // One tab can follow an invitation to its own order, including after reload.
@@ -67,13 +67,32 @@ async function payerRequest(path: string, init: RequestInit, guard: NonNullable<
   return Response.json(body, { headers: response.headers });
 }
 
+export const namedChat = publicService && memberGeneration && globalThis.window?.pirateAddressGuard
+  ? { fetch: (path: RequestInfo | URL, init?: RequestInit) => liveFetch(String(path), init), lease: namedChatLease }
+  : undefined;
+
+let retryCursorAt = 0;
 export async function liveFetch(path: string, init: RequestInit = {}, beforeSend?: () => void) {
   if (!publicService) return fetch(path, init);
   const guard = window.pirateAddressGuard;
   if (!guard || !memberGeneration) throw Error("Live unavailable");
-  if (path.startsWith("/api/public/live") && phoneRead(path) === "json" && (init.method ?? "GET") === "GET")
-    return guard(fetch, publicService + path, { signal: init.signal, cache: "no-store", mode: "cors",
-      credentials: "omit", redirect: "error", referrerPolicy: "no-referrer" });
+  if (path.startsWith("/api/public/live") && phoneRead(path) === "json" && (init.method ?? "GET") === "GET") {
+    const read = (headers?: HeadersInit) => guard(fetch, publicService + path, { signal: init.signal, headers,
+      cache: "no-store", mode: "cors", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer" });
+    const cursor = liveMetadata(path) && new Headers(init.headers).get("x-live-chat");
+    if (cursor && chatCursor.test(cursor) && performance.now() >= retryCursorAt) {
+      try {
+        const response = await read({ "x-live-chat": cursor });
+        if (response.status !== 403) return response;
+      } catch (error) {
+        if (!(error instanceof TypeError) || init.signal?.aborted) throw error;
+      }
+      // A refused preflight looks like a network failure. Keep the player's
+      // poll clock and skip the optional header for the next few reads.
+      retryCursorAt = performance.now() + 30000;
+    }
+    return read();
+  }
   if (path.startsWith("/api/live/payer/") || new Headers(init.headers).has("x-live-payer"))
     return payerRequest(path, init, guard);
   if (init.body instanceof ArrayBuffer) init = { ...init, body: new Blob([init.body]) };

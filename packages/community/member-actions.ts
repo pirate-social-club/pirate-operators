@@ -12,6 +12,7 @@ export const restartHeader = "x-pirate-upload-restart";
 export const temporaryUploadStatus = (status: number) => status === 408 || status === 429 || status >= 500;
 
 const uuid = new RegExp("^" + id + "$");
+export const chatCursor = new RegExp("^(?:start|" + id + "\\." + id + ")$");
 const account = { "x-media-account": uuid };
 const json = { "content-type": /^application\/json$/ };
 const audio = { "content-type": /^audio\/mpeg$/ };
@@ -42,6 +43,7 @@ const recording = { ...capture, "content-type": /^application\/octet-stream$/,
   "x-live-upload-order": /^contiguous$/, "x-live-capture-completed-at-ms": /^[1-9]\d{0,15}$/ };
 const file = { limit: 16 * mib, connection: { upload: "live/broadcast/*/file/*" } };
 const routes = [
+  rule("POST", "live-chat/" + post, { request: { ...json, "x-live-chat": chatCursor }, limit: 2048 }),
   rule("GET", "live/(active|reserved-setup)"),
   rule("POST", "live/setup", write),
   rule("GET", setup + "(/payment-link)?"),

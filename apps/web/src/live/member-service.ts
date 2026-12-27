@@ -83,7 +83,19 @@ export const memberGeneration = generation();
 const tabScope = "pirate.named-member.scope", tabToken = "pirate.named-member.token";
 let scope = "";
 export const namedGrant = () => scope;
-let session: { token: string; marker: string; until: number; stored: boolean } | undefined;
+let session: { token: string; marker: string; until: number; stored: boolean; chat?: AbortController } | undefined;
+
+// Chat can cancel work owned by a tab without ever reading its bearer.
+export function namedChatLease(marker: string) {
+  if (scope && session?.marker === marker && session.until > Date.now())
+    return { signal: (session.chat ??= new AbortController()).signal, until: session.until };
+}
+
+function replaceSession(next?: typeof session) {
+  const previous = session;
+  session = next;
+  previous?.chat?.abort();
+}
 let attempt = 0;
 // The standalone early script can issue only public reads. Only the main
 // application installs a loader after it has verified the community.
@@ -98,7 +110,7 @@ function clearTab() {
 }
 
 export function forgetNamedSession() {
-  session = undefined;
+  replaceSession();
   attempt++;
   clearTab();
 }
@@ -120,7 +132,7 @@ function save(token: string, remaining: number) {
   } catch { clearTab(); }
   // Parallel reads of the same session may both confirm it.
   if (session?.token === token) Object.assign(session, { until, stored });
-  else session = { token, marker: crypto.randomUUID(), until, stored };
+  else replaceSession({ token, marker: crypto.randomUUID(), until, stored });
 }
 
 function restore() {
@@ -130,7 +142,7 @@ function restore() {
     if (scope && grant?.scope === scope && Number.isSafeInteger(grant.until) && grant.until > Date.now()) {
       const token = sessionStorage.getItem(tabToken);
       if (token && /^[a-f0-9]{64}$/.test(token)) {
-        session = { token, marker: crypto.randomUUID(), until: grant.until, stored: true };
+        replaceSession({ token, marker: crypto.randomUUID(), until: grant.until, stored: true });
         return;
       }
     }

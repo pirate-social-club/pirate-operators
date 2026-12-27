@@ -25,6 +25,7 @@ export async function visitChat(v: Visit) {
   const scope = JSON.stringify([pageOrigin, v.communityId, v.canonicalOrigin, 2, v.authority]);
   const privateReads: Page[] = [], wrong: string[] = [], writes: string[] = [];
   const received = new Map<Page, string[]>();
+  let index: Buffer;
   const open = async (token?: string) => {
     const page = await browser.newPage({ ignoreHTTPSErrors: true, serviceWorkers: "block" });
     page.setDefaultTimeout(15000);
@@ -34,8 +35,8 @@ export async function visitChat(v: Visit) {
     }, { scope, token });
     // This static test gateway serves index only at /. Emulate its clean-link
     // rewrite. All requests to the service go through the real TLS entrance.
-    if (token !== v.host) await page.route(pageOrigin + room, async route =>
-      route.fulfill({ response: await page.request.get(pageOrigin + "/") }));
+    if (token !== v.host) await page.route(pageOrigin + room, route =>
+      route.fulfill({ contentType: "text/html", body: index }));
     page.on("pageerror", error => console.error("Page error", error.message));
     received.set(page, []);
     page.on("request", request => {
@@ -68,7 +69,8 @@ export async function visitChat(v: Visit) {
   };
   try {
     const host = await open(v.host), guest = await open(), member = await open(v.member);
-    await host.goto(pageOrigin + "/#/publish");
+    const openingPage = await host.goto(pageOrigin + "/#/publish");
+    index = await openingPage!.body();
     await host.getByLabel("Live title").fill("Evening session");
     await button(host, "Continue").click();
     await button(host, "Go live").click();
@@ -128,11 +130,26 @@ export async function visitChat(v: Visit) {
       await expect(rows(page)).toHaveText([/Opening/, /Here/], { timeout: 15000 });
       await expect.poll(() => received.get(page)!.some(value => value.includes("."))).toBe(true);
     }
+    // Simulate the browser's opaque refusal after a successful poll. Bare
+    // reads and media must still cross the real entrance on this same page.
+    const before = received.get(guest)!.length;
+    await guest.evaluate(() => {
+      const send = window.fetch;
+      window.fetch = (url, init) => new Headers(init?.headers).has("x-live-chat")
+        ? Promise.reject(new TypeError("declined chat preflight")) : send(url, init);
+    });
+    await expect.poll(() => received.get(guest)!.slice(before).includes("none"), { timeout: 10000 }).toBe(true);
+    await expect(button(guest, "Sign in to chat")).toHaveCount(0);
+    const position = () => guest.locator("[data-live-watch] video").evaluate((el: HTMLVideoElement) => el.currentTime);
+    const at = await position();
+    await expect.poll(position, { timeout: 10000 }).toBeGreaterThan(at + 0.5);
     await button(host, "End live").click();
     await host.getByRole("dialog", { name: "End live?" }).getByRole("button", { name: "End live", exact: true }).click();
-    await expect(button(guest, "Sign in to chat")).toHaveCount(0, { timeout: 30000 });
+    for (const page of [guest, member]) await expect(page.locator("[data-live-watch]"))
+      .toHaveAttribute("data-live-broadcast-state", "ended", { timeout: 30000 });
     await expect(input(member)).toHaveCount(0, { timeout: 15000 });
     await guest.reload();
+    await expect(guest.getByLabel("Watch replay")).toBeVisible({ timeout: 15000 });
     await playing(guest);
     expect(await windowAt(guest, shared)).toBeUndefined();
     expect(privateReads.includes(guest)).toBe(false);
