@@ -21,3 +21,10 @@ for (const mode of ["funded", "unfunded", "recovery"]) {
         ["prepared", "installed", "registered", "opened", "stopped polling"]);
   });
 }
+
+test("primary Handshake upgrade and rollback finish through the admitted listener", { timeout: 60000 }, async t => {
+  const run = await lowPortNamespace(t, 50000);
+  if (!run) return t.skip("this host does not allow a private network namespace");
+  assert.deepEqual(await run(80, join(import.meta.dirname, "fixtures/primary-admission.ts"), "upgrade"),
+    ["prepared", "upgraded", "repeated", "rolled back", "wrong leaf refused"]);
+});

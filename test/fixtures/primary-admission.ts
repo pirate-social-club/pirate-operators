@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import type { Hex } from "viem";
 import { installationReadbackMessage, installationReadbackTypedData } from "../../packages/community/web2-installation-readback.ts";
 import { canonicalProfile, profileDigest } from "../../deploy/linux/profile-canonical.ts";
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { request } from "node:https";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { registerHooks } from "node:module";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -91,6 +93,18 @@ try {
     }).once("error", reject).end();
   });
   f.setApplicationHandler((req, res) => {
+    if (req.url === "/health") {
+      res.end(JSON.stringify({ schema: "pirate.community-application/1", infrastructure: "provisioned", signIn: "available" }));
+      return;
+    }
+    if (mode === "upgrade" && req.url === "/api/feed") {
+      res.end(JSON.stringify({ schema: "pirate.community-feed/1", communityId, posts: [] }));
+      return;
+    }
+    if (mode === "upgrade" && req.url === "/api/public/community") {
+      res.end(JSON.stringify({ communityId, name: "Studio", posts: [] }));
+      return;
+    }
     res.end(JSON.stringify(req.url === "/.well-known/pirate-client.json"
       ? { schema: "pirate.community-client-config/1", communityId, canonicalOrigin: origin } : { communityId }));
   });
@@ -163,15 +177,43 @@ try {
       assert.equal(statusTimes.length, stopped);
       results.push("stopped polling");
     } finally { await page.settled(); await listener.stop(); }
+  } else if (mode === "upgrade") {
+    await acceptPrimaryApproval(p, ids, good);
+    const listener = await launch();
+    try {
+      assert.equal(await read("/health"), 200);
+      const facts = { installationId: "site", communityId, origin, hostnameMode: "hns-primary",
+        serverIpv4: placement.ipv4, service: "/service.json", generation: 1, nextGeneration: 2,
+        stateRoot: "/state", priorRoot: "/old", primaryCertificate: ca.toString("utf8"),
+        primaryPlacement: { ingressSha256: profileDigest(p), records: [hostname + ". A " + placement.ipv4,
+          "_443._tcp." + hostname + ". TLSA 3 1 1 " + body.spkiSha256] }, writer: null,
+        names: { hns: true, ens: false, primary: { name: hostname, tlsCertSha256: entrance.tlsCertSha256,
+          allowedSpkiSha256: entrance.allowedSpkiSha256 } } };
+      const { stdout } = await promisify(execFile)("/usr/bin/python3", ["-I", "-B",
+        join(import.meta.dirname, "primary-upgrade-health.py"), JSON.stringify(facts)]);
+      results.push(...JSON.parse(stdout));
+      const { captureWeb2HostContinuity } = await import("../../deploy/linux/web2-host-inspect-continuity.ts");
+      const snapshot = await captureWeb2HostContinuity({
+        capturedAt: Date.now(), ingress: p,
+        identity: { installationId: "site", communityId, canonicalOrigin: origin, generation: 2,
+          durableScope: "site", activeConfigurationRevision: 1 },
+        wizard: { originalPresent: true, initializedMarkerPresent: true, initializedMarkerValid: true,
+          phase: "running", registrationState: "registered" },
+      }, { enabled: true });
+      assert.equal(snapshot.public.feed.status, "empty");
+    } finally { await listener.stop(); }
   } else if (mode === "recovery") {
     const current = join(wizard, "primary-approval.json");
     await acceptPrimaryApproval(p, ids, good);
     const later = first.sign({ ...body, sequence: 5, issuedAt: 4102444800 });
     const bytes = canonicalProfile(later) + "\n";
     await writeFile(join(wizard, "primary-approval-5.json"), bytes, { mode: 0o600 });
+    const pending = join(wizard, ".primary-" + randomUUID());
+    await writeFile(pending, "interrupted", { mode: 0o600 });
     const listener = await launch();
     try {
       assert.equal(await read("/"), 200);
+      await assert.rejects(readFile(pending), { code: "ENOENT" });
       assert.equal(await readFile(current, "utf8"), bytes);
       results.push("recovered");
       await chmod(current, 0);
@@ -184,6 +226,25 @@ try {
       assert.equal(await read("/"), 503);
       assert.equal(await primaryAdmission(p, ids), "hns_primary_approval_missing");
       results.push("closed");
+      await acceptPrimaryApproval(p, ids, later);
+      await opened();
+      const different = first.sign({ ...body, sequence: 5, issuedAt: 1700000001 });
+      await writeFile(current, bytes.trimEnd());
+      assert.equal(await primaryAdmission(p, ids), "hns_primary_approval_damaged");
+      await assert.rejects(acceptPrimaryApproval(p, ids, different));
+      await acceptPrimaryApproval(p, ids, later);
+      assert.equal(await readFile(current, "utf8"), bytes);
+      const numbered = join(wizard, "primary-approval-5.json");
+      for (const damage of ["missing", "truncated"]) {
+        if (damage === "missing") await rm(numbered);
+        else await writeFile(numbered, bytes.slice(0, -8));
+        assert(await primaryAdmission(p, ids));
+        await assert.rejects(acceptPrimaryApproval(p, ids, good));
+        await assert.rejects(acceptPrimaryApproval(p, ids, different));
+        await acceptPrimaryApproval(p, ids, later);
+        assert.equal(await readFile(numbered, "utf8"), bytes);
+        assert.equal(await primaryAdmission(p, ids), null);
+      }
     } finally { await listener.stop(); }
   } else {
   const edge = await launch();
