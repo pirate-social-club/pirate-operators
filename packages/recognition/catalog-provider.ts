@@ -187,13 +187,14 @@ export function acrCatalog(
       if (!Array.isArray(rows)) return [];
       const marked = markedFiles(r, rows);
       const copies = marked.map(m => ({ fileId: m.file.fileId, enrollment: m.enrollment, uploadAttempt: m.uploadAttempt }));
-      if (kind !== "receipt:lookup" || marked.length === rows.length) return copies;
+      if (marked.length === rows.length) return copies;
       // A marker survives missing processing fields. It can prove an
       // obligation here, but only find() can select a file for removal.
       const decoded = new Set(marked.map(m => m.row));
       const partial = rows.flatMap(row => {
         const match = !decoded.has(row) && sibling(r, row);
-        if (!match) return [];
+        // Uploads count as copies of this send. Only listings track title-only rows.
+        if (!match || (kind === "receipt:upload" && !match.marker)) return [];
         const { fileId, foreign, marker } = match;
         return [{ fileId, foreign, unmarked: !marker, enrollment: listedEnrollment(marker?.enrollment),
           uploadAttempt: listedEnrollment(marker?.upload_attempt) }];
