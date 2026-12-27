@@ -13,7 +13,7 @@ import { acquireOperation, hash, processIdentity } from "../deploy/linux/backend
 import { DATABASES, FILES } from "../deploy/linux/community-copy-files.ts";
 import { placeCommunityReturn } from "../deploy/linux/community-return-files.ts";
 import { copiedNames } from "../deploy/linux/community-return-names.ts";
-import { canonicalPublicKeyIdentity, signRecord, type SignedRecord } from "../deploy/linux/installed-records.ts";
+import { canonicalDigest, canonicalPublicKeyIdentity, signRecord, type SignedRecord } from "../deploy/linux/installed-records.ts";
 import { openInstalledCommunityEnsMirror } from "../deploy/linux/web2-ens-mirror.ts";
 import { composeHost } from "../deploy/linux/web2-host-compose.ts";
 import { hostEnsName } from "../deploy/linux/web2-host-ens-name.ts";
@@ -55,6 +55,18 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
   });
   await boot.writeGen1BootEntry();
   const provider = syntheticProvider(a, third, label, true), { calls, writes, fault } = provider;
+  // Interrupt after the installed writer has reserved the switch, or prevent
+  // saving its success. Keep the durable reservation for the next process.
+  let cut: "dispatch" | "save" | undefined;
+  let reservation: Buffer | undefined;
+  const fetcher: typeof fetch = async (request, init) => {
+    if (cut && (request instanceof Request ? request.url : String(request)).includes("name/publish")) {
+      reservation = await readFile(saved);
+      if (cut === "dispatch") throw new Error("stopped before dispatch");
+      await writeFile(saved, Buffer.concat([reservation, Buffer.from(" ")]));
+    }
+    return provider.fetcher(request, init);
+  };
   const at = (path: string) => join(f.root, "back", path);
   const own = await processIdentity(process.pid);
   assert(own);
@@ -66,7 +78,7 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
     const lease = await acquireOperation(control, phase, installationId, {}, own!.pidNamespace);
     const tick = Promise.withResolvers<EnsMirrorRenewalTickResult>();
     const site = await openInstalledCommunityEnsMirror(wizard, { policy, trust, lease }, {
-      admissionFile, canonicalIngress: { port: 443, caFile: at("ca") }, fetcher: provider.fetcher, clock: () => now,
+      admissionFile, canonicalIngress: { port: 443, caFile: at("ca") }, fetcher, clock: () => now,
       renewal: { onTick: tick.resolve },
       clientBootstrapTransport: async () => Response.json({ schema: "pirate.community-client-config/1",
         canonicalOrigin: origin, communityId, mirrors: active }),
@@ -127,10 +139,23 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
   const services = await hostServicesFixture(communityId, []);
   for (const name of ["ca", "docker", "caddy"]) await put(at(name), name);
   await put(at("bootstrap.json"), release.body);
-  for (let round = 1; round <= 2; ++round) {
+  async function copyAgain(policy: SignedRecord<Web2RuntimeBindingPolicy>, admissionFile: string) {
+    await put(at(backend), { bindingPolicy: policy, ensMirrorAdmissionFile: admissionFile });
+    await put(at(installation), { release });
+    await directory(opened);
+    for (const root of ["keys", "state", "setup"] as const) {
+      const inventory = root === "state" ? [...DATABASES, ...FILES.state] : FILES[root];
+      await cp(at(root), copy(root), { recursive: true, filter: async path =>
+        (await lstat(path)).isDirectory() || inventory.some(pattern => pattern.test(relative(at(root), path))) });
+      await rm(at(root), { recursive: true });
+    }
+    assert(!calls.includes("key/gen"));
+    calls.length = 0;
+  }
+  async function bringBack(round: number, source: string, destination: string) {
     const names = await copiedNames(opened);
     assert.deepEqual(names.ens?.ensKey, { label, ipns });
-    assert.equal(names.ens?.publishedRootCid, a);
+    assert.equal(names.ens?.publishedRootCid, source);
     const before = await readFile(copy("state/wizard/" + journal));
     for (const path of ["state/maintenance", "state/data", "state/plans", "state/service", "state/wizard", "keys/ens", "setup/public"])
       await directory(at(path));
@@ -139,7 +164,7 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
     const page = await prepareHostEns({ installationId, hostname, communityId, ensName: names.ens!.ensName!,
       ensKey: names.ens!.ensKey, ensRpcUrl: names.ens!.ensRpcUrl, issuerDir, directory: at("keys/ens"),
       bootstrap: at("bootstrap.json"), release: release.body.root }, input => hostEnsName(input, async () => ({ kind: "ipns", ipns })));
-    assert(page.state === "ready" && page.rootCid === b);
+    assert(page.state === "ready" && page.rootCid === destination);
     const { admissionFile } = page;
     const { provision: config, ensMirror } = await composeHost({ services, identities, issuer, bootstrap: release.body, now: Date.now(),
       facts: { schema: "pirate.web2-host-facts/1", installationId, hostname, serviceUser: "pirate", features: [], returning: true,
@@ -147,7 +172,7 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
         containerName: "pirate-a", network: "n".repeat(64), daemonId: "ENGINE", containerConfig: { User: "1000:1000" },
         paths: { state, plans, keys, runtime: at("runtime"), issuer: issuerDir, signed: at("keys/signed"), systemd: "/etc/systemd/system",
           canonicalCa: at("ca"), caddy: at("caddy"), docker: at("docker"), dockerSocket: at("socket"), tools: release.body.root },
-        ensMirrorAdmissionFile: admissionFile, ensMirrorRootCid: b, ensMirrorAdmissionSha256: hash(await readFile(admissionFile)) } });
+        ensMirrorAdmissionFile: admissionFile, ensMirrorRootCid: destination, ensMirrorAdmissionSha256: hash(await readFile(admissionFile)) } });
     const { issuedAt, expiresAt } = config.bindingPolicyBody;
     assert(issuedAt !== undefined && expiresAt !== undefined);
     const policy = sign({ ...config.bindingPolicyBody, issuedAt, expiresAt });
@@ -157,6 +182,10 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
     await permitHostReturn({ state, plans, issuerDir, provision });
     assert.deepEqual(await readFile(saved), before);
     const reopen = (active?: string[]) => open(wizard, policy, admissionFile, active);
+    return { policy, admissionFile, before, reopen, ensMirror };
+  }
+  for (let round = 1; round <= 2; ++round) {
+    const { policy, admissionFile, before, reopen, ensMirror } = await bringBack(round, a, b);
     now += 3 * 86400;
     connected = false;
     const site = await reopen();
@@ -227,23 +256,14 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
     assert.equal(provider.target(), "/ipfs/" + a);
     assert.equal(JSON.parse((await readFile(saved)).toString()).publicationPin, JSON.parse(before.toString()).publicationPin);
     if (round === 2) break;
-    await put(at(backend), { bindingPolicy: policy, ensMirrorAdmissionFile: admissionFile });
-    await put(at(installation), { release });
-    // A second copy takes only the files admitted by the copy inventory.
-    await directory(opened);
-    for (const root of ["keys", "state", "setup"] as const) {
-      const inventory = root === "state" ? [...DATABASES, ...FILES.state] : FILES[root];
-      await cp(at(root), copy(root), { recursive: true, filter: async path =>
-        (await lstat(path)).isDirectory() || inventory.some(pattern => pattern.test(relative(at(root), path))) });
-      await rm(at(root), { recursive: true });
-    }
-    assert(!calls.includes("key/gen"));
-    calls.length = 0;
+    await copyAgain(policy, admissionFile);
   }
   assert.deepEqual(writes, [a, a, a].map(root => "/ipfs/" + root));
   const { ensMirrorAdmissionFile } = JSON.parse(await readFile(provision, "utf8"));
   const current = JSON.parse(await readFile(at("keys/signed/binding-policy.json"), "utf8"));
-  const owner = await open(wizard, current, ensMirrorAdmissionFile);
+  const reopen = () => open(wizard, current, ensMirrorAdmissionFile);
+  const waiting = await readFile(saved);
+  const owner = await reopen();
   assert.equal((await owner.publish(b)).state, "published");
   await owner.close();
   now += 3 * 86400;
@@ -253,12 +273,97 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
   await after.close();
   assert.deepEqual(writes, [a, a, a, b, b].map(root => "/ipfs/" + root));
   assert(!calls.includes("key/gen"));
+  const settled = await readFile(saved);
   provider.changeTarget();
-  const conflict = await open(wizard, current, ensMirrorAdmissionFile);
+  const conflict = await reopen();
   now += 3 * 86400;
   assert.equal((await conflict.setup.renewIfDue()).outcome, "skipped");
   await assert.rejects(conflict.publish(b), /write_unconfirmed/);
   await conflict.close();
   assert.equal(provider.target(), "/ipfs/" + third);
   assert.equal(writes.length, 5);
+
+  await t.test("a third target goes away after a confirmed switch", async () => {
+    provider.restore();
+    const retry = await reopen();
+    await retry.refresh();
+    assert.equal((await retry.read()).targetIssue, "destination");
+    assert.equal((await retry.publish(b)).state, "published");
+    await retry.close();
+    assert.equal(writes.length, 6);
+  });
+  for (const mode of ["renewal", "dispatch", "unapplied", "applied", "save"] as const) {
+    await t.test("installed retry after " + mode, async () => {
+      await writeFile(saved, waiting);
+      provider.importPage(a);
+      provider.restore();
+      provider.importPage(b);
+      writes.length = 0;
+      const attempt = await reopen();
+      if (mode === "renewal") {
+        provider.dropReply();
+        assert.equal((await attempt.setup.renewIfDue()).outcome, "failed");
+        await assert.rejects(attempt.publish(b), /write_unconfirmed/);
+        await attempt.close();
+        now += 86400;
+        const due = await reopen();
+        assert.equal((await due.setup.renewIfDue()).outcome, "renewed");
+        await due.close();
+        assert.deepEqual(writes, ["/ipfs/" + a, "/ipfs/" + a]);
+      } else {
+        if (mode === "dispatch" || mode === "save") cut = mode;
+        else provider.dropReply(mode === "applied");
+        await assert.rejects(attempt.publish(b), /write_unconfirmed/);
+        await attempt.close();
+        if (cut) {
+          assert(reservation);
+          await writeFile(saved, reservation);
+          cut = undefined;
+        }
+        const check = await reopen();
+        await check.refresh();
+        assert.equal((await check.read()).targetIssue, mode === "applied" || mode === "save" ? "destination" : "previous");
+        assert.equal((await check.setup.renewIfDue()).outcome, "skipped");
+        assert.equal(writes.length, mode === "dispatch" ? 0 : 1);
+        provider.changeTarget();
+        await check.refresh();
+        assert.equal((await check.read()).targetIssue, "other");
+        await assert.rejects(check.publish(b), /write_unconfirmed/);
+        await check.close();
+        provider.restore();
+      }
+      const retry = await reopen(), count = writes.length;
+      await retry.refresh();
+      assert.equal((await retry.publish(b)).state, "published");
+      await retry.close();
+      assert.equal(writes.length, count + 1);
+      assert.equal(writes.at(-1), "/ipfs/" + b);
+      assert(!calls.includes("key/gen"));
+    });
+  }
+  await t.test("a settled switch survives a later release and return", async () => {
+    await writeFile(saved, settled);
+    provider.restore();
+    const c = await cid("later archive"), packer = "listener/pack-listener.mjs";
+    const path = join(release.body.root, packer);
+    const packed = (await readFile(path, "utf8")).replace(b, c).replace(archive, "later archive")
+      .replace(hash(archive), hash("later archive"));
+    await writeFile(path, packed);
+    const files = { ...release.body.files, [packer]: hash(packed) };
+    const artifactDigest = "0x" + canonicalDigest(files);
+    Object.assign(release, signRecord({ ...release.body, files, artifactDigest, sourceHead: "c".repeat(40) }, trust, signingKey));
+    await put(at("bootstrap.json"), release.body);
+    await copyAgain(sign({ ...current.body, bootstrapArtifactDigest: artifactDigest }), ensMirrorAdmissionFile);
+    const later = await bringBack(3, b, c);
+    assert.equal(later.ensMirror?.returnedRootCid, b);
+    provider.importPage(c);
+    const active = await later.reopen();
+    now += 3 * 86400;
+    assert.equal((await active.setup.renewIfDue()).outcome, "renewed");
+    assert.equal(provider.target(), "/ipfs/" + b);
+    assert.equal((await active.setup.act("ens-publish", { expectedRootCid: c, expectedCarSha256: hash("later archive"),
+      expectedEns: ens, confirmPublish: true }, { communityId, origin })).state, "published");
+    await active.close();
+    assert.equal(provider.target(), "/ipfs/" + c);
+  });
 });

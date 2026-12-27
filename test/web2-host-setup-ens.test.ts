@@ -23,6 +23,8 @@ import type { EnsMirrorRenewalTickResult } from "../apps/community-wizard/server
 import { ipns, keyLabel, syntheticProvider } from "./fixtures/web2-ens-provider.ts";
 import type { OperationLease } from "../deploy/linux/backend-state.ts";
 import { acquireOperation, hash, processIdentity } from "../deploy/linux/backend-state.ts";
+import { ensRenewalOverdue } from "../deploy/linux/community-ens-overdue.ts";
+import { ensPageState } from "../apps/community-wizard/src/setup/ens-mirror-model.ts";
 import { canonicalDigest, signRecord } from "../deploy/linux/installed-records.ts";
 import { issueWeb2EnsMirrorAdmission } from "../deploy/linux/web2-ens-mirror-admission-issuer.ts";
 import { openInstalledCommunityEnsMirror, openProductionWeb2EnsMirror, openWeb2EnsMirrorOrDisable } from "../deploy/linux/web2-ens-mirror.ts";
@@ -288,6 +290,42 @@ async function publishedInstalledPage(t: TestContext, pinned: boolean) {
   f.day();
   return { f, original };
 }
+
+test("an older signed single page without a policy digest renews and republishes without gaining a pin", async t => {
+  const { f } = await publishedInstalledPage(t, false);
+  const { ensMirrorAdmissionSha256, ...legacy } = f.body;
+  assert(ensMirrorAdmissionSha256);
+  const policy = f.sign(legacy);
+  assert.equal((await (await f.open(policy)).startup()).outcome, "renewed");
+  const owner = await f.open(policy);
+  assert.equal((await owner.publish()).state, "published");
+  await owner.close();
+  assert.equal(JSON.parse(await f.journal()).publicationPin, undefined);
+  assert.equal(f.calls.filter(call => call === "name/publish").length, 3);
+});
+
+test("losing the publication record rings the bell until the owner republishes the same target", async t => {
+  const { f } = await publishedInstalledPage(t, true);
+  const folder = f.at("state/wizard/ens-mirror");
+  await rm(join(folder, "web2-ens-mirror-original.json"));
+  assert.equal(await ensRenewalOverdue(folder), true);
+  await (await f.open()).close();
+  const owner = await f.open();
+  const settings = ensPageState(await owner.setup.read(f.selection));
+  assert.equal(settings?.attention, true);
+  assert.match(settings?.renewal ?? "", /record.*missing/i);
+  assert(settings?.publishInput);
+  assert.equal(await ensRenewalOverdue(folder), true);
+  f.calls.length = 0;
+  f.changeTarget();
+  assert.equal((await owner.publish()).state, "unavailable");
+  assert(!f.calls.includes("name/publish") && !f.calls.includes("dag/import"));
+  f.restore();
+  assert.equal((await owner.publish()).state, "published");
+  await owner.close();
+  assert.equal(await ensRenewalOverdue(folder, 1_797_986_400), false);
+  assert(!f.calls.includes("key/gen"));
+});
 
 async function lostInstalledReply(t: TestContext, pinned: boolean) {
   const { f, original } = await publishedInstalledPage(t, pinned);

@@ -19,6 +19,8 @@ import { identity } from "multiformats/hashes/identity";
 import { createWeb2EnsMirrorSetup, type EnsMirrorRenewalTickResult } from "../apps/community-wizard/server/web2-ens-mirror.ts";
 import type { EnsListenerProvider } from "../apps/community-wizard/server/web2-ens-mirror-admission.ts";
 import { acquireOperation, hash, processIdentity } from "../deploy/linux/backend-state.ts";
+import { ensPageState } from "../apps/community-wizard/src/setup/ens-mirror-model.ts";
+import { ensRenewalOverdue } from "../deploy/linux/community-ens-overdue.ts";
 import { placeCommunityReturn } from "../deploy/linux/community-return-files.ts";
 import { copiedNames, returnedRedirect } from "../deploy/linux/community-return-names.ts";
 import { canonicalDigest, signRecord, type SignedRecord } from "../deploy/linux/installed-records.ts";
@@ -224,6 +226,11 @@ test("a name that would be missing, or needs a new record, is said before anybod
   assert.deepEqual([later.error, later.ipns], ["ens_key_not_named", ipns]);
   assert.match(later.next, new RegExp("ensKey.*pirate-" + installationId));
 
+  const outage = await setup(f.at("run"), returned, { ens: { state: "rpc_unavailable", ensName: ENS, reason: "timeout" } });
+  assert.doesNotMatch(outage.next, /another address|ensRpcUrl/);
+  const changed = await setup(f.at("run"), returned, { choices: { ensName: ENS, ensRpcUrl: "https://other.example" }, review });
+  assert.doesNotMatch(changed.said.next, /renewed by itself/);
+
   // A page of another release is a new one, and the renewal does not take it by itself.
   const newer = await setup(f.at("run"), returned, { review: { ensMirror: { ...review.ensMirror, rootCid: "another" } } });
   assert.match(newer.said.next, /publishes it once in the Wizard/);
@@ -295,13 +302,14 @@ test("a name that would be missing, or needs a new record, is said before anybod
 // The older two-name case has no installed policy. A real first Publish pins
 // the creation admission. Return must prove its one change, never mint a new
 // approval from a matching root, a different publisher or an unsettled write.
-const returns = ["created", "explicit", "custody", "archive", "pending", "rpc", "missing key", "second return",
+const returns = ["never published", "creation interrupted", "created", "explicit", "custody", "archive", "pending", "rpc", "missing key", "second return",
   "old digest", "new digest", "old signature", "conflict", "label", "new archive", "published receipt"] as const;
 
 async function returnPublished(t: TestContext, change: typeof returns[number]) {
   const { at, request, trust, rootCid, files } = await ensHost(t);
-  const label = "pirate-" + installationId, explicit = change === "explicit";
+  const label = "pirate-" + installationId, explicit = change === "explicit" || change === "never published";
   const { calls, fetcher, dropReply, fault } = syntheticProvider(rootCid, rootCid, label, !explicit);
+  const folder = at("state/wizard/ens-mirror");
   const selection = { communityId, origin }, opened = at("opened");
   const put = async (file: string, value: unknown) => {
     await mkdir(dirname(file), { recursive: true, mode: 0o700 });
@@ -337,7 +345,12 @@ async function returnPublished(t: TestContext, change: typeof returns[number]) {
     const lease = await acquireOperation(at(phase), phase, installationId, {}, self!.pidNamespace);
     const tick = Promise.withResolvers<EnsMirrorRenewalTickResult>();
     const mirror = await openInstalledCommunityEnsMirror(at("state/wizard"), { policy: signed, trust, lease }, {
-      admissionFile, canonicalIngress: { port: 443, caFile: at("unused") }, fetcher, clock: () => now,
+      admissionFile, canonicalIngress: { port: 443, caFile: at("unused") },
+      fetcher: async (input, init) => {
+        const response = await fetcher(input, init);
+        if (change === "creation interrupted" && calls.at(-1) === "key/gen") throw new Error("lost creation reply");
+        return response;
+      }, clock: () => now,
       renewal: { onTick: tick.resolve }, clientBootstrapTransport: async () => Response.json({
         schema: "pirate.community-client-config/1", canonicalOrigin: origin, communityId, mirrors: [rootCid] }),
     }, {
@@ -353,13 +366,34 @@ async function returnPublished(t: TestContext, change: typeof returns[number]) {
   await put(at("state/wizard/web2-wizard-original.json"), { schema: "pirate.web2-wizard-original/1", revision: 1,
     enrollment: { operations: [{ kind: "registration", state: "consumed" }] } });
   const first = await open(old, page.admissionFile, "first");
-  assert.equal((await first.publish()).state, "published");
-  assert.equal(calls.filter(call => call === "key/gen").length, explicit ? 0 : 1);
+  if (change === "creation interrupted") {
+    assert.equal((await first.publish()).state, "unavailable");
+    await first.close();
+    assert.deepEqual(calls, ["key/list", "key/gen"]);
+    calls.length = 0;
+    fault.missingKey = true;
+    const retry = await open(old, page.admissionFile, "restart");
+    const settings = ensPageState(await retry.setup.read(selection));
+    assert.match(settings?.renewal ?? "", /verify.*IPNS/i);
+    assert(!settings?.publishInput);
+    assert.equal((await retry.publish()).state, "unavailable");
+    await retry.close();
+    assert.deepEqual(calls, []);
+    fault.missingKey = false;
+  } else if (change === "never published") {
+    assert.equal(await ensRenewalOverdue(folder, now), false);
+    assert(!ensPageState(await first.setup.read(selection))?.attention);
+  } else {
+    assert.equal((await first.publish()).state, "published");
+  }
+  if (change !== "creation interrupted") {
+    assert.equal(calls.filter(call => call === "key/gen").length, explicit ? 0 : 1);
+  }
   if (change === "pending") {
     dropReply();
     assert.equal((await first.publish()).state, "unavailable");
   }
-  await first.close();
+  if (change !== "creation interrupted") await first.close();
   const journal = () => readFile(at("state/wizard/ens-mirror/web2-ens-mirror-original.json"), "utf8");
   await mkdir(at("state/data/db"), { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(at("state/data/db/community.sqlite"));
@@ -380,8 +414,12 @@ async function returnPublished(t: TestContext, change: typeof returns[number]) {
       await put(at("state/wizard/ens-mirror/web2-ens-mirror-original.json"), prior);
     }
     const before = await journal(), saved = JSON.parse(before);
-    assert(saved.publicationPin);
-    if (!explicit) assert.equal(saved.createdIpns, providerKey);
+    const unpublished = change === "never published" || change === "creation interrupted";
+    if (unpublished) assert.equal(saved.published, null);
+    else {
+      assert(saved.publicationPin);
+      if (!explicit) assert.equal(saved.createdIpns, providerKey);
+    }
     if (change === "pending") assert(saved.pendingWrite);
     calls.length = 0;
     if (change === "old digest") {
@@ -399,7 +437,13 @@ async function returnPublished(t: TestContext, change: typeof returns[number]) {
       return;
     }
     const names = await copiedNames(opened);
-    const { choice } = await setup(at("run"), { names });
+    if (change === "creation interrupted") {
+      const unknown = await setup(at("run"), { names }, { ens: { state: "ready" } });
+      assert.equal(unknown.error, "ens_key_required");
+      assert.match(unknown.next, /verify.*IPNS/i);
+    }
+    const { choice } = await setup(at("run"), { names }, change === "creation interrupted"
+      ? { choices: { ensName: ENS, ensKey: { label, ipns: providerKey } } } : {});
     assert.deepEqual(choice.ensKey, { label, ipns: providerKey });
     for (const path of ["state/maintenance", "state/data", "state/plans", "state/service", "state/wizard", "keys", "setup/public"])
       await mkdir(at(path), { recursive: true, mode: 0o700 });
@@ -440,9 +484,24 @@ async function returnPublished(t: TestContext, change: typeof returns[number]) {
     site.start();
     const renewal = await site.tick;
     await site.close();
+    if (change === "creation interrupted") {
+      const mismatch = await prepareHostEns({ ...request, ...choice, ensKey: { label, ipns: ipnsKey(9) } },
+        input => hostEnsName(input, async () => ({ kind: "none" })));
+      assert(mismatch.state === "ready");
+      const wrong = await open(await policy(mismatch.admissionFile, round), mismatch.admissionFile, "mismatch");
+      assert.equal((await wrong.publish()).state, "unavailable");
+      await wrong.close();
+      assert(!calls.some(call => call !== "key/list"));
+    }
     const again = await open(current, next.admissionFile, "reopened-" + round);
     const publish = await again.publish().catch((error: Error) => error.message);
     await again.close();
+    if (unpublished) {
+      assert.deepEqual(renewal, { outcome: "skipped", reason: "not_published" });
+      assert.equal(typeof publish !== "string" && "ipns" in publish && publish.ipns, providerKey);
+      assert.deepEqual(calls.filter(call => call === "name/publish" || call === "key/gen"), ["name/publish"]);
+      return;
+    }
     if (change === "missing key") {
       assert.equal(renewal.outcome === "failed" && renewal.errorCode, "ens_mirror_ipns_key_missing");
       assert.deepEqual(publish, { action: "ens-publish", state: "unavailable", errorCode: "ens_mirror_ipns_key_missing" });
