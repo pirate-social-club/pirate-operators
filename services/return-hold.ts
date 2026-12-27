@@ -129,6 +129,9 @@ export async function returnReleaseApi(request: Request, env: Held, ports: {
     insist(!releasing, "community_return_not_held", 409);
     return { held: [], drawings: [] };
   }
+  // Finish reading Live setups before checking the drawings and committing
+  // any release. A failed lookup must leave the work on hold.
+  const lives = await lostLives(env, context.communityId, hold);
   const store = ports.rewards(), drawings = store ? await returnedDrawings(store) : [];
   // After a return Rewards is off until the Wizard has found the owner's approval
   // again. A drawing of the copy cannot be named until then.
@@ -155,6 +158,6 @@ export async function returnReleaseApi(request: Request, env: Held, ports: {
   }
   const held: HeldWork[] = [];
   for (const work of HELD_WORK) if (!await released(env.DB, hold, work)) held.push(work);
-  const lives = await lostLives(env, context.communityId, hold), lost = lives.length ? { lostLives: lives } : {};
+  const lost = lives.length ? { lostLives: lives } : {};
   return held.includes("drawings") ? { held, drawings, ...(rewardsOff && { rewardsOff }), ...lost } : { held, drawings: [], ...lost };
 }
