@@ -3930,7 +3930,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
         </MountedCommunityProfiles>
         </Show>
       </Show>
-      <Show when={liveWatchPostId()}>
+      {/* A direct switch between two live links must retire the previous
+          player, chat subscription and draft together. */}
+      <Show when={liveWatchPostId()} keyed>
         {(postId) => (
           <DeferredFeatureBoundary
             feature="Live watch"
@@ -3948,7 +3950,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
             <LazyLiveWatchPage
               chatAuth={chatAuth}
               besideSidebar
-              postId={postId()}
+              postId={postId}
               song={linkedSong()?.state}
               onRetry={() => linkedSong()?.retry()}
               onNavigate={navigateInApp}
