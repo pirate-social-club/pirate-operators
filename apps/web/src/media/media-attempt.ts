@@ -599,18 +599,20 @@ export class MediaAttemptController {
   private async missing(active: OperationFence) {
     const record = this.require();
     const { id, purpose, expiresAt, state } = record.status!;
-    if (!this.apart && terminal(record.status)) return;
+    // Older clients persisted a 404 as expired with posted=false. For a
+    // permanent post, trust that answer only when the host still confirms it.
+    if (!this.apart && terminal(record.status) && record.status?.posted !== false) return;
     // A stale page can predate another tab's upload. Only the shared copy
     // can prove the bytes never left. Older pending uploads lack a fence.
     const dispatched = record.pending === "upload" || record.pending === "retry";
     const unsent = state === "uploading" && record.commandDispatched === false &&
       record.pending !== "withdraw";
+    if (!this.apart && !record.missing && unsent) return "unsent" as const;
     // Pre-consent local clips could not enter permanent publication.
-    if (this.apart || record.missing || (!unsent && (
+    if (this.apart || record.missing ||
       record.intent.publicationConsent === VIDEO_CONSENT || dispatched ||
       (record.pending === null && record.commandDispatched === true) ||
-      (state === "uploading" && record.pending === "withdraw")
-    ))) {
+      (state === "uploading" && record.pending === "withdraw")) {
       if (!record.missing)
         await this.update(current => ({ ...current!, missing: true }), active);
       return;
@@ -620,7 +622,7 @@ export class MediaAttemptController {
       active,
     );
   }
-  private async reconcile(active: OperationFence) {
+  private async reconcile(active: OperationFence): Promise<void | "unsent"> {
     const record = this.require();
     if (record.pending === "reserve") {
       await this.execute("reserve", active);
@@ -878,7 +880,7 @@ export class MediaAttemptController {
         throw new Error("Start over after closing the retained video");
       // The reservation just answered with this very state.
       const known =
-        this.justReserved &&
+        this.justReserved && !this.apart && !this.record?.commandDispatched &&
         !this.record?.stopped &&
         this.record?.pending === null &&
         this.record.status?.state === "uploading";
@@ -893,9 +895,9 @@ export class MediaAttemptController {
           const { rejection: _rejection, ...again } = current!;
           return { ...again, pending: "reserve", commandDispatched: false };
         }, active);
-      if (!known) await this.reconcile(active);
+      const outcome = known ? undefined : await this.reconcile(active);
       if (this.require().missing) return this.originalPost(active);
-      if (mediaMaySendAnew(this.record)) {
+      if (outcome === "unsent" || mediaMaySendAnew(this.record)) {
         await this.renew(active);
         await this.execute("reserve", active);
       }

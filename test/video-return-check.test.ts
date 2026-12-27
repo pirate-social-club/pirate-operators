@@ -358,3 +358,57 @@ test("a lost status after the host refuses withdrawal of a held file keeps the d
   assert.equal(f.value().commandDispatched, true);
   assert.deepEqual(f.counts(), once);
 });
+
+test("the reserving tab must recheck when another tab released its copy", async (t) => {
+  const f = await recording(t);
+  const copy = await fixture(t);
+  copy.allowPublic();
+  const other = f.tab();
+  await other.openNew();
+  await assert.rejects(other.submit(), /lost upload reply after publication/);
+  assert.equal(await other.openNew(), null);
+  await f.restore(copy, "unavailable");
+  await assert.rejects(f.first.submit());
+  assert.ok(f.calls.includes("GET /api/media/" + f.id + " 404"));
+  assert.ok(f.calls.every(call => call.startsWith("GET ")));
+  assert.equal(f.value(), null);
+  assert.deepEqual(f.counts(), once);
+});
+
+test("an older client's synthetic expiry cannot prove absence on a second 404", async (t) => {
+  const f = await recording(t);
+  const copy = await fixture(t);
+  copy.allowPublic();
+  await f.lose();
+  await f.restore(copy, "unavailable");
+  // The old client wrote the same fields for a missing row and a genuine
+  // never-received expiry. Only the latter has an affirmative host answer.
+  const saved = f.value();
+  const { id, purpose, expiresAt } = saved.status;
+  await f.storage.exclusive(() => f.storage.save({
+    ...saved, pending: null, commandDispatched: false,
+    status: { id, purpose, expiresAt, state: "expired", canRetry: false, posted: false },
+  }));
+  const page = f.tab();
+  await page.openNew();
+  await assert.rejects(page.submit());
+  await f.checkCopy();
+  assert.ok(f.calls.every(call => call.startsWith("GET ")));
+  assert.deepEqual(f.counts(), once);
+});
+
+test("a missing reservation with no upload dispatch can still be replaced on a press", async (t) => {
+  const f = await recording(t);
+  const copy = await fixture(t);
+  copy.allowPublic();
+  f.first.dispose();
+  assert.equal(f.value().commandDispatched, false);
+  assert.equal(f.value().pending, null);
+  await f.restore(copy, "unavailable");
+  const page = f.tab();
+  await page.openNew();
+  await f.checkCopy();
+  assert.ok(f.calls.every(call => call.startsWith("GET ")));
+  await assert.rejects(page.submit(), /lost upload reply after publication/);
+  assert.deepEqual(f.counts(), { ...once, requests: 2, reservations: 2 });
+});
