@@ -398,6 +398,11 @@ function isRetryableNonceContentionError(error: unknown): boolean {
   );
 }
 
+/** Measured V5 local EVM claimFreeName gas is 336,748 (plain), 344,724 (1 emoji),
+ * and 555,741 (longest 63-byte 19-emoji label). 800,000 leaves >40% local headroom
+ * for worst-case emoji names; production MegaETH gas limits are measured on 6343 first. */
+export const RECOMMENDED_LOCAL_CLAIM_GAS_LIMIT = 800_000n;
+
 export class PirateNameClaimService {
   readonly config: PirateClaimServiceConfig;
   readonly namespaceId: Hex;
@@ -554,9 +559,6 @@ export class PirateNameClaimService {
     const parsedLabel = parseNameLabel(label);
     if (!parsedLabel || parsedLabel.visualLength < 8) {
       throw new PirateClaimServiceError("invalid_label", 422, "eligible free label requires 8-63 visual chars");
-    }
-    if (parsedLabel.isEmoji) {
-      throw new PirateClaimServiceError("invalid_label", 422, "emoji labels require the upgraded emoji-aware registry");
     }
     const canonicalLabel = parsedLabel.ascii;
     try {
@@ -1687,9 +1689,6 @@ export class PirateNameClaimService {
     const parsedInputLabel = parseNameLabel(input.label);
     if (!parsedInputLabel || parsedInputLabel.visualLength < 8) {
       throw new PirateClaimServiceError("invalid_label", 422, "eligible free label requires 8-63 visual chars");
-    }
-    if (parsedInputLabel.isEmoji) {
-      throw new PirateClaimServiceError("invalid_label", 422, "emoji labels require the upgraded emoji-aware registry");
     }
     const canonicalInputLabel = parsedInputLabel.ascii;
     input = { idempotencyKey: input.idempotencyKey, label: canonicalInputLabel };

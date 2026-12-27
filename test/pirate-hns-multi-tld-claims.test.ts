@@ -69,12 +69,16 @@ test("Shared emoji/display label parser counts visual characters (never bytes), 
   const combo = parseNameLabel("night🌊");
   assert.deepEqual(combo, { ascii: "xn--night-5d93d", display: "night🌊\ufe0f", visualLength: 6, isEmoji: true });
 
-  // Browser-refused ZWJ emoji, non-emoji scripts, and URL delimiters MUST be refused.
+  // Browser-refused ZWJ emoji, non-emoji scripts, decoded hyphen rules (UTS 46 / NameLabel.sol), and URL delimiters MUST be refused.
   assert.equal(parseNameLabel("👨‍👩‍👧"), null);
   assert.equal(parseNameLabel("🏴‍☠️"), null);
   assert.equal(parseNameLabel("а"), null);
   assert.equal(parseNameLabel("بحر"), null);
   assert.equal(parseNameLabel("ab--cd"), null);
+  assert.equal(parseNameLabel("-🌊"), null);
+  assert.equal(parseNameLabel("🌊-"), null);
+  assert.equal(parseNameLabel("ab--🌊"), null);
+  assert.equal(parseNameLabel("👍🏽--a"), null);
   assert.equal(parseNameLabel("night?owl"), null);
   assert.equal(parseNameLabel("night#owl"), null);
 
@@ -151,7 +155,7 @@ test("Slice 2: multi-TLD claim server, persistent pirate_v4_tlds across restart,
       expectedSourceSha256: stack.expectedSourceSha256,
       authorization: tld1.scopeAuth,
       gas: {
-        gasLimit: 500_000n,
+        gasLimit: 800_000n,
         maxFeePerGas: 2_000_000_000n,
         maxPriorityFeePerGas: 1_000_000_000n,
         budgetBucket: keccak256(stringToHex("s2-default-bucket")),
@@ -210,7 +214,7 @@ test("Slice 2: multi-TLD claim server, persistent pirate_v4_tlds across restart,
             claimsEnabled: true,
             specialNameRules: [{ label: "auctioned1", kind: "dutch_auction" }],
             gas: {
-              gasLimit: 500_000n,
+              gasLimit: 800_000n,
               maxFeePerGas: 2_000_000_000n,
               maxPriorityFeePerGas: 1_000_000_000n,
               budgetBucket: keccak256(stringToHex("s2-budget-tld1")),
@@ -222,7 +226,7 @@ test("Slice 2: multi-TLD claim server, persistent pirate_v4_tlds across restart,
             authorization: tld2.scopeAuth,
             claimsEnabled: true,
             gas: {
-              gasLimit: 500_000n,
+              gasLimit: 800_000n,
               maxFeePerGas: 2_000_000_000n,
               maxPriorityFeePerGas: 1_000_000_000n,
               budgetBucket: keccak256(stringToHex("s2-budget-tld2")),
@@ -365,11 +369,21 @@ test("Slice 2: multi-TLD claim server, persistent pirate_v4_tlds across restart,
       }
       assert.equal(grantSignCount, signCountBefore, "refused special/reserved names must NEVER trigger grant signing");
 
-      // Emoji 1-char / 8-byte punycode (`xn--qg8h` / `🌊`) MUST NEVER pass the 8-char free check!
-      const emojiByteTrap = await fetch(`${server.url}/api/pirate-names/quote?label=xn--qg8h&tld=testtld`, {
-        headers: { authorization: `Bearer ${tokenA}` },
-      });
-      assert.equal(emojiByteTrap.status, 422, "8-byte 1-emoji punycode must be refused as < 8 visual chars");
+      // Emoji 1-char / 8-byte punycode (`xn--qg8h` / `🌊`) and 7-emoji MUST NEVER pass the 8-char free check or sign!
+      const signBeforeEmojiRefusal = grantSignCount;
+      for (const shortEmoji of ["xn--qg8h", "🌊", "xn--r7hz259nkba10bxc02ir9c"]) {
+        const qShort = await fetch(`${server.url}/api/pirate-names/quote?label=${encodeURIComponent(shortEmoji)}&tld=testtld`, {
+          headers: { authorization: `Bearer ${tokenA}` },
+        });
+        assert.equal(qShort.status, 422, `${shortEmoji} must be refused on quote as < 8 visual chars`);
+        const cShort = await fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${tokenA}` },
+          body: JSON.stringify({ idempotencyKey: `short-emoji-refuse-${shortEmoji.length}`, label: shortEmoji, tld: "testtld" }),
+        });
+        assert.equal(cShort.status, 422, `${shortEmoji} must be refused on claim before signing`);
+      }
+      assert.equal(grantSignCount, signBeforeEmojiRefusal, "short emoji refusals must NEVER trigger grant signing");
 
       // 4. Point 11: Member 1 claims one 8L+ free name on BOTH testtld and secondtld CONCURRENTLY
       // sharing ONE submitter account -> BOTH settle 200 consumed without 503 nonce collision!
@@ -615,7 +629,7 @@ test("Slice 2: multi-TLD claim server, persistent pirate_v4_tlds across restart,
           authorization: tld3.scopeAuth,
           claimsEnabled: true,
           gas: {
-            gasLimit: 500_000n,
+            gasLimit: 800_000n,
             maxFeePerGas: 2_000_000_000n,
             maxPriorityFeePerGas: 1_000_000_000n,
             budgetBucket: keccak256(stringToHex("s2-budget-tld3")),
@@ -773,6 +787,57 @@ test("Slice 2: multi-TLD claim server, persistent pirate_v4_tlds across restart,
       });
       assert.equal(m1Retry.status, 409);
       assert.equal(((await m1Retry.json()) as Record<string, unknown>).error, "name_taken");
+
+      // V5 emoji TLD (`xn--qg8h`) + 8-emoji name (typed as Unicode!) + longest 63-byte 19-emoji name!
+      const emojiTld = await stack.admitTld({
+        tld: "xn--qg8h",
+        authTag: "emoji-tld-epoch-1",
+        scopeTag: "emoji-tld-scope-1",
+      });
+      const emojiProofs = makeProofs(emojiTld.authHash, emojiTld.scopeAuth.evidenceHash);
+      await server.addTld(
+        {
+          tld: "xn--qg8h",
+          authorization: emojiTld.scopeAuth,
+          claimsEnabled: true,
+          gas: {
+            gasLimit: 800_000n,
+            maxFeePerGas: 2_000_000_000n,
+            maxPriorityFeePerGas: 1_000_000_000n,
+            budgetBucket: keccak256(stringToHex("slice2-budget-emoji")),
+            budgetLimitWei: 20_000_000_000_000_000n,
+          },
+        },
+        { proofs: emojiProofs },
+      );
+      const eightEmojiClaim = await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${tokenA}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ idempotencyKey: "v5-8-emoji-claim-01", label: "🌊🔥❤️🇳🇱👍🏽1️⃣🎧🌙", tld: "xn--qg8h" }),
+      });
+      assert.equal(eightEmojiClaim.status, 200);
+      const eightEmojiView = (await eightEmojiClaim.json()) as PirateClaimView;
+      assert.equal(eightEmojiView.state, "consumed");
+      assert.equal(eightEmojiView.label, "xn--1-2sn360a5p05cja68nfd94cbwhy35e");
+      assert.equal(eightEmojiView.tld, "xn--qg8h");
+
+      // Longest 63-byte emoji name (19 visible chars) succeeds within 800,000 gas limit!
+      const longestEmojiLabel = "xn--1-2sn79w2xa4388nla07qpdx1dncvem88f85a00gzshxprzhai6gta8d13c";
+      const longestClaim = await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${await mint("member-longest-emoji", stack.accounts.memberB.address)}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ idempotencyKey: "v5-longest-emoji-01", label: longestEmojiLabel, tld: "xn--qg8h" }),
+      });
+      assert.equal(longestClaim.status, 200);
+      const longestView = (await longestClaim.json()) as PirateClaimView;
+      assert.equal(longestView.state, "consumed");
+      assert.equal(longestView.label, longestEmojiLabel);
       void thirdSvc;
     } finally {
       await server.close();
@@ -784,7 +849,7 @@ test("Slice 2: multi-TLD claim server, persistent pirate_v4_tlds across restart,
     try {
       const ro = openReadOnlyClaimsDb(sqlitePath);
       try {
-        assert.deepEqual(ro.listTlds().map((t) => t.tld), ["testtld", "secondtld", "thirdtld"]);
+        assert.deepEqual(ro.listTlds().map((t) => t.tld), ["testtld", "secondtld", "thirdtld", "xn--qg8h"]);
         const owners = ro.readHostedOwners("thirdtld");
         assert.equal(owners.get("captain3"), browserUser.address.toLowerCase());
       } finally {

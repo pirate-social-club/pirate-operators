@@ -1103,8 +1103,8 @@ test("Zone sync runner config accepts TLSA in authorityProbe.requiredPayloads", 
     `0x${"77".repeat(20)}`,
   ] as const;
   const source = {
-    schema: "pirate.shared-registry-source/4" as const,
-    protocolVersion: 4 as const,
+    schema: "pirate.shared-registry-source/5" as const,
+    protocolVersion: 5 as const,
     sourceCommit: "a".repeat(40),
     sourceSha256: sharedRegistryV4Build.sourceSha256,
     abiSha256: sharedRegistryV4Build.abiSha256,

@@ -29,7 +29,9 @@ import {
   encodeRRset,
   encodeTLSA,
   RRTYPE,
+  sharedNameKeyFor,
   sharedNamespaceIdFor,
+  sharedTokenIdFor,
 } from "../packages/community-names/v4-codec.ts";
 import { sharedSourceSha256V4 } from "../packages/community-names/v4-source.ts";
 import { PirateNameClaimService } from "../services/pirate-name-claim-service.ts";
@@ -216,6 +218,23 @@ test("Slice 1: multi-TLD zone publisher synthesizes default A/AAAA/TLSA, cleans 
       1_000_000n,
       nowBeforeReg + 3600n,
     ]);
+    // Also register a 1-emoji paid name (`xn--qg8h`, which the site would not offer for free) on testtld
+    // with its own on-chain DNS A record: the DNS updater MUST publish every active name the contract knows!
+    await stack.writeReg(5, "register", [
+      tld1.namespaceId,
+      "xn--qg8h",
+      1,
+      stack.accounts.memberA.address,
+      1_000_000n,
+      1_000_000n,
+      nowBeforeReg + 3600n,
+    ]);
+    const emojiTokenId = sharedTokenIdFor(sharedNameKeyFor(tld1.namespaceId, "xn--qg8h"), 1n);
+    await stack.writeReg(5, "setRecord", [
+      emojiTokenId,
+      dnsKey("", RRTYPE.A),
+      encodeRRset({ ttl: 300, rdatas: [encodeA("203.0.113.77")] }),
+    ]);
     await stack.settle();
 
     const makeProofs = (authHash: Hex, evidenceHash: Hex): V4ScopeProofPort => ({
@@ -240,7 +259,7 @@ test("Slice 1: multi-TLD zone publisher synthesizes default A/AAAA/TLSA, cleans 
         proofs: proofsByTld.get(tld)!,
         timing: { signingMarginSeconds: 30, inclusionMarginSeconds: 30 },
         gas: {
-          gasLimit: 500_000n,
+          gasLimit: 800_000n,
           maxFeePerGas: 2_000_000_000n,
           maxPriorityFeePerGas: 1_000_000_000n,
           budgetBucket: keccak256(stringToHex(`slice1-budget-${tld}`)),
@@ -393,8 +412,10 @@ test("Slice 1: multi-TLD zone publisher synthesizes default A/AAAA/TLSA, cleans 
     const results = await multiRunner.runOnceAll();
     assert.equal(results.testtld!.status, "synced");
     assert.equal(results.secondtld!.status, "synced");
-    assert.deepEqual(results.testtld!.publish.publishedClaimedLabels, ["cat", "mariner2", "sailor01"]);
+    assert.deepEqual(results.testtld!.publish.publishedClaimedLabels, ["cat", "mariner2", "sailor01", "xn--qg8h"]);
     assert.deepEqual(results.secondtld!.publish.publishedClaimedLabels, ["sailor01"]);
+    assert.ok(hasRr("testtld.", "xn--qg8h.testtld.", "A", "203.0.113.77"));
+    assert.equal(hasRr("testtld.", "_443._tcp.xn--qg8h.testtld.", "TLSA"), false, "non-hosted paid emoji name must not get default profile TLSA");
 
     assert.ok(hasRr("testtld.", "club.testtld.", "A", "198.51.100.10"));
     assert.ok(hasRr("testtld.", "_443._tcp.club.testtld.", "TLSA", `3 1 1 ${clubSpki}`));
@@ -573,6 +594,8 @@ test("Slice 1: multi-TLD zone publisher synthesizes default A/AAAA/TLSA, cleans 
       assert.ok(rowErrors.includes("badrowtld"), "malformed row error must be reported without stopping valid TLDs");
       assert.ok(hasRr("fourthtld.", "anchor04.fourthtld.", "A", "198.51.100.10"));
       assert.ok(hasRr("fourthtld.", "_443._tcp.anchor04.fourthtld.", "TLSA", `3 1 1 ${sampleSpki}`));
+      // After 400 days elapsed in step 6, the lapsed 1-emoji name `xn--qg8h.testtld.` was cleanly removed!
+      assert.equal(hasRr("testtld.", "xn--qg8h.testtld.", "A"), false, "lapsed 1-emoji name must be deleted");
     } finally {
       await dynLoop.stop();
     }

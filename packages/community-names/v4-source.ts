@@ -1,7 +1,7 @@
-// Independently owned V4 source & safe-block bytecode verifier.
-// Provenance: adapted from pirate-social-club/pirate-registry main 491fc951020cfc4d83d860e982bf73c50f9e0112
-// (commit 9c6a951c870ad1d8242ba810a8766a46f22ee767, tree f2ff1ca5b187d96695469652b423e828176c1953,
-// packages/resolver/src/{evm,shared-v4-source}.ts) pinned against v4-registry-artifact.json;
+// Independently owned V5 source & safe-block bytecode verifier.
+// Provenance: adapted from pirate-social-club/pirate-registry feat/shared-names-v5-20261228
+// (commit fef8db00bacbc33e53cd9b3e6866dba5f15b070e, tree 2aa6ea98e29c9b89fbb549e593b4dd2bdb4afade,
+// packages/resolver/src/{evm,shared-v5-source}.ts) pinned against v4-registry-artifact.json;
 // no workspace link back to pirate-registry.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -36,9 +36,9 @@ import {
 import { requireNonzeroAddress, requireNonzeroBytes32, requireV4, V4RegistryError } from "./v4-codec.ts";
 
 export interface OwnedV4Artifact {
-  schema: "pirate.shared-registry-v4-owned-artifact/1";
+  schema: "pirate.shared-registry-v5-owned-artifact/1";
   provenance: { repository: string; commit: string; mergeCommit?: string; tree?: string; note: string };
-  protocolVersion: 4;
+  protocolVersion: 5;
   build: {
     sourceSha256: string;
     abiSha256: string;
@@ -99,8 +99,8 @@ export interface PinnedBlock {
 }
 
 export interface SharedRegistrySourceV4 {
-  schema: "pirate.shared-registry-source/4";
-  protocolVersion: 4;
+  schema: "pirate.shared-registry-source/5";
+  protocolVersion: 5;
   sourceCommit: string;
   sourceSha256: string;
   abiSha256: string;
@@ -386,14 +386,14 @@ export function parseSharedRegistrySourceV4(value: unknown): SharedRegistrySourc
   ]);
   const { sourceSha256, abiSha256 } = sharedRegistryV4Build;
   requireV4(
-    row.schema === "pirate.shared-registry-source/4" &&
-      row.protocolVersion === 4 &&
+    row.schema === "pirate.shared-registry-source/5" &&
+      row.protocolVersion === 5 &&
       typeof row.sourceCommit === "string" &&
       /^[0-9a-f]{40}$/.test(row.sourceCommit) &&
       row.sourceSha256 === sourceSha256 &&
       row.abiSha256 === abiSha256,
     "source_invalid",
-    "unselected V4 release",
+    "unselected V5 release",
   );
   requireV4(
     row.chainId === 31337 || row.chainId === 6343 || row.chainId === 4326,
@@ -414,8 +414,8 @@ export function parseSharedRegistrySourceV4(value: unknown): SharedRegistrySourc
   requireNonzeroBytes32(deployment.blockHash, "source_invalid");
   requireNonzeroBytes32(deployment.transactionHash, "source_invalid");
   return {
-    schema: "pirate.shared-registry-source/4",
-    protocolVersion: 4,
+    schema: "pirate.shared-registry-source/5",
+    protocolVersion: 5,
     sourceCommit: row.sourceCommit,
     sourceSha256,
     abiSha256,
@@ -451,8 +451,8 @@ function verifyRuntimeBytecode(code: Hex, source: SharedRegistrySourceV4): void 
   const data = hexToBytes(code);
   const addressWord = (addr: Address) => encodeAbiParameters([{ type: "address" }], [addr]);
   const chainWord = encodeAbiParameters([{ type: "uint256" }], [BigInt(source.chainId)]);
-  const nameHash = keccak256(stringToHex("PirateSharedNames"));
-  const versionHash = keccak256(stringToHex("4"));
+  const nameHash = keccak256(stringToHex("Community Names"));
+  const versionHash = keccak256(stringToHex("5"));
   const domainHash = keccak256(
     encodeAbiParameters(
       [{ type: "bytes32" }, { type: "bytes32" }, { type: "bytes32" }, { type: "uint256" }, { type: "address" }],
@@ -565,9 +565,9 @@ export async function verifySharedSourceV4(options: SharedV4SourceOptions) {
     checkTime();
     verifyRuntimeBytecode(code, source);
     requireV4(
-      version === 4 && typeof token === "string" && getAddress(token) === source.constructor.paymentToken,
+      version === 5 && typeof token === "string" && getAddress(token) === source.constructor.paymentToken,
       "source_mismatch",
-      "V4 protocol version or renewal token differs",
+      "V5 protocol version or renewal token differs",
     );
     let block: Awaited<ReturnType<typeof canonicalReceiptTransaction>>["block"];
     let tx: Awaited<ReturnType<typeof canonicalReceiptTransaction>>["transaction"];
@@ -652,8 +652,8 @@ export async function verifySharedSourceV4(options: SharedV4SourceOptions) {
     checkTime,
     finish,
     preparationSource: Object.freeze({
-      schema: "pirate.shared-registry-v4-preparation/1" as const,
-      protocolVersion: 4 as const,
+      schema: "pirate.shared-registry-v5-preparation/1" as const,
+      protocolVersion: 5 as const,
       chainId: source.chainId,
       registry,
       sourceCommit: source.sourceCommit,

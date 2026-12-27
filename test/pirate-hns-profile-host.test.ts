@@ -144,7 +144,7 @@ test("Standalone profile host serves verified app-claimed profiles over DANE TLS
         proofs: makeProofs(admitted.authHash, admitted.scopeAuth.evidenceHash),
         timing: { signingMarginSeconds: 30, inclusionMarginSeconds: 30 },
         gas: {
-          gasLimit: 500_000n,
+          gasLimit: 800_000n,
           maxFeePerGas: 2_000_000_000n,
           maxPriorityFeePerGas: 1_000_000_000n,
           budgetBucket: keccak256(stringToHex(`ph-budget-${tld}`)),

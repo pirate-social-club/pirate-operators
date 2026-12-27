@@ -728,7 +728,7 @@ test("Full E2E journey: 2 TLDs (with club.<tld>), claims, DNSSEC + DANE TLS 1.3 
             authorization: admitted1.scopeAuth,
             claimsEnabled: true,
             gas: {
-              gasLimit: 500_000n,
+              gasLimit: 800_000n,
               maxFeePerGas: 2_000_000_000n,
               maxPriorityFeePerGas: 1_000_000_000n,
               budgetBucket: keccak256(stringToHex("e2e-budget-tld1")),
@@ -740,7 +740,7 @@ test("Full E2E journey: 2 TLDs (with club.<tld>), claims, DNSSEC + DANE TLS 1.3 
             authorization: admitted2.scopeAuth,
             claimsEnabled: true,
             gas: {
-              gasLimit: 500_000n,
+              gasLimit: 800_000n,
               maxFeePerGas: 2_000_000_000n,
               maxPriorityFeePerGas: 1_000_000_000n,
               budgetBucket: keccak256(stringToHex("e2e-budget-tld2")),
@@ -756,7 +756,7 @@ test("Full E2E journey: 2 TLDs (with club.<tld>), claims, DNSSEC + DANE TLS 1.3 
         authorization: admitted1.scopeAuth,
         timing: { signingMarginSeconds: 30, inclusionMarginSeconds: 30 },
         gas: {
-          gasLimit: 500_000n,
+          gasLimit: 800_000n,
           maxFeePerGas: 2_000_000_000n,
           maxPriorityFeePerGas: 1_000_000_000n,
           budgetBucket: keccak256(stringToHex("e2e-budget-default")),
@@ -1139,7 +1139,7 @@ test("Full E2E journey: 2 TLDs (with club.<tld>), claims, DNSSEC + DANE TLS 1.3 
           authorization: admitted3.scopeAuth,
           claimsEnabled: true,
           gas: {
-            gasLimit: 500_000n,
+            gasLimit: 800_000n,
             maxFeePerGas: 2_000_000_000n,
             maxPriorityFeePerGas: 1_000_000_000n,
             budgetBucket: keccak256(stringToHex("e2e-budget-tld3")),

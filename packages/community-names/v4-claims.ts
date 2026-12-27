@@ -1,8 +1,8 @@
-// Independently owned V4 quote, grant-only free-claim preparation, resolution,
+// Independently owned V5 quote, grant-only free-claim preparation, resolution,
 // and canonical receipt reconciliation.
-// Provenance: adapted from pirate-social-club/pirate-registry main 491fc951020cfc4d83d860e982bf73c50f9e0112
-// (commit 9c6a951c870ad1d8242ba810a8766a46f22ee767, tree f2ff1ca5b187d96695469652b423e828176c1953,
-// packages/sdk/src/{shared-names-v4,shared-v4-receipts}.ts and packages/resolver/src/shared-v4-read.ts);
+// Provenance: adapted from pirate-social-club/pirate-registry feat/shared-names-v5-20261228
+// (commit fef8db00bacbc33e53cd9b3e6866dba5f15b070e, tree 2aa6ea98e29c9b89fbb549e593b4dd2bdb4afade,
+// packages/sdk/src/{shared-names-v5,shared-v5-receipts}.ts and packages/resolver/src/shared-v5-read.ts);
 // no workspace link back to pirate-registry.
 import { createHash } from "node:crypto";
 import {
@@ -20,7 +20,6 @@ import {
   type Hex,
   type TransactionSerialized,
 } from "viem";
-import { visualLabelLength } from "./name-label.ts";
 import {
   addrKey,
   decodeRdata,
@@ -39,6 +38,7 @@ import {
   sharedNamespaceIdFor,
   sharedTokenIdFor,
   textKey,
+  visibleLengthV5,
   type DnsType,
 } from "./v4-codec.ts";
 import {
@@ -51,7 +51,7 @@ import {
 
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000" as Address;
 const ZERO_DIGEST = `0x${"0".repeat(64)}` as Hex;
-const MAX_AUTHORITY_LIFETIME = 30n * 86400n;
+const MAX_AUTHORITY_LIFETIME = 730n * 86400n;
 
 export interface ScopeAuthorizationV4 {
   namespaceId: Hex;
@@ -76,8 +76,8 @@ export interface ScopeStateV4 {
 }
 
 export interface SharedV4SourceSelection {
-  schema: "pirate.shared-registry-v4-preparation/1";
-  protocolVersion: 4;
+  schema: "pirate.shared-registry-v5-preparation/1";
+  protocolVersion: 5;
   chainId: V4ChainId;
   registry: Address;
   sourceCommit: string;
@@ -178,8 +178,8 @@ export interface V4ScopeProofPort extends V4NamespaceProofPort {
 
 function assertSelectedSource(abi: Abi, source: SharedV4SourceSelection): void {
   requireV4(
-    source.schema === "pirate.shared-registry-v4-preparation/1" &&
-      source.protocolVersion === 4 &&
+    source.schema === "pirate.shared-registry-v5-preparation/1" &&
+      source.protocolVersion === 5 &&
       (source.chainId === 31337 || source.chainId === 6343 || source.chainId === 4326),
     "v4_profile_required",
   );
@@ -216,8 +216,8 @@ function abiTupleFields(abi: Abi, fnName: string, expectedNames: readonly string
 
 function eip712Domain(source: SharedV4SourceSelection) {
   return {
-    name: "PirateSharedNames",
-    version: "4",
+    name: "Community Names",
+    version: "5",
     chainId: source.chainId,
     verifyingContract: getAddress(source.registry),
   };
@@ -324,7 +324,7 @@ export function prepareSharedClaimV4(
   }
   const minLen = Number(quote.minFreeLabelLength);
   requireV4(Number.isInteger(minLen) && minLen >= 1 && minLen <= 63, "v4_policy");
-  requireV4(visualLabelLength(input.label) >= minLen, "invalid_label", `label shorter than minFreeLabelLength (${minLen})`);
+  requireV4(visibleLengthV5(input.label) >= minLen, "invalid_label", `label shorter than minFreeLabelLength (${minLen})`);
   requireV4(
     authority.issuanceEnabled &&
       !authority.migrationRequired &&
@@ -402,7 +402,7 @@ export function prepareSharedClaimV4(
   const nameKey = sharedNameKeyFor(authorization.namespaceId, snapshot.label);
   const expectedTokenId = sharedTokenIdFor(nameKey, quote.generation);
   return Object.freeze({
-    schema: "pirate.member-name-claim/4" as const,
+    schema: "pirate.member-name-claim/5" as const,
     transactionReady: false as const,
     source: Object.freeze({ ...source }),
     authorization: Object.freeze({ ...authorization }),
@@ -566,7 +566,7 @@ export async function resolveSharedNameV4(
   const relative = labels.slice(0, -2).join(".");
   requireCanonicalTldLabel(tld);
   requireCanonicalSharedLabel(label);
-  labels.slice(0, -2).forEach((part) => requireCanonicalSharedLabel(part));
+  labels.slice(0, -2).forEach((part) => requireCanonicalTldLabel(part));
   const v = await verifySharedSourceV4(options);
   const ns = await resolutionNamespaceContext(v, tld, proofs);
   const { namespaceId } = ns.context;
@@ -830,14 +830,14 @@ export async function reconcileSharedClaimV4(
   const saved = structuredClone(original);
   await authorizeRecovery(structuredClone(saved));
   const { prepared: op, signed } = saved;
-  requireV4(op.schema === "pirate.member-name-claim/4" && op.transactionReady === false, "operation_version");
+  requireV4(op.schema === "pirate.member-name-claim/5" && op.transactionReady === false, "operation_version");
   requireV4(saved.selectionSha256 === options.expectedSourceSha256, "source_mismatch");
   const v = await verifySharedSourceV4(options);
   const { source, reader, abi } = v;
   const c = op.claim;
   requireV4(
     op.source.schema === v.preparationSource.schema &&
-      op.source.protocolVersion === 4 &&
+      op.source.protocolVersion === 5 &&
       op.source.sourceCommit === source.sourceCommit &&
       op.source.sourceSha256 === source.sourceSha256 &&
       op.source.abiSha256 === source.abiSha256 &&

@@ -98,6 +98,18 @@ export function parseNameLabel(rawInput: string): ParsedNameLabel | null {
   const browserDisplay = unicodeHost.slice(0, -".harbor".length);
   if (!browserDisplay || browserDisplay === ascii) return null;
 
+  // Enforce UTS 46 decoded hyphen rules matching NameLabel.sol: no leading/trailing
+  // hyphen and no `--` at code-point positions 3 and 4 of the decoded name.
+  const decodedCps = Array.from(browserDisplay, (ch) => ch.codePointAt(0)!);
+  if (
+    decodedCps.length === 0 ||
+    decodedCps[0] === 45 ||
+    decodedCps[decodedCps.length - 1] === 45 ||
+    (decodedCps.length > 3 && decodedCps[2] === 45 && decodedCps[3] === 45)
+  ) {
+    return null;
+  }
+
   let ensFromDisplay: string;
   try {
     ensFromDisplay = ensNormalize(browserDisplay);

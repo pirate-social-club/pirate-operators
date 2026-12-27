@@ -1,4 +1,4 @@
-// Shared local Anvil + SharedNameRegistryV4 (pirate-registry main 491fc951 / 9c6a951c) + Miniflare D1 bootstrap
+// Shared local Anvil + SharedNameRegistryV5 (pirate-registry feat/shared-names-v5-20261228 fef8db00) + Miniflare D1 bootstrap
 // for the HNS Assignment 2 integration test and mixed-delegation regtest harness.
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -39,16 +39,16 @@ const TEST_MNEMONIC = "test test test test test test test test test test test ju
 const ZERO_DIGEST = `0x${"0".repeat(64)}` as Hex;
 
 export const PINNED_V4_FINGERPRINTS = Object.freeze({
-  commit: "9c6a951c870ad1d8242ba810a8766a46f22ee767",
-  mergeCommit: "491fc951020cfc4d83d860e982bf73c50f9e0112",
-  tree: "f2ff1ca5b187d96695469652b423e828176c1953",
-  sourceSha256: "c5cd6b038d0b393f07590f91c887a6ff321def2c3cf05987739486a7cde2b11f",
-  abiSha256: "dd62dcee0d5089485871625befed3719ca69676784e1fa82692df2b4b489277f",
-  initCodeSha256: "5956e3efef1870897c143c638e868bf3b6d0dd5f00377d873ec7f35dab422f19",
-  runtimeTemplateSha256: "afe3a8c54b66723e7f0ff39df626ba960aca69ca20ea44952e30897f27fcdeb8",
-  initCodeBytes: 45348,
-  completeInitCodeBytes: 45444,
-  runtimeBytes: 43808,
+  commit: "fef8db00bacbc33e53cd9b3e6866dba5f15b070e",
+  mergeCommit: "fef8db00bacbc33e53cd9b3e6866dba5f15b070e",
+  tree: "2aa6ea98e29c9b89fbb549e593b4dd2bdb4afade",
+  sourceSha256: "20c73c188a44e18c5a241c68a4dd719c6c8f9f26b066179bb478fc5f38976b90",
+  abiSha256: "ae8d625e8f30f9e8d26d2d124ed7c4cfd3f6b2657cc47e8c4f670e76f82aafa9",
+  initCodeSha256: "e62e800ed73ec4ae75203fef8d50b960ba4c831ac6ef6031b0a35907eb24af92",
+  runtimeTemplateSha256: "23bd01a96333de489c95483ac4fc0b54464d97e797256667d815ec8fcad7a9f7",
+  initCodeBytes: 50302,
+  completeInitCodeBytes: 50398,
+  runtimeBytes: 48803,
 });
 
 export function assertPinnedV4ArtifactFingerprints(): void {
@@ -181,8 +181,8 @@ export async function startLocalV4Stack() {
     assert.equal((liveCode.length - 2) / 2, sharedRegistryV4Sizes.runtimeBytes);
 
     const source: SharedRegistrySourceV4 = {
-      schema: "pirate.shared-registry-source/4",
-      protocolVersion: 4,
+      schema: "pirate.shared-registry-source/5",
+      protocolVersion: 5,
       sourceCommit: v4RegistryArtifact.provenance.commit,
       sourceSha256: sharedRegistryV4Build.sourceSha256,
       abiSha256: sharedRegistryV4Build.abiSha256,

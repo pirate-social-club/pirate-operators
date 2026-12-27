@@ -762,8 +762,8 @@ test("verifySharedSourceV4 succeeds under stale by-hash and maps canonical misma
   const deployedAddress = deployReceipt.contractAddress!;
   const runtimeCode = (await anvilClient.getCode({ address: deployedAddress }))!;
   const source: SharedRegistrySourceV4 = {
-    schema: "pirate.shared-registry-source/4",
-    protocolVersion: 4,
+    schema: "pirate.shared-registry-source/5",
+    protocolVersion: 5,
     sourceCommit: "0".repeat(40),
     sourceSha256: sharedRegistryV4Build.sourceSha256,
     abiSha256: sharedRegistryV4Build.abiSha256,

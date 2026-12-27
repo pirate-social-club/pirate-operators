@@ -69,7 +69,7 @@ import {
 
 export const NOT_FOR_SALE = (1n << 256n) - 1n;
 export const MAX_LENGTH_TIERS = 10;
-export const MAX_AUTHORITY_LIFETIME_SECONDS = 30n * 86400n;
+export const MAX_AUTHORITY_LIFETIME_SECONDS = 730n * 86400n;
 export const DEFAULT_ADMISSION_MIN_FREE_LENGTH = 8;
 export const DEFAULT_RENEW_BEFORE_EXPIRY_SECONDS = 7n * 86400n;
 export const HNS_BLOCK_TARGET_SECONDS = 600n;
@@ -409,7 +409,7 @@ export async function planTldAdmission(
     throw new Error(`invalid_pirate_fee_bps: ${String(input.pirateFeeBps)}`);
   }
   if (input.maxAuthorityLifetimeSeconds <= 0n || input.maxAuthorityLifetimeSeconds > MAX_AUTHORITY_LIFETIME_SECONDS) {
-    throw new Error("invalid_max_authority_lifetime: must be 1..2592000 seconds (max 30 days)");
+    throw new Error("invalid_max_authority_lifetime: must be 1..63072000 seconds (max 730 days)");
   }
   if (input.attestationLifetimeSeconds <= 0n || input.attestationLifetimeSeconds > input.maxAuthorityLifetimeSeconds) {
     throw new Error("invalid_attestation_lifetime: must be 1..maxAuthorityLifetimeSeconds");

@@ -1,7 +1,7 @@
-// Independently owned V4 identity, DNS record codecs, and error types.
-// Provenance: adapted from pirate-social-club/pirate-registry main 491fc951020cfc4d83d860e982bf73c50f9e0112
-// (commit 9c6a951c870ad1d8242ba810a8766a46f22ee767, tree f2ff1ca5b187d96695469652b423e828176c1953,
-// packages/resolver/src/{shared-keys,encoding,delegation}.ts and packages/sdk/src/shared-names-v4.ts);
+// Independently owned V5 identity, DNS record codecs, and error types.
+// Provenance: adapted from pirate-social-club/pirate-registry feat/shared-names-v5-20261228
+// (commit fef8db00bacbc33e53cd9b3e6866dba5f15b070e, tree 2aa6ea98e29c9b89fbb549e593b4dd2bdb4afade,
+// packages/resolver/src/{shared-keys-v5,encoding,delegation}.ts and packages/sdk/src/shared-names-v5.ts);
 // no workspace link back to pirate-registry.
 import {
   bytesToHex,
@@ -36,17 +36,126 @@ export const SHARED_IDENTITY_DOMAINS = Object.freeze({
   token: keccak256(stringToHex("pirate.name-token/1")),
 });
 
+const MAX_PUNYCODE = 0x7fffffff;
+
+// Exact 18-page emoji bitmap table mirrored from SharedNameRegistryV5 (NameLabel.sol).
+const EMOJI_PAGES = new Map<number, bigint>([
+  [0x0, 0x0000000000000000000042000000000000000000000000000000000000000000n],
+  [0x21, 0x00000000000000000000060003f0000000000000000000000000000000000000n],
+  [0x23, 0x070ffe000000800000000000000000000000000000000000000001000c000000n],
+  [0x25, 0x780000000000000100400c000000000000000000000000000000000000000000n],
+  [0x26, 0x27bf0600001ac13060030c831afc0000c8000169800fff050700c44d2132401fn],
+  [0x27, 0x00000000000000008001000200e000000000001800b85090001801022054bf24n],
+  [0x29, 0x0000000000000000000000000000000000000000000000000030000000000000n],
+  [0x2b, 0x00000000000000000000000000000000000000000021000000000000180000e0n],
+  [0x30, 0x0000000000000000000000000000000000000000000000002001000000000000n],
+  [0x1f0, 0x0000000000008000000000000000000000000000000000000000000000000010n],
+  [0x1f1, 0x00000000000000000000000007fe4000c0030000000000000000000000000000n],
+  [0x1f3, 0x07b9ffffffffffffffffffffcecffffffffffffffffffffffffffff3ffffffffn],
+  [0x1f4, 0xbfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffn],
+  [0x1f5, 0xfc08810a700e001c1006013000613c8007f980ffffff7e003fffffffffffffffn],
+  [0x1f6, 0xfff9fa3fffe7f83fffffffffffffffff000000000000ffffffffffffffffffffn],
+  [0x1f7, 0xffffffff00000000000000000000000000000000000000000000000000000000n],
+  [0x1f9, 0xffffffffffffffffffffffffffffffffffffffffffffffbff7fffffffffff000n],
+  [0x1fa, 0xffffffffffffffffffffffffffffffffffffc000ff0000000000000000000000n],
+]);
+
+const isToneCp = (c: number) => c >= 0x1f3fb && c <= 0x1f3ff;
+const isFlagCp = (c: number) => c >= 0x1f1e6 && c <= 0x1f1ff;
+const isEmojiSignCp = (c: number) => (((EMOJI_PAGES.get(c >> 8) ?? 0n) >> BigInt(c & 0xff)) & 1n) === 1n;
+
+function decodePunycodeLabel(label: string): number[] | null {
+  const len = label.length;
+  const out: number[] = [];
+  let d = len;
+  while (d > 4 && label.charCodeAt(d - 1) !== 45) --d;
+  let p = 4;
+  if (d > 4) {
+    for (let j = 4; j < d - 1; ++j) out.push(label.charCodeAt(j));
+    p = out.length === 0 ? 4 : d;
+  }
+  let cur = 128;
+  let at = 0;
+  let bias = 72;
+  let first = true;
+  while (p < len) {
+    const old = at;
+    let w = 1;
+    for (let k = 36; ; k += 36) {
+      if (p >= len) return null;
+      const c = label.charCodeAt(p++);
+      const v = c >= 97 && c <= 122 ? c - 97 : c >= 48 && c <= 57 ? c - 22 : 99;
+      if (v >= 36) return null;
+      at += v * w;
+      if (at > MAX_PUNYCODE) return null;
+      const t = k <= bias ? 1 : k >= bias + 26 ? 26 : k - bias;
+      if (v < t) break;
+      w *= 36 - t;
+      if (w > MAX_PUNYCODE) return null;
+    }
+    const n1 = out.length + 1;
+    let delta = first ? Math.floor((at - old) / 700) : Math.floor((at - old) / 2);
+    first = false;
+    delta += Math.floor(delta / n1);
+    let kk = 0;
+    while (delta > 455) {
+      delta = Math.floor(delta / 35);
+      kk += 36;
+    }
+    bias = kk + Math.floor((36 * delta) / (delta + 38));
+    cur += Math.floor(at / n1);
+    at %= n1;
+    if (cur > 0x10ffff || (cur >= 0xd800 && cur <= 0xdfff)) return null;
+    out.splice(at++, 0, cur);
+  }
+  return out;
+}
+
+function countEmojiCodePoints(cp: number[]): number {
+  const n = cp.length;
+  if (n === 0 || cp[0] === 45 || cp[n - 1] === 45 || (n > 3 && cp[2] === 45 && cp[3] === 45)) return 0;
+  let count = 0;
+  let emoji = false;
+  for (let i = 0; i < n; ++i) {
+    const c = cp[i]!;
+    ++count;
+    if (c < 0x80) {
+      if (c >= 48 && c <= 57 && i + 1 < n && cp[i + 1] === 0x20e3) {
+        ++i;
+        emoji = true;
+      }
+      continue;
+    }
+    emoji = true;
+    if (isFlagCp(c)) {
+      if (i + 1 >= n || !isFlagCp(cp[i + 1]!)) return 0;
+      ++i;
+      continue;
+    }
+    if (!isEmojiSignCp(c)) return 0;
+    if (i + 1 < n && isToneCp(cp[i + 1]!)) ++i;
+  }
+  return emoji ? count : 0;
+}
+
+/** Exact mirror of `SharedNameRegistryV5.visibleLength(label)`: returns visible length, or 0 if refused. */
+export function visibleLengthV5(label: string): number {
+  if (typeof label !== "string" || label.length < 1 || label.length > 63) return 0;
+  if (/[^a-z0-9-]/.test(label) || label.startsWith("-") || label.endsWith("-")) return 0;
+  if (label.length < 4 || label[2] !== "-" || label[3] !== "-") return label.length;
+  if (!label.startsWith("xn--") || label.length === 4) return 0;
+  const cp = decodePunycodeLabel(label);
+  return cp ? countEmojiCodePoints(cp) : 0;
+}
+
 export function isCanonicalSharedLabel(
   label: string,
   minLength = 1,
   options?: { allowEmojiPunycode?: boolean },
 ): boolean {
-  if (typeof label !== "string" || label.length < minLength || label.length > 63) return false;
-  if (/[^a-z0-9-]/.test(label)) return false;
-  if (label.startsWith("-") || label.endsWith("-")) return false;
-  if (label.length >= 4 && label[2] === "-" && label[3] === "-") {
-    return Boolean(options?.allowEmojiPunycode && label.startsWith("xn--") && label.length > 4);
-  }
+  const vis = visibleLengthV5(label);
+  if (vis < minLength) return false;
+  if (options?.allowEmojiPunycode === false && label.startsWith("xn--")) return false;
   return true;
 }
 
@@ -73,7 +182,7 @@ export function requireCanonicalSharedLabel(label: string, minLength = 1): strin
   requireV4(
     isCanonicalSharedLabel(label, minLength),
     "label_invalid",
-    `expected canonical lowercase ASCII LDH label (${minLength}-63 chars, no position 3-4 hyphens)`,
+    `expected canonical V5 label (${minLength}-63 visible chars, plain ASCII LDH or xn-- emoji)`,
   );
   return label;
 }

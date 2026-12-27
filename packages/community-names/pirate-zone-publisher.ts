@@ -26,6 +26,7 @@ import {
   encodeAAAA,
   encodeTLSA,
   isCanonicalSharedLabel,
+  isCanonicalTldLabel,
   sharedNamespaceIdFor,
   type DnsType,
 } from "./v4-codec.ts";
@@ -564,7 +565,7 @@ export async function publishSignedZone(
   const policyTld = zone.slice(0, -1);
   const expectedNamespaceId = (
     policy.expectedNamespaceId ??
-    (isCanonicalSharedLabel(policyTld, 1) ? sharedNamespaceIdFor(policyTld) : undefined)
+    (isCanonicalTldLabel(policyTld) ? sharedNamespaceIdFor(policyTld) : undefined)
   )?.toLowerCase();
   if (isZoneProjectionSnapshot(input)) {
     const snapshotZone = normalizeFqdn(input.tld);

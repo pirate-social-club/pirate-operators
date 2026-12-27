@@ -101,8 +101,8 @@ function makeSyntheticV4Source(): {
     args: [admin!.address, paymentTokenAcc!.address, treasury!.address],
   });
   const source: SharedRegistrySourceV4 = {
-    schema: "pirate.shared-registry-source/4",
-    protocolVersion: 4,
+    schema: "pirate.shared-registry-source/5",
+    protocolVersion: 5,
     sourceCommit: v4RegistryArtifact.provenance.commit,
     sourceSha256: sharedRegistryV4Build.sourceSha256,
     abiSha256: sharedRegistryV4Build.abiSha256,

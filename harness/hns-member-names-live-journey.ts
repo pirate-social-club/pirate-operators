@@ -4,7 +4,7 @@
 //  - Real pinned Caddy v2.11.9 (`tls { get_certificate http ... }` + `reverse_proxy`)
 //  - Real PowerDNS Authoritative 5.1 (`powerdns/pdns-auth-51:latest`, ECDSAP256SHA256 + NSEC3)
 //  - Real Handshake `hsd` 8.0.0 regtest (wallet, RPC `getnameinfo`+`gettxout`, DNSSEC recursive resolver)
-//  - Real Anvil + pinned `SharedNameRegistryV4`
+//  - Real Anvil + pinned `SharedNameRegistryV5`
 //  - Real community D1 migrations + `communityProfilesApi` + `pirateNamesCommunityProxyApi`
 //  - Real `startPirateNameClaimServer` (SQLite `DELETE` mode + persistent `pirate_v4_tlds`)
 //  - Real permanent `MultiTldZoneSyncRunner.startInterval(...)` started with ONLY the 1st TLD
@@ -12,20 +12,22 @@
 //
 // Proves:
 //  1. Live admission of `testtld` verified against real `hsd` (`{ version, hash, string }` owner address,
-//     GLUE4/NS, DS) and real PowerDNS 5.1 DNSSEC RRSIGs.
-//  2. Member claims `sailor01.testtld` through SIWE -> proxy (`author_id` in Ed25519 JWT) -> claim server -> V4.
-//  3. Running DNS updater publishes `sailor01.testtld` A + `_443._tcp.sailor01.testtld` TLSA to PowerDNS 5.1.
-//  4. Real `hsd` DNSSEC-validating recursive resolver validates `sailor01.testtld` A & TLSA (`AD=true`).
-//  5. Opening `https://sailor01.testtld/` through real pinned Caddy v2.11.9 using the DNS answers verifies
+//     GLUE4/NS, DS) and real PowerDNS 5.1 DNSSEC RRSIGs with V5 730-day authority lifetime.
+//  2. One-emoji names (`🌊`, `xn--qg8h`) are refused (422) BEFORE anything is signed (`grantSignCount === 0`).
+//  3. Member claims `sailor01.testtld` through SIWE -> proxy (`author_id` in Ed25519 JWT) -> claim server -> V5.
+//  4. Running DNS updater publishes `sailor01.testtld` A + `_443._tcp.sailor01.testtld` TLSA to PowerDNS 5.1.
+//  5. Real `hsd` DNSSEC-validating recursive resolver validates `sailor01.testtld` A & TLSA (`AD=true`).
+//  6. Opening `https://sailor01.testtld/` through real pinned Caddy v2.11.9 using the DNS answers verifies
 //     exact-name cert SAN, exact SPKI match to the DNS TLSA 3 1 1 record, cookie-free 200 HTML, and real
 //     profile content from `/api/public/authors/<author>/activity`.
-//  6. Adding a 2nd TLD (`secondtld`) WHILE EVERYTHING RUNS (zero restarts of updater, profile host, or Caddy)
-//     automatically discovers `secondtld` from `pirate_v4_tlds`, derives its zone from community settings,
-//     syncs `mariner2.secondtld` into PowerDNS 5.1, validates via real `hsd` (`AD=true`), and opens through
-//     real Caddy with exact-name cert + identical TLSA pin.
-//  7. Real Handshake `sendupdate` on `testtld` changes the owner UTXO outpoint while preserving the bech32
+//  7. Adding a 2nd TLD (`secondtld`) and a 3rd EMOJI TLD (`xn--qg8h`, 🌊) WHILE EVERYTHING RUNS (zero restarts
+//     of updater, profile host, or Caddy) automatically discovers both TLDs from `pirate_v4_tlds`, claims an
+//     8-emoji name (`🌊🔥❤️🇳🇱👍🏽1️⃣🎧🌙` -> `xn--1-2sn360a5p05cja68nfd94cbwhy35e.xn--qg8h`), syncs both into
+//     PowerDNS 5.1, validates via real `hsd` (`AD=true`), and opens through real Caddy with exact-name cert
+//     + identical TLSA pin.
+//  8. Real Handshake `sendupdate` on `testtld` changes the owner UTXO outpoint while preserving the bech32
 //     owner address so `observeHsdTldHolder` + `planTldRefresh` keep continuity (never false `holder_changed`).
-//  8. Transferring `sailor01.testtld` ERC-721 removes BOTH A and `_443._tcp` TLSA in real PowerDNS 5.1
+//  9. Transferring `sailor01.testtld` ERC-721 removes BOTH A and `_443._tcp` TLSA in real PowerDNS 5.1
 //     (`NXDOMAIN` with `AD=true` in real `hsd`) and turns the page through real Caddy into a plain page.
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
@@ -595,8 +597,8 @@ async function main(): Promise<void> {
         operator: stack.accounts.operatorB.address,
         payee: stack.accounts.payeeB.address,
         pirateFeeBps: 1000,
-        maxAuthorityLifetimeSeconds: 30n * 86400n,
-        attestationLifetimeSeconds: 30n * 86400n,
+        maxAuthorityLifetimeSeconds: 730n * 86400n,
+        attestationLifetimeSeconds: 730n * 86400n,
         annualRenewalPrice: 5_000_000n,
         namespaceClaimLimit: 500n,
         minFreeLabelLength: 8,
@@ -662,6 +664,7 @@ async function main(): Promise<void> {
     };
 
     // 6. Start real claim server (with ONLY `testtld` initially!), backed by `claims.sqlite` (DELETE mode).
+    let grantSignCount = 0;
     claimServer = await startPirateNameClaimServer({
       config: {
         host: "127.0.0.1",
@@ -675,7 +678,7 @@ async function main(): Promise<void> {
         authorization: tld1.scopeAuth,
         timing: { signingMarginSeconds: 30, inclusionMarginSeconds: 30 },
         gas: {
-          gasLimit: 500_000n,
+          gasLimit: 800_000n,
           maxFeePerGas: 2_000_000_000n,
           maxPriorityFeePerGas: 1_000_000_000n,
           budgetBucket: keccak256(stringToHex("live-j-budget-1")),
@@ -691,7 +694,10 @@ async function main(): Promise<void> {
       },
       proofsByTld,
       sourceOptions: stack.sourceOptions,
-      signGrant: (td) => stack.accounts.grantSigner.signTypedData(td as never),
+      signGrant: (td) => {
+        grantSignCount += 1;
+        return stack.accounts.grantSigner.signTypedData(td as never);
+      },
       submitterAddress: stack.accounts.submitter.address,
       signSubmitterTx: async (tx) => (await stack.accounts.submitter.signTransaction(tx)) as TransactionSerializedEIP1559,
       afterBroadcast: async () => {
@@ -890,6 +896,34 @@ async function main(): Promise<void> {
       return { ip: aIp, tlsa: tlsaStr, page };
     };
 
+    // --- JOURNEY STEP 0: A 1-emoji name (`🌊` / `xn--qg8h`) MUST be refused BEFORE anything is signed! ---
+    const signCountBeforeOneEmoji = grantSignCount;
+    for (const oneEmoji of ["🌊", "xn--qg8h"]) {
+      const qRes = await pirateNamesCommunityProxyApi(
+        new Request(`${communityOrigin}/api/pirate-names/quote?label=${encodeURIComponent(oneEmoji)}&tld=testtld`, {
+          method: "GET",
+          headers: { cookie },
+        }),
+        proxyPorts,
+      );
+      assert.equal(qRes?.status, 422, `1-emoji quote (${oneEmoji}) must return 422 before signing`);
+      const cRes = await pirateNamesCommunityProxyApi(
+        new Request(`${communityOrigin}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            origin: communityOrigin,
+            cookie,
+            "x-csrf-token": ver.csrf,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ idempotencyKey: `live-journey-refuse-emoji-${oneEmoji.length}`, label: oneEmoji, tld: "testtld" }),
+        }),
+        proxyPorts,
+      );
+      assert.equal(cRes?.status, 422, `1-emoji claim (${oneEmoji}) must return 422 before signing`);
+    }
+    assert.equal(grantSignCount, signCountBeforeOneEmoji, "1-emoji refusal must occur BEFORE anything is signed");
+
     // --- JOURNEY STEP 1: Claim `sailor01.testtld`, resolve via real hsd (AD=true), open via real Caddy ---
     await claimViaProxy("live-journey-claim-01", "sailor01", "testtld");
     const visit1 = await resolveHsdAndOpenViaCaddy("sailor01", "testtld");
@@ -926,7 +960,7 @@ async function main(): Promise<void> {
         authorization: tld2.scopeAuth,
         claimsEnabled: true,
         gas: {
-          gasLimit: 500_000n,
+          gasLimit: 800_000n,
           maxFeePerGas: 2_000_000_000n,
           maxPriorityFeePerGas: 1_000_000_000n,
           budgetBucket: keccak256(stringToHex("live-j-budget-2")),
@@ -949,6 +983,42 @@ async function main(): Promise<void> {
     assert.equal(visit2.page.peerSpkiSha256, profileKey.spkiSha256);
     assert.match(visit2.page.body, /data-profile-kind="profile"/);
     assert.match(visit2.page.body, /Harbor Selector/);
+
+    // --- JOURNEY STEP 2a: Add an EMOJI TLD (`xn--qg8h`, 🌊) AND claim an 8-emoji name WHILE EVERYTHING RUNS! ---
+    const emojiTld = "xn--qg8h";
+    const emojiLabelInput = "🌊🔥❤️🇳🇱👍🏽1️⃣🎧🌙";
+    const emojiLabelAscii = "xn--1-2sn360a5p05cja68nfd94cbwhy35e";
+    const tldEmoji = await provisionAndAdmitTld(emojiTld, false);
+    const proofsEmoji = makeProofs(emojiTld, tldEmoji.authHash, tldEmoji.scopeAuth.evidenceHash);
+    proofsByTld[emojiTld] = proofsEmoji;
+    await claimServer.addTld(
+      {
+        tld: emojiTld,
+        authorization: tldEmoji.scopeAuth,
+        claimsEnabled: true,
+        gas: {
+          gasLimit: 800_000n,
+          maxFeePerGas: 2_000_000_000n,
+          maxPriorityFeePerGas: 1_000_000_000n,
+          budgetBucket: keccak256(stringToHex("live-j-budget-emoji")),
+          budgetLimitWei: 50_000_000_000_000_000n,
+        },
+      },
+      { proofs: proofsEmoji },
+    );
+    const emojiClaimView = await claimViaProxy("live-journey-claim-emoji-03", emojiLabelInput, emojiTld);
+    assert.equal(emojiClaimView.label, emojiLabelAscii);
+    assert.equal(emojiClaimView.tld, emojiTld);
+
+    const visitEmoji = await resolveHsdAndOpenViaCaddy(emojiLabelAscii, emojiTld);
+    assert.equal(visitEmoji.ip, "127.0.0.1");
+    assert.equal(visitEmoji.tlsa, profileKey.tlsaRecord);
+    assert.match(visitEmoji.page.statusLine, /^HTTP\/1\.1 200 OK/);
+    assert.equal(visitEmoji.page.peerSan, `DNS:${emojiLabelAscii}.${emojiTld}`);
+    assert.equal(visitEmoji.page.peerSpkiSha256, profileKey.spkiSha256);
+    assert.ok(!/set-cookie:/i.test(visitEmoji.page.headersRaw), "emoji profile page must be cookie-free");
+    assert.match(visitEmoji.page.body, /data-profile-kind="profile"/);
+    assert.match(visitEmoji.page.body, /Harbor Selector/);
 
     // --- JOURNEY STEP 2b: Verify per-TLD DS state files AND restart the real-settings DNS updater cleanly! ---
     const stateFile1 = derivePerTldStateFilePath(baseStateFilePath, "testtld");
@@ -1062,6 +1132,7 @@ async function main(): Promise<void> {
       visits: {
         sailor01: { ip: visit1.ip, tlsa: visit1.tlsa, san: visit1.page.peerSan, protocol: visit1.page.tlsProtocol },
         mariner2: { ip: visit2.ip, tlsa: visit2.tlsa, san: visit2.page.peerSan, protocol: visit2.page.tlsProtocol },
+        emoji8: { ip: visitEmoji.ip, tlsa: visitEmoji.tlsa, san: visitEmoji.page.peerSan, protocol: visitEmoji.page.tlsProtocol },
       },
       hsdContinuityProof: {
         holderAddress: tld1.holder.holderAddress,
@@ -1073,9 +1144,11 @@ async function main(): Promise<void> {
         "real_prepare_cli_dry_run_and_execute",
         "real_hsd_holder_address_object_extraction",
         "real_pdns_dnssec_and_hsd_ad_true",
+        "v5_one_emoji_refused_before_signing",
         "real_caddy_get_certificate_server_name_and_secret_path",
         "real_https_community_upstream_without_url_rewrite",
         "live_second_tld_discovered_without_restart",
+        "v5_live_emoji_tld_and_emoji_name_end_to_end",
         "real_server_dns_updater_per_tld_state_files_survive_restart",
         "real_hsd_update_utxo_change_preserves_holder_address",
         "erc721_transfer_plain_page_and_hsd_nxdomain_ad_true",
