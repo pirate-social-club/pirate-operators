@@ -325,6 +325,10 @@ async function refuseUnfinished(state: string) {
 }
 
 const REMOVED = "removed by the site meanwhile";
+function provisionFor(name: string) {
+  const host = /^setup\/public\/host-[a-f0-9]{16}\//.exec(name);
+  return host && host[0] + "provision.json";
+}
 
 const openSource = (path: string) => open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
 /** From an open file, so that one which the site removes is still read to its end. */
@@ -479,7 +483,12 @@ export async function writeCommunityCopy(input: {
     const known = KEYS.get(name);
     const key = known ? { length: known.length, address: known.account && addresses[known.account] }
       : path === drawing?.key ? { length: 66, address: drawing.wallet.toLowerCase() } : undefined;
-    if (!key && (await size(path)) > 16 * 1024 ** 2) return add(name, await openSource(path));
+    if (!key && (await size(path)) > 16 * 1024 ** 2) {
+      // A streamed record exceeds the return reader's bound. Keep it for recovery.
+      if (name === provisionFor(name) ||
+          input.about?.approval && (name === APPROVED_INPUTS || NEEDED_TO_POST.includes(name))) unread.add(name);
+      return add(name, await openSource(path));
+    }
     for (let attempt = 1; ; attempt++) {
       let body: Buffer;
       try {
@@ -629,10 +638,26 @@ export async function writeCommunityCopy(input: {
       const renewed = files.some(row => row.name.startsWith("state/") && RENEWED.test(row.name.slice("state/".length)));
       if (renewed)
         notComplete.push({ object: "publishing permission", reason: "it was renewed, and a return cannot bring such a site back yet" });
-      const there = (name: string) => files.some(row => row.name === name) && !removed.some(row => row.path === name);
-      // Only an approved site that setup made has the proof. A request alone still waits for the owner.
-      if (attended && there(APPROVED_INPUTS) || there(NEEDED_TO_POST[2]!)) for (const object of [APPROVED_INPUTS, ...NEEDED_TO_POST]) if (!there(object))
-        notComplete.push({ object, reason: "it is missing on the server, and nobody can post without it" });
+      const carried = new Set(files.map(row => row.name));
+      for (const row of removed) carried.delete(row.path);
+      // Return reads every carried host before choosing one. READ_ALONE checks the records that exist.
+      const provisions = new Set<string>();
+      for (const name of carried) {
+        const provision = provisionFor(name);
+        if (provision) provisions.add(provision);
+      }
+      for (const object of provisions) if (!carried.has(object))
+        notComplete.push({ object, reason: "the host record is missing, and a return stops without it" });
+
+      // Setup supplies the credential before approval. A staged request with that
+      // credential may still be waiting. Losing the agent file cannot turn off the installed gate.
+      const configured = !!input.about?.approval && !renewed;
+      const [credential, , proof] = NEEDED_TO_POST;
+      const approved = carried.has(proof) || (configured || attended) && carried.has(APPROVED_INPUTS);
+      if (approved || configured && !carried.has(credential)) {
+        for (const object of [APPROVED_INPUTS, ...NEEDED_TO_POST]) if (!carried.has(object))
+          notComplete.push({ object, reason: "it is missing on the server, and nobody can post without it" });
+      }
       if (typeof installation === "string") notComplete.push({ object: application[0]![1].name, reason: installation });
       else notComplete.push(...installation);
       if (!sameAccounts) notComplete.push({ object: IDENTITIES, reason: "the copied account addresses do not match the copied keys" });
