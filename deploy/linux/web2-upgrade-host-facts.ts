@@ -66,6 +66,8 @@ const actions = {
       socketDirectory: dirname(policy.graph.readbackKeyFile), docker: policy.target.docker, dockerSha256: policy.target.dockerSha256,
       ports: [frontPort, innerPort], controlDirectory: backend.controlDirectory, telegram: web2TelegramPolicyIsWizardManaged(policy.telegram) ? await installedTelegram(backend.wizardDirectory) : null,
       communityId: original.draft.enrollment.communityId, serverIpv4: backend.dns.serverIpv4,
+      // A missing identity must not turn a primary into an optional redirect.
+      ...(primary && { hostnameMode: "hns-primary" }),
       names: {
         hns: primary !== undefined || policy.ingress.hnsRedirect !== undefined,
         ...(primary && { primary: { name: primary.hnsHostname, ...await verifiedPrimaryIdentity(primary) } }),

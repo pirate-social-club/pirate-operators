@@ -1,15 +1,19 @@
 """Steps that make the server's keys, install the release and compose its files."""
+import errno
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import shutil
 import stat
 
 from web2_host_setup_base import ID, Stop, require
+from web2_host_setup_choices import hns_name
 from web2_host_setup_writer import WriterSteps
 
+CLEANUP_TAG = "user.pirate.return-cleanup"
 ADMISSION_LIMIT = 131072  # As the service reads it.
 SLOWEST_DISK = 4 * 1024 ** 2  # Bytes in a second that a server must manage while it places a copy.
 
@@ -23,18 +27,46 @@ The old address is serverIpv4 in the choices file of the first setup, as it was 
 Type the IPv4 address of the old server: """
 
 
+def checked_primary(reply, choices):
+    """Only report the verified pair and the pins for this exact return, never a placement."""
+    primary, name = reply["primary"], choices["hostname"]
+    if (reply.keys() != {"primary"} or not isinstance(primary, dict)
+            or primary.keys() != {"name", "tlsCertSha256", "allowedSpkiSha256", "records"}
+            or ("hostnameMode" in choices and choices["hostnameMode"] != "hns-primary") or "hnsHostname" in choices
+            or primary["name"] != name or not hns_name(name, None)):
+        return None
+    pins = primary["allowedSpkiSha256"]
+    if (type(pins) is not list or not 1 <= len(pins) <= 2
+            or not all(isinstance(pin, str) and re.fullmatch("[0-9a-f]{64}", pin) for pin in [primary["tlsCertSha256"], *pins])
+            or len(set(pins)) != len(pins)):
+        return None
+    records = [f"{name}. A {choices['serverIpv4']}", *(f"_443._tcp.{name}. TLSA 3 1 1 {pin}" for pin in pins)]
+    if primary["records"] != records:
+        return None
+    return {"name": name, "origin": "https://" + name, "tlsCertSha256": primary["tlsCertSha256"], "allowedSpkiSha256": pins}
+
+
 class ComposeSteps(WriterSteps):
+    def opened_folder(self):
+        opened = Path(self.c["returning"]["directory"])
+        try:
+            info = opened.lstat()
+        except FileNotFoundError:
+            return None
+        require(stat.S_ISDIR(info.st_mode) and opened.resolve() == opened and not info.st_mode & 0o077, "return_folder_unsafe")
+        return opened
+
     def returned(self):
         """Put an opened copy in place before setup makes any key of its own."""
-        opened = Path(self.c["returning"]["directory"])
-        info = opened.lstat() if os.path.lexists(opened) else None
-        require(info and stat.S_ISDIR(info.st_mode) and opened.resolve() == opened and not info.st_mode & 0o077, "return_folder_unsafe")
+        opened = self.opened_folder()
+        require(opened is not None, "return_folder_unsafe")
         require(self.h.interactive(), "return_needs_a_terminal")  # A script must not be able to confirm this.
         # It can take half an hour, so it is looked at before anybody answers and before the copy is in place.
         if "services" in self.c and self.writer_here(self.services()):
             self.writer_ready()
         typed = self.h.ask(CONFIRM)
         self.h.own(opened)
+        original = opened.lstat()
         size = 0
         for folder, names, files in os.walk(opened):
             for name in [*names, *files]:
@@ -48,12 +80,14 @@ class ComposeSteps(WriterSteps):
                 "setup": str(self.root), "hostname": self.c["hostname"], "serverIpv4": self.c["serverIpv4"], "oldServer": typed,
                 "migrationPlan": str(Path(self.done["tools"]) / "migration-plan.json"),
                 **({"sourceHead": this_release} if this_release else {}),
+                **({"hostnameMode": self.c["hostnameMode"]} if "hostnameMode" in self.c else {}),
                 **({"hnsHostname": self.c["hnsHostname"]} if "hnsHostname" in self.c else {})}), seconds=900 + size // SLOWEST_DISK)
         except Stop as stop:
             if stop.report.get("reason") == "community_return_chain_unreadable":
                 raise Stop("return_chain_unreadable",
                            next="The site's chain provider did not answer for network 6343; nothing was placed and the opened copy was kept.")
             raise
+        require(isinstance(done, dict), "return_placement_unconfirmed")
         if "otherRelease" in done:
             raise Stop("return_other_release",
                        copyRelease=done["otherRelease"]["copy"] or done["otherRelease"].get("copyState") or "missing",
@@ -63,8 +97,10 @@ class ComposeSteps(WriterSteps):
                               "release that it came from. Upgrade when the community is back.",
                        deleteCopy=f"sudo rm -rf -- {shlex.quote(str(opened))}")
         if "primary" in done:
-            raise Stop("hns_primary_trust_unavailable",
+            identity = checked_primary(done, self.c)
+            raise Stop("hns_primary_trust_unavailable", placed=False, **({"checkedPrimary": identity} if identity else {}),
                        next="Setup cannot install a primary Handshake name yet. Nothing was placed. The opened copy was kept.")
+        require("hostnameMode" not in self.c, "hns_primary_selection_invalid")
         if "otherName" in done:
             raise Stop("return_other_name", old=done["otherName"], chosen=self.c["hnsHostname"],
                        next="The community had another Handshake name than the choices file says. Nothing is in place yet. "
@@ -77,7 +113,17 @@ class ComposeSteps(WriterSteps):
                 "thisRelease": warn["thisRelease"],
                 **({k: warn[k] for k in ("copyReleaseSha256", "thisReleaseSha256") if k in warn}),
             }), flush=True)
-        return {**done, "chosen": self.c.get("hnsHostname")}
+        cleanup = {"directory": [original.st_dev, original.st_ino, original.st_uid],
+                   "changed": original.st_ctime_ns, "tag": os.urandom(16).hex()}
+        return {**done, "chosen": self.c.get("hnsHostname"), "opened": dict(self.c["returning"]), "cleanup": cleanup}
+
+    def placement(self, result):
+        """Check both a fresh answer before saving it and a resumed step before deleting the copy."""
+        require("hostnameMode" not in self.c and isinstance(result, dict) and "primary" not in result
+                and type(result.get("placed")) is int and result["placed"] > 0
+                and isinstance(result.get("accounts"), dict) and isinstance(result.get("names"), dict),
+                "return_placement_unconfirmed")
+        return result
 
     def names_back(self):
         """Show what the lost site was called and what will be signed, and never drop a name in silence."""
@@ -104,10 +150,72 @@ class ComposeSteps(WriterSteps):
                           "next": " ".join(said) or "The community had no Handshake or .eth name."}), flush=True)
 
     def remove_opened(self):
-        """It holds every key in the clear. What is needed of it is in place now."""
-        opened = Path(self.c["returning"]["directory"])
-        if os.path.lexists(opened):
-            shutil.rmtree(opened)
+        """Only the placed directory may move out of the receiver's way. Never delete at the delivery path."""
+        opened = self.opened_folder()
+        result = self.done["returned"]
+        placed, cleanup = result.get("opened"), result.get("cleanup")
+        if opened is None and placed is None:
+            return  # An older record without a directory can resume only after cleanup.
+        require(placed == self.c["returning"], "choices_changed")
+        if cleanup is None:
+            require(opened is None, "community_return_other_copy")
+            return
+        tag = cleanup["tag"]
+        require(isinstance(tag, str) and re.fullmatch("[0-9a-f]{32}", tag), "community_return_other_copy")
+        source = Path(placed["directory"])
+        pending = ".return-cleanup-" + tag
+        try:
+            parent = os.open(source.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            require(opened is None, "community_return_other_copy")
+            return
+        try:
+            try:
+                os.stat(pending, dir_fd=parent, follow_symlinks=False)
+                require(opened is None, "community_return_other_copy")
+            except FileNotFoundError:
+                if opened is None:
+                    return
+            info = os.fstat(parent)
+            require(source.parent.resolve() == source.parent and info.st_uid == os.geteuid()
+                    and not info.st_mode & 0o022, "return_folder_unsafe")
+            if opened is not None:
+                self.check_cleanup(parent, source.name, cleanup, placed["copySha256"], moving=True)
+                os.rename(source.name, pending, src_dir_fd=parent, dst_dir_fd=parent)
+            # A second delivery during the pause leaves both trees for the operator.
+            require(self.opened_folder() is None, "community_return_other_copy")
+            self.check_cleanup(parent, pending, cleanup, placed["copySha256"], moving=False)
+            shutil.rmtree(pending, dir_fd=parent)
+        except OSError as error:
+            if error.errno == errno.ENOTSUP:
+                raise Stop("return_cleanup_unavailable", next="Cleanup needs a filesystem with user extended attributes.")
+            raise Stop("community_return_other_copy")
+        finally:
+            os.close(parent)
+
+    def check_cleanup(self, parent, name, cleanup, digest, moving):
+        folder = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            info = os.fstat(folder)
+            require([info.st_dev, info.st_ino, info.st_uid] == cleanup["directory"]
+                    and info.st_uid in (ID, os.geteuid()) and not info.st_mode & 0o077, "community_return_other_copy")
+            try:
+                fd = os.open("copy-sha256", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+            except FileNotFoundError:
+                require(not moving, "community_return_other_copy")
+            else:
+                with open(fd, "rb") as marker:
+                    file = os.fstat(fd)
+                    require(stat.S_ISREG(file.st_mode) and file.st_nlink == 1, "community_return_other_copy")
+                    require(marker.read(66) in (digest.encode(), digest.encode() + b"\n"), "community_return_other_copy")
+            # The tag survives unlinking every child, but not removal and reuse of the inode.
+            # A stop after tagging and before rename changes ctime, so verify the tag on either path.
+            tag = cleanup["tag"].encode()
+            if moving and info.st_ctime_ns == cleanup["changed"]:
+                os.setxattr(folder, CLEANUP_TAG, tag)
+            require(os.getxattr(folder, CLEANUP_TAG) == tag, "community_return_other_copy")
+        finally:
+            os.close(folder)
 
     def permit_return(self):
         return self.node("web2-host-compose-cli.ts", "--action", "return-permit", "--request", self.request("return-permit", {

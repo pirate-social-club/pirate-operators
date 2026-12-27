@@ -30,7 +30,7 @@ PARTS = {
     "base": "acb14b3a131d5a824a61c727ad0237039ab8ce89aff431a26cbd415bc211a302",
     "download": "81b9e3a8c546c00c100797a4308d127c5c5017317e5b78160c57dacb312be6d8",
     "updates": "85ee3be9c5c8a7609c5b1c75874b515b9d51082ed22165135f9ff62ace2e5040",
-    "choices": "0c29860adf8a7f113be11b3008cce70ffa2f0772e055b7ad305777a49ba50e77",
+    "choices": "63f82fe7a060d778f62713226c63987ff17fa008ead5ee2d58b88833c07d7174",
     "host": "471cb451594fc6b682664c4d8030e0cddbf885c87d3e4dfe1cf5019751e3bda9",
     "record": "eda5215dc9c5124b40315c0552953eb3dab4d2416f87d8d36f677f6e2e98c8be",
     "room": "892f0ab71c04e0486f6f625853acbe768156811450d06617413f7edcaa7147f1",
@@ -38,7 +38,7 @@ PARTS = {
     "release": "0192df88ef465ad79663fd928c2cccf79541447e81424166d48a128095b6d155",
     "names": "f99281d41eb7f6e9f24e4fa4d6f37489532749e05eb1d2c6a62f1b59ae78b483",
     "writer": "07a0799338cb73023593f1b80628f5fe2b6ff894ac45ef8edc7b9cf12cf8f4d3",
-    "compose": "05dbea77c160d19d9f26eadba8295f6f368b303e20eadab38f85022577cd31e4",
+    "compose": "97f58c96705d2693003a53d41bd5ab3050e440099368b014e01058b07da02e7a",
     "approval": "2cf826024e42608503b741a80bd27f8349f2cfb8b1bb2426f416f0bd4146cd63",
     "units": "c7f4c72194acf10a6565fde2b6bf19f22e7f58b0149771089ed7e503301171bc",
     "attended": "dcab3536a50c975b67b2ae02a26076a975c1cf1a33bcbf8b2453426c97bc2e73",
@@ -150,7 +150,10 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
         self.step("clear", self.clear)
         self.together("tools", "image", "folders")
         if "returning" in self.c:
-            self.step("returned", self.returned)
+            if "returned" in self.done:
+                self.placement(self.done["returned"])
+            else:
+                self.step("returned", lambda: self.placement(self.returned()))
             self.remove_opened()
         self.step("issuer", self.issuer)
         public = self.step("identities", self.identities)

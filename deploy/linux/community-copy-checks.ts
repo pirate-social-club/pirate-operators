@@ -15,13 +15,16 @@ import { parsePolicyDocument } from "../../packages/community/hosted-enrollment.
 import { APPROVED_INPUTS, NEEDED_TO_POST } from "./community-copy-files.ts";
 import { CHANGED, returnedActivation, returnedHost, returnedPublishing } from "./community-return-files.ts";
 import { copiedEnsAdmission, type EnsAdmission } from "./community-return-names.ts";
+import { canonicalDigest, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
+import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { refusedApproval, type AttendedGate } from "./web2-attended-import.ts";
 import { certificateFits, requireHostIdentities, requireServerCertificate, requireServiceCredential, type HostIdentities } from "./web2-host-keys.ts";
-import { web2HostIssuerPublic } from "./web2-host-issuer.ts";
 
 /** What the site's signed policy and its configuration say, which its files must fit. */
 export interface CopiedSite {
   installationId: string; origin: string;
+  /** The policy verified by the service reader before the copy started. */
+  runtimePolicyDigest?: string;
   /** The enrollment policy that the Wizard starts with. */
   wizardPolicy?: unknown;
   /** Where the key service looks for the owner's approval, and whose signature it asks for. */
@@ -45,6 +48,16 @@ export const ENS_ADMISSION = /^(state\/wizard\/web2-ens-mirror-admission|keys\/e
 const json = (body: Buffer) => JSON.parse(body.toString("utf8")) as unknown;
 export const reads = (use: () => unknown) => { try { use(); return true; } catch { return false; } };
 
+/** Verify the archived bytes as a return does, then compare with the policy used to select the files. */
+export function runtimePolicyFits(backend: Buffer | undefined, trust: TrustAnchor, installationId: string, currentDigest?: string) {
+  return !!backend && reads(() => {
+    const { bindingPolicy } = json(backend) as { bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy> };
+    const policy = verifyRecord(bindingPolicy, trust);
+    assert(policy.installationId === installationId);
+    if (currentDigest !== undefined) assert(canonicalDigest(policy) === currentDigest);
+  });
+}
+
 const authorityWhole = (body: Buffer, { upstreamCaSha256 }: HostIdentities) => createHash("sha256").update(body).digest("hex") === upstreamCaSha256;
 
 /** Each by itself, and how a return, setup or the first start reads it. */
@@ -54,7 +67,6 @@ export const READ_ALONE: [name: RegExp, read: (body: Buffer, identities: HostIde
   [/^state\/wizard\/ens-mirror\/web2-ens-mirror-original\.json$/, body => savedEnsMirror(json(body))],
   [/^state\/wizard\/telegram-bot\/state\.json$/, body => savedTelegramState(body.toString("utf8"))],
   [/^setup\/public\/host-[a-f0-9]{16}\/provision\.json$/, body => returnedHost(body.toString("utf8"))],
-  [/^keys\/issuer\/issuer-public\.json$/, body => web2HostIssuerPublic(json(body))],
   [/^keys\/roles\/service-auth\.txt$/, body => requireServiceCredential(body)],
   [/^state\/inputs\/upstream-ca\.crt$/, (body, identities) => assert(authorityWhole(body, identities))],
 ];

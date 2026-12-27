@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createWriteStream, existsSync, rmSync } from "node:fs";
 import { chmod, chown, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, truncate, utimes, writeFile } from "node:fs/promises";
@@ -25,6 +25,7 @@ import { copyPlan, copyRelease, manifest, copyChecks, recordSchema } from "./fix
 import { canonicalDigest, signRecord } from "../deploy/linux/installed-records.ts";
 import { hostEnsName } from "../deploy/linux/web2-host-ens-name.ts";
 import { prepareHostEns } from "../deploy/linux/web2-host-ens-setup.ts";
+import { web2HostIssuerPublic } from "../deploy/linux/web2-host-issuer.ts";
 import { createHostIdentities, createRedirectLeaf } from "../deploy/linux/web2-host-keys.ts";
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { createKey, openCopy, pull, runCopyCommand } from "../harness/community-copy.ts";
@@ -82,9 +83,14 @@ const IDENTITIES = JSON.stringify({ schema: "pirate.web2-host-identities/1", hos
 const PROVISION = JSON.stringify({ dns: { serverIpv4: "192.0.2.1" }, rpcTransportUrl: "https://rpc.example.test" });
 const REGISTERED = JSON.stringify({ schema: "pirate.web2-wizard-original/1", revision: 1,
   enrollment: { operations: [{ kind: "registration", state: "consumed" }] } });
+const ISSUER_KEY = "keys/issuer/issuer-ed25519.pkcs8.der", ISSUER_PUBLIC = "keys/issuer/issuer-public.json";
+const BACKEND = "state/service/service-secrets/backend.json";
+const ISSUER = siteIssuer(), TRUST = web2HostIssuerPublic(JSON.parse(ISSUER[ISSUER_PUBLIC])).trust;
+const RUNTIME = { installationId: SITE, origin: "https://" + HOSTNAME, generation: 1 };
 const KEPT: Record<string, string | Buffer> = {
   ...siteKeys,
-  ...siteIssuer(),
+  ...ISSUER,
+  [BACKEND]: JSON.stringify({ bindingPolicy: signRecord(RUNTIME, TRUST, ISSUER[ISSUER_KEY]) }),
   "state/installation-owner.json": "{}",
   "state/inputs/upstream-ca.crt": "certificate",
   "state/wizard/telegram-bot/state.json": JSON.stringify({ schema: "pirate.web2-telegram-setup/1", state: "disconnected", generation: 1, updatedAt: 1 }),
@@ -116,8 +122,7 @@ const INSTALLATION = await (async () => {
       operations: [{ kind: "registration", state: "consumed", transactionHash: txHash, receipt: null }],
     },
   });
-  const pair = generateKeyPairSync("ed25519"), privateKey = pair.privateKey.export({ format: "der", type: "pkcs8" });
-  const trust = { keyId: "copy-fixture-issuer", spki: pair.publicKey.export({ format: "der", type: "spki" }).toString("base64") };
+  const privateKey = ISSUER[ISSUER_KEY], trust = TRUST;
   const body = {
     schema: "pirate.linux-web2-install-plan/1" as const, planId: "web2-" + enrollmentId.slice(2), installationId: SITE,
     durableScope, generation: 1, draft, releaseArtifactDigest: h("1"), releaseSourceDigest: h("2"), targetDigest: "3".repeat(64),
@@ -401,13 +406,11 @@ const roomy = async () => ({ device: 1, free: 2 ** 50 });
 // An unused pair must not replace the signed primary. Moving the copy must keep
 // the name and pins, even though setup cannot install a primary yet.
 async function primarySite(t: TestContext) {
-  const folder = await realpath(await mkdtemp(join(tmpdir(), "community-copy-")));
+  const folder = await realpath(await mkdtemp(join(tmpdir(), "h-")));
   t.after(() => rm(folder, { recursive: true, force: true }));
-  const name = "site.hns-test", origin = "https://" + name, issuer = siteIssuer();
-  const { trust } = JSON.parse(issuer["keys/issuer/issuer-public.json"]);
-  const backend = "state/service/service-secrets/backend.json";
-  const sign = (body: object) => JSON.stringify({ bindingPolicy: signRecord(body, trust, issuer["keys/issuer/issuer-ed25519.pkcs8.der"]) });
-  await put(folder, { ...KEPT, ...issuer, "state/data/db/.keep": "", "plan.json": JSON.stringify(copyPlan),
+  const name = "site.hns-test", origin = "https://" + name, backend = BACKEND;
+  const sign = (body: object) => JSON.stringify({ bindingPolicy: signRecord(body, TRUST, ISSUER[ISSUER_KEY]) });
+  await put(folder, { ...KEPT, "state/data/db/.keep": "", "plan.json": JSON.stringify(copyPlan),
     "setup/public/identities.json": JSON.stringify({ ...JSON.parse(IDENTITIES), hostname: name }) });
   const db = new DatabaseSync(join(folder, "state/data/db/one.sqlite"));
   db.exec(INSTALLATION.sql.join(";\n"));
@@ -476,6 +479,75 @@ test("primary Handshake return preserves only the checked identity at a new addr
   await assert.rejects(place(), /hns_primary_identity_unavailable/);
   assert.equal(existsSync(target), false);
   assert.equal(existsSync(join(pair, "leaf.key")), false);
+});
+
+// A checked identity could be saved as placement, dropped on a repeat or
+// silently replaced by an ordinary site when the chosen mode no longer fits.
+test("primary Handshake preparation keeps the opened copy and distinguishes a checked pair from placement", async t => {
+  const { copy, folder, name, entrance, backend, sign, page } = await primarySite(t);
+  const { opened } = await copy();
+  const copySha256 = "a".repeat(64), serverIpv4 = "203.0.113.10", oldServer = JSON.parse(PROVISION).dns.serverIpv4;
+  await put(opened, { "copy-sha256": copySha256 });
+  const target = join(folder, "new"), request = { opened, copySha256, hostname: name, hostnameMode: "hns-primary" as const,
+    serverIpv4, oldServer, state: join(target, "state"), keys: join(target, "keys"), setup: join(target, "setup"),
+    migrationPlan: join(folder, "plan.json") };
+  const check = (change = {}) => placeHostReturn({ ...request, ...change }, { addresses: async () => assert.fail("no DNS fallback") });
+  await assert.rejects(check({ oldServer: serverIpv4 }), /community_return_old_server_not_confirmed/);
+  await assert.rejects(check({ copySha256: "b".repeat(64) }), /community_return_other_copy/);
+  const reply = await check();
+  assert("primary" in reply && !("placed" in reply));
+  const { tlsCertSha256, allowedSpkiSha256 } = entrance;
+  const identity = { name, tlsCertSha256, allowedSpkiSha256, origin: "https://" + name };
+  const setup = (answer: object, resume = false) => JSON.parse(execFileSync("/usr/bin/python3", ["-I", "-B", "-c", `
+import importlib.util, io, json, sys
+from contextlib import redirect_stdout
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("setup", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+r, answer, resume = json.loads(sys.argv[2])
+class Machine(m.Host):
+    setup = library = Path(r["setup"])
+    keys = setup.parent / "k"  # Leave room for the agent socket under a long temporary path.
+    def interactive(self): return True
+    def ask(self, prompt): return r["oldServer"]
+    def own(self, path): pass
+    def account(self, *args): pass
+class Setup(m.Setup):
+    def together(self, *args): pass
+    def place(self, *args): pass
+    def directory(self, *args): pass
+    def request(self, action, value): self.sent = value; return "request"
+    def node(self, *args, **kwargs): return answer
+    def issuer(self): raise m.Stop("issuer_reached")
+    def save(self, name, value): self.done[name] = value
+    def timing(self, *args): pass
+s = Setup(Machine(), {"hostname": r["hostname"], "hostnameMode": r["hostnameMode"], "serverIpv4": r["serverIpv4"],
+    "serviceUser": "u", "returning": {"directory": r["opened"], "copySha256": r["copySha256"]}})
+s.state, s.fixed, s.sent = Path(r["state"]), {}, {}
+s.done = {"verify": {}, "clear": True, "tools": str(Path(r["migrationPlan"]).parent)}
+if resume: s.done["returned"] = answer
+try:
+    with redirect_stdout(io.StringIO()): s.steps()
+except m.Stop as stop:
+    print(json.dumps([stop.report, s.sent.get("hostnameMode"), "returned" in s.done]))
+`, join(root, "deploy/linux/web2-host-setup-cli.py"), JSON.stringify([request, answer, resume])], { encoding: "utf8" }));
+  const [stop, mode, saved] = setup(reply);
+  assert.equal(stop.error, "hns_primary_trust_unavailable");
+  assert.deepEqual([stop.checkedPrimary, stop.placed, mode, saved], [identity, false, "hns-primary", false]);
+  for (const bad of [{}, { placed: 1 }, { ...reply, placed: 1 }, { primary: null },
+    { primary: { ...reply.primary, name: "other.hns-test" } },
+    { primary: { ...reply.primary, tlsCertSha256: "short" } },
+    { primary: { ...reply.primary, allowedSpkiSha256: allowedSpkiSha256.slice(1) } }]) {
+    const [failure, , recorded] = setup(bad);
+    assert(!failure.checkedPrimary && !recorded && failure.error !== "issuer_reached");
+  }
+  assert.equal(setup(reply, true)[0].error, "return_placement_unconfirmed");
+  assert.equal(existsSync(target), false);
+  assert((await readFile(join(opened, "keys", page, "leaf.key"))).equals(await readFile(entrance.tlsKeyFile)));
+  await assert.rejects(check({ hostnameMode: "ordinary" }), /hns_primary_selection_invalid/);
+  await put(opened, { [backend]: sign({ installationId: SITE, origin: identity.origin, graph: {}, ingress: {} }) });
+  await assert.rejects(check(), /hns_primary_selection_invalid/);
+  assert.equal(existsSync(target), false);
 });
 
 test("primary Handshake controls keep plain and recoverable redirect copies distinct", async t => {
@@ -1372,10 +1444,8 @@ test("the server's script finds the installation, takes its lock and works as th
   await chmod(folder, 0o755);
   const owner = await stat(root), user = execFileSync("stat", ["-c", "%U", root], { encoding: "utf8" }).trim();
   const state = join(folder, "state"), release = join(folder, "release"), service = join(state, "service/web2-local-installation.json");
-  const { privateKey: signer, publicKey: anchor } = generateKeyPairSync("ed25519");
-  const spki = anchor.export({ format: "der", type: "spki" }), pkcs8 = signer.export({ format: "der", type: "pkcs8" });
-  const trust = { keyId: "sha256:" + createHash("sha256").update(spki).digest("hex"), spki: spki.toString("base64") };
-  const signed = (body: unknown) => signRecord(body, trust, pkcs8), issuer = siteIssuer();
+  const issuer = ISSUER, trust = TRUST;
+  const signed = (body: unknown) => signRecord(body, trust, issuer[ISSUER_KEY]);
   const planFile = join(release, "migration-plan.json"), planBytes = JSON.stringify(copyPlan);
   const files = { "migration-plan.json": createHash("sha256").update(planBytes).digest("hex") };
   const artifactDigest = "0x" + canonicalDigest(files), sourceDigest = "0x" + "a".repeat(64);
@@ -1548,7 +1618,83 @@ for (const [label, change, reason] of [
 test(`${scheduled ? "scheduled" : "manual"} copies flag ${label} on ${upgraded ? "an upgraded" : "a fresh"} site`,
   { timeout: 120_000 }, t => checkCopies(t, scheduled, [["matching", ""], [label, change]], reason, upgraded));
 
-async function checkCopies(t: TestContext, scheduled: boolean, changes: readonly (readonly [string, string])[], reason?: RegExp, upgraded = false) {
+// Even an issuer that verifies its own policy must belong to the signed installation.
+for (const scheduled of [false, true]) {
+  const mode = scheduled ? "scheduled" : "manual";
+  for (const replacePolicy of [false, true])
+    test(`${mode} copies flag another installation's issuer${replacePolicy ? " with its own policy" : ""}`, async t => {
+      const other = siteIssuer(), { trust } = web2HostIssuerPublic(JSON.parse(other[ISSUER_PUBLIC]));
+      assert.equal(trust.keyId, TRUST.keyId);
+      assert.notEqual(trust.spki, TRUST.spki);
+      const bindingPolicy = signRecord({ ...RUNTIME, installationId: "other-site" }, trust, other[ISSUER_KEY]);
+      await checkCopies(t, scheduled, [["matching", ""], ["other issuer", async folder => {
+        await put(folder, { ...other, ...(replacePolicy && { [BACKEND]: JSON.stringify({ bindingPolicy }) }) });
+        if (replacePolicy) assert.deepEqual(await copiedNames(folder), { hns: null, ens: null });
+        return ISSUER_PUBLIC;
+      }]], /installation/, replacePolicy);
+    });
+
+  for (const missing of [false, true])
+    test(`${mode} copies flag a ${missing ? "missing" : "changed"} runtime policy`, t =>
+      checkCopies(t, scheduled, [["matching", ""], ["policy", async folder => {
+        if (missing) await rm(join(folder, BACKEND));
+        else {
+          const { bindingPolicy } = JSON.parse(String(KEPT[BACKEND]));
+          bindingPolicy.body.generation++;
+          await put(folder, { [BACKEND]: JSON.stringify({ bindingPolicy }) });
+        }
+        return BACKEND;
+      }]], /policy/));
+
+  // Every indexed file is there. Only Retry still needs the original of this failed recording.
+  for (const purpose of ["public-feed", "private-review"])
+    test(`${mode} copies require an unindexed ${purpose} original while Retry is offered`, async t => {
+      const sourceKey = "video/" + purpose, later = Date.now() + 86_400_000;
+      const index = "state/data/objects/miniflare-R2BucketObject/index.sqlite";
+      const recording = (loss?: "file" | "index"): CopyFixture => async (folder, db) => {
+        db.exec(`CREATE TABLE community_media(state TEXT,purpose TEXT,expires_at INTEGER,ready_at INTEGER,body TEXT); ${recordSchema}`);
+        const failed = (key: string, extra: object = {}) => {
+          const record = { state: "failed", purpose, sourceKey: key, error: "media_processor_busy", expiresAt: later,
+            attempts: purpose === "public-feed" ? 3 : 2, ...extra };
+          db.prepare("INSERT INTO community_media VALUES(?,?,?,NULL,?)").run(record.state, purpose, record.expiresAt, JSON.stringify(record));
+        };
+        failed(sourceKey);
+        failed("video/expired", { expiresAt: Date.now() - 1 });
+        failed("video/dropped", { filesDropped: true });
+        failed("video/exhausted", { attempts: 3, error: "media_video_invalid" });
+        failed("video/signed", { videoPost: { operation: "used" } });
+        failed("");
+        if (!loss) {
+          await put(folder, { "state/data/objects/media/blobs/0a": "video", "state/data/objects/media/blobs/0b": "{}" });
+          await mkdir(join(folder, index, ".."), { recursive: true });
+        }
+        const store = new DatabaseSync(join(folder, index));
+        try {
+          if (loss === "file") await rm(join(folder, "state/data/objects/media/blobs/0a"));
+          else if (loss === "index") store.prepare("DELETE FROM _mf_objects WHERE key=?").run(sourceKey);
+          else {
+            store.exec("CREATE TABLE _mf_objects(blob_id TEXT,key TEXT,size INTEGER,etag TEXT)");
+            store.prepare("INSERT INTO _mf_objects VALUES('0a',?,5,NULL),('0b','other',2,NULL)").run(sourceKey);
+          }
+        } finally { store.close(); }
+        return loss ? sourceKey : undefined;
+      };
+      await checkCopies(t, scheduled, [["retained", recording()], ["no file", recording("file")], ["unindexed", recording("index")]], /file is missing|index/);
+    });
+}
+
+test("a copy must contain the current signed runtime policy even if the previous one still verifies", async t => {
+  const { folder, notComplete } = await smallSite(t);
+  const current = { ...RUNTIME, generation: 2 };
+  const about = { ...current, runtimePolicyDigest: canonicalDigest(current) };
+  await put(folder, { [BACKEND]: JSON.stringify({ bindingPolicy: signRecord(current, TRUST, ISSUER[ISSUER_KEY]) }) });
+  assert.deepEqual(await notComplete(about), []);
+  await put(folder, { [BACKEND]: KEPT[BACKEND]! });
+  assert.deepEqual((await notComplete(about)).map(row => row.object), [BACKEND]);
+});
+
+type CopyFixture = (folder: string, db: DatabaseSync) => Promise<string | undefined>;
+async function checkCopies(t: TestContext, scheduled: boolean, changes: readonly (readonly [string, string | CopyFixture])[], reason?: RegExp, upgraded = false) {
   const { folder } = await smallSite(t);
   const one = "state/data/db/one.sqlite", path = join(folder, one), original = await readFile(path);
   const marker = join(folder, "state", LAST_COMPLETE_COPY);
@@ -1560,15 +1706,17 @@ set -- \${@: -1}
 exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${folder}" "$6" "$7"
 `, { mode: 0o700 });
   let good = "", goodBytes: Buffer;
-  for (const [label, change] of changes) {
+  for (const [label, prepare] of changes) {
     await writeFile(path, original);
     const db = new DatabaseSync(path);
+    let change: string | undefined;
     try {
       if (upgraded) addUpgrade(db);
       db.exec(`CREATE TABLE recovery(value TEXT,binding TEXT REFERENCES native_business_bindings(record_id));
         CREATE INDEX recovery_value ON recovery(value);
         INSERT INTO recovery VALUES('kept','first'); ${recordSchema}`);
-      if (change) db.exec(change);
+      if (typeof prepare === "function") change = await prepare(folder, db);
+      else if (prepare) { db.exec(prepare); change = one; }
     } finally { db.close(); }
     const before = await readFile(path);
     const prior = change ? await readFile(marker) : undefined;
@@ -1586,11 +1734,15 @@ exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${f
       assert.deepEqual(errors.map(line => JSON.parse(line)), change ? [{ error: "copy_not_complete", notComplete: result.notComplete }] : []);
     } else result = await pull({ server: "fixture", site: SITE, publicKeyFile: publicKey, folder: place, ssh });
     assert(Array.isArray(result.notComplete) && typeof result.copy === "string");
-    assert.deepEqual(result.notComplete.map((row: { object: string }) => row.object), change ? [one] : [], label);
+    assert.deepEqual(result.notComplete.map((row: { object: string }) => row.object), change ? [change] : [], label);
     if (change && reason) assert.match(result.notComplete[0].reason, reason, label);
     const opened = join(place, "opened");
     const report = await openCopy({ copy: result.copy, privateKeyFile: privateKey, folder: opened });
     assert.deepEqual(report.notComplete, result.notComplete, label);
+    for (const name of [ISSUER_PUBLIC, ISSUER_KEY, BACKEND]) {
+      if (existsSync(join(folder, name))) assert.deepEqual(await readFile(join(opened, name)), await readFile(join(folder, name)), label);
+      else assert(!existsSync(join(opened, name)), label);
+    }
     const retained = new DatabaseSync(join(opened, one), { readOnly: true });
     try {
       assert.equal(retained.prepare("SELECT value FROM recovery").get()?.value, "kept", label);
