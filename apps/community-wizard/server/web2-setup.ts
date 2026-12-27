@@ -93,6 +93,7 @@ import {
   createWeb2Journal,
   selectionClearable,
   web2Wire as wire,
+  type PrimaryChoice,
   type SelectionInput,
   type Phase,
 } from "./web2-journal.ts";
@@ -295,7 +296,7 @@ export interface Web2WizardView {
    * module is configured. */
   dns: DnsView | null;
   /** The host's selection only. It supplies no proof of control. */
-  primaryChoice?: { hostnameMode: "hns-primary"; hostname: string };
+  primaryChoice?: PrimaryChoice;
   /** Optional additive ENS listener mirror state for verified ordinary Web2
    * communities. Null when no signed ENS mirror admission is configured. */
   ensMirror: Web2EnsMirrorView | null;
@@ -497,10 +498,17 @@ export async function createWeb2Setup(
       ports,
     );
   const { journal, save, checkInstallationPlan, checkObservation, enrollmentDraft } = store;
-  // No saved request carries a primary mode, even at the same URL. Refuse
-  // before recovery can update the journal or contact the host.
+  // Check both directions before recovery can write. An ordinary request
+  // never acquires a primary mode, even at the same URL.
   if (primaryChoice)
-    insist(!journal.request && !journal.hostedOrigin, "web2_original_selection_changed", 409);
+    insist(!journal.hostedOrigin, "web2_original_selection_changed", 409);
+  if (journal.request)
+    insist(
+      journal.request.hostnameMode === primaryChoice?.hostnameMode &&
+        journal.request.hostname === primaryChoice?.hostname,
+      "web2_original_selection_changed",
+      409,
+    );
   const hosted = hostedOriginSetup(
     journal,
     save,
@@ -1466,7 +1474,9 @@ export async function createWeb2Setup(
         const binding = journal.hostedOrigin?.binding;
         const request = binding
           ? { ...selected, originOperationId: hashJson(binding) }
-          : selected;
+          : primaryChoice
+            ? { ...selected, ...primaryChoice, hostInstallationId: input.hostInstallationId! }
+            : selected;
         if (journal.request) {
           insist(
             canonical(request) === canonical(journal.request),
