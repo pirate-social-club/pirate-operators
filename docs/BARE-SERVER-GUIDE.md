@@ -1861,6 +1861,8 @@ The link works once and for 24 hours, or until the site restarts. A new link end
 
 Only for a site that was set up with `telegram`. When the site is live, the administrator [opens the setup page](#open-the-setup-page-again) for the owner. In Settings, the owner chooses the Telegram row, pastes the token of the bot and saves it. The same row replaces or disconnects the bot later.
 
+Use a separate Telegram bot for each site so that two sites never compete for the same messages. After a return from a backup, a member who sent a message while the copy was being made may need to send it again.
+
 ### Clean up after the site is open
 
 Two things remain. Neither holds up the site.
