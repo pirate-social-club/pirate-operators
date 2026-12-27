@@ -57,13 +57,19 @@ export async function readThread(
       return undefined;
     throw error;
   });
-  if (!response || response.status === 404) return undefined;
+  // Older services return 405 for an unmounted discussion GET.
+  if (!response || response.status === 404 || response.status === 405) return undefined;
   if (authorId && response.status === 401) throw new DiscussionSessionExpired();
   if (!response.ok) throw new Error("Discussion unavailable");
   const data: Thread = await response.json();
-  if (data.communityId !== communityId || data.postId !== postId ||
-      (authorId ? data.viewer?.authorId !== authorId : data.viewer !== null) ||
-      !validScore(data, !authorId) || !Number.isSafeInteger(data.commentCount) || data.commentCount < 0 ||
+  if (data.communityId !== communityId || data.postId !== postId) throw new Error("Invalid discussion");
+  // Another tab can change the session cookie between pages of the same song.
+  if (authorId) {
+    const viewer = data.viewer?.authorId;
+    if (typeof viewer !== "string" || !viewer) throw new Error("Invalid discussion");
+    if (viewer !== authorId) throw new DiscussionSessionExpired();
+  } else if (data.viewer !== null) throw new Error("Invalid discussion");
+  if (!validScore(data, !authorId) || !Number.isSafeInteger(data.commentCount) || data.commentCount < 0 ||
       !Array.isArray(data.comments) || !data.comments.every(row => validComment(row, !authorId)) ||
       !(data.nextCursor === null || (typeof data.nextCursor === "string" && data.nextCursor)))
     throw new Error("Invalid discussion");
