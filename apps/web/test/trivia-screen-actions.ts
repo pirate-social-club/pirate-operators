@@ -40,7 +40,8 @@ export function mount(view: () => JSX.Element) {
 export const content = () => document.querySelector("main")!;
 export const wait = (check: () => void) => vi.waitFor(check, { timeout: 3000, interval: 15 });
 export const see = (label: string) => wait(() => expect(content().textContent).toContain(label));
-export const button = (label: string) => [...content().querySelectorAll("button")].find(el =>
+export const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
+export const button = (label: string) => [...(dialog() ?? content()).querySelectorAll("button")].find(el =>
   el.textContent?.trim() === label || el.getAttribute("aria-label") === label);
 export async function click(label: string) {
   await wait(() => expect(button(label)?.disabled, label).toBe(false));

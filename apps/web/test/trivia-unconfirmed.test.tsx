@@ -7,7 +7,19 @@ import { UnconfirmedSong, isolatedLink, type PendingCheck } from "./trivia-uncon
 
 const target = { post: "post", revision: "a".repeat(64), request: "b".repeat(32), viewer: "controller" };
 const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
-const check = () => Array.from(dialog()!.querySelectorAll("button")).find(btn => btn.textContent?.includes("Check again"))!;
+const check = () => Array.from(dialog()!.querySelectorAll("button")).find(btn => btn.textContent?.includes("Check status"))!;
+function expectUsage() {
+  const panel = dialog()!;
+  expect(panel.textContent).toContain("No new questions added");
+  expect(panel.textContent).toContain("No answer from OpenRouter was saved. Credit may have been used.");
+  const link = panel.querySelector("a")!;
+  expect(link.textContent).toBe("See usage on OpenRouter");
+  expect(link.href).toBe("https://openrouter.ai/activity");
+  expect(link.target).toBe("_blank");
+  expect(link.relList.contains("noreferrer")).toBe(true);
+  expect(link.relList.contains("noopener")).toBe(true);
+  expect([...panel.querySelectorAll("button")].map(el => el.getAttribute("aria-label"))).toEqual(["Close"]);
+}
 function show(pending: PendingCheck) {
   const [current, change] = createSignal<PendingCheck | undefined>(pending);
   const { node } = mountFixture(() => <UnconfirmedSong owner={current()} />);
@@ -21,7 +33,7 @@ function show(pending: PendingCheck) {
     await vi.waitFor(() => expect(item("Check trivia")).toBeTruthy());
     expect(item("Add trivia") || item("Refresh trivia") || item("Generating trivia…")).toBeFalsy();
     key(item("Check trivia")!);
-    await vi.waitFor(() => expect(check()).toBeTruthy());
+    await vi.waitFor(() => expect(dialog()).toBeTruthy());
   }
   return { node, open, change, options };
 }
@@ -38,7 +50,7 @@ interface Host {
   host(): { wake(): Promise<unknown> };
 }
 for (const lost of ["before delivery", "after dispatch", "after completion"] as const) {
-  test("Check again and close after a lost reply " + lost, async () => {
+  test("Check status and close after a lost reply " + lost, async () => {
     // Vitest installs the window's Uint8Array but keeps Node's TextEncoder.
     // UnixFS must recognize the encoder's bytes as a chunk in this test.
     vi.stubGlobal("Uint8Array", new TextEncoder().encode().constructor);
@@ -72,12 +84,25 @@ for (const lost of ["before delivery", "after dispatch", "after completion"] as 
     expect(link.save(pending, "https://genius.com/songs/111")).toBe(false);
     expect(read).not.toHaveBeenCalled();
     await page.open();
-    expect(dialog()!.textContent).toContain(pending.kind === "request" ? "Request not confirmed" : "Result not confirmed");
+    expect(dialog()!.textContent).toContain(pending.kind === "request" ? "Trivia may not have started" : "Trivia may not have finished");
+    expect(dialog()!.querySelector("a")).toBeNull();
+    expect(dialog()!.textContent).toContain(pending.kind === "request"
+      ? "No confirmation yet. Checking won’t send it again."
+      : "The result wasn’t confirmed. Credit may have been used.");
     check().click();
     flush();
     if (lost === "after completion") {
       await vi.waitFor(() => expect(page.node.textContent).toContain("2 questions added"));
       expect(dialog()).toBeNull();
+    } else if (lost === "after dispatch") {
+      await vi.waitFor(expectUsage);
+      key(dialog()!, "Escape");
+      await vi.waitFor(() => expect(dialog()).toBeNull());
+      await page.open();
+      expectUsage();
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(await server.request({ op: "receipt", request, revision })).toMatchObject({ state: "uncertain", request, revision });
+      expect((await server.request()).request).toBe(request);
     } else {
       await vi.waitFor(() => expect(check().disabled).toBe(false));
       key(dialog()!, "Escape");
@@ -108,14 +133,14 @@ test("a read can settle only its own request and revision, never downgrade a pos
     return { status: 200, ...reply };
   });
   const page = show({ ...target, read, kind: "request", notify: true });
-  expect(page.node.textContent).toContain("Request not confirmed");
+  expect(page.node.textContent).toContain("Trivia may not have started");
   expect(dialog()).toBeNull();
   await page.open();
   while (replies.length > 1) {
     check().click();
     flush();
     await vi.waitFor(() => expect(check().disabled).toBe(false));
-    expect(dialog()!.textContent).toContain("Request not confirmed");
+    expect(dialog()!.textContent).toContain("Trivia may not have started");
   }
   check().click();
   await vi.waitFor(() => expect(page.node.textContent).toContain("No new annotations"));
@@ -162,7 +187,7 @@ test("an edited song with no current receipt can only be inspected, never sent t
     check().click();
     flush();
     await vi.waitFor(() => expect(check().disabled).toBe(false));
-    expect(dialog()!.textContent).toContain("Result not confirmed");
+    expect(dialog()!.textContent).toContain("Trivia may not have finished");
   }
   expect(read.mock.calls).toEqual([
     ["post", { op: "receipt", revision: target.revision, request: target.request }], ["post"], ["post"],
@@ -176,7 +201,7 @@ test("an unidentified hold requires proof before treating the request as unadmit
   const read = vi.fn<PendingCheck["read"]>(async () => replies.shift());
   const page = show({ ...target, request: undefined, read, kind: "request" });
   await page.open();
-  for (const title of ["Request not confirmed", "Result not confirmed"]) {
+  for (const title of ["Trivia may not have started", "Trivia may not have finished"]) {
     check().click();
     flush();
     await vi.waitFor(() => expect(check().disabled).toBe(false));
@@ -189,29 +214,44 @@ test("an unidentified hold requires proof before treating the request as unadmit
 test("a terminal dispatch always warns about possible credit use", async () => {
   const read = vi.fn(async () => null);
   const page = show({ ...target, read, kind: "request", uncertain: true, notify: true });
-  expect(page.node.textContent).toContain("Result not confirmed");
+  expect(page.node.textContent).toContain("No new questions added");
   await page.open();
-  expect(dialog()!.textContent).toContain("This may have used OpenRouter credit.");
+  expectUsage();
   expect(read).not.toHaveBeenCalled();
 });
 
-test("a terminal uncertain answer survives contradictions, a held edit and an absent receipt", async () => {
+test("a terminal uncertain answer prevents further reads even on stale clicks and reopen", async () => {
   const exact = { status: 200, request: target.request, revision: target.revision };
-  const replies = [
-    { ...exact, state: "uncertain" }, { ...exact, state: "done", added: 2 }, { ...exact, state: "running" },
-    { ...exact, state: "failed" }, { status: 403 }, { status: 200, revision: "e".repeat(64), state: "held" },
-    { status: 200, revision: "e".repeat(64), state: "none" }, { status: 403 },
-  ];
-  const read = vi.fn<PendingCheck["read"]>(async () => replies.shift());
+  const read = vi.fn<PendingCheck["read"]>()
+    .mockResolvedValueOnce({ ...exact, state: "uncertain" })
+    .mockResolvedValue({ ...exact, state: "done", added: 2 });
   const page = show({ ...target, read, kind: "request" });
   await page.open();
-  for (let i = 0; i < 6; i++) {
+  const previous = check();
+  previous.click();
+  await vi.waitFor(expectUsage);
+  previous.click();
+  key(dialog()!, "Escape");
+  await vi.waitFor(() => expect(dialog()).toBeNull());
+  await page.open();
+  expectUsage();
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(page.node.textContent).not.toContain("2 questions added");
+});
+
+test("a held edit retires the receipt and a denied inspection removes the action", async () => {
+  const changed = { status: 200, revision: "e".repeat(64) };
+  const replies = [{ status: 403 }, { ...changed, state: "held" }, { ...changed, state: "none" }, { status: 403 }];
+  const read = vi.fn<PendingCheck["read"]>(async () => replies.shift());
+  const page = show({ ...target, read, kind: "result" });
+  await page.open();
+  for (let i = 0; i < 2; i++) {
     check().click();
     flush();
     await vi.waitFor(() => expect(check().disabled).toBe(false));
-    expect(dialog()!.textContent).toContain("Result not confirmed");
+    expect(dialog()!.textContent).toContain("Trivia may not have finished");
   }
-  expect(read.mock.calls.slice(5)).toEqual([["post"], ["post"]]);
+  expect(read.mock.calls.slice(1)).toEqual([["post"], ["post"]]);
   check().click();
   await vi.waitFor(() => expect(dialog()).toBeNull());
   key(page.options());

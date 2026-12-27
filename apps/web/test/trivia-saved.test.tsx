@@ -5,7 +5,7 @@ import { Management } from "../src/shell/management/provider-management-fixture.
 import { key, item, lesson, songPage } from "./trivia-song-actions.tsx";
 import { integrationFixture } from "./trivia-integration-fixture.ts";
 import { savedReadiness } from "./trivia-readiness.ts";
-import { setup, cleanup, mount, click, enter, row, wait, see, connected, limitIs, genius, router, choose } from "./trivia-screen-actions.ts";
+import { setup, cleanup, mount, dialog, click, enter, row, wait, see, connected, limitIs, genius, router, choose } from "./trivia-screen-actions.ts";
 
 async function configured(limit = "0.72") {
   const service = await setup();
@@ -38,7 +38,9 @@ async function configured(limit = "0.72") {
   async function disconnect(name: "genius" | "openrouter") {
     const leave = manage(name);
     await click("Disconnect");
+    await wait(() => expect(dialog()?.textContent).toContain(name === "genius" ? "Disconnect Genius?" : "Disconnect OpenRouter?"));
     await click("Disconnect");
+    await wait(() => expect(dialog()).toBeNull());
     await see(name === "genius" ? "Client access token" : "OpenRouter key");
     leave();
     expect(song.composer.triviaReady()).toBe(false);

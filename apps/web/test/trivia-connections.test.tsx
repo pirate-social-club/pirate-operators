@@ -4,7 +4,7 @@ import { ProviderSetup } from "../../community-wizard/src/setup/provider-setup.t
 import { Management } from "../src/shell/management/provider-management-fixture.tsx";
 import type { OwnerProviders } from "../src/shell/management/provider-access.ts";
 
-import { setup, mount, content, wait, see, button, click, row, enter, connected, limitIs, genius, router, choose } from "./trivia-screen-actions.ts";
+import { setup, mount, content, dialog, wait, see, button, click, row, enter, connected, limitIs, genius, router, choose } from "./trivia-screen-actions.ts";
 
 test.each(["Genius", "OpenRouter"])("save %s first in setup and read both back in owner Management", async first => {
   const host = await setup();
@@ -92,13 +92,20 @@ test("skip, replace and disconnect affect only the selected connection", async (
   expect((await host.read()).openrouter.generation).toBe(2);
   await see("••••••••9c1e");
   expect(host.state.lastKey).toBe("replacement");
+  const trigger = button("Disconnect")!;
+  trigger.focus();
   await click("Disconnect");
+  await wait(() => expect(dialog()?.textContent).toContain("Disconnect OpenRouter?"));
+  expect(content().textContent).toContain("Credit at last save");
+  await wait(() => expect(document.activeElement).toBe(button("Cancel")));
   await click("Cancel");
   await connected();
-  await wait(() => expect(document.activeElement).toBe(button("Replace")));
+  await wait(() => expect(document.activeElement).toBe(trigger));
   expect(document.body.textContent).not.toContain("Disconnect OpenRouter?");
   await click("Disconnect");
+  await wait(() => expect(dialog()).toBeTruthy());
   await click("Disconnect");
+  await wait(() => expect(content().querySelector("input[type=password]")).toBeTruthy());
   await see("OpenRouter key");
   const after = await host.read();
   expect(after.genius).toEqual(before.genius);
@@ -122,7 +129,9 @@ test("skip, replace and disconnect affect only the selected connection", async (
   expect((await host.read()).genius.generation).toBe(2);
   await click("Disconnect");
   host.state.loseReply = true;
+  await wait(() => expect(dialog()).toBeTruthy());
   await click("Disconnect");
+  await wait(() => expect(content().querySelector("input[type=password]")).toBeTruthy());
   await see("Client access token");
   expect((await host.read()).genius.saved).toBeNull();
   expect((await host.read()).openrouter).toEqual(after.openrouter);
@@ -632,16 +641,16 @@ test("unavailable or invalid pricing during an inline edit requires an explicit 
   expect((await host.read()).openrouter.saved?.model).toBe("studio-other");
 });
 
-test("only setup can skip and Back on the disconnect question preserves the saved key", async () => {
+test("only setup can skip and cancelling the disconnect question preserves the saved key", async () => {
   const host = await setup();
   mount(() => <ProviderSetup providers={host.ports} onBack={vi.fn()} />);
   await row("Genius");
   await genius();
   expect(button("Save")).toBeUndefined();
   await click("Disconnect");
-  await see("Disconnect Genius?");
-  expect(button("Cancel")).toBeUndefined();
-  await click("Back");
+  await wait(() => expect(dialog()?.textContent).toContain("Disconnect Genius?"));
+  expect(content().textContent).toContain("Client access token");
+  await click("Cancel");
   await connected();
   expect((await host.read()).genius.generation).toBe(1);
 });
@@ -675,7 +684,7 @@ test("a checked first key has one way to clear it, and a refused or offline key 
 });
 
 
-test("Back cannot cancel a disconnect that has been sent", async () => {
+test("Escape cannot cancel a disconnect that has been sent", async () => {
   const host = await setup();
   await host.saveElsewhere("genius");
   const port = host.ports.genius!;
@@ -692,14 +701,17 @@ test("Back cannot cancel a disconnect that has been sent", async () => {
   await row("Genius");
   await connected();
   await click("Disconnect");
-  await see("Disconnect Genius?");
+  await wait(() => expect(dialog()?.textContent).toContain("Disconnect Genius?"));
   await click("Disconnect");
   try {
-    await click("Back");
-    await see("Disconnect Genius?");
+    dialog()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    flush();
+    await wait(() => expect(dialog()?.textContent).toContain("Disconnect Genius?"));
     expect(button("Disconnect")?.disabled).toBe(true);
+    expect(button("Cancel")?.disabled).toBe(true);
     expect(button("Replace")).toBeUndefined();
   } finally { release(); }
+  await wait(() => expect(content().querySelector("input[type=password]")).toBeTruthy());
   await see("Client access token");
   expect((await host.read()).genius.saved).toBeNull();
 });

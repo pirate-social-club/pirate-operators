@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
-import { expect, fn, userEvent, within } from "storybook/test";
+import { expect, fn, userEvent, waitFor, within } from "storybook/test";
 import { previewProviders } from "../../../web/src/shell/management/provider-preview.ts";
 import { ProviderSetup } from "./provider-setup.tsx";
 
@@ -23,9 +23,13 @@ export const TokenFirst: Story = {
     await expect(await page.findByLabelText("Ends in oken")).toBeVisible();
     await expect(page.queryByRole("button", { name: "Save" })).toBeNull();
     await userEvent.click(page.getByRole("button", { name: "Disconnect" }));
-    await expect(await page.findByRole("heading", { name: "Disconnect Genius?" })).toBeVisible();
-    await expect(page.queryByRole("button", { name: "Cancel" })).toBeNull();
-    await userEvent.click(page.getByRole("button", { name: "Back" }));
+    const root = within(canvasElement.ownerDocument.body);
+    const question = within(await root.findByRole("dialog", { name: "Disconnect Genius?" }));
+    await expect(question.getByRole("heading", { name: "Disconnect Genius?" })).toBeVisible();
+    const cancel = question.getByRole("button", { name: "Cancel" });
+    await waitFor(() => expect(cancel).toHaveFocus());
+    await userEvent.keyboard("{Enter}");
+    await waitFor(() => expect(root.queryByRole("dialog")).toBeNull());
     await expect(await page.findByLabelText("Ends in oken")).toBeVisible();
     await userEvent.click(page.getByRole("button", { name: "Back" }));
     await expect(await page.findByRole("button", { name: /Genius.*Connected/ })).toBeVisible();
@@ -49,10 +53,27 @@ export const KeyFirst: Story = {
     await expect(await page.findByText("Credit at last save")).toBeVisible();
     await expect(await page.findByLabelText("Ends in -key")).toBeVisible();
     await expect(page.getByDisplayValue("1.00")).toBeVisible();
-    await userEvent.click(page.getByRole("button", { name: "Disconnect" }));
-    await expect(await page.findByRole("heading", { name: "Disconnect OpenRouter?" })).toBeVisible();
-    await expect(page.queryByRole("button", { name: "Cancel" })).toBeNull();
-    await userEvent.click(page.getByRole("button", { name: "Back" }));
+    const amount = page.getByRole("textbox", { name: /Daily limit/ });
+    await userEvent.clear(amount);
+    await userEvent.type(amount, "1.75");
+    const trigger = page.getByRole("button", { name: "Disconnect" });
+    await userEvent.click(trigger);
+    const root = within(canvasElement.ownerDocument.body);
+    const panel = await root.findByRole("dialog", { name: "Disconnect OpenRouter?" });
+    const question = within(panel);
+    await waitFor(() => expect(question.getByRole("button", { name: "Cancel" })).toHaveFocus());
+    await expect(question.getByRole("button", { name: "Disconnect" })).toBeEnabled();
+    await waitFor(() => {
+      const box = panel.getBoundingClientRect();
+      if (window.innerWidth < 640) expect(Math.abs(box.bottom - window.innerHeight)).toBeLessThan(1);
+      else expect(Math.abs(box.top + box.height / 2 - window.innerHeight / 2)).toBeLessThan(1);
+    });
+    await expect(panel.scrollWidth).toBeLessThanOrEqual(panel.clientWidth);
+    await expect(panel.getBoundingClientRect().right).toBeLessThanOrEqual(window.innerWidth);
+    await expect(amount).toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(trigger).toHaveFocus());
+    await expect(amount).toHaveValue("1.75");
     await expect(await page.findByText("Credit at last save")).toBeVisible();
   },
 };
