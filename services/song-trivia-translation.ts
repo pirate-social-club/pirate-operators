@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { selectTrivia, validTrivia, type VersionedQuestion, type VersionedTrivia } from "../packages/community/song-trivia.ts";
+import { maxPreparedLanguages, preparedLanguages, selectTrivia, validTrivia, type VersionedQuestion, type VersionedTrivia } from "../packages/community/song-trivia.ts";
 
-const targets = ["zh-Hans", "ru", "ja"];
+const targets: readonly string[] = preparedLanguages.map(language => language.code);
 const translation = z.strictObject({
   index: z.number(), prompt: z.string(), choices: z.array(z.string()), explanation: z.string(),
 });
@@ -12,8 +12,8 @@ const alignment = z.strictObject({
   issue: z.enum(["none", "meaning", "clue", "language", "explanation", "ambiguous"]),
 });
 
-export function translationPreview(requested: readonly string[]) {
-  if (requested.length > targets.length || requested.some(l => !targets.includes(l)) ||
+export function translationPreview(requested: readonly string[] = []) {
+  if (requested.length > maxPreparedLanguages || requested.some(l => !targets.includes(l)) ||
       new Set(requested).size !== requested.length) throw Error("Invalid prepared languages");
   return { languages: [...requested], maxCalls: 2 * requested.length };
 }
@@ -63,6 +63,13 @@ function suitable(text: string, english: string, language: string, choice = fals
   const letters = prose.match(/\p{L}/gu)?.length ?? 0;
   if (!letters) return false;
   const enough = (count: number) => choice ? count > 0 : count * 2 > letters;
+  if (language === "es") {
+    // Spanish and English share a script. Screen obvious untranslated
+    // framing and positional hints here. The blind pass still checks language.
+    if (/(?:^|[^\p{L}])(?:opción|respuesta|alternativa)(?: correcta)?(?: es)?(?: la)?\s*[:(]?\s*(?:[A-D]|[1-4])(?![\p{L}\d])/iu.test(prose) ||
+        /\b(?:what|which|why|how|does|the|according to|because|this|that|there|they)\b/iu.test(prose)) return false;
+    return (prose.match(/\p{Script=Latin}/gu)?.length ?? 0) * 2 > letters;
+  }
   if (language === "ru") return enough(prose.match(/\p{Script=Cyrillic}/gu)?.length ?? 0);
   const kana = prose.match(/[\p{Script=Katakana}\p{Script=Hiragana}ー]/gu)?.length ?? 0;
   const han = prose.match(/\p{Script=Han}/gu)?.length ?? 0;

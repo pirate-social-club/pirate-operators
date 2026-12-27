@@ -96,3 +96,13 @@ export function selectTrivia(master: VersionedTrivia, prepared: readonly Version
   }
   return master;
 }
+
+/** Display order only. Nothing is selected until the owner opts in. */
+export const preparedLanguages = [
+  { code: "es", label: "Spanish" },
+  { code: "ru", label: "Russian" },
+  { code: "zh-Hans", label: "Simplified Chinese" },
+  { code: "ja", label: "Japanese" },
+] as const;
+export type PreparedLanguage = typeof preparedLanguages[number]["code"];
+export const maxPreparedLanguages = 3;

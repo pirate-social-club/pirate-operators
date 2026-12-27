@@ -1,12 +1,18 @@
 import { ModelPicker } from "../trivia-model-picker.tsx";
-import { createSignal, Show } from "solid-js";
+import { createSignal, For, Show } from "solid-js";
 import { Button } from "../../design-system.ts";
 import {
   preferenceError, creditProblem, dailyLimit, dollars, routerCredit, songEstimate,
   type RouterCheck, type TriviaPreferences,
 } from "../../../../../packages/community/trivia-settings.ts";
+import { maxPreparedLanguages, preparedLanguages, type PreparedLanguage } from "../../../../../packages/community/song-trivia.ts";
 
-export interface TriviaConnection extends TriviaPreferences {
+interface Settings extends TriviaPreferences {
+  /** Omitted on hosts without prepared language preferences. */
+  prepared?: readonly PreparedLanguage[];
+}
+
+export interface TriviaConnection extends Settings {
   /** Null is a rejected key. A failed refresh leaves the previous reading intact. */
   check: RouterCheck | null;
   modelName: string;
@@ -15,7 +21,7 @@ export interface TriviaConnection extends TriviaPreferences {
   spentCents: number;
   songs: number;
   refresh: () => Promise<void>;
-  save: (next: TriviaPreferences) => Promise<void>;
+  save: (next: Settings) => Promise<void>;
 }
 
 export function triviaSidebar(connection: TriviaConnection) {
@@ -44,6 +50,7 @@ export function TriviaSettings(props: { connection: TriviaConnection }) {
   const [open, setOpen] = createSignal(false);
   const [model, setModel] = createSignal("");
   const [amount, setAmount] = createSignal("");
+  const [languages, setLanguages] = createSignal<readonly PreparedLanguage[]>([]);
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
   const selection = () => data().check?.models.find(m => m.id === (editing() ? model() : data().model));
@@ -60,6 +67,7 @@ export function TriviaSettings(props: { connection: TriviaConnection }) {
   function edit() {
     setOpen(false);
     setModel(data().model);
+    setLanguages(data().prepared ?? []);
     setAmount((data().dailyCents / 100).toFixed(2));
     setEditing(true);
     setError("");
@@ -72,7 +80,9 @@ export function TriviaSettings(props: { connection: TriviaConnection }) {
     setError("");
     try {
       if (save && dailyCents) {
-        await data().save({ model: model(), dailyCents });
+        await data().save({ model: model(), dailyCents,
+          ...(data().prepared ? { prepared: languages() } : {}),
+        });
         setEditing(false);
       } else await data().refresh();
     } catch {
@@ -133,6 +143,11 @@ export function TriviaSettings(props: { connection: TriviaConnection }) {
           </Show>
           <div class="flex flex-col gap-4">
             <Detail label="Model" value={selection()?.name ?? (data().check ? "Unavailable" : data().modelName)} />
+            <Show when={data().prepared}>
+              {selected => <Detail label="Quiz languages" value={selected().length
+                ? "English, " + preparedLanguages.filter(item => selected().includes(item.code)).map(item => item.label).join(", ")
+                : "English only"} />}
+            </Show>
             <Detail label="Trivia spend today" value={dollars(data().spentCents) + " of " + dollars(data().dailyCents)} />
             <Detail label="Songs today" value={String(data().songs)} />
             <Detail label="Genius" value={data().geniusConnected ? "Connected" : "Reconnect"} />
@@ -154,10 +169,32 @@ export function TriviaSettings(props: { connection: TriviaConnection }) {
                   <span>Daily limit (USD)<span aria-hidden="true" class="text-destructive-text"> *</span></span>
                   <input class={input} value={amount()} inputmode="decimal" disabled={busy()} onInput={e => setAmount(e.currentTarget.value)} />
                 </label>
-                <Show when={dailyLimit(amount()) && selection()?.maxCents}>
+                <Show when={!languages().length && dailyLimit(amount()) && selection()?.maxCents}>
                   {price => <p class="text-sm text-muted-foreground">{songEstimate(dailyLimit(amount())!, price())}</p>}
                 </Show>
               </div>
+              <Show when={data().prepared}>
+                <details>
+                  <summary class="cursor-pointer text-sm font-medium">Prepared languages</summary>
+                  <p class="my-2 text-sm text-muted-foreground">English is always available. Choose up to three translations for future quizzes. Saving won’t start a translation.</p>
+                  <For each={preparedLanguages}>{item => (
+                    <label class="flex min-h-11 items-center gap-3 text-sm">
+                      <input type="checkbox" checked={languages().includes(item.code)}
+                        disabled={busy() || (languages().length >= maxPreparedLanguages && !languages().includes(item.code))}
+                        onChange={event => {
+                          const next = new Set(languages());
+                          if (!event.currentTarget.checked) next.delete(item.code);
+                          else if (next.size < maxPreparedLanguages) next.add(item.code);
+                          setLanguages(preparedLanguages.map(language => language.code).filter(code => next.has(code)));
+                        }} />
+                      {item.label}
+                    </label>
+                  )}</For>
+                </details>
+                <Show when={languages().length}>
+                  <p class="text-sm text-muted-foreground">The model estimate covers English only. Translation pricing is unavailable in this preview.</p>
+                </Show>
+              </Show>
               <Show when={dailyLimit(amount()) && dailyLimit(amount())! >= 10000}>
                 <p role="status" class="text-sm text-destructive-text">Check your daily limit of {dollars(dailyLimit(amount())!)} before saving.</p>
               </Show>

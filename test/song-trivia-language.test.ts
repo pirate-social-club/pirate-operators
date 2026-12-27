@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { prepareTranslation, prepareLanguages, translationPreview } from "../services/song-trivia-translation.ts";
-import { selectTrivia, validTrivia, type VersionedTrivia } from "../packages/community/song-trivia.ts";
+import { preparedLanguages, selectTrivia, validTrivia, type VersionedTrivia } from "../packages/community/song-trivia.ts";
 
 const english: VersionedTrivia = {
   songId: 7, language: "en", revision: "rev-a",
@@ -206,5 +206,51 @@ test("short media terms and Russian prose are not option labels, including befor
     const result = await prepareLanguages(media, [language], async request => request.stage === "translate"
       ? { items: [{ index: 0, prompt, choices, explanation }] } : { items: [] });
     assert.deepEqual(result.failures, [{ language, reason: "invalid_check" }]);
+  }
+});
+
+test("Spanish leads the suggestions without opting anyone in or adding a fourth translation", async () => {
+  assert.deepEqual(preparedLanguages.map(item => item.code), ["es", "ru", "zh-Hans", "ja"]);
+  assert.deepEqual(translationPreview(), { languages: [], maxCalls: 0 });
+  assert.deepEqual(translationPreview(["es", "ru", "zh-Hans"]), { languages: ["es", "ru", "zh-Hans"], maxCalls: 6 });
+  assert.throws(() => translationPreview(["es", "ru", "zh-Hans", "ja"]));
+  assert.equal(translationPreview(["ja", "es"]).maxCalls, 4);
+  assert.throws(() => translationPreview(["es-MX"]));
+  assert.equal(selectTrivia(english, [], ["es-MX"]), english);
+  const choices = ["Tomar café", "Ir en autobús", "Buscar refugio", "Comer"];
+  const item = { index: 0, prompt: "¿Para qué queda tiempo según la caja vacía?",
+    choices, explanation: "La primera tanda de pan sigue en el horno." };
+  const calls: string[] = [];
+  const result = await prepareLanguages(english, ["es"], async request => {
+    calls.push(request.stage);
+    const { language, items } = JSON.parse(request.messages[1].content);
+    assert.equal(language, "es");
+    if (request.stage === "translate") return { items: [item] };
+    const local: string[] = items[0].translated.choices;
+    const reference: string[] = items[0].english.choices;
+    const meaning: Record<string, string> = {
+      "Tomar café": "Coffee", "Ir en autobús": "A bus trip", "Buscar refugio": "Shelter", "Comer": "A meal",
+    };
+    return { items: [{ index: 0, issue: "none", answer: "ABCD"[local.indexOf("Tomar café")],
+      matches: local.map(text => "ABCD"[reference.indexOf(meaning[text])]) }] };
+  });
+  assert.deepEqual(calls, ["translate", "check"]);
+  assert.deepEqual(result.failures, []);
+  const version = result.versions[0];
+  assert.equal(version.language, "es");
+  assert.equal(version.questions[0].answerId, "coffee");
+  assert.equal(selectTrivia(english, result.versions, ["es-MX"]), version);
+  assert.equal(selectTrivia(english, result.versions, [], "es-ES"), version);
+  assert.equal(selectTrivia(english, result.versions, ["en", "es"]), english);
+  for (const change of [
+    { prompt: "¿What does the empty crate mean?" }, { explanation: "La respuesta correcta es la A." },
+    { explanation: "La opción B es correcta." }, { explanation: "パンはまだ焼き上がっていません。" },
+    { choices: ["A. Café", ...choices.slice(1)] },
+  ]) {
+    const bad = await prepareLanguages(english, ["es"], async request => {
+      assert.equal(request.stage, "translate");
+      return { items: [{ ...item, ...change }] };
+    });
+    assert.deepEqual(bad.failures, [{ language: "es", reason: "invalid_text" }]);
   }
 });

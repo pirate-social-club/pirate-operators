@@ -81,6 +81,8 @@ const checks = [
   ["community-screens-song-detail--trivia-single", 1280],
   ["community-screens-song-detail--trivia-owner", 390],
   ["community-screens-song-detail--trivia-owner", 1280],
+  ["community-flows-management--trivia-prepared-languages", 390],
+  ["community-flows-management--trivia-prepared-languages", 1280],
   ["community-flows-management--song-trivia", 390],
   ["community-flows-management--song-trivia", 1280],
   ["community-flows-management--trivia-key-only", 390],

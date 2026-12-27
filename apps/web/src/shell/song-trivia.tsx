@@ -335,7 +335,7 @@ export function SongTriviaControls(props: {
       <div role="status" class="text-muted-foreground">
         <Show when={props.allowed !== false && props.hidden} fallback={
           <>
-            <Show when={offer()} keyed>
+            <Show when={props.allowed !== false && offer()} keyed>
               {quote => (
                 <div class="mb-2 rounded-xl bg-card p-3 text-sm">
                   <p dir="auto" class="break-words font-semibold text-foreground">{quote.title} · {quote.artist} · ID {quote.songId}</p>
@@ -348,7 +348,7 @@ export function SongTriviaControls(props: {
           </>
         }><p>Trivia is hidden from listeners.</p></Show>
       </div>
-      <Show when={error()}><p role="alert" class="text-destructive-text">{error()}</p></Show>
+      <Show when={props.allowed !== false && error()}><p role="alert" class="text-destructive-text">{error()}</p></Show>
       <div class="flex flex-wrap gap-2">
         <Show when={props.allowed !== false && !props.hidden && result() !== "full"}>
           <Show when={offer()} fallback={

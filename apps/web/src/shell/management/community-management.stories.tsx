@@ -76,7 +76,9 @@ function ManagementFixture(props: FixtureProps) {
   const [tasks, setTasks] = createSignal(untrack(startingTasks));
   const [dances, setDances] = createSignal(DANCES);
   const [refreshed, setRefreshed] = createSignal(false);
-  const [preferences, setPreferences] = createSignal({ model: "openai/gpt-6.3-astra", dailyCents: 100 });
+  const [preferences, setPreferences] = createSignal<Parameters<TriviaConnection["save"]>[0]>({
+    model: "openai/gpt-6.3-astra", dailyCents: 100, prepared: [],
+  });
   const trivia = (): TriviaConnection | undefined => !props.trivia ? undefined : {
     ...preferences(),
     modelName: "GPT-6.3 Astra · Low",
@@ -686,6 +688,35 @@ export const SongTrivia: Story = {
     await userEvent.click(page.getByRole("button", { name: "Save changes" }));
     await expect(await page.findByText("Mistral 5 Flash")).toBeVisible();
     await expect(page.getByText("$0.12 of $2.00")).toBeVisible();
+  },
+};
+
+export const TriviaPreparedLanguages: Story = {
+  args: { section: "trivia", trivia: "ready" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    const edit = () => userEvent.click(page.getByRole("button", { name: "Edit model and limit" }));
+    await expect(page.getByText("English only")).toBeVisible();
+    await edit();
+    await userEvent.click(await page.findByText("Prepared languages"));
+    const choices = page.getAllByRole("checkbox");
+    await expect(choices).toHaveLength(4);
+    for (const [i, name] of ["Spanish", "Russian", "Simplified Chinese", "Japanese"].entries()) {
+      await expect(choices[i]).toHaveAccessibleName(name);
+      await expect(choices[i]).not.toBeChecked();
+    }
+    for (const choice of choices.slice(0, 3)) await userEvent.click(choice);
+    await expect(choices[3]).toBeDisabled();
+    await userEvent.click(choices[2]);
+    await userEvent.click(choices[3]);
+    await userEvent.click(page.getByRole("button", { name: "Save changes" }));
+    await expect(await page.findByText("English, Spanish, Russian, Japanese")).toBeVisible();
+    await edit();
+    await userEvent.click(await page.findByText("Prepared languages"));
+    await expect(page.getByRole("checkbox", { name: "Japanese" })).toBeChecked();
+    await userEvent.click(page.getByRole("checkbox", { name: "Japanese" }));
+    await userEvent.click(page.getByRole("button", { name: "Cancel" }));
+    await expect(await page.findByText("English, Spanish, Russian, Japanese")).toBeVisible();
   },
 };
 
