@@ -385,6 +385,11 @@ export function videoPins(
         result_json: string | null;
         generation: number | null;
       }>();
+    // Placement found a post that required this purchase. An absent row
+    // cannot settle its withdrawal or authorize a replacement purchase.
+    const missingPurchase = async () => !row && !!await db
+      .prepare("SELECT 1 FROM pin_returned_doubt WHERE operation_id=?")
+      .bind(id).first();
     if (message.action === "remove") {
       insist(!bytes.length && role !== "hidden", "video_remove_invalid");
       insist(
@@ -398,6 +403,9 @@ export function videoPins(
         )
         .bind(id)
         .run();
+      // Fence late adds first. Keep the tombstone pending without asking
+      // the vault for a token, even if another post owns the same bytes.
+      insist(!await missingPurchase(), "video_unpin_pending", 503);
       if ((await removed())?.completed) return Response.json({ removed: true });
       const definitelyUnstored =
         row !== null &&
@@ -460,6 +468,7 @@ export function videoPins(
       "video_pin_withdrawn",
       409,
     );
+    insist(!await missingPurchase(), "video_pin_outcome_unknown", 503);
     const expiresAt = message.expiresAt as number;
     insist(expiresAt > Date.now(), "video_pin_unauthorized", 403);
     const expected = await preparePin(
