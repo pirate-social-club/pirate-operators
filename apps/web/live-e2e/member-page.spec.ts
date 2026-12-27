@@ -1632,3 +1632,11 @@ for (const status of [403, 404]) test("a community " + status + " with stalled J
   expect(loads()).toBe(1);
   expect(visitor.reads).not.toContain(probe);
 });
+
+import { packedLive } from "./fixtures/member-live.ts";
+for (const delay of ["headers", "body", "expired", "ended", "short"] as const)
+  test("packed Live with independent payer and " + delay, async ({ page, browser }) => {
+    test.setTimeout(100_000);
+    await packedLive(page, browser, async target => { await phone(target, host); },
+      { host, origin, communityId, canonicalOrigin }, delay);
+  });
