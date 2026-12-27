@@ -280,10 +280,31 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     }
     // A dropped request discards just its unfinished part. The upstream PUT
     // stays open until the original deadline or a period without progress.
-    // A replay has no live transfer. Its own receipt stays available while
-    // the body progresses. Never restart a removed or replaced timer.
+    // A lost 204 can leave the phone one piece behind the open PUT.
+    // Only its last piece can extend idle time, never the total deadline.
+    const duplicate = flow && offset < flow.received;
+    const repeatBytes = flow && offset === flow.lastOffset ? flow.received - offset : 0;
     const replay = receipt && (offset === receipt.offset || offset === receipt.received) ? outcome : undefined;
     replay?.expiry.refresh();
+    // A replay can outlive its owner. After the lookup, only the exact
+    // transfer or receipt that supplied the hash may answer or be removed.
+    async function confirmReplay(selected: Transfer | NonNullable<typeof outcome>) {
+      const current = await checkOwner();
+      if (signal.aborted || res.destroyed) return false;
+      const live = "release" in selected;
+      if ((live ? transfers : outcomes).get(identity) !== selected) {
+        refuse(409);
+        return false;
+      }
+      const status = current.status === 200 && accountId(current) !== key ? 409 : current.status;
+      if (status === 200) return true;
+      if ([401, 403, 409].includes(status)) {
+        if (live) selected.release();
+        else forget(identity);
+      }
+      refuse(status);
+      return false;
+    }
     if (flow) flow.partPending = true;
     try {
       const buffer = Buffer.allocUnsafe(length || Math.min(partBytes, total - offset));
@@ -292,7 +313,8 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
         if (size + chunk.length > buffer.length) return refuse(413);
         chunk.copy(buffer, size);
         size += chunk.length;
-        if (flow && offset === flow.received && transfers.get(identity) === flow) flow.idle.refresh();
+        const repeating = size <= repeatBytes && (!length || length === repeatBytes);
+        if (flow && (offset === flow.received || repeating) && transfers.get(identity) === flow) flow.idle.refresh();
         if (replay && outcomes.get(identity) === replay) replay.expiry.refresh();
       }
       if (signal.aborted) return;
@@ -303,21 +325,11 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       if (latest && (latest.owner !== key || latest.total !== total)) return refuse(409);
       const saved = latest?.receipt;
       if (receipt && saved !== receipt) return refuse(409);
-      if (saved) {
+      if (latest && saved) {
         // An early reply can arrive after the last acknowledgement.
         if (!(offset === saved.offset && hash === saved.hash) && !(offset === saved.received && offset < total))
           return refuse(409);
-        if (receipt) {
-          // A slow replay may outlive the account that started it.
-          const current = await checkOwner();
-          if (signal.aborted || res.destroyed) return;
-          if (outcomes.get(identity) !== latest) return refuse(409);
-          const status = current.status === 200 && accountId(current) !== key ? 409 : current.status;
-          if (status !== 200) {
-            if ([401, 403, 409].includes(status)) forget(identity);
-            return refuse(status);
-          }
-        }
+        if ((receipt || duplicate) && !await confirmReplay(latest)) return;
         return send(saved.reply);
       }
       if (flow && latest) {
@@ -325,8 +337,9 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
         return refuse(503);
       }
       if (!flow || transfers.get(identity) !== flow) return refuse(409);
-      if (offset < flow.received) {
+      if (duplicate) {
         if (flow.hashes.get(offset) !== hash) return refuse(409);
+        if (!await confirmReplay(flow)) return;
         res.writeHead(204).end();
         return;
       }
