@@ -99,8 +99,7 @@ class ComposeSteps(WriterSteps):
         if "primary" in done:
             identity = checked_primary(done, self.c)
             raise Stop("hns_primary_trust_unavailable", placed=False, **({"checkedPrimary": identity} if identity else {}),
-                       next="Setup cannot install a primary Handshake name yet. Nothing was placed. The opened copy was kept.")
-        require("hostnameMode" not in self.c, "hns_primary_selection_invalid")
+                       next="Setup needs a release with the registrar key and an explicit primary choice. The opened copy was kept.")
         if "otherName" in done:
             raise Stop("return_other_name", old=done["otherName"], chosen=self.c["hnsHostname"],
                        next="The community had another Handshake name than the choices file says. Nothing is in place yet. "
@@ -119,10 +118,15 @@ class ComposeSteps(WriterSteps):
 
     def placement(self, result):
         """Check both a fresh answer before saving it and a resumed step before deleting the copy."""
-        require("hostnameMode" not in self.c and isinstance(result, dict) and "primary" not in result
+        require(isinstance(result, dict) and "primary" not in result
                 and type(result.get("placed")) is int and result["placed"] > 0
                 and isinstance(result.get("accounts"), dict) and isinstance(result.get("names"), dict),
                 "return_placement_unconfirmed")
+        hns = result["names"].get("hns") or {}
+        require(("hostnameMode" in self.c) == ("primary" in hns), "hns_primary_selection_invalid")
+        if "primary" in hns:
+            require(hns["name"] == self.c["hostname"] and hns["primary"]["tls"]["hnsHostname"] == hns["name"]
+                    and "redirect" not in hns, "return_placement_unconfirmed")
         return result
 
     def names_back(self):
@@ -141,6 +145,8 @@ class ComposeSteps(WriterSteps):
             said.append(f"Point the A record of {hns['name']} at this server. " + (
                 "The copy has no key that fits its certificate, so setup made a new one: publish the new TLSA record as well."
                 if hns["newKey"] else "Its key is the old one, so leave the TLSA record as it is."))
+        if "hostnameMode" in self.c:
+            said.append("The site stays closed until the registrar approves the new server.")
         if now["ens"]:
             same = ens and ens.get("publishedRootCid") == mirror["rootCid"]
             said.append(f"When the site runs, the owner connects Filebase again. The page of {now['ens']} " + (
@@ -244,8 +250,9 @@ class ComposeSteps(WriterSteps):
                "hostname": self.c["hostname"], **key}
         if self.c["drawingSender"]:
             row["drawing"] = {"directory": str(self.keys / "drawing"), "stateRoots": [str(self.state), str(self.release)]}
-        if "hnsHostname" in self.c and not self.brought("hns"):
-            row["redirect"] = {"directory": str(self.keys / "redirect"), "hnsHostname": self.c["hnsHostname"], "serverIpv4": self.c["serverIpv4"]}
+        if ("hnsHostname" in self.c or "hostnameMode" in self.c) and not self.brought("hns"):
+            row["redirect"] = {"directory": str(self.keys / "redirect"), "hnsHostname": self.c.get("hnsHostname", self.c["hostname"]),
+                               "serverIpv4": self.c["serverIpv4"]}
         return self.node("web2-host-compose-cli.ts", "--action", "identities", "--request", self.request("identities", row))
 
     def measure(self):
@@ -295,7 +302,9 @@ class ComposeSteps(WriterSteps):
             facts["ensMirrorAdmissionFile"] = self.c["ensMirrorAdmissionFile"]
         if "reportUrl" in self.c:
             facts["reportUrl"] = self.c["reportUrl"]
-        if self.redirect():
+        if "hostnameMode" in self.c:
+            facts["primary"] = self.redirect()["tls"]
+        elif self.redirect():
             facts["redirect"] = self.redirect()["tls"]
         if "returning" in self.c:
             facts["returning"] = True

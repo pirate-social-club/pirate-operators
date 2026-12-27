@@ -32,13 +32,13 @@ PARTS = {
     "updates": "85ee3be9c5c8a7609c5b1c75874b515b9d51082ed22165135f9ff62ace2e5040",
     "choices": "63f82fe7a060d778f62713226c63987ff17fa008ead5ee2d58b88833c07d7174",
     "host": "471cb451594fc6b682664c4d8030e0cddbf885c87d3e4dfe1cf5019751e3bda9",
-    "record": "eda5215dc9c5124b40315c0552953eb3dab4d2416f87d8d36f677f6e2e98c8be",
+    "record": "dcbcf32ef027a98008b605634145db12e8e8a6f4edd890911f41dfd174029b89",
     "room": "892f0ab71c04e0486f6f625853acbe768156811450d06617413f7edcaa7147f1",
     "space": "85782d04676b703bf105c3590c8f9be37166b5393e71d437c091ec76c6dd33f9",
-    "release": "0192df88ef465ad79663fd928c2cccf79541447e81424166d48a128095b6d155",
-    "names": "f99281d41eb7f6e9f24e4fa4d6f37489532749e05eb1d2c6a62f1b59ae78b483",
+    "release": "67d0687e9ccb0a940d33dcc7c2b6368ce0235a599d89addf5112bfc3f33a8a56",
+    "names": "1634f3f3edb5cf28f32dceb6aed4ce46027d6f5bcbe0175484821e000733ec8a",
     "writer": "07a0799338cb73023593f1b80628f5fe2b6ff894ac45ef8edc7b9cf12cf8f4d3",
-    "compose": "97f58c96705d2693003a53d41bd5ab3050e440099368b014e01058b07da02e7a",
+    "compose": "6194105da5654360180c730d992a2ab3b890e7f4cfe85905e4eab40e0e578d1f",
     "approval": "2cf826024e42608503b741a80bd27f8349f2cfb8b1bb2426f416f0bd4146cd63",
     "units": "c7f4c72194acf10a6565fde2b6bf19f22e7f58b0149771089ed7e503301171bc",
     "attended": "dcab3536a50c975b67b2ae02a26076a975c1cf1a33bcbf8b2453426c97bc2e73",
@@ -151,6 +151,9 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
         self.h.home = str(self.state)
         self.step("clear", self.clear)
         self.together("tools", "image", "folders")
+        if "hostnameMode" in self.c:
+            trust = self.node("web2-host-compose-cli.ts", "--action", "primary-trust", "--request", self.root / "steps.json")
+            require(trust == {"state": "challenge-only"}, "hns_primary_trust_unavailable")
         if "returning" in self.c:
             if "returned" in self.done:
                 self.placement(self.done["returned"])
@@ -205,9 +208,11 @@ def main(args, host):
             stopping = args[1:] == ["--stop-attended"]
             naming = args[1:] == ["--names"]
             choices = load_choices(args[0]) if len(args) in (1, 3) or stopping or naming else None
-            # Intent only. Outside enrollment must independently verify this exact origin before setup can use it.
+            # Never take a recognition credential without its services file.
+            # The primary listener cannot share an installation with a writer.
             if choices and choices.get("hostnameMode") == "hns-primary":
-                raise Stop("hns_primary_trust_unavailable")
+                require("live" not in choices["features"] and ("recognition" not in choices or "services" in choices),
+                        "hns_primary_trust_unavailable")
             key = take_key(choices["recognition"]["credentials"]) if choices and "recognition" in choices else None
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, held)

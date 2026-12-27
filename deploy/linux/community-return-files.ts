@@ -15,6 +15,7 @@ import type { HostIdentities } from "./web2-host-keys.ts";
  * one: it is kept in `returned/`, and nothing there is ever read as current. */
 const BACK: Record<CopyRoot, RegExp[]> = {
   state: [
+    /^wizard\/primary-approval(-[1-9][0-9]*)?\.json$/,
     ...DATABASES,
     /^data\/objects\/([\w.-]+\/)*[\w.-]+$/,
     /^inputs\/((publisher|operator|live-feed|drawing)\.hex|readback\.key|server\.(key|crt)|upstream-ca\.crt)$/,

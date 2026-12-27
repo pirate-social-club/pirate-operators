@@ -53,8 +53,8 @@ class Record:
     def redirect(self):
         """The certificate and records of the Handshake name, from a copy, the choices file or the names page."""
         if self.brought("hns"):
-            return self.brought("hns")["redirect"]
-        return self.done["identities"]["redirect"] if "hnsHostname" in self.c else self.done.get("names", {}).get("redirect")
+            return self.brought("hns")["primary" if "hostnameMode" in self.c else "redirect"]
+        return self.done["identities"]["redirect"] if {"hnsHostname", "hostnameMode"} & self.c.keys() else self.done.get("names", {}).get("redirect")
 
     def directory(self, path, private=True, mode=None):
         """Private folders belong to the service account, all others to root."""

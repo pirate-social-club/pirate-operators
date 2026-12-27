@@ -19,6 +19,9 @@ import {
   type Web2InstallationReadbackBinding,
 } from "../../packages/community/web2-installation-readback.ts";
 import type { Web2CommunityConfig } from "../../packages/community/web2-config-manifest.ts";
+import {
+  primaryAdmission, primaryCa, primaryIdentity, primaryPlacement, type PrimaryIdentity, type PrimaryPlacement,
+} from "./primary-admission.ts";
 import { profileDigest } from "./profile-canonical.ts";
 import { hnsEntranceTlsFrom, type HnsRedirectTls } from "./hns-redirect-entrance.ts";
 import {
@@ -81,7 +84,7 @@ export interface PublicIngress {
   writer?: WriterIngress;
   tls:
     | { kind: "public-acme"; directory: string; email?: string }
-    | { kind: "hns-primary"; entrance: HnsRedirectTls }
+    | { kind: "hns-primary"; entrance: HnsRedirectTls; placement?: PrimaryPlacement }
     | { kind: "local-fixture-ca" };
 }
 const absolute = (value: unknown) => {
@@ -181,9 +184,11 @@ export function publicIngressFrom(value: unknown): PublicIngress {
       ...(typeof email === "string" ? { email } : {}),
     };
   } else if (t.kind === "hns-primary") {
-    exact(t, ["kind", "entrance"]);
+    const placed = Object.hasOwn(t, "placement");
+    exact(t, ["kind", "entrance", ...(placed ? ["placement"] : [])]);
     assert(!shared && !Object.hasOwn(row, "writer"), "hns_primary_selection_invalid");
-    tls = { kind: t.kind, entrance: hnsEntranceTlsFrom(t.entrance) };
+    tls = { kind: t.kind, entrance: hnsEntranceTlsFrom(t.entrance),
+      ...(placed ? { placement: primaryPlacement(t.placement) } : {}) };
   } else {
     exact(t, ["kind"]);
     assert(t.kind === "local-fixture-ca", "explicit_tls_mode_required");
@@ -218,7 +223,10 @@ export function publicIngressFrom(value: unknown): PublicIngress {
 const primaryWait = [
   "  @starting expression `!file({'root': '/proc/self/fd/8', 'try_files': ['ready']})" +
     " && !(remote_ip('127.0.0.1') && method('GET')" +
-    " && {http.request.orig_uri}.matches('^/[.]well-known/pirate-(client|community)[.]json([?]|$)'))`",
+    " && {http.request.orig_uri}.matches('^/[.]well-known/pirate-(client|community)[.]json([?]|$)'))" +
+    " && !(method('GET') && file({'root': '/proc/self/fd/8', 'try_files': ['challenge']})" +
+    " && {http.request.orig_uri}.matches('^/[.]well-known/pirate-community[.]json[?]enrollmentId={$PRIMARY_ENROLLMENT:disabled}" +
+    "&communityId={$PRIMARY_COMMUNITY:disabled}&installationId={$PRIMARY_INSTALLATION:disabled}&nonce=0x" + "[0-9a-f]".repeat(64) + "$'))`",
   "  handle @starting {",
   "    respond 503",
   "  }",
@@ -238,9 +246,19 @@ export function primaryStartupGate(directory: string) {
     throw failure;
   }
   const ready = `/proc/self/fd/${fd}/ready`;
-  let released = false, disposed = false;
+  const challenge = `/proc/self/fd/${fd}/challenge`;
+  let released = false, disposed = false, listening = false;
   return {
     fd,
+    challenge() {
+      assert(!disposed && !listening);
+      closeSync(openSync(challenge, "wx", 0o600));
+      listening = true;
+    },
+    closeMembers() {
+      if (released && !disposed) unlinkSync(ready);
+      released = false;
+    },
     release() {
       assert(!disposed && !released, "primary_start_already_settled");
       const marker = openSync(ready, "wx", 0o600);
@@ -252,6 +270,7 @@ export function primaryStartupGate(directory: string) {
       disposed = true;
       try {
         if (released) unlinkSync(ready);
+        if (listening) unlinkSync(challenge);
       } finally {
         closeSync(fd);
         rmdirSync(path);
@@ -463,6 +482,10 @@ async function launchPublicIngress(
   });
   await assertCurrent();
   if (entrance) await lease.assertHeld();
+  // Values come only from the authenticated plan, never the parent environment.
+  const ids = p.tls.kind === "hns-primary" && readback && primaryIdentity(readback.kind === "installation"
+    ? { ...readback.probe.configuration, enrollmentId: readback.probe.enrollmentId } : readback.identity!);
+  if (ids) assert.equal(ids.communityId, communityId, "hns_primary_community_changed");
   const shared = entrance ? await openSharedIngressFiles(p, renderPublicIngress(p)) : undefined;
   const files = shared?.files ?? [];
   const closeFiles = () => Promise.all(files.map(file => file.close()));
@@ -481,6 +504,8 @@ async function launchPublicIngress(
         XDG_DATA_HOME: p.dataDirectory,
         XDG_CONFIG_HOME: p.dataDirectory,
         TZ: "UTC",
+        ...(ids ? { PRIMARY_ENROLLMENT: ids.enrollmentId, PRIMARY_COMMUNITY: ids.communityId,
+          PRIMARY_INSTALLATION: ids.installationId } : {}),
       },
       stdio: ["ignore", "inherit", "inherit", ...files.map(file => file.fd), ...(gate ? [gate.fd] : [])],
     },
@@ -550,6 +575,7 @@ async function launchPublicIngress(
     return killed;
   }
   // A refused authority check must not start a second child.
+  let members = false;
   let refused = false;
   const authority = async (check: Promise<unknown>) => {
     refused = true;
@@ -606,10 +632,15 @@ async function launchPublicIngress(
       child.exitCode === null && child.signalCode === null,
       "ingress_start_failed",
     );
-    if (gate) {
-      // No yield between checking the final lifetime and releasing this child.
+    if (gate && ids) {
+      const reason = await primaryAdmission(p, ids);
+      await lease.assertHeld();
       assertOwnedChild();
-      gate.release();
+      gate.challenge();
+      if (!reason) {
+        gate.release();
+        members = true;
+      } else console.warn({ event: "hns_primary_closed", reason });
     }
   } catch (error) {
     // Start intent stays durable on every failure. Clean only the child whose
@@ -645,6 +676,35 @@ async function launchPublicIngress(
     await verifySharedListeners(p, birth!.pid);
     assertOwnedChild();
   }
+  // A delivered approval can arrive while the same listener is answering
+  // challenges. Recheck the live child and its authority before releasing it.
+  let stopping = false, checking = false;
+  async function refresh() {
+    if (!gate || !ids || stopping || checking) return;
+    checking = true;
+    try {
+      const reason = await primaryAdmission(p, ids);
+      if (reason) {
+        gate.closeMembers();
+        members = false;
+      } else if (!members) {
+        await checkPrimaryIngress(p);
+        await verifyPrimary(ids.communityId, shared!.peerCertSha256, readback!);
+        await assertCurrent();
+        if (await primaryAdmission(p, ids)) return;
+        await lease.assertHeld();
+        if (stopping) return;
+        assertOwnedChild();
+        gate.release();
+        members = true;
+      }
+    } catch {
+      gate.closeMembers();
+      members = false;
+    } finally { checking = false; }
+  }
+  const watch = gate && setInterval(() => void refresh(), 1000);
+  if (watch) void terminal.then(() => { stopping = true; clearInterval(watch); });
   const captured = identity;
   return {
     async recheckPrimary(expected: string, proof: PrimaryReadback) {
@@ -653,6 +713,8 @@ async function launchPublicIngress(
       try {
         requireCanonicalTrust(p);
         await verifyPrimary(expected, current.peerCertSha256, proof);
+        await refresh();
+        return members;
       } finally {
         await Promise.all(current.files.map(file => file.close()));
       }
@@ -664,6 +726,8 @@ async function launchPublicIngress(
     async stop() {
       // Cleanup reduces our own child's authority even if the operation lease
       // was lost. Captured process identity remains mandatory; no lease release.
+      stopping = true;
+      gate?.closeMembers();
       const result = await stopOwned();
       assert(
         captured && (await processIdentity(captured.hostPid)) === null,
@@ -682,7 +746,7 @@ export interface CommunityIngressInstallationProbe
   confirming?: boolean;
 }
 
-type PrimaryReadback = { kind: "client" } | { kind: "installation"; probe: CommunityIngressInstallationProbe };
+type PrimaryReadback = { kind: "client"; identity?: PrimaryIdentity } | { kind: "installation"; probe: CommunityIngressInstallationProbe };
 
 /** Use the latest authenticated enrollment. The immutable original plan can
  * still carry installation authorization long after registration. */
@@ -1153,7 +1217,7 @@ export async function inspectCommunityIngress(
             "root.crt",
           ),
         )
-      : undefined
+      : await primaryCa(ingress)
     : await readFile(ingress.upstreamCaFile);
   const url = new URL(ingress.upstream),
     nonce = installation
@@ -1389,7 +1453,7 @@ export async function inspectCommunityCapabilities(
             "root.crt",
           ),
         )
-      : undefined;
+      : await primaryCa(ingress);
   const origin = new URL(ingress.origin);
   return await new Promise<CommunityCapabilitiesObservation>((resolve, reject) => {
     const req = request(
@@ -1488,7 +1552,7 @@ export async function inspectCommunityHealth(
             "root.crt",
           ),
         )
-      : undefined;
+      : await primaryCa(ingress);
   const origin = new URL(ingress.origin);
   return await new Promise<CommunityHealthObservation>((resolve, reject) => {
     const req = request(

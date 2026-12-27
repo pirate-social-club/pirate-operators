@@ -373,7 +373,13 @@ class Host(Machine):
                 next="The site was not stopped. A repeat prepares the upgrade again and asks the owner again.")
         # Preparation can record the placement. It cannot authorize a stop.
         if "primary" in self.facts["names"]:
-            raise Stop("hns_primary_trust_unavailable", checkedPrimary={**self.facts["names"]["primary"], "origin": self.facts["origin"]})
+            answer = self.helper("primary-approval", current=self.facts["service"])
+            if answer != {"reason": None}:
+                reason = answer.get("reason") if isinstance(answer, dict) else None
+                if reason not in ("hns_primary_approval_missing", "hns_primary_approval_damaged",
+                                  "hns_primary_approval_mismatch", "hns_primary_approval_older"):
+                    reason = "hns_primary_trust_unavailable"
+                raise Stop(reason, checkedPrimary={**self.facts["names"]["primary"], "origin": self.facts["origin"]})
         self.operation_file()
         row = self.done["owner"]
         record = json.loads(self.page_tool("verify", row["page"], row["pageSha256"]).stdout)["commitment"]

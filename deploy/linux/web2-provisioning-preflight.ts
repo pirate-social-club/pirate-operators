@@ -4,6 +4,8 @@
  * signing helper, enrollment endpoint, Wizard providers, RPC, and DNS,
  * emitting one unified table and one exit code without echoing secrets. */
 import { supportsOrdinarySignIn } from "../../packages/community/ordinary-sign-in.ts";
+import { requireCanonicalTrust } from "./primary-admission.ts";
+import { publicIngressFrom } from "./public-ingress.ts";
 import { resolve4, resolve6 } from "node:dns/promises";
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
@@ -306,6 +308,15 @@ async function checkDns(bundle: ProvisioningInputsBundle, hostCfg: Record<string
     : fallbackIp ? [fallbackIp] : [];
   const expectedIps = [...new Set(rawExpected.map((ip) => ip.toLowerCase()))];
   if (!hostname || expectedIps.length === 0) return [mkRow("dns", "host_resolution", "REFUSE_MISSING_EVIDENCE", "DNS hostname or expectedIps is missing")];
+  if (asObj(asObj(bp?.ingress)?.tls)?.kind === "hns-primary") {
+    const ingress = publicIngressFrom(bp?.ingress);
+    const placement = requireCanonicalTrust(ingress);
+    const match = placement && ingress.origin === "https://" + hostname && ingress.origin === bp?.origin &&
+      placement.hostFingerprint === bp?.hostFingerprint && placement.ipv4 === fallbackIp &&
+      expectedIps.length === 1 && expectedIps[0] === placement.ipv4;
+    return [mkRow("dns", "host_resolution", match ? "PASS" : "REFUSE_MISMATCH",
+      "Handshake placement must match setup. Only the registrar can approve public access.")];
+  }
   let resolved: string[];
   try { resolved = [...new Set((await resolveDns(hostname)).map((ip) => ip.trim().toLowerCase()).filter(Boolean))]; } catch {
     return [mkRow("dns", "host_resolution", "REFUSE_UNREACHABLE", `DNS lookup failed for ${hostname}`)];

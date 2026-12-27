@@ -9,6 +9,7 @@ import { dirname, join } from "node:path";
 import { parseInstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
 import { checkSavedWeb2Selection } from "../../apps/community-wizard/server/web2-journal.ts";
 import { redirectRecords } from "./web2-host-keys.ts";
+import { primaryAdmission } from "./primary-admission.ts";
 import { policyPrimary, verifiedPrimaryIdentity } from "./shared-ingress.ts";
 import { hash } from "./backend-state.ts";
 import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
@@ -90,6 +91,19 @@ const actions = {
       writer: selectsPaidLive(policy.live) ? (policy.ingress.writer !== undefined ? "here" : "elsewhere") : null,
       containers: policy.target.containers.map(({ key, name, user, argv, network, ports }) => ({ key, name, user, argv, network, ports })),
     };
+  },
+
+  async "primary-approval"(input: { current: string }) {
+    const { boot, backend, policy } = await installed(input.current);
+    const ingress = policy.ingress;
+    assert(policyPrimary(policy) && ingress.tls.kind === "hns-primary" &&
+      ingress.tls.placement?.ipv4 === backend.dns.serverIpv4 && ingress.tls.placement.hostFingerprint === policy.hostFingerprint,
+      "hns_primary_binding_changed");
+    await verifiedPrimaryIdentity(ingress.tls.entrance);
+    const { draft } = verifyRecord(await readPrivateJSON<SignedRecord<Web2InstallPlan>>(
+      join(policy.bindingDirectory, "web2-original.json"), MAX), boot.trust);
+    return { reason: await primaryAdmission(ingress, { communityId: draft.enrollment.communityId,
+      installationId: draft.configuration.installationId, enrollmentId: draft.enrollment.enrollmentId }) };
   },
 
   // The upgrade tool asks this too, but only once the site has stopped. By then

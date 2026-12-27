@@ -236,6 +236,9 @@ export async function validateProductionWeb2BootstrapConfiguration(
     const admission = cfg.ensMirrorAdmissionFile;
     const reachable = admission !== undefined && await realpath(admission).then(() => true, () => false);
     const ingress = publicIngressFrom(bindingPolicy.ingress);
+    if (ingress.tls.kind === "hns-primary")
+      assert(ingress.tls.placement?.ipv4 === cfg.dns.serverIpv4 &&
+        cfg.wizardDirectory === join(dirname(ingress.configurationFile), "wizard"), "hns_primary_binding_changed");
     const reason = await verifySharedBinding(ingress, bindingPolicy, cfg.canonicalIngress, [
       cfg.controlDirectory, cfg.wizardDirectory, cfg.keyAgent.web2SigningDirectory,
       dirname(cfg.keyAgent.socket), dirname(cfg.keyAuthenticationFile), dirname(cfg.managedInputsFile),
@@ -999,7 +1002,7 @@ export async function createProductionWeb2BootstrapInputs(
         insist(publishingReader, "web2_renewal_recovery_required", 409);
         await privateDirectory(input.directory);
         let dns: Web2SetupInputs["dns"];
-        if (!named) {
+        if (!named && !policyPrimary(bindingPolicy)) {
           const dnsDirectory = join(input.directory, "dns-journal");
           await mkdir(dnsDirectory, { recursive: true, mode: 0o700 });
           await privateDirectory(dnsDirectory);
@@ -1084,6 +1087,7 @@ export async function createProductionWeb2BootstrapInputs(
             ));
         const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, speechCredential, speechService, telegram, dns, hostedOrigin: named, hostInstallationId: cfg.installationId,
           primaryChoice: wizardPrimaryChoice(bindingPolicy, cfg.installationId),
+          ...(policyPrimary(bindingPolicy) ? { primaryIngress: bindingPolicy.ingress } : {}),
           // Only this start's guard can supply the comparison. Missing evidence fails closed.
           serviceHomeMatched: input.serviceHomeMatched === true,
           ensMirror: ensMirror ?? undefined,

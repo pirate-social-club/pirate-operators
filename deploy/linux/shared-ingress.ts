@@ -219,11 +219,8 @@ function openEntrance(p: PublicIngress, files: FileHandle[]) {
   return openLeaf(p.hnsRedirect, files);
 }
 
-// A local leaf and operator pins do not prove control of the primary name.
-// No reviewed delegation or canonical client trust path exists yet.
-export function requireCanonicalTrust(p: PublicIngress) {
-  assert(p.tls.kind === "public-acme" || p.tls.kind === "local-fixture-ca", "hns_primary_trust_unavailable");
-}
+export { requireCanonicalTrust } from "./primary-admission.ts";
+import { requireCanonicalTrust } from "./primary-admission.ts";
 
 export async function checkPrimaryIngress(p: PublicIngress, stopOwned?: () => Promise<void>) {
   try {
@@ -328,6 +325,7 @@ export async function verifySharedBinding(
   ]);
   if (primary) {
     await checkPrimaryIngress(p);
+    assert(requireCanonicalTrust(p)?.hostFingerprint === policy.hostFingerprint, "hns_primary_binding_changed");
     return undefined;
   }
   try {
