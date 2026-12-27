@@ -104,7 +104,7 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
     child.stderr.on("data", chunk => { errors += chunk; });
     const lines = createInterface({ input: child.stdout });
     for await (const line of lines) {
-      const { request, root, hostname, provision, evidence, interruptPlan } = JSON.parse(line);
+      const { request, root, hostname, provision, evidence, interruptPlan, validate } = JSON.parse(line);
       if (interruptPlan) {
         // Fail the first file write after open. Leave the real filesystem in
         // exactly the state the installer must handle on its next invocation.
@@ -121,7 +121,8 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
         child.stdin.write(JSON.stringify({ error: "fixture_plan_write" }) + "\n");
         continue;
       }
-      const reply = evidence ? await runHostCompose("playback-attempt", evidence).catch(error => ({ error: hostComposeError(error) }))
+      const reply = validate ? await runHostCompose("validate-playback", validate).catch(error => ({ error: hostComposeError(error) }))
+        : evidence ? await runHostCompose("playback-attempt", evidence).catch(error => ({ error: hostComposeError(error) }))
         : provision ? await prepare(provision) : root ? await layout(root, hostname)
         : await compose(request, !["ordinary", "primary"].includes(mode)).catch(error => ({ error: hostComposeError(error) }));
       child.stdin.write(JSON.stringify(reply) + "\n");

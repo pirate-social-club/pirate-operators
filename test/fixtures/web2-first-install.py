@@ -48,6 +48,16 @@ class Order(setup.Setup):
             if "error" in reply:
                 raise setup.Stop(reply["error"])
             return reply
+        if action == "validate-playback":
+            # The ingress-only control has no installed release or full services.
+            if not (self.inbox / "bootstrap-body.json").exists():
+                return {"identities": self.done["identities"]["identities"], "servicesSha256": self.c["services"]["sha256"]}
+            print(json.dumps(dict(validate=request)), file=sys.__stdout__, flush=True)
+            reply = json.loads(input())
+            if "error" in reply:
+                self.trace.append(action)
+                raise setup.Stop(reply["error"])
+            return reply
         assert action == "compose"
         self.trace.append(action)
         print(json.dumps({"request": request, "interruptPlan": self.interrupt == "plan"}), file=sys.__stdout__, flush=True)
@@ -201,14 +211,14 @@ def witness(root, primary, live, mode):
             invalid = {"funding": {**layout["services"]["funding"], "publisherMinimumWei": "0"}}
             error = "host_setup_funding_invalid"
         services.write_text(json.dumps({**layout["services"], **invalid}))
-        run(error, ["compose"], services=dict(file=str(services), sha256=setup.sha256(services)))
+        run(error, ["validate-playback"], services=dict(file=str(services), sha256=setup.sha256(services)))
         rejected = journal.read_bytes()
         assert not list((initial.root / "public").glob("host-*")) and not list(wizard.iterdir())
         services.write_bytes(original)
         if mode == "funding":
             copy = initial.root / "public/identities.json"
             initial.write(copy, json.dumps({**ids, "durableScope": "another"}))
-            run("private_live_identities_changed", ["compose"])
+            run("private_live_identities_changed", ["validate-playback"])
             assert journal.read_bytes() == before and not (inputs / "probe-plan.json").exists()
             initial.write(copy, json.dumps(ids))
         corrected = run("awaiting_recognition_check", ["compose"])
@@ -224,10 +234,16 @@ def witness(root, primary, live, mode):
         stopped = run("fixture_after_intent", [], interrupt="intent")
         output = Path(stopped.done["playback_intent"]["host"])
         pending = journal.read_bytes()
-        assert not output.exists()
+        assert not output.exists() and not (inputs / "probe-plan.json").exists()
+        services_bytes = services.read_bytes()
+        services.write_bytes(services_bytes + b" ")
+        run("inputs_changed_after_prepare", [], services=dict(file=str(services), sha256=setup.sha256(services)))
+        assert journal.read_bytes() == pending
+        services.write_bytes(services_bytes)
         initial.write(copy, json.dumps(changed))
         run("private_live_identities_changed", ["compose"])
         assert journal.read_bytes() == pending and not list(output.parent.glob("host-*")) and not list(wizard.iterdir())
+        assert not (inputs / "probe-plan.json").exists()
         initial.write(copy, original)
         run("fixture_after_receipt", ["compose"], interrupt="receipt")
         published = {f.name: f.read_bytes() for f in output.iterdir()}
@@ -351,10 +367,10 @@ def witness(root, primary, live, mode):
         # A missing current decision with retained history is not a fresh Wizard.
         decision = wizard / "primary-approval.json"
         initial.write(decision, json.dumps({"body": {"sequence": 1}}))
-        run("hns_primary_approval_damaged", ["compose"])
+        run("hns_primary_approval_damaged", ["validate-playback"])
         archive = wizard / "primary-approval-1.json"
         decision.rename(archive)
-        run("hns_primary_approval_missing", ["compose"])
+        run("hns_primary_approval_missing", ["validate-playback"])
         archive.unlink()
         bootstrap = initial.inbox / "bootstrap-body.json"
         inventory = json.loads(bootstrap.read_bytes())

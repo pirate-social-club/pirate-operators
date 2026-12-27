@@ -8,11 +8,12 @@ import { checkPrimaryIngress } from "./shared-ingress.ts";
 import { requireRegistrarPins } from "./primary-admission.ts";
 import assert from "node:assert/strict";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { createPublicClient, http, type Address } from "viem";
-import { hash, privateDirectory, syncDirectory } from "./backend-state.ts";
+import { hash, privateDirectory, syncDirectory, writePrivateFileOnce } from "./backend-state.ts";
 import { canonicalDigest, readPrivateJSON, readPrivateText } from "./installed-records.ts";
 import type { Web2HostProvisionConfig } from "./web2-host-provision.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
@@ -49,6 +50,7 @@ export interface ComposeRequest {
   approved?: true;
   /** A private Live retry must reuse the original set, even before signing. */
   playbackSetup?: "first" | "resume";
+  selectedIdentities?: HostIdentities;
 }
 
 interface ComposeReview {
@@ -68,6 +70,24 @@ async function recheckMirror({ facts, issuer, approved }: ComposeRequest, review
   }
 }
 
+async function selectedIdentities(request: ComposeRequest) {
+  const identities = await readPrivateJSON<HostIdentities>(request.identities);
+  if (request.playbackSetup) assert(isDeepStrictEqual(identities, request.selectedIdentities), "private_live_identities_changed");
+  return identities;
+}
+
+// Validate the whole selection without publishing a plan, stage or receipt.
+// Recheck the same pins when composing, using the objects just read.
+async function composeInputs(request: ComposeRequest, now: number) {
+  const text = await readPrivateText(request.services, LIMIT);
+  assert(hash(text) === request.servicesSha256, "host_setup_services_changed");
+  const identities = await selectedIdentities(request);
+  const bootstrap = await readPrivateJSON<Web2BootstrapRelease>(request.bootstrap, LIMIT);
+  const files = await composeHost({ facts: request.facts, services: JSON.parse(text), identities, issuer: request.issuer,
+    bootstrap, now, firstSetup: request.playbackSetup === "first" });
+  return { files, identities, bootstrap };
+}
+
 /** A finished set is checked and reused, so its approval window cannot move. */
 async function compose(request: ComposeRequest) {
   const { facts, output } = request;
@@ -85,6 +105,8 @@ async function compose(request: ComposeRequest) {
         policy.ingress.tls.placement?.hostFingerprint === await measuredHostFingerprint(facts),
         "private_live_preparation_changed");
       await checkPrimaryIngress(policy.ingress);
+      const playback = await readPrivateJSON<{ identities: HostIdentities }>(join(output, "private-live.json"), LIMIT);
+      assert(isDeepStrictEqual(playback.identities, await selectedIdentities(request)), "private_live_identities_changed");
     }
     await recheckMirror(request, saved.review);
     if (request.playbackSetup !== "first") return saved;
@@ -96,15 +118,14 @@ async function compose(request: ComposeRequest) {
   }
   assert(request.playbackSetup !== "resume", "private_live_preparation_changed");
   assert(!request.approved, "host_setup_approved_files_missing");
-  const text = await readPrivateText(request.services, LIMIT);
-  assert(hash(text) === request.servicesSha256, "host_setup_services_changed");
-  const identities = await readPrivateJSON<HostIdentities>(request.identities);
-  const bootstrap = await readPrivateJSON<Web2BootstrapRelease>(request.bootstrap, LIMIT);
-  const files = await composeHost({ facts, services: JSON.parse(text), identities, issuer: request.issuer, bootstrap,
-    now: interrupted ? Date.parse(interrupted.review.issuedAt) : Date.now(), firstSetup: request.playbackSetup === "first" });
+  const { files, identities, bootstrap } = await composeInputs(request,
+    interrupted ? Date.parse(interrupted.review.issuedAt) : Date.now());
   const plan = files.provision.bindingPolicyBody.graph.probePlanFile;
-  await write(plan, []).catch(async (error: NodeJS.ErrnoException) => {
-    if (error.code !== "EEXIST" || JSON.stringify(JSON.parse(await readFile(plan, "utf8"))) !== "[]") throw error;
+  await writePrivateFileOnce(plan, Buffer.from(encode([]))).catch(async (error: NodeJS.ErrnoException) => {
+    if (error.code !== "EEXIST") throw error;
+    const existing = await readPrivateJSON<unknown>(plan).catch(() => null);
+    assert(Array.isArray(existing) && existing.length === 0,
+      request.playbackSetup ? "private_live_probe_plan_invalid" : "host_setup_probe_plan_invalid");
   });
   // Contains only derived public files. An interrupted copy is safe to discard.
   const stage = output + ".new";
@@ -224,6 +245,12 @@ export async function runHostCompose(action: string, requestFile: string): Promi
       ...(redirect && tls ? { redirect: { tls, records: redirectRecords(tls, redirect.serverIpv4) } } : {}) };
   }
   if (action === "playback-attempt") return playbackAttempt(requestFile);
+  if (action === "validate-playback") {
+    const request = await readPrivateJSON<ComposeRequest>(requestFile, LIMIT);
+    assert(request.playbackSetup === "first" && !request.approved, "private_live_preparation_changed");
+    const { identities } = await composeInputs(request, Date.now());
+    return { identities, servicesSha256: request.servicesSha256 };
+  }
   if (action === "compose") return compose(await readPrivateJSON<ComposeRequest>(requestFile, LIMIT));
   if (action === "ens") {
     // An upgrade names the community itself. It reads the installed plan.

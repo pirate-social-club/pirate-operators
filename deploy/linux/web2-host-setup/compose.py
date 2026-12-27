@@ -427,26 +427,33 @@ class ComposeSteps(WriterSteps):
         private = "playback" in facts and "returning" not in facts
         pinned = self.done.get("playback")
         require(pinned is None or private and pinned["host"] == str(output), "inputs_changed_after_prepare")
-        # Bind the destination before the service account can publish a receipt.
-        # The receipt itself is still independently reproduced on an interrupted first run.
-        if private:
-            data = json.dumps([self.fixed, facts, self.done["issuer"], self.done["identities"]], sort_keys=True)
-            intent = {"host": str(output), "servicesSha256": pin, "digest": hashlib.sha256(data.encode()).hexdigest()}
-            require(self.step("playback_intent", lambda: intent) == intent, "inputs_changed_after_prepare")
-        self.write(services, text, owned=True)
-        mode = "resume" if pinned or prior else "first"
-        saved = self.node("web2-host-compose-cli.ts", "--action", "compose", "--request", self.request("compose", {
+        request = {
             "facts": facts, "services": str(services), "servicesSha256": pin, "identities": str(self.root / "public/identities.json"),
             "issuer": self.done["issuer"], "bootstrap": str(self.inbox / "bootstrap-body.json"), "output": str(output),
-            **({"playbackSetup": mode} if private else {}),
             # The reviewer approved one set of files. A later run only checks it.
-            **({"approved": True} if "provisioned" in self.done else {})}))
+            **({"approved": True} if "provisioned" in self.done else {})}
+        if private:
+            selected = self.done["identities"]["identities"]
+            request.update(playbackSetup="resume" if pinned or prior else "first", selectedIdentities=selected)
+            data = json.dumps([self.fixed, facts, self.done["issuer"], self.done["identities"]], sort_keys=True)
+            intent = {"host": str(output), "servicesSha256": pin, "digest": hashlib.sha256(data.encode()).hexdigest()}
+            require(self.done.get("playback_intent", intent) == intent, "inputs_changed_after_prepare")
+        self.write(services, text, owned=True)
+        if private and "playback_intent" not in self.done:
+            # A rejected selection can be corrected until publication becomes possible.
+            checked = self.node("web2-host-compose-cli.ts", "--action", "validate-playback", "--request",
+                                self.request("compose", request))
+            require(checked == {"identities": selected, "servicesSha256": pin}, "private_live_preparation_changed")
+            self.save("playback_intent", intent)
+        saved = self.node("web2-host-compose-cli.ts", "--action", "compose", "--request", self.request("compose", request))
         if private:
             # A receipt belongs to the service account. Keep an independent
             # digest in the setup journal before recognition or host review.
             reason = "private_live_preparation_changed"
             require(pinned or not any(k in self.done for k in ("attempts", "prepare", "review", "signed", "provisioned")), reason)
             files, review = saved["files"], saved["review"]
+            require(review.get("servicesSha256") == pin and review.get("communityId") == selected["communityId"]
+                    and review.get("addresses") == selected["addresses"], reason)
             for name, field in (("provision.json", "provisionSha256"), ("private-live.json", "playbackSha256"),
                                 ("private-live-units.json", "playbackUnitsSha256")):
                 require(files.get(name) and files[name] == review.get(field), reason)
