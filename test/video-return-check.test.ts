@@ -3,6 +3,8 @@ import { createRequire } from "node:module";
 import test, { type TestContext } from "node:test";
 import { CommunityError, hashJson } from "../packages/community/common.ts";
 import type { MediaFeedItem, MediaRecord, MediaStatus } from "../packages/community-media/contracts.ts";
+import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
+import { videoPostingSteps } from "../services/posting-steps.ts";
 import { droppedReason } from "../packages/community-media/validation.ts";
 import { communityMediaApi } from "../services/community-media-api.ts";
 import { actor, fixture } from "./community-media-fixture.ts";
@@ -14,7 +16,7 @@ const { MediaAttemptController, mediaNeedsStartOver } = await web("src/media/med
 const { mediaClient } = await web("src/media/client.ts");
 const { memory, retained } = await web("test/media-source-repair2-helpers.ts");
 
-async function recording(t: TestContext, loseReserve = false) {
+async function recording(t: TestContext, loseReserve = false, postingSteps = false) {
   const initial = await fixture(t);
   initial.allowPublic();
   let site = initial, session = actor;
@@ -88,6 +90,15 @@ async function recording(t: TestContext, loseReserve = false) {
         const items = [...posts.values()].filter(item => !id || item.id === id);
         return Response.json({ version: "pirate.community-media/1", items, cursor: null });
       }
+    }
+    // The offline processor has no publisher. Add the public progress
+    // projection to the real status without changing the stored job.
+    if (postingSteps && method === "GET" && response.ok && path === "/api/media/" + queued?.id) {
+      const status = await response.json() as MediaStatus;
+      const row = await site.repository.get(status.id);
+      const progress = videoPostingSteps({ ...row, publicationConsent: VIDEO_CONSENT }, site.now());
+      if (status.ready) for (const step of progress.steps ?? []) step.state = "done";
+      return Response.json({ ...status, ...progress });
     }
     if (method === "GET") return response;
     assert.equal(headers.get("x-media-account"), actor.accountId);
@@ -184,6 +195,10 @@ async function recording(t: TestContext, loseReserve = false) {
       pauseQueue = true;
       assert.equal((await first.submit()).state, "queued");
       assert.equal(value().pending, null);
+      if (postingSteps) {
+        assert.equal((await first.refresh()).state, "queued");
+        assert.equal(value().pending, null);
+      }
       site.revokePublic();
       await processVideo(id);
       site.allowPublic();
@@ -191,7 +206,7 @@ async function recording(t: TestContext, loseReserve = false) {
       assert.equal(failed.error, "media_public_posting_not_permitted");
       assert.equal(failed.canRetry, true);
     },
-    async rollBackQueue(permissionFailure = false) {
+    async rollBackQueue(permissionFailure = false, beforeProcessing?: () => Promise<void>) {
       assert.ok(queued?.sourceKey);
       assert.equal(queued.id, id);
       assert.ok(posts.has(postId(id)));
@@ -205,6 +220,7 @@ async function recording(t: TestContext, loseReserve = false) {
         "UPDATE community_media SET revision=?,state=?,expires_at=?,ready_at=0,body=? WHERE id=?",
       ).bind(queued.revision, queued.state, queued.expiresAt, JSON.stringify(queued), id).run();
       assert.deepEqual(await initial.repository.get(id), queued);
+      await beforeProcessing?.();
       if (permissionFailure) initial.revokePublic();
       await processVideo(id);
       initial.allowPublic();
@@ -823,8 +839,60 @@ for (const command of ["upload", "withdraw"] as const)
     assert.deepEqual(f.counts(), once);
   });
 
+for (const action of ["retry", "stale Start over"])
+  test(`lost upload followed by a queued poll, reload and permission failure, ${action}`, async (t) => {
+    const f = await recording(t, true, true);
+    const sender = f.tab();
+    await sender.openNew();
+    await assert.rejects(sender.submit(), /lost upload reply after publication/);
+    const ready = await f.initial.repository.get(f.id);
+    assert.equal(ready.state, "ready");
+    const before = structuredClone(f.attempts);
+    const page = f.tab();
+    f.calls.length = 0;
+    await f.rollBackQueue(true, async () => {
+      const status: MediaStatus = await sender.refresh();
+      assert.equal(status.state, "queued");
+      assert.deepEqual(status.steps?.map(step => step.key), ["converting", "saving", "publishing"]);
+      sender.dispose();
+      assert.equal((await page.openNew()).status.state, "queued");
+      await f.checkCopy();
+      assert.deepEqual(f.attempts, before);
+    });
+    before.processing.push(f.id); // Only the restored worker itself may run.
+    f.calls.length = 0;
+    await page.refresh();
+    assert.deepEqual(f.calls, ["GET /api/media/" + f.id + " 200"]);
+    assert.equal(f.first.current.pending, "reserve");
+    assert.equal(f.first.current.status, null);
+    const press = action === "retry" ? page.submit() : f.first.startOver();
+    const result = await press.then(() => "accepted", String);
+    t.diagnostic(JSON.stringify({ action, result, calls: f.calls, attempts: f.attempts, counts: f.counts() }));
+    assert.deepEqual(f.attempts, before);
+    assert.notEqual(result, "accepted");
+    assert.equal(f.value().pending, "upload");
+    assert.equal(f.value().commandDispatched, true);
+    assert.equal(f.value().missing, true);
+    await assert.rejects(f.tab().begin(f.input));
+    await assert.rejects(page.discard());
+    await f.checkCopy();
+    // Restore the matching ready row, without processing or posting again.
+    await f.initial.repository.save(await f.initial.repository.get(f.id), { ...ready, error: undefined });
+    const settled = await page.refresh();
+    assert.equal(settled.ready.id, f.id);
+    assert.equal(f.value().pending, null);
+    assert.equal(f.value().commandDispatched, false);
+    assert.equal(f.value().missing, undefined);
+    assert.equal(await f.tab().openNew(), null);
+    assert.equal(f.value(), null);
+    assert.deepEqual(f.attempts, before);
+    assert.ok(f.calls.every(call => call.startsWith("GET ")));
+    assert.equal(f.initial.sends(), 1);
+    assert.deepEqual(f.counts(), once);
+  });
+
 test("an acknowledged queue failure without earlier uncertainty can be retried once", async (t) => {
-  const f = await recording(t);
+  const f = await recording(t, false, true);
   await f.failAfterAcknowledgement();
   const page = f.tab();
   assert.equal((await page.openNew()).status.state, "failed");
