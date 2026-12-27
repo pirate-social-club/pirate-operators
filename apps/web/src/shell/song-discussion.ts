@@ -4,27 +4,30 @@ import type { CommunityPagesProps } from "./community-pages.tsx";
 import { recheckSessionOn401 } from "../live/session-recheck.ts";
 import {
   DiscussionSessionExpired, readSongVote, readThread, sendCommand,
-  type Action, type Command, type SongVote, type Thread, type Vote,
+  type Acknowledgement, type Action, type Command, type SongVote, type Thread, type Vote,
 } from "./song-discussion-client.ts";
 
 interface Drafts {
   target: string | null;
   text: Map<string | null, string>;
   uncertain?: Command[];
-  readback?: "saved" | "refused";
+  readback?: Acknowledgement | "refused";
   pages?: number;
 }
 // Survives route changes only in this tab. No session credentials go into drafts.
 const drafts = new Map<string, Drafts>();
 type Intent = { kind: "compose"; parentId: string | null } | Omit<Extract<Action, { kind: "vote" }>, "version">;
 const storageFailure = "Couldn’t save the request in this tab. This attempt wasn’t sent.";
+const savedNotice = "Change saved.";
 const refused = "Couldn’t save this change.";
 const unavailable = "Couldn’t load comments. Please try again.";
 
 export function createSongDiscussion(props: CommunityPagesProps, post: () => string | undefined) {
   const [data, setData] = createSignal<Thread | SongVote>();
   const [loading, setLoading] = createSignal(false);
-  const [notice, setNotice] = createSignal("");
+  const [feedback, setFeedback] = createSignal({ message: "", offPage: false });
+  const notice = () => feedback().message;
+  const setNotice = (message: string, offPage = false) => setFeedback({ message, offPage });
   const [draft, setDraft] = createSignal<Drafts>({ target: null, text: new Map() });
   let input: HTMLInputElement | undefined;
   const song = () => JSON.stringify([props.communityId, post()]);
@@ -108,7 +111,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   // include draft text or offer a write on the strength of an old viewer.
   const readFailure = (optional = false) => {
     if (joining) joining.interrupted = true;
-    if (draft().readback) return (draft().readback === "saved" ? "Change saved. " : refused + " ") + unavailable;
+    if (draft().readback) return (draft().readback === "refused" ? refused + " " : "Change saved. ") + unavailable;
     if (draft().uncertain?.length) return "Couldn’t confirm your change. " + unavailable;
     return optional && !joining ? "" : unavailable;
   };
@@ -119,7 +122,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     setNotice(readFailure());
     return recheckSessionOn401();
   };
-  const read = async (scope: Scope, mode: "initial" | "more" | "retry" | "refresh" = "refresh") => {
+  const read = async (scope: Scope, mode: "initial" | "more" | "retry" | "refresh" = "refresh", cleanupFailed = false) => {
     const more = mode === "more";
     scope.approved = undefined;
     const author = props.session?.authorId;
@@ -189,8 +192,12 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       if (saved.readback || superseded.size || target !== saved.target)
         save({ ...saved, target, uncertain, readback: undefined });
       setData(voteOnly ?? result);
-      if (saved.readback === "refused") setNotice(refused);
-      else if (voteOnly && saved.readback === "saved") setNotice("Change saved.");
+      // The receipt confirms the write even when its row is beyond the loaded pages.
+      const receipt = saved.readback;
+      const offPage = typeof receipt === "object" && !result?.comments.some(row => row.id === receipt.commentId);
+      const warning = cleanupFailed ? " Couldn’t clear the request in this tab." : "";
+      if (receipt === "refused") setNotice(refused + warning);
+      else if (receipt && (offPage || voteOnly || cleanupFailed)) setNotice(savedNotice + warning, offPage);
       else if (superseded.size) setNotice("Your vote has changed since this request.");
       else setNotice("");
       return voteOnly ?? result;
@@ -252,7 +259,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     const pending = draft().uncertain?.includes(command);
     const retrying = pending || !!slot?.storedId;
     if (!pending) save({ ...draft(), uncertain: [command, ...(draft().uncertain ?? [])] });
-    let accepted: boolean;
+    let accepted: Acknowledgement | false;
     try {
       accepted = await sendCommand(post()!, session.csrf, command, scope.stop.signal);
     } catch (error) {
@@ -277,10 +284,8 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       saved.text.delete(command.parentId);
       saved.target = null;
     }
-    save({ ...saved, readback: accepted ? "saved" : "refused" });
-    const fresh = await read(scope);
-    if (fresh && !cleared && active(scope))
-      setNotice((accepted ? "Change saved. " : refused + " ") + "Couldn’t clear the request in this tab.");
+    save({ ...saved, readback: accepted || "refused" });
+    const fresh = await read(scope, "refresh", !cleared);
     if (fresh && thread() && accepted && command.kind === "comment") focus();
   }
   // The current song and author scope the draft. Only an explicit selection
@@ -437,6 +442,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   }
   return {
     thread, songVote, verified, canJoin, canDraft, busy, locked, notice, text, target, replying, missingParent, tooLong, edit, load,
+    savedOffPage: () => !!thread() && feedback().offPage,
     verify: () => request(),
     inputLocked, pendingComment: () => !!pendingComment(), uncertain: () => !!draft().uncertain?.length,
     bind: (element: HTMLInputElement) => { input = element; },

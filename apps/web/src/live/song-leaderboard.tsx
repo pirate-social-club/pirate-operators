@@ -2,7 +2,7 @@ import type { JSX } from "@solidjs/web";
 import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
 import { RECORDS_EPOCH_START, RECORDS_PERIOD_SECONDS } from "../../../../packages/protocol/records.ts";
 import type { CommunityFeed, CommunitySessionView } from "../api-contract.ts";
-import type { ShellSongLeaderboard, SongLeaderboardSource } from "../shell/interfaces.ts";
+import type { ShellSongLeaderboard, SongLeaderboardScope, SongLeaderboardSource } from "../shell/interfaces.ts";
 import { LeaderboardPage } from "../shell/leaderboard/leaderboard.tsx";
 import type { Leaderboard } from "../shell/leaderboard/projection.ts";
 import { sameSongLeaderboardScope, songLeaderboardScope } from "../shell/song-leader-row.tsx";
@@ -32,8 +32,14 @@ interface Opening {
 const unavailable = { kind: "unavailable" } as const;
 const loading = { kind: "loading" } as const;
 
+type Grant = NonNullable<ReturnType<SongLeaderboardSource>> & {
+  signal?: AbortSignal;
+  current?(): boolean;
+  recheck?(): void;
+};
+
 export function createSongLeaderboard(
-  source: SongLeaderboardSource,
+  source: (scope: SongLeaderboardScope, page: Selection) => Grant | undefined,
   selection: () => Selection | undefined,
   shell: { depth(): number; setDepth(index: number): void; signIn(): void },
 ) {
@@ -62,24 +68,30 @@ export function createSongLeaderboard(
     if (!scope) return;
     const now = Date.now();
     if (!(sessionEnd() > now)) return;
-    let grant: ReturnType<SongLeaderboardSource>;
+    let grant: Grant | undefined;
     try {
-      grant = source(scope);
+      grant = source(scope, current.page);
     } catch {
       return;
     }
-    if (grant?.verified !== true || !grant.scope || !sameSongLeaderboardScope(scope, grant.scope) ||
+    if (grant?.verified !== true || grant.signal?.aborted || !grant.scope || !sameSongLeaderboardScope(scope, grant.scope) ||
         !Number.isSafeInteger(grant.expiresAt) || grant.expiresAt <= now) return;
     const epoch = RECORDS_EPOCH_START * 1000, day = RECORDS_PERIOD_SECONDS * 1000;
     const tomorrow = epoch + (Math.floor((now - epoch) / day) + 1) * day;
     return { scope, grant, href: location.href, expires: Math.min(grant.expiresAt, sessionEnd(), tomorrow) };
   });
   type Request = NonNullable<ReturnType<typeof request>>;
+  const activeRead = (next: Request) => next.href === location.href && request() === next &&
+    Date.now() < next.expires && !next.grant.signal?.aborted && (next.grant.current?.() ?? true);
   const [reply, setReply] = createSignal<{ request: Request; board: Leaderboard }>();
   createEffect(request, next => {
     setReply(undefined);
     if (!next) return;
     const stop = new AbortController();
+    next.grant.signal?.addEventListener("abort", retry);
+    // Back from the page cache can rotate the tab marker without ending the login.
+    const resume = (event: PageTransitionEvent) => { if (event.persisted) retry(); };
+    if (next.grant.signal) window.addEventListener("pageshow", resume);
     const timer = window.setTimeout(retry, next.expires - Date.now());
     const read = async () => {
       let board: Leaderboard;
@@ -88,21 +100,29 @@ export function createSongLeaderboard(
       } catch {
         board = unavailable;
       }
-      if (!stop.signal.aborted && next.href === location.href && request() === next && Date.now() < next.expires)
-        setReply({ request: next, board });
+      if (stop.signal.aborted || !activeRead(next)) return;
+      if (board.kind === "signed-out" && next.grant.recheck) {
+        next.grant.recheck();
+        board = unavailable;
+      }
+      setReply({ request: next, board });
     };
     void read();
-    return () => { window.clearTimeout(timer); stop.abort(); };
+    return () => {
+      next.grant.signal?.removeEventListener("abort", retry);
+      if (next.grant.signal) window.removeEventListener("pageshow", resume);
+      window.clearTimeout(timer);
+      stop.abort();
+    };
   });
   const snapshot = createMemo(() => {
     const result = reply();
     if (!result || request() !== result.request) return;
-    return { scope: result.request.scope, board: result.board, verified: true, fresh: true };
+    return { scope: result.request.scope, board: result.board, verified: result.request.grant.verified, fresh: true };
   });
   const current = () => {
     const next = request();
-    return next && Date.now() < next.expires && location.href === next.href
-      ? snapshot() : undefined;
+    return next && activeRead(next) ? snapshot() : undefined;
   };
   const board = (): Leaderboard => {
     const page = selected()?.page;
@@ -202,7 +222,16 @@ export function createSongLeaderboard(
         {shown => (
           <div ref={dialog} role="dialog" aria-modal="true" aria-label="Song leaderboard"
             class="fixed inset-0 z-50 overflow-y-auto overscroll-contain bg-background"
-            onKeyDown={event => { if (event.key === "Escape") back(shown); }}>
+            onKeyDown={event => {
+              if (event.key === "Escape") back(shown);
+              if (event.key !== "Tab") return;
+              const buttons = event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)");
+              const first = buttons[0], last = buttons[buttons.length - 1];
+              if (first && document.activeElement === (event.shiftKey ? first : last)) {
+                event.preventDefault();
+                (event.shiftKey ? last : first).focus({ preventScroll: true });
+              }
+            }}>
             <LeaderboardPage title={selected()?.song?.manifest.title ?? shown.title} board={board()}
               onBack={() => back(shown)} onSignIn={() => back(shown, true)} onRetry={retry} />
           </div>

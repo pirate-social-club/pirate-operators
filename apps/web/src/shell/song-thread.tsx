@@ -126,11 +126,14 @@ export function SongThread(props: { discussion: Discussion; handle?: string | nu
               </form>
               <Show when={discussion.tooLong()}><p role="alert">Use at most 1,000 characters.</p></Show>
             </Show>
+            <Show when={discussion.savedOffPage()}>
+              <p role="alert" aria-live="assertive" class="mt-1 text-sm md:mt-5">{discussion.notice()}</p>
+            </Show>
           </div>
         )}
       </Show>
       {/* A background read should not interrupt a player or owner action. */}
-      <Show when={held() || discussion.notice()}>
+      <Show when={held() || (discussion.notice() && !discussion.savedOffPage())}>
         <div role={discussion.thread() ? "alert" : undefined}
           aria-live={discussion.thread() ? "assertive" : "polite"}
           class="flex flex-wrap items-center gap-2 text-sm">

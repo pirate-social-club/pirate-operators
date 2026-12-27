@@ -54,6 +54,7 @@ async function startSongStatusFixture(state: {
   publishedInFeed: boolean;
   resumePosts: number;
   completed?: number;
+  receipt?: { postedAt: number; publishedAt: number; observedAt: number };
   failReads?: boolean;
   failedReads?: number;
   /** A failing job read is answered only once this settles. */
@@ -61,7 +62,7 @@ async function startSongStatusFixture(state: {
 }) {
   let origin = "";
   let masterUploaded = false;
-  let sealed = false;
+  let seals = 0;
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const p = url.pathname;
@@ -167,7 +168,7 @@ async function startSongStatusFixture(state: {
             postId: POST_ID,
             title: "Midnight Harbor",
             state: masterUploaded ? "uploaded" : "reserved",
-            jobId: sealed ? JOB_ID : null,
+            jobId: seals > 0 ? JOB_ID : null,
           },
         ],
       });
@@ -185,7 +186,7 @@ async function startSongStatusFixture(state: {
       return json(res, 200, { sealed: true });
     }
     if (p.endsWith("/seal") && m === "POST") {
-      sealed = true;
+      seals += 1;
       return json(res, 202, { jobId: JOB_ID, postId: POST_ID });
     }
     if (p.startsWith("/api/jobs/") && p.endsWith("/resume") && m === "POST") {
@@ -200,6 +201,7 @@ async function startSongStatusFixture(state: {
         await state.held;
         return json(res, 503, { error: "community_service_unavailable" });
       }
+      const receipt = state.receipt;
       return json(res, 200, {
         schema: "pirate.publication-job-view/1",
         jobId: JOB_ID,
@@ -208,6 +210,13 @@ async function startSongStatusFixture(state: {
         phase: state.jobPhase,
         resumable: state.jobPhase === "uncertain",
         errorCode: state.jobErrorCode,
+        ...(receipt && {
+          posted: true,
+          ...receipt,
+          steps: ["checking", "saving", "registering", "publishing"].map((key) => ({
+            key, state: "done", startedAt: receipt.postedAt - 1_000,
+          })),
+        }),
         ...(state.completed === undefined
           ? {}
           : { progress: { completed: state.completed, total: 6 } }),
@@ -241,6 +250,7 @@ async function startSongStatusFixture(state: {
   });
   return {
     origin,
+    seals: () => seals,
     close: () =>
       new Promise<void>((resolve) => {
         // The page can still poll during teardown. Stop accepting connections
@@ -325,6 +335,30 @@ test("a song reads as posting from Post to View song, through server pauses, wit
   }
 });
 
+async function readUnlistedSong(page: import("@playwright/test").Page, origin: string) {
+  const job = await page.waitForResponse(`${origin}/api/jobs/${encodeURIComponent(JOB_ID)}`);
+  // Ignore the feed loaded on navigation. This read follows the job.
+  const feed = await page.waitForResponse(`${origin}/api/feed`);
+  expect(job.status()).toBe(200);
+  expect(feed.status()).toBe(200);
+  expect(await feed.json()).toMatchObject({ communityId: COMMUNITY_ID, posts: [] });
+  const answer = await job.json();
+  expect(answer).toMatchObject({
+    jobId: JOB_ID, submissionId: SUBMISSION_ID, postId: POST_ID,
+    phase: "published", resumable: false, errorCode: null,
+  });
+  return answer;
+}
+
+async function expectStillPosting(page: import("@playwright/test").Page) {
+  const posted = page.locator("[data-posted-song]");
+  await expect(posted).toHaveAttribute("data-posted-song-status", "reconciling");
+  await expect(posted.getByRole("heading", { name: "Posting your song", exact: true })).toBeVisible();
+  await expect(posted.getByRole("heading", { name: "Posted", exact: true })).toHaveCount(0);
+  await expect(posted.getByText("It doesn’t show here yet.", { exact: true })).toHaveCount(0);
+  await expect(posted.getByRole("link")).toHaveCount(0);
+}
+
 test("a published song the feed never shows stops blocking another post after a minute", async ({
   page,
 }) => {
@@ -338,20 +372,66 @@ test("a published song the feed never shows stops blocking another post after a 
   const srv = await startSongStatusFixture(state);
   try {
     await page.clock.install();
-    await submitSong(page, srv.origin);
-    const heading = page.getByRole("heading", { name: "Posting your song", exact: true });
+    const [job] = await Promise.all([readUnlistedSong(page, srv.origin), submitSong(page, srv.origin)]);
+    expect(job.progress).toEqual({ completed: 6, total: 6 });
+    expect(job).not.toHaveProperty("posted");
     const another = page.getByRole("button", { name: "Post another song", exact: true });
-    await expect(heading).toBeVisible();
+    await expectStillPosting(page);
     // Later reads of the same state must not start the minute again.
     await page.clock.runFor(45_000);
-    await expect(heading).toBeVisible();
+    await expectStillPosting(page);
     await expect(another).toHaveCount(0);
     await page.clock.runFor(16_000);
-    await expect(page.getByRole("heading", { name: "Posted", exact: true })).toBeVisible();
-    await expect(page.getByText("It doesn’t show here yet.", { exact: true })).toBeVisible();
     await expect(another).toBeVisible();
+    await expect(another).toBeEnabled();
+    await expectStillPosting(page);
     await another.click();
     await expect(page.locator("#song-track-title")).toBeEditable();
+    await expect(page.locator("#song-track-title")).toHaveValue("");
+    expect(srv.seals()).toBe(1);
+    expect(state.resumePosts).toBe(0);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("a published song the feed never shows says Posted a minute after its receipt", async ({
+  page,
+}) => {
+  const postedAt = 100_000;
+  const receipt = { postedAt, publishedAt: 101_000, observedAt: postedAt + 59_999 };
+  const state = {
+    jobPhase: "published",
+    jobErrorCode: null,
+    publishedInFeed: false,
+    resumePosts: 0,
+    receipt,
+  };
+  const srv = await startSongStatusFixture(state);
+  try {
+    const [first] = await Promise.all([readUnlistedSong(page, srv.origin), submitSong(page, srv.origin)]);
+    expect(first).toMatchObject({ posted: true, ...receipt });
+    const another = page.getByRole("button", { name: "Post another song", exact: true });
+    await expectStillPosting(page);
+    await expect(another).toBeVisible();
+    await expect(another).toBeEnabled();
+
+    receipt.observedAt = postedAt + 60_000;
+    const [next] = await Promise.all([
+      readUnlistedSong(page, srv.origin),
+      page.evaluate(() => window.dispatchEvent(new Event("online"))),
+    ]);
+    expect(next).toMatchObject({ posted: true, ...receipt });
+    await expect(page.getByRole("heading", { name: "Posted", exact: true })).toBeVisible();
+    await expect(page.getByText("It doesn’t show here yet.", { exact: true })).toBeVisible();
+    await expect(page.locator("[data-posted-song]").getByRole("link")).toHaveCount(0);
+    await expect(another).toBeVisible();
+    await expect(another).toBeEnabled();
+    await another.click();
+    await expect(page.locator("#song-track-title")).toBeEditable();
+    await expect(page.locator("#song-track-title")).toHaveValue("");
+    expect(srv.seals()).toBe(1);
+    expect(state.resumePosts).toBe(0);
   } finally {
     await srv.close();
   }

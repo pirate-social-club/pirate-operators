@@ -256,6 +256,7 @@ function studyAvailable(
 interface CommunityIntegrations {
   integrations?: ShellIntegrations;
   songLeaderboardSource?: SongLeaderboardSource;
+  createMemberBoard?: CreateSongBoard;
 }
 
 export function App(props: CommunityIntegrations & { songVerification?: SongVerificationFixture } = {}) {
@@ -286,7 +287,8 @@ export function App(props: CommunityIntegrations & { songVerification?: SongVeri
     </>;
   }
   const songVerification = props.songVerification;
-  if (!songVerification && !props.songLeaderboardSource) return <CommunityPage integrations={props.integrations} />;
+  if (!songVerification && !props.songLeaderboardSource)
+    return <CommunityPage integrations={props.integrations} createMemberBoard={props.createMemberBoard} />;
   return (
     <DeferredFeatureBoundary feature="Song actions" asMain>
       <LazySongActions Page={CommunityPage} integrations={props.integrations}
@@ -298,6 +300,7 @@ export function App(props: CommunityIntegrations & { songVerification?: SongVeri
 function CommunityPage(props: {
   integrations?: ShellIntegrations;
   createBoard?: CreateSongBoard;
+  createMemberBoard?: CreateSongBoard;
   onChatAuth?: (auth: ChatAuth) => void;
 }) {
   const walletPage = isWalletPage(location.pathname);
@@ -3574,19 +3577,26 @@ function CommunityPage(props: {
     shown: () => !walletPage && !practiceOpen() &&
       (view() === "community" || (view() === "home" && !fullScreenHome())),
   });
-  // A named song can be reached from Home without remounting the application.
-  // Keep the callback stable through sign-in and load the sheet only on a command.
+  // Only offer the ordinary check for a bounded session on this community.
+  // The private song read still decides whether this viewer can participate.
+  const songCheckReady = () => {
+    if (publicService) return namedReady() && !!window.pirateAddressGuard;
+    const current = session();
+    return !!current?.communityId && current.communityId === boot()?.communityId &&
+      !accountInDoubt() && (current.expiresInMs ?? 0) > 0;
+  };
   type SongCheck = ReturnType<typeof import("../shell/song-verification.tsx").createSongVerification>;
   const [songCheck, setSongCheck] = createSignal<SongCheck>();
   const verifyMemberSong: NonNullable<ShellIntegrations["verifySongEngagement"]> = async scope => {
     const { createSongVerification } = await import("../shell/song-verification.tsx");
-    if (!appOwner || scope.signal.aborted || !namedReady()) return false;
+    if (!appOwner || scope.signal.aborted || !songCheckReady()) return false;
     const check = songCheck() ?? runWithOwner(appOwner, () => createSongVerification("member"));
     setSongCheck(check);
     return check.verify(scope);
   };
-  if (props.createBoard) {
-    songBoard = props.createBoard(() => {
+  const createBoard = props.createBoard ?? props.createMemberBoard;
+  if (createBoard) {
+    songBoard = createBoard(() => {
       if (view() !== "song" || walletPage || practiceOpen() || paymentPage() || !showsPage() ||
           routeNotice() || liveWatchPostId() || !boot() || notOpen()) return;
       return {
@@ -3599,6 +3609,7 @@ function CommunityPage(props: {
       };
     }, {
       depth: () => navDepth, setDepth: value => { navDepth = value; },
+      recheckSession: () => void refreshSession({ timeoutMs: SIGN_IN_REQUEST_TIMEOUT_MS }),
       signIn: () => void startFreshSignIn(),
     });
   }
@@ -3980,7 +3991,7 @@ function CommunityPage(props: {
                 danceSongSwitch: danceSongSwitch(),
                 songOperator: songOperator(),
                 verifySongEngagement: props.integrations?.verifySongEngagement ??
-                  (namedReady() && window.pirateAddressGuard && !props.createBoard ? verifyMemberSong : undefined),
+                  (!props.createBoard && songCheckReady() ? verifyMemberSong : undefined),
                 songLeaderboard: songBoard?.navigation,
                 useSong: videoPublishing() ? (postId) => openVideoComposer(postId) : undefined,
                 communityMembership: shellMembership(),

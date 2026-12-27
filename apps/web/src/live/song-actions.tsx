@@ -5,7 +5,7 @@ import { createSongLeaderboard } from "./song-leaderboard.tsx";
 
 export type CreateSongBoard = (
   selection: Parameters<typeof createSongLeaderboard>[1],
-  shell: Parameters<typeof createSongLeaderboard>[2],
+  shell: Parameters<typeof createSongLeaderboard>[2] & { recheckSession(): void },
 ) => ReturnType<typeof createSongLeaderboard>;
 
 export function SongActions(props: {

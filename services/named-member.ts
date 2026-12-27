@@ -45,10 +45,14 @@ export async function namedSocket(request: Request, db: D1Database, planId: stri
 export async function namedAction(
   request: Request, db: D1Database, planId: string, security: Headers,
   settled: () => Promise<CommunityConfig>, now: () => number, dispatch: (request: Request) => Promise<Response>,
+  readBoard?: (postId: string, origin: string, recheck: () => Promise<void>) => Promise<Response>,
 ) {
   const url = new URL(request.url), path = url.pathname + url.search;
   const route = memberAction(path, request.method, request.headers);
   insist(route && path.startsWith(actionPrefix), "not_found", 404);
+  const name = path.slice(actionPrefix.length);
+  const board = /^posts\/(0x[0-9a-f]{64})\/leaderboard$/.exec(name);
+  if (board) insist(readBoard && !request.body && request.url === url.origin + url.pathname, "not_found", 404);
   const { page, authority, scope } = namedAuthority(request, planId, settled);
   const context = await authority();
   security.set("access-control-allow-origin", page);
@@ -59,7 +63,10 @@ export async function namedAction(
     security.set("access-control-allow-headers", route.fields.join(", "));
     return new Response(null, { status: 204, headers: security });
   }
-  const name = path.slice(actionPrefix.length);
+  // Keep the original bearer request. A forwarded action carries a cached principal.
+  if (board && readBoard) return readBoard(board[1], context.origin, async () => {
+    insist((await authority()).origin === context.origin, "community_authority_changed", 409);
+  });
   const payer = name.startsWith("payer/");
   const session = payer ? undefined : await namedAccountSession(request, db, context, now(), "action", route);
   const headers = new Headers({ origin: context.service, accept: route.answer.type });

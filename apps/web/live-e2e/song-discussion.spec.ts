@@ -128,6 +128,87 @@ test("member switches and clears post and comment votes from authoritative score
   expect(writes).toHaveLength(6);
 });
 
+async function failNextCommentRemoval(page: Page, failure: string) {
+  await page.evaluate(mode => {
+    const remove = Storage.prototype.removeItem;
+    Storage.prototype.removeItem = function (this: Storage, key: string) {
+      if (this !== sessionStorage || !key.startsWith("pirate.comment.")) return remove.call(this, key);
+      Storage.prototype.removeItem = remove;
+      if (mode === "ignore") return;
+      if (mode === "read-only") {
+        const set = Storage.prototype.setItem;
+        Storage.prototype.setItem = function (this: Storage, name: string, value: string) {
+          if (this === sessionStorage && name === key) throw new DOMException("Read only");
+          return set.call(this, name, value);
+        };
+      }
+      throw new DOMException("Removal denied");
+    };
+  }, failure);
+}
+
+for (const kind of ["comment", "reply"]) for (const { mobile, failedRemoval } of [
+  { mobile: false, failedRemoval: false },
+  { mobile: true, failedRemoval: false },
+  { mobile: true, failedRemoval: true },
+]) {
+  const screen = failedRemoval ? "phone with failed removal" : mobile ? "phone" : "desktop";
+  test(`an acknowledged ${kind} on page two is confirmed without fetching it on ${screen}`, async ({ page }) => {
+    if (mobile) await page.setViewportSize({ width: 360, height: 800 });
+    await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+    const roots = Array.from({ length: 25 }, (_, i) => ({ ...first, id: (i + 1).toString(16).padStart(64, "0"),
+      body: "Verse " + (i + 1) }));
+    const last = roots[24]!;
+    // Identical text by the same member is not the acknowledged row.
+    const saved = { ...last, id: "f".repeat(64), parentId: kind === "reply" ? last.id : null };
+    const writes: unknown[] = [], cursors: string[] = [];
+    await page.route(origin + post + "**", route => {
+      const request = route.request();
+      if (request.method() === "POST") {
+        const command = request.postDataJSON();
+        writes.push(command);
+        return route.fulfill({ json: { requestId: command.requestId, targetId: saved.id } });
+      }
+      const cursor = new URL(request.url()).searchParams.get("cursor");
+      if (cursor) cursors.push(cursor);
+      return route.fulfill({ json: { ...member, comments: cursor ? [saved] : roots,
+        commentCount: writes.length ? 26 : 25, nextCursor: writes.length && !cursor ? last.id : null } });
+    });
+    await page.goto(songUrl);
+    const root = page.getByRole("textbox", { name: "Add a comment" });
+    const reply = page.getByRole("button", { name: "Reply", exact: true });
+    await expect(reply).toHaveCount(25);
+    if (mobile) await reply.last().scrollIntoViewIfNeeded();
+    if (kind === "reply") {
+      await root.fill("Keep this draft");
+      await reply.last().click();
+    }
+    await page.getByRole("textbox", { name: "Add a " + kind }).fill(saved.body);
+    if (mobile) await expect(reply.last()).toBeInViewport({ ratio: 1 });
+    if (failedRemoval) await failNextCommentRemoval(page, kind === "reply" ? "ignore" : "throw");
+    await page.getByRole("button", { name: "Send " + kind, exact: true }).click();
+    const message = failedRemoval ? "Change saved. Couldn’t clear the request in this tab." : "Change saved.";
+    const notice = page.getByText(message, { exact: true });
+    const copies = page.getByText(saved.body, { exact: true });
+    await expect(notice).toHaveCount(1);
+    await expect(page.getByRole("region", { name: "Comments", exact: true }).getByRole("alert")).toHaveCount(1);
+    await expect(notice).toBeVisible();
+    if (mobile) {
+      await expect(notice).toBeInViewport({ ratio: 1 });
+      await expect(reply.last()).toBeInViewport({ ratio: 1 });
+    }
+    await expect(root).toHaveValue(kind === "reply" ? "Keep this draft" : "");
+    await expect(copies).toHaveCount(1);
+    expect(cursors).toEqual([]);
+    await page.getByRole("button", { name: "More comments" }).click();
+    await expect(copies).toHaveCount(2);
+    await expect(notice).toHaveCount(0);
+    expect(cursors).toEqual([last.id]);
+    expect(writes).toEqual([{ kind: "comment", parentId: saved.parentId, body: saved.body,
+      authorId: ownerAuthorId, communityId, requestId: expect.any(String) }]);
+  });
+}
+
 test("paged replies, Back, refusal and an uncertain send keep the right draft and request", async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 800 });
   await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
@@ -166,6 +247,7 @@ test("paged replies, Back, refusal and an uncertain send keep the right draft an
   await page.screenshot({ path: test.info().outputPath("member-reply.png") });
   await send.click();
   await expect(page.getByText("Couldn’t save this change.")).toBeVisible();
+  await expect(page.getByText("Change saved.")).toHaveCount(0);
   await expect(reply).toHaveValue("  Last verse ");
   await send.click();
   await page.getByRole("button", { name: "Send reply again" }).click();
@@ -691,6 +773,8 @@ test("a refused retry after a lost receipt keeps the command until acknowledged"
   await draft.fill("  One comment  ");
   await send.click();
   await expect(page.getByText("One comment", { exact: true })).toBeVisible();
+  const notice = page.getByText("Change saved.");
+  await expect(notice).toHaveCount(0);
   await retry.click();
   await expect.poll(() => writes.length).toBe(2);
   await expect(retry).toBeEnabled();
@@ -701,6 +785,7 @@ test("a refused retry after a lost receipt keeps the command until acknowledged"
   await expect(draft).toHaveValue("");
   await expect(draft).toBeEditable();
   await expect(retry).toHaveCount(0);
+  await expect(notice).toHaveCount(0);
   expect(writes).toEqual([writes[0], writes[0], writes[0]]);
 });
 
@@ -1197,22 +1282,7 @@ for (const failure of ["throw", "ignore", "read-only", "read"]) {
       await draft.fill(body);
     };
     await compose();
-    if (failure !== "read") await page.evaluate(mode => {
-      const remove = Storage.prototype.removeItem;
-      Storage.prototype.removeItem = function (this: Storage, key: string) {
-        if (this !== sessionStorage || !key.startsWith("pirate.comment.")) return remove.call(this, key);
-        Storage.prototype.removeItem = remove;
-        if (mode === "ignore") return;
-        if (mode === "read-only") {
-          const set = Storage.prototype.setItem;
-          Storage.prototype.setItem = function (this: Storage, name: string, value: string) {
-            if (this === sessionStorage && name === key) throw new DOMException("Read only");
-            return set.call(this, name, value);
-          };
-        }
-        throw new DOMException("Removal denied");
-      };
-    }, failure);
+    if (failure !== "read") await failNextCommentRemoval(page, failure);
     await send.click();
     if (failure !== "read")
       await expect(page.getByText("Change saved. Couldn’t clear the request in this tab.")).toBeVisible();

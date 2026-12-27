@@ -1822,9 +1822,13 @@ async function communityFetchBusiness(
       insist(!ports.onlySlow?.(), "community_authority_unavailable", 503);
       return current;
     };
-    if (web2 && url.pathname.startsWith(actionPrefix))
-      return await namedAction(request, env.DB, deployment.planId, security, settledMember, ports.now ?? Date.now,
-        inner => communityFetch(inner, env, providedPorts, { timing }));
+    if (web2 && url.pathname.startsWith(actionPrefix)) {
+      const host = ports.launchLeaderboard, now = ports.now ?? Date.now;
+      return await namedAction(request, env.DB, deployment.planId, security, settledMember, now,
+        inner => communityFetch(inner, env, providedPorts, { timing }),
+        host && (async (postId, origin, recheck) => reply(await launchSongBoard(
+          request, env.DB, deployment, bytes32(postId), host, now, { origin, recheck }))));
+    }
     const engagement = web2 && /^\/api\/(public\/)?posts\/(0x[0-9a-f]{64})\/engagement$/.exec(url.pathname);
     if (engagement) {
       const postId = engagement[2], now = ports.now ?? Date.now;

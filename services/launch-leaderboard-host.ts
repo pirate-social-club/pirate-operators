@@ -1,5 +1,7 @@
 import type { Address, Hex } from "viem";
-import { accountSession, isMemberAction, type AccountSession } from "../packages/community/accounts.ts";
+import {
+  accountSession, isMemberAction, namedAccountSession, namedSignInEnd, type AccountSession,
+} from "../packages/community/accounts.ts";
 import { isBlocked } from "../packages/community/blocks.ts";
 import { bytes32, CommunityError, insist } from "../packages/community/common.ts";
 import { address } from "../packages/community/manifest-core.ts";
@@ -129,20 +131,34 @@ async function attribution(db: D1Database, replay: LaunchReplay) {
   return { handles, bindings };
 }
 
+interface NamedBoard {
+  origin: string;
+  recheck(): Promise<void>;
+}
+
 // A local withdrawal, block or logout can commit while another binding is being read.
 // Check the local inputs together on the primary after the last authority call.
 async function stillReadable(
   db: D1Database, replay: LaunchReplay, bindings: Map<string, CheckedBinding>,
-  active: AccountSession, origin: string,
+  active: AccountSession, installationOrigin: string, named?: NamedBoard,
 ) {
   const expected = [...bindings.values()];
   expected.push({ accountId: active.account_id, bindingId: active.binding_id, learner: active.wallet, blocked: false });
   if (await replay.stillCurrent() !== true) return false;
+  if (named) {
+    await named.recheck();
+    if (await replay.stillCurrent() !== true) return false;
+  }
+  // memberAccess admits only revision 2. A newer configuration can settle during replay.
   const row = await db.withSession("first-primary").prepare(
     `SELECT 1 AS ok FROM community_sessions s
-     JOIN application_identity i ON i.id=1 AND i.community_id=s.community_id AND i.community_origin=s.community_origin
+     JOIN application_identity i ON i.id=1 AND i.community_id=s.community_id AND i.community_origin=?
+     JOIN community_accounts viewer ON viewer.account_id=s.account_id AND viewer.author_id=?
      WHERE s.session_hash=? AND s.community_id=? AND s.community_origin=? AND s.account_id=? AND s.binding_id=?
-       AND s.expires_at=?
+       AND s.expires_at=? AND s.csrf_token=?
+       ${named ? `AND NOT EXISTS (
+         SELECT 1 FROM public_configurations WHERE community_id=s.community_id AND revision>2
+       )` : ""}
        AND NOT EXISTS (SELECT 1 FROM karaoke_state WHERE key=${songChangeKey("s.community_id", "?")}
          AND json_type(value,'$.withdrawnAt') IS NOT NULL)
        AND NOT EXISTS (
@@ -154,22 +170,27 @@ async function stillReadable(
              AND ${isBlocked("b.account_id")}=json_extract(e.value,'$.blocked')
          )
        )`,
-  ).bind(active.session_hash, replay.song.communityId, origin, active.account_id, active.binding_id,
-    active.expires_at, replay.song.postId, JSON.stringify(expected)).first();
+  ).bind(installationOrigin, active.author_id, active.session_hash, replay.song.communityId,
+    named?.origin ?? installationOrigin, active.account_id, active.binding_id, active.expires_at,
+    active.csrf_token, replay.song.postId, JSON.stringify(expected)).first();
   return !!row;
 }
 
 export async function launchSongBoard(
   request: Request, db: D1Database, deployment: Web2CommunityDeploymentProfile, postId: Hex,
   authority: LaunchAuthority, now: () => number,
+  named?: NamedBoard,
 ): ReturnType<typeof readSongLeaderboard> {
   const context = { communityId: deployment.directoryProfile.communityId, origin: deployment.origin };
-  const session = () => accountSession(request, db, context, now());
+  if (isMemberAction(request)) return unavailable;
+  const session = () => named
+    ? namedAccountSession(request, db, { ...context, origin: named.origin }, now(), "action")
+    : accountSession(request, db, context, now());
+  // Preserve the named action's initial 401/403. Later failures discard the board.
+  const member = named ? await session() : undefined;
   let viewer: AccountSession;
   try {
-    // Named dispatch retains an earlier session. This route needs a fresh cookie lookup.
-    if (isMemberAction(request)) return unavailable;
-    viewer = await session();
+    viewer = member ?? await session();
     if (await binding(db, viewer.account_id, viewer.binding_id, viewer.wallet)) return unavailable;
   } catch (error) {
     return error instanceof CommunityError && error.code === "session_required" ? { kind: "signed-out" } : unavailable;
@@ -189,10 +210,12 @@ export async function launchSongBoard(
           for (const [learner, handle] of handles) if (latest.get(learner) !== handle) return false;
           const active = await session();
           if (await binding(db, active.account_id, active.binding_id, active.wallet)) return false;
-          if (!await stillReadable(db, replay, bindings, active, context.origin)) return false;
+          if (!await stillReadable(db, replay, bindings, active, context.origin, named)) return false;
           const end = now();
           return active.session_hash === viewer.session_hash && active.account_id === viewer.account_id &&
             active.binding_id === viewer.binding_id && active.wallet === viewer.wallet &&
+            active.author_id === viewer.author_id && active.csrf_token === viewer.csrf_token &&
+            (!named || (active.expires_at === viewer.expires_at && namedSignInEnd(active) > end)) &&
             active.expires_at > end && periodOf(Math.floor(end / 1000)) === periodOf(evaluatedAt);
         },
       }),

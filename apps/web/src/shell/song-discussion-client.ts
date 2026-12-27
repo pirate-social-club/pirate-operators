@@ -110,9 +110,13 @@ export async function readThread(
   return data;
 }
 
+export type Acknowledgement = "saved" | { commentId: string };
+
 /** Only a matching acknowledgement settles a send. A lost answer leaves the
  * original command intact, including its vote version and request identity. */
-export async function sendCommand(postId: string, csrf: string, command: Command, signal: AbortSignal) {
+export async function sendCommand(
+  postId: string, csrf: string, command: Command, signal: AbortSignal,
+): Promise<Acknowledgement | false> {
   const response = await memberFetch(`/api/posts/${postId}/engagement`, {
     method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error", signal,
     headers: { "content-type": "application/json", "x-csrf-token": csrf },
@@ -125,5 +129,5 @@ export async function sendCommand(postId: string, csrf: string, command: Command
   if (result.requestId !== command.requestId || !result.targetId || typeof result.targetId !== "string" ||
       (command.kind !== "comment" && result.targetId !== (command.commentId ?? postId)))
     throw new Error("Invalid acknowledgement");
-  return true;
+  return command.kind === "comment" ? { commentId: result.targetId } : "saved";
 }

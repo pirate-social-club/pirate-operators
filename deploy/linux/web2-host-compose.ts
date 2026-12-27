@@ -472,6 +472,8 @@ export async function composeHost(input: {
   insist(Boolean(drawing) === (services.drawingMinimumWei !== undefined), "host_setup_funding_invalid");
   // The release refuses this too, but only after the host policy is signed.
   insist(drawing?.drawingWallet.toLowerCase() !== services.controller, "reward_drawing_wallet_role", 409);
+  if (has("rewards") || (songEngagement && Object.hasOwn(songEngagement, "requested")))
+    origins.push("https://bridge.very.org", "https://verify.very.org");
   if (has("rewards")) {
     const rewards = fields(row.rewards, ["token", "decimals", "operatorWallet", "payoutWallet", "veryAppId", "rpcUrl", "group"]);
     const group = fields(rewards.group, ["numerator", "denominator", "prizeAtomic", "delayMs", "sealMarginMs"]);
@@ -489,7 +491,7 @@ export async function composeHost(input: {
     if (drawing) await drawingRelease();
     practice.rewards = { profile: web2RewardProfile(JSON.stringify(profile)),
       ...(drawing ? { drawingKeyFile: drawing.drawingKeyFile } : {}) };
-    origins.push("https://bridge.very.org", "https://verify.very.org", ...quicknetRelayOrigins, rewards.rpcUrl);
+    origins.push(...quicknetRelayOrigins, rewards.rpcUrl);
   }
 
   const root = facts.ensMirrorRootCid, listed = services.mirrors ?? [];
