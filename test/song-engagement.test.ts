@@ -13,6 +13,7 @@ import { blockKey } from "../packages/community/blocks.ts";
 import { publicRead } from "../packages/community/member-reads.ts";
 
 interface View {
+  participation?: boolean;
   viewer: { authorId: string; access: string } | null;
   viewerVote: string | null;
   voteVersion: number;
@@ -80,9 +81,34 @@ test("a published song has one public thread without private viewer state", { ti
     success<{ requestId: string; targetId: string }>(send(account, command));
   const up = request(author.authorId, vote("up", 0));
   assert.equal((await send(poster, up)).status, 503);
+  let available = true, checks = 0;
+  const ready = Object.assign(async () => { checks++; return null; }, {
+    available: (community: string) => available && community === communityId,
+  });
+  env.SONG_ENGAGEMENT = ready;
+  const guest = (origin = deployment.origin) => success(call(publicPath, { headers: { origin, cookie: poster.cookie } }));
+  assert.ok(!(await guest()).participation);
+  delete env.SONG_ENGAGEMENT;
   const schema = await readFile("packages/community/song-engagement.sql", "utf8");
   await db.batch(schema.split(";").map(part => part.trim()).filter(Boolean).map(sql => db.prepare(sql)));
   assert.equal((await send(poster, up)).status, 503);
+  assert.ok(!(await guest()).participation);
+  await t.test("verification cannot open with no service", async () => {
+    assert.equal((await send(poster, { ...up, verification: "open" })).status, 503);
+  });
+  await t.test("only an enabled page invites a guest without checking an account", async () => {
+    env.SONG_ENGAGEMENT = ready;
+    for (const origin of [deployment.origin, ...pages]) {
+      const view = await guest(origin);
+      assert.deepEqual([view.viewer, view.participation], [null, true]);
+    }
+    assert.ok(!(await guest("https://wrong.invalid")).participation);
+    assert.equal(checks, 0);
+    available = false;
+    assert.ok(!(await guest()).participation);
+    assert.equal((await send(poster, up)).status, 503);
+    assert.equal(checks, 0);
+  });
   const accountId = await db.prepare("SELECT account_id FROM community_accounts WHERE author_id=?")
     .bind(author.authorId).first<string>("account_id");
   assert.ok(accountId);
