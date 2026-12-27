@@ -724,7 +724,7 @@ test(
 );
 
 for (const scenario of ["authorization", "registration", "playback"] as const) test(
-  scenario === "playback" ? "private playback outage blocks native startup and retires a running site" :
+  scenario === "playback" ? "private playback outage closes only Live across application startup, reader loss and restart" :
   "runWeb2Native performs 1 inventory scan per native launch and restart with " + scenario,
   { timeout: 60000 },
   async (t) => {
@@ -782,6 +782,10 @@ const match = capnpText.match(/name="BOOT_ID",text="([a-f0-9]{64})"/);
 const bootId = match ? match[1] : "";
 const server = createServer((req, res) => {
   res.writeHead(200, { "content-type": "application/json" });
+  if (req.url === "/fixture-binding") {
+    const address = capnpText.split('name="community-live-writer",external=(address="unix:')[1]?.split('"')[0];
+    return res.end(JSON.stringify({ bootId, address }));
+  }
   res.end(JSON.stringify({ initialized: true, bootId, releaseSha256: "0".repeat(64) }));
 });
 server.listen(socketPath);

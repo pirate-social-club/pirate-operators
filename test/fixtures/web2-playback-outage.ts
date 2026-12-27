@@ -5,7 +5,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { lstat, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { get } from "node:http";
+import { get, request } from "node:http";
 import { createServer, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import type { TestContext } from "node:test";
@@ -16,6 +16,7 @@ import { hash } from "../../deploy/linux/backend-state.ts";
 import type { SignedRecord } from "../../deploy/linux/installed-records.ts";
 import { runWeb2Native, type Web2LaunchConfiguration } from "../../deploy/linux/web2-launch.ts";
 import { applyWeb2LiveToGraph } from "../../deploy/linux/web2-live-release.ts";
+import { hashJson } from "../../packages/community/common.ts";
 import { nativeDigest } from "../../packages/community/native-business-binding.ts";
 import { web2ApplicationReleaseBody } from "../../packages/community/web2-native-business-binding.ts";
 
@@ -53,7 +54,7 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
   // A distinct process lets the launcher's exit status and cleanup speak for themselves.
   async function launch() {
     const seen = new Set(await readdir(runtime));
-    const child = spawn(process.execPath, ["deploy/linux/web2-launch.ts", path], { timeout: 15000 });
+    const child = spawn(process.execPath, ["deploy/linux/web2-launch.ts", path], { timeout: 45000 });
     let log = "";
     child.stderr.on("data", data => { log += data; });
     const done = once(child, "close").then(([code, signal]) => {
@@ -82,80 +83,160 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
   await refused(/private_live_custody_changed/);
   await writeFile(nodeAuthTokenFile, writer);
   await assert.rejects(lstat(join(runtime, "private-live.sock")), { code: "ENOENT" });
-  await refused(/private_live_peer_lost/);
-  t.diagnostic("Changed writer custody and missing reader both prevented serve.");
+  t.diagnostic("Changed writer custody prevented serve.");
 
-  let mode: "stall" | "wrong" | "healthy" = "stall";
+  const identity = { generation: 1, originalDigest, feedOwner: feedOwner.slice(2),
+    hostInstallationId: graph.installationId, durableScope: graph.durableScope, nodeUrl, gatewayUrl, paidOwner, hostWallet };
+  const media = "/bzz/" + "a".repeat(64) + "/", check = "/pirate-writer/identity";
   const reads: string[] = [], boots: string[] = [];
   let control: Socket | undefined, peer: Awaited<ReturnType<typeof startPrivateLivePeer>> | undefined;
+  let offer: string | undefined, partial = false, failed = false, pending = 0;
   const supervisor = createServer(socket => {
-    assert(!control);
-    control = socket;
     socket.on("error", () => socket.destroy());
-    socket.write(boots.at(-1)!);
+    if (!offer || control) return socket.destroy();
+    control = socket;
+    socket.once("close", () => { control = undefined; });
+    socket.write(offer);
+    offer = undefined;
   });
-  await once(supervisor.listen(join(runtime, "private-live.sock")), "listening");
-  async function reset() {
-    control?.destroy();
-    control = undefined;
+  async function until(condition: () => boolean | Promise<boolean>, reason: string) {
+    for (let i = 0; i < 400; i++) {
+      if (await condition()) return;
+      await delay(25);
+    }
+    assert.fail(reason);
+  }
+  async function supply(mode: "stall" | "wrong" | "healthy") {
+    await until(() => !control, "previous reader still connected");
     await peer?.close();
     await rm(folder, { recursive: true, force: true });
     await mkdir(folder, { mode: 0o700 });
     const bootId = randomBytes(32).toString("hex");
     boots.push(bootId);
-    const raw = JSON.stringify({ bootId, generation: 1, originalDigest, feedOwner: feedOwner.slice(2),
-      hostInstallationId: graph.installationId, durableScope: graph.durableScope, nodeUrl, gatewayUrl, paidOwner, hostWallet });
+    const raw = JSON.stringify({ ...identity, bootId });
     peer = await startPrivateLivePeer(folder, raw, async (url, signal) => {
+      if (url === media) {
+        if (failed) return new Response(null, { status: 503 });
+        if (partial) return new Response(new ReadableStream({
+          start(controller) {
+            pending++;
+            controller.enqueue(new TextEncoder().encode("unfinished"));
+            signal.addEventListener("abort", () => controller.error(), { once: true });
+          },
+        }));
+        return new Response(bootId);
+      }
       assert.equal(url, "/bzz/" + probeReference + "/");
       reads.push(bootId);
       if (mode === "stall") await once(signal, "abort");
       return new Response(mode === "healthy" ? piece : piece.slice(1));
     });
     await writeFile(join(folder, "reader.json"), raw, { mode: 0o600 });
+    offer = bootId;
+    await until(() => reads.includes(bootId), "missing fresh whole-piece GET for " + mode);
+    return bootId;
   }
-  const probe = (socketPath: string) => new Promise<string>((resolve, reject) => {
-    get({ socketPath, agent: false, signal: AbortSignal.timeout(2000) }, res => {
+  const site = (socketPath: string) => new Promise<{ bootId: string; address: string }>((resolve, reject) => {
+    get({ socketPath, path: "/fixture-binding", agent: false, signal: AbortSignal.timeout(2000) }, res => {
       let text = "";
-      res.on("data", chunk => { text += chunk; }).once("end", () => resolve(JSON.parse(text).bootId));
+      res.on("data", chunk => { text += chunk; }).once("end", () => resolve(JSON.parse(text)));
     }).once("error", reject);
   });
+  let previous = "";
   try {
-    for (mode of ["stall", "wrong"] as const) {
-      await reset();
-      await refused(mode === "stall" ? /private_live_probe_refused/ : /private_live_probe_changed/);
-      assert.deepEqual(reads, boots);
-      t.diagnostic(mode + " on the whole-piece GET prevented serve.");
-    }
-    mode = "healthy";
-    for (const loseReader of [true, false]) {
-      await reset();
+    for (const restart of [false, true]) {
       const run = await launch();
-      const ready = async () => {
-        for (let i = 0; i < 400; i++) {
-          const dir = await run.boot();
-          if (dir && (await readdir(dir)).includes("serve-readback.json")) return join(dir, "serve.sock");
-          await delay(25);
-        }
-        assert.fail("no serve readback");
-      };
       try {
-        const socket = await Promise.race([ready(), run.done.then(() => assert.fail(run.failure() ?? "early exit"))]);
-        assert.equal(await probe(socket), boots.at(-1));
-        assert.deepEqual(reads, boots);
-        assert.equal(new Set(boots).size, boots.length);
-        if (loseReader) control!.destroy();
-        else run.child.kill("SIGTERM");
-        assert.equal(await run.done, loseReader ? 1 : 0);
-        await assert.rejects(probe(socket), (error: NodeJS.ErrnoException) => ["ENOENT", "ECONNREFUSED"].includes(error.code!));
-        t.diagnostic(loseReader ? "Reader loss ended the answering application." : "Restart read a fresh piece and stopped cleanly.");
+        let socket = "";
+        const ready = until(async () => {
+          if (run.child.exitCode !== null) assert.fail(run.failure() ?? "early exit before ordinary readiness");
+          const dir = await run.boot();
+          if (!dir || !(await readdir(dir)).includes("serve-readback.json")) return false;
+          socket = join(dir, "serve.sock");
+          return true;
+        }, "no serve readback");
+        await ready;
+        const app = await site(socket);
+        assert.match(app.bootId, /^[a-f0-9]{64}$/);
+        assert.notEqual(app.bootId, previous);
+        previous = app.bootId;
+        assert.equal(app.address, join(dirname(socket), "private-live", "community-live-writer.sock"));
+        const lifetime = hashJson({ ...identity, bootId: app.bootId });
+        const read = (method = "HEAD", path = check) => new Promise<{ status: number; body: string; id?: string }>((resolve, reject) => {
+          request({ socketPath: app.address, method, path, headers: { host: new URL(nodeUrl).host },
+            agent: false, signal: AbortSignal.timeout(6000) }, res => {
+            let body = "";
+            res.on("data", chunk => { body += chunk; }).on("error", reject).once("end", () => {
+              resolve({ status: res.statusCode!, body, id: res.headers["x-pirate-writer-lifetime"] as string });
+            });
+          }).once("error", reject).end();
+        });
+        async function closed() {
+          assert.equal((await read()).status, 503);
+          assert.equal((await read("GET", media)).status, 503);
+          assert.deepEqual(await site(socket), app);
+        }
+        async function recover() {
+          const reader = await supply("healthy");
+          assert.notEqual(reader, app.bootId);
+          await until(async () => (await read()).status === 204, "reader did not recover");
+          assert.deepEqual(await read(), { status: 204, body: "", id: lifetime });
+          assert.deepEqual(await read("GET", media), { status: 200, body: reader, id: lifetime });
+          assert.deepEqual(await site(socket), app);
+        }
+        await closed();
+        if (!restart) {
+          await once(supervisor.listen(join(runtime, "private-live.sock")), "listening");
+          for (const mode of ["stall", "wrong"] as const) {
+            await supply(mode);
+            await closed();
+            await until(() => !control, "failed probe retained its reader");
+            await closed();
+          }
+          t.diagnostic("Missing reader, stalled GET and wrong digest left the same site answering with Live closed.");
+        }
+        await recover();
+        assert.equal((await read("POST", media)).status, 405);
+        assert.equal((await read("GET", "/")).status, 403);
+        partial = true;
+        const blocked = read("GET", media).then(r => r.status, () => 0);
+        await until(() => pending === 1, "no partial read");
+        assert.equal((await read()).status, 204);
+        assert.deepEqual(await site(socket), app);
+        if (!restart) {
+          control!.destroy();
+          await until(async () => (await read()).status === 503, "lost reader still answers");
+          await closed();
+          partial = false;
+          await recover();
+          assert([0, 503].includes(await blocked));
+          failed = true;
+          assert.equal((await read("GET", media)).status, 503);
+          await closed();
+          failed = false;
+          await recover();
+          t.diagnostic("Lost reader and failed Bee read each required a fresh probe on the same application boot.");
+        }
+        run.child.kill("SIGTERM");
+        assert.equal(await run.done, 0);
+        if (restart) assert([0, 503].includes(await blocked));
+        await until(() => !control, "shutdown retained reader");
+        await assert.rejects(site(socket));
+        await assert.rejects(read());
+        pending = 0;
+        partial = false;
       } finally {
         if (run.child.exitCode === null) run.child.kill("SIGTERM");
+        await run.done;
       }
     }
+    assert.deepEqual(reads, boots);
+    assert.equal(new Set(boots).size, boots.length);
     assert.deepEqual(await retained(), before);
+    t.diagnostic("Restart used a fresh boot and whole piece. Shutdown cancelled pending playback.");
   } finally {
     control?.destroy();
     await peer?.close();
-    supervisor.close();
+    if (supervisor.listening) supervisor.close();
   }
 }
