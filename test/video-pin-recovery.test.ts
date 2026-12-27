@@ -106,6 +106,7 @@ async function setup(t: TestContext, content = bytes, token = "offline-fixture")
   const provider = {
     retained: false,
     corrupt: false,
+    gatewayStatus: 200,
     reads: 0,
     lookups: 0,
     adds: 0,
@@ -155,7 +156,7 @@ async function setup(t: TestContext, content = bytes, token = "offline-fixture")
     }
     assert.equal(url.pathname, "/ipfs/" + cid);
     provider.reads++;
-    return new Response(provider.corrupt ? new Uint8Array(content.length) : content);
+    return new Response(provider.corrupt ? new Uint8Array(content.length) : content, { status: provider.gatewayStatus });
   };
   const { lease, channel } = host;
   const vault = await openCommunityMediaVault({
@@ -1324,6 +1325,28 @@ for (const fault of ["worker", "operator", "pending", "empty", "timeout", "missi
     if (closed) assert.equal(f.reservations().filter(r => r.status === "settled").length, 3);
     else assert.deepEqual(f.reservations(), holds);
     assert.equal(f.provider.adds, 2);
+    assert.equal(f.provider.removals, 0);
+  });
+
+for (const pending of ["lookup", "gateway"])
+  test(`ordinary worker requires a final ${pending} even with plausible 202 data`, async t => {
+    const f = await setup(t);
+    f.provider.loseAdd = true;
+    assert.equal((await f.run()).status, 202);
+    const holds = f.reservations();
+    assert.deepEqual(holds.map(row => [row.status, row.actual]), Array(3).fill(["reserved", null]));
+    await f.restart();
+    if (pending === "lookup")
+      f.provider.list = () => Response.json({ Keys: { [cid]: { Type: "recursive" } } }, { status: 202 });
+    else f.provider.gatewayStatus = 202;
+    assert.equal((await f.run()).status, 202);
+    assert.equal(await f.state(), "uncertain");
+    assert.deepEqual(f.reservations(), holds);
+    f.provider.list = undefined;
+    f.provider.gatewayStatus = 200;
+    assert.equal((await f.run()).status, 200);
+    assert.deepEqual(f.reservations().map(row => row.actual), ["1", "1", String(bytes.length)]);
+    assert.equal(f.provider.adds, 1);
     assert.equal(f.provider.removals, 0);
   });
 

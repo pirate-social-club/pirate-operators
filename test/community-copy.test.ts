@@ -1481,7 +1481,7 @@ test("published video holds survive a second return with a newer withdrawal and 
   });
 });
 
-async function publishingSite(t: TestContext, cut: "video" | "manifest" | "hide" | "refusal") {
+async function publishingSite(t: TestContext, cut: "video" | "manifest" | "hide" | "refusal" | "readback") {
   const { ownerSongFixture } = await import("./fixtures/owner-song-job.ts");
   const { ownerPostsFixture } = await import("./fixtures/owner-posts.ts");
   const { fixture, actor } = await import("./community-media-fixture.ts");
@@ -1514,7 +1514,7 @@ async function publishingSite(t: TestContext, cut: "video" | "manifest" | "hide"
       const cid = (await preparePin(bytes, "application/json")).uri.slice(7);
       uploads.push(cid);
       if (cut === "video" && uploads.length === 1) throw Error("add never reached storage");
-      if (cut === "refusal" && uploads.length === 1) return new Response("full", { status: 402 });
+      if ((cut === "refusal" || cut === "readback") && uploads.length === 1) return new Response("full", { status: 402 });
       objects.set(cid, bytes);
       if (cut === "refusal" && uploads.length === 2) throw Error("lost video reply");
       if (cut === "manifest" && uploads.length === 2) throw Error("lost manifest reply");
@@ -1544,21 +1544,45 @@ async function publishingSite(t: TestContext, cut: "video" | "manifest" | "hide"
     reads: { client: posts.client, profile: posts.profile, transport: send },
     pin: req => original.video(req, config, grant, async () => {}) };
   const journal = join(stateRoot, "community-pin-journal/pin-journal.sqlite");
-  return { actor, config, media, posts, grant, original, open, journal, objects, uploads, removed, send, connect, faults };
+  return { actor, config, media, posts, grant, original, open, vault, lease: host.lease, journal, objects, uploads, removed, send, connect, faults };
 }
 
-for (const path of ["worker", "operator", "conflicting inventory", "missing purchase"])
-  test(`same video bytes after a withdrawn refusal and a return: ${path}`, async t => {
+for (const reason of ["withdrawn", "revoked", "expired"])
+for (const path of [
+  "restart worker", "restart operator", "returned worker", "returned operator",
+  ...(reason === "withdrawn" ? ["worker", "operator", "conflicting inventory", "missing purchase",
+    "second conflict worker", "second conflict operator"] : []),
+])
+  test(`same video bytes after a ${reason} refusal and a return: ${path}`, async t => {
     const { ownerBudgetKey } = await import("../packages/release/owner-grant.ts");
     const { reconcileVideoPurchase } = await import("../deploy/linux/reconcile-video-purchase.ts");
-    const { actor, config, media, grant, original, journal, objects, uploads, send, connect } = await publishingSite(t, "refusal");
+    const restart = path.startsWith("restart");
+    const conflict = path.startsWith("second conflict");
+    const receipt = path.startsWith("returned") || conflict;
+    const { actor, config, media, posts, grant, original, journal, objects, uploads, send, connect, faults, open, vault, lease } =
+      await publishingSite(t, receipt ? "readback" : "refusal");
     const consent = { purpose: "public-feed", publicConsent: true, publicationConsent: "pirate.public-video/1" } as const;
     const refused = await media.ready(consent);
     assert.equal(objects.size, 0);
-    await media.service.withdraw(refused.id, actor);
-    const prior = (await media.repository.get(refused.id)).videoPost!;
+    if (reason === "withdrawn") await media.service.withdraw(refused.id, actor);
+    else if (reason === "revoked") await media.service.revoke(refused.id, (await import("./community-media-fixture.ts")).reviewer);
+    else {
+      const video = media.service.ports.video!, posting = video.posting;
+      const next = { ...config, configurationRevision: config.configurationRevision + 1 };
+      video.posting = () => ({ ...posting(), config: next });
+      try { await media.service.process(refused.id); }
+      finally { video.posting = posting; }
+      await media.service.erase(await media.repository.get(refused.id));
+    }
+    const closed = await media.repository.get(refused.id);
+    assert.equal(closed.state, reason);
+    const prior = closed.videoPost!;
     assert.equal(prior.removed, true);
+    const old = videoId("video", prior.postId);
+    const earlier = await original.journal(old);
+    if (receipt) faults.damaged = prior.video.uri.slice(7);
     const item = await media.ready({ ...consent, requestId: "request_0002" });
+    faults.damaged = "";
     await original.close();
     const post = item.videoPost!, cid = post.video.uri.slice(7);
     assert.deepEqual(post.video, prior.video);
@@ -1566,24 +1590,29 @@ for (const path of ["worker", "operator", "conflicting inventory", "missing purc
     assert.deepEqual(uploads, [cid, cid]);
     const { folder } = await smallSite(t);
     changeDb(join(folder, mediaDb), db => {
-      videoRows(db, "withdrawn", prior);
+      videoRows(db, reason, prior);
       db.prepare("INSERT INTO community_media VALUES('publishing','public-feed',9000000000000,1,?)").run(JSON.stringify(item));
     });
-    await put(folder, { [videoJournal]: await readFile(journal) });
-    const site = await returnedVideo(t, (await copyAndOpen(folder, roomy)).opened, false, send);
-    await connect(site.vault);
-    const old = videoId("video", prior.postId), scope = videoPinScope(config, post.postId, "video");
-    const disputed = path === "conflicting inventory" || path === "missing purchase";
-    changeDb(site.file, db => {
+    const place = async (file: string) => {
+      await put(folder, { [videoJournal]: await readFile(file) });
+      const site = await returnedVideo(t, (await copyAndOpen(folder, roomy, undefined, await mkdtemp(join(folder, "copy-")))).opened, false, send);
+      await connect(site.vault);
+      return site;
+    };
+    let site = restart ? { file: journal, vault, lease, start: async () => ({ pins: await open() }) } : await place(journal);
+    const scope = videoPinScope(config, post.postId, "video"), id = hashJson(scope);
+    const disputed = conflict || path === "conflicting inventory" || path === "missing purchase";
+    if (!restart) changeDb(site.file, db => {
       const saved = db.prepare(`SELECT a.intent,f.provider_receipt_json FROM pin_returned_files a
-        JOIN funded_pins f USING(operation_id) WHERE a.operation_id=? AND a.uri=? AND a.withdrawn=1`).get(old, post.video.uri);
+        JOIN funded_pins f USING(operation_id) WHERE a.operation_id=? AND a.uri=? AND a.withdrawn=?`).get(old, post.video.uri, Number(reason === "withdrawn"));
       assert.equal(saved?.intent, canonical(post.video));
       assert.equal(JSON.parse(String(saved?.provider_receipt_json)).status, 402);
-      if (path === "conflicting inventory") db.prepare("UPDATE pin_returned_files SET intent=? WHERE operation_id=?")
+      if (conflict || path === "conflicting inventory") db.prepare("UPDATE pin_returned_files SET intent=? WHERE operation_id=?")
         .run(canonical({ ...post.video, sha256: h("8") }), old);
       if (path === "missing purchase") db.prepare("DELETE FROM funded_pins WHERE operation_id=?").run(old);
     });
-    if (path !== "worker") {
+    if (conflict) site = await place(site.file);
+    if (!path.endsWith("worker")) {
       const db = openSqliteD1(site.file);
       try {
         assert.deepEqual(await reconcileVideoPurchase(db as unknown as D1Database, scope,
@@ -1597,13 +1626,24 @@ for (const path of ["worker", "operator", "conflicting inventory", "missing purc
       if (disputed) await assert.rejects(retry(), /video_pin_outcome_unknown/);
       else assert.deepEqual(await (await retry()).json(), { retained: post.video });
       assert.equal((await pins.journal(hashJson(scope)))?.state, disputed ? "uncertain" : "confirmed");
-      await kept(pins.video(await videoPinRequest(config, publisher, h("9"), "video", post.video), config, grant, async () => {}));
+      if (path !== "missing purchase") assert.deepEqual(await pins.journal(old), earlier);
+      assert.equal(await pins.journal(videoId("manifest", post.postId)), null);
+      assert.equal((await media.repository.get(item.id)).state, "publishing");
+      assert.equal(posts.broadcasts(), 0);
+      changeDb(site.file, db => {
+        const holds = db.prepare("SELECT status,actual FROM spending_reservations WHERE reservation_id IN (?,?,?)");
+        assert.deepEqual(holds.all(old, old + ":adds", old + ":bytes").map(r => [r.status, r.actual]), Array(3).fill(["reserved", null]));
+        assert.deepEqual(holds.all(id, id + ":adds", id + ":bytes").map(r => r.status),
+          Array(3).fill(disputed ? "reserved" : "settled"));
+      });
+      if (!restart) await kept(pins.video(await videoPinRequest(config, publisher, h("9"), "video", post.video), config, grant, async () => {}));
       assert.deepEqual(uploads, [cid, cid]);
       assert.equal(objects.size, 1);
     } finally { await pins.close(); }
   });
 
-test("same video bytes bought after the copy cannot settle an earlier interrupted add", async t => {
+for (const path of ["saved intent", "later operator", "later worker"])
+test(`same video bytes bought after the copy cannot settle an earlier interrupted add: ${path}`, async t => {
   const { config, media, posts, grant, original, open, journal, objects, uploads, send, connect } = await publishingSite(t, "video");
   const { ownerBudgetKey } = await import("../packages/release/owner-grant.ts");
   const { reconcileVideoPurchase } = await import("../deploy/linux/reconcile-video-purchase.ts");
@@ -1613,7 +1653,11 @@ test("same video bytes bought after the copy cannot settle an earlier interrupte
   const scope = videoPinScope(config, post.postId, "video"), id = hashJson(scope);
   assert.equal((await original.journal(id))?.state, "uncertain");
   await original.close();
-  // The second request is in transit. Only its application intent is in the snapshot.
+  // A second post can be in transit at copy time, or created entirely afterwards.
+  const { folder } = await smallSite(t);
+  changeDb(join(folder, mediaDb), db => videoRows(db, "publishing", post));
+  await put(folder, { [videoJournal]: await readFile(journal) });
+  const snapshot = path === "saved intent" ? undefined : await copyAndOpen(folder, roomy);
   const pending: Request[] = [];
   media.service.ports.video!.pin = async req => { pending.push(req); return new Response(null, { status: 503 }); };
   const other = await media.ready({ ...consent, requestId: "request_0002" });
@@ -1621,13 +1665,10 @@ test("same video bytes bought after the copy cannot settle an earlier interrupte
   assert.deepEqual(other.videoPost!.video, post.video);
   assert.notEqual(other.videoPost!.manifest.uri, post.manifest.uri);
   assert.equal(objects.size, 0);
-  const { folder } = await smallSite(t);
-  changeDb(join(folder, mediaDb), db => {
-    videoRows(db, "publishing", post);
+  if (!snapshot) changeDb(join(folder, mediaDb), db => {
     db.prepare("INSERT INTO community_media VALUES('publishing','public-feed',9000000000000,1,?)").run(JSON.stringify(other));
   });
-  await put(folder, { [videoJournal]: await readFile(journal) });
-  const { opened } = await copyAndOpen(folder, roomy);
+  const { opened } = snapshot ?? await copyAndOpen(folder, roomy);
   const later = await open();
   try {
     assert.equal((await later.video(pending[0], config, grant, async () => {})).status, 200);
@@ -1635,12 +1676,20 @@ test("same video bytes bought after the copy cannot settle an earlier interrupte
   assert.equal(objects.size, 1);
   const site = await returnedVideo(t, opened, false, send);
   await connect(site.vault);
-  const db = openSqliteD1(site.file);
+  changeDb(site.file, db => {
+    const captured = db.prepare("SELECT provider_receipt_json FROM pin_returned_readbacks WHERE operation_id=?").get(id);
+    assert.equal(captured?.provider_receipt_json, null);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM pin_returned_files WHERE uri=?").get(post.video.uri)?.n,
+      snapshot ? 1 : 2);
+  });
   let result;
-  try {
-    result = await reconcileVideoPurchase(db as unknown as D1Database, scope,
-      ownerBudgetKey(grant, "pin_adds").scope, site.vault, site.lease, send);
-  } finally { db.close(); }
+  if (path !== "later worker") {
+    const db = openSqliteD1(site.file);
+    try {
+      result = await reconcileVideoPurchase(db as unknown as D1Database, scope,
+        ownerBudgetKey(grant, "pin_adds").scope, site.vault, site.lease, send);
+    } finally { db.close(); }
+  }
   const { pins } = await site.start();
   try {
     media.service.ports.video!.pin = req => pins.video(req, config, grant, async () => assert.fail("another purchase"));
@@ -1651,7 +1700,9 @@ test("same video bytes bought after the copy cannot settle an earlier interrupte
         .all(id, id + ":adds", id + ":bytes");
       assert.deepEqual(holds.map(r => [r.status, r.actual]), Array(3).fill(["reserved", null]));
     });
-    assert.deepEqual(result, { state: "shared_root" });
+    if (path !== "later worker") assert.deepEqual(result, { state: snapshot ? "pending" : "shared_root" });
+    assert.equal((await media.repository.get(item.id)).state, "publishing");
+    assert.equal(await pins.journal(videoId("manifest", post.postId)), null);
     assert.equal(purchase?.state, "uncertain");
     assert.equal(posts.broadcasts(), 0);
     assert.deepEqual(uploads, [post.video.uri.slice(7), post.video.uri.slice(7)]);
