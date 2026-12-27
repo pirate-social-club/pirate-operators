@@ -74,7 +74,9 @@ import { decodeAbiParameters, encodeAbiParameters, keccak256, parseAbiParameters
 // The replay stays public for 72 hours from the start of a broadcast. The extra
 // day keeps the storage alive for that long even if its price then averages one
 // third higher. Prices also move before the start, so require a fresh reading.
+// Before shortening the default, calculate the reserve from each order's saved replay time.
 export const replayHours = 72;
+export const maxSavedReplayHours = 72;
 export const minRemainingSeconds = (replayHours + 24) * 3600;
 export const quotedBlocks = 8n * 17280n;
 

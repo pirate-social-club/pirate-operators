@@ -1036,7 +1036,13 @@ for (const host of ["ordinary", "primary"] as const)
   test(`service startup refuses the opposite saved mode on the ${host} host before pin and DNS repair`,
     { timeout: 60_000 }, t => serviceStartup(t, host));
 
-async function serviceStartup(t: TestContext, host?: "ordinary" | "primary") {
+const damagedRequests = ["a leftover host installation ID", "a null request beside a plan"] as const;
+for (const damage of damagedRequests)
+  test(`service startup refuses ${damage} on an ordinary host before pin and DNS repair`,
+    { timeout: 60_000 }, t => serviceStartup(t, "ordinary", damage));
+
+async function serviceStartup(t: TestContext, host?: "ordinary" | "primary",
+  damage?: typeof damagedRequests[number]) {
   const hostname = "community.example";
   const f = await createSetupHarness(t, host ? hostname : undefined);
   await f.reachRev2Prepared();
@@ -1110,6 +1116,7 @@ async function serviceStartup(t: TestContext, host?: "ordinary" | "primary") {
   await f.pins.close();
   f.vault.dispose();
 
+  let backendOpened = false;
   const launchService = async (
     wizardDir: string,
     onResume: () => Promise<void>,
@@ -1150,6 +1157,7 @@ async function serviceStartup(t: TestContext, host?: "ordinary" | "primary") {
     registry.set(svcRoot, {
       onResume,
       async open() {
+        backendOpened = true;
         return {
           binding: {
             bootstrap: release,
@@ -1279,7 +1287,9 @@ export async function openInstalledCommunityStorage(wizardDirectory, binding, st
   if (host) {
     const wizard = join(f.root, "wizard"), path = join(wizard, "web2-wizard-original.json");
     const original = JSON.parse(await readFile(path, "utf8"));
-    if (host === "ordinary") Object.assign(original.request, { hostnameMode: "hns-primary", hostname, hostInstallationId: f.installationId });
+    if (damage === "a leftover host installation ID") original.request.hostInstallationId = f.installationId;
+    else if (damage === "a null request beside a plan") original.request = null;
+    else if (host === "ordinary") Object.assign(original.request, { hostnameMode: "hns-primary", hostname, hostInstallationId: f.installationId });
     const bytes = JSON.stringify(original) + "\n";
     await writeFile(path, bytes);
     const pins = join(wizard, "web2-configuration-pins/configuration-pins.sqlite");
@@ -1290,10 +1300,11 @@ export async function openInstalledCommunityStorage(wizardDirectory, binding, st
     let resumed = false;
     const failure = await launchService(wizard, async () => { resumed = true; }).catch(error => error);
     assert.deepEqual({
-      code: failure?.code, resumed, uploads: f.filebase.adds - addsBeforeStart,
+      code: failure?.code, backendOpened, resumed, uploads: f.filebase.adds - addsBeforeStart,
       pinned: f.filebase.has(TOKEN_2, rev1Cid), pinsChanged: !(await readFile(pins)).equals(before),
       dns: existsSync(join(wizard, "dns-journal")), changed: await readFile(path, "utf8") !== bytes,
-    }, { code: "web2_original_selection_changed", resumed: false, uploads: 0,
+    }, { code: damage ? "web2_original_unreadable" : "web2_original_selection_changed",
+      backendOpened: false, resumed: false, uploads: 0,
       pinned: false, pinsChanged: false, dns: false, changed: false });
     return;
   }
