@@ -315,7 +315,7 @@ test("installed author lifetime, session discovery and interrupted start", { tim
   const setupId = crypto.randomUUID(), accountId = crypto.randomUUID(), bindingId = crypto.randomUUID();
   const provider = providers(communityId, setupId);
   const lifetime = hashJson({ ...identity, role: "author" });
-  let proof = lifetime, probes = 0, loss = "", operations = 0;
+  let proof: string = lifetime, probes = 0, loss = "", operations = 0;
   const unexpected: string[] = [];
   const worker = new Miniflare({
     cf: false, modules: true, script, compatibilityDate: "2026-08-06", compatibilityFlags: ["nodejs_compat"],
