@@ -11,6 +11,7 @@ import {
   createStoryLessonClient,
   createStoryRecorder,
   storyPostId,
+  storyLessonPayload,
 } from "./studying-story-fixtures";
 import {
   createMountedStudyFixture,
@@ -486,5 +487,38 @@ export const Completion: Story = {
     await expect(
       canvas.getByRole("button", { name: "Study again" }),
     ).toBeEnabled();
+  },
+};
+
+export const PrivateTrivia: Story = {
+  render: () => {
+    const trivia = {
+      postId: storyPostId,
+      lessonId: "ses_story1",
+      rotationKey: "preview",
+      questions: [{
+        id: "ticket",
+        prompt: "Why does the narrator keep the ticket?",
+        options: [
+          { id: "a", text: "To remember the date of departure" },
+          { id: "b", text: "To leave a way back open" },
+          { id: "c", text: "To prove the fare was paid" },
+          { id: "d", text: "To save a seat for a friend" },
+        ],
+        correctOptionId: "b",
+      }],
+    };
+    const client = createStoryLessonClient({
+      loadLesson: async () => ({ ...storyLessonPayload, served_count: 5, resolved_count: 4 }),
+    });
+    return <StudyingRouteView postId={storyPostId} client={client} trivia={trivia} onExit={noop} />;
+  },
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(await page.findByRole("button", { name: "Skip" })).toBeEnabled();
+    await userEvent.click(page.getByText("To remember the date of departure"));
+    await expect(await page.findByText("Incorrect")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Next" })).toBeEnabled();
+    await expectLearningActivityFrameGeometry(canvasElement);
   },
 };
