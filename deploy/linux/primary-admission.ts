@@ -83,6 +83,19 @@ function checked(value: unknown) {
   return body;
 }
 
+/** A status reply may name a newer server. Its signed sequence can be
+ * used to ask again, but the approval itself still has to pass intake. */
+export function primarySequence(p: PublicIngress, ids: PrimaryIdentity, value: unknown) {
+  const body = checked(value);
+  assert(body.origin === p.origin && body.communityId === ids.communityId &&
+    body.installationId === ids.installationId && body.enrollmentId === ids.enrollmentId,
+    "hns_primary_approval_mismatch");
+  const { ipv4, ipv6, hostFingerprint, spkiSha256 } = body;
+  primaryPlacement({ ipv4, ipv6, hostFingerprint });
+  assert(typeof spkiSha256 === "string" && rawDigest(spkiSha256), "hns_primary_approval_invalid");
+  return body.sequence;
+}
+
 async function matches(p: PublicIngress, ids: PrimaryIdentity, body: Approval) {
   const placement = requireCanonicalTrust(p);
   assert(placement && p.tls.kind === "hns-primary");
@@ -151,6 +164,31 @@ async function replace(dir: string, path: string, bytes: string) {
   } finally { await unlink(pending).catch(() => {}); }
 }
 
+/** The signed request stays on this installation. Use the same private
+ * staging, startup cleanup and writer as the numbered records. */
+export function primaryRecheckFile(p: PublicIngress) {
+  const dir = directory(p), file = join(dir, "primary-recheck.json");
+  return {
+    read: () => serialized(async (): Promise<unknown> => {
+      await privateDirectory(dir);
+      try { return JSON.parse(await readPrivateText(file, 65536)); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        return null;
+      }
+    }),
+    write: (value: unknown) => serialized(async () => {
+      await privateDirectory(dir);
+      await replace(dir, file, encode(value));
+    }),
+    clear: () => serialized(async () => {
+      await privateDirectory(dir);
+      await unlink(file).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });
+      await syncDirectory(dir);
+    }),
+  };
+}
+
 async function publish(dir: string, bytes: string, sequence: number, complete: boolean) {
   await replace(dir, join(dir, current), bytes);
   // Only a cut before this point allows local recovery. A subsequent
@@ -160,7 +198,8 @@ async function publish(dir: string, bytes: string, sequence: number, complete: b
 
 /** No network, clock expiry or inherited readiness. Never fall back to an
  * earlier approval, even if it happens to match this address again. */
-export function primaryAdmission(p: PublicIngress, ids: PrimaryIdentity, readOnly = false) {
+export function primaryAdmission(p: PublicIngress, ids: PrimaryIdentity, readOnly = false,
+  onMismatch?: (sequence: number) => void) {
   return serialized(async (): Promise<PrimaryRefusal | null> => {
     const dir = directory(p);
     try {
@@ -170,19 +209,23 @@ export function primaryAdmission(p: PublicIngress, ids: PrimaryIdentity, readOnl
       const signed = JSON.parse(bytes), body = checked(signed);
       assert(body.sequence === latest && bytes === encode(signed));
       const saved = present ? await readPrivateText(join(dir, current), 8192) : undefined;
-      if (!complete && !readOnly) {
-        checkReplacement(saved, bytes, latest);
-        if (!await matches(p, ids, body)) return "hns_primary_approval_mismatch";
-        await publish(dir, bytes, latest, false);
-        assert.equal(await readPrivateText(join(dir, current), 8192), bytes);
-      } else {
+      const recover = !complete && !readOnly;
+      if (recover) checkReplacement(saved, bytes, latest);
+      else {
         if (saved === undefined) return "hns_primary_approval_missing";
         if (saved !== bytes) {
           if (checked(JSON.parse(saved)).sequence < latest) return "hns_primary_approval_older";
           return "hns_primary_approval_damaged";
         }
         if (!complete) return "hns_primary_approval_damaged";
-        if (!await matches(p, ids, body)) return "hns_primary_approval_mismatch";
+      }
+      if (!await matches(p, ids, body)) {
+        if (onMismatch) onMismatch(primarySequence(p, ids, signed));
+        return "hns_primary_approval_mismatch";
+      }
+      if (recover) {
+        await publish(dir, bytes, latest, false);
+        assert.equal(await readPrivateText(join(dir, current), 8192), bytes);
       }
       assert.equal(await readPrivateText(join(dir, committed(latest)), 64), hash(bytes));
       return null;

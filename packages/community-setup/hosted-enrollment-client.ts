@@ -1,3 +1,4 @@
+import type { PrimaryRecheckRequest } from "./primary-registrar.ts";
 import type { Hex } from "viem";
 import {
   canonical,
@@ -130,11 +131,7 @@ export function createHostedEnrollmentClient(
   reportPrimaryFault?: (error: unknown) => void,
 ) {
   const policy = ownPolicy(input);
-  async function post(
-    path: string,
-    body: unknown,
-    uncertainServerError = false,
-  ) {
+  async function exchange(path: string, body: unknown) {
     let response: Response;
     // Every state read of an open page can wait for readiness.
     const deadline = AbortSignal.timeout(path === "/readiness" ? 10_000 : 60_000);
@@ -181,58 +178,7 @@ export function createHostedEnrollmentClient(
       const value: unknown = JSON.parse(
         new TextDecoder("utf-8", { fatal: true }).decode(bytes),
       );
-      // Never reflect arbitrary provider strings (which can contain secrets).
-      if (!response.ok) {
-        const code =
-          value && typeof value === "object" && "error" in value
-            ? value.error
-            : null;
-        if (
-          path === "/prepare" &&
-          (code === "invite_unavailable" ||
-            code === "invite_preparation_conflict") &&
-          [403, 409].includes(response.status)
-        )
-          throw new CommunityError("hosted_invitation_refused", 409);
-        if (
-          response.status === 403 &&
-          [
-            "enrollment_authentication_failed",
-            "controller_proof_invalid",
-            "recipient_proof_set_mismatch",
-          ].includes(String(code))
-        )
-          throw new CommunityError("hosted_authorization_refused", 409);
-        if (response.status === 409 && code === "enrollment_inactive")
-          throw new CommunityError("enrollment_inactive", 409);
-        if (path === "/readiness" && response.status === 404 && code === "not_found")
-          throw new CommunityError("hosted_readiness_unsupported", 404);
-        // Keep the pending redemption and the usual status check before
-        // retrying. Only these fixed diagnostics may reach the owner.
-        if ((uncertainServerError || (path === "/prepare" && acceptPrimary)) &&
-            response.status === 503 && isVerifierReason(code))
-          throw new CommunityError(code, 503);
-        // Transient /status read failures (5xx or 408) stay failed as HTTP 503
-        // hosted_status_unavailable so callers preserve the ambiguous journal
-        // and retry reads without misclassifying the read as a refusal or an
-        // unsettled 200. Active /redeem 5xx or 408 stays unknown; expired-at-
-        // start /redeem 5xx stays hosted_request_refused for expiry recovery.
-        if (
-          path === "/status" &&
-          (response.status >= 500 || response.status === 408)
-        )
-          throw new CommunityError("hosted_status_unavailable", 503);
-        if (
-          uncertainServerError &&
-          (response.status >= 500 || response.status === 408)
-        )
-          throw new CommunityError("hosted_acknowledgement_unknown", 503);
-        throw new CommunityError(
-          "hosted_request_refused",
-          response.status === 429 ? 429 : response.status >= 500 ? 503 : 409,
-        );
-      }
-      return value;
+      return { response, value };
     } catch (error) {
       if (error instanceof CommunityError) throw error;
       throw new CommunityError(
@@ -242,6 +188,60 @@ export function createHostedEnrollmentClient(
         503,
       );
     }
+  }
+  async function post(path: string, body: unknown, uncertainServerError = false) {
+    const { response, value } = await exchange(path, body);
+    // Never reflect arbitrary provider strings (which can contain secrets).
+    if (!response.ok) {
+      const code =
+        value && typeof value === "object" && "error" in value
+          ? value.error
+          : null;
+      if (
+        path === "/prepare" &&
+        (code === "invite_unavailable" ||
+          code === "invite_preparation_conflict") &&
+        [403, 409].includes(response.status)
+      )
+        throw new CommunityError("hosted_invitation_refused", 409);
+      if (
+        response.status === 403 &&
+        [
+          "enrollment_authentication_failed",
+          "controller_proof_invalid",
+          "recipient_proof_set_mismatch",
+        ].includes(String(code))
+      )
+        throw new CommunityError("hosted_authorization_refused", 409);
+      if (response.status === 409 && code === "enrollment_inactive")
+        throw new CommunityError("enrollment_inactive", 409);
+      if (path === "/readiness" && response.status === 404 && code === "not_found")
+        throw new CommunityError("hosted_readiness_unsupported", 404);
+      // Preserve the pending redemption and check status before another attempt.
+      if ((uncertainServerError || (path === "/prepare" && acceptPrimary)) &&
+          response.status === 503 && isVerifierReason(code))
+        throw new CommunityError(code, 503);
+      // Transient /status read failures (5xx or 408) stay failed as HTTP 503
+      // hosted_status_unavailable so callers preserve the ambiguous journal
+      // and retry reads without misclassifying the read as a refusal or an
+      // unsettled 200. Active /redeem 5xx or 408 stays unknown; expired-at-
+      // start /redeem 5xx stays hosted_request_refused for expiry recovery.
+      if (
+        path === "/status" &&
+        (response.status >= 500 || response.status === 408)
+      )
+        throw new CommunityError("hosted_status_unavailable", 503);
+      if (
+        uncertainServerError &&
+        (response.status >= 500 || response.status === 408)
+      )
+        throw new CommunityError("hosted_acknowledgement_unknown", 503);
+      throw new CommunityError(
+        "hosted_request_refused",
+        response.status === 429 ? 429 : response.status >= 500 ? 503 : 409,
+      );
+    }
+    return value;
   }
   function original(prepared: PreparedHostedEnrollment) {
     const e = parseEnrollment(prepared.enrollment);
@@ -327,6 +327,25 @@ export function createHostedEnrollmentClient(
     return status;
   }
   return {
+    async recheck(request: PrimaryRecheckRequest) {
+      insist(acceptPrimary, "hns_primary_trust_unavailable", 503);
+      const { response, value } = await exchange("/primary-recheck", request);
+      const { status } = response, answer = object(value);
+      if (status === 200) {
+        exact(answer, ["schema", "enrollmentId", "primaryApproval"]);
+        insist(answer.schema === "pirate.hns-primary-recheck-result/1" &&
+          answer.enrollmentId === request.message.enrollmentId, "hosted_status_context_changed", 409);
+        return { kind: "approval" as const, approval: answer.primaryApproval };
+      }
+      if (status === 409) {
+        if (answer.error === "hns_primary_recheck_expired") return { kind: "expired" as const };
+        if (answer.error === "hns_primary_recheck_unauthorized") return { kind: "unauthorized" as const };
+        if (answer.error === "hns_primary_recheck_outdated")
+          return { kind: "outdated" as const, newest: integer(answer.newestSequence, 1, Number.MAX_SAFE_INTEGER) };
+      }
+      return { kind: status === 503 && answer.error === "hns_primary_check_refused"
+        ? "refused" as const : "unavailable" as const, retryAfter: response.headers.get("Retry-After") };
+    },
     async prepare(planInput: Web2RegistrationPlan, inviteToken?: string) {
       const plan = parsePlan(planDocument(planInput));
       assertDeployment(policy, plan);

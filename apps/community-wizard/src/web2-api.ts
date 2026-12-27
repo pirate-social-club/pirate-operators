@@ -32,6 +32,7 @@ export type Web2Action =
   | "approval-renew"
   | "redeem"
   | "registration-status"
+  | "primary-recheck"
   | "reconcile"
   | "topup"
   | "publishing-prepare"
@@ -80,6 +81,7 @@ const actions: readonly string[] = [
   "approval-renew",
   "redeem",
   "registration-status",
+  "primary-recheck",
   "reconcile",
   "topup",
   "publishing-prepare",
