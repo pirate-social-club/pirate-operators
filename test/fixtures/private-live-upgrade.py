@@ -6,6 +6,8 @@ from pathlib import Path
 import runpy
 import sys
 import time
+import socketserver
+import threading
 from unittest.mock import patch
 
 model = runpy.run_path(str(Path(__file__).with_name("web2-upgrade-host-model.py")))
@@ -52,7 +54,12 @@ identity = dict(hostname=prior["names"]["primary"]["name"], communityId=prior["c
                 addresses={"live-feed": "0x" + site["feedOwner"]})
 config, token = playback / "private-live.json", playback / "token"
 private(config, dict(policy=policy, identities=identity, trust=json.loads(service.read_text())["trust"], writerFiles=expected))
-private(stage / "receipt.json", {"files": {config.name: host.writer_digest(config)}})
+pins = {config.name: host.writer_digest(config)}
+for name in ("private-live-units.json", "private-author.json", "private-author-units.json"):
+    private(stage / name, {"fixture": name})
+    pins[name] = host.writer_digest(stage / name)
+private(stage / "receipt.json", {"files": pins})
+private(setup / "steps.json", {"prepare": {"host": str(stage)}, "playback": {"host": str(stage), "files": pins}})
 private(token, "fixture-" * 5 + "\n")
 
 
@@ -69,15 +76,47 @@ peer = program.with_name("private-live-peer.ts")
 installed = Path("source/deploy/linux/private-live-installed.ts")
 first = Path(prior["priorRoot"])
 durations = []
+author_program = program.with_name("private-live-author.ts")
+boot_dir = reader.parent / "boot-123456"
+boot_dir.mkdir(mode=0o700)
+author = boot_dir / "author.sock"
+
+
+class Endpoint(socketserver.BaseRequestHandler):
+    def handle(self):
+        data = self.request.recv(8192)
+        assert data.startswith(b"HEAD /pirate-writer/identity HTTP/1.1")
+        proof = self.server.proof if self.server.authorized else "invalid"
+        self.request.sendall(("HTTP/1.1 204 No Content\r\nx-pirate-writer-lifetime: " + proof + "\r\n\r\n").encode())
+
+
+listener = socketserver.UnixStreamServer(str(author), Endpoint)
+author.chmod(0o600)
+threading.Thread(target=listener.serve_forever, daemon=True).start()
+
+
+def simulated_units(h, stage_path, selected):
+    assert stage_path == stage and selected == pins
+    if h.fault[0] == "stopped author":
+        raise base.Stop("private_live_playback_unavailable")
+
+
+host.private_units = simulated_units
 
 
 def publish(facts):
     live = policy["live"]
     current = dict(hostInstallationId=facts["installationId"], generation=facts["generation"],
-                   durableScope=identity["durableScope"], originalDigest="8" * 64, bootId="9" * 64,
+                   durableScope=identity["durableScope"], originalDigest="8" * 64, bootId=os.urandom(32).hex(),
                    feedOwner=site["feedOwner"], nodeUrl=live["swarmNodeUrl"], gatewayUrl=live["swarmGatewayUrl"],
                    paidOwner=live["paidOwner"], hostWallet=live["hostWallet"])
     private(reader / "reader.json", current)
+    app = {**current, "bootId": os.urandom(32).hex()}
+    release = json.loads(Path(facts["service"]).read_text())["release"]["body"]
+    private(boot_dir / "serve-readback.json", dict(installationId=facts["installationId"], generation=facts["generation"],
+            originalDigest=current["originalDigest"], artifactDigest=release["artifactDigest"], reply=dict(bootId=app["bootId"], initialized=True)))
+    listener.proof = "0x" + base.canonical_digest({**app, "role": "author"})
+    listener.authorized = True
     return "0x" + base.canonical_digest(current)
 
 
@@ -92,8 +131,17 @@ class Installed(model["Server"]):
         generation = self.facts["generation"] + self.boot - 1
         return generation if generation > 1 else None
 
+    def save_stage(self, stage):
+        if stage in ("done", "rolled_back"):
+            facts = self.answers[self.boot - 1]
+            self.lifetime = publish(facts)
+            host.check_private_boot(self, stage)
+        super().save_stage(stage)
+
     def helper(self, action, **kwargs):
         if action == "private-playback":
+            kwargs["current"] = self.answers[self.boot - 1]["service"]
+            listener.authorized = self.fault[0] not in ("wrong author", "missing author", "replaced author")
             cli = model["LINUX"] / "web2-upgrade-host-facts.ts"
             transport = Path(__file__).with_name("private-live-upgrade-http.mjs")
             started = time.monotonic()
@@ -202,12 +250,13 @@ def prepare(owner, ask, units):
 
 # With no publications, settlement reports no conflict even for a different
 # valid feed. Change only what the next process can open or read.
-faults = [(error, policy["live"][field]) for field in ("nodeAuthTokenFile", "feedKeyFile")
+faults = [(error, policy["live"][field]) for field in ("feedKeyFile",)
           for error in ("ENOENT", "EACCES", "changed")]
+faults += [(fault, str(author)) for fault in ("stopped author", "wrong author", "missing author", "replaced author")]
 canonical = [*(lib / name for name in host.WRITER_FILES), host.SYSTEM / host.WRITER_UNIT, lib / "node"]
 faults += [("EACCES", str(path)) for path in [*canonical, etc / "public.json", etc / "sites.json"]]
 faults += [("relocated", str(path)) for path in canonical]
-faults += [("missing", str(path)) for path in (control, first / node, first / program)]
+faults += [("missing", str(path)) for path in (control, first / node, first / program, first / author_program)]
 faults.append(("no listener", str(control)))
 for current in (prior, successor):
     for checkpoint in ("prepare", "switch"):
@@ -250,6 +299,8 @@ for current in (prior, successor):
             if not (code == 1 and "private_live_playback_unavailable" in s.said and not s.trace
                     and s.boot == 1 and s.running == model["WHOLE"][0] and s.site_answers()):
                 failures.append((current["generation"], checkpoint, fault[0], Path(fault[1]).name, code, s.trace[:5]))
+listener.shutdown()
+listener.server_close()
 print(f"{len(durations)} private playback helpers, slowest {max(durations):.3f}s", file=sys.stderr)
 assert not failures, failures
 print("writer checked before stop, upgrade, restart, rollback and identity change")

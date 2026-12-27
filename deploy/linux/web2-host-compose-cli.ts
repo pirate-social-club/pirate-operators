@@ -3,7 +3,7 @@
  * private request file, so no value reaches the command line, and prints one
  * line of public JSON. Errors are fixed codes without paths or contents. */
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
-import { playbackUnits } from "./private-live-service.ts";
+import { authorUnits, authorUid, playbackUnits } from "./private-live-service.ts";
 import { checkPrimaryIngress } from "./shared-ingress.ts";
 import { requireRegistrarPins } from "./primary-admission.ts";
 import assert from "node:assert/strict";
@@ -142,20 +142,28 @@ async function compose(request: ComposeRequest) {
   }
   const stageFile = (name: string, value: unknown) => interrupted ? hash(encode(value)) : write(join(stage, name), value);
   const digests: Record<string, string> = {};
+  const writerFiles = facts.playback && Object.fromEntries(["bee-proxy.mjs", "viewer-pieces.mjs", "install-writer.py",
+    "one_server.py", "writer_binding.py"].map(name => {
+    const pin = bootstrap.files["source/deploy/bee-writer/" + name];
+    assert(pin && /^[0-9a-f]{64}$/.test(pin), "private_live_writer_inventory_missing");
+    return [name, pin];
+  }));
   for (const [name, value] of Object.entries({
     ...(facts.playback && { "private-live.json": { policy: files.provision.bindingPolicyBody, identities,
-      trust: request.issuer.trust, writerFiles: Object.fromEntries(
-        ["bee-proxy.mjs", "viewer-pieces.mjs", "install-writer.py", "one_server.py", "writer_binding.py"].map(
-          name => {
-            const pin = bootstrap.files["source/deploy/bee-writer/" + name];
-            if (request.playbackSetup) assert(pin && /^[0-9a-f]{64}$/.test(pin), "private_live_writer_inventory_missing");
-            return [name, pin];
-          })) } }),
+      trust: request.issuer.trust, writerFiles } }),
     "provision.json": files.provision, "temporary-agent.json": files.temporaryAgent, "agent.json": files.agent,
     "funding.json": files.funding, "lifetimes.json": files.lifetimes, "preflight.json": files.preflight, "application-profile.json": files.applicationProfile,
   })) digests[name] = await stageFile(name, value);
   const policy = files.provision.bindingPolicyBody;
   if (facts.playback) {
+    for (const key of ["toolchain/node", "source/deploy/bee-writer/private-live-author.ts"])
+      assert(/^[0-9a-f]{64}$/.test(bootstrap.files[key] ?? ""), "private_live_writer_inventory_missing");
+    digests["private-author.json"] = await stageFile("private-author.json", {
+      schema: "pirate.private-live-author/1", role: "author", uid: authorUid, installationId: facts.installationId,
+      policy, identities, trust: request.issuer.trust, writerFiles, bootstrap, site: facts.playback,
+    });
+    digests["private-author-units.json"] = await stageFile("private-author-units.json",
+      authorUnits(policy as Web2RuntimeBindingPolicy, digests["private-author.json"]));
     digests["private-live-units.json"] = await stageFile("private-live-units.json",
       playbackUnits(policy as Web2RuntimeBindingPolicy, digests["private-live.json"]!));
   }
@@ -172,6 +180,7 @@ async function compose(request: ComposeRequest) {
     issuedAt: new Date(policy.issuedAt!).toISOString(), expiresAt: new Date(policy.expiresAt!).toISOString(),
     servicesSha256: request.servicesSha256, provisionSha256: digests["provision.json"],
     ...(request.playbackSetup ? { playbackSha256: digests["private-live.json"],
+      authorSha256: digests["private-author.json"], authorUnitsSha256: digests["private-author-units.json"],
       playbackUnitsSha256: digests["private-live-units.json"] } : {}),
   } };
   if (interrupted) {
