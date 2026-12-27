@@ -1,0 +1,199 @@
+// The release packer runs outside the browser. Only HTTPS traffic is doubled.
+// No signing here. The fixed nonce replays the shared site test vector.
+import { expect, test, type Page } from "@playwright/test";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { appendFile, mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { MEDIA_VERSION } from "../../../packages/community-media/contracts.ts";
+import { policy } from "./community-fixture.ts";
+
+const { answer, publicKey } = JSON.parse(readFileSync("../../test/fixtures/phone-address.json", "utf8"));
+const { origin, communityId } = answer;
+const canonicalOrigin = "https://community.hns1";
+const proof = "/.well-known/pirate-address.json";
+const name = "Test community";
+const entry = /\/index-[^/]+\.js$/;
+const early = /\/early-reads-[^/]+\.js$/;
+const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+const sourceCommit = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+let root: string, site: string;
+test.describe.configure({ mode: "default" });
+test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: "block" });
+
+test.beforeAll(async ({}, info) => {
+  info.setTimeout(120_000);
+  root = await mkdtemp(join(tmpdir(), "member-page-"));
+  const bundle = join(root, "bundle");
+  const build = execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import { buildMemberBundle } from "./scripts/build-member-bundle.ts";
+    console.log(JSON.stringify(await buildMemberBundle({ sourceCommit: process.argv[1], outDir: process.argv[2] })));
+  `, sourceCommit, bundle], { encoding: "utf8" });
+  const built = JSON.parse(build.trim().split("\n").at(-1)!);
+  const packer = join(bundle, "pack-member.mjs");
+  expect(digest(await readFile(packer))).toBe(built.packerSha256);
+  expect(digest(await readFile(join(bundle, "inventory.json")))).toBe(built.inventorySha256);
+  const pack = (out: string, options: Record<string, string> = {}) => {
+    const args = { bundle, "out-dir": join(root, out), "inventory-sha256": built.inventorySha256,
+      version: built.version, "source-commit": sourceCommit, "canonical-origin": canonicalOrigin,
+      "community-id": communityId, service: origin, generation: "2", "public-key": publicKey, ...options };
+    return spawnSync(process.execPath, [packer, ...Object.entries(args).flatMap(([key, value]) => ["--" + key, value])],
+      { cwd: root, env: { PATH: "" }, encoding: "utf8" });
+  };
+  const a = pack("A"), copy = pack("copy"), moved = pack("moved", { service: "https://192.0.2.8:8443" });
+  for (const run of [a, copy, moved]) expect(run.status, run.stderr).toBe(0);
+  expect(a.stdout).toEqual(copy.stdout);
+  const receipt = JSON.parse(a.stdout);
+  const car = await readFile(join(root, "A/car/site.car"));
+  expect(car.equals(await readFile(join(root, "copy/car/site.car")))).toBe(true);
+  expect(receipt).toMatchObject({ schema: "pirate.member-pack/1", version: built.version,
+    sourceCommit, communityId, canonicalOrigin, service: origin, generation: 2, publicKey,
+    inventorySha256: built.inventorySha256, carSha256: digest(car) });
+  expect(receipt.rootCid).not.toBe(JSON.parse(moved.stdout).rootCid);
+  const budget = JSON.parse(await readFile(join(root, "A/budget.json"), "utf8"));
+  expect(budget.limitGzipBytes).toBe(100_000);
+  expect(budget.totalGzipBytes).toBeGreaterThan(0);
+  console.log("member initial gzip bytes", budget.totalGzipBytes, "limit", budget.limitGzipBytes, receipt.rootCid);
+  for (const change of [{ version: "wrong" }, { "source-commit": "0".repeat(40) },
+    { "inventory-sha256": "0".repeat(64) }, { generation: "1" }, { "public-key": publicKey + "=" },
+    { "canonical-origin": origin }, { service: origin + "/path" }, { service: canonicalOrigin }])
+    expect(pack("refused", change as Record<string, string>).status).toBe(1);
+  await appendFile(join(bundle, "app/extra.js"), "extra");
+  expect(pack("extra").status).toBe(1);
+  site = join(root, "A/site");
+});
+test.afterAll(async () => { if (root) await rm(root, { recursive: true, force: true }); });
+
+async function phone(page: Page, host: string, missing?: RegExp, fallback = false) {
+  const reads: string[] = [], assets: string[] = [], refused: string[] = [];
+  let reply = answer, redirect = false;
+  const rules = await readFile(join(site, "_redirects"), "utf8");
+  await page.addInitScript(({ fallback }) => {
+    const random = crypto.getRandomValues.bind(crypto);
+    Object.defineProperty(crypto, "getRandomValues", { value: (bytes: Uint8Array) =>
+      bytes instanceof Uint8Array && bytes.length === 32 ? bytes.fill(0xcd) : random(bytes) });
+    if (fallback) Object.defineProperty(crypto.subtle, "importKey", { value: async () => {
+      throw new DOMException("unsupported", "NotSupportedError");
+    } });
+    Object.defineProperty(navigator, "connection", { configurable: true, value: { saveData: true } });
+  }, { fallback });
+  await page.route("**/*", async route => {
+    const request = route.request();
+    const { origin: destination, pathname: path, search } = new URL(request.url());
+    const headers = await request.allHeaders();
+    const deny = () => { refused.push(path); return route.abort(); };
+    if (request.method() !== "GET" || headers.cookie || headers.authorization) return deny();
+    if (request.isNavigationRequest()) {
+      if (destination !== host || request.frame() !== page.mainFrame()) return deny();
+      if (path !== "/" && !rules.split("\n").some(line => {
+        const [pattern, to, status] = line.split(" ");
+        return to === "/index.html" && status === "200" && (pattern === path ||
+          (pattern.endsWith("*") && path.startsWith(pattern.slice(0, -1))));
+      })) return deny();
+      return route.fulfill({ path: join(site, "index.html") });
+    }
+    if (destination === host && path.startsWith("/app/")) {
+      assets.push(path);
+      if (missing?.test(path)) return route.fulfill({ status: 404, body: "Missing" });
+      return route.fulfill({ path: join(site, path) });
+    }
+    if (destination !== origin || headers.origin !== host || headers.referer) return deny();
+    reads.push(path);
+    const cors = { "access-control-allow-origin": host, "cache-control": "no-store" };
+    const json = (json: object) => route.fulfill({ headers: cors, json });
+    if (path === proof) {
+      if (search !== "?nonce=" + answer.nonce) return deny();
+      if (redirect) return route.fulfill({ status: 302, headers: { ...cors, location: origin + "/another" } });
+      return json(reply);
+    }
+    if (path === "/.well-known/pirate-client.json") return json({
+      schema: "pirate.community-client-config/1", communityId, canonicalOrigin, publicVideo: true,
+    });
+    if (path === "/api/public/community") return json({ communityId, name });
+    if (path === "/api/feed") return json({ schema: "pirate.community-feed/1", communityId, posts: [] });
+    if (path === "/api/media/feed") return json({ version: MEDIA_VERSION, items: [], cursor: null });
+    if (path === "/api/capabilities/opening" || path === "/api/capabilities") return json({
+      schema: "pirate.community-capabilities/1", policyVersion: policy,
+      signIn: false, creatorConnection: false, upload: false, publication: false,
+    });
+    return deny();
+  });
+  return { reads, assets, refused, setReply(value: unknown) { reply = value; redirect = value === null; } };
+}
+
+for (const host of ["https://community.eth", "https://community.eth.gateway.invalid"]) {
+  test("packed member app opens and reloads on " + host, async ({ page }) => {
+    const visitor = await phone(page, host, undefined, host.endsWith(".invalid"));
+    await page.goto(host + "/#/community");
+    await expect(page.locator("[data-community-page]")).toBeVisible();
+    await expect(page).toHaveTitle(name);
+    expect(visitor.assets.some(path => early.test(path))).toBe(true);
+    expect(visitor.reads[0]).toBe(proof);
+    expect(visitor.reads).toContain("/api/feed");
+    const csp = await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute("content");
+    expect(csp).toContain("frame-src https://account.megaeth.com");
+    expect(csp).not.toContain("*");
+    expect(csp).toContain(origin);
+    await expect(page.locator("body")).not.toContainText(new URL(origin).hostname);
+    await page.goto(host + "/wallet?return=1");
+    await expect(page).toHaveTitle(name);
+    await page.reload();
+    await expect(page).toHaveURL(host + "/wallet?return=1");
+    await expect(page).toHaveTitle(name);
+    expect(visitor.refused).toEqual([]);
+  });
+}
+const host = "https://community.eth.gateway.invalid";
+const failure = "This community cannot be reached.";
+test("wrong, malformed, replayed and redirected answers stop before either app script", async ({ page }) => {
+  const visitor = await phone(page, host);
+  for (const change of [{ origin: "https://192.0.2.2" }, { nonce: "0".repeat(64) },
+    { communityId: "0x" + "0".repeat(64) }, { revision: 1 }, { revision: "7" },
+    { extra: true }, { schema: undefined }, { signature: "A".repeat(86) }, null]) {
+    visitor.setReply(change && { ...answer, ...change });
+    await page.goto(host);
+    await expect(page.getByText(failure, { exact: true })).toBeVisible();
+    expect(visitor.reads.splice(0)).toEqual([proof]);
+    expect(visitor.assets.some(path => early.test(path) || entry.test(path))).toBe(false);
+  }
+  expect(visitor.refused).toEqual([]);
+});
+test("a missing optional script leaves a usable page and a move ends the old tab", async ({ page }) => {
+  const visitor = await phone(page, host, early);
+  await page.goto(host + "/#/community");
+  await expect(page.locator("[data-community-page]")).toBeVisible();
+  await expect(page).toHaveTitle(name);
+  visitor.setReply({ ...answer, origin: "https://192.0.2.2" });
+  await page.evaluate(() => {
+    sessionStorage.setItem("pirate.named-member.token", "fixture");
+    dispatchEvent(new Event("online"));
+  });
+  await expect(page.getByText(failure, { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => sessionStorage.getItem("pirate.named-member.token"))).toBeNull();
+  expect(visitor.refused).toEqual([]);
+});
+test("missing entry offers manual recovery without a redirect", async ({ page }) => {
+  const visitor = await phone(page, host, entry);
+  await page.goto(host);
+  await expect(page.getByRole("button", { name: "Reload page" })).toBeVisible();
+  await expect(page).toHaveURL(host + "/");
+  expect(visitor.refused).toEqual([]);
+});
+
+test("an old tab with a removed cold chunk can reload on the selected version", async ({ page }) => {
+  const removed = /\/community-feed-page-[^/]+\.js$/;
+  const visitor = await phone(page, host, removed);
+  await page.goto(host);
+  await expect(page).toHaveTitle(name);
+  expect(visitor.assets.some(path => removed.test(path))).toBe(false);
+  await page.evaluate(() => { location.hash = "/community"; });
+  await expect(page.getByRole("heading", { name: "Community could not be loaded" })).toBeVisible();
+  expect(visitor.assets.some(path => removed.test(path))).toBe(true);
+  await page.unrouteAll({ behavior: "wait" });
+  const fresh = await phone(page, host);
+  await page.getByRole("button", { name: "Reload page" }).click();
+  await expect(page.locator("[data-community-page]")).toBeVisible();
+  expect([...visitor.refused, ...fresh.refused]).toEqual([]);
+});

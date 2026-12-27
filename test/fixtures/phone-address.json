@@ -1,0 +1,12 @@
+{
+  "testSeedHex": "4242424242424242424242424242424242424242424242424242424242424242",
+  "publicKey": "IVL40Zt5HSRFMkLhXy6rbLfP-ntqXtMAl5YOBpiB2xI",
+  "answer": {
+    "schema": "pirate.address/1",
+    "communityId": "0xabababababababababababababababababababababababababababababababab",
+    "revision": 7,
+    "origin": "https://192.0.2.1",
+    "nonce": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    "signature": "NF-shb0SCp6u-Wt5MthabId7PdHmZskKmfexPGPjU5gd6sVurNDIojz6CHaJVxXZSKF_Mz62KudjyUrupco2Dw"
+  }
+}
