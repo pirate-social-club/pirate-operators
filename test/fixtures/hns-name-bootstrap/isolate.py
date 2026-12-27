@@ -1,4 +1,5 @@
 """Run the unmodified user data against synthetic inputs in the offline named job."""
+import configparser
 import ctypes
 import hashlib
 import io
@@ -16,7 +17,8 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-DIGEST = "776b66fb728768e3f69cbcfcfc4a5dcde686cd7ae0fd043f938e280bc0f42320"
+HELD = "776b66fb728768e3f69cbcfcfc4a5dcde686cd7ae0fd043f938e280bc0f42320"
+DIGEST = "5025d07f32e4925d4cf01ff8257523d80e3e1a551ee079a436c295fa906714d1"
 TIP = "f" * 64
 DATA = Path("var/lib/hns-chain")
 STATE = Path("var/lib/hns-bootstrap")
@@ -28,6 +30,7 @@ set -eu
 tool=${0##*/}
 printf '%s\n' "$tool $*" >> /calls
 image=sha256:$(printf '1%.0s' {1..64})
+if [[ $CASE == wrongTag ]]; then image=sha256:$(printf '3%.0s' {1..64}); fi
 id=$(printf '2%.0s' {1..64})
 wrong=$(printf '0%.0s' {1..40})
 revision=9f013c1cb7f92edf94db69fbd69daf34adf655fb
@@ -41,13 +44,22 @@ case "$tool $*" in
     if [[ $CASE == space ]]; then echo 119999999999; else echo 130000000000; fi ;;
   "df -h /var/lib/hns-chain") echo 'synthetic disk' ;;
   "systemctl mask --now ssh.socket ssh.service"|"systemctl daemon-reload"|\
-  "systemctl enable --now hns-ingress.service"|"systemctl enable --now docker.service"|\
-  "systemctl is-active --quiet docker.service hns-ingress.service") : ;;
+  "systemctl enable --now hns-ingress.service"|"systemctl enable --now docker.service") : ;;
+  "systemctl is-active --quiet "*)
+    shift 2
+    for unit in "$@"; do
+      case "$unit" in
+        docker.service) if [[ $CASE != dockerDown ]]; then exit 0; fi ;;
+        hns-ingress.service) if [[ $CASE != filterDown ]]; then exit 0; fi ;;
+        *) echo unit >> /unexpected; exit 97 ;;
+      esac
+    done
+    exit 1 ;;
   "apt-get "*' update') [[ $CASE != apt ]] ;;
   "apt-get "*' install -y --no-install-recommends --no-remove nftables git docker.io docker-buildx') : ;;
   "dpkg-query -W") echo simulated ;;
   "nft list chain inet hns_input incoming"|"nft list chain inet hns_input transit")
-    if [[ $CASE == firewall ]]; then exit 1; fi
+    if [[ $CASE == firewall || ($CASE == noTransit && $5 == transit) ]]; then exit 1; fi
     cat /var/lib/hns-bootstrap/input.nft ;;
   "git init -q source") mkdir source ;;
   "git -C source -c fetch.fsckObjects=true fetch --no-tags --depth=1 https://github.com/handshake-org/hsd.git $revision") : ;;
@@ -59,17 +71,27 @@ case "$tool $*" in
   "git hash-object context/package-lock.json") [[ $CASE == extractedLock ]] && echo "$wrong" || echo "$lock" ;;
   "docker ps -aq"|"docker buildx version"|"chown 62000:62000 /var/lib/hns-chain") : ;;
   "docker build --load --platform linux/amd64 --tag hns-local:bootstrap context") [[ $CASE != build ]] ;;
+  "docker build --load --platform linux/amd64 --iidfile image.id --tag hns-local:bootstrap context")
+    [[ $CASE != build ]] || exit 1
+    if [[ $CASE != missingID ]]; then echo "sha256:$(printf '1%.0s' {1..64})" > image.id; fi ;;
   "docker image inspect --format {{.Id}} hns-local:bootstrap")
     if [[ $CASE == image ]]; then echo invalid; else echo "$image"; fi ;;
   "docker image inspect --format {{.Id}} {{.Os}}/{{.Architecture}} $image")
     if [[ $CASE == platform ]]; then echo "$image linux/arm64"; else echo "$image linux/amd64"; fi ;;
   "docker create "*) echo "$id" ;;
-  "docker start $id") echo sentinel > /var/lib/hns-chain/marker ;;
+  "docker inspect -f {{.Image}} $id")
+    if [[ $CASE == createdID ]]; then echo wrong; else echo "$image"; fi ;;
+  "docker start $id")
+    if [[ ! -e /var/lib/hns-chain/marker ]]; then echo sentinel > /var/lib/hns-chain/marker; fi ;;
   "docker inspect -f {{.Image}} {{.State.Running}} {{len .HostConfig.PortBindings}} $id")
-    if [[ $CASE == identity ]]; then echo "wrong true 0"; else echo "$image true 0"; fi ;;
+    if [[ $CASE == identity || ($CASE == identityOnce && ! -e /seen) ]]; then
+      echo bad > /seen
+      echo "wrong true 0"
+    else echo "$image true 0"; fi ;;
   "docker inspect -f service={{.State.Status}} restarts={{.RestartCount}} policy={{.HostConfig.RestartPolicy.Name}} $id")
     echo "service=running restarts=0 policy=$(cat /policy)" ;;
   "docker exec -i $id node --input-type=module -")
+    if [[ $CASE == bare75 ]]; then exit 75; fi
     if [[ $CASE == startup || $CASE == stop ]]; then exit 1; fi
     if [[ $CASE == persistence && $(cat /policy) == unless-stopped ]]; then exit 1; fi
     exec /bin/node --input-type=module - ;;
@@ -77,7 +99,16 @@ case "$tool $*" in
   "docker inspect -f {{.HostConfig.RestartPolicy.Name}} $id") cat /policy ;;
   "docker update --restart=no $id") echo no > /policy ;;
   "docker stop -t 180 $id") [[ $CASE != stop ]] ;;
-  "sleep 5"|"sleep 12") : ;;
+  "sleep 5")
+    if [[ -e /sample ]]; then
+      if [[ $CASE == walletOnce || $CASE == warm ]]; then cat /good > /proc/net/tcp; fi
+      if [[ $CASE == warm && ! -e /ready ]]; then
+        echo up > /activate
+        until [[ -e /ready ]]; do /bin/pause 0.01; done
+      fi
+    fi
+    echo next > /sample ;;
+  "sleep 12") : ;;
   *) echo "$tool" >> /unexpected; exit 97 ;;
 esac
 """
@@ -98,6 +129,7 @@ def populate(root, node, case):
             if not dest.exists():
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy(path, dest)
+    shutil.copy("/usr/bin/sleep", root / "bin/pause")
     for tool in COMMANDS:
         path = root / "bin" / tool
         path.write_text(STUB)
@@ -115,7 +147,7 @@ def populate(root, node, case):
     (root / "etc/os-release").write_text(f"ID=ubuntu\nVERSION_ID={version}\n")
     (root / "etc/cloud/build.info").write_text(f"build_name: server\nserial: {serial}\n")
     if case == "linked":
-        (root / STATE).symlink_to("/absent")
+        (root / STATE).symlink_to("absent")
     if case == "existing":
         (root / DATA).mkdir()
         (root / DATA / "marker").write_text("sentinel\n")
@@ -124,7 +156,10 @@ def populate(root, node, case):
         if table == "tcp":
             ip = "00000000" if case == "exposure" else "0100007F"
             rows.append(f"0: {ip}:{12037:04X} 00000000:0000 0A")
-            if case == "wallet":
+            (root / "good").write_text("\n".join(rows) + "\n")
+            if case in ("warm", "cold", "coldWallet"):
+                rows.pop()
+            if case in ("wallet", "walletOnce", "coldWallet"):
                 rows.append(f"1: 0100007F:{12039:04X} 00000000:0000 0A")
         if table == "udp" and case == "dns":
             rows.append(f"0: 00000000:{5349:04X} 00000000:0000 07")
@@ -142,12 +177,12 @@ def serve(case, reads):
                 payload = {
                     "version": "8.0.0", "network": "regtest" if case == "network" else "main",
                     "chain": {"height": 42, "tip": "invalid" if case == "tip" else TIP,
-                              "progress": 1, "options": {"spv": case == "spv", "prune": case != "prune"}},
+                              "progress": 1, "options": {"spv": case == "spv" or (case == "modeOnce" and len(reads) == 1), "prune": case != "prune"}},
                     "pool": {"inbound": int(case == "inbound"), "outbound": 3, "public": {"listen": False}},
                 }
             elif self.path == "/block/" + TIP:
                 reads.append("block")
-                payload = {"height": 42, "hash": "a" * 64 if case == "block" else TIP, "time": 1609459200}
+                payload = {"height": 42, "hash": "a" * 64 if case == "block" or (case == "blockOnce" and len(reads) == 2) else TIP, "time": 1609459200}
             else:
                 reads.append("unexpected")
                 self.send_error(404)
@@ -158,7 +193,10 @@ def serve(case, reads):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
-    return HTTPServer(("127.0.0.1", 12037), Response)
+    server = HTTPServer(("127.0.0.1", 12037), Response, bind_and_activate=False)
+    server.server_bind()
+    server.timeout = 0.02
+    return server
 
 
 def enter(root):
@@ -183,15 +221,30 @@ def read(root, path):
     return file.read_text().strip() if file.is_file() else ""
 
 
-def attempt(root, case):
+def attempt(root, case, command=("/bin/bash", "/user-data.sh")):
     (root / "calls").write_text("")
     reads = []
     with serve(case, reads) as server:
+        stopped = threading.Event()
+        offline = case in ("warm", "cold", "coldWallet")
+        if not offline:
+            server.server_activate()
+
+        def respond():
+            if offline:
+                while not (root / "activate").exists():
+                    if stopped.wait(0.01):
+                        return
+                server.server_activate()
+                (root / "ready").touch()
+            while not stopped.is_set():
+                server.handle_request()
+
         process = subprocess.Popen(
-            ["/bin/bash", "/user-data.sh"], env={"CASE": case, "PATH": "/bin", "LC_ALL": "C"},
+            command, env={"CASE": case, "PATH": "/bin", "LC_ALL": "C"},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             close_fds=True, start_new_session=True, preexec_fn=lambda: enter(root), text=True)
-        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        thread = threading.Thread(target=respond, daemon=True)
         thread.start()
         try:
             output, errors = process.communicate(timeout=45)
@@ -200,7 +253,7 @@ def attempt(root, case):
             process.wait()
             raise
         finally:
-            server.shutdown()
+            stopped.set()
             thread.join()
     if (root / "unexpected").exists() or "unexpected" in reads:
         raise RuntimeError("unexpected command or request")
@@ -212,13 +265,40 @@ def attempt(root, case):
                 recipe=hashlib.sha256(recipe.read_bytes()).hexdigest() if recipe.exists() else "")
 
 
+def recovery(root):
+    # Simulate only direct unit dependencies and restoration of a saved policy.
+    # Execute the emitted pre-start program, never a command from a unit string.
+    config = configparser.ConfigParser(interpolation=None)
+    config.read(root / "etc/systemd/system/docker.service.d/50-hns-ingress.conf")
+    after = config.get("Unit", "After", fallback="").split()
+    bound = config.get("Unit", "BindsTo", fallback="").split()
+    guard = config.get("Service", "ExecStartPre", fallback="")
+    if guard and guard != "/usr/local/sbin/hns-filter-ready":
+        raise RuntimeError("unsupported pre-start command")
+    data = root / DATA / "marker"
+    data.write_text("preserved\n")
+    cid = read(root, STATE / "container.id")
+    for condition in ("dockerDown", "filterDown"):
+        yield attempt(root, condition, ("/usr/local/sbin/hns-status",))
+    for condition in ("filterDown", "noTransit", "healthy"):
+        blocked = condition == "filterDown" and "hns-ingress.service" in set(after).intersection(bound)
+        pre = attempt(root, condition, (guard,)) if guard and not blocked else None
+        eligible = not blocked and (not pre or pre["code"] == 0)
+        start = None
+        if eligible and read(root, "policy") == "unless-stopped":
+            start = attempt(root, condition, ("/bin/docker", "start", cid))
+        yield dict(blocked=blocked, pre=pre, start=start, marker=read(root, DATA / "marker"))
+    yield attempt(root, "healthy", ("/usr/local/sbin/hns-status",))
+
+
 def main():
     case, node = sys.argv[1:]
     if os.geteuid() != 0 or [name for _, name in socket.if_nameindex()] != ["lo"]:
         raise RuntimeError("requires the offline root namespace")
     source = Path(__file__).with_name("user-data.sh")
-    raw = source.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != DIGEST or source.stat().st_mode & 0o111:
+    previous = sys.stdin.buffer.read()
+    raw = previous or source.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != (HELD if previous else DIGEST) or source.stat().st_mode & 0o111:
         raise RuntimeError("unapproved fixture")
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -227,6 +307,8 @@ def main():
         results = [attempt(root, case)]
         if case == "success":
             results.append(attempt(root, case))
+        if case == "recovery" and results[0]["code"] == 0:
+            results.extend(recovery(root))
         print(json.dumps(results))
 
 

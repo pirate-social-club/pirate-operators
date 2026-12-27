@@ -32,7 +32,8 @@ main() {
   grep -qx 'build_name: server' /etc/cloud/build.info
   grep -qx 'serial: 20261213' /etc/cloud/build.info
   [[ $(cat /proc/1/comm) == systemd ]]
-  for path in "$data" "$state" /etc/systemd/system/hns-ingress.service /usr/local/sbin/hns-status /var/lib/docker /etc/docker/daemon.json; do
+  for path in "$data" "$state" /etc/systemd/system/hns-ingress.service /usr/local/sbin/hns-status /var/lib/docker /etc/docker/daemon.json \
+              /usr/local/sbin/hns-filter-ready /etc/systemd/system/docker.service.d; do
     [[ ! -e $path && ! -L $path ]]
   done
   if getent passwd 62000 || getent group 62000; then exit 1; fi
@@ -88,11 +89,29 @@ RemainAfterExit=yes
 WantedBy=sysinit.target
 UNIT
   chmod 644 /etc/systemd/system/hns-ingress.service
+  cat > /usr/local/sbin/hns-filter-ready <<'FILTER'
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+systemctl is-active --quiet hns-ingress.service
+nft list chain inet hns_input incoming | grep 'policy drop' >/dev/null
+nft list chain inet hns_input transit | grep 'policy drop' >/dev/null
+FILTER
+  chmod 700 /usr/local/sbin/hns-filter-ready
+  mkdir -m 755 /etc/systemd/system/docker.service.d
+  cat > /etc/systemd/system/docker.service.d/50-hns-ingress.conf <<'DEPEND'
+[Unit]
+BindsTo=hns-ingress.service
+After=hns-ingress.service
+[Service]
+ExecStartPre=/usr/local/sbin/hns-filter-ready
+DEPEND
+  chmod 644 /etc/systemd/system/docker.service.d/50-hns-ingress.conf
   systemctl daemon-reload
   systemctl enable --now hns-ingress.service
-  nft list chain inet hns_input incoming | grep 'policy drop' >/dev/null
-  nft list chain inet hns_input transit | grep 'policy drop' >/dev/null
+  /usr/local/sbin/hns-filter-ready
   systemctl enable --now docker.service
+  systemctl is-active --quiet docker.service
   containers=$(docker ps -aq)
   [[ -z $containers ]]
   docker buildx version
@@ -146,10 +165,10 @@ ENTRYPOINT ["node"]
 CMD ["--version"]
 RECIPE
   sha256sum context/Dockerfile > recipe.sha256
-  DOCKER_BUILDKIT=1 timeout 2700 docker build --load --platform linux/amd64 --tag hns-local:bootstrap context
-  image=$(docker image inspect --format '{{.Id}}' hns-local:bootstrap)
-  echo "$image" > image.id
+  DOCKER_BUILDKIT=1 timeout 2700 docker build --load --platform linux/amd64 --iidfile image.id --tag hns-local:bootstrap context
+  image=$(cat image.id)
   [[ $image =~ ^sha256:[0-9a-f]{64}$ ]]
+  [[ $(docker image inspect --format '{{.Id}}' hns-local:bootstrap) == "$image" ]]
   [[ $(docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$image") == "$image linux/amd64" ]]
   phase=readback
   cat > /usr/local/sbin/hns-status <<'STATUS'
@@ -157,9 +176,8 @@ RECIPE
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin DOCKER_HOST=unix:///var/run/docker.sock
 unset DOCKER_CONTEXT
-systemctl is-active --quiet docker.service hns-ingress.service
-nft list chain inet hns_input incoming | grep 'policy drop' >/dev/null
-nft list chain inet hns_input transit | grep 'policy drop' >/dev/null
+/usr/local/sbin/hns-filter-ready
+systemctl is-active --quiet docker.service
 df -h /var/lib/hns-chain
 cd /var/lib/hns-bootstrap
 id=$(cat container.id)
@@ -169,19 +187,6 @@ docker inspect -f 'service={{.State.Status}} restarts={{.RestartCount}} policy={
 timeout 12 docker exec -i "$id" node --input-type=module - <<'READ'
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-const reply = await fetch('http://127.0.0.1:12037/', {redirect:'error', signal:AbortSignal.timeout(5000)});
-assert.equal(reply.status, 200);
-const {version,network,chain,pool} = await reply.json();
-assert.equal(version, '8.0.0');
-assert.equal(network, 'main');
-assert.equal(chain.options.spv, false);
-assert.equal(chain.options.prune, true);
-assert.equal(pool.inbound, 0);
-assert.equal(pool.public.listen, false);
-assert.ok(Number.isSafeInteger(chain.height) && chain.height >= 0);
-assert.match(chain.tip, /^[a-f0-9]{64}$/);
-assert.ok(Number.isFinite(chain.progress) && chain.progress >= 0 && chain.progress <= 1);
-assert.ok(Number.isSafeInteger(pool.outbound) && pool.outbound >= 0);
 let local = false;
 for (const file of ['tcp','tcp6','udp','udp6']) {
   for (const line of readFileSync('/proc/net/' + file,'utf8').trim().split('\n').slice(1)) {
@@ -195,16 +200,39 @@ for (const file of ['tcp','tcp6','udp','udp6']) {
     if (file === 'tcp' && port === 12037) local = true;
   }
 }
-assert.ok(local);
-const body = await fetch('http://127.0.0.1:12037/block/' + chain.tip,
-  {redirect:'error', signal:AbortSignal.timeout(5000)});
-assert.equal(body.status, 200);
-const block = await body.json();
-assert.equal(block.hash, chain.tip);
-assert.equal(block.height, chain.height);
-assert.ok(Number.isSafeInteger(block.time) && block.time > 0);
-console.log(JSON.stringify({network,version,height:chain.height,tip:chain.tip,tipUTC:new Date(block.time*1000).toISOString(),
-  progress:chain.progress,outbound:pool.outbound}));
+let reply;
+try {
+  reply = await fetch('http://127.0.0.1:12037/', {redirect:'error', signal:AbortSignal.timeout(5000)});
+} catch (error) {
+  if (!local && error.cause?.code === 'ECONNREFUSED') {
+    console.log('HNS_RPC_NOT_LISTENING');
+    process.exitCode = 75;
+  } else throw error;
+}
+if (reply) {
+  assert.equal(reply.status, 200);
+  const {version,network,chain,pool} = await reply.json();
+  assert.equal(version, '8.0.0');
+  assert.equal(network, 'main');
+  assert.equal(chain.options.spv, false);
+  assert.equal(chain.options.prune, true);
+  assert.equal(pool.inbound, 0);
+  assert.equal(pool.public.listen, false);
+  assert.ok(Number.isSafeInteger(chain.height) && chain.height >= 0);
+  assert.match(chain.tip, /^[a-f0-9]{64}$/);
+  assert.ok(Number.isFinite(chain.progress) && chain.progress >= 0 && chain.progress <= 1);
+  assert.ok(Number.isSafeInteger(pool.outbound) && pool.outbound >= 0);
+  assert.ok(local);
+  const body = await fetch('http://127.0.0.1:12037/block/' + chain.tip,
+    {redirect:'error', signal:AbortSignal.timeout(5000)});
+  assert.equal(body.status, 200);
+  const block = await body.json();
+  assert.equal(block.hash, chain.tip);
+  assert.equal(block.height, chain.height);
+  assert.ok(Number.isSafeInteger(block.time) && block.time > 0);
+  console.log(JSON.stringify({network,version,height:chain.height,tip:chain.tip,tipUTC:new Date(block.time*1000).toISOString(),
+    progress:chain.progress,outbound:pool.outbound}));
+}
 READ
 STATUS
   chmod 700 /usr/local/sbin/hns-status
@@ -222,11 +250,21 @@ STATUS
   [[ $id =~ ^[a-f0-9]{64}$ ]]
   echo "$id" > container.id
   phase=start
+  [[ $(docker inspect -f '{{.Image}}' "$id") == "$image" ]]
   docker start "$id" >/dev/null
   phase=health
   for ((i=0; i<24; i++)); do
     sleep 5
-    if /usr/local/sbin/hns-status >/dev/null 2>&1; then break; fi
+    if sample=$(/usr/local/sbin/hns-status); then
+      break
+    else
+      rc=$?
+      if [[ $rc != 75 || ${sample##*$'\n'} != HNS_RPC_NOT_LISTENING ]]; then
+        echo "HNS readback rejected at sample $((i+1)) (exit $rc)." >&2
+        exit 1
+      fi
+      echo "HNS RPC not listening at sample $((i+1))." >&2
+    fi
   done
   (( i < 24 ))
   sleep 12

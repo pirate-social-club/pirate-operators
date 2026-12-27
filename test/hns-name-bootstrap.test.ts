@@ -1,6 +1,6 @@
 // Only for the isolated named lane. The shell fixture must never run on the host.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { networkInterfaces } from "node:os";
@@ -9,7 +9,9 @@ import { test } from "node:test";
 
 const directory = join(import.meta.dirname, "fixtures/hns-name-bootstrap");
 const payload = join(directory, "user-data.sh");
-const digest = "776b66fb728768e3f69cbcfcfc4a5dcde686cd7ae0fd043f938e280bc0f42320";
+const digest = "5025d07f32e4925d4cf01ff8257523d80e3e1a551ee079a436c295fa906714d1";
+const held = "7ee7f42ff9567100c0785369e0a20530abca0447";
+const oldDigest = "776b66fb728768e3f69cbcfcfc4a5dcde686cd7ae0fd043f938e280bc0f42320";
 const image = "sha256:" + "1".repeat(64);
 const id = "2".repeat(64);
 const restart = "docker update --restart=unless-stopped " + id;
@@ -24,19 +26,31 @@ type Result = {
   policy: string; marker: string; sources: string; image: string; container: string; recipe: string;
 };
 
-function simulate(scenario: string): Result[] {
+type Boot = { blocked: boolean; pre: Result | null; start: Result | null; marker: string };
+type Recovery = [Result, Result, Result, Boot, Boot, Boot, Result];
+
+function simulate(scenario: "recovery", previous?: boolean): Recovery;
+function simulate(scenario: string, previous?: boolean): Result[];
+function simulate(scenario: string, previous = false): Result[] | Recovery {
   assert.equal(process.platform, "linux");
   assert.equal(process.arch, "x64");
   assert.equal(process.getuid?.(), 0);
   assert.deepEqual(Object.keys(networkInterfaces()), ["lo"]);
   assert.equal(process.env.PIRATE_HSD_REGTEST_IMAGE, undefined);
   const raw = readFileSync(payload);
-  assert.equal(raw.length, 11172);
+  assert.equal(raw.length, 12343);
+  const input = previous ? execFileSync("git", [
+    "cat-file", "blob", held + ":test/fixtures/hns-name-bootstrap/user-data.sh",
+  ], { env: { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" } }) : Buffer.alloc(0);
+  if (previous) {
+    assert.equal(input.length, 11172);
+    assert.equal(createHash("sha256").update(input).digest("hex"), oldDigest);
+  }
   assert.equal(statSync(payload).mode & 0o111, 0);
   assert.equal(createHash("sha256").update(raw).digest("hex"), digest);
   const child = spawnSync("/usr/bin/python3", ["-I", join(directory, "isolate.py"), scenario, process.execPath], {
     env: { PATH: "/usr/bin:/bin", LC_ALL: "C", TMPDIR: process.env.TMPDIR },
-    encoding: "utf8", timeout: 75_000, maxBuffer: 1024 * 1024,
+    input, encoding: "utf8", timeout: 75_000, maxBuffer: 1024 * 1024,
   });
   assert.equal(child.status, 0, child.stderr.slice(-600) || "simulation failed or timed out");
   return JSON.parse(child.stdout);
@@ -74,8 +88,10 @@ test("simulated install checks the stale block without declaring sync and preser
     "nft list chain inet hns_input incoming", "nft list chain inet hns_input transit",
     "systemctl enable --now docker.service", "git -C source -c fetch.fsckObjects=true fetch ",
     "git hash-object context/package.json", "git hash-object context/package-lock.json",
-    "docker build ", "docker image inspect ", "chown 62000:62000 /var/lib/hns-chain",
-    create, "docker start " + id, probe, probe, restart, probe,
+    "docker build --load --platform linux/amd64 --iidfile image.id --tag hns-local:bootstrap context",
+    "docker image inspect --format {{.Id}} hns-local:bootstrap",
+    "docker image inspect --format {{.Id}} {{.Os}}/{{.Architecture}} " + image, "chown 62000:62000 /var/lib/hns-chain",
+    create, "docker inspect -f {{.Image}} " + id, "docker start " + id, probe, probe, restart, probe,
   ]) {
     index = r.calls.findIndex((value, i) => i > index && value.startsWith(call));
     assert.ok(index >= 0, "missing or out of order: " + call);
@@ -101,7 +117,7 @@ test("simulated install checks the stale block without declaring sync and preser
 for (const [phase, scenarios] of Object.entries({
   platform: ["arch", "release", "serial", "space", "collision", "existing", "linked"],
   packages: ["apt"], firewall: ["firewall"], source: ["commit", "meta", "lock", "extracted", "extractedLock"],
-  build: ["build", "image", "platform"],
+  build: ["build", "image", "platform", "missingID"],
 })) {
   for (const scenario of scenarios) {
     test("simulated setup refuses " + scenario + " before creation", options, () => {
@@ -116,7 +132,7 @@ for (const [phase, scenarios] of Object.entries({
 }
 
 for (const scenario of ["network", "spv", "prune", "inbound", "tip", "wallet", "exposure", "dns",
-  "block", "identity", "startup", "stop", "persistence"]) {
+  "block", "identity", "startup", "stop", "persistence", "bare75", "coldWallet"]) {
   test("simulated failure handles " + scenario + " and preserves chain data", options, () => {
     const [r] = simulate(scenario);
     const late = scenario === "persistence";
@@ -126,9 +142,99 @@ for (const scenario of ["network", "spv", "prune", "inbound", "tip", "wallet", "
     assert.deepEqual(r.calls.slice(-2), [disarm, stop]);
     assert.deepEqual(r.calls.filter(c => c.startsWith("docker update ")), late ? [restart, disarm] : [disarm]);
     assert.equal(r.errors.includes("Stop unconfirmed. Isolate VM."), scenario === "stop");
-    assert.equal(r.calls.filter(c => c === probe).length, scenario === "identity" ? 0 : late ? 3 : 24);
-    const responses = ["identity", "startup", "stop"].includes(scenario) ? [] :
+    assert.equal(r.calls.filter(c => c === probe).length, scenario === "identity" ? 0 : late ? 3 : 1);
+    const responses = ["identity", "startup", "stop", "bare75", "wallet", "dns", "exposure", "coldWallet"].includes(scenario) ? [] :
       scenario === "block" ? ["info", "block"] : ["info"];
-    assert.deepEqual(r.reads, late ? ["info", "block", "info", "block"] : Array(24).fill(responses).flat());
+    assert.deepEqual(r.reads, late ? ["info", "block", "info", "block"] : responses);
   });
 }
+
+for (const scenario of ["walletOnce", "modeOnce", "identityOnce", "blockOnce"]) {
+  test("first contradiction is final even when later samples are healthy: " + scenario, options, () => {
+    const [old] = simulate(scenario, true);
+    assert.equal(old.code, 0, old.errors.slice(-400));
+    assert.equal(old.policy, "unless-stopped");
+    assert.equal(old.calls.filter(c => c === "sleep 5").length, 2);
+    assert.deepEqual(old.reads.slice(-6), ["info", "block", "info", "block", "info", "block"]);
+    const [r] = simulate(scenario);
+    refused(r, "health");
+    assert.match(r.errors, /readback rejected at sample 1/);
+    assert.equal(r.calls.filter(c => c === "sleep 5").length, 1);
+    assert.deepEqual(r.reads, scenario === "blockOnce" ? ["info", "block"] : scenario === "modeOnce" ? ["info"] : []);
+    assert.ok(!r.calls.includes(restart));
+    assert.deepEqual(r.calls.slice(-2), [disarm, stop]);
+    assert.equal(r.marker, "sentinel");
+  });
+}
+
+test("a consistent alternative tag cannot replace the build ID", options, () => {
+  const [old] = simulate("wrongTag", true);
+  assert.equal(old.code, 0, old.errors.slice(-400));
+  assert.equal(old.image, "sha256:" + "3".repeat(64));
+  assert.equal(old.policy, "unless-stopped");
+  const [r] = simulate("wrongTag");
+  refused(r, "build");
+  assert.equal(r.image, image);
+  assert.equal(r.container, "");
+  assert.ok(!r.calls.some(c => c.startsWith("docker create ")));
+});
+
+test("a container bound to another image never starts", options, () => {
+  const [r] = simulate("createdID");
+  refused(r, "start");
+  assert.ok(!r.calls.includes("docker start " + id));
+  assert.deepEqual(r.calls.slice(-2), [disarm, stop]);
+  assert.equal(r.marker, "");
+});
+
+test("a missing listener plus connection refusal permits bounded warm-up", options, () => {
+  const [r] = simulate("warm");
+  assert.equal(r.code, 0, r.errors.slice(-400));
+  assert.match(r.errors, /RPC not listening at sample 1\./);
+  assert.equal(r.calls.filter(c => c === probe).length, 4);
+  assert.equal(r.policy, "unless-stopped");
+  const [cold] = simulate("cold");
+  refused(cold, "health");
+  assert.match(cold.errors, /RPC not listening at sample 24\./);
+  assert.equal(cold.calls.filter(c => c === probe).length, 24);
+  assert.deepEqual(cold.reads, []);
+  assert.deepEqual(cold.calls.slice(-2), [disarm, stop]);
+  assert.ok(!cold.calls.includes(restart));
+});
+
+test("separate service health and simulated restoration after filter failure", options, (t) => {
+  for (const previous of [true, false]) {
+    const [install, dockerDown, filterDown, failed, partial, clean, status] = simulate("recovery", previous);
+    assert.equal(install.code, 0, install.errors.slice(-400));
+    assert.equal(install.policy, "unless-stopped");
+    for (const sample of [dockerDown, filterDown]) {
+      assert.equal(sample.code, previous ? 0 : 1);
+      assert.deepEqual(sample.reads, previous ? ["info", "block"] : []);
+    }
+    assert.equal(failed.blocked, !previous);
+    assert.equal(failed.pre, null);
+    assert.equal(partial.blocked, false);
+    if (!previous) {
+      assert.equal(partial.pre?.code, 1);
+      assert.ok(partial.pre?.calls.includes("nft list chain inet hns_input transit"));
+      assert.equal(clean.pre?.code, 0);
+      assert.deepEqual(clean.pre?.calls, [
+        "systemctl is-active --quiet hns-ingress.service",
+        "nft list chain inet hns_input incoming", "nft list chain inet hns_input transit",
+      ]);
+    }
+    for (const boot of [failed, partial, clean]) {
+      assert.equal(boot.marker, "preserved");
+      if (previous || boot === clean) {
+        assert.equal(boot.start?.code, 0);
+        assert.deepEqual(boot.start?.calls, ["docker start " + id]);
+      } else assert.equal(boot.start, null);
+    }
+    assert.equal(status.code, 0);
+    assert.equal(status.marker, "preserved");
+    assert.equal(status.container, id);
+    assert.equal(status.image, image);
+    assert.deepEqual(status.reads, ["info", "block"]);
+  }
+  t.diagnostic("Simulated unit dependencies and actual generated guards. Held " + oldDigest + ", corrected " + digest);
+});
