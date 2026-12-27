@@ -6,23 +6,7 @@ import { selectTrivia } from "../packages/community/song-trivia.ts";
 import { checkTriviaSource, confirmTriviaSource, type TriviaProvider } from "../services/song-trivia-reader.ts";
 import type { Completion } from "../services/song-trivia-generation.ts";
 
-const link = "https://genius.com/Harbor-lights-last-train-lyrics";
-const post = { reference: link, title: "Last Train", artist: "Harbor Lights", postRevision: "post-1" };
-const song = { id: 41, title: post.title, primary_artist: { name: post.artist }, url: link, lyrics: "private" };
-const ticket = "The expired return ticket has no cash value. Keeping it makes the move feel reversible even though the narrator will never use it.";
-const radio = "The red mark on the radio dial is not a storm warning. It marks a shared emergency frequency for two friends if the phones stop working.";
-function passage(id: number, text = ticket) {
-  return {
-    id, type: "lyric", song_id: 41, annotatable: { id: 41 }, fragment: "private", classification: "artist",
-    annotations: [{
-      id: 1000 + id, verified: id === 1, state: "accepted", votes_total: id === 1 ? 0 : 3,
-      hidden: false, deleted: false, body: { plain: text, dom: "private" }, authors: ["private"], url: "private",
-    }],
-  };
-}
-const page = (referents: unknown[], next_page: unknown = null) => ({ referents, next_page });
-const pair = () => [passage(1), passage(2, radio)];
-const reply = (response: object) => Response.json({ meta: { status: 200 }, response });
+import { link, post, song, ticket, radio, passage, page, pair, reply, questions } from "./fixtures/trivia-manual.ts";
 
 function simulation(read = (_page: number): object => page(pair()), metadata: unknown = song) {
   const requests: string[] = [];
@@ -84,7 +68,7 @@ test("only screened, distinct passages count and a verified badge alone never ea
 test("malformed identities, state, linkage, prose or pagination invalidate the entire check", async () => {
   const last = passage(3);
   for (const bad of [
-    { ...last, id: 0 }, { ...last, song_id: 42 }, { ...last, annotatable: { id: 42 } },
+    { ...last, hidden: undefined }, { ...last, deleted: undefined }, { ...last, id: 0 }, { ...last, song_id: 42 }, { ...last, annotatable: { id: 42 } },
     { ...last, song_id: undefined, annotatable: undefined }, { ...last, annotations: null },
     { ...last, type: "unknown" }, { ...last, annotations: [] }, ...[
       { id: 1001 }, { id: -3 }, { state: "unknown" }, { votes_total: "2" }, { body: { dom: "private" } },
@@ -126,6 +110,9 @@ test("multi-page evidence must agree twice within the cap, regardless of ordinar
 });
 
 test("redirects, declined access, corrupt replies, oversized and stalled bodies never yield partial evidence", async () => {
+  const stalled = () => new Promise<never>(() => {});
+  for (const provider of [{ ...simulation().provider, send: stalled }, { ...simulation().provider, identify: stalled }])
+    assert.deepEqual(await checkTriviaSource(post, 1, { ...provider, timeoutMs: 30 }), { kind: "incomplete" });
   for (const [response, kind] of [
     [new Response("private", { status: 403 }), "declined"],
     [Response.json({ meta: { status: 401 } }), "declined"],
@@ -142,20 +129,11 @@ test("redirects, declined access, corrupt replies, oversized and stalled bodies 
   }
 });
 
-const questions = [
-  { id: 1001, idea: "Reversible move", question: "In the annotation, why keep the expired ticket?",
-    choices: ["To imagine going back", "To claim a late refund", "To recall a first trip", "To prove a past journey"],
-    answer: "A", evidence: "makes the move feel reversible" },
-  { id: 1002, idea: "Radio meeting point", question: "What does the annotation say the red mark on the dial identifies?",
-    choices: ["A severe weather alert", "A backup meeting point", "A local music broadcast", "A nightly news bulletin"],
-    answer: "B", evidence: "a shared emergency frequency" },
-];
-
 test("check, confirm, listen and recheck use one recording, revalidate changes and preserve missing slots", async () => {
   const stages: string[] = [];
   const complete: Completion = async request => {
     stages.push(request.stage);
-    assert.doesNotMatch(JSON.stringify(request), /private|Last Train|Harbor Lights|genius\.com/);
+    assert.doesNotMatch(JSON.stringify(request), /private-field-marker|Last Train|Harbor Lights|genius\.com/);
     const data = JSON.parse(request.messages[1].content);
     if (request.stage === "write") {
       assert.deepEqual(data.notes, [{ id: 1001, text: ticket }, { id: 1002, text: radio }]);

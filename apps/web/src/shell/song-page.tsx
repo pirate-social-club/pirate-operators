@@ -19,7 +19,7 @@ import {
   SongOperatorDialog,
   type SongOperatorAction,
 } from "./song-operator-dialog.tsx";
-import { SongTriviaPanel } from "./song-trivia.tsx";
+import { ManagedSongTrivia, SongTriviaPanel } from "./song-trivia.tsx";
 import { songPageText } from "./song-page-locale.ts";
 
 /** "1 in 2", in lowest terms. Nothing from 99 in 100: "999999 in 1000000" helps nobody. */
@@ -117,6 +117,21 @@ export function SongPage(
       artist: song.artist, transactionHash: song.transactionHash,
     } : null;
   }, { equals: (before, after) => sameValues(before, after) });
+  const target = createMemo(() => {
+    const song = post(), session = props.session;
+    if (!props.integrations?.songTrivia || !song?.artist || !session || props.settling ||
+        (!session.operator && session.authorId !== song.manifest.authorId)) return null;
+    return {
+      communityId: props.communityId, postId: song.manifest.postId, transactionHash: song.transactionHash,
+      title: song.manifest.title, artist: song.artist, authorId: session.authorId, operator: !!session.operator,
+    };
+  }, { equals: (before, after) => sameValues(before, after) });
+  const management = createMemo(() => {
+    const song = target();
+    const actions = song && props.integrations?.songTrivia?.(song);
+    return actions ? { actions } : undefined;
+  });
+  const [managing, setManaging] = createSignal<ReturnType<typeof management>>();
   const report = (postId: string): ContentAction[] => {
     const { reportUrl } = publicReport(props.reportUrl);
     return reportUrl
@@ -305,6 +320,7 @@ export function SongPage(
                 run: () => void showReceipt(cardPost()!.id),
               },
               ...report(cardPost()!.id),
+              ...(management() ? [{ label: "Manage trivia", run: () => setManaging(management()) }] : []),
               ...(props.integrations?.songOperator
                 ? [
                     { label: "Edit song", run: () => editSong("title") },
@@ -332,8 +348,13 @@ export function SongPage(
               />
             )}
           </Show>
-          <Show when={trivia()} keyed>
-            {song => <SongTriviaPanel postId={song.postId} />}
+          <Show when={management()} keyed fallback={
+            <Show when={trivia()} keyed>
+              {song => <SongTriviaPanel postId={song.postId} />}
+            </Show>
+          }>
+            {binding => <ManagedSongTrivia actions={binding.actions} managing={managing() === binding}
+              onDone={() => setManaging(undefined)} />}
           </Show>
           <Show when={karaokeNotice()}>
             {(words) => (

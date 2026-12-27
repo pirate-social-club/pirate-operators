@@ -1,5 +1,6 @@
+import type { AnnotationCheck, Confirmation, ManualTrivia, TriviaQuote } from "../../../../packages/community/manual-trivia.ts";
 import { songReference } from "../../../../packages/community/genius-reference.ts";
-import { createEffect, createSignal, For, Show } from "solid-js";
+import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import { validTrivia, type SongTrivia, type VersionedTrivia } from "../../../../packages/community/song-trivia.ts";
 import { dollars } from "../../../../packages/community/trivia-settings.ts";
 import { Button, cn, IconCheck, IconX } from "../design-system.ts";
@@ -136,19 +137,38 @@ function QuizRound(props: QuizProps) {
   );
 }
 
-interface TriviaQuote {
-  quoteId: string;
-  songId: number;
-  title: string;
-  artist: string;
-  passages: number;
-  maxQuestions: number;
-  maxCents: number;
-}
+export type { AnnotationCheck } from "../../../../packages/community/manual-trivia.ts";
 
-export type AnnotationCheck =
-  | "eligible" | "genius-unavailable" | "no-source" | "unsuitable" | "unresolved" | "unchanged" | "daily-limit" | "depleted" | "declined" | "full"
-  | TriviaQuote;
+/** The host supplies this binding only for an authorized post revision.
+ * Reads never check a source. Discard outstanding offers when leaving. */
+export function ManagedSongTrivia(props: {
+  actions: ManualTrivia;
+  managing: boolean;
+  onDone: () => void;
+}) {
+  const actions = props.actions;
+  const [view, setView] = createSignal(actions.view());
+  onCleanup(actions.cancel);
+  async function refresh<T>(work: () => Promise<T>) {
+    try { return await work(); }
+    finally { setView(actions.view()); }
+  }
+  return (
+    <Show when={props.managing} fallback={
+      <Show when={view().quiz} keyed>{quiz => <SongTriviaQuiz data={quiz} />}</Show>
+    }>
+      <SongTriviaControls
+        hasQuiz={view().linked}
+        hidden={view().hidden}
+        onCheck={reference => refresh(() => actions.check(reference))}
+        onHide={hidden => refresh(() => actions.hide(hidden))}
+        onAdd={view().owner ? quote => refresh(() => actions.confirm(quote.quoteId)) : undefined}
+        onCancel={actions.cancel}
+        onDone={() => { actions.cancel(); props.onDone(); }}
+      />
+    </Show>
+  );
+}
 
 /** Only an explicit source check reads Genius.
  * Create quiz and Add questions confirm one specific quote. */
@@ -159,12 +179,13 @@ export function SongTriviaControls(props: {
   hidden: boolean;
   onCheck: (reference?: string) => Promise<AnnotationCheck>;
   onHide: (hidden: boolean) => Promise<void>;
-  onAdd?: (quote: TriviaQuote) => Promise<void | { noQuestions: true; spentCents: number }>;
+  onCancel?: () => void;
+  onAdd?: (quote: TriviaQuote) => Promise<void | Confirmation | { noQuestions: true; spentCents: number }>;
   onDone: () => void;
 }) {
   const [source, setSource] = createSignal(props.initialSource ?? "");
   const [emptyCost, setEmptyCost] = createSignal<number>();
-  const [result, setResult] = createSignal<AnnotationCheck | "created" | "added" | undefined>(props.initial);
+  const [result, setResult] = createSignal<AnnotationCheck | "empty" | "created" | "added" | undefined>(props.initial);
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
   const offer = () => {
@@ -176,6 +197,15 @@ export function SongTriviaControls(props: {
   const message = () => {
     if (checking()) return props.hasQuiz ? "Checking for updates…" : "Checking source…";
     if (adding()) return "Preparing questions…";
+    if (result() === "incomplete") return "Couldn’t finish checking Genius. Try again.";
+    if (result() === "needs-id") return "Couldn’t verify that link. Enter the numeric Genius song ID.";
+    if (result() === "mismatch") return props.hasQuiz
+      ? "The recording no longer matches. Trivia is hidden until it matches again."
+      : "Couldn’t verify this recording. Check the Genius song ID.";
+    if (result() === "suppressed") return "Some questions are no longer supported and have been hidden.";
+    if (result() === "restored") return "Previously hidden questions are supported again.";
+    if (result() === "stale") return "This offer is no longer current. Check Genius again.";
+    if (result() === "empty") return "Not enough questions passed the check.";
     if (result() === "genius-unavailable") return "Genius is disconnected. The community owner can reconnect it in Community setup.";
     if (result() === "eligible" || (offer() && !props.onAdd)) return "Only the community owner can create this quiz.";
     if (result() === "daily-limit") return "The daily limit has been reached.";
@@ -223,7 +253,11 @@ export function SongTriviaControls(props: {
       } else if (quote && props.onAdd) {
         setAdding(true);
         const outcome = await props.onAdd(quote);
-        if (outcome?.noQuestions) {
+        if (typeof outcome === "string" && outcome !== "applied") {
+          setResult(outcome);
+          return;
+        }
+        if (typeof outcome === "object" && outcome?.noQuestions) {
           setResult(undefined);
           setEmptyCost(outcome.spentCents);
           return;
@@ -255,6 +289,7 @@ export function SongTriviaControls(props: {
             dir="ltr" autocomplete="off" placeholder="https://genius.com/… or 123456" maxlength={1024}
             readonly={busy()} value={source()}
             onInput={event => {
+              props.onCancel?.();
               setResult(undefined);
               setError("");
               setEmptyCost(undefined);
@@ -292,7 +327,7 @@ export function SongTriviaControls(props: {
             </Button>
           }>
             <div class="flex w-full flex-wrap justify-between gap-3">
-              <Button type="button" variant="outline" disabled={busy()} onClick={() => setResult(undefined)}>Cancel</Button>
+              <Button type="button" variant="outline" disabled={busy()} onClick={() => { props.onCancel?.(); setResult(undefined); }}>Cancel</Button>
               <Show when={props.onAdd}>
                 <Button type="button" class="ms-auto" loading={adding()} disabled={busy()} onClick={() => void act("add")}>
                   {props.hasQuiz ? "Add questions" : "Create quiz"}

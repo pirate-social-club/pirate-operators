@@ -1,0 +1,125 @@
+import { randomUUID } from "node:crypto";
+import type { AnnotationCheck, Confirmation, ManualTrivia } from "../packages/community/manual-trivia.ts";
+import type { VersionedTrivia } from "../packages/community/song-trivia.ts";
+import type { Completion } from "./song-trivia-generation.ts";
+import { checkTriviaSource, confirmTriviaSource, type TriviaPost, type TriviaProvider } from "./song-trivia-reader.ts";
+import type { TriviaState } from "./song-trivia-updates.ts";
+
+interface Simulation {
+  post: Omit<TriviaPost, "reference">;
+  provider: TriviaProvider;
+  complete: Completion;
+  maxCents: number;
+  /** Return nothing if the session or the post revision is no longer valid. */
+  access(): { role: "owner" | "publisher"; actor: string } | undefined;
+}
+
+type Plan = Extract<Awaited<ReturnType<typeof checkTriviaSource>>, { kind: "complete" }>;
+interface Pending {
+  id: string;
+  actor: string;
+  post: TriviaPost;
+  state: TriviaState;
+  offer: NonNullable<Plan["offer"]>;
+}
+
+/** Single-process simulation only. No route, persistent storage or payment.
+ * Never turn this into spend authority by supplying a live completion. */
+export function manualTrivia(host: Simulation): ManualTrivia {
+  const { title, artist, postRevision } = host.post;
+  const { maxCents } = host;
+  let state: TriviaState | undefined, quiz: VersionedTrivia | undefined;
+  let pending: Pending | undefined;
+  let hidden = false, sequence = 0, epoch = 0;
+  function cancel() {
+    epoch++;
+    pending = undefined;
+  }
+  function valid(version: number, actor: string, owner = false) {
+    const access = host.access();
+    return !!actor && !hidden && epoch === version && actor === access?.actor && (!owner || access.role === "owner");
+  }
+  function save(result: Pick<Plan, "next" | "quiz">) {
+    state = result.next;
+    quiz = result.quiz;
+  }
+  function failure(kind: string): "mismatch" | "genius-unavailable" | "incomplete" {
+    if (kind === "mismatch") {
+      quiz = undefined;
+      return "mismatch";
+    }
+    return kind === "declined" ? "genius-unavailable" : "incomplete";
+  }
+
+  async function check(reference?: string): Promise<AnnotationCheck> {
+    cancel();
+    const access = host.access();
+    if (!access?.actor || hidden || (state && reference !== undefined)) return "stale";
+    const version = epoch;
+    const post = { title, artist, postRevision, reference: state ? String(state.songId) : reference ?? "" };
+    const result = await checkTriviaSource(post, ++sequence, host.provider, state);
+    if (!valid(version, access.actor)) return "stale";
+    if (result.kind === "invalid") return "unresolved";
+    if (result.kind === "needs_id") return "needs-id";
+    if (result.kind !== "complete") return failure(result.kind);
+    const previous = quiz;
+    if (state) save(result);
+    if (!result.offer) {
+      if (previous && (!result.quiz || result.quiz.questions.length < previous.questions.length)) return "suppressed";
+      if (result.quiz && result.quiz.questions.length > (previous?.questions.length ?? 0)) return "restored";
+      if (!result.annotationCount) return "no-source";
+      return state ? result.openSlots ? "unchanged" : "full" : "unsuitable";
+    }
+    if (access.role !== "owner" || !valid(version, access.actor, true)) return "eligible";
+    if (!Number.isSafeInteger(maxCents) || maxCents < 0) return "incomplete";
+    pending = { id: randomUUID(), actor: access.actor, post, state: result.next, offer: result.offer };
+    return { quoteId: pending.id, songId: result.next.songId, title, artist, maxCents,
+      maxQuestions: result.offer.maxQuestions, passages: result.passages };
+  }
+
+  async function confirm(quoteId: string): Promise<Confirmation> {
+    const held = pending;
+    if (!held || quoteId !== held.id) return "stale";
+    cancel(); // Consume synchronously. Even a failed re-read needs a new check.
+    const version = epoch;
+    const current = () => valid(version, held.actor, true);
+    if (!current()) return "stale";
+    const result = await confirmTriviaSource(held.post, ++sequence, host.provider, held.state, held.offer, async request => {
+      if (!current()) throw Error("stale");
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([host.complete(request), new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(Error("timeout")), 15_000);
+        })]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }).catch(() => {
+      if (!current()) return { kind: "stale" } as const;
+      throw Error("trivia_completion_failed");
+    });
+    if (!current()) return "stale";
+    if (result.kind === "stale") {
+      if (state && "plan" in result && result.plan) save(result.plan);
+      return "stale";
+    }
+    if (result.kind !== "applied") return failure(result.kind);
+    const added = result.next.items.length > held.state.items.length;
+    save(result);
+    return added && result.quiz ? "applied" : "empty";
+  }
+
+  return {
+    check, confirm, cancel,
+    view() {
+      const access = host.access();
+      return { owner: access?.role === "owner", linked: !!state, hidden,
+        quiz: access && !hidden && quiz ? structuredClone(quiz) : undefined };
+    },
+    async hide(value) {
+      if (host.access()?.role !== "owner" || !state) throw Error("trivia_unavailable");
+      cancel();
+      hidden = value;
+    },
+  };
+}

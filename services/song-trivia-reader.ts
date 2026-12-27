@@ -27,7 +27,7 @@ const id = z.number().int().positive();
 const passage = z.object({
   id, type: z.enum(["lyric", "description"]),
   song_id: id.optional(), annotatable: z.object({ id }).optional(),
-  hidden: z.boolean().optional(), deleted: z.boolean().optional(),
+  hidden: z.boolean(), deleted: z.boolean(),
   annotations: z.array(z.object({
     id, song_id: id.optional(), referent_id: id.optional(),
     state: z.enum(["accepted", "rejected", "unreviewed", "deleted", "hidden"]),
