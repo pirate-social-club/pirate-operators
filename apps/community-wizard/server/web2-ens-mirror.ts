@@ -480,6 +480,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     503,
   );
   const journalPath = join(directory, "web2-ens-mirror-original.json");
+  const sourceReference = (pin: string) => join(directory, `web2-ens-source-${pin}.json`);
 
   let saved: string | null = null;
   async function readJournal(): Promise<string | null> {
@@ -500,9 +501,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     insist(await readJournal() === saved, "web2_ens_mirror_original_changed", 409);
   }
 
-  async function persist(next: PersistedEnsMirrorJournal): Promise<void> {
-    await assertCurrent();
-    const bytes = JSON.stringify(next) + "\n";
+  async function writeSnapshot(path: string, bytes: string) {
     const tmpPath = join(
       directory,
       `.web2-ens-mirror-original.${process.pid}.${randomBytes(8).toString("hex")}.tmp`,
@@ -515,7 +514,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
       } finally {
         await handle.close();
       }
-      await rename(tmpPath, journalPath);
+      await rename(tmpPath, path);
       const parent = await open(directory, "r");
       try {
         await parent.sync();
@@ -525,6 +524,12 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     } finally {
       await rm(tmpPath, { force: true });
     }
+  }
+
+  async function persist(next: PersistedEnsMirrorJournal): Promise<void> {
+    await assertCurrent();
+    const bytes = JSON.stringify(next) + "\n";
+    await writeSnapshot(journalPath, bytes);
     saved = bytes;
   }
 
@@ -841,7 +846,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
           (approved.keepPublished || (!change && history.pending))) {
         let source = original.rootCid === history.from ? old : current;
         if (source.admission.receipt.rootCid !== history.from) {
-          const historical = await findRetainedEnsAdmission(installed.admissionFile,
+          const historical = await findRetainedEnsAdmission(installed.admissionFile, sourceReference(history.fromPin),
             digest => current.pin(published.ipns, digest) === history.fromPin);
           source = await checked(installed, historical);
           await readAdmittedCar(source.admission);
@@ -931,7 +936,18 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
             rootCid: published.rootCid, pin: publicationPin, startedAt: pendingWrite.startedAt,
           }),
         };
-        if (!transition) next.pendingWrite = undefined;
+        if (!transition) {
+          next.pendingWrite = undefined;
+          // Keep the verified source location before dispatch. A later cancellation
+          // replaces the policy's source. Older readers require an exact journal.
+          const choice = input.listenerPolicies?.installed.policy.body.target?.ensPageChange;
+          if (choice && !choice.keepPublished) {
+            insist(choice.publicationPin === publicationPin && choice.from.rootCid === published.rootCid,
+              INVALID_POLICY, 409);
+            await assertCurrent();
+            await writeSnapshot(sourceReference(publicationPin), JSON.stringify(choice.from.file) + "\n");
+          }
+        }
       }
       // A manual refresh of the published destination also reserves a new
       // write, even when an earlier renewal already succeeded.

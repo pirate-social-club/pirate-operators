@@ -161,26 +161,48 @@ export async function readSignedWeb2EnsMirrorAdmission(input: {
 }
 
 /** A cancelled proposal can replace the signed reference to the last
- * switch's source. Locate its original bytes under setup's private ENS
- * directory. Only the journal pin identifies them, never a matching CID. */
-export async function findRetainedEnsAdmission(installedFile: string, matchesPin: (sha256: string) => boolean) {
+ * switch's source. A retained path only locates bytes to check against the
+ * original pin. The caller verifies the signed admission and archive again. */
+export async function findRetainedEnsAdmission(installedFile: string, reference: string, matchesPin: (sha256: string) => boolean) {
+  const invalid = "ens_mirror_verify_published_admission";
+  const generated = /\/ens\/[0-9a-f]{16}\/admission\.json$/;
+  async function candidate(file: string) {
+    const bytes = await readPrivateBytes(file, MAX_ADMISSION_BYTES).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (!bytes) return;
+    const sha256 = hash(bytes);
+    if (matchesPin(sha256)) return { file, sha256 };
+  }
+  const saved = await readPrivateJSON<unknown>(reference, 8192).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (saved !== undefined) {
+    insist(typeof saved === "string" && isAbsolute(saved) && saved.length <= 1024, invalid, 409);
+    if (generated.test(saved)) {
+      await privateDirectory(dirname(dirname(saved)));
+      await privateDirectory(dirname(saved));
+    }
+    const found = await candidate(saved);
+    insist(found, invalid, 409);
+    return found;
+  }
+
+  // Older installations have no reference. Check only the generated layout
+  // and the documented manual admission alongside it.
   const root = dirname(dirname(installedFile));
-  insist(isAbsolute(root) && /\/ens\/[0-9a-f]{16}\/admission\.json$/.test(installedFile),
-    "ens_mirror_verify_published_admission", 409);
+  insist(isAbsolute(root) && generated.test(installedFile), invalid, 409);
   await privateDirectory(root);
   for await (const entry of await opendir(root)) {
     if (!entry.isDirectory() || !/^[0-9a-f]{16}$/.test(entry.name)) continue;
     const directory = join(root, entry.name);
-    const file = join(directory, "admission.json");
     await privateDirectory(directory);
-    const bytes = await readPrivateBytes(file, MAX_ADMISSION_BYTES).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-    });
-    if (!bytes) continue;
-    const sha256 = hash(bytes);
-    if (matchesPin(sha256)) return { file, sha256 };
+    const found = await candidate(join(directory, "admission.json"));
+    if (found) return found;
   }
-  throw new CommunityError("ens_mirror_verify_published_admission", 409);
+  const flat = await candidate(join(root, "admission.json"));
+  insist(flat, invalid, 409);
+  return flat;
 }
 
 /** Reviewed release-binding consumer for COMMUNITY_MIRRORS_JSON. Preserves all
