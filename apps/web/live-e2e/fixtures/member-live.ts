@@ -1,4 +1,5 @@
 import { expect, type Browser, type Page } from "@playwright/test";
+import { relativeLivePlaylist } from "../../../../services/community-live-transport.ts";
 import { captureExpired } from "../../../../services/community-live-health.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { liveBroadcastView, liveSetupView, ownerAuthorId, policy, type LiveFixtureBroadcast } from "../community-fixture.ts";
@@ -21,7 +22,7 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
   let setups = 0, reserves = 0, issued = 0, starts = 0, beats = 0, paid = false, lost = false, ends = 0;
   const files = new Map<string, Buffer>();
   let liveRemainingMs = delay === "short" ? 86399000 : delay === "return" ? 86460000 : 2592000000;
-  let pauseMs = 0;
+  let pauseMs = 0, gatewayRequests = 0;
   const gateway = "https://playback.invalid";
   const objects = new Map<string, Buffer>();
   const liveSequences = new Set<number>(), replayReads = new Set<string>();
@@ -33,17 +34,23 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
     const text = body.toString();
     expect(text.includes("#EXT-X-ENDLIST")).toBe(ended);
     if (!ended) liveSequences.add(text.match(/segment-\d+\.m4s/g)!.length);
-    return Buffer.from(text.replace(/init\.m4s|segment-\d+\.m4s/g, name => {
+    const journal: { kind: "media"; path: string; reference: string }[] = [];
+    const verified = Buffer.from(text.replace(/init\.m4s|segment-\d+\.m4s/g, name => {
       const piece = files.get(name)!;
-      const url = gateway + "/bzz/" + createHash("sha256").update(piece).digest("hex") + "/";
+      const reference = createHash("sha256").update(piece).digest("hex");
+      journal.push({ kind: "media", path: name, reference });
+      const url = gateway + "/bzz/" + reference + "/";
       objects.set(url, piece);
       return url;
     }));
+    expect(verified.toString()).toContain('#EXT-X-MAP:URI="' + gateway + '/bzz/');
+    return Buffer.from(relativeLivePlaylist(verified, gateway, journal)!);
   }
   async function open(target: Page, hosting: boolean) {
     target.setDefaultTimeout(15_000);
     await pack(target);
     if (delay === "gateway") await target.route(gateway + "/**", async route => {
+      gatewayRequests++;
       const body = objects.get(route.request().url());
       expect(body).toBeDefined();
       await route.fulfill({ body, contentType: "video/mp4", headers: { "access-control-allow-origin": host } });
@@ -266,11 +273,13 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
       await expect.poll(position, { timeout: 15000 }).toBeGreaterThan(0);
       if (delay === "gateway") {
         expect(replayReads.has("init.m4s") && replayReads.has("segment-1.m4s")).toBe(true);
+        expect(gatewayRequests).toBe(0);
         console.log("Live sequences", [...liveSequences], "replay", [...replayReads]);
       }
     }
     expect([...captures][0]).toMatch(/^[0-9a-f-]{36}$/);
     expect([setups, reserves, issued, starts, records.length, captures.size]).toEqual([1, 1, 1, 2, delay === "pause" ? 2 : 1, 1]);
+    if (delay === "pause") expect(records[0]!.postId).not.toEqual(records[1]!.postId);
     expect(sends()).toHaveLength(2);
     console.log("Packed Live", { delay, setups, reserves, issued, starts, beats, files: files.size, ends });
   } finally { await tab.close(); }

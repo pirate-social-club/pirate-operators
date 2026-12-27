@@ -819,14 +819,15 @@ async function sharedPublicPlaylist(
       publicFileRefusal(stored, path, now())) return null;
   const version = await publicPlaylistVersion(env, stored);
   if (!version) return null;
+  const relative = request.headers.get("x-pirate-live-playlist") === "relative";
   const bytes = await sharePlaylistRead({
-    database: env.DB, broadcast: `${communityId}/${stored.id}`, version, waitUntil,
+    database: env.DB, broadcast: `${communityId}/${stored.id}` + (relative ? "/relative" : ""), version, waitUntil,
     budgetMs: PLAYLIST_VIEWER_BUDGET_MS,
     async read(budgetMs) {
       insist(budgetMs > 0, "live_playlist_unavailable", 503);
       const deadline = Date.now() + budgetMs;
       const transport = broadcastTransport(stored, (await resolveLivePorts(env, authority)).liveTransport);
-      const playlist = await transport?.readPlaylist(stored, deadline - Date.now());
+      const playlist = await transport?.readPlaylist(stored, deadline - Date.now(), relative);
       insist(playlist, "live_media_not_found", 404);
       return playlist;
     },
@@ -1272,7 +1273,7 @@ export async function communityLiveApi(
     const playbackTransport = broadcastTransport(stored, configuredTransport);
     if (playbackTransport) {
       const bytes = path.endsWith(".m3u8")
-        ? await playbackTransport.readPlaylist(stored)
+        ? await playbackTransport.readPlaylist(stored, undefined, request.headers.get("x-pirate-live-playlist") === "relative")
         : await playbackTransport.readMedia(stored, path);
       insist(bytes, "live_media_not_found", 404);
       if (privateRead) {
