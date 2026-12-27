@@ -111,6 +111,11 @@ async function exercise() {
     }
     assert.fail("fixture condition timed out " + JSON.stringify(ca.state));
   }
+  // The simulated issuer can finish just before the listener loads the leaf.
+  const waitForPhone = () => until(async () => {
+    if (!ca.state.issued) return false;
+    try { return (await read()).status === 503; } catch { return false; }
+  });
   let timings: ReturnType<typeof upstreamTimings> | undefined;
   async function start(check: (release: () => void, pid: number, members?: MemberControls) => Promise<void>, shortTimeout = false,
     site = p, text = config, adapted = json) {
@@ -190,7 +195,7 @@ async function exercise() {
     if (slowEnd) {
       ca.state.failing = false;
       await start(async release => {
-        await until(async () => !!ca.state.issued && (await read()).status === 503);
+        await waitForPhone();
         const id = "11111111-1111-4111-8111-111111111111";
         const end = "/api/named/actions/live/broadcast/" + id + "/end";
         let ends = 0, last = "", sealed = false;
@@ -243,10 +248,7 @@ async function exercise() {
     ca.state.failing = false;
     let renewed = "";
     await start(async release => {
-      await until(async () => {
-        if (!ca.state.issued) return false;
-        try { return (await read()).status === 503; } catch { return false; }
-      });
+      await waitForPhone();
       const first = (await read()).serial;
       release();
       assert.equal((await named()).body, "named page");
