@@ -17,7 +17,7 @@ import { renewalFixture } from "./fixtures/web2-publishing-renewal.ts";
 import { reservationSigner } from "./recognition-reservation-fixture.ts";
 import { rows } from "./recognition-reservation-helpers.ts";
 
-for (const pause of ["owner block", "reserved"]) {
+for (const pause of ["owner block", "reserved", "source proof", "reservation proof", "reservation window", "RPC retry"]) {
   for (const boundary of ["stop", "lease expiry", "live claim"]) {
     test(`collector authorization at ${pause} under ${boundary}`, { timeout: 30_000 }, async t => {
       const f = await renewalFixture(undefined, {
@@ -42,8 +42,20 @@ for (const pause of ["owner block", "reserved"]) {
         await release.promise;
         resumed = true;
       }
+      let blocks = 0, retries = 0;
+      // The first reservation batch claims the owner window. Keep every
+      // statement native and let the real reservation finish after release.
+      const db = new Proxy(host.community.db, { get(target, key) {
+        if (key === "batch") return async (statements: D1PreparedStatement[]) => {
+          const result = await target.batch(statements);
+          if (reserving && !resumed && pause === "reservation window") await hold();
+          return result;
+        };
+        const method = Reflect.get(target, key);
+        return typeof method === "function" ? method.bind(target) : method;
+      } });
       const runtime = ownerSongRuntime({
-        DB: host.community.db, MEDIA: host.community.media, COMMUNITY_PUBLISHER_PRIVATE_KEY: "0x" + "11".repeat(32),
+        DB: db, MEDIA: host.community.media, COMMUNITY_PUBLISHER_PRIVATE_KEY: "0x" + "11".repeat(32),
         MANAGED_PROFILE_HASH: hashJson("fixture"), OWNER_GRANT_JSON: canonical(selection.grant),
         OWNER_AUTHORIZATION_JSON: canonical(signed), WEB2_PUBLISHING_ATTACHMENT_SHA256: hashJson(attachment),
         WEB2_PUBLISHING_ATTACHMENT_JSON: canonical({ ...attachment, digest: hashJson(attachment) }),
@@ -55,10 +67,33 @@ for (const pause of ["owner block", "reserved"]) {
       }, undefined, f.draft.deployment);
       const ports = runtime.catalog!;
       // The renewal fixture simulates the RPC and verifies the controller signature.
-      // Hold only the final block of the reservation proof, after the source proof.
-      ports.ownerVerification!.client = {
+      // For the retry case keep the installed batching and retry transport.
+      if (pause === "RPC retry") {
+        t.mock.method(globalThis, "fetch", async (_input: unknown, init: RequestInit) => {
+          if (!resumed) {
+            await hold();
+            return new Response(null, { status: 503 });
+          }
+          retries++;
+          const calls = JSON.parse(String(init.body));
+          const answer = async ({ id, method, params }: { id: number; method: string; params: { data: `0x${string}` }[] }) => {
+            const block = await f.chain.client.getBlock({ blockTag: "safe" });
+            const result = method === "eth_chainId" ? "0x18c7" :
+              method === "eth_call" ? (await f.chain.client.call({ data: params[0].data, blockNumber: block.number! })).data :
+              { number: "0x" + block.number!.toString(16), hash: block.hash, timestamp: "0x" + block.timestamp.toString(16) };
+            return { jsonrpc: "2.0", id, result };
+          };
+          return Response.json(Array.isArray(calls) ? await Promise.all(calls.map(answer)) : await answer(calls));
+        });
+      } else ports.ownerVerification!.client = {
         ...f.chain.client,
+        async call(args: Parameters<typeof f.chain.client.call>[0]) {
+          const answer = await f.chain.client.call(args);
+          if (!resumed && pause === (reserving ? "reservation proof" : "source proof")) await hold();
+          return answer;
+        },
         async getBlock(args: Parameters<PublicClient["getBlock"]>[0]) {
+          if (resumed) blocks++;
           const block = await f.chain.client.getBlock(args);
           if (reserving && pause === "owner block" && args?.blockNumber !== undefined) await hold();
           return block;
@@ -88,7 +123,7 @@ for (const pause of ["owner block", "reserved"]) {
         } });
       }
       const site = runRecognitionCollector({
-        ...ports, db: observe(ports.db),
+        ...ports, db: observe(host.community.db),
         async authorizeRecognition(...args) {
           reserving = true;
           try {
@@ -126,7 +161,8 @@ for (const pause of ["owner block", "reserved"]) {
         if (boundary === "stop") stop.abort();
         if (boundary === "lease expiry") await delay(leaseUntil - Date.now() + 10);
         release.resolve();
-        await settled.promise;
+        if (pause === "RPC retry" && boundary !== "live claim") await delay(1_500);
+        else if (pause !== "source proof" || boundary === "live claim") await settled.promise;
         // Drain the continuation even if shutdown already detached the handler.
         if (boundary === "live claim") await Promise.race([answered.promise, exited]);
         await setImmediate();
@@ -136,13 +172,19 @@ for (const pause of ["owner block", "reserved"]) {
         await site;
       }
       const reservations = await rows(ports.db, "spending_reservations");
-      t.diagnostic(JSON.stringify({ pause, boundary, directoryReads, sourceReads, answers, reservations: reservations.length }));
+      t.diagnostic(JSON.stringify({ pause, boundary, directoryReads, sourceReads, blocks, retries, answers, reservations: reservations.length }));
       assert.ok(resumed);
       const live = boundary === "live claim";
-      assert.equal(directoryReads, live && pause === "owner block" ? 1 : 0);
+      if (pause === "RPC retry") assert.equal(retries > 0, live);
+      if (pause.endsWith("proof")) assert.equal(blocks > 0, live);
+      assert.equal(directoryReads, live && !["reserved", "reservation window"].includes(pause) ? 1 : 0);
       assert.equal(sourceReads > 0, live);
       assert.equal(answers, live ? 1 : 0);
-      assert.deepEqual(reservations.map(r => r.reservation_id), live || pause === "reserved" ? [operationId] : []);
+      assert.deepEqual(reservations.map(r => r.reservation_id), live || pause === "reserved" || pause === "reservation window" ? [operationId] : []);
+      if (pause === "reservation window" && !live) {
+        await ports.authorizeRecognition(operationId, hashJson(intent));
+        assert.deepEqual((await rows(ports.db, "spending_reservations")).map(r => r.reservation_id), [operationId]);
+      }
     });
   }
 }
