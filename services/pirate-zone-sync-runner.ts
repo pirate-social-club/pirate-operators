@@ -406,13 +406,41 @@ export function parseZoneSyncConfig(raw: unknown): ZoneSyncConfig {
   };
 }
 
+/** Derive a deterministic per-TLD lifecycle state file path from a base path so multiple TLDs
+ * never share one file or collide with `lifecycle_state_mismatch` on restart or live discovery. */
+export function derivePerTldStateFilePath(baseStateFilePath: string, tld: string): string {
+  const cleanTld = tld.trim().toLowerCase().replace(/\.$/, "");
+  const trimmed = baseStateFilePath.trim();
+  const extMatch = /(\.[a-z0-9]+)$/i.exec(trimmed);
+  if (extMatch) {
+    const ext = extMatch[1]!;
+    const stem = trimmed.slice(0, -ext.length);
+    if (stem.endsWith(`.${cleanTld}`)) return trimmed;
+    return `${stem}.${cleanTld}${ext}`;
+  }
+  if (trimmed.endsWith(`.${cleanTld}`)) return trimmed;
+  return `${trimmed}.${cleanTld}`;
+}
+
 /** Parse either a multi-TLD `{ zones: [...] }` settings object or a legacy single-TLD config.
  * Shared top-level fields (`rpcUrl`, `source`, `expectedSourceSha256`, `maxSourceAgeSeconds`,
- * `pdns`, `hsd`, `mode`, `intervalSeconds`) are inherited by each zone entry unless overridden. */
+ * `pdns`, `hsd`, `mode`, `intervalSeconds`) are inherited by each zone entry unless overridden.
+ * Every zone receives its own per-TLD `dsLifecycle.stateFilePath` derived from any configured state path. */
 export function parseMultiZoneSyncConfig(raw: unknown): MultiTldZoneSyncConfig {
   const obj = assertObject(raw, "config");
+  const scopeStatePath = (cfg: ZoneSyncConfig): ZoneSyncConfig =>
+    cfg.dsLifecycle.stateFilePath
+      ? {
+          ...cfg,
+          dsLifecycle: {
+            ...cfg.dsLifecycle,
+            stateFilePath: derivePerTldStateFilePath(cfg.dsLifecycle.stateFilePath, cfg.tld),
+          },
+        }
+      : cfg;
+
   if (!Array.isArray(obj.zones)) {
-    const single = parseZoneSyncConfig(obj);
+    const single = scopeStatePath(parseZoneSyncConfig(obj));
     return {
       mode: single.mode,
       intervalSeconds: single.intervalSeconds,
@@ -462,7 +490,7 @@ export function parseMultiZoneSyncConfig(raw: unknown): MultiTldZoneSyncConfig {
         ? { hsd: { ...(shared.hsd as Record<string, unknown>), ...(entry.hsd as Record<string, unknown>) } }
         : {}),
     };
-    const parsed = parseZoneSyncConfig(merged);
+    const parsed = scopeStatePath(parseZoneSyncConfig(merged));
     if (seenTlds.has(parsed.tld)) {
       throw new Error(`invalid_config: duplicate TLD in zones list: ${parsed.tld}`);
     }
@@ -601,6 +629,7 @@ export class SignedZoneSyncRunner {
         expectedSourceSha256: this.config.expectedSourceSha256,
         rpcUrl: this.config.rpcUrl,
         maxAgeSeconds: this.config.maxSourceAgeSeconds,
+        cacheVerifiedDeployment: true,
       }));
 
     this.#observeParent =
@@ -1046,10 +1075,24 @@ export class MultiTldZoneSyncRunner {
                 : {}),
             }
           : undefined;
+        // Strip baseTld suffix from base stateFilePath before deriving target TLD's own state file.
+        let dsLifecycleCfg = this.#baseConfig.dsLifecycle;
+        if (dsLifecycleCfg.stateFilePath) {
+          const basePath = dsLifecycleCfg.stateFilePath;
+          const baseSuffixMatch = new RegExp(`\\.${this.#baseConfig.tld}(\\.[a-z0-9]+)?$`, "i").exec(basePath);
+          const unprefixedBase = baseSuffixMatch
+            ? `${basePath.slice(0, baseSuffixMatch.index)}${baseSuffixMatch[1] ?? ""}`
+            : basePath;
+          dsLifecycleCfg = {
+            ...dsLifecycleCfg,
+            stateFilePath: derivePerTldStateFilePath(unprefixedBase, row.tld),
+          };
+        }
         this.addZone({
           ...this.#baseConfig,
           tld: row.tld,
           zonePolicy,
+          dsLifecycle: dsLifecycleCfg,
           ...(hsdCfg ? { hsd: hsdCfg } : {}),
           ...(authorityProbe ? { authorityProbe } : {}),
           ...(this.#claimsDbPath ? { claimsDbPath: this.#claimsDbPath } : {}),
@@ -1067,7 +1110,16 @@ export class MultiTldZoneSyncRunner {
       !zoneCfg.claimsDbPath && this.#claimsDbPath
         ? { ...zoneCfg, claimsDbPath: this.#claimsDbPath }
         : zoneCfg;
-    const parsed = parseZoneSyncConfig(mergedCfg);
+    const rawParsed = parseZoneSyncConfig(mergedCfg);
+    const parsed: ZoneSyncConfig = rawParsed.dsLifecycle.stateFilePath
+      ? {
+          ...rawParsed,
+          dsLifecycle: {
+            ...rawParsed.dsLifecycle,
+            stateFilePath: derivePerTldStateFilePath(rawParsed.dsLifecycle.stateFilePath, rawParsed.tld),
+          },
+        }
+      : rawParsed;
     if (this.#runners.has(parsed.tld)) {
       throw new Error(`duplicate_zone_runner: ${parsed.tld}`);
     }

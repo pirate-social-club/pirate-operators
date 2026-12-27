@@ -136,6 +136,9 @@ export interface SharedV4SourceOptions {
   initCode?: Hex;
   now?: () => bigint;
   rpcRetry?: V4RpcRetryOptions;
+  /** Opt-in process-level cache for immutable deployment verification (code, creation tx, deployment block).
+   * Off by default so existing callers and canonical-transaction tests always run full deployment checks. */
+  cacheVerifiedDeployment?: boolean;
 }
 
 const sha256Hex = (bytes: string | Uint8Array) => createHash("sha256").update(bytes).digest("hex");
@@ -536,6 +539,7 @@ export async function verifySharedSourceV4(options: SharedV4SourceOptions) {
   const blockNumber = BigInt(source.deployment.blockNumber);
   requireV4(blockNumber <= reader.block.number, "source_unconfirmed", "V4 deployment newer than safe block");
   const { registry, deployment } = source;
+  const useDeploymentCache = options.cacheVerifiedDeployment === true;
   const deploymentCacheKey = JSON.stringify([
     options.rpcUrl,
     source.chainId,
@@ -546,7 +550,7 @@ export async function verifySharedSourceV4(options: SharedV4SourceOptions) {
     sharedRegistryV4Build.runtimeTemplateSha256,
   ]);
 
-  if (!verifiedV4Deployments.has(deploymentCacheKey)) {
+  if (!useDeploymentCache || !verifiedV4Deployments.has(deploymentCacheKey)) {
     const calldata = encodeDeployData({
       abi,
       bytecode: initCode,
@@ -611,11 +615,13 @@ export async function verifySharedSourceV4(options: SharedV4SourceOptions) {
       "V4 deployment block is not canonical",
     );
     requireV4(keccak256(currentCode) === source.runtimeCodeHash, "code_mismatch", "V4 code changed");
-    if (verifiedV4Deployments.size >= MAX_VERIFIED_V4_DEPLOYMENTS) {
-      const oldest = verifiedV4Deployments.values().next().value;
-      if (oldest !== undefined) verifiedV4Deployments.delete(oldest);
+    if (useDeploymentCache) {
+      if (verifiedV4Deployments.size >= MAX_VERIFIED_V4_DEPLOYMENTS) {
+        const oldest = verifiedV4Deployments.values().next().value;
+        if (oldest !== undefined) verifiedV4Deployments.delete(oldest);
+      }
+      verifiedV4Deployments.add(deploymentCacheKey);
     }
-    verifiedV4Deployments.add(deploymentCacheKey);
   }
 
   const finish = async () => {

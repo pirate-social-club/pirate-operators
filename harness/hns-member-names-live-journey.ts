@@ -31,9 +31,10 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, X509Certificate } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:http";
+import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import { dirname, join } from "node:path";
 import tls from "node:tls";
+import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import {
@@ -51,16 +52,15 @@ import { DNS_TYPE_CODES, HsdRpcClient, queryDnsUdp, type ParsedTlsa } from "../p
 import {
   PowerDnsClient,
   probeAuthoritativeZoneHealth,
-  publishSignedZone,
-  type StaticZonePolicy,
 } from "../packages/community-names/pirate-zone-publisher.ts";
-import { generateProfileHostKeyPair } from "../packages/community-names/profile-host-certs.ts";
+import { generateProfileHostKeyPair, mintExactNameCertificate } from "../packages/community-names/profile-host-certs.ts";
 import {
   executePlannedRegistryActions,
   observeHsdTldHolder,
   planTldAdmission,
   planTldRefresh,
   type PlannedRegistryAction,
+  type PrepareNewTldZoneResult,
 } from "../packages/community-names/tld-admission.ts";
 import type { V4ScopeProofPort } from "../packages/community-names/v4-claims.ts";
 import { sharedNameKeyFor, sharedNamespaceIdFor, sharedTokenIdFor } from "../packages/community-names/v4-codec.ts";
@@ -78,12 +78,15 @@ import {
   startPirateProfileHost,
 } from "../services/pirate-profile-host.ts";
 import {
+  derivePerTldStateFilePath,
   MultiTldZoneSyncRunner,
   parseMultiZoneSyncConfig,
 } from "../services/pirate-zone-sync-runner.ts";
 import { communityRuntime } from "../test/community-runtime.ts";
 import { findFreeTcpPort, startLocalV4Stack } from "./hns-v4-local-stack.ts";
 import { verifyLoginOffline } from "./login-verifier.ts";
+
+const ADMISSION_CLI_SCRIPT = fileURLToPath(new URL("./hns-tld-admission-cli.ts", import.meta.url));
 
 const PDNS_IMAGE = process.env.PIRATE_PDNS_IMAGE ?? "powerdns/pdns-auth-51:latest";
 const HSD_CONTAINER_IMAGE = process.env.PIRATE_HSD_CONTAINER_IMAGE ?? "ubuntu:24.04";
@@ -285,7 +288,7 @@ async function main(): Promise<void> {
   const stack = await startLocalV4Stack();
   const runtime = await communityRuntime({ profiles: true });
   let caddyProc: ChildProcess | undefined;
-  let siteServer: Server | undefined;
+  let siteServer: HttpsServer | undefined;
   let claimServer: Awaited<ReturnType<typeof startPirateNameClaimServer>> | undefined;
   let profileHost: Awaited<ReturnType<typeof startPirateProfileHost>> | undefined;
   let zoneLoop: { stop: () => Promise<void> } | undefined;
@@ -469,29 +472,43 @@ async function main(): Promise<void> {
     );
     assert.equal(saveProfileRes?.status, 200, "real communityProfilesApi profile save must succeed");
 
-    // Mount real `communityProfilesApi` on loopback HTTP (as the same-server site backend).
-    siteServer = createServer(async (req, res) => {
-      try {
-        const reqUrl = new URL(req.url ?? "/", communityOrigin);
-        const webReq = new Request(reqUrl.toString(), { method: req.method ?? "GET" });
-        const out = await communityProfilesApi(webReq, profileApiPorts as never);
-        if (!out) {
-          res.writeHead(404).end();
-          return;
+    // Mount real `communityProfilesApi` over private loopback HTTPS (matching a real server behind Caddy:
+    // uses a local CA cert + TLS server name and passes `https://${req.headers.host}${req.url}` UNCHANGED!).
+    const upstreamServerName = "community-upstream.local";
+    const upstreamKey = generateProfileHostKeyPair();
+    const upstreamCert = mintExactNameCertificate({ hostname: upstreamServerName, keyMaterial: upstreamKey });
+    const upstreamCaFile = join(scratchDir, "upstream-ca.pem");
+    writeFileSync(upstreamCaFile, upstreamCert.certPem, "utf8");
+    siteServer = createHttpsServer(
+      { key: upstreamKey.privateKeyPem, cert: upstreamCert.certPem, minVersion: "TLSv1.3" },
+      async (req, res) => {
+        try {
+          // Pass `https://${req.headers.host}${req.url}` unchanged (no URL rewriting!) so real `wrong_host` enforcement runs!
+          const exactUrl = `https://${req.headers.host ?? ""}${req.url ?? "/"}`;
+          const webReq = new Request(exactUrl, { method: req.method ?? "GET" });
+          const out = await communityProfilesApi(webReq, profileApiPorts as never);
+          if (!out) {
+            res.writeHead(404).end();
+            return;
+          }
+          const buf = Buffer.from(await out.arrayBuffer());
+          const headers: Record<string, string> = {};
+          out.headers.forEach((v, k) => {
+            headers[k] = v;
+          });
+          res.writeHead(out.status, headers);
+          res.end(buf);
+        } catch (err) {
+          res.writeHead(500).end(err instanceof Error ? err.message : String(err));
         }
-        const buf = Buffer.from(await out.arrayBuffer());
-        const headers: Record<string, string> = {};
-        out.headers.forEach((v, k) => {
-          headers[k] = v;
-        });
-        res.writeHead(out.status, headers);
-        res.end(buf);
-      } catch (err) {
-        res.writeHead(500).end(err instanceof Error ? err.message : String(err));
-      }
-    });
+      },
+    );
     await new Promise<void>((resolve) => siteServer!.listen(sitePort, "127.0.0.1", resolve));
-    const siteBaseUrl = `http://127.0.0.1:${sitePort}`;
+    const siteUpstream = {
+      upstreamUrl: `https://127.0.0.1:${sitePort}`,
+      upstreamCaFile,
+      upstreamServerName,
+    };
 
     // 4. Shared profile host keypair (one fixed ECDSA P-256 key -> one TLSA 3 1 1 across ALL TLDs).
     const profileKey = generateProfileHostKeyPair();
@@ -507,30 +524,47 @@ async function main(): Promise<void> {
     };
 
     const provisionAndAdmitTld = async (tld: string, includeClub: boolean) => {
-      // Seed signed zone in real PowerDNS 5.1 so PowerDNS generates its real ECDSAP256SHA256 KSK & DS.
-      const initPolicy: StaticZonePolicy = {
-        zone: `${tld}.`,
-        nameservers: [`ns1.${tld}.`],
-        glue: [{ name: `ns1.${tld}.`, type: "A", address: pdnsIp }],
-        extraStaticRrsets: includeClub
-          ? [
-              { name: `club.${tld}.`, type: "A", ttl: 300, records: ["127.0.0.1"] },
-              { name: `_443._tcp.club.${tld}.`, type: "TLSA", ttl: 300, records: [entranceTlsa] },
-            ]
-          : [],
-        delegations: [],
-        reservedLabels: includeClub ? ["club", "admin"] : ["admin"],
-      };
-      const initPublish = await publishSignedZone(pdns.client, initPolicy, [], { deletionPolicy: "managed-only" });
-      const sha256Ds = initPublish.dsRecords.filter((d) => d.digestType === 2);
+      // Use the real `prepare` CLI command (dry-run first -> 0 writes, then `--execute` -> signed zone + HNS records)!
+      const prepCfgPath = join(scratchDir, `prepare-${tld}.json`);
+      writeFileSync(
+        prepCfgPath,
+        JSON.stringify({
+          tld,
+          pdns: { apiBaseUrl: `http://127.0.0.1:${pdns.apiPort}`, apiKey: pdnsApiKey },
+          nameservers: [`ns1.${tld}.`],
+          glue: [{ name: `ns1.${tld}.`, type: "A", address: pdnsIp }],
+          ...(includeClub
+            ? {
+                extraStaticRrsets: [
+                  { name: `club.${tld}.`, type: "A", ttl: 300, records: ["127.0.0.1"] },
+                  { name: `_443._tcp.club.${tld}.`, type: "TLSA", ttl: 300, records: [entranceTlsa] },
+                ],
+                reservedLabels: ["club", "admin"],
+              }
+            : { reservedLabels: ["admin"] }),
+        }),
+        "utf8",
+      );
+      const dryOut = JSON.parse(
+        execFileSync(process.execPath, [ADMISSION_CLI_SCRIPT, "prepare", "--config", prepCfgPath], { encoding: "utf8" }),
+      ) as PrepareNewTldZoneResult;
+      assert.equal(dryOut.dryRun, true);
+      assert.equal(dryOut.action, "planned");
+      assert.equal((await pdns.client.getZone(`${tld}.`)).status, 404, `prepare dry-run must not write ${tld}. to PowerDNS`);
+
+      const execOut = JSON.parse(
+        execFileSync(process.execPath, [ADMISSION_CLI_SCRIPT, "prepare", "--config", prepCfgPath, "--execute"], {
+          encoding: "utf8",
+        }),
+      ) as PrepareNewTldZoneResult;
+      assert.equal(execOut.dryRun, false);
+      assert.equal(execOut.action, "created");
+      const sha256Ds = execOut.dsRecords.filter((d) => d.digestType === 2);
       assert.equal(sha256Ds.length, 1);
       const ds = sha256Ds[0]!;
 
-      // Register TLD in real `hsd` regtest with GLUE4 + real PowerDNS SHA-256 DS!
-      await registerHsdTld(hsd, miningAddr, tld, [
-        { type: "GLUE4", ns: `ns1.${tld}.`, address: pdnsIp },
-        { type: "DS", keyTag: ds.keyTag, algorithm: ds.algorithm, digestType: ds.digestType, digest: ds.digest },
-      ]);
+      // Register TLD in real `hsd` regtest directly using `execOut.hnsRecords` printed by `prepare --execute`!
+      await registerHsdTld(hsd, miningAddr, tld, execOut.hnsRecords);
 
       // Verify REAL `hsd` holder address (proving `{ version, hash, string }` extraction works on real hsd!),
       // real `hsd.observeParent`, and real PowerDNS 5.1 DNSSEC RRSIG probe before admitting!
@@ -663,51 +697,73 @@ async function main(): Promise<void> {
       },
     });
 
-    // 7. Start permanent DNS updater (`MultiTldZoneSyncRunner.startInterval`) configured with ONLY `testtld`!
-    const syncConfig = parseMultiZoneSyncConfig({
-      mode: "interval",
-      intervalSeconds: 1,
-      claimsDbPath,
-      rpcUrl: stack.rpcUrl,
-      source: stack.source,
-      expectedSourceSha256: stack.expectedSourceSha256,
-      pdns: { apiBaseUrl: `http://127.0.0.1:${pdns.apiPort}`, apiKey: pdnsApiKey },
-      publishOptions: { deletionPolicy: "authoritative-full-zone" },
-      tld: "testtld",
-      zonePolicy: {
-        zone: "testtld.",
-        nameservers: ["ns1.testtld."],
-        glue: [{ name: "ns1.testtld.", type: "A", address: pdnsIp }],
-        reservedLabels: ["club", "admin"],
-        extraStaticRrsets: [
-          { name: "club.testtld.", type: "A", ttl: 300, records: ["127.0.0.1"] },
-          { name: "_443._tcp.club.testtld.", type: "TLSA", ttl: 300, records: [entranceTlsa] },
-        ],
-        defaultProfileHost: {
-          ipv4Addresses: ["127.0.0.1"],
-          tlsaSpkiSha256: [profileKey.spkiSha256],
-          ttl: 2,
+    // 7. Start permanent DNS updater (`MultiTldZoneSyncRunner.startInterval`) with REAL server settings:
+    //    `hsd`, `authorityProbe`, AND `dsLifecycle.stateFilePath` (with ONLY `testtld` in initial config)!
+    const baseStateFilePath = join(scratchDir, "ds-lifecycle-state.json");
+    const makeSyncConfig = () =>
+      parseMultiZoneSyncConfig({
+        mode: "interval",
+        intervalSeconds: 1,
+        claimsDbPath,
+        rpcUrl: stack.rpcUrl,
+        source: stack.source,
+        expectedSourceSha256: stack.expectedSourceSha256,
+        pdns: { apiBaseUrl: `http://127.0.0.1:${pdns.apiPort}`, apiKey: pdnsApiKey },
+        publishOptions: { deletionPolicy: "authoritative-full-zone" },
+        hsd: {
+          nodeUrl: `http://127.0.0.1:${hsdRpcPort}/`,
+          apiKey: hsdApiKey,
+          expectedNetwork: "regtest",
+          expectedNamespaceAuthorizationHash: tld1.authHash,
         },
-      },
-    });
-    const zoneRunner = new MultiTldZoneSyncRunner({
-      config: syncConfig,
-      proofsForTld: (tld) => proofsByTld[tld],
-      sourceOptionsForTld: () => stack.sourceOptions,
-    });
+        authorityProbe: {
+          endpoints: [{ host: "127.0.0.1", port: pdns.dnsPort, delegatedAddress: pdnsIp }],
+          allowLocalForwardingOverride: true,
+        },
+        dsLifecycle: {
+          network: "regtest",
+          maxObservationAgeSeconds: 300,
+          stateFilePath: baseStateFilePath,
+        },
+        tld: "testtld",
+        zonePolicy: {
+          zone: "testtld.",
+          nameservers: ["ns1.testtld."],
+          glue: [{ name: "ns1.testtld.", type: "A", address: pdnsIp }],
+          reservedLabels: ["club", "admin"],
+          extraStaticRrsets: [
+            { name: "club.testtld.", type: "A", ttl: 300, records: ["127.0.0.1"] },
+            { name: "_443._tcp.club.testtld.", type: "TLSA", ttl: 300, records: [entranceTlsa] },
+          ],
+          defaultProfileHost: {
+            ipv4Addresses: ["127.0.0.1"],
+            tlsaSpkiSha256: [profileKey.spkiSha256],
+            ttl: 2,
+          },
+        },
+      });
     const syncCountByTld = new Map<string, number>();
-    zoneLoop = zoneRunner.startInterval({
-      intervalMs: 400,
-      onCycle: (tld) => {
-        syncCountByTld.set(tld, (syncCountByTld.get(tld) ?? 0) + 1);
-      },
-      onError: (tld, err) => {
-        console.error(`[live-journey zone-sync error ${tld}]`, err instanceof Error ? err.message : String(err));
-      },
-    });
+    const startUpdater = () => {
+      const runner = new MultiTldZoneSyncRunner({
+        config: makeSyncConfig(),
+        sourceOptionsForTld: () => stack.sourceOptions,
+      });
+      const loop = runner.startInterval({
+        intervalMs: 400,
+        onCycle: (tld) => {
+          syncCountByTld.set(tld, (syncCountByTld.get(tld) ?? 0) + 1);
+        },
+        onError: (tld, err) => {
+          console.error(`[live-journey zone-sync error ${tld}]`, err instanceof Error ? err.message : String(err));
+        },
+      });
+      return { runner, loop };
+    };
+    let updater = startUpdater();
+    zoneLoop = updater.loop;
 
     // 8. Start real profile host in `caddy-loopback` mode backed ONLY by read-only `claimsDbPath`
-    //    and the community site's public HTTP API (`/api/public/authors/<author>/activity`).
+    //    and the community site's private loopback HTTPS upstream (`siteUpstream`, matching Caddy).
     const profileChain = createV4ProfileChainPort(stack.sourceOptions, { freshTtlMs: 0, staleGraceMs: 0 });
     profileHost = await startPirateProfileHost({
       mode: "caddy-loopback",
@@ -723,7 +779,7 @@ async function main(): Promise<void> {
       lookup: createCommunityApiProfileHostLookup({
         claimsDbPath,
         communityOrigin,
-        siteBaseUrl,
+        siteUpstream,
       }),
       chain: profileChain,
     });
@@ -892,6 +948,29 @@ async function main(): Promise<void> {
     assert.match(visit2.page.body, /data-profile-kind="profile"/);
     assert.match(visit2.page.body, /Harbor Selector/);
 
+    // --- JOURNEY STEP 2b: Verify per-TLD DS state files AND restart the real-settings DNS updater cleanly! ---
+    const stateFile1 = derivePerTldStateFilePath(baseStateFilePath, "testtld");
+    const stateFile2 = derivePerTldStateFilePath(baseStateFilePath, "secondtld");
+    await waitForReady(
+      async () => existsSync(stateFile1) && existsSync(stateFile2),
+      "per-TLD DS lifecycle state files persisted for testtld and secondtld",
+      15_000,
+    );
+    assert.equal(JSON.parse(readFileSync(stateFile1, "utf8")).tld, "testtld");
+    assert.equal(JSON.parse(readFileSync(stateFile2, "utf8")).tld, "secondtld");
+    await updater.loop.stop();
+    const preRestartTest = syncCountByTld.get("testtld") ?? 0;
+    const preRestartSecond = syncCountByTld.get("secondtld") ?? 0;
+    updater = startUpdater();
+    zoneLoop = updater.loop;
+    await waitForReady(
+      async () =>
+        (syncCountByTld.get("testtld") ?? 0) > preRestartTest &&
+        (syncCountByTld.get("secondtld") ?? 0) > preRestartSecond,
+      "restarted DNS updater syncing both testtld and secondtld from per-TLD state files",
+      15_000,
+    );
+
     // --- JOURNEY STEP 3: Real Handshake `sendupdate` changes owner UTXO while preserving holderAddress! ---
     await hsd.wallet("sendupdate", [
       "testtld",
@@ -989,11 +1068,13 @@ async function main(): Promise<void> {
         refreshStatus: refreshCheck.status,
       },
       checksPassed: [
+        "real_prepare_cli_dry_run_and_execute",
         "real_hsd_holder_address_object_extraction",
         "real_pdns_dnssec_and_hsd_ad_true",
         "real_caddy_get_certificate_server_name_and_secret_path",
-        "real_community_public_author_api_profile_page",
+        "real_https_community_upstream_without_url_rewrite",
         "live_second_tld_discovered_without_restart",
+        "real_server_dns_updater_per_tld_state_files_survive_restart",
         "real_hsd_update_utxo_change_preserves_holder_address",
         "erc721_transfer_plain_page_and_hsd_nxdomain_ad_true",
       ],

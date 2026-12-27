@@ -155,6 +155,7 @@ export async function runTldRefreshCycle(options: {
     expectedSourceSha256: config.expectedSourceSha256,
     rpcUrl: config.rpcUrl,
     maxAgeSeconds: config.maxSourceAgeSeconds,
+    cacheVerifiedDeployment: true,
   };
 
   const results: TldRefreshCycleItem[] = [];

@@ -820,6 +820,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         expectedSourceSha256: config.expectedSourceSha256,
         rpcUrl: config.rpcUrl,
         maxAgeSeconds: config.maxSourceAgeSeconds,
+        cacheVerifiedDeployment: true,
       }));
 
     const lookupInjectedProofs = (targetTld: string): V4ScopeProofPort | undefined => {

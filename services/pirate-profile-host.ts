@@ -24,7 +24,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
 import { createServer as createHttpServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
-import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
+import { createServer as createHttpsServer, request as httpsRequest, type Server as HttpsServer } from "node:https";
 import { resolve } from "node:path";
 import type { TLSSocket } from "node:tls";
 import { fileURLToPath } from "node:url";
@@ -56,7 +56,25 @@ import {
 export const DEFAULT_OWNERSHIP_CACHE_TTL_MS = 60_000;
 export const DEFAULT_OWNERSHIP_STALE_GRACE_MS = 15 * 60_000;
 export const DEFAULT_OWNERSHIP_OUTAGE_COOLDOWN_MS = 30_000;
+export const DEFAULT_PROFILE_CACHE_TTL_MS = 30_000;
+export const DEFAULT_PROFILE_STALE_GRACE_MS = 15 * 60_000;
+export const DEFAULT_PROFILE_OUTAGE_COOLDOWN_MS = 30_000;
 export const DEFAULT_PROFILE_HOST_MAX_SOURCE_AGE_SECONDS = 900;
+const MAX_COMMUNITY_API_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+/** Private loopback HTTPS connection settings matching how Caddy proxies to the community site
+ * (`deploy/linux/public-ingress.ts`): loopback HTTPS address, local CA cert, TLS server name,
+ * and `Host` set to the community's public host. */
+export interface CommunitySiteUpstreamConfig {
+  /** Private loopback HTTPS address of the community site backend, e.g. `https://127.0.0.1:29443`. */
+  upstreamUrl: string;
+  /** Path to PEM CA certificate trusting the private upstream TLS server. */
+  upstreamCaFile?: string;
+  /** Direct PEM CA certificate string (useful for tests or env-injected CA). */
+  upstreamCaPem?: string;
+  /** Expected TLS SNI / certificate hostname of the private upstream server. */
+  upstreamServerName: string;
+}
 
 export interface MemberProfilePostSummary {
   readonly postId: string;
@@ -347,7 +365,7 @@ export function createV4ProfileChainPort(
       const normalizedTld = tld.trim().toLowerCase();
       const normalizedLabel = label.trim().toLowerCase();
       const namespaceId = sharedNamespaceIdFor(normalizedTld);
-      const v = await verifySharedSourceV4(await sourceOptions());
+      const v = await verifySharedSourceV4({ ...(await sourceOptions()), cacheVerifiedDeployment: true });
       const [tokenId, generation, status] = (await v.reader.read(
         v.source.registry,
         v.abi,
@@ -436,23 +454,192 @@ export function createClaimDbProfileLookup(options: {
   };
 }
 
+function resolveCommunitySiteUpstream(upstream: CommunitySiteUpstreamConfig): {
+  url: URL;
+  caPem: string;
+  serverName: string;
+} {
+  let parsed: URL;
+  try {
+    parsed = new URL(upstream.upstreamUrl);
+  } catch {
+    throw new Error(`invalid_site_upstream: invalid upstreamUrl ${upstream.upstreamUrl}`);
+  }
+  if (parsed.protocol !== "https:" || !isLoopbackHost(parsed.hostname) || parsed.username || parsed.password) {
+    throw new Error(`invalid_site_upstream: upstreamUrl must be a loopback https:// address (got ${upstream.upstreamUrl})`);
+  }
+  const serverName = typeof upstream.upstreamServerName === "string" ? upstream.upstreamServerName.trim() : "";
+  if (!serverName) {
+    throw new Error("invalid_site_upstream: upstreamServerName is required");
+  }
+  const caPem =
+    typeof upstream.upstreamCaPem === "string" && upstream.upstreamCaPem.trim().length > 0
+      ? upstream.upstreamCaPem
+      : typeof upstream.upstreamCaFile === "string" && upstream.upstreamCaFile.trim().length > 0
+        ? readFileSync(upstream.upstreamCaFile, "utf8")
+        : "";
+  if (!caPem.includes("-----BEGIN CERTIFICATE-----")) {
+    throw new Error("invalid_site_upstream: valid PEM upstreamCaFile or upstreamCaPem is required");
+  }
+  return { url: parsed, caPem, serverName };
+}
+
+function requestLoopbackHttpsJson(options: {
+  upstream: { url: URL; caPem: string; serverName: string };
+  path: string;
+  communityHost: string;
+  timeoutMs: number;
+}): Promise<{ status: number; bodyText: string }> {
+  return new Promise((resolveReq, rejectReq) => {
+    let settled = false;
+    let activeRes: { destroy(err?: Error): void } | null = null;
+    const signal = AbortSignal.timeout(Math.max(1, options.timeoutMs));
+    let req: ReturnType<typeof httpsRequest> | null = null;
+
+    const cleanup = () => {
+      signal.removeEventListener("abort", onAbort);
+    };
+    const finishResolve = (value: { status: number; bodyText: string }) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolveReq(value);
+    };
+    const finishReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectReq(err instanceof Error ? err : new Error(String(err)));
+    };
+    const onAbort = () => {
+      const err = new Error("community_public_profile_timeout");
+      finishReject(err);
+      if (activeRes) activeRes.destroy(err);
+      if (req) req.destroy(err);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    const basePath = options.upstream.url.pathname.replace(/\/+$/, "");
+    const port = options.upstream.url.port ? Number(options.upstream.url.port) : 443;
+    req = httpsRequest(
+      {
+        hostname: options.upstream.url.hostname,
+        port,
+        path: `${basePath}${options.path}`,
+        method: "GET",
+        ca: options.upstream.caPem,
+        servername: options.upstream.serverName,
+        rejectUnauthorized: true,
+        signal,
+        headers: {
+          host: options.communityHost,
+          accept: "application/json",
+        },
+      },
+      (res) => {
+        activeRes = res;
+        const status = res.statusCode ?? 0;
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        res.on("data", (chunk) => {
+          if (settled) return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          totalBytes += buf.byteLength;
+          if (totalBytes > MAX_COMMUNITY_API_RESPONSE_BYTES) {
+            const err = new Error("community_public_profile_body_too_large");
+            finishReject(err);
+            res.destroy(err);
+            req?.destroy(err);
+            return;
+          }
+          chunks.push(buf);
+        });
+        res.on("error", (err) => {
+          finishReject(err);
+        });
+        res.on("aborted", () => {
+          finishReject(new Error("community_public_profile_aborted"));
+        });
+        res.on("close", () => {
+          if (!res.complete) {
+            finishReject(new Error("community_public_profile_incomplete"));
+          }
+        });
+        res.on("end", () => {
+          if (!res.complete) {
+            finishReject(new Error("community_public_profile_incomplete"));
+            return;
+          }
+          finishResolve({ status, bodyText: Buffer.concat(chunks).toString("utf8") });
+        });
+      },
+    );
+    req.on("error", (err) => {
+      finishReject(err);
+    });
+    req.on("close", () => {
+      if (!settled && signal.aborted) {
+        finishReject(new Error("community_public_profile_timeout"));
+      }
+    });
+    req.end();
+  });
+}
+
 /** Query the community site's public author endpoints (`/api/public/authors/<author>/activity`
- * and `/api/public/authors/<author>`). Blocked members, removed posts, and visibility rules
- * stay owned solely by the community site — the profile host never opens the community database. */
+ * and `/api/public/authors/<author>`). On a real server, requests use the private loopback HTTPS
+ * upstream with CA pinning, expected TLS server name, and `Host: <communityOrigin host>` — identical
+ * to Caddy (`deploy/linux/public-ingress.ts`). Never falls back to `communityOrigin` directly. */
 export async function fetchCommunityPublicProfile(
   authorId: string,
   options: {
-    siteBaseUrl: string;
     communityOrigin: string;
+    siteUpstream?: CommunitySiteUpstreamConfig;
+    /** Unit-test-only fetch injection (must not be used on a real server without `siteUpstream`). */
+    siteBaseUrl?: string;
     fetch?: typeof fetch;
     timeoutMs?: number;
   },
 ): Promise<MemberProfileSummary | null> {
   if (!/^0x[0-9a-f]{64}$/i.test(authorId)) return null;
+  const communityOrigin = normalizeOrigin(options.communityOrigin);
+  const communityHost = new URL(communityOrigin).host;
   const normalizedAuthor = authorId.toLowerCase();
-  const base = options.siteBaseUrl.replace(/\/+$/, "");
-  const doFetch = options.fetch ?? ((input: string | URL | Request, init?: RequestInit) => globalThis.fetch(input, init));
   const timeoutMs = options.timeoutMs ?? 5_000;
+  const deadlineMs = Date.now() + timeoutMs;
+  const remainingTimeoutMs = (): number => {
+    const left = deadlineMs - Date.now();
+    if (left <= 0) throw new Error("community_public_profile_timeout");
+    return left;
+  };
+
+  let getJson: (path: string) => Promise<{ status: number; bodyText: string }>;
+  if (options.siteUpstream) {
+    const resolvedUpstream = resolveCommunitySiteUpstream(options.siteUpstream);
+    getJson = (path) =>
+      requestLoopbackHttpsJson({
+        upstream: resolvedUpstream,
+        path,
+        communityHost,
+        timeoutMs: remainingTimeoutMs(),
+      });
+  } else if (options.fetch) {
+    const base = (options.siteBaseUrl ?? communityOrigin).replace(/\/+$/, "");
+    const injectedFetch = options.fetch;
+    getJson = async (path) => {
+      const res = await injectedFetch(`${base}${path}`, {
+        method: "GET",
+        redirect: "manual",
+        signal: AbortSignal.timeout(remainingTimeoutMs()),
+        headers: { accept: "application/json" },
+      });
+      return { status: res.status, bodyText: await res.text() };
+    };
+  } else {
+    throw new Error(
+      "site_upstream_required: configure siteUpstream { upstreamUrl, upstreamCaFile, upstreamServerName } matching Caddy's private HTTPS upstream",
+    );
+  }
 
   const mapProfileFields = (
     rawProfile: Record<string, unknown>,
@@ -463,26 +650,18 @@ export async function fetchCommunityPublicProfile(
     return {
       displayName: typeof rawProfile.displayName === "string" ? rawProfile.displayName : null,
       bio: typeof rawProfile.bio === "string" ? rawProfile.bio : null,
-      avatarUrl: avatarRef ? safeRelativeOrHttpsHref(options.communityOrigin, avatarRef) : null,
-      coverUrl: coverRef ? safeRelativeOrHttpsHref(options.communityOrigin, coverRef) : null,
+      avatarUrl: avatarRef ? safeRelativeOrHttpsHref(communityOrigin, avatarRef) : null,
+      coverUrl: coverRef ? safeRelativeOrHttpsHref(communityOrigin, coverRef) : null,
       posts,
     };
   };
 
   // Prefer `/api/public/authors/<author>/activity?limit=20` which returns both public profile
-  // and current public songs in one request (404 when blocked/missing).
-  const activityRes = await doFetch(
-    `${base}/api/public/authors/${encodeURIComponent(normalizedAuthor)}/activity?limit=20`,
-    {
-      method: "GET",
-      redirect: "manual",
-      signal: AbortSignal.timeout(timeoutMs),
-      headers: { accept: "application/json" },
-    },
-  );
+  // and current public songs in one request (404 when missing).
+  const activityRes = await getJson(`/api/public/authors/${encodeURIComponent(normalizedAuthor)}/activity?limit=20`);
   if (activityRes.status === 404) return null;
   if (activityRes.status === 200) {
-    const payload = (await activityRes.json()) as {
+    const payload = JSON.parse(activityRes.bodyText) as {
       profile?: Record<string, unknown>;
       items?: Array<{
         manifest?: { postId?: string; title?: string; publishedAt?: string };
@@ -507,37 +686,136 @@ export async function fetchCommunityPublicProfile(
     return mapProfileFields(payload.profile, posts);
   }
 
-  // Fallback to `/api/public/authors/<author>` if `/activity` returned 503 (e.g. catalogue temporarily unavailable).
-  const authorRes = await doFetch(
-    `${base}/api/public/authors/${encodeURIComponent(normalizedAuthor)}`,
-    {
-      method: "GET",
-      redirect: "manual",
-      signal: AbortSignal.timeout(timeoutMs),
-      headers: { accept: "application/json" },
-    },
-  );
+  // Fallback to `/api/public/authors/<author>` ONLY if `/activity` returned 503 (catalogue temporarily unavailable).
+  if (activityRes.status !== 503) {
+    throw new Error(`community_public_profile_http_${activityRes.status}`);
+  }
+  const authorRes = await getJson(`/api/public/authors/${encodeURIComponent(normalizedAuthor)}`);
   if (authorRes.status === 404) return null;
   if (authorRes.status !== 200) {
     throw new Error(`community_public_profile_http_${authorRes.status}`);
   }
-  const rawProfile = (await authorRes.json()) as Record<string, unknown>;
+  const rawProfile = JSON.parse(authorRes.bodyText) as Record<string, unknown>;
   return mapProfileFields(rawProfile, []);
+}
+
+export interface ProfileCacheOptions {
+  /** Freshness window per `authorId` in ms (default 30s). Set 0 to disable caching. */
+  freshTtlMs?: number;
+  /** Maximum age of a prior confirmed answer served during a site outage in ms (default 15m). */
+  staleGraceMs?: number;
+  /** Cooldown window after an upstream site failure during which cached answers return immediately (default 30s). */
+  outageCooldownMs?: number;
+  maxEntries?: number;
+  nowMs?: () => number;
+}
+
+/** Cache public member profiles per `authorId` for 30s, coalesce concurrent visitors onto one
+ * upstream request, fall back to the last confirmed profile for up to 15m during site outages,
+ * and apply `404` (`null`) immediately so missing/removed members disappear at once. */
+export function createCachedCommunityProfileReader(
+  inner: (authorId: string) => Promise<MemberProfileSummary | null>,
+  options: ProfileCacheOptions = {},
+): ((authorId: string) => Promise<MemberProfileSummary | null>) & { clearCache(): void } {
+  const freshTtlMs = options.freshTtlMs ?? DEFAULT_PROFILE_CACHE_TTL_MS;
+  const staleGraceMs = options.staleGraceMs ?? DEFAULT_PROFILE_STALE_GRACE_MS;
+  const outageCooldownMs = options.outageCooldownMs ?? DEFAULT_PROFILE_OUTAGE_COOLDOWN_MS;
+  const maxEntries = options.maxEntries ?? 4096;
+  const nowMs = options.nowMs ?? Date.now;
+  const cache = new Map<string, { value: MemberProfileSummary | null; confirmedAtMs: number }>();
+  const inFlight = new Map<string, Promise<MemberProfileSummary | null>>();
+  let outageUntilMs = 0;
+
+  const reader = async (authorId: string): Promise<MemberProfileSummary | null> => {
+    const key = authorId.trim().toLowerCase();
+    const now = nowMs();
+    const existing = cache.get(key);
+    if (existing && freshTtlMs > 0 && now - existing.confirmedAtMs < freshTtlMs) {
+      return existing.value;
+    }
+    if (
+      outageCooldownMs > 0 &&
+      now < outageUntilMs &&
+      existing &&
+      staleGraceMs > 0 &&
+      now - existing.confirmedAtMs <= staleGraceMs
+    ) {
+      return existing.value;
+    }
+    const pending = inFlight.get(key);
+    if (pending) return pending;
+
+    const promise = (async () => {
+      try {
+        const fresh = await inner(key);
+        outageUntilMs = 0;
+        const confirmedAtMs = nowMs();
+        if (cache.size >= maxEntries) {
+          const oldest = cache.keys().next().value;
+          if (oldest !== undefined) cache.delete(oldest);
+        }
+        // Store both non-null profiles and explicit 404 (null) immediately!
+        cache.set(key, { value: fresh, confirmedAtMs });
+        return fresh;
+      } catch (error) {
+        const failNow = nowMs();
+        if (outageCooldownMs > 0) {
+          outageUntilMs = failNow + outageCooldownMs;
+        }
+        if (existing && staleGraceMs > 0 && failNow - existing.confirmedAtMs <= staleGraceMs) {
+          return existing.value;
+        }
+        throw error;
+      } finally {
+        inFlight.delete(key);
+      }
+    })();
+    inFlight.set(key, promise);
+    return promise;
+  };
+  reader.clearCache = () => {
+    cache.clear();
+    inFlight.clear();
+    outageUntilMs = 0;
+  };
+  return reader;
 }
 
 /** Production profile-host lookup: reads claimed `(tld, label) -> (claimedWallet, authorId, tokenId)`
  * read-only from the claims SQLite DB and reads public profile/posts from the community site's
- * public HTTP API (`/api/public/authors/<author>` and `/activity`). Never opens the community DB. */
+ * private loopback HTTPS upstream (`/api/public/authors/<author>` and `/activity`) with 30s caching,
+ * request coalescing, and 15m outage fallback. Never opens the community DB. */
 export function createCommunityApiProfileHostLookup(options: {
   claimsDbPath: string;
   communityOrigin: string;
+  siteUpstream?: CommunitySiteUpstreamConfig;
   siteBaseUrl?: string;
   fetch?: typeof fetch;
   timeoutMs?: number;
-}): ProfileHostLookupPort {
+  profileCache?: ProfileCacheOptions;
+}): ProfileHostLookupPort & { clearProfileCache(): void } {
   const communityOrigin = normalizeOrigin(options.communityOrigin);
-  const siteBaseUrl = (options.siteBaseUrl ?? communityOrigin).replace(/\/+$/, "");
+  // Fail fast at construction if neither siteUpstream nor test-injected fetch is provided.
+  if (options.siteUpstream) {
+    resolveCommunitySiteUpstream(options.siteUpstream);
+  } else if (!options.fetch) {
+    throw new Error(
+      "site_upstream_required: configure siteUpstream { upstreamUrl, upstreamCaFile, upstreamServerName } matching Caddy's private HTTPS upstream",
+    );
+  }
+  const cachedRead = createCachedCommunityProfileReader(
+    (authorId) =>
+      fetchCommunityPublicProfile(authorId, {
+        communityOrigin,
+        siteUpstream: options.siteUpstream,
+        siteBaseUrl: options.siteBaseUrl,
+        fetch: options.fetch,
+        timeoutMs: options.timeoutMs,
+      }),
+    options.profileCache,
+  );
   return {
+    clearProfileCache: () => cachedRead.clearCache(),
     async findClaimedName(tld: string, label: string): Promise<ClaimedNameLink | null> {
       const claims = openReadOnlyClaimsDb(options.claimsDbPath);
       try {
@@ -554,14 +832,7 @@ export function createCommunityApiProfileHostLookup(options: {
         claims.close();
       }
     },
-    async readPublicProfile(authorId: string): Promise<MemberProfileSummary | null> {
-      return fetchCommunityPublicProfile(authorId, {
-        siteBaseUrl,
-        communityOrigin,
-        fetch: options.fetch,
-        timeoutMs: options.timeoutMs,
-      });
-    },
+    readPublicProfile: cachedRead,
   };
 }
 
@@ -970,7 +1241,19 @@ async function runCli(): Promise<void> {
   if (!communityOrigin) {
     throw new Error("invalid_config: communityOrigin is required");
   }
-  const siteBaseUrl = typeof raw.siteBaseUrl === "string" && raw.siteBaseUrl.trim() ? raw.siteBaseUrl.trim() : communityOrigin;
+  const rawUpstream = raw.siteUpstream as Record<string, unknown> | undefined;
+  if (!rawUpstream || typeof rawUpstream !== "object" || Array.isArray(rawUpstream)) {
+    throw new Error(
+      "invalid_config: siteUpstream { upstreamUrl, upstreamCaFile, upstreamServerName } is required (never falls back to communityOrigin)",
+    );
+  }
+  const siteUpstream: CommunitySiteUpstreamConfig = {
+    upstreamUrl: String(rawUpstream.upstreamUrl ?? ""),
+    ...(typeof rawUpstream.upstreamCaFile === "string" ? { upstreamCaFile: rawUpstream.upstreamCaFile } : {}),
+    ...(typeof rawUpstream.upstreamCaPem === "string" ? { upstreamCaPem: rawUpstream.upstreamCaPem } : {}),
+    upstreamServerName: String(rawUpstream.upstreamServerName ?? ""),
+  };
+  resolveCommunitySiteUpstream(siteUpstream);
 
   let certPort: number | undefined;
   let certSecret: string | undefined;
@@ -997,9 +1280,18 @@ async function runCli(): Promise<void> {
     claimsDbPath,
     ...(Array.isArray(raw.excludedHostnames) ? { excludedHostnames: raw.excludedHostnames.map(String) } : {}),
     keyMaterial,
-    lookup: createCommunityApiProfileHostLookup({ claimsDbPath, communityOrigin, siteBaseUrl }),
+    lookup: createCommunityApiProfileHostLookup({
+      claimsDbPath,
+      communityOrigin,
+      siteUpstream,
+      profileCache: {
+        ...(raw.profileCacheFreshTtlMs !== undefined ? { freshTtlMs: Number(raw.profileCacheFreshTtlMs) } : {}),
+        ...(raw.profileCacheStaleGraceMs !== undefined ? { staleGraceMs: Number(raw.profileCacheStaleGraceMs) } : {}),
+        ...(raw.profileCacheOutageCooldownMs !== undefined ? { outageCooldownMs: Number(raw.profileCacheOutageCooldownMs) } : {}),
+      },
+    }),
     chain: createV4ProfileChainPort(
-      async () => ({ source, expectedSourceSha256, rpcUrl, maxAgeSeconds }),
+      async () => ({ source, expectedSourceSha256, rpcUrl, maxAgeSeconds, cacheVerifiedDeployment: true }),
       {
         ...(raw.cacheFreshTtlMs !== undefined ? { freshTtlMs: Number(raw.cacheFreshTtlMs) } : {}),
         ...(raw.cacheStaleGraceMs !== undefined ? { staleGraceMs: Number(raw.cacheStaleGraceMs) } : {}),

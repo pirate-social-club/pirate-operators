@@ -12,6 +12,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -31,10 +32,12 @@ import { sharedRegistryV4Abi } from "../packages/community-names/v4-source.ts";
 import { openClaimsSqliteD1 } from "../services/pirate-name-claim-server.ts";
 import { PirateNameClaimService } from "../services/pirate-name-claim-service.ts";
 import {
+  createCachedCommunityProfileReader,
   createCachedProfileChainPort,
   createClaimDbProfileLookup,
   createCommunityApiProfileHostLookup,
   createV4ProfileChainPort,
+  fetchCommunityPublicProfile,
   startPirateProfileHost,
 } from "../services/pirate-profile-host.ts";
 import { upsertStoredTld } from "../packages/community-names/tld-store.ts";
@@ -598,6 +601,153 @@ test("Profile host reads public community author API (real migrations + blocks),
   await cachedPort.observeOwnership("testtld", "sailor01");
   assert.equal(chainCalls, 4);
 
+  // Review-3 Item 5: Verify 30s profile cache, concurrent request coalescing, 15m outage fallback,
+  // and immediate 404 (null) cache update so blocked/missing members disappear immediately!
+  let profClockMs = 2_000_000;
+  let profCalls = 0;
+  let profDown = false;
+  let prof404 = false;
+  let releasePending: (() => void) | null = null;
+  const cachedProfileReader = createCachedCommunityProfileReader(
+    async () => {
+      profCalls += 1;
+      if (releasePending) {
+        await new Promise<void>((r) => {
+          const prev = releasePending!;
+          releasePending = () => {
+            prev();
+            r();
+          };
+        });
+      }
+      if (profDown) throw new Error("site_restarting");
+      if (prof404) return null;
+      return { displayName: "Coalesced DJ", bio: "Live", posts: [] };
+    },
+    { freshTtlMs: 30_000, staleGraceMs: 15 * 60_000, outageCooldownMs: 30_000, nowMs: () => profClockMs },
+  );
+  // Concurrent visitors share ONE upstream request.
+  releasePending = () => {};
+  const pA = cachedProfileReader("0x" + "11".repeat(32));
+  const pB = cachedProfileReader("0x" + "11".repeat(32));
+  const donePending = releasePending;
+  releasePending = null;
+  donePending();
+  const [resA, resB] = await Promise.all([pA, pB]);
+  assert.equal(profCalls, 1, "concurrent visitors for same author must coalesce onto one request");
+  assert.equal(resA?.displayName, "Coalesced DJ");
+  assert.equal(resB?.displayName, "Coalesced DJ");
+  // Within 30s, cached response requires 0 upstream calls.
+  profClockMs += 15_000;
+  assert.equal((await cachedProfileReader("0x" + "11".repeat(32)))?.displayName, "Coalesced DJ");
+  assert.equal(profCalls, 1);
+  // During site outage after 30s TTL expires, falls back to last confirmed profile for up to 15m.
+  profClockMs += 20_000;
+  profDown = true;
+  assert.equal((await cachedProfileReader("0x" + "11".repeat(32)))?.displayName, "Coalesced DJ");
+  assert.equal(profCalls, 2);
+  // During 30s outage cooldown, returns cached profile immediately without probing down site.
+  profClockMs += 5_000;
+  assert.equal((await cachedProfileReader("0x" + "11".repeat(32)))?.displayName, "Coalesced DJ");
+  assert.equal(profCalls, 2);
+  // Once site returns 404 (null) after cooldown, 404 applies immediately (no stale non-null fallback!).
+  profClockMs += 31_000;
+  profDown = false;
+  prof404 = true;
+  assert.equal(await cachedProfileReader("0x" + "11".repeat(32)), null);
+  assert.equal(profCalls, 3);
+
+  // Review-3 Item 1: Refusing plain local fetch without siteUpstream!
+  await assert.rejects(
+    () =>
+      fetchCommunityPublicProfile("0x" + "11".repeat(32), {
+        communityOrigin: "https://club.testtld",
+        siteBaseUrl: "http://127.0.0.1:8788",
+      }),
+    /site_upstream_required/,
+  );
+
+  // Review-3 Item 7: Mid-stream socket break and slow trickle response reject within timeoutMs
+  // without stranding the coalesced in-flight slot, and fall back to saved answers cleanly.
+  {
+    const upstreamName = "community-upstream.local";
+    const upstreamKey = generateProfileHostKeyPair();
+    const upstreamCert = mintExactNameCertificate({ hostname: upstreamName, keyMaterial: upstreamKey });
+    let siteMode: "ok" | "cut" | "slow" = "ok";
+    let siteRequests = 0;
+    const responseBody = JSON.stringify({ profile: { displayName: "Night Owl", bio: "test" }, items: [] });
+    const flakySite = createHttpsServer({ key: upstreamKey.privateKeyPem, cert: upstreamCert.certPem }, (req, res) => {
+      siteRequests += 1;
+      res.writeHead(200, { "content-type": "application/json", "content-length": String(responseBody.length) });
+      if (siteMode === "ok") {
+        res.end(responseBody);
+        return;
+      }
+      res.write(responseBody.slice(0, 20));
+      if (siteMode === "cut") {
+        setTimeout(() => req.socket.destroy(), 25);
+        return;
+      }
+      let idx = 20;
+      const timer = setInterval(() => {
+        if (idx >= responseBody.length || res.destroyed) {
+          clearInterval(timer);
+          return;
+        }
+        res.write(responseBody[idx++]!);
+      }, 250);
+      res.once("close", () => clearInterval(timer));
+    });
+    await new Promise<void>((resolveListen) => flakySite.listen(0, "127.0.0.1", resolveListen));
+    try {
+      const addr = flakySite.address();
+      assert.ok(addr && typeof addr !== "string");
+      const upstream = {
+        upstreamUrl: `https://127.0.0.1:${addr.port}`,
+        upstreamCaPem: upstreamCert.certPem,
+        upstreamServerName: upstreamName,
+      };
+      const author = `0x${"55".repeat(32)}`;
+      const makeReader = (opts = {}) =>
+        createCachedCommunityProfileReader(
+          (a) =>
+            fetchCommunityPublicProfile(a, {
+              communityOrigin: "https://club.testtld",
+              siteUpstream: upstream,
+              timeoutMs: 600,
+            }),
+          opts,
+        );
+
+      const r1 = makeReader();
+      siteMode = "cut";
+      const t0 = Date.now();
+      await assert.rejects(() => r1(author), /community_public_profile|aborted|ECONNRESET|socket/i);
+      assert.ok(Date.now() - t0 < 1000, "mid-stream broken response must reject promptly");
+
+      siteMode = "ok";
+      siteRequests = 0;
+      const recovered = await r1(author);
+      assert.equal(recovered?.displayName, "Night Owl");
+      assert.equal(siteRequests, 1, "next visitor after broken response must not be stuck on old inFlight promise");
+
+      const r2 = makeReader({ freshTtlMs: 1, outageCooldownMs: 0 });
+      assert.equal((await r2(author))?.displayName, "Night Owl");
+      await new Promise((r) => setTimeout(r, 15));
+      siteMode = "cut";
+      assert.equal((await r2(author))?.displayName, "Night Owl", "broken response with saved cache must return saved answer");
+
+      const r3 = makeReader();
+      siteMode = "slow";
+      const tSlow = Date.now();
+      await assert.rejects(() => r3(author), /community_public_profile_timeout|AbortError|TimeoutError/i);
+      assert.ok(Date.now() - tSlow < 1500, "slow trickle response must time out within overall timeoutMs budget");
+    } finally {
+      flakySite.closeAllConnections();
+      await new Promise<void>((resolveClose) => flakySite.close(() => resolveClose()));
+    }
+  }
+
   // Point 3: Verify createCommunityApiProfileHostLookup against REAL community migrations + communityProfilesApi!
   const tmpDir = makeTempDir("pirate-profile-api-");
   const claimsDir = join(tmpDir, "claims");
@@ -748,7 +898,12 @@ test("Profile host reads public community author API (real migrations + blocks),
     chmodSync(claimsDbPath, 0o444);
     chmodSync(claimsDir, 0o555);
 
-    const lookup = createCommunityApiProfileHostLookup({ claimsDbPath, communityOrigin, fetch: apiFetch });
+    const lookup = createCommunityApiProfileHostLookup({
+      claimsDbPath,
+      communityOrigin,
+      fetch: apiFetch,
+      profileCache: { freshTtlMs: 0, staleGraceMs: 0, outageCooldownMs: 0 },
+    });
     const found = await lookup.findClaimedName("testtld", "sailor01");
     assert.ok(found, "createCommunityApiProfileHostLookup must resolve author_id on 0444/0555 read-only claims DB");
     assert.equal(found.authorId, sess.author_id);

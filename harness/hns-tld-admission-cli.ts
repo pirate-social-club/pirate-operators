@@ -17,6 +17,7 @@ import {
   planTldAdmission,
   planTldRefresh,
   prepareLiveTldMove,
+  prepareNewTldZone,
   type HnsContinuityVerificationInput,
   type PlannedRegistryAction,
   type RegistryCallerRole,
@@ -103,9 +104,9 @@ async function observeHnsForCli(raw: Record<string, unknown>, tld: string): Prom
 
 async function runCli(): Promise<void> {
   const [command, ...rest] = process.argv.slice(2);
-  if (!command || !["admit", "refresh", "prepare-move"].includes(command)) {
+  if (!command || !["prepare", "admit", "refresh", "prepare-move"].includes(command)) {
     throw new Error(
-      "usage: node harness/hns-tld-admission-cli.ts <admit|refresh|prepare-move> --config <path.json> [--execute] [--force-policy] [--save-holder <path.json>]",
+      "usage: node harness/hns-tld-admission-cli.ts <prepare|admit|refresh|prepare-move> --config <path.json> [--execute] [--force-policy] [--save-holder <path.json>]",
     );
   }
   const { values } = parseArgs({
@@ -121,6 +122,28 @@ async function runCli(): Promise<void> {
     throw new Error("--config <path.json> is required");
   }
   const raw = JSON.parse(readFileSync(values.config, "utf8")) as Record<string, unknown>;
+
+  if (command === "prepare") {
+    const pdnsRaw = raw.pdns as { apiBaseUrl: string; apiKey?: string; serverId?: string } | undefined;
+    if (!pdnsRaw || typeof pdnsRaw.apiBaseUrl !== "string") {
+      throw new Error("pdns { apiBaseUrl } is required");
+    }
+    const apiKey = process.env.PIRATE_PDNS_API_KEY ?? pdnsRaw.apiKey ?? "";
+    if (!apiKey) throw new Error("pdns apiKey required (config or PIRATE_PDNS_API_KEY)");
+    const dryRun = !values.execute;
+    const result = await prepareNewTldZone({
+      dryRun,
+      tld: String(raw.tld ?? ""),
+      pdns: new PowerDnsClient({ apiBaseUrl: pdnsRaw.apiBaseUrl, apiKey, serverId: pdnsRaw.serverId }),
+      nameservers: (raw.nameservers as string[]) ?? [],
+      glue: (raw.glue as never) ?? [],
+      ...(Array.isArray(raw.extraStaticRrsets) ? { extraStaticRrsets: raw.extraStaticRrsets as never } : {}),
+      ...(Array.isArray(raw.reservedLabels) ? { reservedLabels: raw.reservedLabels.map(String) } : {}),
+      ...(typeof raw.nsec3Param === "string" ? { nsec3Param: raw.nsec3Param } : {}),
+    });
+    process.stdout.write(`${jsonStringifyBigInt(result)}\n`);
+    return;
+  }
 
   if (command === "prepare-move") {
     const pdnsRaw = raw.pdns as { apiBaseUrl: string; apiKey?: string; serverId?: string };
@@ -152,7 +175,7 @@ async function runCli(): Promise<void> {
   const expectedSourceSha256 = sharedSourceSha256V4(source);
   const rpcUrl = String(raw.rpcUrl ?? "");
   const maxAgeSeconds = Number(raw.maxSourceAgeSeconds ?? DEFAULT_MAX_SOURCE_AGE_SECONDS);
-  const sourceOptions = { source, expectedSourceSha256, rpcUrl, maxAgeSeconds };
+  const sourceOptions = { source, expectedSourceSha256, rpcUrl, maxAgeSeconds, cacheVerifiedDeployment: true };
 
   // Mainnet is strictly read-only: refuse both --execute and mainnet admin keys in environment variables.
   if (source.chainId === 4326) {

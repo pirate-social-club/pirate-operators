@@ -1541,3 +1541,128 @@ export async function executePlannedRegistryActions(
   }
   return receipts;
 }
+
+// --- Prepare First DNS Zone for a Brand-New TLD (Before Handshake Anchor & V4 Admission) ---
+
+export interface PrepareNewTldZoneInput {
+  /** Defaults to true (zero PowerDNS writes). Only explicit `dryRun: false` creates/signs the zone. */
+  dryRun?: boolean;
+  tld: string;
+  pdns: PowerDnsClient;
+  nameservers: readonly string[];
+  glue: ReadonlyArray<{ name: string; type: "A" | "AAAA"; address: string }>;
+  /** Optional extra static records (e.g. `club.<tld>` A/TLSA if this TLD also carries an entrance). */
+  extraStaticRrsets?: readonly ZoneRrset[];
+  reservedLabels?: readonly string[];
+  defaultProfileHost?: StaticZonePolicy["defaultProfileHost"];
+  nsec3Param?: string;
+}
+
+export interface PrepareNewTldZoneResult {
+  readonly schema: "pirate.v4-tld-prepare-zone/1";
+  readonly dryRun: boolean;
+  readonly tld: string;
+  readonly zone: string;
+  readonly action: "planned" | "created" | "patched" | "unchanged";
+  readonly zonePolicy: StaticZonePolicy;
+  readonly plannedRrsets: ZoneRrset[];
+  readonly dsRecords: DsRecord[];
+  /** Handshake resource records (NS, GLUE4/GLUE6, and SHA-256 DS once executed) to enter on Handshake. */
+  readonly hnsRecords: HnsUpdateRecord[];
+}
+
+/** Create and DNSSEC-sign the first authoritative DNS zone for a new TLD (names-only or with entrance)
+ * BEFORE anchoring DS on Handshake and running `admit`. Defaults to `dryRun: true` (zero DNS writes). */
+export async function prepareNewTldZone(input: PrepareNewTldZoneInput): Promise<PrepareNewTldZoneResult> {
+  const dryRun = input.dryRun !== false;
+  const tld = input.tld.trim().toLowerCase().replace(/\.$/, "");
+  if (!isCanonicalTldLabel(tld)) {
+    throw new Error(`invalid_tld: ${input.tld}`);
+  }
+  const zone = `${tld}.`;
+  if (!Array.isArray(input.nameservers) || input.nameservers.length === 0) {
+    throw new Error("nameservers_required: at least one authoritative nameserver is required");
+  }
+  const normalizedNs = Array.from(new Set(input.nameservers.map(normalizeFqdn)));
+  const normalizedGlue = (input.glue ?? []).map((g) => ({
+    name: normalizeFqdn(g.name),
+    type: g.type,
+    address: g.type === "A" ? decodeA(encodeA(g.address.trim())) : decodeAAAA(encodeAAAA(g.address.trim())),
+  }));
+
+  const zonePolicy: StaticZonePolicy = {
+    zone,
+    nameservers: normalizedNs,
+    glue: normalizedGlue,
+    ...(input.extraStaticRrsets && input.extraStaticRrsets.length > 0
+      ? {
+          extraStaticRrsets: input.extraStaticRrsets.map((rr) => ({
+            name: normalizeFqdn(rr.name),
+            type: rr.type.toUpperCase(),
+            ttl: rr.ttl,
+            records: [...rr.records],
+          })),
+        }
+      : {}),
+    delegations: [],
+    ...(input.reservedLabels && input.reservedLabels.length > 0
+      ? { reservedLabels: Array.from(new Set(input.reservedLabels.map((l) => l.trim().toLowerCase()))).sort() }
+      : {}),
+    ...(input.defaultProfileHost ? { defaultProfileHost: input.defaultProfileHost } : {}),
+    ...(input.nsec3Param ? { nsec3Param: input.nsec3Param } : {}),
+  };
+
+  const compiled = buildSignedZonePlan(zonePolicy, []);
+
+  // Build Handshake delegation records: in-bailiwick nameservers with glue use GLUE4/GLUE6;
+  // out-of-bailiwick nameservers without glue use NS.
+  const glueNames = new Set(normalizedGlue.map((g) => g.name));
+  const baseHnsRecords: HnsUpdateRecord[] = [
+    ...normalizedNs.filter((ns) => !glueNames.has(ns)).map((ns) => ({ type: "NS" as const, ns })),
+    ...normalizedGlue.map((g) =>
+      g.type === "A"
+        ? { type: "GLUE4" as const, ns: g.name, address: g.address }
+        : { type: "GLUE6" as const, ns: g.name, address: g.address },
+    ),
+  ];
+
+  if (dryRun) {
+    return {
+      schema: "pirate.v4-tld-prepare-zone/1",
+      dryRun: true,
+      tld,
+      zone,
+      action: "planned",
+      zonePolicy,
+      plannedRrsets: compiled.rrsets,
+      dsRecords: [],
+      hnsRecords: baseHnsRecords,
+    };
+  }
+
+  const receipt = await publishSignedZone(input.pdns, zonePolicy, [], { deletionPolicy: "managed-only" });
+  const sha256Ds = receipt.dsRecords.filter((d) => d.digestType === 2);
+  const dsForHns = sha256Ds.length > 0 ? sha256Ds : receipt.dsRecords;
+  const hnsRecords: HnsUpdateRecord[] = [
+    ...baseHnsRecords,
+    ...dsForHns.map((ds) => ({
+      type: "DS" as const,
+      keyTag: ds.keyTag,
+      algorithm: ds.algorithm,
+      digestType: ds.digestType,
+      digest: ds.digest,
+    })),
+  ];
+
+  return {
+    schema: "pirate.v4-tld-prepare-zone/1",
+    dryRun: false,
+    tld,
+    zone,
+    action: receipt.action,
+    zonePolicy,
+    plannedRrsets: compiled.rrsets,
+    dsRecords: receipt.dsRecords,
+    hnsRecords,
+  };
+}

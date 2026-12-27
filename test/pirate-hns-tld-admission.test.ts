@@ -37,6 +37,7 @@ import {
   planTldAdmission,
   planTldRefresh,
   prepareLiveTldMove,
+  prepareNewTldZone,
   type PlannedRegistryAction,
 } from "../packages/community-names/tld-admission.ts";
 import { runTldRefreshCycle } from "../services/pirate-tld-refresh-runner.ts";
@@ -138,7 +139,18 @@ async function startMockPdnsServer(cryptokey: PowerDnsCryptokey): Promise<{
       return;
     }
     if (zoneName && sub === "cryptokeys" && req.method === "GET") {
-      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify([cryptokey]));
+      const fqdn = zoneName.endsWith(".") ? zoneName : `${zoneName}.`;
+      const parts = cryptokey.dnskey.trim().split(/\s+/);
+      const parsedKey: DnskeyRecord = {
+        flags: Number(parts[0]),
+        protocol: Number(parts[1]),
+        algorithm: Number(parts[2]),
+        publicKeyBase64: parts[3]!,
+      };
+      const zoneDs = computeDsFromDnskey(fqdn, parsedKey, 2);
+      res.writeHead(200, { "content-type": "application/json" }).end(
+        JSON.stringify([{ ...cryptokey, ds: [formatDsString(zoneDs)] }]),
+      );
       return;
     }
     if (zoneName && sub === "rectify" && req.method === "PUT") {
@@ -816,6 +828,33 @@ test("Safe live TLD move copies all records + club.<tld>, blocks cutover on mism
     );
     assert.deepEqual(readyMove.rollbackSnapshot.oldHnsResource, oldHnsResource);
     assert.equal(readyMove.rollbackSnapshot.copiedZoneRecords.length, 2);
+
+    // Review-3 Item 4: `prepareNewTldZone` defaults to dryRun (0 DNS writes) and creates/signs a brand-new names-only TLD with `--execute`!
+    const prepDry = await prepareNewTldZone({
+      tld: "newsecondtld",
+      pdns,
+      nameservers: ["ns1.newsecondtld.", "ns2.external.example."],
+      glue: [{ name: "ns1.newsecondtld.", type: "A", address: "203.0.113.10" }],
+      reservedLabels: ["admin"],
+    });
+    assert.equal(prepDry.dryRun, true);
+    assert.equal(prepDry.action, "planned");
+    assert.equal(pdnsServer.zones.has("newsecondtld."), false, "prepareNewTldZone dry-run must not write to PowerDNS");
+    assert.ok(prepDry.hnsRecords.some((r) => r.type === "GLUE4" && r.ns === "ns1.newsecondtld." && r.address === "203.0.113.10"));
+    assert.ok(prepDry.hnsRecords.some((r) => r.type === "NS" && r.ns === "ns2.external.example."));
+
+    const prepExec = await prepareNewTldZone({
+      dryRun: false,
+      tld: "newsecondtld",
+      pdns,
+      nameservers: ["ns1.newsecondtld.", "ns2.external.example."],
+      glue: [{ name: "ns1.newsecondtld.", type: "A", address: "203.0.113.10" }],
+      reservedLabels: ["admin"],
+    });
+    assert.equal(prepExec.dryRun, false);
+    assert.equal(prepExec.action, "created");
+    assert.equal(pdnsServer.zones.has("newsecondtld."), true);
+    assert.ok(prepExec.hnsRecords.some((r) => r.type === "DS" && r.digestType === 2));
   } finally {
     await pdnsServer.close();
   }
