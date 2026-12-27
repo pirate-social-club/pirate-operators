@@ -27,6 +27,8 @@ class Host:
 
 
 class Order(setup.Setup):
+    interrupt = False
+
     def space(self): pass
     def owned(self, adopt): pass
 
@@ -40,6 +42,12 @@ class Order(setup.Setup):
         assert script == "web2-host-compose-cli.ts" and (flag, request_flag) == ("--action", "--request")
         if action == "primary-trust":
             return {"state": "challenge-only"}  # Assume a future release with registrar pins.
+        if action == "playback-attempt":
+            print(json.dumps(dict(evidence=str(request))), file=sys.__stdout__, flush=True)
+            reply = json.loads(input())
+            if "error" in reply:
+                raise setup.Stop(reply["error"])
+            return reply
         assert action == "compose"
         self.trace.append(action)
         print(json.dumps({"request": request}), file=sys.__stdout__, flush=True)
@@ -53,7 +61,13 @@ class Order(setup.Setup):
     def check(self): self.trace.append("check")
     def preflight(self): self.trace.append("preflight")
 
-    def provision(self, action, flag, attempt):
+    def provision(self, action, flag=None, attempt=None):
+        if action == "status":
+            # Stand in for the provisioner's independent recomputation on a real host.
+            attempt = self.state / "provision/attempts/setup-1"
+            starts = [json.loads((attempt / f"start-{kind}.json").read_bytes()) for kind in ("bootstrap", "binding-policy")]
+            return dict(installationId=self.id, issuerDigest="4" * 64, commitmentDigest="a" * 64,
+                        incompleteStarts=starts, reusableSignatures=[], signingPairs=[])
         assert (action, flag) == ("prepare", "--attempt")
         if self.interrupt == "before-prepare":
             raise setup.Stop("fixture_before_prepare")
@@ -165,6 +179,8 @@ def witness(root, primary, live, mode):
             current.steps()
         except setup.Stop as stop:
             result = str(stop)
+            if result == "private_live_attempt_incomplete":
+                assert stop.report["ready"] is False and "setup-1" in stop.report["next"]
             if result == "private_live_installation_required":
                 assert stop.report["ready"] is False and "playback" in stop.report["next"]
                 assert not {"credential", "agent_unit", "units", "ready"} & current.done.keys()
@@ -175,11 +191,12 @@ def witness(root, primary, live, mode):
         run("fixture_after_receipt", ["compose"], interrupt=mode)
         output = Path(json.loads(request.read_bytes())["output"])
         saved = (output / "receipt.json").read_bytes()
-        assert "playback" not in json.loads(journal.read_bytes())
+        pending = journal.read_bytes()
+        assert "playback" not in json.loads(pending)
         original = services.read_bytes()
         services.write_bytes(original + b" ")
         run("inputs_changed_after_prepare", [], services=dict(file=str(services), sha256=setup.sha256(services)))
-        assert list(output.parent.glob("host-*")) == [output]
+        assert list(output.parent.glob("host-*")) == [output] and journal.read_bytes() == pending
         services.write_bytes(original)
         resumed = run("awaiting_recognition_check", ["compose"])
         assert resumed.host == output and (output / "receipt.json").read_bytes() == saved
@@ -210,6 +227,29 @@ def witness(root, primary, live, mode):
         attempt = state / "provision/attempts/setup-1"
         evidence = {f.name: f.read_bytes() for f in attempt.iterdir()}
         assert len(evidence) == 5
+        commitment = state / "provision/commitment.json"
+        for item, field, other in (
+            (commitment, "dockerSocketGid", 2),
+            (attempt / "attempt.json", "installationId", "another"),
+            (attempt / "request-bootstrap.json", "body", {}),
+            (attempt / "start-binding-policy.json", "candidateDigest", "b" * 64),
+        ):
+            saved = item.read_bytes()
+            initial.write(item, json.dumps({**json.loads(saved), field: other}))
+            run("private_live_attempt_incomplete", ["compose"], "a" * 64)
+            assert json.loads(journal.read_bytes()) == counted
+            initial.write(item, saved)
+        # Internally consistent substitution must still fail the independent status check.
+        original = {item: item.read_bytes() for item in [commitment, *attempt.iterdir()]}
+        for item, data in original.items():
+            initial.write(item, json.dumps({**json.loads(data), "commitmentDigest": "b" * 64}))
+        run("private_live_attempt_incomplete", ["compose"], "b" * 64)
+        assert json.loads(journal.read_bytes()) == counted
+        for item, data in original.items():
+            initial.write(item, data)
+        initial.write(journal, json.dumps({**counted, "recognition": {"checkedSha256": "b" * 64}}))
+        run("private_live_preparation_changed", ["compose"])
+        initial.write(journal, json.dumps(counted))
         resumed = run("awaiting_review", ["compose"])
         assert resumed.done["prepare"] == dict(host=str(first.host), attempt="setup-1", commitment="a" * 64)
         assert resumed.done["attempts"] == 1 and not {"review", "signed", "ready"} & resumed.done.keys()
@@ -284,8 +324,12 @@ def witness(root, primary, live, mode):
         initial.write(journal, json.dumps({**paused.done, "prepare": {**prepared, "attempt": "setup-2"}}))
         run("private_live_preparation_changed", ["compose"], prepared["commitment"])
         initial.write(journal, json.dumps({k: v for k, v in paused.done.items() if k != "prepare"}))
+        start = state / "provision/attempts/setup-1/start-bootstrap.json"
+        event = start.read_bytes()
+        start.unlink()
         run("private_live_attempt_incomplete", ["compose"], prepared["commitment"])
-        initial.write(journal, json.dumps(paused.done))
+        initial.write(start, event)
+        assert run("awaiting_review", ["compose"]).done == paused.done
         interrupted = run("fixture_before_signing", ["compose"], prepared["commitment"], interrupt=True)
         assert interrupted.done["review"] == prepared["commitment"] and "signed" not in interrupted.done
         reviewed = journal.read_bytes()
@@ -321,6 +365,12 @@ def witness(root, primary, live, mode):
         run("hns_primary_approval_missing", ["compose"])
         selected = request.read_bytes()
         output = Path(json.loads(selected)["output"])
+        intended = json.loads(journal.read_bytes())
+        intent = intended.pop("playback_intent")
+        initial.done["playback_intent"] = intent
+        assert intended == json.loads(before) and intent["host"] == str(output)
+        assert intent["servicesSha256"] == setup.sha256(services)
+        before = journal.read_bytes()
         assert not output.exists() and not list(wizard.iterdir())
         run("hns_primary_approval_missing", ["compose"])
         assert request.read_bytes() == selected and journal.read_bytes() == before

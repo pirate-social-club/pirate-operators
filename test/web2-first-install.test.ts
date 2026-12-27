@@ -103,8 +103,9 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
     child.stderr.on("data", chunk => { errors += chunk; });
     const lines = createInterface({ input: child.stdout });
     for await (const line of lines) {
-      const { request, root, hostname, provision } = JSON.parse(line);
-      const reply = provision ? await prepare(provision) : root ? await layout(root, hostname)
+      const { request, root, hostname, provision, evidence } = JSON.parse(line);
+      const reply = evidence ? await runHostCompose("playback-attempt", evidence).catch(error => ({ error: hostComposeError(error) }))
+        : provision ? await prepare(provision) : root ? await layout(root, hostname)
         : await compose(request, !["ordinary", "primary"].includes(mode)).catch(error => ({ error: hostComposeError(error) }));
       child.stdin.write(JSON.stringify(reply) + "\n");
     }

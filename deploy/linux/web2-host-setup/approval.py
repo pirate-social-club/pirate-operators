@@ -69,6 +69,23 @@ class ApprovalSteps(Record):
         self.writers()  # One can have appeared since the folders were clear.
         return True
 
+    def playback_attempt(self):
+        """Only a complete unsigned setup-1 can fill a lost prepare entry."""
+        try:
+            row = self.node("web2-host-compose-cli.ts", "--action", "playback-attempt", "--request", self.host / "provision.json")
+            status = self.provision("status")  # Independently recompute the commitment from the installed inputs.
+            require(row["provisionSha256"] == self.saved["files"]["provision.json"]
+                    and row["dockerSocketGid"] == self.done["engine"]["gid"]
+                    and row["installationId"] == status["installationId"] == self.id
+                    and row["issuerDigest"] == status["issuerDigest"] == self.done["issuer"]["issuerDigest"]
+                    and row["commitmentDigest"] == status["commitmentDigest"]
+                    and status["incompleteStarts"] == row["starts"]
+                    and status["reusableSignatures"] == status["signingPairs"] == [], "private_live_preparation_changed")
+        except (Stop, KeyError, ValueError, TypeError):
+            raise Stop("private_live_attempt_incomplete", ready=False,
+                       next="The site is closed. Recover the complete matching setup-1 records before retrying.") from None
+        return {"attempt": "setup-1", "commitment": row["commitmentDigest"], "host": str(self.host)}
+
     def prepare(self):
         # A new attempt name each time. Stock provisioning keeps the old ones.
         count = self.done.get("attempts", 0) + 1
@@ -76,7 +93,10 @@ class ApprovalSteps(Record):
         self.write(self.root / "steps.json", json.dumps(self.done))
         row = self.provision("prepare", "--attempt", f"setup-{count}")
         require(row["dockerSocketGid"] == self.done["engine"]["gid"], "docker_socket_group_changed")
-        return {"attempt": row["attemptId"], "commitment": row["commitmentDigest"], "host": str(self.host)}
+        prepared = {"attempt": row["attemptId"], "commitment": row["commitmentDigest"], "host": str(self.host)}
+        if "playback" in self.done:
+            require(self.playback_attempt() == prepared, "private_live_preparation_changed")
+        return prepared
 
     def provision(self, action, *args):
         return self.node("web2-host-provision-cli.ts", "--config", self.host / "provision.json", "--action", action, *args, installed=True)

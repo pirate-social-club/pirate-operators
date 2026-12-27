@@ -8,12 +8,13 @@ import { checkPrimaryIngress } from "./shared-ingress.ts";
 import { requireRegistrarPins } from "./primary-admission.ts";
 import assert from "node:assert/strict";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createPublicClient, http, type Address } from "viem";
 import { hash, privateDirectory, syncDirectory } from "./backend-state.ts";
-import { readPrivateJSON, readPrivateText } from "./installed-records.ts";
+import { canonicalDigest, readPrivateJSON, readPrivateText } from "./installed-records.ts";
+import type { Web2HostProvisionConfig } from "./web2-host-provision.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
 import { composeHost, composeLayout, drawingRelease, measuredHostFingerprint, type Funding, type HostFacts, type HostIssuer } from "./web2-host-compose.ts";
 import {
@@ -156,6 +157,42 @@ async function compose(request: ComposeRequest) {
   return saved;
 }
 
+/** Status recomputes the commitment but tolerates incomplete attempts. Read
+ * the exact unsigned records as the service account before host review. */
+async function playbackAttempt(path: string) {
+  const text = await readPrivateText(path, LIMIT);
+  const cfg: Web2HostProvisionConfig = JSON.parse(text);
+  const { installationId, issuerDigest, bindingPolicyBody: policy, directories } = cfg;
+  const state = directories.provisionStateDirectory, attempts = join(state, "attempts");
+  const attemptId = "setup-1", dir = join(attempts, attemptId);
+  for (const folder of [state, attempts, dir]) await privateDirectory(folder);
+  assert.deepEqual(await readdir(attempts), [attemptId]);
+  const read = (name: string) => readPrivateJSON<Record<string, unknown>>(join(dir, name + ".json"), LIMIT);
+  const record = await readPrivateJSON<Record<string, unknown>>(join(state, "commitment.json"));
+  const { commitmentDigest, dockerSocketGid, recordedAt } = record;
+  assert(typeof commitmentDigest === "string" && /^[a-f0-9]{64}$/.test(commitmentDigest));
+  assert(Number.isSafeInteger(dockerSocketGid) && Number.isSafeInteger(recordedAt));
+  const id = { installationId, issuerDigest, commitmentDigest };
+  assert.deepEqual(record, { schema: "pirate.web2-host-provision-commitment-record/1", ...id,
+    policyIssuedAt: policy.issuedAt, policyExpiresAt: policy.expiresAt, recordedAt, dockerSocketGid,
+    unitRuntimeDirectory: directories.nativeRuntimeDirectory });
+  const meta = await read("attempt");
+  assert(Number.isSafeInteger(meta.createdAt));
+  assert.deepEqual(meta, { schema: "pirate.web2-provision-attempt/1", ...id, attemptId,
+    priorCommitment: null, createdAt: meta.createdAt });
+  const starts = [];
+  assert.equal((await readdir(dir)).length, 5);
+  for (const [kind, body] of Object.entries({ bootstrap: cfg.bootstrapBody, "binding-policy": policy })) {
+    const pair = { attemptId, kind, issuerDigest, commitmentDigest, candidateDigest: canonicalDigest(body) };
+    assert.deepEqual(await read("request-" + kind), { schema: "pirate.web2-provision-signing-request/1", ...pair, body });
+    const start = await read("start-" + kind);
+    assert(Number.isSafeInteger(start.at));
+    assert.deepEqual(start, { schema: "pirate.web2-provision-signing-event/1", ...pair, phase: "start", at: start.at });
+    starts.push(start);
+  }
+  return { ...id, dockerSocketGid, starts, provisionSha256: hash(text) };
+}
+
 /** Reads balances. Nothing in setup can send a transaction. */
 async function fundingStatus({ rpcUrl, accounts }: Funding) {
   const client = createPublicClient({ transport: http(rpcUrl, { timeout: 20_000, retryCount: 2 }) });
@@ -186,6 +223,7 @@ export async function runHostCompose(action: string, requestFile: string): Promi
     return { identities, ...(drawing ? { drawing: await createDrawingSender(drawing.directory, drawing.stateRoots) } : {}),
       ...(redirect && tls ? { redirect: { tls, records: redirectRecords(tls, redirect.serverIpv4) } } : {}) };
   }
+  if (action === "playback-attempt") return playbackAttempt(requestFile);
   if (action === "compose") return compose(await readPrivateJSON<ComposeRequest>(requestFile, LIMIT));
   if (action === "ens") {
     // An upgrade names the community itself. It reads the installed plan.

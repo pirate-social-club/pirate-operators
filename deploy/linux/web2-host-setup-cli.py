@@ -36,14 +36,14 @@ PARTS = {
     "updates": "85ee3be9c5c8a7609c5b1c75874b515b9d51082ed22165135f9ff62ace2e5040",
     "choices": "63f82fe7a060d778f62713226c63987ff17fa008ead5ee2d58b88833c07d7174",
     "host": "140bcf139e8670dfe3da5cd7787e1b7ca7f30d2d3f07cb2813463e9781a0c5ab",
-    "record": "dcbcf32ef027a98008b605634145db12e8e8a6f4edd890911f41dfd174029b89",
+    "record": "e4454cbdaf6a7c1eba369191369edd05982f5adaabfaa05935883f3cef24e3b0",
     "room": "892f0ab71c04e0486f6f625853acbe768156811450d06617413f7edcaa7147f1",
     "space": "85782d04676b703bf105c3590c8f9be37166b5393e71d437c091ec76c6dd33f9",
     "release": "67d0687e9ccb0a940d33dcc7c2b6368ce0235a599d89addf5112bfc3f33a8a56",
     "names": "1634f3f3edb5cf28f32dceb6aed4ce46027d6f5bcbe0175484821e000733ec8a",
     "writer": "07a0799338cb73023593f1b80628f5fe2b6ff894ac45ef8edc7b9cf12cf8f4d3",
-    "compose": "09cffa999447839171e46efb0dc380950c7aeeae00e8b8e09e9a90819fa91400",
-    "approval": "2cf826024e42608503b741a80bd27f8349f2cfb8b1bb2426f416f0bd4146cd63",
+    "compose": "fb584d56d0e35a443a779bd682aa85b1cfa622f2dcbd99c2d7b272e227934b8f",
+    "approval": "df2b110076b172bf99f55f83eb09e94b98f731e13155a1fd6a8c2be4d334167b",
     "units": "c7f4c72194acf10a6565fde2b6bf19f22e7f58b0149771089ed7e503301171bc",
     "attended": "f87b13d115adfcf9cee494820e998a9b91d278c3517d0ba3a31e1510699f7934",
 }
@@ -190,6 +190,10 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
             self.names_back()
         if "signed" not in self.done:
             self.recognition()
+        if "playback" in self.done and "attempts" in self.done and "signed" not in self.done:
+            # The count is a reservation, never evidence of preparation or review.
+            verified = self.playback_attempt()
+            require(self.step("prepare", lambda: verified) == verified, "private_live_preparation_changed")
         if "prepare" not in self.done:
             self.check()
             self.preflight()

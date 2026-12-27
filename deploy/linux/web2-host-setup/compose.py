@@ -409,7 +409,6 @@ class ComposeSteps(WriterSteps):
         if "ens" in self.done:
             facts["ensMirrorRootCid"] = self.done["ens"]["rootCid"]
         services, text = self.root / "requests" / "services.json", self.services()
-        self.write(services, text, owned=True)
         if "primary" in facts and "live" in facts["features"]:
             # Never send the legacy --site request: it replaces the playback right.
             # No setup option issues this right. Require an existing local one.
@@ -428,6 +427,13 @@ class ComposeSteps(WriterSteps):
         private = "playback" in facts and "returning" not in facts
         pinned = self.done.get("playback")
         require(pinned is None or private and pinned["host"] == str(output), "inputs_changed_after_prepare")
+        # Bind the destination before the service account can publish a receipt.
+        # The receipt itself is still independently reproduced on an interrupted first run.
+        if private:
+            data = json.dumps([self.fixed, facts, self.done["issuer"], self.done["identities"]], sort_keys=True)
+            intent = {"host": str(output), "servicesSha256": pin, "digest": hashlib.sha256(data.encode()).hexdigest()}
+            require(self.step("playback_intent", lambda: intent) == intent, "inputs_changed_after_prepare")
+        self.write(services, text, owned=True)
         mode = "resume" if pinned or prior else "first"
         saved = self.node("web2-host-compose-cli.ts", "--action", "compose", "--request", self.request("compose", {
             "facts": facts, "services": str(services), "servicesSha256": pin, "identities": str(self.root / "public/identities.json"),
@@ -447,11 +453,12 @@ class ComposeSteps(WriterSteps):
             data = json.dumps([facts, pin, self.done["issuer"], self.done["identities"], saved], sort_keys=True)
             expected = {"host": str(output), "digest": hashlib.sha256(data.encode()).hexdigest()}
             require(self.step("playback", lambda: expected) == expected, reason)
-            if prior:
-                require(self.done.get("recognition", {}).get("checkedSha256") == files["provision.json"], reason)
-            else:
-                require(not any(k in self.done for k in ("attempts", "review", "signed", "provisioned")),
-                        "private_live_attempt_incomplete")
+            if "attempts" in self.done or prior:
+                require(type(self.done.get("attempts")) is int and self.done["attempts"] == 1
+                        and self.done.get("recognition", {}).get("checkedSha256") == files["provision.json"], reason)
+            require(prior or not any(k in self.done for k in ("review", "signed", "temporary_agent", "provisioned")), reason)
+            require("signed" not in self.done or "review" in self.done, reason)
+            require("signed" in self.done or not any(k in self.done for k in ("temporary_agent", "provisioned")), reason)
         self.host = output
         return saved
 
