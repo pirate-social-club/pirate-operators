@@ -99,7 +99,9 @@ import {
   type SignedServiceRequest,
 } from "../../packages/moderation/pairing.ts";
 
-export async function web2FirstSongFixture(options: { runtime?: Miniflare; localStorage?: boolean; song?: {title:string; audio:Uint8Array<ArrayBuffer>; instrumental:Uint8Array<ArrayBuffer>; vocals:Uint8Array<ArrayBuffer>}; http?: boolean; authorizationVersion?: 1 | 2; contractController?: boolean; ownerWindowSeconds?:number; managedGate?:boolean; historyLimit?:number; evidenceDirectory?:string; lyrics?:string; nativeOriginal?: boolean; allowsDerivatives?: boolean; limits?: OwnerBudgetGrant["limits"] } = {}) {
+type FixtureSong = {title:string; audio:Uint8Array<ArrayBuffer>; instrumental:Uint8Array<ArrayBuffer>; vocals:Uint8Array<ArrayBuffer>};
+
+export async function web2FirstSongFixture(options: { origin?: string; runtime?: Miniflare; localStorage?: boolean; song?: FixtureSong; matchAudio?: boolean; http?: boolean; authorizationVersion?: 1 | 2; contractController?: boolean; ownerWindowSeconds?:number; managedGate?:boolean; historyLimit?:number; evidenceDirectory?:string; lyrics?:string; nativeOriginal?: boolean; allowsDerivatives?: boolean; limits?: OwnerBudgetGrant["limits"] } = {}) {
   const evidenceDirectory=options.evidenceDirectory ?? ".local/web2-owner-signing-implementation/completion";
   const community = await communityRuntime({ runtime: options.runtime }),
     mf = new Miniflare({
@@ -213,7 +215,7 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
         journal.restoreAnchorSha256,
       )
       .run();
-    chain = await web2SongChain(recognition,{contractController:options.contractController,historyLimit:options.historyLimit,evidenceDirectory:evidenceDirectory+"/first-song"});
+    chain = await web2SongChain(recognition,{origin:options.origin,contractController:options.contractController,historyLimit:options.historyLimit,evidenceDirectory:evidenceDirectory+"/first-song"});
     if (options.song) await chain.rpc("evm_setIntervalMining", [1]);
     const c = chain;
     const deployment = c.deployment,
@@ -302,11 +304,20 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
     };
     const pinTransport = (request: Request) =>
       pinner.transport ? pinner.transport(request, basePinTransport) : basePinTransport(request);
+    // For distinct synthetic tracks only, match an unchanged MP3 excerpt
+    // against the actual file received by this disposable catalogue.
+    const tracks = new Map<string, Buffer>();
     const provider = {
       async request(request: Request) {
         const url = new URL(request.url);
         if (url.hostname.startsWith("identify-")) {
-          const row = [...files.values()][0];
+          let row: Record<string, unknown> | undefined = [...files.values()][0];
+          if (options.matchAudio) {
+            const sample = (await request.formData()).get("sample") as File;
+            const bytes = Buffer.from(await sample.arrayBuffer());
+            const match = [...tracks].find(([, track]) => bytes.length && track.includes(bytes));
+            row = match && files.get(match[0]);
+          }
           return Response.json(
             row
               ? {
@@ -328,6 +339,8 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
               state: 1,
               user_defined: JSON.parse(String(form.get("user_defined"))),
             };
+          if (options.matchAudio)
+            tracks.set(title, Buffer.from(await (form.get("file") as File).arrayBuffer()));
           files.set(title, row);
           return Response.json({ data: row });
         }
@@ -868,14 +881,15 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
       };
     }
     type Account = Awaited<ReturnType<typeof login>>;
-    const audio = options.song?.audio ?? new Uint8Array(1600 * 417);
-    if (!options.song) for (let i = 0; i < 1600; i++) audio.set([0xff, 0xfb, 0x90, 0], i * 417);
-    const reserve = (account: Account) =>
-      account.write(
+    const defaultAudio = options.song?.audio ?? new Uint8Array(1600 * 417);
+    if (!options.song) for (let i = 0; i < 1600; i++) defaultAudio.set([0xff, 0xfb, 0x90, 0], i * 417);
+    const reserve = (account: Account, song = options.song) => {
+      const audio = song?.audio ?? defaultAudio;
+      return account.write(
         "/api/uploads",
         "POST",
         JSON.stringify({
-          title: options.song?.title ?? "Actual Web2 first song",
+          title: song?.title ?? "Actual Web2 first song",
           language: "en",
           lyrics: options.lyrics ?? "We sail away\nWe sail away",
           original: true,
@@ -890,6 +904,7 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
           "idempotency-key": "web2-first-song-" + crypto.randomUUID(),
         },
       );
+    };
     async function operations(jobId: string) {
       return (
         await community.db
@@ -900,9 +915,10 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
           .all<ExternalOperation>()
       ).results;
     }
-    async function publish(account: Account, { deliver = undefined as ((jobId: string, run: () => Promise<void>) => Promise<void>) | undefined, beforeSeal = undefined as ((submissionId: string, postId: string) => Promise<void>) | undefined, restart = false, stopAfterLostPin=false,stopAfterLostBroadcast=false,stopWhenHeld=false,stopAtPendingRecording=false,stopWhenPostUnconfirmed=false } = {}) {
+    async function publish(account: Account, { song = options.song, deliver = undefined as ((jobId: string, run: () => Promise<void>) => Promise<void>) | undefined, beforeSeal = undefined as ((submissionId: string, postId: string) => Promise<void>) | undefined, restart = false, stopAfterLostPin=false,stopAfterLostBroadcast=false,stopWhenHeld=false,stopAtPendingRecording=false,stopWhenPostUnconfirmed=false } = {}) {
       if (restart || stopAfterLostBroadcast) c.loseNextBroadcastAcknowledgement(stopAfterLostBroadcast);
-      const reserved = await reserve(account);
+      const audio = song?.audio ?? defaultAudio;
+      const reserved = await reserve(account, song);
       assert.equal(reserved.status, 201, await reserved.clone().text());
       const { submissionId, postId } = (await reserved.json()) as {
         submissionId: string;
@@ -916,7 +932,7 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
       );
       assert.equal(uploaded.status, 200, await uploaded.clone().text());
       for (const slot of ["instrumental", "vocals"] as const) {
-        const stemBytes = options.song?.[slot] ?? audio;
+        const stemBytes = song?.[slot] ?? audio;
         const reservedStem = await account.write(
           `/api/uploads/${submissionId}/stems/${slot}`,
           "POST",
@@ -1067,7 +1083,15 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
     return {
       // Actual selected application fixture; callers may join further runtimes
       // without a second server, authority mock or publishing attachment.
-      application: { env, deployment, grant, fetch: call, configuration: c.current, db: community.db,
+      application: { env, deployment, grant, fetch: call, configuration: c.current, get db() { return community.db; },
+        /** After closing the caller-owned runtime, use its settled copy for
+         * requests, the account fence and publication job reads alike. */
+        async rebind(runtime: Miniflare) {
+          const db = await runtime.getD1Database("DB");
+          const media = await runtime.getR2Bucket("MEDIA") as unknown as R2Bucket;
+          Object.assign(community, { db, media });
+          Object.assign(env, { DB: db, MEDIA: media });
+        },
         /** One complete Directory read through the counted gateway. */
         liveConfiguration: current },
       /** Hooks for what the installed community pinner is told. */
@@ -1671,7 +1695,7 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
           deployment,
           configuration: c.current(),
           configurationSha256: hashJson(c.current()),
-          audioSha256: sha256(audio),
+          audioSha256: sha256(song.audio),
           registrationTransaction: c.original.transactionHash,
           registrationRawTransaction: c.original.rawTransaction,
           postTransaction: facts.post.transactionHash,

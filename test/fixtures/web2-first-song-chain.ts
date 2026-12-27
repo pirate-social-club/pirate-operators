@@ -43,7 +43,7 @@ export const web2Owner = privateKeyToAccount(`0x${"51".repeat(32)}`),
   web2Publisher = privateKeyToAccount(`0x${"11".repeat(32)}`);
 export const web2Admin = privateKeyToAccount(`0x${"61".repeat(32)}`);
 
-export async function web2SongChain(recognition: RecognitionProfile, options: {contractController?:boolean;evidenceDirectory?:string;historyLimit?:number} = {}) {
+export async function web2SongChain(recognition: RecognitionProfile, options: {origin?:string;contractController?:boolean;evidenceDirectory?:string;historyLimit?:number} = {}) {
   // Long-running installed demos must retain the original configuration states.
   // This bound applies only to the disposable node, never a community server.
   if (options.historyLimit !== undefined) {
@@ -360,6 +360,7 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
         functionName:"initialize",args:[web2Controller.address],gasPrice:1000000n})});
       controller=deployed.address;
     }
+    const origin = options.origin ?? "https://web2.community.example";
     let config = validateWeb2Configuration(
       {
         schema: "pirate.community-config/4",
@@ -376,10 +377,10 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
         learningRecords: "0x" + "0".repeat(40),
         app: {
           label: "Actual Web2 first song",
-          origin: "https://web2.community.example",
+          origin,
         },
         feed: {
-          endpoint: "https://web2.community.example/api/feed",
+          endpoint: origin + "/api/feed",
           signingKeyId: "actual-web2-fixture",
         },
         policies: {
