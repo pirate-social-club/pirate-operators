@@ -361,8 +361,7 @@ export async function openProductionWeb2EnsMirror(input: MirrorBinding & {
   });
   if (!admission) return undefined;
   if (admission.receipt.schema === "pirate.member-offline-check/1") {
-    insist(expectedSha256 && extractConfiguredMirrors(bindingPolicy.graph).includes(admission.receipt.rootCid),
-      "web2_ens_mirror_admission_pin_mismatch", 409);
+    requireMemberRoot(bindingPolicy, admission.receipt.rootCid);
   }
 
   // Only an admission that fixes the name can establish a publication pin.
@@ -465,6 +464,36 @@ export async function openProductionWeb2EnsMirror(input: MirrorBinding & {
     ...(input.clock ? { clock: input.clock } : {}),
     ...(input.renewal ? { renewal: input.renewal } : {}),
   });
+}
+
+function requireMemberRoot(policy: Web2RuntimeBindingPolicy, rootCid: string) {
+  insist(policy.ensMirrorAdmissionSha256 && extractConfiguredMirrors(policy.graph).includes(rootCid),
+    "web2_ens_mirror_admission_pin_mismatch", 409);
+}
+
+/** A verified binding can still identify the installed page when the
+ * publication journal cannot be opened. This reader has no publisher. */
+export async function readMemberPageForRecovery(input: {
+  bindingPolicy: Web2RuntimeBindingPolicy;
+  trust: TrustAnchor;
+  lease: OperationLease;
+  wizardDirectory: string;
+  admissionFile?: string;
+}) {
+  await input.lease.assertHeld();
+  const policy = input.bindingPolicy;
+  const admission = await readSignedWeb2EnsMirrorAdmission({
+    admissionFile: input.admissionFile ?? join(input.wizardDirectory, DEFAULT_ENS_MIRROR_ADMISSION_FILENAME),
+    optional: false,
+    expectedSha256: policy.ensMirrorAdmissionSha256,
+    trust: input.trust,
+    installationId: policy.installationId,
+    canonicalOrigin: policy.origin,
+  });
+  insist(admission?.receipt.schema === "pirate.member-offline-check/1", "named_member_page_required", 409);
+  requireMemberRoot(policy, admission.receipt.rootCid);
+  await readAdmittedCar(admission);
+  return admission.receipt.member;
 }
 
 /** One line for the service journal. A fault's text can contain a path, so only

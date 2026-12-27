@@ -19,3 +19,10 @@ test("primary registration retains only approved page origins without hosted all
   assert.deepEqual(await run(80, join(import.meta.dirname, "fixtures/member-registration.ts")),
     ["closed", "pinned", "prepared", "reopened"]);
 });
+
+test("a broken publication journal preserves the approved primary and paired owner on restart", async t => {
+  const run = await lowPortNamespace(t, 120000, true);
+  if (!run) return t.skip("this host does not allow a private network namespace");
+  assert.deepEqual(await run(80, join(import.meta.dirname, "fixtures/member-registration.ts"), "restart"),
+    ["closed", "pinned", "prepared", "reopened", "approved", "primary and paired owner", "missing page refused"]);
+});
