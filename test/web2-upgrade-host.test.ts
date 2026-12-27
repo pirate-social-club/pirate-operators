@@ -41,7 +41,7 @@ import test, { type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { createRedirectLeaf } from "../deploy/linux/web2-host-keys.ts";
-import { signRecord } from "../deploy/linux/installed-records.ts";
+import { canonicalDigest, signRecord } from "../deploy/linux/installed-records.ts";
 import { sshForwardingHint } from "../deploy/linux/operator-forwarding.ts";
 import { uploadsLeave } from "../packages/community-media/room.ts";
 import { checkoutAccount } from "./fixtures/web2-shipment-root.ts";
@@ -337,19 +337,20 @@ async function installedSite(t: TestContext) {
   const admission = join(base, "admission.json"), original = join(base, "web2-original.json");
   await mkdir(join(base, "service-secrets"), { mode: 0o700 });
   await writeFile(profile, JSON.stringify({ frontPort: 4100, innerPort: 4101 }), { mode: 0o600 });
-  await writeFile(service, JSON.stringify({ trust, release: signed({ root: "/srv/old" }), runtimeProfileFile: profile }), { mode: 0o600 });
   await writeFile(admission, JSON.stringify(signed({ expiresAt: 1_900_000_000_000 })), { mode: 0o600 });
   await writeFile(original, JSON.stringify(signed({ draft: { enrollment: { communityId: "0x" + "aa".repeat(32) } } })), { mode: 0o600 });
 
-  const askFacts = async (live?: object, writerBeside = false, ingress = {}, origin = "https://community.example") => {
+  const askFacts = async (live?: object, writerBeside = false, ingress = {}, origin = "https://community.example", generation = 1) => {
+    const root = generation === 1 ? "/srv/old" : "/srv/new";
+    await writeFile(service, JSON.stringify({ trust, release: signed({ root }), runtimeProfileFile: profile }), { mode: 0o600 });
     await writeFile(join(base, "service-secrets/backend.json"), JSON.stringify({
       wizardDirectory: join(base, "wizard"),
       controlDirectory: join(base, "control"),
       dns: { serverIpv4: "203.0.113.10" },
       bindingPolicy: signed({
-        installationId: "site-1", origin, generation: 1, expiresAt: 1_900_000_000_000,
+        installationId: "site-1", origin, generation, expiresAt: 1_900_000_000_000,
         bindingDirectory: base, currentAdmissionFile: admission,
-        graph: { releaseRoot: "/srv/old", readbackKeyFile: join(base, "sockets/readback"), stateRoots: { database: join(base, "db") } },
+        graph: { releaseRoot: root, readbackKeyFile: join(base, "sockets/readback"), stateRoots: { database: join(base, "db") } },
         target: {
           resourceDirectory: join(base, "res"), stateRoot: join(base, "state"), maintenanceDirectory: join(base, "maint"),
           docker: "/usr/bin/docker", dockerSha256: "d".repeat(64),
@@ -386,14 +387,15 @@ test("primary Handshake preparation and the last check before shutdown compare e
   const names = { hns: true, ens: false, primary };
   const read = async (current: object, stage: "first" | "repeat" | "switch") => {
     const { stdout } = await run(python, ["-I", "-B", "-c", `
-import json, sys
+import json, sys, tempfile
+from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import base, host, prepare, switch
 original, current, stage = json.loads(sys.argv[2])
 h = host.Host("site-1", "0" * 64)
 h.helper = lambda action, **options: current
 def unexpected(*args, **kwargs): raise AssertionError("unexpected write, approval or shutdown")
-h.save = h.arm = h.terminate = h.operation_file = h.run = unexpected
+h.arm = h.terminate = h.operation_file = h.run = unexpected
 if stage != "first":
     h.done["facts"] = h.facts = original
 try:
@@ -404,16 +406,36 @@ try:
     else:
         step = prepare.Copy(h, None)
         step.service_file = lambda: original["service"]
-        step.look()
+        h.done["release"] = {"root": "/srv/new", "planDirectory": original["bindingDirectory"]}
+        h.clear_copies = h.check_docker = h.check_live = h.check_rewards = h.check_space = lambda: None
+        with tempfile.TemporaryDirectory() as directory:
+            h.state = Path(directory)
+            if stage == "repeat":
+                h.save = unexpected
+            step.look()
+            saved = h.done if stage == "repeat" else json.loads((h.state / "steps.json").read_text())
+            print(json.dumps(["prepared", saved["facts"]]))
 except base.Stop as stop:
     print(json.dumps([stop.reason, stop.facts.get("checkedPrimary")]))
 `, parts, JSON.stringify([facts, current, stage])]);
     return JSON.parse(stdout);
   };
-  const changed = (change: object) => ({ ...facts, names: { ...names, primary: { ...primary, ...change } } });
+  const placement = (host: string, pins: string[], address = facts.serverIpv4) => ({
+    ingressSha256: canonicalDigest(ingress),
+    records: [host + ". A " + address, ...pins.map(pin => "_443._tcp." + host + ". TLSA 3 1 1 " + pin)],
+  });
+  const changed = (change: object) => {
+    const next = { ...primary, ...change };
+    return { ...facts, names: { ...names, primary: next },
+      primaryPlacement: placement(next.name, Array.isArray(next.allowedSpkiSha256) ? next.allowedSpkiSha256 : []) };
+  };
   for (const stage of ["first", "repeat", "switch"] as const) {
-    assert.deepEqual(await read(facts, stage), ["hns_primary_trust_unavailable", { ...primary, origin }]);
+    assert.deepEqual(await read(facts, stage), stage === "switch"
+      ? ["hns_primary_trust_unavailable", { ...primary, origin }] : ["prepared", facts]);
+    assert.deepEqual(facts.primaryPlacement, placement(name, allowedSpkiSha256));
     for (const invalid of [
+      { ...facts, primaryPlacement: undefined }, { ...facts, primaryPlacement: placement(name, allowedSpkiSha256.slice(1)) },
+      { ...facts, primaryPlacement: placement("other.hns-test", allowedSpkiSha256) },
       { ...facts, names: { hns: true, ens: false } }, { ...facts, hostnameMode: null },
       ...[{ hns: 1 }, { hns: false }, { ens: 0 }, { primary: null }, { extra: false }].map(x => ({ ...facts, names: { ...names, ...x } })),
       { ...facts, origin: origin + ":443" }, changed({ name: "other.hns-test" }), changed({ extra: true }),
@@ -424,12 +446,38 @@ except base.Stop as stop:
     ]) assert.deepEqual(await read(invalid, stage), ["installed_facts_unexpected", null]);
     if (stage === "first") continue;
     for (const different of [
+      { ...facts, serverIpv4: "192.0.2.11", primaryPlacement: placement(name, allowedSpkiSha256, "192.0.2.11") },
+      { ...facts, primaryPlacement: { ...placement(name, allowedSpkiSha256), ingressSha256: "d".repeat(64) } },
       changed({ tlsCertSha256: "a".repeat(64) }), changed({ allowedSpkiSha256: [...leaf.allowedSpkiSha256, "c".repeat(64)] }),
       changed({ allowedSpkiSha256: [...allowedSpkiSha256].reverse() }), { ...facts, names: { ...names, ens: true } },
       { ...changed({ name: "other.hns-test" }), origin: "https://other.hns-test" },
       await askFacts(undefined, false, { hnsRedirect: leaf }, origin), await askFacts(undefined, false, {}, origin),
     ]) assert.deepEqual(await read(different, stage), ["installed_site_changed", null]);
   }
+  // The host reads the prepared request again before offering it for approval.
+  const { stdout } = await run(python, ["-I", "-B", "-c", `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import base, host, prepare
+facts, ingress = json.loads(sys.argv[2])
+h = host.Host("site-1", "0" * 64)
+h.facts, h.done["candidate"] = facts, {}
+step = prepare.Copy(h, None)
+row = {"review": "/review", "requestSha256": "0" * 64}
+step.pass_config = lambda n: row
+policy = {"generation": 2, "installationId": h.id, "origin": facts["origin"], "ingress": ingress,
+          "target": {"dockerSha256": facts["dockerSha256"]}}
+for change in [{}, {"generation": 1}, {"origin": "https://other.hns-test"}, {"installationId": "other"},
+               {"ingress": dict(ingress, tls={"kind": "local-fixture-ca"})},
+               {"ingress": dict(ingress, upstreamCaFile="/other")}]:
+    h.get = lambda *args: json.dumps({"successorPolicyBody": {**policy, **change}})
+    try:
+        assert step.first() == row and not change, change
+    except base.Stop as stop:
+        assert change and stop.reason == "installed_site_changed", stop.reason
+print("checked request")
+`, parts, JSON.stringify([facts, ingress])]);
+  assert.equal(stdout.trim(), "checked request");
   await writeFile(leaf.tlsCertFile, Buffer.concat([await readFile(leaf.tlsCertFile), Buffer.from("\n")]));
   await assert.rejects(askFacts(undefined, false, ingress, origin), /hns_primary_identity_unavailable/);
 });
@@ -456,15 +504,89 @@ sys.path.insert(0, sys.argv[1])
 import base, host
 h = host.Host("site-1", "0" * 64)
 h.helper = lambda action, **_: json.loads(sys.argv[2])
-try: h.installed_facts("/service.json")
+h.facts = json.loads(sys.argv[2])
+try: h.verify_owner()
 except base.Stop as stop: print(stop.reason)`, parts, JSON.stringify(primary)]);
   assert.equal(stdout.trim(), "hns_primary_trust_unavailable");
+  const wizard = join(base, "wizard"), journal = join(wizard, "web2-wizard-original.json");
+  await mkdir(wizard, { mode: 0o700 });
+  const request = { origin, hostname: name, hostnameMode: "hns-primary", hostInstallationId: "site-1" };
+  for (const different of [{ origin }, { ...request, hostname: "other.hns-test" },
+    { ...request, origin: "https://other.hns-test" }, { ...request, hostInstallationId: "site-2" }]) {
+    await writeFile(journal, JSON.stringify({ request: different }), { mode: 0o600 });
+    await assert.rejects(facts(), /web2_original_selection_changed/);
+  }
+  await writeFile(journal, JSON.stringify({ request }));
+  assert.deepEqual(await facts(), primary);
+  await assert.rejects(askFacts(undefined, false, {}, origin), /web2_original_selection_changed/);
+  await rm(journal);
   await assert.rejects(facts({ hnsRedirect: entrance }), /hns_primary_selection_invalid/);
   await assert.rejects(facts({ tls: { kind: "hns-primary", entrance: { ...entrance, allowedSpkiSha256: ["0".repeat(64)] } } }),
     /hns_primary_identity_unavailable/);
   await rm(entrance.tlsKeyFile);
   await assert.rejects(facts(), /hns_primary_identity_unavailable/);
   assert.deepEqual((await askFacts(undefined, false, { hnsRedirect: entrance })).names, { hns: true, ens: false });
+});
+
+// Trust is closed. Build both installed states ourselves. The offline command
+// model supplies approval and tool effects, including failures before completion.
+// A stale answer on either side must prevent a successful restart or repeat.
+test("primary Handshake upgrade checks both generations on rollback, reboot and repeat", async t => {
+  const { base, askFacts } = await installedSite(t);
+  const name = "site.hns-test", origin = "https://" + name;
+  const leaf = await createRedirectLeaf(base, name);
+  const entrance = { ...leaf, allowedSpkiSha256: [...leaf.allowedSpkiSha256, "c".repeat(64)] };
+  const ingress = {
+    schema: "pirate.linux-public-ingress/1", origin, upstreamServerName: name, upstream: "https://127.0.0.1:43443",
+    upstreamCaFile: "/config/root", upstreamCaSha256: "0".repeat(64), executable: "/tools/caddy", executableSha256: "1".repeat(64),
+    configurationFile: "/config/Caddyfile", dataDirectory: "/state/caddy", httpPort: 80, httpsPort: 443,
+    tls: { kind: "hns-primary", entrance },
+  };
+  const prior = await askFacts(undefined, false, ingress, origin);
+  const next = await askFacts(undefined, false, ingress, origin, 2);
+  const { stdout } = await run(python, ["-I", "-B", "-c", `
+import json, runpy, sys
+model = runpy.run_path(sys.argv[1])
+prior, successor = json.loads(sys.argv[2])
+command, web = model["command"], model["WEB"]
+def server(phase):
+    s = model["Server"](phases=model["ROTATED"], fail_at=phase, always=True)
+    s.id = prior["installationId"]
+    s.done["facts"] = s.facts = prior
+    s.done["place"] = {"root": successor["priorRoot"]}
+    s.answers, s.reads = [prior, successor], []
+    original = s.helper
+    def helper(action, **options):
+        if action != "facts":
+            return original(action, **options)
+        assert options["current"] == prior["service"]
+        s.reads.append(s.boot)
+        return s.answers[s.boot - 1]
+    s.helper = helper
+    return s
+
+for phase in [*model["ROTATED"], "starting", None]:
+    generation, code = (1, 4) if phase else (2, 0)
+    s = server(phase)
+    assert command(s) == code, (phase, s.said)
+    assert s.reads == [generation] and s.boot == generation and s.site_answers(), (phase, s.trace, s.reads)
+    s.restart()
+    assert command(s, "--continue") == code and s.reads == [generation, generation]
+    assert s.done["facts"] == prior and s.running == model["WHOLE"][generation - 1]
+    s.answers[generation - 1] = dict(s.answers[generation - 1], serverIpv4="192.0.2.33")
+    assert command(s, "--continue") == 5 and "installed_site_changed" in s.said, s.said
+
+    # A changed readback must not start either web unit. Reopening the record
+    # after the original identity is restored must finish the saved direction.
+    s = server(phase)
+    s.answers.reverse()
+    assert command(s) == 5 and web not in s.running and web not in s.on, (phase, s.said)
+    s.restart()
+    s.answers.reverse()
+    assert command(s, "--continue") == code and s.boot == generation and s.site_answers(), s.said
+print("checked both directions")
+`, join(import.meta.dirname, "fixtures/web2-upgrade-host-model.py"), JSON.stringify([prior, next])]);
+  assert.equal(stdout.trim(), "checked both directions");
 });
 
 test("facts reports paid Live writer placement and Copy.release captures writer digests", async t => {
