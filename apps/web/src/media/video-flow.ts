@@ -49,6 +49,7 @@ import { VideoCaptureError } from "./reference/src/features/posts/video-submissi
 
 export interface VideoComposerPorts {
   readonly storage: MediaAttemptStorage;
+  readonly currentAuthor?: () => string;
   readonly songReader: SongSourceReader;
   /** Single-proof mobile soundtrack read: proves the selected post once,
    * verifies and buffers the guide audio for HTTPS origins, and ties Blob URL
@@ -200,6 +201,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
   const controller = new MediaAttemptController({
     client: props.client,
     storage: props.ports.storage,
+    currentAuthor: props.ports.currentAuthor,
     accountId: props.accountId,
     communityId: props.communityId,
     onChange: (record, notificationCurrent) => {
@@ -351,7 +353,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
         signal.throwIfAborted();
         await controller.submit();
         // Older hosts stop at upload. Keep a detailed receipt open for polling.
-        return { posted: leaveAfterUpload() };
+        return { posted: !controller.current || leaveAfterUpload() };
       } finally {
         signal.removeEventListener("abort", abort);
       }
@@ -378,7 +380,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
       ),
     shouldRefresh: (context) =>
       Boolean(
-        !context.record?.authenticationHold &&
+        !context.record?.authenticationHold && !context.record?.missing &&
           (context.record?.pending ||
             context.record?.status?.state === "receiving" ||
             (mediaHeldByHost(context.record) && context.record?.status?.state !== "ready")),
@@ -569,7 +571,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     droppingUnreadable: () => snapshot().matches("droppingUnreadable"),
     dropUnreadable: () => send({ type: "DROP_UNREADABLE" }),
     reviewVisible: () => file() !== null && !record(),
-    uploadUnconfirmed: () => Boolean(record()?.pending),
+    uploadUnconfirmed: () => Boolean(record()?.pending || record()?.missing),
     uploading,
     canPostAnother: () => snapshot().matches("retained"),
     canStartOver: () =>
@@ -589,6 +591,8 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     statusText: () =>
       record()?.authenticationHold
         ? videoPostText("reconnect")
+        : record()?.missing
+          ? videoPostText("unconfirmed")
         : record()?.pending === "withdraw"
           ? videoPostText("withdrawing")
           : stopped()
