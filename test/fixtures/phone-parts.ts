@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { createServer, request } from "node:http";
+import { createServer, request, type ServerResponse } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { phoneActions } from "../../deploy/linux/phone-actions.ts";
 import { applicationPools, phoneSite } from "../../deploy/linux/phone-entrance.ts";
@@ -11,7 +11,7 @@ import type { ingressFixture } from "./linux-web2-installation.ts";
 
 // In the isolated namespace, drive the same HTTP entrance directly to hold
 // latency constant. The real Caddy checks run separately in the same fixture.
-export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, p: PublicIngress, communityId: string, replayLimits = false) {
+export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, p: PublicIngress, communityId: string, mode?: "replays" | "restart") {
   const origin = "https://page.example", base = "/api/named/actions/uploads/" + randomUUID();
   const bearer = "Bearer " + "a".repeat(64);
   const total = 25 * 1024 * 1024;
@@ -20,6 +20,8 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
   let refusal = 0, abandoned = 0;
   let owner = "fixture", checked: (() => void) | undefined;
   let last: Buffer = Buffer.alloc(0), loseLast: (() => void) | undefined;
+  let reservations = 0, readsUntilHold = 0;
+  let held = Promise.withResolvers<ServerResponse>(), selected = Promise.withResolvers<ServerResponse>();
   const before = process.memoryUsage.rss();
   let peak = before;
   const sample = () => { peak = Math.max(peak, process.memoryUsage.rss()); };
@@ -29,10 +31,15 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
     for (const field of ["save-data", "x-requested-with", "x-future", partHeader]) assert(!req.headers[field]);
     if (req.method === "OPTIONS") return void res.writeHead(204).end();
     if (req.url?.endsWith("/profile/owner")) {
+      if (readsUntilHold > 0 && --readsUntilHold === 0) return held.resolve(res);
       res.writeHead(auth).end(JSON.stringify({ communityId, accountId: owner }));
       checked?.();
       checked = undefined;
       return;
+    }
+    if (req.url === "/api/named/actions/uploads") {
+      reservations++;
+      return void res.end(JSON.stringify({ submissionId: base.split("/").at(-1) }));
     }
     if (req.url?.endsWith("/seal")) {
       posts++;
@@ -40,6 +47,7 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
     }
     assert.equal(req.url, base + "/audio");
     puts++;
+    if (mode === "restart") req.once("data", () => selected.resolve(res));
     req.once("aborted", () => { abandoned++; });
     const bytes: Buffer[] = [];
     req.on("data", chunk => { received += chunk.length; bytes.push(chunk); sample(); });
@@ -55,7 +63,7 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
   });
   const pools = await applicationPools(p, () => {});
   const entrance = phoneActions(p, pools, communityId,
-    { idleMs: 1600, totalMs: replayLimits ? 3000 : 60000, controlMs: 1000 });
+    { idleMs: 1600, totalMs: mode ? 3000 : 60000, controlMs: 1000 });
   const closing = phoneSite(p.phone!).includes(">Connection close");
   const server = createServer((req, res) => {
     if (closing && req.method === "PUT") res.setHeader("Connection", "close");
@@ -67,8 +75,9 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
   assert(address && typeof address !== "string");
   const port = address.port;
   function send(data: Buffer, method = "PUT", extra = {}, lose?: "middle" | "last", replay?: "slow" | "change-owner") {
+    const path = "Idempotency-Key" in extra ? "/api/named/actions/uploads" : base + (method === "POST" ? "/seal" : "/audio");
     return new Promise<{ status: number; age: number; restart?: string; body: string }>((resolve, reject) => {
-      const client = request({ host: "127.0.0.1", port, method, path: base + (method === "POST" ? "/seal" : "/audio"),
+      const client = request({ host: "127.0.0.1", port, method, path,
         signal: AbortSignal.timeout(5000), headers: { Origin: origin, ...(
           method === "OPTIONS" ? { "Access-Control-Request-Method": "PUT",
             "Access-Control-Request-Headers": "authorization,content-type," + partHeader } :
@@ -162,8 +171,91 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
     assert.equal(puts, before + 2);
     return { stored, bytes: last.toString() };
   }
+  async function restart() {
+    size = 6;
+    const reservation = await send(Buffer.from("{}"), "POST", { "Idempotency-Key": randomUUID() });
+    assert.equal(reservation.status, 200);
+    assert.equal(base, "/api/named/actions/uploads/" + JSON.parse(reservation.body).submissionId);
+
+    async function repeat(scenario: "reset" | "replacement" | "owner" | "terminal" | "timeout" | "close") {
+      transfer = randomUUID();
+      offset = 0;
+      selected = Promise.withResolvers<ServerResponse>();
+      assert.equal(await piece("abc"), 204); // Lose this acknowledgement.
+      const put = await selected.promise;
+      held = Promise.withResolvers<ServerResponse>();
+      readsUntilHold = 2;
+      const retry = send(Buffer.from("abc"), "PUT", {}, undefined, scenario === "timeout" ? "slow" : undefined);
+      const lookup = await Promise.race([held.promise, retry.then(() => assert.fail("missing second owner check"))]);
+      offset = 3;
+      if (scenario === "timeout") {
+        // After two 950 ms gaps, cross the 3000 ms deadline during the GET.
+        await delay(1300);
+        assert(put.destroyed);
+      } else {
+        if (scenario === "terminal") put.writeHead(422).end('{"error":"rejected"}');
+        else put.destroy();
+        // An outstanding part also returns 503, but without the restart header.
+        // Observe the actual outcome on a continuation before releasing the GET.
+        let probe = await send(Buffer.from("def"));
+        for (let i = 0; i < 10 && probe.status === 503 && probe.restart !== "1"; i++) {
+          await delay(10);
+          probe = await send(Buffer.from("def"));
+        }
+        if (scenario === "terminal") assert.equal(probe.status, 422);
+        else assert.deepEqual([probe.status, probe.restart], [503, "1"]);
+      }
+      if (scenario === "replacement") {
+        // Same identity, owner and size. Even a new restart is not ours.
+        offset = 0;
+        refusal = 503;
+        const beforeReplacement = puts;
+        assert.equal(await piece("abcdef"), 503);
+        assert.equal(puts, beforeReplacement + 1);
+        refusal = 0;
+      }
+      if (scenario === "close") {
+        pools.closeMembers();
+        await assert.rejects(retry, { code: "ECONNRESET" });
+        return;
+      }
+      lookup.end(JSON.stringify({ communityId, accountId: scenario === "owner" ? "changed" : owner }));
+      const answer = await retry;
+      if (scenario === "reset") {
+        assert.equal(answer.status, 503, "lost PUT during the second owner check");
+        assert.equal(answer.restart, "1");
+      } else if (scenario === "terminal") {
+        assert.equal(answer.status, 422);
+        assert.equal(answer.body, '{"error":"rejected"}');
+        assert.equal(await piece("def"), 422);
+      } else {
+        assert.equal(answer.status, 409, scenario);
+        assert.equal(answer.restart, "undefined");
+        if (scenario === "replacement") {
+          offset = 3;
+          assert.equal((await send(Buffer.from("def"))).restart, "1");
+        }
+      }
+    }
+    await repeat("reset");
+    offset = 0;
+    assert.equal(await piece("abc"), 204);
+    offset = 3;
+    assert.equal(await piece("def"), 200);
+    assert.equal(last.toString(), "abcdef");
+    assert.equal(puts, 2);
+    assert.equal(received, 9);
+    assert.equal((await send(Buffer.from("{}"), "POST")).status, 200);
+    await repeat("replacement");
+    await repeat("owner");
+    await repeat("terminal");
+    await repeat("timeout");
+    await repeat("close");
+    return { reservations, stored, seals: posts };
+  }
   try {
-    if (replayLimits) return await limits();
+    if (mode === "restart") return await restart();
+    if (mode === "replays") return await limits();
     let preflights = 0, until = 0;
     const body = Buffer.alloc(partBytes, 7);
     const start = performance.now();

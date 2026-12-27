@@ -21,3 +21,11 @@ test("live phone repeats respect ownership, idle time, the total deadline and ac
     const result = await run(80, join(import.meta.dirname, "fixtures/phone-entrance.ts"), "replays");
     assert.deepEqual(result, { stored: 1, bytes: "abcdef" });
   });
+
+test("a lost PUT during repeat authorization restarts only its own upload",
+  { timeout: 30000 }, async t => {
+    const run = await lowPortNamespace(t, 25000);
+    if (!run) return t.skip("this host does not allow a private network namespace");
+    const result = await run(80, join(import.meta.dirname, "fixtures/phone-entrance.ts"), "restart");
+    assert.deepEqual(result, { reservations: 1, stored: 1, seals: 1 });
+  });
