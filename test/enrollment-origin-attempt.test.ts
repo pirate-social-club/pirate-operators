@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -12,7 +12,7 @@ import { registrationIngress, signer } from "./fixtures/origin-signer.ts";
 
 // Restart the stock handler on the same disposable D1 and chain. No second
 // delivery of the original, even when the fixture knows it never left.
-for (const outcome of ["before transport", "late receipt", "replaced inclusion"] as const)
+for (const outcome of ["before transport", "late receipt", "replaced inclusion", "second hold"] as const)
   test("one registration attempt shared by two communities: " + outcome, async t => {
     const f = await hostedFixture({ serviceOrigin: "https://pirate-bootstrap-fixture.fixture.workers.dev",
       maxBroadcastAttempts: 1, controllerInitialWei: "0", publisherInitialWei: "0" }, { chainId: 6343 });
@@ -47,8 +47,11 @@ for (const outcome of ["before transport", "late receipt", "replaced inclusion"]
         worker = { versionId: String(changes.length), armed };
       },
     };
-    const dir = await journal(), { review } = await runOrigin(dir, a, io, "plan");
-    const run = (action: string) => runOrigin(dir, a, io, action, review);
+    // In the last case the review follows the refused caller. The shared
+    // service can still accept the other community first.
+    const other = outcome === "second hold", selected = other ? b : a;
+    const dir = await journal(), { review } = await runOrigin(dir, selected, io, "plan");
+    const run = (action: string) => runOrigin(dir, selected, io, action, review);
     const next = async () => runOrigin(await journal(), b, io, "plan");
     const original = async () => {
       const rows = await allOperations(db, p.e.id);
@@ -73,7 +76,7 @@ for (const outcome of ["before transport", "late receipt", "replaced inclusion"]
       }
     }
     assert.equal((await run("arm-service")).phase, "armed");
-    const accepted = outcome !== "before transport";
+    const accepted = !other && outcome !== "before transport";
     const snapshot = await f.rpc("evm_snapshot");
     state.heldSafe = `0x${(await f.local.getBlock()).number.toString(16)}`;
     await f.rpc("evm_setAutomine", [false]);
@@ -109,8 +112,10 @@ for (const outcome of ["before transport", "late receipt", "replaced inclusion"]
       return ops[0]!;
     };
     assert.equal((await status()).state, "dispatched");
-    assert.equal((await run("observe")).phase, "dispatched");
-    await assert.rejects(run("observe-inclusion"), /registration_inclusion_unconfirmed/);
+    assert.equal((await run("observe")).phase, other ? "prepared" : "dispatched");
+    if (!other) {
+      await assert.rejects(run("observe-inclusion"), /registration_inclusion_unconfirmed/);
+    }
     // Exercise the durable attempt guard alone, with active authority and the
     // retry interval elapsed. There is no transport or signer at this boundary.
     state.clock = saved.last_dispatch + policy.broadcastRetrySeconds + 1;
@@ -120,19 +125,55 @@ for (const outcome of ["before transport", "late receipt", "replaced inclusion"]
     if (!accepted) {
       // The open service can see another caller before the operator closes.
       // Refuse any second signature even if nonce allocation regresses.
-      const other = await f.post("/redeem", q.registrationAuth, createHostedEnrollmentService({ ...runtime,
+      const refused = await f.post("/redeem", q.registrationAuth, createHostedEnrollmentService({ ...runtime,
         registrar: { ...runtime.registrar, async signTransaction() { throw Error("unexpected second signer"); } },
       }));
-      assert.deepEqual(other, { status: 409, body: { error: "hosted_sender_nonce_unobserved" } });
+      assert.deepEqual(refused, { status: 409, body: { error: "hosted_sender_nonce_unobserved" } });
       assert.deepEqual(await allOperations(db, q.e.id), []);
       await budget(2);
     }
+    await assert.rejects(run("diagnose"), /verified_disarm_required/);
     assert.equal((await run("disarm")).phase, "contained");
     assert.equal(worker.armed, false);
     await assert.rejects(next(), /other_registration_pending/);
     const recovery = await runOrigin(await journal(), a, io, "plan");
     assert.equal(recovery.phase, "observe-only");
     assert.equal(recovery.originalHash, hash);
+    async function diagnose(observation: "unconfirmed" | "safe" | "unavailable", receiptRecorded: boolean) {
+      const files = await readdir(dir);
+      let reads = 0;
+      const report = await runOrigin(dir, selected, { ...io, query(sql, params) {
+        assert.equal(++reads, 1);
+        return io.query(sql, params);
+      } }, "diagnose", review);
+      assert.deepEqual(await readdir(dir), files);
+      assert.equal(reads, 1);
+      const safe = observation === "safe", count = safe ? 0 : accepted ? 1 : 2;
+      assert.equal(report.phase, safe ? "confirmed" : "unresolved");
+      assert.equal(report.originalHash, other ? null : hash);
+      assert.equal(report.registration?.transactionHash, safe ? hash : undefined);
+      assert.deepEqual("diagnostic" in report && report.diagnostic, {
+        state: safe ? "consumed" : other ? "prepared" : "dispatched",
+        remainingAttempts: other ? 1 : 0, authorizationExpiresAt: (other ? q : p).e.expiresAt,
+        observation, receiptRecorded, otherPending: other ? 1 : 0,
+        holds: { count, reservedWei: String(bound * BigInt(count)), selected: !safe,
+          unmatched: accepted ? 0 : 1, unmatchedWei: accepted ? "0" : String(bound),
+          coverage: "global-registration-only" },
+        handoff: safe ? [] : other ? ["other-pending", "unmatched-hold"] : accepted ? ["original"] : ["original", "unmatched-hold"],
+      });
+      const output = JSON.stringify(report);
+      for (const privateValue of [saved.raw!, ...(other ? [hash, p.e.id, first.config.app.origin, first.profile.communityId]
+        : [q.e.id, second.config.app.origin, second.profile.communityId])]) assert(!output.includes(privateValue));
+    }
+    await assert.rejects(runOrigin(dir, selected, io, "diagnose", publicId()), /origin_review_required/);
+    await diagnose("unconfirmed", false);
+    if (accepted) {
+      state.failRpc = true;
+      try { await diagnose("unavailable", false); }
+      finally { state.failRpc = false; }
+    }
+    await budget(accepted ? 1 : 2);
+    assert.deepEqual(await original(), saved);
     const expires = p.e.expiresAt;
     assert.equal(expires - saved.last_dispatch, policy.challengeSeconds);
     await assert.rejects(requireActive(db, p.e, expires), /enrollment_inactive/);
@@ -150,6 +191,7 @@ for (const outcome of ["before transport", "late receipt", "replaced inclusion"]
       assert.equal((await run("observe-inclusion")).phase, "included");
       assert.equal((await run("observe")).phase, "dispatched");
       await budget(1);
+      await diagnose("unconfirmed", true);
       await assert.rejects(next(), /other_registration_pending/);
       if (outcome === "replaced inclusion") {
         // Replace the provisional block with an empty chain at the same heights.
@@ -159,7 +201,9 @@ for (const outcome of ["before transport", "late receipt", "replaced inclusion"]
       }
     }
     state.heldSafe = undefined;
-    const result = await status(), final = await run("observe");
+    const result = await status();
+    await diagnose(outcome === "late receipt" ? "safe" : "unconfirmed", outcome === "late receipt");
+    const final = await run("observe");
     if (outcome === "late receipt") {
       assert.equal(result.state, "consumed");
       assert.equal(final.phase, "closed");
@@ -175,7 +219,7 @@ for (const outcome of ["before transport", "late receipt", "replaced inclusion"]
     } else {
       assert.equal(result.state, "dispatched");
       assert.equal(result.receipt, null);
-      assert.equal(final.phase, "dispatched");
+      assert.equal(final.phase, other ? "prepared" : "dispatched");
       assert.deepEqual(await original(), saved);
       assert.equal(await nonce("latest"), start);
       await assert.rejects(next(), /other_registration_pending/);
