@@ -17,11 +17,9 @@ import {
   type VerifiedPublication,
 } from "./model.ts";
 import { isOfCommunity, markCommunity, ofCommunity, uploadOutcome, type FileFault } from "./provider-answers.ts";
-import { OPERATOR_RELEASED } from "./operator-recovery.ts";
 import { CHECK_REPEATED, RecognitionStore, SERVICE_FAILING, UPLOAD_REPEATED } from "./store.ts";
 import {
-  cancelledRecording,
-  endedRecording,
+  removalStart,
   FILE_LEFT,
   noteFileLeft,
   REMOVAL_GIVEN_UP_AFTER_MS,
@@ -285,77 +283,57 @@ export async function advanceEnrollment(
     const enrollment = await store.enrollment(id);
     const publication = await store.source(id);
     if (!publication) {
-      if (r.state === "pending") {
-        if (!(await store.uploadHistory(r)).outstanding) {
-          r = await store.transition(r, "deleted", { reason: "withdrawn_before_upload" });
-          return "deleted";
-        }
-        // A refused retry can leave an earlier send unanswered. Start the
-        // cancellation clock once, before even the first lookup can fail.
-        r = await store.transition(r, "deleting", { reason: "withdrawn_after_upload" });
+      if (r.state === "pending" && !(await store.uploadHistory(r)).outstanding) {
+        r = await store.transition(r, "deleted", { reason: "withdrawn_before_upload" });
+        return "deleted";
       }
-      if (r.provider_file_id && r.state !== "deleting")
+      // Start before even the first lookup can fail. The transition excludes
+      // every active source, including a newly published association.
+      if (r.state !== "deleting")
         r = await store.transition(r, "deleting", { fileId: r.provider_file_id });
-      const ended = await endedRecording(store.database, id) ?? await cancelledRecording(store.database, r);
-      // The next songs wait for this removal, so it does not go on for ever.
-      // The note comes first: a stop between the two repeats only the second.
+      const ended = await removalStart(store.database, id);
       const leave = async () => {
-        await noteFileLeft(store.database, r!.namespace, id, ended!, store.now(), deps.gateAlerts);
-        r = await store.transition(r!, "deleted", { reason: FILE_LEFT, reservationId: ended!.reservationId });
+        await noteFileLeft(store.database, r!.namespace, id, ended, store.now(), deps.gateAlerts);
+        r = await store.transition(r!, "deleted", { reason: FILE_LEFT, reservationId: ended.reservationId });
         return "deleted" as const;
       };
-      if (ended && store.now() - ended.at >= REMOVAL_GIVEN_UP_AFTER_MS)
-        return await leave();
-      if (!r.provider_file_id && r.state !== "deleting") {
-        const found = await deps.catalog.find(r, signal, beforeSend("lookup"), enrollment);
-        if (found.outcome === "exact") {
-          await accept(found.file);
-          return "progress";
-        }
-        if (ended && found.outcome === "ambiguous") {
-          let left = found.files.length === 0;
-          for (const file of found.files)
-            if ((await deps.catalog.remove({ ...r, state: "deleting", provider_file_id: file.fileId }, signal, beforeSend("delete"))) !== "deleted")
-              left = true;
-          return left ? "waiting" : "progress";
-        }
-        if (ended && found.outcome === "none") {
-          // Not listed an hour after an unclear or unanswered upload: a file may
-          // still turn up. After several files were removed, there is none.
-          const { outstanding } = await store.uploadHistory(r);
-          if (found.unproven || ended.reason === "catalog_unclear" || (["catalog_unanswered", OPERATOR_RELEASED].includes(ended.reason) && outstanding)) return await leave();
-          r = await store.transition(r, "deleted", { reason: "catalog_files_removed" });
-          return "deleted";
-        }
-        // Absence after an unknown send is not proof that no provider object exists.
-        return "waiting";
-      }
+      if (store.now() - ended.at >= REMOVAL_GIVEN_UP_AFTER_MS) return await leave();
+
       const { missing, removed } = await store.cleanupFiles(r);
-      if (r.provider_file_id && !removed.has(r.provider_file_id) &&
-        await deps.catalog.remove(r, signal, beforeSend("delete")) !== "deleted")
-        return "waiting";
-      if (ended || !r.provider_file_id) {
-        // Look past the selected ID. Only complete markers for this enrollment
-        // can authorize another removal. A hidden copy still needs a notice.
-        const list = () => deps.catalog.find({ ...r!, provider_file_id: null }, signal, beforeSend("lookup"), enrollment);
-        const found = await list();
-        if (found.outcome === "retryable") return "waiting";
-        const files = found.outcome === "exact" ? [found.file] : found.outcome === "ambiguous" ? found.files : [];
-        // With no known ID, an empty or title-only listing may be temporary.
-        if (!r.provider_file_id && !files.length) return "waiting";
-        for (const file of files) {
-          if (file.fileId === r.provider_file_id || removed.has(file.fileId)) return "waiting";
-          if (await deps.catalog.remove({ ...r, provider_file_id: file.fileId }, signal, beforeSend("delete")) !== "deleted")
-            return "waiting";
-          missing.delete(file.fileId);
-        }
-        // An exact match can share its title with an unmarked row. Check the
-        // remainder after the marked files have gone.
-        const rest = files.length ? await list() : found;
-        if (rest.outcome !== "none") return "waiting";
-        if (rest.unproven || missing.size) return ended ? await leave() : "waiting";
+      const primary = r.provider_file_id;
+      if (primary && !removed.has(primary)) {
+        if (await deps.catalog.remove(r, signal, beforeSend("delete")) !== "deleted") return "waiting";
+        removed.add(primary);
+        missing.delete(primary);
       }
-      r = await store.transition(r, "deleted", { fileId: r.provider_file_id });
+      // Look past the selected ID. Save every newly marked copy before
+      // removing any of them, even on the confirmation page.
+      const list = async () => {
+        const found = await deps.catalog.find({ ...r!, provider_file_id: null }, signal, beforeSend("lookup"), enrollment);
+        const files = found.outcome === "exact" ? [found.file] : found.outcome === "ambiguous" ? found.files : [];
+        const copies = files.map(file => file.fileId).filter(key => !missing.has(key) && !removed.has(key));
+        if (copies.length) {
+          r = await store.transition(r!, "deleting", { copies });
+          for (const key of copies) missing.add(key);
+        }
+        return { found, files };
+      };
+      const { found, files } = await list();
+      for (const file of files) {
+        if (removed.has(file.fileId)) return "waiting";
+        if (await deps.catalog.remove({ ...r, provider_file_id: file.fileId }, signal, beforeSend("delete")) !== "deleted")
+          return "waiting";
+        missing.delete(file.fileId);
+        removed.add(file.fileId);
+      }
+      const rest = files.length ? (await list()).found : found;
+      if (rest.outcome !== "none" || missing.size) return "waiting";
+      // A conflict or an hour of unproven answers already ended the song.
+      // For a fresh cancellation give an unanswered upload its full window.
+      if (!primary && ended.reason === "catalog_unclear") return await leave();
+      if (rest.unproven || (!removed.size && (await store.uploadHistory(r)).outstanding))
+        return ended.reason === "withdrawn" || removed.size ? "waiting" : await leave();
+      r = await store.transition(r, "deleted", { fileId: primary });
       return "deleted";
     }
     if (r.state === "pending" && await store.uploadPaused(r)) return "waiting";
@@ -384,6 +362,7 @@ export async function advanceEnrollment(
         }
         r = await store.transition(r, "failed", {
           reason: "ambiguous_catalog_record",
+          copies: found.files.map(file => file.fileId),
         });
         return "failed";
       }

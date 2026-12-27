@@ -105,35 +105,48 @@ export async function releaseEnrollment(db: D1Database, namespace: string, o: Ob
   return results[0]!.meta.changes === 1 && await endFailedEnrollment(db, namespace, s.reservation_id, now) !== null;
 }
 
-export interface EndedRecording { reservationId: string; reason: EndedEnrollment["reason"]; at: number }
-/** The ended song whose file this recording still has to give up, if any. */
-export async function endedRecording(db: D1Database, recordingId: string): Promise<EndedRecording | null> {
-  const row = await db.withSession("first-primary").prepare(`SELECT evidence_json,created_at FROM shared_recognition_events
-    WHERE recording_id=? AND kind='${ENDED_EVENT}' AND event_id>COALESCE((SELECT max(event_id) FROM shared_recognition_events
-      WHERE recording_id=? AND kind='deleted'),0) ORDER BY event_id DESC LIMIT 1`)
-    .bind(recordingId, recordingId).first<{ evidence_json: string; created_at: number }>();
-  if (!row) return null;
-  const { reservationId, reason } = JSON.parse(row.evidence_json) as EndedEnrollment;
-  return { reservationId, reason, at: row.created_at };
+interface EndedRecording {
+  reservationId: string | null;
+  at: number;
+  reason: EndedEnrollment["reason"] | "withdrawn";
 }
 
-/** A cancelled song whose recording is being removed, or had failed without a
- * known file before the song was ended. The time counts from that step. A removal
- * begins once, so trying it again never starts the ten minutes anew. */
-export async function cancelledRecording(db: D1Database, r: { recording_id: string; state: string; provider_file_id: string | null }): Promise<EndedRecording | null> {
-  if (r.state !== "deleting" && (r.state !== "failed" || r.provider_file_id !== null)) return null;
-  const row = await db.withSession("first-primary").prepare(`SELECT q.reservation_id,e.created_at FROM shared_recognition_reservations q
-    JOIN shared_recognition_events e ON e.recording_id=q.recording_id AND e.kind=?
-    WHERE q.recording_id=? AND q.state='cancelled' ORDER BY e.event_id DESC,q.rowid DESC LIMIT 1`)
-    .bind(r.state, r.recording_id).first<{ reservation_id: string; created_at: number }>();
-  return row && { reservationId: row.reservation_id, reason: "catalog_unanswered", at: row.created_at };
+/** Use the first durable start of removal. Later deletion events only add
+ * evidence. A failed song may already have ended at the gate. For a final
+ * withdrawal, identify the reservation from the withdrawn publication. */
+export async function removalStart(db: D1Database, id: string): Promise<EndedRecording> {
+  const row = await db.withSession("first-primary").prepare(`WITH own AS (
+    SELECT * FROM shared_recognition_events WHERE recording_id=?1
+      AND kind IN ('failed','withdrawal','deleting','${ENDED_EVENT}') AND event_id>COALESCE(
+      (SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=?1 AND kind='deleted'),0))
+    SELECT e.kind,e.created_at,e.evidence_json,
+      (SELECT created_at FROM own WHERE kind='failed' ORDER BY event_id DESC LIMIT 1) AS failed_at,
+      (SELECT q.reservation_id FROM own w JOIN shared_recognition_publications p
+          ON p.recording_id=w.recording_id AND p.association_id=json_extract(w.evidence_json,'$.associationId')
+        JOIN shared_recognition_reservations q ON q.recording_id=p.recording_id AND q.publication_json=p.publication_json
+        WHERE w.kind='withdrawal' AND p.state='withdrawn' AND q.state='committed' ORDER BY w.event_id DESC LIMIT 1) AS withdrawn,
+      (SELECT reservation_id FROM shared_recognition_reservations WHERE recording_id=?1 AND state='cancelled'
+        ORDER BY rowid DESC LIMIT 1) AS cancelled
+    FROM own e WHERE kind IN ('${ENDED_EVENT}','deleting') ORDER BY event_id LIMIT 1`)
+    .bind(id).first<{ kind: string; created_at: number; evidence_json: string; failed_at: number | null;
+      withdrawn: string | null; cancelled: string | null }>();
+  if (!row) throw Error("recognition_removal_start_missing");
+  if (row.kind === ENDED_EVENT) {
+    const { reservationId, reason } = JSON.parse(row.evidence_json) as EndedEnrollment;
+    return { reservationId, reason, at: row.created_at };
+  }
+  // Cancellation of an already failed recording without a selected file
+  // has always counted from the failure, even before its first cleanup run.
+  if (row.failed_at !== null && !JSON.parse(row.evidence_json).fileId)
+    return { reservationId: row.cancelled, reason: "catalog_unanswered", at: row.failed_at };
+  return { reservationId: row.withdrawn ?? row.cancelled, reason: "withdrawn", at: row.created_at };
 }
 
 /** Tells the operator, once, that a file may still be at the provider. */
 export async function noteFileLeft(db: D1Database, namespace: string, recordingId: string, ended: EndedRecording, now: number,
   sink: RecognitionGateAlertSink = logGateAlert) {
   const evidence = hashJson({ reason: FILE_LEFT, recordingId, reservationId: ended.reservationId, endedAt: ended.at });
-  const saved = await gateEvent(db, { namespace, holder: ended.reservationId, kind: "alert", reason: FILE_LEFT, actorRole: "service", evidenceSha256: evidence, at: now },
+  const saved = await gateEvent(db, { namespace, holder: ended.reservationId ?? "catalog", kind: "alert", reason: FILE_LEFT, actorRole: "service", evidenceSha256: evidence, at: now },
     "NOT EXISTS(SELECT 1 FROM shared_recognition_gate_events WHERE namespace=? AND kind='alert' AND evidence_sha256=?)", [namespace, evidence]).run();
   if (saved.meta.changes !== 1) return;
   try { sink({ event: "recognition_gate_alert", reservationId: ended.reservationId, status: "file_left", reason: FILE_LEFT, heldMs: Math.max(0, now - ended.at) }); }

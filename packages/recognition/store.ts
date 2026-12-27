@@ -429,16 +429,18 @@ export class RecognitionStore {
   async cleanupFiles(r: Recording) {
     const { results } = await this.database.withSession("first-primary")
       .prepare(`WITH ${RecognitionStore.own} SELECT evidence_json FROM own
-        WHERE kind IN ('processing','receipt:delete') ORDER BY event_id`)
+        WHERE kind IN ('processing','failed','deleting','receipt:delete') ORDER BY event_id`)
       .bind(r.recording_id).all<{ evidence_json: string }>();
     const missing = new Set<string>(), removed = new Set<string>();
     for (const row of results) {
       const { copies, fileId, receipt } = JSON.parse(row.evidence_json);
-      for (const id of copies ?? []) missing.add(id);
-      if (fileId && (receipt?.status === 404 || (receipt?.status >= 200 && receipt.status < 300))) {
+      for (const id of copies ?? []) if (!removed.has(id)) missing.add(id);
+      // Older attempts may have only a failed receipt identifying the copy.
+      if (!fileId || !receipt || removed.has(fileId)) continue;
+      if (receipt.status === 404 || (receipt.status >= 200 && receipt.status < 300)) {
         removed.add(fileId);
         missing.delete(fileId);
-      }
+      } else missing.add(fileId);
     }
     return { missing, removed };
   }
