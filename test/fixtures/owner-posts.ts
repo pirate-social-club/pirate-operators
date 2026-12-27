@@ -93,7 +93,10 @@ export function ownerPostsFixture(
       logIndex: 0,
     };
   };
-  const head = () => 101n + BigInt(sent.length);
+  // A feed read may already have indexed the confirmed head. Each mined
+  // post needs a new block followed by its confirmation block.
+  const postBlock = (index: number) => 100n + 2n * BigInt(index);
+  const head = () => postBlock(minedTx().length) - 1n;
   const client = {
     getChainId: async () => 6343,
     getBlockNumber: async () => head(),
@@ -171,7 +174,7 @@ export function ownerPostsFixture(
         sent.push({
           raw: serializedTransaction,
           mined: false,
-          block: 100n + BigInt(sent.length),
+          block: postBlock(sent.length),
         });
       return keccak256(serializedTransaction);
     },
