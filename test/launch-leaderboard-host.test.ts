@@ -3,12 +3,16 @@ import { readFile } from "node:fs/promises";
 import test, { type TestContext } from "node:test";
 import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
 import { hashJson, hashText } from "../packages/community/common.ts";
-import type { Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
+import { validateWeb2Configuration, type Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
+import { web2ProfileDocument } from "../packages/community/web2-directory.ts";
 import { hashPrivateDanceCaptureV2 } from "../packages/dance/capture-v2.ts";
+import { danceSourceHash } from "../packages/dance-chain/v2/wire.ts";
+import { songKeyOf } from "../packages/protocol/records.ts";
 import { communityFetch, type CommunityDependencies, type CommunityEnv } from "../services/community-application.ts";
 import type { Web2CommunityDeploymentProfile } from "../services/community-deployment-profile.ts";
 import { recordLaunchDays, type LaunchAuthority, type LaunchReplay } from "../services/launch-leaderboard-host.ts";
 import { danceCaptureV2Fixture, word } from "./fixtures/dance-capture-v2.ts";
+import { a, web2DirectoryFixture } from "./fixtures/web2-directory.ts";
 
 const origin = "https://community.example";
 const friday = Date.parse("2027-01-15T17:00:00Z");
@@ -25,17 +29,29 @@ async function fixture(t: TestContext) {
   }
   const db = sqlite as unknown as D1Database;
   const f = danceCaptureV2Fixture();
-  const snapshot = { ...f.privateSnapshot, reservedAtMs: friday - 40000, expiresAtMs: friday + 20000, offer: null };
+  const { profile, config: initial } = await web2DirectoryFixture(0, "", undefined, {
+    chainId: 6343, controller: a("4"), publisher: f.legacy.source.publisher,
+  });
+  const { chainId, communityId, installationId } = profile;
+  const postId = f.wire.song.postId;
+  const song = { chainId, posts: f.pin.posts, communityId, postId };
+  // Bind both the capture and its verdict source to the directory's community.
+  const sourceHash = danceSourceHash({ ...f.domain, communityId }, {
+    ...f.pin, directory: profile.directory, directoryRuntimeHash: profile.directoryCodeHash,
+  });
+  const snapshot = { ...f.privateSnapshot, communityId, songKey: songKeyOf(song),
+    reservedAtMs: friday - 40000, expiresAtMs: friday + 20000, offer: null };
   const capture = { ...snapshot, captureHash: hashPrivateDanceCaptureV2(snapshot), consent: null };
   const consent = f.receipt(capture);
-  const { communityId, learner, captureId } = capture;
+  const { learner, captureId } = capture;
   const { accountId, wallet } = learner;
-  const installationId = word(81), postId = f.wire.song.postId;
-  const song = { chainId: 6343, posts: f.pin.posts, communityId, postId };
-  const deployment = {
-    schema: "pirate.community-deployment/2", origin, posts: { address: song.posts, deploymentBlock: "1" },
-    directoryProfile: { chainId: song.chainId, communityId, installationId },
-  } as Web2CommunityDeploymentProfile;
+  const deployment: Web2CommunityDeploymentProfile = {
+    schema: "pirate.community-deployment/2", origin, name: "Community", planId: "1".repeat(64),
+    postingPeriod: "weekly", rpcUrl: "https://rpc.example", managedOrigin: "https://managed.example",
+    ipfsGateways: ["https://gateway.example"], directoryProfile: web2ProfileDocument(profile),
+    posts: { address: song.posts, runtimeCodeHash: f.pin.postsRuntimeHash, deploymentBlock: "1" },
+    freshness: { maxSafeBlockAgeSeconds: "100" },
+  };
   const token = "a".repeat(64);
   await db.prepare("INSERT INTO application_identity VALUES(1,?,?)").bind(communityId, origin).run();
   await db.prepare("INSERT INTO community_accounts VALUES(?,?,0)").bind(accountId, word(83)).run();
@@ -49,7 +65,7 @@ async function fixture(t: TestContext) {
     trustedSubmittedAtMs: friday - 1, reviewDeadlineMs: receipt.reviewDeadlineMs, verdict: "pass", publicationMode: "canonical-chain/1" };
   const observation = { submissionId: captureId, commandId: "decision", intentIntegrityHash: hashJson(preimage),
     verdict: "pass", canonical: true, removed: false, finality: "safe", verification: "coordinator-validated/1",
-    source: f.legacy.source, evidenceHash: word(84) };
+    source: { ...f.legacy.source, communityId, sourceHash }, evidenceHash: word(84) };
   await db.prepare("INSERT INTO dance_captures VALUES(?,?,?,'capture','request',?)")
     .bind(captureId, communityId, accountId, JSON.stringify(capture)).run();
   await db.prepare("INSERT INTO dance_consents VALUES(?,?)").bind(captureId, JSON.stringify(consent)).run();
@@ -65,7 +81,7 @@ async function fixture(t: TestContext) {
   const entry = {
     activity: "dance", sourceId: captureId, accountId, bindingId: "binding", learner: wallet,
     version: 1, verified: true, outcome: "qualified", handle: "member-1", policy: word(85),
-    sourceHash: f.legacy.source.sourceHash, evidence: hashJson({ receipt, preimage, observation }),
+    sourceHash, evidence: hashJson({ receipt, preimage, observation }),
   } as const;
   const replay: LaunchReplay = {
     installationId, song, readable: true, complete: true, from: launchAt, through: friday / 1000 + 10,
@@ -87,7 +103,8 @@ async function fixture(t: TestContext) {
     communityFetch(new Request(origin + url, init), { DB: db } as CommunityEnv, ports);
   const record = () => recordLaunchDays(db, deployment, postId, authority, now);
   const board = async () => (await get()).json();
-  return { sqlite, db, get, board, record, observe, replay, authority, ports, path, cookie, entry, song };
+  return { sqlite, db, get, board, record, observe, replay, authority, ports, path, cookie, entry, song,
+    deployment, profile, initial: { ...initial, postsContract: song.posts, learningRecords: f.pin.learningRecords } };
 }
 
 test("only same-origin session GET can read a configured song, with no identity parameters", async t => {
@@ -224,22 +241,15 @@ test("a replay cannot replace a missing signed result with a claimed pass", asyn
 
 async function namedFixture(t: TestContext) {
   const base = await fixture(t);
-  const { db, ports, get, song, path, entry } = base;
-  const deployment = ports.deployment as Web2CommunityDeploymentProfile;
+  const { db, ports, get, song, path, entry, deployment, profile, initial } = base;
   const page = "https://page.example", other = "https://second.example";
-  const planId = "1".repeat(64);
-  deployment.planId = planId;
-  const profile = deployment.directoryProfile;
-  const directory = "0x1111111111111111111111111111111111111111";
-  Object.assign(profile, { communityKey: word(110), directory });
-  const config = {
-    schema: "pirate.community-config/4", chainId: 6343, directory, configurationRevision: 2,
-    communityId: song.communityId, communityKey: profile.communityKey, installationId: profile.installationId,
-    postsContract: song.posts, app: { origin, label: "Community", memberOrigins: [page, other] },
-  } as Web2CommunityConfig;
+  const config = validateWeb2Configuration({
+    ...initial, configurationRevision: 2,
+    app: { origin, label: deployment.name, memberOrigins: [page, other] },
+  } satisfies Web2CommunityConfig, profile);
   ports.settledConfiguration = async () => config;
   const token = "b".repeat(64);
-  const scope = "named-member:" + hashJson([planId, config, page]);
+  const scope = "named-member:" + hashJson([deployment.planId, config, page]);
   const until = friday + 30000;
   await db.prepare("INSERT INTO community_sessions VALUES(?,?,?,?,'binding',?,?)")
     .bind(hashText(token), song.communityId, scope, entry.accountId, "until:" + until + ":" + entry.learner, until).run();

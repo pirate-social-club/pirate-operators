@@ -37,28 +37,50 @@ async function mount() {
     publicService: "https://service.invalid", expectedCommunityId: communityId, communityOrigin: canonicalOrigin,
     memberGeneration: 2,
   }));
-  vi.stubGlobal("pirateAddressGuard", vi.fn());
+  const guard: NonNullable<Window["pirateAddressGuard"]> = (send, url, init) => send(url, init);
+  vi.stubGlobal("pirateAddressGuard", guard);
   const service = await import("../src/live/member-service.ts");
   const { memberSongBoard } = await import("../src/live/member-song-board.ts");
   const until = Date.now() + 60_000;
   sessionStorage.setItem("pirate.named-member.scope", JSON.stringify({
     scope: JSON.stringify([location.origin, communityId, canonicalOrigin, 2, authority]), until,
   }));
-  sessionStorage.setItem("pirate.named-member.token", "a".repeat(64));
+  const token = "a".repeat(64);
+  sessionStorage.setItem("pirate.named-member.token", token);
   expect(service.configureNamedMember({
     schema: "pirate.community-client-config/1", communityId, canonicalOrigin, apiBase: "/api",
     protocolVersions: [5], defaultLanguage: "en", supportedLanguages: ["en"], mirrors: [],
     memberAccess: { authority, generation: 2, origins: [location.origin] },
   }, () => import("../src/live/member-actions.ts"))).toBe(true);
   service.resumeNamedSession();
-  const session: CommunitySessionView = await (await service.memberFetch("/api/session", {}, async () =>
-    Response.json({ authenticated: true, communityId, authorId: scope.viewerId, generation: 2,
-      expiresAt: until, expiresInMs: 60_000, publicResults: "unavailable", publisher: false }))).json();
+  const login = vi.fn<typeof fetch>(async () => Response.json({
+    authenticated: true, communityId, authorId: scope.viewerId, generation: 2,
+    expiresAt: until, expiresInMs: 60_000, publicResults: "unavailable", publisher: false,
+  }));
+  const session: CommunitySessionView = await (await service.memberFetch("/api/session", {}, login)).json();
+  expect(login).toHaveBeenCalledExactlyOnceWith("https://service.invalid/api/named/session", expect.objectContaining({
+    method: "POST", credentials: "omit", headers: { "content-type": "application/json", authorization: "Bearer " + token },
+  }));
+  expect(JSON.parse(String(login.mock.calls[0][1]?.body))).toEqual({ communityId, generation: 2 });
+  expect(service.namedChatLease(session.csrf)).toBeDefined();
 
-  // Stand in only for the HTTP boundary. The named action rule lives on a separate change.
+  // Let the named action load and dispatch before withdrawing a grant or answering the read.
   const reads: { signal: AbortSignal; answer(reply: Response): void }[] = [];
-  const get = vi.spyOn(service, "memberFetch").mockImplementation((_path, init) =>
+  const send = vi.fn<typeof fetch>((_url, init) =>
     new Promise<Response>(answer => reads.push({ signal: init!.signal!, answer })));
+  vi.stubGlobal("fetch", send);
+  const get = vi.spyOn(service, "memberFetch");
+  async function read(n: number) {
+    await vi.waitFor(() => expect(reads).toHaveLength(n));
+    const request = reads[n - 1];
+    expect(send).toHaveBeenNthCalledWith(n, "https://service.invalid/api/named/actions/posts/" + postId + "/leaderboard",
+      expect.objectContaining({ method: "GET", credentials: "omit", mode: "cors", cache: "no-store",
+        redirect: "error", referrerPolicy: "no-referrer", signal: request.signal }));
+    expect([...new Headers(send.mock.calls[n - 1][1]?.headers)]).toEqual([["authorization", "Bearer " + token]]);
+    expect(request.signal).toBe(get.mock.calls[n - 1][1]?.signal);
+    expect(request.signal.aborted).toBe(false);
+    return request;
+  }
   const grant: SongBoardAdmission = { verified: true, scope, marker: session.csrf, sessionGeneration: 3,
     authority: service.namedGrant(), expiresAt: until };
   const [admission, admit] = createSignal<SongBoardAdmission>();
@@ -82,7 +104,7 @@ async function mount() {
   flush();
   const open = () => host.querySelector("button");
   const dialog = () => host.querySelector<HTMLElement>('[role="dialog"]');
-  return { grant, admit, get, reads, recheck, change, open, dialog, service };
+  return { grant, admit, get, reads, read, recheck, change, open, dialog, service };
 }
 
 test("only a live, independently matching admission reads the exact post once through Back", async () => {
@@ -94,16 +116,22 @@ test("only a live, independently matching admission reads the exact post once th
   page.admit({ ...page.grant });
   flush();
   window.pirateAddressGuard = guard;
+  // The missing guard short-circuits before admission() is tracked. Reselect with no grant.
+  page.admit(undefined);
+  page.change(4);
+  flush();
+  const grant = { ...page.grant, sessionGeneration: 4 };
   for (const patch of [
     { authority: "" }, { marker: "other" }, { sessionGeneration: 2 }, { expiresAt: Date.now() - 1 },
     ...Object.keys(scope).map(key => ({ scope: { ...scope, [key]: id("9") } })),
   ]) {
-    page.admit({ ...page.grant, ...patch });
+    page.admit({ ...grant, ...patch });
     flush();
   }
   expect(page.get).not.toHaveBeenCalled();
-  page.admit(page.grant);
+  page.admit(grant);
   flush();
+  await page.read(1);
   expect(page.get).toHaveBeenCalledWith("/api/posts/" + scope.postId + "/leaderboard",
     { signal: page.reads[0].signal });
   page.reads[0].answer(Response.json(board));
@@ -133,6 +161,7 @@ test("rotation, withdrawal and a lost tab suppress late bodies and a stale refus
   const page = await mount();
   page.admit(page.grant);
   flush();
+  await page.read(1);
   let finish!: (value: unknown) => void;
   const pending = Response.json({});
   const body = vi.spyOn(pending, "json").mockImplementation(() => new Promise(resolve => { finish = resolve; }));
@@ -142,10 +171,12 @@ test("rotation, withdrawal and a lost tab suppress late bodies and a stale refus
   flush();
   page.admit({ ...page.grant, sessionGeneration: 4 });
   flush();
+  await page.read(2);
   page.admit(undefined);
   flush();
   page.admit({ ...page.grant, sessionGeneration: 4 });
   flush();
+  await page.read(3);
   page.service.forgetNamedSession();
   flush();
   expect(page.reads).toHaveLength(3);
@@ -161,6 +192,7 @@ test("rotation, withdrawal and a lost tab suppress late bodies and a stale refus
 
 test("malformed standings stay hidden and a current 401 rechecks without anonymous fallback", async () => {
   const page = await mount();
+  let count = 0;
   for (const body of [
     { ...board, rows: [first, { ...first, handle: id("8") }] },
     { ...board, viewer: { ...board.viewer, week: [true] } },
@@ -169,14 +201,14 @@ test("malformed standings stay hidden and a current 401 rechecks without anonymo
   ]) {
     page.admit({ ...page.grant });
     flush();
-    page.reads.at(-1)!.answer(Response.json(body));
+    (await page.read(++count)).answer(Response.json(body));
     await new Promise(resolve => setTimeout(resolve, 0));
     flush();
     expect(page.open()).toBeNull();
   }
   page.admit(page.grant);
   flush();
-  page.reads.at(-1)!.answer(new Response(null, { status: 401 }));
+  (await page.read(7)).answer(new Response(null, { status: 401 }));
   await vi.waitFor(() => expect(page.recheck).toHaveBeenCalledOnce());
   page.admit({ ...page.grant });
   flush();
