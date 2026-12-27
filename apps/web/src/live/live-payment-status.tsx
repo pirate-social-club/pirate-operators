@@ -231,7 +231,7 @@ export function LiveOrder(props: {
   /** What the payer pays for. */
   title?: string;
   /** The host's own stream. Its link can go to a sponsor while nothing is paid. */
-  share?: { title: string; warning?: string };
+  share?: { title: string; warning?: string; expiring?: () => boolean };
 }) {
   type Public = Awaited<ReturnType<LiveCheckout["status"]>>;
   type Order = { value: Public; payment: PaymentState };
@@ -592,8 +592,14 @@ export function LiveOrder(props: {
     return { mark: "uncertain", detail: dontPayAgain, button: again,
       title: now.unseen ? "Couldn’t find your payment" : "Couldn’t check your payment" };
   };
-  /** Both were charged: which storage has to wait, until when, and how it is used. */
+  /** A host can still follow an existing payment while sign-in is too short for a new one. */
+  const shares = () => !!props.share && !!view()?.open && !sentElsewhere();
+  const needsSignIn = () => shares() && props.share?.expiring?.();
   const shown = (value: Public): Screen => {
+    if (needsSignIn()) return { mark: "recoverable", title: "Sign in again",
+      detail: "Your sign-in ends soon. Sign in again before going live.",
+      button: props.signIn && { label: "Sign in", press: props.signIn } };
+    // Both were charged: which storage has to wait, until when, and how it is used.
     const now = screen(value), other = second();
     if (!other || now.mark !== "done") return now;
     const currentNow = props.client.clock.serverNow() ?? Date.now();
@@ -613,8 +619,6 @@ export function LiveOrder(props: {
     const step = payer()?.step();
     return view()?.tx ?? (view()?.open && step?.kind === "approval" ? step.hash : undefined);
   };
-  /** The link can still be sent while nobody has begun to pay. */
-  const shares = () => !!props.share && !!view()?.open && !sentElsewhere();
   /** This wallet cannot pay the order, and nothing was sent from it. */
   const wrongWallet = () => {
     const step = payer()?.step(), now = view();
@@ -627,7 +631,7 @@ export function LiveOrder(props: {
       : { mark: "waiting", title: "Opening this payment" }} />
   }>
     {value => <PayFrame onClose={props.leave} held={held()} screen={shown(value)} tx={tx()} extra={<>
-      <Show when={shares()}>
+      <Show when={shares() && !needsSignIn()}>
         <Show when={props.share?.warning && !screen(value).amount}><p class="text-center text-muted-foreground">{props.share?.warning}</p></Show>
         <Show when={hasWallet() && !screen(value).button}>
           <Show when={!clockOff()} fallback={<Button class="w-full" size="lg" disabled>Pay</Button>}>

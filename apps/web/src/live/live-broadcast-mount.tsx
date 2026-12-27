@@ -147,12 +147,22 @@ function PaidLiveHost(props: HostProps) {
     const server = clock.serverNow();
     return server !== undefined ? performance.now() + Math.max(0, props.host.expiresAt - server) : undefined;
   };
-  const expiring = () => {
-    if (sessionExpiring()) return true;
+  const timeToSignIn = () => {
     const mono = sessionMono();
-    if (mono !== undefined) return mono - performance.now() < LIVE_MIN_SESSION_MS;
-    if (props.host.expiresAt === undefined) return false;
-    return props.host.expiresAt - Date.now() < LIVE_MIN_SESSION_MS;
+    const left = mono !== undefined ? mono - performance.now()
+      : props.host.expiresAt !== undefined ? props.host.expiresAt - Date.now() : Infinity;
+    return left - LIVE_MIN_SESSION_MS;
+  };
+  // A quote or invitation can stay open across the sign-in boundary.
+  const [checkTime, setCheckTime] = createSignal(0);
+  createEffect(() => { checkTime(); return timeToSignIn(); }, left => {
+    if (!Number.isFinite(left) || left < 0) return;
+    const timer = setTimeout(() => setCheckTime(n => n + 1), Math.min(left + 1, 2_147_483_647));
+    return () => clearTimeout(timer);
+  });
+  const expiring = () => {
+    checkTime();
+    return sessionExpiring() || timeToSignIn() < 0;
   };
   const [releaseNotice, setReleaseNotice] = createSignal("");
   const [otherPurchaseNotice, setOtherPurchaseNotice] = createSignal(false);
@@ -369,7 +379,7 @@ function PaidLiveHost(props: HostProps) {
       const { setup } = untrack(reservation)!;
       return <LiveOrder handle={handle} community={setup.communityId} client={client}
         payer={props.host.mossAddress} current={currentToken} leave={props.onClose} signIn={props.signIn}
-        share={{ title: setup.title, warning: captureNotice() }}
+        share={{ title: setup.title, warning: captureNotice(), expiring }}
         released={renew}
         ready={tx => setCapture({setup, handle, tx})} />;
     }}

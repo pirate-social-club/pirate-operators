@@ -147,19 +147,26 @@ export function liveClient(
       // A reply can stall before headers or while reading JSON. Reconcile
       // with the same setup and capture while the server can still accept
       // a pulse. A late response never owns the recorder.
+      // One action gets at most two five-second attempts. A suspended tab
+      // can wake after the capture has expired, even on systems where the
+      // monotonic clock stopped during sleep.
+      const began = performance.now(), wall = Date.now();
+      const elapsed = () => Math.max(performance.now() - began, Date.now() - wall);
+      const timeout = new DOMException("live_request_timeout", "TimeoutError");
       const start = async () => {
+        const at = elapsed();
+        const until = Math.min(at + START_TIMEOUT_MS, 2 * START_TIMEOUT_MS);
+        if (at >= until) throw timeout;
         const controller = new AbortController();
-        const timeout = new DOMException("live_request_timeout", "TimeoutError");
-        const until = performance.now() + START_TIMEOUT_MS;
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           const answer = await Promise.race([
             call<LiveGoLiveResponse>(`/api/live/setup/${id}/go-live`, { method: "POST", signal: controller.signal }),
             new Promise<never>((_, reject) => {
-              timer = setTimeout(() => { reject(timeout); controller.abort(timeout); }, START_TIMEOUT_MS);
+              timer = setTimeout(() => { reject(timeout); controller.abort(timeout); }, until - at);
             }),
           ]);
-          if (performance.now() >= until) throw timeout;
+          if (elapsed() >= until) throw timeout;
           return answer;
         } finally { clearTimeout(timer); }
       };
