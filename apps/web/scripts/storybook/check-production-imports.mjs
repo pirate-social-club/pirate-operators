@@ -59,6 +59,8 @@ const supportPaths = [
   "src/shell/song-trivia.tsx",
   "src/shell/management/trivia-settings.tsx",
   "src/shell/management/provider-flow.ts",
+  "src/shell/management/provider-preview.ts",
+  "src/shell/management/provider-management-fixture.tsx",
   "src/shell/management/provider-screen.tsx",
   "src/shell/trivia-model-picker.tsx",
   "../../packages/community/trivia-settings.ts",

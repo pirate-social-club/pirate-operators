@@ -4,9 +4,7 @@ import { createSignal, flush } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
 import type { ScreenHost } from "../../../test/fixtures/trivia-screen-contract.ts";
 import { ProviderSetup } from "../../community-wizard/src/setup/provider-setup.tsx";
-import { CommunityManagement } from "../src/shell/management/community-management.tsx";
-import { ACCOUNTS, SETTINGS } from "../src/shell/management/community-management.fixtures.ts";
-import type { ManagementSection } from "../src/shell/management/management-shell.tsx";
+import { Management } from "../src/shell/management/provider-management-fixture.tsx";
 import type { OwnerProviders } from "../src/shell/management/provider-access.ts";
 
 // Load the Node 24 host under Node conditions, outside the browser module graph.
@@ -38,17 +36,6 @@ function mount(view: () => JSX.Element) {
   const close = () => { if (root.isConnected) { dispose(); root.remove(); } };
   cleanup.push(close);
   return close;
-}
-
-function Management(props: { providers?: OwnerProviders; start?: ManagementSection }) {
-  const [section, select] = createSignal<ManagementSection | null>(props.start ?? null);
-  const unused = async (): Promise<never> => { throw Error("Unexpected settings action"); };
-  return <CommunityManagement communityId="fixture" settings={SETTINGS} providers={props.providers}
-    actions={{ saveProfile: unused, saveLink: unused, removeLink: unused, checkConnection: unused, replaceKey: unused,
-      disconnectTelegram: unused, restorePost: unused, openAddress: vi.fn() }}
-    section={section()} onSection={select} onExit={vi.fn()} onVerdict={unused} renderDance={() => null}
-    dances={[]} tasks={[]} songs={[]} payments={{ accounts: ACCOUNTS, onCheck: unused, onPay: unused }}
-    rewards={{ state: "ready", past: [], drawing: "", onRetry: vi.fn() }} />;
 }
 
 const content = () => document.querySelector("main")!;
@@ -169,6 +156,7 @@ test("skip, replace and disconnect affect only the selected connection", async (
   await click("Save");
   await see("Connected");
   expect((await host.read()).openrouter.generation).toBe(2);
+  expect(host.state.lastKey).toBe("replacement");
   await click("Disconnect");
   await click("Cancel");
   await see("Connected");
@@ -239,6 +227,17 @@ test("smaller known credit gates setup, missing models and fresh prices require 
   await click("Save");
   await see("Connected");
   expect((await host.read()).openrouter.saved?.dailyCents).toBe(200);
+  host.state.balance = null;
+  host.state.allowance = null;
+  await click("Edit model and limit");
+  await see("Daily limit (USD)");
+  await enter("1.65", "input[inputmode=decimal]");
+  await click("Save");
+  await see("$1.65");
+  await click("Replace key");
+  await router("fixture-new-key");
+  await choose();
+  expect(button("Save")?.disabled).toBe(true);
   close();
 });
 
@@ -323,8 +322,60 @@ test("a credit drop or a vanished model at confirmation cannot substitute or sav
   await router();
   await choose();
   host.state.models = false;
+  host.state.alternative = true;
   await click("Save");
-  await see("No compatible models");
+  await see("Model unavailable");
   expect(button("Save")?.disabled).toBe(true);
   expect((await host.read()).openrouter.saved).toBeNull();
+});
+
+test("an unconfirmed write permits readback only until a newer receipt arrives", async () => {
+  const host = await setup();
+  mount(() => <Management providers={host.ports} start="genius" />);
+  await enter("fixture-token");
+  host.state.drop = true;
+  await click("Save");
+  await see("Change unconfirmed");
+  expect(button("Save")).toBeUndefined();
+  await click("Check again");
+  await see("Change unconfirmed");
+  expect((await host.read()).genius.saved).toBeNull();
+  await host.saveElsewhere("genius");
+  await click("Check again");
+  await see("Settings changed");
+  expect((await host.read()).genius.generation).toBe(1);
+});
+
+test("unmount during the fresh pricing check cannot save and denied access never returns credit", async () => {
+  const host = await setup();
+  const close = mount(() => <Management providers={host.ports} start="openrouter" />);
+  await router();
+  await choose();
+  host.state.pause = true;
+  await click("Save");
+  await wait(() => expect(host.calls).toEqual(["key", "key"]));
+  close();
+  host.resume();
+  await host.drain();
+  expect((await host.read()).openrouter.saved).toBeNull();
+  host.state.authorized = false;
+  await expect(host.ports.openrouter!.read()).rejects.toThrow("Owner access required");
+  await expect(host.ports.openrouter!.open()).rejects.toThrow("Owner access required");
+  mount(() => <Management providers={host.ports} start="openrouter" />);
+  await see("Unavailable");
+  expect(content().textContent).not.toContain("$");
+});
+
+test("an offline check shows a recoverable error without keeping the entered secret", async () => {
+  const host = await setup();
+  mount(() => <Management providers={host.ports} start="genius" />);
+  host.state.offline = true;
+  await enter("fixture-token");
+  await click("Save");
+  await see("Couldn’t check");
+  expect(content().querySelector<HTMLInputElement>("input")!.value).toBe("");
+  host.state.offline = false;
+  host.state.loseReply = true;
+  await genius();
+  expect((await host.read()).genius.generation).toBe(1);
 });
