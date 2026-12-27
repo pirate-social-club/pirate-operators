@@ -42,7 +42,7 @@ import { releasePostsFixture } from "./fixtures/release-posts.ts";
 const learner = privateKeyToAccount(`0x${"33".repeat(32)}`);
 
 test("live publication requires the designated host wallet and the post URL reads live then replay anonymously", async () => {
-  const community = await communityRuntime();
+  const community = await communityRuntime({ profiles: true });
   try {
     const configuration = validateConfig({
       ...baselineConfiguration,
@@ -221,11 +221,22 @@ test("live publication requires the designated host wallet and the post URL read
     assert.equal((await call(chatPath, "POST", JSON.stringify({ ...first, isHost: true }), jsonHeaders(learnerHeaders)))!.status, 400);
     const readChat = async (after: string) => ((await (await withChat(after,
       "/api/public/live-post/" + liveMeta.broadcast.slug))!.json()) as { chat: Chat }).chat;
+    const profiles = {
+      db: community.db, context, freshController: async () => publisher.address,
+      publicPosts: async () => { throw new Error("No feed needed"); },
+    };
+    const profile = await communityProfilesApi(new Request(context.origin + "/api/profile/owner", {
+      method: "PUT", headers: jsonHeaders(learnerHeaders),
+      body: JSON.stringify({ mutationId: crypto.randomUUID(), expectedRevision: 0,
+        displayName: "viewer.example", bio: null, avatarRef: null, coverRef: null }),
+    }), profiles);
+    assert.equal(profile!.status, 200);
     const sends = await Promise.all([sendChat(learnerHeaders), sendChat(learnerHeaders)]);
     for (const sent of sends) assert.equal(sent!.status, 200);
     const visible = await readChat("start");
     assert.equal(visible.messages.length, 1);
     assert.equal(visible.messages[0].isHost, false);
+    assert.equal(visible.messages[0].name, "viewer.example");
     assert.equal(visible.messages[0].text, first.text);
     assert.equal((await sendChat(learnerHeaders, { ...first, text: "Changed" }))!.status, 409);
     assert.equal((await sendChat(learnerHeaders, { ...first, requestId: crypto.randomUUID() }))!.status, 429);
@@ -268,10 +279,7 @@ test("live publication requires the designated host wallet and the post URL read
     const block = await communityProfilesApi(new Request(
       context.origin + "/api/profile/operator/block/" + visible.messages[0].authorId,
       { method: "POST", headers: jsonHeaders(ownerHeaders), body: JSON.stringify({ blocked: true }) },
-    ), {
-      db: community.db, context, freshController: async () => publisher.address,
-      publicPosts: async () => { throw new Error("No feed needed"); },
-    });
+    ), profiles);
     assert.equal(block!.status, 200);
     assert.equal((await sendChat(learnerHeaders))!.status, 403);
     const filtered = await readChat(back.cursor);

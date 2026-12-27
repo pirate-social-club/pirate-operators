@@ -22,10 +22,11 @@ function valid(update: unknown): update is LiveChatUpdate {
       (m.avatar === undefined || (typeof m.avatar === "string" && m.avatar.startsWith("/api/public/"))));
 }
 
-export function createLiveChat(auth: ChatAuth) {
-  const [messages, setMessages] = createSignal<LiveChatMessage[]>([]);
+export function createLiveChat(auth: ChatAuth, watching?: () => string | undefined) {
+  const [messages, setMessages] = createSignal<LiveChatMessage[]>([], { ownedWrite: true });
   const [rejected, setRejected] = createSignal("");
   let post = "", cursor = "start", revision = 0, sending = false;
+  let room = 0;
   let retry: { token: string; text: string; requestId: string } | undefined;
   function access(): "signing-in" | "ready" | "signed-out" {
     if (auth.signingIn?.()) return "signing-in";
@@ -34,6 +35,7 @@ export function createLiveChat(auth: ChatAuth) {
   }
   function clear() {
     revision++;
+    room++;
     post = "";
     retry = undefined;
     cursor = "start";
@@ -56,7 +58,7 @@ export function createLiveChat(auth: ChatAuth) {
     const at = ++revision;
     return { cursor, receive(broadcast: PublicLiveBroadcastView, update: unknown) {
       if (at !== revision) return;
-      if (broadcast.state !== "live" || !valid(update)) return clear();
+      if (broadcast.state !== "live" || !/^0x[0-9a-f]{64}$/.test(broadcast.postId) || !valid(update)) return clear();
       if (post !== broadcast.postId) {
         clear();
         if (!update.reset) return;
@@ -66,7 +68,9 @@ export function createLiveChat(auth: ChatAuth) {
     } };
   }
   async function send(raw: string): Promise<"sent" | "failed" | "too-fast"> {
-    const text = raw.trim(), token = auth.csrf(), target = post;
+    const text = raw.trim(), token = auth.csrf(), target = post, currentRoom = room;
+    const expected = watching?.();
+    if (expected && expected !== target) return "failed";
     if (!target || !text || text.length > CHAT_LENGTH || sending || access() !== "ready") return "failed";
     sending = true;
     try {
@@ -84,7 +88,9 @@ export function createLiveChat(auth: ChatAuth) {
       }
       if (!response.ok) return "failed";
       const reply = await response.json() as { message?: LiveChatMessage; chat?: unknown };
-      if (target !== post || !valid(reply.chat) || !reply.message?.id || auth.csrf() !== token) return "failed";
+      if (room !== currentRoom || !valid(reply.chat) || !reply.message?.id || auth.csrf() !== token) return "failed";
+      const accepted = (m: LiveChatMessage) => m.id === reply.message!.id;
+      if (!reply.chat.messages.some(accepted) && (reply.chat.reset || !messages().some(accepted))) return "failed";
       revision++;
       apply(reply.chat);
       retry = undefined;

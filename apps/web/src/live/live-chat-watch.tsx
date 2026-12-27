@@ -4,7 +4,7 @@ import { LiveWatchPage } from "../media/live-watch.tsx";
 import { createLiveChat, type ChatAuth } from "./live-chat-client.ts";
 
 export function LiveChatWatchPage(props: Parameters<typeof LiveWatchPage>[0] & { chatAuth: ChatAuth }) {
-  const chat = createLiveChat(props.chatAuth);
+  const chat = createLiveChat(props.chatAuth, () => props.postId);
   const leave = watchLiveChat(props, chat);
   onCleanup(() => { leave(); chat.clear(); });
   const optional = { chat };
