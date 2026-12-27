@@ -134,7 +134,7 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
     } else models(result, editing);
   });
   const reload = () => run(() => read());
-  void reload();
+  queueMicrotask(() => { if (live) void reload(); });
   return {
     page, saved, quote, message, busy, secret, reload,
     enter(value: string) { if (!pending) { setSecret(value); say(""); } },
