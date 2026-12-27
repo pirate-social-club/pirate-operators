@@ -183,7 +183,21 @@ cd /var/lib/hns-bootstrap
 id=$(cat container.id)
 [[ $id =~ ^[a-f0-9]{64}$ ]]
 [[ $(docker inspect -f '{{.Image}} {{.State.Running}} {{len .HostConfig.PortBindings}}' "$id") == "$(cat image.id) true 0" ]]
-docker inspect -f 'service={{.State.Status}} restarts={{.RestartCount}} policy={{.HostConfig.RestartPolicy.Name}}' "$id"
+# Manual observation allows restart history. Setup passes the required policy.
+expected=
+if (( $# )); then
+  [[ $# == 1 && ( $1 == no || $1 == unless-stopped ) ]]
+  expected=$1
+fi
+check_state() {
+  observed=$(docker inspect -f 'service={{.State.Status}} restarts={{.RestartCount}} policy={{.HostConfig.RestartPolicy.Name}}' "$id")
+  if [[ -n $expected && $observed != "service=running restarts=0 policy=$expected" ]]; then
+    printf 'Unexpected startup state (expected running, zero restarts, policy=%s): %s\n' "$expected" "$observed" >&2
+    exit 1
+  fi
+}
+check_state
+printf '%s\n' "$observed"
 timeout 12 docker exec -i "$id" node --input-type=module - <<'READ'
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -234,6 +248,8 @@ if (reply) {
     progress:chain.progress,outbound:pool.outbound}));
 }
 READ
+# Catch changes during successful requests before arming or reporting success.
+if [[ -n $expected ]]; then check_state; fi
 STATUS
   chmod 700 /usr/local/sbin/hns-status
   phase=create
@@ -255,7 +271,7 @@ STATUS
   phase=health
   for ((i=0; i<24; i++)); do
     sleep 5
-    if sample=$(/usr/local/sbin/hns-status); then
+    if sample=$(/usr/local/sbin/hns-status no); then
       break
     else
       rc=$?
@@ -268,11 +284,11 @@ STATUS
   done
   (( i < 24 ))
   sleep 12
-  /usr/local/sbin/hns-status
+  /usr/local/sbin/hns-status no
   phase=persistence
   docker update --restart=unless-stopped "$id" >/dev/null
   [[ $(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$id") == unless-stopped ]]
-  /usr/local/sbin/hns-status
+  /usr/local/sbin/hns-status unless-stopped
   echo 'Local service responded. Sync and source independence still require verification.'
 }
 main

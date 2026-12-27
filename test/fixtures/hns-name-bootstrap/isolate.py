@@ -18,7 +18,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 HELD = "776b66fb728768e3f69cbcfcfc4a5dcde686cd7ae0fd043f938e280bc0f42320"
-DIGEST = "5025d07f32e4925d4cf01ff8257523d80e3e1a551ee079a436c295fa906714d1"
+DIGEST = "55866d11459223616fc2af98bd21e72b366f37dd548e3801430f1bcb7d030e8c"
 OFFLINE = ("warm", "cold", "coldWallet", "warmRestart", "retryRestart")
 TIP = "f" * 64
 DATA = Path("var/lib/hns-chain")

@@ -9,7 +9,7 @@ import { test } from "node:test";
 
 const directory = join(import.meta.dirname, "fixtures/hns-name-bootstrap");
 const payload = join(directory, "user-data.sh");
-const digest = "5025d07f32e4925d4cf01ff8257523d80e3e1a551ee079a436c295fa906714d1";
+const digest = "55866d11459223616fc2af98bd21e72b366f37dd548e3801430f1bcb7d030e8c";
 const v2Blob = "0b32819283d1e4cac7cc2c217a0bc5ef7d336316";
 const oldDigest = "776b66fb728768e3f69cbcfcfc4a5dcde686cd7ae0fd043f938e280bc0f42320";
 const image = "sha256:" + "1".repeat(64);
@@ -38,7 +38,7 @@ function simulate(scenario: string, previous = false): Result[] | Recovery {
   assert.deepEqual(Object.keys(networkInterfaces()), ["lo"]);
   assert.equal(process.env.PIRATE_HSD_REGTEST_IMAGE, undefined);
   const raw = readFileSync(payload);
-  assert.equal(raw.length, 12343);
+  assert.equal(raw.length, 12962);
   const input = previous ? execFileSync("git", [
     "cat-file", "blob", v2Blob,
   ], { env: { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" } }) : Buffer.alloc(0);
