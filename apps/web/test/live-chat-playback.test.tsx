@@ -48,7 +48,7 @@ afterEach(() => {
 });
 
 /** A viewer 12 seconds behind the edge, as both players hold them, with a chat. */
-async function watch(kind: "hls" | "native") {
+async function watch(kind: "hls" | "native", resumeEvent: "play" | "playing" = "playing") {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
   if (kind === "native") {
     vi.spyOn(FakeHls, "isSupported").mockReturnValue(false);
@@ -63,7 +63,7 @@ async function watch(kind: "hls" | "native") {
   vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async function (this: HTMLMediaElement) {
     if (!at.paused) return;
     at.paused = false;
-    this.dispatchEvent(new Event("playing"));
+    this.dispatchEvent(new Event(resumeEvent));
   });
   const [messages, setMessages] = createSignal<readonly LiveChatMessage[]>([{ id: "1", authorId: "kite", name: "kite.pirate", text: "Hello" }]);
   let answer: ((result: "sent" | "failed") => void) | undefined;
@@ -415,6 +415,65 @@ test.each([
   ui.hidden();
   await ui.play(1);
   ui.back();
+});
+
+test.each(["hls", "native"] as const)("a nudge after a second stall cannot finish an earlier advance (%s)", async (kind) => {
+  const ui = await watch(kind);
+  ui.write("Is the album out too?");
+  const read = vi.fn(() => new Promise(() => {}));
+  vi.stubGlobal("fetch", read);
+  await ui.settle(8_000);
+  ui.hidden();
+  await ui.settle(700);
+  ui.at.time = 88.70;
+  ui.tell("timeupdate");
+  await ui.settle(4_300);
+  ui.edge(106);
+  ui.tell("timeupdate");
+  ui.hidden();
+  await ui.settle(100);
+  ui.at.time = 88.80;
+  ui.tell("seeked", "timeupdate");
+  ui.hidden();
+  // Ordinary short time updates still add up, even across a timer tick.
+  for (let step = 1; step <= 6; step++) {
+    await ui.settle(200);
+    ui.at.time += 0.2;
+    ui.tell("timeupdate", "timeupdate");
+  }
+  ui.back();
+  expect(read).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  ["hls", "play"], ["hls", "playing"], ["native", "play"], ["native", "playing"],
+] as const)("Play after a suspended viewer pause waits for catch-up (%s, %s)", async (kind, event) => {
+  const ui = await watch(kind, event);
+  ui.write("Is the album out too?");
+  const read = vi.fn(() => new Promise(() => {}));
+  vi.stubGlobal("fetch", read);
+  ui.at.paused = true;
+  ui.tell("pause");
+  await ui.settle(2_100);
+  expect(read).toHaveBeenCalledTimes(1);
+  ui.see("hidden");
+  // No timer, media update or metadata reply while the tab sleeps.
+  vi.setSystemTime(Date.now() + 30_000);
+  vi.spyOn(performance, "now").mockReturnValue(performance.now() + 30_000);
+  ui.see("visible");
+  expect(ui.at.paused).toBe(true);
+  ui.hidden();
+  ui.button("Play")!.click();
+  await ui.settle();
+  expect(ui.at.paused).toBe(false);
+  ui.hidden();
+  ui.edge(136);
+  ui.tell("timeupdate");
+  ui.hidden();
+  ui.at.time = 124;
+  ui.tell("seeked", "timeupdate");
+  ui.back();
+  expect(read).toHaveBeenCalledTimes(1);
 });
 
 test.each(["hls", "native"] as const)("a player that loses its playlist does not lose the delay (%s)", async (kind) => {
