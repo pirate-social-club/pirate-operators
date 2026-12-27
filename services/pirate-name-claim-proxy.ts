@@ -9,7 +9,7 @@ import type { D1Database } from "@cloudflare/workers-types";
 import { getAddress, type Hex } from "viem";
 import { accountSession, authenticatedWrite, type AuthContext } from "../packages/community/accounts.ts";
 import { CommunityError, jsonBody } from "../packages/community/common.ts";
-import { requireNonzeroBytes32 } from "../packages/community-names/v4-codec.ts";
+import { isCanonicalSharedLabel, requireNonzeroBytes32 } from "../packages/community-names/v4-codec.ts";
 import {
   importEd25519PrivateKey,
   parseEd25519PrivateKeyDer,
@@ -173,7 +173,7 @@ function isParsedConfig(
   return "getSigningKey" in cfg;
 }
 
-/** Same-origin community-server proxy for `/api/pirate-names/{mine,suggest,quote,claims,claims/:requestId}`. */
+/** Same-origin community-server proxy for `/api/pirate-names/{tlds,mine,suggest,quote,claims,claims/:requestId}`. */
 export async function pirateNamesCommunityProxyApi(
   request: Request,
   ports: PirateNamesProxyPorts,
@@ -208,31 +208,36 @@ export async function pirateNamesCommunityProxyApi(
   }
 
   // Classify supported routes strictly before forwarding anything upstream.
-  let upstreamPath: string;
+  let routeKind: "tlds" | "mine" | "suggest" | "quote" | "claims" | "claim_status";
+  let claimRequestId: string | undefined;
   let method: "GET" | "POST";
-  if (path === "/api/pirate-names/mine") {
+  if (path === "/api/pirate-names/tlds") {
     if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
     method = "GET";
-    upstreamPath = "/api/pirate-names/mine";
+    routeKind = "tlds";
+  } else if (path === "/api/pirate-names/mine") {
+    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
+    method = "GET";
+    routeKind = "mine";
   } else if (path === "/api/pirate-names/suggest") {
     if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
     method = "GET";
-    upstreamPath = "/api/pirate-names/suggest";
+    routeKind = "suggest";
   } else if (path === "/api/pirate-names/quote") {
     if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
     method = "GET";
-    const label = url.searchParams.get("label") ?? "";
-    upstreamPath = `/api/pirate-names/quote?label=${encodeURIComponent(label)}`;
+    routeKind = "quote";
   } else if (path === "/api/pirate-names/claims") {
     if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405);
     method = "POST";
-    upstreamPath = "/api/pirate-names/claims";
+    routeKind = "claims";
   } else {
     const claimMatch = /^\/api\/pirate-names\/claims\/(0x[0-9a-f]{64})$/.exec(path);
     if (!claimMatch) return reply({ error: "not_found" }, 404);
     if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
     method = "GET";
-    upstreamPath = `/api/pirate-names/claims/${claimMatch[1]!}`;
+    routeKind = "claim_status";
+    claimRequestId = claimMatch[1]!;
   }
 
   try {
@@ -243,16 +248,67 @@ export async function pirateNamesCommunityProxyApi(
         ? await authenticatedWrite(request, ports.db, ports.context)
         : await accountSession(request, ports.db, ports.context, now);
 
+    const rawTldParam = url.searchParams.get("tld");
+    let queryTld: string | undefined;
+    if (rawTldParam !== null && rawTldParam !== "") {
+      const normalized = rawTldParam.trim().toLowerCase();
+      if (!isCanonicalSharedLabel(normalized, 1)) {
+        return reply({ error: "invalid_tld", message: "invalid tld query parameter" }, 400);
+      }
+      queryTld = normalized;
+    }
+
+    let upstreamPath: string;
+    if (routeKind === "tlds") {
+      upstreamPath = "/api/pirate-names/tlds";
+    } else if (routeKind === "mine") {
+      upstreamPath = queryTld
+        ? `/api/pirate-names/mine?tld=${encodeURIComponent(queryTld)}`
+        : "/api/pirate-names/mine";
+    } else if (routeKind === "suggest") {
+      upstreamPath = queryTld
+        ? `/api/pirate-names/suggest?tld=${encodeURIComponent(queryTld)}`
+        : "/api/pirate-names/suggest";
+    } else if (routeKind === "quote") {
+      const label = url.searchParams.get("label") ?? "";
+      upstreamPath = queryTld
+        ? `/api/pirate-names/quote?label=${encodeURIComponent(label)}&tld=${encodeURIComponent(queryTld)}`
+        : `/api/pirate-names/quote?label=${encodeURIComponent(label)}`;
+    } else if (routeKind === "claims") {
+      upstreamPath = "/api/pirate-names/claims";
+    } else {
+      upstreamPath = queryTld
+        ? `/api/pirate-names/claims/${claimRequestId!}?tld=${encodeURIComponent(queryTld)}`
+        : `/api/pirate-names/claims/${claimRequestId!}`;
+    }
+
     let forwardBody: string | undefined;
     if (method === "POST") {
       const body = (await jsonBody(request, 4096)) as Record<string, unknown>;
       const keys = Object.keys(body);
-      if (keys.length !== 2 || !keys.includes("idempotencyKey") || !keys.includes("label")) {
-        return reply({ error: "request_conflict", message: "expected exactly idempotencyKey and label" }, 400);
+      const allowedKeys = new Set(["idempotencyKey", "label", "tld"]);
+      if (
+        !keys.includes("idempotencyKey") ||
+        !keys.includes("label") ||
+        keys.some((k) => !allowedKeys.has(k))
+      ) {
+        return reply({ error: "request_conflict", message: "expected idempotencyKey, label, and optional tld" }, 400);
+      }
+      let bodyTld: string | undefined;
+      if (body.tld !== undefined) {
+        if (typeof body.tld !== "string") {
+          return reply({ error: "request_conflict", message: "tld must be a string" }, 400);
+        }
+        const normalized = body.tld.trim().toLowerCase();
+        if (!isCanonicalSharedLabel(normalized, 1)) {
+          return reply({ error: "request_conflict", message: "invalid tld" }, 400);
+        }
+        bodyTld = normalized;
       }
       forwardBody = JSON.stringify({
         idempotencyKey: String(body.idempotencyKey ?? ""),
         label: String(body.label ?? ""),
+        ...(bodyTld !== undefined ? { tld: bodyTld } : {}),
       });
     }
 

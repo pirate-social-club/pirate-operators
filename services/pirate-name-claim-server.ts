@@ -51,8 +51,14 @@ import {
   PirateNameClaimService,
   type PirateClaimGasConfig,
   type PirateClaimSubject,
+  type PirateTldRouteEntry,
+  type PirateTldSummaryView,
   type SuggestRateLimitConfig,
 } from "./pirate-name-claim-service.ts";
+import type { SpecialNameRule } from "../packages/community-names/tld-admission.ts";
+
+export const DEFAULT_CLAIM_MAX_SOURCE_AGE_SECONDS = 900;
+const MEGAETH_CHAIN_IDS = new Set<number>([6343, 4326]);
 
 export {
   signEd25519ClaimAuthToken,
@@ -225,10 +231,25 @@ export interface HsdProofConfig {
   proofValiditySeconds?: number;
 }
 
+export interface PirateClaimServerTldConfig {
+  tld: string;
+  authorization: ScopeAuthorizationV4;
+  claimsEnabled?: boolean;
+  gas?: PirateClaimGasConfig;
+  hsd?: HsdProofConfig;
+  specialNameRules?: readonly SpecialNameRule[];
+  suggestMaxAttempts?: number;
+  suggestRateLimit?: SuggestRateLimitConfig;
+}
+
 export interface PirateClaimServerConfig {
   host: string;
   port: number;
   tld: string;
+  /** Optional ordered list of TLDs offered by this server (defaults to single entry from `tld`/`authorization`). */
+  tlds?: PirateClaimServerTldConfig[];
+  claimsEnabled?: boolean;
+  specialNameRules?: readonly SpecialNameRule[];
   sqlitePath?: string;
   rpcUrl: string;
   source: SharedRegistrySourceV4;
@@ -313,32 +334,133 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
   if (!/^[0-9a-f]{64}$/.test(expectedSourceSha256) || expectedSourceSha256 !== computedSourceSha) {
     throw new Error("invalid_config: expectedSourceSha256 does not match parsed V4 source");
   }
-  const maxSourceAgeSeconds = Number(obj.maxSourceAgeSeconds ?? 300);
+  const maxSourceAgeSeconds = Number(obj.maxSourceAgeSeconds ?? DEFAULT_CLAIM_MAX_SOURCE_AGE_SECONDS);
   if (!Number.isSafeInteger(maxSourceAgeSeconds) || maxSourceAgeSeconds < 1 || maxSourceAgeSeconds > 5400) {
     throw new Error("invalid_config: maxSourceAgeSeconds must be an integer between 1 and 5400");
   }
-
-  const rawAuth = assertObject(obj.authorization, "authorization");
-  const expectedNamespaceId = sharedNamespaceIdFor(tld);
-  requireNonzeroBytes32(rawAuth.namespaceId, "invalid_config");
-  requireNonzeroBytes32(rawAuth.communityId, "invalid_config");
-  requireNonzeroBytes32(rawAuth.installationId, "invalid_config");
-  requireNonzeroBytes32(rawAuth.namespaceAuthorizationHash, "invalid_config");
-  requireNonzeroBytes32(rawAuth.evidenceHash, "invalid_config");
-  const nsAuthRev = parsePositiveBigInt(rawAuth.namespaceAuthorizationRevision, "authorization.namespaceAuthorizationRevision");
-  requireUint64(nsAuthRev, true, "invalid_config");
-  if (rawAuth.namespaceId.toLowerCase() !== expectedNamespaceId.toLowerCase()) {
-    throw new Error("invalid_config: authorization.namespaceId does not match tld");
+  if (MEGAETH_CHAIN_IDS.has(source.chainId) && maxSourceAgeSeconds < DEFAULT_CLAIM_MAX_SOURCE_AGE_SECONDS) {
+    throw new Error(
+      `invalid_config: maxSourceAgeSeconds must be >= ${DEFAULT_CLAIM_MAX_SOURCE_AGE_SECONDS} on MegaETH chains`,
+    );
   }
-  const authorization: ScopeAuthorizationV4 = {
-    namespaceId: rawAuth.namespaceId,
-    communityId: rawAuth.communityId,
-    installationId: rawAuth.installationId,
-    controller: requireNonzeroAddress(rawAuth.controller, "invalid_config"),
-    namespaceAuthorizationHash: rawAuth.namespaceAuthorizationHash,
-    namespaceAuthorizationRevision: nsAuthRev,
-    evidenceHash: rawAuth.evidenceHash,
+
+  const parseAuthorization = (rawAuthVal: unknown, targetTld: string, label: string): ScopeAuthorizationV4 => {
+    const rawAuth = assertObject(rawAuthVal, label);
+    const expectedNamespaceId = sharedNamespaceIdFor(targetTld);
+    requireNonzeroBytes32(rawAuth.namespaceId, "invalid_config");
+    requireNonzeroBytes32(rawAuth.communityId, "invalid_config");
+    requireNonzeroBytes32(rawAuth.installationId, "invalid_config");
+    requireNonzeroBytes32(rawAuth.namespaceAuthorizationHash, "invalid_config");
+    requireNonzeroBytes32(rawAuth.evidenceHash, "invalid_config");
+    const nsAuthRev = parsePositiveBigInt(rawAuth.namespaceAuthorizationRevision, `${label}.namespaceAuthorizationRevision`);
+    requireUint64(nsAuthRev, true, "invalid_config");
+    if (rawAuth.namespaceId.toLowerCase() !== expectedNamespaceId.toLowerCase()) {
+      throw new Error(`invalid_config: ${label}.namespaceId does not match tld`);
+    }
+    return {
+      namespaceId: rawAuth.namespaceId,
+      communityId: rawAuth.communityId,
+      installationId: rawAuth.installationId,
+      controller: requireNonzeroAddress(rawAuth.controller, "invalid_config"),
+      namespaceAuthorizationHash: rawAuth.namespaceAuthorizationHash,
+      namespaceAuthorizationRevision: nsAuthRev,
+      evidenceHash: rawAuth.evidenceHash,
+    };
   };
+
+  const parseGas = (rawGasVal: unknown, label: string): PirateClaimGasConfig => {
+    const rawGas = assertObject(rawGasVal, label);
+    const gasLimit = parsePositiveBigInt(rawGas.gasLimit, `${label}.gasLimit`);
+    const maxFeePerGas = parsePositiveBigInt(rawGas.maxFeePerGas, `${label}.maxFeePerGas`);
+    const maxPriorityFeePerGas = parsePositiveBigInt(rawGas.maxPriorityFeePerGas, `${label}.maxPriorityFeePerGas`, true);
+    if (maxPriorityFeePerGas > maxFeePerGas) {
+      throw new Error(`invalid_config: ${label}.maxPriorityFeePerGas exceeds ${label}.maxFeePerGas`);
+    }
+    requireNonzeroBytes32(rawGas.budgetBucket, "invalid_config");
+    const budgetLimitWei = parsePositiveBigInt(rawGas.budgetLimitWei, `${label}.budgetLimitWei`);
+    if (budgetLimitWei < gasLimit * maxFeePerGas) {
+      throw new Error(`invalid_config: ${label}.budgetLimitWei is smaller than one transaction maxGasWei`);
+    }
+    return {
+      gasLimit,
+      maxFeePerGas,
+      maxPriorityFeePerGas,
+      budgetBucket: rawGas.budgetBucket,
+      budgetLimitWei,
+    };
+  };
+
+  const parseSpecialRules = (rawRules: unknown, label: string): SpecialNameRule[] | undefined => {
+    if (rawRules === undefined) return undefined;
+    if (!Array.isArray(rawRules)) {
+      throw new Error(`invalid_config: ${label} must be an array`);
+    }
+    return rawRules.map((item, idx) => {
+      const r = assertObject(item, `${label}[${idx}]`);
+      const ruleLabel = typeof r.label === "string" ? r.label.trim().toLowerCase() : "";
+      const ruleKind = typeof r.kind === "string" ? r.kind.trim().toLowerCase() : "";
+      if (!isCanonicalSharedLabel(ruleLabel, 1) || !ruleKind) {
+        throw new Error(`invalid_config: ${label}[${idx}] requires canonical label and non-empty kind`);
+      }
+      return { label: ruleLabel, kind: ruleKind };
+    });
+  };
+
+  const parseHsd = (rawHsdVal: unknown, label: string): HsdProofConfig => {
+    const rawHsd = assertObject(rawHsdVal, label);
+    const expectedNetwork = rawHsd.expectedNetwork;
+    if (expectedNetwork !== "main" && expectedNetwork !== "regtest") {
+      throw new Error(`invalid_config: ${label}.expectedNetwork must be 'main' or 'regtest'`);
+    }
+    const proofValiditySeconds = Number(rawHsd.proofValiditySeconds ?? 3600);
+    if (!Number.isSafeInteger(proofValiditySeconds) || proofValiditySeconds < 60 || proofValiditySeconds > 86_400) {
+      throw new Error(`invalid_config: ${label}.proofValiditySeconds must be between 60 and 86400`);
+    }
+    return {
+      nodeUrl: parseHttpUrl(rawHsd.nodeUrl, `${label}.nodeUrl`),
+      ...(rawHsd.apiKey !== undefined ? { apiKey: String(rawHsd.apiKey) } : {}),
+      expectedNetwork,
+      ...(Array.isArray(rawHsd.expectedGlueAddresses)
+        ? { expectedGlueAddresses: rawHsd.expectedGlueAddresses.map((ip) => String(ip).trim()).filter(Boolean) }
+        : {}),
+      ...(rawHsd.requireEvmDelegation !== undefined ? { requireEvmDelegation: Boolean(rawHsd.requireEvmDelegation) } : {}),
+      proofValiditySeconds,
+    };
+  };
+
+  const parseRateLimit = (rawRlVal: unknown, label: string): SuggestRateLimitConfig => {
+    const rawRl = assertObject(rawRlVal, label);
+    const windowMs = Number(rawRl.windowMs);
+    const maxRequests = Number(rawRl.maxRequests);
+    if (
+      !Number.isSafeInteger(windowMs) ||
+      windowMs < 1_000 ||
+      windowMs > 3_600_000 ||
+      !Number.isSafeInteger(maxRequests) ||
+      maxRequests < 1 ||
+      maxRequests > 1_000
+    ) {
+      throw new Error(`invalid_config: ${label} requires windowMs (1000..3600000) and maxRequests (1..1000)`);
+    }
+    return { windowMs, maxRequests };
+  };
+
+  const hasMultiTlds = Array.isArray(obj.tlds) && obj.tlds.length > 0;
+  const firstRawTld = hasMultiTlds ? assertObject((obj.tlds as unknown[])[0], "tlds[0]") : null;
+  const primaryTld =
+    typeof obj.tld === "string"
+      ? obj.tld.trim().toLowerCase()
+      : firstRawTld && typeof firstRawTld.tld === "string"
+        ? firstRawTld.tld.trim().toLowerCase()
+        : tld;
+  if (!isCanonicalSharedLabel(primaryTld, 1)) {
+    throw new Error(`invalid_config: invalid tld ${primaryTld}`);
+  }
+  const authorization = parseAuthorization(
+    obj.authorization ?? firstRawTld?.authorization,
+    primaryTld,
+    "authorization",
+  );
 
   const rawTiming = assertObject(obj.timing ?? { signingMarginSeconds: 30, inclusionMarginSeconds: 30 }, "timing");
   const signingMarginSeconds = Number(rawTiming.signingMarginSeconds);
@@ -353,18 +475,9 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     throw new Error("invalid_config: timing margins must be positive integers summing to <= 900");
   }
 
-  const rawGas = assertObject(obj.gas, "gas");
-  const gasLimit = parsePositiveBigInt(rawGas.gasLimit, "gas.gasLimit");
-  const maxFeePerGas = parsePositiveBigInt(rawGas.maxFeePerGas, "gas.maxFeePerGas");
-  const maxPriorityFeePerGas = parsePositiveBigInt(rawGas.maxPriorityFeePerGas, "gas.maxPriorityFeePerGas", true);
-  if (maxPriorityFeePerGas > maxFeePerGas) {
-    throw new Error("invalid_config: gas.maxPriorityFeePerGas exceeds gas.maxFeePerGas");
-  }
-  requireNonzeroBytes32(rawGas.budgetBucket, "invalid_config");
-  const budgetLimitWei = parsePositiveBigInt(rawGas.budgetLimitWei, "gas.budgetLimitWei");
-  if (budgetLimitWei < gasLimit * maxFeePerGas) {
-    throw new Error("invalid_config: gas.budgetLimitWei is smaller than one transaction maxGasWei");
-  }
+  const gas = parseGas(obj.gas ?? firstRawTld?.gas, "gas");
+  const specialNameRules = parseSpecialRules(obj.specialNameRules, "specialNameRules");
+  const claimsEnabled = obj.claimsEnabled === undefined ? true : Boolean(obj.claimsEnabled);
 
   const grantSignerPrivateKey =
     obj.grantSignerPrivateKey === undefined ? undefined : parsePrivateKeyHex(obj.grantSignerPrivateKey, "grantSignerPrivateKey");
@@ -419,25 +532,7 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
 
   let hsd: HsdProofConfig | undefined;
   if (obj.hsd !== undefined) {
-    const rawHsd = assertObject(obj.hsd, "hsd");
-    const expectedNetwork = rawHsd.expectedNetwork;
-    if (expectedNetwork !== "main" && expectedNetwork !== "regtest") {
-      throw new Error("invalid_config: hsd.expectedNetwork must be 'main' or 'regtest'");
-    }
-    const proofValiditySeconds = Number(rawHsd.proofValiditySeconds ?? 3600);
-    if (!Number.isSafeInteger(proofValiditySeconds) || proofValiditySeconds < 60 || proofValiditySeconds > 86_400) {
-      throw new Error("invalid_config: hsd.proofValiditySeconds must be between 60 and 86400");
-    }
-    hsd = {
-      nodeUrl: parseHttpUrl(rawHsd.nodeUrl, "hsd.nodeUrl"),
-      ...(rawHsd.apiKey !== undefined ? { apiKey: String(rawHsd.apiKey) } : {}),
-      expectedNetwork,
-      ...(Array.isArray(rawHsd.expectedGlueAddresses)
-        ? { expectedGlueAddresses: rawHsd.expectedGlueAddresses.map((ip) => String(ip).trim()).filter(Boolean) }
-        : {}),
-      ...(rawHsd.requireEvmDelegation !== undefined ? { requireEvmDelegation: Boolean(rawHsd.requireEvmDelegation) } : {}),
-      proofValiditySeconds,
-    };
+    hsd = parseHsd(obj.hsd, "hsd");
   }
 
   const suggestMaxAttempts = Number(obj.suggestMaxAttempts ?? 8);
@@ -447,26 +542,62 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
 
   let suggestRateLimit: SuggestRateLimitConfig | undefined;
   if (obj.suggestRateLimit !== undefined) {
-    const rawRl = assertObject(obj.suggestRateLimit, "suggestRateLimit");
-    const windowMs = Number(rawRl.windowMs);
-    const maxRequests = Number(rawRl.maxRequests);
-    if (
-      !Number.isSafeInteger(windowMs) ||
-      windowMs < 1_000 ||
-      windowMs > 3_600_000 ||
-      !Number.isSafeInteger(maxRequests) ||
-      maxRequests < 1 ||
-      maxRequests > 1_000
-    ) {
-      throw new Error("invalid_config: suggestRateLimit requires windowMs (1000..3600000) and maxRequests (1..1000)");
+    suggestRateLimit = parseRateLimit(obj.suggestRateLimit, "suggestRateLimit");
+  }
+
+  let parsedTlds: PirateClaimServerTldConfig[] | undefined;
+  if (obj.tlds !== undefined) {
+    if (!Array.isArray(obj.tlds) || obj.tlds.length === 0) {
+      throw new Error("invalid_config: tlds must be a non-empty array when provided");
     }
-    suggestRateLimit = { windowMs, maxRequests };
+    const seen = new Set<string>();
+    parsedTlds = obj.tlds.map((rawEntry, idx) => {
+      const e = assertObject(rawEntry, `tlds[${idx}]`);
+      const entryTld = typeof e.tld === "string" ? e.tld.trim().toLowerCase() : "";
+      if (!isCanonicalSharedLabel(entryTld, 1)) {
+        throw new Error(`invalid_config: invalid tlds[${idx}].tld ${entryTld}`);
+      }
+      if (seen.has(entryTld)) {
+        throw new Error(`invalid_config: duplicate tld ${entryTld}`);
+      }
+      seen.add(entryTld);
+      const entryAuth = parseAuthorization(e.authorization, entryTld, `tlds[${idx}].authorization`);
+      if (entryAuth.communityId.toLowerCase() !== authorization.communityId.toLowerCase()) {
+        throw new Error(`invalid_config: tlds[${idx}].authorization.communityId must match primary communityId`);
+      }
+      const entryGas = e.gas !== undefined ? parseGas(e.gas, `tlds[${idx}].gas`) : undefined;
+      const entryHsd = e.hsd !== undefined ? parseHsd(e.hsd, `tlds[${idx}].hsd`) : undefined;
+      const entrySpecial = parseSpecialRules(e.specialNameRules, `tlds[${idx}].specialNameRules`);
+      const entrySuggestMax =
+        e.suggestMaxAttempts !== undefined ? Number(e.suggestMaxAttempts) : undefined;
+      if (
+        entrySuggestMax !== undefined &&
+        (!Number.isSafeInteger(entrySuggestMax) || entrySuggestMax < 1 || entrySuggestMax > 20)
+      ) {
+        throw new Error(`invalid_config: tlds[${idx}].suggestMaxAttempts must be between 1 and 20`);
+      }
+      const entryRl =
+        e.suggestRateLimit !== undefined ? parseRateLimit(e.suggestRateLimit, `tlds[${idx}].suggestRateLimit`) : undefined;
+      return {
+        tld: entryTld,
+        authorization: entryAuth,
+        claimsEnabled: e.claimsEnabled === undefined ? true : Boolean(e.claimsEnabled),
+        ...(entryGas ? { gas: entryGas } : {}),
+        ...(entryHsd ? { hsd: entryHsd } : {}),
+        ...(entrySpecial ? { specialNameRules: entrySpecial } : {}),
+        ...(entrySuggestMax !== undefined ? { suggestMaxAttempts: entrySuggestMax } : {}),
+        ...(entryRl ? { suggestRateLimit: entryRl } : {}),
+      };
+    });
   }
 
   return {
     host,
     port,
-    tld,
+    tld: primaryTld,
+    ...(parsedTlds ? { tlds: parsedTlds } : {}),
+    claimsEnabled,
+    ...(specialNameRules ? { specialNameRules } : {}),
     ...(sqlitePath !== undefined ? { sqlitePath } : {}),
     rpcUrl,
     source,
@@ -474,13 +605,7 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     maxSourceAgeSeconds,
     authorization,
     timing: { signingMarginSeconds, inclusionMarginSeconds },
-    gas: {
-      gasLimit,
-      maxFeePerGas,
-      maxPriorityFeePerGas,
-      budgetBucket: rawGas.budgetBucket,
-      budgetLimitWei,
-    },
+    gas,
     ...(grantSignerPrivateKey ? { grantSignerPrivateKey } : {}),
     ...(submitterPrivateKey ? { submitterPrivateKey } : {}),
     ...(auth ? { auth } : {}),
@@ -541,6 +666,8 @@ export interface StartClaimServerOptions {
   config: PirateClaimServerConfig;
   db?: D1Database;
   proofs?: V4ScopeProofPort;
+  /** Optional per-TLD proof ports keyed by lowercase TLD name. */
+  proofsByTld?: ReadonlyMap<string, V4ScopeProofPort> | Record<string, V4ScopeProofPort>;
   authenticate?: (request: Request) => Promise<PirateClaimSubject | null>;
   signGrant?: (typedData: unknown) => Promise<Hex>;
   submitterAddress?: Address;
@@ -557,6 +684,7 @@ const SAFE_ERROR_CODE_RE = /^[a-z0-9_:-]{1,64}$/i;
 function normalizeClaimRoute(pathname: string): string {
   switch (pathname) {
     case "/healthz":
+    case "/api/pirate-names/tlds":
     case "/api/pirate-names/quote":
     case "/api/pirate-names/suggest":
     case "/api/pirate-names/mine":
@@ -611,6 +739,13 @@ export interface RunningClaimServer {
   port: number;
   url: string;
   service: PirateNameClaimService;
+  services: ReadonlyMap<string, PirateNameClaimService>;
+  listTlds: () => PirateTldSummaryView[];
+  setClaimsEnabled: (tld: string, enabled: boolean) => void;
+  addTld: (
+    tldConfig: PirateClaimServerTldConfig,
+    overrides?: { proofs?: V4ScopeProofPort; sourceOptions?: () => Promise<SharedV4SourceOptions> },
+  ) => PirateNameClaimService;
   close: () => Promise<void>;
 }
 
@@ -620,10 +755,6 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
   const db = options.db ?? ownedSqlite!.db;
   try {
     await bootstrapClaimsSchema(db);
-    const proofs = options.proofs ?? (config.hsd ? createHsdScopeProofPort(config.hsd, config.authorization) : undefined);
-    if (!proofs) {
-      throw new Error("invalid_config: either hsd config or injected proofs port is required");
-    }
     const authenticate =
       options.authenticate ??
       (config.auth
@@ -649,7 +780,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       throw new Error("invalid_config: grant signer and submitter signing credentials or callbacks are required");
     }
 
-    const sourceOptions =
+    const defaultSourceOptions =
       options.sourceOptions ??
       (async (): Promise<SharedV4SourceOptions> => ({
         source: config.source,
@@ -658,25 +789,89 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         maxAgeSeconds: config.maxSourceAgeSeconds,
       }));
 
-    const service = new PirateNameClaimService({
-      db,
-      tld: config.tld,
-      authorization: config.authorization,
-      sourceOptions,
-      proofs,
-      timing: config.timing,
-      gas: config.gas,
-      signGrant,
-      submitterAddress,
-      signSubmitterTx,
-      ...(options.afterBroadcast ? { afterBroadcast: options.afterBroadcast } : {}),
-      ...(options.nowMs ? { nowMs: options.nowMs } : {}),
-      suggest: {
-        maxAttempts: config.suggestMaxAttempts,
-        ...(config.suggestRateLimit ? { rateLimit: config.suggestRateLimit } : {}),
-        ...(options.suggestGenerateCandidate ? { generateCandidate: options.suggestGenerateCandidate } : {}),
-      },
-    });
+    const lookupInjectedProofs = (targetTld: string): V4ScopeProofPort | undefined => {
+      if (options.proofsByTld instanceof Map) return options.proofsByTld.get(targetTld);
+      if (options.proofsByTld && typeof options.proofsByTld === "object") {
+        return (options.proofsByTld as Record<string, V4ScopeProofPort>)[targetTld];
+      }
+      return options.proofs;
+    };
+
+    const tldEntries: PirateTldRouteEntry[] = [];
+    const servicesMap = new Map<string, PirateNameClaimService>();
+
+    const registerTldEntry = (
+      entryCfg: PirateClaimServerTldConfig,
+      overrides?: { proofs?: V4ScopeProofPort; sourceOptions?: () => Promise<SharedV4SourceOptions> },
+    ): PirateNameClaimService => {
+      const normalizedTld = entryCfg.tld.trim().toLowerCase();
+      if (!isCanonicalSharedLabel(normalizedTld, 1)) {
+        throw new Error(`invalid_config: invalid tld ${entryCfg.tld}`);
+      }
+      if (servicesMap.has(normalizedTld)) {
+        throw new Error(`invalid_config: duplicate tld ${normalizedTld}`);
+      }
+      const hsdForTld = entryCfg.hsd ?? config.hsd;
+      const proofs =
+        overrides?.proofs ??
+        lookupInjectedProofs(normalizedTld) ??
+        (hsdForTld ? createHsdScopeProofPort(hsdForTld, entryCfg.authorization) : undefined);
+      if (!proofs) {
+        throw new Error(`invalid_config: either hsd config or injected proofs port is required for .${normalizedTld}`);
+      }
+      const svc = new PirateNameClaimService({
+        db,
+        tld: normalizedTld,
+        authorization: entryCfg.authorization,
+        sourceOptions: overrides?.sourceOptions ?? defaultSourceOptions,
+        proofs,
+        timing: config.timing,
+        gas: entryCfg.gas ?? config.gas,
+        signGrant,
+        submitterAddress,
+        signSubmitterTx,
+        ...(entryCfg.specialNameRules ? { specialNameRules: entryCfg.specialNameRules } : {}),
+        ...(options.afterBroadcast ? { afterBroadcast: options.afterBroadcast } : {}),
+        ...(options.nowMs ? { nowMs: options.nowMs } : {}),
+        suggest: {
+          maxAttempts: entryCfg.suggestMaxAttempts ?? config.suggestMaxAttempts,
+          ...(entryCfg.suggestRateLimit ?? config.suggestRateLimit
+            ? { rateLimit: entryCfg.suggestRateLimit ?? config.suggestRateLimit }
+            : {}),
+          ...(options.suggestGenerateCandidate ? { generateCandidate: options.suggestGenerateCandidate } : {}),
+        },
+      });
+      const order = tldEntries.length;
+      tldEntries.push({
+        tld: normalizedTld,
+        service: svc,
+        claimsEnabled: entryCfg.claimsEnabled ?? true,
+        order,
+      });
+      servicesMap.set(normalizedTld, svc);
+      return svc;
+    };
+
+    const initialTldConfigs: PirateClaimServerTldConfig[] =
+      config.tlds && config.tlds.length > 0
+        ? config.tlds
+        : [
+            {
+              tld: config.tld,
+              authorization: config.authorization,
+              claimsEnabled: config.claimsEnabled ?? true,
+              gas: config.gas,
+              ...(config.hsd ? { hsd: config.hsd } : {}),
+              ...(config.specialNameRules ? { specialNameRules: config.specialNameRules } : {}),
+              suggestMaxAttempts: config.suggestMaxAttempts,
+              ...(config.suggestRateLimit ? { suggestRateLimit: config.suggestRateLimit } : {}),
+            },
+          ];
+
+    for (const item of initialTldConfigs) {
+      registerTldEntry(item);
+    }
+    const service = tldEntries[0]!.service;
 
     const startedAtMs = Date.now();
     let shuttingDown = false;
@@ -740,6 +935,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
             ok: !shuttingDown,
             schema: "pirate.v4-claim-server-health/1",
             tld: config.tld,
+            tlds: tldEntries.map((e) => ({ tld: e.tld, claimsEnabled: e.claimsEnabled, order: e.order })),
             chainId: config.source.chainId,
             registry: config.source.registry,
             sourceCommit: v4RegistryArtifact.provenance.commit,
@@ -780,7 +976,10 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           headers: reqHeaders,
           ...(bodyBuf ? { body: new Uint8Array(bodyBuf) } : {}),
         });
-        const response = await pirateNameClaimApi(webRequest, { service, authenticate });
+        const response = await pirateNameClaimApi(webRequest, {
+          getTlds: () => tldEntries,
+          authenticate,
+        });
         if (!response) {
           await sendResponse(
             res,
@@ -863,6 +1062,15 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       port: address.port,
       url: `http://${address.address}:${address.port}`,
       service,
+      services: servicesMap,
+      listTlds: () => tldEntries.map((e) => ({ tld: e.tld, claimsEnabled: e.claimsEnabled, order: e.order })),
+      setClaimsEnabled(targetTld: string, enabled: boolean) {
+        const normalized = targetTld.trim().toLowerCase();
+        const entry = tldEntries.find((e) => e.tld === normalized);
+        if (!entry) throw new Error(`unknown_tld: ${targetTld}`);
+        entry.claimsEnabled = enabled;
+      },
+      addTld: registerTldEntry,
       close,
     };
   } catch (error) {

@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS pirate_v4_slot_releases (
   request_id TEXT NOT NULL PRIMARY KEY REFERENCES pirate_v4_claims(request_id),
   namespace_id TEXT NOT NULL CHECK(length(namespace_id)=66 AND substr(namespace_id,1,2)='0x'),
   label TEXT NOT NULL CHECK(length(label) BETWEEN 8 AND 63),
-  reason TEXT NOT NULL CHECK(reason IN ('expired_unconsumed','released_generation')),
+  reason TEXT NOT NULL CHECK(reason IN ('expired_unconsumed','released_generation','policy_revision_superseded')),
   superseded_by_request_id TEXT NOT NULL UNIQUE REFERENCES pirate_v4_claims(request_id),
   evidence_digest TEXT NOT NULL CHECK(length(evidence_digest)=66 AND substr(evidence_digest,1,2)='0x'),
   released_at_ms INTEGER NOT NULL CHECK(released_at_ms>=0)
@@ -77,14 +77,14 @@ CREATE TABLE IF NOT EXISTS pirate_v4_active_nonces (
   PRIMARY KEY(chain_id, sender, nonce)
 );
 -- @statement
--- Append-only provenance for every expired unbroadcast nonce safely recovered by a later claim.
+-- Append-only provenance for every unbroadcast nonce safely recovered by a later claim.
 CREATE TABLE IF NOT EXISTS pirate_v4_nonce_releases (
   request_id TEXT NOT NULL PRIMARY KEY REFERENCES pirate_v4_claims(request_id),
   chain_id INTEGER NOT NULL CHECK(chain_id IN (31337,6343,4326)),
   sender TEXT NOT NULL CHECK(length(sender)=42),
   nonce TEXT NOT NULL CHECK(length(nonce) BETWEEN 1 AND 20 AND nonce NOT GLOB '*[^0-9]*'),
   prior_transaction_hash TEXT NOT NULL UNIQUE CHECK(length(prior_transaction_hash)=66 AND substr(prior_transaction_hash,1,2)='0x'),
-  reason TEXT NOT NULL CHECK(reason IN ('expired_unconsumed')),
+  reason TEXT NOT NULL CHECK(reason IN ('expired_unconsumed','policy_revision_superseded')),
   superseded_by_request_id TEXT NOT NULL UNIQUE REFERENCES pirate_v4_claims(request_id),
   evidence_digest TEXT NOT NULL CHECK(length(evidence_digest)=66 AND substr(evidence_digest,1,2)='0x'),
   released_at_ms INTEGER NOT NULL CHECK(released_at_ms>=0)
@@ -117,8 +117,8 @@ CREATE TABLE IF NOT EXISTS pirate_v4_transaction_guards (
 );
 -- @statement
 -- Enforces strictly one active or settled free claim per (namespace_id, subject_id).
--- Only transitions via CAS when the prior claim is canonically confirmed expired-unconsumed;
--- a consumed free claim permanently satisfies the one-handle-per-person allowance.
+-- Transitions via CAS only when the prior claim is canonically confirmed expired-unconsumed,
+-- canonically lapsed (Released / superseded generation), or invalidated by a policy revision bump.
 CREATE TABLE IF NOT EXISTS pirate_v4_subject_claims (
   namespace_id TEXT NOT NULL CHECK(length(namespace_id)=66 AND substr(namespace_id,1,2)='0x'),
   subject_id TEXT NOT NULL CHECK(length(subject_id) BETWEEN 1 AND 128),
@@ -129,7 +129,8 @@ CREATE TABLE IF NOT EXISTS pirate_v4_subject_claims (
 );
 -- @statement
 -- Enforces strictly one active or settled free claim per (namespace_id, recipient).
--- Only transitions via CAS when the prior claim is canonically confirmed expired-unconsumed.
+-- Transitions via CAS only when the prior claim is canonically confirmed expired-unconsumed,
+-- canonically lapsed (Released / superseded generation), or invalidated by a policy revision bump.
 CREATE TABLE IF NOT EXISTS pirate_v4_recipient_claims (
   namespace_id TEXT NOT NULL CHECK(length(namespace_id)=66 AND substr(namespace_id,1,2)='0x'),
   recipient TEXT NOT NULL CHECK(length(recipient)=42 AND recipient=lower(recipient)),
@@ -139,13 +140,13 @@ CREATE TABLE IF NOT EXISTS pirate_v4_recipient_claims (
   PRIMARY KEY(namespace_id, recipient)
 );
 -- @statement
--- Append-only provenance for expired-unconsumed subject or recipient claim slots safely recovered.
+-- Append-only provenance for recovered subject or recipient claim slots.
 CREATE TABLE IF NOT EXISTS pirate_v4_account_claim_releases (
   request_id TEXT NOT NULL REFERENCES pirate_v4_claims(request_id),
   namespace_id TEXT NOT NULL CHECK(length(namespace_id)=66 AND substr(namespace_id,1,2)='0x'),
   kind TEXT NOT NULL CHECK(kind IN ('subject','recipient')),
   account_key TEXT NOT NULL CHECK(length(account_key) BETWEEN 1 AND 128),
-  reason TEXT NOT NULL CHECK(reason IN ('expired_unconsumed')),
+  reason TEXT NOT NULL CHECK(reason IN ('expired_unconsumed','released_generation','policy_revision_superseded')),
   superseded_by_request_id TEXT NOT NULL REFERENCES pirate_v4_claims(request_id),
   evidence_digest TEXT NOT NULL CHECK(length(evidence_digest)=66 AND substr(evidence_digest,1,2)='0x'),
   released_at_ms INTEGER NOT NULL CHECK(released_at_ms>=0),
