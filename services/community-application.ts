@@ -1758,7 +1758,10 @@ async function communityFetchBusiness(
           const current = await configuration(!engagement[1]);
           const records = await publicSongs(env.DB, current, publicReads, postId);
           insist(records.length === 1, "public_song_not_found", 404);
-          return { controller: current.controller, transaction: records[0].transactionHash };
+          const page = request.headers.get("origin");
+          const pageApproved = !!ports.freshConfiguration && !!ports.settledConfiguration && !ports.onlySlow?.() &&
+            (page === null || page === context.origin || memberAccess(current)?.origins.includes(page) === true);
+          return { controller: current.controller, transaction: records[0].transactionHash, pageApproved };
         },
       }, !!engagement[1]));
     }

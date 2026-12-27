@@ -16,11 +16,23 @@ interface Scope {
   postId: string;
   accountId: string;
   sessionHash: string;
+  command?: string;
 }
 /** A trusted service must return the same opaque subject across accounts and
  * actions in this community. Null requires verification. Failure denies access. */
-export type SongVerification = (scope: Readonly<Scope>, signal: AbortSignal) =>
-  Promise<(Scope & { subject: string; expiresAt: number }) | null>;
+export interface SongVerification {
+  (scope: Readonly<Scope>, signal: AbortSignal): Promise<(Scope & {
+    subject: string; expiresAt: number; current?: () => boolean; readBack?: () => void;
+  }) | null>;
+  /** Local readiness only. Never open or poll on a guest read. */
+  available?(communityId: string): boolean;
+  interact?(scope: Readonly<Scope>, step: "open" | "poll" | "cancel", signal: AbortSignal,
+    confirm: () => Promise<void>): Promise<{ state: "pending" | "complete" | "cancelled"; launchUrl?: string }>;
+}
+
+function available(check: SongVerification, communityId: string) {
+  try { return check.available?.(communityId) === true; } catch { return false; }
+}
 
 async function approval(check: SongVerification | undefined, scope: Scope, signal: AbortSignal) {
   if (!check) return { access: "unavailable" };
@@ -29,9 +41,11 @@ async function approval(check: SongVerification | undefined, scope: Scope, signa
     if (grant === null) return { access: "verify" };
     if (grant.purpose === scope.purpose && grant.communityId === scope.communityId && grant.postId === scope.postId &&
         grant.accountId === scope.accountId && grant.sessionHash === scope.sessionHash && grant.action === scope.action &&
+        grant.command === scope.command &&
         Number.isSafeInteger(grant.expiresAt) &&
         typeof grant.subject === "string" && grant.subject.trim() && grant.subject.length <= 512)
-      return { access: "verified", expiresAt: grant.expiresAt, subject: hashJson([scope.purpose, scope.communityId, grant.subject]) };
+      return { access: "verified", expiresAt: grant.expiresAt, current: grant.current, readBack: grant.readBack,
+        subject: hashJson([scope.purpose, scope.communityId, grant.subject]) };
   } catch { /* Provider errors and proof material stay private. */ }
   return { access: "unavailable" };
 }
@@ -74,7 +88,7 @@ interface Thread {
   now: () => number;
   verify?: SongVerification;
   settled: () => Promise<CommunityConfig>;
-  published: () => Promise<{ controller: string; transaction: string }>;
+  published: () => Promise<{ controller: string; transaction: string; pageApproved: boolean }>;
 }
 
 export async function songEngagement(request: Request, thread: Thread, anonymous: boolean) {
@@ -91,37 +105,31 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
     insist(typeof body.requestId === "string" &&
       /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(body.requestId), "invalid_request_id");
   }
+  const step = body?.verification;
+  if (step !== undefined) {
+    insist(step === "open" || step === "poll" || step === "cancel", "invalid_verification");
+    delete body!.verification;
+  }
   const action = body && parse(body);
-  const { controller, transaction } = await thread.published();
+  const { controller, transaction, pageApproved } = await thread.published();
   const owner = session?.wallet.toLowerCase() === controller.toLowerCase();
   if (action?.kind === "remove") insist(owner, "song_operator_required", 403);
   const installed = await db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='song_commands'").first();
-  const checked = !session || session.blocked ? { access: "blocked", subject: undefined }
-    : await approval(installed ? verify : undefined, {
-        communityId, accountId: session.account_id, sessionHash: session.session_hash,
-        purpose: "song-engagement", action: action?.kind ?? "read", postId,
-      }, request.signal);
-  // Recompute page and controller authority from one settled read after the
-  // asynchronous check. No further awaits before the guarded write batch.
-  if (action && session && checked.subject) {
+  const ready = installed && verify && available(verify, communityId);
+  const service = installed && (!verify?.available || ready) ? verify : undefined;
+  const scope: Scope | undefined = session && {
+    communityId, accountId: session.account_id, sessionHash: session.session_hash,
+    purpose: "song-engagement", action: action?.kind ?? "read", postId,
+    ...(body && { command: hashJson([communityId, postId, session.account_id, body]) }),
+  };
+  const authority = async () => {
     insist(!request.signal.aborted, "request_cancelled", 409);
     const current = await thread.settled();
-    const member = session.memberScope;
+    const member = session!.memberScope;
     if (member) insist(member.scope(current) === member.origin, "community_authority_changed", 409);
-    if (action.kind === "remove") insist(session.wallet.toLowerCase() === current.controller.toLowerCase(),
+    if (action?.kind === "remove") insist(session!.wallet.toLowerCase() === current.controller.toLowerCase(),
       "song_operator_required", 403);
-  }
-  const at = now();
-  const grant = checked.subject && checked.expiresAt <= at
-    ? { access: "unavailable", subject: undefined } : checked;
-  const viewer = session ? { authorId: session.author_id, access: grant.access } : null;
-  if (!installed) {
-    insist(!write, "verification_unavailable", 503);
-    insist(!search, "invalid_cursor");
-    return { communityId, postId, viewer, voteVersion: 0, viewerVote: null, score: 0,
-      commentCount: 0, comments: [], nextCursor: null };
-  }
-
+  };
   const shown = songShownFence(communityId, postId);
   const visible = {
     sql: shown.sql + ` AND EXISTS (SELECT 1 FROM public_post_revisions r
@@ -130,6 +138,31 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
           WHERE community_id=r.community_id AND post_id=r.post_id))`,
     values: [...shown.values, communityId, postId, transaction],
   };
+  if (step) {
+    insist(service?.interact && session && scope, "verification_unavailable", 503);
+    return service.interact(Object.freeze(scope), step, request.signal, async () => {
+      await authority();
+      const live = liveSession(context, session, now());
+      const state = await db.prepare(`SELECT (${visible.sql}) AS visible, (${live.sql}) AS live`)
+        .bind(...visible.values, ...live.values).first();
+      insist(state?.visible, "public_song_not_found", 404);
+      insist(state.live, "session_required", 401);
+    });
+  }
+  const checked = !scope || session?.blocked ? { access: "blocked", subject: undefined }
+    : await approval(service, scope, request.signal);
+  // Recheck settled authority after verification, before the guarded batch.
+  if (checked.subject && (action || checked.readBack)) await authority();
+  const at = now();
+  const grant = checked.subject && (checked.expiresAt <= at || checked.current?.() === false)
+    ? { access: "unavailable", subject: undefined } : checked;
+  const viewer = session ? { authorId: session.author_id, access: grant.access } : null;
+  if (!installed) {
+    insist(!write, "verification_unavailable", 503);
+    insist(!search, "invalid_cursor");
+    return { communityId, postId, viewer, voteVersion: 0, viewerVote: null, score: 0,
+      commentCount: 0, comments: [], nextCursor: null };
+  }
   const live = session ? liveSession(context, session, at) : { sql: "1", values: [] };
   const unique = {
     sql: `NOT EXISTS (SELECT 1 FROM song_participants WHERE community_id=?
@@ -142,14 +175,20 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   if (!action || !body || !session) {
     const page = await readThread(db, communityId, postId, session?.account_id, search.slice(8), state);
     if (viewer && page.conflict) viewer.access = "blocked";
-    return { communityId, postId, viewer, ...page.summary, comments: page.rows.map(({ authorId, ...row }) => ({
+    else if (viewer && grant.subject && grant.readBack) {
+      insist(!request.signal.aborted, "request_cancelled", 409);
+      if (grant.expiresAt <= now() || !grant.current?.()) viewer.access = "unavailable";
+      else grant.readBack();
+    }
+    return { communityId, postId, viewer, ...(anonymous && pageApproved && ready ? { participation: true } : {}),
+      ...page.summary, comments: page.rows.map(({ authorId, ...row }) => ({
       ...row, authorId, moderation: viewer?.access !== "verified" ? null : authorId === session?.author_id ? "delete" : owner ? "remove" : null,
     })), nextCursor: page.nextCursor };
   }
   insist(grant.access !== "verify", "verification_required", 403);
   insist(grant.subject, "verification_unavailable", 503);
   const account = session.account_id, subject = grant.subject;
-  const requestId = body.requestId, payload = hashJson([communityId, postId, account, body]);
+  const requestId = body.requestId, payload = scope!.command!;
   const attempt = token(), target = action.kind === "comment" ? token() : action.commentId ?? postId;
   const referenced = action.kind === "comment" ? action.parentId : action.commentId;
   const guards = [visible, live, unique];

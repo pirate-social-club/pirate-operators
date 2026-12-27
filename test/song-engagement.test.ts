@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { RewardVerificationProvider } from "../packages/rewards/contracts.ts";
+import { songEngagementScope, songVerification } from "../services/song-verification.ts";
 import type { SongVerification } from "../services/song-engagement.ts";
 import { communityFetch } from "../services/community-application.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
@@ -8,7 +10,7 @@ import { cp, mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Miniflare } from "miniflare";
-import { hashJson, hashText, token } from "../packages/community/common.ts";
+import { CommunityError, hashJson, hashText, token } from "../packages/community/common.ts";
 import { blockKey } from "../packages/community/blocks.ts";
 import { publicRead } from "../packages/community/member-reads.ts";
 
@@ -86,7 +88,7 @@ test("a published song has one public thread without private viewer state", { ti
     available: (community: string) => available && community === communityId,
   });
   env.SONG_ENGAGEMENT = ready;
-  const guest = (origin = deployment.origin) => success(call(publicPath, { headers: { origin, cookie: poster.cookie } }));
+  const guest = (origin: string = deployment.origin) => success(call(publicPath, { headers: { origin, cookie: poster.cookie } }));
   assert.ok(!(await guest()).participation);
   delete env.SONG_ENGAGEMENT;
   const schema = await readFile("packages/community/song-engagement.sql", "utf8");
@@ -104,6 +106,13 @@ test("a published song has one public thread without private viewer state", { ti
     }
     assert.ok(!(await guest("https://wrong.invalid")).participation);
     assert.equal(checks, 0);
+    const unavailable = await communityFetch(new Request(deployment.origin + publicPath), env, {
+      configuration: async () => { throw new CommunityError("community_authority_unavailable", 503); },
+      verifyLogin: async () => assert.fail("unexpected login"),
+      creatorHealth: async () => assert.fail("unexpected creator service"),
+    });
+    assert.equal(unavailable.status, 503);
+    assert.ok(!(await unavailable.json() as View).participation);
     available = false;
     assert.ok(!(await guest()).participation);
     assert.equal((await send(poster, up)).status, 503);
@@ -276,11 +285,14 @@ test("a published song has one public thread without private viewer state", { ti
   assert.equal((await read(reader)).commentCount, 0);
   for (let index = 0; index < 26; index++)
     await write(reader, request(second.authorId, comment("row " + index)));
+  env.SONG_ENGAGEMENT = Object.assign(verify, { available: () => true });
   const page = await success(call(publicPath));
   assert.equal(page.comments.length, 25);
   assert.ok(page.nextCursor);
   const cursor = "?cursor=" + page.nextCursor;
   assert.ok(publicRead(publicPath + cursor));
+  const tail = await success(call(publicPath + cursor));
+  assert.deepEqual([tail.participation, tail.viewer, tail.comments.map(row => row.body)], [true, null, ["row 25"]]);
   await write(reader, request(second.authorId, { kind: "delete", commentId: page.comments.at(-1)!.id }));
   assert.deepEqual((await read(reader, cursor)).comments.map(row => row.body), ["row 25"]);
   const transient = await f.login("other");
@@ -299,4 +311,171 @@ test("a published song has one public thread without private viewer state", { ti
   assert.equal((await send(reader, reply)).status, 404);
   assert.equal((await send(poster, request(author.authorId, comment("late")))).status, 404);
   t.diagnostic("One persisted thread, two voters, three named origins, returned database and withdrawal checked");
+});
+
+test("an isolated song challenge requires return and authenticated readback", { timeout: 180_000 }, async t => {
+  const f = await web2FirstSongFixture({ http: true, memberOrigins: pages, authorizationVersion: 2 });
+  t.after(f.close);
+  const { fetch: call, env, db, configuration, deployment } = f.application;
+  const { communityId } = configuration();
+  const poster = await f.login(), reader = await f.login("other"), owner = await f.login("controller");
+  await f.publish(poster);
+  const feed = await call("/api/feed");
+  assert.equal(feed.status, 200);
+  const { posts } = await feed.json() as { posts: { manifest: { postId: string } }[] };
+  const { postId } = posts[0].manifest;
+  const path = "/api/posts/" + postId + "/engagement", publicPath = "/api/public/" + path.slice(5);
+  const schema = await readFile("packages/community/song-engagement.sql", "utf8");
+  await db.batch(schema.split(";").map(part => part.trim()).filter(Boolean).map(sql => db.prepare(sql)));
+
+  let time = Date.now(), enabled = true;
+  const opens: Parameters<RewardVerificationProvider["open"]>[] = [];
+  const polls: Parameters<RewardVerificationProvider["subject"]>[] = [];
+  let answer: () => Promise<string | null> = async () => null;
+  const fixture: RewardVerificationProvider = {
+    async open(...args) {
+      opens.push(args);
+      return { id: "session-" + opens.length, launchUrl: "fixture://verify/" + opens.length };
+    },
+    async subject(...args) { polls.push(args); return answer(); },
+  };
+  const profile = { appId: "fixture-engagement", purpose: "song-engagement" as const, communityId,
+    scope: songEngagementScope(communityId), enabled: () => enabled };
+  const guest = () => success(call(publicPath));
+  for (const invalid of [{ scope: "" }, { scope: "123" }, { appId: "" },
+    { purpose: "prize" }, { communityId: hashText("elsewhere") }]) {
+    env.SONG_ENGAGEMENT = songVerification({ ...profile, ...invalid }, fixture, () => time);
+    assert.ok(!(await guest()).participation);
+  }
+  env.SONG_ENGAGEMENT = songVerification(profile, fixture, () => time);
+  assert.equal((await guest()).participation, true);
+  const ordinary = (account: typeof poster) => ({
+    read: () => success(call(path, { headers: { cookie: account.cookie } })),
+    send: (command: object) => account.write(path, "POST", JSON.stringify(command), { "content-type": "application/json" }),
+  });
+  const bearer = token(), at = time + 300_000;
+  await db.prepare(`INSERT INTO community_sessions
+    SELECT ?, community_id, ?, account_id, binding_id, ?, ? FROM community_sessions WHERE session_hash=?`)
+    .bind(hashText(bearer), "named-member:" + hashJson([deployment.planId, configuration(), pages[0]]),
+      "until:" + at + ":" + owner.session.mossAddress, at, hashText(owner.cookie.split("=")[1])).run();
+  const named = "/api/named/actions/" + path.slice(5);
+  const headers = { origin: pages[0], authorization: "Bearer " + bearer };
+  const member = {
+    read: () => success(call(named, { headers })),
+    send: (command: object) => call(named, { method: "POST", headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify(command) }),
+  };
+  const first = ordinary(poster), other = ordinary(reader), controller = ordinary(owner);
+  const comment = async (client: typeof first) => ({ kind: "comment", parentId: null, body: "fixture",
+    requestId: crypto.randomUUID(), communityId, authorId: (await client.read()).viewer!.authorId });
+  const command = await comment(first), second = await comment(other), third = await comment(member);
+  const step = (client: typeof first, data: object, verification: string) => client.send({ ...data, verification });
+  const result = (client: typeof first, data: object, verification: string) =>
+    success<{ state: string; launchUrl?: string }>(step(client, data, verification));
+  const counts = () => db.prepare(`SELECT (SELECT count(*) FROM song_commands) AS receipts,
+    (SELECT count(*) FROM song_participants) AS participants, (SELECT count(*) FROM song_comments) AS comments`).first();
+  assert.equal((await first.read()).viewer?.access, "verify");
+  assert.deepEqual([opens.length, polls.length], [0, 0]);
+  const launch = await result(first, command, "open");
+  assert.deepEqual(launch, { state: "pending", launchUrl: "fixture://verify/1" });
+  assert.deepEqual(await result(first, command, "open"), launch);
+  assert.equal(opens.length, 1);
+  const [app, scope, challenge, key, expiresAt] = opens[0];
+  assert.equal(app, profile.appId);
+  assert.match(scope, /^[1-9][0-9]*$/);
+  assert.notEqual(scope, songEngagementScope(hashText("other-community")));
+  assert.match(challenge, /^[0-9]+$/);
+  assert.ok(BigInt(challenge) < 2n ** 128n);
+  assert.equal(key.length, 32);
+  assert.ok(expiresAt > time);
+  const renewed = ordinary(await f.login());
+  assert.equal((await step(renewed, command, "poll")).status, 409);
+  assert.equal((await step(other, { ...command, authorId: second.authorId }, "poll")).status, 409);
+  assert.equal((await step(first, { ...command, body: "different" }, "poll")).status, 409);
+  assert.equal((await step(first, { ...command, subject: "123" }, "poll")).status, 400);
+  assert.equal(polls.length, 0);
+  assert.deepEqual(await result(first, command, "poll"), { state: "pending" });
+  assert.deepEqual(polls[0], ["session-1", key, scope, challenge, expiresAt]);
+  assert.equal((await first.send(command)).status, 403);
+  const started = Promise.withResolvers<void>(), late = Promise.withResolvers<string>();
+  answer = () => { started.resolve(); return late.promise; };
+  const pending = step(first, command, "poll");
+  await Promise.race([started.promise, pending.then(response => assert.fail("early poll " + response.status))]);
+  assert.deepEqual(await result(first, command, "cancel"), { state: "cancelled" });
+  late.resolve("123456789");
+  assert.equal((await pending).status, 409);
+  assert.equal((await first.read()).viewer?.access, "verify");
+  for (const mode of ["expired", "error", "malformed", "revoked", "cancelled"]) {
+    const draft = await comment(first);
+    await result(first, draft, "open");
+    answer = async () => {
+      if (mode === "expired") time = opens.at(-1)![4];
+      if (mode === "error") throw Error("private fixture detail");
+      if (mode === "revoked") enabled = false;
+      return mode === "malformed" ? "prize-result" : "123456789";
+    };
+    const returned = await step(first, draft, "poll");
+    if (mode === "cancelled") {
+      assert.equal(returned.status, 200);
+      assert.equal((await first.read()).viewer?.access, "verified");
+      await result(first, draft, "cancel");
+    } else {
+      assert.ok([409, 503].includes(returned.status), mode);
+      assert.ok(!(await returned.text()).includes("private fixture detail"));
+    }
+    enabled = true;
+    assert.equal((await first.read()).viewer?.access, "verify");
+    assert.equal((await first.send(draft)).status, 403);
+  }
+  assert.deepEqual(await counts(), { receipts: 0, participants: 0, comments: 0 });
+
+  const prepare = async (client: typeof first, data: typeof command, subject: string) => {
+    await result(client, data, "open");
+    answer = async () => subject;
+    assert.deepEqual(await result(client, data, "poll"), { state: "complete" });
+    assert.equal((await client.send(data)).status, 403);
+    assert.equal((await client.read()).viewer?.access, "verified");
+    assert.equal((await client.send({ ...data, body: "switched" })).status, 403);
+    assert.equal((await client.send({ ...data, requestId: crypto.randomUUID() })).status, 403);
+  };
+  const race = async (a: typeof first, left: typeof command, b: typeof first, right: typeof command) => {
+    const results = await Promise.all([a.send(left), b.send(right)]);
+    assert.deepEqual(results.map(response => response.status).sort(), [200, 409]);
+    const [winner, original, loser] = results[0].ok ? [a, left, b] as const : [b, right, a] as const;
+    // Discard the reply. The authenticated retry must find the original receipt.
+    const retry = await success<{ requestId: string; targetId: string }>(winner.send(original));
+    assert.equal(retry.requestId, original.requestId);
+    assert.ok((await winner.read()).comments.some(row => row.id === retry.targetId));
+    assert.equal((await loser.read()).viewer?.access, "blocked");
+    return winner;
+  };
+  await prepare(first, command, "123456789");
+  assert.equal((await renewed.read()).viewer?.access, "verify");
+  assert.equal((await renewed.send(command)).status, 403);
+  await prepare(other, second, "123456789");
+  await race(first, command, other, second);
+  assert.deepEqual(await counts(), { receipts: 1, participants: 1, comments: 1 });
+  await prepare(member, third, "223456789");
+  const fourth = await comment(controller);
+  await prepare(controller, fourth, "323456789");
+  assert.equal((await call(named, { headers: { ...headers, origin: pages[1] } })).status, 401);
+  const winner = await race(member, third, controller, fourth);
+  assert.deepEqual(await counts(), { receipts: 2, participants: 2, comments: 2 });
+  assert.ok(opens.every(row => row[1] === scope));
+  assert.equal(new Set(opens.map(row => row[2])).size, opens.length);
+  const thread = await guest();
+  assert.deepEqual([thread.viewer, thread.commentCount, thread.participation], [null, 2, true]);
+  for (const secret of [scope, challenge, "fixture://", "123456789", "223456789", "323456789", bearer])
+    assert.ok(!JSON.stringify(thread).includes(secret));
+  const again = ordinary(await f.login("controller"));
+  const followUp = await comment(again);
+  await prepare(again, followUp, winner === member ? "223456789" : "323456789");
+  time = opens.at(-1)![4];
+  assert.equal((await again.send(followUp)).status, 403);
+  enabled = false;
+  assert.ok(!(await guest()).participation);
+  assert.equal((await member.read()).viewer?.access, "unavailable");
+  assert.equal((await member.send(third)).status, 503);
+  assert.deepEqual(await counts(), { receipts: 2, participants: 2, comments: 2 });
+  t.diagnostic("Simulated verification only. Two independent binding races each persisted one receipt and comment.");
 });
