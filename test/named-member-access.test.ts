@@ -9,6 +9,7 @@ import { communityFetch, type CommunityEnv } from "../services/community-applica
 import { communityRuntime } from "./community-runtime.ts";
 import { a, h, web2DirectoryFixture } from "./fixtures/web2-directory.ts";
 
+const lease = 12 * 60 * 60 * 1000;
 const page = "https://site.eth.limo", other = "https://site.eth";
 const client = "/.well-known/pirate-client.json";
 const wallet = privateKeyToAccount(generatePrivateKey());
@@ -177,7 +178,7 @@ test("one ordinary proof opens only its named session, never a privileged cookie
   assert.equal(logout.headers.get("set-cookie"), null);
   assert.equal((await named("session", {}, token)).status, 401);
   const again = await login();
-  state.time += 601_000;
+  state.time += lease + 1;
   assert.equal((await named("session", {}, again.token)).status, 401);
 });
 
@@ -214,7 +215,40 @@ for (const change of ["removal", "generation", "move", "community"]) {
   });
 }
 
-test("the installed page transport signs in, keeps public reads anonymous and forgets on reload and lost logout", async t => {
+test("setup, approved pages and signed challenges allow final digits but never numeric hosts", async t => {
+  const { normalizeHandshakeName } = await import("../packages/community-setup/host-names.ts");
+  const host = "site.club42", from = "https://" + host;
+  assert.equal(normalizeHandshakeName(host), host);
+  const { current, named } = await fixture(t, [from]);
+  assert.deepEqual(parseWeb2Configuration(current), current);
+  for (const numeric of ["site.123", "site.0x", "site.0x1f", "0xc0000201", "192.0.2.1", "[2001:db8::1]"]) {
+    assert.equal(normalizeHandshakeName(numeric), null);
+    assert.throws(() => parseWeb2Configuration({
+      ...current, app: { ...current.app, memberOrigins: ["https://" + numeric] },
+    }));
+  }
+  const challenge = await named("challenge", { address }, undefined, from);
+  assert.equal(challenge.status, 200);
+  const { id, message } = await challenge.json() as { id: string; message: string };
+  assert.equal(parseSiweMessage(message).domain, host);
+  assert.equal(parseSiweMessage(message).uri, from);
+  const signature = await wallet.signMessage({ message });
+  assert.equal((await named("verify", { id, signature }, undefined, from)).status, 200);
+  const canonicalOrigin = "https://service.club2";
+  const attributes = new Map([
+    ["data-community-service", canonicalOrigin], ["data-community-origin", canonicalOrigin],
+    ["data-community-id", current.communityId], ["data-member-generation", "2"],
+  ]);
+  Object.assign(globalThis, { location: new URL(from), document: {
+    documentElement: { getAttribute: (name: string) => attributes.get(name) ?? null },
+  } });
+  t.after(() => { Reflect.deleteProperty(globalThis, "document"); Reflect.deleteProperty(globalThis, "location"); });
+  const policy = await import(new URL("../apps/web/src/live/member-service.ts?digits", import.meta.url).href);
+  assert.ok(policy.configureNamedMember({ communityId: current.communityId, canonicalOrigin,
+    memberAccess: { origins: [from], generation: 2, authority: h("a") } }));
+});
+
+test("the installed page restores only this tab's matching grant and clears before offline logout", async t => {
   const { current, send, origin } = await fixture(t, [page]);
   // The fixture routes requests to the mounted application. Actual ingress
   // under the numeric destination is a separate deployment requirement.
@@ -227,7 +261,22 @@ test("the installed page transport signs in, keeps public reads anonymous and fo
   } });
   t.after(() => { Reflect.deleteProperty(globalThis, "document"); Reflect.deleteProperty(globalThis, "location"); });
   const boot = await (await send(client)).json() as Record<string, unknown>;
-  assert.deepEqual(boot.memberAccess, { origins: [page], generation: 2 });
+  const grant = boot.memberAccess as { origins: string[]; generation: number; authority: string };
+  assert.deepEqual(grant.origins, [page]);
+  assert.equal(grant.generation, 2);
+  assert.match(grant.authority, /^0x[0-9a-f]{64}$/);
+  const tab = new Map<string, string>();
+  let tokenReads = 0;
+  Object.assign(globalThis, { sessionStorage: {
+    setItem(key: string, value: string) { tab.set(key, value); },
+    removeItem(key: string) { tab.delete(key); },
+    getItem(key: string) {
+      const value = tab.get(key);
+      if (value && /^[0-9a-f]{64}$/.test(value)) tokenReads++;
+      return value ?? null;
+    },
+  } });
+  t.after(() => { Reflect.deleteProperty(globalThis, "sessionStorage"); });
   let calls = 0, loseLogout = false;
   const transport = async (url: string, init: RequestInit) => {
     calls++;
@@ -244,11 +293,9 @@ test("the installed page transport signs in, keeps public reads anonymous and fo
     headers.set("origin", page);
     return send(path, { ...init, headers });
   };
-  const load = async (visit: number) => {
+  const load = async (visit: number, config = boot, approved = true) => {
     const module = await import(new URL("../apps/web/src/live/member-service.ts?visit=" + visit, import.meta.url).href);
-    assert.equal(module.configureNamedMember({ ...boot, canonicalOrigin: destination }), false);
-    assert.equal(module.configureNamedMember({ ...boot, memberAccess: { generation: 3, origins: [page] } }), false);
-    assert.ok(module.configureNamedMember(boot));
+    assert.equal(module.configureNamedMember(config), approved);
     return (path: string, body?: object): Promise<Response> => module.memberFetch(path, body === undefined
       ? { headers: { accept: "application/json" } }
       : { method: "POST", headers: json, body: JSON.stringify(body) }, transport);
@@ -266,12 +313,53 @@ test("the installed page transport signs in, keeps public reads anonymous and fo
   const before = calls;
   await assert.rejects(ask("/api/operator/rewards", {}));
   await assert.rejects(ask("/api/uploads", {}));
-  assert.equal((await (await load(2))("/api/session")).status, 401);
   assert.equal(calls, before);
-  loseLogout = true;
-  await assert.rejects(ask("/api/logout", {}));
-  assert.equal((await ask("/api/session")).status, 401);
+  const saved = new Map(tab);
+  assert.ok([...saved.values()].some(value => /^[0-9a-f]{64}$/.test(value)));
+  const reload = await load(2);
+  assert.equal((await reload("/api/session")).status, 200);
   assert.equal(calls, before + 1);
+  loseLogout = true;
+  const logout = reload("/api/logout", {});
+  assert.equal(tab.size, 0);
+  await assert.rejects(logout, /Community service unavailable/);
+  assert.equal((await (await load(3))("/api/session")).status, 401);
+  assert.equal(calls, before + 2);
+  let visit = 3;
+  const restore = () => {
+    for (const [key, value] of saved) tab.set(key, value);
+    tokenReads = 0;
+  };
+  for (const wrong of [
+    { ...boot, canonicalOrigin: destination }, { ...boot, communityId: h("d") },
+    { ...boot, memberAccess: { ...grant, generation: 3 } }, { ...boot, memberAccess: undefined },
+  ]) {
+    restore();
+    await load(++visit, wrong, false);
+    assert.equal(tab.size, 0);
+    assert.equal(tokenReads, 0);
+  }
+  for (const change of ["plan", "page", "community"]) {
+    restore();
+    const updated = { ...boot, communityId: current.communityId as string, memberAccess: { ...grant } };
+    if (change === "plan") updated.memberAccess.authority = h("d");
+    if (change === "community") attributes.set("data-community-id", updated.communityId = h("f"));
+    if (change === "page") {
+      Object.assign(globalThis, { location: new URL(other) });
+      updated.memberAccess.origins = [other];
+    }
+    const changed = await load(++visit, updated);
+    assert.equal((await changed("/api/session")).status, 401);
+    assert.equal(tab.size, 0);
+    assert.equal(tokenReads, 0);
+    Object.assign(globalThis, { location: new URL(page) });
+    attributes.set("data-community-id", current.communityId);
+  }
+  restore();
+  const revoked = await load(++visit);
+  current.app.memberOrigins = [other];
+  assert.equal((await revoked("/api/session")).status, 403);
+  assert.equal(tab.size, 0);
 });
 
 test("a selected name carries the opt-in unchanged from registration through the controller proposal", async t => {
@@ -317,13 +405,13 @@ test("session read renews a live named login until the ordinary lifetime, never 
     return await response.json() as { expiresAt: number; authorId: string; generation: number };
   };
   const first = await read();
-  assert.equal(first.expiresAt, began + 600_000);
+  assert.equal(first.expiresAt, began + lease);
   assert.equal(first.generation, 2);
-  state.time += 350_000;
+  state.time += lease - 1000;
   const second = await read();
   assert.equal(second.authorId, first.authorId);
-  assert.equal(second.expiresAt, state.time + 600_000);
-  state.time += 350_000;
+  assert.equal(second.expiresAt, state.time + lease);
+  state.time += lease - 1000;
   assert.equal((await read()).authorId, first.authorId);
   // Skip the intervening open-page reads by advancing only the rolling expiry.
   const end = began + 30 * 86400_000;
