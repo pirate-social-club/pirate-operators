@@ -189,6 +189,60 @@ test.each(["hls", "native"] as const)("a read of the page that hangs hides no st
   expect(ui.send).not.toHaveBeenCalled();
 });
 
+test.each(["hls", "native"] as const)("a playlist that moved once and then stopped does not vouch for a picture that goes on (%s)", async (kind) => {
+  const ui = await watch(kind);
+  ui.write("Is the album out too?");
+  vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+  const hidden = () => {
+    expect(ui.log()).toBeNull();
+    expect(ui.field()).toBeNull();
+    expect(ui.button("Send")).toBeUndefined();
+  };
+  await ui.settle(2_000);
+  ui.edge(106);
+  await ui.settle(13_000);
+  ui.say("They play Harbor Lights now");
+  hidden();
+  // What was loaded before plays on. It looks 17 seconds late and is 30.
+  ui.at.time = 89;
+  ui.tell("playing", "timeupdate");
+  hidden();
+  for (let second = 0; second < 6; second++) {
+    // hls.js corrects the edge by a hair as it reads pieces. That is no news.
+    ui.edge(106 + second / 100);
+    await ui.settle(1_000);
+    ui.at.time += 1;
+    ui.tell("timeupdate");
+    hidden();
+  }
+  // A new playlist alone is not enough either: the picture has to catch up.
+  ui.edge(121);
+  ui.tell("timeupdate");
+  hidden();
+  ui.at.time = 109;
+  ui.tell("seeked", "timeupdate");
+  expect(ui.log()).toContain("They play Harbor Lights now");
+  expect(ui.field()!.value).toBe("Is the album out too?");
+  expect(ui.send).not.toHaveBeenCalled();
+});
+
+test.each(["hls", "native"] as const)("a playlist that moves in jumps leaves somebody who types alone (%s)", async (kind) => {
+  const ui = await watch(kind);
+  ui.write("Is the album out too?");
+  const field = ui.field();
+  // Up to 11 seconds between two playlists, while the picture plays what it has.
+  for (const wait of [6, 11, 3, 9, 6]) {
+    for (let second = 0; second < wait; second++) {
+      await ui.settle(1_000);
+      ui.at.time += 1;
+      ui.tell("timeupdate");
+    }
+    ui.edge(ui.at.edge + wait);
+  }
+  expect(ui.field()).toBe(field);
+  expect(document.activeElement).toBe(field);
+});
+
 test("the picture is still watched while the page's own reads fail", async () => {
   const ui = await watch("hls");
   ui.write("Is the album out too?");
