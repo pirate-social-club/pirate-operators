@@ -267,7 +267,8 @@ test("the installed page restores only this tab's matching grant and clears befo
   assert.match(grant.authority, /^0x[0-9a-f]{64}$/);
   const tab = new Map<string, string>();
   let tokenReads = 0;
-  Object.assign(globalThis, { sessionStorage: {
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: {
     setItem(key: string, value: string) { tab.set(key, value); },
     removeItem(key: string) { tab.delete(key); },
     getItem(key: string) {
@@ -276,7 +277,10 @@ test("the installed page restores only this tab's matching grant and clears befo
       return value ?? null;
     },
   } });
-  t.after(() => { Reflect.deleteProperty(globalThis, "sessionStorage"); });
+  t.after(() => {
+    if (originalStorage) Object.defineProperty(globalThis, "sessionStorage", originalStorage);
+    else Reflect.deleteProperty(globalThis, "sessionStorage");
+  });
   let calls = 0, loseLogout = false;
   const transport = async (url: string, init: RequestInit) => {
     calls++;

@@ -58,7 +58,7 @@ if (!page.pirateEarlyReads) {
     reads.set(path, Object.assign(state, { answer, stop, at: performance.now() }));
     return answer;
   };
-  ask("/api/session");
+  if (!publicService) ask("/api/session");
   ask("/.well-known/pirate-client.json");
   ask("/api/public/community");
   const settings = ask("/api/capabilities/opening");

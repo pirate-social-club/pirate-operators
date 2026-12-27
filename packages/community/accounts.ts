@@ -89,7 +89,7 @@ export interface SignInChallenge {
 }
 /** A V4 session ends no later than its sign-in can still be relayed. */
 export const SIGN_IN_SESSION_S = 30 * 86400;
-const NAMED_SESSION_MS = 600_000;
+const NAMED_SESSION_MS = 12 * 60 * 60 * 1000;
 /**
  * Without a V4 configuration the challenge is exactly the SIWE message. With
  * one, an account whose public results are off is also given only that
@@ -214,7 +214,7 @@ export async function namedLoginVerify(
 ) {
   insist(context.origin.startsWith("named-member:"), "wrong_login_scope", 403);
   const { sessionToken } = await completeLogin(db, context, id, signature, verify, now(), now);
-  return { token: sessionToken };
+  return { token: sessionToken, expiresInMs: NAMED_SESSION_MS };
 }
 
 async function completeLogin(

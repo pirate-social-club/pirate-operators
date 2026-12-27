@@ -1,3 +1,4 @@
+import { namedHost } from "./named-host.ts";
 import type { Address, Hex } from "viem";
 import {
   canonical,
@@ -129,15 +130,12 @@ export function parseWeb2Configuration(value: unknown): Web2CommunityConfig {
   if (names) {
     // The registrar carries the list in revision one. Only the controller's
     // second revision enables it, including the exact trusted gateway suffix.
-    insist(chainId === 6343 &&
+    insist(chainId === 6343 && namedHost(new URL(origin).hostname) &&
       Array.isArray(app.memberOrigins) && app.memberOrigins.length > 0 && app.memberOrigins.length <= 32,
       "invalid_member_origins");
     memberOrigins = app.memberOrigins.map(value => {
       const page = httpsOrigin(value);
-      const host = new URL(page).hostname;
-      insist(page !== origin && host.length <= 253 && /[a-z]$/.test(host) &&
-        host.split(".").every(part => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part)),
-        "invalid_member_origin");
+      insist(page !== origin && namedHost(new URL(page).hostname), "invalid_member_origin");
       return page;
     });
     insist(new Set(memberOrigins).size === memberOrigins.length, "duplicate_member_origin");

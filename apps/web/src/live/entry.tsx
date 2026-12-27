@@ -1,4 +1,4 @@
-import { communityOrigin, configureNamedMember, expectedCommunityId, forgetNamedSession, keepNamedSession, memberFetch, publicService } from "./member-service.ts";
+import { communityOrigin, configureNamedMember, expectedCommunityId, forgetNamedSession, keepNamedSession, memberFetch, memberGeneration, publicService, resumeNamedSession } from "./member-service.ts";
 import "../abort-signal-any.ts";
 import { askBeforeLeaving, liveHolds } from "./live-hold.ts";
 import { createUnreadNotifications } from "./notifications-seen.ts";
@@ -1324,7 +1324,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       const status = failure instanceof CommunityRequestError ? failure.status : 0;
       // A refused session is a signed-out one. The refusal is decided from the
       // headers alone, so the body's code is never read.
-      confirmedAnonymous = status === 401 || status === 403;
+      confirmedAnonymous = status === 401 || status === 403 || (!!publicService && status === 409);
       unread = !confirmedAnonymous;
     } finally {
       clearTimeout(timer);
@@ -1740,10 +1740,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (publicService) {
       const approved = configureNamedMember(config);
       setNamedReady(approved);
-      if (approved && !session() && sessionStatus() === "unavailable") setSessionStatus("ready");
-      if (!approved && session()) {
+      if (!approved && memberGeneration) {
         sessionRead++;
         setSession(null);
+        setSessionStatus("unavailable");
       }
     }
     setBoot(config);
@@ -1784,7 +1784,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setError(false);
     setLoadError(null);
     if (!capabilities()) setCapabilitiesReady(false);
-    const sessionTask = refreshSession(
+    // A named page cannot restore its tab until the service confirms the grant.
+    let sessionTask = memberGeneration ? undefined : refreshSession(
       settling()
         ? { timeoutMs: SIGN_IN_REQUEST_TIMEOUT_MS, retryOnTimeout: true }
         : undefined,
@@ -1794,6 +1795,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     try {
       await loadPublicCommunity(gen);
       if (gen === bootGeneration) {
+        if (memberGeneration && namedReady()) sessionTask = refreshSession({ timeoutMs: SIGN_IN_REQUEST_TIMEOUT_MS });
         setNotOpen(false);
         setOffline(false);
         setIdentityProblem(undefined);
@@ -3042,7 +3044,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           sessionLost();
         });
     });
-    onCleanup(forgetNamedSession);
+    const resume = (event: PageTransitionEvent) => {
+      if (event.persisted && namedReady()) {
+        resumeNamedSession();
+        void refreshSession({ timeoutMs: SIGN_IN_REQUEST_TIMEOUT_MS });
+      }
+    };
+    window.addEventListener("pageshow", resume);
+    onCleanup(() => window.removeEventListener("pageshow", resume));
   }
   const recheckDanceSession = () => {
     if (!walletPage && dancing().kind !== "none" && boot() && sessionReady() && !busy() &&
