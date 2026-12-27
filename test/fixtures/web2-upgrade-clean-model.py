@@ -104,16 +104,18 @@ class Site:
                          stderr=b"" if there else b"Error response from daemon: No such image: " + image.encode())
 
     @contextlib.contextmanager
-    def server(self, name="5"):
+    def server(self, name="5", *, real_health=False):
         """The command for one release, on this server."""
         with contextlib.ExitStack() as stack:
             for module, key, value in (
                     (machine, "RECORDS", self.top / "records"), (machine, "SETUP", self.top / "setup"), (host, "SYSTEM", self.top / "system"),
                     (clean, "SYSTEM", self.top / "system"), (clean, "HOME", self.top / "downloads"), (account, "UID", os.getuid()),
-                    (clean, "healthy", lambda *_: self.healthy), (base.time, "sleep", self.slept.append),
+                    (base.time, "sleep", self.slept.append),
                     (os, "fsync", lambda _: None),  # A cut is an exception here, so nothing waits for the disk.
                     (base, "STEP", 4096), (base, "STEP_FILES", 5)):
                 stack.enter_context(mock.patch.object(module, key, value))
+            if not real_health:
+                stack.enter_context(mock.patch.object(clean, "healthy", lambda *_: self.healthy))
             self.out = io.StringIO()
             stack.enter_context(mock.patch("sys.stdout", self.out))
             h = host.Host("site", self.digest(name))

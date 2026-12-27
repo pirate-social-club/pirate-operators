@@ -190,7 +190,8 @@ try {
         names: { hns: true, ens: false, primary: { name: hostname, tlsCertSha256: entrance.tlsCertSha256,
           allowedSpkiSha256: entrance.allowedSpkiSha256 } } };
       const { stdout } = await promisify(execFile)("/usr/bin/python3", ["-I", "-B",
-        join(import.meta.dirname, "primary-upgrade-health.py"), JSON.stringify(facts)]);
+        join(import.meta.dirname, "primary-upgrade-health.py"), JSON.stringify(facts), entrance.tlsCertFile,
+        (await sharedLeaf(f.root, "DNS:" + hostname, hostname)).tlsCertFile]);
       results.push(...JSON.parse(stdout));
       const { captureWeb2HostContinuity } = await import("../../deploy/linux/web2-host-inspect-continuity.ts");
       const snapshot = await captureWeb2HostContinuity({
