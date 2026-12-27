@@ -16,10 +16,10 @@ const { MediaAttemptController, mediaNeedsStartOver } = await web("src/media/med
 const { mediaClient } = await web("src/media/client.ts");
 const { memory, retained } = await web("test/media-source-repair2-helpers.ts");
 
-async function recording(t: TestContext, loseReserve = false, postingSteps = false) {
+async function recording(t: TestContext, loseReserve = false, postingSteps = false, owner = actor) {
   const initial = await fixture(t);
   initial.allowPublic();
-  let site = initial, session = actor;
+  let site = initial, session = owner;
   const { communityId } = site.song;
   const { storage, value } = memory(await retained());
   await storage.remove();
@@ -32,7 +32,7 @@ async function recording(t: TestContext, loseReserve = false, postingSteps = fal
   const calls: string[] = [];
   // The external publication and its cost are simulated. Keep both outside
   // either site. Only a processed clip read back from the public feed counts.
-  const authorId = hashJson({ accountId: actor.accountId });
+  const authorId = hashJson({ accountId: owner.accountId });
   const posts = new Map<string, MediaFeedItem>();
   const charges: string[] = [];
   const postId = (mediaId: string) => hashJson({ schema: "pirate.video-id/1", communityId, mediaId });
@@ -58,7 +58,8 @@ async function recording(t: TestContext, loseReserve = false, postingSteps = fal
     }
   };
   let pauseQueue = false;
-  let nextPut: "interrupt" | "other account" | "session_required" | "csrf_required" | "unreadable" | undefined;
+  type Refusal = "interrupt" | "other account" | "session_required" | "csrf_required" | "unreadable" | "media_account_changed";
+  let nextGuard: { method: string; outcome: Refusal } | undefined;
   let afterHeld: typeof initial | undefined;
   let external: "local" | "visible" | "unavailable" = "local";
   const wire = async (path: string, init: RequestInit = {}) => {
@@ -66,28 +67,29 @@ async function recording(t: TestContext, loseReserve = false, postingSteps = fal
     if (method !== "GET") attempts.writes.push(method + " " + path);
     const headers = new Headers(init.headers);
     headers.set("origin", "https://community.example");
-    if (method === "PUT" && nextPut) {
-      const outcome = nextPut;
-      nextPut = undefined;
+    if (nextGuard && method === nextGuard.method) {
+      const { outcome } = nextGuard;
+      nextGuard = undefined;
       if (outcome === "interrupt") throw new TypeError("interrupted PUT");
       if (outcome === "unreadable") return new Response("{", {
         status: 401, headers: { "content-type": "application/json" },
       });
+      const changed = outcome === "other account" || outcome === "media_account_changed";
       const origin = "https://community.example";
       const request = new Request(origin + path, { ...init, headers });
-      assert.equal(request.headers.get("x-media-account"), actor.accountId);
+      assert.equal(request.headers.get("x-media-account"), owner.accountId);
       const response = await communityMediaApi(request, site.service, {
-        // Simulate the mounted write guard at the actor boundary.
+        // Simulate the mounted guard at the actor boundary.
         origin, actor: async (_, write) => {
-          assert.equal(write, true);
-          if (outcome === "other account") return { accountId: "other-account" };
+          assert.equal(write, method !== "GET");
+          if (changed) return { accountId: "other-account" };
           throw new CommunityError(outcome, outcome === "session_required" ? 401 : 403);
         },
       });
       assert.ok(response);
-      assert.equal(response.status, outcome === "other account" ? 409 : outcome === "session_required" ? 401 : 403);
+      assert.equal(response.status, changed ? 409 : outcome === "session_required" ? 401 : 403);
       assert.equal(request.bodyUsed, false);
-      calls.push("PUT " + path + " " + response.status);
+      calls.push(method + " " + path + " " + response.status);
       return response;
     }
     const response = await site.http(path, session, { ...init, headers });
@@ -112,7 +114,7 @@ async function recording(t: TestContext, loseReserve = false, postingSteps = fal
       return Response.json({ ...status, ...progress });
     }
     if (method === "GET") return response;
-    assert.equal(headers.get("x-media-account"), actor.accountId);
+    assert.equal(headers.get("x-media-account"), owner.accountId);
     if (method === "DELETE" && response.status === 404) return response;
     if (method === "DELETE" && response.status === 409 && afterHeld) {
       site = afterHeld;
@@ -121,7 +123,7 @@ async function recording(t: TestContext, loseReserve = false, postingSteps = fal
     assert.ok(response.ok, await response.clone().text());
     const { id } = await response.clone().json() as MediaStatus;
     const row = await site.repository.get(id);
-    assert.equal(row.accountId, actor.accountId);
+    assert.equal(row.accountId, owner.accountId);
     assert.equal(row.communityId, communityId);
     assert.equal(row.recordingSha256, initial.hash);
     assert.equal(row.songKey, initial.song.songKey);
@@ -158,10 +160,10 @@ async function recording(t: TestContext, loseReserve = false, postingSteps = fal
   const client = mediaClient(() => "fixture", wire);
   const { createCommunityVideoPorts } = await web("src/media/community-video-ports.ts");
   const { ports } = createCommunityVideoPorts({
-    owner: { current: { owner: { ...actor, communityId, authorId } } }, storage, media: client,
+    owner: { current: { owner: { ...owner, communityId, authorId } } }, storage, media: client,
   });
-  const tab = (currentAuthor = ports.currentAuthor) =>
-    new MediaAttemptController({ storage, client, communityId, currentAuthor, ...actor });
+  const tab = (currentAuthor = ports.currentAuthor, transport = client) =>
+    new MediaAttemptController({ storage, client: transport, communityId, currentAuthor, ...owner });
   const first = tab();
   if (loseReserve) await assert.rejects(first.begin(input), /lost reservation reply/);
   else await first.begin(input);
@@ -175,7 +177,7 @@ async function recording(t: TestContext, loseReserve = false, postingSteps = fal
   });
   const checkCopy = async () => {
     const saved = value();
-    assert.equal(saved.accountId, actor.accountId);
+    assert.equal(saved.accountId, owner.accountId);
     assert.equal(saved.communityId, communityId);
     assert.equal(saved.status.id, id);
     assert.deepEqual(saved.intent, original.intent);
@@ -205,7 +207,7 @@ async function recording(t: TestContext, loseReserve = false, postingSteps = fal
           signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
       }, { timeoutMs: 250 });
       const sender = new MediaAttemptController({
-        storage, client: slow, communityId, currentAuthor: ports.currentAuthor, ...actor,
+        storage, client: slow, communityId, currentAuthor: ports.currentAuthor, ...owner,
       });
       assert.equal((await sender.openNew()).status.state, "failed");
       calls.length = 0;
@@ -218,7 +220,9 @@ async function recording(t: TestContext, loseReserve = false, postingSteps = fal
       sender.dispose();
       await publish(id);
     },
-    onPut(outcome: typeof nextPut) { nextPut = outcome; },
+    wire,
+    refuse(method: "POST" | "GET", outcome: Refusal) { nextGuard = { method, outcome }; },
+    onPut(outcome: Refusal) { nextGuard = { method: "PUT", outcome }; },
     async failAfterAcknowledgement() {
       pauseQueue = true;
       assert.equal((await first.submit()).state, "queued");
@@ -230,7 +234,7 @@ async function recording(t: TestContext, loseReserve = false, postingSteps = fal
       site.revokePublic();
       await processVideo(id);
       site.allowPublic();
-      const failed = await site.service.status(id, actor);
+      const failed = await site.service.status(id, owner);
       assert.equal(failed.error, "media_public_posting_not_permitted");
       assert.equal(failed.canRetry, true);
     },
@@ -252,12 +256,12 @@ async function recording(t: TestContext, loseReserve = false, postingSteps = fal
       if (permissionFailure) initial.revokePublic();
       await processVideo(id);
       initial.allowPublic();
-      const failed = await initial.service.status(id, actor);
+      const failed = await initial.service.status(id, owner);
       assert.equal(failed.state, "failed");
       assert.equal(failed.error, permissionFailure ? "media_public_posting_not_permitted" : "media_source_missing");
       if (permissionFailure) assert.equal(failed.canRetry, true);
     },
-    signIn(as: typeof actor) { session = as; },
+    signIn(as: typeof owner) { session = as; },
     use(copy: typeof initial) { site = copy; external = "local"; },
     restoreAfterHeld(copy: typeof initial) { afterHeld = copy; },
     async restore(copy: typeof initial, visibility: "visible" | "unavailable") {
@@ -1115,3 +1119,135 @@ test("an unreadable first 401 cannot prove the upload never arrived", async (t) 
   assert.equal(f.value().commandDispatched, true);
   await f.checkCopy();
 });
+
+// Start at a failed job with an acknowledged upload. Exercise the actual named
+// action adapter on retry and readback. The entrance and tab session are local.
+async function retryFixture(t: TestContext, named: boolean) {
+  const owner = { accountId: crypto.randomUUID() };
+  const f = await recording(t, false, true, owner);
+  await f.failAfterAcknowledgement();
+  f.first.dispose();
+  const { postFromPage } = await web("src/live/member-actions.ts");
+  if (named) {
+    assert.equal(Object.hasOwn(globalThis, "window"), false);
+    const guard = (send: typeof fetch, url: string, init: RequestInit) => send(url, init);
+    Object.defineProperty(globalThis, "window", { configurable: true, value: { pirateAddressGuard: guard } });
+    t.after(() => { Reflect.deleteProperty(globalThis, "window"); });
+  }
+  let session = { marker: "old", token: "a".repeat(64), until: Date.now() + 60000 };
+  let lose: "session_required" | "csrf_required" | "timeout" | undefined;
+  let fallback = false;
+  const stall = (signal: AbortSignal) => new Promise<Response>((_, reject) => {
+    if (signal.aborted) reject(signal.reason);
+    else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+  const client = mediaClient(() => session.marker, async (path: string, init: RequestInit) => {
+    if (path.startsWith("/api/media/feed")) return f.wire(path, init);
+    const send = async (url: string, options: RequestInit) => {
+      const headers = new Headers(options.headers);
+      assert.equal(headers.get("x-media-account"), owner.accountId);
+      if (named) {
+        assert.equal(url, "https://community.example/api/named/actions/" + path.slice(5));
+        assert.equal(headers.get("authorization"), "Bearer " + session.token);
+        assert.equal(headers.has("x-csrf-token"), false);
+        assert.equal(options.credentials, "omit");
+      } else if (options.method === "POST") {
+        assert.equal(headers.get("x-csrf-token"), session.marker);
+      }
+      if (fallback && lose) {
+        assert.equal(options.method ?? "GET", "GET");
+        assert.equal(path, "/api/media/" + f.id);
+        fallback = false;
+        if (lose === "timeout") return stall(options.signal!);
+        f.refuse("GET", lose);
+      }
+      const response = await f.wire(path, options);
+      if (lose && path.endsWith("/retry")) {
+        fallback = true;
+        return stall(options.signal!);
+      }
+      return response;
+    };
+    return named ? postFromPage("https://community.example", path, init, send, session, () => session)
+      : send(path, init);
+  }, { timeoutMs: 250 });
+  const page = () => f.tab(undefined, client);
+  const sender = page();
+  assert.equal((await sender.openNew()).status.state, "failed");
+  f.calls.length = 0;
+  return {
+    ...f, sender,
+    loseReply(outcome: NonNullable<typeof lose>) { lose = outcome; },
+    async reconnect() {
+      sender.dispose();
+      session = { marker: "fresh", token: "b".repeat(64), until: Date.now() + 60000 };
+      const before = structuredClone(f.attempts);
+      const next = page();
+      await next.openNew();
+      await next.restore();
+      await next.refresh();
+      await f.checkCopy();
+      assert.deepEqual(f.attempts, before);
+      return next;
+    },
+  };
+}
+
+for (const named of [false, true]) {
+  const route = named ? "named" : "ordinary";
+  for (const [status, code] of [[401, "session_required"], [403, "csrf_required"], [409, "media_account_changed"]] as const)
+    test(`${route} first retry refused with ${code} allows a deliberate action after sign-in`, async (t) => {
+      const f = await retryFixture(t, named);
+      f.refuse("POST", code);
+      await assert.rejects(f.sender.submit(), { status, code });
+      assert.deepEqual(f.calls, ["GET /api/media/" + f.id + " 200", "POST /api/media/" + f.id + "/retry " + status]);
+      assert.equal(f.value().authenticationHold, true);
+      await f.checkCopy();
+      const page = await f.reconnect();
+      assert.equal(f.initial.sends(), 1);
+      assert.deepEqual(f.attempts.retries, []);
+      assert.equal(f.attempts.writes.length, 3);
+      const startOver = status === 409;
+      const result = await (startOver ? page.startOver() : page.submit()).catch(String);
+      t.diagnostic(JSON.stringify({ route, code, startOver, result: result?.state ?? result, calls: f.calls }));
+      if (startOver) {
+        assert.equal(result, undefined);
+        assert.equal(f.value(), null);
+        assert.deepEqual(f.attempts.withdrawals, [f.id]);
+        assert.equal(f.initial.sends(), 1);
+      } else {
+        assert.equal(result.state, "queued", String(result));
+        assert.deepEqual(f.attempts.retries, [f.id]);
+        assert.equal(f.initial.sends(), 2);
+        assert.equal(f.value().pending, null);
+        assert.equal(f.value().commandDispatched, false);
+        await f.checkCopy();
+      }
+      assert.equal(f.attempts.writes.length, 4);
+    });
+
+  for (const outcome of ["session_required", "csrf_required", "timeout", "unreadable"] as const)
+    test(`${route} unanswered retry stays held after ${outcome} on ${outcome === "unreadable" ? "POST" : "fallback GET"}`, async (t) => {
+      const f = await retryFixture(t, named);
+      if (outcome === "unreadable") f.refuse("POST", outcome);
+      else f.loseReply(outcome);
+      await assert.rejects(f.sender.submit(), outcome === "timeout" ? { name: "TimeoutError" }
+        : { code: outcome === "unreadable" ? "media_authentication_required" : outcome });
+      if (outcome !== "unreadable") {
+        assert.deepEqual(f.attempts.retries, [f.id]);
+        f.initial.revokePublic();
+        await f.initial.service.process(f.id);
+        f.initial.allowPublic();
+        assert.equal((await f.initial.repository.get(f.id)).state, "failed");
+      }
+      const before = structuredClone(f.attempts);
+      const page = await f.reconnect();
+      await assert.rejects(page.submit());
+      await assert.rejects(page.startOver());
+      await assert.rejects(page.discard());
+      assert.equal(f.value().pending, "retry");
+      assert.equal(f.value().commandDispatched, true);
+      assert.deepEqual(f.attempts, before);
+      await f.checkCopy();
+    });
+}
