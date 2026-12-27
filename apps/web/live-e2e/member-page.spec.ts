@@ -162,7 +162,7 @@ async function phone(page: Page, host: string, missing?: RegExp, fallback = fals
     });
     return deny();
   });
-  return { reads, assets, refused, setReply(value: unknown) { reply = value; redirect = value === null; } };
+  return { reads, assets, refused, restoreAssets() { missing = undefined; }, setReply(value: unknown) { reply = value; redirect = value === null; } };
 }
 
 for (const host of ["https://community.eth", "https://community.eth.gateway.invalid"]) {
@@ -237,11 +237,14 @@ test("an old tab with a removed cold chunk can reload on the selected version", 
   await page.evaluate(() => { location.hash = "/community"; });
   await expect(page.getByRole("heading", { name: "Community could not be loaded" })).toBeVisible();
   expect(visitor.assets.some(path => removed.test(path))).toBe(true);
-  await page.unrouteAll({ behavior: "wait" });
-  const fresh = await phone(page, host);
+  // Keep the route installed while the old page finishes its pending reads.
+  // Only the missing file becomes available on the selected version.
+  const beforeReload = visitor.assets.length;
+  visitor.restoreAssets();
   await page.getByRole("button", { name: "Reload page" }).click();
   await expect(page.locator("[data-community-page]")).toBeVisible();
-  expect([...visitor.refused, ...fresh.refused]).toEqual([]);
+  expect(visitor.assets.slice(beforeReload).some(path => removed.test(path))).toBe(true);
+  expect(visitor.refused).toEqual([]);
 });
 
 // Exercise a synthetic in-flight body without granting a private route.
@@ -1661,4 +1664,16 @@ for (const delay of ["headers", "body", "expired", "ended", "short", "return", "
     test.setTimeout(100_000);
     await packedLive(page, browser, async target => { await phone(target, host); },
       { host, origin, communityId, canonicalOrigin }, delay);
+  });
+
+import { practice, withWorklet } from "./fixtures/member-practice.ts";
+for (const activity of ["study", "sing", "missing", "dance"] as const)
+  test("packed signed-in practice " + activity, async ({ page }) => {
+    test.setTimeout(75000);
+    const visit = async (browserPage: Page) => {
+      await phone(browserPage, host);
+      await practice(browserPage, host, origin, canonicalOrigin, communityId, activity);
+    };
+    if (activity === "sing") await withWorklet(site, host, visit);
+    else await visit(page);
   });

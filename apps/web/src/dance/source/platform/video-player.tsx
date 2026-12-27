@@ -1,3 +1,5 @@
+import { publicService } from "../../../live/member-service.ts";
+import { memberClip } from "../../member-playback.ts";
 import { IconPlay } from "../../../design-system.ts";
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import { attachPlayback } from "./playback-engine.ts";
@@ -160,7 +162,9 @@ export function VideoPlayer(props: {
         },
         Math.max(0, grant.expiresAt - Date.now()),
       );
-      await attach(grant, expected);
+      const url = publicService ? await memberClip(granted, abort.signal) : grant.url;
+      if (generation !== expected || grant.expiresAt <= Date.now()) throw Error("dance_playback_grant_invalid");
+      await attach({ ...grant, url }, expected);
       if (generation !== expected) return;
       timer = setTimeout(
         () => {

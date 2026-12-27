@@ -396,6 +396,19 @@ export const isMemberAction = (request: Request) => actions.has(request);
 export function bindMemberAction(request: Request, context: AuthContext, session: AccountSession, named?: AuthContext) {
   actions.set(request, { context, session, named });
 }
+export const sessionOrigin = (request: Request, context: AuthContext) => actions.get(request)?.named?.origin ?? context.origin;
+
+// Only the service can transfer verified authority to its normalized lesson
+// request. A browser header or an ordinary Request.clone() cannot carry it.
+export function lessonRequest(source: Request, normalized: Request) {
+  const action = actions.get(source);
+  if (action) {
+    insist(normalized.url.split("?")[0] === action.context.origin + "/api/study/lessons" &&
+      source.url === normalized.url.split("?")[0] && source.method === "POST", "wrong_origin", 403);
+    actions.set(normalized, action);
+  }
+  return normalized;
+}
 
 export async function accountSession(
   request: Request,
@@ -410,6 +423,12 @@ export async function accountSession(
     insist(context.communityId === action.context.communityId && context.origin === action.context.origin &&
       action.session.expires_at > time, "session_required", 401);
     insist(evenBlocked || !action.session.blocked, "account_blocked", 403);
+    if (action.named && action.named.origin !== context.origin && new URL(request.url).pathname.startsWith("/api/karaoke/")) {
+      const current = await readSessionHash(db, action.named, action.session.session_hash, time, false);
+      insist(current.csrf_token === action.session.csrf_token && current.binding_id === action.session.binding_id &&
+        current.account_id === action.session.account_id && current.wallet === action.session.wallet, "session_required", 401);
+      return current;
+    }
     return action.session;
   }
   const value = request.headers
@@ -474,6 +493,12 @@ async function renewNamedLease(db: D1Database, context: AuthContext, session: Ac
 async function readSession(
   db: D1Database, context: AuthContext, value: string, time: number, evenBlocked: boolean,
 ): Promise<AccountSession> {
+  return readSessionHash(db, context, hashText(value), time, evenBlocked);
+}
+
+async function readSessionHash(
+  db: D1Database, context: AuthContext, sessionHash: string, time: number, evenBlocked: boolean,
+): Promise<AccountSession> {
   const s = await db
     .prepare(
       `SELECT s.session_hash,s.account_id,s.binding_id,s.csrf_token,s.expires_at,
@@ -483,7 +508,7 @@ async function readSession(
       JOIN credential_bindings c ON c.binding_id=s.binding_id AND c.account_id=s.account_id
       WHERE s.session_hash=? AND s.expires_at>? AND s.community_id=? AND s.community_origin=?`,
     )
-    .bind(hashText(value), time, context.communityId, context.origin)
+    .bind(sessionHash, time, context.communityId, context.origin)
     .first<Omit<AccountSession, "blocked"> & { blocked: number }>();
   insist(s, "session_required", 401);
   const { blocked, ...session } = s;

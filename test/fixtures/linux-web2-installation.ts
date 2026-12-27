@@ -217,6 +217,7 @@ export async function ingressFixture() {
       setCommunityResponse(status: number, communityId?: string) {
         communityResponse = { status, communityId };
       },
+      upstream,
       setApplicationHandler(handler?: (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => void | Promise<void>) {
         applicationHandler = handler;
       },

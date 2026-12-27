@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { pipeline } from "node:stream/promises";
 import { once } from "node:events";
 import type { ClientRequest, IncomingMessage, ServerResponse } from "node:http";
 import type { TLSSocket } from "node:tls";
@@ -19,18 +20,29 @@ export interface ActionTimes {
 }
 
 type Answer = NonNullable<ReturnType<typeof memberAction>>["answer"];
-async function response(upstream: ClientRequest, origin: string, answer: Answer) {
+async function response(upstream: ClientRequest, origin: string, answer: Answer, media?: ServerResponse) {
   const [reply] = await once(upstream, "response") as [IncomingMessage];
   try {
     const h = reply.headers, status = reply.statusCode!;
     assert(h["access-control-allow-origin"] === origin && !h.location && !h["content-encoding"] &&
       (status < 300 || status >= 400));
-    assert(status === 204 || h["content-type"]?.split(";")[0] === answer.type);
+    assert(status === 204 || h["content-type"]?.split(";")[0] === (status >= 400 ? "application/json" : answer.type));
     let length = 0;
+    if (media && status === 200 && answer.type !== "application/json") {
+      media.writeHead(status, { "Content-Type": answer.type });
+      await pipeline(reply, async function* (source) {
+        for await (const chunk of source) {
+          length += chunk.length;
+          assert(length <= answer.limit);
+          yield chunk;
+        }
+      }, media);
+      return { status, bytes: Buffer.alloc(0), headers: h };
+    }
     const chunks: Buffer[] = [];
     for await (const chunk of reply) {
       length += chunk.length;
-      assert(length <= answer.limit);
+      assert(length <= (status >= 400 ? 1024 * 1024 : answer.limit));
       chunks.push(chunk);
     }
     return { status, bytes: Buffer.concat(chunks), headers: h };
@@ -122,18 +134,18 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       upstream.on("error", () => {
         if (!pool.signal.aborted && (upstream.socket as TLSSocket | null)?.authorizationError) pool.invalidate();
       });
-      const done = response(upstream, origin, expected);
+      const done = response(upstream, origin, expected, verb === "GET" && !upload ? res : undefined);
       void done.catch(() => {});
       return { upstream, done };
     };
     function send(reply: Reply) {
-      if (signal.aborted || res.destroyed) return;
+      if (signal.aborted || res.destroyed || res.headersSent) return;
       for (const field of answer.fields) {
         const value = reply.headers[field];
         if (value) res.setHeader(field, value);
       }
       if (upload && temporaryUploadStatus(reply.status)) res.setHeader(restartHeader, "1");
-      res.writeHead(reply.status, { "Content-Type": answer.type });
+      res.writeHead(reply.status, { "Content-Type": reply.status >= 400 ? "application/json" : answer.type });
       res.end(reply.bytes);
     }
     if (!upload) {

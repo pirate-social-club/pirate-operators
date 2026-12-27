@@ -1,6 +1,6 @@
 // UNAPPLIED proposal. Request-owned current D1 session authority, never stored.
 import {
-  accountSession,
+  accountSession, isMemberAction,
   authenticatedWrite,
   type AccountSession,
   type AuthContext,
@@ -9,7 +9,7 @@ import { CommunityError, insist } from "../packages/community/common.ts";
 import type { KaraokeLearner, KaraokePorts } from "./karaoke-community.ts";
 
 /** This object is created only by the authenticated community HTTP caller.
- * Its methods always re-read the original cookie; there is no allow callback,
+ * Its methods recheck the original cookie or bound named session. There is no allow callback,
  * client boolean, serialized capability or fallback for absent authority. */
 export class KaraokeRequestSession {
   private readonly request: Request;
@@ -29,7 +29,7 @@ export class KaraokeRequestSession {
     );
     // Body parsing has already happened for POST. Preserve actual auth headers
     // and URL/method independently of later caller mutations, without a body.
-    this.request = new Request(request.url, {
+    this.request = isMemberAction(request) ? request : new Request(request.url, {
       method: request.method,
       headers: new Headers(request.headers),
     });

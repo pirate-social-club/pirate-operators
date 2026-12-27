@@ -2,7 +2,7 @@
 // fresh profile. The existing HTTP handler still owns routing and its bodies.
 import { canonical } from "../packages/protocol/index.ts";
 import { jsonBody } from "../packages/community/common.ts";
-import type { AuthContext } from "../packages/community/accounts.ts";
+import { lessonRequest, type AuthContext } from "../packages/community/accounts.ts";
 import { studyCheck } from "../packages/study/contracts.ts";
 import { DancePrivateRequestSession } from "./dance-private-session.ts";
 import { studyCommunityApi } from "./study-community-api.ts";
@@ -100,11 +100,11 @@ export async function studyV5PrivateHttp(
         (body.resume === undefined || body.resume === true),
       "invalid_study_request",
     );
-    asked = new Request(request.url, {
+    asked = lessonRequest(request, new Request(request.url, {
       method: "POST",
       headers: request.headers,
       body: JSON.stringify(body),
-    });
+    }));
   }
   const response = await studyCommunityApi(
     asked,

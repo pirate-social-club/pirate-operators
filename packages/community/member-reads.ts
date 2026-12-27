@@ -15,7 +15,7 @@ export function publicAuthor(path: string) {
 
 export function publicRead(path: string) {
   return publicReads.has(path) ||
-    singleSong(path) || /^\/api\/public\/posts\/0x[0-9a-f]{64}\/proof$/.test(path) ||
+    singleSong(path) || /^\/api\/public\/posts\/0x[0-9a-f]{64}\/(proof|karaoke)$/.test(path) ||
     /^\/api\/public\/authors\?ids=0x[0-9a-f]{64}(?:,0x[0-9a-f]{64}){0,31}$/.test(path) ||
     /^\/api\/public\/songs\?after=0x[0-9a-f]{64}$/.test(path) ||
     /^\/api\/media\/feed\?author=0x[0-9a-f]{64}(?:&cursor=[^&#?]+)?$/.test(path) ||

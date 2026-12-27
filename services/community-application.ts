@@ -1,7 +1,7 @@
 import { sharedNamespaceId } from "../packages/community/shared-identity.ts";
 import type { SongSite } from "./telegram-bot-view.ts";
 import { actionPrefix } from "../packages/community/member-actions.ts";
-import { memberAccess, namedAction, namedMember } from "./named-member.ts";
+import { memberAccess, namedAction, namedMember, namedSocket } from "./named-member.ts";
 import { supportsOrdinarySignIn } from "../packages/community/ordinary-sign-in.ts";
 import { freeOutdatedNonce } from "./outdated-publisher-nonce.ts";
 import { earlierQuicknetPublisher, requireQuicknetAuthority } from "./quicknet-offchain-authority.ts";
@@ -106,6 +106,7 @@ import { recoverableWeb2Registration } from "../packages/community-setup/linux-w
 import type { Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
 import {
   accountSession,
+  isMemberAction,
   authenticatedWrite,
   ensureCommunityIdentity,
   loginChallenge,
@@ -1512,7 +1513,7 @@ export async function communityFetch(
   entry: { timing?: RequestTiming; original?: Web2InstalledOriginal } = {},
 ): Promise<Response> {
   const timing = entry.timing ?? new RequestTiming();
-  if (env.PUBLIC_RESULTS && request.method === "POST" && new URL(request.url).pathname === "/api/study/lessons") {
+  if ((env.PUBLIC_RESULTS || isMemberAction(request)) && request.method === "POST" && new URL(request.url).pathname === "/api/study/lessons") {
     const deployment = provided?.deployment ?? deploymentProfile(env),
       reading = isWeb2Deployment(deployment) && await openLessonReading(request, env.DB,
         { communityId: deployment.directoryProfile.communityId, origin: deployment.origin });
@@ -1803,7 +1804,7 @@ async function communityFetchBusiness(
     };
     if (web2 && url.pathname.startsWith(actionPrefix))
       return await namedAction(request, env.DB, deployment.planId, security, settledMember, ports.now ?? Date.now,
-        inner => answerRequest(inner, env, providedPorts, timing, undefined));
+        inner => communityFetch(inner, env, providedPorts, { timing }));
     // The bot keeps the message first and works on it later, so taking it does
     // not wait for the chain.
     if (url.pathname === "/api/telegram/webhook" && !url.search) {
@@ -3410,6 +3411,9 @@ async function communityFetchBusiness(
         400,
       );
       insist(env.KARAOKE_OPERATOR, "karaoke_unavailable", 503);
+      const from = request.headers.get("origin");
+      if ((from && from !== context.origin) || /^[a-f0-9]{64}$/.test(url.searchParams.get("proof") ?? ""))
+        return env.KARAOKE_OPERATOR.fetch(await namedSocket(request, env.DB, deployment.planId, settledMember, ports.now ?? Date.now));
       // The socket has its ticket's key and no session, so its owner is asked here.
       const owner = await env.DB.prepare(
         `SELECT ${isBlocked("json_extract(owner.value,'$.accountId')")} AS blocked FROM karaoke_state owner WHERE owner.key=?`,

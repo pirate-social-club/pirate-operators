@@ -24,13 +24,14 @@ interface Options {
   connection?: "http" | { upload: string };
   login?: "public" | "session" | "payerLogin";
   evenBlocked?: true;
+  danceRequest?: Record<string, RegExp>;
 }
 function rule(method: string, path: string, options: Options = {}) {
   const { query = "", limit = 0, answer = jsonAnswer, connection = "http", login } = options;
   const request: Record<string, RegExp> = { ...options.request };
   if (login !== "public" && login !== "payerLogin") request.authorization = /^Bearer [a-f0-9]{64}$/;
   return { method, path: new RegExp("^" + (login && login !== "payerLogin" ? "/api/named/" : actionPrefix) + path + query + "$"),
-    request, limit, answer, connection, evenBlocked: options.evenBlocked };
+    request, limit, answer, connection, evenBlocked: options.evenBlocked, danceRequest: options.danceRequest };
 }
 const write = { request: json, limit: 65536 };
 const setup = "live/setup/" + id, broadcast = "live/broadcast/" + id;
@@ -41,7 +42,42 @@ const capture = { "x-live-capture": uuid };
 const recording = { ...capture, "content-type": /^application\/octet-stream$/,
   "x-live-upload-order": /^contiguous$/, "x-live-capture-completed-at-ms": /^[1-9]\d{0,15}$/ };
 const file = { limit: 16 * mib, connection: { upload: "live/broadcast/*/file/*" } };
+const study = { "x-study-account": /^0x[a-fA-F0-9]{40}$/ };
+const studyWrite = { ...write, request: { ...json, ...study } };
+const lessonId = "[a-zA-Z0-9_-]{16,128}", lesson = "study/lessons/" + lessonId;
+const songQuery = "\\?postId=" + post;
+const dance = { "x-dance-account": uuid };
+const danceWrite = { ...write, request: { ...json, ...dance } };
+const video = { "content-type": /^video\/(mp4|quicktime)$/ };
+const danceCapture = /^0x[a-f0-9]{64}$/;
+const review = "dance/reviews/" + post;
+const encoded = "(?:[a-zA-Z0-9_.!~*'()-]|%[0-9A-F]{2})";
+const practice = [
+  rule("GET", "study/song", { query: songQuery, request: study }),
+  rule("GET", "study/lessons", { query: "\\?song=" + encoded + "{1,2000}", request: study }),
+  rule("POST", "study/lessons", { ...studyWrite, answer: { ...jsonAnswer, fields: [...jsonAnswer.fields, "x-study-lesson"] } }),
+  rule("GET", lesson + "(?:/publication)?", { request: study }),
+  rule("POST", lesson + "/abandon", { request: study }),
+  rule("POST", lesson + "/(attempts|history|publication)", studyWrite),
+  rule("PUT", lesson + "/attempts/" + lessonId + "/audio", { limit: 512 * 1024, request: {
+    ...study, "content-type": /^audio\/(webm|mp4|ogg|wav)$/, "x-study-duration-ms": /^[1-9]\d{0,4}$/,
+  } }),
+  rule("GET", "karaoke/posts/" + post + "/instrumental", {
+    answer: { ...jsonAnswer, type: "audio/mpeg", limit: 25 * mib },
+  }),
+  rule("GET", "karaoke/attempt", { query: songQuery, request: study }),
+  rule("POST", "karaoke/(tickets|enrollment|purchases|history)", studyWrite),
+  rule("GET", "dance/catalogue", { query: "\\?songKey=" + post + "(?:&cursor=" + encoded + "{1,2048})?", request: dance }),
+  rule("GET", "dance/(reference|latest)", { query: "\\?target=" + encoded + "{1,2048}", request: dance }),
+  rule("GET", "dance/songs/" + post, { request: dance }),
+  rule("GET", "dance/captures/" + post + "/(access|guide)", { request: dance }),
+  rule("GET", review, { request: dance }),
+  rule("POST", "dance/(captures|reviews)", danceWrite),
+  rule("POST", review + "/(withdraw|visibility)", danceWrite),
+  rule("GET", media + "/playback", { answer: { ...jsonAnswer, type: "video/mp4", limit: 32 * mib } }),
+];
 const routes = [
+  ...practice,
   rule("GET", "live/(active|reserved-setup)"),
   rule("POST", "live/setup", write),
   rule("GET", setup + "(/payment-link)?"),
@@ -92,12 +128,13 @@ const routes = [
   rule("GET", "media/capability", { query: "\\?songKey=" + post + "&songRevision=[1-9][0-9]{0,15}" }),
   rule("GET", song),
   rule("POST", song + "/preflight", { request: { ...json, "x-pirate-song-revision": /^[1-9]\d{0,15}$/ }, limit: 8192 }),
-  rule("POST", "media", { request: { ...json, ...account }, limit: 8192 }),
-  rule("GET", media, { request: account }),
-  rule("PUT", media + "/upload", { request: { "content-type": /^video\/(mp4|quicktime)$/, ...account },
+  rule("POST", "media", { request: { ...json, ...account }, limit: 8192,
+    danceRequest: { ...json, ...dance, "x-dance-capture-id": danceCapture, "x-dance-capture-hash": danceCapture } }),
+  rule("GET", media, { request: account, danceRequest: dance }),
+  rule("PUT", media + "/upload", { request: { ...video, ...account }, danceRequest: { ...video, ...dance },
     limit: 32 * mib, connection: { upload: "media/*/upload" } }),
-  rule("POST", media + "/retry", { request: account }),
-  rule("DELETE", media, { query: "(?:\\?unless=held)?", request: account }),
+  rule("POST", media + "/retry", { request: account, danceRequest: dance }),
+  rule("DELETE", media, { danceRequest: dance, query: "(?:\\?unless=held)?", request: account }),
 ];
 
 // Socket selection only. Admission still needs the complete rule below.
@@ -109,7 +146,11 @@ export function memberAction(path: string, method: string, headers: Headers, ent
   const verb = preflight ? headers.get("access-control-request-method") : method;
   const route = routes.find(r => r.method === verb && r.path.test(path));
   if (!route || /[\\#\x00-\x20]/.test(path)) return;
-  const fields = Object.keys(route.request), upload = route.connection !== "http";
+  const requested = headers.get("access-control-request-headers")?.toLowerCase().split(",").map(n => n.trim());
+  const forDance = preflight ? requested?.includes("x-dance-account") : headers.has("x-dance-account");
+  const request: Record<string, RegExp> = forDance && route.danceRequest && !path.includes("?")
+    ? { ...route.danceRequest, authorization: route.request.authorization } : route.request;
+  const fields = Object.keys(request), upload = route.connection !== "http";
   // Only these application fields travel. Platform and proxy metadata are
   // discarded before dispatch and never become application authority.
   for (const key of headers.keys()) {
@@ -117,22 +158,22 @@ export function memberAction(path: string, method: string, headers: Headers, ent
     if (!entrance && key === "x-pirate-setup-peer" && headers.get(key) === "external") continue;
     if (!preflight && fields.includes(key)) continue;
     if (preflight && (key === "access-control-request-method" || key === "access-control-request-headers")) continue;
-    if (key.startsWith("x-pirate-") || key.startsWith("x-live-") || [
+    if (key.startsWith("x-pirate-") || key.startsWith("x-live-") || key.startsWith("x-dance-") || key.startsWith("x-study-") || [
       "cookie", "proxy-authorization", "authorization", "content-encoding", "content-type",
       "idempotency-key", "x-csrf-token", "x-media-account", "x-study-account", "x-dance-account",
       "range", "upgrade",
     ].includes(key)) return;
   }
   if (preflight) {
-    const names = headers.get("access-control-request-headers")?.toLowerCase().split(",").map(n => n.trim());
+    const names = requested;
     if (!names) return;
     if (entrance && upload && names.includes(partHeader)) names.splice(names.indexOf(partHeader), 1);
     if (names.sort().join() !== fields.sort().join()) return;
   } else {
     for (const field of fields) {
       const value = headers.get(field);
-      if (value === null || !route.request[field]!.test(value)) return;
+      if (value === null || !request[field]!.test(value)) return;
     }
   }
-  return { ...route, fields, upload };
+  return { ...route, request, fields, upload };
 }

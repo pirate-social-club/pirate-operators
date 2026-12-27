@@ -1,4 +1,5 @@
 import { bindNamedPayer } from "./live-payer.ts";
+import { consumeOpening, namedTake } from "./named-karaoke.ts";
 import { actionPrefix, memberAction } from "../packages/community/member-actions.ts";
 import { getAddress, isAddress } from "viem";
 import {
@@ -26,6 +27,17 @@ function namedAuthority(request: Request, planId: string, settled: () => Promise
     return { communityId, origin, config, service: app.origin, generation: config.configurationRevision };
   };
   return { page, authority };
+}
+
+export async function namedSocket(request: Request, db: D1Database, planId: string,
+  settled: () => Promise<CommunityConfig>, now: () => number) {
+  const url = new URL(request.url);
+  const match = /^\?ticketId=(0x[a-f0-9]{64})&proof=([a-f0-9]{64})$/.exec(url.search);
+  insist(match && !request.headers.has("authorization"), "invalid_karaoke_socket_request", 400);
+  const context = await namedAuthority(request, planId, settled).authority();
+  const proof = await consumeOpening(db, context, match[1], match[2], now());
+  return new Request("http://operator/attempt?ticketId=" + match[1] + "&proof=" + proof,
+    { headers: { upgrade: "websocket" } });
 }
 
 export async function namedAction(
@@ -72,7 +84,9 @@ export async function namedAction(
   } else {
     bindNamedPayer(inner, page, context.origin, request.headers.get("authorization")?.slice(7));
   }
-  const response = await dispatch(inner);
+  let response = await dispatch(inner);
+  if (session && response.ok && (url.pathname === actionPrefix + "karaoke/tickets" || url.pathname === actionPrefix + "karaoke/attempt"))
+    response = await namedTake(response, db, context, session, now);
   insist(response.status < 300 || response.status >= 400, "invalid_member_response", 502);
   for (const key of ["content-type", ...route.answer.fields]) {
     const value = response.headers.get(key);

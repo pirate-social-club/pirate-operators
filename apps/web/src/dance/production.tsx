@@ -1,3 +1,5 @@
+import { memberFetch, publicService } from "../live/member-service.ts";
+import { guideAudio } from "./member-playback.ts";
 import { createMemo, createSignal, onCleanup, onSettled, Show } from "solid-js";
 import type {
   DanceConsentPolicy,
@@ -40,7 +42,14 @@ export function createProductionDanceProducer(input: {
   songNames?: DanceSongNames;
 }) {
   const owner = createProductionDanceAccount({ session: input.session, fetcher: input.fetcher ?? ownerTransport(input.session.current) });
-  const api = createProductionDanceApi({ owner, fetcher: input.fetcher });
+  // The profile and video clients already apply memberFetch themselves.
+  const sendRequest: typeof fetch = (url, init) => {
+    if (!publicService) return (input.fetcher ?? fetch)(url, init);
+    if (url instanceof URL) return guideAudio(url, init);
+    if (typeof url === "string" && url.startsWith("/api/")) return memberFetch(url, init, input.fetcher);
+    throw Error("dance_request_refused");
+  };
+  const api = createProductionDanceApi({ owner, fetcher: sendRequest });
   const active = new Set<DanceSourcePorts>();
   let disposed = false;
   const check = (scope: DanceScope) => {
@@ -51,7 +60,7 @@ export function createProductionDanceProducer(input: {
   };
   const playback = createDancePlaybackPort({
     songGrant: (c, signal) => api.guide(c, signal), reference: (target, signal) => api.reference(target, signal),
-    fetcher: input.fetcher,
+    fetcher: sendRequest,
   });
   function source(scope: DanceScope, consent: DanceConsentPolicy,
     current: () => DanceScope | null): DanceSourcePorts {
@@ -62,9 +71,9 @@ export function createProductionDanceProducer(input: {
       const fresh = current();
       return !lifetime.signal.aborted && fresh && danceScopeKey(fresh) === danceScopeKey(scope) ? fresh : null;
     };
-    const send: typeof fetch = async (url, init = {}) => {
+    const checked = (transport: typeof fetch): typeof fetch => async (url, init = {}) => {
       if (!currentScope()) throw new DanceClientError("dance_account_changed");
-      const response = await (input.fetcher ?? fetch)(url, { ...init,
+      const response = await transport(url, { ...init,
         signal: init.signal ? AbortSignal.any([lifetime.signal, init.signal]) : lifetime.signal });
       if (!currentScope()) throw new DanceClientError("dance_account_changed");
       if (response.status === 401 || response.status === 403) {
@@ -73,6 +82,7 @@ export function createProductionDanceProducer(input: {
       }
       return response;
     };
+    const send = checked(sendRequest);
     const sourcePlayback = createDancePlaybackPort({
       songGrant: async (c, signal) => { assertCapture(c, scope); return api.guide(c, signal); },
       reference: (target, signal) => api.reference(target, signal), fetcher: send,
@@ -86,7 +96,7 @@ export function createProductionDanceProducer(input: {
           reference:scope.reference?{id:scope.reference.id,revision:scope.reference.revision}:null,offerId:scope.offerId},
         publication:{kind:"private"}} : undefined,
       media: createDancePrivateMediaPort({ scope, currentScope,
-        csrf: () => owner.currentOwner()?.csrf ?? "", maximumBytes: input.maximumBytes, fetcher: send }),
+        csrf: () => owner.currentOwner()?.csrf ?? "", maximumBytes: input.maximumBytes, fetcher: checked(input.fetcher ?? fetch) }),
       playback: sourcePlayback,
       captureAccess: async (c, signal) => { assertCapture(c, scope); await api.captureAccess(c, signal); check(scope); },
     });
@@ -119,11 +129,15 @@ export function createProductionDanceProducer(input: {
     async mayPostDance(postId: string, signal: AbortSignal) {
       const asked = owner.currentOwner();
       if (disposed || !asked) return false;
-      const response = await (input.fetcher ?? fetch)(
+      const revision = publicService
+        ? await sendRequest("/api/media/songs/" + postId, { signal }).then(async reply =>
+          reply.ok ? (await reply.json() as { songRevision: number }).songRevision : null) : null;
+      if (publicService && (!revision || !Number.isSafeInteger(revision))) return false;
+      const response = await sendRequest(
         `/api/media/songs/${encodeURIComponent(postId)}/preflight`,
         {
           method: "POST", credentials: "same-origin", cache: "no-store", signal,
-          headers: { "content-type": "application/json", "x-csrf-token": asked.csrf, "x-media-account": asked.accountId },
+          headers: { "content-type": "application/json", "x-csrf-token": asked.csrf, ...(revision ? { "x-pirate-song-revision": String(revision) } : { "x-media-account": asked.accountId }) },
           body: JSON.stringify({ song_post_id: postId, dance_intent: "new_choreography" }),
         },
       );

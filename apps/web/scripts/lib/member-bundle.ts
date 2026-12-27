@@ -119,7 +119,7 @@ function documentHtml(page: MemberPage, inventory: MemberInventory) {
     "default-src 'none'", "base-uri 'none'", "form-action 'none'", "object-src 'none'",
     "script-src 'self'", "style-src 'self' 'unsafe-inline'", "font-src 'self'", "worker-src 'self' blob:",
     "img-src 'self' data: blob: " + service, "media-src 'self' blob: " + service,
-    "connect-src 'self' " + service, "frame-src " + MOSS_ORIGIN,
+    "connect-src 'self' " + service + " " + service.replace("https:", "wss:") + "/attempt", "frame-src " + MOSS_ORIGIN,
   ].join("; ");
   const hints = Object.entries(inventory.hints).map(([key, value]) =>
     'data-code-' + key + '="' + value.join(" ") + '"').join(" ");

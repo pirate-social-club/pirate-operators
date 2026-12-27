@@ -486,6 +486,11 @@ test("named posting authenticates before reading, retains ownership and never di
   assert.equal((await owner.json() as { communityId: string }).communityId, current.communityId);
   const id = "11111111-1111-4111-8111-111111111111";
   for (const [path, method, names] of [
+    ["study/lessons", "POST", "authorization,content-type,x-study-account"],
+    ["karaoke/attempt?postId=" + h("a"), "GET", "authorization,x-study-account"],
+    ["dance/captures", "POST", "authorization,content-type,x-dance-account"],
+    ["media", "POST", "authorization,content-type,x-dance-account,x-dance-capture-id,x-dance-capture-hash"],
+    ["media/" + id + "/upload", "PUT", "authorization,content-type,x-dance-account"],
     ["uploads", "POST", "authorization,content-type,idempotency-key"],
     ["uploads/" + id + "/audio", "PUT", "authorization,content-type"],
     ["media/" + id + "/upload", "PUT", "authorization,content-type,x-media-account"],
@@ -504,6 +509,11 @@ test("named posting authenticates before reading, retains ownership and never di
       assert.ok(!(await send(prefix + path, { method, headers })).ok, path);
     }
   }
+  for (const path of ["dance/queue", "dance/reviews/" + h("a") + "/verdict", "dance/songs/" + h("a") + "/switch",
+    "dance/captures?unexpected", "media", "media/" + id + "/revoke"])
+    assert.ok(!(await preflight(path, "POST", "authorization,content-type,x-dance-account")).ok, path);
+  for (const path of ["karaoke/enrollment/revoke", "study/lessons/" + id + "/unknown", "karaoke/tickets?extra"])
+    assert.ok(!(await preflight(path, "POST", "authorization,content-type,x-study-account")).ok, path);
   assert.ok(!(await preflight("uploads", "GET", "authorization,x-pirate-native-request")).ok);
   for (const change of [{ origin: other }, { origin: page + ".invalid" }, { cookie: "a=1" },
     { "x-csrf-token": "bad" }, { "x-pirate-unknown": "new" }, { "content-encoding": "gzip" }, { authorization: "" }] as Record<string, string>[])
