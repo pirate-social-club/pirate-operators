@@ -28,7 +28,7 @@ interface NamedChat {
 }
 
 export function createLiveChat(auth: ChatAuth, watching?: () => string | undefined, named?: NamedChat) {
-  const [available, setAvailable] = createSignal(false);
+  const [available, setAvailable] = createSignal(false, { ownedWrite: true });
   const [messages, setMessages] = createSignal<LiveChatMessage[]>([], { ownedWrite: true });
   const [rejected, setRejected] = createSignal("");
   let post = "", cursor = "start", revision = 0;
@@ -105,7 +105,9 @@ export function createLiveChat(auth: ChatAuth, watching?: () => string | undefin
     const attempt = new AbortController();
     sending = attempt;
     const timeout = AbortSignal.timeout(lease ? Math.min(8000, Math.max(0, lease.until - Date.now())) : 8000);
-    const signal = AbortSignal.any(lease ? [attempt.signal, lease.signal, timeout] : [attempt.signal, timeout]);
+    // Ordinary End already retires replies by room. Only named requests may
+    // still be queued at the address guard when we leave.
+    const signal = lease ? AbortSignal.any([attempt.signal, lease.signal, timeout]) : timeout;
     const current = () => room === currentRoom && !signal.aborted && auth.csrf() === token &&
       (!lease || named?.lease(token)?.signal === lease.signal);
     try {

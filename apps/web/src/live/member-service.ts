@@ -32,13 +32,14 @@ function https(value: string) {
   return url;
 }
 
-/** The service address is a fetch destination only. Snapshot it and the
- * canonical name before any response arrives. Older pages pin them together. */
+// All four fields, including the generation gating named chat, must come
+// from one startup snapshot. A service response cannot supply these values.
+const reads = (globalThis as { pirateEarlyReads?: EarlyReads }).pirateEarlyReads;
+const pinned = reads instanceof Map && Object.hasOwn(reads, "publicService") ? reads : undefined;
+const attribute = (key: string) => globalThis.document?.documentElement?.getAttribute("data-" + key);
+
 function publicOrigin() {
-  const reads = (globalThis as { pirateEarlyReads?: EarlyReads }).pirateEarlyReads;
-  const value = reads instanceof Map && Object.hasOwn(reads, "publicService")
-    ? reads.publicService
-    : globalThis.document?.documentElement?.getAttribute("data-community-service");
+  const value = pinned ? pinned.publicService : attribute("community-service");
   if (value == null) return "";
   https(value);
   return value === location.origin ? "" : value;
@@ -47,12 +48,10 @@ export const publicService = publicOrigin();
 
 function canonicalOrigin() {
   if (!publicService) return "";
-  const reads = (globalThis as { pirateEarlyReads?: EarlyReads }).pirateEarlyReads;
   // The early script already validated an explicit name. Its fallback can
   // still be a numeric destination for an older anonymous page.
-  if (reads instanceof Map && Object.hasOwn(reads, "publicService"))
-    return reads.communityOrigin ?? publicService;
-  const value = document.documentElement.getAttribute("data-community-origin");
+  if (pinned) return pinned.communityOrigin ?? publicService;
+  const value = attribute("community-origin");
   if (value == null) return publicService;
   const url = https(value);
   if (!namedHost(url.hostname)) throw new Error("Invalid community name");
@@ -60,26 +59,10 @@ function canonicalOrigin() {
 }
 export const communityOrigin = canonicalOrigin();
 
-// Both entry points use the first script's pair. A reply from the selected
-// service can never supply the identity that the page expects it to serve.
-function expectedCommunity(): string | null {
-  if (!publicService) return null;
-  const reads = (globalThis as { pirateEarlyReads?: EarlyReads }).pirateEarlyReads;
-  const value = reads instanceof Map && Object.hasOwn(reads, "publicService")
-    ? reads.expectedCommunityId
-    : document.documentElement.getAttribute("data-community-id");
-  return value && /^0x[0-9a-f]{64}$/.test(value) ? value : null;
-}
-export const expectedCommunityId = expectedCommunity();
-
-function generation() {
-  if (!publicService || !expectedCommunityId) return null;
-  const reads = (globalThis as { pirateEarlyReads?: EarlyReads }).pirateEarlyReads;
-  if (reads instanceof Map && Object.hasOwn(reads, "publicService")) return reads.memberGeneration ?? null;
-  const value = document.documentElement.getAttribute("data-member-generation");
-  return value === "2" ? 2 : null;
-}
-export const memberGeneration = generation();
+const id = publicService && (pinned ? pinned.expectedCommunityId : attribute("community-id"));
+export const expectedCommunityId = id && /^0x[0-9a-f]{64}$/.test(id) ? id : null;
+export const memberGeneration = !expectedCommunityId ? null : pinned ? pinned.memberGeneration ?? null
+  : attribute("member-generation") === "2" ? 2 : null;
 const tabScope = "pirate.named-member.scope", tabToken = "pirate.named-member.token";
 let scope = "";
 export const namedGrant = () => scope;
@@ -91,11 +74,12 @@ export function namedChatLease(marker: string) {
     return { signal: (session.chat ??= new AbortController()).signal, until: session.until };
 }
 
-function replaceSession(next?: typeof session) {
+function replaceSession(token?: string, until = 0, stored = true) {
   const previous = session;
-  session = next;
+  session = token ? { token, marker: crypto.randomUUID(), until, stored } : undefined;
   previous?.chat?.abort();
 }
+
 let attempt = 0;
 // The standalone early script can issue only public reads. Only the main
 // application installs a loader after it has verified the community.
@@ -132,7 +116,7 @@ function save(token: string, remaining: number) {
   } catch { clearTab(); }
   // Parallel reads of the same session may both confirm it.
   if (session?.token === token) Object.assign(session, { until, stored });
-  else replaceSession({ token, marker: crypto.randomUUID(), until, stored });
+  else replaceSession(token, until, stored);
 }
 
 function restore() {
@@ -142,7 +126,7 @@ function restore() {
     if (scope && grant?.scope === scope && Number.isSafeInteger(grant.until) && grant.until > Date.now()) {
       const token = sessionStorage.getItem(tabToken);
       if (token && /^[a-f0-9]{64}$/.test(token)) {
-        replaceSession({ token, marker: crypto.randomUUID(), until: grant.until, stored: true });
+        replaceSession(token, grant.until);
         return;
       }
     }
