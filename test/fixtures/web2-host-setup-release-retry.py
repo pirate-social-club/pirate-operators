@@ -38,6 +38,8 @@ class Machine:
         return {"user": service, "group": service}
 
     def own(self, path):
+        if self.interrupt and stop == "validated":
+            raise Interrupted
         self.owners[path.stat().st_ino] = service
         if self.interrupt and stop == ("directory" if path.is_dir() else "file"):
             raise Interrupted
@@ -72,10 +74,16 @@ def exercise(base, change):
     for name, data in files.items():
         (base / name).write_bytes(data)
 
+    last = "release-primary.tar"
+    if stop == "fetch" and source == "directory":
+        (base / last).unlink()
+
     class Source:
         def open(self, request, timeout):
             name = request.full_url.split("/")[-1]
             assert request.full_url == f"{url}/{name}"
+            if host.interrupt and stop == "fetch" and name == last:
+                raise Interrupted
             return io.BytesIO(files[name])
 
     choices = {"hostname": "site.example", "shipment": {"sha256": pin, source: url if source == "url" else str(base)}}
@@ -95,10 +103,26 @@ def exercise(base, change):
         try:
             first.step("shipment", first.shipment)
             raise AssertionError("missed interruption")
+        except Stop as error:
+            assert stop == "fetch" and source == "directory" and str(error) == "shipment_file_missing"
+            (base / last).write_bytes(files[last])
         except Interrupted:
-            host.interrupt = False
+            pass
+        host.interrupt = False
         assert json.loads(steps.read_bytes()) == {"choices": {"shipment": pin}}
-        assert {p.name: p.read_bytes() for p in folder.iterdir()} == files
+        staged = files.copy()
+        if stop == "fetch":
+            staged.pop(last)
+            folder, = (p for p in first.root.iterdir() if p.is_dir())
+        assert {p.name: p.read_bytes() for p in folder.iterdir()} == staged
+        if stop == "validated":
+            assert not host.owners
+        if change == "lost":
+            if stop == "file":
+                transferred, = (p for p in folder.iterdir() if p.stat().st_uid == service)
+                transferred.unlink()
+            else:
+                (folder / last).unlink()
         original = folder.stat().st_ino
         target = folder / "image.tar"
         if change == "bytes":
@@ -142,7 +166,9 @@ def exercise(base, change):
         again.done = json.loads(steps.read_bytes())
         try:
             result = again.step("shipment", again.shipment)
-        except Stop:
+        except Stop as error:
+            if change == "lost":
+                assert str(error) == "shipment_files_changed"
             if change == "intact":
                 raise
             assert snapshot() == before, change
@@ -154,11 +180,11 @@ def exercise(base, change):
         for path in [again.inbox, *again.inbox.iterdir()]:
             assert path.stat().st_uid == service
             assert path.stat().st_mode & 0o7777 == (0o700 if path.is_dir() else 0o600)
-            if path.is_file():
+            if path.is_file() and path.name in staged:
                 assert path.stat().st_ino == before[folder / path.name][0]
 
 
-for change in (["intact"] if scenario == "intact" else ["bytes", "index", "pin", "missing", "extra", "symlink",
+for change in ([scenario] if scenario in ("intact", "lost") else ["bytes", "index", "pin", "missing", "extra", "symlink",
                "hardlink", "foreign", "owner", "file-mode", "permissions", "both", "redirect"]):
     with tempfile.TemporaryDirectory() as work:
         exercise(Path(work), change)
