@@ -1657,7 +1657,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
   function readPublic() {
     // Share one startup budget across both public answers and any fallback feed.
     // Only the winning result can reach the state updates below.
-    return timedStartup && !boot() && !opening() && !settling()
+    return props.onChatAuth || (timedStartup && !boot() && !opening() && !settling())
       ? limitedRequest(readCommunity, readBudgetMs)
       : readCommunity();
   }
@@ -1786,7 +1786,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
     const sessionTask = refreshSession(
       settling()
         ? { timeoutMs: SIGN_IN_REQUEST_TIMEOUT_MS, retryOnTimeout: true }
-        : undefined,
+        : props.onChatAuth ? { timeoutMs: readBudgetMs } : undefined,
     );
     void refreshCapabilities(gen);
     if (!capabilities()) void readOpeningCapabilities(gen);
@@ -2308,19 +2308,31 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
     else if (view() === "song") early(loadSongPage);
     else if (view() === "notifications") early(loadNotificationsPage);
   }
-  // Initial boot does not hold the user-action busy flag so startup never spins Post.
-  // It starts once the page is built: a read writes state as it begins.
+  // A shared link mounts this flow on the first chat tap. An existing session
+  // can write as soon as it answers. Only a new sign-in needs the community.
+  async function checkChatSession() {
+    setSignInSheet(null);
+    const checking = refresh(), generation = bootGeneration;
+    await checking;
+    // Leaving the page or a replacement refresh retires the original tap.
+    if (generation !== bootGeneration || session()) return;
+    if (!signInAvailable() || sessionStatus() !== "ready") {
+      setSignInSheet("failed");
+      return;
+    }
+    await signIn();
+  }
+  const needsChatSetup = () => !!props.onChatAuth && !signInAvailable();
   const chatAuth: ChatAuth = {
     csrf: () => session()?.csrf ?? "",
-    signingIn: () => settling(),
-    signIn: () => void startFreshSignIn(),
+    signingIn: () => settling() || (!!props.onChatAuth && !session() && publicRefreshing()),
+    signIn: () => void (needsChatSetup() ? run(checkChatSession) : startFreshSignIn()),
   };
-  queueMicrotask(async () => {
-    await refresh();
-    if (props.onChatAuth) {
-      props.onChatAuth(chatAuth);
-      if (!session()) await startFreshSignIn();
-    }
+  // Ordinary page startup does not hold the user-action busy flag.
+  queueMicrotask(() => {
+    if (!props.onChatAuth) return void refresh();
+    props.onChatAuth(chatAuth);
+    void run(checkChatSession);
   });
   createEffect(
     () => notOpen(),
@@ -3972,7 +3984,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
               signInReturnFocus?.isConnected ? signInReturnFocus : undefined
             }
             onAccount={(known) => useKnownAccount?.(known)}
-            onRetry={() => void run(signIn)}
+            onRetry={() => void run(needsChatSetup() ? checkChatSession : signIn)}
             onClose={cancelSignIn}
           />
         </DeferredFeatureBoundary>

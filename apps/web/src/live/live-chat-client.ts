@@ -37,6 +37,7 @@ export function createLiveChat(auth: ChatAuth, watching?: () => string | undefin
     revision++;
     room++;
     post = "";
+    sending = false;
     retry = undefined;
     cursor = "start";
     setMessages([]);
@@ -55,8 +56,15 @@ export function createLiveChat(auth: ChatAuth, watching?: () => string | undefin
   // A send's reply includes everything since our cursor. Don't allow a
   // slower poll to overwrite it, but always make an end invalidate a send.
   function read() {
-    const at = ++revision;
+    const at = ++revision, currentRoom = room;
     return { cursor, receive(broadcast: PublicLiveBroadcastView, update: unknown) {
+      if (currentRoom !== room) return;
+      // The host stops polling at End. A newer send can replace a delta,
+      // but it cannot replace this last notice for the same broadcast.
+      if (broadcast.state === "ended") {
+        if (post === broadcast.postId) clear();
+        return;
+      }
       if (at !== revision) return;
       if (broadcast.state !== "live" || !/^0x[0-9a-f]{64}$/.test(broadcast.postId) || !valid(update)) return clear();
       if (post !== broadcast.postId) {
@@ -81,6 +89,7 @@ export function createLiveChat(auth: ChatAuth, watching?: () => string | undefin
         headers: { "content-type": "application/json", "x-csrf-token": token, [CHAT_HEADER]: cursor },
         body: JSON.stringify({ requestId: retry.requestId, text }),
       });
+      if (currentRoom !== room) return "failed";
       if (response.status === 429) return "too-fast";
       if (response.status === 401 || response.status === 403) {
         setRejected(token);
@@ -99,7 +108,7 @@ export function createLiveChat(auth: ChatAuth, watching?: () => string | undefin
       // Keep the request id if the service accepted it and the reply was lost.
       return "failed";
     } finally {
-      sending = false;
+      if (currentRoom === room) sending = false;
     }
   }
   return { messages, access, signIn: () => auth.signIn(), send, read, clear };
