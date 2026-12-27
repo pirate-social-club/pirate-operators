@@ -560,16 +560,32 @@ test("a named retry of a committed cover returns the same stored version", async
     { ...input, acceptedPolicy: UNREGISTERED_OWNER_POLICY_VERSION, rating: "general" },
     "fixture-cover-retry", 1000);
   const context = { communityId: profile.communityId, origin: "https://community.example" };
-  const put = () => {
+  const put = (expected: string | null = null) => {
     const req = new Request(context.origin + "/api/uploads/" + row.submission_id + "/artwork", {
       method: "PUT", body: Uint8Array.of(255, 216, 255, 224), headers: { "content-type": "image/jpeg" },
     });
     bindMemberAction(req, context, f.session);
-    return saveSongArtwork(f.db, f.media, profile.communityId, f.session.account_id, row.submission_id, req);
+    return saveSongArtwork(f.db, f.media, profile.communityId, f.session.account_id, row.submission_id, req, expected);
   };
   const keys = async () => (await f.media.list({ prefix: "song-artwork/" })).objects.map(o => o.key);
   const result = await put(), before = await keys();
   assert.equal(before.length, 1);
   assert.deepEqual(await put(), result);
   assert.deepEqual(await keys(), before);
+  assert.ok(!("revision" in result));
+  const revision = async () => JSON.parse((await ownedSubmission(f.db, row.submission_id,
+    f.session.account_id)).metadata_json).draftChoices.revision as string;
+  const current = await revision();
+  await assert.rejects(put("initial"), { code: "song_choices_changed" });
+  assert.deepEqual(await put(current), { ...result, revision: current });
+  assert.deepEqual(await keys(), before);
+  // A separately restored store may hold a truncated object under the right key.
+  await f.media.put(before[0]!, Uint8Array.of(255, 216));
+  const repaired = await put(current);
+  assert.notEqual(repaired.revision, current);
+  assert.equal(repaired.revision, await revision());
+  const after = await keys();
+  assert.equal(after.length, 1);
+  assert.notEqual(after[0], before[0]);
+  assert.deepEqual(new Uint8Array(await (await f.media.get(after[0]!))!.arrayBuffer()), Uint8Array.of(255, 216, 255, 224));
 });

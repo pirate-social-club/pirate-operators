@@ -187,3 +187,57 @@ test("same named Web2 site keeps the author and both songs across a settled copy
   assert.equal((await f.reserve(returningMember)).status, 403);
   await logout(returningMember);
 });
+
+test("a copy from before song reservation can index the receipt but cannot certify the catalogue", { timeout: 240_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "earlier-song-"));
+  const earlier = join(root, "earlier"), active = join(root, "active");
+  let runtime = openSite(earlier);
+  let close: (() => Promise<void>) | undefined;
+  t.after(async () => {
+    await close?.();
+    await runtime.dispose();
+    await rm(root, { recursive: true, force: true });
+  });
+  const f = await web2FirstSongFixture({
+    origin, runtime, http: true, authorizationVersion: 2, matchAudio: true, evidenceDirectory: join(root, "trace"),
+  });
+  close = f.close;
+  const app = f.application, owner = await f.login();
+  const read = (path: string) => app.fetch(path, { headers: { cookie: owner.cookie } });
+  await runtime.dispose();
+  await cp(earlier, active, { recursive: true });
+  runtime = openSite(active);
+  await app.rebind(runtime);
+  const song = await f.publish(owner);
+  const { post, receipt } = await f.assertPublicSong(song);
+  const effects = { ...f.effects };
+  await runtime.dispose();
+  runtime = openSite(earlier);
+  await app.rebind(runtime);
+
+  // A lost seal response leaves only the upload ID. A delivered response
+  // also leaves the job ID. Neither lookup can authorize another post.
+  assert.deepEqual(await (await read("/api/uploads")).json(), { uploads: [] });
+  for (const [path, error] of [
+    ["/api/uploads/" + song.submissionId, "submission_not_found"],
+    ["/api/jobs/" + encodeURIComponent(song.jobId), "publication_job_not_found"],
+  ] as const) {
+    const result = await read(path);
+    assert.equal(result.status, 404);
+    assert.equal((await result.json() as { error: string }).error, error);
+  }
+  const postId = post.manifest.postId;
+  const feed = await app.fetch("/api/feed");
+  assert.equal(feed.status, 200);
+  assert.deepEqual((await feed.json() as CommunityFeed).posts, []);
+  const proof = await app.fetch("/api/public/posts/" + postId + "/proof");
+  assert.equal(proof.status, 503);
+  assert.equal((await proof.json() as { error: string }).error, "catalog_pending");
+  const indexed = await app.db.prepare(
+    "SELECT transaction_hash,author_id FROM public_post_revisions WHERE community_id=? AND post_id=?",
+  ).bind(f.chain.profile.communityId, postId).all();
+  const session = await (await read("/api/session")).json() as CommunitySessionView;
+  assert.ok(session.authenticated);
+  assert.deepEqual(indexed.results, [{ transaction_hash: receipt.transactionHash, author_id: session.authorId }]);
+  assert.deepEqual(f.effects, effects);
+});

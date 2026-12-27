@@ -465,6 +465,46 @@ test("session read renews a live named login until the ordinary lifetime, never 
   assert.equal((await named("session", {}, token)).status, 401);
 });
 
+test("only the four song edits accept an optional draft revision", async t => {
+  const { send } = await fixture(t, [page]);
+  const upload = "/api/named/actions/uploads/" + crypto.randomUUID();
+  const field = "x-pirate-song-revision";
+  const preflight = (path: string, method: string, names: string) => send(path, {
+    method: "OPTIONS", headers: { origin: page, "access-control-request-method": method,
+      "access-control-request-headers": names },
+  });
+  // An unknown session reaches authentication only for a valid request.
+  const attempt = async (path: string, method: string, type: string, revision: string) =>
+    (await send(path, { method, headers: { origin: page, authorization: "Bearer " + "0".repeat(64),
+      ...(type && { "content-type": type }), [field]: revision } })).status;
+  const uuid = "01234567-89ab-4cde-8abc-0123456789ab";
+  const results = [];
+  for (const [method, suffix, type] of [
+    ["PUT", "/artist", "application/json"], ["PUT", "/artwork", "image/jpeg"],
+    ["DELETE", "/artwork", ""], ["POST", "/seal", "application/json"],
+  ] as const) {
+    const path = upload + suffix;
+    const names = type ? "authorization,content-type" : "authorization";
+    assert.equal((await preflight(path, method, names)).status, 204);
+    for (const extra of ["," + field, ",x-pirate-unknown"])
+      assert.equal((await preflight(path, method, names + "," + field + extra)).status, 404);
+    for (const bad of ["", "1", "Initial", uuid.toUpperCase(), uuid.replace("-4", "-3"),
+      uuid.replace("-8abc", "-cabc"), "initial, initial"])
+      assert.equal(await attempt(path, method, type, bad), 404);
+    const check = await preflight(path, method, names + "," + field);
+    results.push([method + suffix, check.status, check.headers.get("access-control-allow-headers")?.includes(field),
+      await attempt(path, method, type, "initial"), await attempt(path, method, type, uuid)]);
+  }
+  assert.equal((await preflight(upload + "/audio", "PUT", "authorization,content-type," + field)).status, 404);
+  assert.equal(await attempt(upload + "/audio", "PUT", "audio/mpeg", uuid), 404);
+  const video = "/api/named/actions/media/songs/" + h("a") + "/preflight";
+  assert.equal(await attempt(video, "POST", "application/json", "initial"), 404);
+  assert.equal(await attempt(video, "POST", "application/json", uuid), 404);
+  assert.equal(await attempt(video, "POST", "application/json", "1"), 401);
+  assert.deepEqual(results, ["PUT/artist", "PUT/artwork", "DELETE/artwork", "POST/seal"]
+    .map(action => [action, 204, true, 401, 401]));
+});
+
 test("named posting authenticates before reading, retains ownership and never dispatches unlisted actions", async t => {
   const { login, send, named, current, state } = await fixture(t, [page, other]);
   const { token } = await login();
