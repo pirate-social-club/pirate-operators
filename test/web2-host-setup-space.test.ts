@@ -236,3 +236,25 @@ test("the tools step removes a marked folder that an interrupted run left, and n
   assert.deepEqual((await readdir(site)).sort(), [...foreign.names, "inbox", made].sort());
   foreign.assertIntact();
 });
+
+const retrySpace = join(import.meta.dirname, "fixtures/web2-host-setup-space.py");
+for (const source of ["directory", "url"]) {
+  for (const [stage, layout] of [["inbox", "one volume"], ["incoming", "split volumes"], ["incoming.partial", "one volume"]] as const) {
+    test(`shipment retry space reuses intact ${source} files in ${stage} on ${layout}`, async () => {
+      await run("/usr/bin/python3", ["-I", "-B", retrySpace, source, stage, "intact"]);
+    });
+  }
+}
+
+for (const [source, stage, check, reason] of [
+  ["directory", "inbox", "short", "one byte below the reserve"],
+  ["url", "incoming.partial", "short", "one byte short for the missing file"],
+  ["directory", "incoming", "other", "a short image volume despite spare setup space"],
+  ["url", "inbox", "link", "a linked image"],
+  ["directory", "incoming", "digest", "a changed image of the right size"],
+  ["url", "incoming.partial", "part", "an unverified download"],
+] as const) {
+  test(`shipment retry space refuses ${reason}`, async () => {
+    await run("/usr/bin/python3", ["-I", "-B", retrySpace, source, stage, check]);
+  });
+}
