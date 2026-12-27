@@ -12,6 +12,7 @@ import {
   type KeyObject,
 } from "node:crypto";
 import dgram from "node:dgram";
+import { once } from "node:events";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer as createHttpServer, type Server as HttpServer, type ServerResponse } from "node:http";
 import { createServer as createTcpServer, type Server as TcpServer } from "node:net";
@@ -496,6 +497,7 @@ function parseQueryPacket(buf: Buffer): { id: number; rd: boolean; qname: string
 }
 
 interface WireServerFaults {
+  stall?: { open: Set<import("node:net").Socket>; udpPorts: Set<number> };
   aa?: boolean;
   ra?: boolean;
   tamperRrsigType?: number;
@@ -509,7 +511,10 @@ async function startSignedWireServer(options: {
   nowSeconds: number;
   rrsets: Map<string, { name: string; type: number; ttl: number; rdatas: Uint8Array[] }>;
   faults?: WireServerFaults;
+  ipv6?: boolean;
+  aaaaDenial?: { owner: string; nsec?: Uint8Array };
 }) {
+  const host = options.ipv6 ? "::1" : "127.0.0.1";
   const faults: WireServerFaults = { ...(options.faults ?? {}) };
   const queried: Array<{ name: string; type: number }> = [];
 
@@ -528,6 +533,18 @@ async function startSignedWireServer(options: {
     header.writeUInt16BE(respFlags, 2);
     header.writeUInt16BE(1, 4);
     if (!entry) {
+      const denial = options.aaaaDenial;
+      if (q.qtype === DNS_TYPE_CODES.AAAA && denial?.owner === q.qname && denial.nsec) {
+        const sig = signRrset({
+          ownerName: q.qname, rrtype: 47, ttl: 300, rdatas: [denial.nsec], zone: options.zone,
+          keyTag: options.key.keyTag, signingKey: options.key.signingKey,
+          inception: options.nowSeconds - 7200, expiration: options.nowSeconds + 86400,
+          tamper: faults.tamperRrsigType === 47,
+        });
+        header.writeUInt16BE(2, 8);
+        return Buffer.concat([header, q.questionBytes, encodeWireRr(q.qname, 47, 300, denial.nsec),
+          encodeWireRr(q.qname, DNS_TYPE_CODES.RRSIG, 300, sig)]);
+      }
       header.writeUInt16BE(0, 6);
       return Buffer.concat([header, q.questionBytes]);
     }
@@ -562,6 +579,13 @@ async function startSignedWireServer(options: {
 
   for (let attempt = 0; attempt < 5; attempt++) {
     tcpServer = createTcpServer((socket) => {
+      if (faults.stall) {
+        const { open } = faults.stall;
+        open.add(socket);
+        socket.on("close", () => open.delete(socket));
+        socket.resume();
+        return;
+      }
       let buf: Buffer = Buffer.alloc(0);
       socket.on("data", (chunk: Buffer) => {
         buf = buf.length === 0 ? Buffer.from(chunk) : Buffer.concat([buf, chunk]);
@@ -579,18 +603,22 @@ async function startSignedWireServer(options: {
       });
     });
 
-    await new Promise<void>((resolve) => tcpServer.listen(0, "127.0.0.1", () => resolve()));
+    await new Promise<void>((resolve) => tcpServer.listen(0, host, () => resolve()));
     const addr = tcpServer.address();
     assert.ok(addr && typeof addr !== "string");
     port = addr.port;
 
-    udpSocket = dgram.createSocket("udp4");
+    udpSocket = dgram.createSocket(options.ipv6 ? "udp6" : "udp4");
     const bound = await new Promise<boolean>((resolve) => {
       udpSocket.once("error", () => resolve(false));
-      udpSocket.bind(port, "127.0.0.1", () => resolve(true));
+      udpSocket.bind(port, host, () => resolve(true));
     });
     if (bound) {
       udpSocket.on("message", (msg, rinfo) => {
+        if (faults.stall) {
+          faults.stall.udpPorts.add(rinfo.port);
+          return;
+        }
         const reply = buildReply(msg);
         udpSocket.send(reply, rinfo.port, rinfo.address);
       });
@@ -601,7 +629,7 @@ async function startSignedWireServer(options: {
   }
 
   return {
-    host: "127.0.0.1",
+    host,
     port,
     faults,
     queried,
@@ -2389,4 +2417,607 @@ test("custody challenge PATCH timeout keeps the write-ahead journal pending so a
   };
 
   await Promise.all([recoverAfter("PATCH zone"), recoverAfter("PATCH applied")]);
+});
+
+// The parent RPC and independent observer are synthetic. Use the real DNS wire
+// servers, TLS sockets, hosted publisher proof and controller commitment.
+test("registrar Handshake readback requires fresh independent delegation and the challenged TLS peers", async (t) => {
+  const { createServer } = await import("node:https");
+  const { connect } = await import("node:tls");
+  const { readFile } = await import("node:fs/promises");
+  const { sharedLeaf } = await import("./fixtures/shared-ingress.ts");
+  const { hostedFixture } = await import("./fixtures/hosted-community-enrollment.ts");
+  const { verifyHostedInstallation } = await import("../services/hosted-community-enrollment.ts");
+  const { createHnsInstallationReader } = await import("../deploy/linux/hns-installation-reader.ts");
+
+  const f = await hostedFixture();
+  t.after(() => f.close());
+  const { e, registrationAuth } = await f.prepare(await f.invite());
+  const verify = (readInstallation: typeof fetch, commitment = registrationAuth.installationCommitment) =>
+    verifyHostedInstallation({ ...f.runtime, readInstallation }, e, commitment);
+  const site = f.runtime.readInstallation!;
+  await verify(site);
+
+  const hostname = "community.example", zone = "example.", ns = "ns1.example.";
+  const dir = mkdtempSync(join(tmpdir(), "registrar-reader-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const leaf = await sharedLeaf(dir, "DNS:" + hostname, hostname);
+  const cert = await readFile(leaf.tlsCertFile), key = await readFile(leaf.tlsKeyFile);
+  const pin = leaf.allowedSpkiSha256[0]!;
+  const ports = new Map<string, number>();
+  const requests: string[] = [];
+  let conflict = false, replay = false, saved = "", cached = false, redirect = false;
+  for (const address of ["127.0.0.1", "::1"]) {
+    const server = createServer({ cert, key }, async (req, res) => {
+      const url = new URL(req.url!, e.plan.config.app.origin);
+      assert.equal(req.method, "GET");
+      assert.equal(req.headers.host, hostname);
+      assert.equal(req.headers.accept, "application/json");
+      assert.equal(req.headers["cache-control"], "no-store");
+      assert.equal(url.pathname, "/.well-known/pirate-community.json");
+      assert.equal(url.searchParams.get("enrollmentId"), e.id);
+      assert.equal(url.searchParams.get("communityId"), e.plan.profile.communityId);
+      assert.equal(url.searchParams.get("installationId"), e.plan.profile.installationId);
+      assert.match(url.searchParams.get("nonce")!, /^0x[a-f0-9]{64}$/);
+      requests.push(url.href);
+      const response = await site(url.href);
+      const body = await response.text();
+      if (!saved) saved = body;
+      if (cached) res.setHeader("Age", "1");
+      if (redirect) res.setHeader("Location", "/other");
+      res.writeHead(redirect ? 302 : response.status, Object.fromEntries(response.headers));
+      res.end(replay ? saved : conflict && address === "::1" ? "{}" : body);
+    });
+    server.listen(0, address);
+    await once(server, "listening");
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    const bound = server.address();
+    assert.ok(bound && typeof bound === "object");
+    ports.set(address, bound.port);
+  }
+
+  const signing = makeDnssecP256Key();
+  const ds = computeDsFromDnskey(zone, signing.dnskey, 2);
+  const records: import("../packages/community-names/hns-custody-verifier.ts").HsdResource["records"] = [
+    { type: "NS", ns }, { type: "DS", ...ds },
+  ];
+  const rrsets = new Map<string, { name: string; type: number; ttl: number; rdatas: Uint8Array[] }>();
+  function put(name: string, type: number, data: Uint8Array) {
+    rrsets.set(name + "|" + type, { name, type, ttl: 300, rdatas: [data] });
+  }
+  const types = DNS_TYPE_CODES;
+  put(zone, types.DNSKEY, dnskeyRdataBytes(signing.dnskey));
+  put(zone, types.NS, encodeName(ns));
+  put(zone, types.SOA, encodeSoaRdata(ns, "hostmaster.example.", 42));
+  put(hostname + ".", types.A, encodeA("127.0.0.1"));
+  put(hostname + ".", types.AAAA, encodeAAAA("::1"));
+  const owner = "_443._tcp." + hostname + ".";
+  put(owner, types.TLSA, encodeTlsaRdata(3, 1, 1, pin));
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const aaaaDenial: { owner: string; nsec?: Uint8Array } = { owner: hostname + "." };
+  const zoneOptions = { zone, key: signing, nowSeconds, rrsets, aaaaDenial };
+  const dns = await startSignedWireServer(zoneOptions);
+  t.after(dns.close);
+  const hash = "a".repeat(64);
+  let time = nowSeconds;
+  const height = 100;
+  let tip = hash;
+  const input: Parameters<typeof createHnsInstallationReader>[0] = {
+    hostname, ipv4: "127.0.0.1", ipv6: "::1", spkiSha256: pin,
+    authorities: [{ ns, host: dns.host, port: dns.port }],
+    candidateLeafPem: cert.toString(),
+    nodeUrl: "https://node.invalid", maxHeaderAgeSeconds: 600,
+    async rpc(_url, init) {
+      const { method, params } = JSON.parse(String(init?.body));
+      if (method === "getnameinfo" || method === "getnameresource") assert.deepEqual(params, ["example", true]);
+      const results: Record<string, unknown> = {
+        getblockchaininfo: { chain: "main", blocks: height, bestblockhash: tip, verificationprogress: 1 },
+        getblockheader: { height, hash: tip, time },
+        getnameinfo: { info: { state: "CLOSED" } },
+        getnameresource: { records },
+      };
+      assert.ok(Object.hasOwn(results, method));
+      return Response.json({ result: results[method] });
+    },
+    async readIndependent(request) {
+      return {
+        request, hostname, observedAtMs: Date.now(), chainHeight: 100, bestBlockHash: hash,
+        blockTimeSeconds: time, resource: { records: structuredClone(records) },
+      };
+    },
+    connectTls(options) {
+      assert.equal(options.servername, hostname);
+      assert.equal(options.port, 443);
+      assert.ok(ports.has(options.host));
+      return connect({ ...options, port: ports.get(options.host)! });
+    },
+  };
+  const reader = createHnsInstallationReader(input);
+  const refused = (read = reader) => assert.rejects(verify(read), /installation_https_unavailable/);
+  await refused(createHnsInstallationReader({ ...input, readIndependent: async () => undefined }));
+  for (const changed of [
+    { hostname: "other.example" }, { chainHeight: 99 }, { bestBlockHash: "b".repeat(64) },
+    { observedAtMs: nowSeconds * 1000 - 1000 }, { observedAtMs: Date.now() + 60_000 },
+    { resource: { records: [] } },
+  ]) {
+    await refused(createHnsInstallationReader({ ...input, async readIndependent(request) {
+      return { ...(await input.readIndependent(request))!, ...changed };
+    } }));
+  }
+  await refused(createHnsInstallationReader({ ...input, async readIndependent(request) {
+    return input.readIndependent({ ...request });
+  } }));
+  time -= 601;
+  await refused();
+  time = nowSeconds;
+
+  records[1] = { type: "DS", ...ds, digest: "0".repeat(64) };
+  await refused();
+  records[1] = { type: "DS", ...ds };
+  dns.faults.tamperRrsigType = types.A;
+  await refused();
+  delete dns.faults.tamperRrsigType;
+  dns.faults.expireRrsigType = types.TLSA;
+  await refused();
+  delete dns.faults.expireRrsigType;
+  rrsets.delete(hostname + ".|" + types.AAAA);
+  await refused();
+  put(hostname + ".", types.AAAA, encodeAAAA("::1"));
+  put(hostname + ".", types.A, encodeA("127.0.0.2"));
+  await refused();
+  put(hostname + ".", types.A, encodeA("127.0.0.1"));
+  const wrongPin = "c".repeat(64);
+  put(owner, types.TLSA, encodeTlsaRdata(3, 1, 1, wrongPin));
+  // Even a TLS connector that accepts the peer cannot substitute a different key.
+  await refused(createHnsInstallationReader({ ...input, candidateLeafPem: undefined, spkiSha256: wrongPin,
+    connectTls(options) {
+      return input.connectTls({ ...options, ca: cert.toString() });
+    },
+  }));
+  put(owner, types.TLSA, encodeTlsaRdata(3, 1, 1, pin));
+  assert.equal(requests.length, 0);
+
+  await verify(reader);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0], requests[1]);
+  await t.test("the same IPv6 peer may use expanded notation, a different address cannot", async () => {
+    const expanded = "0:0:0:0:0:0:0:1";
+    ports.set(expanded, ports.get("::1")!);
+    await verify(createHnsInstallationReader({ ...input, ipv6: expanded }));
+    assert.equal(requests.length, 4);
+    put(hostname + ".", types.AAAA, encodeAAAA("::2"));
+    try {
+      // Deliver the same valid certificate from ::1 when ::2 was required.
+      ports.set("::2", ports.get("::1")!);
+      await refused(createHnsInstallationReader({ ...input, ipv6: "::2", connectTls(options) {
+        return input.connectTls({ ...options, host: options.host === "::2" ? "::1" : options.host });
+      } }));
+    } finally {
+      put(hostname + ".", types.AAAA, encodeAAAA("::1"));
+    }
+  });
+
+  for (const failure of ["caller cancellation", "one malformed TCP answer", "reader deadline"]) {
+    await t.test(failure + " closes all outstanding DNS sockets", async (t) => {
+      const open = new Set<import("node:net").Socket>();
+      const udpPorts = new Set<number>();
+      dns.faults.stall = { open, udpPorts };
+      t.after(() => {
+        delete dns.faults.stall;
+        for (const socket of open) socket.destroy();
+      });
+      const pending = createHnsInstallationReader(input);
+      const stop = new AbortController();
+      const start = Date.now();
+      const result = refused((url, init) => pending(url, { ...init, signal: stop.signal }));
+      const until = Date.now() + 2000;
+      while ((open.size < 6 || udpPorts.size < 6) && Date.now() < until) await delay(10);
+      assert.equal(open.size, 6);
+      assert.equal(udpPorts.size, 6);
+      if (failure === "caller cancellation") stop.abort();
+      if (failure === "one malformed TCP answer") [...open][0]!.write(Buffer.alloc(2));
+      await result;
+      if (failure === "reader deadline") {
+        assert.ok(Date.now() - start >= 9900 && Date.now() - start < 12000);
+        assert.equal(stop.signal.aborted, false);
+      }
+      const end = Date.now() + 1000;
+      while (open.size && Date.now() < end) await delay(10);
+      assert.equal(open.size, 0);
+      // A silent UDP peer sees no FIN. Reclaim each query's local port.
+      for (const port of udpPorts) {
+        const probe = dgram.createSocket("udp4");
+        probe.bind(port);
+        await once(probe, "listening");
+        probe.close();
+      }
+      if (failure === "reader deadline") {
+        delete dns.faults.stall;
+        await verify(pending);
+      }
+    });
+  }
+  await refused(createHnsInstallationReader({ ...input, connectTls(options) {
+    tip = "b".repeat(64);
+    return input.connectTls(options);
+  } }));
+  tip = hash;
+  cached = true;
+  await refused();
+  cached = false;
+  redirect = true;
+  await refused();
+  redirect = false;
+  replay = true;
+  await assert.rejects(verify(reader), /installation_proof_invalid/);
+  replay = false;
+  conflict = true;
+  await refused();
+  conflict = false;
+  await assert.rejects(verify(reader, { ...registrationAuth.installationCommitment, generation: 2 }),
+    /installation_plan_commitment_mismatch/);
+  const controller = new AbortController();
+  const stalled = createHnsInstallationReader({ ...input, readIndependent: () => {
+    controller.abort();
+    return new Promise<never>(() => {});
+  } });
+  await refused((url, init) => stalled(url, { ...init, signal: controller.signal }));
+  // Glue describes the authority. Only the signed denial permits IPv4-only HTTPS.
+  records[0] = { type: "GLUE4", ns: "NS1.Example", address: dns.host };
+  const single = createHnsInstallationReader({ ...input, ipv6: undefined });
+  const before = requests.length;
+  await refused(single);
+  rrsets.delete(hostname + ".|" + types.AAAA);
+  await refused(single);
+  // The TLSA owner follows the host in this minimal signed zone.
+  const bitmap = Buffer.from([0, 6, 0x40, 0, 0, 0, 0, 3]);
+  const denial = Buffer.concat([encodeName(owner), bitmap]);
+  aaaaDenial.nsec = Buffer.concat([encodeName("_443._tcp.community.invalid."), bitmap]);
+  await refused(single);
+  const contradictory = Buffer.from(denial);
+  contradictory[contradictory.length - 3] = 8; // signed bitmap includes AAAA
+  aaaaDenial.nsec = contradictory;
+  await refused(single);
+  aaaaDenial.nsec = denial;
+  dns.faults.tamperRrsigType = 47;
+  await refused(single);
+  delete dns.faults.tamperRrsigType;
+  put(zone, types.NS, encodeName("other.example."));
+  await refused(single);
+  put(zone, types.NS, encodeName(ns));
+  assert.equal(requests.length, before);
+  await refused(createHnsInstallationReader({ ...input, ipv6: undefined, candidateLeafPem: undefined }));
+  assert.equal(requests.length, before);
+  await verify(single);
+  assert.equal(requests.length, before + 1);
+
+  records[0] = { type: "GLUE4", ns, address: "127.0.0.2" };
+  dns.clearQueried();
+  await refused(single);
+  assert.equal(dns.queried.length, 0);
+  records[0] = { type: "GLUE4", ns, address: dns.host };
+
+  // Both authorities must agree even though the site has only an A record.
+  const dns6 = await startSignedWireServer({ ...zoneOptions, ipv6: true });
+  t.after(dns6.close);
+  records.push({ type: "GLUE6", ns, address: "::1" });
+  await refused(single);
+  const both = createHnsInstallationReader({ ...input, ipv6: undefined,
+    authorities: [...input.authorities, { ns, host: dns6.host, port: dns6.port }],
+  });
+  await verify(both);
+  assert.equal(requests.length, before + 2);
+  dns6.faults.tamperRrsigType = types.NS;
+  await refused(both);
+  assert.equal(requests.length, before + 2);
+  assert.equal(f.state.registrarSignatures, 0);
+  assert.equal(f.state.sendCount, 0);
+
+  // Extend the named registration control from 21abd83cf with two HTTP
+  // listeners. Neither endpoint is part of the site's startup configuration.
+  await t.test("hosted redeem refuses a differing or unavailable second observation before registering once", async (t) => {
+    const { createHostedEnrollmentService } = await import("../services/hosted-community-enrollment.ts");
+    const { allOperations, loadEnrollment } = await import("../packages/community/hosted-enrollment-store.ts");
+    const { createRegistrarHnsReader } = await import("../deploy/linux/hns-installation-reader.ts");
+    const { ingressFixture } = await import("./fixtures/linux-web2-installation.ts");
+    const { retainPublicIngress, startPublicIngress } = await import("../deploy/linux/public-ingress.ts");
+    delete dns6.faults.tamperRrsigType;
+    const faults: string[] = [];
+    const older = nowSeconds - 1200;
+    const lag = "b".repeat(64);
+    const gate = Promise.withResolvers<void>();
+    async function source(address: string) {
+      const credential = randomBytes(24).toString("hex");
+      const expected = "Basic " + Buffer.from("x:" + credential).toString("base64");
+      const state = {
+        tip: hash, time: older as number | undefined, records: structuredClone(records),
+        calls: 0, tipCalls: 0, mode: "ok", stalled: false, closed: false,
+      };
+      const server = createHttpServer(async (req, res) => {
+        state.calls++;
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        if (req.method !== "POST" || req.url !== "/rpc" || req.headers.authorization !== expected ||
+          req.headers["content-type"] !== "application/json" || !/no-cache|no-store/.test(req.headers["cache-control"] ?? "")) {
+          faults.push("unexpected request");
+          res.writeHead(403).end();
+          return;
+        }
+        if (state.mode === "hold") await gate.promise;
+        if (state.mode === "redirect") return res.writeHead(307, { Location: "/other" }).end();
+        if (state.mode === "down") return res.writeHead(503).end("unavailable");
+        if (state.mode === "stall") {
+          state.stalled = true;
+          res.on("close", () => { state.closed = true; });
+          return;
+        }
+        const tip = state.mode === "catch-up" && state.tipCalls < 2 ? lag : state.tip;
+        const transcript = [
+          ["getblockchaininfo", [], { chain: "main", blocks: height, bestblockhash: tip, verificationprogress: 1 }],
+          ["getblockheader", [tip, true], { height, hash: tip, time: state.time }],
+          ["getnameinfo", ["example", true], { info: { state: "CLOSED" } }],
+          ["getnameresource", ["example", true], { records: state.records }],
+        ] as const;
+        const entry = transcript.find(([method, params]) => body === JSON.stringify({ method, params }));
+        if (!entry) faults.push("unexpected RPC body");
+        if (entry?.[0] === "getblockchaininfo") state.tipCalls++;
+        res.end(JSON.stringify({ result: entry?.[2], error: null }));
+      });
+      server.listen(0, address);
+      await once(server, "listening");
+      t.after(() => { server.closeAllConnections(); server.close(); });
+      const bound = server.address();
+      assert.ok(bound && typeof bound === "object");
+      const nodeUrl = "http://" + (address === "::1" ? "[::1]" : address) + ":" + bound.port + "/rpc";
+      return { config: { nodeUrl, credential }, state };
+    }
+    const a = await source("127.0.0.1"), b = await source("::1");
+    const options = {
+      hostname, ipv4: input.ipv4, spkiSha256: pin, candidateLeafPem: input.candidateLeafPem,
+      authorities: [...input.authorities, { ns, host: dns6.host, port: dns6.port }],
+      connectTls: input.connectTls, primary: a.config, secondary: b.config,
+    };
+    const readInstallation = createRegistrarHnsReader(options);
+    for (const secondary of [
+      { ...b.config, nodeUrl: a.config.nodeUrl },
+      { ...b.config, nodeUrl: a.config.nodeUrl + "/other" },
+      { ...b.config, nodeUrl: "https://127.0.0.1:443/" },
+      { ...b.config, nodeUrl: "https://community.example./" },
+      { ...b.config, credential: " " + a.config.credential + "\n" },
+      { ...b.config, credential: " " },
+    ]) assert.throws(() => createRegistrarHnsReader({ ...options, secondary }), /^Error: hns_reader_config_invalid$/);
+    assert.throws(() => createRegistrarHnsReader({ ...options, maxHeaderAgeSeconds: 0 }), /hns_reader_config_invalid/);
+
+    let handler = createHostedEnrollmentService({ ...f.runtime, readInstallation });
+    const redeem = () => f.post("/redeem", registrationAuth, handler);
+    const calls = () => a.state.calls + b.state.calls;
+    const siteCalls = requests.length;
+    const savedPlan = await loadEnrollment(f.db, e.id);
+    const web = await ingressFixture();
+    let edge: Awaited<ReturnType<typeof startPublicIngress>> | undefined;
+    t.after(async () => { try { await edge?.stop(); } finally { await web.close(); } });
+    web.setCommunityResponse(200, e.plan.profile.communityId);
+    b.state.mode = "down";
+    await retainPublicIngress(web.ingress, web.lease);
+    edge = await startPublicIngress(web.ingress, web.lease, () => web.lease.assertHeld());
+    await web.ready();
+    const serving = async () => {
+      const response = await web.call("/api/public/community");
+      assert.equal(response.status, 200);
+      assert.equal(JSON.parse(response.body).communityId, e.plan.profile.communityId);
+    };
+    await serving();
+    assert.equal(calls(), 0);
+    const unavailable = async () => {
+      const count = b.state.calls;
+      assert.deepEqual(await redeem(), { status: 503, body: { error: "installation_https_unavailable" } });
+      assert.ok(b.state.calls > count);
+      assert.equal(requests.length, siteCalls);
+      assert.equal(f.state.registrarSignatures, 0);
+      assert.equal(f.state.sendCount, 0);
+      assert.deepEqual(await allOperations(f.db, e.id), []);
+      // Redemption itself precedes the gate. The saved plan must survive it.
+      assert.deepEqual(await loadEnrollment(f.db, e.id), savedPlan);
+      const before = calls();
+      await serving();
+      assert.equal(calls(), before);
+    };
+    await unavailable();
+    b.state.mode = "redirect";
+    await unavailable();
+    b.state.mode = "ok";
+    b.state.time = undefined;
+    await unavailable();
+    b.state.time = nowSeconds - 7200;
+    await unavailable();
+    b.state.time = older;
+    await refused(createRegistrarHnsReader({ ...options, maxHeaderAgeSeconds: 600 }));
+    b.state.records.reverse();
+    await unavailable();
+    b.state.records.reverse();
+    b.state.tip = lag;
+    const skew = b.state.tipCalls;
+    await unavailable();
+    assert.ok(b.state.tipCalls >= skew + 4);
+    b.state.tip = hash;
+    b.state.mode = "stall";
+    const stop = new AbortController();
+    const stopped = refused((url, init) => readInstallation(url, { ...init, signal: stop.signal }));
+    const until = Date.now() + 2000;
+    while (!b.state.closed && Date.now() < until) {
+      await delay(20);
+      if (b.state.stalled) stop.abort();
+    }
+    stop.abort();
+    await stopped;
+    assert.ok(b.state.closed);
+    assert.equal(requests.length, siteCalls);
+    assert.deepEqual(faults, []);
+
+    const { verifierWire } = await import("./fixtures/hns-verifier.ts");
+    const challenge = requests.at(-1)!;
+    b.state.mode = "ok";
+    await t.test("unfinished bodies leave authenticated check slots free and time out separately", async t => {
+      const wire = await verifierWire(t, dir, options, challenge);
+      const first = await wire.partial(), second = await wire.partial();
+      assert.equal(await wire.send(), 200);
+      assert.ok(!first.destroyed && !second.destroyed);
+      const third = await wire.partial(), fourth = await wire.partial();
+      const count = calls();
+      assert.equal(await wire.send(), 503);
+      assert.equal(calls(), count);
+      const waiting = [first, second, third, fourth];
+      const until = Date.now() + 3500;
+      while (waiting.some(req => !req.destroyed) && Date.now() < until) await delay(20);
+      assert.ok(waiting.every(req => req.destroyed));
+      assert.equal(await wire.send(), 200);
+    });
+
+    await t.test("two active checks refuse a third without consuming its ID, then recover", async t => {
+      const wire = await verifierWire(t, dir, options, challenge);
+      const before = b.state.calls;
+      b.state.mode = "hold";
+      const pair = Promise.all([wire.send(), wire.send()]);
+      const issuedAt = Date.now(), id = randomBytes(32).toString("hex");
+      try {
+        const until = Date.now() + 2000;
+        while (b.state.calls < before + 2 && Date.now() < until) await delay(10);
+        assert.equal(b.state.calls, before + 2);
+        assert.equal(await wire.send(issuedAt, id), 503);
+        assert.equal(b.state.calls, before + 2);
+      } finally {
+        b.state.mode = "ok";
+        gate.resolve();
+        assert.deepEqual(await pair, [200, 200]);
+      }
+      assert.equal(await wire.send(issuedAt, id), 200);
+    });
+
+    await t.test("one second of clock offset either way, bounded admission and replay retention", async t => {
+      const wire = await verifierWire(t, dir, options, challenge);
+      const now = Date.now();
+      t.mock.timers.enable({ apis: ["Date"], now });
+      const id = randomBytes(32).toString("hex");
+      assert.equal(await wire.send(now - 1000), 200);
+      assert.equal(await wire.send(now + 1000, id), 200);
+      const before = calls();
+      assert.equal(await wire.send(now + 1001), 403);
+      assert.equal(await wire.send(now - 11000), 403);
+      t.mock.timers.tick(11500);
+      assert.equal(await wire.send(now + 1000, id), 403);
+      assert.equal(await wire.send(Date.now(), id), 403);
+      assert.equal(calls(), before);
+      t.mock.timers.tick(500);
+      assert.equal(await wire.send(now + 1000, id), 403);
+      assert.equal(await wire.send(Date.now(), id), 200);
+    });
+
+    await t.test("full ID table keeps earlier refusals until expiry and admits fresh checks afterward", async t => {
+      const wire = await verifierWire(t, dir, options, challenge);
+      const now = Date.now();
+      t.mock.timers.enable({ apis: ["Date"], now });
+      const first = randomBytes(32).toString("hex"), last = randomBytes(32).toString("hex");
+      // Failed reads consume IDs too. Keep both validators offline while filling.
+      a.state.mode = b.state.mode = "down";
+      try {
+        assert.equal(await wire.send(now, first), 503);
+        for (let i = 1; i < 1023; i++) assert.equal(await wire.send(), 503);
+        assert.equal(await wire.send(now, last), 503);
+      } finally {
+        a.state.mode = b.state.mode = "ok";
+      }
+      assert.equal(await wire.send(now, first), 403);
+      assert.equal(await wire.send(now, last), 403);
+      assert.equal(await wire.send(), 503);
+      t.mock.timers.tick(11000);
+      assert.equal(await wire.send(now, first), 403);
+      assert.equal(await wire.send(Date.now(), first), 200);
+    });
+
+    await t.test("restart loses duplicate IDs but an unexpired repeat must read the site again", async t => {
+      const wire = await verifierWire(t, dir, options, challenge);
+      const now = Date.now(), id = randomBytes(32).toString("hex");
+      const before = requests.length;
+      assert.equal(await wire.send(now, id), 200);
+      assert.equal(await wire.send(now, id), 403);
+      assert.equal(requests.length, before + 1);
+      await wire.restart();
+      assert.equal(await wire.send(now, id), 200);
+      assert.equal(requests.length, before + 2);
+      assert.equal(await wire.send(now, id), 403);
+    });
+
+    await t.test("workerd checks a fresh authenticated answer before the existing approval gate", async () => {
+      const { verifierFixture } = await import("./fixtures/hns-verifier.ts");
+      const { state, read, installationTransport } = await verifierFixture(t, dir, options);
+      b.state.mode = "ok";
+      const direct: typeof fetch = (url, init) => {
+        assert.equal(String(url).split("&nonce=")[0],
+          e.plan.config.app.origin + "/.well-known/pirate-community.json?enrollmentId=" + e.id +
+          "&communityId=" + e.plan.profile.communityId + "&installationId=" + e.plan.profile.installationId);
+        assert.deepEqual(init, { method: "GET", cache: "no-store", redirect: "manual",
+          headers: { accept: "application/json" }, signal: init?.signal });
+        return site(url, init);
+      };
+      const web2 = installationTransport({ kind: "web2" }, direct);
+      assert.equal(web2, direct);
+      await verify(web2);
+      assert.equal(state.requests, 0);
+
+      const throughWorker = createHostedEnrollmentService({ ...f.runtime, readInstallation: read });
+      const retry = () => f.post("/redeem", registrationAuth, throughWorker);
+      const count = calls();
+      state.mode = "away";
+      assert.deepEqual(await retry(), { status: 503, body: { error: "installation_https_unavailable" } });
+      assert.equal(state.requests, 1);
+      state.mode = "alter request";
+      await refused(read);
+      assert.equal(state.status, 403);
+      assert.equal(calls(), count);
+      assert.deepEqual(await allOperations(f.db, e.id), []);
+      assert.deepEqual(await loadEnrollment(f.db, e.id), savedPlan);
+
+      state.mode = "save";
+      await verify(read);
+      const same = requests.at(-1)!;
+      state.mode = "repeat";
+      assert.equal((await read(same)).status, 503);
+      await refused(read);
+      state.mode = "ok";
+      const n = state.requests;
+      assert.equal((await read(same.replace(hostname, "other.example"))).status, 503);
+      assert.equal(state.requests, n);
+      for (state.mode of ["alter answer", "foreign", "late"]) {
+        await refused(read);
+        assert.equal(state.status, 200);
+      }
+      state.mode = "ok";
+      replay = true;
+      try { await assert.rejects(verify(read), /installation_proof_invalid/); }
+      finally { replay = false; }
+      await assert.rejects(verify(read, { ...registrationAuth.installationCommitment, generation: 2 }),
+        /installation_plan_commitment_mismatch/);
+      assert.equal(f.state.registrarSignatures, 0);
+      assert.equal(f.state.sendCount, 0);
+      assert.equal(state.unexpected, 0);
+      handler = throughWorker;
+    });
+
+    const beforeRetry = requests.length;
+    b.state.mode = "catch-up";
+    a.state.tipCalls = b.state.tipCalls = 0;
+    assert.equal((await redeem()).status, 200);
+    assert.equal(b.state.tipCalls, 4);
+    assert.equal(a.state.tipCalls, 6);
+    assert.deepEqual(faults, []);
+    assert.equal(requests.length, beforeRetry + 1);
+    assert.equal(f.state.registrarSignatures, 1);
+    assert.equal(f.state.sendCount, 1);
+    await f.mine();
+    assert.equal((await redeem()).status, 200);
+    assert.equal(f.state.registrarSignatures, 1);
+    assert.equal(f.state.sendCount, 1);
+    const operations = await allOperations(f.db, e.id);
+    assert.deepEqual(operations.map(op => [op.kind, op.state]), [["registration", "consumed"]]);
+  });
 });
