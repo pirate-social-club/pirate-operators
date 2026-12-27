@@ -124,6 +124,13 @@ async function exerciseRegistration(t: TestContext, practiceFirst: boolean) {
         { status: 503, direct: [], sent: 0 });
       assert.deepEqual(result.body, { error: "hns_verifier_unavailable" });
     });
+    const packageWith = (primary: object) => hostedCommunityConfiguration({ ...worker.pkg.profile.configuration, primary });
+    assert.deepEqual(packageWith(reviewed).primary, reviewed);
+    for (const bad of [
+      { ...reviewed, routes: omitted.routes },
+      { ...reviewed, routes: [{ ...route, serviceId: randomUUID() }] },
+      { ...reviewed, installations: [installation, installation] },
+    ]) assert.throws(() => packageWith(bad));
     for (const bad of [
       configuration,
       { ...reviewed, routes: omitted.routes },
