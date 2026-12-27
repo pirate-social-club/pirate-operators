@@ -243,8 +243,8 @@ test("a named chat Send queued at the address guard cannot leave under a replace
   } finally { delete window.pirateAddressGuard; }
 });
 
-test.each(["logout", "address loss", "replacement", "removed grant"] as const)(
-  "a confirmed tab cancels named chat on %s but keeps it through renewal", async change => {
+test.each(["logout", "address loss", "replacement", "removed grant", "expired grant", "refused session"] as const)(
+  "a confirmed tab cancels named chat on %s but keeps it through renewal and confirmed Back", async change => {
     const page = "https://site.eth.limo", canonicalOrigin = "https://community.example";
     vi.stubGlobal("location", new URL(page));
     const html = document.documentElement;
@@ -271,8 +271,12 @@ test.each(["logout", "address loss", "replacement", "removed grant"] as const)(
           Response.json({ communityId: postId, generation: 2, expiresInMs: 60000 }));
         return (await response.json()).csrf as string;
       };
-      const marker = await read(), signal = namedChatLease(marker)!.signal;
-      expect(await read()).toBe(marker);
+      const first = await read(), signal = namedChatLease(first)!.signal;
+      expect(await read()).toBe(first);
+      resumeNamedSession();
+      expect(namedChatLease(first)).toBeUndefined();
+      const marker = await read();
+      expect(marker).not.toBe(first);
       expect(namedChatLease(marker)!.signal).toBe(signal);
       expect(signal.aborted).toBe(false);
       if (change === "logout") {
@@ -282,6 +286,13 @@ test.each(["logout", "address loss", "replacement", "removed grant"] as const)(
       else if (change === "replacement") {
         sessionStorage.setItem("pirate.named-member.token", "b".repeat(64));
         resumeNamedSession();
+      } else if (change === "expired grant") {
+        const stored = JSON.parse(sessionStorage.getItem("pirate.named-member.scope")!);
+        sessionStorage.setItem("pirate.named-member.scope", JSON.stringify({ ...stored, until: Date.now() - 1 }));
+        resumeNamedSession();
+      } else if (change === "refused session") {
+        resumeNamedSession();
+        await memberFetch("/api/session", {}, async () => new Response(null, { status: 401 }));
       } else configureNamedMember({ ...boot, memberAccess: undefined });
       expect(signal.aborted).toBe(true);
       expect(namedChatLease(marker)).toBeUndefined();

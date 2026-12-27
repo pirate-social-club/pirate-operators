@@ -77,7 +77,10 @@ export function namedChatLease(marker: string) {
 function replaceSession(token?: string, until = 0, stored = true) {
   const previous = session;
   session = token ? { token, marker: crypto.randomUUID(), until, stored } : undefined;
-  previous?.chat?.abort();
+  // Back still invalidates queued commands and requires a fresh session read
+  // for the new marker. Only the same unexpired login owns the earlier retry.
+  if (previous && session && previous.token === token && previous.until > Date.now()) session.chat = previous.chat;
+  else previous?.chat?.abort();
 }
 
 let attempt = 0;

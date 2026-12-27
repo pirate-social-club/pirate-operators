@@ -34,9 +34,9 @@ export function createLiveChat(auth: ChatAuth, watching?: () => string | undefin
   let post = "", cursor = "start", revision = 0;
   let sending: AbortController | undefined;
   let room = 0;
-  let retry: { token: string; text: string; requestId: string; owner?: AbortSignal } | undefined;
+  let retry: { owner: string | AbortSignal; text: string; requestId: string } | undefined;
   function forgetRetry() {
-    retry?.owner?.removeEventListener("abort", forgetRetry);
+    if (retry && typeof retry.owner !== "string") retry.owner.removeEventListener("abort", forgetRetry);
     retry = undefined;
   }
   function access(): "signing-in" | "ready" | "signed-out" {
@@ -111,10 +111,13 @@ export function createLiveChat(auth: ChatAuth, watching?: () => string | undefin
     const current = () => room === currentRoom && !signal.aborted && auth.csrf() === token &&
       (!lease || named?.lease(token)?.signal === lease.signal);
     try {
-      if (retry?.token !== token || retry.text !== text || retry.owner !== lease?.signal) {
+      // A confirmed named login can get a fresh local marker on Back.
+      // Its lease identifies the writer across that change.
+      const owner = lease?.signal ?? token;
+      if (retry?.owner !== owner || retry.text !== text) {
         forgetRetry();
-        retry = { token, text, requestId: crypto.randomUUID(), owner: lease?.signal };
-        retry.owner?.addEventListener("abort", forgetRetry, { once: true });
+        retry = { owner, text, requestId: crypto.randomUUID() };
+        lease?.signal.addEventListener("abort", forgetRetry, { once: true });
       }
       const response = await (named?.fetch ?? fetch)("/api/live-chat/" + target, {
         method: "POST", mode: "same-origin", credentials: "same-origin", signal,
