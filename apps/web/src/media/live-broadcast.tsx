@@ -133,14 +133,16 @@ export interface LiveBroadcastPorts {
   }) => Promise<LiveCaptureSession>;
 }
 
+type StopMonitor = (reason?: "interrupted") => void;
+
 export interface LiveBroadcastFlowProps {
   readonly ports: LiveBroadcastPorts;
   readonly onClose: () => void;
   readonly onSignIn?: () => void;
   readonly sessionExpiresAt?: number;
   readonly sessionExpiresMono?: number;
-  /** A returned cleanup runs when this capture stops being monitored. */
-  readonly onGoLive?: (broadcast: LiveBroadcastView) => void | (() => void);
+  /** An interruption pauses monitoring. End or leaving still retires a paused room. */
+  readonly onGoLive?: (broadcast: LiveBroadcastView) => void | StopMonitor;
   /** Recovered setup for the same owner/browser session. */
   readonly initialSetup?: LiveSetupView;
   /** Where the payment can be looked up, once there is one. */
@@ -317,7 +319,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     if (current !== null) refreshTimer = setTimeout(refreshActive, 2_000);
   };
   void refreshActive();
-  let stopPulses: (() => void) | undefined;
+  let stopPulses: StopMonitor | undefined;
   let endRequest: Promise<LiveBroadcastView> | undefined;
   let updateMonitoredTracks: ((media: MediaStream) => void) | undefined;
   let reportCameraLoss: (() => void) | undefined;
@@ -358,7 +360,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       const device = [...watchedTracks].find(track => track.readyState === "ended")?.kind;
       const ending = liveStopped(words, !device ? "upload" : device === "audio" ? "microphone" : "camera");
       const full = !device && noRoom(failure);
-      stop();
+      stop("interrupted");
       if (full) leaveCamera(serverFull);
       else setHost(state => state.phase === "broadcasting" ? { ...state, phase: "interrupted", incomplete: true, ending, cause: device ? "device" : "upload" } : state);
       if (device && unacknowledged.size === 0) setConfirmEnd(false);
@@ -387,10 +389,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         }
       }
     };
-    const stop = () => {
+    const stop: StopMonitor = reason => {
+      // End can follow an interruption after the heartbeat has already stopped.
+      if (typeof stopChat === "function") stopChat(reason);
       if (stopped) return;
       stopped = true;
-      if (typeof stopChat === "function") stopChat();
       if (!disposed) setReconnecting(false);
       clearInterval(timer);
       for (const track of watchedTracks) track.removeEventListener("ended", onTrackEnded);
@@ -934,7 +937,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const state = host();
     if (state.phase !== "interrupted") return;
     stopAsking?.();
-    stopPulses?.();
+    stopPulses?.("interrupted");
     unacknowledged.clear();
     void state.session.cancel().catch(() => undefined);
     // Resume opens once the server has named the revision to go on from.

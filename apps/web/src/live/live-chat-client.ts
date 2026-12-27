@@ -55,7 +55,7 @@ export function createLiveChat(auth: ChatAuth, watching?: () => string | undefin
 
   // A send's reply includes everything since our cursor. Don't allow a
   // slower poll to overwrite it, but always make an end invalidate a send.
-  function read() {
+  function read(stillPolling?: () => boolean) {
     const at = ++revision, currentRoom = room;
     return { cursor, receive(broadcast: PublicLiveBroadcastView, update: unknown) {
       if (currentRoom !== room) return;
@@ -65,7 +65,7 @@ export function createLiveChat(auth: ChatAuth, watching?: () => string | undefin
         if (post === broadcast.postId) clear();
         return;
       }
-      if (at !== revision) return;
+      if (at !== revision || (stillPolling && !stillPolling())) return;
       if (broadcast.state !== "live" || !/^0x[0-9a-f]{64}$/.test(broadcast.postId) || !valid(update)) return clear();
       if (post !== broadcast.postId) {
         clear();
@@ -116,23 +116,33 @@ export function createLiveChat(auth: ChatAuth, watching?: () => string | undefin
 
 export function hostChat(auth: ChatAuth) {
   const chat = createLiveChat(auth);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let generation = 0;
+  let current: { postId: string; pause: () => void } | undefined;
   function dispose() {
-    generation++;
-    clearTimeout(timer);
+    current?.pause();
+    current = undefined;
     chat.clear();
   }
   function onGoLive({ postId }: { postId: string }) {
-    dispose();
-    const current = generation;
+    // A capture owns its poll. The post owns any Send in flight and its retry ID.
+    current?.pause();
+    if (current?.postId !== postId) chat.clear();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let paused = false;
+    const capture = { postId, pause() {
+      paused = true;
+      clearTimeout(timer);
+    } };
+    current = capture;
+    const reader = { read: () => chat.read(() => !paused) };
     async function poll() {
-      const view = await readPublicLiveBroadcast(postId, fetch, chat).catch(() => undefined);
-      if (generation === current && view?.state !== "ended") timer = setTimeout(poll, 2000);
+      const view = await readPublicLiveBroadcast(postId, fetch, reader).catch(() => undefined);
+      if (!paused && view?.state !== "ended") timer = setTimeout(poll, 2000);
     }
     void poll();
-    return () => {
-      if (generation === current) dispose();
+    return (reason?: "interrupted") => {
+      if (current !== capture) return;
+      if (reason === "interrupted") capture.pause();
+      else dispose();
     };
   }
   return { chat, onGoLive, dispose };
