@@ -21,6 +21,7 @@ import { phoneLive, phoneOverload, upstreamTimings } from "./phone-live.ts";
 import { poolRecovery, type MemberControls } from "./phone-pool.ts";
 import { phoneParts } from "./phone-parts.ts";
 import { phoneActions } from "./phone-actions.ts";
+import { phoneResume } from "./phone-resume.ts";
 import { phoneIssuer } from "./phone-issuer.ts";
 
 const ip = "192.0.2.1", page = "https://page.example", name = "upstream.test";
@@ -31,7 +32,7 @@ const headers = { Origin: page, "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "emp
 const interfaces = (await readFile("/proc/net/dev", "utf8")).trim().split("\n").slice(2);
 assert.deepEqual(interfaces.map(line => line.split(":")[0].trim()), ["lo"]);
 const f = await ingressFixture();
-const slowEnd = process.argv[2] === "end";
+const slowEnd = process.argv[2] === "end", slowResume = process.argv[2] === "resume";
 async function exercise() {
   // The fixture uses a self-signed application leaf as its own authority.
   await writeFile(join(f.root, "server.crt"), await readFile(f.ingress.upstreamCaFile), { mode: 0o600 });
@@ -123,7 +124,7 @@ async function exercise() {
     const gate = ingress.primaryStartupGate(f.lease.directory);
     assert("openPhoneEntrance" in ingress && typeof ingress.openPhoneEntrance === "function");
     const reads = site.phone && await ingress.openPhoneEntrance(site, gate.fd, f.lease, post, timings?.observe,
-      slowEnd ? undefined : { idleMs: 900, totalMs: 5000, controlMs: 1200 });
+      slowEnd || slowResume ? undefined : { idleMs: 900, totalMs: 5000, controlMs: 1200 });
     const [command, ...args] = withoutCapabilities("/proc/self/fd/7", ["run", "--config", "-"]);
     const child = spawn(command, args, {
       cwd: p.dataDirectory, env: { HOME: f.root, XDG_CONFIG_HOME: f.root, XDG_DATA_HOME: f.root },
@@ -192,6 +193,15 @@ async function exercise() {
   });
 
   try {
+    if (slowResume) {
+      ca.state.failing = false;
+      await start(async (release, _pid, members) => {
+        await waitForPhone();
+        release();
+        process.stdout.write(JSON.stringify(await phoneResume(f, ca.ca, ip, page, members!)));
+      });
+      return;
+    }
     if (slowEnd) {
       ca.state.failing = false;
       await start(async release => {
