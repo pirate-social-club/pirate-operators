@@ -2643,4 +2643,160 @@ test("registrar Handshake readback requires fresh independent delegation and the
   assert.equal(requests.length, before + 2);
   assert.equal(f.state.registrarSignatures, 0);
   assert.equal(f.state.sendCount, 0);
+
+  // Extend the named registration control from 21abd83cf with two HTTP
+  // listeners. Neither endpoint is part of the site's startup configuration.
+  await t.test("hosted redeem refuses a differing or unavailable second observation before registering once", async (t) => {
+    const { createHostedEnrollmentService } = await import("../services/hosted-community-enrollment.ts");
+    const { allOperations, loadEnrollment } = await import("../packages/community/hosted-enrollment-store.ts");
+    const { createRegistrarHnsReader } = await import("../deploy/linux/hns-installation-reader.ts");
+    const { ingressFixture } = await import("./fixtures/linux-web2-installation.ts");
+    const { retainPublicIngress, startPublicIngress } = await import("../deploy/linux/public-ingress.ts");
+    delete dns6.faults.tamperRrsigType;
+    const faults: string[] = [];
+    const older = nowSeconds - 1200;
+    const lag = "b".repeat(64);
+    async function source(address: string) {
+      const credential = randomBytes(24).toString("hex");
+      const expected = "Basic " + Buffer.from("x:" + credential).toString("base64");
+      const state = {
+        tip: hash, time: older as number | undefined, records: structuredClone(records),
+        calls: 0, tipCalls: 0, mode: "ok", stalled: false, closed: false,
+      };
+      const server = createHttpServer(async (req, res) => {
+        state.calls++;
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        if (req.method !== "POST" || req.url !== "/rpc" || req.headers.authorization !== expected ||
+          req.headers["content-type"] !== "application/json" || !/no-cache|no-store/.test(req.headers["cache-control"] ?? "")) {
+          faults.push("unexpected request");
+          res.writeHead(403).end();
+          return;
+        }
+        if (state.mode === "redirect") return res.writeHead(307, { Location: "/other" }).end();
+        if (state.mode === "down") return res.writeHead(503).end("unavailable");
+        if (state.mode === "stall") {
+          state.stalled = true;
+          res.on("close", () => { state.closed = true; });
+          return;
+        }
+        const tip = state.mode === "catch-up" && state.tipCalls < 2 ? lag : state.tip;
+        const transcript = [
+          ["getblockchaininfo", [], { chain: "main", blocks: height, bestblockhash: tip, verificationprogress: 1 }],
+          ["getblockheader", [tip, true], { height, hash: tip, time: state.time }],
+          ["getnameinfo", ["example", true], { info: { state: "CLOSED" } }],
+          ["getnameresource", ["example", true], { records: state.records }],
+        ] as const;
+        const entry = transcript.find(([method, params]) => body === JSON.stringify({ method, params }));
+        if (!entry) faults.push("unexpected RPC body");
+        if (entry?.[0] === "getblockchaininfo") state.tipCalls++;
+        res.end(JSON.stringify({ result: entry?.[2], error: null }));
+      });
+      server.listen(0, address);
+      await once(server, "listening");
+      t.after(() => { server.closeAllConnections(); server.close(); });
+      const bound = server.address();
+      assert.ok(bound && typeof bound === "object");
+      const nodeUrl = "http://" + (address === "::1" ? "[::1]" : address) + ":" + bound.port + "/rpc";
+      return { config: { nodeUrl, credential }, state };
+    }
+    const a = await source("127.0.0.1"), b = await source("::1");
+    const options = {
+      hostname, ipv4: input.ipv4, spkiSha256: pin, candidateLeafPem: input.candidateLeafPem,
+      authorities: [...input.authorities, { ns, host: dns6.host, port: dns6.port }],
+      connectTls: input.connectTls, primary: a.config, secondary: b.config,
+    };
+    const readInstallation = createRegistrarHnsReader(options);
+    for (const secondary of [
+      { ...b.config, nodeUrl: a.config.nodeUrl },
+      { ...b.config, nodeUrl: a.config.nodeUrl + "/other" },
+      { ...b.config, nodeUrl: "https://127.0.0.1:443/" },
+      { ...b.config, nodeUrl: "https://community.example./" },
+      { ...b.config, credential: " " + a.config.credential + "\n" },
+      { ...b.config, credential: " " },
+    ]) assert.throws(() => createRegistrarHnsReader({ ...options, secondary }), /^Error: hns_reader_config_invalid$/);
+    assert.throws(() => createRegistrarHnsReader({ ...options, maxHeaderAgeSeconds: 0 }), /hns_reader_config_invalid/);
+
+    const handler = createHostedEnrollmentService({ ...f.runtime, readInstallation });
+    const redeem = () => f.post("/redeem", registrationAuth, handler);
+    const calls = () => a.state.calls + b.state.calls;
+    const siteCalls = requests.length;
+    const savedPlan = await loadEnrollment(f.db, e.id);
+    const web = await ingressFixture();
+    let edge: Awaited<ReturnType<typeof startPublicIngress>> | undefined;
+    t.after(async () => { try { await edge?.stop(); } finally { await web.close(); } });
+    web.setCommunityResponse(200, e.plan.profile.communityId);
+    b.state.mode = "down";
+    await retainPublicIngress(web.ingress, web.lease);
+    edge = await startPublicIngress(web.ingress, web.lease, () => web.lease.assertHeld());
+    await web.ready();
+    const serving = async () => {
+      const response = await web.call("/api/public/community");
+      assert.equal(response.status, 200);
+      assert.equal(JSON.parse(response.body).communityId, e.plan.profile.communityId);
+    };
+    await serving();
+    assert.equal(calls(), 0);
+    const unavailable = async () => {
+      const count = b.state.calls;
+      assert.deepEqual(await redeem(), { status: 503, body: { error: "installation_https_unavailable" } });
+      assert.ok(b.state.calls > count);
+      assert.equal(requests.length, siteCalls);
+      assert.equal(f.state.registrarSignatures, 0);
+      assert.equal(f.state.sendCount, 0);
+      assert.deepEqual(await allOperations(f.db, e.id), []);
+      // Redemption itself precedes the gate. The saved plan must survive it.
+      assert.deepEqual(await loadEnrollment(f.db, e.id), savedPlan);
+      const before = calls();
+      await serving();
+      assert.equal(calls(), before);
+    };
+    await unavailable();
+    b.state.mode = "redirect";
+    await unavailable();
+    b.state.mode = "ok";
+    b.state.time = undefined;
+    await unavailable();
+    b.state.time = nowSeconds - 7200;
+    await unavailable();
+    b.state.time = older;
+    await refused(createRegistrarHnsReader({ ...options, maxHeaderAgeSeconds: 600 }));
+    b.state.records.reverse();
+    await unavailable();
+    b.state.records.reverse();
+    b.state.tip = lag;
+    const skew = b.state.tipCalls;
+    await unavailable();
+    assert.ok(b.state.tipCalls >= skew + 4);
+    b.state.tip = hash;
+    b.state.mode = "stall";
+    const stop = new AbortController();
+    const stopped = refused((url, init) => readInstallation(url, { ...init, signal: stop.signal }));
+    const until = Date.now() + 2000;
+    while (!b.state.closed && Date.now() < until) {
+      await delay(20);
+      if (b.state.stalled) stop.abort();
+    }
+    stop.abort();
+    await stopped;
+    assert.ok(b.state.closed);
+    assert.equal(requests.length, siteCalls);
+    assert.deepEqual(faults, []);
+
+    b.state.mode = "catch-up";
+    a.state.tipCalls = b.state.tipCalls = 0;
+    assert.equal((await redeem()).status, 200);
+    assert.equal(b.state.tipCalls, 4);
+    assert.equal(a.state.tipCalls, 6);
+    assert.deepEqual(faults, []);
+    assert.equal(requests.length, siteCalls + 1);
+    assert.equal(f.state.registrarSignatures, 1);
+    assert.equal(f.state.sendCount, 1);
+    await f.mine();
+    assert.equal((await redeem()).status, 200);
+    assert.equal(f.state.registrarSignatures, 1);
+    assert.equal(f.state.sendCount, 1);
+    const operations = await allOperations(f.db, e.id);
+    assert.deepEqual(operations.map(op => [op.kind, op.state]), [["registration", "consumed"]]);
+  });
 });
