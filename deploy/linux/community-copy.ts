@@ -27,6 +27,7 @@ import { web2NativeOriginal, web2NativeUpgrade } from "../../packages/community/
 import { copyNeeds } from "../../packages/community-media/room.ts";
 import type { MediaRecord } from "../../packages/community-media/contracts.ts";
 import { mayRetry, PUBLIC_RETENTION_MS } from "../../packages/community-media/validation.ts";
+import { liveSetupKey, setupForOrder, type PaidSetupScope, type StoredLiveSetup } from "../../services/community-live-setup.ts";
 import { readFilesystemSpace, type ReadFilesystemSpace } from "./web2-upgrade-space.ts";
 
 const WORK = /^copy-work-(\d+)$/;
@@ -131,7 +132,7 @@ function finishSnapshot(name: string, target: string) {
  * unfinished uploads, old videos and old recordings, and keeps the rows of some of
  * them. It marks an old video once the owner's storage has confirmed that it has it. It removes the original of a video while it posts it, before the row says so. */
 const STORED: [tables: string[], query: string][] = [
-  [["media_submissions"], "SELECT object_key AS key, object_key AS object FROM media_submissions WHERE upload_state='sealed'"],
+  [["media_submissions"], "SELECT object_key AS key, object_key AS object FROM media_submissions WHERE upload_state IN ('uploaded','sealed')"],
   [["media_stems"], "SELECT object_key AS key, object_key AS object FROM media_stems WHERE state='sealed'"],
   [["publication_jobs", "media_submissions"], `SELECT key, key AS object FROM (
     SELECT 'song-artwork/'||json_extract(j.authority_json,'$.communityId')||'/'||s.post_id||'/'||json_extract(j.authority_json,'$.artwork.version') AS key
@@ -154,11 +155,6 @@ const STORED: [tables: string[], query: string][] = [
     FROM live_swarm_publication_events JOIN live_broadcasts USING(community_id,broadcast_id)
     WHERE admission_state IN ('live','ended') AND json_extract(broadcast_json,'$.replayUntilMs')>:now AND
       json_extract(broadcast_json,'$.replayLostAtMs') IS NULL)`],
-  // What was paid for a Live that has not begun. Without its setup the Live cannot start.
-  [["live_paid_orders", "live_broadcasts"], `SELECT key, key AS object FROM (
-    SELECT 'live/'||community_id||'/setup/'||setup_id||'.json' AS key FROM live_paid_orders o
-    WHERE tx IS NOT NULL AND NOT EXISTS(SELECT 1 FROM live_broadcasts b WHERE b.community_id=o.community_id AND
-      b.setup_id=o.setup_id AND b.admission_state<>'unpublished'))`],
 ];
 
 type Account = keyof HostIdentities["addresses"];
@@ -201,9 +197,10 @@ function checkIssuer(key: Buffer | undefined, record: Buffer | undefined) {
 const REGISTRATION = "state/wizard/web2-wizard-original.json";
 /** By the reading of the return itself. */
 const registrationReads = (record: Buffer | undefined) => reads(() => returnedJournal(record!.toString("utf8")));
-/** The objects that the community's database names and the store's index does not. */
-function notIndexed(application: string, index: Set<string>, now: number) {
+/** Missing objects and the paid orders that still need their captured setup. */
+function requiredMedia(application: string, index: Set<string>, now: number) {
   const db = new DatabaseSync(application, { readOnly: true }), gone = new Set<string>();
+  const orders = new Map<string, PaidSetupScope>();
   try {
     const has = (table: string) => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) !== undefined;
     for (const [tables, query] of STORED) {
@@ -211,6 +208,17 @@ function notIndexed(application: string, index: Set<string>, now: number) {
       const values: Record<string, number> = query.includes(":now") ? { now } : {};
       for (const row of db.prepare(query).iterate(values))
         if (!index.has(String(row.key))) gone.add(String(row.object));
+    }
+    if (has("live_paid_orders") && has("live_broadcasts")) {
+      const paid = db.prepare(`SELECT community_id AS communityId, setup_id AS setupId, account_id AS accountId, owner
+        FROM live_paid_orders o WHERE tx IS NOT NULL AND NOT EXISTS(SELECT 1 FROM live_broadcasts b
+          WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id AND b.admission_state<>'unpublished')`);
+      for (const row of paid.iterate()) {
+        const order = row as PaidSetupScope;
+        const key = liveSetupKey(order.communityId, order.setupId);
+        if (index.has(key)) orders.set(key, order);
+        else gone.add(key);
+      }
     }
     // Retry reads the original even when the store has lost all reference to it.
     if (has("community_media")) {
@@ -220,7 +228,7 @@ function notIndexed(application: string, index: Set<string>, now: number) {
       }
     }
   } finally { db.close(); }
-  return [...gone];
+  return { unnamed: [...gone], orders };
 }
 
 type InstalledPlan = () => Promise<ReturnMigrationPlan>;
@@ -304,12 +312,18 @@ async function reading<T>(file: FileHandle, use: (size: number, content: AsyncGe
 /** The files whose bytes the object store's index names, each with its object's
  * name, its length and the MD5 that the store made when it wrote the file. Also
  * those of unfinished uploads. */
-function blobs(db: DatabaseSync) {
+function blobs(db: DatabaseSync, setupKeys: Map<string, string>) {
   const has = (table: string) => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) !== undefined;
+  const whole = has("_mf_objects") ? db.prepare("SELECT blob_id AS id, key, size, etag AS md5 FROM _mf_objects WHERE blob_id IS NOT NULL").all() : [];
   const rows = [
-    ...has("_mf_objects") ? db.prepare("SELECT blob_id AS id, key, size, etag AS md5 FROM _mf_objects WHERE blob_id IS NOT NULL").all() : [],
+    ...whole,
     ...has("_mf_multipart_parts") ? db.prepare("SELECT blob_id AS id, coalesce(key, upload_id) AS key, size, checksum_md5 AS md5 FROM _mf_multipart_parts LEFT JOIN _mf_multipart_uploads USING(upload_id)").all() : [],
-  ].map(row => [String(row.id), { object: String(row.key), size: Number(row.size), md5: String(row.md5) }] as const);
+  ].map((row, i) => {
+    const id = String(row.id), object = String(row.key);
+    // Setups are single writes. A part of an unfinished upload cannot replace one.
+    if (i < whole.length && /^live\/[^/]+\/setup\//.test(object)) setupKeys.set(id, object);
+    return [id, { object, size: Number(row.size), md5: String(row.md5) }] as const;
+  });
   assert(rows.every(([id]) => /^[0-9a-f]{1,128}$/.test(id)), "copy_object_index_invalid");
   return rows;
 }
@@ -399,16 +413,25 @@ export async function writeCommunityCopy(input: {
     primary?.tlsKeyFile, primary?.tlsCertFile]), bytes = new Map<string | undefined, Buffer>();
   let attended = false;
   const unread = new Set<string>();
-  const add = (name: string, file: FileHandle, hash?: Hash) => reading(file, async (length, content) => {
+  const add = (name: string, file: FileHandle, hash?: Hash, parts?: Buffer[]) => reading(file, async (length, content) => {
     await writer.file(name, length, hash ? (async function* () {
-      for await (const part of content) { hash.update(part); yield part; }
+      for await (const part of content) { hash.update(part); parts?.push(part); yield part; }
     })() : content);
     count++;
   });
   const digests = new Map<string, string>();
+  // Remember the bytes sent, by immutable blob ID. A later round can replace the
+  // setup at the same key. A setup has a short title and a few identifiers.
+  const setups = new Map<string, StoredLiveSetup>();
+  const setupKeys = new Map<string, string>();
   async function addBlob(id: string, { name, file }: { name: string; file: FileHandle }) {
     const hash = createHash("md5");
-    await add(name, file, hash);
+    const parts: Buffer[] | undefined = setupKeys.has(id) && lengths.get(id)! <= 64 * 1024 ? [] : undefined;
+    await add(name, file, hash, parts);
+    if (parts) {
+      try { setups.set(id, JSON.parse(Buffer.concat(parts).toString("utf8"))); }
+      catch { /* Keep the archive. Report it below only if an order still needs this setup. */ }
+    }
     digests.set(id, hash.digest("hex"));
     copied.add(id);
   }
@@ -473,7 +496,8 @@ export async function writeCommunityCopy(input: {
       const { held, release } = holdMoment(databases);
       let named: Map<string, { object: string; size: number; md5: string }>, stored: Set<string>;
       try {
-        named = new Map(held.filter(row => row.name.startsWith(`state/${OBJECTS}/`)).flatMap(row => blobs(row.db)));
+        setupKeys.clear();
+        named = new Map(held.filter(row => row.name.startsWith(`state/${OBJECTS}/`)).flatMap(row => blobs(row.db, setupKeys)));
         const wanted = [...named.keys()].filter(id => !copied.has(id) && !lost(id));
         if (round === 1 || wanted.length > FEW) {
           release();
@@ -499,7 +523,7 @@ export async function writeCommunityCopy(input: {
       const appCopy = join(work, String(application[0]![0]));
       // Without the disk of the media the store makes a new index at the first request, and
       // the site soon fills it again. Only the community's own rows say what was in the old one.
-      const unnamed = notIndexed(appCopy, stored, Date.now());
+      const { unnamed, orders } = requiredMedia(appCopy, stored, Date.now());
       const indexGone = !databases.some(row => row.name.startsWith(`state/${OBJECTS}/`)) && (blobFolders.length > 0 || unnamed.length > 0);
 
       await writer.file(STEPS, input.steps.length, [input.steps]); count++;
@@ -529,6 +553,12 @@ export async function writeCommunityCopy(input: {
         .map(([object, reason]) => ({ object, reason }));
       if (indexGone) notComplete.push({ object: `state/${OBJECTS}`, reason: "the index of all media is missing on the server" });
       for (const object of unnamed) notComplete.push({ object, reason: "the site's index of media does not name it" });
+      for (const [id, object] of setupKeys) {
+        const order = orders.get(object);
+        if (order && setupForOrder(setups.get(id) ?? null, order)) orders.delete(object);
+      }
+      for (const object of orders.keys()) if (!notComplete.some(row => row.object === object))
+        notComplete.push({ object, reason: "the Live setup is unreadable or does not match its paid order" });
       const media = notComplete.length;
       const renewed = files.some(row => row.name.startsWith("state/") && RENEWED.test(row.name.slice("state/".length)));
       if (renewed)
