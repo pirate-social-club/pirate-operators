@@ -78,3 +78,58 @@ test.each(["cancel", ...invalidated, "unverified", "verified"])(
     } else expect(writes).toEqual([]);
   },
 );
+
+// A lost response can leave a committed comment behind. Cancellation or
+// re-verification must not send anything until the user retries the same command.
+test("verify after a lost comment response before retrying the original request", async () => {
+  const viewer = { authorId, csrf: "fixture" } as CommunitySessionView;
+  const writes: string[] = [];
+  let access = "verified";
+  const verify = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  vi.stubGlobal("fetch", async (_path: string, options: RequestInit) => {
+    if (options.method === "POST") {
+      writes.push(String(options.body));
+      if (writes.length === 1) {
+        access = "verify";
+        throw new Error("Lost response");
+      }
+      return Response.json({ requestId: JSON.parse(writes[0]!).requestId, targetId: "saved" });
+    }
+    return Response.json({ communityId, postId, viewer: { authorId, access }, score: 0,
+      viewerVote: null, voteVersion: 0, comments: [], commentCount: 0, nextCursor: null });
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  dispose = render(() => (
+    <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+      feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+      study karaoke publisher={false} canSignIn rewards={false} offers={null} session={viewer}
+      integrations={{ version: 1, verifySongEngagement: verify }}
+      context={() => { throw new Error("unexpected feature"); }}
+      onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+  ), host);
+  const input = () => host.querySelector<HTMLInputElement>('input[aria-label="Add a comment"]');
+  const action = (text: string) => [...host.querySelectorAll("button")].find(button => button.textContent.trim() === text);
+  await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
+  input()!.value = "  One comment  ";
+  input()!.dispatchEvent(new Event("input", { bubbles: true }));
+  flush();
+  host.querySelector<HTMLButtonElement>('button[aria-label="Send comment"]')!.click();
+  await vi.waitFor(() => expect(action("Verify")?.disabled).toBe(false));
+  action("Verify")!.click();
+  await vi.waitFor(() => expect(verify).toHaveBeenCalledOnce());
+  await vi.waitFor(() => expect(action("Verify")?.disabled).toBe(false));
+  expect(action("Retry change")).toBeUndefined();
+  access = "verified";
+  action("Verify")!.click();
+  await vi.waitFor(() => expect(action("Retry change")?.disabled).toBe(false));
+  expect(verify).toHaveBeenCalledTimes(2);
+  expect(input()?.value).toBe("  One comment  ");
+  expect(input()?.readOnly).toBe(true);
+  expect(writes).toHaveLength(1);
+  expect(JSON.parse(writes[0]!)).toEqual({ kind: "comment", parentId: null, body: "One comment",
+    communityId, authorId, requestId: expect.any(String) });
+  action("Retry change")!.click();
+  await vi.waitFor(() => expect(input()?.value).toBe(""));
+  expect(writes).toEqual([writes[0], writes[0]]);
+});
