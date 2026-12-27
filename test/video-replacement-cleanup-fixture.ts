@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { fork } from "node:child_process";
+import { once } from "node:events";
+import { CommunityMedia, type CommunityMediaPorts } from "../services/community-media.ts";
 import type { TestContext } from "node:test";
 import { hashJson } from "../packages/community/common.ts";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
@@ -67,4 +70,62 @@ export async function damagedVideo(t: TestContext) {
   f.ports.active = async () => true;
   await f.service.retry(id, actor);
   return { ...f, id, sourceKey, old: renditionKey, effects: () => [pins, posts.broadcasts()], posts };
+}
+
+// Run the sweep with a separate module cache and no access to the writer's
+// in-flight set. Forward storage calls to the same D1 and R2 fixture.
+export async function recoverInChild(service: CommunityMedia) {
+  const { repository, bucket } = service.ports;
+  const child = fork(import.meta.filename, ["recover", service.communityId, String(service.ports.now())], {
+    execArgv: [], serialization: "advanced",
+  });
+  child.on("message", async (message: unknown) => {
+    const { method, args } = message as { method: string; args: unknown[] };
+    try {
+      if (method === "get") {
+        const copy = await bucket.get(String(args[0]));
+        child.send({ value: copy ? await copy.arrayBuffer() : null });
+        return;
+      }
+      const target = ["head", "delete"].includes(method) ? bucket : repository;
+      assert.ok(["head", "delete", "records", "save", "storageTurns", "failedFiles"].includes(method));
+      const value = await Reflect.apply(Reflect.get(target, method), target, args);
+      child.send({ value });
+    } catch (error) {
+      child.send({ failure: String(error) });
+    }
+  });
+  const [code] = await once(child, "exit");
+  assert.equal(code, 0, "independent recovery failed");
+}
+
+if (process.argv[2] === "recover" && process.send) {
+  const call = async (method: string, ...args: unknown[]) => {
+    const response = once(process, "message");
+    process.send!({ method, args });
+    const [value] = await response;
+    if (value?.failure) throw Error(value.failure);
+    return value.value;
+  };
+  const service = new CommunityMedia({
+    repository: {
+      communityId: process.argv[3],
+      records: (...args: unknown[]) => call("records", ...args),
+      save: (...args: unknown[]) => call("save", ...args),
+      storageTurns: (...args: unknown[]) => call("storageTurns", ...args),
+      failedFiles: () => call("failedFiles"),
+    },
+    bucket: {
+      async get(key: string) {
+        const bytes = await call("get", key);
+        return bytes && { size: bytes.byteLength, arrayBuffer: async () => bytes };
+      },
+      head: (key: string) => call("head", key),
+      delete: (key: string | string[]) => call("delete", key),
+    },
+    now: () => Number(process.argv[4]),
+    enqueue: async () => {},
+  } as unknown as CommunityMediaPorts);
+  await service.recover();
+  process.disconnect();
 }

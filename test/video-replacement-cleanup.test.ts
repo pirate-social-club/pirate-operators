@@ -5,18 +5,21 @@ import { POST_ROOM_LOW } from "../packages/community-media/room.ts";
 import { PUBLIC_RETENTION_MS, sha256 } from "../packages/community-media/validation.ts";
 import { CommunityMedia } from "../services/community-media.ts";
 import { actor } from "./community-media-fixture.ts";
-import { damagedVideo } from "./video-replacement-cleanup-fixture.ts";
+import { damagedVideo, recoverInChild } from "./video-replacement-cleanup-fixture.ts";
 
 for (const fault of [
   "stop after failure commit", "rejected removal", "lost failure reply",
   "expiry during old copy deletion", "expiry after stop before failure commit",
+  "stop before longer copy save", "stop before shorter copy save", "lost PUT reply",
+  "another process sweeps during PUT", "absent PUT", "withdrawal during PUT",
 ])
   test(`blocked replacement remains accounted for after ${fault}`, async (t) => {
     const f = await damagedVideo(t);
     const { id, sourceKey, old } = f;
     const prefix = f.service.prefix(id);
     // Make a stale quota charge distinguishable even when the file count matches.
-    const bytes = new Uint8Array([...f.source, 1, 2, 3]);
+    const bytes = fault === "stop before shorter copy save"
+      ? f.source.slice(0, -3) : new Uint8Array([...f.source, 1, 2, 3]);
     const processor = f.ports.processor!;
     let renders = 0;
     f.ports.processor = {
@@ -32,6 +35,13 @@ for (const fault of [
 
     const late = fault === "expiry during old copy deletion";
     const stopped = fault === "expiry after stop before failure commit";
+    const beforeSave = fault === "stop before longer copy save" || fault === "stop before shorter copy save";
+    const delayed = fault === "another process sweeps during PUT";
+    const lost = fault === "lost PUT reply";
+    const absent = fault === "absent PUT";
+    const withdrawn = fault === "withdrawal during PUT";
+    const pause = delayed || absent || withdrawn;
+    const started = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
     const repository = new MediaRepository(f.db, f.song.communityId);
     let replacement = "", rejected = false;
     const stop = () => {
@@ -40,6 +50,7 @@ for (const fault of [
     };
     const save = f.repository.save.bind(f.repository);
     f.repository.save = async (before, changes, fence) => {
+      if (beforeSave && replacement) stop();
       if (stopped && changes.state === "failed") {
         assert.ok(before.claim);
         replacement = `${prefix}rendition/${before.claim}.mp4`;
@@ -58,6 +69,18 @@ for (const fault of [
     // copy and the first removal is deferred until trimming.
     f.ports.bucket = new Proxy(f.media, {
       get(target, prop) {
+        if (prop === "put" && !replacement && (beforeSave || lost || pause))
+          return async (key: string, data: Uint8Array<ArrayBuffer>, options: R2PutOptions) => {
+            replacement = key;
+            if (pause) {
+              started.resolve();
+              await resume.promise;
+            }
+            if (absent) throw Error("PUT unavailable");
+            const result = await target.put(key, data, options);
+            if (lost) throw Error("PUT reply lost");
+            return result;
+          };
         if (prop === "delete") return async (key: string | string[]) => {
           if (late && [key].flat().includes(old) && !replacement) {
             // Let a separate sweep finish before the worker's delete returns.
@@ -68,7 +91,7 @@ for (const fault of [
             await new CommunityMedia({ ...f.ports, repository, bucket: f.media }).recover();
             assert.equal((await repository.get(id)).state, "queued");
           }
-          if ((late || stopped || fault === "rejected removal") &&
+          if ((late || stopped || beforeSave || lost || delayed || fault === "rejected removal") &&
             !rejected && [key].flat().includes(replacement) && (!late || await target.head(replacement))) {
             rejected = true;
             throw Error("removal refused");
@@ -79,18 +102,80 @@ for (const fault of [
         return typeof value === "function" ? value.bind(target) : value;
       },
     });
-    if (stopped || fault === "stop after failure commit")
+    const mismatches: string[] = [];
+    const reopen = () => new CommunityMedia({ ...f.ports, repository });
+    async function inventory(stage: string, visible: boolean, original = true, reserved = !visible) {
+      const row = await repository.get(id);
+      assert.equal(row.accountId, actor.accountId);
+      const { objects } = await f.media.list({ prefix });
+      const expected = [...(original ? [sourceKey] : []), ...(visible ? [replacement] : [])];
+      assert.deepEqual(objects.map(o => o.key).sort(), expected.sort(), stage);
+      if (original) {
+        assert.equal(row.sourceKey, sourceKey);
+        assert.deepEqual(new Uint8Array(await (await f.media.get(sourceKey))!.arrayBuffer()), f.source);
+      }
+      if (visible) assert.deepEqual(new Uint8Array(await (await f.media.get(replacement))!.arrayBuffer()), bytes);
+      const used = objects.reduce((sum, o) => sum + o.size, 0);
+      assert.equal(used, (original ? f.source.length : 0) + (visible ? bytes.length : 0));
+      const fit = used + (reserved ? bytes.length : 0) + f.source.length;
+      const admits = (bytesPerCommunity: number) => repository.hasSpace(f.source.length, { bytesPerCommunity });
+      if (!(await admits(fit)) || await admits(fit - 1)) mismatches.push(`${stage}: wrong quota at ${fit}/${fit - 1}`);
+      const owner = row.claim ?? row.interruptedClaim;
+      if ((visible || reserved) && row.renditionKey !== replacement &&
+          (!owner || `${prefix}rendition/${owner}.mp4` !== replacement)) mismatches.push(`${stage}: no owner`);
+      assert.deepEqual(f.effects(), [0, 0]);
+      return row;
+    }
+    if (pause) {
+      const worker = f.service.process(id);
+      try {
+        await Promise.race([started.promise, worker]);
+        assert.ok(replacement);
+        const writing = await inventory("before visibility", false);
+        assert.ok(writing.claim && writing.leaseUntil);
+        f.setNow(writing.leaseUntil);
+        if (withdrawn) {
+          await reopen().withdraw(id, actor);
+          await inventory("withdrawn", false, false);
+        } else {
+          await recoverInChild(reopen());
+          await inventory("independent sweep", false);
+        }
+      } finally {
+        resume.resolve();
+        await worker.catch(error => assert.match(error.message, /removal refused/));
+      }
+      if (absent) {
+        for (const time of [0, 86_400_000]) {
+          f.setNow(f.now() + time);
+          await reopen().recover();
+          await reopen().process(id);
+          const held = await inventory("still absent", false);
+          assert.equal(held.state, "processing");
+        }
+      }
+      if (withdrawn) {
+        await reopen().recover();
+        assert.equal((await inventory("erased", false, false, false)).erasePending, false);
+      }
+      if (absent || withdrawn) {
+        assert.equal(renders, 1);
+        assert.deepEqual(mismatches, []);
+        return;
+      }
+    } else if (beforeSave || stopped || fault === "stop after failure commit")
       await assert.rejects(f.service.process(id), /worker stopped/);
-    else if (late || fault === "rejected removal")
+    else if (late || lost || fault === "rejected removal")
       await f.service.process(id).catch((error) => assert.match(error.message, /removal refused/));
     else await f.service.process(id);
     assert.ok(replacement && replacement !== old);
 
     const next = new CommunityMedia({ ...f.service.ports, repository });
-    const mismatches: string[] = [];
+    if (lost || delayed) await inventory("after PUT", true);
     async function check(stage: string, state: string) {
       const row = await repository.get(id);
       assert.equal(row.state, state);
+      assert.equal(row.accountId, actor.accountId);
       assert.equal(row.claim, undefined);
       assert.equal(row.interruptedClaim, undefined);
       const expected = [row.sourceKey, row.renditionTrimmed ? undefined : row.renditionKey]
@@ -110,7 +195,8 @@ for (const fault of [
       } else assert.equal(row.sourceKey, undefined);
       return row;
     }
-    if (stopped) {
+    if (stopped || beforeSave) {
+      await inventory("stopped", true);
       const processing = await repository.get(id);
       assert.equal(processing.state, "processing");
       assert.equal(await f.media.head(old), null);
@@ -122,9 +208,10 @@ for (const fault of [
       assert.equal(pending.state, "processing");
       assert.equal(pending.interruptedClaim, processing.claim);
       assert.ok(await f.media.head(replacement));
-      await next.recover();
+      await inventory("refused cleanup", true);
+      await reopen().recover();
     }
-    if (late || stopped) {
+    if (late || stopped || beforeSave) {
       await check("requeue", "queued");
       await next.process(id);
     }
@@ -151,7 +238,7 @@ for (const fault of [
     next.ports.diskRoom = async () => POST_ROOM_LOW - 1;
     f.setNow(f.now() + PUBLIC_RETENTION_MS);
     await next.recover();
-    if (fault === "rejected removal") {
+    if (lost || delayed || fault === "rejected removal") {
       assert.ok(rejected);
       const retained = await check("refused", "ready");
       assert.ok(!retained.renditionTrimmed);
@@ -162,7 +249,7 @@ for (const fault of [
     assert.ok((await check("trim", "ready")).renditionTrimmed);
     assert.deepEqual(f.effects(), [2, 1]);
     assert.deepEqual(mismatches, []);
-    if (late || stopped) {
+    if (late || stopped || beforeSave) {
       assert.notEqual(posted.renditionKey, replacement);
       assert.equal(renders, 2);
       if (late) assert.equal(rejected, false, "expired worker wrote after cleanup");
