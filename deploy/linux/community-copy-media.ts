@@ -18,9 +18,10 @@ export interface IndexedBlob {
 // The upload handler limits each file to 16 MiB.
 const MAX_PLAYLIST_BYTES = 16 * 1024 ** 2;
 
-/** Capture playlists are cumulative. Keep only their segment count and initialization names. */
+/** Summarize cumulative playlists without retaining all their bytes. */
 function playlistSummary(parts: Buffer[]) {
-  const lines = Buffer.concat(parts).toString("utf8").split(/\r?\n/);
+  const text = Buffer.concat(parts).toString("utf8"), lines = text.split(/\r?\n/);
+  let fixedBytes = Buffer.byteLength(text), links = 0;
   if (lines.shift() !== "#EXTM3U") return;
   const maps = new Set<string>();
   let segments = 0, duration = false, ended = false;
@@ -32,6 +33,8 @@ function playlistSummary(parts: Buffer[]) {
       const path = /^#EXT-X-MAP:URI="(init(?:-r[1-9]\d*)?\.m4s)"/.exec(line)?.[1];
       if (!path || (!maps.size && path !== "init.m4s")) return;
       maps.add(path);
+      fixedBytes -= path.length;
+      links++;
     } else if (line.startsWith("#EXTINF:")) {
       const seconds = Number(/^#EXTINF:([\d.]+),/.exec(line)?.[1]);
       if (duration || !(seconds > 0 && seconds <= 60)) return;
@@ -40,10 +43,12 @@ function playlistSummary(parts: Buffer[]) {
     else if (!line.startsWith("#")) {
       if (!maps.size || !duration || line !== `segment-${segments + 1}.m4s`) return;
       segments++;
+      fixedBytes -= Buffer.byteLength(raw.trimStart());
+      links++;
       duration = false;
     }
   }
-  if (segments && !duration) return { maps, segments, ended };
+  if (segments && !duration) return { maps, segments, ended, fixedBytes, links };
 }
 
 /** The store may replace a key between rounds. Keep the facts by immutable
@@ -79,13 +84,40 @@ export type AcceptedMedia = Record<string, SQLOutputValue>;
 export interface Replay {
   playlist?: string;
   closed: boolean;
-  media: Set<string>;
+  media: Map<string, boolean>;
+  final?: AcceptedMedia;
+}
+
+/** A sealed viewer reads only the final slot. Live and pending viewers can
+ * still use the latest confirmed playlist without a final publication. */
+export function replayEvent(replay: Replay, row: AcceptedMedia) {
+  if (row.status !== "confirmed") return;
+  if (row.part === "playlist" && row.path === "live.m3u8" && !replay.playlist) {
+    if (replay.closed) {
+      const final = replay.final;
+      if (!final || row.sequence !== final.final_sequence || row.feed_index !== final.final_feed_index ||
+          row.payload_sha256 !== final.final_payload_sha256 || !/^[0-9a-f]{16}$/.test(String(row.feed_index)) ||
+          !/^[0-9a-f]{64}$/.test(String(row.payload_sha256)) || !/^[0-9a-f]{40}$/.test(String(final.feed_owner)) ||
+          final.feed_topic !== createHash("sha256").update(`pirate-live/${row.community_id}/${row.broadcast_id}`).digest("hex") ||
+          typeof final.gateway_url !== "string" || !final.gateway_url) return;
+    }
+    replay.playlist = String(row.key);
+  } else if (replay.playlist && row.part === "media") {
+    const path = String(row.path);
+    if (!replay.media.get(path)) replay.media.set(path, /^[0-9a-f]{64}$/.test(String(row.reference)));
+  }
 }
 
 export function playable(replay: Replay, playlist: CopiedBlob["playlist"]) {
   if (!playlist || (replay.closed && !playlist.ended)) return false;
-  for (const path of playlist.maps) if (!replay.media.has(path)) return false;
-  for (let i = 1; i <= playlist.segments; i++) if (!replay.media.has(`segment-${i}.m4s`)) return false;
+  // Match the writer's 3,800-byte inline limit after rewriting. Recovery
+  // can journal a pointer payload without saving the pointer on the event.
+  const gateway = String(replay.final?.gateway_url).replace(/\/+$/, "");
+  const linkBytes = Buffer.byteLength(gateway + "/bzz/") + 64 + 1;
+  const pointed = replay.closed && playlist.fixedBytes + playlist.links * linkBytes > 3_800;
+  const present = (path: string) => pointed ? replay.media.get(path) : replay.media.has(path);
+  for (const path of playlist.maps) if (!present(path)) return false;
+  for (let i = 1; i <= playlist.segments; i++) if (!present(`segment-${i}.m4s`)) return false;
   return true;
 }
 

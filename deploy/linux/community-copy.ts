@@ -13,7 +13,7 @@ import { backup, DatabaseSync } from "node:sqlite";
 import type { D1Database } from "@cloudflare/workers-types";
 import { primaryFolder, type policyFiles, AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { AUTHORITY, authorityWhole, BACKEND, damagedTogether, ENS_ADMISSION, IDENTITIES, installationProblems, ISSUER_PUBLIC, READ_ALONE, reads, TOGETHER, type CopiedInstallation, type CopiedSite } from "./community-copy-checks.ts";
-import { agrees, measureBlob, playable, type AcceptedMedia, type CopiedBlob, type IndexedBlob, type Replay } from "./community-copy-media.ts";
+import { agrees, measureBlob, playable, replayEvent, type AcceptedMedia, type CopiedBlob, type IndexedBlob, type Replay } from "./community-copy-media.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { sqliteD1 } from "./d1-sqlite.ts";
 import { madeByRelease, readReturnedPlan, type ReturnMigrationPlan } from "./community-return-plan.ts";
@@ -154,8 +154,10 @@ const STORED: [tables: string[], query: string][] = [
         json_extract(body,'$.renditionTrimmed') IS NULL))`],
   // One broadcast has thousands of files, so the answer names it once.
   [["live_broadcasts", "live_swarm_publication_events"], `SELECT folder||'/swarm-version/'||printf('%08d',sequence)||'/'||path AS key,
-    folder AS object, 'Live' AS kind, path, part, status, byte_length, ingest_sha256 AS sha256, closed FROM (
+    folder AS object, 'Live' AS kind, path, part, status, byte_length, ingest_sha256 AS sha256, closed,
+    sequence, reference, feed_index, payload_sha256, community_id, broadcast_id FROM (
     SELECT 'live/'||community_id||'/broadcast/'||broadcast_id AS folder, sequence, path, kind AS part, status, byte_length, ingest_sha256,
+      reference, feed_index, payload_sha256, community_id, broadcast_id,
       admission_state='ended' AND NOT coalesce(json_extract(broadcast_json,'$.replayPending'),0) AS closed
     FROM live_broadcasts LEFT JOIN live_swarm_publication_events USING(community_id,broadcast_id)
     WHERE admission_state IN ('live','ended') AND json_extract(broadcast_json,'$.replayUntilMs')>:now AND
@@ -213,6 +215,8 @@ function requiredMedia(application: string, index: Set<string>, now: number) {
   const orders = new Map<string, PaidSetupScope>();
   try {
     const has = (table: string) => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) !== undefined;
+    const publication = has("live_swarm_publications") && db.prepare(`SELECT final_sequence, final_feed_index,
+      final_payload_sha256, gateway_url, feed_owner, feed_topic FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?`);
     for (const [tables, query] of STORED) {
       if (!tables.every(has)) continue;
       const values: Record<string, number> = query.includes(":now") ? { now } : {};
@@ -223,13 +227,11 @@ function requiredMedia(application: string, index: Set<string>, now: number) {
           const folder = String(row.object);
           let replay = replays.get(folder);
           if (!replay) {
-            replay = { closed: !!row.closed, media: new Set() };
+            const final = row.closed && publication ? publication.get(String(row.community_id), String(row.broadcast_id)) : undefined;
+            replay = { closed: !!row.closed, media: new Map(), final };
             replays.set(folder, replay);
           }
-          if (row.status === "confirmed") {
-            if (row.part === "playlist" && row.path === "live.m3u8") replay.playlist ??= key;
-            else if (replay.playlist && row.part === "media") replay.media.add(String(row.path));
-          }
+          replayEvent(replay, row);
         }
         if (!row.key || !index.has(key)) gone.add(String(row.object || row.kind));
         else if (row.kind) {

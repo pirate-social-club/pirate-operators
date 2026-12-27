@@ -943,7 +943,7 @@ test("no copy without the community's own database, a key that setup made or a r
   const parts = await replayParts(folder);
   const live = (id: string, state: string, body: object) => `
     INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,admission_state,broadcast_json,created_at_ms,updated_at_ms)
-    VALUES('c','${id}','${id}','a','${id}','${id}','${state}','${JSON.stringify(body)}',1,1);
+    VALUES('c','${id}','${id}','${id}','${id}','${id}','${state}','${JSON.stringify(body)}',1,1);
     ${replayJournal(id, parts, state === "ended").sql}`;
   // Nothing of these has to be there.
   await database(main, `INSERT INTO media_submissions VALUES('staging/open','uploading',4,NULL,'${hashText(song)}'); INSERT INTO media_stems(object_key,state) VALUES(NULL,'reserved');
@@ -1690,7 +1690,10 @@ test("a retained replay needs the published playlist, initialization and every r
       const { opened, problems } = await copy();
       if (problems.length !== 1 || problems[0] !== broadcast) missed.push(label);
       if (label === "missing segment reference") await withStore(opened, async returned => {
-        for (const part of [...parts, last]) assert.deepEqual(Buffer.from((await (await returned.get(broadcast + part.suffix))!.arrayBuffer())), part.bytes);
+        for (const part of [...parts, last]) {
+          const file = await returned.get(broadcast + part.suffix);
+          assert.deepEqual(Buffer.from(await file!.arrayBuffer()), part.bytes);
+        }
         await assert.rejects(viewReplay(opened, returned, pointed), /live_playlist_unavailable/);
       });
     }
