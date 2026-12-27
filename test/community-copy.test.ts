@@ -4,6 +4,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createWriteStream, existsSync, rmSync } from "node:fs";
 import { chmod, chown, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, truncate, utimes, writeFile } from "node:fs/promises";
+import { registerHooks } from "node:module";
+import { encodeAbiParameters, keccak256, toHex } from "viem";
 import { tmpdir } from "node:os";
 import { setTimeout as pause } from "node:timers/promises";
 import { Writable } from "node:stream";
@@ -404,9 +406,9 @@ ${line}
 });
 
 /** Copies the folders in this process, and opens the copy. */
-async function copyAndOpen(folder: string, readSpace: () => Promise<{ device: number; free: number }>, policy: ReturnType<typeof policyFiles> = { keys: [], tokens: [] }, place = folder, about?: CopiedSite) {
+async function copyAndOpen(folder: string, readSpace: () => Promise<{ device: number; free: number }>, policy: ReturnType<typeof policyFiles> = { keys: [], tokens: [] }, place = folder, about?: CopiedSite, write = writeCommunityCopy) {
   const { privateKey, publicKey } = await createKey(join(place, "copy-key")), copy = join(place, "a.copy"), opened = join(place, "opened");
-  const done = await writeCommunityCopy({ site: SITE, publicKey: readPublicKey(await readFile(publicKey)), out: createWriteStream(copy),
+  const done = await write({ site: SITE, publicKey: readPublicKey(await readFile(publicKey)), out: createWriteStream(copy),
     state: join(folder, "state"), keys: join(folder, "keys"), setup: join(folder, "setup"), steps: Buffer.from("{}"),
     ...copyRelease, policy, readSpace, ...(about ? { about } : {}) });
   const { notComplete, leftOut } = await openCopy({ copy, privateKeyFile: privateKey, folder: opened });
@@ -1266,6 +1268,92 @@ test(`${scheduled ? "scheduled" : "manual"} copies need accepted audio until pos
   ], /index/);
 });
 
+async function paidLiveSite(t: TestContext, id: string) {
+  const { communityId } = context;
+  return mediaSite(t, ["0029_live.sql", "0031_live_paid_orders.sql"], `
+    INSERT INTO live_paid_orders(community_id,setup_id,account_id,host_wallet,owner,payer,nonce,
+      price_per_block,per_chunk,first_block,last_block,expires_ms,tx,height,block_hash,log_index)
+    VALUES('${communityId}','${id}','${hostAccount}','${hostWallet}','${paidOwner}','${a("3")}','${h("4")}','1','1',1,2,3,'${h("5")}',1,'${h("6")}',1);`);
+}
+
+// Only the default for newly created setups differs in this release. Both
+// readers must still accept a paid setup sold under the other default.
+async function shorterReplayRelease() {
+  const live = new URL("../services/community-live.ts?short", import.meta.url).href;
+  const copy = new URL("../deploy/linux/community-copy.ts?short", import.meta.url).href;
+  const setup = new URL("../services/community-live-setup.ts?short", import.meta.url).href;
+  const receipt = new URL("../services/community-live-receipt.ts", import.meta.url).href;
+  const policy = `export * from "${receipt}"; export const replayHours = 24;`;
+  const hooks = registerHooks({
+    resolve(name, context, next) {
+      if (context.parentURL === live || context.parentURL === copy || context.parentURL === setup) {
+        if (name.endsWith("/community-live-setup.ts")) return { shortCircuit: true, url: setup };
+        if (name === "./community-live-receipt.ts")
+          return { shortCircuit: true, url: "data:text/javascript," + encodeURIComponent(policy) };
+      }
+      return next(name, context);
+    },
+  });
+  try {
+    const api: typeof import("../services/community-live.ts") = await import(live);
+    const archive: typeof import("../deploy/linux/community-copy.ts") = await import(copy);
+    return { serve: api.communityLiveApi, write: archive.writeCommunityCopy };
+  } finally { hooks.deregister(); }
+}
+
+for (const [savedHours, defaultHours] of [[72, 24], [24, 72]] as const)
+test(`a paid ${savedHours}-hour replay survives copy, start and retry with a ${defaultHours}-hour default`, async t => {
+  const { serve, write } = defaultHours === 24 ? await shorterReplayRelease() :
+    { serve: communityLiveApi, write: writeCommunityCopy };
+  const { communityId, origin } = context, id = randomUUID(), payer = a("3"), order = h("4");
+  const folder = await paidLiveSite(t, id);
+  await withStore(folder, media => media.put(`live/${communityId}/setup/${id}.json`, JSON.stringify({
+    schema: LIVE_VERSION, id, communityId, accountId: hostAccount, paidOwner,
+    title: "Broadcast", createdAtMs: 1, updatedAtMs: 1, replayHours: savedHours,
+  })));
+  const { done, opened } = await copyAndOpen(folder, roomy, undefined, await mkdtemp(join(folder, "copy-")), undefined, write);
+  assert.deepEqual(done.notComplete, []);
+  await withStore(opened, async media => {
+    const db = openSqliteD1(join(opened, app)) as unknown as D1Database & { close(): void };
+    const nodeUrl = "https://writer.invalid", feedPrivateKey = hashText("public test fixture only").slice(2);
+    const liveTransport = createSwarmLiveTransport(db, media, { paidOwner, hostWallet, nodeUrl, gatewayUrl: nodeUrl, feedPrivateKey },
+      { recoverOnStart: false });
+    try {
+      await db.prepare(login).run();
+      const capture = randomUUID();
+      const call = async (suffix: string, status: number, body?: string) => {
+        const response = await serve(new Request(origin + "/api/live/setup" + suffix, {
+          method: suffix === "/" + id ? "GET" : "POST", body,
+          headers: { ...headers, "x-live-capture": capture, ...(body ? { "content-type": "application/json" } : {}) },
+        }), { DB: db, MEDIA: media, LIVE_HOST_WALLET: hostWallet, LIVE_PAID_OWNER: paidOwner,
+          LIVE_SWARM_NODE_URL: nodeUrl, LIVE_SWARM_GATEWAY_URL: nodeUrl, LIVE_SWARM_FEED_PRIVATE_KEY: feedPrivateKey },
+        context, (value, code) => Response.json(value, { status: code ?? 200 }),
+        async () => ({ ports: { liveTransport } }), Date.now,
+        { owner: paidOwner, async read() {
+          const now = Date.now();
+          return { community: communityId, setup: keccak256(toHex(JSON.stringify([communityId, id]))),
+            accountId: hostAccount, hostWallet, owner: paidOwner, payer, order, tx: h("5"),
+            chainId: 100, finalized: true, total: "2097152", verifiedAt: now, observedAt: now, fundedUntilMs: now + 604_800_000,
+            batch: keccak256(encodeAbiParameters([{ type: "address" }, { type: "bytes32" }], [payer, order])) };
+        } });
+        assert.equal(response?.status, status);
+        return await response!.json() as { setup: { replayHours: number }; broadcast: { id: string; startedAtMs: number; replayUntilMs: number } };
+      };
+      const fresh = await call("", 201, JSON.stringify({ requestId: randomUUID(), title: "New broadcast" }));
+      assert.equal(fresh.setup.replayHours, defaultHours);
+      assert.equal((await call("/" + id, 200)).setup.replayHours, savedHours);
+      const path = "/" + id + "/go-live";
+      const started = await call(path, 201);
+      assert.equal(started.setup.replayHours, savedHours);
+      assert.equal(started.broadcast.replayUntilMs, started.broadcast.startedAtMs + savedHours * 3_600_000);
+      const retry = await call(path, 200);
+      assert.equal(retry.setup.replayHours, savedHours);
+      assert.equal(retry.broadcast.id, started.broadcast.id);
+      assert.equal(retry.broadcast.replayUntilMs, started.broadcast.replayUntilMs);
+    } finally { liveTransport.close(); db.close(); }
+  });
+});
+
 // Even a matching digest can describe an unusable setup. Check a real return
 // through the host start route, stopping at the simulated purchase reader.
 for (const scheduled of [false, true])
@@ -1273,10 +1361,7 @@ test(`${scheduled ? "scheduled" : "manual"} copies require readable paid Live se
   const id = randomUUID(), { communityId, origin } = context, key = `live/${communityId}/setup/${id}.json`;
   const setup = { schema: LIVE_VERSION, id, communityId, accountId: hostAccount, paidOwner,
     title: "Broadcast", createdAtMs: 1, updatedAtMs: 1, replayHours: 72 };
-  const folder = await mediaSite(t, ["0029_live.sql", "0031_live_paid_orders.sql"], `
-    INSERT INTO live_paid_orders(community_id,setup_id,account_id,host_wallet,owner,payer,nonce,
-      price_per_block,per_chunk,first_block,last_block,expires_ms,tx,height,block_hash,log_index)
-    VALUES('${communityId}','${id}','${hostAccount}','${hostWallet}','${paidOwner}','${a("3")}','${h("4")}','1','1',1,2,3,'${h("5")}',1,'${h("6")}',1);`);
+  const folder = await paidLiveSite(t, id);
   const save = (body: string, valid = false): CopyFixture => async () => {
     await withStore(folder, media => media.put(key, body));
     return valid ? undefined : key;
@@ -1300,6 +1385,7 @@ test(`${scheduled ? "scheduled" : "manual"} copies require readable paid Live se
         assert.deepEqual(seen, [{ communityId, accountId: hostAccount, hostWallet, setupId: id }]);
       } finally { liveTransport.close(); db.close(); }
     })],
+    ["shortest replay", save(JSON.stringify({ ...setup, replayHours: 1 }), true)],
     ["older setup", save(JSON.stringify({ ...setup, replayHours: undefined }), true)],
     ["invalid replay duration", save(JSON.stringify({ ...setup, replayHours: 0 }))],
     ["empty", save("")], ["malformed", save("{")],

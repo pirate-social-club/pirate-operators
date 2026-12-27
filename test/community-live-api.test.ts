@@ -1009,7 +1009,7 @@ test("paid host start requires fresh matching authority even after a lost reply"
         reads++;
         return { ...purchase(next), order: newOrder, batch: newBatch, tx: otherTx };
       };
-      for (const replayHours of [null, "72", 0, 73]) {
+      for (const replayHours of [null, "72", 0, 0.5, 1.5, 73]) {
         await env.MEDIA.put(key, JSON.stringify({ ...saved, replayHours }));
         const refused = await call(path + "/go-live");
         assert.equal(refused.status, 404);
