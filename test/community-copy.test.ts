@@ -1579,11 +1579,11 @@ const replayNode = "https://writer.invalid", gatewayUrl = "https://playback.inva
 const feedOwner = siteAddresses["live-feed"].slice(2);
 type ReplayPart = Awaited<ReturnType<typeof replayParts>>[number];
 
-function replayJournal(id: string, parts: ReplayPart[], closed: boolean, community = "c") {
+function replayJournal(id: string, parts: ReplayPart[], closed: boolean, community = "c", gateway = gatewayUrl) {
   const topic = hashText(`pirate-live/${community}/${id}`).slice(2);
   const playlists = parts.filter(p => p.kind === "playlist").map((p, i) => {
     const media = parts.filter(part => part.kind === "media" && part.sequence < p.sequence).reverse();
-    const text = media.reduce((body, part) => body.replace(part.path, gatewayUrl + "/bzz/" + part.digest + "/"), p.bytes.toString());
+    const text = media.reduce((body, part) => body.replace(part.path, gateway + "/bzz/" + part.digest + "/"), p.bytes.toString());
     const reference = Buffer.byteLength(text) > 3800 ? hashText(text).slice(2) : undefined;
     const payload = reference ? JSON.stringify({ schema: "pirate.live-playlist-reference/1", reference }) : text;
     return { ...p, text, payload, reference, index: i.toString(16).padStart(16, "0"), hash: hashText(payload).slice(2) };
@@ -1591,7 +1591,7 @@ function replayJournal(id: string, parts: ReplayPart[], closed: boolean, communi
   const final = playlists.at(-1)!;
   const publication = `INSERT INTO live_swarm_publications
     (community_id,broadcast_id,feed_owner,feed_topic,gateway_url,next_sequence,final_sequence,final_feed_index,final_payload_sha256,final_confirmed_at_ms,created_at_ms,updated_at_ms)
-    VALUES('${community}','${id}','${feedOwner}','${topic}','${gatewayUrl}',${final.sequence + 1},
+    VALUES('${community}','${id}','${feedOwner}','${topic}','${gateway}',${final.sequence + 1},
       ${closed ? `${final.sequence},'${final.index}','${final.hash}',2` : "NULL,NULL,NULL,NULL"},1,2);`;
   const sql = publication + parts.map(part => {
     const version = playlists.find(p => p.sequence === part.sequence);
@@ -1601,12 +1601,12 @@ function replayJournal(id: string, parts: ReplayPart[], closed: boolean, communi
       VALUES('${community}','${id}',${part.sequence},'${part.path}','${part.kind}','confirmed',${part.bytes.length},1,1,'${part.digest}',
         ${reference ? `'${reference}'` : "NULL"},${version ? `'${version.index}','${version.hash}'` : "NULL,NULL"},2);`;
   }).join("\n");
-  return { sql, topic, final };
+  return { sql, topic, final, gateway };
 }
 
 // Simulate only the feed wire and its signed envelope. The viewer must select the
 // exact slot and verify the returned playlist against the reopened journal and bucket.
-async function viewReplay(opened: string, media: R2Bucket, { topic, final }: ReturnType<typeof replayJournal>) {
+async function viewReplay(opened: string, media: R2Bucket, { topic, final, gateway }: ReturnType<typeof replayJournal>, savedGateway = gateway) {
   const feedPrivateKey = (await readFile(join(opened, "state/inputs/live-feed.hex"), "utf8")).slice(2);
   const db = openSqliteD1(join(opened, app)) as unknown as D1Database & { close(): void };
   const site = { installationId: SITE, generation: "1", origin: "https://site.invalid", communityId: "c" };
@@ -1620,8 +1620,10 @@ async function viewReplay(opened: string, media: R2Bucket, { topic, final }: Ret
     throw new Error("unexpected replay request");
   } };
   const privateWriter = bindPrivateWriter({ ...site, current: () => binding }, writer);
-  const viewer = createSwarmLiveTransport(db, media, { ...writer, privateWriter, gatewayUrl, feedPrivateKey }, { recoverOnStart: false });
+  const viewer = createSwarmLiveTransport(db, media, { ...writer, privateWriter, gatewayUrl: gateway, feedPrivateKey }, { recoverOnStart: false });
   try {
+    const saved = await db.prepare("SELECT gateway_url FROM live_swarm_publications WHERE broadcast_id='replay'").first<{ gateway_url: string }>();
+    assert.equal(saved?.gateway_url, savedGateway);
     const row = await db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id='replay'").first<{ broadcast_json: string }>();
     const bytes = await viewer.readPlaylist(JSON.parse(row!.broadcast_json));
     assert.equal(new TextDecoder().decode(bytes!), final.text);
@@ -1707,13 +1709,26 @@ test("a retained replay needs the published playlist, initialization and every r
 
     for (const journal of [direct, pointed]) {
       const kind = journal.final.reference ? "pointer" : "inline";
-      for (const [label, change] of [
-        ["different feed owner", `feed_owner='${siteAddresses.operator.slice(2)}'`],
-        ["gateway with trailing slash", "gateway_url=gateway_url||'/'"],
+      await reset(journal.sql + `UPDATE live_swarm_publications SET feed_owner='${siteAddresses.operator.slice(2)}'`);
+      const wrongOwner = await check(kind + " different feed owner");
+      await withStore(wrongOwner, returned => assert.rejects(viewReplay(wrongOwner, returned, journal), /live_playlist_unavailable/));
+
+      const withPath = replayJournal(view.id, journal === direct ? parts : [...parts, last], true, "c", gatewayUrl + ":8443/Media/%2F");
+      await reset(withPath.sql);
+      const accepted = await copy();
+      assert.deepEqual(accepted.problems, []);
+      await withStore(accepted.opened, returned => viewReplay(accepted.opened, returned, withPath));
+
+      // The viewer compares the saved string exactly. Even an empty query or fragment is disallowed.
+      for (const [label, stored] of [
+        ["trailing slash", gatewayUrl + "/"], ["leading space", " " + gatewayUrl], ["trailing space", gatewayUrl + " "],
+        ["query", gatewayUrl + "?mode=live"], ["fragment", gatewayUrl + "#live"],
+        ["empty query", gatewayUrl + "?"], ["empty fragment", gatewayUrl + "#"],
+        ["relative path", "/media"], ["insecure remote", "http://playback.invalid"],
       ] as const) {
-        await reset(journal.sql + "UPDATE live_swarm_publications SET " + change);
-        const opened = await check(kind + " " + label);
-        await withStore(opened, returned => assert.rejects(viewReplay(opened, returned, journal), /live_playlist_unavailable/));
+        await reset(journal.sql + "UPDATE live_swarm_publications SET gateway_url=" + sqlString(stored));
+        const opened = await check(kind + " gateway with " + label);
+        await withStore(opened, returned => assert.rejects(viewReplay(opened, returned, journal, stored), /live_playlist_unavailable/));
       }
     }
 
