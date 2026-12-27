@@ -1,7 +1,7 @@
 import type { AcceptedIntent } from "./intent.ts";
 import { sha256 } from "viem";
 import { canonical, insist } from "../community/common.ts";
-import { atStage, atStageSync } from "../moderation/failure-stage.ts";
+import { atStage, atStageSync, failedStage } from "../moderation/failure-stage.ts";
 import type { CanonicalAttemptObserver } from "./canonical-community.ts";
 import {
   recognitionEnrollmentTimingEvent,
@@ -12,16 +12,15 @@ import {
 import {
   exactCatalogFile,
   type CatalogFile,
-  type RecognitionCatalog,
   type Recording,
   type VerifiedPublication,
 } from "./model.ts";
-import { isOfCommunity, markCommunity, ofCommunity, providerAnswer, uploadOutcome, type FileFault } from "./provider-answers.ts";
-import { OPERATOR_RELEASED } from "./operator-recovery.ts";
+import type { ReplayCatalog } from "./catalog-provider.ts";
+import { definitelyRefused } from "./operator-recovery.ts";
+import { isOfCommunity, markCommunity, ofCommunity, uploadOutcome, type FileFault } from "./provider-answers.ts";
 import { CHECK_REPEATED, RecognitionStore, SERVICE_FAILING, UPLOAD_REPEATED } from "./store.ts";
 import {
-  cancelledRecording,
-  endedRecording,
+  removalStart,
   FILE_LEFT,
   noteFileLeft,
   REMOVAL_GIVEN_UP_AFTER_MS,
@@ -57,7 +56,7 @@ export interface EnrollmentAttemptScope {
   verifyFreshAuthority(): Promise<void>;
 }
 export interface EnrollmentDependencies {
-  catalog: RecognitionCatalog;
+  catalog: ReplayCatalog;
   /** Optional attempt-scoped factory reusing one opening configuration read
    * across intermediate host/signature checks and verifying fresh uncached
    * authority before dispatch commit. */
@@ -173,8 +172,11 @@ export async function advanceEnrollment(
         throw markCommunity(error);
       }
     };
-    // A repeated check leaves its unknown state only with an answer.
-    const repeated = effect === "verify" && r!.state === "verification_unknown";
+    // Releasing a retry undoes only this dispatch. The earlier send still
+    // needs an answer, even if this attempt never reaches the transport.
+    const unknown = effect === "upload" ? "upload_unknown" : "verification_unknown";
+    const repeated = r!.state === unknown;
+    const prior = repeated ? unknown : effect === "upload" ? "pending" : "processing";
     return {
       before: () =>
         atStage("preflight", async () => {
@@ -218,8 +220,10 @@ export async function advanceEnrollment(
         atStage("journal_dispatch", async () => {
           // Commits only while the exact source checked above is still
           // eligible; otherwise nothing is journaled and nothing is sent.
-          r = await store.transition(r!, effect === "upload" ? "upload_unknown" : "verification_unknown", {
-            reason: effect === "upload" ? "upload_intent" : repeated ? CHECK_REPEATED : "verification_intent",
+          r = await store.transition(r!, unknown, {
+            reason: effect === "upload"
+              ? repeated ? UPLOAD_REPEATED : "upload_intent"
+              : repeated ? CHECK_REPEATED : "verification_intent",
             attempt: r!.attempt,
             operationId: operation,
           }, undefined, source);
@@ -232,7 +236,7 @@ export async function advanceEnrollment(
         }),
       release: () =>
         atStage("journal_release", async () => {
-          r = await store.releaseDispatch(r!, effect === "upload" ? "pending" : repeated ? "verification_unknown" : "processing", effect, operation!);
+          r = await store.releaseDispatch(r!, prior, effect, operation!);
         }),
     };
   };
@@ -249,16 +253,17 @@ export async function advanceEnrollment(
           authorizeEffect: deps.authorizeEffect,
           verifyFreshAuthority: async () => {},
         };
-  const accept = async (file: CatalogFile) => {
+  const accept = async (file: CatalogFile, candidates: CatalogFile[] = []) => {
     insist(
       exactCatalogFile(r!, file),
       "recognition_catalog_identity_changed",
       409,
     );
+    const copies = candidates.map(f => f.fileId).filter(id => id !== file.fileId);
     r = await store.transition(
       r!,
       file.state === "error" ? "failed" : "processing",
-      { file },
+      copies.length ? { file, copies } : { file },
       file,
     );
   };
@@ -279,65 +284,128 @@ export async function advanceEnrollment(
     const enrollment = await store.enrollment(id);
     const publication = await store.source(id);
     if (!publication) {
-      if (r.state === "pending") {
-        r = await store.transition(r, "deleted", {
-          reason: "withdrawn_before_upload",
-        });
+      if (r.state === "pending" && !(await store.uploadHistory(r)).outstanding) {
+        r = await store.transition(r, "deleted", { reason: "withdrawn_before_upload" });
         return "deleted";
       }
-      const ended = await endedRecording(store.database, id) ?? await cancelledRecording(store.database, r);
-      // The next songs wait for this removal, so it does not go on for ever.
-      // The note comes first: a stop between the two repeats only the second.
+      // Start before even the first lookup can fail. The transition excludes
+      // every active source, including a newly published association.
+      if (r.state !== "deleting")
+        r = await store.transition(r, "deleting", { fileId: r.provider_file_id });
+      const ended = await removalStart(store.database, id);
       const leave = async () => {
-        await noteFileLeft(store.database, r!.namespace, id, ended!, store.now(), deps.gateAlerts);
-        r = await store.transition(r!, "deleted", { reason: FILE_LEFT, reservationId: ended!.reservationId });
+        await noteFileLeft(store.database, r!.namespace, id, ended, store.now(), deps.gateAlerts);
+        r = await store.transition(r!, "deleted", { reason: FILE_LEFT, reservationId: ended.reservationId });
         return "deleted" as const;
       };
-      if (ended && store.now() - ended.at >= REMOVAL_GIVEN_UP_AFTER_MS)
-        return await leave();
-      if (!r.provider_file_id) {
-        const found = await deps.catalog.find(r, signal, beforeSend("lookup"), enrollment);
-        if (found.outcome === "exact") {
-          await accept(found.file);
-          return "progress";
+      const expired = () => store.now() - ended.at >= REMOVAL_GIVEN_UP_AFTER_MS;
+      const history = () => store.cleanupFiles(r!, deps.catalog, enrollment);
+      const initial = await history();
+      const { missing, removed, lastTried } = initial;
+      const primary = r.provider_file_id, attempted = new Set<string>();
+      const finish = async (saved: typeof initial, unproven = false) => {
+        const pending = () => expired() ? leave() : "waiting" as const;
+        const { accounted, unresolved } = saved;
+        if (saved.missing.size || unresolved) return pending();
+        const { last, possibleUploads } = await store.uploadHistory(r!);
+        // A definite refusal settles only its own send, whether the service
+        // or the file was at fault. A conflict may still have stored a file.
+        const receipt = last?.receipt;
+        const outcome = receipt && uploadOutcome(receipt);
+        const definite = receipt && (outcome === "refused" || outcome === "rejected") && definitelyRefused(receipt);
+        const refusedRetry = possibleUploads.length > 0 && definite;
+        if (possibleUploads.length > 1 || refusedRetry) {
+          if (possibleUploads.some(attempt => !accounted.has(attempt))) return pending();
         }
-        if (ended && found.outcome === "ambiguous") {
-          let left = found.files.length === 0;
-          for (const file of found.files)
-            if ((await deps.catalog.remove({ ...r, state: "deleting", provider_file_id: file.fileId }, signal, beforeSend("delete"))) !== "deleted")
-              left = true;
-          return left ? "waiting" : "progress";
-        }
-        if (ended && found.outcome === "none") {
-          // Not listed an hour after an unclear or unanswered upload: a file may
-          // still turn up. After several files were removed, there is none.
-          const last = await store.lastUpload(r), maybe = !!last && (!last.receipt || providerAnswer("upload", last.receipt).stored);
-          if (found.unproven || ended.reason === "catalog_unclear" || (["catalog_unanswered", OPERATOR_RELEASED].includes(ended.reason) && maybe)) return await leave();
-          r = await store.transition(r, "deleted", { reason: "catalog_files_removed" });
-          return "deleted";
-        }
-        // Absence after an unknown send is not proof that no provider object exists.
-        return "waiting";
+        // Releasing the gate cannot settle a conflict, even after all
+        // visible files are gone. Preserve the fallback for unclear failures.
+        if ((outcome === "rejected" && !definite) ||
+          (!primary && ended.reason === "catalog_unclear" && !refusedRetry))
+          return await leave();
+        if (unproven || removed.size < possibleUploads.length)
+          return ended.reason === "withdrawn" || removed.size ? pending() : await leave();
+        r = await store.transition(r!, "deleted", { fileId: primary });
+        return "deleted" as const;
+      };
+      if (expired()) {
+        // No provider request at expiry. Replay the same confirmation and
+        // dispatch checks as a live cleanup, including any unanswered files.
+        if (!initial.confirmation || (primary && !removed.has(primary)) ||
+          [...lastTried.keys()].some(fileId => !removed.has(fileId)) ||
+          !deps.catalog.confirmsRemoval?.(r, initial.confirmation, enrollment)) return await leave();
+        return await finish(initial);
       }
-      if (r.state !== "deleting")
-        r = await store.transition(r, "deleting", {
-          fileId: r.provider_file_id,
+      // A failed response leaves just this ID open. Each additional file
+      // still needs its own current marker, authorization and live claim.
+      const remove = async (fileId: string) => {
+        if (removed.has(fileId) || attempted.has(fileId)) return;
+        attempted.add(fileId);
+        missing.add(fileId);
+        const beforeDelete = async () => {
+          await beforeSend("delete")();
+          // Keep a turn even when the transport never returns a receipt.
+          // This journal entry grants no authority and settles no obligation.
+          r = await store.transition(r!, "deleting", { trying: fileId });
+          await store.requireClaim(r);
+          insist(!expired(), "recognition_removal_expired", 409);
+          signal.throwIfAborted();
+        };
+        if (await deps.catalog.remove({ ...r!, provider_file_id: fileId }, signal, beforeDelete) === "deleted") {
+          removed.add(fileId);
+          missing.delete(fileId);
+        }
+      };
+      if (primary && !lastTried.has(primary)) await remove(primary);
+      // Look past the selected ID. Save every newly marked copy before
+      // removing any of them, even on the confirmation page.
+      const list = async () => {
+        let dispatched = false;
+        const found = await deps.catalog.find({ ...r!, provider_file_id: null }, signal, async () => {
+          await beforeSend("lookup")();
+          dispatched = true;
+        }, enrollment).catch(async error => {
+          // A failed provider read must not starve a previously tried primary.
+          // Keep the lookup failure and recheck authority inside remove.
+          if (dispatched && failedStage(error) !== "receipt_persistence" && primary && !signal.aborted && !expired())
+            await remove(primary);
+          throw error;
         });
-      const removed = await deps.catalog.remove(
-        r,
-        signal,
-        beforeSend("delete"),
-      );
-      if (removed !== "deleted") return "waiting";
-      r = await store.transition(r, "deleted", { fileId: r.provider_file_id });
-      return "deleted";
+        const files = found.outcome === "exact" ? [found.file] : found.outcome === "ambiguous" ? found.files : [];
+        const copies = files.map(file => file.fileId).filter(key => !missing.has(key) && !removed.has(key));
+        if (copies.length) {
+          r = await store.transition(r!, "deleting", { copies });
+          for (const key of copies) missing.add(key);
+        }
+        return { found, files };
+      };
+      const { found, files } = await list();
+      // Only the selected ID can be retried without a fresh marker. Start
+      // with untouched files, then retry the oldest attempt first.
+      const eligible = files.map(file => file.fileId);
+      if (primary && !removed.has(primary) && !attempted.has(primary) && !eligible.includes(primary)) eligible.push(primary);
+      eligible.sort((a, b) => (lastTried.get(a) ?? 0) - (lastTried.get(b) ?? 0));
+      for (const fileId of eligible) {
+        if (expired()) {
+          await store.requireClaim(r);
+          return await leave();
+        }
+        await remove(fileId);
+      }
+      const rest = eligible.length ? (await list()).found : found;
+      if (rest.outcome !== "none" || missing.size) return "waiting";
+      // Replay both fresh pages too. A mixed listing may have shown a
+      // matching sibling that disappeared before confirmation.
+      return await finish(await history(), rest.unproven);
     }
     if (r.state === "pending" && await store.uploadPaused(r)) return "waiting";
     if (r.state === "pending" || r.state === "upload_unknown") {
-      const sent = r.state === "upload_unknown" ? await store.lastUpload(r) : null,
-        answered = sent?.receipt ? uploadOutcome(sent.receipt) : "unknown";
-      // The answer was saved, and the run stopped before it could act on it.
-      if (answered === "refused" || answered === "rejected") return await notTaken(answered);
+      // A pending retry can still have an unanswered predecessor, including
+      // journals written before retries kept upload_unknown through preflight.
+      const { last, outstanding } = await store.uploadHistory(r);
+      if (r.state === "upload_unknown" && last?.receipt) {
+        const answered = uploadOutcome(last.receipt);
+        if (answered === "refused" || answered === "rejected") return await notTaken(answered);
+      }
       const lookupStarted = store.now();
       const found = await deps.catalog.find(r, signal, beforeSend("lookup"), enrollment);
       stages.lookupMs += Math.max(0, store.now() - lookupStarted);
@@ -350,21 +418,24 @@ export async function advanceEnrollment(
         // is its own, and the other one counts as a copy of the same recording.
         const file = found.files.find((f) => f.state === "ready") ?? found.files.find((f) => f.state === "processing");
         if (file) {
-          await accept(file);
+          await accept(file, found.files);
           return "progress";
         }
         r = await store.transition(r, "failed", {
           reason: "ambiguous_catalog_record",
+          copies: found.files.map(file => file.fileId),
         });
         return "failed";
       }
       if (found.outcome === "retryable") return "waiting";
-      if (r.state === "upload_unknown") {
-        // The provider took the file and does not show it.
-        if (answered === "accepted") return await notRight("not_listed");
-        if (!sent || !store.uploadOver(sent.sentAt)) return "waiting";
-        r = await store.transition(r, "pending", { reason: UPLOAD_REPEATED });
+      if (outstanding || r.state === "upload_unknown") {
+        // A title alone proves neither ownership nor absence. Keep looking
+        // under the same limit as an accepted file missing from the listing.
+        if (found.unproven || (outstanding?.receipt && uploadOutcome(outstanding.receipt) === "accepted"))
+          return await notRight("not_listed");
+        if (!outstanding || !store.uploadOver(outstanding.sentAt)) return "waiting";
       }
+      // Keep any previous send unknown through audio and preflight.
       timedEffect = "upload";
       const scope = await openScope(publication);
       const audioStarted = store.now();
@@ -387,7 +458,7 @@ export async function advanceEnrollment(
           audio,
           signal,
           dispatchFor("upload", publication, scope),
-          enrollment,
+          enrollment.current,
         );
       } finally {
         const totalUploadMs = Math.max(0, store.now() - providerStarted);
@@ -475,7 +546,7 @@ export async function advanceEnrollment(
   } catch (error) {
     // The song's own community is in the way, and nothing was sent. It has the
     // same looks and the same hour, so that it does not hold up the others.
-    if (isOfCommunity(error) && !signal.aborted && ["pending", "processing", "verification_unknown"].includes(r.state) &&
+    if (isOfCommunity(error) && !signal.aborted && ["pending", "upload_unknown", "processing", "verification_unknown"].includes(r.state) &&
       await notRight("community").catch(() => "waiting") === "failed")
       return (outcome = "failed");
     failureError = error;
