@@ -1,3 +1,4 @@
+import { client, identity, publicRead } from "../../../../packages/community/member-reads.ts";
 import type { EarlyReads } from "./early-read.ts";
 
 /** The static publisher may pin one origin on the root element. Snapshot it
@@ -26,22 +27,6 @@ function expectedCommunity(): string | null {
   return value && /^0x[0-9a-f]{64}$/.test(value) ? value : null;
 }
 export const expectedCommunityId = expectedCommunity();
-
-const client = "/.well-known/pirate-client.json";
-const identity = "/.well-known/pirate-community.json";
-const publicReads = new Set([
-  client, identity, "/api/public/community", "/api/capabilities/opening", "/api/capabilities",
-  "/api/feed", "/api/media/feed",
-]);
-
-function publicRead(path: string) {
-  return publicReads.has(path) ||
-    /^\/api\/public\/posts\/0x[0-9a-f]{64}(?:\/proof)?$/.test(path) ||
-    /^\/api\/public\/authors\?ids=0x[0-9a-f]{64}(?:,0x[0-9a-f]{64}){0,31}$/.test(path) ||
-    /^\/api\/public\/songs\?after=0x[0-9a-f]{64}$/.test(path) ||
-    /^\/api\/media\/feed\?author=0x[0-9a-f]{64}(?:&cursor=[^&#?]+)?$/.test(path) ||
-    /^\/api\/media\/feed\?(?:cursor|video)=[^&#?]+$/.test(path);
-}
 
 /** Only member service calls enter here. Never rewrite navigation, code,
  * provider requests or a URL supplied by a response. */
