@@ -7,10 +7,12 @@ import { isAccountRestricted } from "./account-restricted.ts";
 const words = {
   en: {
     check: "Check recording", retry: "Try again", busy: "Checking…", queued: "Trying again.",
+    waiting: "Waiting for your profile…",
     gone: "This recording is unavailable.", unknown: "Couldn’t confirm. Check again.",
   },
   ar: {
     check: "تحقّق من التسجيل", retry: "حاول مجددًا", busy: "جارٍ التحقّق…", queued: "نعيد المحاولة.",
+    waiting: "بانتظار ملفك الشخصي…",
     gone: "هذا التسجيل غير متاح.", unknown: "تعذّر التأكيد. تحقّق مجددًا.",
   },
 };
@@ -33,10 +35,10 @@ export function FailedRecording(props: {
     const retry = state() === "retry";
     if (state() === "busy" || isAccountRestricted()) return;
     const account = props.account?.(), csrf = props.csrf;
-    if (!account || !csrf || !csrf() || (retry && account !== checked) || Date.now() >= props.until) {
-      setState("gone");
-      return;
-    }
+    if (Date.now() >= props.until) return setState("gone");
+    // The session can open Notifications before the owner profile arrives.
+    if (!account || !csrf || !csrf()) return setState("check");
+    if (retry && account !== checked) return setState("gone");
     setState("busy");
     try {
       const client = mediaClient(csrf);
@@ -57,6 +59,9 @@ export function FailedRecording(props: {
   return (
     <Show when={!isAccountRestricted()}>
       <div class="ms-13 pb-3" aria-live="polite">
+        <Show when={state() === "check" && props.account && !props.account()}>
+          <p>{text.waiting}</p>
+        </Show>
         <Show when={state() === "check" || state() === "retry" || state() === "unknown"} fallback={text[state()]}>
           <button type="button" aria-describedby={`video_failed:${props.id}`} class={buttonVariants({ variant: "secondary" })} onClick={() => void act()}>
             {text[state()]}

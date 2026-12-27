@@ -159,6 +159,8 @@ export interface MediaRecord extends MediaBinding {
   performance?: { referenceId: string | null };
   /** Canonical public song locator. Kept in D1, outside intent and ready facts. */
   publicSong?: SongPublication & { durationSamples: number };
+  /** For the author's failure notice, without looking the song up again. */
+  songTitle?: string;
   sourceBytes: number;
   createdAt: number;
   uploadExpiresAt: number;

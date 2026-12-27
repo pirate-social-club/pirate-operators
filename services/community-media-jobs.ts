@@ -187,7 +187,6 @@ export async function processCommunityMedia(
         );
       }
     }
-    requireMedia(service.ports.processor, "media_processor_unavailable", 503);
     requireMedia(record.sourceKey, "media_source_missing", 422);
     const source = await service.ports.bucket.get(record.sourceKey);
     requireMedia(source, "media_source_missing", 422);
@@ -199,6 +198,25 @@ export async function processCommunityMedia(
       "media_source_missing",
       422,
     );
+    // Conversion can have committed before a block stopped publication.
+    // Keep the one tracked copy for readers and cleanup. Publication checks
+    // its digest and the current permission again before using it.
+    if (
+      record.publicationConsent &&
+      record.rendition &&
+      record.renditionKey &&
+      await service.ports.bucket.head(record.renditionKey)
+    ) {
+      requireMedia(service.ports.now() < record.leaseUntil!, "media_processing_lease_expired", 409);
+      const resumed = await service.ports.repository.save(record, {
+        state: "publishing",
+        expiresAt: NO_LIMIT,
+        claim: undefined,
+        leaseUntil: undefined,
+      });
+      return await publish(service, resumed, times);
+    }
+    requireMedia(service.ports.processor, "media_processor_unavailable", 503);
     const { processor } = service.ports;
     const rendering = record;
     const output = await times.measure("render", () =>

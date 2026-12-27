@@ -344,6 +344,7 @@ export class CommunityMedia {
         songKey: song.songKey,
         songRevision: song.songRevision,
         audioSha256: song.audioSha256,
+        ...(intent.purpose === "public-feed" ? { songTitle: song.title } : {}),
         ...publicSongBinding(intent, song),
         ...(permanent
           ? {

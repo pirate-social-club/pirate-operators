@@ -268,17 +268,24 @@ export function LiveNotifications(props: {
       const message = item.reason === "media_account_inactive"
         ? restrictedVideoFailedText()
         : locale === "ar" ? "تعذّر نشر الفيديو." : "Your video couldn’t be posted.";
-      if (isAccountRestricted()) return { ...shared, tone: "problem", text: message };
       if (!until || until <= Date.now() || !/^[a-f0-9-]{36}$/.test(item.id)) {
         const advice = locale === "ar" ? "هذا التسجيل غير متاح."
           : [videoAdvice(item.reason), "This recording is unavailable."].filter(Boolean).join(" ");
         return { ...shared, tone: "problem", text: message + " " + advice };
       }
-      const day = new Date(until).toLocaleDateString(locale, { month: "short", day: "numeric" });
+      const shortDate = (date: Date) => date.toLocaleDateString(locale, { month: "short", day: "numeric" });
+      const day = shortDate(new Date(until));
+      const uploaded = item.uploadedAt && new Date(item.uploadedAt);
+      const label = locale === "ar" ? "رُفع في" : "Uploaded";
+      const recording = item.songTitle || "#" + item.id.slice(0, 8);
+      const choice = uploaded
+        ? ` ${recording} · ${label} ${shortDate(uploaded)} ${uploaded.toLocaleTimeString(locale)}.`
+        : "";
+      const offer = locale === "ar" ? ` يمكنك المحاولة مجددًا حتى ${day}.` : ` Try again until ${day}.`;
       return {
         ...shared,
         tone: "problem",
-        text: message + (locale === "ar" ? ` يمكنك المحاولة مجددًا حتى ${day}.` : ` Try again until ${day}.`),
+        get text() { return message + choice + (isAccountRestricted() ? "" : offer); },
         action: () => <FailedRecording id={item.id} until={until} locale={locale}
           account={props.mediaAccount} csrf={props.csrf} />,
       };

@@ -159,7 +159,11 @@ export async function communityNotificationsApi(
       at: video.failedAt ?? video.sealedAt ?? video.createdAt,
       ...(video.sourceKey && mayRetry(video) && video.error !== "media_source_missing" &&
         video.error !== "song_withdrawn" && now < failedFileUntil(video)
-        ? { retryUntil: failedFileUntil(video) } : {}),
+        ? {
+            retryUntil: failedFileUntil(video),
+            uploadedAt: video.sealedAt ?? video.createdAt,
+            songTitle: video.songTitle,
+          } : {}),
       ...(video.error ? { reason: video.error } : {}),
     })),
     ...(operator ? failing : []).map(({ job, since, code }) => ({
