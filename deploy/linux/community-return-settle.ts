@@ -1,4 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
+import { VIDEO_CONSENT } from "../../packages/community-media/contracts.ts";
+import { NEW_CHOREOGRAPHY_CLIP_POLICY, PUBLIC_RETENTION_MS } from "../../packages/community-media/validation.ts";
 import { LOST_LIVE, REVIEW_LIVE } from "../../services/return-hold-file.ts";
 
 /** What the lost server had begun and nobody can finish. It runs on the databases
@@ -21,6 +23,29 @@ function change<T>(file: string, work: (db: DatabaseSync) => T) {
   }
 }
 const count = (value: { changes: number | bigint }) => Number(value.changes);
+
+/** The member may have withdrawn a waiting clip after this copy. Keep the
+ * recording and consent as evidence, but retire its storage turn before any
+ * worker can wake it. Journaled purchases and transactions still need readback. */
+function holdWaitingVideos(db: DatabaseSync, now: number) {
+  if (!has(db, "community_media")) return;
+  const released = has(db, "dance_private_video_releases")
+    ? `AND NOT EXISTS (SELECT 1 FROM dance_private_video_releases r
+        WHERE r.community_id=m.community_id AND r.released_media_id=m.id)` : "";
+  db.prepare(`UPDATE community_media AS m SET state='failed', revision=revision+1,
+      expires_at=:expires, body=json_set(body, '$.state','failed', '$.revision',revision+1,
+        '$.expiresAt',CAST(:expires AS INTEGER), '$.error',:reason, '$.returnError',:reason)
+    WHERE state='publishing' AND purpose='public-feed'
+      AND json_extract(body,'$.publicConsent')=1 AND json_extract(body,'$.publicationConsent')=:consent
+      AND json_extract(body,'$.waitingSince') IS NOT NULL AND json_extract(body,'$.videoPost') IS NULL
+      AND COALESCE(json_extract(body,'$.danceIntent'),'none')='none'
+      AND json_extract(body,'$.mediaPolicyVersion') IS NOT :choreography
+      AND json_type(body,'$.performance') IS NULL AND request_id NOT LIKE 'dance-release:%'
+      ${released}`).run({
+    expires: now + PUBLIC_RETENTION_MS, reason: "media_public_consent_required",
+    consent: VIDEO_CONSENT, choreography: NEW_CHOREOGRAPHY_CLIP_POLICY.version,
+  });
+}
 
 /** The paid Live that this site is signed for now, the copy it came from, and the
  * orders that the lost server had closed as too short. */
@@ -121,6 +146,7 @@ function holdDance(db: DatabaseSync, returnId?: string) {
 export function settleCommunity(file: string, now = Date.now(), live?: PaidLiveNow, returnId?: string) {
   return change(file, (db) => {
     holdDance(db, returnId);
+    holdWaitingVideos(db, now);
     // A copy holds no sign-in. This does not rely on what wrote it.
     for (const table of ["community_sessions", "login_challenges"]) if (has(db, table)) db.exec(`DELETE FROM ${table}`);
     let broadcasts: string[] = [], paidWithoutBroadcast: string[] = [], payouts: string[] = [];
