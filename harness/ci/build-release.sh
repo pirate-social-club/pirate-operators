@@ -150,11 +150,12 @@ done
 
 umask 077
 clients() {
-  rm -rf /tmp/listener-bundle /work/apps/web/node_modules/.vite /work/apps/web/node_modules/.vite-temp /work/apps/community-wizard/node_modules/.vite-temp
+  rm -rf /tmp/listener-bundle /tmp/member-bundle /work/apps/web/node_modules/.vite /work/apps/web/node_modules/.vite-temp /work/apps/community-wizard/node_modules/.vite-temp
   offline sh -c 'umask 077; cd apps/web && node scripts/build-listener-bundle.ts --source-commit "$1" --out-dir /tmp/listener-bundle &&
+    node scripts/build-member-bundle.ts --source-commit "$1" --out-dir /tmp/member-bundle &&
     node node_modules/vite/bin/vite.js build --config vite.live.config.ts &&
     cd ../community-wizard && node node_modules/vite/bin/vite.js build' _ "$commit" >"/artifacts/clients-$1.log" 2>&1 || { tail -40 "/artifacts/clients-$1.log"; exit 1; }
-  find /tmp/listener-bundle /work/apps/web/dist/live /work/apps/community-wizard/dist -type f -print0 | sort -z | xargs -0 sha256sum >"/artifacts/clients-$1.sha256"
+  find /tmp/listener-bundle /tmp/member-bundle /work/apps/web/dist/live /work/apps/community-wizard/dist -type f -print0 | sort -z | xargs -0 sha256sum >"/artifacts/clients-$1.sha256"
 }
 say "building the pages twice"
 clients first
@@ -174,7 +175,7 @@ jq -n --arg head "$commit" --arg tree "$tree" --arg short "$short" --arg base "$
     workerd: "/tmp/inputs/workerd", workerdSha256: $workerd, schema: "/tmp/inputs/workerd.capnp", schemaSha256: $schema,
     migrationsFile: "/tmp/inputs/migrations.json", actorsFile: "/tmp/inputs/actors.json",
     privatePractice: {study: true, karaoke: true, dance: true}, seconds: 1200, live: true, telegram: true,
-    listenerBundle: "/tmp/listener-bundle"},
+    listenerBundle: "/tmp/listener-bundle", memberBundle: "/tmp/member-bundle"},
   pairedOutputs: {primaryOutputDirectory: "/artifacts/first", pairedOutputDirectory: "/artifacts/second",
     primaryOperationId: ("release-" + $short + "-a"), pairedOperationId: ("release-" + $short + "-b")},
   oci: {imageBase: $base, uid: 1000, gid: 1000, installedReleasePath: $installed,

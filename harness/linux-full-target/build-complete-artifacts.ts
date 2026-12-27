@@ -26,6 +26,7 @@ export async function buildCompleteLinuxArtifacts(input:{
  // copied as bytes (never checkout symlinks), and covered by release.files.
  toolchainModules:Array<{source:string;output:string;sha256:string;executable?:boolean}>;
  wizardFiles:Array<{source:string;path:string;sha256:string}>;
+ memberFiles?:Array<{source:string;path:string;sha256:string}>;
  listenerFiles?:Array<{source:string;path:string;sha256:string}>;
  actorModules:Array<{source:string;output:string}>;
  migrationPlan:Array<{name:string;sha256:string;sql:string;statements:string[]}>;
@@ -140,6 +141,9 @@ export async function buildCompleteLinuxArtifacts(input:{
  }
  for(const row of input.wizardFiles){
   const body=await readFile(row.source);assert.equal(sha(body),row.sha256);await write("wizard/"+row.path,body);
+ }
+ for(const row of input.memberFiles??[]){
+  const body=await readFile(row.source);assert.equal(sha(body),row.sha256);await write("member/"+row.path,body);
  }
  for(const row of input.listenerFiles??[]){
   const body=await readFile(row.source);assert.equal(sha(body),row.sha256);await write("listener/"+row.path,body);

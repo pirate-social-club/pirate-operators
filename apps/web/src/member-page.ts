@@ -3,13 +3,13 @@
 import { addressBinary, addressPath, checkAddressAnswer } from "../../../packages/community/phone-address.ts";
 import { namedHost } from "../../../packages/community/named-host.ts";
 
-const html = document.documentElement.dataset;
-const communityId = html.communityId!, origin = html.communityService!, generation = Number(html.memberGeneration);
+const html = { ...document.documentElement.dataset };
+const communityId = html.communityId!, origin = html.communityService!, revisionFloor = Number(html.addressRevision);
 const storageKey = "pirate.address/" + communityId;
 const status = document.getElementById("member-status")!;
 const message = status.querySelector("p")!;
 status.querySelector("button")!.onclick = () => location.reload();
-let highest = generation;
+let highest = revisionFloor;
 let stopped = false;
 let checking: Promise<void> | undefined;
 let expires = 0;
@@ -53,8 +53,9 @@ function floor() {
 }
 
 async function prove() {
-  if (location.protocol !== "https:" || !namedHost(location.hostname)) throw new Error("named_page_required");
+  if (location.protocol !== "https:" || !namedHost(location.hostname) || !Number.isSafeInteger(revisionFloor) || revisionFloor < 2) throw new Error("named_page_required");
   const nonce = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, "0")).join("");
+  const signal = active.signal;
   const response = await fetch(origin + addressPath + "?nonce=" + nonce, {
     mode: "cors", credentials: "omit", redirect: "error", cache: "no-store",
     referrerPolicy: "no-referrer", signal: AbortSignal.timeout(10_000),
@@ -64,6 +65,7 @@ async function prove() {
       response.headers.get("cache-control") !== "no-store") throw new Error("invalid_address_response");
   const value = await response.json();
   const revision = await checkAddressAnswer(value, { origin, communityId, nonce, minimum: floor() }, verify);
+  signal.throwIfAborted();
   if (stopped || revision < floor()) throw new Error("stale_address");
   highest = revision;
   localStorage.setItem(storageKey, String(highest));
@@ -97,9 +99,10 @@ const guarded: NonNullable<Window["pirateAddressGuard"]> = async (send, input, o
     const response = await send(input, { ...options, signal: options?.signal
       ? AbortSignal.any([signal, options.signal]) : signal });
     signal.throwIfAborted();
-    if (request.pathname === "/.well-known/pirate-client.json" && response.ok) {
+    if (response.ok && ["/.well-known/pirate-client.json", "/api/public/community", "/api/feed"].includes(request.pathname)) {
       const boot = await response.clone().json();
-      if (boot.communityId !== communityId || boot.canonicalOrigin !== html.communityOrigin) {
+      if (boot.communityId !== communityId ||
+          (request.pathname === "/.well-known/pirate-client.json" && boot.canonicalOrigin !== html.communityOrigin)) {
         stop();
         throw new Error("wrong_community");
       }
@@ -137,6 +140,10 @@ function start() {
   load(loader.entry!, true);
 }
 
+// Even a visible idle tab may outlive a move to another address.
+setInterval(() => {
+  if (!document.hidden && !stopped) void confirmAddress().catch(stop);
+}, 30_000);
 addEventListener("online", changed);
 addEventListener("offline", stop);
 addEventListener("pageshow", event => { if (event.persisted) changed(); });

@@ -30,7 +30,7 @@ export async function buildMemberBundle(input: { sourceCommit: string; outDir: s
     const html = await readFile(join(client, "index.html"), "utf8");
     const early = html.match(/<script\b[^>]*\bsrc="(\/app\/assets\/early-reads-[^"]+\.js)"[^>]*>/);
     if (!early) throw new Error("member_early_script_missing");
-    const hints = Object.fromEntries(Array.from(early[0].matchAll(/data-code-([a-z]+)="([^"]+)"/g),
+    const hints: Record<string, string[]> = Object.fromEntries(Array.from(early[0].matchAll(/data-code-([a-z]+)="([^"]+)"/g),
       ([, name, files]) => [name, files.split(" ")]));
     if (!hints.home) throw new Error("member_home_missing");
     await rename(join(client, "app"), join(outDir, "app"));

@@ -1,3 +1,4 @@
+import { addressBytes, addressSchema, publicPhoneAddress } from "../../packages/community/phone-address.ts";
 import assert from "node:assert/strict";
 import { createPrivateKey, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import { mkdir } from "node:fs/promises";
@@ -19,11 +20,7 @@ export function phoneAddressFrom(input: unknown): PhoneAddress {
   exact(row, ["ipv4", "origins", "revision", "publicKey"]);
   const { ipv4, revision, publicKey } = row;
   assert(typeof ipv4 === "string" && isIPv4(ipv4), "phone_ipv4_required");
-  const [a, b, c] = ipv4.split(".").map(Number);
-  assert(a > 0 && a < 224 && a !== 10 && a !== 127 && !(a === 100 && b >= 64 && b <= 127) &&
-    !(a === 169 && b === 254) && !(a === 172 && b >= 16 && b <= 31) &&
-    !(a === 192 && (b === 168 || b === 0 && c === 0 || b === 88 && c === 99)) &&
-    !(a === 198 && (b === 18 || b === 19)), "phone_public_ipv4_required");
+  assert(publicPhoneAddress(ipv4), "phone_public_ipv4_required");
   assert(Array.isArray(row.origins) && row.origins.length > 0);
   const origins = Array.from(row.origins, value => {
     const origin = httpsOrigin(value);
@@ -69,7 +66,7 @@ export async function addressAnswer(dataDirectory: string, phone: PhoneAddress, 
   assert(publicKey === phone.publicKey && /^0x[0-9a-f]{64}$/.test(communityId) && /^[0-9a-f]{64}$/.test(nonce));
   const { revision, ipv4 } = phone;
   assert(Number.isSafeInteger(revision) && revision > 0 && isIPv4(ipv4));
-  const schema = "pirate.address/1", origin = "https://" + ipv4;
-  const text = [schema, communityId, revision, origin, nonce].join("\n");
-  return { schema, communityId, revision, origin, nonce, signature: sign(null, Buffer.from(text), key).toString("base64url") };
+  const schema = addressSchema, origin = "https://" + ipv4;
+  const text = addressBytes(communityId, revision, origin, nonce);
+  return { schema, communityId, revision, origin, nonce, signature: sign(null, text, key).toString("base64url") };
 }

@@ -1554,7 +1554,8 @@ async function verifyBuildBundle(
     );
   }
   insist(
-    listenerFilesMatch(buildInputs.listenerFiles, archive.files),
+    listenerFilesMatch(buildInputs.listenerFiles, archive.files) &&
+      listenerFilesMatch(buildInputs.memberFiles, archive.files, "member"),
     "web2_prepare_build_inputs_archive_mismatch",
     409,
   );

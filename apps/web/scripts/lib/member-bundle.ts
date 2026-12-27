@@ -34,6 +34,7 @@ interface MemberPage {
   service: string;
   publicKey: string;
   generation: number;
+  revision: number;
 }
 
 export async function readAssets(root: string) {
@@ -77,9 +78,9 @@ async function readBundle(bundle: string, pins: BundlePins) {
 function documentHtml(page: MemberPage, inventory: MemberInventory) {
   const { communityId, canonicalOrigin, service, publicKey, generation } = page;
   const name = new URL(canonicalOrigin);
-  if (name.protocol !== "https:" || canonicalOrigin !== name.origin || !namedHost(name.hostname) || generation !== 2)
+  if (name.protocol !== "https:" || canonicalOrigin !== name.origin || !namedHost(name.hostname) || generation !== 2 || page.revision < generation)
     throw new Error("invalid_member_identity");
-  addressBytes(communityId, generation, service, "0".repeat(64));
+  addressBytes(communityId, page.revision, service, "0".repeat(64));
   addressBinary(publicKey, 32);
   const policy = [
     "default-src 'none'", "base-uri 'none'", "form-action 'none'", "object-src 'none'",
@@ -91,7 +92,7 @@ function documentHtml(page: MemberPage, inventory: MemberInventory) {
     'data-code-' + key + '="' + value.join(" ") + '"').join(" ");
   return `<!doctype html>
 <html lang="en" class="dark" data-community-id="${communityId}" data-community-origin="${canonicalOrigin}"
- data-community-service="${service}" data-member-generation="${generation}" data-address-key="${publicKey}">
+ data-community-service="${service}" data-member-generation="${generation}" data-address-revision="${page.revision}" data-address-key="${publicKey}">
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="${policy}">

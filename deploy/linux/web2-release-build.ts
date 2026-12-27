@@ -1350,7 +1350,8 @@ export async function buildAndVerifyWeb2Release(
       );
     }
     insist(
-      listenerFilesMatch(buildInputs.listenerFiles, onDisk.files),
+      listenerFilesMatch(buildInputs.listenerFiles, onDisk.files) &&
+      listenerFilesMatch(buildInputs.memberFiles, onDisk.files, "member"),
       "web2_release_build_inventory_disk_mismatch",
       409,
     );
