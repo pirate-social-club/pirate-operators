@@ -82,6 +82,12 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     const pool = await pools.get();
     if (res.destroyed) return;
     if (!pool || pool.signal.aborted) return refuse(503);
+    // Waiting for a phone body (including a receipt replay) may have no
+    // upstream request left to abort. End that wait and return its peer slot.
+    const { signal } = pool;
+    const cancel = () => res.destroy();
+    signal.addEventListener("abort", cancel, { once: true });
+    res.once("close", () => signal.removeEventListener("abort", cancel));
     const connect = (target: string, verb: string, fields: string[]) => {
       pool.signal.throwIfAborted();
       const upstream = request(p.upstream, {
@@ -99,6 +105,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       return { upstream, done };
     };
     function send(reply: Reply) {
+      if (signal.aborted || res.destroyed) return;
       if (reply.headers.date) res.setHeader("Date", reply.headers.date);
       if (reply.headers["retry-after"]) res.setHeader("Retry-After", reply.headers["retry-after"]);
       res.writeHead(reply.status, { "Content-Type": "application/json" });
@@ -142,6 +149,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     res.once("close", () => check.upstream.destroy());
     check.upstream.end();
     const owner = await check.done;
+    if (signal.aborted) return;
     if (owner.status !== 200) {
       if ([401, 403, 409].includes(owner.status)) {
         transfers.get(identity)?.release();
@@ -159,6 +167,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     // been recorded, then compare the retry just like any other replay.
     if (flow && flow.owner === key && flow.received === flow.total) {
       await flow.done;
+      if (signal.aborted) return;
       if (!receipts.has(identity)) return refuse(409);
       flow = undefined;
     }
@@ -187,6 +196,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       function release() {
         if (closed) return;
         closed = true;
+        signal.removeEventListener("abort", release);
         clearTimeout(deadline);
         clearTimeout(idle);
         if (part) transfers.delete(identity);
@@ -198,6 +208,9 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       }
       flow = { upstream, done, received: 0, owner: key, total, hashes: new Map(), partPending: false, idle, release };
       if (part) transfers.set(identity, flow);
+      // Between parts no incoming request owns this transfer. Release
+      // account and site capacity synchronously before a pool can reopen.
+      signal.addEventListener("abort", release, { once: true });
       void done.then(release, release);
     }
 
@@ -231,6 +244,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
         size += chunk.length;
         if (flow && offset === flow.received && transfers.get(identity) === flow) flow.idle.refresh();
       }
+      if (signal.aborted) return;
       if (!size || (length && size !== length)) return refuse(400);
       const bytes = buffer.subarray(0, size);
       const hash = createHash("sha256").update(bytes).digest("hex");
@@ -247,6 +261,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       if (flow.received < total) {
         if (!flow.upstream.write(bytes)) {
           const early = await Promise.race([once(flow.upstream, "drain").then(() => undefined), flow.done]);
+          if (signal.aborted) return;
           if (early) return send(early);
         }
         res.writeHead(204).end();
