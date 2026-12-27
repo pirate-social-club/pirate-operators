@@ -1363,7 +1363,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setSession(next);
     if (!next) forgetEarlyReads();
     if (next) {
-      if (!publicService && !settling()) rememberSession(next.mossAddress);
+      if (!settling()) rememberSession(next.mossAddress);
       setSessionEnded(false);
     } else if (before && confirmedAnonymous) sessionLost();
     setSessionStatus(ready ? "ready" : "unavailable");
@@ -2184,7 +2184,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       if (sessionStatus() !== "ready") throw new Error(sessionRetryMessage);
       const existing = session();
       if (existing) {
-        if (!publicService) rememberSession(existing.mossAddress);
+        rememberSession(existing.mossAddress);
         setSignInSheet(null);
         return;
       }
@@ -2278,7 +2278,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (settled.mossAddress.toLowerCase() !== signedAddress.toLowerCase()) {
       throw new SignInAccountChangedError();
     }
-    if (!publicService) rememberSignIn(signedAddress);
+    rememberSignIn(signedAddress);
     setSignInSheet(null);
     toast.success("Signed in");
   }
@@ -3014,7 +3014,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       toast.clear();
       // Before the answer: it can be lost although the server signed out.
       pendingVerification = undefined;
-      if (!publicService) forgetSignIn();
+      forgetSignIn();
       forgetEarlyReads();
       if (publicService) setSession(null);
       await post("/api/logout", {}, current.csrf);
@@ -3802,7 +3802,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                   savedKaraokeHistory.clear();
                   toast.clear();
                   pendingVerification = undefined;
-                  if (!publicService) forgetSignIn();
+                  forgetSignIn();
                   forgetEarlyReads();
                   if (publicService) setSession(null);
                   await post("/api/logout", {}, current.csrf);
