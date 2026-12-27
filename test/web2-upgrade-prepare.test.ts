@@ -3647,6 +3647,100 @@ describe("Web2 owner upgrade approval", () => {
     assert.deepEqual(extractConfiguredMirrors(returned.graph), full);
     assert.equal(await act(returned, a, "renew"), "renewed");
     assert.equal(provider.target(), "/ipfs/" + b.rootCid);
+    await t.test("confirm and renew B after cancelling the reviewed return to A", async () => {
+      const cancel = await site(a, returned);
+      await cancel.sync();
+      const keep = await cancel.command("--previous-ens-page");
+      assert.deepEqual(keep, { ensPageChange: { action: "previous", file: b.file, sha256: b.sha256 } });
+      const review = await cancel.approve(keep, reverse.request.planDigest);
+      assert.match(review.view.changes.find(row => row.label === "ENS page")!.text, /Keep.*published/);
+      const kept = review.request.successorPolicyBody;
+      assert.equal(kept.target.ensPageChange?.keepPublished, true);
+      assert.deepEqual(extractConfiguredMirrors(kept.graph), full);
+      await writePrivateFile(join(dirname(cancel.path), "filebase-ipns.token"), "invented-token");
+      const { act: reopen } = pair.session(b.rootCid, dirname(dirname(cancel.path)), provider);
+      const saved = () => readFile(cancel.path, "utf8").then(raw => JSON.parse(raw));
+      const point = (root: string) => { provider.importPage(root); provider.restore(); };
+      const before = await saved(), count = writes.length;
+      assert.equal(before.published.rootCid, b.rootCid);
+      assert.equal(before.transition.pending, false);
+      point(selections[0]!);
+      assert.equal(await reopen(kept, b, "renew"), "skipped");
+      assert.equal((await saved()).transition.pending, true);
+      point(b.rootCid);
+      assert.equal(await reopen(kept, b, "renew"), "skipped");
+      const input = await reopen(kept, b, async setup => {
+        const click = ensPageState(await setup.read(selection))?.publishInput;
+        assert.equal(click?.expectedRootCid, b.rootCid);
+        assert.equal(click?.expectedCarSha256, b.body.receipt.carSha256);
+        return JSON.stringify(click);
+      });
+      assert.equal((await saved()).transition.pending, true);
+      const confirmB = (listed = full) => reopen(kept, b, async setup =>
+        (await setup.act("ens-publish", JSON.parse(input), selection)).state, listed);
+      assert.equal(await confirmB(), "confirmed");
+      const confirmed = await saved();
+      assert.deepEqual(confirmed.transition, before.transition);
+      assert.deepEqual(confirmed.published, before.published);
+      assert.deepEqual(confirmed.renewal, before.renewal);
+      assert.equal(writes.length, count);
+      assert.equal(await reopen(kept, b, "renew"), "renewed");
+      const renewed = await saved();
+      assert.equal(renewed.published.rootCid, b.rootCid);
+      assert(renewed.published.publishedAt > before.published.publishedAt);
+      assert.equal(renewed.renewal.lastSuccessAt, renewed.published.publishedAt);
+      assert.deepEqual(writes.slice(count), ["/ipfs/" + b.rootCid]);
+
+      // Lose a renewal reply before a second discrepancy. A stale Settings
+      // click must recheck every input and cannot settle the reserved write.
+      provider.dropReply();
+      assert.equal(await reopen(kept, b, "renew"), "failed");
+      const lost = await saved();
+      assert.equal(lost.pendingWrite.rootCid, b.rootCid);
+      assert.equal(lost.pendingWrite.refreshed, undefined);
+      assert.equal(writes.length, count + 2);
+      point(selections[0]!);
+      assert.equal(await reopen(kept, b, "renew"), "skipped");
+      const pending = await saved();
+      point(b.rootCid);
+      await reopen(kept, b, async setup => {
+        const click = ensPageState(await setup.read(selection))?.publishInput;
+        assert.deepEqual(click, JSON.parse(input));
+        const attempt = () => setup.act("ens-publish", { ...click }, selection);
+        point(selections[0]!);
+        await assert.rejects(attempt(), /unconfirmed/);
+        point(b.rootCid);
+        for (const path of [a.file, b.file, a.body.carFile, b.body.carFile]) {
+          const bytes = await readFile(path);
+          await writeFile(path, "changed");
+          try { await assert.rejects(attempt(), /unconfirmed/); }
+          finally { await writeFile(path, bytes); }
+        }
+        return "held";
+      });
+      await assert.rejects(confirmB([a.rootCid]), /list_both_pages/);
+      await assert.rejects(confirmB([b.rootCid]), /list_both_pages/);
+      provider.fetcher = async (request, init) =>
+        new URL(request instanceof Request ? request.url : request).pathname.endsWith("/pin/ls")
+          ? Response.json({ Keys: {} }) : send(request, init);
+      try { await assert.rejects(confirmB(), /unconfirmed/); }
+      finally { provider.fetcher = send; }
+      assert.deepEqual(await saved(), pending);
+      const wrong = { ...pending, transition: { ...pending.transition, fromPin: "0".repeat(64) } };
+      await writePrivateFile(cancel.path, JSON.stringify(wrong));
+      await assert.rejects(confirmB(), /unconfirmed/);
+      assert.deepEqual(await saved(), wrong);
+      await writePrivateFile(cancel.path, JSON.stringify(pending));
+      assert.equal(await confirmB(), "confirmed");
+      const heldWrite = await saved();
+      assert.deepEqual(heldWrite.pendingWrite, lost.pendingWrite);
+      assert.deepEqual(heldWrite.renewal, lost.renewal);
+      assert.deepEqual(heldWrite.published, lost.published);
+      assert.equal(writes.length, count + 2);
+      assert.equal(await reopen(kept, b, "renew"), "renewed");
+      assert.deepEqual((await saved()).pendingWrite, { ...lost.pendingWrite, refreshed: true });
+      assert.deepEqual(writes.slice(count), Array(3).fill("/ipfs/" + b.rootCid));
+    });
     assert.equal(await act(returned, a, "publish"), "published");
     assert.equal(await act(returned, a, "renew"), "renewed");
     assert.equal(provider.target(), "/ipfs/" + a.rootCid);
