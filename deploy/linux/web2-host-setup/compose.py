@@ -150,10 +150,14 @@ class ComposeSteps(WriterSteps):
         if now["ens"]:
             published = ens and ens.get("publishedRootCid")
             again = f"When the site runs, reconnect Filebase for {now['ens']}. "
-            if not published:
+            if ens and ens.get("recovery") == "missing":
+                said.append(again + "The publication record is missing. Verify the original IPNS key and page before publishing again.")
+            elif not published:
                 said.append(again + "Check the name and storage key in the Wizard before the first publication.")
+            elif ens.get("ensRpcUrl") != (self.ens_choice() or {}).get("ensRpcUrl"):
+                said.append("The lookup service changed. Restore the original ENS settings before relying on renewal.")
             elif published == mirror["rootCid"]:
-                said.append(again + "If the signed page, original key and current target are verified and no write is pending, "
+                said.append(again + "If the original signed settings, page, key and current target are verified and no write is pending, "
                             "the page is then renewed by itself.")
             elif "mirrors" in mirror and (published not in mirror["mirrors"] or mirror.get("returnedRootCid") != published):
                 said.append(f"Setup could not verify the published page of {now['ens']}. "
@@ -355,6 +359,10 @@ class ComposeSteps(WriterSteps):
         if "prepare" in self.done:
             require(self.done.get("ens", {}).get("chosen") == chosen, "inputs_changed_after_prepare")
             return
+        back = self.brought("ens")
+        if back and back.get("recovery") and not chosen.get("ensKey"):
+            raise Stop("ens_key_required", next="Verify the original IPNS identity in Filebase and supply its label and ID as ensKey. "
+                       "If the identity is unknown, restore the original publication record before continuing.")
         print(json.dumps({"step": "ens"}), flush=True)
         made = self.node("web2-host-compose-cli.ts", "--action", "ens", "--request", self.request("ens", {
             "installationId": self.id, "hostname": self.c["hostname"], **chosen, "identities": str(self.root / "public/identities.json"),
@@ -362,7 +370,7 @@ class ComposeSteps(WriterSteps):
             "directory": str(self.directory(self.keys / "ens"))}), installed=True)
         if made["state"] == "rpc_unavailable":
             raise Stop("ens_name_unread", ensName=made["ensName"], reason=made["reason"],
-                       next="Run setup again, or add ensName with another address in ensRpcUrl to the choices file." if self.brought("ens")
+                       next="Run setup again when the original lookup service answers." if self.brought("ens")
                        else "Run setup again, or remove ensName from the choices file.")
         if made["state"] != "ready":
             raise Stop("ens_" + made["state"], ensName=made["ensName"], ipns=made["ipns"],

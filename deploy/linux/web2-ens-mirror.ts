@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { lstat, mkdir, opendir, readFile } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import { dirname, isAbsolute, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   createOriginMirrorAdmissionVerifier,
   createWeb2EnsMirrorSetup,
@@ -10,6 +11,7 @@ import {
   type EnsListenerProvider,
   type EnsMirrorRenewalSchedulerOptions,
   type Web2EnsMirrorConfig,
+  type Web2EnsMirrorInputs,
   type Web2EnsMirrorSetup,
 } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
 import { parseCheckedPageReceipt } from "../../apps/community-wizard/server/web2-ens-mirror-admission.ts";
@@ -370,22 +372,38 @@ export async function openProductionWeb2EnsMirror(input: MirrorBinding & {
 
   // Only an admission that fixes the name can establish a publication pin.
   // Older admissions with a Wizard-selected name keep their single-page path.
-  const named = admission.ensConfig.ens !== undefined;
-  const listenerPolicies = named && "signedPolicy" in input ? {
+  const next = admission.ensConfig;
+  const named = next.ens !== undefined;
+  const returned = join(dirname(input.wizardDirectory), "returned");
+  async function priorSite() {
+    const placed = await lstat(returned).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (!placed) return;
+    const prior = await readPrivateJSON<{ bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy>; ensMirrorAdmissionFile?: string }>(
+      join(returned, "state/service/service-secrets/backend.json"), 16 * 1024 ** 2);
+    const policy = verifyRecord(prior.bindingPolicy, input.trust);
+    if (policy.ensMirrorAdmissionSha256 || prior.ensMirrorAdmissionFile)
+      return { policy, configured: prior.ensMirrorAdmissionFile, trust: input.trust };
+  }
+  const listenerPolicies: Web2EnsMirrorInputs["listenerPolicies"] = named && "signedPolicy" in input ? {
     trust: input.trust,
     installed: { policy: input.signedPolicy, admissionFile },
-    async verifyFirst() {
-      // Losing the journal must not make a returned key eligible for the
-      // first-Publish rule that accepts an observed starting target.
-      if (!admission?.ensConfig.expectedIpns) return;
-      const returned = join(dirname(input.wizardDirectory), "returned");
-      const placed = await lstat(returned).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-      });
-      if (!placed) return;
-      const prior = await readPrivateJSON<{ bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy> }>(
-        join(returned, "state/service/service-secrets/backend.json"), 16 * 1024 ** 2);
-      insist(!verifyRecord(prior.bindingPolicy, input.trust).ensMirrorAdmissionSha256,
+    async hadAdmission() { return !!await priorSite(); },
+    async verifyFirst(saved) {
+      const prior = await priorSite();
+      if (!prior) return;
+      const { copiedEnsAdmission } = await import("./community-return-names.ts");
+      const original = (await copiedEnsAdmission(returned, prior))?.ensConfig;
+      // An empty journal cannot turn a creation policy into authority over
+      // an existing key. Recovery needs an independently configured identity.
+      const existing = next.expectedIpns && (original?.expectedIpns === next.expectedIpns ||
+        (original?.allowCreate && !original.expectedIpns && (saved.recovery || saved.createdIpns === next.expectedIpns)));
+      insist(original && prior.policy.installationId === bindingPolicy.installationId &&
+        prior.policy.origin === bindingPolicy.origin && prior.policy.graph.durableScope === bindingPolicy.graph.durableScope &&
+        isDeepStrictEqual(prior.policy.publisherCustody, bindingPolicy.publisherCustody) &&
+        (existing || (!next.expectedIpns && !saved.recovery && original.allowCreate)) &&
+        isDeepStrictEqual(next, { ...original, ...(existing ? { allowCreate: false, expectedIpns: next.expectedIpns } : {}) }),
         "ens_mirror_verify_published_admission", 409);
     },
     async readReturned() {

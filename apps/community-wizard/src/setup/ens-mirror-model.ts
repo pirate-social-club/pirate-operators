@@ -78,13 +78,19 @@ export function ensMirrorIsConnected(view: Web2EnsMirrorView): boolean {
 /** One failure is often over at the next try, minutes later. */
 export function ensRenewalNeedsOwner(view: Web2EnsMirrorView): boolean {
   return Boolean(
-    view.published && (view.targetIssue || view.publishedStale || view.renewalOverdue || (view.renewal?.consecutiveFailures ?? 0) >= 3),
+    view.recovery || view.published && (view.targetIssue || view.publishedStale || view.renewalOverdue || (view.renewal?.consecutiveFailures ?? 0) >= 3),
   );
 }
 
 /** The server renews the published page by itself. This names a problem; the
  * page offers what fixes it. */
 export function ensRenewalAlert(view: Web2EnsMirrorView): string | undefined {
+  if (view.recovery === "creating")
+    return "Key creation was interrupted. Verify the IPNS identity in Filebase and configure that existing key in setup.";
+  if (view.recovery === "unknown")
+    return "The publication record is missing. Verify the original IPNS identity and configure that existing key in setup.";
+  if (view.recovery === "missing")
+    return "The publication record is missing. Check the original key and publish again if it still opens this page.";
   if (!view.published) return undefined;
   if (view.targetIssue) {
     const issue = {
@@ -176,7 +182,7 @@ export function ensPageState(view: Web2EnsMirrorView | null | undefined): EnsPag
     ...(renewal ? { renewal } : {}),
     ...(renewalCode ? { renewalFix: ENS_FAILED_FIX[renewalCode] } : {}),
     ...(attention ? { attention } : {}),
-    ...(page && !blocked && due
+    ...(page && !blocked && due && (!view.recovery || view.recovery === "missing")
       ? {
           publishInput: {
             confirmPublish: true,
@@ -197,8 +203,9 @@ export function ensPageState(view: Web2EnsMirrorView | null | undefined): EnsPag
 export function ensRowProblem(
   name: Pick<EnsPageState, "content" | "blocked"> & { check?: EnsCheckOutcome | null; attention?: boolean },
 ): "Not published" | "Needs attention" | undefined {
+  if (name.attention) return "Needs attention";
   if (!name.content) return "Not published";
-  return name.attention || name.blocked || name.check === "elsewhere" || name.check === "missing"
+  return name.blocked || name.check === "elsewhere" || name.check === "missing"
     ? "Needs attention"
     : undefined;
 }

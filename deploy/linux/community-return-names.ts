@@ -30,9 +30,9 @@ export interface CopiedNames {
   hns: { name: string; folder: string | null; primary?: never } |
     { name: string; folder: string; primary: Pick<HnsRedirectTls, "tlsCertSha256" | "allowedSpkiSha256"> & { records?: string[] } } | null;
   /** As setup asks for it. `ensName` is null if the copy does not say the name. */
-  ens: { ensName: string | null; ensKey?: { label: string; ipns: string }; ensRpcUrl?: string; publishedRootCid?: string } | null;
+  ens: { ensName: string | null; ensKey?: { label: string; ipns: string }; ensRpcUrl?: string; publishedRootCid?: string; recovery?: "missing" | "creating" } | null;
 }
-interface SavedMirror { ens: string | null; createdIpns?: string | null; published: { ipns: string; rootCid: string } | null }
+interface SavedMirror { recovery?: "missing" | "creating"; ens: string | null; createdIpns?: string | null; published: { ipns: string; rootCid: string } | null }
 
 async function orMissing<T>(reading: Promise<T>): Promise<T | undefined> {
   return reading.catch((error: NodeJS.ErrnoException) => {
@@ -132,6 +132,7 @@ async function copiedEns(opened: string, policy: Web2RuntimeBindingPolicy, trust
     // Without the label setup cannot find the key, and says so itself.
     ...(config && ipns ? { ensKey: { label: config.keyLabel, ipns } } : {}),
     ...(config ? { ensRpcUrl: config.rpcUrl } : {}),
+    ...(!saved ? { recovery: "missing" as const } : saved.recovery ? { recovery: saved.recovery } : {}),
     ...(saved?.published ? { publishedRootCid: saved.published.rootCid } : {}),
   };
 }
@@ -236,9 +237,13 @@ export async function returnedEnsSource(state: string, trust: TrustAnchor, curre
   admissionFile: string, preparing?: Web2BootstrapRelease) {
   const saved = savedEnsMirror(await readPrivateJSON(join(state, "wizard/ens-mirror/web2-ens-mirror-original.json"), 65_536));
   const { published, publicationPin, ens, communityId } = saved;
-  assert(published && publicationPin && ens && communityId && !saved.pendingWrite && !saved.targetConflict && !saved.transition);
+  assert(published && publicationPin && ens && communityId && !saved.targetConflict);
+  // An unacknowledged reservation alone is not evidence of a failed renewal.
+  const pending = saved.pendingWrite;
+  if (pending) assert(pending.rootCid === published.rootCid &&
+    (pending.refreshed || (saved.renewal?.lastFailureAt ?? 0) >= pending.startedAt));
   const { installationId, origin, publisherCustody, ensMirrorAdmissionSha256 } = current;
-  const { ipns, rootCid } = published, limit = 16 * 1024 ** 2;
+  const { ipns } = published, limit = 16 * 1024 ** 2;
   assert(current.schema === "pirate.web2-runtime-binding-policy/1" && current.target.stateRoot === state &&
     current.graph.installationId === installationId && saved.canonicalOrigin === origin && ensMirrorAdmissionSha256 &&
     publisherCustody?.publisher && publisherCustody.keyReference && Number.isSafeInteger(publisherCustody.generation) &&
@@ -251,6 +256,16 @@ export async function returnedEnsSource(state: string, trust: TrustAnchor, curre
     bootstrap.artifactDigest === "0x" + canonicalDigest(bootstrap.files) &&
     current.bootstrapArtifactDigest === bootstrap.artifactDigest && current.bootstrapSourceDigest === bootstrap.sourceDigest);
   const next = await setupPage(admissionFile, ensMirrorAdmissionSha256, trust, installationId, origin);
+  // A retry still needs the original source, even if the destination has
+  // since been published. A later release starts at the settled destination.
+  const history = saved.transition;
+  const change = history?.to === next.receipt.rootCid ? history : undefined;
+  if (change) assert(change.toPin === canonicalDigest({ identity, ensMirrorAdmissionSha256, ipns }));
+  else assert(!history?.pending);
+  const rootCid = change?.from ?? published.rootCid;
+  const sourcePin = change?.fromPin ?? publicationPin;
+  if (published.rootCid !== rootCid) assert(change && published.carSha256 === next.receipt.carSha256 &&
+    published.sourceCommit === next.receipt.sourceCommit);
   assert(next.receipt.rootCid !== rootCid && next.receipt.expectedCommunityId === communityId &&
     next.receipt.sourceCommit === bootstrap.sourceHead && next.ensConfig.ens === ens &&
     !next.ensConfig.allowCreate && next.ensConfig.expectedIpns === ipns &&
@@ -300,10 +315,11 @@ export async function returnedEnsSource(state: string, trust: TrustAnchor, curre
       returned = join(returned, "state/returned");
       continue;
     }
-    assert(page.receipt.rootCid === rootCid && page.receipt.carSha256 === published.carSha256 &&
-      page.receipt.sourceCommit === published.sourceCommit &&
+    assert(page.receipt.rootCid === rootCid &&
+      (published.rootCid !== rootCid || (page.receipt.carSha256 === published.carSha256 &&
+        page.receipt.sourceCommit === published.sourceCommit)) &&
       (page.ensConfig.allowCreate ? !page.ensConfig.expectedIpns && saved.createdIpns === ipns : page.ensConfig.expectedIpns === ipns) &&
-      canonicalDigest({ identity, ensMirrorAdmissionSha256: digest, ipns }) === publicationPin);
+      canonicalDigest({ identity, ensMirrorAdmissionSha256: digest, ipns }) === sourcePin);
     if (preparing) await readAdmittedCar({ ...page, carFile });
     return { rootCid, policy: old.bindingPolicy, admissionFile: file, carFile };
   }

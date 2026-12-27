@@ -1361,7 +1361,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     const result = await ensMirrorAct("ens-publish", input);
     if (result && "outcome" in result && result.outcome.action === "ens-publish") {
       setEnsPublish(
-        result.outcome.state === "unavailable" && view()?.ensMirror?.targetIssue !== "unconfirmed"
+        result.outcome.state === "unavailable" && !view()?.ensMirror?.recovery &&
+          view()?.ensMirror?.targetIssue !== "unconfirmed"
           ? { state: "failed", code: result.outcome.errorCode } : undefined,
       );
       return;

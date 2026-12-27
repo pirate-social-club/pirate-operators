@@ -102,6 +102,7 @@ export const FILES: Record<CopyRoot, RegExp[]> = {
 const LEFT_OUT: Record<CopyRoot, [pattern: RegExp, reason: string][]> = {
   state: [
     [/^inputs\/swarm-auth\.txt$/, "token"],
+    [/^wizard\/ens-mirror\/web2-ens-mirror-initialized\.json$/, "made again"],
     [/^wizard\/ens-mirror\/filebase-ipns\.token$/, "token"],
     [/^wizard\/telegram-bot\/.*\.secret(\..+)?$/, "token"],
     [/^wizard\/community-(media|speech)-vault$/, "token"],

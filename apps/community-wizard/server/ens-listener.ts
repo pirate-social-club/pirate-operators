@@ -41,6 +41,7 @@ export interface PublishEnsListenerInput extends PointerWrite {
   expectedIpns?: string;
   allowCreate: boolean;
   allowLostPublishRecovery?: boolean;
+  beforeKeyCreate?: () => Promise<void>;
   onKeyCreated?: (ipns: string) => Promise<void> | void;
   fetcher?: typeof fetch;
 }
@@ -277,6 +278,7 @@ async function resolveKeyCustody(
   expectedIpns: string | undefined,
   allowCreate: boolean,
   fetcher: typeof fetch,
+  beforeKeyCreate?: () => Promise<void>,
 ): Promise<{ ipns: string; created: boolean }> {
   const existingKeys = await listKeys(token, fetcher);
   const existingIpns = findKeyByLabel(existingKeys, keyLabel);
@@ -299,6 +301,7 @@ async function resolveKeyCustody(
     throw new Error("ens_key_create_not_allowed");
   }
 
+  await beforeKeyCreate?.();
   const genPath = `key/gen?arg=${encodeURIComponent(keyLabel)}`;
   try {
     const res = await filebaseRpc(token, genPath, fetcher);
@@ -325,6 +328,9 @@ async function resolveKeyCustody(
     ) {
       throw error;
     }
+    // On an installed site the reservation survives a crash. A label
+    // observed after a timeout cannot identify the key we created.
+    if (beforeKeyCreate) throw new Error("ens_key_create_failed");
     // Recover lost key/gen reply via read before failing; never retry key/gen blindly.
     const refreshedKeys = await listKeys(token, fetcher);
     const recoveredIpns = findKeyByLabel(refreshedKeys, keyLabel);
@@ -704,6 +710,7 @@ export async function publishEnsListener(
     expectedIpns,
     input.allowCreate,
     fetcher,
+    input.beforeKeyCreate,
   );
   if (created && input.onKeyCreated) {
     await input.onKeyCreated(ipns);

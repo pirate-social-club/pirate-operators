@@ -1,3 +1,4 @@
+import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { ensMirrorOverdue, savedEnsMirror } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
 import { readPrivateJSON } from "./installed-records.ts";
@@ -7,8 +8,11 @@ import { readPrivateJSON } from "./installed-records.ts";
  * that cannot be read stops the renewal, so it counts as overdue. */
 export async function ensRenewalOverdue(folder: string, nowSeconds = Math.floor(Date.now() / 1000)) {
   try {
-    return ensMirrorOverdue(savedEnsMirror(await readPrivateJSON(join(folder, "web2-ens-mirror-original.json"))).published, nowSeconds);
+    const saved = savedEnsMirror(await readPrivateJSON(join(folder, "web2-ens-mirror-original.json")));
+    return !!saved.recovery || ensMirrorOverdue(saved.published, nowSeconds);
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== "ENOENT";
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return true;
+    return lstat(join(folder, "web2-ens-mirror-initialized.json"))
+      .then(() => true, (missing: NodeJS.ErrnoException) => missing.code !== "ENOENT");
   }
 }
