@@ -21,14 +21,14 @@ interface Revision {
   annotationId: number;
   contentHash: string;
 }
-interface Accepted {
+export interface Accepted {
   id: string;
   choiceIds: string[];
   source: Revision;
   idea: string;
   question: TriviaQuestion;
 }
-interface Rejection extends Revision {
+export interface Rejection extends Revision {
   reason: string;
 }
 export interface TriviaBatch {
@@ -87,7 +87,7 @@ function reconstructs(note: string, question: string, answer: string) {
 }
 
 const rank = { artist: 3, verified: 2, community: 1, excluded: 0 };
-function eligible(n: Annotation) {
+export function eligibleAnnotation(n: Annotation) {
   if (!id(n.referentId) || !id(n.annotationId) || !Number.isSafeInteger(n.votes) ||
       !plain(n.text, 1400) || !["artist", "verified", "community"].includes(n.support) ||
       n.votes < 0 || (n.support === "community" && n.votes === 0)) return false;
@@ -98,27 +98,39 @@ function eligible(n: Annotation) {
     (n.text.length >= 100 && chars >= 65 && spaced >= 15) || unspaced >= 50;
 }
 
-function select({ songId, notes, existing = [], rejected = [], reconsider = [] }: TriviaBatch) {
-  const pool: { note: Annotation; source: Revision }[] = [];
-  const slots = 5 - existing.length;
-  if (!id(songId) || slots <= 0 || existing.some(row => row.source.songId !== songId) ||
-      notes.some(note => note.songId !== songId)) return pool;
+export function annotationRevision(note: Annotation): Revision {
+  const { songId, annotationId, referentId } = note;
+  return { songId, annotationId, referentId, contentHash: hash(normalize(note.text)) };
+}
+
+/** A corrupt scan must never be interpreted as an empty song. Keep
+ * disqualified notes here so updates can distinguish them from absences. */
+export function indexAnnotations(songId: number, notes: readonly Annotation[]) {
   const known = new Map<number, Annotation>();
   for (const raw of notes) {
-    if (typeof raw.text !== "string" || raw.text.length > 3000) continue;
+    if (raw.songId !== songId || !id(raw.annotationId) || !id(raw.referentId) ||
+        typeof raw.text !== "string" || raw.text.length > 3000) return;
     const note = { ...raw, text: raw.text.replace(/[\t\r\n ]+/gu, " ").trim() };
     const other = known.get(note.annotationId);
     if (other && (other.referentId !== note.referentId || other.text !== note.text ||
-        other.support !== note.support || other.votes !== note.votes)) return [];
+        other.support !== note.support || other.votes !== note.votes)) return;
     known.set(note.annotationId, note);
   }
+  return known;
+}
+
+export function selectedAnnotations({ songId, notes, existing = [], rejected = [], reconsider = [] }: TriviaBatch) {
+  const pool: { note: Annotation; source: Revision }[] = [];
+  const slots = 5 - existing.length;
+  if (!id(songId) || slots <= 0 || existing.some(row => row.source.songId !== songId)) return pool;
+  const known = indexAnnotations(songId, notes);
+  if (!known) return pool;
   const used = existing.map(row => row.source);
   let bytes = 0;
-  for (const note of [...known.values()].filter(eligible).sort((a, b) =>
+  for (const note of [...known.values()].filter(eligibleAnnotation).sort((a, b) =>
     rank[b.support] - rank[a.support] || b.votes - a.votes || a.annotationId - b.annotationId)) {
-    const { annotationId, referentId } = note;
-    const contentHash = hash(normalize(note.text));
-    const source = { songId, annotationId, referentId, contentHash };
+    const source = annotationRevision(note);
+    const { annotationId, referentId, contentHash } = source;
     if (used.some(r => r.referentId === referentId || r.annotationId === annotationId || r.contentHash === contentHash) ||
         rejected.some(r => r.songId === songId && r.annotationId === annotationId &&
           r.referentId === referentId && r.contentHash === contentHash &&
@@ -133,14 +145,14 @@ function select({ songId, notes, existing = [], rejected = [], reconsider = [] }
   return pool;
 }
 
-function limits(pool: ReturnType<typeof select>, occupied: number) {
+function limits(pool: ReturnType<typeof selectedAnnotations>, occupied: number) {
   const maxQuestions = occupied === 0 && pool.length === 1 && pool[0].note.support !== "artist"
     ? 0 : Math.min(pool.length, Math.max(0, 5 - occupied));
   return { maxQuestions, maxCalls: maxQuestions ? maxQuestions + 1 : 0 };
 }
 
 export function previewTrivia(batch: TriviaBatch) {
-  return limits(select(batch), batch.existing?.length ?? 0);
+  return limits(selectedAnnotations(batch), batch.existing?.length ?? 0);
 }
 
 type Draft = z.infer<typeof draft>;
@@ -175,7 +187,7 @@ function duplicate(previous: Accepted[], q: Draft) {
  * cancellation before every call. Never retry an uncertain completion here. */
 export async function generateTrivia(batch: TriviaBatch, complete: Completion): Promise<Result> {
   const { songId, existing = [] } = batch;
-  const pool = select(batch);
+  const pool = selectedAnnotations(batch);
   const { maxQuestions } = limits(pool, existing.length);
   const accepted: Accepted[] = [];
   const rejected: Rejection[] = [];

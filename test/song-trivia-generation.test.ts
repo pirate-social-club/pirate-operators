@@ -2,9 +2,10 @@
 // position-dependent key or stale rejection would affect the whole quiz.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { applyTriviaUpdate, planTriviaUpdate } from "../services/song-trivia-updates.ts";
 import { validTrivia } from "../packages/community/song-trivia.ts";
 import {
-  englishQuiz, generateTrivia, previewTrivia, type Annotation, type Completion, type TriviaBatch,
+  annotationRevision, englishQuiz, generateTrivia, previewTrivia, type Annotation, type Completion, type TriviaBatch,
 } from "../services/song-trivia-generation.ts";
 
 const ticket: Annotation = {
@@ -241,4 +242,124 @@ test("a prompt and answer cannot reconstruct an annotation even when each uses s
   });
   assert.equal(result.accepted.length, 0);
   assert.equal(result.rejected[0].reason, "failed_check");
+});
+// A check must never infer a deletion from a failed read, leak notes into a
+// stored plan, or authorize an update with an old source or stale hidden set.
+async function originalQuiz() {
+  const result = await generateTrivia(source, async request => {
+    if (request.stage === "write") return { questions: [first, second] };
+    const { question, choices } = JSON.parse(request.messages[1].content);
+    const a = question === first.question;
+    const correct = a ? first.choices[0] : second.choices[1];
+    return { reason: "ok", answer: "ABCD"[choices.indexOf(correct)],
+      evidence: a ? first.evidence : second.evidence, explanation: a ? explanation : "The two friends can tune in if calls fail." };
+  });
+  assert.ok(result.quiz);
+  return { songId: 7, postRevision: "version-1", sequence: 0, items: result.accepted, masterRevision: result.quiz.revision };
+}
+const completeScan = (sequence: number, notes: Annotation[] = [ticket, radio]) =>
+  ({ kind: "complete" as const, sequence, postRevision: "version-1", songId: 7, notes });
+const extra: Annotation = {
+  ...radio, referentId: 33, annotationId: 93, votes: 5,
+  text: "The conductor used a borrowed bicycle bell as a cue. Its high pitch could still be heard by the dancers above the noise of the crowd.",
+};
+
+test("complete checks hide missing evidence, reserve its slot and restore the same master if it returns", async () => {
+  const state = await originalQuiz();
+  for (const scan of [
+    { ...completeScan(1), kind: "incomplete" as const }, completeScan(0),
+    completeScan(1, [ticket, { ...radio, songId: 99 }]),
+    completeScan(1, [ticket, { ...ticket, text: "conflict" }]),
+  ]) assert.deepEqual(planTriviaUpdate(state, scan), { kind: "incomplete" });
+  assert.deepEqual(planTriviaUpdate(state, { ...completeScan(1), postRevision: "retitled" }), { kind: "mismatch" });
+  const same = planTriviaUpdate(state, completeScan(1, [{ ...radio, votes: 20 }, ticket]));
+  assert.equal(same.kind, "complete");
+  assert.equal(same.offer, undefined);
+  assert.equal(same.masterChanged, false);
+  assert.equal(same.quiz?.revision, state.masterRevision);
+  const absent = planTriviaUpdate(same.next, completeScan(2, [ticket]));
+  assert.equal(absent.kind, "complete");
+  assert.equal(absent.masterChanged, true);
+  assert.equal(absent.quiz?.questions.length, 1);
+  assert.equal(absent.openSlots, 3);
+  assert.deepEqual(absent.next.absent, [state.items[1].id]);
+  assert.deepEqual(planTriviaUpdate(absent.next, completeScan(2, [ticket])), { kind: "incomplete" });
+  const back = planTriviaUpdate(absent.next, completeScan(3));
+  assert.equal(back.kind, "complete");
+  assert.equal(back.quiz?.revision, state.masterRevision);
+  assert.deepEqual(back.next.absent, []);
+  assert.equal(back.offer, undefined);
+  const gone = planTriviaUpdate(absent.next, completeScan(3, [ticket]));
+  assert.equal(gone.kind, "complete");
+  assert.equal(gone.next.items.length, 1);
+  assert.equal(gone.openSlots, 4);
+  assert.deepEqual(gone.removed, [state.items[1].id]);
+  const lone = planTriviaUpdate(state, completeScan(1, [radio]));
+  assert.equal(lone.kind, "complete");
+  assert.equal(lone.quiz, undefined, "one community question alone is not a publishable quiz");
+  for (const changed of [{ ...radio, votes: 0 }, { ...radio, text: radio.text + " Corrected." }]) {
+    const update = planTriviaUpdate(state, completeScan(1, [ticket, changed]));
+    assert.equal(update.kind, "complete");
+    assert.equal(update.openSlots, 4);
+    assert.deepEqual(update.removed, [state.items[1].id]);
+    assert.equal(update.offer?.maxQuestions ?? 0, changed.votes ? 1 : 0);
+  }
+});
+
+test("a hidden question retains its slot and a full quiz never requests more", async () => {
+  const state = await originalQuiz();
+  const more = [1, 2, 3].map(n => ({
+    ...radio, annotationId: 100 + n, referentId: 40 + n, text: radio.text + " Note " + n,
+  }));
+  const items = [...state.items, ...more.map((note, i) => ({
+    ...state.items[1], id: "extra" + i, source: annotationRevision(note),
+    choiceIds: ["a", "b", "c", "d"].map(id => id + i),
+  }))];
+  const full = planTriviaUpdate({ ...state, items, hidden: [items[1].id] },
+    completeScan(1, [extra, ...more, ticket, radio]));
+  assert.equal(full.kind, "complete");
+  assert.equal(full.openSlots, 0);
+  assert.equal(full.offer, undefined);
+  assert.equal(full.quiz?.questions.length, 4);
+  assert.ok(!full.quiz?.questions.some(item => item.referentId === radio.referentId));
+});
+
+test("only explicit confirmation with unchanged evidence can send the new notes to a writer", async () => {
+  const state = await originalQuiz();
+  const plan = planTriviaUpdate(state, completeScan(1, [extra, ticket, radio]));
+  assert.equal(plan.kind, "complete");
+  assert.ok(plan.offer);
+  assert.equal(plan.offer.maxQuestions, 1);
+  assert.equal(plan.offer.maxCalls, 2);
+  assert.equal(plan.masterChanged, false);
+  for (const note of [extra, ticket, radio]) assert.equal(JSON.stringify(plan).includes(note.text), false);
+  const ordered = planTriviaUpdate(state, completeScan(1, [radio, ticket, { ...extra, votes: 8 }]));
+  assert.deepEqual(ordered, plan);
+  const fresh = completeScan(2, [ticket, radio, extra]);
+  for (const scan of [completeScan(1), completeScan(2, [ticket, radio, { ...extra, text: extra.text + " Edited." }]),
+    { ...fresh, kind: "incomplete" as const }, { ...fresh, postRevision: "edited" }]) {
+    assert.equal((await applyTriviaUpdate(plan.next, scan, plan.offer, unused)).kind, "stale");
+  }
+  assert.equal((await applyTriviaUpdate({ ...plan.next, hidden: [state.items[1].id] }, fresh, plan.offer, unused)).kind, "stale");
+  assert.equal((await applyTriviaUpdate(plan.next, fresh, undefined, unused)).kind, "stale");
+  let calls = 0;
+  const added = await applyTriviaUpdate(plan.next, fresh, plan.offer, async request => {
+    calls++;
+    const body = JSON.parse(request.messages[1].content);
+    if (request.stage === "write") {
+      assert.deepEqual(body.notes, [{ id: extra.annotationId, text: extra.text }]);
+      assert.deepEqual(body.covered, [first.idea, second.idea]);
+      return { questions: [{ id: 93, idea: "Bell cue", question: "Why did the conductor choose a bicycle bell?",
+        choices: ["To imitate a tram", "To signal the dancers", "To quiet the crowd", "To open the concert"],
+        answer: "B", evidence: "heard by the dancers" }] };
+    }
+    return { reason: "ok", answer: "ABCD"[body.choices.indexOf("To signal the dancers")],
+      evidence: "heard by the dancers", explanation: "Its sound carried over the audience and helped the performers keep time." };
+  });
+  assert.equal(calls, 2);
+  assert.equal(added.kind, "applied");
+  assert.equal(added.quiz?.questions.length, 3);
+  assert.equal(added.quiz?.revision, englishQuiz(7, added.next.items).revision);
+  assert.equal(added.masterChanged, true);
+  assert.equal((await applyTriviaUpdate(added.next, completeScan(3, fresh.notes), plan.offer, unused)).kind, "stale");
 });
