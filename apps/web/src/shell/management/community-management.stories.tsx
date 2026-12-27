@@ -84,7 +84,7 @@ function ManagementFixture(props: FixtureProps) {
       allowanceCents: props.trivia === "uncapped" || props.trivia === "unknown" ? null : 620,
       balanceCents: props.trivia === "restricted" || props.trivia === "unknown" ? null : refreshed() ? 310 : props.trivia === "depleted" ? 0 : 1840,
       models: [
-        ...(props.trivia === "removed" ? [] : [{ id: "openai/gpt-6.3-astra", name: "GPT-6.3 Astra · Low", maxCents: 59, recommended: true }]),
+        ...(props.trivia === "removed" ? [] : [{ id: "openai/gpt-6.3-astra", name: "GPT-6.3 Astra · Low", maxCents: 72, recommended: true }]),
         { id: "mistralai/mistral-5-flash", name: "Mistral 5 Flash", maxCents: 1 },
         { id: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash 1214", maxCents: 2 },
       ],

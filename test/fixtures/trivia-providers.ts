@@ -8,7 +8,7 @@ export function triviaProviders() {
   const paths: string[] = [];
   const state = {
     balance: 1, remaining: 2 as number | null, scope: true, management: false,
-    age: 4, structured: true, offline: false, redirect: false, oversized: false,
+    custody: true, experimental: false, age: 4, structured: true, offline: false, redirect: false, oversized: false,
     rate: "0.00004", routes: true, now: Date.UTC(2026, 11, 27),
   };
   const send = async (request: Request) => {
@@ -31,6 +31,10 @@ export function triviaProviders() {
     if (state.offline) throw Error(routerToken);
     if (state.redirect) return Response.redirect("https://example.invalid/");
     if (state.oversized) return new Response(" ".repeat(5_000_000) + "{}");
+    const routes = [
+      [model, "openai"],
+      ...(state.experimental ? [["deepseek/deepseek-v4.1-flash-1214", "deepinfra/fp8"], ["mistralai/mistral-5-flash", "mistral/zdr"]] : []),
+    ];
     switch (url.pathname) {
       case "/api/v1/key":
         return Response.json({ data: {
@@ -41,15 +45,15 @@ export function triviaProviders() {
         return state.scope ? Response.json({ data: { total_credits: state.balance, total_usage: 0 } })
           : new Response(null, { status: 403 });
       case "/api/v1/models/user":
-        return Response.json({ data: [{ id: model, name: routerToken, created: state.now / 1000 - 86400 * state.age }] });
+        return Response.json({ data: routes.map(([id]) => ({ id, name: routerToken, created: state.now / 1000 - 86400 * state.age })) });
       case "/api/v1/endpoints/zdr":
-        return Response.json({ data: [{
-          model_id: model, tag: state.routes ? "openai" : "unreviewed", status: 0,
-          pricing: { prompt: "0.000008", completion: state.rate, request: "0", internal_reasoning: "0" },
+        return Response.json({ data: routes.map(([model_id, route]) => ({
+          model_id, tag: state.routes ? route : "unreviewed", status: 0,
+          pricing: { prompt: "0.000008", completion: state.rate, request: 0, internal_reasoning: "0" },
           supported_parameters: ["reasoning", "max_tokens", "response_format", ...(state.structured ? ["structured_outputs"] : [])],
-        }] });
+        })) });
       default: throw Error("Unexpected provider request");
     }
   };
-  return { state, paths, trivia: { send, now: () => state.now } };
+  return { state, paths, trivia: { send, now: () => state.now, available: () => state.custody } };
 }

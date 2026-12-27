@@ -8,7 +8,7 @@ import {
 import { privateDirectory, type OperationLease } from "./backend-state.ts";
 import { checkGenius, type GeniusTransport } from "./genius-trivia.ts";
 import { readPrivateJSON } from "./installed-records.ts";
-import type { createManagedKeyClient } from "./managed-key-channel.ts";
+import { waitForKeyService, type createManagedKeyClient } from "./managed-key-channel.ts";
 import { checkRouter } from "./trivia-router.ts";
 import { replacePrivateFile } from "./web2-paired-page.ts";
 
@@ -109,6 +109,13 @@ export async function openCommunityTrivia(input: TriviaCustody & {
     const bytes = Buffer.concat([cipher.update(Buffer.from(sealed.ciphertext, "base64url")), cipher.final()]);
     try { return bytes.toString("utf8"); } finally { bytes.fill(0); }
   }
+  async function withKey<T>(use: (key: Uint8Array) => Promise<T>) {
+    let acquired = false;
+    return waitForKeyService(() => channel.withKey(keyRef, keyGeneration, key => {
+      acquired = true;
+      return use(key);
+    }), () => acquired);
+  }
   async function load(): Promise<Connection> {
     await lease.assertHeld();
     await privateDirectory(directory);
@@ -117,10 +124,11 @@ export async function openCommunityTrivia(input: TriviaCustody & {
       record = await readPrivateJSON(join(directory, name), 16_384);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      await withKey(async () => undefined);
       return { view: { generation: 0, requestId: null, saved: null }, genius: null, router: null };
     }
     insist(Number.isSafeInteger(record.generation) && record.generation > 0, "trivia_record_invalid", 503);
-    return channel.withKey(keyRef, keyGeneration, async key => {
+    return withKey(async key => {
       const connection: Connection = JSON.parse(unseal(key, "connection", record.generation, record));
       insist(connection.view.generation === record.generation, "trivia_record_invalid", 503);
       return connection;
@@ -146,11 +154,11 @@ export async function openCommunityTrivia(input: TriviaCustody & {
     const prior = async (purpose: "genius" | "router") => {
       const sealed = before[purpose];
       insist(sealed, "trivia_key_required", 409);
-      return channel.withKey(keyRef, keyGeneration, async key => unseal(key, purpose, generation, sealed));
+      return withKey(async key => unseal(key, purpose, generation, sealed));
     };
     async function store(id: string, next: TriviaView["saved"], genius?: string, router?: string) {
       const version = generation + 1;
-      const record = await channel.withKey(keyRef, keyGeneration, async key => {
+      const record = await withKey(async key => {
         const connection: Connection = {
           view: { generation: version, requestId: id, saved: next },
           genius: next ? seal(key, "genius", version, secret(genius)) : null,
@@ -185,13 +193,13 @@ export async function openCommunityTrivia(input: TriviaCustody & {
       return outcome("ok", { checkId: stage(generation, token).checkId });
     }
     insist(op === "router" || op === "refresh" || op === "save", "unknown_trivia_action", 404);
-    if (op === "save") fields("checkId", "requestId", "model", "dailyCents");
+    if (op === "save") fields("checkId", "requestId", "model", "dailyCents", "maxCents");
     else if (op === "router") fields("checkId", "secret");
     else fields("checkId");
     const draft = checkId === null && saved ? undefined : current(checkId, generation);
     const id = op === "save" ? requestId() : undefined;
     const router = op === "router" ? secret(body.secret) : draft?.router?.toString() ?? await prior("router");
-    const check = await checkRouter(router, send, now(), saved?.model);
+    const check = await checkRouter(router, send, now());
     if (typeof check === "string") return outcome(check);
     if (draft) current(checkId, generation);
     if (op === "router") {
@@ -205,19 +213,21 @@ export async function openCommunityTrivia(input: TriviaCustody & {
     if (op === "refresh") {
       const pair = draft ?? stage(generation);
       pair.check = check;
+      pair.checkId = randomBytes(24).toString("hex");
       return outcome("ok", { check, checkId: pair.checkId });
     }
     const { model, dailyCents } = body;
     const selected = check.models.find(item => item.id === model);
     const quoted = (draft?.check ?? saved?.check)?.models.find(item => item.id === model);
-    if (draft) draft.check = check;
     const initial = !saved || !!draft?.router;
     if (!selected || !quoted || selected.maxCents > quoted.maxCents ||
+        body.maxCents !== quoted.maxCents ||
         typeof dailyCents !== "number" || !Number.isSafeInteger(dailyCents) || dailyCents < 1 ||
         preferenceError(selected, dailyCents) ||
         (initial && (routerCredit(check).cents === null || creditProblem(check, Math.max(100, selected.maxCents))))) {
       const pair = draft ?? stage(generation);
       pair.check = check;
+      pair.checkId = randomBytes(24).toString("hex");
       return outcome("review", { check, checkId: pair.checkId });
     }
     return store(id!, { model: selected.id, dailyCents, check }, draft?.genius?.toString() ?? await prior("genius"), router);

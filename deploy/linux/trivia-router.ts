@@ -19,20 +19,28 @@ function amount(value: unknown): number {
   return value;
 }
 
+function cents(value: number) {
+  const scaled = Math.max(0, value) * 100;
+  // Correct binary rounding just below an exact cent without rounding up
+  // an actual fractional credit.
+  return Math.floor(scaled + Math.min(1e-9, Number.EPSILON * scaled));
+}
+
 function nanoUsd(value: unknown) {
+  if (value === 0) return 0;
   if (typeof value !== "string" || !/^(?:0|1)(?:\.\d{1,9})?$/.test(value)) return null;
   const [whole, decimal = ""] = value.split(".");
   return Number(whole) * 1e9 + Number(decimal.padEnd(9, "0"));
 }
 
-function eligible(catalog: unknown, providers: unknown, now: number, saved?: string) {
+function eligible(catalog: unknown, providers: unknown, now: number) {
   if (!Array.isArray(catalog) || !Array.isArray(providers)) throw Error();
   const models: TriviaModel[] = [];
   for (const { id, name, route, recommended } of candidates) {
     const entry = catalog.find(row => row?.id === id);
     if (!Number.isSafeInteger(entry?.created) || entry.created <= 0 || entry.created * 1000 > now) continue;
     const recent = now - entry.created * 1000 < 30 * 86_400_000;
-    if (!recent && saved !== id) continue;
+    // Age affects recommendations only. A release date never revokes a connection.
     const matched = providers.filter(row => row?.model_id === id && row.tag === route);
     const endpoint = matched[0];
     if (matched.length !== 1 || endpoint.status !== 0 || endpoint.safety_retention === true ||
@@ -47,9 +55,9 @@ function eligible(catalog: unknown, providers: unknown, now: number, saved?: str
 }
 
 export async function checkRouter(
-  token: string, send: (request: Request) => Promise<Response>, now: number, saved?: string,
+  token: string, send: (request: Request) => Promise<Response>, now: number,
 ): Promise<RouterCheck | "offline" | "rejected"> {
-  const signal = AbortSignal.timeout(12_000);
+  const signal = AbortSignal.timeout(20_000);
   async function get(path: Path): Promise<unknown> {
     const response = await send(new Request("https://openrouter.ai/api/v1/" + path, {
       method: "GET", redirect: "error", signal, headers: { authorization: "Bearer " + token, accept: "application/json" },
@@ -60,7 +68,7 @@ export async function checkRouter(
       if (response.status === 401 || response.status === 403) throw new Rejected();
       throw Error();
     }
-    const bytes = await readBoundedStream(response.body, path === "key" || path === "credits" ? 65_536 : 4_000_000);
+    const bytes = await readBoundedStream(response.body, path === "key" || path === "credits" ? 65_536 : 8_000_000);
     const data = object(JSON.parse(new TextDecoder().decode(bytes))).data;
     if (data == null) throw Error();
     return data;
@@ -70,16 +78,16 @@ export async function checkRouter(
     if (key.is_management_key !== false || key.is_provisioning_key !== false) return "rejected";
     const limited = key.limit !== null;
     if (limited ? amount(key.limit) < 0 || amount(key.limit_remaining) > amount(key.limit) : key.limit_remaining !== null) throw Error();
-    const allowanceCents = limited ? Math.floor(Math.max(0, amount(key.limit_remaining)) * 100) : null;
+    const allowanceCents = limited ? cents(amount(key.limit_remaining)) : null;
     const balance = await get("credits");
     let balanceCents: number | null = null;
     if (balance !== null) {
       const credit = object(balance);
       const total = amount(credit.total_credits), used = amount(credit.total_usage);
       if (total < 0 || used < 0) throw Error();
-      balanceCents = Math.floor(Math.max(0, total - used) * 100);
+      balanceCents = cents(total - used);
     }
-    const models = eligible(await get("models/user"), await get("endpoints/zdr"), now, saved);
+    const models = eligible(await get("models/user"), await get("endpoints/zdr"), now);
     return { allowanceCents, balanceCents, models };
   } catch (error) {
     return error instanceof Rejected ? "rejected" : "offline";

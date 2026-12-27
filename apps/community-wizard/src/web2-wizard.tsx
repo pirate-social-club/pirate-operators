@@ -62,7 +62,6 @@ import { DifferentWalletPage, RegisterApprovalPage } from "./setup/wallet-pages.
 import { CommunityNameStep } from "./web2-identity.tsx";
 import type { TriviaOutcome } from "../../../deploy/linux/community-trivia.ts";
 import { PairedTrivia } from "./setup/paired-trivia.tsx";
-import { GeniusPage } from "./setup/genius-page.tsx";
 import { SpeechPage } from "./setup/speech-pages.tsx";
 import { saveRefusal, type SaveRefusal } from "./setup/save-refusal.ts";
 import { askedActivationUntil, keepAskedActivation, keepSentActivation, sentActivation, type SentActivation } from "./setup/sent-activation.ts";
@@ -358,42 +357,14 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
           if (connection && typeof body.generation === "number" && connection.generation === body.generation + 1 &&
               typeof body.requestId === "string" && connection.requestId === body.requestId)
             return { action: "trivia-setup", state: "saved" };
-          if (connection?.generation !== body.generation || (error as { status?: number }).status === 409)
+          if (connection?.generation !== body.generation)
             leaveDetail();
         } catch (lost) {
           if (isWeb2SessionEnded(lost)) setFailure({ kind: "session-ended" });
         }
       }
+      if ((error as { code?: string })?.code === "trivia_check_expired") throw error;
       throw Error("trivia_unconfirmed");
-    } finally {
-      setBusy(false);
-    }
-  }
-  // The original single-provider adapter is only supplied by the legacy fixture.
-  const [geniusOpen, setGeniusOpen] = createSignal(false);
-  const genius = () => view()?.genius;
-  async function changeGenius(token: string | null) {
-    if (busy() || view()?.busy || !genius()) return "Please wait and try again.";
-    setBusy(true);
-    try {
-      const generation = genius()!.generation;
-      const snap = token === null
-        ? await send("genius-disconnect", { generation })
-        : await send("genius-save", { token, generation });
-      setSnapshot(snap);
-      const outcome = snap.view.outcome;
-      if (outcome?.action === "genius-disconnect" || (outcome?.action === "genius-save" && outcome.state === "token-saved"))
-        return;
-      return outcome?.action === "genius-save" && outcome.state === "declined"
-        ? "Genius declined that token. Copy the client access token again."
-        : "Couldn’t reach Genius. Try again later.";
-    } catch (error) {
-      if (isWeb2SessionEnded(error)) setFailure({ kind: "session-ended" });
-      else {
-        try { setSnapshot(await api.state()); }
-        catch (lost) { if (isWeb2SessionEnded(lost)) setFailure({ kind: "session-ended" }); }
-      }
-      return "Couldn’t confirm the change. Check the connection before trying again.";
     } finally {
       setBusy(false);
     }
@@ -2592,14 +2563,6 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
           <Match when={!snapshot()}>
             <WaitPage kind="resuming" />
           </Match>
-          <Match when={geniusOpen() && !failure() && !view()?.trivia}>
-            <GeniusPage
-              connected={genius()?.connected ?? false}
-              busy={speechBusy()}
-              onBack={() => setGeniusOpen(false)}
-              onChange={changeGenius}
-            />
-          </Match>
           <Match when={media() === null && (!continuation() || storageDetour())}>
             <StatusPage kind="cant-continue" />
           </Match>
@@ -2680,7 +2643,6 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
               </Match>
               <Match when={speechDetour() || speechNeedsRepair() || activeScreen() === "speech"}>
                 <SpeechPage
-                  trivia={!view()?.trivia && !continuation() && genius() ? { connected: genius()!.connected, open: () => setGeniusOpen(true) } : undefined}
                   busy={speechBusy()}
                   confirming={recoveringSpeechSave() || speechKey.confirming()}
                   checkFirst={speechKey.checkFirst()}
@@ -2986,16 +2948,6 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                                 kind="Genius and OpenRouter"
                                 onOpen={() => setSettingsDetail("trivia")}
                                 value={{ text: connection().saved ? "Saved, off" : "Not connected" }}
-                              />
-                            )}
-                          </Show>
-                          <Show when={!view()?.trivia && genius()}>
-                            {(saved) => (
-                              <SettingsRow
-                                name="Genius"
-                                kind="Song trivia"
-                                onOpen={() => setGeniusOpen(true)}
-                                value={{ text: saved().connected ? "Connected" : "Not connected" }}
                               />
                             )}
                           </Show>

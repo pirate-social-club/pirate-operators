@@ -1072,6 +1072,10 @@ export async function createWeb2Setup(
     if (input.telegram)
       telegramCache = await input.telegram.read().catch(() => telegramCache);
   }
+  async function refreshTrivia() {
+    if (!busy && !trivia && input.trivia)
+      trivia = await input.trivia.read().catch(() => undefined);
+  }
   async function refreshSpeech() {
     if (input.speechCredential && !busy)
       speechCache = await speech.read().catch(() => speechCache);
@@ -2408,6 +2412,7 @@ export async function createWeb2Setup(
     refreshBackupCopy,
     refreshTelegram,
     refreshSpeech,
+    refreshTrivia,
     snapshotWithTime() {
       const serverTimeSeconds = clock();
       return { view: snapshot(serverTimeSeconds), serverTimeSeconds };

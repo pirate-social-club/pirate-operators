@@ -29,9 +29,17 @@ test("phone setup checks both keys and reconciles a lost Save reply without acti
     await expect(router).toHaveAttribute("type", "password");
     await button("Back").click();
     await button("Continue").click();
-    await button("Skip").click();
+    await button("Cancel").click();
     await expect(row).toContainText("Not connected");
     await row.click();
+    await genius.fill(geniusToken);
+    await button("Continue").click();
+    await expect(router).toBeVisible();
+    state.now += 16 * 60_000;
+    await router.fill(routerToken);
+    await button("Check key").click();
+    await expect(page.getByText(/check expired/)).toBeVisible();
+    await expect(genius).toHaveValue("");
     await genius.fill(geniusToken);
     await button("Continue").click();
     state.balance = 0.99;
@@ -47,6 +55,12 @@ test("phone setup checks both keys and reconciles a lost Save reply without acti
     await page.getByRole("button", { name: /GPT-6.3 Astra/ }).click();
     await expect(button("Save")).toBeEnabled();
     await expect(page.getByText(/Up to .0.72 per song/)).toBeVisible();
+    state.routes = false;
+    await button("Save").click();
+    await expect(page.getByText("This model is no longer available. Refresh models or choose another.")).toBeVisible();
+    state.routes = true;
+    await button("Refresh models").click();
+    await expect(button("Save")).toBeEnabled();
     await page.screenshot({ path: info.outputPath("trivia-ready.png"), fullPage: true });
     let saves = 0;
     await page.route("**/api/web2/trivia-setup", async route => {

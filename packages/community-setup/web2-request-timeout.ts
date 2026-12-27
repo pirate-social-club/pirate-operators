@@ -13,6 +13,9 @@ export function web2RequestTimeoutMs(method: string, path: string) {
       return 420_000;
     case "/api/web2/install":
       return 360_000;
+    // Allow a bounded provider check and temporary managed-key recovery.
+    case "/api/web2/trivia-setup":
+      return 90_000;
     case "/api/web2/installation-reselect":
     case "/api/web2/installation-status":
     case "/api/web2/installation-observe":

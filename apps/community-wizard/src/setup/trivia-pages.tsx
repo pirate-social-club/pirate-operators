@@ -30,7 +30,7 @@ interface TriviaSetupProps {
   checkRouter: (key: string) => Promise<RouterCheck | Failure>;
   refresh: () => Promise<RouterCheck | Failure>;
   disconnect: () => Promise<void>;
-  enable: (settings: TriviaPreferences) => Promise<void | RouterCheck | Failure>;
+  enable: (settings: TriviaPreferences, displayedMaxCents: number) => Promise<void | RouterCheck | Failure>;
   onBack: () => void;
   onSkip: () => void;
 }
@@ -40,7 +40,7 @@ const keys = "https://openrouter.ai/settings/keys";
 
 // A one-time setup guard, independent of the daily spending cap. The host
 // must recheck the same constraint with fresh provider values at activation.
-function activationProblem(check: RouterCheck, maxCents: number) {
+function activationProblem(check: RouterCheck, maxCents: number, saveOnly?: boolean) {
   if (check.balanceCents === null && check.allowanceCents === null) {
     return { message: "Set a key limit of at least $1 to continue.", action: "Set a key limit", href: keys };
   }
@@ -48,7 +48,7 @@ function activationProblem(check: RouterCheck, maxCents: number) {
   if (!issue) return null;
   const message = maxCents > 100
     ? "There must be enough credit for one song."
-    : "At least $1 must be available to enable trivia.";
+    : saveOnly ? "At least $1 must be available to save this connection." : "At least $1 must be available to enable trivia.";
   return { message, ...issue };
 }
 
@@ -63,7 +63,7 @@ export function TriviaSetup(props: TriviaSetupProps) {
   const [page, setPage] = createSignal(start.page);
   const [secret, setSecret] = createSignal("");
   const [busy, setBusy] = createSignal(false);
-  const [error, setError] = createSignal<Failure | "save" | "review" | undefined>("error" in start ? start.error : undefined);
+  const [error, setError] = createSignal<Failure | "save" | "review" | "expired" | undefined>("error" in start ? start.error : undefined);
   const [check, setCheck] = createSignal<RouterCheck | undefined>(start.page === "models" ? start.check : undefined);
   const [model, setModel] = createSignal(start.page === "models" ? start.model ?? "" : "");
   const [open, setOpen] = createSignal(start.page === "models" && !!start.open);
@@ -73,7 +73,7 @@ export function TriviaSetup(props: TriviaSetupProps) {
   const selected = () => check()?.models.find(item => item.id === model());
   const problem = () => preferenceError(selected(), limit());
   const [preferencesOnly, setPreferencesOnly] = createSignal(false);
-  const guard = () => !preferencesOnly() ? check() && activationProblem(check()!, selected()?.maxCents ?? 0) : null;
+  const guard = () => !preferencesOnly() ? check() && activationProblem(check()!, selected()?.maxCents ?? 0, props.saveOnly) : null;
   const unknown = () => check()?.balanceCents === null && check()?.allowanceCents === null;
   const credit = () => routerCredit(check()!);
   const first = () => page() === "genius";
@@ -151,12 +151,21 @@ export function TriviaSetup(props: TriviaSetupProps) {
           setPage("models");
         }
       } else if (selected() && limit()) {
-        const result = await props.enable({ model: model(), dailyCents: limit()! });
+        const result = await props.enable({ model: model(), dailyCents: limit()! }, selected()!.maxCents);
         if (typeof result === "string") setError(result);
         else if (result) { setCheck(result); setError("review"); }
       }
-    } catch {
-      setError(checked() && !refresh ? "save" : "offline");
+    } catch (failure) {
+      if ((failure as { code?: string })?.code === "trivia_check_expired") {
+        setReturning(false);
+        setPreferencesOnly(false);
+        setPage(connected ? "router" : "genius");
+        setAccepted(!!connected);
+        setModel(connected?.model ?? "");
+        setCheck(undefined);
+        setOpen(false);
+        setError("expired");
+      } else setError(checked() && !refresh ? "save" : "offline");
     } finally {
       pending = false;
       setBusy(false);
@@ -185,7 +194,7 @@ export function TriviaSetup(props: TriviaSetupProps) {
               </For>
               <p class="flex justify-between gap-2 text-sm">Model <bdi>{connected?.check.models.find(item => item.id === connected.model)?.name ?? "Unavailable"}</bdi></p>
               <Show when={props.saveOnly && connected}>
-                {saved => <p class="flex justify-between gap-2 text-sm">Last checked · {routerCredit(saved().check).label}
+                {saved => <p class="flex justify-between gap-2 text-sm">{routerCredit(saved().check).label} at last save
                   <bdi>{routerCredit(saved().check).amount}</bdi></p>}
               </Show>
               <Button class="self-start" variant="outline" onClick={() => {
@@ -220,6 +229,9 @@ export function TriviaSetup(props: TriviaSetupProps) {
               : checked() ? "Choose the model that writes your questions."
               : { before: "Create a key on ", link: { label: "OpenRouter", href: keys }, after: " with at least $1 available for trivia." }}
           />
+          <Show when={props.saveOnly && first() && !connected && !returning()}>
+            <p class="text-sm text-muted-foreground">Posting a song does not start a quiz. Saving both keys keeps generation off.</p>
+          </Show>
           <Show when={!returning()} fallback={
             <div class="flex justify-between rounded-xl bg-card p-4">Genius <span class="text-success">Connected</span></div>
           }>
@@ -230,7 +242,7 @@ export function TriviaSetup(props: TriviaSetupProps) {
                 value={secret()}
                 disabled={busy()}
                 onInput={value => { setSecret(value); setError(undefined); }}
-                error={error() === "rejected" ? first() ? "Genius declined this token. Copy it again." : "OpenRouter declined this key. Copy it again." : undefined}
+                error={error() === "rejected" ? first() ? "Genius declined this token. Copy it again." : "OpenRouter declined this key. Use a standard API key." : undefined}
               />
             }>
               {result => (
@@ -289,6 +301,8 @@ export function TriviaSetup(props: TriviaSetupProps) {
           </Show>
           <Show when={error() === "offline"}><SetupAlert>Couldn’t reach {provider()}. {checked() ? "Try again." : first() ? "Paste the token again." : "Paste the key again."}</SetupAlert></Show>
           <Show when={error() === "rejected" && checked()}><SetupAlert>OpenRouter declined this key. Change key to continue.</SetupAlert></Show>
+          <Show when={error() === "expired"}><SetupAlert>The key check expired. Enter the key again to continue.</SetupAlert></Show>
+          <Show when={error() === "review" && !selected()}><SetupAlert>This model is no longer available. Refresh models or choose another.</SetupAlert></Show>
           <Show when={error() === "review" && !guard() && !problem()}><SetupAlert>Pricing changed. Check the new amount before saving.</SetupAlert></Show>
           <Show when={error() === "save"}><SetupAlert>Couldn’t save the settings. Try again.</SetupAlert></Show>
           <Show when={!open()}>
@@ -297,7 +311,7 @@ export function TriviaSetup(props: TriviaSetupProps) {
                 if (returning()) setReturning(false);
                 else if (connected) back();
                 else { setSecret(""); props.onSkip(); }
-              }}>{returning() ? "Replace" : connected ? "Cancel" : "Skip"}</Button>
+              }}>{returning() ? "Replace" : connected || props.saveOnly ? "Cancel" : "Skip"}</Button>
               <Button type="submit" size="lg" loading={busy()}
                 disabled={busy() || (checked() ? !!guard() || !!problem() || error() === "rejected" : !returning() && !secret().trim())}>
                 {error() === "save" ? "Try again" : first() ? connected ? "Replace token" : "Continue" : checked() ? connected ? "Save changes" : props.saveOnly ? "Save" : "Enable trivia" : "Check key"}

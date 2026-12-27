@@ -142,7 +142,7 @@ export async function hostedWizardFixture(
     /** False only to test fail-closed refusal when no speech vault is configured. */
     speech?: boolean;
     genius?: (request: Request) => Promise<Response>;
-    trivia?: { send: (request: Request) => Promise<Response>; now: () => number };
+    trivia?: { send: (request: Request) => Promise<Response>; now: () => number; available: () => boolean };
     /** The site came back from its copy, with these files in its old bucket. */
     returnedRoots?: string[];
     /** False where the test drives speech verification itself; defaults to
@@ -986,8 +986,13 @@ export async function hostedWizardFixture(
         });
         if (options.trivia) {
           inputs.trivia = await openCommunityTrivia({
-            root: directory, lease: fixtureMedia.mediaLease, channel: fixtureMedia.mediaChannel,
-            installationId: hostInstallationId, keyRef: "community-trivia", keyGeneration: 1, ...options.trivia,
+            root: directory, lease: fixtureMedia.mediaLease,
+            channel: { withKey: (ref, generation, use) => {
+              if (!options.trivia!.available()) throw Error("unavailable");
+              return fixtureMedia!.mediaChannel.withKey(ref, generation, use);
+            } },
+            installationId: hostInstallationId, keyRef: "community-trivia", keyGeneration: 1,
+            send: options.trivia.send, now: options.trivia.now,
           });
         }
         if (options.genius) {

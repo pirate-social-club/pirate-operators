@@ -18,7 +18,10 @@ export function PairedTrivia(props: {
     : { page: "genius" };
   let checkId: string | null = null;
   const act = async (body: Record<string, unknown>) => {
-    const result = await props.send({ generation, ...body });
+    const result = await props.send({ generation, ...body }).catch(error => {
+      if (error?.code === "trivia_check_expired") checkId = null;
+      throw error;
+    });
     if (result.checkId) checkId = result.checkId;
     if (result.state === "saved") { checkId = null; props.onLeave(); }
     return result;
@@ -58,8 +61,8 @@ export function PairedTrivia(props: {
         const reply = await act({ op: "disconnect", requestId: requestId() });
         if (reply.state !== "saved") throw Error("trivia_disconnect_failed");
       }}
-      enable={async settings => {
-        const reply = await act({ op: "save", checkId, ...settings, requestId: requestId() });
+      enable={async (settings, maxCents) => {
+        const reply = await act({ op: "save", checkId, maxCents, ...settings, requestId: requestId() });
         if (reply.state === "offline" || reply.state === "rejected") return reply.state;
         if (reply.state === "review" && reply.check) return reply.check;
         if (reply.state !== "saved") throw Error("trivia_save_failed");

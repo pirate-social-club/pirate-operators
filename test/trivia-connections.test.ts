@@ -22,6 +22,7 @@ test("an installation with only a speech key cannot accept a trivia secret", { t
 
 test("the paired Wizard checks two keys and saves an encrypted, inactive connection", { timeout: 180_000 }, async t => {
   const { trivia, state, paths } = triviaProviders();
+  state.custody = false;
   const f = await hostedWizardFixture({ trivia });
   t.after(f.close);
   const file = join(f.directory, "community-trivia", "connection.json");
@@ -31,6 +32,10 @@ test("the paired Wizard checks two keys and saves an encrypted, inactive connect
     assert.equal(result.outcome?.action, action);
     return result.outcome;
   };
+  assert.equal((await f.state()).triviaUnavailable, true);
+  assert.equal((await f.post(action, start)).status, 503);
+  assert.deepEqual(paths, []);
+  state.custody = true;
   const empty = { generation: 0, saved: null, requestId: null };
   assert.deepEqual((await f.state()).trivia, empty);
   assert.notEqual((await f.raw("POST", "/api/web2/" + action, start, { pair: false })).status, 200);
@@ -57,33 +62,56 @@ test("the paired Wizard checks two keys and saves an encrypted, inactive connect
   assert.equal(opened.check?.balanceCents, null);
   assert.equal(opened.check?.allowanceCents, null);
   assert.deepEqual(opened.check?.models.map(m => [m.id, m.maxCents, m.recommended]), [[model, 72, true]]);
-  const refresh = { op: "refresh", checkId: opened.checkId, generation: 0 };
-  const save = { ...refresh, op: "save", model, dailyCents: 100, requestId: "b".repeat(32) };
-  assert.equal((await send(save)).state, "review");
+  const save = { generation: 0, checkId: opened.checkId, op: "save", model, maxCents: 72, dailyCents: 100, requestId: "b".repeat(32) };
+  async function review(patch: object = {}) {
+    const reply = await send({ ...save, ...patch });
+    assert.equal(reply.state, "review");
+    assert.ok(reply.checkId && reply.checkId !== save.checkId);
+    save.checkId = reply.checkId;
+    return reply.check;
+  }
+  async function refresh() {
+    const reply = await send({ op: "refresh", checkId: save.checkId, generation: 0 });
+    assert.ok(reply.checkId && reply.checkId !== save.checkId);
+    save.checkId = reply.checkId;
+    return reply.check;
+  }
+  await review();
   state.scope = true;
   state.remaining = 2;
   for (const fault of ["routes", "structured"] as const) {
     state[fault] = false;
-    assert.deepEqual((await send(refresh)).check?.models, []);
+    assert.deepEqual((await refresh())?.models, []);
     state[fault] = true;
   }
-  state.age = 30;
-  assert.deepEqual((await send(refresh)).check?.models, []);
+  state.age = 90;
+  assert.equal((await refresh())?.models[0]?.recommended, false);
   state.age = 1;
+  state.balance = 1.15;
+  assert.equal((await refresh())?.balanceCents, 115);
   state.rate = "unknown";
-  assert.deepEqual((await send(refresh)).check?.models, []);
+  assert.deepEqual((await refresh())?.models, []);
   state.rate = "0.00004";
-  await send(refresh);
+  state.experimental = true;
+  assert.deepEqual((await refresh())?.models.map(item => item.recommended), [true, false, false]);
+  state.experimental = false;
+  await refresh();
   for (const patch of [{ model: "other" }, { dailyCents: 71 }, { dailyCents: -1 }, { dailyCents: 72.5 }])
-    assert.equal((await send({ ...save, ...patch })).state, "review");
+    await review(patch);
   state.balance = 0.999;
-  assert.equal((await send(save)).check?.balanceCents, 99);
+  assert.equal((await review())?.balanceCents, 99);
   state.balance = 1;
   state.remaining = 0.99;
-  assert.equal((await send(save)).state, "review");
+  await review();
   state.remaining = 2;
   state.rate = "0.00005";
-  assert.equal((await send(save)).state, "review", "a higher quote must be displayed before saving");
+  const lost = { ...save };
+  assert.equal((await review())?.models[0]?.maxCents, 80);
+  const beforeReplay = paths.length;
+  assert.equal((await f.post(action, lost)).status, 409);
+  assert.equal(paths.length, beforeReplay);
+  await review({ maxCents: 72 });
+  save.maxCents = 80;
   assert.deepEqual((await f.state()).trivia, empty);
   assert.equal((await send(save)).state, "saved");
   const saved = (await f.state()).trivia;
@@ -102,11 +130,30 @@ test("the paired Wizard checks two keys and saves an encrypted, inactive connect
   assert.equal((await send({ ...start, generation: 1, secret: "declined" })).state, "rejected");
   assert.deepEqual((await f.state()).trivia, saved);
   assert.equal((await send({ ...start, generation: 1 })).state, "saved");
-  assert.equal((await send({ op: "disconnect", generation: 2, requestId: "c".repeat(32) })).state, "saved");
+  state.age = 35;
+  state.balance = 0;
+  const edit = { ...save, checkId: null, generation: 2, dailyCents: 200, requestId: "d".repeat(32) };
+  state.rate = "0.00006";
+  const increase = await send(edit);
+  assert.equal(increase.state, "review");
+  assert.equal(increase.check?.models[0]?.maxCents, 88);
+  assert.equal((await send({ ...edit, checkId: increase.checkId, maxCents: 88 })).state, "saved");
+  const edited = (await f.state()).trivia?.saved;
+  assert.equal(edited?.check.models[0]?.recommended, false);
+  assert.equal(edited?.dailyCents, 200);
+  const replaced = await send({ ...router, checkId: null, generation: 3 });
+  assert.ok(replaced.checkId);
+  const replace = { ...edit, maxCents: 88, generation: 3, requestId: "e".repeat(32), checkId: replaced.checkId };
+  const insufficient = await send(replace);
+  assert.equal(insufficient.state, "review");
+  assert.deepEqual((await f.state()).trivia?.saved, edited);
+  state.balance = 1;
+  assert.equal((await send({ ...replace, checkId: insufficient.checkId })).state, "saved");
+  assert.equal((await send({ op: "disconnect", generation: 4, requestId: "c".repeat(32) })).state, "saved");
   assert.equal((await f.state()).trivia?.saved, null);
-  const expired = await send({ ...start, generation: 3 });
+  const expired = await send({ ...start, generation: 5 });
   state.now += 16 * 60_000;
-  assert.equal((await f.post(action, { ...router, generation: 3, checkId: expired.checkId })).status, 409);
+  assert.equal((await f.post(action, { ...router, generation: 5, checkId: expired.checkId })).status, 409);
   await writeFile(file, "{}");
   await f.restart();
   assert.equal((await f.state()).triviaUnavailable, true);

@@ -848,7 +848,10 @@ export async function launchWeb2LocalInstallation(
       trivia = await openCommunityTrivia({
         ...inputs.communityTrivia, root: runtime.wizardDirectory, lease: inputs.binding.lease,
         installationId: runtime.installationId,
-      }).catch(() => null);
+      }).catch(() => {
+        process.stderr.write('{"event":"trivia_vault_unavailable"}\n');
+        return null;
+      });
     }
     if (inputs.communitySpeech) {
       speech = await openInstalledCommunitySpeech(
