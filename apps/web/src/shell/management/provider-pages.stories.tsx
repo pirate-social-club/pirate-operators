@@ -8,8 +8,13 @@ const meta = {
 } satisfies Meta;
 export default meta;
 type Story = StoryObj<typeof meta>;
+function Owner(props: { start: "genius" | "openrouter" }) {
+  const providers = previewProviders();
+  return <Management providers={providers} start={props.start} />;
+}
+
 export const Genius: Story = {
-  render: () => <Management providers={previewProviders()} start="genius" />,
+  render: () => <Owner start="genius" />,
   play: async ({ canvasElement }) => {
     const page = within(within(canvasElement).getByRole("main"));
     await userEvent.type(await page.findByLabelText("Client access token"), "fixture-token");
@@ -23,7 +28,7 @@ export const Genius: Story = {
   },
 };
 export const Router: Story = {
-  render: () => <Management providers={previewProviders()} start="openrouter" />,
+  render: () => <Owner start="openrouter" />,
   play: async ({ canvasElement }) => {
     const page = within(within(canvasElement).getByRole("main"));
     await userEvent.type(await page.findByLabelText("OpenRouter key"), "fixture-key");

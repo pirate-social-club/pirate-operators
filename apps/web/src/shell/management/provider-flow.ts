@@ -5,16 +5,17 @@ import type { Mutation, Provider, ProviderPort, ProviderResult, ProviderSession,
 // The list is read-only. A failed read must never advertise an empty slot.
 export function providerLabel(source: () => ProviderPort | undefined, section: () => unknown) {
   const [value, setValue] = createSignal("Checking…");
+  let revision = 0;
   createEffect(() => [source(), section()] as const, ([port]) => {
-    let live = true;
+    const read = ++revision;
     setValue("Checking…");
     if (port) void port.read().then(
-      row => { if (live) setValue(row.saved ? "Connected" : "Not connected"); },
-      () => { if (live) setValue("Unavailable"); },
+      row => { if (read === revision) setValue(row.saved ? "Connected" : "Not connected"); },
+      () => { if (read === revision) setValue("Unavailable"); },
     );
-    return () => { live = false; };
+    return () => { revision++; };
   });
-  return [value, setValue] as const;
+  return [value, (text: string) => { revision++; setValue(text); }] as const;
 }
 
 type Page = "loading" | "entry" | "connected" | "models" | "disconnect" | "unconfirmed";

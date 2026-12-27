@@ -28,6 +28,8 @@ export interface ProviderSession<P extends Provider = Provider> {
   read(): Promise<ProviderView<Saved<P>>>;
   dispose(): Promise<void>;
 }
+// The host must serialize read/open behind disposal of a previous session.
+// Disposal fences pending checks immediately and drains committed writes.
 export interface ProviderPort<P extends Provider = Provider> {
   read(): Promise<ProviderView<Saved<P>>>;
   open(): Promise<ProviderSession<P>>;

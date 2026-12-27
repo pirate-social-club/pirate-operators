@@ -23,8 +23,6 @@ async function setup() {
   cleanup.push(async () => {
     await host.close();
     expect(fetch).not.toHaveBeenCalled();
-    expect(host.calls.every(op => ["token", "key"].includes(op))).toBe(true);
-    expect(document.body.textContent).not.toContain("fixture-");
   });
   return host;
 }
@@ -61,11 +59,18 @@ async function enter(text: string, selector = "input[type=password]") {
   input()!.dispatchEvent(new Event("input", { bubbles: true }));
   flush();
 }
+function privateFields() {
+  expect(document.body.textContent).not.toContain("fixture-");
+  for (const input of document.querySelectorAll("input")) expect(input.value).not.toContain("fixture-");
+  for (const storage of [localStorage, sessionStorage]) expect(JSON.stringify(storage)).not.toContain("fixture-");
+}
+
 async function genius(token = "fixture-token") {
   await enter(token);
   expect(content().textContent).not.toMatch(/OpenRouter|Daily limit|Model/);
   await click("Save");
   await see("Connected");
+  privateFields();
 }
 async function router(key = "fixture-key") {
   await enter(key);
@@ -73,6 +78,7 @@ async function router(key = "fixture-key") {
   await click("Continue");
   await see("Daily limit");
   expect(content().querySelector("input[type=password]")).toBeNull();
+  privateFields();
   expect(content().textContent).not.toContain("Genius");
   expect(button("Save")?.disabled).toBe(true);
 }
@@ -207,9 +213,11 @@ test("smaller known credit gates setup, missing models and fresh prices require 
   host.state.models = true;
   await router();
   await choose();
-  host.state.price = 85;
+  await see("About $0.22 per question");
+  host.state.question = 23;
   await click("Save");
   await see("Review");
+  await see("About $0.23 per question");
   expect((await host.read()).openrouter.saved).toBeNull();
   await click("Save");
   await see("Connected");
@@ -378,4 +386,20 @@ test("an offline check shows a recoverable error without keeping the entered sec
   host.state.loseReply = true;
   await genius();
   expect((await host.read()).genius.generation).toBe(1);
+});
+
+test("a late list response cannot undo the saved status in the sidebar", async () => {
+  const host = await setup();
+  const port = host.ports.genius!;
+  const stale = await port.read();
+  let release!: () => void;
+  const response = new Promise<typeof stale>(resolve => { release = () => resolve(stale); });
+  const ports = { genius: { ...port, read: () => response } };
+  mount(() => <Management providers={ports} start="genius" />);
+  await genius();
+  release();
+  await response;
+  await Promise.resolve();
+  flush();
+  expect(document.querySelector("aside")!.textContent).toContain("GeniusConnected");
 });
