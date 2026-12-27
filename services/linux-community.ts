@@ -70,14 +70,17 @@ export default {
       const original=release?.original;
       const bound=await installedOriginal(clean,deployment,original);
       const author = await installedLiveAuthor(env, request, release);
-      const live = author?.scope ?? installedLiveRead(env, request, release);
+      const reader = author ? undefined : installedLiveRead(env, request, release);
+      const live = author?.scope ?? reader;
       const application: CommunityEnv = {...bound,PUBLIC_RESULTS:keptPublicAnswers,
         ...(ctx?{LIVE_WAIT_UNTIL:(promise:Promise<unknown>)=>ctx.waitUntil(promise)}:{})};
       const requestEnv = live && "LIVE_PRIVATE_WRITER" in live
-        ? { ...application, ...live, LIVE_SWARM_FEED_PRIVATE_KEY: env.LIVE_SWARM_FEED_PRIVATE_KEY }
+        ? { ...application, LIVE_PRIVATE_WRITER: live.LIVE_PRIVATE_WRITER,
+          LIVE_SWARM_NODE_URL: live.LIVE_SWARM_NODE_URL, LIVE_SWARM_FEED_PRIVATE_KEY: env.LIVE_SWARM_FEED_PRIVATE_KEY }
         : { ...application, ...live };
       const response=await communityFetch(request, requestEnv, undefined, {timing,original});
-      const answer=author ? await author.finish(response) : response;
+      const finish = author?.finish ?? (reader && "finishRead" in reader ? reader.finishRead : undefined);
+      const answer=finish ? await finish(response) : response;
       if(isWeb2Deployment(deployment)){
         const origin=deployment.origin;
         // Beside each other: a request waits a moment for the opening by itself,

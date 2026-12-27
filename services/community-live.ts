@@ -1372,7 +1372,7 @@ export async function communityLiveApi(
     const playbackTransport = broadcastTransport(stored, configuredTransport);
     if (playbackTransport) {
       const bytes = path.endsWith(".m3u8")
-        ? await playbackTransport.readPlaylist(stored, undefined, request.headers.get("x-pirate-live-playlist") === "relative")
+        ? await playbackTransport.readPlaylist(stored, undefined, privateRead || request.headers.get("x-pirate-live-playlist") === "relative")
         : await playbackTransport.readMedia(stored, path);
       insist(bytes, "live_media_not_found", 404);
       if (privateRead) {

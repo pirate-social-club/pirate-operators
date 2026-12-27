@@ -108,6 +108,35 @@ function privateReader(env: LinuxCommunityEnv, request: Request, release?: Relea
     if (response.status !== 204 && supervised) retired = true;
     if (response.status !== 204 || signal.aborted) invalidPaidWriter();
   }
+  async function verifyRelease() {
+    const latest = await web2ApplicationRelease(env);
+    if (latest.generation !== generation || nativeDigest(latest.original) !== originalDigest) invalidPaidWriter();
+  }
+  // The application still waits for visibility after EOF. Only a supervised
+  // media read has pinned a reader, and a refusal must keep its own status.
+  async function finishRead(answer: Response) {
+    if (!answer.ok || !readerLifetime) return answer;
+    const deadline = AbortSignal.any([request.signal, AbortSignal.timeout(2000)]);
+    async function verify() {
+      await verifyRelease();
+      if (deadline.aborted) invalidPaidWriter();
+      await check(deadline);
+    }
+    let expired!: () => void;
+    try {
+      await Promise.race([verify(), new Promise<never>((_, reject) => {
+        expired = () => reject(new Error("live_reader_unavailable"));
+        deadline.addEventListener("abort", expired, { once: true });
+        if (deadline.aborted) expired();
+      })]);
+      if (!current() || deadline.aborted) invalidPaidWriter();
+      return answer;
+    } catch {
+      retired = true;
+      void answer.body?.cancel().catch(() => {});
+      return invalidPaidWriter();
+    } finally { deadline.removeEventListener("abort", expired); }
+  }
   const binding = {
     ...site, nodeUrl, paidOwner, hostWallet, feedOwner,
     async fetch(read: Request) {
@@ -130,8 +159,7 @@ function privateReader(env: LinuxCommunityEnv, request: Request, release?: Relea
           // A failed release proof retires the selection even if another
           // attempt already passed EOF. Keep cancellation of a losing read separate.
           try {
-            const latest = await web2ApplicationRelease(env);
-            if (latest.generation !== generation || nativeDigest(latest.original) !== originalDigest) invalidPaidWriter();
+            await verifyRelease();
           } catch (error) {
             retired = true;
             throw error;
@@ -145,7 +173,7 @@ function privateReader(env: LinuxCommunityEnv, request: Request, release?: Relea
     },
   };
   const selection: PrivateLiveWriter = { ...site, current: () => current() ? binding : undefined };
-  return { LIVE_PRIVATE_WRITER: selection, LIVE_SWARM_NODE_URL: nodeUrl };
+  return { LIVE_PRIVATE_WRITER: selection, LIVE_SWARM_NODE_URL: nodeUrl, finishRead };
 }
 
 // The native graph has no author by default. Do not pass either service,
