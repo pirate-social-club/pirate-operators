@@ -45,7 +45,16 @@ export async function phoneLive(f: Awaited<ReturnType<typeof ingressFixture>>, r
   upstream: ReturnType<typeof upstreamTimings>) {
   const before = f.handshakes();
   const summary = () => ({ handshakes: f.handshakes() - before, ...upstream.summary() });
-  let slowest: object | undefined;
+  let slowest: { elapsed: number } | undefined;
+  const failures = new Map<string, unknown>();
+  async function collect(label: string, requests: Promise<void>[]) {
+    const failed = (await Promise.allSettled(requests)).find(r => r.status === "rejected");
+    if (failed && !failures.has(label)) {
+      console.error(label, failed.reason);
+      failures.set(label, failed.reason);
+    }
+    return !failed;
+  }
   const peak = { nodeKiB: 0, caddyKiB: 0, nodeFiles: 0, caddyFiles: 0, pieces: 0, roundMs: 0 };
   function sample() {
     const proc = "/proc/" + pid;
@@ -83,15 +92,27 @@ export async function phoneLive(f: Awaited<ReturnType<typeof ingressFixture>>, r
     res.writeHead(200, { "Content-Type": "image/jpeg" }).end(block);
   });
 
+  let flagged = 0, closes = 0, checks = 0, pages = 0;
   const phones = Array.from({ length: viewers }, (_, index) => {
-    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    const sockets = new Set<IncomingMessage["socket"]>();
+    const agent = new Agent({
+      keepAlive: true, maxSockets: 1, ca, servername: "",
+      checkServerIdentity(_, cert) {
+        checks++;
+        return checkServerIdentity(ip, cert);
+      },
+    });
     const localAddress = index < 10 ? shared : "127.0.0." + (index + 3);
     async function fetchFile(file: string, slow = false) {
       const response = await new Promise<IncomingMessage>((resolve, reject) => {
-        const req = get({ host: "127.0.0.1", localAddress, servername: "", ca, agent, path: live + file,
-          headers: { ...headers, Host: ip, "X-Fixture-Viewer": String(index) }, checkServerIdentity: (_, cert) => checkServerIdentity(ip, cert),
+        const req = get({ host: "127.0.0.1", localAddress, agent, path: live + file,
+          headers: { ...headers, Host: ip, "X-Fixture-Viewer": String(index) },
           signal: AbortSignal.timeout(4000) }, res => {
-          if (req.reusedSocket) reused++;
+          // Record the actual TLS socket before Node detaches it at EOF.
+          if (sockets.has(res.socket)) reused++;
+          sockets.add(res.socket);
+          if (req.reusedSocket) flagged++;
+          if (res.headers.connection === "close") closes++;
           resolve(res);
         }).once("error", reject);
       });
@@ -109,24 +130,28 @@ export async function phoneLive(f: Awaited<ReturnType<typeof ingressFixture>>, r
       }
       return body;
     }
-    return { agent, fetchFile, index };
+    return { agent, fetchFile, index, sockets };
   });
 
   async function page() {
     await delay(500);
-    assert(active > 0);
+    const overlapping = active > 0;
     const paths = ["/api/feed", ...Array.from({ length: 30 }, (_, i) =>
       "/api/public/posts/0x" + (i + 1).toString(16).padStart(64, "0") + "/artwork")];
-    await Promise.all(paths.map(async path => {
+    const complete = await collect("pictures and feed", paths.map(async path => {
       const result = await read(path, headers, "GET", ip, "", shared);
       assert.equal(result.status, 200);
       assert.equal(result.body.length, path === "/api/feed" ? 2 : block.length);
     }));
+    assert(overlapping);
+    if (complete) pages++;
   }
 
+  const clients = () => ({ sockets: phones.reduce((count, phone) => count + phone.sockets.size, 0),
+    checks, reused, flagged, closes });
   const sampleTimer = setInterval(sample, 100);
   try {
-    await Promise.all(phones.map(async phone => assert.equal(await phone.fetchFile("init.m4s"), "init")));
+    await collect("initialization", phones.map(async phone => assert.equal(await phone.fetchFile("init.m4s"), "init")));
     const start = performance.now();
     for (sequence = 1; sequence <= rounds; sequence++) {
       const tick = start + (sequence - 1) * period;
@@ -140,26 +165,32 @@ export async function phoneLive(f: Awaited<ReturnType<typeof ingressFixture>>, r
         const elapsed = performance.now() - tick;
         const timing = { sequence, elapsed, playlistMs,
           playlist: upstream.take(phone.index, "live.m3u8"), piece: upstream.take(phone.index, next) };
-        if (Math.ceil(elapsed) > peak.roundMs) slowest = timing;
+        if (!slowest || elapsed > slowest.elapsed) slowest = timing;
         peak.roundMs = Math.max(peak.roundMs, Math.ceil(elapsed));
         assert(elapsed <= period, "piece late " + JSON.stringify({ ...timing, peak, upstream: summary() }));
       });
-      if (sequence > rounds / 2) watching.push(page());
-      const results = await Promise.allSettled(watching);
-      const failed = results.find(r => r.status === "rejected");
-      if (failed) throw failed.reason;
+      await Promise.all([collect("Live pieces", watching),
+        sequence > rounds / 2 ? collect("page overlap", [page()]) : undefined]);
     }
+    if (failures.size) throw new AggregateError(failures.values(), "Live reads");
     assert.equal(pieces, viewers * rounds);
     assert.equal(reused, viewers * rounds * 2);
+    assert(phones.every(phone => phone.sockets.size === 1));
+    assert.equal(checks, viewers);
     assert.equal(peak.pieces, viewers);
   } finally {
+    console.error("Live connections", JSON.stringify({ connections: summary(), clients: clients(),
+      slowest, peak, pieces, pages }));
     clearInterval(sampleTimer);
     for (const phone of phones) phone.agent.destroy();
   }
 
   const connections = summary();
   assert(connections.reused > 0 && connections.handshakes < viewers * rounds);
-  console.error("Live connections", JSON.stringify({ connections, slowest, peak }));
+  return { viewers, pieces, bytes, clients: clients(), pages, peak, connections, slowest };
+}
+
+export async function phoneOverload(f: Awaited<ReturnType<typeof ingressFixture>>, read: Read) {
   // Hold the admitted responses until the excess viewer has a retryable
   // refusal. The named site must still work during admission and after it.
   const release = Promise.withResolvers<void>(), full = Promise.withResolvers<void>();
@@ -190,5 +221,7 @@ export async function phoneLive(f: Awaited<ReturnType<typeof ingressFixture>>, r
   await delay(1000);
   assert.equal((await watch(199)).body, "piece");
   assert.equal((await read("/", {}, "GET", name, name)).body, "named page");
-  return { viewers, pieces, bytes, reused, peak, connections, slowest, refused: statuses.filter(status => status === 503).length + 1 };
+  const refused = statuses.filter(status => status === 503).length + 1;
+  console.error("Viewer 200 passed", JSON.stringify({ refused }));
+  return refused;
 }

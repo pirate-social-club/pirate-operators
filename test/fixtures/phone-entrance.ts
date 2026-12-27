@@ -17,7 +17,7 @@ import { sharedLeaf } from "./shared-ingress.ts";
 import { FILES, policyFiles } from "../../deploy/linux/community-copy-files.ts";
 import { placeCommunityReturn } from "../../deploy/linux/community-return-files.ts";
 import { namedTransfer, phoneReads } from "./phone-reads.ts";
-import { phoneLive, upstreamTimings } from "./phone-live.ts";
+import { phoneLive, phoneOverload, upstreamTimings } from "./phone-live.ts";
 import { phoneIssuer } from "./phone-issuer.ts";
 
 const ip = "192.0.2.1", page = "https://page.example", name = "upstream.test";
@@ -279,14 +279,23 @@ try {
       assert.equal((await named()).body, "named page");
       await until(async () => (await status()).phone?.status === "enabled");
     });
-    let phoneFailure: unknown, audience: Awaited<ReturnType<typeof phoneLive>> | undefined;
-    await start(async release => {
+    const failures: unknown[] = [];
+    async function part(label: string, run: () => Promise<void>) {
+      try {
+        await run();
+        console.error(label + " passed");
+      } catch (error) {
+        console.error(label, error);
+        failures.push(error);
+      }
+    }
+    await part("phone restart and pool closure", () => start(async release => {
       release();
       assert.equal((await named()).body, "named page");
       assert.equal((await read()).serial, renewed);
       assert.equal(ca.state.issued, 2);
       assert.equal(ca.state.challenges, 2);
-      try { await phoneReads(f, read, ca.ca, namedCa); } catch (error) { phoneFailure = error; }
+      await part("phone reads", () => phoneReads(f, read, ca.ca, namedCa));
 
       // An interrupted media response must not become a complete cache hit.
       let broken: import("node:net").Socket | undefined, closed = false;
@@ -315,23 +324,22 @@ try {
         assert.equal((await read(video)).status, 503);
         assert.equal((await named()).body, "named page");
       } finally { await rename(moved, p.upstreamCaFile); }
-    });
+    }));
     type Transfer = Awaited<ReturnType<typeof namedTransfer>>;
     let selected!: Transfer, ordinary!: Transfer;
-    await start(async release => {
+    await part("selected name", () => start(async release => {
       release();
       selected = await namedTransfer(f, namedCa, read);
-    }, true);
+    }, true));
     const plain = ingress.publicIngressFrom(primary);
     const text = ingress.renderPublicIngress(plain);
     await writeFile(plain.configurationFile, text);
     const base = JSON.parse(execFileSync(plain.executable, ["adapt", "--config", plain.configurationFile, "--adapter", "caddyfile"],
       { encoding: "utf8", timeout: 5000, env: { HOME: f.root } }));
-    await start(async release => {
+    await part("ordinary name", () => start(async release => {
       release();
       ordinary = await namedTransfer(f, namedCa, read);
-    }, true, plain, text, base);
-    console.error("named header probes", JSON.stringify({ selected: selected.large, ordinary: ordinary.large }));
+    }, true, plain, text, base));
 
     // Compare the whole named route, its certificate and the listener settings.
     // The shared socket adds IP automation, default SNI and explicit authority
@@ -352,22 +360,26 @@ try {
         policy.match?.sni?.includes(name)).map(({ default_sni, ...policy }: Record<string, unknown>) => policy);
       return { named, limits, tls, certificate: config.apps.tls.certificates.load_files };
     }
-    try {
-      assert.deepEqual(selected, ordinary);
+    await part("named comparison", async () => {
       assert.deepEqual(namedConfig(json), namedConfig(base));
-    } catch (error) {
-      console.error("named comparison", error);
-      phoneFailure = error;
-    }
+      assert(selected && ordinary);
+      console.error("named header probes", JSON.stringify({ selected: selected.large, ordinary: ordinary.large }));
+      assert.deepEqual(selected, ordinary);
+    });
     await writeFile(p.configurationFile, config);
+    let refused = 0, audience: Awaited<ReturnType<typeof phoneLive>> | undefined;
+    await part("overload", () => start(async release => {
+      release();
+      refused = await phoneOverload(f, read);
+    }));
     timings = upstreamTimings();
-    await start(async (release, pid) => {
+    await part("Live audience", () => start(async (release, pid) => {
       release();
       audience = await phoneLive(f, read, ca.ca, pid, timings!);
-    });
-    if (phoneFailure) throw phoneFailure;
+    }));
+    if (failures.length) throw new AggregateError(failures, "phone entrance");
     process.stdout.write(JSON.stringify({ issued: ca.state.issued, challenges: ca.state.challenges, persisted: true,
-      large: selected.large, audience }));
+      large: selected.large, audience: { ...audience, refused } }));
   } finally { ca.close(); }
 } finally {
   await f.close();
