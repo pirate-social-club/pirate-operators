@@ -5,7 +5,7 @@
  * identity, profile, or credential material. */
 import { createHash } from "node:crypto";
 import { canonical, exact, object } from "../../packages/community/common.ts";
-import { Web2HostInspectError } from "./web2-host-inspect.ts";
+import { Web2HostInspectError } from "./web2-host-inspect-error.ts";
 import {
   BYTES32_RE,
   CONTENT_RANGE_RE,

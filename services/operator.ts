@@ -11,7 +11,8 @@ import type { SignedPurchase } from "../packages/protocol/payments.ts";
 import { studyOperatorRoute } from "./study-operator.ts";
 import { karaokeRoute } from "./karaoke.ts";
 import { acceptPurchase } from "./purchases.ts";
-import { body, type Env, type Store, signatureChainId } from "./runtime.ts";
+import { body, signatureChainId } from "./service-call.ts";
+import type { Env, Store } from "./runtime.ts";
 
 export async function operator(
   request: Request,

@@ -1,6 +1,6 @@
 import { canonical, hashJson } from "../community/common.ts";
 import type { DanceStore } from "./store.ts";
-import { DANCE_DB_NOW } from "./store.ts";
+import { DANCE_DB_NOW } from "./fence.ts";
 import type { DanceRepository } from "./repository.ts";
 import { decisionEvidencePreimage } from "./intent.ts";
 /** Both source3 plan halves surround actual Dance acceptance and receipt. */

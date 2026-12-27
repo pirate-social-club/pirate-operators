@@ -17,11 +17,13 @@ import { bytes32 } from "../packages/community/common.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import type { DanceCapture, DanceConsentPolicy, DanceFence, DancePorts, DanceSelection } from "../packages/dance/contracts.ts";
 import type { DanceCataloguePage, DanceGuideGrant, DanceProductionTarget, DanceReferenceGrant } from "../packages/dance/production.ts";
-import { sameDanceTarget, validDanceTarget } from "../packages/dance/production.ts";
+import { captureProductionTarget, sameDanceTarget, validDanceTarget } from "../packages/dance/production.ts";
 import { DanceStore } from "../packages/dance/store.ts";
 import { sameCapturedPrincipal, validateAuthority, validateFence } from "../packages/dance/validation.ts";
 import { canonicalDanceBindings, storedDanceVerdictJournal } from "./dance-canonical-ports.ts";
 import { danceV4AuthorizationPorts } from "./dance-v4-authorization.ts";
+
+export { captureProductionTarget };
 
 /** Root supplies the exact admitted intake; absence or review-pending consent
  * never selects an environment, Naming/W6 identity, policy or canonical source. */
@@ -141,12 +143,6 @@ export function createProductionDancePorts(input: {
   };
 }
 
-export function captureProductionTarget(c: DanceCapture): DanceProductionTarget {
-  return { communityId: c.communityId, songKey: c.songKey,
-    songRevision: c.songRevision, audioSha256: c.audioSha256,
-    reference: c.reference ? { id: c.reference.id, revision: c.reference.revision } : null,
-    offerId: c.offer?.offerId ?? null };
-}
 export function requireProductionTarget(value: unknown, communityId: string): DanceProductionTarget {
   insist(validDanceTarget(value) && value.communityId === communityId,
     "dance_preparation_target_changed", 409);

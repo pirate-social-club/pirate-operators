@@ -52,6 +52,10 @@ import {
   type Web2HostContinuityDiff,
   type Web2HostContinuitySnapshot,
 } from "./web2-host-inspect-continuity.ts";
+import { Web2HostInspectError } from "./web2-host-inspect-error.ts";
+
+export { Web2HostInspectError };
+export type { InspectErrorCode } from "./web2-host-inspect-error.ts";
 
 const EXPECTED_CHAIN_ID = 6343n;
 const MAX_RPC_RESPONSE_BYTES = 4 * 1024 * 1024;
@@ -105,41 +109,6 @@ const ALLOWED_ERROR_CODES = new Set([
   "publication_permission_ended", "publication_permission_renewed", "publication_upload_unclear",
   "publication_configuration_outdated", "publication_storage_replaced",
 ]);
-
-export type InspectErrorCode =
-  | "invalid_configuration_path"
-  | "invalid_job_id"
-  | "insecure_file_or_directory"
-  | "configuration_schema_invalid"
-  | "signature_verification_failed"
-  | "identity_mismatch"
-  | "unstable_sqlite_snapshot"
-  | "sqlite_snapshot_too_large"
-  | "sqlite_integrity_failed"
-  | "publication_job_not_found"
-  | "continuity_origin_invalid"
-  | "continuity_origin_unavailable"
-  | "continuity_redirect_refused"
-  | "continuity_response_too_large"
-  | "continuity_proof_invalid"
-  | "continuity_audio_invalid"
-  | "continuity_baseline_invalid"
-  | "continuity_auth_invalid"
-  | "continuity_auth_origin_mismatch"
-  | "continuity_private_cors_refused";
-
-export class Web2HostInspectError extends Error {
-  readonly code: InspectErrorCode;
-  readonly stage: string;
-  readonly field: string;
-  constructor(code: InspectErrorCode, stage: string, field: string, detail: string) {
-    super(detail);
-    this.name = "Web2HostInspectError";
-    this.code = code;
-    this.stage = stage;
-    this.field = field;
-  }
-}
 
 export interface InspectWeb2HostOptions {
   configurationFile: string;

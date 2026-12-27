@@ -1,7 +1,8 @@
 import { keccak256, encodeAbiParameters, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { attestationTypes, check } from "../packages/protocol/index.ts";
-import { body, type Env, type Store, signatureChainId } from "./runtime.ts";
+import { body, signatureChainId } from "./service-call.ts";
+import type { Env, Store } from "./runtime.ts";
 
 export async function attest(request: Request, env: Env, store: Store) {
   check(new URL(request.url).pathname === "/attest", "unknown_attester_method");
