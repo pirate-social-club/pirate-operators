@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { decrypt, encrypt } from "../packages/rewards/very-transport.ts";
+import { rewardProgramScope } from "../packages/rewards/validation.ts";
+import { rewardTestProfile } from "./manual-rewards-fixture.ts";
+import { proofFixture } from "./very-fixture.ts";
 import type { RewardVerificationProvider } from "../packages/rewards/contracts.ts";
 import { songEngagementScope, songVerification } from "../services/song-verification.ts";
 import type { SongVerification } from "../services/song-engagement.ts";
@@ -550,4 +554,130 @@ test("an isolated song challenge requires return and authenticated readback", { 
   assert.equal((await member.send(third)).status, 503);
   assert.deepEqual(await counts(), { receipts: 2, participants: 2, comments: 2 });
   t.diagnostic("Simulated verification only. Two independent binding races each persisted one receipt and comment.");
+});
+
+test("the engagement bridge binds each song command across ordinary and named access", { timeout: 180_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "song-bridge-"));
+  let runtime = persistence(join(dir, "original"));
+  t.after(async () => {
+    await runtime.dispose();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const f = await web2FirstSongFixture({ runtime, http: true, memberOrigins: pages, authorizationVersion: 2 });
+  t.after(f.close);
+  const { fetch: call, env, db, configuration, deployment } = f.application;
+  const { communityId } = configuration();
+  const poster = await f.login();
+  await f.publish(poster);
+  const feed = await call("/api/feed");
+  const { posts } = await feed.json() as { posts: { manifest: { postId: string } }[] };
+  const { postId } = posts[0].manifest;
+  const path = "/api/posts/" + postId + "/engagement";
+  const schema = await readFile("packages/community/song-engagement.sql", "utf8");
+  await db.batch(schema.split(";").map(part => part.trim()).filter(Boolean).map(sql => db.prepare(sql)));
+  const bearer = token(), at = Date.now() + 300_000;
+  await db.prepare(`INSERT INTO community_sessions
+    SELECT ?, community_id, ?, account_id, binding_id, ?, ? FROM community_sessions WHERE session_hash=?`)
+    .bind(hashText(bearer), "named-member:" + hashJson([deployment.planId, configuration(), pages[0]]),
+      "until:" + at + ":" + poster.session.mossAddress, at, hashText(poster.cookie.split("=")[1])).run();
+  const headers = { origin: pages[0], authorization: "Bearer " + bearer };
+  const named = "/api/named/actions/" + path.slice(5);
+  const read = () => success(call(path, { headers: { cookie: poster.cookie } }));
+  const guest = () => success(call("/api/public/" + path.slice(5)));
+  const send = (data: object) => poster.write(path, "POST", JSON.stringify(data), { "content-type": "application/json" });
+  const member = (data: object) => call(named, { method: "POST", headers: { ...headers, "content-type": "application/json" },
+    body: JSON.stringify(data) });
+  const identity = { communityId, authorId: (await read()).viewer!.authorId };
+  const vote = { ...identity, requestId: crypto.randomUUID(), kind: "vote", vote: "up", version: 0, commentId: null };
+  const comment = { ...identity, requestId: crypto.randomUUID(), kind: "comment", parentId: null, body: "after vote" };
+
+  // Only the bridge and hosted verifier are simulated. The client decrypts
+  // the launch with the returned key and sends back a deliberately invalid proof.
+  let envelope: unknown, returned: unknown, opens = 0, verifies = 0, enabled = true, valid = false;
+  const fetcher: typeof fetch = async (url, init) => {
+    const route = new URL(String(url)).pathname;
+    if (route.endsWith("/sessions")) {
+      envelope = JSON.parse(String(init?.body));
+      return Response.json({ sessionId: "offline-" + ++opens });
+    }
+    if (route.endsWith("/session/offline-" + opens))
+      return Response.json({ status: "completed", response: returned });
+    assert.ok(route.endsWith("/verify"));
+    verifies++;
+    return Response.json({ status: valid ? "valid" : "invalid" });
+  };
+  const scope = songEngagementScope(communityId);
+  const prize = rewardProgramScope(rewardTestProfile.programId).externalNullifier;
+  const bridge = { purpose: "song-engagement", appId: "offline-engagement", scope, communityId, fetcher, enabled: () => enabled };
+  env.REWARDS_PROFILE_JSON = JSON.stringify(rewardTestProfile);
+  assert.ok(!(await guest()).participation);
+  for (const invalid of [{ scope: prize }, { appId: rewardTestProfile.veryAppId }, { scope: "" }, { fetcher: undefined }]) {
+    Object.assign(env, { SONG_ENGAGEMENT_VERY: { ...bridge, ...invalid } });
+    assert.ok(!(await guest()).participation);
+    assert.equal((await send({ ...vote, verification: "open" })).status, 503);
+  }
+  delete env.REWARDS_PROFILE_JSON;
+  Object.assign(env, { SONG_ENGAGEMENT_VERY: bridge });
+  assert.equal((await guest()).participation, true);
+  assert.deepEqual([opens, verifies], [0, 0]);
+  const challenges = new Set<string>();
+  const launch = async (post: typeof send, data: object, subject = "7654321", expectedScope = scope) => {
+    const answer = await success<{ launchUrl: string }>(post({ ...data, verification: "open" }));
+    const params = new URL(answer.launchUrl).searchParams;
+    const key = Buffer.from(params.get("key")!, "base64");
+    const request = JSON.parse(decrypt(envelope, key));
+    assert.equal(request.appId, bridge.appId);
+    const options = JSON.parse(request.idpQuery).options;
+    assert.equal(options.externalNullifier, scope);
+    assert.ok(!challenges.has(options.pseudonym));
+    challenges.add(options.pseudonym);
+    const proof = JSON.parse(proofFixture(expectedScope, options.pseudonym, subject));
+    proof.publicSignals[5] = options.expiredAtLowerBound;
+    returned = encrypt(JSON.stringify(proof), key);
+    return post({ ...data, verification: "poll" });
+  };
+  assert.equal((await launch(send, vote, "7654321", prize)).status, 503);
+  assert.equal(verifies, 0);
+  assert.equal((await launch(send, vote)).status, 503);
+  assert.equal(verifies, 1);
+  assert.equal((await send(vote)).status, 403);
+  valid = true;
+  assert.deepEqual(await success(launch(send, vote)), { state: "complete" });
+  assert.equal((await send(vote)).status, 403);
+  assert.equal((await read()).viewer?.access, "verified");
+  assert.equal((await member(vote)).status, 403);
+  const receipt = await success(send(vote));
+  assert.deepEqual(await success(send(vote)), receipt);
+  assert.equal((await read()).score, 1);
+  assert.equal((await send(comment)).status, 403);
+  assert.equal((await member(comment)).status, 403);
+  assert.deepEqual(await success(launch(member, comment)), { state: "complete" });
+  const namedRead = () => success(call(named, { headers }));
+  assert.equal((await namedRead()).viewer?.access, "verified");
+  enabled = false;
+  assert.equal((await member(comment)).status, 503);
+  enabled = true;
+  assert.equal((await member(comment)).status, 403);
+  assert.deepEqual(await success(launch(member, comment)), { state: "complete" });
+  assert.equal((await namedRead()).viewer?.access, "verified");
+
+  await runtime.dispose();
+  await cp(join(dir, "original"), join(dir, "returned"), { recursive: true });
+  runtime = persistence(join(dir, "returned"));
+  env.DB = await runtime.getD1Database("DB");
+  env.MEDIA = await runtime.getR2Bucket("MEDIA") as unknown as R2Bucket;
+  assert.equal((await namedRead()).viewer?.access, "verify");
+  assert.equal((await member(comment)).status, 403);
+  assert.deepEqual(await success(launch(member, comment, "7654322")), { state: "complete" });
+  assert.equal((await namedRead()).viewer?.access, "blocked");
+  assert.equal((await member(comment)).status, 403);
+  assert.deepEqual(await success(member({ ...comment, verification: "cancel" })), { state: "cancelled" });
+  assert.deepEqual(await success(launch(member, comment)), { state: "complete" });
+  assert.equal((await namedRead()).viewer?.access, "verified");
+  await success(member(comment));
+  const publicThread = await guest();
+  assert.deepEqual([publicThread.viewer, publicThread.score, publicThread.commentCount], [null, 1, 1]);
+  assert.deepEqual(await env.DB.prepare(`SELECT (SELECT count(*) FROM song_commands) AS receipts,
+    (SELECT count(*) FROM song_participants) AS participants`).first(), { receipts: 2, participants: 1 });
+  assert.deepEqual([opens, verifies], [7, 6]);
 });
