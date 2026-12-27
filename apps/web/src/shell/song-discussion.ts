@@ -7,11 +7,13 @@ interface Drafts {
   target: string | null;
   text: Map<string | null, string>;
   uncertain?: Command;
+  readback?: "saved" | "refused";
   pages?: number;
 }
 // Survives route changes only in this tab. No session credentials go into drafts.
 const drafts = new Map<string, Drafts>();
 type Intent = { kind: "compose"; parentId: string | null } | Omit<Extract<Action, { kind: "vote" }>, "version">;
+const refused = "Couldn’t save this change.";
 const unavailable = "Couldn’t load comments. Please try again.";
 
 export function createSongDiscussion(props: CommunityPagesProps, post: () => string | undefined) {
@@ -46,7 +48,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   const save = (value: Drafts) => {
     // Reopen enough pages to restore a reply on Back, including its parent.
     value.pages = value.target ? current?.pages : undefined;
-    if (value.text.size || value.uncertain || value.target) drafts.set(draftKey(), value);
+    if (value.text.size || value.uncertain || value.readback || value.target) drafts.set(draftKey(), value);
     else drafts.delete(draftKey());
     setDraft(value);
   };
@@ -62,20 +64,28 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     requestAnimationFrame(() => { if (scope && active(scope)) input?.focus(); });
   };
 
-  type Scope = { key: string; stop: AbortController; pages: number };
+  type Scope = { key: string; stop: AbortController; pages: number; approved?: Command };
   let current: Scope | undefined;
   type Join = { song: string; author?: string; csrf?: string; intent: Intent; pages: number };
   let joining: Join | undefined;
   const [confirmed, setConfirmed] = createSignal<string>();
   const active = (scope: Scope) => scope === current && scope.key === identity() && !scope.stop.signal.aborted;
+  // A missing optional route is quiet until a writer needs readback. Never
+  // include draft text or offer a write on the strength of an old viewer.
+  const readFailure = (optional = false) => {
+    if (draft().uncertain) return "Couldn’t confirm your change. " + unavailable;
+    if (draft().readback) return (draft().readback === "saved" ? "Change saved. " : refused + " ") + unavailable;
+    return optional ? "" : unavailable;
+  };
   const suspend = () => {
     // A failed recheck can keep the old session. Only a new thread can grant access.
     joining = undefined;
     setData(undefined);
-    setNotice(unavailable);
+    setNotice(readFailure());
     return recheckSessionOn401();
   };
   const read = async (scope: Scope, more = false) => {
+    scope.approved = undefined;
     const author = props.session?.authorId;
     const id = post()!;
     let result = more ? thread() : undefined;
@@ -92,7 +102,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         if (!active(scope)) return;
         if (!page) {
           setData(undefined);
-          setNotice("");
+          setNotice(readFailure(more || !draft().text.size));
           joining = undefined;
           return;
         }
@@ -113,7 +123,11 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       }
       scope.pages = more ? scope.pages + 1 : count;
       setData(result);
-      if (superseded && draft().uncertain === vote) {
+      const outcome = draft().readback;
+      if (outcome) {
+        save({ ...draft(), readback: undefined });
+        setNotice(outcome === "refused" ? refused : "");
+      } else if (superseded && draft().uncertain === vote) {
         save({ ...draft(), uncertain: undefined });
         setNotice("Your vote has changed since this request.");
       } else setNotice("");
@@ -123,7 +137,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       if (error instanceof DiscussionSessionExpired) await suspend();
       else {
         if (!more) setData(undefined);
-        setNotice(unavailable);
+        setNotice(more ? unavailable : readFailure());
       }
     }
   };
@@ -173,7 +187,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     } catch (error) {
       if (!active(scope)) return;
       if (error instanceof DiscussionSessionExpired) {
-        if (!retrying) save({ ...draft(), uncertain: undefined });
+        if (!retrying) save({ ...draft(), uncertain: undefined, readback: "refused" });
         await suspend();
       } else await read(scope);
       return;
@@ -189,14 +203,32 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       saved.text.delete(command.parentId);
       saved.target = null;
     }
-    save(saved);
+    save({ ...saved, readback: accepted ? "saved" : "refused" });
     const fresh = await read(scope);
-    if (fresh && !accepted) setNotice("Couldn’t save this change.");
     if (fresh && accepted && command.kind === "comment") focus();
   }
-  const command = (action: Action): Command => ({
+  const command = (action: Action): Command => Object.freeze({
     ...action, communityId: props.communityId, authorId: props.session!.authorId, requestId: crypto.randomUUID(),
   });
+
+  async function authorize(scope: Scope, next?: Command) {
+    const verify = props.integrations?.verifySongEngagement;
+    if (!verify || (!next && verified())) return verified();
+    try {
+      const checked = await verify({
+        communityId: props.communityId, postId: post()!, authorId: props.session!.authorId,
+        signal: scope.stop.signal, command: next,
+      });
+      if (!checked || !active(scope)) return false;
+      const fresh = await read(scope);
+      if (!fresh || !active(scope)) return false;
+      if (verified()) return true;
+    } catch {
+      // A cancelled or failed verification cannot authorize a command.
+    }
+    if (active(scope)) setNotice("Couldn’t verify your account.");
+    return false;
+  }
 
   // Session settlement and the viewer GET may finish in either order. Wait
   // for both on the same visible song before consuming this particular tap.
@@ -229,35 +261,32 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     const scope = current!;
     setBusy(true);
     try {
-      if (access() === "verify" && props.integrations?.verifySongEngagement) {
-        const checked = await props.integrations.verifySongEngagement({
-          communityId: props.communityId, postId: post()!, authorId: props.session!.authorId, signal: scope.stop.signal,
-        });
-        if (!checked || !active(scope)) return;
-        const fresh = await read(scope);
-        if (!fresh || !active(scope)) return;
-        if (fresh.viewer?.access !== "verified") {
-          setNotice("Couldn’t verify your account.");
-          return;
-        }
+      if (!intent) {
+        const pending = draft().uncertain;
+        if (pending && await authorize(scope, pending) && draft().uncertain === pending) scope.approved = pending;
+        return;
       }
-      if (!intent || !verified() || draft().uncertain) return;
-      // Only Cancel can leave a saved reply whose parent has disappeared.
-      if (intent.kind === "compose" && missingParent() && text()) return;
       const id = intent.kind === "vote" ? intent.commentId : intent.parentId;
-      const row = id ? thread()?.comments.find(row => row.id === id) : thread();
-      if (!row) {
+      const row = () => id ? thread()?.comments.find(row => row.id === id) : thread();
+      const before = row();
+      if (!before) {
         setNotice("The original comment is no longer available.");
         return;
       }
-      if (intent.kind === "compose") {
+      const next = intent.kind === "vote" ? command({ ...intent, version: before.voteVersion }) : undefined;
+      if (!await authorize(scope, next) || !active(scope)) return;
+      // Only Cancel can leave a saved reply whose parent has disappeared.
+      if (intent.kind === "compose" && missingParent() && text()) return;
+      const fresh = row();
+      if (!fresh) {
+        setNotice("The original comment is no longer available.");
+      } else if (intent.kind === "compose") {
         save({ ...draft(), target: id });
         focus();
-      } else if (row.viewerVote !== intent.vote) {
-        await send(scope, command({ ...intent, version: row.voteVersion }));
+      } else if (next?.kind === "vote") {
+        if (fresh.voteVersion !== next.version) setNotice("Your vote has changed since this request.");
+        else if (fresh.viewerVote !== next.vote) await send(scope, next);
       }
-    } catch {
-      if (active(scope)) setNotice("Couldn’t verify your account.");
     } finally {
       if (active(scope)) setBusy(false);
     }
@@ -269,6 +298,14 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     if (!next) return;
     setBusy(true);
     try {
+      // A separate Verify tap unlocks only this exact retry. It never sends.
+      const approved = scope.approved === next;
+      scope.approved = undefined;
+      if (!approved && !await authorize(scope, next)) return;
+      if (!active(scope) || (!action && draft().uncertain !== next)) return;
+      if (action?.kind === "comment" && missingParent()) return;
+      if (action && (action.kind === "delete" || action.kind === "remove") &&
+          !thread()?.comments.some(row => row.id === action.commentId && row.moderation === action.kind)) return;
       await send(scope, next);
     } finally {
       if (active(scope)) setBusy(false);
