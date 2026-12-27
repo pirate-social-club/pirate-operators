@@ -5,17 +5,21 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as pause } from "node:timers/promises";
 import { createWeb2ActivationJournal } from "../../apps/community-wizard/server/web2-activation-setup.ts";
 import { savedEnsMirror } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
 import { createWeb2Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { createWeb2SigningJournal } from "../../apps/community-wizard/server/web2-signing-journal.ts";
 import { savedTelegramState } from "../../apps/community-wizard/server/web2-telegram-setup.ts";
+import { bytes32 } from "../../packages/community/common.ts";
+import type { Web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
 import { parsePolicyDocument } from "../../packages/community/hosted-enrollment.ts";
 import { APPROVED_INPUTS, NEEDED_TO_POST } from "./community-copy-files.ts";
 import { CHANGED, returnedActivation, returnedHost, returnedPublishing } from "./community-return-files.ts";
 import { copiedEnsAdmission, type EnsAdmission } from "./community-return-names.ts";
-import { canonicalDigest, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
+import { canonicalDigest, canonicalPublicKeyIdentity, verifyRecord, type SignedRecord } from "./installed-records.ts";
+import type { Web2HostIssuerPublic } from "./web2-host-issuer.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { refusedApproval, type AttendedGate } from "./web2-attended-import.ts";
 import { certificateFits, requireHostIdentities, requireServerCertificate, requireServiceCredential, type HostIdentities } from "./web2-host-keys.ts";
@@ -37,7 +41,9 @@ const WIZARD = "state/wizard/", ORIGINAL = "web2-wizard-original.json", INITIALI
   ACTIVATION = "web2-activation-sidecar.json", SELECTION = "web2-signing-selection.json";
 const SIGNING = ["web2-signing-initialized.json", "web2-signing-accepted.json", "web2-signing-sidecar.json"];
 const AUTHORITY = "state/inputs/upstream-ca.crt", CERTIFICATE = "state/inputs/server.crt", KEY = "state/inputs/server.key";
-const CREDENTIAL = NEEDED_TO_POST[0]!, IDENTITIES = "setup/public/identities.json";
+const CREDENTIAL = NEEDED_TO_POST[0]!;
+export const IDENTITIES = "setup/public/identities.json", ISSUER_PUBLIC = "keys/issuer/issuer-public.json";
+export const BACKEND = "state/service/service-secrets/backend.json";
 /** The files that are read together. */
 export const TOGETHER = new Set([...[ORIGINAL, INITIALIZED, ACTIVATION, SELECTION, ...SIGNING].map(name => WIZARD + name),
   AUTHORITY, CERTIFICATE, KEY, IDENTITIES, APPROVED_INPUTS, ...NEEDED_TO_POST]);
@@ -48,19 +54,56 @@ export const ENS_ADMISSION = /^(state\/wizard\/web2-ens-mirror-admission|keys\/e
 const json = (body: Buffer) => JSON.parse(body.toString("utf8")) as unknown;
 export const reads = (use: () => unknown) => { try { use(); return true; } catch { return false; } };
 
-/** The setup record can change after the first read used to check the keys. */
-export function durableScopeFits(identities: Buffer | undefined, durableScope: string) {
-  return !!identities && reads(() => assert((json(identities) as HostIdentities).durableScope === durableScope));
+export interface CopiedInstallation {
+  database: string;
+  files: ReadonlyMap<string | undefined, Buffer>;
+  issuer: Web2HostIssuerPublic | undefined;
+  currentDigest?: string;
 }
 
-/** Verify the archived bytes as a return does, then compare with the policy used to select the files. */
-export function runtimePolicyFits(backend: Buffer | undefined, trust: TrustAnchor, installationId: string, currentDigest?: string) {
-  return !!backend && reads(() => {
-    const { bindingPolicy } = json(backend) as { bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy> };
-    const policy = verifyRecord(bindingPolicy, trust);
-    assert(policy.installationId === installationId);
+/** Compare the signed installation with the bytes sent to the archive. Setup's
+ * identities may have changed since the first read used to check the keys. */
+export function installationProblems(db: DatabaseSync, original: Web2NativeOriginal,
+  { database, files, issuer, currentDigest }: CopiedInstallation) {
+  const problems: { object: string; reason: string }[] = [];
+  let identities: HostIdentities | undefined;
+  try { identities = json(files.get(IDENTITIES)!) as HostIdentities; } catch { /* Missing scope below. */ }
+  if (identities?.durableScope !== original.durableScope)
+    problems.push({ object: IDENTITIES, reason: "the copied durable scope is missing or differs from the signed installation" });
+
+  if (!issuer) return problems; // The writer already reports the unreadable issuer.
+  if (issuer.issuerDigest !== canonicalPublicKeyIdentity(original.trust)) {
+    problems.push({ object: ISSUER_PUBLIC, reason: "the issuer differs from the signed installation" });
+    return problems;
+  }
+
+  let policy: Web2RuntimeBindingPolicy;
+  try {
+    const { bindingPolicy } = json(files.get(BACKEND)!) as { bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy> };
+    policy = verifyRecord(bindingPolicy, issuer.trust);
+    assert(policy.installationId === original.record.body.installationId);
+    assert(!policy.privatePractice || !policy.privatePracticeTemplate);
     if (currentDigest !== undefined) assert(canonicalDigest(policy) === currentDigest);
-  });
+  } catch {
+    problems.push({ object: BACKEND, reason: "the current runtime policy is missing or cannot be verified with the copied issuer" });
+    return problems;
+  }
+
+  const rewards = (policy.privatePractice ?? policy.privatePracticeTemplate)?.rewards;
+  if (rewards === undefined) return problems;
+  let programId: string;
+  try { programId = bytes32(rewards.profile.programId); } catch {
+    problems.push({ object: BACKEND, reason: "the signed rewards program ID is missing or invalid" });
+    return problems;
+  }
+  if (identities?.rewardsProgramId !== programId)
+    problems.push({ object: IDENTITIES, reason: "the copied rewards program ID differs from the signed runtime policy" });
+  // First use creates the only row. Profile revisions can retain an older hash.
+  if (!reads(() => {
+    const rows = db.prepare("SELECT program_id FROM reward_programs LIMIT 2").all();
+    assert(rows.length === 0 || rows.length === 1 && rows[0]!.program_id === programId);
+  })) problems.push({ object: database, reason: "the rewards program ID is unreadable or differs from the signed runtime policy" });
+  return problems;
 }
 
 const authorityWhole = (body: Buffer, { upstreamCaSha256 }: HostIdentities) => createHash("sha256").update(body).digest("hex") === upstreamCaSha256;
