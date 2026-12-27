@@ -27,7 +27,7 @@ const holdProjection = `(SELECT json_group_array(json_object('amount', amount, '
     FROM (SELECT h.amount, m.id IS NULL AS missing
       FROM spending_reservations h LEFT JOIN hosted_operations m ON m.id=h.reservation_id
       WHERE h.scope=b.scope AND h.period=b.period AND h.asset=b.asset
-        AND h.status='reserved' AND h.reservation_id GLOB ?
+        AND h.status='reserved' AND substr(h.reservation_id, length(?) + 1) = ?
       ORDER BY h.reservation_id LIMIT ${holdLimit + 1})) AS holds,`;
 
 function pendingHolds(row: Record<string, unknown>) {
@@ -66,7 +66,7 @@ export async function ledger(io: LedgerPorts, selected: Selected, diagnose = fal
     LEFT JOIN hosted_enrollments e ON e.id=? LEFT JOIN hosted_operations o ON o.enrollment_id=?
     LEFT JOIN spending_budgets b ON b.scope=? AND b.period='lifetime' AND b.asset=?
     LEFT JOIN spending_reservations r ON r.reservation_id=? AND r.scope=b.scope AND r.period=b.period AND r.asset=b.asset`,
-    [...(diagnose ? [`*:registration:${plan.profile.directory}`] : []),
+    [...(diagnose ? [id, `:registration:${plan.profile.directory}`] : []),
       p.registrar, String(plan.profile.chainId), id, p.registrar, String(plan.profile.chainId), id, id,
       plan.profile.communityId, plan.profile.installationId, id, id, id, `hosted:${p.pilotId}:global`,
       `native:${plan.profile.chainId}`, `${id}:registration:${plan.profile.directory}`]);
