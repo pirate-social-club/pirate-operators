@@ -81,11 +81,11 @@ test.each(["cancel", ...invalidated, "unverified", "verified"])(
 
 // A lost response can leave a committed comment behind. Cancellation or
 // re-verification must not send anything until the user retries the same command.
-test("verify after a lost comment response before retrying the original request", async () => {
+test.each([false, true])("verify after a lost comment response before retrying the original request, refused retry: %s", async refused => {
   const viewer = { authorId, csrf: "fixture" } as CommunitySessionView;
   const writes: string[] = [];
   let access = "verified";
-  const verify = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  const verify = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
   vi.stubGlobal("fetch", async (_path: string, options: RequestInit) => {
     if (options.method === "POST") {
       writes.push(String(options.body));
@@ -93,7 +93,11 @@ test("verify after a lost comment response before retrying the original request"
         access = "verify";
         throw new Error("Lost response");
       }
-      return Response.json({ requestId: JSON.parse(writes[0]!).requestId, targetId: "saved" });
+      if (refused && writes.length === 2) {
+        access = "verify";
+        return Response.json({ error: "verification_required" }, { status: 403 });
+      }
+      return Response.json({ requestId: JSON.parse(writes[0]!).requestId, targetId: "a".repeat(64) });
     }
     return Response.json({ communityId, postId, viewer: { authorId, access }, score: 0,
       viewerVote: null, voteVersion: 0, comments: [], commentCount: 0, nextCursor: null });
@@ -130,6 +134,75 @@ test("verify after a lost comment response before retrying the original request"
   expect(JSON.parse(writes[0]!)).toEqual({ kind: "comment", parentId: null, body: "One comment",
     communityId, authorId, requestId: expect.any(String) });
   action("Retry change")!.click();
+  if (refused) {
+    await vi.waitFor(() => expect(action("Verify")?.disabled).toBe(false));
+    expect(writes).toEqual([writes[0], writes[0]]);
+    access = "verified";
+    action("Verify")!.click();
+    await vi.waitFor(() => expect(action("Retry change")?.disabled).toBe(false));
+    expect(input()?.readOnly).toBe(true);
+    expect(input()?.value).toBe("  One comment  ");
+    expect(writes).toHaveLength(2);
+    action("Retry change")!.click();
+  }
   await vi.waitFor(() => expect(input()?.value).toBe(""));
-  expect(writes).toEqual([writes[0], writes[0]]);
+  expect(writes).toEqual(refused ? [writes[0], writes[0], writes[0]] : [writes[0], writes[0]]);
+});
+
+// Returning to a reply can require a new proof after its parent has gone.
+// Switching viewers must hide both drafts, and verification must never post.
+test("a missing parent keeps the same viewer’s unsent reply through verification", async () => {
+  const authorId = "0x" + "7".repeat(64);
+  const account = { authorId, csrf: "first" } as CommunitySessionView;
+  const [viewer, setViewer] = createSignal(account);
+  const parent = { id: "a".repeat(64), parentId: null, authorId, handle: "member", createdAt: 1800000000000,
+    body: "First verse", score: 0, viewerVote: null, voteVersion: 0, moderation: "delete" };
+  let removed = false, access = "verified";
+  const verify = vi.fn(async () => { access = "verified"; return true; });
+  const writes: string[] = [];
+  vi.stubGlobal("fetch", async (_path: string, options: RequestInit) => {
+    if (options.method === "POST") writes.push(String(options.body));
+    return Response.json({ communityId, postId, viewer: { authorId: viewer().authorId, access }, score: 0,
+      viewerVote: null, voteVersion: 0, comments: removed ? [] : [parent], commentCount: removed ? 0 : 1, nextCursor: null });
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  dispose = render(() => (
+    <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+      feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+      study karaoke publisher={false} canSignIn rewards={false} offers={null} session={viewer()}
+      integrations={{ version: 1, verifySongEngagement: verify }}
+      context={() => { throw new Error("unexpected feature"); }}
+      onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+  ), host);
+  const input = (kind: string) => host.querySelector<HTMLInputElement>('input[aria-label="Add a ' + kind + '"]');
+  const action = (text: string) => [...host.querySelectorAll("button")].find(button => button.textContent.trim() === text);
+  const fill = (kind: string, value: string) => {
+    const field = input(kind)!;
+    field.value = value;
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+  };
+  await vi.waitFor(() => expect(input("comment")?.readOnly).toBe(false));
+  fill("comment", "Root draft");
+  action("Reply")!.click();
+  await vi.waitFor(() => expect(input("reply")?.readOnly).toBe(false));
+  fill("reply", "Keep this reply");
+  removed = true;
+  setViewer({ authorId: "0x" + "4".repeat(64), csrf: "other" } as CommunitySessionView);
+  flush();
+  await vi.waitFor(() => expect(input("comment")?.value).toBe(""));
+  expect(input("reply")).toBeNull();
+  access = "verify";
+  setViewer({ ...account, csrf: "returned" });
+  flush();
+  await vi.waitFor(() => expect(action("Join to comment")?.disabled).toBe(false));
+  action("Join to comment")!.click();
+  await vi.waitFor(() => expect(verify).toHaveBeenCalledOnce());
+  await vi.waitFor(() => expect(input("reply")?.value).toBe("Keep this reply"));
+  expect(host.textContent).toContain("You can copy your reply.");
+  expect(host.querySelector<HTMLButtonElement>('button[aria-label="Send reply"]')?.disabled).toBe(true);
+  action("Cancel")!.click();
+  await vi.waitFor(() => expect(input("comment")?.value).toBe("Root draft"));
+  expect(writes).toEqual([]);
 });
