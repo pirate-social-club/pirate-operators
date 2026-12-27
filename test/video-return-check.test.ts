@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import test, { type TestContext } from "node:test";
 import { hashJson } from "../packages/community/common.ts";
 import type { MediaFeedItem, MediaStatus } from "../packages/community-media/contracts.ts";
@@ -11,10 +12,10 @@ const { MediaAttemptController, mediaNeedsStartOver } = await web("src/media/med
 const { mediaClient } = await web("src/media/client.ts");
 const { memory, retained } = await web("test/media-source-repair2-helpers.ts");
 
-async function recording(t: TestContext) {
+async function recording(t: TestContext, loseReserve = false) {
   const initial = await fixture(t);
   initial.allowPublic();
-  let site = initial;
+  let site = initial, session = actor;
   const { communityId } = site.song;
   const { storage, value } = memory(await retained());
   await storage.remove();
@@ -38,7 +39,7 @@ async function recording(t: TestContext) {
     const method = init.method ?? "GET";
     const headers = new Headers(init.headers);
     headers.set("origin", "https://community.example");
-    const response = await site.http(path, actor, { ...init, headers });
+    const response = await site.http(path, session, { ...init, headers });
     assert.ok(response);
     calls.push(method + " " + path.split("?")[0] + " " + response.status);
     if (path.startsWith("/api/media/feed") && external !== "local") {
@@ -66,6 +67,10 @@ async function recording(t: TestContext) {
     assert.equal(row.songKey, initial.song.songKey);
     if (method === "POST" && path === "/api/media") {
       reservations.set(id, row.requestId);
+      if (loseReserve) {
+        loseReserve = false;
+        throw new TypeError("lost reservation reply");
+      }
     } else {
       assert.equal(method, "PUT");
       assert.equal(path, "/api/media/" + id + "/upload");
@@ -92,9 +97,10 @@ async function recording(t: TestContext) {
   const tab = (currentAuthor = () => authorId) =>
     new MediaAttemptController({ storage, client, communityId, currentAuthor, ...actor });
   const first = tab();
-  await first.begin(input);
+  if (loseReserve) await assert.rejects(first.begin(input), /lost reservation reply/);
+  else await first.begin(input);
   const original = value();
-  const id: string = original.status.id;
+  const id: string = original.status?.id ?? [...reservations.keys()][0]!;
   const request: string = original.intent.requestId;
   assert.equal(reservations.get(id), request);
   const counts = () => ({
@@ -122,6 +128,8 @@ async function recording(t: TestContext) {
   return {
     initial, first, input, tab, id, request, client, value, counts, checkCopy, calls, lose, posts,
     storage,
+    signIn(as: typeof actor) { session = as; },
+    use(copy: typeof initial) { site = copy; external = "local"; },
     restoreAfterHeld(copy: typeof initial) { afterHeld = copy; },
     async restore(copy: typeof initial, visibility: "visible" | "unavailable") {
       site = copy;
@@ -412,3 +420,126 @@ test("a missing reservation with no upload dispatch can still be replaced on a p
   await assert.rejects(page.submit(), /lost upload reply after publication/);
   assert.deepEqual(f.counts(), { ...once, requests: 2, reservations: 2 });
 });
+
+test("a detached tab with no reservation ID cannot reserve on the timer or on a press", async (t) => {
+  const f = await recording(t, true);
+  const stale = f.first;
+  assert.equal(stale.current.status, null);
+  assert.equal(stale.current.pending, "reserve");
+  const owner = f.tab();
+  assert.equal((await owner.openNew()).status.id, f.id);
+  await assert.rejects(owner.submit(), /lost upload reply after publication/);
+  assert.equal(await owner.openNew(), null);
+  assert.equal(f.value(), null);
+  assert.deepEqual(f.counts(), once);
+  const empty = await fixture(t);
+  empty.allowPublic();
+  await f.restore(empty, "unavailable");
+
+  const { createActor, waitFor } = createRequire(new URL("../apps/web/package.json", import.meta.url))("xstate");
+  const { createVideoComposerMachine } = await web(
+    "src/media/reference/src/features/posts/video-submission/video-composer-machine.ts",
+  );
+  let ticks = 0, presses = 0;
+  const machine = createActor(createVideoComposerMachine({
+    restore: async () => ({ record: stale.current, released: false, resume: false }),
+    shouldRefresh: () => !!stale.current.pending && !stale.current.missing,
+    async refresh() { ticks++; await stale.refresh(); return false; },
+    async publish() { presses++; await stale.submit(); return { posted: false }; },
+  }, true));
+  t.after(() => { machine.stop(); });
+  machine.start();
+  const retained = (state: { value: string }) => state.value === "retained";
+  await waitFor(machine, (state: { value: string }) => ticks === 1 && retained(state), { timeout: 10_000 });
+  t.diagnostic(JSON.stringify({ timer: f.counts(), calls: [...f.calls] }));
+  machine.send({ type: "PUBLISH" });
+  await waitFor(machine, (state: { value: string }) => presses === 1 && retained(state), { timeout: 5_000 });
+  t.diagnostic(JSON.stringify({ press: f.counts(), calls: f.calls }));
+  assert.deepEqual(f.counts(), once);
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.value(), null);
+  assert.equal(stale.current.status, null);
+  assert.equal(stale.current.intent.requestId, f.request);
+  assert.equal(stale.current.file, f.input.file);
+});
+
+for (const state of ["uploading", "receiving", "expired"] as const)
+  for (const missing of [false, true])
+    test(`lost upload restored to ${state}, prior 404 ${missing}`, async (t) => {
+      const f = await recording(t);
+      const copy = await fixture(t);
+      copy.allowPublic();
+      const row = await f.initial.repository.get(f.id);
+      await copy.repository.reserve(row);
+      if (state === "receiving")
+        await copy.repository.takePlace(row, { state, claim: crypto.randomUUID(), leaseUntil: copy.now() + 60_000 }, copy.now());
+      if (state === "expired") copy.setNow(row.uploadExpiresAt);
+      await f.lose();
+      if (missing) {
+        await f.restore(await fixture(t), "unavailable");
+        await f.tab().openNew();
+        assert.equal(f.value().missing, true);
+      }
+      f.use(copy);
+      assert.equal((await f.client.status(f.id, actor.accountId)).state, state);
+      const page = f.tab();
+      await page.openNew();
+      t.diagnostic(JSON.stringify({ load: f.counts(), calls: [...f.calls] }));
+      assert.ok(f.calls.every(call => call.startsWith("GET ")), "Loading must not resend the bytes");
+      // An earlier snapshot can first be seen before the deadline, and
+      // still be there, now expired, after a restart and account change.
+      copy.setNow(row.uploadExpiresAt);
+      const expired = await copy.service.status(f.id, actor);
+      assert.equal(expired.state, "expired");
+      assert.equal(expired.posted, false);
+      page.dispose();
+      const next = f.tab();
+      f.signIn({ accountId: "other-account" });
+      await assert.rejects(next.submit(), { code: "media_account_changed" });
+      assert.equal(f.value().authenticationHold, true);
+      f.signIn(actor);
+      const reply = await next.submit().catch((error: unknown) => String(error));
+      t.diagnostic(JSON.stringify({ retry: f.counts(), reply, calls: f.calls }));
+      assert.deepEqual(f.counts(), once);
+      assert.ok(f.calls.every(call => call.startsWith("GET ")));
+      assert.equal(typeof reply, "string");
+      assert.equal(f.value().pending, "upload");
+      assert.equal(f.value().commandDispatched, true);
+      assert.equal(f.value().missing, true);
+      await f.checkCopy();
+      const fresh = f.tab();
+      await assert.rejects(fresh.begin(f.input));
+      await f.checkCopy();
+      assert.deepEqual(f.counts(), once);
+      // Later the original site can confirm the post. Only a deliberate
+      // new submission may now send the same file again.
+      f.use(f.initial);
+      assert.equal(await fresh.openNew(), null);
+      await fresh.begin(f.input);
+      await fresh.submit();
+      assert.deepEqual(f.counts(), { requests: 2, reservations: 2, uploads: 2, posts: 2, charges: 2 });
+    });
+
+for (const retained of ["detached", "acknowledged", "legacy pending"] as const)
+  test(`a restored open reservation cannot restart a ${retained} upload`, async (t) => {
+    const f = await recording(t);
+    const copy = await fixture(t);
+    copy.allowPublic();
+    await copy.repository.reserve(await f.initial.repository.get(f.id));
+    const page = f.tab();
+    await page.openNew();
+    await f.lose();
+    if (retained === "detached") assert.equal(await f.tab().openNew(), null);
+    if (retained === "acknowledged") assert.equal((await f.tab().restore()).status.state, "ready");
+    if (retained === "legacy pending") {
+      const { commandDispatched: _unknown, authorId: _author, ...legacy } = f.value();
+      await f.storage.exclusive(() => f.storage.save(legacy));
+    }
+    f.use(copy);
+    const retry = await page.submit().catch((error: unknown) => String(error));
+    t.diagnostic(JSON.stringify({ retained, retry, calls: f.calls, counts: f.counts() }));
+    assert.ok(f.calls.every(call => call.startsWith("GET ")), "A press must not resend the bytes");
+    assert.deepEqual(f.counts(), once);
+    if (retained === "detached") assert.equal(f.value(), null);
+    else await f.checkCopy();
+  });
