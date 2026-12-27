@@ -4,6 +4,7 @@ import { render } from "@solidjs/web";
 import { createSignal, flush } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
 import type { CommunitySessionView, PublicSongView } from "../src/api-contract.ts";
+import { setSessionRecheck } from "../src/live/session-recheck.ts";
 import { CommunityPages } from "../src/shell/community-pages.tsx";
 
 const communityId = "0x" + "1".repeat(64);
@@ -17,6 +18,7 @@ const song = {
 let dispose = () => {};
 afterEach(() => {
   dispose();
+  setSessionRecheck(null);
   document.body.replaceChildren();
   vi.unstubAllGlobals();
 });
@@ -205,4 +207,103 @@ test("a missing parent keeps the same viewer’s unsent reply through verificati
   action("Cancel")!.click();
   await vi.waitFor(() => expect(input("comment")?.value).toBe("Root draft"));
   expect(writes).toEqual([]);
+});
+
+// A failed session check cannot grant access. A late denial belongs to the
+// previous viewer, and a refused retry must retain the unknown first result.
+test.each(["first read", "send", "retry", "late More", "public"])("discussion 401 on %s", async phase => {
+  const account = { authorId: "0x" + (phase === "retry" ? "a" : phase === "late More" ? "b" : "8").repeat(64), csrf: "fixture" } as CommunitySessionView;
+  const other = { authorId: "0x" + "9".repeat(64), csrf: "other" } as CommunitySessionView;
+  const [viewer, setViewer] = createSignal<CommunitySessionView | null>(phase === "public" ? null : account);
+  const check = vi.fn(async () => { throw new Error("Session unavailable"); });
+  setSessionRecheck(check);
+  const writes: string[] = [];
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let refused = false, started = false;
+  const deny = () => {
+    refused = true;
+    return Response.json({}, { status: 401 });
+  };
+  vi.stubGlobal("fetch", async (path: string, options: RequestInit) => {
+    if (options.method === "POST") {
+      writes.push(String(options.body));
+      if (phase === "retry" && writes.length === 1) throw new Error("Lost response");
+      if (!refused) return deny();
+      return Response.json({ requestId: JSON.parse(writes.at(-1)!).requestId, targetId: "saved" });
+    }
+    if (!refused && (phase === "first read" || phase === "public")) return deny();
+    if (path.includes("?cursor=")) {
+      started = true;
+      await held;
+      return deny();
+    }
+    return Response.json({ communityId, postId, viewer: { authorId: viewer()!.authorId, access: "verified" },
+      score: 0, viewerVote: null, voteVersion: 0, comments: [], commentCount: 1, nextCursor: "next" });
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  dispose = render(() => (
+    <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+      feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+      study karaoke publisher={false} canSignIn rewards={false} offers={null} session={viewer()}
+      context={() => { throw new Error("unexpected feature"); }}
+      onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+  ), host);
+  const input = () => host.querySelector<HTMLInputElement>('input[aria-label="Add a comment"]');
+  const action = (text: string) => [...host.querySelectorAll("button")].find(button => button.textContent.trim() === text);
+  const send = () => host.querySelector<HTMLButtonElement>('button[aria-label="Send comment"]')!.click();
+  if (phase === "late More" || phase === "send" || phase === "retry") {
+    await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
+    input()!.value = "Original draft";
+    input()!.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    if (phase === "late More") {
+      action("More comments")!.click();
+      await vi.waitFor(() => expect(started).toBe(true));
+      setViewer(other);
+      flush();
+      await vi.waitFor(() => expect(input()?.value).toBe(""));
+      release();
+      await vi.waitFor(() => expect(refused).toBe(true));
+      flush();
+      expect(check).not.toHaveBeenCalled();
+      expect(input()?.readOnly).toBe(false);
+      expect(writes).toEqual([]);
+      return;
+    }
+    send();
+    if (phase === "retry") {
+      await vi.waitFor(() => expect(action("Retry change")?.disabled).toBe(false));
+      action("Retry change")!.click();
+    }
+  }
+  await vi.waitFor(() => expect(action("Retry comments")?.disabled).toBe(false));
+  expect(input()).toBeNull();
+  if (phase === "public") {
+    expect(check).not.toHaveBeenCalled();
+    return;
+  }
+  expect(check).toHaveBeenCalledOnce();
+  action("Retry comments")!.click();
+  if (phase === "retry") {
+    await vi.waitFor(() => expect(action("Retry change")?.disabled).toBe(false));
+    expect(input()?.readOnly).toBe(true);
+    setViewer(other);
+    flush();
+    await vi.waitFor(() => expect(input()?.value).toBe(""));
+    expect(action("Retry change")).toBeUndefined();
+    setViewer(account);
+    flush();
+    await vi.waitFor(() => expect(action("Retry change")?.disabled).toBe(false));
+    expect(input()?.value).toBe("Original draft");
+    expect(writes).toEqual([writes[0], writes[0]]);
+    action("Retry change")!.click();
+    await vi.waitFor(() => expect(input()?.value).toBe(""));
+    expect(writes).toEqual([writes[0], writes[0], writes[0]]);
+  } else {
+    await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
+    expect(input()?.value).toBe(phase === "send" ? "Original draft" : "");
+    expect(writes).toHaveLength(phase === "send" ? 1 : 0);
+  }
 });

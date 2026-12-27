@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { accounts, origin as accountsOrigin, serveAccounts } from "./account-fixture.ts";
+import { accounts, openSettings, origin as accountsOrigin, serveAccounts } from "./account-fixture.ts";
 import { catalogAudioPath, catalogPostId, communityId, origin, ownerAuthorId, serveCommunity } from "./community-fixture.ts";
 
 const songUrl = origin + "/#song-" + catalogPostId;
@@ -309,15 +309,19 @@ for (const participation of [false, "true", true]) {
   });
 }
 
-for (const action of ["vote", "reply", "retry sign-in", "cancel sign-in", "switch during sign-in"]) {
+for (const action of ["vote", "reply", "retry sign-in", "cancel sign-in", "switch during sign-in",
+  "switch after failed connection", "retry failed connection", "choose another account"]) {
   test(`visitor on row 26 after sign-in: ${action}`, async ({ page }) => {
     const state = await serveAccounts(page);
-    const switching = action === "switch during sign-in";
-    if (switching) {
+    const switching = action.startsWith("switch");
+    const connection = action.endsWith("failed connection");
+    const choose = action === "choose another account";
+    const remembered = switching || connection || choose;
+    if (remembered) {
       state.walletStaysConnected();
       await page.addInitScript(() => localStorage.setItem("last-sign-in", "signed-out"));
     }
-    const viewer = { authorId: "0x" + (switching ? "d" : "c").repeat(64), access: "verified" };
+    const viewer = { authorId: "0x" + (switching || choose ? "d" : "c").repeat(64), access: "verified" };
     const rows = Array.from({ length: 26 }, (_, index) => ({ ...first, id: (index + 1).toString(16).padStart(64, "0"),
       handle: "member " + (index + 1), body: "Verse " + (index + 1) }));
     const target = rows[25]!;
@@ -344,6 +348,8 @@ for (const action of ["vote", "reply", "retry sign-in", "cancel sign-in", "switc
       return route.fulfill({ json: { ...paged, viewer, comments: [{ ...target, voteVersion: 4 + writes.length,
         viewerVote: writes.length ? "up" : null }] } });
     });
+    if (connection) await page.route(accountsOrigin + "/__fixture/wallet",
+      route => route.fulfill({ json: {} }), { times: 1 });
     if (action.endsWith("sign-in")) await page.route(accountsOrigin + "/api/auth/challenge",
       route => route.fulfill({ status: 503, json: {} }), { times: 1 });
     await page.goto(accountsOrigin + "/#song-" + catalogPostId);
@@ -358,14 +364,19 @@ for (const action of ["vote", "reply", "retry sign-in", "cancel sign-in", "switc
       expect(writes).toEqual([]);
       return;
     }
-    const challenges: string[] = [];
+    const challenges: string[] = [], permissions: string[] = [];
     page.on("request", request => {
+      if (request.url().includes("/api/learning/")) permissions.push(request.url());
       if (request.url() === accountsOrigin + "/api/auth/challenge") challenges.push(request.postDataJSON().address);
     });
     await up.click();
     const keep = page.getByRole("dialog", { name: "Sign in" }).getByRole("button", { name: "Continue", exact: true });
-    if (switching) await keep.click();
-    if (action.endsWith("sign-in")) {
+    if (choose) {
+      await expect(keep).toBeVisible();
+      state.walletIs("second");
+      await page.getByRole("button", { name: "Use another account" }).click();
+    } else if (remembered) await keep.click();
+    if (connection || action.endsWith("sign-in")) {
       const retry = page.getByRole("button", { name: "Try again" });
       await expect(retry).toBeVisible();
       if (action === "cancel sign-in") {
@@ -376,18 +387,21 @@ for (const action of ["vote", "reply", "retry sign-in", "cancel sign-in", "switc
         expect(writes).toEqual([]);
         return;
       }
+      if (connection) expect(challenges).toEqual([]);
       if (switching) state.walletIs("second");
       await retry.click();
+      if (remembered) await keep.click();
       if (switching) {
-        await keep.click();
         await expect(page.getByRole("textbox", { name: "Add a comment" })).toBeEditable();
-        expect(challenges).toEqual([accounts.first, accounts.second]);
+        expect(challenges).toEqual(connection ? [accounts.second] : [accounts.first, accounts.second]);
         await expect(up).toBeEnabled();
         expect(writes).toEqual([]);
         await up.click();
       }
     }
     await expect(up).toHaveAttribute("aria-pressed", "true");
+    expect(permissions).toEqual([]);
+    if (choose || connection && !switching) expect(challenges).toEqual([choose ? accounts.second : accounts.first]);
     expect(writes).toEqual([{ communityId, authorId: viewer.authorId, kind: "vote", commentId: target.id,
       vote: "up", version: 4, requestId: expect.any(String) }]);
   });
@@ -452,3 +466,138 @@ test("a refused retry after a lost receipt keeps the command until acknowledged"
   await expect(retry).toHaveCount(0);
   expect(writes).toEqual([writes[0], writes[0], writes[0]]);
 });
+
+const accountSong = accountsOrigin + "/#song-" + catalogPostId;
+const verified = { ...thread, viewer: { authorId: "0x" + "c".repeat(64), access: "verified" } };
+
+test("Join after sign-out restores a removed reply until Cancel restores the root draft", async ({ page }) => {
+  const state = await serveAccounts(page);
+  state.signedInAs("first");
+  const writes: string[] = [];
+  let removed = false;
+  await page.route(accountsOrigin + post, route => {
+    if (route.request().method() === "POST") writes.push(route.request().postData()!);
+    return route.fulfill({ json: removed ? { ...verified, comments: [], commentCount: 0 } : verified });
+  });
+  await page.route(accountsOrigin + anonymous, route => route.fulfill({
+    json: { ...thread, participation: true, comments: [], commentCount: 0 },
+  }));
+  await page.goto(accountSong);
+  const root = page.getByRole("textbox", { name: "Add a comment" });
+  const reply = page.getByRole("textbox", { name: "Add a reply" });
+  await root.fill("Root draft");
+  await page.getByRole("button", { name: "Reply", exact: true }).click();
+  await reply.fill("Keep this reply");
+  await openSettings(page);
+  await page.getByRole("button", { name: "Sign out", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Sign in", exact: true }).first()).toBeVisible();
+  removed = true;
+  await page.evaluate(id => { location.hash = "song-" + id; }, catalogPostId);
+  const join = page.getByRole("button", { name: "Join to comment" });
+  await expect(join).toBeEnabled();
+  await expect(reply).toHaveCount(0);
+  await expect(root).toHaveCount(0);
+  await join.click();
+  await expect(reply).toHaveValue("Keep this reply");
+  await expect(page.getByText(/You can copy your reply/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Send reply" })).toBeDisabled();
+  await reply.press("Enter");
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(root).toHaveValue("Root draft");
+  expect(writes).toEqual([]);
+});
+
+test("revocation on More suspends participation and rechecks the session before a guest returns", async ({ page }) => {
+  const state = await serveAccounts(page);
+  state.signedInAs("first");
+  const writes: string[] = [];
+  await page.route(accountsOrigin + post + "**", route => {
+    const request = route.request();
+    if (request.method() === "POST") writes.push(request.postData()!);
+    if (new URL(request.url()).search) return route.fulfill({ status: 401, json: {} });
+    return route.fulfill({ json: { ...verified, comments: [first], nextCursor: "next" } });
+  });
+  await page.route(accountsOrigin + anonymous, route => route.fulfill({ json: { ...thread, participation: true } }));
+  await page.goto(accountSong);
+  const draft = page.getByRole("textbox", { name: "Add a comment" });
+  await draft.fill("Personal draft");
+  state.signedInAs(null);
+  const held = state.holdSessionReply();
+  const check = page.waitForRequest(accountsOrigin + "/api/session", { timeout: 5000 });
+  await page.getByRole("button", { name: "More comments" }).click();
+  try {
+    await check;
+    await expect(draft).toHaveCount(0);
+    await expect(votes(page, "Fixture song")).toHaveCount(0);
+  } finally {
+    held.release();
+  }
+  await expect(page.getByText("Second verse")).toBeVisible();
+  await expect(draft).toHaveCount(0);
+  await page.getByRole("button", { name: "Join to comment" }).click();
+  await expect(draft).toHaveValue("Personal draft");
+  expect(writes).toEqual([]);
+});
+
+for (const comment of [false, true]) {
+  test(`a second tab supersedes a lost ${comment ? "comment" : "post"} vote without a replacement`, async ({ page }) => {
+    const state = await serveAccounts(page);
+    state.signedInAs("first");
+    const other = await state.secondTab();
+    const writes: string[] = [];
+    const group = (tab: Page) => votes(tab, comment ? "comment by member" : "Fixture song");
+    const down = { viewerVote: "down", voteVersion: 1, score: 3 };
+    const current = comment ? { ...verified, comments: [{ ...first, ...down }, second] } : { ...verified, ...down };
+    for (const tab of [page, other]) {
+      await tab.route(accountsOrigin + post, route => {
+        const request = route.request();
+        if (request.method() === "GET") {
+          if (comment && writes.length === 2) return route.fulfill({ status: 503, json: {} });
+          if (comment && writes.length === 3) return route.fulfill({ json: { ...verified, ...down, comments: [second] } });
+          return route.fulfill({ json: writes.length ? current : verified });
+        }
+        const command = request.postDataJSON();
+        writes.push(request.postData()!);
+        if (writes.length === 2) return route.abort("failed");
+        if (command.kind === "vote" && writes.length > 2)
+          return route.fulfill({ status: 409, json: { error: "engagement_conflict" } });
+        return route.fulfill({ json: { requestId: command.requestId, targetId: command.commentId ?? catalogPostId } });
+      });
+      await tab.goto(accountSong);
+      await expect(group(tab).getByRole("button", { name: "Upvote" })).toBeEnabled();
+    }
+    const draft = page.getByRole("textbox", { name: "Add a comment" });
+    await draft.fill("After conflict");
+    await group(other).getByRole("button", { name: "Downvote" }).click();
+    await expect(group(other).getByRole("button", { name: "Downvote" })).toHaveAttribute("aria-pressed", "true");
+    await group(page).getByRole("button", { name: "Upvote" }).click();
+    const retry = page.getByRole("button", { name: "Retry change" });
+    if (comment) {
+      await expect(page.getByRole("button", { name: "Retry comments" })).toBeEnabled();
+      await page.evaluate(() => { location.hash = "/songs"; });
+      await expect(page.getByRole("heading", { name: "Your songs" })).toBeVisible();
+      await page.goBack();
+      await expect(page.getByRole("button", { name: "Retry comments" })).toBeEnabled();
+      await page.route(accountsOrigin + post, route => route.fulfill({ json: verified }), { times: 1 });
+      await page.getByRole("button", { name: "Retry comments" }).click();
+      await retry.click();
+      await expect(page.getByText("First verse")).toHaveCount(0);
+      await expect(retry).toBeEnabled();
+      await expect(draft).not.toBeEditable();
+      await retry.click();
+    }
+    await expect(group(page).getByRole("button", { name: "Downvote" })).toHaveAttribute("aria-pressed", "true");
+    await expect(draft).toBeEditable();
+    await expect(draft).toHaveValue("After conflict");
+    await expect(retry).toHaveCount(0);
+    expect(writes).toHaveLength(comment ? 4 : 2);
+    expect(JSON.parse(writes[1]!)).toMatchObject({ kind: "vote", vote: "up", version: 0,
+      authorId: verified.viewer.authorId, commentId: comment ? first.id : null });
+    for (const body of writes.slice(2)) expect(body).toBe(writes[1]);
+    await page.getByRole("button", { name: "Send comment" }).click();
+    await expect(draft).toHaveValue("");
+    expect(writes).toHaveLength(comment ? 5 : 3);
+    expect(JSON.parse(writes.at(-1)!)).toMatchObject({ kind: "comment", body: "After conflict" });
+    await other.close();
+  });
+}
