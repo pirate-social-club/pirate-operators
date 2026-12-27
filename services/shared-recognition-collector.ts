@@ -1,10 +1,10 @@
-import { bytes32, canonical, CommunityError, hashJson, integer, MAX_AUDIO_BYTES, object } from "../packages/community/common.ts";
+import { bytes32, canonical, CommunityError, exact, hashJson, insist, integer, MAX_AUDIO_BYTES, object } from "../packages/community/common.ts";
 import { verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/linux/record-verification.ts";
 import { checkCollector, verifyCollectorProof, receiptHeader, type CollectorSelection } from "../packages/recognition/collector-channel.ts";
 import type { Mailbox } from "./recognition-mailbox.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import {
-  authorizeCanonicalRequest, canonicalRequestBody, readCanonicalBytes, verifyCanonicalReceipt,
+  authorizeCanonicalRequest, canonicalRequestBody, readCanonicalBytes, canonicalResponseSigner,
   type CanonicalWireRequest,
 } from "../packages/recognition/canonical-protocol.ts";
 import { collectorRelay } from "../packages/recognition/collector-stream.ts";
@@ -87,7 +87,16 @@ async function answer(request: Request, config: CommunityConfig, box: Box, id: s
     if (mime !== (upload ? "application/octet-stream" : "application/json")) return empty(415);
     if (upload) {
       if (status !== 200) return empty(400);
-      await verifyCanonicalReceipt(signed, wire, config, bytes32(object(wire.body.source).audioSha256));
+      // Check the sealed digest before forwarding. The canonical client
+      // still verifies the receipt against the complete delivered bytes.
+      exact(object(signed), ["payload", "signature"]);
+      const payload = object(signed.payload);
+      exact(payload, ["schema", "requestSha256", "configurationSha256", "bodySha256", "expiresAt"]);
+      insist(payload.schema === "pirate.canonical-community-response/1" &&
+        payload.bodySha256 === bytes32(object(wire.body.source).audioSha256) &&
+        wire.payload.expiresAt > Math.floor(Date.now() / 1000), "canonical_response_scope_changed", 403);
+      insist(await canonicalResponseSigner(payload, signed.signature) === config.publisher,
+        "canonical_response_signer_changed", 403);
       return box.fetch(request);
     }
   } else if (upload) return empty(400);

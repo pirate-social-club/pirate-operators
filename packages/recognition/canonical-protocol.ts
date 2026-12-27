@@ -284,17 +284,6 @@ export async function verifyCanonicalResponse(
   config: CommunityConfig,
   bytes: Uint8Array,
 ) {
-  await verifyCanonicalReceipt(input, wire, config, sha256(bytes));
-}
-
-// A stream can be admitted against the sealed source digest. The recipient
-// must still verifyCanonicalResponse against the bytes actually delivered.
-export async function verifyCanonicalReceipt(
-  input: unknown,
-  wire: CanonicalWireRequest,
-  config: CommunityConfig,
-  bodySha256: Hex,
-) {
   const receipt = object(input);
   exact(receipt, ["payload", "signature"]);
   const p = object(receipt.payload);
@@ -309,7 +298,7 @@ export async function verifyCanonicalReceipt(
     p.schema === "pirate.canonical-community-response/1" &&
       p.requestSha256 === hashJson(wire) &&
       p.configurationSha256 === hashJson(config) &&
-      p.bodySha256 === bodySha256 &&
+      p.bodySha256 === sha256(bytes) &&
       p.expiresAt === wire.payload.expiresAt &&
       Number(p.expiresAt) > Math.floor(Date.now() / 1000),
     "canonical_response_scope_changed",
@@ -321,4 +310,9 @@ export async function verifyCanonicalReceipt(
     "canonical_response_signer_changed",
     403,
   );
+}
+
+/** A streaming receiver can check the publisher before it has the bytes. */
+export function canonicalResponseSigner(payload: unknown, signature: unknown) {
+  return recovered(responseDomain, payload, signature);
 }

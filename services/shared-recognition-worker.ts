@@ -1,3 +1,6 @@
+import { insist } from "../packages/community/common.ts";
+import { recognitionMailboxTransport } from "../packages/recognition/collector-channel.ts";
+import type { Mailbox } from "./recognition-mailbox.ts";
 import { recognitionFailureEvent, reportRecognitionFailure } from "../packages/recognition/failure-diagnostics.ts";
 import { configuredRecognitionRuntime, type SharedRecognitionEnv } from "./shared-recognition-configuration.ts";
 import { reservationActions } from "./shared-recognition-reservations.ts";
@@ -6,11 +9,36 @@ import { recognitionWake, type RecognitionWake } from "../packages/recognition/w
 
 const unavailable = () => Response.json({ error: "recognition_configuration_unavailable" }, { status: 503, headers: { "cache-control": "no-store" } });
 
+interface WorkerEnv extends SharedRecognitionEnv {
+  RECOGNITION_MAILBOX?: DurableObjectNamespace<Mailbox>;
+}
+
+// Only the recognition entry owns this transport. All events use the same
+// installation checks and a selected site must never fall back to HTTPS.
+function configureWorker(env: WorkerEnv, purpose: "read" | "effect", records: CollectorRecords = []) {
+  if (!records.length) return configuredRecognitionRuntime(env, purpose);
+  const runtime: ReturnType<typeof configuredRecognitionRuntime> = configuredRecognitionRuntime(env, purpose, trust => {
+    const selections = collectorSelections(records, trust);
+    return (scope, signer, profile) => {
+      const selection = selections.get(scope.communityId);
+      if (!selection) return;
+      const mailbox = env.RECOGNITION_MAILBOX;
+      insist(mailbox && selection.installationId === scope.installationId &&
+        selection.publisher === scope.publisher && selection.siteOrigin === scope.origin &&
+        selection.serviceOrigin === profile.origin && selection.signer === profile.signer,
+        "collector_installation_changed", 503);
+      return recognitionMailboxTransport(selection, signer, request =>
+        collectorFetch(request, mailbox, selections, id => runtime.collectorConfiguration(id)));
+    };
+  });
+  return runtime;
+}
+
 // A deployment has no selected installations. Admission requires signed
 // records, a namespace and the independent current service registry.
-export function recognitionWorker(records: CollectorRecords, configure = configuredRecognitionRuntime) {
+export function recognitionWorker(records: CollectorRecords, configure = configureWorker) {
   return {
-    async fetch(request, env: SharedRecognitionEnv) {
+    async fetch(request, env: WorkerEnv) {
       const started = Date.now();
       let path = "", runtime: ReturnType<typeof configuredRecognitionRuntime>;
       try {
@@ -60,7 +88,7 @@ export function recognitionWorker(records: CollectorRecords, configure = configu
       // Recovery enqueues due persisted originals. It never supplies a result.
       await configure(env, "effect", records).scheduled();
     },
-  } satisfies ExportedHandler<SharedRecognitionEnv, RecognitionWake>;
+  } satisfies ExportedHandler<WorkerEnv, RecognitionWake>;
 }
 
 export default recognitionWorker([]);
