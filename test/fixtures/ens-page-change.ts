@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import type { Web2EnsMirrorSetup } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
 import { hash } from "../../deploy/linux/backend-state.ts";
 import { canonicalPublicKeyIdentity, signRecord, type TrustAnchor } from "../../deploy/linux/installed-records.ts";
 import { prepareHostEns } from "../../deploy/linux/web2-host-ens-setup.ts";
@@ -61,13 +62,14 @@ export async function builtPages(t: { after(fn: () => Promise<void>): void },
   for (const path of [wizard, folder, controlDirectory]) await mkdir(path, { mode: 0o700 });
   await writeFile(join(folder, "filebase-ipns.token"), "invented-token", { mode: 0o600 });
   let now = 1_800_000_000;
-  const session = (first: string) => {
+  const session = (first: string, data = wizard) => {
     const provider = syntheticProvider(first, first);
     async function act(policy: Web2RuntimeBindingPolicy, page: Awaited<ReturnType<typeof build>>,
-      action: "publish" | "renew" | "refuse", active = extractConfiguredMirrors(policy.graph)) {
+      action: "publish" | "renew" | "refuse" | ((setup: Web2EnsMirrorSetup) => Promise<string>),
+      active = extractConfiguredMirrors(policy.graph)) {
       const control = await acquireWeb2ServiceControl(controlDirectory, installationId);
       try {
-        const mirror = await openInstalledCommunityEnsMirror(wizard, {
+        const mirror = await openInstalledCommunityEnsMirror(data, {
           policy: signRecord(policy, trust, privateKey), trust, lease: control.lease,
         }, {
           admissionFile: page.file, canonicalIngress: { port: 443, caFile: join(root, "ca") },
@@ -77,6 +79,7 @@ export async function builtPages(t: { after(fn: () => Promise<void>): void },
         });
         assert(mirror);
         try {
+          if (typeof action === "function") return await action(mirror.setup);
           if (action === "renew") {
             now += 86_400;
             return (await mirror.setup.renewIfDue()).outcome;

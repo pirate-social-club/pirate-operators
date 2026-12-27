@@ -85,6 +85,7 @@ import {
 import { startHostedAnvil } from "./fixtures/hosted-anvil.ts";
 import { availablePorts } from "./fixtures/linux-web2-installation.ts";
 import { pairBrowser } from "./fixtures/wizard-pairing.ts";
+import { ensPageState } from "../apps/community-wizard/src/setup/ens-mirror-model.ts";
 import { builtPages } from "./fixtures/ens-page-change.ts";
 import { ipns } from "./fixtures/web2-ens-provider.ts";
 import { extractConfiguredMirrors } from "../deploy/linux/web2-state-preserving-upgrade.ts";
@@ -3456,15 +3457,17 @@ describe("Web2 owner upgrade approval", () => {
         await assert.rejects(prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME }), reason);
         await assert.rejects(lstat(row.outputs.outputDirectory), { code: "ENOENT" });
       };
-      const command = async (option: string) => {
+      const command = async (option: string, plainPlan?: string) => {
         const { stdout } = await execFileAsync("/usr/bin/python3", ["-I", "-B", "test/fixtures/ens-page-command.py",
           process.execPath, JSON.stringify({ current: rest.serviceConfigurationFile, installationId: INSTALLATION_ID,
-            communityId: COMMUNITY_ID, origin: ORIGIN, release: fx.candidateReleaseRoot, file: b.file }), option]);
+            communityId: COMMUNITY_ID, origin: ORIGIN, handoff: !!plainPlan, plainPlan, release: fx.candidateReleaseRoot, file: b.file }), option]);
         return JSON.parse(stdout);
       };
-      const approve = async (change: object) => {
+      const approve = async (change: object, oldPlan?: string) => {
         await writePrivateFile(fx.configFile, JSON.stringify(config(change)));
         const { cfg: { expectedTrustPublicKeySha256: _pin, ...page }, outcome, request } = await open(fx);
+        if (oldPlan) await assert.rejects(loadUpgradeReview({ ...page, planDigest: oldPlan,
+          shipmentSha256: shipped.shipmentSha256 }, () => BASE_TIME), /web2_upgrade_approval_review_changed/);
         const { view } = await loadUpgradeReview({ ...page, shipmentSha256: shipped.shipmentSha256 }, () => BASE_TIME);
         const op = await readPrivateJSON<Web2UpgradeOperationConfiguration>(outcome.outputPaths.operationConfigFile);
         const diff = await readPrivateJSON<Web2UpgradeReviewDiff>(outcome.outputPaths.reviewDiffFile);
@@ -3528,9 +3531,9 @@ describe("Web2 owner upgrade approval", () => {
     assert.equal(await act(capacity.fx.priorPolicyBody, a, "renew"), "renewed");
     assert.deepEqual(extractConfiguredMirrors(capacity.fx.priorPolicyBody.graph), [a.rootCid, ...selections]);
     await s.sync();
-    const chosen = await s.command("--update-ens-page");
+    const chosen = await s.command("--update-ens-page", plain.planDigest);
     assert.deepEqual(chosen, proposal);
-    const next = await s.approve(chosen);
+    const next = await s.approve(chosen, plain.planDigest);
     assert.notEqual(next.request.targetDigest, unchanged.targetDigest);
     assert.notDeepEqual(next.request.controllerCommitmentTypedData, unchanged.controllerCommitmentTypedData);
     assert.equal(next.op.ensMirrorAdmissionFile, b.file);
@@ -3544,15 +3547,85 @@ describe("Web2 owner upgrade approval", () => {
     await assert.rejects(act(active, b, "refuse"), /confirmation_required/);
     await assert.rejects(act(active, b, "publish", [b.rootCid]), /list_both_pages/);
     assert.deepEqual(writes, Array(5).fill("/ipfs/" + a.rootCid));
+    // An independent decision at the same point. B was installed, never published.
+    await t.test("stay on A with a fresh review before publishing B", async () => {
+      const stay = await site(b, active);
+      await stay.sync();
+      await stay.refuse(proposal);
+      const keep = await stay.command("--previous-ens-page");
+      assert.deepEqual(keep, { ensPageChange: { action: "previous", file: a.file, sha256: a.sha256 } });
+      const review = await stay.approve(keep, next.request.planDigest);
+      assert.match(review.view.changes.find(row => row.label === "ENS page")!.text, /Keep.*published/);
+      const kept = review.request.successorPolicyBody;
+      assert.equal(kept.ensMirrorAdmissionSha256, a.sha256);
+      assert.deepEqual(extractConfiguredMirrors(kept.graph), full);
+      await writePrivateFile(join(dirname(stay.path), "filebase-ipns.token"), "invented-token");
+      const choice = pair.session(a.rootCid, dirname(dirname(stay.path)));
+      assert.equal(await choice.act(kept, a, "renew"), "renewed");
+      assert.deepEqual(choice.provider.writes, ["/ipfs/" + a.rootCid]);
+      assert.equal(JSON.parse(await readFile(stay.path, "utf8")).published.ipns, ipns);
+    });
+
+    // A third target before dispatch is a hold, with no reservation for B.
+    provider.importPage(selections[0]!);
+    provider.restore();
+    assert.equal(await act(active, b, "publish"), "unavailable");
+    const held = await journal();
+    assert.equal(JSON.parse(held).targetConflict, true);
+    assert.equal(JSON.parse(held).transition, undefined);
+    const back = await site(b, active);
+    await back.sync();
+    await assert.rejects(back.command("--previous-ens-page"), { stderr: /web2_upgrade_ens_page_changed/ });
+    provider.changeTarget();
+    assert.equal(await act(active, b, "renew"), "skipped");
+    await assert.rejects(act(active, b, "publish"), /unconfirmed/);
+    const selection = { communityId: COMMUNITY_ID, origin: ORIGIN };
+    const confirm = await act(active, b, async setup => {
+      const view = await setup.read(selection);
+      assert.equal(view.targetIssue, "prior-update");
+      const input = ensPageState(view)?.publishInput;
+      assert.equal(input?.expectedRootCid, a.rootCid);
+      assert.equal(input?.expectedCarSha256, a.body.receipt.carSha256);
+      // A stale click after the view was read must check the target again.
+      provider.restore();
+      await assert.rejects(setup.act("ens-publish", { ...input }, selection), /unconfirmed/);
+      provider.changeTarget();
+      return JSON.stringify(input);
+    });
+    const confirmA = (listed = full) => act(active, b, async setup =>
+      (await setup.act("ens-publish", JSON.parse(confirm), selection)).state, listed);
+    await assert.rejects(confirmA([b.rootCid]), /list_both_pages/);
+    await assert.rejects(confirmA([a.rootCid]), /list_both_pages/);
+    provider.fault.unresolved = true;
+    await assert.rejects(confirmA(), /unconfirmed/);
+    provider.fault.unresolved = false;
+    provider.fault.missingKey = true;
+    await assert.rejects(confirmA(), /unconfirmed/);
+    provider.fault.missingKey = false;
+    provider.restore();
+    await assert.rejects(confirmA(), /unconfirmed/);
+    provider.changeTarget();
+    const original = await readFile(a.body.carFile);
+    await writeFile(a.body.carFile, "changed");
+    await assert.rejects(confirmA(), /unconfirmed|verify_published_admission/);
+    await writeFile(a.body.carFile, original);
+    assert.equal(await journal(), held);
+    assert.equal(await confirmA(), "confirmed");
+    assert.deepEqual(JSON.parse(await journal()).published, JSON.parse(held).published);
+    assert.deepEqual(writes, Array(5).fill("/ipfs/" + a.rootCid));
+    assert.equal(await act(active, b, "renew"), "renewed");
+    assert.deepEqual(writes, Array(6).fill("/ipfs/" + a.rootCid));
     provider.dropReply();
     await assert.rejects(act(active, b, "publish"), /ens_mirror_write_unconfirmed_check_provider/);
     assert.equal(JSON.parse(await journal()).transition.pending, true);
     assert.equal(provider.target(), "/ipfs/" + b.rootCid);
     assert.equal(await act(active, b, "renew"), "skipped");
-    assert.equal(writes.length, 6);
+    await assert.rejects(confirmA(), /unconfirmed/);
+    await back.sync();
+    await assert.rejects(back.command("--previous-ens-page"), { stderr: /web2_upgrade_ens_page_changed/ });
+    assert.equal(writes.length, 7);
     assert.equal(await act(active, b, "publish"), "published");
     assert.equal(await act(active, b, "renew"), "renewed");
-    const back = await site(b, active);
     await back.sync();
     await back.refuse(proposal);
     const previous = await back.command("--previous-ens-page");
