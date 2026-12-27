@@ -168,6 +168,29 @@ test("private Live installed media read, restart, replacement and retirement thr
               return bucket.get(key);
             } } };
           }
+          if (request.headers.has("x-fixture-visibility")) {
+            // Wait before executing the real visibility query a second time.
+            let queries = 0;
+            const db = env.DB;
+            env = { ...env, DB: new Proxy(db, { get(target, key) {
+              if (key !== "prepare") {
+                const value = target[key];
+                return typeof value === "function" ? value.bind(target) : value;
+              }
+              return sql => {
+                const statement = db.prepare(sql);
+                if (!sql.includes("FROM live_broadcasts") || !sql.includes("admission_state IN") ||
+                    ++queries !== 2) return statement;
+                return { bind(...args) {
+                  const bound = statement.bind(...args);
+                  return { async first() {
+                    await env.VERSION_GATE.fetch("https://fixture.invalid/visibility");
+                    return bound.first();
+                  } };
+                } };
+              };
+            } }) };
+          }
           const answer = await serve(request, env, ...rest);
           if (atVersion) answer.headers.set("x-fixture-at-version", atVersion);
           if (failure) answer.headers.set("x-fixture-failure", failure);
@@ -368,8 +391,10 @@ test("private Live installed media read, restart, replacement and retirement thr
   const versionKey = `live/${communityId}/broadcast/${broadcast.id}/swarm-version/00000002/live.m3u8`;
   await runtime.media.put(versionKey, playlist);
   const manifest = "/api/public/live/" + postId + "/live.m3u8";
-  await read(200, rewritten, manifest);
-  assert.equal(feedReads, 1);
+  await t.test("ordinary private playback uses the original relative playlist", async () => {
+    await read(200, playlist, manifest);
+    assert.equal(feedReads, 1);
+  });
   await t.test("the phone playlist names the installed reader's own file", async () => {
     const phone = await worker!.dispatchFetch(origin + manifest, { headers: { "x-pirate-live-playlist": "relative" } });
     assert.equal(phone.status, 200);
@@ -427,7 +452,7 @@ test("private Live installed media read, restart, replacement and retirement thr
         assert.equal(response.status, refused ? 503 : 200, body);
         assert.equal(response.headers.get("x-fixture-at-version"), refused ? "retired" : "current");
         if (method === "HEAD") assert.equal(body, "");
-        else if (!refused) assert.equal(body, rewritten);
+        else if (!refused) assert.equal(body, playlist);
         else assert(!body.includes("#EXTM3U") && !body.includes(reference));
       } finally {
         hold.resolve(); releaseVersion.resolve();
@@ -636,11 +661,54 @@ test("private Live installed media read, restart, replacement and retirement thr
   // response may have already passed its own checks and be waiting on R2.
   await overlap("GET", "reader");
   await overlap("HEAD", "reader");
+  const visibility = supervised.prepare("UPDATE live_broadcasts SET admission_state=?,broadcast_json=? WHERE broadcast_id=?");
+  async function afterEOF(method: string, route: string, change: "loss" | "swap" | "release" | "unpublished" | "ended") {
+    const media = route === manifest ? "playlist" : "file";
+    await t.test(method + " supervised " + media + " during final visibility check with " + change, async () => {
+      const before = probes, attempts = feedReads + reads.length;
+      versionRead = Promise.withResolvers<void>(); releaseVersion = Promise.withResolvers<void>();
+      const pending = worker!.dispatchFetch(origin + route, { method, headers: { "x-fixture-visibility": "1" } });
+      try {
+        await Promise.race([versionRead.promise, pending.then(() => assert.fail("visibility check not reached"))]);
+        assert.equal(probes - before, 2);
+        assert.equal(feedReads + reads.length - attempts, 1);
+        if (change === "release") await supervised.prepare("UPDATE _pirate_web2_active_release SET generation=3").run();
+        else readerProof = change === "swap" ? nextReader : undefined;
+        if (change === "unpublished" || change === "ended") {
+          const changed = change === "ended" ? { ...broadcast, state: change, endedAtMs: now, replayUntilMs: now } : broadcast;
+          await visibility.bind(change, JSON.stringify(changed), broadcast.id).run();
+        }
+        releaseVersion.resolve();
+        const response = await pending, body = await response.text();
+        assert.equal(response.status, change === "unpublished" ? 404 : change === "ended" ? 410 : 503, body);
+        assert(!body.includes("piece") && !body.includes("#EXTM3U") && !body.includes(reference));
+        if (method === "HEAD") assert.equal(body, "");
+        assert.equal(feedReads + reads.length - attempts, 1);
+        if (change === "swap") await read(200, route === manifest ? playlist : "piece", route);
+        if (change === "loss") assert.deepEqual(await viewer(), document);
+      } finally {
+        releaseVersion.resolve();
+        readerProof = firstReader;
+        if (change === "release") await supervised.prepare("UPDATE _pirate_web2_active_release SET generation=2").run();
+        if (change === "unpublished" || change === "ended")
+          await visibility.bind("live", JSON.stringify(broadcast), broadcast.id).run();
+      }
+    });
+  }
+  for (const method of ["GET", "HEAD"]) {
+    for (const route of [manifest, path]) {
+      await afterEOF(method, route, "loss");
+      await afterEOF(method, route, "swap");
+    }
+  }
+  await afterEOF("GET", path, "release");
+  await afterEOF("GET", manifest, "unpublished");
+  await afterEOF("HEAD", path, "ended");
   await t.test("a playlist pointer and its referenced bytes require one reader", async () => {
     pointer = JSON.stringify({ schema: "pirate.live-playlist-reference/1", reference: playlistReference });
     await supervised.prepare("UPDATE live_swarm_publication_events SET payload_sha256=? WHERE sequence=2")
       .bind(digest(pointer)).run();
-    await read(200, rewritten, manifest);
+    await read(200, playlist, manifest);
     const before = pointerReads;
     let step = 0;
     evidence = () => ++step <= 3 ? firstReader : nextReader;
@@ -650,7 +718,7 @@ test("private Live installed media read, restart, replacement and retirement thr
       assert.equal(pointerReads, before);
     } finally { evidence = undefined; }
     readerProof = nextReader;
-    await read(200, rewritten, manifest);
+    await read(200, playlist, manifest);
     assert.equal(pointerReads, before + 1);
   });
   for (const selector of [false, null, "true", 1]) {
