@@ -13,10 +13,15 @@ export interface ScreenHost {
     loseReply: boolean;
     pause: boolean;
     unavailable: boolean;
+    authorized: boolean;
+    offline: boolean;
+    drop: boolean;
+    alternative: boolean;
+    lastKey: "original" | "replacement" | undefined;
   };
   read(): Promise<{ genius: ProviderView<true>; openrouter: ProviderView<SavedRouter> }>;
   reopen(): Promise<void>;
-  saveElsewhere(): Promise<void>;
+  saveElsewhere(provider?: "genius" | "openrouter"): Promise<void>;
   resume(): void;
   drain(): Promise<void>;
   close(): Promise<void>;

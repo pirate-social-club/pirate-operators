@@ -17,6 +17,7 @@ export async function openScreenHost(): Promise<ScreenHost> {
   const state: ScreenHost["state"] = {
     now: Date.UTC(2026, 11, 27), allowance: 620, balance: 100, price: 72, question: 22,
     models: true, loseReply: false, pause: false, unavailable: false,
+    authorized: true, offline: false, drop: false, alternative: false, lastKey: undefined,
   };
   let resume = () => {};
   const open = () => openTriviaConnections({
@@ -26,14 +27,21 @@ export async function openScreenHost(): Promise<ScreenHost> {
     async verifyToken(token) {
       calls.push("token");
       if (state.pause) await new Promise<void>(resolve => { resume = resolve; });
+      if (state.offline) return "offline";
       return ["fixture-token", "fixture-new-token"].includes(token) ? "ok" : "rejected";
     },
     async verifyKey(value) {
       calls.push("key");
+      if (state.pause) await new Promise<void>(resolve => { resume = resolve; });
+      if (state.offline) return "offline";
+      state.lastKey = value === "fixture-new-key" ? "replacement" : "original";
       if (!["fixture-key", "fixture-new-key"].includes(value)) return "rejected";
       return { balanceCents: state.balance, allowanceCents: state.allowance,
-        models: state.models ? [{ id: "studio-low", name: "Studio low", recommended: true,
-          maxCents: state.price, questionCents: state.question }] : [] };
+        models: [
+          ...(state.models ? [{ id: "studio-low", name: "Studio low", recommended: true,
+          maxCents: state.price, questionCents: state.question }] : []),
+          ...(state.alternative ? [{ id: "studio-other", name: "Studio alternate", maxCents: 90, questionCents: 30 }] : []),
+        ] };
     },
   });
   let reader = await open();
@@ -44,18 +52,24 @@ export async function openScreenHost(): Promise<ScreenHost> {
     task.then(() => work.delete(task), () => work.delete(task));
     return task;
   }
+  let closing = Promise.resolve();
   function available() {
+    if (!state.authorized) throw Object.assign(Error("Owner access required"), { code: "denied" });
     if (state.unavailable) throw Error("Fixture unavailable");
   }
+  function port(name: "genius"): ProviderPort<"genius">;
+  function port(name: "openrouter"): ProviderPort<"openrouter">;
   function port(name: Provider): ProviderPort {
     return {
-      async read() { available(); return reader[name].read(); },
+      async read() { await closing; available(); return reader[name].read(); },
       async open() {
+        await closing;
         available();
         const handle = await open();
         const dispose = () => {
           active.delete(dispose);
-          return track(handle.dispose());
+          closing = Promise.all([closing, track(handle.dispose())]).then(() => {});
+          return closing;
         };
         active.add(dispose);
         return {
@@ -63,7 +77,12 @@ export async function openScreenHost(): Promise<ScreenHost> {
           async read() { available(); return handle[name].read(); },
           async act(action) {
             available();
-            const result = await track(handle[name].act(action));
+            if (state.drop && (action.op === "save" || action.op === "disconnect")) {
+              state.drop = false;
+              throw Error("Lost before commit");
+            }
+            const result = await track(handle[name].act({ ...action }));
+            available();
             if (state.loseReply && result.state === "connection-saved") {
               state.loseReply = false;
               throw Error("Lost receipt");
@@ -86,10 +105,13 @@ export async function openScreenHost(): Promise<ScreenHost> {
       await reader.dispose();
       reader = await open();
     },
-    async saveElsewhere() {
-      const { checkId } = await reader.openrouter.act({ op: "check", secret: "fixture-new-key", generation: 0 });
-      await reader.openrouter.act({ op: "save", checkId, generation: 0, requestId: "a".repeat(32),
-        model: "studio-low", maxCents: state.price, dailyCents: 100 });
+    async saveElsewhere(name = "openrouter") {
+      const slot = reader[name];
+      const { generation } = await slot.read();
+      const secret = name === "genius" ? "fixture-new-token" : "fixture-new-key";
+      const { checkId } = await slot.act({ op: "check", secret, generation });
+      const settings = name === "genius" ? {} : { model: "studio-low", maxCents: state.price, dailyCents: 100 };
+      await slot.act({ op: "save", checkId, generation, requestId: randomBytes(16).toString("hex"), ...settings });
     },
     async close() {
       resume();

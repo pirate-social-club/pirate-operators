@@ -24,6 +24,8 @@ export type ManagementSection =
   | "rewards"
   | "elevenlabs"
   | "storage"
+  | "genius"
+  | "openrouter"
   | "trivia"
   | "telegram";
 
@@ -142,7 +144,7 @@ export function ManagementShell(props: ManagementShellProps) {
                     onClick={() => props.onSection(item.id)}
                   >
                     <span class="min-w-0 flex-1 truncate">{item.label}</span>
-                    <Show when={item.count || (item.id === "trivia" && item.value)}>
+                    <Show when={item.count || ((item.id === "trivia" || item.id === "genius" || item.id === "openrouter") && item.value)}>
                       <span class="shrink-0 text-sm tabular-nums text-muted-foreground">{item.count || item.value}</span>
                     </Show>
                   </button>

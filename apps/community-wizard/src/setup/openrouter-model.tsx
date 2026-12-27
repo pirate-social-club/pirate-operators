@@ -1,10 +1,10 @@
-import { createSignal, Show } from "solid-js";
-import { ModelPicker } from "../../../web/src/shell/trivia-model-picker.tsx";
-import { creditProblem, dailyLimit, dollars, preferenceError, routerCredit, type RouterCheck, type TriviaPreferences } from "../../../../packages/community/trivia-settings.ts";
-import { SetupAction, SetupField, SetupHeading } from "./setup-shell.tsx";
+import { createSignal, Show, untrack } from "solid-js";
+import { RouterEditor } from "../../../web/src/shell/management/provider-screen.tsx";
+import type { RouterCheck, TriviaPreferences } from "../../../../packages/community/trivia-settings.ts";
+import { SetupHeading } from "./setup-shell.tsx";
 
-/** Model and limit after a successful key check. Save and refresh are scoped
- * to this connection. The host rechecks the selected price before saving. */
+// Standalone model preview. The independent screens use the same editor
+// with a disposable connection session and a fresh review at Save.
 export function OpenRouterModel(props: {
   check: RouterCheck;
   initial?: TriviaPreferences;
@@ -12,34 +12,20 @@ export function OpenRouterModel(props: {
   onRefresh(): Promise<RouterCheck>;
   onSave(value: TriviaPreferences & { maxCents: number }): Promise<void>;
 }) {
-  const [check, setCheck] = createSignal(props.check);
-  const [model, setModel] = createSignal(props.initial?.model ?? "");
-  const [amount, setAmount] = createSignal(((props.initial?.dailyCents ?? 100) / 100).toFixed(2));
-  const [open, setOpen] = createSignal(false);
+  const [check, setCheck] = createSignal(untrack(() => props.check));
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
-  const selected = () => check().models.find(item => item.id === model());
-  const limit = () => dailyLimit(amount());
-  const problem = () => {
-    const entry = selected();
-    const issue = preferenceError(entry, limit(), true);
-    if (issue || !entry) return issue;
-    if (routerCredit(check()).cents === null) return "Refresh models to check available credit.";
-    return creditProblem(check(), Math.max(100, entry.maxCents))?.action;
-  };
   let working = false;
-  async function change(save: boolean) {
-    if (working || (save && problem())) return;
-    const entry = selected(), dailyCents = limit();
+  async function change(value?: TriviaPreferences & { maxCents: number }) {
+    if (working) return;
     working = true;
     setBusy(true);
     setError("");
     try {
-      if (!save) setCheck(await props.onRefresh());
-      else if (entry && dailyCents && !open())
-        await props.onSave({ model: entry.id, dailyCents, maxCents: entry.maxCents });
+      if (value) await props.onSave(value);
+      else setCheck(await props.onRefresh());
     } catch {
-      setError(save ? "Couldn’t save these changes. Try again." : "Couldn’t refresh models. Try again.");
+      setError(value ? "Couldn’t save these changes. Try again." : "Couldn’t refresh models. Try again.");
     } finally {
       working = false;
       setBusy(false);
@@ -47,21 +33,8 @@ export function OpenRouterModel(props: {
   }
   return <>
     <SetupHeading title="Connect OpenRouter" onBack={props.onBack} />
-    <div class="flex flex-col gap-2 rounded-xl bg-card p-4 text-sm text-muted-foreground">
-      <Show when={check().allowanceCents !== null}>
-        <div class="flex justify-between gap-2">Left on this key<bdi class="font-semibold text-foreground">{dollars(check().allowanceCents!)}</bdi></div>
-      </Show>
-      <div class="flex justify-between gap-2">Account balance<bdi class="font-semibold text-foreground">
-        {check().balanceCents === null ? "Unavailable" : dollars(check().balanceCents!)}
-      </bdi></div>
-    </div>
-    <ModelPicker perQuestion check={check()} model={model()} onModel={setModel} open={open()} onOpen={setOpen}
-      busy={busy()} onRefresh={() => void change(false)} />
-    <Show when={!open()}>
-      <SetupField label="Daily limit (USD)" value={amount()} onInput={setAmount} inputmode="decimal" disabled={busy()}
-        error={selected() ? problem() ?? undefined : undefined} />
-      <Show when={error()}><p role="alert" class="text-destructive-text">{error()}</p></Show>
-      <SetupAction label="Save" onClick={() => void change(true)} disabled={busy() || !!problem()} />
-    </Show>
+    <RouterEditor check={check()} initial={props.initial} editing={false} busy={busy()}
+      onRefresh={() => void change()} onSave={value => void change(value)} />
+    <Show when={error()}><p class="text-destructive-text" role="alert">{error()}</p></Show>
   </>;
 }

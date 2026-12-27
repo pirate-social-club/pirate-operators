@@ -11,6 +11,9 @@ import {
 } from "./dance-queue.tsx";
 import type { CommunitySettings, CommunitySettingsActions, ConnectionId } from "./community-settings.ts";
 import { ManagementShell, type ManagementGroup, type ManagementSection } from "./management-shell.tsx";
+import type { OwnerProviders } from "./provider-access.ts";
+import { providerLabel } from "./provider-flow.ts";
+import { ProviderPage } from "./provider-screen.tsx";
 import { TriviaSettings, triviaSidebar, type TriviaConnection } from "./trivia-settings.tsx";
 import { createRewardsPages, type RewardsPagesProps } from "./rewards-pages.tsx";
 import {
@@ -27,7 +30,9 @@ import {
 export interface CommunityManagementProps extends RewardsPagesProps {
   readonly communityId: string;
   readonly settings: CommunitySettings;
-  /** Omitted unless the owner has a connected trivia service. */
+  /** Only the owner host may supply these page capabilities. */
+  readonly providers?: OwnerProviders;
+  /** Legacy preview only. */
   readonly trivia?: TriviaConnection;
   readonly actions: CommunitySettingsActions;
   readonly section: ManagementSection | null;
@@ -48,6 +53,8 @@ export interface CommunityManagementProps extends RewardsPagesProps {
 export function CommunityManagement(props: CommunityManagementProps) {
   const [danceId, setDanceId] = createSignal<string | null>(null);
   const rewards = createRewardsPages(props);
+  const [tokenStatus, setTokenStatus] = providerLabel(() => props.providers?.genius, () => props.section);
+  const [keyStatus, setKeyStatus] = providerLabel(() => props.providers?.openrouter, () => props.section);
   /** A link being edited ("new" for an added one), or a key being replaced. */
   const [linkId, setLinkId] = createSignal<string | null>(null);
   const [replacing, setReplacing] = createSignal(false);
@@ -89,7 +96,9 @@ export function CommunityManagement(props: CommunityManagementProps) {
           { id: "elevenlabs", label: "ElevenLabs", value: state(connections.elevenlabs) },
           { id: "storage", label: "Storage", value: state(connections.storage) },
           { id: "telegram", label: "Telegram", value: connections.telegram ?? state(false) },
-          ...(props.trivia ? [{ id: "trivia" as const, label: "OpenRouter", value: triviaSidebar(props.trivia) }] : []),
+          ...(props.providers?.genius ? [{ id: "genius" as const, label: "Genius", value: tokenStatus() }] : []),
+          ...(props.providers?.openrouter ? [{ id: "openrouter" as const, label: "OpenRouter", value: keyStatus() }] : []),
+          ...(!props.providers && props.trivia ? [{ id: "trivia" as const, label: "OpenRouter", value: triviaSidebar(props.trivia) }] : []),
         ],
       },
     ];
@@ -208,7 +217,13 @@ export function CommunityManagement(props: CommunityManagementProps) {
                   />
                 )}
               </Match>
-              <Match when={props.section === "trivia" && props.trivia}>
+              <Match when={props.section === "genius" && props.providers?.genius} keyed>
+                {port => <ProviderPage port={port} kind="genius" onStatus={setTokenStatus} onLeave={() => props.onSection(null)} />}
+              </Match>
+              <Match when={props.section === "openrouter" && props.providers?.openrouter} keyed>
+                {port => <ProviderPage port={port} kind="openrouter" onStatus={setKeyStatus} onLeave={() => props.onSection(null)} />}
+              </Match>
+              <Match when={props.section === "trivia" && !props.providers && props.trivia}>
                 {connection => <TriviaSettings connection={connection()} />}
               </Match>
               <Match when={props.section === "rewards"}>
