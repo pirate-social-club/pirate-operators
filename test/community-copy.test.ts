@@ -1067,7 +1067,7 @@ async function returnedVideo(t: TestContext, opened: string, cut = false) {
     try { return await vault.checkAndSave({ requestId: "b".repeat(32), token: "replacement", baseGeneration: null, oldStorageGone: true }); }
     finally { replacing = false; }
   };
-  return { start, file, stateRoot, application: at(mediaDb), replace, checkIdle() {
+  return { start, file, stateRoot, placed, application: at(mediaDb), replace, checkIdle() {
     assert.deepEqual([calls, probes.mock.callCount(), generation.mock.callCount(), token.mock.callCount()], [0, 0, 0, 0]);
   } };
 }
@@ -1306,7 +1306,7 @@ for (const phase of ["catalog_reserve", "publication"])
     await checkCopies(t, false, [["empty", ""], [phase, async (folder, db) => {
       await postedSong(folder, db, "audio");
       db.prepare("UPDATE publication_jobs SET phase=?").run(phase);
-      db.exec("ALTER TABLE external_operations ADD COLUMN result_json TEXT");
+      db.exec(`ALTER TABLE external_operations ADD COLUMN result_json TEXT; ${recordSchema}`);
       if (phase === "catalog_reserve") {
         db.exec("UPDATE publication_jobs SET progress_json='{}'");
         db.prepare("INSERT INTO external_operations VALUES(?,'pin_audio','confirmed',?)")
@@ -1486,6 +1486,7 @@ test("an unreadable purchase keeps even unknown addresses and reports an incompl
   await storedVideo(folder, "complete");
   changeDb(join(folder, videoJournal), db => db.exec("INSERT INTO funded_pins VALUES('broken','r','g','{}','prepared',NULL,NULL,1)"));
   const site = await returnedVideo(t, (await copyAndOpen(folder, roomy)).opened);
+  assert.match(site.placed.storageWarning ?? "", /incomplete.*unknown.*deletion disabled/i);
   const { pins } = await site.start();
   try {
     const request = await videoPinRequest(returnConfig, publisher, h("9"), "video", otherAudio);

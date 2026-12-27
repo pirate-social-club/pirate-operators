@@ -663,7 +663,7 @@ async function hideVideo(service: CommunityMedia, record: MediaRecord, files: Fi
     changePin(service, posting, journal, "manifest", journal.manifest),
   ]);
   if (removals.every(result => result.status === "fulfilled"))
-    files.done = removals.some(result => result.value === "community_return")
+    files.done = removals.some(result => result.status === "fulfilled" && result.value === "community_return")
       ? { kept: "community_return" } : { removed: true };
   await finishCreateReplacement(record, posting);
   if (!journal.transactionHash && create) {
