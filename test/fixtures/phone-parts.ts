@@ -1,0 +1,155 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createServer, request } from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
+import { phoneActions } from "../../deploy/linux/phone-actions.ts";
+import { applicationPools, phoneSite } from "../../deploy/linux/phone-entrance.ts";
+import type { PublicIngress } from "../../deploy/linux/public-ingress.ts";
+import { partBytes, partHeader } from "../../packages/community/member-actions.ts";
+import type { ingressFixture } from "./linux-web2-installation.ts";
+
+// In the isolated namespace, drive the same HTTP entrance directly to hold
+// latency constant. The real Caddy checks run separately in the same fixture.
+export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, p: PublicIngress, communityId: string) {
+  const origin = "https://page.example", base = "/api/named/actions/uploads/" + randomUUID();
+  const bearer = "Bearer " + "a".repeat(64);
+  const total = 25 * 1024 * 1024;
+  let size = total, offset = 0, transfer = randomUUID(), auth = 200;
+  let stored = 0, posts = 0, puts = 0, received = 0, connections = 0;
+  let last: Buffer = Buffer.alloc(0), loseLast: (() => void) | undefined;
+  const before = process.memoryUsage.rss();
+  let peak = before;
+  const sample = () => { peak = Math.max(peak, process.memoryUsage.rss()); };
+  f.setApplicationHandler((req, res) => {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Content-Type", "application/json");
+    for (const field of ["save-data", "x-requested-with", "x-future", partHeader]) assert(!req.headers[field]);
+    if (req.method === "OPTIONS") return void res.writeHead(204).end();
+    if (req.url?.endsWith("/profile/owner"))
+      return void res.writeHead(auth).end(JSON.stringify({ communityId, accountId: "fixture" }));
+    if (req.url?.endsWith("/seal")) {
+      posts++;
+      return void res.end("{}");
+    }
+    assert.equal(req.url, base + "/audio");
+    puts++;
+    const bytes: Buffer[] = [];
+    req.on("data", chunk => { received += chunk.length; bytes.push(chunk); sample(); });
+    req.on("end", () => {
+      last = Buffer.concat(bytes);
+      assert.equal(last.length, size);
+      stored++;
+      sample();
+      loseLast?.();
+      setTimeout(() => res.end('{"uploaded":true}'), 40);
+    });
+  });
+  const pools = await applicationPools(p, () => {});
+  const entrance = phoneActions(p, pools, communityId,
+    { idleMs: 1600, totalMs: 60000, controlMs: 1000 });
+  const closing = phoneSite(p.phone!).includes(">Connection close");
+  const server = createServer((req, res) => {
+    if (closing && req.method === "PUT") res.setHeader("Connection", "close");
+    void entrance.serve(req, res, req.method === "PUT").catch(() => res.destroy());
+  });
+  server.on("connection", () => { connections++; });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const address = server.address();
+  assert(address && typeof address !== "string");
+  const port = address.port;
+  function send(data: Buffer, method = "PUT", extra = {}, lose?: "middle" | "last") {
+    return new Promise<{ status: number; age: number }>((resolve, reject) => {
+      const client = request({ host: "127.0.0.1", port, method, path: base + (method === "POST" ? "/seal" : "/audio"),
+        signal: AbortSignal.timeout(5000), headers: { Origin: origin, ...(
+          method === "OPTIONS" ? { "Access-Control-Request-Method": "PUT",
+            "Access-Control-Request-Headers": "authorization,content-type," + partHeader } :
+            { Authorization: bearer, "Content-Type": method === "PUT" ? "audio/mpeg" : "application/json",
+              ...(method === "PUT" && { [partHeader]: [transfer, offset, size].join(" ") }),
+              "Content-Length": data.length }), ...extra },
+      }, res => {
+        res.resume();
+        res.once("end", () => resolve({ status: res.statusCode!, age: Number(res.headers["access-control-max-age"] ?? 0) }));
+      });
+      client.once("error", error => lose ? resolve({ status: 0, age: 0 }) : reject(error));
+      if (lose === "last") loseLast = () => { loseLast = undefined; client.destroy(Error("lost_answer")); };
+      if (lose === "middle") {
+        client.write(data.subarray(0, 1));
+        setTimeout(() => client.destroy(Error("lost_body")), 80);
+      } else client.end(data);
+    });
+  }
+  const piece = async (data: string, extra = {}, lose?: "middle" | "last") =>
+    (await send(Buffer.from(data), "PUT", extra, lose)).status;
+  const counts = (files: number, sealed: number) => assert.deepEqual([stored, posts], [files, sealed]);
+  try {
+    let preflights = 0, until = 0;
+    const body = Buffer.alloc(partBytes, 7);
+    const start = performance.now();
+    for (; offset < size; offset += partBytes) {
+      if (performance.now() >= until) {
+        await delay(100);
+        const result = await send(Buffer.alloc(0), "OPTIONS");
+        assert.equal(result.status, 204);
+        preflights++;
+        until = performance.now() + result.age * 1000;
+      }
+      await delay(100);
+      const result = await send(body.subarray(0, Math.min(size - offset, partBytes)));
+      assert.equal(result.status, offset + partBytes >= size ? 200 : 204);
+      sample();
+    }
+    const metrics = { elapsedMs: Math.round(performance.now() - start), partBytes,
+      preflights, connections, rssDelta: peak - before, peak };
+    console.error("Phone transfer", JSON.stringify(metrics));
+    assert.equal(connections < 4, true);
+    assert.equal(received, total);
+    assert(last.every(byte => byte === 7));
+    counts(1, 0);
+    assert.equal(puts, 1);
+    assert.equal((await send(Buffer.from("{}"), "POST")).status, 200);
+    counts(1, 1);
+    size = 6;
+    transfer = randomUUID();
+    offset = 0;
+    assert.equal(await piece("ab", {}, "middle"), 0);
+    await delay(80);
+    assert.equal(received, total, "no partial bytes sent to application");
+    counts(1, 1);
+    assert.equal(await piece("ab", { "Save-Data": "on", "X-Requested-With": "test.app", "X-Future": "extra" }), 204);
+    assert.equal(await piece("ac"), 409);
+    assert.equal(await piece("ab"), 204);
+    counts(1, 1);
+    offset = 2;
+    auth = 503;
+    assert.equal(await piece("cd"), 503);
+    counts(1, 1);
+    auth = 200;
+    assert.equal(await piece("cd"), 204);
+    offset = 4;
+    assert.equal(await piece("ef", {}, "last"), 0);
+    assert.equal(await piece("ef"), 200);
+    assert.equal(await piece("eg"), 409);
+    assert.equal(last.toString(), "abcdef");
+    assert.equal(puts, 2);
+    counts(2, 1);
+    assert.equal((await send(Buffer.from("{}"), "POST")).status, 200);
+    counts(2, 2);
+    offset = 0;
+    transfer = randomUUID();
+    assert.equal(await piece("ab"), 204);
+    offset = 2;
+    auth = 401;
+    assert.equal(await piece("cd"), 401);
+    auth = 200;
+    assert.equal(await piece("cd"), 409);
+    counts(2, 2);
+    assert.equal(preflights, 1);
+    return metrics;
+  } finally {
+    pools.close();
+    entrance.close();
+    server.closeAllConnections();
+    server.close();
+  }
+}

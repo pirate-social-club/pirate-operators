@@ -387,6 +387,14 @@ async function completeLogin(
 export interface BlockedAccess {
   evenBlocked?: boolean;
 }
+// Only the exact, internally dispatched request carries this authority.
+// Clones and outgoing requests cannot inherit it through headers.
+const actions = /* @__PURE__ */ new WeakMap<Request, { context: AuthContext; session: AccountSession }>();
+export const isMemberAction = (request: Request) => actions.has(request);
+export function bindMemberAction(request: Request, context: AuthContext, session: AccountSession) {
+  actions.set(request, { context, session });
+}
+
 export async function accountSession(
   request: Request,
   db: D1Database,
@@ -395,6 +403,12 @@ export async function accountSession(
   { evenBlocked = false }: BlockedAccess = {},
 ): Promise<AccountSession> {
   insist(new URL(request.url).origin === context.origin, "wrong_host", 403);
+  const action = actions.get(request);
+  if (action) {
+    insist(context.communityId === action.context.communityId && context.origin === action.context.origin &&
+      action.session.expires_at > time, "session_required", 401);
+    return action.session;
+  }
   const value = request.headers
     .get("cookie")
     ?.split(";")
@@ -406,7 +420,7 @@ export async function accountSession(
 }
 
 export async function namedAccountSession(
-  request: Request, db: D1Database, context: AuthContext, time: number, logout: boolean,
+  request: Request, db: D1Database, context: AuthContext, time: number, logout: boolean, renew = true,
 ) {
   const token = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.get("authorization") ?? "");
   insist(token && context.origin.startsWith("named-member:"), "session_required", 401);
@@ -415,6 +429,7 @@ export async function namedAccountSession(
   const bound = /^until:([0-9]+):(0x[0-9a-f]{40})$/.exec(session.csrf_token);
   const end = Number(bound?.[1]);
   insist(bound?.[2] === session.wallet && Number.isSafeInteger(end) && end > time, "session_required", 401);
+  if (!renew) return session;
   // Never recreate a row, renew after expiry or shorten a concurrent renewal.
   // The checked account and binding must still own this exact session.
   const renewed = await db.prepare(
@@ -460,7 +475,7 @@ export async function authenticatedWrite(
   requestOrigin(request, context.origin);
   const s = await accountSession(request, db, context, undefined, access);
   insist(
-    equalTokens(request.headers.get("x-csrf-token") ?? "", s.csrf_token),
+    isMemberAction(request) || equalTokens(request.headers.get("x-csrf-token") ?? "", s.csrf_token),
     "csrf_required",
     403,
   );

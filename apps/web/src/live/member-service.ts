@@ -70,8 +70,12 @@ function generation() {
 export const memberGeneration = generation();
 const tabScope = "pirate.named-member.scope", tabToken = "pirate.named-member.token";
 let scope = "";
-let session: { token: string; until: number; stored: boolean } | undefined;
+let session: { token: string; marker: string; until: number; stored: boolean } | undefined;
 let attempt = 0;
+// The standalone early script can issue only public reads. Only the main
+// application installs a loader after it has verified the community.
+type Actions = () => Promise<typeof import("./member-actions.ts")>;
+let actions: Actions | undefined;
 
 function clearTab() {
   try {
@@ -103,7 +107,7 @@ function save(token: string, remaining: number) {
   } catch { clearTab(); }
   // Parallel reads of the same session may both confirm it.
   if (session?.token === token) Object.assign(session, { until, stored });
-  else session = { token, until, stored };
+  else session = { token, marker: crypto.randomUUID(), until, stored };
 }
 
 function restore() {
@@ -113,7 +117,7 @@ function restore() {
     if (scope && grant?.scope === scope && Number.isSafeInteger(grant.until) && grant.until > Date.now()) {
       const token = sessionStorage.getItem(tabToken);
       if (token && /^[a-f0-9]{64}$/.test(token)) {
-        session = { token, until: grant.until, stored: true };
+        session = { token, marker: crypto.randomUUID(), until: grant.until, stored: true };
         return;
       }
     }
@@ -138,11 +142,12 @@ function authority(boot: CommunityClientConfig) {
 
 /** Restore only after validating the public community and feed. A session
  * read must still confirm the account before the page treats it as signed in. */
-export function configureNamedMember(boot: CommunityClientConfig) {
+export function configureNamedMember(boot: CommunityClientConfig, load?: Actions) {
   const next = authority(boot);
   const first = !scope;
   if (!next || (!first && scope !== next)) forgetNamedSession();
   scope = next;
+  actions = next ? load : undefined;
   if (scope && first) restore();
   return !!scope;
 }
@@ -150,6 +155,7 @@ export function configureNamedMember(boot: CommunityClientConfig) {
 async function namedRequest(path: string, init: RequestInit, transport: typeof fetch) {
   const read = path === "/api/session", logout = path === "/api/logout";
   const headers = new Headers(init.headers);
+  if (logout && session && headers.get("x-csrf-token") === session.marker) headers.delete("x-csrf-token");
   if (init.credentials === "include" || (read
     ? (init.method ?? "GET") !== "GET" || init.body != null ||
       [...headers].some(([key, value]) => key !== "accept" || value !== "application/json")
@@ -199,6 +205,8 @@ async function namedRequest(path: string, init: RequestInit, transport: typeof f
       return new Response(null, { status: 401 });
     }
     save(current.token, view.expiresInMs);
+    // This value fences stale UI commands locally. It never goes on the wire.
+    if (globalThis.window?.pirateAddressGuard) return Response.json({ ...view, csrf: current.marker });
   }
   if (action !== "verify" || !response.ok) return response;
   const result = await response.json() as { token?: string; expiresInMs: number };
@@ -252,6 +260,13 @@ function sendMemberRequest(path: string, init: RequestInit, transport = fetch) {
   if (!publicService)
     return transport(path, { ...init, mode: "same-origin" });
 
+  const tab = session;
+  const guide = globalThis.window?.pirateAddressGuard && /^\/api\/public\/posts\/0x[a-f0-9]{64}\/audio$/.test(path);
+  if (scope && actions && tab && globalThis.window?.pirateAddressGuard && !guide && !publicRead(path) &&
+      !["/api/auth/challenge", "/api/auth/verify", "/api/session", "/api/logout"].includes(path))
+    return actions().then(({ postFromPage }) =>
+      postFromPage(publicService, path, init, transport, tab, () => session));
+
   if (communityOrigin !== publicService) {
     // Fetch implementations may include the destination in a failure message.
     const send = transport;
@@ -269,7 +284,7 @@ function sendMemberRequest(path: string, init: RequestInit, transport = fetch) {
 
   // All public reads stay anonymous, including after a named sign-in.
   const headers = new Headers(init.headers);
-  if (!publicRead(path) || (init.method ?? "GET") !== "GET" ||
+  if ((!guide && !publicRead(path)) || (init.method ?? "GET") !== "GET" ||
       init.body != null || init.credentials === "include" ||
       [...headers].some(([key, value]) => key !== "accept" || value !== "application/json"))
     throw new Error("Community request requires the page origin");

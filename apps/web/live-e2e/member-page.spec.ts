@@ -236,8 +236,7 @@ test("an old tab with a removed cold chunk can reload on the selected version", 
   expect([...visitor.refused, ...fresh.refused]).toEqual([]);
 });
 
-// The entrance does not admit posts yet. Exercise the packed transport with a
-// synthetic in-flight body and a draft, without granting a private route.
+// Exercise a synthetic in-flight body without granting a private route.
 test("a restart pauses new sends and preserves drafts, session and an in-flight upload", async ({ page }) => {
   const visitor = await phone(page, host);
   await page.goto(host + "/#/community");
@@ -393,6 +392,65 @@ test("missing or redirecting community pictures keep the normal fallback", async
   await expect(page.locator("[data-community-banner] img")).toHaveCount(0);
   await expect(page.locator("[data-initials=TC]").first()).toBeAttached();
   expect(visitor.refused).toEqual([]);
+});
+
+import { clip, posting, title } from "./fixtures/member-actions.ts";
+import { chooseRelease } from "./community-controls.ts";
+
+test("packed phone posts a song with stems, artist and cover and opens its named link", async ({ page }) => {
+  const visitor = await phone(page, host);
+  const state = await posting(page, host, origin, canonicalOrigin, communityId, false);
+  await page.goto(host + "/#/publish");
+  await chooseRelease(page, title, "take.mp3", "Across the water");
+  await page.getByLabel("Artist", { exact: true }).fill("Fixture group");
+  const data = await page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 400;
+    canvas.getContext("2d")!.fillRect(0, 0, 400, 400);
+    return canvas.toDataURL().split(",")[1]!;
+  });
+  await page.locator("#song-cover").setInputFiles({ name: "cover.png", mimeType: "image/png", buffer: Buffer.from(data, "base64") });
+  await expect(page.locator("[data-cover-preview]")).toBeVisible();
+  await page.getByRole("button", { name: "Post", exact: true }).click();
+  await expect(page.locator("[data-composer-uploading]").getByText("Waiting to upload…")).toBeVisible();
+  await expect.poll(state.posted, { timeout: 15000 }).toBe(true);
+  expect(state.calls.filter(v => v.endsWith("/audio"))).toHaveLength(4);
+  await page.goto(host + "/#song-" + catalogPostId);
+  await page.reload();
+  await expect(page.locator("[data-song-player] img")).toBeVisible();
+  await expect(page.locator("body")).toContainText("Fixture group");
+  await expect(page.locator("body")).toContainText(title);
+  expect(state.calls.filter(v => v === "POST uploads" || v.endsWith("/seal"))).toHaveLength(2);
+  expect(visitor.refused).toEqual([]);
+});
+
+test("packed phone chooses a video for a song and sees it on the public feed", async ({ page }) => {
+  const buffer = await clip(page, host);
+  const visitor = await phone(page, host);
+  const state = await posting(page, host, origin, canonicalOrigin, communityId, true);
+  const loaded = page.waitForResponse(origin + "/api/named/actions/profile/owner");
+  await page.goto(host + "/#song-" + catalogPostId);
+  await loaded;
+  await page.getByRole("button", { name: "Post options" }).click();
+  await page.getByRole("menuitem", { name: "Use this song" }).click();
+  const start = page.getByRole("dialog", { name: "Start", exact: true });
+  await start.getByRole("button", { name: "Next", exact: true }).click();
+  const picker = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "Upload a video", exact: true }).click();
+  await (await picker).setFiles({ name: "clip.mp4", mimeType: "video/mp4", buffer });
+  await page.getByRole("button", { name: "Post", exact: true }).click();
+  await expect.poll(state.posted, { timeout: 15000 }).toBe(true);
+  await page.goto(host + "/");
+  await page.reload();
+  await expect(page.locator("[data-feed-song]").first()).toContainText(title);
+  expect(state.calls.filter(v => v === "POST media" || v.endsWith("/upload"))).toHaveLength(2);
+  expect(visitor.refused).toEqual([]);
+});
+
+
+test.afterEach(async ({ page }, info) => {
+  if (info.status !== info.expectedStatus && info.title.startsWith("packed phone"))
+    console.log("Posting screen", (await page.locator("body").innerText({ timeout: 1000 })).slice(0, 600));
 });
 
 test("Home fetches public files once while the address check alone runs", async ({ page }) => {

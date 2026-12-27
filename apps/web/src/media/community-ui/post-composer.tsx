@@ -14,6 +14,7 @@ import {
   Type,
 } from "../../design-system.ts";
 import { wordsAttrs } from "../../live-status-locale.ts";
+import { waitingToUpload } from "../upload-wait.ts";
 import { PostPage } from "../post-page.tsx";
 import { SongStep, type CommunityReleaseUI } from "./song-step.tsx";
 import {
@@ -234,7 +235,7 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
       <div data-composer-uploading>
         <SongState
           mark="waiting"
-          title={publishing() ? SONG_PUBLISHING_TEXT : "Uploading your song"}
+          title={publishing() ? SONG_PUBLISHING_TEXT : waitingToUpload() ? "Waiting to upload…" : "Uploading your song"}
           detail={
             publishing()
               ? "You can leave this page."

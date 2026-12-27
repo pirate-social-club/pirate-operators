@@ -82,6 +82,23 @@ export async function poolRecovery(f: Awaited<ReturnType<typeof ingressFixture>>
     assert.equal((await read(proof)).status, 503);
   } finally { await rename(authority + ".away", authority); }
   await complete();
+  const closed = async () => (await status()).phone?.reason === "phone_upstream_unverified";
+  const enabled = async () => (await status()).phone?.status === "enabled";
+  f.replaceUpstreamTrust(false);
+  try {
+    assert.ok([502, 503].includes((await read(segment)).status));
+    await eventually(closed, "wrong running certificate did not close the route");
+    await delay(1150);
+    assert.equal((await read(proof)).status, 503);
+    assert(await closed(), "local proof cleared the running certificate failure");
+  } finally { f.replaceUpstreamTrust(true); }
+  await eventually(enabled, "no recovery when the running certificate was restored");
+  await complete();
+  const beforeTouch = f.requests();
+  await writeFile(leaf, original);
+  await eventually(closed, "touch was not noticed");
+  await eventually(enabled, "quiet site did not recover");
+  assert.equal(f.requests(), beforeTouch);
   await interrupt(() => controls.closeMembers(), "phone_members_closed");
   await delay(1050);
   assert.equal((await read(segment)).status, 503);

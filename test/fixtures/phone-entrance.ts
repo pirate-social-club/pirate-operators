@@ -19,6 +19,8 @@ import { placeCommunityReturn } from "../../deploy/linux/community-return-files.
 import { namedTransfer, phoneReads } from "./phone-reads.ts";
 import { phoneLive, phoneOverload, upstreamTimings } from "./phone-live.ts";
 import { poolRecovery, type MemberControls } from "./phone-pool.ts";
+import { phoneParts } from "./phone-parts.ts";
+import { phoneActions } from "./phone-actions.ts";
 import { phoneIssuer } from "./phone-issuer.ts";
 
 const ip = "192.0.2.1", page = "https://page.example", name = "upstream.test";
@@ -110,7 +112,8 @@ try {
     const { files } = await openSharedIngressFiles(site, text);
     const gate = ingress.primaryStartupGate(f.lease.directory);
     assert("openPhoneEntrance" in ingress && typeof ingress.openPhoneEntrance === "function");
-    const reads = site.phone && await ingress.openPhoneEntrance(site, gate.fd, f.lease, post, timings?.observe);
+    const reads = site.phone && await ingress.openPhoneEntrance(site, gate.fd, f.lease, post, timings?.observe,
+      { idleMs: 900, totalMs: 5000, controlMs: 1200 });
     const [command, ...args] = withoutCapabilities("/proc/self/fd/7", ["run", "--config", "-"]);
     const child = spawn(command, args, {
       cwd: p.dataDirectory, env: { HOME: f.root, XDG_CONFIG_HOME: f.root, XDG_DATA_HOME: f.root },
@@ -282,6 +285,7 @@ try {
       assert.equal((await named()).body, "named page");
       await until(async () => (await status()).phone?.status === "enabled");
     });
+    let metrics;
     const failures: unknown[] = [];
     async function part(label: string, run: () => Promise<void>) {
       try {
@@ -327,6 +331,12 @@ try {
         assert.equal((await read(video)).status, 503);
         assert.equal((await named()).body, "named page");
       } finally { await rename(moved, p.upstreamCaFile); }
+    }));
+    await part("phone upload parts", async () => { metrics = await phoneParts(f, p, post); });
+    await part("phone actions", () => start(async (release, _pid, members) => {
+      release();
+      assert(members);
+      await phoneActions(f, ca.ca, members);
     }));
     await part("phone pool recovery", () => start(async (release, _pid, members) => {
       release();
@@ -387,7 +397,7 @@ try {
     }));
     if (failures.length) throw new AggregateError(failures, "phone entrance");
     process.stdout.write(JSON.stringify({ issued: ca.state.issued, challenges: ca.state.challenges, persisted: true,
-      large: selected.large, audience: { ...audience, refused } }));
+      metrics, large: selected.large, audience: { ...audience, refused } }));
   } finally { ca.close(); }
 } finally {
   await f.close();

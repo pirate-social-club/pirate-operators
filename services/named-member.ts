@@ -1,6 +1,7 @@
+import { actionPrefix, memberAction } from "../packages/community/member-actions.ts";
 import { getAddress, isAddress } from "viem";
 import {
-  ensureCommunityIdentity, namedAccountSession, namedLoginVerify, type VerifyLogin,
+  bindMemberAction, ensureCommunityIdentity, namedAccountSession, namedLoginVerify, type VerifyLogin,
 } from "../packages/community/accounts.ts";
 import { exact, hashJson, insist, jsonBody, text, token } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
@@ -12,13 +13,7 @@ export function memberAccess(config: CommunityConfig) {
   return { origins: config.app.memberOrigins, generation: config.configurationRevision };
 }
 
-/** Only these four actions can use a named page's authority. Never pass the
- * header to cookie handlers or use the public bootstrap as authorization. */
-export async function namedMember(
-  request: Request, action: string, db: D1Database, planId: string, security: Headers,
-  reply: (body: unknown) => Response, settled: () => Promise<CommunityConfig>,
-  verify: VerifyLogin, now: () => number,
-) {
+function namedAuthority(request: Request, planId: string, settled: () => Promise<CommunityConfig>) {
   const page = request.headers.get("origin");
   insist(page && !request.headers.has("cookie"), "wrong_origin", 403);
   const authority = async () => {
@@ -29,6 +24,50 @@ export async function namedMember(
     const origin = "named-member:" + hashJson([planId, config, page]);
     return { communityId, origin, service: app.origin, generation: config.configurationRevision };
   };
+  return { page, authority };
+}
+
+export async function namedAction(
+  request: Request, db: D1Database, planId: string, security: Headers,
+  settled: () => Promise<CommunityConfig>, now: () => number, dispatch: (request: Request) => Promise<Response>,
+) {
+  const url = new URL(request.url), path = url.pathname + url.search;
+  const route = memberAction(path, request.method, request.headers);
+  insist(route && path.startsWith(actionPrefix), "not_found", 404);
+  const { page, authority } = namedAuthority(request, planId, settled);
+  const context = await authority();
+  security.set("access-control-allow-origin", page);
+  security.set("cache-control", "no-store");
+  security.set("vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
+  if (request.method === "OPTIONS") {
+    security.set("access-control-allow-methods", route.method);
+    security.set("access-control-allow-headers", route.fields.join(", "));
+    return new Response(null, { status: 204, headers: security });
+  }
+  const session = await namedAccountSession(request, db, context, now(), false, false);
+  const headers = new Headers({ origin: context.service, accept: "application/json" });
+  for (const field of route.fields)
+    if (field !== "authorization") headers.set(field, request.headers.get(field)!);
+  insist(route.limit || !request.body, "invalid_request");
+  const inner = new Request(context.service + "/api/" + path.slice(actionPrefix.length), {
+    method: request.method, headers, body: request.body, signal: request.signal, duplex: "half",
+  } as RequestInit);
+  bindMemberAction(inner, { communityId: context.communityId, origin: context.service }, session);
+  const response = await dispatch(inner);
+  insist(response.status < 300 || response.status >= 400, "invalid_member_response", 502);
+  for (const key of ["content-type", "date", "retry-after"]) {
+    const value = response.headers.get(key);
+    if (value) security.set(key, value);
+  }
+  return new Response(response.body, { status: response.status, headers: security });
+}
+
+export async function namedMember(
+  request: Request, action: string, db: D1Database, planId: string, security: Headers,
+  reply: (body: unknown) => Response, settled: () => Promise<CommunityConfig>,
+  verify: VerifyLogin, now: () => number, publisher: (account: string, wallet: string) => Promise<boolean>,
+) {
+  const { page, authority } = namedAuthority(request, planId, settled);
   const context = await authority();
   const needsToken = action === "session" || action === "logout";
   if (request.method === "OPTIONS") {
@@ -81,6 +120,7 @@ export async function namedMember(
     authenticated: true, communityId: context.communityId, generation: context.generation,
     authorId: session.author_id,
     mossAddress: session.wallet, expiresAt: session.expires_at, expiresInMs: session.expires_at - now(),
-    csrf: "", creator: null, pendingConnection: null, publicResults: "unavailable", publisher: false,
+    csrf: "", creator: null, pendingConnection: null, publicResults: "unavailable",
+    publisher: await publisher(session.account_id, session.wallet),
   });
 }

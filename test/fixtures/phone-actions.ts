@@ -1,0 +1,141 @@
+import assert from "node:assert/strict";
+import { request } from "node:https";
+import { checkServerIdentity } from "node:tls";
+import { setTimeout as delay } from "node:timers/promises";
+import type { MemberControls } from "./phone-pool.ts";
+import type { ingressFixture } from "./linux-web2-installation.ts";
+
+export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>, ca: Buffer, members: MemberControls) {
+  const ip = "192.0.2.1", page = "https://page.example", prefix = "/api/named/actions/";
+  const id = "11111111-1111-4111-8111-111111111111", path = prefix + "uploads/" + id + "/audio";
+  const auth = (digit: string) => "Bearer " + digit.repeat(64);
+  let uploadSocket: import("node:net").Socket | undefined;
+  let received = 0, uploads = 0, calls = 0;
+  f.setApplicationHandler((req, res) => {
+    calls++;
+    assert.equal(req.headers.host, "upstream.test");
+    assert.equal(req.headers.cookie, undefined);
+    assert.equal(req.headers.origin, page);
+    res.setHeader("Access-Control-Allow-Origin", page);
+    res.setHeader("Content-Type", "application/json");
+    res.setHeader("Set-Cookie", "private=never");
+    if (req.url === prefix + "profile/owner") {
+      assert.equal(req.method, "GET");
+      const token = req.headers.authorization!;
+      if (token === auth("0")) res.statusCode = 401;
+      const digit = token === auth("b") ? "2" : token === auth("c") ? "3" : token === auth("e") ? "4" : token === auth("f") ? "5" : "1";
+      return void res.end(JSON.stringify({ communityId: "0x" + "ab".repeat(32), accountId: digit + id.slice(1) }));
+    }
+    assert.equal(req.url, path);
+    assert.equal(req.method, "PUT");
+    assert.equal(req.headers["content-type"], "audio/mpeg");
+    uploadSocket = req.socket;
+    uploads++;
+    req.on("data", chunk => { received += chunk.length; });
+    req.on("end", () => res.end('{"uploaded":true}'));
+  });
+  function start(digit: string, target = path, extra = {}) {
+    const client = request({ host: "127.0.0.1", ca, servername: "", agent: false, path: target,
+      checkServerIdentity: (_, peer) => checkServerIdentity(ip, peer), signal: AbortSignal.timeout(9000),
+      method: "PUT", headers: { Host: ip, Origin: page, Authorization: auth(digit),
+        "Content-Type": "audio/mpeg", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty", ...extra } });
+    const result = new Promise<number>((resolve, reject) => {
+      client.on("error", () => resolve(0));
+      client.on("response", res => {
+        res.resume();
+        res.on("end", () => {
+          try {
+            assert(!res.headers["set-cookie"]);
+            if (res.statusCode === 429) assert(res.headers["retry-after"]);
+            resolve(res.statusCode!);
+          } catch (error) { reject(error); }
+        });
+      });
+    });
+    client.flushHeaders();
+    return { client, result };
+  }
+  async function send(target: string, extra = {}) {
+    const { client, result } = start("a", target, extra);
+    client.end("x");
+    return result;
+  }
+  for (const target of ["/api/uploads", prefix + "operator", prefix + "future", path + "?extra", path + "/new"])
+    assert.ok((await send(target)) >= 400);
+  for (const fields of [{ Cookie: "x=1" }, { "X-Pirate-Future": "y" }, { "X-Media-Account": id }])
+    assert.ok((await send(path, fields)) >= 400);
+  assert.equal(calls, 0);
+  assert.equal(await start("0").result, 401);
+  assert.equal(uploads, 0);
+  const first = start("a");
+  first.client.write("x");
+  for (let i = 0; i < 30 && !received; i++) await delay(20);
+  assert.equal(received, 1, "first byte arrived before the end");
+  const second = start("d");
+  second.client.write("y");
+  for (let i = 0; i < 30 && received < 2; i++) await delay(20);
+  assert.equal(received, 2);
+  assert.equal(await send(path), 429, "same account, two sessions, site still has room");
+  const held = [second, start("b"), start("b")];
+  for (const { client } of held.slice(1)) client.write("y");
+  for (let i = 0; i < 30 && received < 4; i++) await delay(20);
+  assert.equal(received, 4);
+  assert.equal(await send(path), 429);
+  const pending = async (token: string, serial: number) => {
+    const partId = serial + id.slice(1);
+    const { client, result } = start(token, path, { "X-Pirate-Upload": partId + " 0 2" });
+    client.end("a");
+    return result;
+  };
+  for (const [i, token] of ["e", "e", "f", "f"].entries()) assert.equal(await pending(token, i), 204);
+  const full = start("c");
+  full.client.end("z");
+  assert.equal(await full.result, 429);
+  first.client.destroy();
+  for (const { client } of held) client.end();
+  for (const { result } of held) assert.equal(await result, 200);
+  await delay(100);
+  const long = start("a");
+  for (let i = 0; i < 9; i++) { long.client.write("x"); await delay(200); }
+  long.client.end();
+  assert.equal(await long.result, 200);
+  assert.equal(await pending("e", 5), 204, "idle transfers returned their places");
+  await delay(100);
+  const before = uploads;
+  const part = (token: string, offset: number) => {
+    const { client, result } = start(token, path, { "X-Pirate-Upload": id + " " + offset + " 3" });
+    client.end("x");
+    return result;
+  };
+  assert.equal(await part("a", 0), 204);
+  assert.equal(await part("d", 1), 409);
+  assert.equal(await part("a", 2), 409);
+  assert.equal(await part("a", 1), 204);
+  assert.equal(await part("a", 2), 200);
+  assert.equal(uploads, before + 1);
+  const paused = start("a"), trickle = start("a");
+  paused.client.write("x");
+  const interval = setInterval(() => trickle.client.write("x"), 200);
+  try {
+    for (const { result } of [paused, trickle]) assert.ok([0, 408, 502, 504].includes(await result));
+  } finally { clearInterval(interval); }
+  assert.equal(await send(path), 200);
+  const partial = start("a");
+  const prior = received;
+  partial.client.write("x");
+  for (let i = 0; i < 30 && received === prior; i++) await delay(20);
+  assert.equal(received, prior + 1);
+  const old = uploadSocket;
+  assert(old && !old.destroyed);
+  members.closeMembers();
+  assert.ok([0, 502, 503].includes(await partial.result));
+  for (let i = 0; i < 30 && !old.destroyed; i++) await delay(20);
+  assert(old.destroyed);
+  const beforeClosed = calls;
+  assert.equal(await send(path), 503);
+  assert.equal(calls, beforeClosed);
+  assert(members.openMembers);
+  members.openMembers();
+  assert.equal(await send(path), 200);
+  assert.notEqual(uploadSocket, old);
+}

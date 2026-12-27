@@ -4,12 +4,13 @@ import { Agent, request } from "node:https";
 import { watch } from "node:fs";
 import { X509Certificate } from "node:crypto";
 import { basename, dirname, join } from "node:path";
-import { checkServerIdentity, type TLSSocket } from "node:tls";
+import { connect, checkServerIdentity, type TLSSocket } from "node:tls";
 import { once } from "node:events";
 import { requireServerCertificate } from "./web2-host-keys.ts";
 import { openRegularNoSymlinkFile } from "./hns-redirect-entrance.ts";
 import { pipeline } from "node:stream/promises";
 import { createInterface } from "node:readline";
+import { phoneActions, type ActionTimes } from "./phone-actions.ts";
 import { phoneRead, singleSong } from "../../packages/community/member-reads.ts";
 import { hash, type OperationLease } from "./backend-state.ts";
 import { addressAnswer, type PhoneAddress } from "./phone-address.ts";
@@ -29,6 +30,10 @@ export function phoneSite({ ipv4 }: PhoneAddress) {
   }
   @wrong expression \`{http.request.tls.server_name} != "" || !({http.request.hostport} in ["${ipv4}", "${ipv4}:443"])\`
   @waiting expression \`!file({'root': '/proc/self/fd/8', 'try_files': ['ready']})\`
+  @upload {
+    method PUT
+    path /api/named/actions/uploads/*/audio /api/named/actions/uploads/*/artwork /api/named/actions/uploads/*/stems/* /api/named/actions/media/*/upload
+  }
   @proxyAuth header Proxy-Authorization *
   @upgrade header Upgrade *
   @wrongTarget expression \`!{http.request.orig_uri}.startsWith("/") || {http.request.orig_uri} != {http.request.uri}\`
@@ -38,6 +43,17 @@ export function phoneSite({ ipv4 }: PhoneAddress) {
     respond @proxyAuth 403
     respond @upgrade 403
     respond @wrongTarget 403
+    header @upload {
+      match status 4xx 5xx
+      Connection close
+    }
+    reverse_proxy @upload unix//proc/self/fd/8/upload.sock {
+      header_up Host ${ipv4}
+      header_up X-Phone-Peer {http.request.remote.host}
+      transport http {
+        compression off
+      }
+    }
     timeouts {
       read_timeout 5s
       write_timeout 25s
@@ -216,7 +232,7 @@ type Pool = { agent: Agent; signal: AbortSignal; invalidate(): void; observe?: O
 
 // The launch pins the application identity. A pool and its watcher live only
 // until the next doubt about that identity, or until admission closes.
-async function applicationPools(p: PublicIngress, report: (reason?: string) => void, observe?: Observe) {
+export async function applicationPools(p: PublicIngress, report: (reason?: string) => void, observe?: Observe) {
   const directory = dirname(p.upstreamCaFile), leafPath = join(directory, "server.crt");
   const inputs = () => Promise.all([trustFile(p.upstreamCaFile), trustFile(leafPath)]);
   const [authority, original] = await inputs();
@@ -228,17 +244,29 @@ async function applicationPools(p: PublicIngress, report: (reason?: string) => v
   const valid = () => from <= Date.now() && Date.now() < until;
 
   let members = true, stopped = false, retryAt = 0, generation = 0;
+  let retry: NodeJS.Timeout | undefined, backoff = 1000;
+  function schedule() {
+    if (!members || stopped) return;
+    retry = setTimeout(() => {
+      if (performance.now() < retryAt) schedule();
+      else void get();
+    }, backoff).unref();
+  }
   let expiry: NodeJS.Timeout | undefined;
   let current: AbortController | undefined, pending: Promise<Pool | undefined> | undefined;
   function discard(reason?: string) {
     const old = current;
     generation++;
+    clearTimeout(retry);
     clearTimeout(expiry);
     expiry = undefined;
     current = undefined;
     pending = undefined;
     old?.abort();
-    if (reason) report(reason);
+    if (reason) {
+      report(reason);
+      schedule();
+    }
   }
   async function build(signal: AbortSignal): Promise<Pool | undefined> {
     function expire() {
@@ -250,6 +278,7 @@ async function applicationPools(p: PublicIngress, report: (reason?: string) => v
       if (signal.aborted) return;
       retryAt = performance.now() + 1000;
       discard("phone_upstream_unverified");
+      backoff = Math.min(60000, backoff * 2);
     }
     try {
       // Watch before opening either file. A notice during verification also
@@ -262,6 +291,17 @@ async function applicationPools(p: PublicIngress, report: (reason?: string) => v
       const [ca, certificate] = await inputs();
       signal.throwIfAborted();
       assert(ca.equals(authority) && certificate.equals(original) && valid());
+      // The files can be restored while the running peer still serves a
+      // different leaf. Verify the peer before admitting even a local proof.
+      const target = new URL(p.upstream);
+      const probe = connect({ host: target.hostname, port: Number(target.port || 443),
+        ca, servername: p.upstreamServerName, signal });
+      try {
+        probe.setTimeout(5000, () => probe.destroy(Error("phone_peer_timeout")));
+        await once(probe, "secureConnect");
+        signal.throwIfAborted();
+        assert(probe.authorized && probe.getPeerX509Certificate()?.fingerprint256 === leaf.fingerprint256 && valid());
+      } finally { probe.destroy(); }
       const agent = new Agent({
         keepAlive: true, maxTotalSockets: 114, maxSockets: 114, maxFreeSockets: 64,
         timeout: 4000, maxCachedSessions: 0, ca, servername: p.upstreamServerName,
@@ -274,6 +314,7 @@ async function applicationPools(p: PublicIngress, report: (reason?: string) => v
         },
       });
       signal.addEventListener("abort", () => agent.destroy(), { once: true });
+      backoff = 1000;
       report();
       expire();
       return { agent, signal, invalidate, observe };
@@ -286,6 +327,7 @@ async function applicationPools(p: PublicIngress, report: (reason?: string) => v
     if (!members || stopped || performance.now() < retryAt) return;
     if (expiry && !valid()) discard("phone_upstream_unverified");
     if (!pending) {
+      clearTimeout(retry);
       current = new AbortController();
       const { signal } = current;
       pending = Promise.resolve().then(() => build(signal));
@@ -303,6 +345,9 @@ async function applicationPools(p: PublicIngress, report: (reason?: string) => v
     openMembers() {
       if (stopped || members) return;
       members = true;
+      retryAt = 0;
+      backoff = 1000;
+      schedule();
       report("phone_upstream_unverified");
     },
     close() { stopped = true; discard(); },
@@ -468,32 +513,47 @@ async function serve(p: PublicIngress, pools: Awaited<ReturnType<typeof applicat
 /** The supervisor already holds this launch's private directory. Only the
  * child inherits it as fd 8. No additional network port or persistent socket. */
 export async function openPhoneEntrance(p: PublicIngress, fd: number, lease: OperationLease, communityId: string,
-  observe?: Observe) {
+  observe?: Observe, times?: ActionTimes) {
   assert(p.tls.kind === "hns-primary" && p.phone);
   const status = certificateWatch(p.phone.ipv4, lease);
   const limits = readLimits();
   const pools = await applicationPools(p, status.reads, observe);
-  const server = createServer({ maxHeaderSize: 8192, headersTimeout: 5000, requestTimeout: 10000 }, (req, res) => {
+  const actions = phoneActions(p, pools, communityId, times);
+  async function handle(req: IncomingMessage, res: ServerResponse, upload: boolean) {
     status.served();
-    res.setTimeout(25000, () => res.destroy());
-    void serve(p, pools, communityId, limits, req, res).catch(() => {
+    if (!upload && !req.url?.startsWith("/api/named/")) {
+      res.setTimeout(25000, () => res.destroy());
+      return serve(p, pools, communityId, limits, req, res);
+    }
+    const peer = req.headers["x-phone-peer"], generation = pools.generation;
+    if (typeof peer !== "string" || !peer) return refuse(res, 403);
+    if (!await limits.short(peer, res) || res.destroyed) return;
+    if (generation !== pools.generation) return refuse(res, 503);
+    await actions.serve(req, res, upload);
+  }
+  const servers = [false, true].map(upload => createServer({
+    maxHeaderSize: 8192, headersTimeout: 5000, requestTimeout: upload ? 0 : 10000,
+  }, (req, res) => {
+    void handle(req, res, upload).catch(() => {
       if (!res.headersSent) refuse(res, 502);
       else res.destroy();
     });
-  });
-  try { await once(server.listen("/proc/self/fd/" + fd + "/phone.sock"), "listening"); }
-  catch (error) { pools.close(); throw error; }
-  return {
-    observe: status.observe,
-    closeMembers: pools.closeMembers,
-    openMembers: pools.openMembers,
-    async close() {
-      pools.close();
+  }));
+  async function close() {
+    pools.close();
+    actions.close();
+    await Promise.all(servers.map(async server => {
+      if (!server.listening) return;
       const closed = once(server, "close");
       server.close();
       server.closeAllConnections();
       await closed;
-      await status.flush();
-    },
-  };
+    }));
+    await status.flush();
+  }
+  try {
+    for (const [i, server] of servers.entries())
+      await once(server.listen("/proc/self/fd/" + fd + (i ? "/upload.sock" : "/phone.sock")), "listening");
+  } catch (error) { await close(); throw error; }
+  return { observe: status.observe, closeMembers: pools.closeMembers, openMembers: pools.openMembers, close };
 }
