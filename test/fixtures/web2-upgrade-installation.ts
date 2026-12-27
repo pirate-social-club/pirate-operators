@@ -1841,6 +1841,7 @@ export async function seedDisposableSong(input: {
   const own = input.further ? song.postId : "1";
   const saved = await media.put(`submissions/${submissionId}/audio.mp3`, song.audioBytes, {
     httpMetadata: { contentType: "audio/mpeg" },
+    customMetadata: { sha256: song.audioPin.sha256 },
   });
   await db.batch([
     db
