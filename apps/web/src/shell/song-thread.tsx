@@ -74,7 +74,7 @@ function Message(props: { row: Comment; discussion: Discussion }) {
 
 export function SongThread(props: { discussion: Discussion; handle?: string | null; avatar?: string | null }) {
   const discussion = props.discussion;
-  const label = () => discussion.target() ? "Add a reply" : "Add a comment";
+  const label = () => discussion.replying() ? "Add a reply" : "Add a comment";
   return (
     <section aria-label="Comments" class="flex min-w-0 flex-col gap-5 pt-5">
       <Show when={discussion.thread()}>
@@ -86,16 +86,22 @@ export function SongThread(props: { discussion: Discussion; handle?: string | nu
                   {thread().viewer?.access === "blocked" ? "You can’t vote or comment here." : "Human verification is unavailable. You can still read and listen."}
                 </p>
               }>
-                <Button class="w-full" disabled={discussion.locked()} onClick={() => void discussion.compose()}>Join to comment</Button>
+                <Show when={discussion.uncertain()} fallback={
+                  <Button class="w-full" disabled={discussion.locked()} onClick={() => void discussion.compose()}>Join to comment</Button>
+                }>
+                  <p role="status">Verify to check your unconfirmed change.</p>
+                  <Button disabled={discussion.busy()} onClick={() => void discussion.verify()}>Verify</Button>
+                </Show>
               </Show>
             }>
-              <Show when={discussion.target()}>
-                {parent => (
-                  <div class="flex h-11 items-center justify-between gap-2">
-                    <span role="status" class="truncate text-sm text-muted-foreground">Replying to {parent().handle || "Community member"}</span>
-                    <Button variant="ghost" disabled={discussion.locked()} onClick={() => void discussion.compose()}>Cancel</Button>
-                  </div>
-                )}
+              <Show when={discussion.replying()}>
+                <div class="flex min-h-11 items-center justify-between gap-2">
+                  <span role="status" class="text-sm text-muted-foreground [overflow-wrap:anywhere]">
+                    {discussion.missingParent() ? "The original comment is no longer available. You can copy your reply."
+                      : "Replying to " + (discussion.target()?.handle || "Community member")}
+                  </span>
+                  <Button variant="ghost" disabled={discussion.locked()} onClick={() => void discussion.compose()}>Cancel</Button>
+                </div>
               </Show>
               <form aria-label="Comment on this song" class="flex w-full items-center gap-2"
                 onSubmit={event => { event.preventDefault(); void discussion.submit(); }}>
@@ -104,8 +110,8 @@ export function SongThread(props: { discussion: Discussion; handle?: string | nu
                 <Input ref={discussion.bind} aria-label={label()} placeholder={label()} class="h-11 min-w-0 flex-1"
                   readonly={discussion.locked()} value={discussion.text()}
                   onInput={event => discussion.edit(event.currentTarget.value)} />
-                <Button type="submit" aria-label={discussion.target() ? "Send reply" : "Send comment"}
-                  class="size-11 shrink-0 px-0" disabled={discussion.locked() || !discussion.text().trim() || discussion.tooLong()}>
+                <Button type="submit" aria-label={discussion.replying() ? "Send reply" : "Send comment"}
+                  class="size-11 shrink-0 px-0" disabled={discussion.locked() || discussion.missingParent() || !discussion.text().trim() || discussion.tooLong()}>
                   <IconArrowUp class="size-5" />
                 </Button>
               </form>

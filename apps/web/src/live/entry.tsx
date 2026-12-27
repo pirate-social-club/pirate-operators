@@ -363,7 +363,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const [knownAccount, setKnownAccount] = createSignal("");
   let useKnownAccount: ((known: boolean) => void) | undefined;
   const signInGuard = createSignInAttemptGuard();
+  let songRetry: ((retry: boolean) => void) | undefined;
   function abortSignIn() {
+    songRetry?.(false);
     pendingVerification = undefined;
     pendingSignInLearning = undefined;
     signInGuard.cancel();
@@ -2075,11 +2077,17 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   async function signInForSong() {
     let author: string | undefined;
-    await run(async () => {
-      clearPendingLearning();
-      await signIn(id => { author = id; });
-    });
-    flush();
+    if (busy()) return;
+    clearPendingLearning();
+    // Keep this tap through the sheet's own retry only. Release the busy
+    // state between attempts so dismissal and other routes still work.
+    do {
+      songRetry = undefined;
+      await run(() => signIn(id => { author = id; }));
+      flush();
+      if (author || !["failed", "busy", "open-failed"].includes(signInSheet() ?? "")) break;
+    } while (await new Promise<boolean>(resolve => { songRetry = resolve; }));
+    songRetry = undefined;
     return author;
   }
   async function signIn(confirmed?: (authorId: string) => void) {
@@ -3953,7 +3961,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               signInReturnFocus?.isConnected ? signInReturnFocus : undefined
             }
             onAccount={(known) => useKnownAccount?.(known)}
-            onRetry={() => void run(signIn)}
+            onRetry={() => songRetry ? songRetry(true) : void run(signIn)}
             onClose={cancelSignIn}
           />
         </DeferredFeatureBoundary>

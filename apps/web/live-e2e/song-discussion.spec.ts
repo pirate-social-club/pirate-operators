@@ -269,7 +269,9 @@ test("a missing thread stays quiet while a failed read retries into a read-only 
   await serveAccounts(page);
   let status = 404;
   await page.route(accountsOrigin + anonymous, route => route.fulfill({ status, json: status === 200 ? thread : {} }));
+  const absent = page.waitForResponse(accountsOrigin + anonymous);
   await page.goto(accountsOrigin + "/#song-" + catalogPostId);
+  expect((await absent).status()).toBe(404);
   const retry = page.getByRole("button", { name: "Retry comments" });
   const join = page.getByRole("button", { name: "Join to comment" });
   await expect(page.getByRole("button", { name: "Play Fixture song" })).toBeVisible();
@@ -301,6 +303,7 @@ for (const participation of [false, "true", true]) {
     if (participation === true) await up.click();
     await expect(page.getByText(/Human verification is unavailable/)).toBeVisible();
     await expect(up).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Verify", exact: true })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Join to comment" })).toHaveCount(0);
     expect(writes).toEqual([]);
   });

@@ -28,14 +28,17 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     return current?.key === identity() ? response : undefined;
   };
   const access = () => thread()?.viewer?.access;
-  const verified = () => access() === "verified" && !!props.session?.csrf && !props.session.blocked &&
+  const eligible = () => !!props.session?.csrf && !props.session.blocked && !props.sessionPending && !props.settling &&
     (!props.session.communityId || props.session.communityId === props.communityId);
+  const verified = () => access() === "verified" && eligible();
   const canJoin = () => props.session
-    ? access() === "verify" && !!props.integrations?.verifySongEngagement
-    : props.canSignIn && !!props.signInForSong;
+    ? eligible() && access() === "verify" && !!props.integrations?.verifySongEngagement
+    : thread()?.participation === true && notice() !== unavailable && props.canSignIn && !!props.signInForSong;
   const locked = () => busy() || !!draft().uncertain || props.sessionPending || props.settling ||
     !!props.session?.blocked || (!verified() && !canJoin());
   const target = () => thread()?.comments.find(row => row.id === draft().target);
+  const replying = () => draft().target !== null;
+  const missingParent = () => replying() && !target();
   const text = () => draft().text.get(draft().target) ?? "";
   const body = () => text().trim();
   const tooLong = () => Array.from(body()).length > 1000;
@@ -60,7 +63,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
 
   type Scope = { key: string; stop: AbortController; pages: number };
   let current: Scope | undefined;
-  type Join = { song: string; author?: string; intent: Intent };
+  type Join = { song: string; author?: string; csrf?: string; intent: Intent; pages: number };
   let joining: Join | undefined;
   const [confirmed, setConfirmed] = createSignal<string>();
   const active = (scope: Scope) => scope === current && scope.key === identity() && !scope.stop.signal.aborted;
@@ -69,23 +72,32 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     const id = post()!;
     let result = more ? thread() : undefined;
     try {
-      const count = more ? 1 : scope.pages;
+      const intent = joining?.intent;
+      const wanted = (intent?.kind === "vote" ? intent.commentId : intent?.parentId) ?? draft().target;
+      let count = more ? 1 : scope.pages;
       for (let i = 0; i < count; i++) {
         const cursor = result?.nextCursor ?? undefined;
         const page = await readThread(props.communityId, id, author, scope.stop.signal, cursor);
         if (!active(scope)) return;
+        if (!page) {
+          setData(undefined);
+          setNotice("");
+          joining = undefined;
+          return;
+        }
         if (cursor && cursor === page.nextCursor) throw new Error("Cursor did not advance");
         const rows = new Map(result?.comments.map(row => [row.id, row]));
+        const before = rows.size;
         for (const row of page.comments) rows.set(row.id, row);
         result = { ...page, comments: [...rows.values()] };
         if (!page.nextCursor) break;
+        // New replies can move a target past the page where it was tapped.
+        if (!more && i + 1 === count && wanted && !rows.has(wanted) && rows.size < page.commentCount &&
+            rows.size > before) count++;
       }
-      if (more) scope.pages++;
+      scope.pages = more ? scope.pages + 1 : count;
       setData(result);
       setNotice("");
-      const parent = draft().target;
-      if (parent && !result?.comments.some(row => row.id === parent))
-        save({ ...draft(), target: null });
       return result;
     } catch {
       if (active(scope)) {
@@ -101,8 +113,13 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     current = scope;
     const author = props.session?.authorId;
     if (joining) {
-      if (joining.song !== song() || (joining.author && joining.author !== author)) joining = undefined;
-      else if (author) joining.author = author;
+      if (joining.song !== song() || (joining.author && joining.author !== author) ||
+          (joining.csrf && joining.csrf !== props.session?.csrf)) joining = undefined;
+      else if (author) {
+        joining.author = author;
+        if (!props.settling && !props.sessionPending) joining.csrf = props.session?.csrf;
+        scope.pages = Math.max(scope.pages, joining.pages);
+      }
     }
     setData(undefined);
     setNotice("");
@@ -153,20 +170,23 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   // Session settlement and the viewer GET may finish in either order. Wait
   // for both on the same visible song before consuming this particular tap.
   createEffect(
-    () => [confirmed(), thread(), busy(), notice()] as const,
-    ([author, page, loading, failure]) => {
-      if (!author || !joining || loading || (!page && !failure)) return;
+    () => [confirmed(), thread(), busy()] as const,
+    ([author, page, loading]) => {
+      if (!author || !joining || loading || !page?.viewer) return;
       const attempt = joining;
       joining = undefined;
       setConfirmed(undefined);
-      if (page?.viewer?.authorId === author && attempt.song === song()) void request(attempt.intent);
+      if (page.viewer.authorId === author && attempt.song === song()) void request(attempt.intent);
     },
   );
 
-  async function request(intent: Intent) {
-    if (!thread() || locked() || joining) return;
+  async function request(intent?: Intent) {
+    if (!thread() || joining || busy()) return;
+    // Verification alone may unlock an uncertain command. Only Retry can send it.
+    if (intent ? locked() : !draft().uncertain || !canJoin()) return;
     if (!props.session) {
-      const attempt: Join = { song: song(), intent };
+      if (!intent) return;
+      const attempt: Join = { song: song(), intent, pages: current!.pages };
       joining = attempt;
       setConfirmed(undefined);
       const author = await props.signInForSong!().catch(() => undefined);
@@ -190,10 +210,13 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
           return;
         }
       }
-      if (!verified() || draft().uncertain) return;
+      if (!intent || !verified() || draft().uncertain) return;
       const id = intent.kind === "vote" ? intent.commentId : intent.parentId;
       const row = id ? thread()?.comments.find(row => row.id === id) : thread();
-      if (!row) return;
+      if (!row) {
+        setNotice("The original comment is no longer available.");
+        return;
+      }
       if (intent.kind === "compose") {
         save({ ...draft(), target: id });
         focus();
@@ -219,12 +242,13 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     }
   }
   return {
-    thread, verified, canJoin, busy, locked, notice, text, target, tooLong, edit, load,
+    thread, verified, canJoin, busy, locked, notice, text, target, replying, missingParent, tooLong, edit, load,
+    verify: () => request(),
     uncertain: () => !!draft().uncertain,
     bind: (element: HTMLInputElement) => { input = element; },
     vote: (commentId: string | null, vote: Vote) => request({ kind: "vote", commentId, vote }),
     compose: (parentId: string | null = null) => request({ kind: "compose", parentId }),
-    submit: () => body() && !tooLong() && change({ kind: "comment", body: body(), parentId: draft().target }),
+    submit: () => !missingParent() && body() && !tooLong() && change({ kind: "comment", body: body(), parentId: draft().target }),
     moderate: (commentId: string, kind: "delete" | "remove") => change({ kind, commentId }),
     retry: () => change(),
   };

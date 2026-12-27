@@ -1,4 +1,4 @@
-import { memberFetch } from "../live/member-service.ts";
+import { memberFetch, publicService } from "../live/member-service.ts";
 
 export type Vote = "up" | "down" | null;
 interface Score {
@@ -19,6 +19,7 @@ export interface Thread extends Score {
   communityId: string;
   postId: string;
   viewer: { authorId: string; access: "verified" | "verify" | "blocked" | "unavailable" } | null;
+  participation?: boolean;
   commentCount: number;
   comments: Comment[];
   nextCursor: string | null;
@@ -44,11 +45,17 @@ function validComment(row: Comment, anonymous: boolean) {
 
 export async function readThread(
   communityId: string, postId: string, authorId: string | undefined, signal: AbortSignal, cursor?: string,
-): Promise<Thread> {
+): Promise<Thread | undefined> {
   const path = `/api/${authorId ? "" : "public/"}posts/${postId}/engagement`;
   const response = await memberFetch(path + (cursor ? "?cursor=" + encodeURIComponent(cursor) : ""), {
     credentials: authorId ? "same-origin" : "omit", cache: "no-store", redirect: "error", signal,
+  }).catch(error => {
+    // Older named clients reject unsupported paths before making a request.
+    if (publicService && error instanceof Error && error.message === "Community request requires the page origin")
+      return undefined;
+    throw error;
   });
+  if (!response || response.status === 404) return undefined;
   if (!response.ok) throw new Error("Discussion unavailable");
   const data: Thread = await response.json();
   if (data.communityId !== communityId || data.postId !== postId ||
