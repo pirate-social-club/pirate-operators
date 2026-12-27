@@ -1,0 +1,228 @@
+import assert from "node:assert/strict";
+import test, { type TestContext } from "node:test";
+import { hashJson } from "../packages/community/common.ts";
+import type { MediaFeedItem, MediaStatus } from "../packages/community-media/contracts.ts";
+import { actor, fixture } from "./community-media-fixture.ts";
+
+// Use the web entry points under Node without importing the browser's DOM
+// declarations into the Worker type check.
+const web = (path: string) => import(new URL("../apps/web/" + path, import.meta.url).href);
+const { MediaAttemptController, mediaNeedsStartOver } = await web("src/media/media-attempt.ts");
+const { mediaClient } = await web("src/media/client.ts");
+const { memory, retained } = await web("test/media-source-repair2-helpers.ts");
+
+async function recording(t: TestContext) {
+  const initial = await fixture(t);
+  initial.allowPublic();
+  let site = initial;
+  const { communityId } = site.song;
+  const { storage, value } = memory(await retained());
+  await storage.remove();
+  const input = {
+    song: site.song, file: new File([site.source], "clip.mp4", { type: "video/mp4" }),
+    rating: "general", publicConsent: true, startSample: 0, durationSamples: 288000,
+  };
+  const reservations = new Map<string, string>();
+  const uploads = new Set<string>();
+  const calls: string[] = [];
+  // The external publication and its cost are simulated. Keep both outside
+  // either site. Only a processed clip read back from the public feed counts.
+  const authorId = hashJson({ accountId: actor.accountId });
+  const posts = new Map<string, MediaFeedItem>();
+  const charges: string[] = [];
+  const postId = (mediaId: string) => hashJson({ schema: "pirate.video-id/1", communityId, mediaId });
+  let loseReply = true;
+  let external: "local" | "visible" | "unavailable" = "local";
+  const wire = async (path: string, init: RequestInit = {}) => {
+    const method = init.method ?? "GET";
+    const headers = new Headers(init.headers);
+    headers.set("origin", "https://community.example");
+    const response = await site.http(path, actor, { ...init, headers });
+    assert.ok(response);
+    calls.push(method + " " + path.split("?")[0] + " " + response.status);
+    if (path.startsWith("/api/media/feed") && external !== "local") {
+      // An independently retained public projection can outlive the site.
+      const id = new URL(path, "https://community.example").searchParams.get("video");
+      if (external === "unavailable" && id) return Response.json({ error: "media_service_unavailable" }, { status: 503 });
+      if (external === "visible") {
+        const items = [...posts.values()].filter(item => !id || item.id === id);
+        return Response.json({ version: "pirate.community-media/1", items, cursor: null });
+      }
+    }
+    if (method === "GET") return response;
+    assert.equal(headers.get("x-media-account"), actor.accountId);
+    assert.ok(response.ok, await response.clone().text());
+    const { id } = await response.clone().json() as MediaStatus;
+    const row = await site.repository.get(id);
+    assert.equal(row.accountId, actor.accountId);
+    assert.equal(row.communityId, communityId);
+    assert.equal(row.recordingSha256, initial.hash);
+    assert.equal(row.songKey, initial.song.songKey);
+    if (method === "POST" && path === "/api/media") {
+      reservations.set(id, row.requestId);
+    } else {
+      assert.equal(method, "PUT");
+      assert.equal(path, "/api/media/" + id + "/upload");
+      assert.ok(row.sealedAt);
+      assert.equal(row.state, "queued");
+      assert.equal(row.requestId, reservations.get(id));
+      uploads.add(id);
+      await site.service.process(id);
+      const item = (await site.service.feed()).items.find(video => video.id === id);
+      assert.ok(item);
+      const key = postId(id);
+      if (!posts.has(key)) {
+        posts.set(key, { ...item, postId: key, authorId });
+        charges.push(key);
+      }
+      if (loseReply) {
+        loseReply = false;
+        throw new TypeError("lost upload reply after publication");
+      }
+    }
+    return response;
+  };
+  const client = mediaClient(() => "fixture", wire);
+  const tab = () => new MediaAttemptController({ storage, client, communityId, ...actor });
+  const first = tab();
+  await first.begin(input);
+  const original = value();
+  const id: string = original.status.id;
+  const request: string = original.intent.requestId;
+  assert.equal(reservations.get(id), request);
+  const counts = () => ({
+    reservations: reservations.size, requests: new Set(reservations.values()).size,
+    uploads: uploads.size, posts: posts.size, charges: charges.length,
+  });
+  const checkCopy = async () => {
+    const saved = value();
+    assert.equal(saved.accountId, actor.accountId);
+    assert.equal(saved.communityId, communityId);
+    assert.equal(saved.status.id, id);
+    assert.deepEqual(saved.intent, original.intent);
+    assert.deepEqual(new Uint8Array(await saved.file.arrayBuffer()), initial.source);
+  };
+  const lose = async () => {
+    await assert.rejects(first.submit(), /lost upload reply after publication/);
+    first.dispose();
+    await checkCopy();
+    assert.equal(value().pending, "upload");
+    assert.equal(value().commandDispatched, true);
+    assert.deepEqual(counts(), once);
+    assert.equal(posts.get(postId(id))?.id, id);
+    calls.length = 0;
+  };
+  return {
+    initial, first, input, tab, id, request, client, value, counts, checkCopy, calls, lose, posts,
+    async restore(copy: typeof initial, visibility: "visible" | "unavailable") {
+      site = copy;
+      external = visibility;
+      assert.deepEqual((await site.service.feed()).items, []);
+      const missing = await site.http("/api/media/" + id);
+      assert.equal(missing?.status, 404);
+      assert.deepEqual(await missing?.json(), { error: "media_not_found" });
+      const feed = await client.feed();
+      if (visibility === "visible") {
+        const [item] = feed.items;
+        assert.deepEqual([item.id, item.authorId, item.postId], [id, authorId, postId(id)]);
+      } else {
+        assert.deepEqual(feed.items, []);
+        await assert.rejects(client.linked(id), (error: { status: number }) => error.status === 503);
+      }
+      calls.length = 0;
+    },
+  };
+}
+
+const once = { reservations: 1, requests: 1, uploads: 1, posts: 1, charges: 1 };
+for (const visibility of ["visible", "unavailable"] as const) {
+  test("lost video reply after site restore, original public result " + visibility, async (t) => {
+    // An independent instance of the same empty fixture predates reservation.
+    const copy = await fixture(t);
+    copy.allowPublic();
+    const f = await recording(t);
+    assert.deepEqual(copy.song, f.initial.song);
+    await f.lose();
+    await f.restore(copy, visibility);
+    const left = f.tab(), right = f.tab();
+    const opened = await left.openNew();
+    await right.openNew();
+    await f.checkCopy();
+    assert.deepEqual(f.counts(), once);
+    assert.ok(f.calls.every(call => call.startsWith("GET ")));
+    t.diagnostic(JSON.stringify({ visibility, load: f.counts(), state: opened.status.state,
+      posted: opened.status.posted, pending: opened.pending, calls: f.calls.splice(0) }));
+    const retry = async (page: typeof left) => {
+      try {
+        return (await page.submit())?.id;
+      } catch (error) {
+        return String(error);
+      }
+    };
+    const firstReply = await retry(left);
+    t.diagnostic(JSON.stringify({ visibility, firstPress: f.counts(), firstReply, calls: f.calls.splice(0) }));
+    const secondReply = await retry(right);
+    const after = f.counts();
+    const saved = f.value();
+    const feed = (await copy.service.feed()).items.map(item => item.id);
+    t.diagnostic(JSON.stringify({ visibility, retry: after, calls: f.calls.splice(0),
+      secondReply, originalRequest: saved?.intent.requestId === f.request,
+      originalMedia: saved?.status?.id === f.id, restoredFeed: feed,
+      public: [...f.posts.values()].map(({ id, authorId, postId }) => ({ id, authorId, postId })) }));
+    left.dispose();
+    right.dispose();
+    const restarted = await f.tab().openNew();
+    t.diagnostic(JSON.stringify({ visibility, restart: f.counts(), calls: f.calls,
+      retained: !!restarted, stored: !!f.value() }));
+    // A local 404 cannot settle a dispatched upload. Resolve the original
+    // publication or keep the same recording for reconciliation.
+    assert.deepEqual(after, once, "Retry must not duplicate a published recording");
+    assert.deepEqual(f.counts(), once);
+    if (visibility === "unavailable") await f.checkCopy();
+    else assert.equal(firstReply, f.id, "Resolve the original post");
+  });
+}
+
+test("a reservation that never received the file can be renewed once", async (t) => {
+  const f = await recording(t);
+  f.first.dispose();
+  const row = await f.initial.repository.get(f.id);
+  assert.equal(row.sealedAt, undefined);
+  f.initial.setNow(row.uploadExpiresAt);
+  const page = f.tab();
+  assert.equal((await page.openNew()).status.posted, false);
+  await f.checkCopy();
+  assert.deepEqual(f.counts(), { ...once, uploads: 0, posts: 0, charges: 0 });
+  await assert.rejects(page.submit(), /lost upload reply after publication/);
+  assert.deepEqual(f.counts(), { ...once, reservations: 2, requests: 2 });
+  assert.equal(await f.tab().openNew(), null);
+  assert.equal(f.value(), null);
+});
+
+test("an expired posted video cannot be sent again as an unfinished upload", async (t) => {
+  const f = await recording(t);
+  await f.lose();
+  f.initial.setNow((await f.initial.repository.get(f.id)).expiresAt);
+  const page = f.tab();
+  const saved = await page.openNew();
+  assert.equal(saved.status.state, "expired");
+  assert.equal(saved.status.posted, undefined);
+  assert.ok(mediaNeedsStartOver(saved));
+  await assert.rejects(page.submit(), /Start over/);
+  await f.checkCopy();
+  assert.deepEqual(f.counts(), once);
+});
+
+test("an intact site resolves a lost reply and allows an intentional new post of the same file", async (t) => {
+  const f = await recording(t);
+  await f.lose();
+  const page = f.tab();
+  assert.equal(await page.openNew(), null);
+  assert.equal(f.value(), null);
+  assert.deepEqual(f.counts(), once);
+  assert.equal((await f.client.linked(f.id)).items[0].id, f.id);
+  await page.begin(f.input);
+  await page.submit();
+  assert.deepEqual(f.counts(), { reservations: 2, requests: 2, uploads: 2, posts: 2, charges: 2 });
+  assert.equal((await f.initial.service.feed()).items.length, 2);
+});
