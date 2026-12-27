@@ -425,3 +425,66 @@ test("session read renews a live named login until the ordinary lifetime, never 
   state.time = end;
   assert.equal((await named("session", {}, token)).status, 401);
 });
+
+test("named posting authenticates before reading, retains ownership and never dispatches unlisted actions", async t => {
+  const { login, send, named, current, state } = await fixture(t, [page, other]);
+  const { token } = await login();
+  const prefix = "/api/named/actions/";
+  const headers = { origin: page, authorization: "Bearer " + token };
+  const uploads = () => send(prefix + "uploads", { headers });
+  const preflight = (path: string, method: string, names: string) => send(prefix + path, {
+    method: "OPTIONS", headers: { origin: page, "access-control-request-method": method,
+      "access-control-request-headers": names },
+  });
+  const response = await uploads();
+  assert.equal(response.status, 200, await response.clone().text());
+  assert.deepEqual(await response.json(), { uploads: [] });
+  assert.equal(response.headers.get("access-control-allow-origin"), page);
+  assert.equal(response.headers.get("set-cookie"), null);
+  assert.equal(response.headers.get("access-control-allow-credentials"), null);
+  const owner = await send(prefix + "profile/owner", { headers });
+  assert.equal(owner.status, 200);
+  assert.equal((await owner.json() as { communityId: string }).communityId, current.communityId);
+  const id = "11111111-1111-4111-8111-111111111111";
+  for (const [path, method, names] of [
+    ["uploads", "POST", "authorization,content-type,idempotency-key"],
+    ["uploads/" + id + "/audio", "PUT", "authorization,content-type"],
+    ["media/" + id + "/upload", "PUT", "authorization,content-type,x-media-account"],
+    ["media/songs/" + h("a") + "/preflight", "POST", "authorization,content-type,x-pirate-song-revision"],
+  ] as const) {
+    const answer = await preflight(path, method, names);
+    assert.equal(answer.status, 204, path);
+    assert.equal(answer.headers.get("access-control-allow-methods"), method);
+  }
+  for (const path of ["new-feature", "operator/rewards", "profile/operator/blocked", "profile/owner/mutations/new",
+    "setup", "_operator", "auth/verify", "live/setup", "uploads/new", "uploads?extra", "uploads/" + id + "/future",
+    "media/" + id + "/revoke", "media/" + id + "?unless=other", "media/feed", "media?cursor=x&other=y",
+    "dance/queue", "jobs/unknown", "uploads%2Faudio", "uploads//audio", "named/session"]) {
+    for (const method of ["GET", "POST", "PUT", "DELETE", "PATCH"]) {
+      assert.ok(!(await preflight(path, method, "authorization")).ok, path);
+      assert.ok(!(await send(prefix + path, { method, headers })).ok, path);
+    }
+  }
+  assert.ok(!(await preflight("uploads", "GET", "authorization,x-pirate-native-request")).ok);
+  for (const change of [{ origin: other }, { origin: page + ".invalid" }, { cookie: "a=1" },
+    { "x-csrf-token": "bad" }, { "x-unknown": "new" }, { authorization: "" }] as Record<string, string>[])
+    assert.ok(!(await send(prefix + "uploads", { headers: { ...headers, ...change } })).ok);
+  let pulls = 0;
+  const body = new ReadableStream<Uint8Array>({ pull(controller) { pulls++; controller.close(); } }, { highWaterMark: 0 });
+  const attempt = await send(prefix + "uploads/" + id + "/audio", {
+    method: "PUT", headers: { ...headers, authorization: "Bearer " + "0".repeat(64), "content-type": "audio/mpeg" },
+    body, duplex: "half",
+  } as RequestInit);
+  assert.equal(attempt.status, 401);
+  assert.equal(pulls, 0);
+  const refused = await send(prefix + "uploads/" + id + "/artist", {
+    method: "PUT", headers: { ...headers, ...json }, body: JSON.stringify({ artist: "Fixture group" }),
+  });
+  assert.equal(refused.status, 404);
+  assert.equal(refused.headers.get("access-control-allow-origin"), page);
+  state.slow = true;
+  assert.ok(!(await uploads()).ok);
+  state.slow = false;
+  assert.equal((await named("logout", {}, token)).status, 200);
+  assert.equal((await uploads()).status, 401);
+});

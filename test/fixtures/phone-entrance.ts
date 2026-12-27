@@ -17,6 +17,7 @@ import { sharedLeaf } from "./shared-ingress.ts";
 import { FILES, policyFiles } from "../../deploy/linux/community-copy-files.ts";
 import { placeCommunityReturn } from "../../deploy/linux/community-return-files.ts";
 import { phoneReads } from "./phone-reads.ts";
+import { phoneActions } from "./phone-actions.ts";
 import { phoneIssuer } from "./phone-issuer.ts";
 
 const ip = "192.0.2.1", page = "https://page.example", name = "upstream.test";
@@ -104,7 +105,7 @@ try {
     const { files } = await openSharedIngressFiles(p, config);
     const gate = ingress.primaryStartupGate(f.lease.directory);
     assert("openPhoneEntrance" in ingress && typeof ingress.openPhoneEntrance === "function");
-    const reads = await ingress.openPhoneEntrance(p, gate.fd, f.lease, post);
+    const reads = await Reflect.apply(ingress.openPhoneEntrance, ingress, [p, gate.fd, f.lease, post, { idleMs: 900, totalMs: 5000, controlMs: 1200 }]);
     const [command, ...args] = withoutCapabilities("/proc/self/fd/7", ["run", "--config", "-"]);
     const child = spawn(command, args, {
       cwd: p.dataDirectory, env: { HOME: f.root, XDG_CONFIG_HOME: f.root, XDG_DATA_HOME: f.root },
@@ -282,6 +283,7 @@ try {
       assert.equal(ca.state.issued, 2);
       assert.equal(ca.state.challenges, 2);
       await phoneReads(f, read, ca.ca, namedCa);
+      await phoneActions(f, ca.ca);
     });
     process.stdout.write(JSON.stringify({ issued: ca.state.issued, challenges: ca.state.challenges, persisted: true }));
   } finally { ca.close(); }
