@@ -4,6 +4,7 @@
  * line of public JSON. Errors are fixed codes without paths or contents. */
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { playbackUnits } from "./private-live-service.ts";
+import { checkPrimaryIngress } from "./shared-ingress.ts";
 import { requireRegistrarPins } from "./primary-admission.ts";
 import assert from "node:assert/strict";
 import { constants } from "node:fs";
@@ -14,7 +15,7 @@ import { createPublicClient, http, type Address } from "viem";
 import { hash, privateDirectory, syncDirectory } from "./backend-state.ts";
 import { readPrivateJSON, readPrivateText } from "./installed-records.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
-import { composeHost, composeLayout, drawingRelease, type Funding, type HostFacts, type HostIssuer } from "./web2-host-compose.ts";
+import { composeHost, composeLayout, drawingRelease, measuredHostFingerprint, type Funding, type HostFacts, type HostIssuer } from "./web2-host-compose.ts";
 import {
   createDrawingSender, createHostIdentities, createRedirectLeaf, createServiceCredential, hostRedirect, redirectRecords, type HostIdentities,
 } from "./web2-host-keys.ts";
@@ -26,8 +27,10 @@ import { hostRecognitionCheck, type RecognitionRequest } from "./web2-host-recog
 const LIMIT = 16 * 1024 ** 2;
 const SAFE = /^[a-z][a-z0-9_]{2,96}$/;
 
+const encode = (value: unknown) => JSON.stringify(value, null, 1) + "\n";
+
 async function write(path: string, value: unknown) {
-  const bytes = JSON.stringify(value, null, 1) + "\n";
+  const bytes = encode(value);
   const file = await open(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
   try {
     await file.writeFile(bytes);
@@ -43,10 +46,12 @@ export interface ComposeRequest {
   bootstrap: string; output: string;
   /** Set once the host is provisioned. Only the approved files count then. */
   approved?: true;
+  /** A private Live retry must reuse the original set, even before signing. */
+  playbackSetup?: "first" | "resume";
 }
 
 interface ComposeReview {
-  installationId: string; origin: string; communityId: string; sourceHead: string; ensMirror?: HostEnsMirror;
+  installationId: string; origin: string; communityId: string; sourceHead: string; issuedAt: string; ensMirror?: HostEnsMirror;
 }
 
 /** Review can take hours, so the archive is checked again until the policy is
@@ -67,41 +72,62 @@ async function compose(request: ComposeRequest) {
   const { facts, output } = request;
   await privateDirectory(dirname(output));
   const receipt = join(output, "receipt.json");
+  let interrupted: { files: Record<string, string>; review: ComposeReview } | undefined;
   try {
     const saved = await readPrivateJSON<{ files: Record<string, string>; review: ComposeReview }>(receipt);
     for (const [name, sha256] of Object.entries(saved.files))
       assert(hash(await readPrivateText(join(output, name), LIMIT)) === sha256, "host_setup_composed_files_changed");
+    if (request.playbackSetup === "resume") {
+      const { bindingPolicyBody: policy } = await readPrivateJSON<{ bindingPolicyBody: Web2RuntimeBindingPolicy }>(
+        join(output, "provision.json"), LIMIT);
+      assert(policy.ingress?.tls.kind === "hns-primary" &&
+        policy.ingress.tls.placement?.hostFingerprint === await measuredHostFingerprint(facts),
+        "private_live_preparation_changed");
+      await checkPrimaryIngress(policy.ingress);
+    }
     await recheckMirror(request, saved.review);
-    return saved;
+    if (request.playbackSetup !== "first") return saved;
+    // The receipt reached disk before setup could pin it. Reproduce every
+    // derived digest from the original inputs and issuance time before reuse.
+    interrupted = saved;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+  assert(request.playbackSetup !== "resume", "private_live_preparation_changed");
   assert(!request.approved, "host_setup_approved_files_missing");
   const text = await readPrivateText(request.services, LIMIT);
   assert(hash(text) === request.servicesSha256, "host_setup_services_changed");
   const identities = await readPrivateJSON<HostIdentities>(request.identities);
   const bootstrap = await readPrivateJSON<Web2BootstrapRelease>(request.bootstrap, LIMIT);
-  const files = await composeHost({ facts, services: JSON.parse(text), identities, issuer: request.issuer, bootstrap, now: Date.now() });
+  const files = await composeHost({ facts, services: JSON.parse(text), identities, issuer: request.issuer, bootstrap,
+    now: interrupted ? Date.parse(interrupted.review.issuedAt) : Date.now(), firstSetup: request.playbackSetup === "first" });
   const plan = files.provision.bindingPolicyBody.graph.probePlanFile;
   await write(plan, []).catch(async (error: NodeJS.ErrnoException) => {
     if (error.code !== "EEXIST" || JSON.stringify(JSON.parse(await readFile(plan, "utf8"))) !== "[]") throw error;
   });
   // Contains only derived public files. An interrupted copy is safe to discard.
   const stage = output + ".new";
-  await rm(stage, { recursive: true, force: true });
-  await mkdir(stage, { mode: 0o700 });
+  if (!interrupted) {
+    await rm(stage, { recursive: true, force: true });
+    await mkdir(stage, { mode: 0o700 });
+  }
+  const stageFile = (name: string, value: unknown) => interrupted ? hash(encode(value)) : write(join(stage, name), value);
   const digests: Record<string, string> = {};
   for (const [name, value] of Object.entries({
     ...(facts.playback && { "private-live.json": { policy: files.provision.bindingPolicyBody, identities,
       trust: request.issuer.trust, writerFiles: Object.fromEntries(
         ["bee-proxy.mjs", "viewer-pieces.mjs", "install-writer.py", "one_server.py", "writer_binding.py"].map(
-          name => [name, bootstrap.files["source/deploy/bee-writer/" + name]])) } }),
+          name => {
+            const pin = bootstrap.files["source/deploy/bee-writer/" + name];
+            if (request.playbackSetup) assert(pin && /^[0-9a-f]{64}$/.test(pin), "private_live_writer_inventory_missing");
+            return [name, pin];
+          })) } }),
     "provision.json": files.provision, "temporary-agent.json": files.temporaryAgent, "agent.json": files.agent,
     "funding.json": files.funding, "lifetimes.json": files.lifetimes, "preflight.json": files.preflight, "application-profile.json": files.applicationProfile,
-  })) digests[name] = await write(join(stage, name), value);
+  })) digests[name] = await stageFile(name, value);
   const policy = files.provision.bindingPolicyBody;
   if (facts.playback) {
-    digests["private-live-units.json"] = await write(join(stage, "private-live-units.json"),
+    digests["private-live-units.json"] = await stageFile("private-live-units.json",
       playbackUnits(policy as Web2RuntimeBindingPolicy, digests["private-live.json"]!));
   }
   const saved = { files: digests, review: {
@@ -116,7 +142,13 @@ async function compose(request: ComposeRequest) {
     funding: files.funding.accounts, signingOrigin: files.provision.signingOrigin, allowedOrigins: policy.graph.allowedOrigins,
     issuedAt: new Date(policy.issuedAt!).toISOString(), expiresAt: new Date(policy.expiresAt!).toISOString(),
     servicesSha256: request.servicesSha256, provisionSha256: digests["provision.json"],
+    ...(request.playbackSetup ? { playbackSha256: digests["private-live.json"],
+      playbackUnitsSha256: digests["private-live-units.json"] } : {}),
   } };
+  if (interrupted) {
+    assert.deepEqual(interrupted, saved, "private_live_preparation_changed");
+    return saved;
+  }
   await write(join(stage, "receipt.json"), saved);
   await syncDirectory(stage);
   await rename(stage, output);

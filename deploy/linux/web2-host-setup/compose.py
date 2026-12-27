@@ -425,11 +425,33 @@ class ComposeSteps(WriterSteps):
         output = self.root / "public" / ("host-" + name)
         prior = self.done.get("prepare")
         require(prior is None or prior["host"] == str(output), "inputs_changed_after_prepare")
+        private = "playback" in facts and "returning" not in facts
+        pinned = self.done.get("playback")
+        require(pinned is None or private and pinned["host"] == str(output), "inputs_changed_after_prepare")
+        mode = "resume" if pinned else "first"
         saved = self.node("web2-host-compose-cli.ts", "--action", "compose", "--request", self.request("compose", {
             "facts": facts, "services": str(services), "servicesSha256": pin, "identities": str(self.root / "public/identities.json"),
             "issuer": self.done["issuer"], "bootstrap": str(self.inbox / "bootstrap-body.json"), "output": str(output),
+            **({"playbackSetup": mode} if private and (pinned or prior is None) else {}),
             # The reviewer approved one set of files. A later run only checks it.
             **({"approved": True} if "provisioned" in self.done else {})}))
+        if private:
+            # A receipt belongs to the service account. Keep an independent
+            # digest in the setup journal before recognition or host review.
+            reason = "private_live_preparation_changed"
+            require(pinned or not any(k in self.done for k in ("attempts", "prepare", "review", "signed", "provisioned")), reason)
+            files, review = saved["files"], saved["review"]
+            for name, field in (("provision.json", "provisionSha256"), ("private-live.json", "playbackSha256"),
+                                ("private-live-units.json", "playbackUnitsSha256")):
+                require(files.get(name) and files[name] == review.get(field), reason)
+            data = json.dumps([facts, pin, self.done["issuer"], self.done["identities"], saved], sort_keys=True)
+            expected = {"host": str(output), "digest": hashlib.sha256(data.encode()).hexdigest()}
+            require(self.step("playback", lambda: expected) == expected, reason)
+            if prior:
+                require(prior["attempt"] == f"setup-{self.done['attempts']}" and
+                        self.done.get("recognition", {}).get("checkedSha256") == files["provision.json"], reason)
+            else:
+                require("attempts" not in self.done, "private_live_attempt_incomplete")
         self.host = output
         return saved
 

@@ -60,8 +60,7 @@ class Order(setup.Setup):
         # Simulate external effects as journal markers. Never call a signer or an agent.
         if name in ("signed", "temporary_agent", "provisioned", "credential", "agent_unit", "units", "ready"):
             def marker():
-                if self.c["hostname"] == "site.example" and "hostnameMode" in self.c and "live" in self.c["features"]:
-                    assert name == "signed"
+                if self.interrupt and name == "signed":
                     raise setup.Stop("fixture_before_signing")
                 self.trace.append(name)
                 return True
@@ -94,7 +93,7 @@ def witness(root, primary, live, full):
             assert setup.main([str(path)], host) == 1
         assert json.loads(errors.getvalue()) == {"error": "hns_primary_trust_unavailable"}
 
-    # Start at the measured layout boundary with inert public facts. No key files exist.
+    # Start at the measured layout boundary. Only the full case has a disposable TLS leaf.
     initial = Order(host, setup.load_choices(path))
     initial.root.mkdir()
     initial.recorded()
@@ -142,23 +141,45 @@ def witness(root, primary, live, full):
     journal = initial.root / "steps.json"
     request = initial.root / "requests/compose.json"
 
-    def run(expected, trace, approve=None, **changes):
+    def run(expected, trace, approve=None, interrupt=False, **changes):
         current = Order(host, {**setup.load_choices(path), **changes}, approve)
-        current.trace = []
+        current.trace, current.interrupt = [], interrupt
         result = "returned"
         try:
             current.recorded()
             current.steps()
         except setup.Stop as stop:
             result = str(stop)
+            if result == "private_live_installation_required":
+                assert stop.report["ready"] is False and "playback" in stop.report["next"]
+                assert not {"credential", "agent_unit", "units", "ready"} & current.done.keys()
         assert (result, current.trace) == (expected, trace), (result, current.trace)
         return current
 
     if full:
+        # A missing current decision with retained history is not a fresh Wizard.
+        decision = wizard / "primary-approval.json"
+        initial.write(decision, json.dumps({"body": {"sequence": 1}}))
+        run("hns_primary_approval_damaged", ["compose"])
+        archive = wizard / "primary-approval-1.json"
+        decision.rename(archive)
+        run("hns_primary_approval_missing", ["compose"])
+        archive.unlink()
+        bootstrap = initial.inbox / "bootstrap-body.json"
+        inventory = json.loads(bootstrap.read_bytes())
+        del inventory["files"]["source/deploy/bee-writer/viewer-pieces.mjs"]
+        initial.write(bootstrap, json.dumps(inventory))
+        run("private_live_writer_inventory_missing", ["compose"])
+        initial.write(bootstrap, json.dumps(layout["bootstrap"]))
+        before_pin = journal.read_bytes()
         first = run("awaiting_recognition_check", ["compose"])
         output = first.host
         receipt = output / "receipt.json"
         saved = receipt.read_bytes()
+        # Simulate interruption between renaming the output and recording it.
+        initial.write(journal, before_pin)
+        recovered = run("awaiting_recognition_check", ["compose"])
+        assert recovered.done == first.done and receipt.read_bytes() == saved
         files = first.saved["files"]
         policy = json.loads((output / "provision.json").read_bytes())["bindingPolicyBody"]
         assert policy["ingress"]["tls"]["kind"] == "hns-primary" and "writer" not in policy["ingress"]
@@ -181,6 +202,10 @@ def witness(root, primary, live, full):
         run("services_digest_mismatch", [])
         run("inputs_changed_after_prepare", [], services=dict(file=str(services), sha256=setup.sha256(services)))
         services.write_bytes(original)
+        receipt.unlink()
+        run("private_live_preparation_changed", ["compose"])
+        assert not receipt.exists()
+        initial.write(receipt, saved)
         missing = output / "private-live-units.json"
         units = missing.read_bytes()
         missing.unlink()
@@ -190,17 +215,28 @@ def witness(root, primary, live, full):
         content = config.read_bytes()
         initial.write(config, content + b" ")
         altered = json.loads(saved)
-        altered["files"][config.name] = setup.sha256(config)
+        altered["files"][config.name] = altered["review"]["playbackSha256"] = setup.sha256(config)
         initial.write(receipt, json.dumps(altered))
         run("private_live_preparation_changed", ["compose"])
         initial.write(config, content)
         initial.write(receipt, saved)
-        stopped = run("private_live_installation_required", ["compose", "signed", "temporary_agent", "provisioned"],
-                      prepared["commitment"])
+        initial.write(journal, json.dumps({**paused.done, "prepare": {**prepared, "attempt": "setup-2"}}))
+        run("private_live_preparation_changed", ["compose"], prepared["commitment"])
+        initial.write(journal, json.dumps(paused.done))
+        interrupted = run("fixture_before_signing", ["compose"], prepared["commitment"], interrupt=True)
+        assert interrupted.done["review"] == prepared["commitment"] and "signed" not in interrupted.done
+        reviewed = journal.read_bytes()
+        run("approved_commitment_mismatch", ["compose"], "b" * 64)
+        # A damaged delivery cannot change or authorize the reviewed attempt.
+        initial.write(decision, json.dumps({"body": {"sequence": 1}}))
+        run("fixture_before_signing", ["compose"], interrupt=True)
+        decision.unlink()
+        run("fixture_before_signing", ["compose"], interrupt=True)
+        assert journal.read_bytes() == reviewed
+        stopped = run("private_live_installation_required", ["compose", "signed", "temporary_agent", "provisioned"])
         assert stopped.done["review"] == prepared["commitment"] and stopped.done["prepare"] == prepared
         assert stopped.done["attempts"] == 1 and not {"credential", "agent_unit", "units", "ready"} & stopped.done.keys()
         reviewed = journal.read_bytes()
-        decision = wizard / "primary-approval.json"
         initial.write(decision, json.dumps({"body": {"sequence": 1}}))
         run("private_live_installation_required", ["compose"])
         assert json.loads(decision.read_bytes()) == {"body": {"sequence": 1}}
@@ -229,8 +265,8 @@ def witness(root, primary, live, full):
         run("hns_primary_approval_damaged", ["compose"])
         assert journal.read_bytes() == before and not output.exists()
 
-        # Independently model recovery after a prior host review. The receipt can
-        # preserve a preparation but cannot attest the primary or authorize start.
+        # The old one-file receipt has no checked playback pair. Even if a host
+        # review exists it must now stop before reaching the signing step.
         output.mkdir(mode=0o700)
         provision = output / "provision.json"
         initial.write(provision, "{}")
@@ -241,9 +277,9 @@ def witness(root, primary, live, full):
         initial.save("prepare", dict(host=str(output), attempt="setup-1", commitment="a" * 64))
         initial.save("review", "a" * 64)
         reviewed = journal.read_bytes()
-        run("fixture_before_signing", ["compose"])
+        run("private_live_preparation_changed", ["compose"])
         current.unlink()
-        run("fixture_before_signing", ["compose"])
+        run("private_live_preparation_changed", ["compose"])
         assert journal.read_bytes() == reviewed and not list(wizard.iterdir())
         probe.write_text(json.dumps({**json.loads(original), "probeSha256": "9" * 64}))
         run("inputs_changed_after_prepare", [])

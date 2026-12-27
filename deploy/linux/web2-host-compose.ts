@@ -3,7 +3,7 @@
  * setup measured on the host. The stock checks validate every part. Nothing
  * here signs, sends or contacts anything. */
 import assert from "node:assert/strict";
-import { readFile, realpath } from "node:fs/promises";
+import { readdir, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { canonical, exact, hashJson, hashText, insist, object } from "../../packages/community/common.ts";
 import { parsePolicyDocument, policyDocument } from "../../packages/community/hosted-enrollment.ts";
@@ -274,9 +274,15 @@ type HostIngressFacts = Pick<HostFacts, "schema" | "hostname" | "features" | "pr
   ports: Pick<HostFacts["ports"], "upstream">;
 };
 
-/** Describe the listener. Only setup can admit it into the binding policy. */
-export async function composeHostIngress(facts: HostIngressFacts, identities: Pick<HostIdentities, "hostname" | "upstreamCaSha256">,
-  verified?: { hostFingerprint: string; identities: HostIdentities }) {
+type IngressIdentity = Pick<HostIdentities, "hostname" | "upstreamCaSha256">;
+type VerifiedHost = { hostFingerprint: string; identities: HostIdentities };
+
+export function composeHostIngress(facts: HostIngressFacts, identities: IngressIdentity, verified?: VerifiedHost) {
+  return describeIngress(facts, identities, verified, false);
+}
+
+async function describeIngress(facts: HostIngressFacts, identities: IngressIdentity,
+  verified: VerifiedHost | undefined, firstSetup: boolean) {
   const { paths, hostname } = facts;
   insist(facts.schema === "pirate.web2-host-facts/1" && identities.hostname === hostname, "host_setup_facts_invalid");
   const tls = selectHostTls(facts);
@@ -299,8 +305,9 @@ export async function composeHostIngress(facts: HostIngressFacts, identities: Pi
       siteNetwork: facts.writer.siteNetwork, siteIpv4: facts.serverIpv4 } } : {}),
   });
   if (privateLive) {
-    // A challenge-only start is insufficient for this selection. The public
-    // listener independently checks the actual enrolled identity on every boot.
+    // Only an empty first installation can prepare before enrollment. A
+    // fragment, numbered history or previous Wizard still takes the strict path.
+    if (firstSetup && (await readdir(at("wizard"))).length === 0) return ingress;
     const approval = await readPrivateJSON<{ body: PrimaryIdentity }>(at("wizard", "primary-approval.json"), 8192)
       .catch(() => { throw Error("hns_primary_approval_missing"); });
     const refusal = await primaryAdmission(ingress, { ...approval.body, communityId: verified!.identities.communityId }, true);
@@ -309,9 +316,15 @@ export async function composeHostIngress(facts: HostIngressFacts, identities: Pi
   return ingress;
 }
 
+export async function measuredHostFingerprint({ daemonId, installationId, paths }: HostFacts) {
+  const machineId = (await readFile("/etc/machine-id", "utf8")).trim();
+  insist(/^[a-f0-9]{32}$/.test(machineId), "host_setup_machine_id_invalid");
+  return canonicalDigest({ machineId, daemonId, installationId, stateRoot: paths.state });
+}
+
 export async function composeHost(input: {
   facts: HostFacts; services: unknown; identities: HostIdentities; issuer: HostIssuer;
-  bootstrap: Web2BootstrapRelease; now: number;
+  bootstrap: Web2BootstrapRelease; now: number; firstSetup?: boolean;
 }): Promise<HostFiles> {
   const { facts, identities, issuer, bootstrap } = input;
   if (Object.hasOwn(facts, "primary")) requireRegistrarPins();
@@ -430,10 +443,9 @@ export async function composeHost(input: {
     application: { role: "application", module: "application.mjs", sha256: bootstrap.files["application.mjs"],
       source: applicationSource, sourceSha256: bootstrap.files["source/" + applicationSource] },
   };
-  const machineId = (await readFile("/etc/machine-id", "utf8")).trim();
-  insist(/^[a-f0-9]{32}$/.test(machineId), "host_setup_machine_id_invalid");
-  const hostFingerprint = canonicalDigest({ machineId, daemonId: facts.daemonId, installationId, stateRoot: paths.state });
-  const ingress = await composeHostIngress(facts, identities, { identities, hostFingerprint });
+  const hostFingerprint = await measuredHostFingerprint(facts);
+  const ingress = await describeIngress(facts, identities, { identities, hostFingerprint },
+    input.firstSetup === true && !facts.returning);
   if (ingress.tls.kind === "hns-primary")
     ingress.tls.placement = { ipv4: facts.serverIpv4, ipv6: null, hostFingerprint };
   requireCanonicalTrust(ingress);

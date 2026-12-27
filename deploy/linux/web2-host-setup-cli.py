@@ -42,7 +42,7 @@ PARTS = {
     "release": "67d0687e9ccb0a940d33dcc7c2b6368ce0235a599d89addf5112bfc3f33a8a56",
     "names": "1634f3f3edb5cf28f32dceb6aed4ce46027d6f5bcbe0175484821e000733ec8a",
     "writer": "07a0799338cb73023593f1b80628f5fe2b6ff894ac45ef8edc7b9cf12cf8f4d3",
-    "compose": "5cc729586beed9e1281b1ff66cf52bcf71a802174d2abe3829a8ef4dc6de17b5",
+    "compose": "0203d78204599fdcf9b53f33e761095e4b662b453d2a542ea1bed02e3d577a67",
     "approval": "2cf826024e42608503b741a80bd27f8349f2cfb8b1bb2426f416f0bd4146cd63",
     "units": "c7f4c72194acf10a6565fde2b6bf19f22e7f58b0149771089ed7e503301171bc",
     "attended": "f87b13d115adfcf9cee494820e998a9b91d278c3517d0ba3a31e1510699f7934",
@@ -194,12 +194,20 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
             self.check()
             self.preflight()
         self.step("prepare", self.prepare)
-        self.step("review", self.review)
+        reviewed = self.step("review", self.review)
+        if "playback" in self.done:
+            require(reviewed == self.done["prepare"]["commitment"] and self.approve in (None, reviewed),
+                    "approved_commitment_mismatch")
         self.step("signed", self.sign)
         if "returning" in self.c:
             self.step("return_permit", self.permit_return)
         self.step("temporary_agent", self.temporary_agent)
         self.step("provisioned", self.provisioned)
+        if "playback" in self.done:
+            # Staging cannot prove that either launch path has a working reader.
+            raise Stop("private_live_installation_required", ready=False,
+                       next="The site is closed. Setup still needs to install and verify the private playback right, "
+                            "configuration, socket and service before the Wizard can start.")
         self.step("credential", self.credential)
         self.step("agent_unit", lambda: self.agent("emit-unit"))
         self.step("units", self.install_units)
