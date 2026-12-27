@@ -573,7 +573,7 @@ export class RecognitionStore {
    * prior state afterwards, the dispatch stays unknown. */
   async releaseDispatch(
     r: Recording,
-    prior: "pending" | "processing" | "verification_unknown",
+    prior: "pending" | "upload_unknown" | "processing" | "verification_unknown",
     effect: "upload" | "verify",
     operationId: string,
   ) {

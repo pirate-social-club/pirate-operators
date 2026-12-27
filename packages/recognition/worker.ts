@@ -173,8 +173,11 @@ export async function advanceEnrollment(
         throw markCommunity(error);
       }
     };
-    // A repeated check leaves its unknown state only with an answer.
-    const repeated = effect === "verify" && r!.state === "verification_unknown";
+    // Releasing a retry undoes only this dispatch. The earlier send still
+    // needs an answer, even if this attempt never reaches the transport.
+    const unknown = effect === "upload" ? "upload_unknown" : "verification_unknown";
+    const repeated = r!.state === unknown;
+    const prior = repeated ? unknown : effect === "upload" ? "pending" : "processing";
     return {
       before: () =>
         atStage("preflight", async () => {
@@ -218,8 +221,10 @@ export async function advanceEnrollment(
         atStage("journal_dispatch", async () => {
           // Commits only while the exact source checked above is still
           // eligible; otherwise nothing is journaled and nothing is sent.
-          r = await store.transition(r!, effect === "upload" ? "upload_unknown" : "verification_unknown", {
-            reason: effect === "upload" ? "upload_intent" : repeated ? CHECK_REPEATED : "verification_intent",
+          r = await store.transition(r!, unknown, {
+            reason: effect === "upload"
+              ? repeated ? UPLOAD_REPEATED : "upload_intent"
+              : repeated ? CHECK_REPEATED : "verification_intent",
             attempt: r!.attempt,
             operationId: operation,
           }, undefined, source);
@@ -232,7 +237,7 @@ export async function advanceEnrollment(
         }),
       release: () =>
         atStage("journal_release", async () => {
-          r = await store.releaseDispatch(r!, effect === "upload" ? "pending" : repeated ? "verification_unknown" : "processing", effect, operation!);
+          r = await store.releaseDispatch(r!, prior, effect, operation!);
         }),
     };
   };
@@ -364,8 +369,8 @@ export async function advanceEnrollment(
         // under the same limit as an accepted file missing from the listing.
         if (found.unproven || answered === "accepted") return await notRight("not_listed");
         if (!sent || !store.uploadOver(sent.sentAt)) return "waiting";
-        r = await store.transition(r, "pending", { reason: UPLOAD_REPEATED });
       }
+      // Keep any previous send unknown through audio and preflight.
       timedEffect = "upload";
       const scope = await openScope(publication);
       const audioStarted = store.now();
@@ -476,7 +481,7 @@ export async function advanceEnrollment(
   } catch (error) {
     // The song's own community is in the way, and nothing was sent. It has the
     // same looks and the same hour, so that it does not hold up the others.
-    if (isOfCommunity(error) && !signal.aborted && ["pending", "processing", "verification_unknown"].includes(r.state) &&
+    if (isOfCommunity(error) && !signal.aborted && ["pending", "upload_unknown", "processing", "verification_unknown"].includes(r.state) &&
       await notRight("community").catch(() => "waiting") === "failed")
       return (outcome = "failed");
     failureError = error;

@@ -30,6 +30,13 @@ export interface CatalogProviderOptions {
     receipt: ProviderResponse,
   ): Promise<void>;
 }
+// Legacy rows without an enrollment cannot prove either zero or an earlier
+// upload. Accept explicit nonnegative integers and their decimal text form.
+function listedEnrollment(value: unknown): number | null {
+  const n = typeof value === "string" && /^(0|[1-9][0-9]*)$/.test(value) ? Number(value) : value;
+  return typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
 /** Fresh release catalog only. No bucket discovery, provisioning, import or fallback. */
 export function acrCatalog(
   options: CatalogProviderOptions,
@@ -137,18 +144,17 @@ export function acrCatalog(
         // Other rows can share the title. Only the full marker proves a file ours.
         marked = listed.flatMap((row) => {
           try {
-            return [{ row, file: decode(r, row), enrollment: String(object(row.user_defined).enrollment ?? 0) }];
+            return [{ row, file: decode(r, row), enrollment: listedEnrollment(object(row.user_defined).enrollment) }];
           } catch {
             return [];
           }
         }),
         known = marked.find(({ file }) => file.fileId === r.provider_file_id);
       if (known) return { outcome: "exact", file: known.file };
-      // As text: the provider may give the number back as a string.
-      const current = String(enrollment),
-        earlier = new Set(marked.filter((m) => m.enrollment !== current).map((m) => m.row)),
+      // A missing, invalid or later number leaves a matching title unproven.
+      const earlier = new Set(marked.filter((m) => m.enrollment !== null && m.enrollment < enrollment).map((m) => m.row)),
         rows = listed.filter((row) => !earlier.has(row)),
-        own = marked.filter((m) => m.enrollment === current).map((m) => m.file);
+        own = marked.filter((m) => m.enrollment === enrollment).map((m) => m.file);
       if (
         listed.length >= PER_PAGE ||
         data.next_page_url ||
