@@ -75,6 +75,8 @@ function Message(props: { row: Comment; discussion: Discussion }) {
 export function SongThread(props: { discussion: Discussion; handle?: string | null; avatar?: string | null }) {
   const discussion = props.discussion;
   const label = () => discussion.replying() ? "Add a reply" : "Add a comment";
+  const sendLabel = () => (discussion.replying() ? "Send reply" : "Send comment") +
+    (discussion.pendingComment() ? " again" : "");
   return (
     <section aria-label="Comments" class="flex min-w-0 flex-col gap-5 pt-5">
       <Show when={discussion.thread()}>
@@ -86,7 +88,7 @@ export function SongThread(props: { discussion: Discussion; handle?: string | nu
                   {thread().viewer?.access === "blocked" ? "You can’t vote or comment here." : "Human verification is unavailable. You can still read and listen."}
                 </p>
               }>
-                <Show when={discussion.retryable()} fallback={
+                <Show when={discussion.pendingComment() && !discussion.missingParent()} fallback={
                   <Button class="w-full" disabled={discussion.locked()} onClick={() => void discussion.compose()}>Join to comment</Button>
                 }>
                   <p role="status">Verify to check your unconfirmed change.</p>
@@ -103,6 +105,9 @@ export function SongThread(props: { discussion: Discussion; handle?: string | nu
                   <Button variant="ghost" disabled={discussion.locked()} onClick={discussion.cancelReply}>Cancel</Button>
                 </div>
               </Show>
+              <Show when={discussion.pendingComment() && !discussion.busy()}>
+                <p role="alert" class="text-sm">Couldn’t confirm your change.</p>
+              </Show>
               <form aria-label="Comment on this song" class="flex w-full items-center gap-2"
                 onSubmit={event => { event.preventDefault(); void discussion.submit(); }}>
                 <CommunityAvatar communityId={thread().viewer!.authorId} avatarSrc={props.avatar ?? undefined}
@@ -110,7 +115,7 @@ export function SongThread(props: { discussion: Discussion; handle?: string | nu
                 <Input ref={discussion.bind} aria-label={label()} placeholder={label()} class="h-11 min-w-0 flex-1"
                   readonly={discussion.inputLocked()} value={discussion.text()}
                   onInput={event => discussion.edit(event.currentTarget.value)} />
-                <Button type="submit" aria-label={discussion.replying() ? "Send reply" : "Send comment"}
+                <Button type="submit" aria-label={sendLabel()}
                   class="size-11 shrink-0 px-0" disabled={discussion.locked() || discussion.missingParent() || !discussion.text().trim() || discussion.tooLong()}>
                   <IconArrowUp class="size-5" />
                 </Button>
@@ -131,15 +136,12 @@ export function SongThread(props: { discussion: Discussion; handle?: string | nu
           </Show>
         </div>
       </Show>
-      <Show when={discussion.thread() && discussion.uncertain() && !discussion.busy() &&
-        (discussion.verified() || !discussion.retryable())}>
-        <div role="alert" class="flex flex-wrap items-center gap-2 text-sm">
-          Couldn’t confirm your change.
-          <Show when={discussion.retryable()} fallback={
-            <Button variant="secondary" onClick={() => void discussion.load()}>Retry comments</Button>
-          }>
-            <Button variant="secondary" onClick={() => void discussion.retry()}>Retry change</Button>
+      <Show when={discussion.thread() && discussion.uncertain() && !discussion.busy()}>
+        <div class="flex flex-wrap items-center gap-2 text-sm">
+          <Show when={!discussion.verified() || !discussion.pendingComment()}>
+            <span role="alert">Couldn’t confirm your change.</span>
           </Show>
+          <Button variant="secondary" onClick={() => void discussion.load()}>Retry comments</Button>
         </div>
       </Show>
       <For each={discussion.thread()?.comments} keyed={row => row.id}>
