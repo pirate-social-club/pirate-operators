@@ -1045,8 +1045,14 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
   // records its source as published and must go through the write retry.
   function heldCurrent() {
     const { published, targetConflict, transition } = state;
-    const change = input.listenerPolicies?.installed.policy.body.target?.ensPageChange;
-    if (!published || !change || change.to.rootCid !== receipt.rootCid) return;
+    const pages = input.listenerPolicies;
+    const change = pages?.installed.policy.body.target?.ensPageChange;
+    if (!published) return;
+    // A return lists both pages without an upgrade proposal. Confirmation
+    // still reopens both signed archives and checks the live source target.
+    if (!change && pages?.readReturned && !pages.retained && targetConflict &&
+        published.rootCid !== receipt.rootCid) return { from: published, keepPublished: false };
+    if (!change || change.to.rootCid !== receipt.rootCid) return;
     // Older pending transitions can also represent a lost manual reply.
     // Only a known observation can be cleared without a verified write.
     if (transition?.pending && !transition.observedOnly) return;

@@ -237,11 +237,9 @@ export async function returnedEnsSource(state: string, trust: TrustAnchor, curre
   admissionFile: string, preparing?: Web2BootstrapRelease) {
   const saved = savedEnsMirror(await readPrivateJSON(join(state, "wizard/ens-mirror/web2-ens-mirror-original.json"), 65_536));
   const { published, publicationPin, ens, communityId } = saved;
-  assert(published && publicationPin && ens && communityId && !saved.targetConflict);
-  // An unacknowledged reservation alone is not evidence of a failed renewal.
-  const pending = saved.pendingWrite;
-  if (pending) assert(pending.rootCid === published.rootCid &&
-    (pending.refreshed || (saved.renewal?.lastFailureAt ?? 0) >= pending.startedAt));
+  // Only an installed pair can be rechecked to resolve a conflict. Never
+  // use a disputed source to add a root while composing a new return.
+  assert(published && publicationPin && ens && communityId && !(preparing && saved.targetConflict));
   const { installationId, origin, publisherCustody, ensMirrorAdmissionSha256 } = current;
   const { ipns } = published, limit = 16 * 1024 ** 2;
   assert(current.schema === "pirate.web2-runtime-binding-policy/1" && current.target.stateRoot === state &&
@@ -262,6 +260,13 @@ export async function returnedEnsSource(state: string, trust: TrustAnchor, curre
   const change = history?.to === next.receipt.rootCid ? history : undefined;
   if (change) assert(change.toPin === canonicalDigest({ identity, ensMirrorAdmissionSha256, ipns }));
   else assert(!history?.pending);
+  // A manual confirmation reserves the published destination and marks
+  // its switch pending before dispatch. A bare reservation cannot prove it.
+  const pending = saved.pendingWrite;
+  if (pending) assert(pending.rootCid === published.rootCid &&
+    (pending.refreshed || (saved.renewal?.lastFailureAt ?? 0) >= pending.startedAt ||
+      (!preparing && change?.pending && !change.observedOnly && change.to === pending.rootCid &&
+        change.startedAt <= pending.startedAt)));
   const rootCid = change?.from ?? published.rootCid;
   const sourcePin = change?.fromPin ?? publicationPin;
   if (published.rootCid !== rootCid) assert(change && published.carSha256 === next.receipt.carSha256 &&
