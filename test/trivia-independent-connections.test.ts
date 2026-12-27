@@ -459,3 +459,24 @@ test("a delayed skip cannot consume a check staged for a later saved revision", 
   await skipping;
   assert.equal((await g.act({ ...save, checkId: next.checkId, generation: 1, requestId: receipt("d") })).state, "connection-saved");
 });
+
+test("a higher displayed question price requires review even at the same setup minimum", async t => {
+  const f = await fixture(t);
+  let questionCents = 22;
+  const service = await openTriviaConnections({ ...f.input, verifyKey: async () => ({
+    balanceCents: 100, allowanceCents: null,
+    models: [{ id: model, name: "Studio", maxCents: 72, questionCents }],
+  }) });
+  t.after(() => service.dispose());
+  const port = service.openrouter;
+  const first = await port.act(router);
+  questionCents = 23;
+  const body = { ...save, ...preferences, checkId: first.checkId };
+  const revised = await port.act(body);
+  assert.equal(revised.state, "review");
+  assert.equal(revised.check?.models[0].questionCents, 23);
+  assert.deepEqual(await port.read(), empty);
+  await assert.rejects(port.act(body), /expired/);
+  await port.act({ ...body, requestId: receipt("e"), checkId: revised.checkId });
+  assert.equal((await port.read()).saved?.check.models[0].questionCents, 23);
+});

@@ -182,7 +182,8 @@ export async function openTriviaConnections(input: VaultInput & {
         const { dailyCents, model } = body;
         const selected = check.models.find(item => item.id === model);
         const quoted = draft.check?.models.find(item => item.id === model);
-        if (!selected || !quoted || selected.maxCents > quoted.maxCents || body.maxCents !== quoted.maxCents ||
+        if (!selected || !quoted || selected.questionCents === undefined || quoted.questionCents === undefined ||
+            selected.questionCents > quoted.questionCents || selected.maxCents > quoted.maxCents || body.maxCents !== quoted.maxCents ||
             typeof dailyCents !== "number" || !Number.isSafeInteger(dailyCents) || dailyCents < 1 ||
             preferenceError(selected, dailyCents) ||
             (draft.replacement && (routerCredit(check).cents === null || creditProblem(check, Math.max(100, selected.maxCents))))) {
