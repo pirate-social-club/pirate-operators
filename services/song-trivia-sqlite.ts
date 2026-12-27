@@ -33,6 +33,8 @@ const hash = (parts: unknown[]) => createHash("sha256").update(JSON.stringify(pa
 const positive = (n: number) => Number.isSafeInteger(n) && n > 0;
 const text = (value: string) => typeof value === "string" && !!value.trim() && value.length <= 1024;
 const active = "phase IN ('queued','reading','dispatched')";
+// Uncertainty blocks another admission without making the job runnable.
+const unresolved = "(" + active + " OR phase='uncertain')";
 function day(now: number) {
   requireJob(positive(now), "denied");
   return Math.floor(now / 86_400_000);
@@ -90,9 +92,9 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
       fingerprint TEXT, max_calls INTEGER, max_questions INTEGER, calls INTEGER NOT NULL DEFAULT 0,
       added INTEGER NOT NULL DEFAULT 0, CHECK(calls>=0 AND calls<=max_calls)
     ) STRICT;
-    CREATE UNIQUE INDEX IF NOT EXISTS trivia_live ON trivia_jobs(binding) WHERE ${active};
+    CREATE UNIQUE INDEX IF NOT EXISTS trivia_unresolved ON trivia_jobs(binding) WHERE ${unresolved};
     CREATE INDEX IF NOT EXISTS trivia_daily ON trivia_jobs(community,day);
-    CREATE TABLE IF NOT EXISTS trivia_busy(id TEXT PRIMARY KEY, digest TEXT NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS trivia_busy(id TEXT PRIMARY KEY, digest TEXT NOT NULL, scope TEXT NOT NULL) STRICT;
   `);
   function write<T>(work: () => T): T {
     db.exec("BEGIN IMMEDIATE");
@@ -151,12 +153,34 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
         .run(key, community, post.postId, post.postRevision, post.submissionId, post.order);
     });
   }
+  const manualId = (request: string) => hash(["manual", community, request]);
+  // One snapshot checks the current revision and owner-scoped result. A lost
+  // connection may prevent new work, but cannot erase an admitted receipt.
+  function receipt(post: Binding, owner: string, request: string | null) {
+    const key = binding(post);
+    requireJob(text(owner) && policy().ownerId === owner, "denied");
+    requireJob(request === null || text(request), "invalid");
+    const id = request === null ? null : manualId(request);
+    const row = db.prepare(`SELECT j.id, j.phase, b.id AS refused
+      FROM trivia_posts p
+      LEFT JOIN trivia_jobs j ON j.binding=p.binding AND j.owner=?
+        AND (j.id=? OR (? IS NULL AND ${unresolved}))
+      LEFT JOIN trivia_busy b ON b.id=? AND b.scope=?
+      WHERE p.binding=? AND p.active=1`)
+      .get(owner, id, id, id, hash([key, owner]), key);
+    requireJob(row, "denied");
+    if (!row.id && !row.refused) return;
+    const state = row.refused ? "refused" :
+      row.phase === "done" || row.phase === "failed" || row.phase === "uncertain" ? row.phase : "running";
+    return { revision: post.postRevision, receipt: hash(["receipt", row.id ?? row.refused]), state };
+  }
+
   function enqueue(post: Binding, owner: string | null, request: string | null, url?: string) {
     const key = binding(post);
     const reference = url === undefined ? null : songReference(url);
     requireJob(url === undefined || (reference && /^https:\/\//iu.test(url.trim())), "invalid");
     requireJob(owner === null ? !!reference : text(owner) && !!request && text(request), "invalid");
-    const id = owner === null ? hash(["auto", key]) : hash(["manual", community, request]);
+    const id = request === null ? hash(["auto", key]) : manualId(request);
     const digest = hash([key, owner, reference]);
     const accepted = write(() => {
       const row = current(key), p = policy();
@@ -171,8 +195,8 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
       requireJob(text(p.model) && positive(p.inputNanoUsd) && positive(p.outputNanoUsd) &&
         Number.isSafeInteger(p.dailyCents) && p.dailyCents >= 0, "invalid");
       requireJob((owner !== null || !row.automatic) && (reference ? !row.snapshot : !!row.snapshot), "invalid");
-      if (db.prepare("SELECT 1 FROM trivia_jobs WHERE binding=? AND " + active).get(key)) {
-        if (owner) db.prepare("INSERT INTO trivia_busy VALUES(?,?)").run(id, digest);
+      if (db.prepare("SELECT 1 FROM trivia_jobs WHERE binding=? AND " + unresolved).get(key)) {
+        if (owner) db.prepare("INSERT INTO trivia_busy VALUES(?,?,?)").run(id, digest, hash([key, owner]));
         return false;
       }
       db.prepare(`INSERT INTO trivia_jobs(id,binding,community,digest,owner,reference,phase,model,input,output)
@@ -325,6 +349,8 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
     withdraw: (post: Binding) => write(() => retire(binding(post), "withdraw")),
     published: (post: Binding, url: string) => enqueue(post, null, null, url),
     manual: (post: Binding, owner: string, request: string, url?: string) => enqueue(post, owner, request, url),
+    manualReceipt: (post: Binding, owner: string, request: string) => receipt(post, owner, request),
+    pendingManual: (post: Binding, owner: string) => receipt(post, owner, null),
     claim, dispatch, finish, stop, authorize: (ticket: Claim) => { access(fence(ticket)); },
   };
 }

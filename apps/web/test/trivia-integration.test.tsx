@@ -169,3 +169,34 @@ test.each(["lost seal", "refusal", "blank", "invalid"])("no paid path for %s or 
   expect(host.source.requests).toEqual([]);
   expect(host.source.stages).toEqual([]);
 });
+
+test("receipt lookup follows the requested owner action, even after a newer result or withdrawal", async () => {
+  const host = setup();
+  expect((await host.postSong("")).view.status).toBe("published");
+  const post = host.post;
+  const owner = host.page(true).session.authorId;
+  const read = (request: string) => host.store.manualReceipt(post, owner, request);
+  host.source.broken = true;
+  await expect(host.run(host.store.manual(post, owner, "failed", host.source.link))).rejects.toThrow();
+  expect(read("failed")?.state).toBe("failed");
+  expect(host.store.reserved()).toBe(0);
+  host.source.broken = false;
+  const id = host.store.manual(post, owner, "accepted", host.source.link);
+  expect(() => host.store.manual(post, owner, "overlap", host.source.link)).toThrow("trivia_busy");
+  await host.run(id);
+  host.restart();
+  expect(read("accepted")?.state).toBe("done");
+  expect(read("failed")?.state).toBe("failed");
+  expect(read("overlap")?.state).toBe("refused");
+  expect(read("missing")).toBeUndefined();
+  expect(host.store.pendingManual(post, owner)).toBeUndefined();
+  expect(() => host.store.manualReceipt(post, post.publisherId, "accepted")).toThrow("trivia_denied");
+  expect(() => host.store.manualReceipt({ ...post, title: "Changed" }, owner, "accepted")).toThrow("trivia_denied");
+  expect(host.study(post.postId)?.questions).toHaveLength(2);
+  host.store.withdraw(post);
+  expect(() => read("accepted")).toThrow("trivia_denied");
+  expect(host.study(post.postId)).toBeUndefined();
+  expect(host.store.reserved()).toBe(34);
+  expect(host.events).toEqual([]);
+  expect(fetch).not.toHaveBeenCalled();
+});
