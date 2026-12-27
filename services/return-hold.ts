@@ -2,7 +2,7 @@ import { accountSession, authenticatedWrite, type AuthContext } from "../package
 import { CommunityError, exact, hashText, insist, jsonBody } from "../packages/community/common.ts";
 import { current } from "../packages/rewards/group-slots.ts";
 import type { OfferRow, RewardStore } from "../packages/rewards/store.ts";
-import { LOST_LIVE, RETURN_HOLD, type LostLive, type ReturnHold } from "./return-hold-file.ts";
+import { LOST_LIVE, REVIEW_LIVE, RETURN_HOLD, type LostLive, type ReturnHold } from "./return-hold-file.ts";
 import type { UpgradeHold } from "./upgrade-hold.ts";
 
 /** After a return the owner releases each of these on the site. */
@@ -11,7 +11,7 @@ export type HeldWork = (typeof HELD_WORK)[number];
 type Held = UpgradeHold & { DB: D1Database };
 
 /** Null only without the file. Anything unreadable throws. */
-async function returnHold(env: UpgradeHold): Promise<ReturnHold | null> {
+export async function returnHold(env: UpgradeHold): Promise<ReturnHold | null> {
   if (!env.UPGRADE_HOLD) return null;
   const answer = await env.UPGRADE_HOLD.fetch("http://upgrade-hold/" + RETURN_HOLD);
   if (answer.status === 404) return null;
@@ -74,16 +74,16 @@ async function lostLives(db: D1Database, communityId: string) {
   const session = db.withSession("first-primary");
   if (!await session.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='live_paid_orders'").first()) return [];
   const { results } = await session.prepare(`SELECT k.value, o.tx, o.nonce FROM live_paid_orders o
-    JOIN karaoke_state k ON k.key=?||o.nonce
-    WHERE o.community_id=? AND NOT COALESCE(json_extract(k.value,'$.closed'),0) ORDER BY k.key`)
-    .bind(LOST_LIVE, communityId).all<{ value: string; tx: string | null; nonce: string }>();
+    JOIN karaoke_state k ON k.key IN (?||o.nonce,?||o.nonce)
+    WHERE o.community_id=? AND NOT COALESCE(json_extract(k.value,'$.closed'),0) ORDER BY o.nonce`)
+    .bind(LOST_LIVE, REVIEW_LIVE, communityId).all<{ value: string; tx: string | null; nonce: string }>();
   return results.map((row) => {
-    const { payer, paid } = JSON.parse(row.value) as LostLive;
+    const { payer, paid, spent } = JSON.parse(row.value) as LostLive;
     // Only a recorded purchase has a public transaction. Keep a reservation's
     // reference independent of later payment signals and the return that found it.
     if (!paid) return { payer, paid, orderRef: hashText(`live-return:${row.nonce}`).slice(2) };
     insist(row.tx && /^0x(?!0{64}$)[0-9a-f]{64}$/.test(row.tx) && row.tx !== row.nonce, "community_return_unread", 503);
-    return { payer, paid, orderRef: row.tx };
+    return { payer, paid, orderRef: row.tx, ...(spent && { spent }) };
   });
 }
 
