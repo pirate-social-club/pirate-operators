@@ -1,0 +1,45 @@
+name: HSD Ubuntu archive trial
+# One authorized creation of this test ref. Never merge this workflow.
+on:
+  push:
+    branches: [test/hsd-ubuntu-archive-20261227]
+
+permissions:
+  contents: read
+
+jobs:
+  archive:
+    if: >-
+      github.repository == 'pirate-social-club/pirate-operators' &&
+      github.ref == 'refs/heads/test/hsd-ubuntu-archive-20261227' &&
+      github.event.created && !github.event.deleted &&
+      github.event.after == github.sha && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          sparse-checkout: harness/hsd-ubuntu
+      - name: Verify inputs, build and test the extracted archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ runner.environment }}" = github-hosted
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = e0772f615d1e7c24705380e0124dcc7938602fe7
+          env -i PATH=/usr/bin:/bin LC_ALL=C TZ=UTC bash harness/hsd-ubuntu/build.sh \
+            "$RUNNER_TEMP/hsd-output" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$ImageVersion"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: hsd-ubuntu-24.04-x64-${{ github.sha }}
+          retention-days: 7
+          compression-level: 0
+          overwrite: false
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/hsd-output/hsd-ubuntu-24.04-x64.tar.gz
+            ${{ runner.temp }}/hsd-output/inventory.json
+            ${{ runner.temp }}/hsd-output/SHA256SUMS
