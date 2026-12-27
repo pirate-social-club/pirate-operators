@@ -347,6 +347,9 @@ try {
     let selected!: Transfer, ordinary!: Transfer;
     await part("selected name", () => start(async release => {
       release();
+      const before = f.requests();
+      assert.equal((await read("/api/named/actions/profile/owner", {}, "GET", name, name)).status, 404);
+      assert.equal(f.requests(), before);
       selected = await namedTransfer(f, namedCa, read);
     }, true));
     const plain = ingress.publicIngressFrom(primary);
@@ -356,6 +359,8 @@ try {
       { encoding: "utf8", timeout: 5000, env: { HOME: f.root } }));
     await part("ordinary name", () => start(async release => {
       release();
+      f.setApplicationHandler((_req, res) => { res.end("ordinary site"); });
+      assert.equal((await read("/api/named/actions/profile/owner", {}, "GET", name, name)).body, "ordinary site");
       ordinary = await namedTransfer(f, namedCa, read);
     }, true, plain, text, base));
 
@@ -379,7 +384,16 @@ try {
       return { named, limits, tls, certificate: config.apps.tls.certificates.load_files };
     }
     await part("named comparison", async () => {
-      assert.deepEqual(namedConfig(json), namedConfig(base));
+      const ordinaryConfig = namedConfig(base);
+      let changed = 0;
+      const expected = JSON.parse(JSON.stringify(ordinaryConfig, (key, value) => {
+        if (key !== "path" || !Array.isArray(value) || !value.includes("/_operator")) return value;
+        assert.deepEqual(value, ["/_operator", "/_operator/*"]);
+        changed++;
+        return [...value, "/api/named/actions/*"];
+      }));
+      assert.equal(changed, 1);
+      assert.deepEqual(namedConfig(json), expected);
       assert(selected && ordinary);
       console.error("named header probes", JSON.stringify({ selected: selected.large, ordinary: ordinary.large }));
       assert.deepEqual(selected, ordinary);
