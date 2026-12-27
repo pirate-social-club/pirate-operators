@@ -109,8 +109,10 @@ export function indexAnnotations(songId: number, notes: readonly Annotation[]) {
   const known = new Map<number, Annotation>();
   for (const raw of notes) {
     if (raw.songId !== songId || !id(raw.annotationId) || !id(raw.referentId) ||
-        typeof raw.text !== "string" || raw.text.length > 3000) return;
-    const note = { ...raw, text: raw.text.replace(/[\t\r\n ]+/gu, " ").trim() };
+        typeof raw.text !== "string") return;
+    // Preserve a too-long note as present. The per-note length check will
+    // exclude it without dropping the remaining evidence for this song.
+    const note = raw.text.length > 3000 ? raw : { ...raw, text: raw.text.replace(/[\t\r\n ]+/gu, " ").trim() };
     const other = known.get(note.annotationId);
     if (other && (other.referentId !== note.referentId || other.text !== note.text ||
         other.support !== note.support || other.votes !== note.votes)) return;

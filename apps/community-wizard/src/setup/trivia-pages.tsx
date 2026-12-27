@@ -207,7 +207,7 @@ export function TriviaSetup(props: TriviaSetupProps) {
                 setModel(connected.model);
                 setPage("models");
               }}>Edit model and limit</Button>
-              <button type="button" class="self-start text-sm text-destructive-text" onClick={() => setDisconnecting(true)}>Disconnect trivia</button>
+              <button type="button" class="self-start text-sm text-destructive-text" onClick={() => { setError(undefined); setDisconnecting(true); }}>Disconnect trivia</button>
             </>
           }>
             <p>{props.saveOnly ? "Remove both saved keys and the model settings?" : "Remove both keys and stop generating new questions? Published quizzes stay on their songs."}</p>

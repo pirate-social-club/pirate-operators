@@ -19,7 +19,8 @@ export interface TriviaState {
 }
 
 export type AnnotationScan =
-  | { kind: "incomplete" | "mismatch" }
+  | { kind: "incomplete" }
+  | { kind: "mismatch"; sequence: number }
   | { kind: "complete"; songId: number; postRevision: string; sequence: number; notes: readonly Annotation[] };
 
 interface Offer {
@@ -53,12 +54,16 @@ function batchFor(state: TriviaState, notes: readonly Annotation[]): TriviaBatch
  * An incomplete scan leaves the whole previous state alone. A mismatch hides
  * the entire quiz until the publisher confirms the recording again. */
 export function planTriviaUpdate(state: TriviaState, scan: AnnotationScan) {
+  return evaluate(state, scan, "manual");
+}
+
+function evaluate(state: TriviaState, scan: AnnotationScan, purpose: "manual" | "confirm") {
   const incomplete = { kind: "incomplete" } as const;
   const mismatch = { kind: "mismatch" } as const;
-  if (scan.kind !== "complete") return scan.kind === "mismatch" ? mismatch : incomplete;
-  if (scan.songId !== state.songId || scan.postRevision !== state.postRevision) return mismatch;
-  if (!state.postRevision || !Number.isSafeInteger(scan.sequence) || scan.sequence <= state.sequence ||
-      !Number.isSafeInteger(state.sequence) || state.sequence < 0 || !Number.isSafeInteger(state.songId) || state.songId <= 0 ||
+  if (scan.kind === "incomplete" || !Number.isSafeInteger(scan.sequence) || scan.sequence <= state.sequence ||
+      !Number.isSafeInteger(state.sequence) || state.sequence < 0) return incomplete;
+  if (scan.kind === "mismatch" || scan.songId !== state.songId || scan.postRevision !== state.postRevision) return mismatch;
+  if (!state.postRevision || !Number.isSafeInteger(state.songId) || state.songId <= 0 ||
       state.items.length > 5 || state.items.some(item => item.source.songId !== state.songId) ||
       new Set(state.items.map(item => item.id)).size !== state.items.length) return incomplete;
   const known = indexAnnotations(scan.songId, scan.notes);
@@ -67,7 +72,7 @@ export function planTriviaUpdate(state: TriviaState, scan: AnnotationScan) {
   const items: Accepted[] = [], absent: string[] = [], hidden: string[] = [], removed: string[] = [];
   for (const item of state.items) {
     if (state.hidden?.includes(item.id)) hidden.push(item.id);
-    else if (!known.has(item.source.annotationId) && !state.absent?.includes(item.id)) {
+    else if (!known.has(item.source.annotationId) && (purpose === "confirm" || !state.absent?.includes(item.id))) {
       // One absence hides a question but keeps its slot and original order.
       absent.push(item.id);
     } else if (!stillSupported(item, known)) {
@@ -86,21 +91,28 @@ export function planTriviaUpdate(state: TriviaState, scan: AnnotationScan) {
     state.songId, state.postRevision, items.map(item => [item.id, item.source, item.idea, item.question]),
     hidden, absent, result.next.masterRevision, selected, limits,
   ])).digest("hex");
-  const offer: Offer | undefined = limits.maxQuestions ? { sequence: scan.sequence, fingerprint, ...limits } : undefined;
+  const unpaired = limits.maxQuestions === 1 && selected[0]?.[1] !== "artist" &&
+    !items.some(item => stillSupported(item, known));
+  const offer: Offer | undefined = limits.maxQuestions && !unpaired ? { sequence: scan.sequence, fingerprint, ...limits } : undefined;
   return { kind: "complete" as const, ...result, openSlots: 5 - items.length, removed, offer };
 }
 
 /** Offline confirmation boundary. A future host must separately bind price,
  * authorization and expiration, consume each offer once and reserve spending
- * atomically. This fingerprint alone is never a spending authorization. */
+ * atomically. Persist only if the complete state, including operator hides,
+ * still matches. This fingerprint alone is never a spending authorization. */
 export async function applyTriviaUpdate(
   state: TriviaState, scan: AnnotationScan, confirmed: Offer | undefined, complete: Completion,
 ) {
   const stale = { kind: "stale" } as const;
-  if (!confirmed || confirmed.sequence !== state.sequence || scan.kind !== "complete") return stale;
-  const fresh = planTriviaUpdate(state, scan);
-  if (fresh.kind !== "complete" || !fresh.offer || fresh.offer.fingerprint !== confirmed.fingerprint ||
-      fresh.offer.maxCalls !== confirmed.maxCalls || fresh.offer.maxQuestions !== confirmed.maxQuestions) return stale;
+  if (!confirmed || confirmed.sequence !== state.sequence) return stale;
+  // A confirmation re-read is not an independent manual removal check.
+  const fresh = evaluate(state, scan, "confirm");
+  if (fresh.kind === "mismatch") return fresh;
+  if (fresh.kind !== "complete" || scan.kind !== "complete") return stale;
+  if (!fresh.offer || fresh.offer.fingerprint !== confirmed.fingerprint ||
+      fresh.offer.maxCalls !== confirmed.maxCalls || fresh.offer.maxQuestions !== confirmed.maxQuestions)
+    return { kind: "stale" as const, plan: fresh };
   const batch = batchFor(fresh.next, scan.notes);
   const known = indexAnnotations(scan.songId, scan.notes)!;
   const { accepted, rejected } = await generateTrivia(batch, complete);

@@ -284,6 +284,8 @@ test("complete checks hide missing evidence, reserve its slot and restore the sa
   assert.equal(absent.openSlots, 3);
   assert.deepEqual(absent.next.absent, [state.items[1].id]);
   assert.deepEqual(planTriviaUpdate(absent.next, completeScan(2, [ticket])), { kind: "incomplete" });
+  assert.deepEqual(planTriviaUpdate(absent.next, { ...completeScan(1), postRevision: "old" }), { kind: "incomplete" });
+  assert.deepEqual(planTriviaUpdate(absent.next, { kind: "mismatch", sequence: 1 }), { kind: "incomplete" });
   const back = planTriviaUpdate(absent.next, completeScan(3));
   assert.equal(back.kind, "complete");
   assert.equal(back.quiz?.revision, state.masterRevision);
@@ -337,9 +339,16 @@ test("only explicit confirmation with unchanged evidence can send the new notes 
   assert.deepEqual(ordered, plan);
   const fresh = completeScan(2, [ticket, radio, extra]);
   for (const scan of [completeScan(1), completeScan(2, [ticket, radio, { ...extra, text: extra.text + " Edited." }]),
-    { ...fresh, kind: "incomplete" as const }, { ...fresh, postRevision: "edited" }]) {
+    { ...fresh, kind: "incomplete" as const }]) {
     assert.equal((await applyTriviaUpdate(plan.next, scan, plan.offer, unused)).kind, "stale");
   }
+  assert.equal((await applyTriviaUpdate(plan.next, { ...fresh, postRevision: "edited" }, plan.offer, unused)).kind, "mismatch");
+  assert.equal((await applyTriviaUpdate(plan.next, { kind: "mismatch", sequence: 2 }, plan.offer, unused)).kind, "mismatch");
+  const changed = await applyTriviaUpdate(plan.next, completeScan(2, [ticket, { ...radio, votes: 0 }, extra]), plan.offer, unused);
+  assert.equal(changed.kind, "stale");
+  assert.ok("plan" in changed && changed.plan);
+  assert.deepEqual(changed.plan.removed, [state.items[1].id]);
+  assert.equal(changed.plan.quiz?.questions.length, 1);
   assert.equal((await applyTriviaUpdate({ ...plan.next, hidden: [state.items[1].id] }, fresh, plan.offer, unused)).kind, "stale");
   assert.equal((await applyTriviaUpdate(plan.next, fresh, undefined, unused)).kind, "stale");
   let calls = 0;
@@ -362,4 +371,42 @@ test("only explicit confirmation with unchanged evidence can send the new notes 
   assert.equal(added.quiz?.revision, englishQuiz(7, added.next.items).revision);
   assert.equal(added.masterChanged, true);
   assert.equal((await applyTriviaUpdate(added.next, completeScan(3, fresh.notes), plan.offer, unused)).kind, "stale");
+});
+test("one overlong note cannot block a valid song, and confirming an offer is not a second check for removals", async () => {
+  const state = await originalQuiz();
+  const essay = { ...radio, text: "Very long background. ".repeat(200) };
+  const notes = [ticket, essay, extra];
+  assert.deepEqual(previewTrivia({ songId: 7, notes }), { maxQuestions: 2, maxCalls: 3 });
+  const edited = planTriviaUpdate(state, completeScan(1, notes));
+  assert.equal(edited.kind, "complete");
+  assert.deepEqual(edited.removed, [state.items[1].id]);
+  assert.deepEqual(edited.next.absent, []);
+  assert.equal(edited.offer?.maxQuestions, 1);
+  const hidden = { ...state, items: [state.items[1]], hidden: [state.items[1].id] };
+  const invalid = planTriviaUpdate(hidden, completeScan(1, [essay, extra]));
+  assert.equal(invalid.kind, "complete");
+  assert.equal(invalid.offer, undefined);
+  const once = planTriviaUpdate(hidden, completeScan(1, []));
+  assert.equal(once.kind, "complete");
+  const twice = planTriviaUpdate(once.next, completeScan(2, []));
+  assert.equal(twice.kind, "complete");
+  assert.equal(twice.openSlots, 4);
+  assert.deepEqual(twice.next.hidden, hidden.hidden);
+  const unsupported = planTriviaUpdate(state, completeScan(1, [extra]));
+  assert.equal(unsupported.kind, "complete");
+  assert.equal(unsupported.offer, undefined);
+  const missing = planTriviaUpdate(state, completeScan(1, [ticket, extra]));
+  assert.equal(missing.kind, "complete");
+  assert.ok(missing.offer);
+  assert.equal((await applyTriviaUpdate(missing.next, completeScan(2, [ticket, radio, extra]), missing.offer, unused)).kind, "stale");
+  const applied = await applyTriviaUpdate(missing.next, completeScan(2, [ticket, extra]), missing.offer, async request => {
+    assert.equal(request.stage, "write");
+    assert.deepEqual(JSON.parse(request.messages[1].content).notes, [{ id: extra.annotationId, text: extra.text }]);
+    return { questions: [] };
+  });
+  assert.equal(applied.kind, "applied");
+  assert.deepEqual(applied.next.absent, [state.items[1].id]);
+  const manual = planTriviaUpdate(applied.next, completeScan(3, [ticket, extra]));
+  assert.equal(manual.kind, "complete");
+  assert.deepEqual(manual.removed, [state.items[1].id]);
 });

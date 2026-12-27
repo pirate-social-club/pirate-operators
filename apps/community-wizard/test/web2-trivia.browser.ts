@@ -84,6 +84,9 @@ test("phone setup checks both keys and reconciles a lost Save reply without acti
     await button("Save changes").click();
     await expect(page.getByText("The check expired. Try again.")).toBeVisible();
     await expect(router).toHaveCount(0);
+    await button("Disconnect trivia").click();
+    await expect(page.getByText(/Couldn’t confirm disconnection/)).toHaveCount(0);
+    await button("Cancel").click();
     await button("Replace Genius").click();
     await expect(genius).toHaveValue("");
     await genius.fill("declined");
