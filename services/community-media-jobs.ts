@@ -198,23 +198,22 @@ export async function processCommunityMedia(
       "media_source_missing",
       422,
     );
-    // Conversion can have committed before a block stopped publication.
-    // Keep the one tracked copy for readers and cleanup. Publication checks
-    // its digest and the current permission again before using it.
-    if (
-      record.publicationConsent &&
-      record.rendition &&
-      record.renditionKey &&
-      await service.ports.bucket.head(record.renditionKey)
-    ) {
-      requireMedia(service.ports.now() < record.leaseUntil!, "media_processing_lease_expired", 409);
-      const resumed = await service.ports.repository.save(record, {
-        state: "publishing",
-        expiresAt: NO_LIMIT,
-        claim: undefined,
-        leaseUntil: undefined,
-      });
-      return await publish(service, resumed, times);
+    // A block can leave a committed conversion behind. Verify the bytes
+    // before giving up the processing lease and entering publication.
+    if (record.publicationConsent && record.rendition && record.renditionKey) {
+      const copy = await service.ports.bucket.get(record.renditionKey);
+      const bytes = copy?.size === record.rendition.bytes
+        ? new Uint8Array(await copy.arrayBuffer()) : undefined;
+      if (bytes?.byteLength === record.rendition.bytes && await sha256(bytes) === record.rendition.sha256) {
+        requireMedia(service.ports.now() < record.leaseUntil!, "media_processing_lease_expired", 409);
+        const resumed = await service.ports.repository.save(record, {
+          state: "publishing",
+          expiresAt: NO_LIMIT,
+          claim: undefined,
+          leaseUntil: undefined,
+        });
+        return await publish(service, resumed, times);
+      }
     }
     requireMedia(service.ports.processor, "media_processor_unavailable", 503);
     const { processor } = service.ports;
@@ -235,6 +234,20 @@ export async function processCommunityMedia(
       "media_rendition_invalid",
       422,
     );
+    if (record.publicationConsent && record.renditionKey) {
+      // A stored intent still names the original bytes. Never replace a
+      // signed post or change the bytes of a pin that may have started.
+      requireMedia(
+        !record.videoPost || (!record.videoPost.operation && !record.videoPost.transactionHash &&
+          record.videoPost.video.sha256 === "0x" + output.facts.sha256),
+        "media_rendition_mismatch",
+        422,
+      );
+      requireMedia(service.ports.now() < record.leaseUntil!, "media_processing_lease_expired", 409);
+      // Delete while the old key is still tracked. If this stops here the
+      // source survives, and the next claim writes its own distinct key.
+      await service.ports.bucket.delete(record.renditionKey);
+    }
     await service.ports.bucket.put(outputKey, output.bytes, {
       sha256: output.facts.sha256,
       onlyIf: { etagDoesNotMatch: "*" },

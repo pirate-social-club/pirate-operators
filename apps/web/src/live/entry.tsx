@@ -3712,6 +3712,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                 postAuthors: authors,
                 danceNavigation: danceNavigation(),
                 mediaAccount: profileIntegration.ownerAccountId,
+                refreshMediaAccount: async () => {
+                  if (!session() || settling() || busy()) return;
+                  await refreshSession({ keep: true, timeoutMs: SIGN_IN_REQUEST_TIMEOUT_MS });
+                  // A block also refused the owner profile. The same session
+                  // keeps its profile controller when the block is lifted.
+                  if (session() && !session()?.blocked && !settling() &&
+                    profileIntegration.state().view.kind === "unavailable")
+                    await profileIntegration.controller()?.load();
+                },
                 danceSongSwitch: danceSongSwitch(),
                 songOperator: songOperator(),
                 useSong: videoPublishing() ? (postId) => openVideoComposer(postId) : undefined,

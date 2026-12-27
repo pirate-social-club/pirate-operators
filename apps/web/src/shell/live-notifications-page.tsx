@@ -9,7 +9,7 @@ export function LiveNotificationsPage(props: CommunityPagesProps) {
     <NotificationsPage>
       {/* The session can be known before the community, which the rows' links name. */}
       <Show
-        when={props.communityId && props.session ? props.session.csrf : undefined}
+        when={props.communityId && props.session?.csrf ? `${props.session.authorId}:${props.session.csrf}` : undefined}
         keyed
         fallback={
           props.session && (
@@ -17,7 +17,7 @@ export function LiveNotificationsPage(props: CommunityPagesProps) {
           )
         }
       >
-        {(_csrf) => {
+        {(_identity) => {
           const authorId = props.session!.authorId;
           return (
             <LiveNotifications
@@ -25,6 +25,7 @@ export function LiveNotificationsPage(props: CommunityPagesProps) {
               authorId={authorId}
               csrf={() => props.session?.csrf ?? ""}
               mediaAccount={props.integrations?.mediaAccount}
+              refreshMediaAccount={props.integrations?.refreshMediaAccount}
               openDance={props.integrations?.danceNavigation?.open}
             />
           );

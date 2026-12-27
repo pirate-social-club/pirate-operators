@@ -193,6 +193,7 @@ export function LiveNotifications(props: {
   authorId: string;
   csrf?: () => string;
   mediaAccount?: () => string | undefined;
+  refreshMediaAccount?: () => Promise<void>;
   /** Opens a dance page in place. Without it the row is an ordinary link. */
   openDance?: (href: string) => void;
 }) {
@@ -287,7 +288,7 @@ export function LiveNotifications(props: {
         tone: "problem",
         get text() { return message + choice + (isAccountRestricted() ? "" : offer); },
         action: () => <FailedRecording id={item.id} until={until} locale={locale}
-          account={props.mediaAccount} csrf={props.csrf} />,
+          account={props.mediaAccount} csrf={props.csrf} refreshAccount={props.refreshMediaAccount} />,
       };
     }
     if (item.kind === "dance_reviewed") {
@@ -359,12 +360,21 @@ export function LiveNotifications(props: {
       }
     }
   };
+  // A restricted member can still read identical notices. Only the session
+  // tells us access changed, even on a short trip away from the page.
+  const refreshAccess = () => {
+    if (isAccountRestricted() && latestItems.some(item =>
+      item.kind === "video_failed" && item.retryUntil && item.retryUntil > Date.now()))
+      void props.refreshMediaAccount?.();
+  };
   const poll = () => {
     if (disposed || document.visibilityState === "hidden" || Date.now() - readAt < READ_AGAIN_AFTER_MS) return;
+    refreshAccess();
     void load(view().status === "ready", false);
   };
   const onVisible = () => {
     if (disposed || document.visibilityState !== "visible") return;
+    refreshAccess();
     if (Date.now() - readAt < READ_AGAIN_AFTER_MS) {
       acknowledge();
       return;

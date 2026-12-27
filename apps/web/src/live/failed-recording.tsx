@@ -1,4 +1,4 @@
-import { createSignal, onCleanup, Show } from "solid-js";
+import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import { buttonVariants } from "../design-system.ts";
 import type { LocaleCode } from "../locale.ts";
 import { mediaClient, MediaHttpError } from "../media/client.ts";
@@ -6,12 +6,12 @@ import { isAccountRestricted } from "./account-restricted.ts";
 
 const words = {
   en: {
-    check: "Check recording", retry: "Try again", busy: "Checking…", queued: "Trying again.",
+    access: "Check access", check: "Check recording", retry: "Try again", busy: "Checking…", queued: "Trying again.",
     waiting: "Waiting for your profile…",
     gone: "This recording is unavailable.", unknown: "Couldn’t confirm. Check again.",
   },
   ar: {
-    check: "تحقّق من التسجيل", retry: "حاول مجددًا", busy: "جارٍ التحقّق…", queued: "نعيد المحاولة.",
+    access: "تحقّق من الصلاحية", check: "تحقّق من التسجيل", retry: "حاول مجددًا", busy: "جارٍ التحقّق…", queued: "نعيد المحاولة.",
     waiting: "بانتظار ملفك الشخصي…",
     gone: "هذا التسجيل غير متاح.", unknown: "تعذّر التأكيد. تحقّق مجددًا.",
   },
@@ -25,19 +25,30 @@ export function FailedRecording(props: {
   locale: LocaleCode;
   account?: () => string | undefined;
   csrf?: () => string;
+  refreshAccount?: () => Promise<void>;
 }) {
   const text = words[props.locale];
   const [state, setState] = createSignal<keyof typeof text>("check", { ownedWrite: true });
   const stop = new AbortController();
   onCleanup(() => stop.abort());
   let checked: string | undefined;
+  // Another notice can discover the block while this one offers a retry.
+  createEffect(() => isAccountRestricted() && state() === "retry", (blocked) => {
+    if (blocked) setState("check");
+  });
+  const checkAccess = async () => {
+    checked = undefined;
+    setState("busy");
+    await props.refreshAccount?.();
+    if (!stop.signal.aborted) setState(Date.now() >= props.until ? "gone" : "check");
+  };
   const act = async () => {
     const retry = state() === "retry";
-    if (state() === "busy" || isAccountRestricted()) return;
+    if (state() === "busy") return;
     const account = props.account?.(), csrf = props.csrf;
     if (Date.now() >= props.until) return setState("gone");
     // The session can open Notifications before the owner profile arrives.
-    if (!account || !csrf || !csrf()) return setState("check");
+    if (isAccountRestricted() || !account || !csrf || !csrf()) return checkAccess();
     if (retry && account !== checked) return setState("gone");
     setState("busy");
     try {
@@ -52,19 +63,24 @@ export function FailedRecording(props: {
       checked = account;
       setState("retry");
     } catch (error) {
-      if (!stop.signal.aborted)
-        setState(error instanceof MediaHttpError && [403, 404, 410].includes(error.status) ? "gone" : "unknown");
+      if (stop.signal.aborted) return;
+      if (error instanceof MediaHttpError && error.status === 403 && error.code === "account_blocked") {
+        // Recheck access only. A refused retry always needs another status
+        // read and another press, even when the block has already ended.
+        return checkAccess();
+      }
+      setState(error instanceof MediaHttpError && [403, 404, 410].includes(error.status) ? "gone" : "unknown");
     }
   };
   return (
-    <Show when={!isAccountRestricted()}>
+    <Show when={!isAccountRestricted() || !!props.refreshAccount}>
       <div class="ms-13 pb-3" aria-live="polite">
-        <Show when={state() === "check" && props.account && !props.account()}>
+        <Show when={!isAccountRestricted() && state() === "check" && props.account && !props.account()}>
           <p>{text.waiting}</p>
         </Show>
         <Show when={state() === "check" || state() === "retry" || state() === "unknown"} fallback={text[state()]}>
           <button type="button" aria-describedby={`video_failed:${props.id}`} class={buttonVariants({ variant: "secondary" })} onClick={() => void act()}>
-            {text[state()]}
+            {isAccountRestricted() ? text.access : text[state()]}
           </button>
         </Show>
       </div>
