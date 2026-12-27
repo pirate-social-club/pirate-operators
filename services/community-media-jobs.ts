@@ -120,6 +120,9 @@ async function publish(
 }
 
 export const MEDIA_LEASE_MS = 120_000;
+export const renditionKeyForClaim = (service: CommunityMedia, id: string, claim: string) =>
+  `${service.prefix(id)}rendition/${claim}.mp4`;
+
 export async function processCommunityMedia(
   service: CommunityMedia,
   id: string,
@@ -141,7 +144,7 @@ export async function processCommunityMedia(
   } catch {
     return;
   } // Another consumer owns this generation.
-  const outputKey = `${service.prefix(id)}rendition/${claim}.mp4`;
+  const outputKey = renditionKeyForClaim(service, id, claim);
   const times = new StageTimes();
   let input: Uint8Array | undefined;
   try {

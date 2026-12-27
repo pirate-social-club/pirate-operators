@@ -169,6 +169,8 @@ export interface MediaRecord extends MediaBinding {
   /** Tries given back because the host stopped in the middle of them. */
   interruptions?: number;
   claim?: string;
+  /** Expired worker whose uncommitted output still needs to be removed. */
+  interruptedClaim?: string;
   leaseUntil?: number;
   sourceKey?: string;
   renditionKey?: string;

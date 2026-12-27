@@ -32,9 +32,14 @@ export function FailedRecording(props: {
   const stop = new AbortController();
   onCleanup(() => stop.abort());
   let checked: string | undefined;
-  // Another notice can discover the block while this one offers a retry.
-  createEffect(() => isAccountRestricted() && state() === "retry", (blocked) => {
-    if (blocked) setState("check");
+  // Another notice can discover a block and clear it again while this
+  // recording is still waiting for a status reply.
+  let restrictions = 0;
+  createEffect(isAccountRestricted, (blocked) => {
+    if (!blocked) return;
+    restrictions++;
+    checked = undefined;
+    setState(current => current === "retry" ? "check" : current);
   });
   const checkAccess = async () => {
     checked = undefined;
@@ -59,7 +64,7 @@ export function FailedRecording(props: {
     if (retry && account !== checked) return setState("gone");
     setState("busy");
     try {
-      const client = mediaClient(csrf);
+      const client = mediaClient(csrf), before = restrictions;
       const status = await (retry ? client.retry : client.status)(props.id, account, stop.signal);
       if (stop.signal.aborted) return;
       if (account !== props.account?.() || status.id !== props.id || status.purpose !== "public-feed")
@@ -67,11 +72,13 @@ export function FailedRecording(props: {
       if (["queued", "processing"].includes(status.state)) return setState("queued");
       if (status.state !== "failed" || !status.canRetry || status.error === "media_source_missing" ||
         Date.now() >= props.until || !(status.expiresAt > Date.now())) return setState("gone");
+      if (before !== restrictions || isAccountRestricted()) return setState("check");
       checked = account;
       setState("retry");
     } catch (error) {
       if (stop.signal.aborted) return;
-      if (error instanceof MediaHttpError && error.status === 403 && error.code === "account_blocked") {
+      if (error instanceof MediaHttpError && error.status === 403 &&
+        (error.code === "account_blocked" || error.code === "media_account_inactive")) {
         // Recheck access only. A refused retry always needs another status
         // read and another press, even when the block has already ended.
         return checkAccess();

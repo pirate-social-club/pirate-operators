@@ -10,7 +10,7 @@ import {
 } from "./community-video-publication.ts";
 import { forgetVerifiedR2Audio } from "./community-public.ts";
 import type { CommunityMedia } from "./community-media.ts";
-import { MEDIA_LEASE_MS } from "./community-media-jobs.ts";
+import { MEDIA_LEASE_MS, renditionKeyForClaim } from "./community-media-jobs.ts";
 import { publicIpfsCacheKey } from "./public-ipfs-cache.ts";
 import { fetchPublicIpfs } from "../packages/community/ipfs.ts";
 import { CommunityError } from "../packages/community/common.ts";
@@ -396,6 +396,28 @@ export async function recoverCommunityMedia(
       ["receiving", "processing"].includes(record.state) &&
       (record.leaseUntil ?? 0) <= service.ports.now()
     ) {
+      if (record.state === "processing" && record.publicationConsent) {
+        // Fence the expired worker before deleting anything. Keep its claim
+        // durable until deletion succeeds, even if this sweep stops too.
+        if (record.claim) {
+          const fenced = await saveRecovery(service, record, {
+            interruptedClaim: record.claim,
+            claim: undefined,
+          });
+          if (!fenced) continue;
+          record = fenced;
+        }
+        if (record.interruptedClaim) {
+          const key = renditionKeyForClaim(service, record.id, record.interruptedClaim);
+          if (key !== record.renditionKey && key !== record.sourceKey) {
+            try {
+              await service.ports.bucket.delete(key);
+            } catch {
+              continue;
+            }
+          }
+        }
+      }
       const returned =
         record.state === "processing"
           ? returnedTry(record, "media_worker_interrupted")
@@ -411,6 +433,7 @@ export async function recoverCommunityMedia(
         ...(state === "failed" ? failedLimit(record, service.ports.now()) : {}),
         state,
         claim: undefined,
+        interruptedClaim: undefined,
         leaseUntil: undefined,
         error: "media_worker_interrupted",
       });
