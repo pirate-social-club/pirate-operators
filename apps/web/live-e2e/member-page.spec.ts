@@ -5,6 +5,8 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { appendFile, mkdtemp, readFile, rm } from "node:fs/promises";
+import { gzipSync } from "node:zlib";
+import { setTimeout as pause } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MEDIA_VERSION } from "../../../packages/community-media/contracts.ts";
@@ -73,7 +75,22 @@ test.beforeAll(async ({}, info) => {
 });
 test.afterAll(async () => { if (root) await rm(root, { recursive: true, force: true }); });
 
-async function phone(page: Page, host: string, missing?: RegExp, fallback = false) {
+type Trial = {
+  withoutHints?: boolean;
+  holdProof?: Promise<void>;
+  slow?: boolean;
+};
+async function phone(page: Page, host: string, missing?: RegExp, fallback = false, trial: Trial = {}) {
+  // Playwright fulfils routes in memory. Model latency and a shared downlink
+  // here so even intercepted files incur the delay and byte cost.
+  let freeAt = 0;
+  const transfer = async (body: string | Buffer) => {
+    if (!trial.slow) return;
+    const bytes = gzipSync(body, { level: 9 }).length;
+    const now = performance.now();
+    freeAt = Math.max(freeAt, now + 180) + bytes * 1000 / 250_000;
+    await pause(freeAt - now);
+  };
   const reads: string[] = [], assets: string[] = [], refused: string[] = [];
   let reply = answer, redirect = false;
   const rules = await readFile(join(site, "_redirects"), "utf8");
@@ -99,18 +116,27 @@ async function phone(page: Page, host: string, missing?: RegExp, fallback = fals
         return to === "/index.html" && status === "200" && (pattern === path ||
           (pattern.endsWith("*") && path.startsWith(pattern.slice(0, -1))));
       })) return deny();
-      return route.fulfill({ path: join(site, "index.html") });
+      let body = await readFile(join(site, "index.html"), "utf8");
+      if (trial.withoutHints)
+        body = body.replace(/<link rel="(?:modulepreload|preload|preconnect)"[^>]*>/g, "");
+      await transfer(body);
+      return route.fulfill({ contentType: "text/html", body });
     }
     if (destination === host && path.startsWith("/app/")) {
       assets.push(path);
       if (missing?.test(path)) return route.fulfill({ status: 404, body: "Missing" });
+      if (trial.slow) await transfer(await readFile(join(site, path)));
       return route.fulfill({ path: join(site, path) });
     }
     if (destination !== origin || headers.origin !== host || headers.referer) return deny();
     reads.push(path);
     const cors = { "access-control-allow-origin": host, "cache-control": "no-store" };
-    const json = (json: object) => route.fulfill({ headers: cors, json });
+    const json = async (json: object) => {
+      await transfer(JSON.stringify(json));
+      return route.fulfill({ headers: cors, json });
+    };
     if (path === proof) {
+      await trial.holdProof;
       if (search !== "?nonce=" + answer.nonce) return deny();
       if (reply === 502) return route.fulfill({ status: 502, headers: cors, body: "Restarting" });
       if (redirect) return route.fulfill({ status: 302, headers: { ...cors, location: origin + "/another" } });
@@ -161,10 +187,14 @@ test("wrong, malformed, replayed and redirected answers stop before either app s
     { communityId: "0x" + "0".repeat(64) }, { revision: 1 }, { revision: "7" },
     { extra: true }, { schema: undefined }, { signature: "A".repeat(86) }, null]) {
     visitor.setReply(change && { ...answer, ...change });
+    await page.coverage.startJSCoverage();
     await page.goto(host);
     await expect(page.getByText(failure, { exact: true })).toBeVisible();
     expect(visitor.reads.splice(0)).toEqual([proof]);
-    expect(visitor.assets.some(path => early.test(path) || entry.test(path))).toBe(false);
+    // Public modules may be fetched now. Neither may execute on a bad proof.
+    const executed = await page.coverage.stopJSCoverage();
+    expect(executed.filter(script => (early.test(script.url) || entry.test(script.url)) &&
+      script.functions.some(fn => fn.ranges.some(range => range.count > 0)))).toEqual([]);
   }
   expect(visitor.refused).toEqual([]);
 });
@@ -343,4 +373,62 @@ test("missing or redirecting community pictures keep the normal fallback", async
   await expect(page.locator("[data-community-banner] img")).toHaveCount(0);
   await expect(page.locator("[data-initials=TC]").first()).toBeAttached();
   expect(visitor.refused).toEqual([]);
+});
+
+test("Home fetches public files once while the address check alone runs", async ({ page }) => {
+  const inventory = JSON.parse(await readFile(join(root, "bundle/inventory.json"), "utf8"));
+  const files: string[] = [...inventory.initial, ...inventory.styles];
+  let allow!: () => void;
+  const holdProof = new Promise<void>(resolve => { allow = resolve; });
+  const visitor = await phone(page, host, undefined, false, { holdProof });
+  await page.coverage.startJSCoverage();
+  try {
+    await page.goto(host, { waitUntil: "domcontentloaded" });
+    await expect(page.locator('[data-video-feed="loading"] [data-feed-skeleton]')).toBeVisible();
+    await expect(page.getByText(/Checking /)).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Reload page" })).toBeHidden();
+    await expect.poll(() => visitor.assets).toEqual(expect.arrayContaining(files));
+    expect(visitor.reads).toEqual([proof]);
+    const executed = await page.coverage.stopJSCoverage();
+    expect(executed.filter(script => script.url.startsWith(host + "/app/") &&
+      script.url !== host + inventory.loader &&
+      script.functions.some(fn => fn.ranges.some(range => range.count > 0)))).toEqual([]);
+  } finally {
+    allow();
+  }
+  await expect(page.locator('[data-video-feed="ready"]')).toBeVisible();
+  for (const file of files) expect(visitor.assets.filter(path => path === file), file).toHaveLength(1);
+  expect(visitor.refused).toEqual([]);
+});
+
+test("cold phone Home with and without document hints on the same packed release", async ({ browser }) => {
+  const withHints: number[] = [], withoutHints: number[] = [];
+  for (const omit of [true, false, false, true, true, false]) {
+    const page = await browser.newPage({
+      viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: "block",
+    });
+    try {
+      const visitor = await phone(page, host, undefined, false, { slow: true, withoutHints: omit });
+      await page.goto(host, { waitUntil: "domcontentloaded" });
+      const milliseconds = await page.evaluate(() => new Promise<number>(resolve => {
+        const ready = () => {
+          if (!document.querySelector('[data-video-feed="ready"]')) return;
+          observer.disconnect();
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve(Math.round(performance.now()))));
+        };
+        const observer = new MutationObserver(ready);
+        observer.observe(document, { subtree: true, attributes: true, childList: true });
+        ready();
+      }));
+      await expect(page.getByText("Nothing here yet")).toBeVisible();
+      expect(visitor.reads[0]).toBe(proof);
+      expect(visitor.refused).toEqual([]);
+      (omit ? withoutHints : withHints).push(milliseconds);
+    } finally {
+      await page.close();
+    }
+  }
+  const median = (times: number[]) => [...times].sort((a, b) => a - b)[1];
+  console.log("Cold Home ms", JSON.stringify({ withoutHints, withHints,
+    medianWithout: median(withoutHints), medianWith: median(withHints) }));
 });
