@@ -204,9 +204,10 @@ const site = (state: string) => new Miniflare({
       if (url.pathname === "/begin") {
         await env.DB.batch([...${JSON.stringify(INSTALLATION.sql)},
           "CREATE TABLE credits(id INTEGER PRIMARY KEY AUTOINCREMENT, filler BLOB)",
-          "CREATE TABLE media(key TEXT PRIMARY KEY, sha TEXT)",
-          "CREATE TABLE media_submissions(object_key TEXT, upload_state TEXT)",
-          "CREATE TRIGGER song_in AFTER INSERT ON media BEGIN INSERT INTO media_submissions VALUES(new.key,'sealed'); END",
+          "CREATE TABLE media(key TEXT PRIMARY KEY, sha TEXT, etag TEXT)",
+          "CREATE TABLE media_submissions(object_key TEXT, upload_state TEXT, audio_bytes INTEGER, object_etag TEXT)",
+          "CREATE TABLE media_stems(object_key TEXT, state TEXT)",
+          "CREATE TRIGGER song_in AFTER INSERT ON media BEGIN INSERT INTO media_submissions VALUES(new.key,'sealed',20000,new.etag); END",
           "CREATE TRIGGER song_out AFTER DELETE ON media BEGIN DELETE FROM media_submissions WHERE object_key=old.key; END",
           "CREATE TABLE debits(id INTEGER PRIMARY KEY AUTOINCREMENT, credit INTEGER)"].map(sql => env.DB.prepare(sql)));
         for (let i = 0; i < 16; i++) await env.DB.batch([
@@ -219,7 +220,7 @@ const site = (state: string) => new Miniflare({
         if (url.searchParams.has("empty")) return new Response("done");
         const upload = await env.MEDIA.createMultipartUpload("large"), part = new Uint8Array(5 * 1024 ** 2).fill(7);
         await upload.complete([await upload.uploadPart(1, part), await upload.uploadPart(2, new Uint8Array(1000).fill(8))]);
-        await env.DB.prepare("INSERT INTO media_submissions VALUES('large','sealed')").run();
+        await env.DB.prepare("INSERT INTO media_stems VALUES('large','sealed')").run();
       }
       if (url.pathname === "/write") await env.DB.batch([
         env.DB.prepare("INSERT INTO credits(filler) VALUES(randomblob(4096))"),
@@ -227,8 +228,8 @@ const site = (state: string) => new Miniflare({
       if (url.pathname === "/media") {
         // As the site does: a row always has its object, first written and last removed.
         const bytes = crypto.getRandomValues(new Uint8Array(20000)), hash = await sha(bytes);
-        await env.MEDIA.put("song-" + n, bytes, { customMetadata: { sha: hash } });
-        await env.DB.prepare("INSERT INTO media VALUES(?,?)").bind("song-" + n, hash).run();
+        const saved = await env.MEDIA.put("song-" + n, bytes, { customMetadata: { sha: hash } });
+        await env.DB.prepare("INSERT INTO media VALUES(?,?,?)").bind("song-" + n, hash, saved.etag).run();
         await env.DB.prepare("DELETE FROM media WHERE key=?").bind("song-" + (n - 20)).run();
         await env.MEDIA.delete("song-" + (n - 20));
       }
@@ -828,7 +829,8 @@ test("no copy without the community's own database, a key that setup made or a r
   assert.deepEqual((await attempt()).notComplete, []);
   const noIndex = { object: "state/data/objects", reason: "the index of all media is missing on the server" };
   const main = "state/data/db/main/one.sqlite", old = Date.now() - 400 * 86_400_000, later = Date.now() + 86_400_000;
-  await database(main, `CREATE TABLE media_submissions(object_key TEXT,upload_state TEXT);
+  const song = "song", etag = createHash("md5").update(song).digest("hex");
+  await database(main, `CREATE TABLE media_submissions(object_key TEXT,upload_state TEXT,audio_bytes INTEGER,object_etag TEXT);
     CREATE TABLE media_stems(object_key TEXT,state TEXT);
     CREATE TABLE community_media(state TEXT,purpose TEXT,expires_at INTEGER,ready_at INTEGER,body TEXT);
     CREATE TABLE live_broadcasts(community_id TEXT,broadcast_id TEXT,admission_state TEXT,broadcast_json TEXT);
@@ -838,7 +840,7 @@ test("no copy without the community's own database, a key that setup made or a r
   const live = (id: string, state: string, body: object) => `INSERT INTO live_broadcasts VALUES('c','${id}','${state}','${JSON.stringify(body)}');
     INSERT INTO live_swarm_publication_events VALUES('c','${id}',1,'init.m4s'),('c','${id}',2,'live.m3u8');`;
   // Nothing of these has to be there.
-  await database(main, `INSERT INTO media_submissions VALUES('staging/open','uploading'); INSERT INTO media_stems VALUES(NULL,'reserved');
+  await database(main, `INSERT INTO media_submissions VALUES('staging/open','uploading',4,NULL); INSERT INTO media_stems VALUES(NULL,'reserved');
     ${video("expired", old, {}, "public-feed", old)} ${video("ready", old, { renditionKey: "video/old", renditionTrimmed: true })}
     ${video("ready", Date.now(), { renditionKey: "video/review-over" }, "private-review", old)}
     ${video("publishing", 0, { sourceKey: "video/just-removed" })}
@@ -849,7 +851,7 @@ test("no copy without the community's own database, a key that setup made or a r
   assert.deepEqual((await attempt()).notComplete, [noIndex], "files that nothing names");
   await rm(join(folder, "state/data/objects"), { recursive: true });
 
-  await database(main, `INSERT INTO media_submissions VALUES('song/a','sealed'),('song/b','sealed'); INSERT INTO media_stems VALUES('stem/a','sealed');
+  await database(main, `INSERT INTO media_submissions VALUES('song/a','sealed',4,'${etag}'),('song/b','sealed',4,'${etag}'); INSERT INTO media_stems VALUES('stem/a','sealed');
     ${video("queued", 0, { sourceKey: "video/queued" })} ${video("publishing", 0, { sourceKey: "video/source", renditionKey: "video/publishing" })}
     ${video("ready", Date.now(), { renditionKey: "video/new" })} ${video("ready", old, { renditionKey: "video/dance", danceIntent: "new_choreography" })}
     ${video("ready", old, { renditionKey: "video/review" }, "private-review")} ${video("ready", old, { renditionKey: "video/unconfirmed" })}
@@ -864,7 +866,10 @@ test("no copy without the community's own database, a key that setup made or a r
   assert.deepEqual(await missing(), [...all, noIndex.object].sort(), "no index");
   // What the site writes into a new index by itself, soon after a start.
   const index = "state/data/objects/miniflare-R2BucketObject/index.sqlite";
-  const store = (key: string) => `INSERT INTO _mf_objects(blob_id,key,size) VALUES(NULL,'${key}',0);`;
+  await put(folder, { "state/data/objects/media/blobs/0a": song, "state/data/objects/media/blobs/0b": song });
+  const store = (key: string) => key.startsWith("song/")
+    ? `INSERT INTO _mf_objects VALUES('0${key.at(-1)}','${key}',4,'${etag}');`
+    : `INSERT INTO _mf_objects(blob_id,key,size) VALUES(NULL,'${key}',0);`;
   await database(index, `CREATE TABLE _mf_objects(blob_id TEXT,key TEXT,size INTEGER,etag TEXT); ${store("public-checked-state/v1/c.json")} ${store("public-ipfs/one")}`);
   assert.deepEqual(await missing(), all, "a new index that the site has filled");
   await database(index, store("song/b"));
@@ -897,7 +902,7 @@ async function smallSite(t: TestContext) {
 // program already fails the one above at another place.
 test("an index that the site has made anew and filled does not hide the songs that are gone", async t => {
   const { folder, database, notComplete } = await smallSite(t);
-  await database("state/data/db/one.sqlite", `CREATE TABLE media_submissions(object_key TEXT,upload_state TEXT); INSERT INTO media_submissions VALUES('song/a','sealed'); ${recordSchema}`);
+  await database("state/data/db/one.sqlite", `CREATE TABLE media_submissions(object_key TEXT,upload_state TEXT,audio_bytes INTEGER,object_etag TEXT); INSERT INTO media_submissions VALUES('song/a','sealed',4,NULL); ${recordSchema}`);
   await database("state/data/objects/miniflare-R2BucketObject/index.sqlite",
     "CREATE TABLE _mf_objects(blob_id TEXT,key TEXT,size INTEGER,etag TEXT); INSERT INTO _mf_objects(blob_id,key,size) VALUES('0b','public-checked-state/v1/c.json',2)");
   await put(folder, { "state/data/objects/media/blobs/0b": "{}" });
@@ -1220,6 +1225,19 @@ test(`${scheduled ? "scheduled" : "manual"} copies need accepted audio until pos
     key = (await ownedSubmission(db, id, hostAccount)).object_key;
   } finally { db.close(); }
 
+  const objects = join(folder, "state/data/objects");
+  const index = (await readdir(objects, { recursive: true })).find(path => path.endsWith(".sqlite"));
+  assert(index);
+  const changeIndex = (sql: string): CopyFixture => async () => {
+    const store = new DatabaseSync(join(objects, index));
+    try { assert.equal(store.prepare(sql).run(key).changes, 1); }
+    finally { store.close(); }
+    return key;
+  };
+  const replaceAudio = (body: string): CopyFixture => async () => {
+    await withStore(folder, media => media.put(key, body));
+    return key;
+  };
   await checkSiteCopies(folder, scheduled, [
     ["accepted", "", opened => withStore(opened, async media => {
       const returned = openSqliteD1(join(opened, app)) as unknown as D1Database & { close(): void };
@@ -1234,15 +1252,17 @@ test(`${scheduled ? "scheduled" : "manual"} copies need accepted audio until pos
         assert.equal(await returned.prepare("SELECT count(*) AS n FROM publication_jobs").first("n"), 1);
       } finally { returned.close(); }
     })],
-    ["missing index row", async () => {
-      const objects = join(folder, "state/data/objects");
-      const index = (await readdir(objects, { recursive: true })).find(path => path.endsWith(".sqlite"));
-      assert(index);
-      const store = new DatabaseSync(join(objects, index));
-      try { assert.equal(store.prepare("DELETE FROM _mf_objects WHERE key=?").run(key).changes, 1); }
-      finally { store.close(); }
+    ["wrong acknowledged length", async (_, db) => {
+      assert.equal(db.prepare("UPDATE media_submissions SET audio_bytes=audio_bytes+1 WHERE object_key=?").run(key).changes, 1);
       return key;
     }],
+    ["empty replacement", replaceAudio("")],
+    ["same length replacement", replaceAudio("x".repeat(audio.length))],
+    ["index row without backing bytes", async (folder, db) => {
+      await withStore(folder, media => media.put(key, audio));
+      return changeIndex("UPDATE _mf_objects SET blob_id=NULL WHERE key=?")(folder, db);
+    }],
+    ["missing index row", changeIndex("DELETE FROM _mf_objects WHERE key=?")],
   ], /index/);
 });
 
@@ -1373,11 +1393,14 @@ test("a copy names a missing song cover or profile picture, and ignores replaced
     return new Request(`${origin}/artwork`, { method: "PUT", body: bytes });
   };
   const insertSubmission = async (id: string, postId: string, objectKey: string) => {
-    await media.put(objectKey, new Uint8Array(128));
+    const bytes = Buffer.alloc(128), etag = createHash("md5").update(bytes).digest("hex");
+    const blob = randomUUID().replaceAll("-", "");
+    await put(folder, { ["state/data/objects/media/blobs/" + blob]: bytes });
+    indexDb.prepare("INSERT INTO _mf_objects VALUES(?,?,?,?)").run(blob, objectKey, bytes.length, etag);
     await d1.prepare(
-      `INSERT INTO media_submissions(submission_id,account_id,author_id,post_id,idempotency_key,request_hash,metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,object_key,upload_state,created_at)
-       VALUES(?,'acct-owner',?,?,?,?,'${JSON.stringify({ acceptedPolicy: UNREGISTERED_OWNER_POLICY_VERSION })}','${ownerWallet}','null','0x${"00".repeat(32)}',128,?,'uploaded',1)`,
-    ).bind(id, ownerAuthor, postId, id, hashText(id), objectKey).run();
+      `INSERT INTO media_submissions(submission_id,account_id,author_id,post_id,idempotency_key,request_hash,metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,object_key,object_etag,upload_state,created_at)
+       VALUES(?,'acct-owner',?,?,?,?,'${JSON.stringify({ acceptedPolicy: UNREGISTERED_OWNER_POLICY_VERSION })}','${ownerWallet}','null','0x${"00".repeat(32)}',128,?,?,'uploaded',1)`,
+    ).bind(id, ownerAuthor, postId, id, hashText(id), objectKey, etag).run();
   };
   const sealWithCurrentDraft = async (id: string, jobId: string) => {
     const row = await d1.prepare("SELECT metadata_json FROM media_submissions WHERE submission_id=?").bind(id).first<{ metadata_json: string }>();
