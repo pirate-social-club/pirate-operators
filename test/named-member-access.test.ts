@@ -644,3 +644,57 @@ test("less than a day before the fixed end refuses named setup before any checko
   assert.equal((await response.json() as { error: string }).error, "live_session_expiring");
   assert.equal((await db.prepare("SELECT * FROM live_paid_orders").all()).results.length, 0);
 });
+
+test("named chat checks the host, member, origin and session before admitting each message", async t => {
+  const { db, current, login, named, send, state, enableHost } = await fixture(t, [page, other]);
+  enableHost();
+  const { token } = await login();
+  const accountId = (await db.prepare("SELECT account_id FROM community_sessions").first<{ account_id: string }>())!.account_id;
+  const visitor = privateKeyToAccount(generatePrivateKey());
+  const challenge = await (await named("challenge", { address: visitor.address })).json() as { id: string; message: string };
+  const member = (await (await named("verify", { id: challenge.id,
+    signature: await visitor.signMessage({ message: challenge.message }) })).json() as { token: string }).token;
+  assert.ok(member && member !== token);
+  const postId = h("7"), { communityId } = current, now = state.time;
+  const broadcast = { schema: "pirate.community-live-broadcast/1", id: crypto.randomUUID(), setupId: crypto.randomUUID(),
+    accountId, communityId, postId, title: "Open room", slug: "open-room", postPath: "/posts/open-room/", state: "live",
+    startedAtMs: now, replayUntilMs: now + 86400000, playlistPath: "live.m3u8", createdAtMs: now, updatedAtMs: now,
+    hostCapture: { id: crypto.randomUUID(), lastAtMs: now } };
+  await db.prepare(`INSERT INTO live_broadcasts
+    (community_id,broadcast_id,setup_id,account_id,post_id,slug,admission_state,broadcast_json,admitted_at_ms,created_at_ms,updated_at_ms)
+    VALUES (?,?,?,?,?,?,'live',?,?,?,?)`).bind(communityId, broadcast.id, broadcast.setupId, accountId, postId,
+      broadcast.slug, JSON.stringify(broadcast), now, now, now).run();
+  const path = "/api/named/actions/live-chat/" + postId;
+  const write = (value: string, text: string, cursor = "start", origin = page, extra = {}, requestId = crypto.randomUUID()) =>
+    send(path, { method: "POST", headers: { ...json, origin, "x-live-chat": cursor, "sec-fetch-site": "cross-site",
+      ...(value && { authorization: "Bearer " + value }), ...extra }, body: JSON.stringify({ requestId, text }) });
+  const accept = async (result: Response) => {
+    assert.equal(result.status, 200, await result.clone().text());
+    return result.json() as Promise<{ message: { id: string; isHost: boolean; authorId: string };
+      chat: { cursor: string; reset: boolean; messages: { id: string }[] } }>;
+  };
+  const opening = await accept(await write(token, "Opening"));
+  assert.equal(opening.message.isHost, true);
+  const key = crypto.randomUUID(), cursor = opening.chat.cursor;
+  const answer = await accept(await write(member, "Here", cursor, page, {}, key));
+  assert.equal(answer.message.isHost, false);
+  assert.notEqual(answer.message.authorId, opening.message.authorId);
+  assert.equal(answer.chat.reset, false);
+  assert.deepEqual(answer.chat.messages.map(m => m.id), [answer.message.id]);
+  assert.equal((await accept(await write(member, "Here", answer.chat.cursor, page, {}, key))).message.id, answer.message.id);
+  state.time += 1500;
+  for (const result of [await write("", "Guest"), await write(token, "Moved", cursor, other),
+    await write(token, "Malformed", "bad"), await write(token, "Capture", cursor, page, { "x-live-capture": crypto.randomUUID() }),
+    await write(token, "Payer", cursor, page, { "x-live-payer": "1" }), await write(member, " ")])
+    assert.ok(result.status >= 400 && result.status < 500, String(result.status));
+  current.app.memberOrigins = [other];
+  assert.equal((await write(token, "Removed")).status, 403);
+  current.app.memberOrigins = [page, other];
+  const room = await (await send("/api/public/live-post/open-room", { headers: { "x-live-chat": "start" } })).json() as
+    { chat: { messages: { id: string }[] } };
+  assert.deepEqual(room.chat.messages.map(m => m.id), [opening.message.id, answer.message.id]);
+  await named("logout", {}, member);
+  assert.equal((await write(member, "Logged out")).status, 401);
+  await db.prepare("UPDATE community_sessions SET expires_at=?").bind(state.time - 1).run();
+  assert.equal((await write(token, "Expired")).status, 401);
+});

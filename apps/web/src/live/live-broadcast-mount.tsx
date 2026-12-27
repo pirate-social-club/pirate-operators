@@ -10,6 +10,7 @@ import { createPhoneLayout } from "../media/reference/src/features/shell/composi
 import { transactionHref } from "../media/live-storage-payment.tsx";
 import { hostChat } from "./live-chat-client.ts";
 import { publicService } from "./member-service.ts";
+import { namedChat } from "./member-live.ts";
 import { browserLivePorts } from "../media/live-host-ports.ts";
 import { liveSessionWallEnd, rememberedDeadline, serverClock } from "../media/live-site-time.ts";
 import { CheckoutUnavailable, diskFull, diskUnknown, liveCheckout, liveHeld, networkUnconfirmed, networkWait, waitOver } from "./live-checkout.ts";
@@ -53,11 +54,10 @@ function sessionDeadlineMono(host: HostProps["host"], mountedAt: number): number
 }
 
 function broadcastChat(props: HostProps) {
-  // The static page is not the service. Host chat still polls same-origin.
-  if (publicService) return {};
-  const { chat, onGoLive, dispose } = hostChat({ csrf: props.csrf, signIn: () => props.signIn?.() });
+  if (publicService && !namedChat) return {};
+  const { chat, onGoLive, dispose } = hostChat({ csrf: props.csrf, signIn: () => props.signIn?.() }, namedChat);
   onCleanup(dispose);
-  return { chat, onGoLive };
+  return { get chat() { return !namedChat || chat.available() ? chat : undefined; }, onGoLive };
 }
 
 function UnpaidLiveHost(props: HostProps) {

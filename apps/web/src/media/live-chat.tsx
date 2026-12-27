@@ -1,6 +1,7 @@
 // Live chat over a phone's picture and beside a computer's (Paper Flows/Live/Chat, a2OD9).
 import { createEffect, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { Avatar, Button, cn, IconArrowUp, IconChatCircle, Input } from "../design-system.ts";
+import { createMemberPicture } from "../live/member-picture.ts";
 import type { LiveChatWords } from "./live-chat-locale.ts";
 
 export interface LiveChatMessage {
@@ -86,6 +87,11 @@ export function LiveChatToggle(props: {
   );
 }
 
+function ChatAvatar(props: { message: LiveChatMessage }) {
+  const picture = createMemberPicture(() => props.message.avatar);
+  return <Avatar class="size-8 shrink-0 text-sm" fallback={props.message.name} src={picture()} size="sm" />;
+}
+
 /** `picture`: white, over a video. Otherwise in the page's own colours. */
 export function LiveChatMessages(props: {
   readonly chat: LiveChat;
@@ -134,7 +140,7 @@ export function LiveChatMessages(props: {
         <For each={props.chat.messages()} keyed={(message) => message.id}>
           {(message) => (
             <div class="flex items-start gap-2.5" data-live-chat-message>
-              <Avatar class="size-8 shrink-0 text-sm" fallback={message().name} src={message().avatar} size="sm" />
+              <ChatAvatar message={message()} />
               <div class="min-w-0 flex-1">
                 <p class="flex items-center gap-2 text-sm font-semibold leading-5">
                   <span class={cn("truncate", props.picture ? "text-white/70" : "text-muted-foreground")}>{message().name}</span>

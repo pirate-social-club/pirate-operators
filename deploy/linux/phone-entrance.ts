@@ -12,8 +12,9 @@ import { openRegularNoSymlinkFile } from "./hns-redirect-entrance.ts";
 import { pipeline } from "node:stream/promises";
 import { createInterface } from "node:readline";
 import { phoneActions, type ActionTimes } from "./phone-actions.ts";
-import { liveEndPattern, liveResumePattern, uploadPaths } from "../../packages/community/member-actions.ts";
-import { phoneRead, singleSong } from "../../packages/community/member-reads.ts";
+import { chatCursor, liveEndPattern, liveResumePattern, uploadPaths } from "../../packages/community/member-actions.ts";
+import { singleSong } from "../../packages/community/member-reads.ts";
+import { liveMetadata, phoneRead } from "../../packages/community/phone-reads.ts";
 import { hash, type OperationLease } from "./backend-state.ts";
 import { addressAnswer, type PhoneAddress } from "./phone-address.ts";
 import type { PublicIngress } from "./public-ingress.ts";
@@ -390,6 +391,7 @@ async function forward(p: PublicIngress, pool: Pool, req: IncomingMessage, res: 
       headers: {
         Host: new URL(p.origin).host, "X-Pirate-Setup-Peer": "external", "Accept-Encoding": "identity",
         ...(kind === "playlist" && { "X-Pirate-Live-Playlist": "relative" }),
+        ...(req.headers["x-live-chat"] && { "X-Live-Chat": req.headers["x-live-chat"] }),
         ...(validator && { "If-None-Match": validator }),
         ...(range && { Range: range }),
         ...(range && req.headers["if-range"] && { "If-Range": req.headers["if-range"] }),
@@ -497,8 +499,13 @@ async function serve(p: PublicIngress, pools: Awaited<ReturnType<typeof applicat
     return refuse(res, proof ? 400 : 403);
   const method = req.method === "OPTIONS" ? h["access-control-request-method"] : req.method;
   if (method !== "GET" && !(method === "HEAD" && kind !== "json" && !proof)) return refuse(res, proof ? 400 : 403);
+  const chat = method === "GET" && liveMetadata(path);
+  const cursor = h["x-live-chat"];
+  if (cursor !== undefined && (!chat || req.method !== "GET" || typeof cursor !== "string" || !chatCursor.test(cursor)))
+    return refuse(res, 403);
   if (req.method === "OPTIONS" && h["access-control-request-headers"]?.split(",").some(
-    field => !/^(accept|range|if-range|if-none-match)$/i.test(field.trim()))) return refuse(res, 403);
+    field => !(chat && field.trim().toLowerCase() === "x-live-chat") &&
+      !/^(accept|range|if-range|if-none-match)$/i.test(field.trim()))) return refuse(res, 403);
   res.setHeader("Access-Control-Allow-Origin", origin);
   res.setHeader("Vary", "Origin");
   res.setHeader("Cache-Control", "no-store");
@@ -524,7 +531,8 @@ async function serve(p: PublicIngress, pools: Awaited<ReturnType<typeof applicat
     return void res.end(JSON.stringify(answer));
   }
   if (req.method === "OPTIONS") {
-    res.writeHead(204, { "Access-Control-Allow-Methods": method, "Access-Control-Allow-Headers": "Accept, Range, If-Range, If-None-Match" });
+    res.writeHead(204, { "Access-Control-Allow-Methods": method,
+      "Access-Control-Allow-Headers": "Accept, Range, If-Range, If-None-Match" + (chat ? ", X-Live-Chat" : "") });
     return void res.end();
   }
   await forward(p, pool, req, res, path, kind, queued);

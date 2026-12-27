@@ -189,3 +189,118 @@ test("a refused application stream restarts its pieces, a lost final body repeat
     expect(parts).toEqual([0, 2097152, 0, 2097152, 2097152].map(offset => [id, offset, file.size].join(" ")));
   } finally { delete window.pirateAddressGuard; }
 });
+
+test("named chat reads keep only a cursor, and a declined preflight still returns ordinary Live metadata", async () => {
+  document.documentElement.setAttribute("data-member-generation", "2");
+  document.documentElement.setAttribute("data-community-id", postId);
+  window.pirateAddressGuard = (send, url, init) => send(url, init);
+  try {
+    await load(service);
+    const { liveFetch } = await import("../src/live/member-live.ts");
+    const path = "/api/public/live/" + postId;
+    send.mockRejectedValueOnce(new TypeError("declined chat preflight"));
+    const response = await liveFetch(path, { headers: { "x-live-chat": "start", authorization: "private" } });
+    expect(response.ok).toBe(true);
+    expect(send).toHaveBeenCalledTimes(2);
+    for (const [url, init] of send.mock.calls) {
+      expect(url).toBe(service + path);
+      expect(init).toMatchObject({ credentials: "omit", mode: "cors", redirect: "error", cache: "no-store" });
+    }
+    expect(Object.fromEntries(new Headers(send.mock.calls[0]![1]?.headers))).toEqual({ "x-live-chat": "start" });
+    expect([...new Headers(send.mock.calls[1]![1]?.headers)]).toEqual([]);
+    await liveFetch(path, { headers: { "x-live-chat": "start" } });
+    expect(send).toHaveBeenCalledTimes(3);
+    expect([...new Headers(send.mock.calls[2]![1]?.headers)]).toEqual([]);
+  } finally {
+    delete window.pirateAddressGuard;
+    document.documentElement.removeAttribute("data-member-generation");
+    document.documentElement.removeAttribute("data-community-id");
+  }
+});
+
+test("a named chat Send queued at the address guard cannot leave under a replacement account or an expired lease", async () => {
+  const { postFromPage } = await import("../src/live/member-actions.ts");
+  const tab = { token: "a".repeat(64), marker: "fixture", until: Date.now() + 60_000 };
+  let current: typeof tab | undefined = tab;
+  const attempt = () => postFromPage(service, "/api/live-chat/" + postId, {
+    method: "POST", headers: { "content-type": "application/json", "x-csrf-token": tab.marker, "x-live-chat": "start" },
+    body: JSON.stringify({ requestId: crypto.randomUUID(), text: "Queued" }),
+  }, send, tab, () => current);
+  let checks = 0;
+  try {
+    for (const replace of [() => { current = { ...tab }; }, () => { current = undefined; }, () => { tab.until = 0; }]) {
+      current = tab;
+      window.pirateAddressGuard = async (transport, path, options) => {
+        checks++;
+        await Promise.resolve();
+        replace();
+        return transport(path, options);
+      };
+      await expect(attempt()).rejects.toThrow();
+    }
+    expect(checks).toBe(3);
+    expect(send).not.toHaveBeenCalled();
+  } finally { delete window.pirateAddressGuard; }
+});
+
+test.each(["logout", "address loss", "replacement", "removed grant", "expired grant", "refused session"] as const)(
+  "a confirmed tab cancels named chat on %s but keeps it through renewal and confirmed Back", async change => {
+    const page = "https://site.eth.limo", canonicalOrigin = "https://community.example";
+    vi.stubGlobal("location", new URL(page));
+    const html = document.documentElement;
+    html.setAttribute("data-community-id", postId);
+    html.setAttribute("data-member-generation", "2");
+    html.setAttribute("data-community-origin", canonicalOrigin);
+    html.setAttribute("data-community-service", "https://192.0.2.1");
+    window.pirateAddressGuard = (transport, url, init) => transport(url, init);
+    try {
+      const { configureNamedMember, memberFetch, namedChatLease, resumeNamedSession } =
+        await import("../src/live/member-service.ts");
+      const boot: Parameters<typeof configureNamedMember>[0] = {
+        schema: "pirate.community-client-config/1", communityId: postId, canonicalOrigin, apiBase: "/api",
+        protocolVersions: [1], defaultLanguage: "en", supportedLanguages: ["en"], mirrors: [],
+        memberAccess: { authority: postId, generation: 2, origins: [page] },
+      };
+      sessionStorage.setItem("pirate.named-member.scope", JSON.stringify({
+        scope: JSON.stringify([page, postId, canonicalOrigin, 2, postId]), until: Date.now() + 60000,
+      }));
+      sessionStorage.setItem("pirate.named-member.token", "a".repeat(64));
+      expect(configureNamedMember(boot)).toBe(true);
+      const read = async () => {
+        const response = await memberFetch("/api/session", {}, async () =>
+          Response.json({ communityId: postId, generation: 2, expiresInMs: 60000 }));
+        return (await response.json()).csrf as string;
+      };
+      const first = await read(), signal = namedChatLease(first)!.signal;
+      expect(await read()).toBe(first);
+      resumeNamedSession();
+      expect(namedChatLease(first)).toBeUndefined();
+      const marker = await read();
+      expect(marker).not.toBe(first);
+      expect(namedChatLease(marker)!.signal).toBe(signal);
+      expect(signal.aborted).toBe(false);
+      if (change === "logout") {
+        await memberFetch("/api/logout", { method: "POST", body: "{}",
+          headers: { "content-type": "application/json", "x-csrf-token": marker } }, async () => Response.json({}));
+      } else if (change === "address loss") window.dispatchEvent(new Event("pirate-address-lost"));
+      else if (change === "replacement") {
+        sessionStorage.setItem("pirate.named-member.token", "b".repeat(64));
+        resumeNamedSession();
+      } else if (change === "expired grant") {
+        const stored = JSON.parse(sessionStorage.getItem("pirate.named-member.scope")!);
+        sessionStorage.setItem("pirate.named-member.scope", JSON.stringify({ ...stored, until: Date.now() - 1 }));
+        resumeNamedSession();
+      } else if (change === "refused session") {
+        resumeNamedSession();
+        await memberFetch("/api/session", {}, async () => new Response(null, { status: 401 }));
+      } else configureNamedMember({ ...boot, memberAccess: undefined });
+      expect(signal.aborted).toBe(true);
+      expect(namedChatLease(marker)).toBeUndefined();
+    } finally {
+      delete window.pirateAddressGuard;
+      sessionStorage.clear();
+      vi.unstubAllGlobals();
+      for (const field of ["data-community-id", "data-member-generation", "data-community-origin"])
+        html.removeAttribute(field);
+    }
+  });
