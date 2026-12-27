@@ -263,11 +263,9 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
     else load();
   };
 
-  if (!notFoundPage) {
-    load();
-    // Fetched beside the posts. A failure is shown where the player belongs.
-    void playerFile().catch(() => {});
-  }
+  // Let the first song request its player. An empty feed needs no player
+  // download, even when the tab outlives the published release.
+  if (!notFoundPage) load();
 
   // Reuse the community song frame and controls without the interactive shell's menus.
   const ListenerSong = (props: { song: PublicSongView; detail?: boolean }) => {

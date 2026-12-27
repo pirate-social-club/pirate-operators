@@ -92,7 +92,7 @@ import {
   type InstalledWeb2ManagedServiceInputs,
 } from "./web2-managed-service-inputs.ts";
 import type { HnsRedirectTls } from "./hns-redirect-entrance.ts";
-import { requireFirstEnsPublishContinuity } from "./web2-upgrade-names.ts";
+import { checkEnsPagePromotion, requireFirstEnsPublishContinuity } from "./web2-upgrade-names.ts";
 import { readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
 import { validateProductionWeb2BootstrapConfiguration } from "./web2-production-bootstrap.ts";
 import {
@@ -1910,6 +1910,8 @@ async function validateAndPlanServiceBootPromotion(input: {
       backendConfig.wizardDirectory === parsedRuntimeProfile.wizardDirectory,
       "web2_upgrade_service_boot_entry_mismatch", 409);
     await requireFirstEnsPublishContinuity(parsedRuntimeProfile.wizardDirectory, priorPolicyBody, successorPolicyBody);
+    await checkEnsPagePromotion({ trust, prior: priorPolicyBody, wizardDirectory: parsedRuntimeProfile.wizardDirectory,
+      admissionFile: backendConfig.ensMirrorAdmissionFile }, successorPolicyBody, successorBootstrapBody, input.ensMirrorAdmissionFile);
   }
   if (backendBootstrapMatchesPrior && backendPolicyMatchesPrior && backendHasSpeech) {
     // Reject `speech` injected into a prior-shaped config when the signed prior
@@ -7992,6 +7994,7 @@ export function deriveWeb2SuccessorInputs(input: {
   speechRaises?: SpeechRaises;
   /** The admission of a new ENS page. Omit it to keep the policy. */
   ensMirrorAdmissionSha256?: string;
+  ensPageChange?: Web2RuntimeBindingPolicy["target"]["ensPageChange"];
   /** The redirect of a new Handshake name. Omit it to keep the policy. */
   hnsRedirect?: HnsRedirectTls;
   issuedAt: number;
@@ -8126,6 +8129,7 @@ export function deriveWeb2SuccessorInputs(input: {
       : {}),
     target: {
       ...target,
+      ...(input.ensPageChange ? { ensPageChange: input.ensPageChange } : {}),
       ...(committedLive ? { livePolicyDigest: canonicalDigest(committedLive) } : {}),
       ...(maintenanceTransition ? { maintenanceTransition } : {}),
       ...(dockerBinaryTransition

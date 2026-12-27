@@ -1937,7 +1937,7 @@ export async function createDisposableInstallationFixture(
     paidLive?: boolean;
     /** Media objects stored with the seeded post, before generation one restarts. */
     seedObjects?: Record<string, string>;
-    retainedEns?: boolean | "return";
+    retainedEns?: boolean | "return" | "replace";
     gen2ExtraFiles?: Record<string, string>;
     fixtureTransport?: NativeGraph["fixtureTransport"];
     lowFeeQuote?: boolean;
@@ -2028,6 +2028,12 @@ export async function createDisposableInstallationFixture(
   const gen1ImageId = "sha256:" + hash("image:gen1");
   const gen2ImageId = "sha256:" + hash("image:gen2");
 
+  const pages = options.retainedEns === "replace" ? await (async () => {
+    const { builtPages } = await import("./ens-page-change.ts");
+    const pair = await builtPages(t, { trust, privateKey: signingKey }, installationId, origin, draft.enrollment.communityId);
+    const a = await pair.build(GEN1_SOURCE_HEAD), b = await pair.build(GEN2_SOURCE_HEAD);
+    return { ...pair, a, b, ...pair.session(a.rootCid) };
+  })() : undefined;
   const gen1Bootstrap = await createImmutableReleaseTree(
     dirs.gen1Release,
     GEN1_SOURCE_HEAD,
@@ -2050,7 +2056,8 @@ export async function createDisposableInstallationFixture(
     trust,
     signingKey,
     undefined,
-    { ...options.gen2ExtraFiles, ...(paidLive ? migrationFiles(gen2MigrationPlan) : {}) },
+    { ...options.gen2ExtraFiles, ...(pages && Object.fromEntries([...pages.b.entries]
+      .map(([path, entry]) => [path, entry.content.toString()]))), ...(paidLive ? migrationFiles(gen2MigrationPlan) : {}) },
   );
 
   // Persist signed gen-2 bootstrap file for the managed key agent's admission.
@@ -2307,7 +2314,7 @@ export async function createDisposableInstallationFixture(
       deriveDockerBinaryTransition(priorPolicyBody, gen2Bootstrap.body.artifactDigest, dockerSha256) });
   }
   if (options.retainedEns === "return") priorPolicyBody.preassignedCommunityKey = draft.enrollment.profile.communityKey;
-  const ensMirrorAdmissionFile = options.retainedEns
+  const ensMirrorAdmissionFile = pages ? pages.a.file : options.retainedEns
     ? await (await import("./web2-upgrade-ens.ts")).installEnsPage(root, priorPolicyBody, trust, signingKey,
         draft.enrollment.communityId, GEN1_SOURCE_HEAD, QUALIFIED_MIRROR_CID, options.retainedEns === "return")
     : undefined;
@@ -2324,6 +2331,19 @@ export async function createDisposableInstallationFixture(
       },
     ]),
   };
+  if (pages) {
+    const { a, b, act, wizard } = pages;
+    priorPolicyBody.ensMirrorAdmissionSha256 = a.sha256;
+    priorPolicyBody.graph.applicationBindings.push({ name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify([a.rootCid]) });
+    assert.equal(await act(priorPolicyBody, a, "publish"), "published");
+    const { reviewEnsPageChange } = await import("../../deploy/linux/web2-upgrade-names.ts");
+    const { change, mirrors } = await reviewEnsPageChange({
+      trust, prior: priorPolicyBody, admissionFile: a.file, wizardDirectory: wizard,
+    }, { action: "replace", file: b.file, sha256: b.sha256 }, gen2Bootstrap.body, draft.enrollment.communityId);
+    successorPolicyBody.target.ensPageChange = change;
+    successorPolicyBody.ensMirrorAdmissionSha256 = b.sha256;
+    successorPolicyBody.graph.applicationBindings.find(row => row.name === "COMMUNITY_MIRRORS_JSON")!.text = JSON.stringify(mirrors);
+  }
   const priorPolicy = signRecord(priorPolicyBody, trust, signingKey);
   const successorPolicy = signRecord(successorPolicyBody, trust, signingKey);
   // The key agent signs Live bindings only against a retained signed policy.
@@ -2901,7 +2921,7 @@ export async function createDisposableInstallationFixture(
     keyServer,
     ingress,
     gen1ContainerId,
-    ensMirrorAdmissionFile,
+    ensMirrorAdmissionFile, pages,
     priorPolicy,
     successorPolicy,
     gen1Bootstrap,

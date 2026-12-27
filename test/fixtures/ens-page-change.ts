@@ -20,7 +20,7 @@ const run = promisify(execFile);
 const ens = "community-test.eth";
 
 export async function builtPages(t: { after(fn: () => Promise<void>): void },
-  issuer: { trust: TrustAnchor; privateKey: Uint8Array }, installationId: string, origin: string, communityId: string) {
+  issuer: { trust: TrustAnchor; privateKey: Uint8Array }, installationId: string, origin: string, communityId: `0x${string}`) {
   const root = await mkdtemp(join(tmpdir(), "page-change-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const issuerDir = join(root, "issuer"), directory = join(root, "ens");
@@ -89,5 +89,5 @@ export async function builtPages(t: { after(fn: () => Promise<void>): void },
     }
     return { provider, act };
   };
-  return { build, session, journal };
+  return { build, session, journal, wizard };
 }

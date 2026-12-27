@@ -3529,7 +3529,8 @@ describe("Web2 owner upgrade approval", () => {
     await assert.rejects(act(active, b, "publish", [b.rootCid]), /list_both_pages/);
     assert.deepEqual(writes, Array(4).fill("/ipfs/" + a.rootCid));
     provider.dropReply();
-    assert.equal(await act(active, b, "publish"), "unavailable");
+    await assert.rejects(act(active, b, "publish"), /ens_mirror_write_unconfirmed_check_provider/);
+    assert.equal(JSON.parse(await journal()).transition.pending, true);
     assert.equal(provider.target(), "/ipfs/" + b.rootCid);
     assert.equal(await act(active, b, "renew"), "skipped");
     assert.equal(writes.length, 5);

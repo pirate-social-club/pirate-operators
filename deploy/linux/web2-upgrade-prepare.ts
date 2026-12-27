@@ -46,7 +46,7 @@ import type { Web2SigningAdmission } from "./managed-key-channel.ts";
 import type { HnsRedirectTls } from "./hns-redirect-entrance.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
 import { verifySharedBinding } from "./shared-ingress.ts";
-import { readUpgradeEnsPage, requireFirstEnsPublishContinuity } from "./web2-upgrade-names.ts";
+import { readUpgradeEnsPage, requireFirstEnsPublishContinuity, reviewEnsPageChange, type EnsPageRequest } from "./web2-upgrade-names.ts";
 import {
   validateAppendOnlyMigrationTransition,
   type MigrationPlanEntry,
@@ -212,6 +212,7 @@ export type Web2UpgradePrepareConfiguration = (Web2ApprovedBuilds | Web2ShippedB
     /** Adds an ENS name to a site without one: the signed admission of the page
      * in this release, and the SHA-256 of its bytes. The page joins the mirrors. */
     ensMirrorAdmission?: { file: string; sha256: string };
+    ensPageChange?: EnsPageRequest;
     issuedAt: number;
     expiresAt?: number;
     serviceSpeech?: Web2ServiceSpeechKeyReference;
@@ -242,6 +243,7 @@ export interface Web2UpgradeReviewDiff extends SpeechRaises {
   addedTelegram?: Web2RuntimeBindingPolicy["telegram"];
   /** Present only when this upgrade adds a name. */
   addedNames?: { hns?: string; ens?: string };
+  ensPageChange?: Web2RuntimeBindingPolicy["target"]["ensPageChange"];
   schema: "pirate.linux-web2-upgrade-review-diff/1";
   planDigest: string;
   installationId: string;
@@ -1678,7 +1680,7 @@ function shippedFacts(
   // Only the version changes, and the names that the owner approves with it.
   // Every other choice needs its own approval.
   exact(object(cfg.candidate), ["installedReleaseRoot", "imageId", "successorContainers", "issuedAt", "expiresAt",
-    ...["expectedTelegram", "readback", "signingAdmissionPaths", "hnsRedirect", "ensMirrorAdmission", ...speechRaiseKeys].filter((name) => Object.hasOwn(cfg.candidate, name))]);
+    ...["expectedTelegram", "readback", "signingAdmissionPaths", "hnsRedirect", "ensMirrorAdmission", "ensPageChange", ...speechRaiseKeys].filter((name) => Object.hasOwn(cfg.candidate, name))]);
   return {
     releaseId: `${manifest.sourceHead.slice(0, 12)}-gen-${generation}`,
     sourceHead: manifest.sourceHead,
@@ -2344,7 +2346,14 @@ export async function prepareWeb2UpgradeCandidate(
     communityId: originalPlan.draft.enrollment.communityId, sourceHead: approval.sourceHead,
     listed: extractConfiguredMirrors(priorPolicy.graph),
   });
-  const mirrors = ensPage?.mirrors ?? cfg.candidate.mirrors;
+  const proposal = cfg.candidate.ensPageChange;
+  if (proposal !== undefined)
+    insist(shipped && !ensMirrorAdmission && cfg.candidate.mirrors === undefined, "web2_prepare_ens_change_invalid", 409);
+  const replacement = proposal === undefined ? undefined : await reviewEnsPageChange({
+    trust, prior: priorPolicy, wizardDirectory, admissionFile: backendConfig.ensMirrorAdmissionFile,
+  }, proposal, shipped!.body, originalPlan.draft.enrollment.communityId);
+  const mirrors = replacement?.mirrors ?? ensPage?.mirrors ?? cfg.candidate.mirrors;
+  const admission = proposal ?? ensMirrorAdmission;
   const derived = deriveWeb2SuccessorInputs({
     sourceHead: approval.sourceHead,
     sourceTree: approval.sourceTree,
@@ -2364,7 +2373,8 @@ export async function prepareWeb2UpgradeCandidate(
     telegram: cfg.candidate.telegram,
     speechRaises: raised,
     hnsRedirect,
-    ensMirrorAdmissionSha256: ensMirrorAdmission?.sha256,
+    ensMirrorAdmissionSha256: admission?.sha256,
+    ensPageChange: replacement?.change,
     ...(mirrors !== undefined ? { mirrors } : {}),
     ...(cfg.candidate.privatePractice !== undefined
       ? { privatePractice: cfg.candidate.privatePractice }
@@ -2842,7 +2852,7 @@ export async function prepareWeb2UpgradeCandidate(
     policy: wizardObj.policy,
     serviceConfigurationFile,
     ...(normalizedServiceSpeech ? { serviceSpeech: normalizedServiceSpeech } : {}),
-    ...(ensMirrorAdmission ? { ensMirrorAdmissionFile: ensMirrorAdmission.file } : {}),
+    ...(admission ? { ensMirrorAdmissionFile: admission.file } : {}),
     ...telegramSelection,
     ...(validatedReadback ? { readback: validatedReadback } : {}),
   };
@@ -2908,6 +2918,7 @@ export async function prepareWeb2UpgradeCandidate(
     ...(dockerBinaryTransition ? { dockerBinaryTransition } : {}),
     ...(cfg.candidate.telegram !== undefined ? { addedTelegram: derived.successorPolicyBody.telegram } : {}),
     ...raised,
+    ...(replacement && { ensPageChange: replacement.change }),
     ...(hnsRedirect || ensPage
       ? { addedNames: { ...(hnsRedirect ? { hns: hnsRedirect.hnsHostname } : {}), ...(ensPage ? { ens: ensPage.ens } : {}) } } : {}),
     generation: {

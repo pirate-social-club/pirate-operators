@@ -28,12 +28,20 @@ class Names:
         """None in the record means that the owner was asked and has not finished.
         So a repeat opens the page again, with or without --names."""
         h = self.h
-        if ask:
+        if ask in ("--update-ens-page", "--previous-ens-page"):
+            require(h.facts["names"]["ens"], "ens_name_missing")
+            h.save("names", {"page": "replace" if ask == "--update-ens-page" else "previous"})
+        elif not ask and (h.done.get("names") or {}).get("page"):
+            h.save("names", {})
+        elif ask:
             h.save("names", None)
         if "names" in h.done and h.done["names"] is None:
             h.save("names", self.ask_names())
         names = {kind: name for kind, name in (h.done.get("names") or {}).items() if name}
         for kind in names:
+            if kind == "page":
+                require(h.facts["names"]["ens"] and names[kind] in ("replace", "previous"), "ens_page_choice_invalid")
+                continue
             require(not h.facts["names"][kind], "name_already_installed", kind=kind, next="Repeat with --names and leave that name out.")
         require("hns" not in names or not h.low_ports_restricted(), "hns_unprivileged_ports_required",
                 next="Open the low ports as the server guide describes, then repeat the command. The names are kept.")
@@ -97,12 +105,24 @@ class Names:
         if "hns" in names:
             value["hnsRedirect"] = self.compose("redirect", redirects=str(KEYS / h.id / "redirects"), hnsHostname=names["hns"],
                                                 serverIpv4=h.facts["serverIpv4"])["tls"]
-        if "ens" in names:
+        page = names.get("page")
+        if page:
+            choice = h.helper("ens-page", current=h.facts["service"])
+            if page == "previous":
+                require(choice.get("previous"), "ens_previous_page_missing")
+                return {"ensPageChange": {"action": page, "file": choice["previous"]["file"], "sha256": choice["previous"]["sha256"]}}
+        if "ens" in names or page:
+            name = choice["ensName"] if page else names["ens"]
+            key = {"ensKey": choice["ensKey"], "ensRpcUrl": choice["ensRpcUrl"]} if page else {}
             folder = KEYS / h.id / "ens"
             h.folder(folder)
-            made = self.compose("ens", installationId=h.id, hostname=self.hostname(), ensName=names["ens"], communityId=h.facts["communityId"],
+            made = self.compose("ens", installationId=h.id, hostname=self.hostname(), ensName=name, communityId=h.facts["communityId"], **key,
                                 release=h.done["place"]["root"], bootstrap=str(self.w / "inbox/bootstrap-body.json"),
                                 issuerDir=str(KEYS / h.id / "issuer"), directory=str(folder))
+            if page:
+                require(made["state"] == "ready" and made["content"] == "ipns", "ens_published_key_changed")
+                file = made["admissionFile"]
+                return {"ensPageChange": {"action": page, "file": file, "sha256": digest(h.get(file))}}
             require(made["state"] != "rpc_unavailable", "ens_name_unread", ensName=names["ens"],
                     next="Ethereum did not answer. Repeat the command, or add --names to leave the name out.")
             require(made["state"] == "ready", "ens_name_in_use", ensName=names["ens"],

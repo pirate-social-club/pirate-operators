@@ -2,7 +2,7 @@
 // The upgrade must preserve the attempt without sending or approving a write.
 // The CLI and service control are real. The installation and IPNS are disposable.
 import assert from "node:assert/strict";
-import { lstat, readFile, writeFile } from "node:fs/promises";
+import { cp, lstat, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { signRecord } from "../deploy/linux/installed-records.ts";
@@ -78,4 +78,37 @@ test("a legacy first pin still works on its original policy and a lost renewal s
   assert.equal(upgraded.exitCode, 0, upgraded.stderr);
   assert.deepEqual(JSON.parse(await readFile(boot.backendConfigPath, "utf8")).bindingPolicy, f.successorPolicy);
   assert.equal(await page.journal(), settled);
+});
+
+test("the installed command checks both page pins under lease before promotion", async t => {
+  const f = await createDisposableInstallationFixture(t, { retainedEns: "replace" });
+  const boot = await createInstalledBootEntry(f);
+  const { a, b, wizard, provider } = f.pages!;
+  const { wizardDirectory } = boot.gen1BackendConfigObj;
+  Object.assign(boot.gen1BackendConfigObj, {
+    speech: { keyRef: "speech-vault-v1", keyGeneration: 1 }, ensMirrorAdmissionFile: a.file,
+  });
+  await boot.writeGen1BootEntry();
+  await cp(join(wizard, "ens-mirror"), join(wizardDirectory, "ens-mirror"), { recursive: true });
+  const journal = join(wizardDirectory, "ens-mirror/web2-ens-mirror-original.json");
+  const saved = await readFile(journal);
+  const before = await f.docker.readState();
+  const config = await f.writeCliConfig({ serviceConfigurationFile: boot.serviceConfigPath, ensMirrorAdmissionFile: b.file });
+  for (const file of [journal, a.file, b.body.carFile]) {
+    const bytes = await readFile(file);
+    await writeFile(file, file === journal ? JSON.stringify({ ...JSON.parse(bytes.toString()), targetConflict: true })
+      : Buffer.concat([bytes, Buffer.from(" ")]));
+    const refused = await runOperatorCli(config, "upgrade");
+    assert.notEqual(refused.exitCode, 0);
+    assert.match(refused.stderr, /ens_/);
+    assert.equal((await f.docker.readState()).counts.stop, before.counts.stop);
+    await writeFile(file, bytes);
+  }
+  const upgraded = await runOperatorCli(config, "upgrade");
+  assert.equal(upgraded.exitCode, 0, upgraded.stderr);
+  const backend = JSON.parse(await readFile(boot.backendConfigPath, "utf8"));
+  assert.deepEqual(backend.bindingPolicy, f.successorPolicy);
+  assert.equal(backend.ensMirrorAdmissionFile, b.file);
+  assert.deepEqual(await readFile(journal), saved);
+  assert.deepEqual(provider.writes, ["/ipfs/" + a.rootCid]);
 });

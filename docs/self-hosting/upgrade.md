@@ -68,6 +68,12 @@ A Handshake name needs [the low ports](../BARE-SERVER-GUIDE.md#open-the-low-port
 
 An upgrade cannot change or remove a name that the site has.
 
+## Change the page at an installed ENS name
+
+An ordinary upgrade keeps renewing the published page. To prepare the new release’s page under the same name, add `--update-ens-page` to the upgrade command. To propose the previous approved page during a later upgrade, use `--previous-ens-page`. Keep the flag when repeating the command before the switch begins. Omitting it drops the proposal and requires a fresh review. Use only one of these options or `--names`.
+
+Compare the ENS name, IPNS key, both roots and both admission digests on the owner approval page. Approval installs the choice. The published page keeps renewing until the owner chooses Publish in Settings. Both roots stay listed. If a reply is lost, check the target in Settings before confirming the same page again. A different key or an unexpected target needs investigation. Keep both archives and the publication record.
+
 ## Raise the speech units
 
 ```sh
