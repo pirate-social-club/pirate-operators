@@ -343,7 +343,7 @@ test("the wallet page stops loading when the community fails after the capabilit
   await until(() => !text().includes("Loading wallet…") && button("Try again"));
 });
 
-test("a shared watch checks the existing session only on a chat tap without replacing the player", async () => {
+test.each(["ready", "stalled"])("a shared watch keeps its player and existing session with a %s community read", async state => {
   // Consume the optional page contract, including on a branch predating its UI.
   let attached: ReturnType<typeof import("../src/live/live-chat-client.ts").createLiveChat> | undefined;
   vi.doMock("../src/media/live-watch.tsx", () => ({
@@ -353,12 +353,12 @@ test("a shared watch checks the existing session only on a chat tap without repl
     },
   }));
   try {
-    await open({}, "/posts/tonight/");
+    await open(state === "stalled" ? { community: new Promise<void>(() => {}) } : {}, "/posts/tonight/");
     const player = await until(() => host.querySelector("video"));
     expect(server.sessionReads).toBe(0);
     expect(attached?.access()).toBe("signed-out");
     attached!.signIn();
-    await until(() => attached?.access() === "ready");
+    await vi.waitFor(() => expect(attached?.access()).toBe("ready"), { timeout: 3000 });
     expect(server.sessionReads).toBe(1);
     expect(host.querySelector("video")).toBe(player);
     expect(asked.some(path => path.startsWith("/api/live-chat/"))).toBe(false);

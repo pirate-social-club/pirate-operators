@@ -108,3 +108,72 @@ test("the host can join after a failed read and stops polling after end", async 
   expect(host.chat.messages()).toEqual([]);
   expect(http).toHaveBeenCalledTimes(3);
 });
+
+function pendingReply() {
+  let finish!: (response: Response) => void;
+  const answer = new Promise<Response>(resolve => { finish = resolve; });
+  return { answer, finish };
+}
+
+test.each(["send", "end"] as const)("the final host poll retires chat when %s answers first", async firstReply => {
+  vi.useFakeTimers();
+  const send = pendingReply(), end = pendingReply();
+  const http = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ broadcast, chat: start }))
+    .mockReturnValueOnce(send.answer)
+    .mockReturnValueOnce(end.answer);
+  vi.stubGlobal("fetch", http);
+  const host = hostChat({ csrf: () => "token", signIn: vi.fn() });
+  stop.push(host.dispose);
+  host.onGoLive({ postId });
+  await vi.advanceTimersByTimeAsync(1);
+  const posting = host.chat.send("Hi");
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(http).toHaveBeenCalledTimes(3);
+  const accept = () => send.finish(Response.json({ message: second, chat: next }));
+  const close = () => end.finish(Response.json({ broadcast: { ...broadcast, state: "ended" } }));
+  if (firstReply === "send") {
+    accept();
+    expect(await posting).toBe("sent");
+    close();
+  } else {
+    close();
+    await vi.advanceTimersByTimeAsync(1);
+    accept();
+    expect(await posting).toBe("failed");
+  }
+  await vi.advanceTimersByTimeAsync(5000);
+  flush();
+  expect(host.chat.messages()).toEqual([]);
+  expect(await host.chat.send("Too late")).toBe("failed");
+  expect(http).toHaveBeenCalledTimes(3);
+});
+
+test("a previous host send and end cannot change the next broadcast", async () => {
+  vi.useFakeTimers();
+  const send = pendingReply(), end = pendingReply();
+  const following = { ...broadcast, postId: "0x" + "2".repeat(64) };
+  const http = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ broadcast, chat: start }))
+    .mockReturnValueOnce(send.answer)
+    .mockReturnValueOnce(end.answer)
+    .mockResolvedValueOnce(Response.json({ broadcast: following, chat: { ...start, messages: [] } }))
+    .mockResolvedValueOnce(Response.json({ message: first, chat: start }));
+  vi.stubGlobal("fetch", http);
+  const host = hostChat({ csrf: () => "token", signIn: vi.fn() });
+  stop.push(host.dispose);
+  host.onGoLive({ postId });
+  await vi.advanceTimersByTimeAsync(1);
+  const posting = host.chat.send("Hi");
+  await vi.advanceTimersByTimeAsync(2000);
+  host.onGoLive(following);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(await host.chat.send("Hello")).toBe("sent");
+  expect(http.mock.calls[4][0]).toBe("/api/live-chat/" + following.postId);
+  end.finish(Response.json({ broadcast: { ...broadcast, state: "ended" } }));
+  send.finish(Response.json({ message: second, chat: next }));
+  expect(await posting).toBe("failed");
+  await vi.advanceTimersByTimeAsync(1);
+  flush();
+  expect(host.chat.messages().map(m => m.id)).toEqual(["1"]);
+});
