@@ -37,3 +37,20 @@ CREATE TABLE song_votes (
   version INTEGER NOT NULL CHECK(version > 0),
   PRIMARY KEY (community_id, post_id, target_id, account_id)
 );
+
+-- Only a confirmed enrollment command creates this row. Existing participant
+-- reservations remain reserved, including while membership is inactive.
+CREATE TABLE song_memberships (
+  community_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  subject_hash TEXT NOT NULL,
+  issuer_hash TEXT NOT NULL,
+  credential_hash TEXT NOT NULL,
+  request_id TEXT NOT NULL UNIQUE REFERENCES song_commands(request_id),
+  attempt TEXT NOT NULL,
+  active INTEGER NOT NULL CHECK(active IN (0,1)),
+  PRIMARY KEY (community_id, account_id),
+  UNIQUE (community_id, subject_hash),
+  FOREIGN KEY (community_id, account_id) REFERENCES song_participants(community_id, account_id),
+  FOREIGN KEY (community_id, subject_hash) REFERENCES song_participants(community_id, subject_hash)
+);

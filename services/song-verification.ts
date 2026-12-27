@@ -11,6 +11,16 @@ export function songEngagementScope(communityId: string) {
   return BigInt(hashJson([purpose, communityId]).slice(0, 42)).toString();
 }
 
+// Admission belongs to the trusted adapter, never to a viewer or a returned
+// grant. A host must independently attest uninterrupted store custody. A copy
+// (even one with valid sessions) cannot inherit the original handle's approval.
+interface MembershipStore {
+  database: D1Database;
+  current: () => boolean;
+}
+const stores = new WeakMap<SongVerification, Readonly<{ database: D1Database; issuer: string }>>();
+export const membershipStore = (check: SongVerification) => stores.get(check);
+
 interface Operation {
   command: string;
   expiresAt: number;
@@ -24,7 +34,7 @@ interface Operation {
  * The injected provider must independently verify this application's purpose,
  * scope and challenge. A prize intent or browser result is never an input. */
 export function songVerification(
-  profile: { communityId: string; purpose: string; appId: string; scope: string; enabled: () => boolean },
+  profile: { communityId: string; purpose: string; appId: string; scope: string; enabled: () => boolean; membership?: MembershipStore },
   provider: RewardVerificationProvider,
   now = Date.now,
 ): SongVerification {
@@ -33,9 +43,14 @@ export function songVerification(
     /^[A-Za-z0-9_-]{1,128}$/.test(appId) && typeof provider?.open === "function" && typeof provider.subject === "function" &&
     scope === songEngagementScope(communityId) && scope !== "0";
   const operations = new Map<string, Operation>();
+  const store = profile.membership;
+  let retired = false;
   const available = (community: string) => {
     if (!configured || community !== communityId) return false;
-    try { if (profile.enabled() === true) return true; } catch { /* Local switch unavailable. */ }
+    try {
+      if (store && (retired || store.current() !== true)) retired = true;
+      if (!retired && profile.enabled() === true) return true;
+    } catch { if (store) retired = true; }
     operations.clear();
     return false;
   };
@@ -116,5 +131,7 @@ export function songVerification(
       signal.removeEventListener("abort", invalidate);
     }
   };
+  if (store) stores.set(check, Object.freeze({ database: store.database,
+    issuer: hashJson(["song-membership/1", purpose, communityId, appId, scope]) }));
   return check;
 }

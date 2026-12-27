@@ -3,6 +3,8 @@ import { isBlocked } from "../packages/community/blocks.ts";
 import { exact, hashJson, insist, integer, jsonBody, text, token } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { songShownFence } from "./song-changes.ts";
+import { songMembership } from "./song-membership.ts";
+import { membershipStore } from "./song-verification.ts";
 import { readThread } from "./song-thread.ts";
 
 type Action =
@@ -114,9 +116,15 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const { controller, transaction, pageApproved } = await thread.published();
   const owner = session?.wallet.toLowerCase() === controller.toLowerCase();
   if (action?.kind === "remove") insist(owner, "song_operator_required", 403);
-  const installed = await db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='song_commands'").first();
-  const ready = installed && verify && available(verify, communityId);
-  const service = installed && (!verify?.available || ready) ? verify : undefined;
+  const installed = await db.prepare(`SELECT EXISTS (SELECT 1 FROM sqlite_master
+    WHERE type='table' AND name='song_memberships') AS memberships
+    FROM sqlite_master WHERE type='table' AND name='song_commands'`).first();
+  const store = verify && membershipStore(verify);
+  const admitted = !store || (installed?.memberships && store.database === db);
+  const ready = installed && admitted && verify && available(verify, communityId);
+  const service = installed && admitted && (!verify?.available || ready) ? verify : undefined;
+  const member = store && service && session && !session.blocked
+    ? await songMembership(db, communityId, session, store.issuer) : undefined;
   const scope: Scope | undefined = session && {
     communityId, accountId: session.account_id, sessionHash: session.session_hash,
     purpose: "song-engagement", action: action?.kind ?? "read", postId,
@@ -125,8 +133,12 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const authority = async () => {
     insist(!request.signal.aborted, "request_cancelled", 409);
     const current = await thread.settled();
-    const member = session!.memberScope;
-    if (member) insist(member.scope(current) === member.origin, "community_authority_changed", 409);
+    if (store) {
+      insist(service && available(service, communityId), "verification_unavailable", 503);
+      insist(controller.toLowerCase() === current.controller.toLowerCase(), "community_authority_changed", 409);
+    }
+    const page = session!.memberScope;
+    if (page) insist(page.scope(current) === page.origin, "community_authority_changed", 409);
     if (action?.kind === "remove") insist(session!.wallet.toLowerCase() === current.controller.toLowerCase(),
       "song_operator_required", 403);
   };
@@ -140,19 +152,30 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   };
   if (step) {
     insist(service?.interact && session && scope, "verification_unavailable", 503);
-    return service.interact(Object.freeze(scope), step, request.signal, async () => {
+    insist(member?.valid !== false, "membership_inactive", 403);
+    const confirm = async () => {
       await authority();
       const live = liveSession(context, session, now());
-      const state = await db.prepare(`SELECT (${visible.sql}) AS visible, (${live.sql}) AS live`)
-        .bind(...visible.values, ...live.values).first();
+      const guard = member?.guard ?? { sql: "1", values: [] };
+      const state = await db.prepare(`SELECT (${visible.sql}) AS visible, (${live.sql}) AS live, (${guard.sql}) AS valid`)
+        .bind(...visible.values, ...live.values, ...guard.values).first();
       insist(state?.visible, "public_song_not_found", 404);
       insist(state.live, "session_required", 401);
-    });
+      insist(state.valid, "engagement_conflict", 409);
+    };
+    if (member?.valid) {
+      await confirm();
+      insist(!request.signal.aborted && available(service, communityId), "verification_changed", 409);
+      return { state: step === "cancel" ? "cancelled" : "complete" };
+    }
+    return service.interact(Object.freeze(scope), step, request.signal, confirm);
   }
-  const checked = !scope || session?.blocked ? { access: "blocked", subject: undefined }
+  const checked = !scope || session?.blocked || member?.valid === false ? { access: "blocked", subject: undefined }
+    : member?.valid ? { access: "verified", subject: member.subject, expiresAt: session!.expires_at,
+        current: () => available(service!, communityId), readBack: undefined }
     : await approval(service, scope, request.signal);
   // Recheck settled authority after verification, before the guarded batch.
-  if (checked.subject && (action || checked.readBack)) await authority();
+  if (checked.subject && (action || checked.readBack || member)) await authority();
   const at = now();
   const grant = checked.subject && (checked.expiresAt <= at || checked.current?.() === false)
     ? { access: "unavailable", subject: undefined } : checked;
@@ -169,8 +192,14 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
       AND ((account_id=? AND subject_hash<>?) OR (subject_hash=? AND account_id<>?)))`,
     values: [communityId, session?.account_id ?? null, grant.subject ?? null, grant.subject ?? null, session?.account_id ?? null],
   };
-  const state = db.prepare(`SELECT (${visible.sql}) AS visible, (${live.sql}) AS live, NOT ${unique.sql} AS conflict`)
-    .bind(...visible.values, ...live.values, ...unique.values);
+  // A legacy verifier can still serve an unconverted installation, but it
+  // cannot write around membership policy once the first member has joined.
+  const membership = member?.guard ?? (!store && installed.memberships && action
+    ? { sql: "NOT EXISTS (SELECT 1 FROM song_memberships WHERE community_id=?)", values: [communityId] }
+    : { sql: "1", values: [] });
+  const state = db.prepare(`SELECT (${visible.sql}) AS visible, (${live.sql}) AS live,
+    NOT (${unique.sql} AND ${membership.sql}) AS conflict`)
+    .bind(...visible.values, ...live.values, ...unique.values, ...membership.values);
   insist(!request.signal.aborted, "request_cancelled", 409);
   if (!action || !body || !session) {
     const page = await readThread(db, communityId, postId, session?.account_id, search.slice(8), state);
@@ -185,13 +214,14 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
       ...row, authorId, moderation: viewer?.access !== "verified" ? null : authorId === session?.author_id ? "delete" : owner ? "remove" : null,
     })), nextCursor: page.nextCursor };
   }
+  insist(grant.access !== "blocked", "membership_inactive", 403);
   insist(grant.access !== "verify", "verification_required", 403);
   insist(grant.subject, "verification_unavailable", 503);
   const account = session.account_id, subject = grant.subject;
   const requestId = body.requestId, payload = scope!.command!;
   const attempt = token(), target = action.kind === "comment" ? token() : action.commentId ?? postId;
   const referenced = action.kind === "comment" ? action.parentId : action.commentId;
-  const guards = [visible, live, unique];
+  const guards = [visible, live, unique, membership];
   if (referenced) guards.push({
     sql: `EXISTS (SELECT 1 FROM song_comments WHERE community_id=? AND post_id=? AND id=? AND body IS NOT NULL
       AND NOT ${isBlocked("song_comments.account_id")}${action.kind === "delete" ? " AND account_id=?" : ""})`,
@@ -213,20 +243,24 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
      SELECT ?,?,?,?,?, (SELECT coalesce(root_seq,seq) FROM song_comments WHERE id=?),?,? WHERE ${accepted}`
   ).bind(target, communityId, postId, account, action.parentId, action.parentId, at, action.body, requestId, attempt)
   : db.prepare(`UPDATE song_comments SET body=NULL WHERE id=? AND ${accepted}`).bind(target, requestId, attempt);
-  const [status, , , , receipt] = await db.batch<Record<string, unknown>>([
+  const enrollment = member?.enroll?.(subject, requestId, attempt);
+  const results = await db.batch<Record<string, unknown>>([
     state,
     db.prepare(`INSERT INTO song_commands SELECT ?,?,?,? WHERE ${guards.map(g => g.sql).join(" AND ")}
       ON CONFLICT(request_id) DO NOTHING`).bind(requestId, payload, attempt, target, ...guards.flatMap(g => g.values)),
     db.prepare(`INSERT INTO song_participants SELECT ?,?,? WHERE ${accepted} ON CONFLICT DO NOTHING`)
       .bind(communityId, account, subject, requestId, attempt),
+    ...(enrollment ? [enrollment] : []),
     effect,
-    db.prepare("SELECT payload_hash,target_id FROM song_commands WHERE request_id=?").bind(requestId),
+    db.prepare("SELECT payload_hash,target_id,attempt FROM song_commands WHERE request_id=?").bind(requestId),
   ]);
+  const status = results[0], receipt = results.at(-1)!;
   insist(status.results[0].visible, "public_song_not_found", 404);
   insist(status.results[0].live, "session_required", 401);
   const saved = receipt.results[0];
   insist(!status.results[0].conflict, "engagement_conflict", 409);
   if (!saved && action.kind === "delete") insist(false, "comment_author_required", 403);
+  if (enrollment) insist(saved?.attempt === attempt, "engagement_conflict", 409);
   insist(saved?.payload_hash === payload, "engagement_conflict", 409);
   return { requestId, targetId: saved.target_id };
 }
@@ -238,7 +272,8 @@ function liveSession(context: AuthContext, session: SongSession, at: number) {
       JOIN community_accounts a ON a.account_id=s.account_id
       JOIN application_identity i ON i.id=1 AND i.community_id=s.community_id AND i.community_origin=?
       WHERE s.session_hash=? AND s.community_id=? AND s.community_origin=? AND s.account_id=? AND s.binding_id=?
-        AND s.csrf_token=? AND s.expires_at>? AND b.subject=? AND a.author_id=? AND ${isBlocked("s.account_id")}=?)`,
+        AND s.csrf_token=? AND s.expires_at>? AND b.namespace='moss' AND b.network=6343
+        AND b.subject=? AND a.author_id=? AND ${isBlocked("s.account_id")}=?)`,
     values: [context.origin, session.session_hash, context.communityId, session.memberScope?.origin ?? context.origin, session.account_id,
       session.binding_id, session.csrf_token, at, session.wallet, session.author_id, session.blocked ? 1 : 0],
   };
