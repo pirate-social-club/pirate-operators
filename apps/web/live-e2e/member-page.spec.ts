@@ -1225,19 +1225,25 @@ test("chain waiting cannot retry a permanent community refusal", async ({ page }
   expect(requests).toBe(2);
 });
 
+function observeReads(page: Page, url: string) {
+  const counts = { started: 0, peak: 0, cancelled: 0 };
+  let active = 0;
+  page.on("request", request => {
+    if (request.url() !== url) return;
+    counts.started++;
+    counts.peak = Math.max(counts.peak, ++active);
+  });
+  page.on("requestfinished", request => { if (request.url() === url) active--; });
+  page.on("requestfailed", request => { if (request.url() === url) { active--; counts.cancelled++; } });
+  return counts;
+}
+
 for (const path of [clientRead, listRead, "/api/capabilities/opening"]) {
   test("superseded public request stops before its replacement " + path, async ({ page }) => {
     const visitor = await phone(page, host);
     await traceOpening(page, path);
     const url = origin + path;
-    let started = 0, active = 0, peak = 0, cancelled = 0;
-    page.on("request", request => {
-      if (request.url() !== url) return;
-      started++;
-      peak = Math.max(peak, ++active);
-    });
-    page.on("requestfinished", request => { if (request.url() === url) active--; });
-    page.on("requestfailed", request => { if (request.url() === url) { active--; cancelled++; } });
+    const counts = observeReads(page, url);
     let release!: () => void;
     const held = new Promise<void>(resolve => { release = resolve; });
     await page.route(url, async route => { await held; await route.fallback(); }, { times: 1 });
@@ -1247,20 +1253,180 @@ for (const path of [clientRead, listRead, "/api/capabilities/opening"]) {
           route.fulfill({ status: 502, headers: openingHeaders }), { times: 1 });
         await page.goto(host);
         await expect(again(page)).toBeVisible();
-        expect(started).toBe(1);
+        expect(counts.started).toBe(1);
         await again(page).click();
       } else {
         await page.goto(host + "/#video-" + sharedVideo);
         await expect(page).toHaveTitle(name);
-        await expect.poll(() => started).toBe(1);
+        await expect.poll(() => counts.started).toBe(1);
         // The linked read, unlike the list preload, starts only once Home mounts.
         await expect.poll(() => visitor.reads).toContain(listRead);
         await page.evaluate(() => { location.hash = "video-00000000-0000-4000-8000-000000000002"; });
       }
       await expect(page.getByText("Nothing here yet")).toBeVisible();
-      expect(started).toBe(2);
-      expect.soft(peak).toBe(1);
-      expect(cancelled).toBe(1);
+      expect(counts.started).toBe(2);
+      expect.soft(counts.peak).toBe(1);
+      expect(counts.cancelled).toBe(1);
     } finally { release(); }
   });
 }
+
+for (const hold of ["community", "Home module"]) {
+  test("Community takes the pending Home list while waiting for " + hold, async ({ page }) => {
+    const visitor = await phone(page, host);
+    await traceOpening(page, listRead);
+    const headers = openingHeaders;
+    for (const path of ["/api/capabilities/opening", "/api/capabilities"])
+      await page.route(origin + path, route => route.fulfill({ headers, json: {
+        schema: "pirate.community-capabilities/1", policyVersion: policy, publicVideo: true,
+        signIn: false, creatorConnection: false, upload: false, publication: false,
+      } }));
+    await page.route(origin + "/api/public/authors?*", route => route.fulfill({
+      headers, json: { schema: "pirate.community-profile-list/1", communityId, profiles: [] },
+    }));
+    const playbackUrl = "/api/media/" + sharedVideo + "/playback";
+    await page.route(origin + playbackUrl, route => route.fulfill({ headers, status: 404 }));
+    const url = origin + listRead;
+    const counts = observeReads(page, url);
+    let release!: () => void, resume!: () => void;
+    const list = new Promise<void>(resolve => { release = resolve; });
+    const pending = new Promise<void>(resolve => { resume = resolve; });
+    let waiting = false, lists = 0;
+    await page.route(url, async route => {
+      if (++lists === 1) await list;
+      await route.fulfill({ headers, json: { version: MEDIA_VERSION, cursor: null, items: [{
+        id: sharedVideo, authorId: catalogAuthorId, songPostId: catalogPostId, songKey: catalogPostId,
+        songRevision: 1, title: "Clip", readyAt: 1, durationMs: 4000, playbackUrl,
+      }] } });
+    });
+    const inventory = JSON.parse(await readFile(join(root, "bundle/inventory.json"), "utf8"));
+    const chunk = inventory.initial.find((file: string) => /\/home-feed-[^/]+\.js$/.test(file));
+    expect(chunk).toBeTruthy();
+    await page.route(hold === "community" ? origin + communityRead : host + chunk, async route => {
+      waiting = true;
+      await pending;
+      await route.fallback();
+    });
+    const app = page.waitForRequest(origin + "/api/capabilities");
+    try {
+      await page.goto(host, { waitUntil: "commit" });
+      await app;
+      await expect.poll(() => waiting && lists === 1).toBe(true);
+      if (hold === "Home module") {
+        await expect(page).toHaveTitle(name);
+        await expect(page.locator('main[data-video-feed="loading"]')).toBeVisible();
+      }
+      await page.evaluate(() => new Promise<void>(resolve => {
+        addEventListener("hashchange", () => resolve(), { once: true });
+        location.hash = "/community";
+      }));
+      if (hold === "community") resume();
+      await expect(page.locator("[data-community-page]")).toBeVisible();
+      // Give the lazy Community reader time to ask while the preload is still held.
+      await pause(500);
+      release();
+      await expect(page.locator('[data-media-post="' + sharedVideo + '"]')).toBeVisible();
+      console.log("Community list", hold, counts);
+      expect.soft(counts.peak).toBe(1);
+      expect(counts.started - counts.cancelled).toBe(1);
+      expect(visitor.refused).toEqual([]);
+    } finally { resume(); release(); }
+  });
+}
+
+function documents(page: Page) {
+  let count = 0;
+  page.on("request", request => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) count++;
+  });
+  return () => count;
+}
+
+for (const [status, first] of [[403, "list"], [403, "link"], [408, "list"], [429, "link"]] as const) {
+  test("list " + status + " with linked 502, " + first + " first", async ({ page }) => {
+    await page.clock.install();
+    const visitor = await phone(page, host);
+    const loads = documents(page);
+    const urls = { list: origin + listRead, link: origin + listRead + "?video=" + sharedVideo };
+    const order: string[] = [];
+    const counts = { list: 0, link: 0 };
+    const firstDone = page.waitForEvent("requestfinished", request => request.url() === urls[first]);
+    let restored = false;
+    for (const kind of ["list", "link"] as const) {
+      await page.route(urls[kind], async route => {
+        counts[kind]++;
+        if (restored) return route.fallback();
+        if (kind !== first) await firstDone;
+        order.push(kind);
+        await route.fulfill({ headers: openingHeaders, status: kind === "list" ? status : 502,
+          json: { error: "unavailable" } });
+      });
+    }
+    await page.goto(host + "/#video-" + sharedVideo);
+    await expect.poll(() => order.length).toBe(2);
+    expect(order[0]).toBe(first);
+    await pause(150);
+    if (status !== 403) restored = true;
+    await page.clock.fastForward(2500);
+    if (status === 403) {
+      await expect(again(page)).toBeVisible();
+      await page.clock.fastForward(5000);
+      await pause(300);
+      console.log("refused list", first, counts, loads(), visitor.reads.filter(path => path === probe).length);
+      expect.soft(counts).toEqual({ list: 1, link: 1 });
+      expect.soft(loads()).toBe(1);
+      expect.soft(visitor.reads).not.toContain(probe);
+      restored = true;
+      await again(page).click();
+    }
+    await expect(page.getByText("Nothing here yet", { exact: true })).toBeVisible();
+    expect(counts).toEqual({ list: 2, link: 2 });
+    expect(loads()).toBe(1);
+    expect(visitor.reads).not.toContain(probe);
+  });
+}
+
+test("a community 403 with stalled JSON stays refused past the opening deadline", async ({ page }) => {
+  await page.clock.install();
+  const visitor = await phone(page, host);
+  const loads = documents(page);
+  let requests = 0, restored = false;
+  const url = origin + communityRead;
+  await page.route(url, route => {
+    requests++;
+    return restored ? route.fallback() : route.fulfill({
+      status: 403, headers: openingHeaders, contentType: "application/json", body: '{"error":',
+    });
+  });
+  // Playwright fulfils a whole body. Keep the actual status, headers and bytes
+  // but withhold the end of the stream, including from any cloned reader.
+  await page.addInitScript(url => {
+    const send = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      const response = await send(input, init);
+      if (String(input) !== url || response.status !== 403) return response;
+      const body = response.body!.pipeThrough(new TransformStream({
+        flush: () => new Promise<void>(() => {}),
+      }));
+      document.documentElement.dataset.refused = response.headers.get("content-type") ?? "";
+      return new Response(body, response);
+    };
+  }, url);
+  await page.goto(host);
+  await expect(page.locator("html")).toHaveAttribute("data-refused", /application\/json/);
+  await expect.soft(again(page)).toBeVisible({ timeout: 1500 });
+  await page.clock.fastForward(26_000);
+  await expect(again(page)).toBeVisible();
+  await page.clock.fastForward(5000);
+  await pause(300);
+  console.log("stalled 403", requests, loads(), visitor.reads.filter(path => path === probe).length);
+  expect.soft(requests).toBe(1);
+  expect.soft(loads()).toBe(1);
+  expect.soft(visitor.reads).not.toContain(probe);
+  await expect(again(page)).toBeVisible();
+  restored = true;
+  await again(page).click();
+  await expect(page.getByText("Nothing here yet", { exact: true })).toBeVisible();
+  expect(requests).toBe(2);
+  expect(loads()).toBe(1);
+});
