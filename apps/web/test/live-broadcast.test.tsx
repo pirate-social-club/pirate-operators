@@ -1314,6 +1314,7 @@ const publicChat = (broadcast: LiveBroadcastView) =>
   Response.json({ broadcast, chat: { cursor: "start", reset: true, messages: [] } });
 
 async function mountHostChat(overrides: Partial<LiveBroadcastPorts> = {}) {
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   const live = hostChat({ csrf: () => "token", signIn: vi.fn() });
   const ui = await mountMobileLive({
     openPreview: async () => fakeStream([new FakeTrack("video", "front"), new FakeTrack("audio", "mic")]),
