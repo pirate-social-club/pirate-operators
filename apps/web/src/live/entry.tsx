@@ -8,6 +8,7 @@ import { createOpenDraws, LOTTERY } from "../shell/open-draws.ts";
 import { FeedWithLivestream } from "../shell/your-livestream.tsx";
 import { createSavedStudyHistory } from "../study/saved-history.ts";
 import { createSavedKaraokeHistory } from "../karaoke/saved-history.ts";
+import { createSongVerification, type SongVerificationFixture } from "../shell/song-verification.tsx";
 import { createCommunityProfileIntegration } from "../shell/profiles/integration.ts";
 import {
   loadProfilePages,
@@ -246,7 +247,7 @@ function studyAvailable(
   return Boolean(caps?.study === true && songOffersStudy(song));
 }
 
-export function App(props: { integrations?: ShellIntegrations } = {}) {
+export function App(props: { integrations?: ShellIntegrations; songVerification?: SongVerificationFixture } = {}) {
   const slug = /^\/posts\/([a-z0-9][a-z0-9-]{1,80})\/?$/.exec(location.pathname)?.[1];
   if (slug) {
     if (publicService && !memberGeneration) return <UnavailablePage title={liveUnavailable} />;
@@ -273,7 +274,13 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       </Show>
     </>;
   }
-  return <CommunityPage integrations={props.integrations} />;
+  // Only an injected simulation supplies a song verifier. The normal entry leaves it absent.
+  if (!props.songVerification) return <CommunityPage integrations={props.integrations} />;
+  const verification = createSongVerification(props.songVerification);
+  return <>
+    <CommunityPage integrations={{ ...props.integrations, version: 1, verifySongEngagement: verification.verify }} />
+    <verification.Sheet />
+  </>;
 }
 
 function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (auth: ChatAuth) => void }) {

@@ -24,7 +24,8 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   let input: HTMLInputElement | undefined;
   const song = () => JSON.stringify([props.communityId, post()]);
   const identity = createMemo(() => JSON.stringify([song(), props.session?.authorId, props.session?.csrf,
-    props.session?.communityId, props.session?.blocked, props.settling, props.sessionPending]));
+    props.session?.communityId, props.session?.blocked, props.settling, props.sessionPending,
+    !!props.integrations?.verifySongEngagement]));
   const draftKey = () => JSON.stringify([song(), props.session?.authorId]);
   const thread = () => {
     const response = data();
@@ -37,6 +38,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   const canJoin = () => props.session
     ? eligible() && access() === "verify" && !!props.integrations?.verifySongEngagement
     : thread()?.participation === true && notice() !== unavailable && props.canSignIn && !!props.signInForSong;
+  const canDraft = () => verified() || (!!props.session && canJoin());
   const parent = (id: string | null, page = thread()) =>
     page?.comments.find(row => row.id === id && row.parentId === null);
   const permitted = (next: Command, page = thread()) => {
@@ -68,7 +70,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     setDraft(value);
   };
   const edit = (value: string) => {
-    if (!verified() || inputLocked()) return;
+    if (!canDraft() || inputLocked()) return;
     const next = new Map(draft().text);
     if (value) next.set(draft().target, value);
     else next.delete(draft().target);
@@ -248,20 +250,29 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     return pending ?? Object.freeze({ ...action, communityId, authorId, requestId: crypto.randomUUID() });
   };
 
-  async function authorize(scope: Scope, next?: Command) {
+  async function authorize(scope: Scope, next: Command) {
     const verify = props.integrations?.verifySongEngagement;
-    if (!verify || (!next && verified())) return verified();
+    if (!verify) return verified();
+    const session = props.session;
+    if (!active(scope) || !eligible() || !session?.csrf || session.authorId !== next.authorId ||
+        next.communityId !== props.communityId) return false;
     try {
-      const checked = await verify({
-        communityId: props.communityId, postId: post()!, authorId: props.session!.authorId,
+      const checked = await verify(Object.freeze({
+        communityId: next.communityId, postId: post()!, authorId: next.authorId, csrf: session.csrf,
         signal: scope.stop.signal, command: next,
-      });
-      if (!checked || !active(scope)) return false;
+      }));
+      if (!checked || !active(scope) || verify !== props.integrations?.verifySongEngagement) return false;
       const fresh = await read(scope);
-      if (!fresh || !active(scope)) return false;
+      if (!fresh || !active(scope) || verify !== props.integrations?.verifySongEngagement) return false;
       if (verified()) return true;
-    } catch {
-      // A cancelled or failed verification cannot authorize a command.
+    } catch (error) {
+      if (!active(scope)) return false;
+      if (error instanceof DiscussionSessionExpired) {
+        await suspend();
+        return false;
+      }
+      // A refusal may reflect a revoked membership or a removed post.
+      if (!await read(scope)) return false;
     }
     if (active(scope)) setNotice("Couldn’t verify your account.");
     return false;
@@ -327,7 +338,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         return;
       }
       const next = intent.kind === "vote" ? command({ ...intent, version: before.voteVersion }) : undefined;
-      if (!await authorize(scope, next) || !active(scope)) return;
+      if (next && (!await authorize(scope, next) || !active(scope))) return;
       // Only Cancel can leave a saved reply whose parent has disappeared.
       if (intent.kind === "compose" && missingParent() && text()) return;
       const fresh = row();
@@ -346,7 +357,8 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   }
   async function change(action: Action) {
     const scope = current;
-    if (!scope || !active(scope) || locked() || !verified()) return;
+    if (!scope || !active(scope) || locked() || !canDraft()) return;
+    if (!verified() && (action.kind !== "comment" || pendingComment())) return;
     const next = command(action);
     if (!permitted(next)) return;
     const retrying = draft().uncertain?.includes(next);
@@ -356,10 +368,10 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       const approved = scope.approved === next;
       scope.approved = undefined;
       if ((!approved && !await authorize(scope, next)) || !active(scope)) return;
-      // Verification normally refreshes the row. If it ran earlier or the
-      // fixture has no hook, refresh the target before a reply or moderation retry.
+      // An earlier Verify tap cannot vouch for membership at the later Send.
+      // Without a hook, refresh reply and moderation targets before retrying.
       const needsRow = next.kind === "comment" ? next.parentId !== null : next.kind !== "vote";
-      if (retrying && needsRow && (approved || !props.integrations?.verifySongEngagement) && !await read(scope)) return;
+      if (retrying && (approved || (needsRow && !props.integrations?.verifySongEngagement)) && !await read(scope)) return;
       if (!active(scope) || (retrying && !draft().uncertain?.includes(next))) return;
       await send(scope, next);
     } finally {
@@ -367,14 +379,14 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     }
   }
   return {
-    thread, verified, canJoin, busy, locked, notice, text, target, replying, missingParent, tooLong, edit, load,
+    thread, verified, canJoin, canDraft, busy, locked, notice, text, target, replying, missingParent, tooLong, edit, load,
     verify: () => request(),
     inputLocked, pendingComment: () => !!pendingComment(), uncertain: () => !!draft().uncertain?.length,
     bind: (element: HTMLInputElement) => { input = element; },
     vote: (commentId: string | null, vote: Vote) => request({ kind: "vote", commentId, vote }),
     compose: (parentId: string | null = null) => request({ kind: "compose", parentId }),
     cancelReply: () => {
-      if (!locked() && verified()) {
+      if (!locked() && canDraft()) {
         current!.approved = undefined;
         save({ ...draft(), target: null });
         focus();

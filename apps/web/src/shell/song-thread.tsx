@@ -75,6 +75,7 @@ function Message(props: { row: Comment; discussion: Discussion }) {
 export function SongThread(props: { discussion: Discussion; handle?: string | null; avatar?: string | null }) {
   const discussion = props.discussion;
   const label = () => discussion.replying() ? "Add a reply" : "Add a comment";
+  const verifyRetry = () => !discussion.verified() && discussion.pendingComment() && !discussion.missingParent();
   const sendLabel = () => (discussion.replying() ? "Send reply" : "Send comment") +
     (discussion.pendingComment() ? " again" : "");
   return (
@@ -82,13 +83,13 @@ export function SongThread(props: { discussion: Discussion; handle?: string | nu
       <Show when={discussion.thread()}>
         {thread => (
           <div class="fixed inset-x-0 bottom-0 z-30 border-t border-border-soft bg-background px-5 pt-3 pb-[calc(1rem+env(safe-area-inset-bottom))] md:static md:border-0 md:p-0">
-            <Show when={discussion.verified()} fallback={
+            <Show when={discussion.canDraft() && !verifyRetry()} fallback={
               <Show when={discussion.canJoin()} fallback={
                 <p class="text-sm text-muted-foreground">
                   {thread().viewer?.access === "blocked" ? "You can’t vote or comment here." : "Human verification is unavailable. You can still read and listen."}
                 </p>
               }>
-                <Show when={discussion.pendingComment() && !discussion.missingParent()} fallback={
+                <Show when={verifyRetry()} fallback={
                   <Button class="w-full" disabled={discussion.locked()} onClick={() => void discussion.compose()}>Join to comment</Button>
                 }>
                   <p role="status">Verify to check your unconfirmed change.</p>
