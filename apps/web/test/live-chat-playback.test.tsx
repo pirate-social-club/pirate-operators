@@ -150,8 +150,40 @@ test.each(["hls", "native"] as const)("a picture that stands still hides the cha
   ui.say("They play Harbor Lights now");
   expect(ui.log()).toBeNull();
   expect(ui.button("Back to live")).toBeUndefined();
+  ui.edge(105);
   ui.at.time += 1;
   ui.tell("timeupdate");
+  expect(ui.log()).toContain("They play Harbor Lights now");
+  expect(ui.field()!.value).toBe("Is the album out too?");
+  expect(ui.send).not.toHaveBeenCalled();
+});
+
+test.each(["hls", "native"] as const)("a read of the page that hangs hides no standstill (%s)", async (kind) => {
+  const ui = await watch(kind);
+  ui.write("Is the album out too?");
+  await ui.settle(6_000);
+  const read = vi.fn(() => new Promise(() => {}));
+  vi.stubGlobal("fetch", read);
+  await ui.settle(4_000);
+  ui.say("They play Harbor Lights now");
+  expect(ui.log()).toBeNull();
+  expect(ui.field()).toBeNull();
+  expect(ui.button("Send")).toBeUndefined();
+  // The picture goes on, but the playlist is still the old one: it is later than it looks.
+  await ui.settle(5_000);
+  ui.at.time += 1;
+  ui.tell("playing", "timeupdate");
+  await ui.settle(2_000);
+  expect(ui.log()).toBeNull();
+  // One request is on its way, and watching the picture adds none.
+  expect(read).toHaveBeenCalledTimes(1);
+  ui.edge(118);
+  if (kind === "native") {
+    ui.tell("timeupdate");
+    expect(ui.log()).toBeNull();
+    ui.button("Back to live")!.click();
+  } else ui.at.time = 106;
+  ui.tell("seeked", "timeupdate");
   expect(ui.log()).toContain("They play Harbor Lights now");
   expect(ui.field()!.value).toBe("Is the album out too?");
   expect(ui.send).not.toHaveBeenCalled();

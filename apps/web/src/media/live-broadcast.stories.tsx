@@ -218,9 +218,11 @@ export const MobileLive: Story = {
   globals: { viewport: { value: "livePhone" } },
   play: async ({ canvasElement }) => {
     const canvas = await goLive(canvasElement);
-    // Only the picture, the running time, the camera switch, the microphone and End live.
+    // Only the picture, the running time, End live, the camera switch and the microphone.
     await expect(canvas.getAllByRole("button").map(button => button.getAttribute("aria-label") ?? button.textContent))
-      .toEqual(["Flip camera", "Turn microphone off", "End live"]);
+      .toEqual(["End live", "Flip camera", "Turn microphone off"]);
+    // End live is small and at the top, beside the running time.
+    await expect(canvas.getByRole("button", { name: "End live" }).getBoundingClientRect().bottom).toBeLessThan(80);
     await expect(canvas.getByRole("timer")).toHaveTextContent("Live 12:36");
     await expect(canvas.queryByRole("heading", { name: "Saturday studio session" })).toBeNull();
     await expect(canvas.queryByText(/post link/i)).toBeNull();
@@ -492,13 +494,13 @@ export const CameraOffArabic: Story = {
 // Live chat (Paper Flows/Live/Chat, a2OD9). It never leaves the page here.
 const labels = (canvas: ReturnType<typeof within>) =>
   canvas.getAllByRole("button").map((button: HTMLElement) => button.getAttribute("aria-label") ?? button.textContent);
-/** The chat comes with the live, and End live keeps its place. */
+/** The chat comes with the live. */
 export const MobileChat: Story = {
   name: "Mobile chat", globals: { viewport: { value: "livePhone" } }, args: { chat: true },
   play: async ({ canvasElement }) => {
     const canvas = await goLive(canvasElement);
     await expect(within(canvas.getByRole("log", { name: "Chat" })).getByText("Host")).toBeVisible();
-    // The bottom is for writing: End live stands beside the running time.
+    // End live stands where it does without a chat.
     await expect(labels(canvas)).toEqual(["End live", "Flip camera", "Turn microphone off", "Hide chat"]);
     const end = canvas.getByRole("button", { name: "End live" }).getBoundingClientRect();
     await expect(end.bottom).toBeLessThan(80);

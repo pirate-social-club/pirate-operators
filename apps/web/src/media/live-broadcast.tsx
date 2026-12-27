@@ -1160,15 +1160,14 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
             <IconX class="size-[22px]" />
           </Button>
         }>
-          {/* With a chat the bottom is for writing, so End live stands up here. */}
-          <Show when={props.chat} fallback={<div class="pt-3">{runningTime()}</div>}>
-            <div class="flex items-center gap-3 pt-1.5">
-              {runningTime()}
-              {endLiveAction("h-11 rounded-full px-4")}
-            </div>
-          </Show>
+          {/* The bottom is the best place on a phone, and not for ending. */}
+          <div class="flex items-center gap-3 pt-1.5">
+            {runningTime()}
+            {endLiveAction("h-11 rounded-full px-4")}
+          </div>
         </Show>
-        <div class="flex flex-col items-center gap-2">
+        {/* In a low window a column would reach under the keyboard of a host who types. */}
+        <div class={`flex flex-col items-center gap-2 ${props.chat ? "[@media(max-height:500px)_and_(min-width:480px)]:flex-row" : ""}`}>
           {flipButton()}
           {micButton(true)}
           {chatButton(true)}
@@ -1183,10 +1182,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       </Show>
       {liveStatus()}
       {/* The messages give way to the row at the top and leave the buttons their
-          side. In a low window the field, over a keyboard, does so too. */}
+          side. In a low and narrow window the field, over a keyboard, does so too. */}
       <div
         class={`absolute inset-x-0 bottom-0 z-20 gap-4 px-4 ${chat()
-          ? "flex max-h-[calc(100%-env(safe-area-inset-top,0px)-4rem)] flex-col justify-end [@media(max-height:500px)]:me-16"
+          ? "flex max-h-[calc(100%-env(safe-area-inset-top,0px)-4rem)] flex-col justify-end [@media(max-height:500px)_and_(max-width:479px)]:me-16"
           : "grid pb-[calc(env(safe-area-inset-bottom)+2rem)]"}`}
         style={chat() ? { "padding-bottom": keyboard() ? `${keyboard() + 12}px` : "calc(env(safe-area-inset-bottom, 0px) + 1.25rem)" } : {}}
       >
@@ -1195,12 +1194,12 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
           {(shown) => (
             <div class="flex min-h-0 min-w-0 flex-col justify-end gap-4" data-live-chat>
               <LiveChatMessages chat={shown()} picture view={chatView} words={chatWords}
-                class="me-16 max-h-[min(16.5rem,35dvh)] pt-6 [mask-image:linear-gradient(transparent,black_1.5rem)] [@media(max-height:500px)]:me-0" />
+                class="me-16 max-h-[min(16.5rem,35dvh)] *:pt-6 [mask-image:linear-gradient(transparent,black_1.5rem)] [@media(max-height:500px)]:me-0" />
               <LiveChatField chat={shown()} picture view={chatView} words={chatWords} />
             </div>
           )}
         </Show>
-        <Show when={broadcast()} fallback={
+        <Show when={!broadcast()}>
           <div class="grid gap-4">
             <div class="grid gap-1">
               <h2 class="break-words text-xl font-semibold leading-7">{name()}</h2>
@@ -1208,8 +1207,6 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
             </div>
             {goLiveAction(true)}
           </div>
-        }>
-          <Show when={!props.chat}>{endLiveAction(actionClass(true))}</Show>
         </Show>
       </div>
     </section>

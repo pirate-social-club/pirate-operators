@@ -303,6 +303,40 @@ async function verifySidewaysLive(page, presses) {
   await expect(log).toBeVisible();
 }
 
+// Of a phone held sideways a keyboard leaves 140 pixels. A host who types can still
+// reach every button there, and what was typed stays.
+async function verifySidewaysTyping(page) {
+  const draft = "Thanks for coming";
+  const field = page.locator("input[name=live-chat]");
+  await field.fill(draft);
+  await page.evaluate(() => {
+    Object.defineProperty(window.visualViewport, "height", { configurable: true, value: window.innerHeight - 180 });
+    window.visualViewport.dispatchEvent(new Event("resize"));
+  });
+  const seen = (box) => assert(box && box.y >= 0 && box.y + box.height <= 140, "Under the keyboard: " + JSON.stringify(box));
+  const press = async (name) => {
+    const button = page.getByRole("button", { name, exact: true });
+    seen(await button.boundingBox());
+    await button.click({ timeout: 5000 });
+  };
+  for (const name of ["Turn microphone off", "Turn microphone on"]) {
+    await field.focus();
+    seen(await field.boundingBox());
+    await press(name);
+  }
+  await field.focus();
+  await press("Hide chat");
+  await expect(field).toHaveCount(0);
+  await press("Show chat");
+  await expect(field).toHaveValue(draft);
+  await field.focus();
+  await press("End live");
+  await page.getByRole("dialog").getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(field).toHaveValue(draft);
+  await expect(page.locator("[data-live-chat-message]")).toHaveCount(50);
+}
+
 const server = await preview({
   configFile: false,
   build: { outDir: root },
@@ -364,8 +398,7 @@ try {
           await press("Turn microphone off");
           await press("Turn microphone on");
         });
-        await page.getByRole("button", { name: "End live", exact: true }).click({ timeout: 5000 });
-        await expect(page.getByRole("dialog")).toBeVisible();
+        await verifySidewaysTyping(page);
       }
       if (id.endsWith("-arabic")) {
         const overflow = await page.evaluate(

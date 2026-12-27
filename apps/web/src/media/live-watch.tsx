@@ -208,8 +208,6 @@ export function LiveWatchPage(props: {
       }
     } finally {
       reading = false;
-      // Also after a read that failed: the chat may still be coming in.
-      if (!disposed) noteBehindLive();
       if (retryRequested && !disposed) {
         retryRequested = false;
         void readBroadcast(true);
@@ -250,7 +248,11 @@ export function LiveWatchPage(props: {
     return () => read.abort();
   });
   void readBroadcast(true);
-  const metadataTimer = setInterval(() => void readBroadcast(), 2_000);
+  const metadataTimer = setInterval(() => {
+    // Not after the read, which can hang or fail while the chat still comes in.
+    noteBehindLive();
+    void readBroadcast();
+  }, 2_000);
 
   const publishMeasurements = (next: { firstPictureMs?: number; cameraDelayMs?: number; stalls?: number; playbackError?: string }) => {
     const merged = { ...measurements(), ...next };
@@ -331,21 +333,32 @@ export function LiveWatchPage(props: {
     const target = Math.max(seekable.start(last), seekable.end(last) - 12);
     if (Number.isFinite(target) && target > media.currentTime) media.currentTime = target;
   };
-  let stoodAt = -1;
-  let stoodSinceMs = 0;
+  const knownEdge = (media: HTMLVideoElement) => hls ? hls.latestLevelDetails?.edge
+    : media.seekable?.length ? media.seekable.end(media.seekable.length - 1) : undefined;
+  let stood: { readonly at: number; readonly sinceMs: number; readonly edge?: number } | undefined;
+  let oldEdge: number | undefined;
   const noteBehindLive = () => {
     const watching = !!video && !video.ended && measurements().firstPictureMs !== undefined;
     const far = watching && (!!hls || video!.seekable?.length > 0) && farBehind(video!);
     // hls.js returns to the live edge by itself. The phone's own player stays
     // where the viewer paused or went back to, so there the page offers the way.
     setFarBack(!hls && far);
-    if (video && (video.paused || video.currentTime !== stoodAt)) {
-      stoodAt = video.currentTime;
-      stoodSinceMs = performance.now();
+    if (!watching || !video) {
+      stood = oldEdge = undefined;
+      setLate(false);
+      return;
     }
+    const nowMs = performance.now();
+    const edge = knownEdge(video);
     // Twelve seconds behind at best, a picture that stands still for eight is as
     // late as one twenty behind, also while the playlist itself does not grow.
-    setLate(far || (watching && performance.now() - stoodSinceMs >= 8_000));
+    const still = !!stood && nowMs - stood.sinceMs >= 8_000;
+    // It stays late when it moves again, until the playlist says how late.
+    if (still && edge === stood!.edge) oldEdge = edge;
+    else if (edge !== oldEdge) oldEdge = undefined;
+    const moved = !stood || video.paused || video.currentTime !== stood.at;
+    if (moved) stood = { at: video.currentTime, sinceMs: nowMs, edge };
+    setLate(far || (still && !moved) || oldEdge !== undefined);
   };
   const backToLive = () => {
     if (!video) return;
@@ -1058,7 +1071,7 @@ export function LiveWatchPage(props: {
                     <Show when={wide()}>{hostName("shrink-0 text-lg leading-7")}</Show>
                     <LiveChatMessages
                       chat={props.chat!}
-                      class="max-h-[min(16.5rem,35dvh)] w-full pt-6 [mask-image:linear-gradient(transparent,black_1.5rem)]"
+                      class="max-h-[min(16.5rem,35dvh)] w-full *:pt-6 [mask-image:linear-gradient(transparent,black_1.5rem)]"
                       hostId={current().authorId}
                       picture
                       view={chatView}
