@@ -220,6 +220,9 @@ function studio() {
   const transport: typeof fetch = async (url, init) => {
     const path = String(url), method = init?.method ?? "GET";
     if (method !== "GET") service.calls.push(`${method} ${path.split("/").slice(4).join("/") || path}`);
+    if (path === "/api/uploads/" + submissionId)
+      return Response.json({ submissionId, postId, state: sealed ? "sealed" : master ? "uploaded" : "reserved",
+        choices: { artist: service.artist ?? null, artwork: service.cover, revision: "fixture" } });
     if (path.endsWith("/artwork")) {
       assert.equal(new Headers(init?.headers).get("x-csrf-token"), "csrf-fixture");
       if (service.refuse) return service.refuse();
@@ -228,12 +231,12 @@ function studio() {
         service.cover = await hash(init!.body as Blob);
       } else service.cover = null;
       if (service.cover_reply) return service.cover_reply();
-      return Response.json({ artwork: service.cover ? { sha256: service.cover, byteLength: 1 } : null });
+      return Response.json({ revision: "fixture", artwork: service.cover ? { sha256: service.cover, byteLength: 1 } : null });
     }
     if (path.endsWith("/artist")) {
       if (service.refuse) return service.refuse();
       service.artist = JSON.parse(String(init?.body)).artist;
-      return Response.json({ artist: service.artist });
+      return Response.json({ revision: "fixture", artist: service.artist });
     }
     if (path === "/api/uploads" && method === "POST") {
       // The release itself does not mention a cover: the service refuses it.
@@ -392,4 +395,39 @@ test("a chosen picture that can no longer be read is refused with a reason", asy
     prepareCover(gone),
     (failure) => failure instanceof CoverError && failure.message === "That image didn’t work. Choose another.",
   );
+});
+
+test("Publish compares the prepared artist and artwork again after reopening", async () => {
+  const s = studio(), input = release({ artist: "Fixture band", cover: cover(1) });
+  await s.open().prepare(input);
+  s.service.artist = undefined;
+  s.service.cover = null;
+  const page = s.open();
+  await page.restore();
+  await page.publish();
+  assert.equal(s.service.artist, input.artist);
+  assert.equal(s.service.cover, await hash(input.cover!));
+  assert.equal(s.saved()?.jobId, jobId);
+});
+
+test("stale Prepare and Publish cannot change another tab's saved replacement", async () => {
+  const s = studio(), first = s.open(), other = s.open();
+  await first.prepare(release({ cover: cover(1) }));
+  await other.restore();
+  await other.prepare(release({ cover: cover(2) }));
+  await assert.rejects(first.prepare(release({ cover: cover(3) })));
+  await assert.rejects(first.publish());
+  assert.equal(s.service.cover, await hash(cover(2)));
+  assert.equal(s.saved()?.jobId, undefined);
+});
+
+test("a new remote cover survives both an old removal and a reopened Publish", async () => {
+  const s = studio(), first = s.open();
+  await first.prepare(release({ cover: cover(1) }));
+  const newer = await hash(cover(2));
+  s.service.cover = newer;
+  await assert.rejects(first.prepare(release({ cover: null })));
+  await assert.rejects(s.open().publish());
+  assert.equal(s.service.cover, newer);
+  assert.equal(s.saved()?.jobId, undefined);
 });

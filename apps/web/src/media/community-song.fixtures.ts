@@ -82,6 +82,8 @@ export function service() {
     stems: Record<string, { slot: string; state: string; sha256: string; byteLength: number }>;
     jobId: string | null;
     leased: Set<string>;
+    uploading?: boolean;
+    choices: { artist: string | null; artwork: string | null; revision: string; artworkRemoved?: boolean; artistRemoved?: boolean };
   }
   const uploads: Upload[] = [];
   // Uploads the community has deleted, and ones it is part way through deleting.
@@ -119,6 +121,7 @@ export function service() {
           stems: {},
           jobId: null,
           leased: new Set(),
+          choices: { artist: null, artwork: null, revision: "initial" },
         };
         uploads.push(upload);
       }
@@ -131,7 +134,7 @@ export function service() {
           submissionId: row.submissionId,
           postId: row.postId,
           title: row.title,
-          state: sweeping.has(row.submissionId) ? "uploading" : row.audio ? "uploaded" : "reserved",
+          state: sweeping.has(row.submissionId) || row.uploading || row.leased.has("audio") ? "uploading" : row.audio ? "uploaded" : "reserved",
           jobId: state.hideJob ? null : row.jobId,
         })),
       });
@@ -178,7 +181,8 @@ export function service() {
       return Response.json({
         submissionId: upload.submissionId,
         postId: upload.postId,
-        state: sweeping.has(upload.submissionId)
+        choices: upload.choices,
+        state: sweeping.has(upload.submissionId) || upload.uploading || upload.leased.has("audio")
           ? "uploading"
           : upload.jobId ? "sealed" : upload.audio ? "uploaded" : "reserved",
       });
@@ -189,7 +193,13 @@ export function service() {
       if (kind === "seal") return refused("upload_not_complete");
       return slot ? refused("master_upload_required") : Response.json({ stems: [] });
     }
+    if (kind === "artist") {
+      const artist = JSON.parse(String(init?.body)).artist;
+      Object.assign(upload.choices, { artist, revision: crypto.randomUUID() });
+      return Response.json({ artist, revision: upload.choices.revision });
+    }
     if (kind === "audio") {
+      upload.uploading = false;
       upload.audio = true;
       return Response.json({ uploaded: true });
     }
@@ -208,11 +218,17 @@ export function service() {
   const cover = async (path: string, method: string, init?: RequestInit) => {
     if (removed.has(path.split("/")[3]!))
       return Response.json({ error: "submission_not_found" }, { status: 404 });
-    if (method === "DELETE") return Response.json({ artwork: null });
+    const choices = uploads.find(row => row.submissionId === path.split("/")[3])!.choices;
+    const revision = crypto.randomUUID();
+    if (method === "DELETE") {
+      Object.assign(choices, { artwork: null, artworkRemoved: true, revision });
+      return Response.json({ artwork: null, revision });
+    }
     const bytes = await (init!.body as File).arrayBuffer();
     const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
     const sha256 = "0x" + [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-    return Response.json({ artwork: { sha256 } });
+    Object.assign(choices, { artwork: sha256, artworkRemoved: false, revision });
+    return Response.json({ artwork: { sha256 }, revision });
   };
   const transport: typeof fetch = async (input, init) => {
     const path = String(input), method = init?.method ?? "GET";
@@ -223,9 +239,14 @@ export function service() {
     // through stays claimed until its lease runs out.
     if (fault === "drop") {
       const upload = uploads.find((row) => path.includes(`/${row.submissionId}/`));
+      if (upload && at === "audio") upload.uploading = true;
       upload?.leased.add(at!);
       throw new TypeError("Failed to fetch");
     }
+    // A service refusal before the server can accept a seal. A lost reply
+    // or an unspecified 5xx after acceptance is a different fault.
+    if (at === "seal" && fault === 503)
+      return Response.json({ error: "owner_authorization_unavailable" }, { status: 503 });
     if (typeof fault === "number") return Response.json({ error: "refused" }, { status: fault });
     if (typeof fault === "object") return Response.json(fault, { status: 409 });
     if (method === "PUT" && at) {
@@ -279,6 +300,7 @@ export function service() {
           stems: {},
           jobId: null,
           leased: new Set(),
+          choices: { artist: null, artwork: null, revision: "initial" },
         });
       }
     },

@@ -259,3 +259,55 @@ test("a song without a cover is published as before", { timeout: 300_000 }, asyn
   assert.equal("artworkUrl" in post, false);
   assert.equal((await f.application.fetch(artworkPath)).status, 404);
 });
+
+test("owned choices protect artist, artwork and seal against another device", { timeout: 300_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true });
+  t.after(f.close);
+  const owner = await f.login(), other = await f.login("other");
+  const { env, fetch } = f.application;
+  let race: (() => Promise<void>) | undefined;
+  beforeTransactions(env, async kind => {
+    if (kind !== "sealing") return;
+    const change = race;
+    race = undefined;
+    await change?.();
+  });
+  const song = await f.publish(owner, {
+    beforeSeal: async id => {
+      const path = "/api/uploads/" + id;
+      const read = async () => {
+        const reply = await fetch(path, { headers: { cookie: owner.cookie } });
+        assert.equal(reply.status, 200);
+        return (await reply.json() as { choices: { revision: string; artwork: string | null; artist: string | null } }).choices;
+      };
+      assert.equal((await fetch(path, { headers: { cookie: other.cookie } })).status, 404);
+      const start = await read();
+      assert.equal(start.artist, null);
+      assert.equal(start.artwork, null);
+      const headers = (revision: string) => ({ "x-pirate-song-revision": revision, "content-type": "application/json" });
+      const artist = (revision: string, artist: string) =>
+        owner.write(path + "/artist", "PUT", JSON.stringify({ artist }), headers(revision));
+      assert.equal((await artist(start.revision, " Fixture band ")).status, 200);
+      const named = await read();
+      assert.equal(named.artist, "Fixture band");
+      assert.notEqual(named.revision, start.revision);
+      assert.equal((await owner.write(path + "/artwork", "PUT", jpeg, headers(named.revision))).status, 200);
+      const chosen = await read();
+      assert.match(chosen.artwork!, /^0x[0-9a-f]{64}$/);
+      assert.equal((await artist(named.revision, "Stale band")).status, 409);
+      assert.equal((await owner.write(path + "/artwork", "PUT", png, headers(named.revision))).status, 409);
+      assert.equal((await owner.write(path + "/artwork", "DELETE", "", headers(named.revision))).status, 409);
+      assert.deepEqual(await read(), chosen);
+      race = async () => {
+        assert.equal((await artist(chosen.revision, "Newer band")).status, 200);
+      };
+      const seal = await owner.write(path + "/seal", "POST", "{}", headers(chosen.revision));
+      assert.equal(seal.status, 409);
+      assert.equal(race, undefined);
+      assert.equal((await read()).artist, "Newer band");
+      assert.equal(await env.DB.prepare("SELECT job_id FROM publication_jobs WHERE submission_id=?").bind(id).first(), null);
+      assert.equal((await env.MEDIA.list({ prefix: "song-artwork/" })).objects.length, 1);
+    },
+  });
+  assert.equal(song.job.phase, "published");
+});

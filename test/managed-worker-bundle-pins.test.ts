@@ -1,3 +1,4 @@
+import { hashText } from "../packages/community/common.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -23,6 +24,7 @@ test("managed Web2 Worker bundles match reviewed delivery digest pins using iden
       const built = await buildManagedWeb2WorkerBundle(entry);
       assert.equal(built.outputFiles?.length, 1);
       const original = built.outputFiles![0]!.text;
+      console.log(kind, hashText(original));
       assert(original.length > 0, `${entry} bundle must be non-empty`);
 
       const delivered = preparedDeliveryModule(
