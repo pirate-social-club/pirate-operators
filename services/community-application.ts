@@ -2,6 +2,7 @@ import { sharedNamespaceId } from "../packages/community/shared-identity.ts";
 import type { SongSite } from "./telegram-bot-view.ts";
 import { actionPrefix } from "../packages/community/member-actions.ts";
 import { publicEngagement } from "../packages/community/member-reads.ts";
+import { songEngagementProvider, type SongEngagementVery } from "./song-engagement-provider.ts";
 import { songEngagement, type SongVerification } from "./song-engagement.ts";
 import { memberAccess, namedAction, namedMember } from "./named-member.ts";
 import { supportsOrdinarySignIn } from "../packages/community/ordinary-sign-in.ts";
@@ -347,8 +348,9 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv, UpgradeHold
   QUICKNET_KARAOKE_SOURCE?: string;
   DB: D1Database;
   MEDIA: R2Bucket;
-  /** No production binding until engagement has a separate verification scope. */
+  /** Mutually exclusive service fixtures. Neither is installed in production. */
   SONG_ENGAGEMENT?: SongVerification;
+  SONG_ENGAGEMENT_VERY?: SongEngagementVery;
   /** Set by the process entry point. Without it every public read is verified anew. */
   PUBLIC_RESULTS?: PublicResultStore;
   /** Set only by the scheduler, which renews answers before they run out. */
@@ -1749,10 +1751,10 @@ async function communityFetchBusiness(
         inner => answerRequest(inner, env, providedPorts, timing, undefined));
     const engagement = web2 && /^\/api\/(public\/)?posts\/(0x[0-9a-f]{64})\/engagement$/.exec(url.pathname);
     if (engagement) {
-      const postId = engagement[2];
+      const postId = engagement[2], now = ports.now ?? Date.now;
       security.set("cache-control", "no-store");
       return reply(await songEngagement(request, {
-        db: env.DB, context, postId, now: ports.now ?? Date.now, verify: env.SONG_ENGAGEMENT,
+        db: env.DB, context, postId, now, verify: songEngagementProvider(env, now),
         settled: settledMember,
         published: async () => {
           const current = await configuration(!engagement[1]);
