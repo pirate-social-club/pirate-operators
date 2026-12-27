@@ -14,7 +14,8 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { createPublicClient, http, type Address } from "viem";
 import { hash, privateDirectory, syncDirectory, writePrivateFileOnce } from "./backend-state.ts";
-import { canonicalDigest, readPrivateJSON, readPrivateText } from "./installed-records.ts";
+import { evaluateProvisioningLifetimes } from "./web2-lifetime-preflight.ts";
+import { canonicalDigest, canonicalPublicKeyIdentity, readPrivateJSON, readPrivateText } from "./installed-records.ts";
 import type { Web2HostProvisionConfig } from "./web2-host-provision.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
 import { composeHost, composeLayout, drawingRelease, measuredHostFingerprint, type Funding, type HostFacts, type HostIssuer } from "./web2-host-compose.ts";
@@ -248,7 +249,14 @@ export async function runHostCompose(action: string, requestFile: string): Promi
   if (action === "validate-playback") {
     const request = await readPrivateJSON<ComposeRequest>(requestFile, LIMIT);
     assert(request.playbackSetup === "first" && !request.approved, "private_live_preparation_changed");
-    const { identities } = await composeInputs(request, Date.now());
+    const { identities, files } = await composeInputs(request, Date.now());
+    // A bad services document must remain correctable. The full preflight
+    // still rechecks the installation and remaining lifetimes after recognition.
+    try { canonicalPublicKeyIdentity(files.provision.managedInputsTrust); }
+    catch { throw Error("host_setup_trust_invalid"); }
+    const { windows } = await evaluateProvisioningLifetimes(files.lifetimes);
+    assert(windows.some(row => row.name === "owner_publishing_grant" && row.status === "PASS") &&
+      !windows.some(row => row.name === "dance_owner_window" && row.status !== "PASS"), "host_setup_publishing_window_invalid");
     return { identities, servicesSha256: request.servicesSha256 };
   }
   if (action === "compose") return compose(await readPrivateJSON<ComposeRequest>(requestFile, LIMIT));
