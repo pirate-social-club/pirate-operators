@@ -18,7 +18,7 @@ export function savedReadiness(host: ScreenHost) {
   const [version, invalidate] = createSignal(0);
   const uncertain = new Map<Provider, number>();
   const pending = new Set<Promise<unknown>>();
-  let reading: Promise<void> | undefined;
+  let reading: { task: Promise<void>; explicit: boolean } | undefined;
 
   function publish(snapshot?: Snapshot) {
     current = undefined;
@@ -69,13 +69,18 @@ export function savedReadiness(host: ScreenHost) {
   // Only a mutation can retire that read, closing the policy first.
   function check(explicit = false) {
     if (writers) return Promise.resolve();
-    if (!reading) {
-      const turn = revision;
-      reading = track(read(turn, explicit).finally(() => {
-        if (turn === revision) reading = undefined;
-      }));
-    }
-    return reading;
+    if (reading && (!explicit || reading.explicit || !uncertain.size)) return reading.task;
+    // An ambiguous write needs a read started after the explicit request.
+    // Queue it immediately so another ordinary observer cannot overtake it.
+    const turn = revision;
+    const fresh = reading
+      ? reading.task.then(() => turn === revision ? read(turn, explicit) : undefined)
+      : read(turn, explicit);
+    const task: Promise<void> = track(fresh.finally(() => {
+      if (reading?.task === task) reading = undefined;
+    }));
+    reading = { task, explicit };
+    return task;
   }
   function handover(accept: () => void) {
     const atPost = current;
@@ -143,13 +148,7 @@ export function savedReadiness(host: ScreenHost) {
   }
   return {
     ports, attach, policy, handover, drain,
-    // An explicit review following an ambiguous write needs its own read
-    // if an ordinary readiness probe is already in flight.
-    sync() {
-      if (!reading || !uncertain.size) return check(true);
-      const turn = revision;
-      return track(reading.then(() => turn === revision ? check(true) : undefined));
-    },
+    sync: () => check(true),
     beforeWake: () => check(),
     ownerAccess(authorized: boolean) { host.state.authorized = authorized; },
     pauseVerification() {

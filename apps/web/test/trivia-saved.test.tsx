@@ -74,11 +74,8 @@ test("saved setup survives reopen and sends an accepted post to ungraded Study e
   expect(song.source.stages).toHaveLength(3);
 });
 
-test("only an owner submission adds a quiz and a refresh under the saved policy", async () => {
-  const { song, disconnect, restart } = await configured();
-  expect((await song.postSong("")).view.status).toBe("published");
-  await wait(() => expect(song.post.postId).toBeTruthy());
-  expect(song.events).toEqual([]);
+async function submitAdd(song: ReturnType<typeof integrationFixture>) {
+  const before = song.jobCount();
   const owner = await songPage(song, true);
   await owner.menu();
   key(item("Add trivia")!);
@@ -91,9 +88,18 @@ test("only an owner submission adds a quiz and a refresh under the saved policy"
   url.dispatchEvent(new Event("input", { bubbles: true }));
   flush();
   await wait(() => expect(generate.disabled).toBe(false));
-  expect(song.jobCount()).toBe(0);
+  expect(song.jobCount()).toBe(before);
   generate.click();
   await wait(() => expect(dialog()).toBeNull());
+  return owner;
+}
+
+test("only an owner submission adds a quiz and a refresh under the saved policy", async () => {
+  const { song, disconnect, restart } = await configured();
+  expect((await song.postSong("")).view.status).toBe("published");
+  await wait(() => expect(song.post.postId).toBeTruthy());
+  expect(song.events).toEqual([]);
+  const owner = await submitAdd(song);
   await owner.pending();
   const [add] = song.store.queued();
   expect(song.store.reserved()).toBe(0);
@@ -122,6 +128,36 @@ test("only an owner submission adds a quiz and a refresh under the saved policy"
   expect(song.source.stages).toHaveLength(3);
   blocked.close();
   await lesson(song, song.post.postId, "skip");
+});
+
+test("saved settings give the publisher no owner action and fence a manual Add on disconnect", async () => {
+  const { song, disconnect, restart } = await configured();
+  expect((await song.postSong("")).view.status).toBe("published");
+  await wait(() => expect(song.post.postId).toBeTruthy());
+  const publisher = await songPage(song, false);
+  await publisher.menu();
+  expect(publisher.lookup).not.toHaveBeenCalled();
+  expect(document.body.textContent).not.toMatch(/Add trivia|Refresh trivia/);
+  publisher.close();
+
+  const owner = await submitAdd(song);
+  const [id] = song.store.queued();
+  expect(song.jobCount()).toBe(1);
+  owner.close();
+  await disconnect("openrouter");
+  await restart();
+  await expect(song.run(id)).rejects.toThrow();
+  expect(song.store.phase(id)).toBe("failed");
+  const manual = vi.spyOn(song.store, "manual");
+  const refused = await submitAdd(song);
+  expect(manual).toHaveBeenCalledOnce();
+  manual.mockRestore();
+  refused.close();
+  expect(song.jobCount()).toBe(1);
+  expect(song.store.queued()).toEqual([]);
+  expect(song.store.reserved()).toBe(0);
+  expect(song.source.requests).toEqual([]);
+  expect(song.source.stages).toEqual([]);
 });
 
 test("one saved daily limit covers distinct posts and a restart without double reservation", async () => {
@@ -425,7 +461,10 @@ test("an older dropped request cannot lower an unresolved generation", async () 
       await settings.beforeWake();
       expect(song.composer.triviaReady()).toBe(false);
     }
-    await settings.sync();
+    const first = settings.beforeWake();
+    const another = first.then(() => settings.beforeWake());
+    const review = settings.sync();
+    await Promise.all([another, review]);
     expect(song.composer.triviaReady()).toBe(true);
   } finally { await handle.dispose(); }
 });
