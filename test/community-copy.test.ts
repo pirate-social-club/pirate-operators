@@ -78,8 +78,9 @@ const NEVER_FOLDERS = {
   "setup/tools-k3_x9ab2": "downloaded release",
 };
 const HOSTNAME = "community.example.test", COMMUNITY_KEY = `0x${"c".repeat(64)}` as const;
+const durableScope = "a".repeat(64);
 const IDENTITIES = JSON.stringify({ schema: "pirate.web2-host-identities/1", hostname: HOSTNAME, communityKey: COMMUNITY_KEY,
-  communityId: directoryInstanceId(6343, COMMUNITY_KEY), durableScope: "d".repeat(64), rewardsProgramId: "0x" + "e".repeat(64), addresses: siteAddresses, upstreamCaSha256: createHash("sha256").update("certificate").digest("hex") });
+  communityId: directoryInstanceId(6343, COMMUNITY_KEY), durableScope, rewardsProgramId: "0x" + "e".repeat(64), addresses: siteAddresses, upstreamCaSha256: createHash("sha256").update("certificate").digest("hex") });
 const PROVISION = JSON.stringify({ dns: { serverIpv4: "192.0.2.1" }, rpcTransportUrl: "https://rpc.example.test" });
 const REGISTERED = JSON.stringify({ schema: "pirate.web2-wizard-original/1", revision: 1,
   enrollment: { operations: [{ kind: "registration", state: "consumed" }] } });
@@ -106,7 +107,7 @@ const sqlString = (value: string) => "'" + value.replaceAll("'", "''") + "'";
 
 const INSTALLATION = await (async () => {
   const { config, profile, records } = await web2DirectoryFixture(1, "", undefined, { chainId: 6343, controller: a("4") });
-  const profileDoc = web2ProfileDocument(profile), enrollmentId = h("9"), txHash = h("8"), durableScope = "a".repeat(64);
+  const profileDoc = web2ProfileDocument(profile), enrollmentId = h("9"), txHash = h("8");
   const deployment = {
     schema: "pirate.community-deployment/2" as const, origin: config.app.origin, name: config.app.label,
     planId: "b".repeat(64), postingPeriod: "60", rpcUrl: "https://rpc.example", ipfsGateways: ["https://ipfs.example"],
@@ -980,7 +981,8 @@ test("a copy names a server certificate, key or identities that do not belong to
   const { folder, notComplete } = await smallSite(t), at = (...path: string[]) => join(folder, ...path);
   const record = "setup/public/identities.json", certificate = "state/inputs/server.crt", key = "state/inputs/server.key";
   for (const path of Object.keys(KEPT)) if (/^(keys\/roles|state\/inputs)\//.test(path) || path === record) await rm(at(path));
-  await createHostIdentities({ record: at("setup/public"), inputs: at("state/inputs"), roles: at("keys/roles"), hostname: HOSTNAME });
+  const generated = await createHostIdentities({ record: at("setup/public"), inputs: at("state/inputs"), roles: at("keys/roles"), hostname: HOSTNAME });
+  await put(folder, { [record]: JSON.stringify({ ...generated, durableScope }) });
   for (const path of ["other", "other/public", "other/inputs", "other/roles"]) await mkdir(at(path), { mode: 0o700 });
   await createHostIdentities({ record: at("other/public"), inputs: at("other/inputs"), roles: at("other/roles"), hostname: HOSTNAME });
   const about = { installationId: SITE, origin: "https://" + HOSTNAME };
@@ -1618,6 +1620,28 @@ for (const [label, change, reason] of [
 test(`${scheduled ? "scheduled" : "manual"} copies flag ${label} on ${upgraded ? "an upgraded" : "a fresh"} site`,
   { timeout: 120_000 }, t => checkCopies(t, scheduled, [["matching", ""], [label, change]], reason, upgraded));
 
+// A valid scope can belong to another installation even when the community ID and origin match.
+const identitiesFile = "setup/public/identities.json";
+const otherScope = JSON.stringify({ ...JSON.parse(IDENTITIES), durableScope: "d".repeat(64) });
+for (const scheduled of [false, true]) for (const upgraded of [false, true])
+test(`${scheduled ? "scheduled" : "manual"} copies flag a different durable scope on ${upgraded ? "an upgraded" : "a fresh"} site`,
+  { timeout: 120_000 }, t => checkCopies(t, scheduled, [["matching", ""], ["different scope", async folder => {
+    await put(folder, { [identitiesFile]: otherScope });
+    return identitiesFile;
+  }]], /scope/, upgraded));
+
+test("a copy checks the durable scope of the archived identities after the first read", async t => {
+  const { folder } = await smallSite(t);
+  let asked = 0;
+  const { done, opened } = await copyAndOpen(folder, async () => {
+    if (++asked === 2) await put(folder, { [identitiesFile]: otherScope });
+    return roomy();
+  });
+  assert.equal(await readFile(join(opened, identitiesFile), "utf8"), otherScope);
+  assert.deepEqual(done.notComplete.map(row => row.object), [identitiesFile]);
+  assert(!existsSync(join(folder, "state", LAST_COMPLETE_COPY)));
+});
+
 // Even an issuer that verifies its own policy must belong to the signed installation.
 for (const scheduled of [false, true]) {
   const mode = scheduled ? "scheduled" : "manual";
@@ -1739,7 +1763,7 @@ exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${f
     const opened = join(place, "opened");
     const report = await openCopy({ copy: result.copy, privateKeyFile: privateKey, folder: opened });
     assert.deepEqual(report.notComplete, result.notComplete, label);
-    for (const name of [ISSUER_PUBLIC, ISSUER_KEY, BACKEND]) {
+    for (const name of [ISSUER_PUBLIC, ISSUER_KEY, BACKEND, identitiesFile]) {
       if (existsSync(join(folder, name))) assert.deepEqual(await readFile(join(opened, name)), await readFile(join(folder, name)), label);
       else assert(!existsSync(join(opened, name)), label);
     }

@@ -12,7 +12,7 @@ import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
 import type { D1Database } from "@cloudflare/workers-types";
 import { primaryFolder, type policyFiles, AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
-import { damagedTogether, ENS_ADMISSION, READ_ALONE, reads, runtimePolicyFits, TOGETHER, type CopiedSite } from "./community-copy-checks.ts";
+import { damagedTogether, durableScopeFits, ENS_ADMISSION, READ_ALONE, reads, runtimePolicyFits, TOGETHER, type CopiedSite } from "./community-copy-checks.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { recordCompleteCopy } from "./community-copy-status.ts";
 import { sqliteD1 } from "./d1-sqlite.ts";
@@ -271,7 +271,8 @@ async function installationRecord(application: string, migrationPlan?: Installed
       FROM (SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name,tbl_name))`).get() !== undefined &&
       db.prepare("SELECT 1 FROM native_business_bindings WHERE original_digest IS NOT ?").get(original.original_digest) === undefined &&
       db.prepare("PRAGMA foreign_key_check").get() === undefined;
-    return whole ? { installationId: parsed.record.body.installationId, issuerDigest: canonicalPublicKeyIdentity(parsed.trust) } : damaged;
+    return whole ? { installationId: parsed.record.body.installationId, durableScope: parsed.durableScope,
+      issuerDigest: canonicalPublicKeyIdentity(parsed.trust) } : damaged;
   } catch { return damaged; } finally { db.close(); }
 }
 
@@ -544,6 +545,8 @@ export async function writeCommunityCopy(input: {
         notComplete.push({ object: ISSUER_PUBLIC, reason: "the issuer differs from the signed installation" });
       else if (issuer && !runtimePolicyFits(bytes.get(BACKEND), issuer.trust, installation.installationId, input.about?.runtimePolicyDigest))
         notComplete.push({ object: BACKEND, reason: "the current runtime policy is missing or cannot be verified with the copied issuer" });
+      if (typeof installation !== "string" && !durableScopeFits(bytes.get(IDENTITIES), installation.durableScope))
+        notComplete.push({ object: IDENTITIES, reason: "the copied durable scope is missing or differs from the signed installation" });
       if (!registrationReads(bytes.get(REGISTRATION)))
         notComplete.push({ object: REGISTRATION, reason: "it is damaged or names no finished registration, and a return stops without one" });
       for (const object of unread) notComplete.push({ object, reason: "it is damaged, and a return stops with it" });
