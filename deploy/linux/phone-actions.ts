@@ -36,7 +36,12 @@ async function response(upstream: ClientRequest, origin: string, answer: Answer)
 }
 
 type Reply = Awaited<ReturnType<typeof response>>;
+type Outcome = {
+  owner: string; total: number;
+  receipt?: { offset: number; hash: string; received: number; reply: Reply };
+};
 interface Transfer {
+  outcome?: Outcome;
   upstream: ClientRequest;
   done: Promise<Reply>;
   received: number;
@@ -54,10 +59,6 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
   const accounts = new Map<string, number>(), transfers = new Map<string, Transfer>();
   // A failed stream leaves only a restart instruction. Never retain
   // temporary responses, file bytes, the upstream request or the bearer.
-  type Outcome = {
-    owner: string; total: number;
-    receipt?: { offset: number; hash: string; received: number; reply: Reply };
-  };
   const outcomes = new Map<string, Outcome & { expiry: NodeJS.Timeout }>();
   function forget(id: string) {
     clearTimeout(outcomes.get(id)?.expiry);
@@ -67,7 +68,9 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     forget(id);
     if (outcomes.size >= 128) forget(outcomes.keys().next().value!);
     const expiry = setTimeout(forget, times.idleMs, id).unref();
-    outcomes.set(id, { ...outcome, expiry });
+    const saved = { ...outcome, expiry };
+    outcomes.set(id, saved);
+    return saved;
   }
   // The 25 MiB fixture added 64 MiB RSS. Budget 256 MiB per slot
   // including the larger video handler and allocator headroom. Eight
@@ -253,7 +256,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
           const { lastOffset, received } = current;
           const receipt = reply && !temporaryUploadStatus(reply.status)
             ? { offset: lastOffset, hash: current.hashes.get(lastOffset)!, received, reply } : undefined;
-          remember(identity, { owner: key, total, receipt });
+          current.outcome = remember(identity, { owner: key, total, receipt });
         }
         release();
       }
@@ -288,9 +291,12 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     replay?.expiry.refresh();
     // A replay can outlive its owner. After the lookup, only the exact
     // transfer or receipt that supplied the hash may answer or be removed.
-    async function confirmReplay(selected: Transfer | NonNullable<typeof outcome>) {
+    async function confirmReplay(source: Transfer | Outcome) {
       const current = await checkOwner();
       if (signal.aborted || res.destroyed) return false;
+      // The PUT can finish during the lookup. Follow only its own outcome,
+      // which must still be current even if the same upload has restarted.
+      const selected = "release" in source && source.outcome ? source.outcome : source;
       const live = "release" in selected;
       if ((live ? transfers : outcomes).get(identity) !== selected) {
         refuse(409);
@@ -321,7 +327,12 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       if (!size || (length && size !== length)) return refuse(400);
       const bytes = buffer.subarray(0, size);
       const hash = createHash("sha256").update(bytes).digest("hex");
+      if (flow && duplicate) {
+        if (flow.hashes.get(offset) !== hash) return refuse(409);
+        if (!await confirmReplay(flow)) return;
+      }
       const latest = outcomes.get(identity);
+      if (flow && latest && latest !== flow.outcome) return refuse(409);
       if (latest && (latest.owner !== key || latest.total !== total)) return refuse(409);
       const saved = latest?.receipt;
       if (receipt && saved !== receipt) return refuse(409);
@@ -329,7 +340,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
         // An early reply can arrive after the last acknowledgement.
         if (!(offset === saved.offset && hash === saved.hash) && !(offset === saved.received && offset < total))
           return refuse(409);
-        if ((receipt || duplicate) && !await confirmReplay(latest)) return;
+        if (receipt && !await confirmReplay(latest)) return;
         return send(saved.reply);
       }
       if (flow && latest) {
@@ -338,8 +349,6 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       }
       if (!flow || transfers.get(identity) !== flow) return refuse(409);
       if (duplicate) {
-        if (flow.hashes.get(offset) !== hash) return refuse(409);
-        if (!await confirmReplay(flow)) return;
         res.writeHead(204).end();
         return;
       }
