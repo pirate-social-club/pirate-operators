@@ -1,0 +1,237 @@
+// Exercise real private storage and the installation lease with synthetic
+// credentials. No connection action may imply a write to the other provider.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { acquireOperation, processIdentity } from "../deploy/linux/backend-state.ts";
+import { checkRouter } from "../deploy/linux/trivia-router.ts";
+import { openCommunityTrivia } from "../deploy/linux/community-trivia.ts";
+import { openTriviaConnections } from "../deploy/linux/trivia-connections.ts";
+import { geniusToken, model, routerToken, triviaProviders } from "./fixtures/trivia-providers.ts";
+
+const receipt = (letter: string) => letter.repeat(32);
+const genius = { op: "check", generation: 0, secret: geniusToken };
+const router = { op: "check", generation: 0, secret: routerToken };
+const save = { op: "save", generation: 0, requestId: receipt("a") };
+const preferences = { model, maxCents: 72, dailyCents: 100 };
+const disconnect = { op: "disconnect", generation: 1, requestId: receipt("b") };
+const empty = { generation: 0, requestId: null, saved: null };
+
+async function fixture(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), "independent-trivia-"));
+  const key = randomBytes(32);
+  t.after(async () => { key.fill(0); await rm(root, { recursive: true, force: true }); });
+  const installationId = "1".repeat(64);
+  const lease = await acquireOperation(root, "connections", installationId, {}, (await processIdentity(process.pid))!.pidNamespace);
+  const { trivia, state, paths } = triviaProviders();
+  const input = {
+    root, installationId, lease, keyGeneration: 1, keyRef: "community-trivia" as const,
+    channel: {
+      async withKey<T>(ref: string, generation: number, action: (bytes: Uint8Array) => Promise<T>) {
+        assert.equal(ref, "community-trivia");
+        assert.equal(generation, 1);
+        if (!state.custody) throw Error("unavailable");
+        return action(key);
+      },
+    },
+    now: trivia.now,
+    send: trivia.send, // Legacy fixture only.
+    async verifyToken(value: string): Promise<"ok" | "rejected"> {
+      return value === geniusToken ? "ok" : "rejected";
+    },
+    verifyKey: (value: string) => checkRouter(value, trivia.send, state.now),
+  };
+  async function open() {
+    const service = await openTriviaConnections(input);
+    t.after(() => service.dispose());
+    return service;
+  }
+  const file = join(root, "community-trivia", "connection.json");
+  return { input, open, file, state, paths, bytes: () => readFile(file, "utf8") };
+}
+
+function privateResult(...values: unknown[]) {
+  for (const token of [geniusToken, routerToken]) assert.equal(JSON.stringify(values).includes(token), false);
+}
+
+test("Genius saves alone, check IDs cannot cross providers and skipping a replacement keeps the save", async t => {
+  const f = await fixture(t);
+  const { genius: g, openrouter: r } = await f.open();
+  assert.deepEqual(await g.read(), empty);
+  await g.act({ op: "skip", generation: 0 });
+  const offer = await g.act(genius);
+  assert.ok(offer.checkId);
+  assert.equal(offer.check, undefined);
+  await assert.rejects(r.act({ ...save, checkId: offer.checkId, ...preferences }), /trivia_check_expired/);
+  await assert.rejects(g.act({ ...save, checkId: offer.checkId, ...preferences }), /invalid_fields/);
+  await assert.rejects(f.bytes(), { code: "ENOENT" });
+  const confirm = { ...save, checkId: offer.checkId };
+  assert.equal((await g.act(confirm)).state, "connection-saved");
+  await assert.rejects(g.act(confirm), /generation_changed/);
+  const saved = { generation: 1, requestId: save.requestId, saved: true };
+  assert.deepEqual(await g.read(), saved);
+  assert.deepEqual(await r.read(), empty);
+  assert.equal((await g.act({ ...genius, generation: 1, secret: "declined" })).state, "rejected");
+  const replacement = await g.act({ ...genius, generation: 1 });
+  await g.act({ op: "skip", generation: 1 });
+  await assert.rejects(g.act({ ...save, generation: 1, requestId: receipt("d"), checkId: replacement.checkId }), /expired/);
+  assert.deepEqual(await g.read(), saved);
+  const checked = await g.act({ ...genius, generation: 1 });
+  await g.act({ ...save, generation: 1, requestId: receipt("d"), checkId: checked.checkId });
+  assert.equal((await g.read()).generation, 2);
+  privateResult(offer, await f.bytes(), await g.read());
+  assert.deepEqual(f.paths, []);
+  await g.act({ ...disconnect, generation: 2 });
+  assert.equal((await g.read()).saved, null);
+  assert.deepEqual(await r.read(), empty);
+});
+
+test("OpenRouter saves alone after credit and price review, retaining an independent Genius offer", async t => {
+  const f = await fixture(t);
+  const { genius: g, openrouter: r } = await f.open();
+  const checked = await r.act(router);
+  assert.equal(checked.check?.models[0]?.maxCents, 72);
+  f.state.balance = 0;
+  const confirm = { ...save, ...preferences, checkId: checked.checkId };
+  const low = await r.act(confirm);
+  assert.equal(low.state, "review");
+  assert.deepEqual(await r.read(), empty);
+  f.state.balance = 2;
+  f.state.rate = "0.00005";
+  const price = await r.act({ ...confirm, checkId: low.checkId });
+  assert.equal(price.state, "review");
+  assert.equal(price.check?.models[0]?.maxCents, 80);
+  await assert.rejects(r.act(confirm), /expired/);
+  assert.ok(f.paths.length > 0 && f.paths.every(path => path.startsWith("/api/v1/")));
+  const pending = await g.act(genius);
+  await r.act({ ...confirm, checkId: price.checkId, maxCents: 80 });
+  const saved = await r.read();
+  assert.equal(saved.saved?.dailyCents, 100);
+  assert.equal(saved.saved?.model, model);
+  assert.deepEqual(await g.read(), empty);
+  await g.act({ ...save, checkId: pending.checkId });
+  assert.deepEqual(await r.read(), saved);
+  const prior = await g.read();
+  const replace = await r.act({ ...router, generation: 1 });
+  f.state.offline = true;
+  const edit = { ...confirm, generation: 1, requestId: receipt("e"), checkId: replace.checkId, maxCents: 80, dailyCents: 200 };
+  assert.equal((await r.act(edit)).state, "offline");
+  assert.deepEqual(await r.read(), saved);
+  f.state.offline = false;
+  assert.equal((await r.act(edit)).state, "connection-saved");
+  assert.equal((await r.read()).saved?.dailyCents, 200);
+  await r.act({ ...disconnect, generation: 2 });
+  assert.deepEqual(await g.read(), prior);
+  assert.equal((await r.read()).saved, null);
+  privateResult(checked, saved, await f.bytes());
+});
+
+test("a legacy pair is readable without writes and the first independent change preserves its sibling through restart", async t => {
+  const f = await fixture(t);
+  const legacy = await openCommunityTrivia(f.input);
+  const first = await legacy.act({ ...genius, op: "genius", requestId: receipt("f") });
+  const second = await legacy.act({ ...router, op: "router", checkId: first.checkId });
+  await legacy.act({ ...save, ...preferences, checkId: second.checkId });
+  const prior = await legacy.read();
+  legacy.dispose();
+  const original = await f.bytes();
+  const split = await f.open();
+  assert.deepEqual(await split.openrouter.read(), prior);
+  assert.deepEqual(await split.genius.read(), { ...prior, saved: true });
+  await split.openrouter.act({ op: "skip", generation: 1 });
+  assert.equal(await f.bytes(), original);
+  f.state.custody = false;
+  await assert.rejects(split.genius.act(disconnect), /unavailable/);
+  assert.equal(await f.bytes(), original);
+  f.state.custody = true;
+  const before = f.paths.length;
+  await split.genius.act(disconnect);
+  split.dispose();
+  await assert.rejects(legacy.read());
+  const next = await f.open();
+  assert.deepEqual(await next.openrouter.read(), prior);
+  assert.deepEqual(await next.genius.read(), { generation: 2, requestId: disconnect.requestId, saved: null });
+  assert.equal(f.paths.length, before);
+  const refreshed = await next.openrouter.act({ op: "refresh", generation: 1 });
+  assert.deepEqual(refreshed.check, prior.saved?.check);
+  await next.openrouter.act({ ...save, ...preferences, checkId: refreshed.checkId, generation: 1, requestId: receipt("c") });
+  assert.equal((await next.openrouter.read()).generation, 2);
+  privateResult(await f.bytes());
+  await writeFile(f.file, "{}");
+  await assert.rejects(next.genius.read());
+  await assert.rejects(next.openrouter.act({ ...disconnect, generation: 2 }));
+  assert.equal(await f.bytes(), "{}");
+});
+
+test("expiry, skip, simultaneous commits and disposal cannot resurrect an earlier check or drop another save", async t => {
+  const f = await fixture(t);
+  const service = await f.open();
+  const { genius: g, openrouter: r } = service;
+  const old = await r.act(router);
+  f.state.now += 16 * 60_000;
+  await assert.rejects(r.act({ ...save, ...preferences, checkId: old.checkId }), /expired/);
+  const skipped = await r.act(router);
+  await r.act({ op: "skip", generation: 0 });
+  await assert.rejects(r.act({ ...save, ...preferences, checkId: skipped.checkId }), /expired/);
+  const [one, two] = await Promise.all([g.act(genius), r.act(router)]);
+  await Promise.all([g.act({ ...save, checkId: one.checkId }), r.act({ ...save, ...preferences, checkId: two.checkId })]);
+  assert.equal((await g.read()).saved, true);
+  assert.equal((await r.read()).saved?.model, model);
+  const refresh = await g.act({ op: "refresh", generation: 1 });
+  assert.equal(refresh.state, "ok");
+  service.dispose();
+  await assert.rejects(g.act(disconnect), /disposed/);
+  const reopened = await f.open();
+  await assert.rejects(reopened.genius.act({ ...save, generation: 1, checkId: refresh.checkId, requestId: receipt("d") }), /expired/);
+  assert.equal((await reopened.genius.read()).saved, true);
+});
+
+test("skip invalidates an unfinished check and an expired confirmation cannot commit after a delayed credit check", async t => {
+  const f = await fixture(t);
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let confirming = false;
+  const service = await openTriviaConnections({
+    ...f.input,
+    async verifyToken(value) {
+      started.resolve();
+      await release.promise;
+      return f.input.verifyToken(value);
+    },
+    async verifyKey(value) {
+      if (confirming) f.state.now += 16 * 60_000;
+      return f.input.verifyKey(value);
+    },
+  });
+  t.after(() => service.dispose());
+  const check = service.genius.act(genius);
+  await started.promise;
+  await service.genius.act({ op: "skip", generation: 0 });
+  release.resolve();
+  await assert.rejects(check, /expired/);
+  const quote = await service.openrouter.act(router);
+  confirming = true;
+  await assert.rejects(service.openrouter.act({ ...save, ...preferences, checkId: quote.checkId }), /expired/);
+  await assert.rejects(f.bytes(), { code: "ENOENT" });
+});
+
+test("an unavailable verifier cannot leak its input or leave an older replacement eligible", async t => {
+  const f = await fixture(t);
+  const service = await openTriviaConnections({
+    ...f.input,
+    async verifyToken(value) {
+      if (value === geniusToken) throw Error(value);
+      return "ok";
+    },
+    async verifyKey(value) { throw Error(value); },
+  });
+  t.after(() => service.dispose());
+  const older = await service.genius.act({ ...genius, secret: "temporary" });
+  assert.deepEqual(await service.genius.act(genius), { state: "offline" });
+  assert.deepEqual(await service.openrouter.act(router), { state: "offline" });
+  await assert.rejects(service.genius.act({ ...save, checkId: older.checkId }), /expired/);
+  await assert.rejects(f.bytes(), { code: "ENOENT" });
+});
