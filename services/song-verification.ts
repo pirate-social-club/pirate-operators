@@ -73,9 +73,7 @@ export function songVerification(
         operations.delete(id);
         return { state: "cancelled" };
       }
-      if (op.subject) return { state: "complete" };
-      insist(op.pending && !op.polling, "verification_pending", 409);
-      if (step === "open") return { state: "pending", launchUrl: op.pending.launchUrl };
+      insist(op.subject || (op.pending && !op.polling), "verification_pending", 409);
     }
 
     const invalidate = () => { if (operations.get(id) === op) operations.delete(id); };
@@ -83,14 +81,14 @@ export function songVerification(
     try {
       let opened: Operation["pending"], subject: string | null = null;
       try {
-        if (step === "open") {
+        if (step === "open" && !op.pending && !op.subject) {
           provider.assertConfigured?.();
           const challenge = BigInt("0x" + token().slice(0, 32)).toString();
           const key = crypto.getRandomValues(new Uint8Array(32));
           const launch = await provider.open(appId, scope, challenge, key, op.expiresAt);
           insist(launch.id && launch.launchUrl, "invalid_launch");
           opened = { id: launch.id, launchUrl: launch.launchUrl, challenge, key };
-        } else {
+        } else if (step === "poll" && !op.subject) {
           op.polling = true;
           const pending = op.pending!;
           subject = await provider.subject(pending.id, pending.key, scope, pending.challenge, op.expiresAt);
@@ -102,10 +100,10 @@ export function songVerification(
       }
       await confirm();
       insist(!signal.aborted && active(id) === op && available(s.communityId), "verification_changed", 409);
-      if (opened) {
-        op.pending = opened;
-        return { state: "pending", launchUrl: opened.launchUrl };
-      }
+      // A poll may have completed while a repeated open was confirming.
+      if (op.subject) return { state: "complete" };
+      if (opened) op.pending = opened;
+      if (step === "open") return { state: "pending", launchUrl: op.pending!.launchUrl };
       op.polling = false;
       if (subject === null) return { state: "pending" };
       delete op.pending;
