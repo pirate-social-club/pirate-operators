@@ -1,5 +1,7 @@
 import { showUploadWait } from "../media/upload-wait.ts";
-import { actionPrefix, memberAction, partBytes, partHeader } from "../../../../packages/community/member-actions.ts";
+import {
+  actionPrefix, memberAction, partBytes, partHeader, restartHeader, temporaryUploadStatus,
+} from "../../../../packages/community/member-actions.ts";
 
 type Tab = { token: string; marker: string; until: number };
 
@@ -24,7 +26,7 @@ export async function postFromPage(service: string, path: string, init: RequestI
   // deadline. A continuation is acknowledged only by the entrance.
   const file = route.upload && init.body instanceof Blob ? init.body : null;
   const transfer = file && crypto.randomUUID();
-  let offset = 0, pause = 500, deadline = 0, hide: (() => void) | undefined;
+  let offset = 0, furthest = 0, pause = 500, deadline = 0, hide: (() => void) | undefined;
   const active = () => current() === tab && tab.until > Date.now();
   try {
     for (;;) {
@@ -37,23 +39,32 @@ export async function postFromPage(service: string, path: string, init: RequestI
         method, headers, body: file ? file.slice(offset, offset + partBytes) : init.body,
         signal: init.signal, mode: "cors", credentials: "omit", cache: "no-store",
         redirect: "error", referrerPolicy: "no-referrer",
+      }).then(async reply => {
+        // Fetch resolves on headers. Keep the transfer and offset until the
+        // entire bounded reply is available to the caller, even on replay.
+        if (!file || !reply.body) return reply;
+        return new Response(await reply.arrayBuffer(), reply);
       }).catch(() => null);
       init.signal?.throwIfAborted();
       if (file && response?.status === 204 && offset + partBytes < file.size) {
         hide?.();
         hide = undefined;
         offset += partBytes;
-        pause = 500;
-        deadline = 0;
+        if (offset > furthest) {
+          furthest = offset;
+          pause = 500;
+          deadline = 0;
+        }
         continue;
       }
-      const busy = response?.status === 429 && file &&
-        (await response.clone().json().catch(() => null) as { error?: string } | null)?.error === "member_upload_busy";
       // Only repeat an identified part. Never retry a reservation or seal.
-      if (!file || !active() || (response && !busy && ![408, 502, 503, 504].includes(response.status))) {
+      if (!file || !active() || (response && !temporaryUploadStatus(response.status))) {
         if (response) return response;
         throw new Error();
       }
+      // Only the application losing its PUT requires a fresh stream. A
+      // lost reply or a temporary owner-check failure keeps the same part.
+      if (response?.headers.get(restartHeader) === "1") offset = 0;
       deadline ||= Date.now() + 90000;
       if (Date.now() + pause >= deadline) {
         if (response) return response;

@@ -72,7 +72,10 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
               "Content-Length": data.length }), ...extra },
       }, res => {
         res.resume();
-        res.once("end", () => resolve({ status: res.statusCode!, restart: String(res.headers["x-pirate-upload-restart"]), age: Number(res.headers["access-control-max-age"] ?? 0) }));
+        res.once("end", () => resolve({
+          status: res.statusCode!, restart: String(res.headers["x-pirate-upload-restart"]),
+          age: Number(res.headers["access-control-max-age"] ?? 0),
+        }));
       });
       client.once("error", error => lose ? resolve({ status: 0, age: 0 }) : reject(error));
       if (lose === "last") loseLast = () => { loseLast = undefined; client.destroy(Error("lost_answer")); };
@@ -148,7 +151,8 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
     assert.equal(await piece("cd"), 409);
     counts(2, 2);
     // No further traffic while both an incomplete upload and a receipt expire.
-    const completed = transfer = randomUUID();
+    const completed = randomUUID();
+    transfer = completed;
     offset = 0;
     assert.equal(await piece("abc"), 204);
     offset = 3;
@@ -166,7 +170,7 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
     counts(3, 2);
     let files = 3;
     for (const status of [408, 429, 500, 503, 599]) {
-      const previous = puts;
+      const previous: number = puts;
       transfer = randomUUID();
       offset = 0;
       refusal = status;

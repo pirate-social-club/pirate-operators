@@ -4,53 +4,78 @@ export const actionPrefix = "/api/named/actions/";
 const id = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", post = "0x[0-9a-f]{64}";
 const upload = "uploads/" + id, stem = upload + "/stems/(instrumental|vocals)";
 const media = "media/" + id, song = "media/songs/" + post;
-const json = "application/json", account = "x-media-account", revision = "x-pirate-song-revision";
 const mib = 1024 * 1024;
 export const partBytes = 2 * mib, partHeader = "x-pirate-upload";
 const partPattern = new RegExp("^" + id + " (0|[1-9][0-9]{0,7}) [1-9][0-9]{0,7}$");
-function rule(method: string, path: string, type = "", field = "", limit = type ? 65536 : 0, login = false) {
-  return { method, path: new RegExp("^" + (login ? "/api/named/" : actionPrefix) + path + "$"),
-    type, field, limit, upload: limit > 65536, bearer: !login || path === "(session|logout)" };
+
+export const restartHeader = "x-pirate-upload-restart";
+export const temporaryUploadStatus = (status: number) => status === 408 || status === 429 || status >= 500;
+
+const uuid = new RegExp("^" + id + "$");
+const account = { "x-media-account": uuid };
+const json = { "content-type": /^application\/json$/ };
+const audio = { "content-type": /^audio\/mpeg$/ };
+const jsonAnswer = { type: "application/json", fields: ["date", "retry-after"], limit: mib };
+interface Options {
+  query?: string;
+  request?: Record<string, RegExp>;
+  limit?: number;
+  answer?: typeof jsonAnswer;
+  connection?: "http" | { upload: string };
+  login?: "public" | "session";
 }
+function rule(method: string, path: string, options: Options = {}) {
+  const { query = "", limit = 0, answer = jsonAnswer, connection = "http", login } = options;
+  const request: Record<string, RegExp> = { ...options.request };
+  if (login !== "public") request.authorization = /^Bearer [a-f0-9]{64}$/;
+  return { method, path: new RegExp("^" + (login ? "/api/named/" : actionPrefix) + path + query + "$"),
+    request, limit, answer, connection };
+}
+const write = { request: json, limit: 65536 };
 const routes = [
-  rule("POST", "(challenge|verify)", json, "", 65536, true),
-  rule("POST", "(session|logout)", json, "", 65536, true),
+  rule("POST", "(challenge|verify)", { ...write, login: "public" }),
+  rule("POST", "(session|logout)", { ...write, login: "session" }),
   rule("GET", "profile/owner"),
   rule("GET", "uploads"),
-  rule("POST", "uploads", json, "idempotency-key"),
+  rule("POST", "uploads", { request: { ...json, "idempotency-key": uuid }, limit: 65536 }),
   rule("GET", upload),
-  rule("PUT", upload + "/audio", "audio/mpeg", "", 25 * mib),
-  rule("PUT", upload + "/artist", json),
-  rule("PUT", upload + "/artwork", "image/jpeg", "", 2 * mib),
+  rule("PUT", upload + "/audio", { request: audio, limit: 25 * mib, connection: { upload: "uploads/*/audio" } }),
+  rule("PUT", upload + "/artist", write),
+  rule("PUT", upload + "/artwork", { request: { "content-type": /^image\/jpeg$/ }, limit: 2 * mib,
+    connection: { upload: "uploads/*/artwork" } }),
   rule("DELETE", upload + "/artwork"),
   rule("GET", upload + "/stems"),
-  rule("POST", stem, json),
-  rule("PUT", stem, "audio/mpeg", "", 25 * mib),
-  rule("POST", upload + "/seal", json),
-  rule("GET", "jobs/publication%3A" + id, "", "x-pirate-posting-steps"),
-  rule("POST", "jobs/publication%3A" + id + "/resume", json),
-  rule("GET", "media(?:\\?cursor=(?:[a-zA-Z0-9]|%2B|%2F|%3D){1,255})?", "", account),
-  rule("GET", "media/capability\\?songKey=" + post + "&songRevision=[1-9][0-9]{0,15}"),
+  rule("POST", stem, write),
+  rule("PUT", stem, { request: audio, limit: 25 * mib, connection: { upload: "uploads/*/stems/*" } }),
+  rule("POST", upload + "/seal", write),
+  rule("GET", "jobs/publication%3A" + id, { request: { "x-pirate-posting-steps": /^1$/ } }),
+  rule("POST", "jobs/publication%3A" + id + "/resume", write),
+  rule("GET", "media", { query: "(?:\\?cursor=(?:[a-zA-Z0-9]|%2B|%2F|%3D){1,255})?", request: account }),
+  rule("GET", "media/capability", { query: "\\?songKey=" + post + "&songRevision=[1-9][0-9]{0,15}" }),
   rule("GET", song),
-  rule("POST", song + "/preflight", json, revision, 8192),
-  rule("POST", "media", json, account, 8192),
-  rule("GET", media, "", account),
-  rule("PUT", media + "/upload", "video/mp4", account, 32 * mib),
-  rule("POST", media + "/retry", "", account),
-  rule("DELETE", media + "(?:\\?unless=held)?", "", account),
+  rule("POST", song + "/preflight", { request: { ...json, "x-pirate-song-revision": /^[1-9]\d{0,15}$/ }, limit: 8192 }),
+  rule("POST", "media", { request: { ...json, ...account }, limit: 8192 }),
+  rule("GET", media, { request: account }),
+  rule("PUT", media + "/upload", { request: { "content-type": /^video\/(mp4|quicktime)$/, ...account },
+    limit: 32 * mib, connection: { upload: "media/*/upload" } }),
+  rule("POST", media + "/retry", { request: account }),
+  rule("DELETE", media, { query: "(?:\\?unless=held)?", request: account }),
 ];
+
+// Socket selection only. Admission still needs the complete rule below.
+export const uploadPaths = () => routes.flatMap(({ connection }) =>
+  connection === "http" ? [] : [actionPrefix + connection.upload]);
 
 export function memberAction(path: string, method: string, headers: Headers, entrance = false) {
   const preflight = method === "OPTIONS";
   const verb = preflight ? headers.get("access-control-request-method") : method;
   const route = routes.find(r => r.method === verb && r.path.test(path));
   if (!route || /[\\#\x00-\x20]/.test(path)) return;
-  const { type, field, bearer } = route;
-  const fields = [bearer && "authorization", type && "content-type", field].filter(Boolean) as string[];
+  const fields = Object.keys(route.request), upload = route.connection !== "http";
   // Only these application fields travel. Platform and proxy metadata are
   // discarded before dispatch and never become application authority.
   for (const key of headers.keys()) {
-    if (entrance && route.upload && !preflight && key === partHeader && partPattern.test(headers.get(key)!)) continue;
+    if (entrance && upload && !preflight && key === partHeader && partPattern.test(headers.get(key)!)) continue;
     if (!entrance && key === "x-pirate-setup-peer" && headers.get(key) === "external") continue;
     if (!preflight && fields.includes(key)) continue;
     if (preflight && (key === "access-control-request-method" || key === "access-control-request-headers")) continue;
@@ -63,17 +88,13 @@ export function memberAction(path: string, method: string, headers: Headers, ent
   if (preflight) {
     const names = headers.get("access-control-request-headers")?.toLowerCase().split(",").map(n => n.trim());
     if (!names) return;
-    if (entrance && route.upload && names.includes(partHeader)) names.splice(names.indexOf(partHeader), 1);
+    if (entrance && upload && names.includes(partHeader)) names.splice(names.indexOf(partHeader), 1);
     if (names.sort().join() !== fields.sort().join()) return;
   } else {
-    if (bearer && !/^Bearer [a-f0-9]{64}$/.test(headers.get("authorization") ?? "")) return;
-    if (type && headers.get("content-type") !== type &&
-        !(type === "video/mp4" && headers.get("content-type") === "video/quicktime")) return;
-    if (field) {
-      const value = headers.get(field) ?? "";
-      if (!(field === revision ? /^[1-9]\d{0,15}$/.test(value) : field === "x-pirate-posting-steps" ?
-        value === "1" : new RegExp("^" + id + "$").test(value))) return;
+    for (const field of fields) {
+      const value = headers.get(field);
+      if (value === null || !route.request[field]!.test(value)) return;
     }
   }
-  return { ...route, fields };
+  return { ...route, fields, upload };
 }

@@ -6,6 +6,7 @@ import { openRegularNoSymlinkFile } from "./hns-redirect-entrance.ts";
 import { pipeline } from "node:stream/promises";
 import { createInterface } from "node:readline";
 import { phoneActions, type ActionTimes } from "./phone-actions.ts";
+import { uploadPaths } from "../../packages/community/member-actions.ts";
 import { phoneRead } from "../../packages/community/member-reads.ts";
 import { hash, type OperationLease } from "./backend-state.ts";
 import { addressAnswer, type PhoneAddress } from "./phone-address.ts";
@@ -27,7 +28,7 @@ export function phoneSite({ ipv4 }: PhoneAddress) {
   @waiting expression \`!file({'root': '/proc/self/fd/8', 'try_files': ['ready']})\`
   @upload {
     method PUT
-    path /api/named/actions/uploads/*/audio /api/named/actions/uploads/*/artwork /api/named/actions/uploads/*/stems/* /api/named/actions/media/*/upload
+    path ${uploadPaths().join(" ")}
   }
   @proxyAuth header Proxy-Authorization *
   @upgrade header Upgrade *
