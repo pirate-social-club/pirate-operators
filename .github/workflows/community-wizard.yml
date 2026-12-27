@@ -12,22 +12,22 @@ jobs:
       run:
         working-directory: apps/community-wizard
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: |
             package-lock.json
             apps/community-wizard/package-lock.json
-      - uses: foundry-rs/foundry-toolchain@v1
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
         id: foundry
         continue-on-error: true
         with:
           version: v1.9.0
       - name: Retry pinned Foundry installation
         if: steps.foundry.outcome == 'failure'
-        uses: foundry-rs/foundry-toolchain@v1
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
         with:
           version: v1.9.0
       - name: Install shared package and wizard dependencies
@@ -36,7 +36,7 @@ jobs:
           npm ci --ignore-scripts
           npm ci --ignore-scripts --prefix apps/community-wizard
       - name: Restore Solidity build cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             out
@@ -52,7 +52,7 @@ jobs:
         run: harness/ci/install-ci-deps.sh resolve-keys --profile playwright-chromium --app-dir apps/community-wizard
       - name: Restore Playwright system apt cache
         id: pw-apt-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         timeout-minutes: 3
         with:
           path: ${{ steps.pw-cache-keys.outputs.apt_cache_dir }}
@@ -65,7 +65,7 @@ jobs:
         run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/community-wizard --cache-dir "${{ steps.pw-cache-keys.outputs.apt_cache_dir }}"
       - name: Save Playwright system apt cache
         if: steps.pw-apt-cache.outputs.cache-hit != 'true' && steps.pw-apt-install.outputs.cache_ready == 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         continue-on-error: true
         timeout-minutes: 3
         with:
@@ -73,7 +73,7 @@ jobs:
           key: ${{ steps.pw-cache-keys.outputs.apt_key }}
       - name: Restore Playwright Chromium browser cache
         id: pw-browser-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         timeout-minutes: 3
         with:
           path: ~/.cache/ms-playwright
@@ -85,7 +85,7 @@ jobs:
         run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/community-wizard
       - name: Save Playwright Chromium browser cache
         if: steps.pw-browser-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         continue-on-error: true
         timeout-minutes: 3
         with:
@@ -101,7 +101,7 @@ jobs:
           npm ci --omit=dev --ignore-scripts
           npm ci --omit=dev --ignore-scripts --prefix apps/community-wizard
       - run: npm run smoke:runtime
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: community-wizard-browser
