@@ -50,7 +50,7 @@ export function triviaStep(store: ReturnType<typeof triviaStore>, id: string, po
       // Recording readers intentionally hide transport errors. Preserve a
       // failure of the host fence separately from a simulated provider reply.
       let boundary: TriviaFault | undefined;
-      async function check<T>(run: () => void, proceed: () => T) {
+      async function check<T>(run: () => void, proceed: () => Promise<T>): Promise<T> {
         try {
           if (ports.checkpoint && !await current()) throw new TriviaFault("denied");
           active();
