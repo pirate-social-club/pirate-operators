@@ -519,7 +519,7 @@ export async function composeHost(input: {
     preflight: {
       lifetimes, enrollment: { origin: policy.serviceOrigin },
       signingHelper: { signingOrigin: services.signing.origin, expectedClosureSha256: services.signing.closure,
-        openerOrigin: "http://127.0.0.1:" + ports.front },
+        openerOrigin: "http://localhost:" + ports.front },
       // This is always a first installation, which may start from the current block.
       rpc: { url: services.rpcUrl, expectedChainId: 6343, maxSafeBlockAgeSeconds: policy.maxSafeBlockAgeSeconds,
         confirmation: "included" },

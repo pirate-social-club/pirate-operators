@@ -9,6 +9,18 @@
  * template form is printed with visible substitution marks rather than a
  * guessed identity. */
 
+import type { IncomingMessage } from "node:http";
+
+/** An old link may still use the numeric host. It is a separate browser
+ * origin, so an Origin for one spelling never authorizes the other. */
+export function operatorRequestOrigin(req: IncomingMessage, port: number): string | undefined {
+  const { host, origin } = req.headers;
+  if (req.headersDistinct.host?.length !== 1 ||
+      (host !== "localhost:" + port && host !== "127.0.0.1:" + port)) return;
+  const expected = "http://" + host;
+  if (origin === undefined || origin === expected) return expected;
+}
+
 export interface ForwardingHint {
   command: string;
   url: string;
@@ -26,8 +38,10 @@ export function sshForwardingHint(
   >>,
 ): ForwardingHint {
   assertPort(port);
-  const url = `http://127.0.0.1:${port}`;
-  const forward = `-L ${port}:127.0.0.1:${port}`;
+  const url = `http://localhost:${port}`;
+  // OpenSSH binds localhost on both available loopback families even with
+  // GatewayPorts enabled. The target on the server listens only on IPv4.
+  const forward = `-L localhost:${port}:127.0.0.1:${port}`;
   const override = (env.PIRATE_SSH_DESTINATION ?? "").trim();
   if (override) {
     if (!destinationPattern.test(override))

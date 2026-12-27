@@ -111,6 +111,8 @@ If the server is installing system updates, the command says `waiting_for_system
 
 You need not install every release in turn. The command goes from an older version to the newest in one step. If it ends with 1 and the `code` is `web2_upgrade_unreviewed_migration_append_profile`, the release was built without a feature that the site could then never get. The site keeps running. Ask for a release that has every feature.
 
+Use the whole link exactly as printed. It normally begins with `http://localhost:PORT/`. If the installed signing window only accepts the older numeric address, the approval page uses that address for this upgrade. If the signing window is unavailable, have the administrator check the signing service and its version before repeating the command.
+
 The page shows the version and the release digest. Compare both with what you were given before you approve with the owner's wallet.
 
 Sometimes the network has not confirmed a recent state yet. The page and the command then wait up to ten minutes and try again by themselves. If the command still ends with `web2_upgrade_approval_chain_late`, repeat it later. The site keeps running, and the approval stays good.

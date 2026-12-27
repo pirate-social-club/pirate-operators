@@ -13,6 +13,7 @@ import type { LinuxSetup } from "./linux-setup.ts";
 import type { Web2Setup } from "./web2-setup.ts";
 import type { Web2UpgradeApprovalView } from "../../../deploy/linux/web2-upgrade-approval-view.ts";
 import type { HostNamesView } from "../../../packages/community-setup/host-names.ts";
+import { operatorRequestOrigin } from "../../../deploy/linux/operator-forwarding.ts";
 import { KeyServiceRefused, refusalText } from "../../../deploy/linux/key-service-refusal.ts";
 import { CommunityError } from "../../../packages/community/common.ts";
 import { STATE_WRITER_CODE, stateWriterMessage } from "../../../packages/community-setup/state-writer-conflicts.ts";
@@ -86,8 +87,7 @@ export function createWizardServer(
       res.writeHead(503).end();
       return;
     }
-    const host = `127.0.0.1:${address.port}`,
-      origin = `http://${host}`;
+    const origin = operatorRequestOrigin(req, address.port);
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", integrations.web2 || integrations.upgrade ? "strict-origin" : "no-referrer");
@@ -112,8 +112,8 @@ export function createWizardServer(
     };
     try {
       if (
-        req.headers.host !== host ||
-        (req.headers.origin && req.headers.origin !== origin) ||
+        !origin ||
+        req.headers["sec-fetch-site"] === "same-site" ||
         req.headers["sec-fetch-site"] === "cross-site"
       )
         throw new SetupError(
