@@ -1007,13 +1007,24 @@ const returnGrant = {
   limits: { songs: 1, pinAdds: 3, pinBytes: "2000", recognitionRequests: 1, postFeeWei: "1" },
 };
 
-async function returnedVideo(t: TestContext, opened: string) {
+async function returnedVideo(t: TestContext, opened: string, cut = false) {
   const host = await communityStorageHost(SITE);
   t.after(host.close);
   const at = (path: string) => join(host.root, path);
   for (const path of ["state/maintenance", "state/data", "state/plans", "state/wizard", "state/service", "setup/public"])
     await mkdir(at(path), { recursive: true, mode: 0o700 });
-  await placeCommunityReturn({ opened, copySha256: "a".repeat(64), state: at("state"), keys: at("keys"), setup: at("setup") });
+  const target = { opened, copySha256: "a".repeat(64), state: at("state"), keys: at("keys"), setup: at("setup") };
+  if (cut) {
+    // Interrupt on each side of the inventory transaction, then after identities.
+    for (const path of ["keys/roles/channel.bin", "state/wizard/community-media-vault/returned-tokens.json", "state/returned/placed.json"]) {
+      await mkdir(at(path), { recursive: true, mode: 0o700 });
+      await assert.rejects(placeCommunityReturn(target), { code: "EISDIR" });
+      await rm(at(path), { recursive: true });
+      assert(existsSync(at("state/maintenance/maintenance-guard.json")));
+    }
+  }
+  const placed = await placeCommunityReturn(target);
+  if (cut) assert.deepEqual(await placeCommunityReturn(target), placed);
   settlePinJournal(at(videoJournal));
   const stateRoot = at("state/wizard"), installationId = SITE, { lease, channel } = host;
   let calls = 0;
@@ -1061,11 +1072,14 @@ async function returnedVideo(t: TestContext, opened: string) {
   } };
 }
 
+const kept = async (response: Promise<Response>) =>
+  assert.deepEqual(await (await response).json(), { kept: "community_return" });
+
 for (const role of ["video", "manifest"] as const)
   for (const fault of role === "video"
     ? ["no journal", "empty replacement", "missing video", "prepared", "refused", "wrong grant", "wrong result", "missing generation", "old completion", "other intent"]
     : ["missing manifest", "prepared", "refused"])
-    test(`published video withdrawal stays pending after return with ${fault} for ${role}`, async t => {
+    test(`published video withdrawal ends kept after return with ${fault} for ${role}`, async t => {
       const { folder } = await smallSite(t);
       const db = new DatabaseSync(join(folder, "state/data/db/one.sqlite"));
       try { videoRows(db, "ready", published); } finally { db.close(); }
@@ -1079,16 +1093,16 @@ for (const role of ["video", "manifest"] as const)
           const before = await pins.journal(videoId(role));
           const retry = () => request(published.postId, role, Buffer.from(role === "video" ? "fixture video" : "fixture page"));
           const [add] = await Promise.allSettled([retry()]);
-          await assert.rejects(request(published.postId, role), /video_unpin_pending/);
+          await kept(request(published.postId, role));
           assert.equal(add.status, "rejected");
           if (add.status === "rejected") assert.match(add.reason.message, attempt ? /video_pin_withdrawn/ : /video_pin_outcome_unknown/);
           await assert.rejects(retry(), /video_pin_withdrawn/);
           assert.deepEqual(await pins.journal(videoId(role)), before);
-          assert.deepEqual(await (await request(h("9"), role)).json(), { removed: true }, "never dispatched");
+          await kept(request(h("9"), role)); // Even a later request names the saved address.
         } finally { await pins.close(); }
         const journal = new DatabaseSync(returned.file, { readOnly: true });
         try {
-          assert.equal(journal.prepare("SELECT completed FROM video_pin_removals WHERE operation_id=?").get(videoId(role))?.completed, 0);
+          assert.equal(journal.prepare("SELECT completed FROM video_pin_removals WHERE operation_id=?").get(videoId(role))?.completed, 1);
           assert.equal(journal.prepare("SELECT count(*) AS n FROM spending_reservations").get()?.n, 0);
         } finally { journal.close(); }
         returned.checkIdle();
@@ -1106,7 +1120,7 @@ for (const fault of ["prepared", "refused"])
     const returned = await returnedVideo(t, opened);
     const { pins, request } = await returned.start();
     try {
-      assert.deepEqual(await (await request(published.postId, "video")).json(), { removed: true });
+      await kept(request(published.postId, "video"));
     } finally { await pins.close(); }
     returned.checkIdle();
   });
@@ -1135,7 +1149,7 @@ for (const fault of ["missing video", "prepared", "refused", "complete"])
     const { pins, request } = await first.start();
     try {
       for (const role of ["video", "manifest"] as const)
-        assert.deepEqual(await (await request(h("8"), role)).json(), { removed: true });
+        await kept(request(h("8"), role));
     } finally { await pins.close(); }
     first.checkIdle();
     const journal = new DatabaseSync(first.file);
@@ -1156,7 +1170,7 @@ for (const fault of ["missing video", "prepared", "refused", "complete"])
     const again = await returnedVideo(t, opened);
     const second = await again.start();
     try {
-      await assert.rejects(second.request(published.postId, "video"), /video_unpin_pending/);
+      await kept(second.request(published.postId, "video"));
     } finally { await second.pins.close(); }
     again.checkIdle();
   });
@@ -1198,8 +1212,8 @@ for (const completed of [0, 1]) {
     const site = await returnedVideo(t, opened);
     const { pins, request } = await site.start();
     try {
-      assert.deepEqual(await (await request(h("8"), "video")).json(), { removed: true });
-      await assert.rejects(request(published.postId, "video"), /video_unpin_pending/);
+      await kept(request(h("8"), "video"));
+      await kept(request(published.postId, "video"));
     } finally { await pins.close(); }
     site.checkIdle();
     assert.deepEqual(done.notComplete.map(row => row.object), [videoJournal]);
@@ -1268,7 +1282,10 @@ for (const missing of [false, true])
   test(`posted song protects shared lyrics after return with ${missing ? "no journal" : "one purchase missing"}`, async t => {
     const { folder } = await smallSite(t);
     const db = new DatabaseSync(join(folder, mediaDb));
-    try { await postedSong(folder, db, missing ? "no journal" : "lyrics"); }
+    try {
+      await postedSong(folder, db, missing ? "no journal" : "lyrics");
+      db.prepare("INSERT INTO publication_jobs SELECT ?,'failed',authority_json,progress_json FROM publication_jobs").run(songJob);
+    }
     finally { db.close(); }
     if (!missing) changeDb(join(folder, videoJournal), pins => songPurchase(pins, songKey, "lyrics"));
     const site = await returnedVideo(t, (await copyAndOpen(folder, roomy)).opened);
@@ -1276,11 +1293,38 @@ for (const missing of [false, true])
     for (let attempt = 0; attempt < 2; attempt++) {
       const { pins, removeSong } = await site.start();
       try {
-        await assert.rejects(removeSong("lyrics"), /unpin_pending/);
+        await kept(removeSong("lyrics"));
       } finally { await pins.close(); }
       site.checkIdle();
-      changeDb(site.file, db => assert.equal(db.prepare("SELECT completed FROM video_pin_removals WHERE operation_id=?").get(id)?.completed, 0));
+      changeDb(site.file, db => assert.equal(db.prepare("SELECT completed FROM video_pin_removals WHERE operation_id=?").get(id)?.completed, 1));
     }
+  });
+
+// A receipt can precede progress, and posting can precede its receipt.
+for (const phase of ["catalog_reserve", "publication"])
+  test(`song copy checks purchases during ${phase} before local confirmation`, async t => {
+    await checkCopies(t, false, [["empty", ""], [phase, async (folder, db) => {
+      await postedSong(folder, db, "audio");
+      db.prepare("UPDATE publication_jobs SET phase=?").run(phase);
+      db.exec("ALTER TABLE external_operations ADD COLUMN result_json TEXT");
+      if (phase === "catalog_reserve") {
+        db.exec("UPDATE publication_jobs SET progress_json='{}'");
+        db.prepare("INSERT INTO external_operations VALUES(?,'pin_audio','confirmed',?)")
+          .run(postedJob, canonical({ pin: retainedSongFile("audio") }));
+      } else db.prepare("INSERT INTO external_operations VALUES(?,'publication','uncertain',NULL)").run(postedJob);
+      return videoJournal;
+    }]], new RegExp("song audio purchase " + pinOperationId(postedKey, "audio")));
+  });
+
+for (const signed of [true, false])
+  test(`publishing video needs its purchases before confirmation, signed=${signed}`, async t => {
+    await checkCopies(t, false, [["empty", ""], ["publishing", async (folder, db) => {
+      videoRows(db, "publishing", { ...published, operation: signed ? published.operation : undefined, transactionHash: undefined });
+      await storedVideo(folder, signed ? "complete" : "missing video");
+      if (signed) changeDb(join(folder, videoJournal), pins =>
+        pins.prepare("INSERT INTO video_pin_removals VALUES(?,0)").run(videoId("video")));
+      return videoJournal;
+    }]], new RegExp("video purchase " + videoId("video")));
   });
 
 async function disputedPost(t: TestContext, fault: string, song = false) {
@@ -1369,86 +1413,132 @@ test("published video offline inspection separates protected, ordinary pending a
   const { first } = await disputedPost(t, "old completion");
   const { pins, request } = await first.start();
   try {
-    await request(h("9"), "video");
-    await assert.rejects(request(published.postId, "manifest"), /credential_missing|ENOENT/);
+    await kept(request(h("9"), "video"));
+    await kept(request(published.postId, "manifest"));
   } finally { await pins.close(); }
-  assert.deepEqual(await offlineRemovals(first), [1, 1, 1], "even before retry of the old completion");
+  changeDb(first.file, db => db.exec("INSERT INTO video_pin_removals VALUES('unrelated',0),('done',1)"));
+  assert.deepEqual(await offlineRemovals(first), [3, 1, 1], "even before retry of the old completion");
   const retry = await first.start();
-  try { await assert.rejects(retry.request(published.postId, "video"), /video_unpin_pending/); }
+  try { await kept(retry.request(published.postId, "video")); }
   finally { await retry.pins.close(); }
-  assert.deepEqual(await offlineRemovals(first), [1, 1, 1]);
+  assert.deepEqual(await offlineRemovals(first), [3, 1, 1]);
 });
 
 for (const videoFirst of [true, false]) {
   const order = videoFirst ? "video first" : "song first";
-  test(`published video and song release only the intact reference without a token, ${order}`, async t => {
+  test(`published video and song keep both references without a token, ${order}`, async t => {
     const { first } = await disputedPost(t, "missing video", true);
     for (const video of [videoFirst, !videoFirst, videoFirst, !videoFirst]) {
       const { pins, request, removeSong } = await first.start();
       try {
-        if (video) await assert.rejects(request(published.postId, "video"), /video_unpin_pending/);
-        else assert.deepEqual(await (await removeSong()).json(), { removed: true });
+        if (video) await kept(request(published.postId, "video"));
+        else await kept(removeSong());
       } finally { await pins.close(); }
       first.checkIdle();
     }
-    assert.deepEqual(await offlineRemovals(first), [1, 0, 1]);
+    assert.deepEqual(await offlineRemovals(first), [2, 0, 0]);
   });
 
   for (const song of [false, true])
-    test(`published video stale address cannot release the last ${song ? "song" : "manifest"} owner, disputed row ${videoFirst ? "first" : "last"}`, async t => {
+    test(`published video stale and posted addresses both protect the ${song ? "song" : "manifest"} owner, disputed row ${videoFirst ? "first" : "last"}`, async t => {
       const { first } = await disputedPost(t, "other intent", song);
       for (const disputed of [videoFirst, !videoFirst, false]) {
         const { pins, request, removeSong } = await first.start();
         try {
-          if (disputed) await assert.rejects(request(published.postId, "video"), /video_unpin_pending/);
-          else await assert.rejects(song ? removeSong() : request(published.postId, "manifest"), /credential_missing|ENOENT/);
+          if (disputed) await kept(request(published.postId, "video"));
+          else await kept(song ? removeSong() : request(published.postId, "manifest"));
         } finally { await pins.close(); }
       }
-      assert.deepEqual(await offlineRemovals(first), [1, 1, 0]);
+      assert.deepEqual(await offlineRemovals(first), [2, 0, 0]);
     });
 }
 
-test("published video holds survive a second return with a newer withdrawal and another missing purchase", async t => {
+test("published video holds survive a second return with a newer withdrawal and no outstanding purchase", async t => {
   const { first, next } = await disputedPost(t, "refused");
   changeDb(first.application, db => db.exec("UPDATE community_media SET state='withdrawn',body=json_set(body,'$.videoPost.removed',json('false'))"));
   const one = await first.start();
-  try { await assert.rejects(one.request(published.postId, "video"), /video_unpin_pending/); }
+  try { await kept(one.request(published.postId, "video")); }
   finally { await one.pins.close(); }
   changeDb(first.file, db => {
     db.prepare("DELETE FROM funded_pins WHERE operation_id=?").run(videoId("manifest"));
     db.prepare("UPDATE funded_pins SET state='confirmed',provider_receipt_json=NULL,result_json=? WHERE operation_id=?")
       .run(canonical({ ...published.video, retained: true, verifiedAt: 1, gateway: publicGateways[0] }), videoId("video"));
   });
-  const second = await returnedVideo(t, (await next()).opened);
+  const second = await returnedVideo(t, (await next(false)).opened, true);
   changeDb(second.application, db => assert.equal(db.prepare("SELECT state FROM community_media").get()?.state, "withdrawn"));
   const two = await second.start();
   try {
     for (const role of ["video", "manifest"] as const)
-      await assert.rejects(two.request(published.postId, role), /video_unpin_pending/);
+      await kept(two.request(published.postId, role));
   } finally { await two.pins.close(); }
   second.checkIdle();
   assert.deepEqual(await offlineRemovals(second), [2, 0, 0]);
+  changeDb(second.file, db => {
+    const files = db.prepare("SELECT uri,source,withdrawn FROM kept_storage ORDER BY uri").all();
+    assert.deepEqual(files.map(row => [row.uri, row.source, row.withdrawn]),
+      [published.video.uri, published.manifest.uri].sort().map(uri => [uri, published.postId, 1]));
+  });
 });
 
-test("published video root mark alone cannot settle the last song withdrawal", async t => {
+test("an unreadable purchase keeps even unknown addresses and reports an incomplete inventory", async t => {
+  const { folder } = await smallSite(t);
+  changeDb(join(folder, mediaDb), db => videoRows(db, "ready", published));
+  await storedVideo(folder, "complete");
+  changeDb(join(folder, videoJournal), db => db.exec("INSERT INTO funded_pins VALUES('broken','r','g','{}','prepared',NULL,NULL,1)"));
+  const site = await returnedVideo(t, (await copyAndOpen(folder, roomy)).opened);
+  const { pins } = await site.start();
+  try {
+    const request = await videoPinRequest(returnConfig, publisher, h("9"), "video", otherAudio);
+    await kept(pins.video(request, returnConfig, returnGrant, async () => {}));
+  } finally { await pins.close(); }
+  site.checkIdle();
+  changeDb(site.file, db => assert.equal(db.prepare("SELECT files FROM kept_storage_count").get()?.files, "unknown"));
+});
+
+test("a return remembers a video before it has any purchase or intent and a song before progress", async t => {
+  const { folder } = await smallSite(t);
+  const mediaId = "waiting";
+  const postId = hashJson({ schema: "pirate.video-id/1", communityId: returnConfig.communityId, mediaId });
+  changeDb(join(folder, mediaDb), db => {
+    videoRows(db, "queued", {});
+    db.prepare("UPDATE community_media SET body=?").run(canonical({ id: mediaId, communityId: returnConfig.communityId }));
+    db.exec("CREATE TABLE publication_jobs(job_id TEXT,phase TEXT,authority_json TEXT,progress_json TEXT)");
+    const ownerScope = `owner:${returnGrant.communityId}:${returnGrant.ownerWallet}:${returnGrant.policy.version}`;
+    db.prepare("INSERT INTO publication_jobs VALUES(?,'catalog_reserve',?,'{}')")
+      .run(songJob, canonical({ execution: { pinOrigin: returnConfig.app.origin, ownerScope } }));
+  });
+  await storedVideo(folder, "empty replacement");
+  const site = await returnedVideo(t, (await copyAndOpen(folder, roomy)).opened);
+  changeDb(site.file, db => songPurchase(db, songKey, "audio"));
+  const { pins, request, removeSong } = await site.start();
+  try {
+    await kept(request(postId, "video"));
+    await kept(removeSong());
+  } finally { await pins.close(); }
+  site.checkIdle();
+  changeDb(site.file, db => assert.deepEqual(db.prepare("SELECT DISTINCT uri FROM kept_storage ORDER BY uri").all().map(r => r.uri),
+    [published.video.uri, otherAudio.uri].sort()));
+});
+
+test("published video protection survives losing all purchase doubts", async t => {
   const { first } = await disputedPost(t, "missing video", true);
-  changeDb(first.file, db => db.prepare("DELETE FROM pin_returned_doubt WHERE operation_id<>?").run("published-root:" + published.video.uri));
+  changeDb(first.file, db => db.exec("DELETE FROM pin_returned_doubt"));
   for (let attempt = 0; attempt < 2; attempt++) {
     const { pins, removeSong } = await first.start();
-    try { await assert.rejects(removeSong(), /video_unpin_pending/); }
+    try { await kept(removeSong()); }
     finally { await pins.close(); }
     first.checkIdle();
   }
-  changeDb(first.file, db => assert.equal(db.prepare("SELECT completed FROM video_pin_removals WHERE operation_id=?").get(songId)?.completed, 0));
+  changeDb(first.file, db => assert.equal(db.prepare("SELECT completed FROM video_pin_removals WHERE operation_id=?").get(songId)?.completed, 1));
 });
 
 test("published video withdrawal reports the original address even when a replacement bucket answers", async t => {
   const { first } = await disputedPost(t, "other intent");
   const { pins, request } = await first.start();
   try {
-    await assert.rejects(request(published.postId, "video"), /video_unpin_pending/);
+    await kept(request(published.postId, "video"));
     const saved = await first.replace();
-    await assert.rejects(request(published.postId, "video"), /video_unpin_pending/);
+    await kept(request(published.postId, "video"));
     assert.equal(saved.state, "saved");
     assert.deepEqual(saved.notRemoved, [published.video.uri]);
   } finally { await pins.close(); }

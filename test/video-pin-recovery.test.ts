@@ -319,11 +319,11 @@ for (const giveUp of [false, true])
       f.provider.retained = true;
       assert.equal((await save(site.vault, right, null)).state, "saved");
       assert.equal((await site.run(true)).status, 200);
-      assert.equal(f.provider.removals, 1);
+      assert.deepEqual([f.provider.removals, f.provider.retained], [0, true]);
     }
   });
 
-test("a hold left in a given-up bucket cannot settle a new purchase of the same video", async t => {
+test("a second bucket keeps the same video even after loss of the first purchase", async t => {
   const f = await setup(t, bytes, returnedKey("original", "media-files"));
   assert.equal((await f.run()).status, 200);
   // The original manifest names the bucket. The held video lost its purchase and generation.
@@ -334,9 +334,9 @@ test("a hold left in a given-up bucket cannot settle a new purchase of the same 
     db.prepare("DELETE FROM pin_credentials WHERE operation_id=?").run(id);
     db.prepare("DELETE FROM pin_storage_buckets WHERE operation_id=?").run(id);
     db.exec("INSERT INTO pin_storage_buckets VALUES('manifest','media-files'); INSERT INTO pin_credentials VALUES('manifest',1)");
-    db.prepare("INSERT INTO pin_returned_files(operation_id,uri) VALUES(?,?)").run(id, intent.uri);
-    for (const mark of [id, "published-video:" + id, "published-root:" + intent.uri])
-      db.prepare("INSERT OR IGNORE INTO pin_returned_doubt VALUES(?)").run(mark);
+    // Another purchase still names these bytes when the first one goes missing.
+    db.prepare("INSERT INTO funded_pins VALUES(?,'r','g',?,'confirmed',NULL,?,1)")
+      .run("original", canonical(intent), canonical({ ...intent, retained: true, verifiedAt: 1, gateway: config.app.origin }));
     db.prepare("INSERT INTO video_pin_removals(operation_id) VALUES(?)").run(id);
   } finally { db.close(); }
   const site = await comeBack(t, f, false, true);
@@ -347,11 +347,11 @@ test("a hold left in a given-up bucket cannot settle a new purchase of the same 
   const run = async (remove: boolean) => site.pins.video(await request(second, remove), config, f.grant, async () => {});
   assert.equal((await run(false)).status, 200);
   assert.equal(f.provider.retained, true);
-  for (let attempt = 0; attempt < 2; attempt++) assert.deepEqual(await (await run(true)).json(), { removed: true });
-  assert.deepEqual([f.provider.removals, f.provider.retained], [1, false]);
+  for (let attempt = 0; attempt < 2; attempt++) assert.deepEqual(await (await run(true)).json(), { kept: "community_return" });
+  assert.deepEqual([f.provider.removals, f.provider.retained], [0, true]);
 });
 
-test("returned storage without the old bucket name leaves withdrawal open across restart despite a shared file", async t => {
+test("returned storage without the old bucket name keeps a withdrawal closed across restart despite a shared file", async t => {
   const f = await setup(t);
   assert.equal((await f.run()).status, 200);
   const site = await comeBack(t, f, false, true);
@@ -359,20 +359,54 @@ test("returned storage without the old bucket name leaves withdrawal open across
   f.provider.accepted = returnedKey("replacement", "other-files");
   assert.equal((await save(site.vault, f.provider.accepted, null)).state, "saved");
   const before = f.provider.lookups;
-  await assert.rejects(site.run(true), /community_storage_bucket_unverified/);
+  assert.deepEqual(await (await site.run(true)).json(), { kept: "community_return" });
   await site.pins.close();
   const journalPath = join(site.stateRoot, "community-pin-journal/pin-journal.sqlite");
   const read = await statusReader({ ...f, journalPath });
   assert.partialDeepStrictEqual(await read(), {
-    providerPresenceChecked: false, pendingRemovals: 1, completedRemovals: 0, unverifiedBucketRemovals: 1,
+    providerPresenceChecked: false, pendingRemovals: 0, completedRemovals: 0, protectedRemovals: 1,
   });
   const { lease, channel, send } = f, stateRoot = site.stateRoot;
   const vault = await openCommunityMediaVault({ stateRoot, lease, channel, keyRef: "community-media", keyGeneration: 1, installationId, send });
   const pins = await openCommunityPinExecutor({ stateRoot, lease, vault, installationId, send });
   try {
-    await assert.rejects(pins.video(await request(post, true), config, f.grant, async () => {}), /community_storage_bucket_unverified/);
+    assert.deepEqual(await (await pins.video(await request(post, true), config, f.grant, async () => {})).json(), { kept: "community_return" });
   } finally { await pins.close(); }
   assert.deepEqual([f.provider.lookups, f.provider.removals], [before, 0]);
+});
+
+// Both purchases must be remembered regardless of which withdrawal came first.
+// A second return must grow the inventory without forgetting the first post.
+for (const olderFirst of [true, false]) for (const twice of [true, false])
+  test(`returned shared video, older first=${olderFirst}, two returns=${twice}`, async t => {
+    const key = returnedKey("original", "media-files");
+    const f = await setup(t, bytes, key);
+    assert.equal((await f.run()).status, 200);
+    let site = await comeBack(t, f, false);
+    assert.equal((await save(site.vault, key, null)).state, "saved");
+    const ask = async (id: string, remove: boolean) =>
+      site.pins.video(await request(id, remove), config, f.grant, async () => {});
+    assert.equal((await ask(second, false)).status, 200);
+    if (twice) {
+      await site.pins.close();
+      site = await comeBack(t, { ...f, journalPath: join(site.stateRoot, "community-pin-journal/pin-journal.sqlite") }, false);
+    }
+    const before = f.provider.lookups;
+    for (const id of olderFirst ? [post, second] : [second, post]) {
+      assert.deepEqual(await (await ask(id, true)).json(), { kept: "community_return" });
+      assert.deepEqual([f.provider.lookups, f.provider.removals, f.provider.retained], [before, 0, true]);
+    }
+  });
+
+test("a new address on a returned site still needs confirmation of removal", async t => {
+  const f = await setup(t);
+  const site = await comeBack(t, f, false);
+  assert.equal((await save(site.vault, "offline-fixture", null)).state, "saved");
+  assert.equal((await site.run()).status, 200);
+  f.provider.loseRemove = true;
+  await assert.rejects(site.run(true), /lost remove/);
+  assert.deepEqual(await (await site.run(true)).json(), { removed: true });
+  assert.deepEqual([f.provider.removals, f.provider.retained], [1, false]);
 });
 
 // Ways to fail: the new server has no token of the old number, so a file that was
@@ -401,8 +435,8 @@ for (const replaced of [true, false])
     assert.deepEqual(await save(vault, secondKey, first), { state: "saved", generation: first + 1, recovered: false });
     assert.equal((await run()).status, 200);
     f.provider.accepted = secondKey;
-    assert.deepEqual(await (await run(true)).json(), { removed: true });
-    assert.deepEqual([f.provider.adds, f.provider.removals, f.provider.retained], [1, 1, false]);
+    assert.deepEqual(await (await run(true)).json(), { kept: "community_return" });
+    assert.deepEqual([f.provider.adds, f.provider.removals, f.provider.retained], [1, 0, true]);
   });
 
 // Ways to fail: the word of the owner is taken although the token sees the files; the
@@ -425,7 +459,7 @@ test("an owner without the old bucket goes on with another one, and a removal th
   assert.deepEqual(await vault.reconcile({ requestId }), left);
 
   const before = [f.provider.lookups, f.provider.removals];
-  assert.deepEqual(await (await run(true)).json(), { removed: true });
+  assert.deepEqual(await (await run(true)).json(), { kept: "community_return" });
   assert.deepEqual([f.provider.lookups, f.provider.removals], before, "the new bucket is not asked");
   const journal = new DatabaseSync(join(stateRoot, "community-pin-journal/pin-journal.sqlite"), { readOnly: true });
   t.after(() => journal.close());
@@ -462,7 +496,7 @@ for (const retained of [true, false])
     assert.equal(await second.vault.goneThrough(), 0);
     f.provider.retained = retained;
     const before = [f.provider.lookups, f.provider.removals];
-    assert.deepEqual(await (await second.run(true)).json(), { removed: true });
+    assert.deepEqual(await (await second.run(true)).json(), { kept: "community_return" });
     assert.deepEqual([f.provider.lookups, f.provider.removals, f.provider.retained], [...before, retained]);
     const journal = new DatabaseSync(join(second.stateRoot, "community-pin-journal/pin-journal.sqlite"), { readOnly: true });
     t.after(() => journal.close());
@@ -527,7 +561,7 @@ test("a running site with stored files refuses another bucket with nothing writt
   assert.equal(await f.vault.activeGeneration(), 1);
   assert.deepEqual((await readdir(vaultDir)).sort(), beforeFiles);
 
-  // A new key of the same bucket is accepted, and after a return "not found" from it ends a removal as on launch.
+  // A new key of the same bucket is accepted, and its answer after a return cannot prove removal.
   assert.deepEqual(await save(f.vault, sameBucketKey, 1), { state: "saved", generation: 2, recovered: false });
   assert.equal(await f.vault.activeGeneration(), 2);
   const ret = await comeBack(t, f, true);
@@ -535,7 +569,7 @@ test("a running site with stored files refuses another bucket with nothing writt
   f.provider.accepted = sameBucketKey;
   assert.equal((await save(ret.vault, sameBucketKey, null)).state, "saved");
   f.provider.retained = false;
-  assert.deepEqual(await (await ret.run(true)).json(), { removed: true });
+  assert.deepEqual(await (await ret.run(true)).json(), { kept: "community_return" });
 
   // When the saved key itself has an unreadable shape on a site with stored files, replacing refuses with unreadable ("try again").
   const opaque = await setup(t, bytes, "offline-fixture");
@@ -551,8 +585,8 @@ test("the word of the owner does not count if the token sees the files of the lo
   assert.equal((await f.run()).status, 200);
   const { vault, run } = await comeBack(t, f, false);
   assert.deepEqual(await save(vault, key, null, true), { state: "saved", generation: 1, recovered: false });
-  assert.deepEqual(await (await run(true)).json(), { removed: true });
-  assert.equal(f.provider.removals, 1);
+  assert.deepEqual(await (await run(true)).json(), { kept: "community_return" });
+  assert.deepEqual([f.provider.removals, f.provider.retained], [0, true]);
 });
 
 // Ways to fail: the ended key is asked for ever, so the removal stays open and holds a

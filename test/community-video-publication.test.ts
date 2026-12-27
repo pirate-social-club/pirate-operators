@@ -5,6 +5,8 @@ import {
   ownerGrantDigest,
   validateOwnerGrant,
 } from "../packages/release/owner-grant.ts";
+import { mkdir, writeFile } from "node:fs/promises";
+import { placeCommunityReturn } from "../deploy/linux/community-return-files.ts";
 import { join } from "node:path";
 import {
   decodeEventLog,
@@ -39,7 +41,8 @@ import {
   publicationEvent,
 } from "../packages/community/post-chain.ts";
 
-test(
+for (const returned of [false, true]) test(
+  returned ? "withdrawal after return hides the video, releases its place and keeps its files" :
   "signed video pins, observed Post, verified range, expiry, hide revision and unpin",
   { timeout: 90000 },
   async (t) => {
@@ -465,6 +468,40 @@ test(
     assert.equal((await play())?.status, 503);
     corrupt = false;
     f.service.ports.video.posting = () => posting;
+    if (returned) {
+      await pins.close();
+      const at = (path: string) => join(host.root, path);
+      const opened = at("opened");
+      for (const dir of ["state/maintenance", "state/data", "state/plans", "state/wizard", "state/service",
+        "keys", "setup/public", "opened/keys", "opened/setup/public", "opened/state/wizard"])
+        await mkdir(at(dir), { recursive: true, mode: 0o700 });
+      const { copyFile } = await import("node:fs/promises");
+      await mkdir(at("opened/state/wizard/community-pin-journal"), { mode: 0o700 });
+      await copyFile(at("pins/community-pin-journal/pin-journal.sqlite"), at("opened/state/wizard/community-pin-journal/pin-journal.sqlite"));
+      await writeFile(at("opened/setup/public/identities.json"), "{}");
+      await writeFile(at("opened/state/wizard/web2-wizard-original.json"), JSON.stringify({
+        schema: "pirate.web2-wizard-original/1", revision: 1, phase: "running",
+        enrollment: { operations: [{ kind: "registration", state: "consumed" }] },
+      }));
+      await placeCommunityReturn({ opened, copySha256: "a".repeat(64), state: at("state"), keys: at("keys"), setup: at("setup") });
+      const resumed = await openCommunityPinExecutor({ stateRoot: at("state/wizard"), lease: host.lease, vault, installationId, send });
+      t.after(() => resumed.close());
+      f.service.ports.video.pin = req => resumed.video(req, config, owner.grant, async () => {});
+      await f.service.withdraw(record.id, actor);
+      posts.mine();
+      await f.service.recover();
+      const finished = await f.repository.get(record.id);
+      assert.equal(finished.erasePending, false);
+      assert.equal(finished.videoPost?.removed, undefined);
+      assert.equal(Reflect.get(finished.videoPost!, "kept"), "community_return");
+      assert.equal((await play())?.status, 410);
+      assert.equal((await f.service.feed()).items.length, 0);
+      assert(objects.has(manifest.video.uri.slice(7)) && objects.has(event.manifestURI.slice(7)));
+      f.service.ports.video.pin = async () => assert.fail("settled withdrawal retried");
+      await f.service.recover();
+      assert.equal((await f.repository.get(record.id)).revision, finished.revision);
+      return;
+    }
     // A competing post has pinned the same output, then loses permission
     // before dispatch. Its cleanup cannot remove the first post's media root.
     const second = await f.reserve({
