@@ -96,6 +96,7 @@ async function prepare(path: string) {
 
 for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["primary", "base"], ["closed", "live"],
   ["member", "live"], ["validFrom", "live"], ["expiresAt", "live"], ["metadata", "live"],
+  ["closure", "live"], ["freshness", "live"],
   ["services", "live"], ["funding", "live"], ["publisher", "live"], ["plan", "live"],
   ["receipt", "live"], ["before-prepare", "live"], ["after-prepare", "live"], ["saved-commitment", "live"]]) {
   test(`first install order and recovery with ${mode} ${feature}`, { timeout: mode === "member" ? 150_000 : 30_000 }, async t => {
@@ -113,6 +114,7 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
     let errors = "";
     child.stderr.on("data", chunk => { errors += chunk; });
     const lines = createInterface({ input: child.stdout });
+    let firstValidation = true;
     for await (const line of lines) {
       const { request, root, hostname, provision, evidence, interruptPlan, validate, ens, action } = JSON.parse(line);
       if (interruptPlan) {
@@ -137,6 +139,25 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
         const member = await memberLayout(t, root, hostname, base.services.communityId);
         child.stdin.write(JSON.stringify({ ...base, member }) + "\n");
         continue;
+      }
+      if (validate && firstValidation && (mode === "closure" || mode === "freshness")) {
+        firstValidation = false;
+        // Exercise the final checks on the same services bytes setup is about to pin.
+        const input: ComposeRequest = JSON.parse(await readFile(validate, "utf8"));
+        const data = JSON.parse(await readFile(input.services, "utf8"));
+        if (mode === "closure") {
+          const { verifyOperatorSigningHelperPreflight } = await import("../packages/community-setup/operator-signing-preflight.ts");
+          await assert.rejects(verifyOperatorSigningHelperPreflight({
+            signingOrigin: data.signing.origin, expectedClosureSha256: data.signing.closureSha256,
+            fetch: async () => assert.fail("unexpected signing helper fetch"),
+          }), /operator_signing_closure_pin_invalid/);
+        } else {
+          const { evaluateProvisioningLifetimes } = await import("../deploy/linux/web2-lifetime-preflight.ts");
+          const report = await evaluateProvisioningLifetimes({ hostedEnrollmentPolicy: data.enrollment.policy,
+            deployment: data.deployment });
+          assert.equal(report.maxSafeBlockAge.status, "REFUSE_MAX_SAFE_BLOCK_AGE_MISMATCH");
+          assert(report.refusals.some(row => row.status === report.maxSafeBlockAge.status));
+        }
       }
       const reply = ens ? await runHostCompose(action, ens).catch(error => ({ error: hostComposeError(error) }))
         : validate ? await runHostCompose("validate-playback", validate).catch(error => ({ error: hostComposeError(error) }))

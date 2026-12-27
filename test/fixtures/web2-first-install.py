@@ -271,7 +271,7 @@ def witness(root, primary, live, mode):
         assert archive.read_bytes() == original
         return
 
-    if mode in ("services", "funding", "validFrom", "expiresAt", "metadata"):
+    if mode in ("services", "funding", "validFrom", "expiresAt", "metadata", "closure", "freshness"):
         # A selection the composer rejects must still be correctable.
         before = journal.read_bytes()
         original = services.read_bytes()
@@ -279,6 +279,16 @@ def witness(root, primary, live, mode):
             window = layout["services"]["publishingWindow"]
             invalid = {"publishingWindow": {**window, mode: window[mode] * 1000}}
             error = "host_setup_publishing_window_invalid"
+        elif mode == "closure":
+            signing = layout["services"]["signing"]
+            invalid = {"signing": {**signing, "closureSha256": signing["closureSha256"].removeprefix("0x")}}
+            error = "host_setup_closure_invalid"
+        elif mode == "freshness":
+            deployment = layout["services"]["deployment"]
+            age = int(deployment["freshness"]["maxSafeBlockAgeSeconds"])
+            assert age > 0
+            invalid = {"deployment": {**deployment, "freshness": {"maxSafeBlockAgeSeconds": str(age + 1)}}}
+            error = "host_setup_block_age_mismatch"
         elif mode == "metadata":
             invalid = {"managedInputsTrust": {**layout["services"]["managedInputsTrust"], "spki": "AA=="}}
             error = "host_setup_trust_invalid"
@@ -300,6 +310,14 @@ def witness(root, primary, live, mode):
             run("private_live_identities_changed", ["validate-playback"])
             assert journal.read_bytes() == before and not (inputs / "probe-plan.json").exists()
             initial.write(copy, json.dumps(ids))
+        if mode in ("closure", "freshness"):
+            intent = run("fixture_after_intent", [], interrupt="intent")
+            pinned = journal.read_bytes()
+            replacement = {**layout["services"]["signing"], "closureSha256": "0x" + "6" * 64}
+            services.write_text(json.dumps({**layout["services"], "signing": replacement}))
+            run("inputs_changed_after_prepare", [], services=dict(file=str(services), sha256=setup.sha256(services)))
+            assert journal.read_bytes() == pinned and not Path(intent.done["playback_intent"]["host"]).exists()
+            services.write_bytes(original)
         corrected = run("awaiting_recognition_check", ["compose"])
         assert rejected == before and corrected.done["playback_intent"]["servicesSha256"] == setup.sha256(services)
         assert (corrected.host / "receipt.json").is_file() and "attempts" not in corrected.done
