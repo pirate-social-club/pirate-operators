@@ -35,12 +35,17 @@ export async function openPrivatePlayback(runtime: string, identity: Identity,
     lifetime.abort();
     resolve();
   }));
-  control.on("error", () => control.destroy());
+  const disconnect = () => {
+    lifetime.abort();
+    control.destroy();
+  };
+  control.once("end", disconnect);
+  control.on("error", disconnect);
   if (signal) addAbortSignal(signal, control);
   const deadline = setTimeout(() => control.destroy(), 15_000);
   control.once("close", () => clearTimeout(deadline));
   const close = async () => {
-    control.destroy();
+    disconnect();
     await lost;
   };
   try {
@@ -50,7 +55,7 @@ export async function openPrivatePlayback(runtime: string, identity: Identity,
       control.once("close", () => reject(Error("private_live_peer_lost")));
       control.on("data", chunk => {
         value += chunk.toString("latin1");
-        if (value.length > 64 || !/^[a-f0-9]+$/.test(value)) return control.destroy();
+        if (value.length > 64 || !/^[a-f0-9]+$/.test(value)) return disconnect();
         if (value.length === 64) {
           clearTimeout(deadline);
           resolve(value);
@@ -160,20 +165,30 @@ export async function startPrivatePlayback(scratch: string, runtime: string, boo
       return refuse(400);
     const media = /^\/bzz\/[a-f0-9]{64}\/$/.test(url), feed = feedPath.test(url);
     if (method !== "GET" && method !== "HEAD") return refuse(405);
-    if (method === "HEAD" ? url !== identityPath : !media && !feed && !/^\/chunks\/[a-f0-9]{64}$/.test(url))
+    const watch = method === "GET" && url === "/pirate-writer/lifetime";
+    if (method === "HEAD" ? url !== identityPath : !watch && !media && !feed && !/^\/chunks\/[a-f0-9]{64}$/.test(url))
       return refuse(403);
     const reader = active;
     if (!reader || reader.signal.aborted || shutdown.signal.aborted) return refuse(503);
     const caller = new AbortController();
-    const signal = AbortSignal.any([reader.signal, caller.signal, AbortSignal.timeout(media ? 5_000 : 9_000)]);
+    // Bound even a stalled handshake, allowing the application's two-second
+    // decision window. Expiry, like cancellation, belongs only to this caller.
+    const expiry = watch ? setTimeout(() => caller.abort(), 3_000) : undefined;
+    const signal = AbortSignal.any([reader.signal, caller.signal,
+      watch ? shutdown.signal : AbortSignal.timeout(media ? 5_000 : 9_000)]);
     const current = () => {
       signal.throwIfAborted();
       assert(active === reader && !shutdown.signal.aborted);
     };
-    const retire = () => { if (res.headersSent && !res.writableFinished) res.destroy(); };
-    reader.signal.addEventListener("abort", retire, { once: true });
+    const retire = () => {
+      if (watch && !res.headersSent && !res.destroyed) refuse(503);
+      else if (res.headersSent && !res.writableFinished) res.destroy();
+    };
+    const loss = watch ? signal : reader.signal;
+    loss.addEventListener("abort", retire, { once: true });
     res.once("close", () => {
-      reader.signal.removeEventListener("abort", retire);
+      clearTimeout(expiry);
+      loss.removeEventListener("abort", retire);
       caller.abort();
     });
     const readerLifetime = hashJson({ ...identity, bootId: reader.bootId });
@@ -185,6 +200,13 @@ export async function startPrivatePlayback(scratch: string, runtime: string, boo
       await authorized();
       current();
       if (method === "HEAD") return res.writeHead(204, out).end();
+      if (watch) {
+        // Keep this response tied to the captured reader until loss or
+        // cancellation. The next read must stay pending after readiness.
+        res.writeHead(200, { ...out, "content-type": "application/octet-stream" });
+        res.write(Buffer.of(1));
+        return;
+      }
       const reply = await localRead(directory, host, method, url, signal);
       const status = reply.statusCode!;
       const chunks: Buffer[] = [];
