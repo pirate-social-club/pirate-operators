@@ -76,8 +76,17 @@ class NamesSteps(Record):
         else:
             require("proposal" in held, "host_setup_ens_phone_changed")
             selection["proposal"] = pinned(held["proposal"])
-        proposal = self.node("web2-host-compose-cli.ts", "--action", "member-proposal",
-                             "--request", self.request("ens", request), installed=True)
+        try:
+            proposal = self.node("web2-host-compose-cli.ts", "--action", "member-proposal",
+                                 "--request", self.request("ens", request), installed=True)
+        except Stop as stop:
+            # Only these local checks are known to precede phone creation. An
+            # interrupted command, or an absent file alone, proves nothing.
+            invalid = ("ens_mirror_name_invalid", "host_setup_ens_name_invalid", "ens_mirror_config_invalid")
+            if held is None and stop.report.get("reason", str(stop)) in invalid:
+                del self.done["member_input"]
+                self.write(self.root / "steps.json", json.dumps(self.done))
+            raise
         selection["proposal"] = pinned(proposal["pin"])
         self.save("member_input", {"proposal": selection["proposal"]})
         review = closed(json.loads(self.names_page([], member=proposal["member"])), ("status", "digest", "origins"))

@@ -2,7 +2,7 @@
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { parseMemberInstall } from "../../apps/community-wizard/server/web2-ens-mirror-admission.ts";
-import { insist } from "../../packages/community/common.ts";
+import { bytes32, insist } from "../../packages/community/common.ts";
 import { privateDirectory, writePrivateFileOnce } from "./backend-state.ts";
 import { canonicalDigest } from "./installed-records.ts";
 import { createPhoneKey, installedPhonePublicKey } from "./phone-address.ts";
@@ -15,7 +15,11 @@ import { checkHostEnsRelease, type HostEnsRequest } from "./web2-host-ens-setup.
 import { readWeb2HostIssuerPublic } from "./web2-host-issuer.ts";
 
 type Member = ReturnType<typeof parseMemberInstall>;
-export type MemberProposal = Omit<Member, "phone"> & { phone: Omit<Member["phone"], "origins"> };
+// The paired page receives JSON. Only parseMemberInstall returns a checked record.
+export type MemberProposal = Omit<Member, "phone" | "expectedCommunityId"> & {
+  expectedCommunityId: string;
+  phone: Omit<Member["phone"], "origins">;
+};
 
 export function selectMember(proposal: MemberProposal, origins: unknown) {
   const native = "https://" + proposal.ens;
@@ -30,7 +34,9 @@ export async function setupMember(action: "member-proposal" | "issue-member", re
   const { installationId, hostname, communityId, issuerDir, directory } = request;
   insist(request.hostnameMode === "hns-primary" && requireRedirectName(hostname) === hostname &&
     installationId === hostname.replaceAll(".", "-"), "host_setup_ens_member_changed");
+  // Setup can release an unused reservation only for definite local refusals here.
   validateHostEnsConfig(request);
+  const expectedCommunityId = bytes32(communityId);
   await privateDirectory(directory);
   insist(!(await readdir(directory)).length, "host_setup_ens_member_changed");
   const issuer = await readWeb2HostIssuerPublic(issuerDir);
@@ -45,7 +51,7 @@ export async function setupMember(action: "member-proposal" | "issue-member", re
   if (fresh) insist(!(await readdir(state)).includes("phone"), "host_setup_ens_phone_changed");
   const publicKey = fresh ? await createPhoneKey(data) : await installedPhonePublicKey(data);
   const member: MemberProposal = { schema: "pirate.member-install/1", installationId, canonicalOrigin: "https://" + hostname,
-    expectedCommunityId: communityId, ens: request.ensName, generation: 2, sourceCommit: bootstrap.sourceHead,
+    expectedCommunityId, ens: request.ensName, generation: 2, sourceCommit: bootstrap.sourceHead,
     version, inventorySha256, packerSha256, phone: { ipv4, publicKey, revision: 2 } };
   const pin = canonicalDigest(member);
   insist(fresh || proposal === pin, "host_setup_ens_phone_changed");
