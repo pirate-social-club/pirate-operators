@@ -321,6 +321,7 @@ export type ManagedWeb2WorkerKind =
 
 export async function buildManagedWeb2WorkerBundle(
   entry: (typeof MANAGED_WEB2_WORKER_ENTRIES)[number]["entry"],
+  comparison?: { sources: import("esbuild").Plugin; identifiers: boolean },
 ) {
   return build({
     entryPoints: [entry],
@@ -331,6 +332,10 @@ export async function buildManagedWeb2WorkerBundle(
     target: "es2024",
     external: ["node:*"],
     minify: true,
+    ...(comparison && { plugins: [comparison.sources] }),
+    ...(comparison?.identifiers === false && {
+      minify: false, minifySyntax: true, minifyWhitespace: true, minifyIdentifiers: false,
+    }),
     metafile: true,
     logLevel: "silent",
     legalComments: "none",
