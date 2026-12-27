@@ -336,7 +336,7 @@ try {
     await part("phone actions", () => start(async (release, _pid, members) => {
       release();
       assert(members);
-      await phoneActions(f, ca.ca, members);
+      await phoneActions(f, ca.ca, members, read);
     }));
     await part("phone pool recovery", () => start(async (release, _pid, members) => {
       release();

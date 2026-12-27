@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { request } from "node:https";
 import { checkServerIdentity } from "node:tls";
 import { setTimeout as delay } from "node:timers/promises";
+import type { Read } from "./phone-reads.ts";
 import type { MemberControls } from "./phone-pool.ts";
 import type { ingressFixture } from "./linux-web2-installation.ts";
 
-export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>, ca: Buffer, members: MemberControls) {
+export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>, ca: Buffer, members: MemberControls, read: Read) {
   const ip = "192.0.2.1", page = "https://page.example", prefix = "/api/named/actions/";
   const id = "11111111-1111-4111-8111-111111111111", path = prefix + "uploads/" + id + "/audio";
   const auth = (digit: string) => "Bearer " + digit.repeat(64);
@@ -15,6 +16,7 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
     calls++;
     assert.equal(req.headers.host, "upstream.test");
     assert.equal(req.headers.cookie, undefined);
+    if (req.url === "/api/feed") return void res.writeHead(200, { "Content-Type": "application/json" }).end("{}");
     assert.equal(req.headers.origin, page);
     res.setHeader("Access-Control-Allow-Origin", page);
     res.setHeader("Content-Type", "application/json");
@@ -138,4 +140,56 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
   members.openMembers();
   assert.equal(await send(path), 200);
   assert.notEqual(uploadSocket, old);
+
+  // Pause a replay after the account check. It cannot collect a cached
+  // success across closure, even if it finishes the identical body.
+  const final = { "X-Pirate-Upload": "7" + id.slice(1) + " 0 2", "Content-Length": 2 };
+  const complete = () => {
+    const retry = start("a", path, final);
+    retry.client.end("xy");
+    return retry.result;
+  };
+  const saved = uploads;
+  assert.equal(await complete(), 200);
+  async function checked(count: number) {
+    for (let i = 0; i < 30 && calls < count; i++) await delay(10);
+    assert.equal(calls, count);
+    await delay(50); // Let the owner replies reach the entrance.
+  }
+  const checks = calls;
+  const replay = start("a", path, final);
+  replay.client.write("x");
+  await checked(checks + 1);
+  members.closeMembers();
+  replay.client.end("y");
+  assert.ok([0, 502, 503].includes(await replay.result), "closed replay received a receipt");
+  assert.equal(await complete(), 503);
+  members.openMembers();
+  assert.equal(await complete(), 200);
+  assert.equal(uploads, saved + 1, "authorized replay wrote the file twice");
+
+  // Fill every short-request slot for this peer. Leave the phones hanging
+  // onto their incomplete bodies until the reopened site has served a feed.
+  const priorChecks = calls;
+  const stalled = ["a", "a", "b", "b", "c", "c"].map((token, i) => {
+    const request = start(token, path, { "X-Pirate-Upload": i + id.slice(1) + " 0 2", "Content-Length": 2 });
+    request.client.write("x");
+    return request;
+  });
+  try {
+    await checked(priorChecks + 6);
+    members.closeMembers();
+    members.openMembers();
+    // The fixture's upload idle deadline is 900 ms. A slow timeout cannot
+    // stand in for releasing the slots on closure.
+    const feed = await Promise.race([read("/api/feed"), delay(600).then(() => null)]);
+    assert.equal(feed?.status, 200, "old bodies held the reopened peer's slots");
+    assert.equal(await pending("a", 0), 204);
+    assert.equal(await pending("a", 1), 204);
+    assert.equal(await send(path), 429);
+  } finally {
+    for (const { client } of stalled) client.end("y");
+  }
+  for (const { result } of stalled) assert.ok([0, 502, 503].includes(await result));
+  assert.equal(uploads, saved + 3, "old parts were forwarded after reopening");
 }
