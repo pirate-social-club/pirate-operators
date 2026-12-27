@@ -18,6 +18,8 @@ import {
 } from "../deploy/linux/shared-ingress.ts";
 import { canonicalDigest } from "../deploy/linux/installed-records.ts";
 import { requirePrimaryResume } from "../deploy/linux/web2-service.ts";
+import * as bootstrap from "../deploy/linux/web2-production-bootstrap.ts";
+import { hostedOriginFixture, roles } from "./fixtures/web2-hosted-origin.ts";
 import { selectHostTls } from "../deploy/linux/web2-host-compose.ts";
 import { lowPortNamespace } from "./fixtures/low-port-namespace.ts";
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
@@ -158,6 +160,48 @@ test("the host must explicitly select one primary and preserve both redirect ine
   const redirect = renderPublicIngress({ ...pair, upstreamServerName: "community.example" });
   assert.match(redirect, /redir @canonical https:\/\/community.example\{uri\} 308/);
   assert.match(redirect, /Cache-Control "no-store"\s+-Set-Cookie\s+}\s+redir https:\/\/community.example\/ 302/);
+});
+
+test("bootstrap projects only the matching host primary into the Wizard across reload", async t => {
+  // Live bootstrap refuses this ingress before creating the Wizard. Exercise
+  // the same projection on synthetic policy data without opening TLS files.
+  assert("wizardPrimaryChoice" in bootstrap && typeof bootstrap.wizardPrimaryChoice === "function");
+  const project = bootstrap.wizardPrimaryChoice;
+  const f = await hostedOriginFixture(t);
+  const installationId = f.inputs.hostInstallationId!;
+  const policy = { installationId, graph: { installationId }, origin: base.origin, ingress: publicIngressFrom(primary) };
+  const primaryChoice = project(policy, installationId);
+  const expected = { hostnameMode: "hns-primary", hostname: "site.hns-test" };
+  assert.deepEqual(primaryChoice, expected);
+  assert.throws(() => project(policy, "other-host"), /production_install_binding_changed/);
+  assert.throws(() => project({ ...policy, graph: { installationId: "other-host" } }, installationId),
+    /production_install_binding_changed/);
+  assert.throws(() => project({ ...policy, origin: "https://other.example" }, installationId), /hns_primary_selection_invalid/);
+  const ingress = { ...policy.ingress, hnsRedirect: h };
+  assert.throws(() => project({ ...policy, ingress }, installationId), /hns_primary_selection_invalid/);
+  const ordinary = publicIngressFrom({ ...base, tls: { kind: "public-acme", directory: "https://issuer.example" } });
+  assert.equal(project({ ...policy, ingress: ordinary }, installationId), undefined);
+  const redirect = { ...ordinary, hnsRedirect: { ...h, hnsHostname: "redirect.example" } };
+  assert.equal(project({ ...policy, ingress: redirect }, installationId), undefined);
+
+  const host = { hostedOrigin: undefined, primaryChoice };
+  const setup = await f.open(host);
+  const view = setup.snapshot();
+  assert("primaryChoice" in view);
+  assert.deepEqual(view.primaryChoice, expected);
+  const saved = await setup.send("identity-save", { revision: view.revision, name: "Studio" });
+  assert("primaryChoice" in saved);
+  assert.deepEqual(saved.primaryChoice, expected);
+  const journal = await readFile(f.journal);
+  const reopened = await f.open(host);
+  const { view: reload } = reopened.snapshotWithTime();
+  assert("primaryChoice" in reload && typeof reload.primaryChoice === "object");
+  assert.deepEqual(reload.primaryChoice, expected);
+  await assert.rejects(reopened.sendWithTime("prepare", { revision: reload.revision, ...roles, ...reload.primaryChoice }),
+    { code: "hns_primary_trust_unavailable", status: 503 });
+  assert.deepEqual(await readFile(f.journal), journal);
+  assert.deepEqual([f.attempts, f.pins, f.preparations, f.drafts], [[], [], [], []]);
+  assert.equal(Object.hasOwn((await f.open()).snapshot(), "primaryChoice"), false);
 });
 
 test("one guarded site proxies documents and API with separate upstream trust", () => {

@@ -1642,6 +1642,66 @@ test("a copy checks the durable scope of the archived identities after the first
   assert(!existsSync(join(folder, "state", LAST_COMPLETE_COPY)));
 });
 
+// Only the archived selection identifies the program. Setup also reserves an ID on sites
+// without prizes, and a selected program need not have a database row until first use.
+const rewardProfile = {
+  schema: "pirate.manual-rewards/1", mode: "simulated", chainId: 6343, programId: h("e"),
+  token: a("1"), decimals: 6, operatorWallet: a("2"), payoutWallet: a("3"), ticketWallet: a("4"),
+  veryAppId: "fixture", rpcUrl: "https://rpc.example", resultSourceHash: h("5"),
+};
+const otherProgram = JSON.stringify({ ...JSON.parse(IDENTITIES), rewardsProgramId: h("d") });
+function rewardSite(selection: "privatePracticeTemplate" | "privatePractice" | "disabled",
+  state: "empty" | "matching" | "host" | "database" | "unreadable"): CopyFixture {
+  return async (folder, db) => {
+    const practice = { rewards: { profile: rewardProfile, simulatedPrizeUsdcAtomic: "500" } };
+    const policy = selection === "disabled" ? RUNTIME : { ...RUNTIME, [selection]: practice };
+    await put(folder, {
+      [BACKEND]: JSON.stringify({ bindingPolicy: signRecord(policy, TRUST, ISSUER[ISSUER_KEY]) }),
+      [identitiesFile]: state === "host" ? otherProgram : IDENTITIES,
+    });
+    db.exec(state === "unreadable" ? "CREATE TABLE reward_programs(other TEXT)" :
+      `CREATE TABLE reward_programs(program_id TEXT PRIMARY KEY, profile_hash TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0);
+       CREATE UNIQUE INDEX reward_one_program ON reward_programs((1))`);
+    if (state !== "empty" && state !== "unreadable")
+      db.prepare("INSERT INTO reward_programs(program_id,profile_hash) VALUES(?,?)")
+        .run(state === "database" ? h("d") : rewardProfile.programId, hashJson(rewardProfile));
+    db.exec(recordSchema);
+    if (selection === "disabled") return;
+    if (state === "host") return identitiesFile;
+    if (state === "database" || state === "unreadable") return "state/data/db/one.sqlite";
+  };
+}
+
+for (const scheduled of [false, true]) {
+  const mode = scheduled ? "scheduled" : "manual";
+  for (const selection of ["privatePracticeTemplate", "privatePractice"] as const)
+    for (const change of ["host", "database"] as const)
+      test(`${mode} copies flag a different rewards program in the ${change} for ${selection}`, t =>
+        checkCopies(t, scheduled, [["matching", rewardSite(selection, "matching")], [change, rewardSite(selection, change)]],
+          /rewards program/, selection === "privatePractice"));
+  test(`${mode} copies distinguish an unused rewards program from an unreadable one`, t =>
+    checkCopies(t, scheduled, [
+      ["disabled", rewardSite("disabled", "database")],
+      ["uninitialized", rewardSite("privatePracticeTemplate", "empty")],
+      ["unreadable", rewardSite("privatePracticeTemplate", "unreadable")],
+    ], /rewards program/));
+}
+
+test("a copy checks the rewards program of the archived identities before initialization", async t => {
+  const { folder } = await smallSite(t);
+  const db = new DatabaseSync(join(folder, "state/data/db/one.sqlite"));
+  try { await rewardSite("privatePracticeTemplate", "empty")(folder, db); } finally { db.close(); }
+  let asked = 0;
+  const { done, opened } = await copyAndOpen(folder, async () => {
+    if (++asked === 2) await put(folder, { [identitiesFile]: otherProgram });
+    return roomy();
+  });
+  assert.equal(await readFile(join(opened, identitiesFile), "utf8"), otherProgram);
+  assert.deepEqual(done.notComplete.map(row => row.object), [identitiesFile]);
+  assert.match(done.notComplete[0]!.reason, /rewards program/);
+  assert(!existsSync(join(folder, "state", LAST_COMPLETE_COPY)));
+});
+
 // Even an issuer that verifies its own policy must belong to the signed installation.
 for (const scheduled of [false, true]) {
   const mode = scheduled ? "scheduled" : "manual";
@@ -1773,6 +1833,8 @@ exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${f
       assert.deepEqual(await readFile(path), before, label);
       const source = new DatabaseSync(path, { readOnly: true });
       try {
+        if (source.prepare("SELECT 1 FROM sqlite_schema WHERE name='reward_programs'").get())
+          assert.deepEqual(retained.prepare("SELECT * FROM reward_programs").all(), source.prepare("SELECT * FROM reward_programs").all(), label);
         for (const query of ["SELECT sql FROM sqlite_schema WHERE name='recovery_value'",
           "SELECT * FROM application_identity", "SELECT * FROM native_business_bindings ORDER BY record_id", "SELECT * FROM recovery", "PRAGMA foreign_key_check"])
           assert.deepEqual(retained.prepare(query).all(), source.prepare(query).all(), label);

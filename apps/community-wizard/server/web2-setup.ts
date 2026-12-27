@@ -196,6 +196,12 @@ function primaryOrigin(body: Record<string, unknown>) {
   }
 }
 
+function matchesPrimaryDns(dns: DnsView | undefined, hostname: string) {
+  return (dns?.serverHostname == null || dns.serverHostname === hostname) &&
+    (dns?.selection == null || dns.selection.hostname === hostname) &&
+    (dns?.verifiedHostname == null || dns.verifiedHostname === hostname);
+}
+
 export interface Web2WizardView {
   schema: "pirate.web2-wizard-view/1";
   revision: number;
@@ -288,6 +294,8 @@ export interface Web2WizardView {
    * observation are deliberately separate facts; null only where no DNS
    * module is configured. */
   dns: DnsView | null;
+  /** The host's selection only. It supplies no proof of control. */
+  primaryChoice?: { hostnameMode: "hns-primary"; hostname: string };
   /** Optional additive ENS listener mirror state for verified ordinary Web2
    * communities. Null when no signed ENS mirror admission is configured. */
   ensMirror: Web2EnsMirrorView | null;
@@ -394,6 +402,8 @@ export interface Web2SetupInputs {
   /** Explicitly configured Handshake-capable DNS resolver for read-only zone checks. */
   handshakeResolver?: HandshakeDnsResolver;
   dns?: Web2DnsSetup;
+  /** From the installation's verified binding policy. */
+  primaryChoice?: Web2WizardView["primaryChoice"];
   /** Trusted host adapters, never supplied by the paired browser. */
   hostedOrigin?: HostedOriginPorts;
   /** Trusted persistent host identity; distinct from the Directory installation ID. */
@@ -435,7 +445,14 @@ export async function createWeb2Setup(
     "hosted_notice_changed",
     503,
   );
-  if (input.installation)
+  const primaryChoice = input.primaryChoice === undefined ? undefined : {
+    hostnameMode: "hns-primary" as const,
+    hostname: primaryOrigin(object(input.primaryChoice)).hostname,
+  };
+  if (primaryChoice)
+    insist(!input.hostedOrigin && !input.handshake && matchesPrimaryDns(input.dns?.snapshot(), primaryChoice.hostname),
+      "web2_original_selection_changed", 409);
+  if (input.installation || primaryChoice)
     insist(
       typeof input.hostInstallationId === "string" &&
         input.hostInstallationId.length > 0 &&
@@ -480,6 +497,10 @@ export async function createWeb2Setup(
       ports,
     );
   const { journal, save, checkInstallationPlan, checkObservation, enrollmentDraft } = store;
+  // No saved request carries a primary mode, even at the same URL. Refuse
+  // before recovery can update the journal or contact the host.
+  if (primaryChoice)
+    insist(!journal.request && !journal.hostedOrigin, "web2_original_selection_changed", 409);
   const hosted = hostedOriginSetup(
     journal,
     save,
@@ -1077,6 +1098,7 @@ export async function createWeb2Setup(
       ...(publishingView?.live && room ? { postRoom: room } : {}),
       ...(publishingView?.live && backupCopy ? { backupCopy } : {}),
       dns: input.dns?.snapshot() ?? null,
+      ...(primaryChoice ? { primaryChoice } : {}),
       ensMirror:
         input.ensMirror && ensMirrorCache
           ? input.ensMirror.syncView(ensMirrorCache, ensMirrorSelection())
@@ -1212,6 +1234,9 @@ export async function createWeb2Setup(
     }
     return snapshot();
   }
+  function requiresPrimaryChoice(action: string) {
+    return primaryChoice !== undefined && (action === "prepare" || action === "resume-prepare");
+  }
   async function run(action: string, value: unknown) {
     const body = object(structuredClone(value));
     const revision = integer(body.revision, 0, Number.MAX_SAFE_INTEGER);
@@ -1229,14 +1254,11 @@ export async function createWeb2Setup(
       insist(body.noticeAccepted === true, "pilot_notice_required", 409);
       const { hostname, origin } = primaryOrigin(body);
       const roles = selectionRoles(body);
-      const dns = input.dns?.snapshot();
-      // No existing request records primary evidence, even at the same URL.
       insist(
         !journal.request && !journal.hostedOrigin && !input.handshake &&
+          (!primaryChoice || primaryChoice.hostname === hostname) &&
           (ports?.expectedOrigin === undefined || ports.expectedOrigin === origin) &&
-          (dns?.serverHostname == null || dns.serverHostname === hostname) &&
-          (dns?.selection == null || dns.selection.hostname === hostname) &&
-          (dns?.verifiedHostname == null || dns.verifiedHostname === hostname),
+          matchesPrimaryDns(input.dns?.snapshot(), hostname),
         "web2_original_selection_changed",
         409,
       );
@@ -1249,6 +1271,8 @@ export async function createWeb2Setup(
       // admit preparation. Neither DNS control nor a hosted receipt supplies it.
       throw new CommunityError("hns_primary_trust_unavailable", 503);
     }
+    // An omitted pair must not fall through to DNS or hosted preparation.
+    insist(!requiresPrimaryChoice(action), "web2_original_selection_changed", 409);
     if (action === "identity-save") {
       insist(!journal.request && !Object.hasOwn(journal, "hostedOrigin") && journal.phase === "empty",
         "web2_original_selection_changed", 409);
@@ -2341,7 +2365,7 @@ export async function createWeb2Setup(
     publishingAttachment: publishing.attachment,
     send: sendAction,
     async sendWithTime(action: string, value: unknown) {
-      if (!hasPrimaryChoice(action, value)) await refreshPublishingDelivery();
+      if (!requiresPrimaryChoice(action) && !hasPrimaryChoice(action, value)) await refreshPublishingDelivery();
       const view = await sendAction(action, value);
       return { view, serverTimeSeconds: snapshotTimes.get(view) ?? clock() };
     },
