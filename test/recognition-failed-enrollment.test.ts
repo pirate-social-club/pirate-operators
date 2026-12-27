@@ -19,6 +19,7 @@ import { ReservationStore } from "../packages/recognition/reservation-store.ts";
 import type { CommunityFeed } from "../packages/community/application-api.ts";
 import { communityQueue } from "../services/community-application.ts";
 import { recoverCommunityJobs, type PublicationWakeMessage } from "../services/community-jobs.ts";
+import { journalFault } from "./recognition-journal-fault.ts";
 import { drive, rows, submit } from "./recognition-reservation-helpers.ts";
 import { html, minutes, stallFixture, type StallFixture } from "./recognition-stall-fixture.ts";
 
@@ -1075,4 +1076,136 @@ test("a failed first removal cannot extend a lease to remove another copy", { ti
   s.clock.offset += minutes(7);
   await s.f.runRecording(id);
   assert.deepEqual([s.sent.deletes, remaining(s), notices(s), await savedNotices(s)], [2, [72], [song.id], [song.id]]);
+});
+
+// Two IDs from one dispatch do not account for an earlier unanswered upload.
+// A provider that retained only the old enrollment marker cannot tell sends apart.
+for (const mode of ["hidden", "late", "legacy"] as const)
+test(`two copies from the second send after cancellation: ${mode}`, { timeout: 180_000 }, async t => {
+  const s = await stallFixture({ windowSeconds: DAYS });
+  t.after(() => s.f.dispose());
+  s.upload.push(lands(s, [() => {}], lost), lands(s, [72, 73].map(id => row => {
+    row.id = id;
+    row.acr_id = `custom-${id}`;
+    if (mode === "legacy") {
+      const { namespace, recording_id, audio_sha256, enrollment } = row.user_defined as Row;
+      row.user_defined = { namespace, recording_id, audio_sha256, enrollment };
+    }
+  }), lost), html(429));
+  const song = await s.enrolled(), id = String((await recording(s)).recording_id);
+  const [first] = s.f.files.values();
+  s.f.files.clear();
+  s.clock.offset += minutes(11);
+  await s.f.runRecording(id);
+  const copies = [...s.f.files.entries()];
+  s.f.files.clear();
+  s.clock.offset += minutes(11);
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, s.sent.uploads], ["pending", 3]);
+  const charges = await s.read("quota_charges");
+  await cancel(s, song);
+  for (const copy of copies) s.f.files.set(...copy);
+  s.removal.answer = file => {
+    if (file !== "73") return;
+    s.f.files.clear();
+    s.f.flags.outage = true;
+    return new Response(null, { status: 204 });
+  };
+  await s.f.runRecording(id);
+  assert.deepEqual(await removals(s), [["72", 204], ["73", 204]]);
+  s.f.flags.outage = false;
+  delete s.removal.answer;
+  s.clock.offset += minutes(8);
+  s.f.restart();
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, notices(s)], ["deleting", []]);
+  s.clock.offset += minutes(1);
+  if (mode === "late") s.f.files.set("first", first!);
+  await s.f.runRecording(id);
+  assert.equal((await recording(s)).state, mode === "late" ? "deleted" : "deleting");
+  s.clock.offset += minutes(2);
+  s.f.restart();
+  await s.f.runRecording(id);
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, remaining(s), s.sent.deletes], ["deleted", [], mode === "late" ? 3 : 2]);
+  assert.deepEqual(notices(s), mode === "late" ? [] : [song.id]);
+  assert.deepEqual(await savedNotices(s), notices(s));
+  assert.deepEqual(await s.read("quota_charges"), charges);
+});
+
+for (const returns of [false, true])
+test(`stop after saving a confirmation listing, copy ${returns ? "returns" : "stays hidden"}`, { timeout: 180_000 }, async t => {
+  let armed = false, fault: ReturnType<typeof journalFault> | undefined;
+  const s = await stallFixture({ windowSeconds: DAYS, serviceDatabase(db) {
+    fault ??= journalFault(db, (_, values) => armed && values.includes("receipt:lookup"));
+    return fault.database;
+  } });
+  t.after(() => s.f.dispose());
+  s.upload.push(lands(s, [() => {}, () => {}], lost), html(429));
+  const song = await s.enrolled(), id = String((await recording(s)).recording_id);
+  const [first, second] = s.f.files.entries();
+  s.f.files.clear();
+  s.clock.offset += minutes(11);
+  await s.f.runRecording(id);
+  await cancel(s, song);
+  s.f.files.set(...first!);
+  s.removal.answer = () => {
+    s.f.files.set(...second!);
+    armed = true;
+    return undefined;
+  };
+  await s.f.runRecording(id);
+  assert.ok(fault?.fired());
+  assert.deepEqual(remaining(s), [72]);
+  delete s.removal.answer;
+  s.f.files.clear();
+  s.clock.offset += minutes(8);
+  s.f.restart();
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, notices(s)], ["deleting", []]);
+  const copy = second![1];
+  s.f.files.set("other", { ...copy, user_defined: { ...copy.user_defined as Row, enrollment: 999999 } });
+  await s.f.runRecording(id);
+  assert.equal(s.sent.deletes, 1);
+  s.f.files.clear();
+  if (returns) s.f.files.set(...second!);
+  await s.f.runRecording(id);
+  s.clock.offset += minutes(3);
+  s.f.restart();
+  await s.f.runRecording(id);
+  await s.f.runRecording(id);
+  assert.deepEqual([s.sent.deletes, notices(s), remaining(s)], returns ? [2, [], []] : [1, [song.id], []]);
+  assert.deepEqual(await savedNotices(s), notices(s));
+});
+
+for (const loss of [false, true])
+test(`a later copy gets a turn after ${loss ? "transport loss" : "six slow failures"}`, { timeout: 180_000 }, async t => {
+  const s = await stallFixture({ windowSeconds: DAYS });
+  t.after(() => s.f.dispose());
+  const count = loss ? 2 : 7, last = String(70 + count);
+  s.upload.push(lands(s, Array.from({ length: count }, () => () => {}), () => html(409)));
+  const song = await s.enrolled(), id = String((await recording(s)).recording_id);
+  s.clock.offset += minutes(61);
+  await s.f.runShared(song.id);
+  const charges = await s.read("quota_charges"), attempts: string[] = [];
+  s.removal.answer = file => {
+    attempts.push(file);
+    if (file === last) return;
+    if (loss) throw Error("simulated lost transport");
+    s.clock.offset += 21_000;
+    return html(503);
+  };
+  await s.f.runRecording(id);
+  assert.deepEqual(attempts, loss ? ["71"] : ["71", "72", "73", "74", "75", "76"]);
+  s.f.restart();
+  await s.f.runRecording(id);
+  assert.equal(attempts[count - 1], last);
+  assert.deepEqual((await removals(s)).filter(([file]) => file === last), [[last, 204]]);
+  assert.deepEqual([remaining(s).length, notices(s)], [count - 1, []]);
+  s.clock.offset += minutes(11);
+  s.f.restart();
+  await s.f.runRecording(id);
+  await s.f.runRecording(id);
+  assert.deepEqual([notices(s), await savedNotices(s)], [[song.id], [song.id]]);
+  assert.deepEqual(await s.read("quota_charges"), charges);
 });
