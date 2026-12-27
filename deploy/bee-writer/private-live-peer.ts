@@ -38,7 +38,7 @@ function snapshot(raw: string) {
 }
 
 function refuse(res: ServerResponse, status: number) {
-  if (res.destroyed) return;
+  if (res.destroyed || res.writableEnded) return;
   if (res.headersSent) return res.destroy();
   res.writeHead(status, { "content-length": "0" }).end();
 }
@@ -107,14 +107,21 @@ function listener(identity: ReturnType<typeof snapshot>, read: Playback, owned: 
     if (active >= 16) return refuse(res, 429);
     active++;
     const controller = new AbortController();
-    const cancel = () => controller.abort();
+    // Release the slot even when a source ignores its signal before headers.
+    const abandoned = Promise.withResolvers<undefined>();
+    const cancel = () => { controller.abort(); abandoned.resolve(undefined); };
     res.once("close", cancel);
     // The reader shares 8.1 seconds across overlapping feed/slot attempts.
     const timer = setTimeout(() => { cancel(); refuse(res, 504); }, media ? 4_000 : 8_100);
     let reply: Response | undefined;
     try {
-      reply = await read(url, controller.signal);
-      controller.signal.throwIfAborted();
+      const pending = read(url, controller.signal);
+      reply = await Promise.race([pending, abandoned.promise]);
+      if (!reply) {
+        void pending.then(late => late.body?.cancel()).catch(() => {});
+        return;
+      }
+      if (controller.signal.aborted) return;
       if (!owned()) return refuse(res, 503);
       await relay(reply, res, controller.signal, feed, (media ? 16 : 1) * 1024 * 1024);
     } finally {

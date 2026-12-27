@@ -1,0 +1,119 @@
+// Disabled. Only the installed launcher, after its release, original, current
+// admission and custody checks, can supply these inputs. No HTTP or graph
+// setting selects the service. Preparing it has no filesystem effects.
+import assert from "node:assert/strict";
+import { dirname, join, resolve } from "node:path";
+import { nativeDigest } from "../../packages/community/native-business-binding.ts";
+import type { Web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
+import type { PrivateLiveServiceConfig } from "../bee-writer/private-live-service.ts";
+import { hash, installationReference } from "./backend-state.ts";
+import type { NativeGraph } from "./full-native-config.ts";
+import type { HostIdentities } from "./web2-host-keys.ts";
+import { systemdRuntimeDirectoryName } from "./web2-host-provision.ts";
+import { requireLiveGraph, selectsPaidLive } from "./web2-live-release.ts";
+import type { Web2InstallPlan } from "./web2-profile-authority.ts";
+import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+import { writerIngressFrom } from "./writer-ingress.ts";
+
+interface VerifiedInstallation {
+  policy: Web2RuntimeBindingPolicy;
+  graph: NativeGraph;
+  original: Web2NativeOriginal;
+  originalDigest: string;
+  activePlan: Web2InstallPlan;
+  identities: HostIdentities;
+  /** The writer-site record accepted by the one-server installer. */
+  admission: { site: string; origin: string; serviceIP: string; serviceHash: string; feedOwner: string };
+}
+
+export function preparePrivateLiveService(input: VerifiedInstallation) {
+  const { policy, graph, original, originalDigest, activePlan, identities, admission } = input;
+  const { installationId, generation, live, ingress, nativeRuntimeDirectory: runtime } = policy;
+  const { durableScope } = graph;
+  assert(installationReference(installationId) && graph.installationId === installationId && policy.graph.installationId === installationId &&
+    originalDigest === nativeDigest(original) && original.durableScope === durableScope &&
+    policy.graph.durableScope === durableScope && identities.durableScope === durableScope &&
+    /^[a-f0-9]{64}$/.test(durableScope) && Number.isSafeInteger(generation) && generation > 0 &&
+    activePlan.generation === generation && original.record.body.generation === 1);
+  if (generation === 1) assert(nativeDigest(activePlan) === nativeDigest(original.record.body));
+  assert(identities.hostname && /^0x[0-9a-f]{64}$/.test(identities.communityId));
+  const origin = "https://" + identities.hostname;
+  assert(policy.origin === origin && ingress.origin === origin && admission.origin === origin &&
+    admission.site === identities.hostname && new URL(origin).origin === origin);
+  for (const plan of [original.record.body, activePlan]) {
+    const { deployment, enrollment } = plan.draft;
+    assert(plan.installationId === installationId && plan.durableScope === durableScope &&
+      plan.draft.origin === origin && deployment.origin === origin &&
+      enrollment.communityId === identities.communityId && deployment.directoryProfile.communityId === identities.communityId &&
+      enrollment.installationId && enrollment.installationId === deployment.directoryProfile.installationId &&
+      enrollment.installationId === original.record.body.draft.enrollment.installationId);
+  }
+  assert(nativeDigest(JSON.parse(graph.directoryRuntimeBinding)) === nativeDigest(activePlan.draft.deployment));
+
+  requireLiveGraph(policy, graph);
+  assert(selectsPaidLive(live) && live.nodeAuthTokenFile);
+  const writer = writerIngressFrom(ingress.writer, ingress);
+  const { serviceIP, serviceHash } = admission;
+  assert(live.swarmNodeUrl === "https://" + writer.writerHost && live.swarmGatewayUrl === "https://" + writer.gatewayHost &&
+    serviceIP === writer.siteIpv4 && /^[a-f0-9]{64}$/.test(serviceHash) && serviceHash === identities.swarmTokenSha256 &&
+    /^0x(?!0{40}$)[a-f0-9]{40}$/.test(admission.feedOwner) && admission.feedOwner === identities.addresses["live-feed"]);
+  const feedOwner = admission.feedOwner.slice(2);
+  const privateLive = { generation, originalDigest, feedOwner };
+  const identity = { ...privateLive, hostInstallationId: installationId, durableScope,
+    nodeUrl: live.swarmNodeUrl, gatewayUrl: live.swarmGatewayUrl,
+    paidOwner: live.paidOwner.toLowerCase(), hostWallet: live.hostWallet.toLowerCase() };
+
+  const applications = policy.target.containers.filter(c => c.key === "application");
+  assert(applications.length === 1 && /^(0|[1-9][0-9]*):[0-9]+$/.test(applications[0]!.user));
+  const uid = Number(applications[0]!.user.split(":")[0]);
+  const directory = join(runtime, "private-live");
+  assert(dirname(graph.socket) === runtime && graph.socket === policy.graph.socket && resolve(runtime) === runtime &&
+    Buffer.byteLength(join(directory, "community-live-writer.sock")) <= 107);
+  const config = JSON.stringify({
+    directory, uid, identity, serviceIP, serviceHash, tokenFile: live.nodeAuthTokenFile,
+  } satisfies PrivateLiveServiceConfig);
+  const digest = hash(config);
+  // Only this private rendering loses the ordinary writer credential. The
+  // verified graph and all ordinary installations keep their existing bytes.
+  const readerGraph = structuredClone(graph);
+  readerGraph.secretBindings = readerGraph.secretBindings.filter(b => b.name !== "LIVE_SWARM_NODE_AUTH_TOKEN");
+
+  function reader(raw: string) {
+    const { bootId } = JSON.parse(raw);
+    assert(typeof bootId === "string" && /^[a-f0-9]{64}$/.test(bootId) &&
+      raw === JSON.stringify({ ...identity, bootId }));
+    return { graph: structuredClone(readerGraph), bootId, privateLive: { ...privateLive } };
+  }
+
+  function unit(paths: { node: string; program: string; configPath: string }) {
+    const { node, program, configPath } = paths;
+    for (const path of [node, program, configPath])
+      assert(/^\/[a-zA-Z0-9_./-]+$/.test(path) && resolve(path) === path);
+    assert(uid === 1000 && program.endsWith("/deploy/bee-writer/private-live-service.ts"));
+    return [
+      "[Unit]",
+      "Description=Private Live playback",
+      "After=pirate-writer-proxy.service",
+      "ConditionPathIsDirectory=" + runtime,
+      "",
+      "[Service]",
+      "User=" + uid,
+      "RuntimeDirectory=" + systemdRuntimeDirectoryName(runtime) + "/private-live",
+      "RuntimeDirectoryMode=0700",
+      "RuntimeDirectoryPreserve=no",
+      "UMask=0077",
+      "NoNewPrivileges=yes",
+      "RestrictAddressFamilies=AF_UNIX AF_INET",
+      "IPAddressDeny=any",
+      "IPAddressAllow=127.0.0.1/32",
+      "UnsetEnvironment=NODE_DEBUG NODE_DEBUG_NATIVE NODE_OPTIONS",
+      "ExecStart=" + [node, program, configPath, digest].join(" "),
+      "StandardOutput=null",
+      "StandardError=journal",
+      "Restart=on-failure",
+      "RestartSec=5",
+      "",
+    ].join("\n");
+  }
+  return { config, digest, unit, reader };
+}

@@ -1,0 +1,94 @@
+// Unselected Linux playback peer. The installed unit commits to the launcher's
+// exact projection. No caller chooses the destination, method or headers.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { readdir } from "node:fs/promises";
+import { get } from "node:http";
+import { isIPv4 } from "node:net";
+import { basename, join } from "node:path";
+import { Readable } from "node:stream";
+import { exact, object } from "../../packages/community/common.ts";
+import { hash, privateDirectory, writePrivateFileOnce } from "../linux/backend-state.ts";
+import { readPrivateText } from "../linux/installed-records.ts";
+import { WRITER_PORT } from "../linux/writer-ingress.ts";
+import { startPrivateLivePeer } from "./private-live-peer.ts";
+
+export interface PrivateLiveServiceConfig {
+  directory: string;
+  uid: number;
+  identity: {
+    hostInstallationId: string; durableScope: string; generation: number; originalDigest: string;
+    feedOwner: string; nodeUrl: string; gatewayUrl: string; paidOwner: string; hostWallet: string;
+  };
+  serviceIP: string;
+  serviceHash: string;
+  tokenFile: string;
+}
+
+function playback(host: string, ip: string, token: string) {
+  // Only startPrivateLivePeer's three validated paths reach this closure.
+  return (path: string, signal: AbortSignal) => new Promise<Response>((resolve, reject) => {
+    get({
+      host: "127.0.0.1", port: WRITER_PORT, path, signal, agent: false, maxHeaderSize: 16_384,
+      headers: { host, "x-real-ip": ip, authorization: "Bearer " + token, "accept-encoding": "identity" },
+    }, reply => {
+      const status = reply.statusCode!;
+      if (status !== 200) {
+        reply.destroy();
+        resolve(new Response(null, { status: status >= 400 && status <= 599 ? status : 502 }));
+        return;
+      }
+      try {
+        const headers = new Headers();
+        for (const key of ["content-length", "content-encoding", "swarm-feed-index", "swarm-feed-index-next"]) {
+          const values = reply.headersDistinct[key];
+          if (values) {
+            assert(values.length === 1);
+            headers.set(key, values[0]!);
+          }
+        }
+        resolve(new Response(Readable.toWeb(reply) as unknown as BodyInit, { headers }));
+      } catch (error) {
+        reply.destroy();
+        reject(error);
+      }
+    }).on("error", reject);
+  });
+}
+
+async function run() {
+  assert(process.argv.length === 4);
+  const raw = await readPrivateText(process.argv[2]!, 16_384);
+  assert(hash(raw) === process.argv[3]);
+  const config = object(JSON.parse(raw));
+  exact(config, ["directory", "uid", "identity", "serviceIP", "serviceHash", "tokenFile"]);
+  const { directory, uid, serviceIP, serviceHash, tokenFile } = config;
+  assert(typeof directory === "string" && directory === process.env.RUNTIME_DIRECTORY &&
+    basename(directory) === "private-live" && uid === process.geteuid!());
+  await privateDirectory(directory);
+  assert((await readdir(directory)).length === 0);
+  assert(typeof serviceIP === "string" && isIPv4(serviceIP) && typeof tokenFile === "string");
+  const token = (await readPrivateText(tokenFile, 1026)).replace(/\r?\n$/, "");
+  assert(/^[\x21-\x7e]{32,1024}$/.test(token) && hash(token) === serviceHash, "private_live_auth_invalid");
+  const identity = object(config.identity);
+  assert(!Object.hasOwn(identity, "bootId") && typeof identity.nodeUrl === "string");
+  const reader = JSON.stringify({ ...identity, bootId: randomBytes(32).toString("hex") });
+  const peer = await startPrivateLivePeer(directory, reader, playback(new URL(identity.nodeUrl).host, serviceIP, token));
+  try {
+    // Publish only after listen. The manager removes the entire child at stop.
+    await writePrivateFileOnce(join(directory, "reader.json"), Buffer.from(reader));
+  } catch (error) {
+    await peer.close();
+    throw error;
+  }
+  const stop = () => { void peer.close().catch(() => process.exit(1)); };
+  process.once("SIGTERM", stop);
+  process.once("SIGINT", stop);
+}
+
+if (import.meta.main) {
+  run().catch(() => {
+    process.stderr.write("private_live_service_failed\n");
+    process.exitCode = 1;
+  });
+}
