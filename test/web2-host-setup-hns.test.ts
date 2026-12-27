@@ -136,6 +136,26 @@ for (const [label, selection] of [
   });
 }
 
+test("an unpinned primary release refuses before taking credentials or preparing the host", async t => {
+  const base = await root(t), file = join(base, "choices.json"), marker = join(base, "recognition-key.json");
+  const services = { file: join(base, "services"), sha256: "2".repeat(64) };
+  for (const recognition of [undefined, { binding: join(base, "binding"), credentials: marker }]) {
+    await writeFile(file, JSON.stringify({ ...primaryChoice, services, recognition }));
+    for (const args of [[], ["--names"], ["--approve", "1".repeat(64)], ["--stop-attended"]]) {
+      await writeFile(marker, "untouched", { mode: 0o600 });
+      const result = await python(`
+import contextlib, io
+class Machine:
+    def check(self): raise m.Stop("host_preparation_started")
+with contextlib.redirect_stderr(io.StringIO()) as output:
+    code = m.main(sys.argv[2:], Machine())
+print(json.dumps([code, json.loads(output.getvalue()), Path(sys.argv[2]).with_name("recognition-key.json").exists()]))`, file, ...args);
+      assert.deepEqual(result, [1, { error: "hns_primary_trust_unavailable" }, true]);
+      assert.equal(await readFile(marker, "utf8"), "untouched");
+    }
+  }
+});
+
 test("interrupted setup keeps the exact hostname and mode and treats old records as ordinary", async t => {
   const base = await root(t, "site-hnstest"), file = join(base, "site-hnstest/steps.json");
   const ordinary = { hostname: primaryChoice.hostname, serverIpv4, features: [], drawingSender: false,

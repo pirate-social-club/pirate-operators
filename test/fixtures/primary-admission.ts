@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import type { Hex } from "viem";
+import { installationReadbackMessage, installationReadbackTypedData } from "../../packages/community/web2-installation-readback.ts";
+import { canonicalProfile, profileDigest } from "../../deploy/linux/profile-canonical.ts";
+import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { request } from "node:https";
 import { registerHooks } from "node:module";
 import { join } from "node:path";
@@ -22,7 +26,7 @@ registerHooks({ resolve(name, context, resolve) {
   return resolve(name, context);
 } });
 const { primaryAdmission, acceptPrimaryApproval } = await import("../../deploy/linux/primary-admission.ts");
-const { startPublicIngress, publicIngressFrom, inspectCommunityIngress } = await import("../../deploy/linux/public-ingress.ts");
+const { primaryReadback, startPublicIngress, publicIngressFrom, inspectCommunityIngress } = await import("../../deploy/linux/public-ingress.ts");
 const { ingressFixture } = await import("./linux-web2-installation.ts");
 const { hostedOriginFixture, roles } = await import("./web2-hosted-origin.ts");
 const cleanup: (() => Promise<void>)[] = [];
@@ -42,10 +46,30 @@ try {
   const p = site();
   const setup = await hostedOriginFixture({ after(fn) { cleanup.push(fn); } });
   const primaryChoice = { hostnameMode: "hns-primary" as const, hostname };
-  const inputs = { hostedOrigin: undefined, primaryChoice, primaryIngress: p };
+  const mode = process.argv[2];
+  const registration = mode === "funded" || mode === "unfunded";
+  const publisher = privateKeyToAccount(generatePrivateKey());
+  const address = publisher.address.toLowerCase() as Hex;
+  setup.state.funded = mode === "funded";
+  const statusTimes: number[] = [];
+  let status: object | undefined, delivery: unknown;
+  const transport: typeof fetch = async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    if (path === "/prepare") return setup.inputs.transport!(url, init);
+    const { enrollmentId } = JSON.parse(String(init?.body));
+    if (path === "/readiness")
+      return Response.json({ schema: "pirate.hosted-enrollment-readiness/1", enrollmentId, registration: "open" });
+    assert.equal(path, "/status");
+    statusTimes.push(performance.now());
+    return Response.json({ ...status, primaryApproval: delivery });
+  };
+  const inputs = { hostedOrigin: undefined, primaryChoice, primaryIngress: p,
+    ...(registration ? { transport, settlementReadMs: 60, publisherProof: {
+      ...setup.inputs.publisherProof!, selected: async () => ({ address, custodyBindingDigest: "0x" + "3".repeat(64) as Hex }),
+    } } : {}) };
   const page = await setup.open(inputs);
   const saved = await page.send("identity-save", { revision: page.snapshot().revision, name: "Studio" });
-  await page.send("prepare", { revision: saved.revision, ...roles, ...primaryChoice });
+  await page.send("prepare", { revision: saved.revision, ...roles, ...(registration ? { publisher: address } : {}), ...primaryChoice });
   const journal = await setup.read();
   assert.equal(journal.request.origin, origin);
   assert.deepEqual([setup.attempts.length, setup.pins.length, setup.preparations.length], [0, 1, 1]);
@@ -79,6 +103,89 @@ try {
     }
     assert.fail("still closed after durable approval");
   };
+  if (registration) {
+    const binding = { generation: 1, planId: "installation", durableScope: "1".repeat(64),
+      releaseArtifactDigest: ("0x" + "2".repeat(64)) as Hex, releaseSourceDigest: ("0x" + "3".repeat(64)) as Hex,
+      targetDigest: "4".repeat(64), hostFingerprint: placement.hostFingerprint };
+    let config = journal.plan.config, registered = false;
+    const installation = () => primaryReadback(p, communityId, {
+      schema: "pirate.linux-web2-installation-authorization/1", enrollmentId: ids.enrollmentId,
+      configurationSha256: profileDigest(config),
+    }, { ...binding, configuration: config, enrollmentId: ids.enrollmentId });
+    f.setApplicationHandler(async (req, res) => {
+      const url = new URL(req.url!, origin);
+      if (url.pathname === "/.well-known/pirate-community.json") {
+        if (registered && mode === "unfunded") { res.writeHead(503).end(); return; }
+        const message = installationReadbackMessage({ config, enrollmentId: ids.enrollmentId,
+          nonce: url.searchParams.get("nonce") as Hex, installation: binding });
+        const signature = await publisher.signTypedData(installationReadbackTypedData(config, message));
+        res.end(JSON.stringify({ schema: "pirate.web2-installation-readback-response/1", configuration: config,
+          proof: { schema: "pirate.web2-installation-readback/1", ...message, signature } }));
+      } else if (url.pathname === "/.well-known/pirate-client.json") {
+        res.end(JSON.stringify({ schema: "pirate.community-client-config/1", communityId, canonicalOrigin: origin }));
+      } else res.end(JSON.stringify({ communityId }));
+    });
+    const listener = await startPublicIngress(p, f.lease, () => f.lease.assertHeld(), communityId, installation());
+    try {
+      assert.equal(await read("/"), 503);
+      results.push("installed");
+      const transactionHash = ("0x" + "5".repeat(64)) as Hex;
+      status = { schema: "pirate.hosted-enrollment-status/1", ...ids, profile: journal.plan.profile,
+        configurationUri: journal.plan.uri, operations: [{ kind: "registration", state: "consumed", transactionHash,
+          receipt: { blockNumber: "10", blockHash: transactionHash, transactionHash } }] };
+      delivery = first.sign({ ...body, ipv4: "192.0.2.14" });
+      const authorized = await page.send("authorize", { revision: page.snapshot().revision, signature: "0x01" });
+      const view = await page.send("registration-status", { revision: authorized.revision });
+      assert.equal(view.enrollmentStep, "registered");
+      assert.equal(view.fundingAvailable, mode === "funded");
+      assert.equal(view.primaryApproval, "hns_primary_approval_mismatch");
+      assert.equal((await setup.read()).enrollment.operations[0].transactionHash, transactionHash);
+      registered = true;
+      const proof = primaryReadback(p, communityId, { schema: "pirate.linux-web2-enrollment-evidence/1",
+        transactionHash, registrationBlockHash: transactionHash });
+      assert.equal(await listener.recheckPrimary(communityId, proof), false);
+      if (mode === "funded") {
+        config = { ...config, configurationRevision: 2, learningRecords: "0x" + "7".repeat(40) };
+        assert.equal(await listener.recheckPrimary(communityId, installation()), false);
+      }
+      results.push("registered");
+      delivery = undefined;
+      const before = statusTimes.length;
+      for (let i = 0; i < 200 && statusTimes.length < before + 3; ++i) await delay(20);
+      assert(statusTimes.length >= before + 3, "status must repeat after settlement");
+      assert(statusTimes[before + 2]! - statusTimes[before + 1]! >= 110, "slow down after unchanged replies");
+      delivery = good;
+      await opened();
+      assert.equal(page.snapshot().primaryApproval, undefined);
+      results.push("opened");
+      const stopped = statusTimes.length;
+      await delay(1200);
+      assert.equal(statusTimes.length, stopped);
+      results.push("stopped polling");
+    } finally { await page.settled(); await listener.stop(); }
+  } else if (mode === "recovery") {
+    const current = join(wizard, "primary-approval.json");
+    await acceptPrimaryApproval(p, ids, good);
+    const later = first.sign({ ...body, sequence: 5, issuedAt: 4102444800 });
+    const bytes = canonicalProfile(later) + "\n";
+    await writeFile(join(wizard, "primary-approval-5.json"), bytes, { mode: 0o600 });
+    const listener = await launch();
+    try {
+      assert.equal(await read("/"), 200);
+      assert.equal(await readFile(current, "utf8"), bytes);
+      results.push("recovered");
+      await chmod(current, 0);
+      await delay(2100);
+      assert.equal(await read("/"), 200);
+      await chmod(current, 0o600);
+      results.push("read retried");
+      await rm(current);
+      await delay(2100);
+      assert.equal(await read("/"), 503);
+      assert.equal(await primaryAdmission(p, ids), "hns_primary_approval_missing");
+      results.push("closed");
+    } finally { await listener.stop(); }
+  } else {
   const edge = await launch();
   try {
     assert.equal(await read(challenge), 200);
@@ -134,6 +241,7 @@ try {
   const closed = await launch(moved);
   try { assert.equal(await read("/"), 503); } finally { await closed.stop(); }
   results.push("rollback refused");
+  }
 } finally {
   await f.close();
   for (const fn of cleanup) await fn();
