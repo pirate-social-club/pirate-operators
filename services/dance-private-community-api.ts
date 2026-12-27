@@ -317,8 +317,9 @@ export async function dancePrivateCommunityApi(
       insist(request.method === "POST", "method_not_allowed", 405);
       const body = object(await jsonBody(request));
       exact(body, ["commandId", "revision", "showPubliclyIfPassed",
+        ...(body.renewalToken !== undefined && body.showPubliclyIfPassed === true ? ["renewalToken"] : []),
         ...(body.publicationConsent === "pirate.public-video/1" ? ["publicationConsent"] : [])]);
-      if (options.media?.ports.video && body.showPubliclyIfPassed === true)
+      if ((options.media?.ports.video || body.renewalToken !== undefined) && body.showPubliclyIfPassed === true)
         insist(body.publicationConsent === "pirate.public-video/1", "dance_public_choice_required", 400);
       insist(
         typeof body.showPubliclyIfPassed === "boolean",
@@ -331,6 +332,7 @@ export async function dancePrivateCommunityApi(
           reviewMatch[1]!,
           integer(body.revision, 1, Number.MAX_SAFE_INTEGER),
           body.showPubliclyIfPassed,
+          body.renewalToken === undefined ? undefined : bytes32(body.renewalToken),
         ),
       );
     }
