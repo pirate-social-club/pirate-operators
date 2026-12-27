@@ -130,7 +130,7 @@ export function ProviderPage(props: {
   const typing = () => ui.page() === "entry";
   const heading = (title: string, help?: LinkLine) => props.layout ? props.layout.heading(title, help) : help &&
     <p class="text-sm text-muted-foreground">{help.before}
-      <a class="text-primary-text hover:underline" href={help.link.href} target="_blank" rel="noreferrer">{help.link.label}</a>
+      <a class="font-medium text-primary-text underline underline-offset-4" href={help.link.href} target="_blank" rel="noreferrer">{help.link.label}</a>
       {help.after}</p>;
   const other = () => <Show when={ui.saved()} fallback={
     <Show when={props.layout}><Button type="button" size="lg" variant="outline" disabled={ui.busy()} onClick={ui.skip}>Skip</Button></Show>
