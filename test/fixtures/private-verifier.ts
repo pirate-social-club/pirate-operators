@@ -29,7 +29,7 @@ export async function privateVerifier(t: TestContext, dir: string,
     assert.ok(addr && typeof addr === "object");
     const keys = { requestKey: random(), answerKey: random() };
     const route = { ...keys, kind: "hns-primary" as const, origin: "https://" + hostname,
-      enrollmentId: new URL(challenge).searchParams.get("enrollmentId")!, endpoint: "https://verifier.invalid/check" };
+      endpoint: "https://verifier.invalid/check" };
     const config = { ...keys, port: addr.port, clientCa: client.cert, site: { ...site, hostname } };
     return { config, client, route, probe };
   }
@@ -105,12 +105,14 @@ export async function privateVerifier(t: TestContext, dir: string,
   let direct = 0;
   const fallback: typeof fetch = async () => { direct++; throw Error("unexpected ordinary fetch"); };
   const missing = [
-    registrarInstallationTransport([], fallback),
     registrarInstallationTransport([first.route], fallback),
-    registrarInstallationTransport([{ ...chosen, enrollmentId: "0x" + random() }], fallback),
-    registrarInstallationTransport([bound(other)], fallback),
-    registrarInstallationTransport([chosen, { ...first.route, kind: "web2" }], fallback),
+    registrarInstallationTransport([{ ...chosen, requestKey: "" }], fallback),
+    registrarInstallationTransport([{ ...chosen, endpoint: "" }], fallback),
+    registrarInstallationTransport([{ ...chosen, origin: chosen.origin + "/" }], fallback),
+    registrarInstallationTransport([chosen, chosen], fallback),
   ];
+  const unlisted = (direct: typeof fetch) => registrarInstallationTransport([bound(other)], direct);
+  const empty = (direct: typeof fetch) => registrarInstallationTransport([], direct);
   const init = { method: "GET", cache: "no-store", redirect: "manual",
     headers: { accept: "application/json" }, signal: new AbortController().signal } as const;
   async function check(transport: typeof fetch, url: string) {
@@ -147,7 +149,7 @@ export async function privateVerifier(t: TestContext, dir: string,
     return new Response(await res.arrayBuffer(), { status: res.status, headers: Object.fromEntries(res.headers) });
   };
   return {
-    read, worker, missing, directCalls: () => direct,
+    read, worker, missing, unlisted, empty, directCalls: () => direct,
     check: () => check(read, challenge),
     checkOther: () => check(registrarInstallationTransport([bound(other)]),
       challenge.replace(site.hostname, other.config.site.hostname)),

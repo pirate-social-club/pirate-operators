@@ -2954,6 +2954,33 @@ test("registrar Handshake readback requires fresh independent delegation and the
       const service = await privateVerifier(t, dir, options, challenge);
       const start = requests.length;
       const initial = calls();
+      await t.test("an ordinary origin needs no table row and keeps the exact direct challenge", async () => {
+        let sent = 0;
+        const ordinary: typeof fetch = (url, init) => {
+          sent++;
+          assert.equal(String(url).split("&nonce=")[0], challenge.split("&nonce=")[0]);
+          assert.deepEqual(init, { method: "GET", cache: "no-store", redirect: "manual",
+            headers: { accept: "application/json" }, signal: init?.signal });
+          return site(url, init);
+        };
+        await verify(service.empty(ordinary));
+        await verify(service.unlisted(ordinary));
+        assert.equal(sent, 2);
+        assert.equal(calls(), initial);
+      });
+      await t.test("an unlisted Handshake-only installation still fails ordinary public resolution", async () => {
+        let attempted = 0;
+        // Simulate an origin published only in Handshake, absent from public DNS.
+        const unresolved: typeof fetch = async () => { attempted++; throw new TypeError("fetch failed"); };
+        const noRoute = createHostedEnrollmentService({ ...f.runtime, readInstallation: service.unlisted(unresolved) });
+        assert.deepEqual(await f.post("/redeem", registrationAuth, noRoute),
+          { status: 503, body: { error: "installation_https_unavailable" } });
+        assert.equal(attempted, 1);
+        assert.equal(calls(), initial);
+        assert.equal(f.state.registrarSignatures, 0);
+        assert.equal(f.state.sendCount, 0);
+        assert.deepEqual(await allOperations(f.db, e.id), []);
+      });
       await service.refuseStrangers();
       assert.equal(calls(), initial);
       await verify(service.worker);
@@ -3008,6 +3035,12 @@ test("registrar Handshake readback requires fresh independent delegation and the
       assert.deepEqual(await Promise.all(pending), ["ok", "ok", "hns_name_missing"]);
       await verify(service.read);
       assert.equal(requests.length, start + 4);
+      // An origin row selects transport only. A valid reply for the site
+      // cannot authorize a different installation commitment.
+      await assert.rejects(verify(service.read, { ...registrationAuth.installationCommitment, generation: 2 }),
+        /installation_plan_commitment_mismatch/);
+      assert.equal(f.state.registrarSignatures, 0);
+      assert.equal(f.state.sendCount, 0);
       assert.deepEqual(faults, []);
     });
 
