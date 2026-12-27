@@ -158,6 +158,7 @@ async function profile(
     if (path === community) return json({ communityId: returned, name: title });
     if (path === opening || path === "/api/capabilities") return json({
       schema: "pirate.community-capabilities/1", policyVersion: policy,
+      ...(member ? { membership: false } : {}),
       signIn: false, creatorConnection: false, upload: false, publication: false,
     });
     if (path === videos) return json({
