@@ -7,7 +7,10 @@ import { CommunityMedia } from "../services/community-media.ts";
 import { actor } from "./community-media-fixture.ts";
 import { damagedVideo } from "./video-replacement-cleanup-fixture.ts";
 
-for (const fault of ["stop after failure commit", "rejected removal", "lost failure reply"])
+for (const fault of [
+  "stop after failure commit", "rejected removal", "lost failure reply",
+  "expiry during old copy deletion", "expiry after stop before failure commit",
+])
   test(`blocked replacement remains accounted for after ${fault}`, async (t) => {
     const f = await damagedVideo(t);
     const { id, sourceKey, old } = f;
@@ -27,17 +30,26 @@ for (const fault of ["stop after failure commit", "rejected removal", "lost fail
       },
     };
 
+    const late = fault === "expiry during old copy deletion";
+    const stopped = fault === "expiry after stop before failure commit";
+    const repository = new MediaRepository(f.db, f.song.communityId);
     let replacement = "", rejected = false;
+    const stop = () => {
+      f.repository.get = async () => { throw Error("worker stopped"); };
+      throw Error("worker stopped");
+    };
     const save = f.repository.save.bind(f.repository);
     f.repository.save = async (before, changes, fence) => {
+      if (stopped && changes.state === "failed") {
+        assert.ok(before.claim);
+        replacement = `${prefix}rendition/${before.claim}.mp4`;
+        stop();
+      }
       const saved = await save(before, changes, fence);
       if (changes.state === "failed") {
         assert.ok(before.claim);
         replacement = `${prefix}rendition/${before.claim}.mp4`;
-        if (fault === "stop after failure commit") {
-          f.repository.get = async () => { throw Error("worker stopped"); };
-          throw Error("worker stopped");
-        }
+        if (fault === "stop after failure commit") stop();
         if (fault === "lost failure reply") throw Error("reply lost");
       }
       return saved;
@@ -47,7 +59,17 @@ for (const fault of ["stop after failure commit", "rejected removal", "lost fail
     f.ports.bucket = new Proxy(f.media, {
       get(target, prop) {
         if (prop === "delete") return async (key: string | string[]) => {
-          if (fault === "rejected removal" && !rejected && [key].flat().includes(replacement)) {
+          if (late && [key].flat().includes(old) && !replacement) {
+            // Let a separate sweep finish before the worker's delete returns.
+            const row = await repository.get(id);
+            assert.ok(row.claim && row.leaseUntil);
+            replacement = `${prefix}rendition/${row.claim}.mp4`;
+            f.setNow(row.leaseUntil);
+            await new CommunityMedia({ ...f.ports, repository, bucket: f.media }).recover();
+            assert.equal((await repository.get(id)).state, "queued");
+          }
+          if ((late || stopped || fault === "rejected removal") &&
+            !rejected && [key].flat().includes(replacement) && (!late || await target.head(replacement))) {
             rejected = true;
             throw Error("removal refused");
           }
@@ -57,14 +79,13 @@ for (const fault of ["stop after failure commit", "rejected removal", "lost fail
         return typeof value === "function" ? value.bind(target) : value;
       },
     });
-    if (fault === "stop after failure commit")
+    if (stopped || fault === "stop after failure commit")
       await assert.rejects(f.service.process(id), /worker stopped/);
-    else if (fault === "rejected removal")
+    else if (late || fault === "rejected removal")
       await f.service.process(id).catch((error) => assert.match(error.message, /removal refused/));
     else await f.service.process(id);
     assert.ok(replacement && replacement !== old);
 
-    const repository = new MediaRepository(f.db, f.song.communityId);
     const next = new CommunityMedia({ ...f.service.ports, repository });
     const mismatches: string[] = [];
     async function check(stage: string, state: string) {
@@ -88,6 +109,24 @@ for (const fault of ["stop after failure commit", "rejected removal", "lost fail
         assert.deepEqual(new Uint8Array(await source.arrayBuffer()), f.source);
       } else assert.equal(row.sourceKey, undefined);
       return row;
+    }
+    if (stopped) {
+      const processing = await repository.get(id);
+      assert.equal(processing.state, "processing");
+      assert.equal(await f.media.head(old), null);
+      assert.ok(await f.media.head(replacement));
+      f.setNow(processing.leaseUntil!);
+      await next.recover();
+      assert.ok(rejected);
+      const pending = await repository.get(id);
+      assert.equal(pending.state, "processing");
+      assert.equal(pending.interruptedClaim, processing.claim);
+      assert.ok(await f.media.head(replacement));
+      await next.recover();
+    }
+    if (late || stopped) {
+      await check("requeue", "queued");
+      await next.process(id);
     }
     const failed = await check("restart", "failed");
     assert.equal(failed.error, "media_account_inactive");
@@ -123,5 +162,9 @@ for (const fault of ["stop after failure commit", "rejected removal", "lost fail
     assert.ok((await check("trim", "ready")).renditionTrimmed);
     assert.deepEqual(f.effects(), [2, 1]);
     assert.deepEqual(mismatches, []);
-    assert.equal(renders, 1);
+    if (late || stopped) {
+      assert.notEqual(posted.renditionKey, replacement);
+      assert.equal(renders, 2);
+      if (late) assert.equal(rejected, false, "expired worker wrote after cleanup");
+    } else assert.equal(renders, 1);
   });
