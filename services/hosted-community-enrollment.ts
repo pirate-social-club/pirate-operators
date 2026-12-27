@@ -11,6 +11,7 @@ import {
   jsonBody,
   object,
 } from "../packages/community/common.ts";
+import { VerifierFailure, isVerifierReason } from "../packages/community/hns-verifier-exchange.ts";
 import { preparePin, readBounded } from "../packages/community/ipfs.ts";
 import { validateWeb2Configuration } from "../packages/community/web2-config-manifest.ts";
 import {
@@ -194,7 +195,9 @@ export async function verifyHostedInstallation(
       headers: { accept: "application/json" },
       signal: AbortSignal.timeout(10000),
     });
-  } catch {
+  } catch (error) {
+    if (error instanceof VerifierFailure && isVerifierReason(error.reason))
+      throw new CommunityError(error.reason, 503);
     throw new CommunityError("installation_https_unavailable", 503);
   }
   insist(response.status === 200, "installation_https_unavailable", 503);

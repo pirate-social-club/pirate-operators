@@ -428,7 +428,7 @@ test("setup explains each Handshake refusal without reflecting details or losing
       ["hns_name_missing", /couldn’t find/i], ["hns_verifier_unavailable", /unavailable/i],
     ] as const) {
       reason = code;
-      const reply = first ? await f.post("install", install) : await f.post("redeem", {});
+      const reply: Awaited<ReturnType<typeof f.post>> = first ? await f.post("install", install) : await f.post("redeem", {});
       first = false;
       assert.equal(reply.status, 503);
       assert.equal(reply.body.code, code);

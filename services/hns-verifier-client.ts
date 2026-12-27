@@ -2,7 +2,7 @@
 // supply HostedRuntime.readInstallation. Never infer Handshake from a suffix.
 import {
   authenticate, checkChallenge, lifetimeMs, newExchangeId, remaining, requireValid,
-  verifierKeys, verifyTag, type VerifierKeys,
+  verifierKeys, verifyTag, isVerifierReason, VerifierFailure, type VerifierKeys,
 } from "../packages/community/hns-verifier-exchange.ts";
 
 type Selection = { kind: "web2" } | (VerifierKeys & {
@@ -31,6 +31,39 @@ async function answerBytes(response: Response) {
 
 export function installationTransport(selection: Selection, direct: typeof fetch = fetch): typeof fetch {
   if (selection.kind === "web2") return direct;
+  return hnsTransport(selection, (url, init) => fetch(url, init));
+}
+
+type Binding = { fetch(url: string, init: RequestInit): Promise<Response> };
+type Route = Selection & { enrollmentId: string; origin: string; binding?: Binding };
+
+// Supply the complete trusted enrollment table when selecting this mode.
+// Unknown, ambiguous and incomplete selections all fail closed. A binding
+// is a private VPC Service, never a URL supplied with the challenge.
+export function registrarInstallationTransport(routes: readonly Route[], direct: typeof fetch = fetch): typeof fetch {
+  return async (input, init) => {
+    try {
+      requireValid(typeof input === "string");
+      const url = new URL(input);
+      const matches = routes.filter(row => row.enrollmentId === url.searchParams.get("enrollmentId"));
+      requireValid(matches.length === 1);
+      const route = matches[0]!;
+      requireValid(route.origin === url.origin && url.protocol === "https:");
+      checkChallenge(input, route.origin);
+      if (route.kind !== "web2") {
+        const binding = route.binding;
+        requireValid(binding && typeof binding.fetch === "function");
+        return await hnsTransport(route, (url, options) => binding.fetch(url, options))(input, init);
+      }
+    } catch (error) {
+      if (error instanceof VerifierFailure) throw error;
+      throw new VerifierFailure();
+    }
+    return direct(input, init);
+  };
+}
+
+function hnsTransport(selection: Extract<Selection, { kind: "hns-primary" }>, send: Binding["fetch"]): typeof fetch {
   const { endpoint, origin } = selection;
   const target = new URL(endpoint), site = new URL(origin);
   requireValid(selection.kind === "hns-primary" && target.protocol === "https:" &&
@@ -49,7 +82,7 @@ export function installationTransport(selection: Selection, direct: typeof fetch
     const tag = await authenticate(keys.request, body);
     signal.throwIfAborted();
     remaining(issuedAt);
-    const response = await fetch(endpoint, {
+    const response = await send(endpoint, {
       method: "POST", redirect: "manual", signal, body,
       headers: { "content-type": "application/json", "cache-control": "no-store", "x-pirate-request": tag },
     });
@@ -57,7 +90,8 @@ export function installationTransport(selection: Selection, direct: typeof fetch
         response.headers.get("cache-control") !== "no-store" ||
         (response.headers.has("age") && response.headers.get("age") !== "0")) {
       await response.body?.cancel();
-      throw new Error("hns_verifier_unavailable");
+      const reason = response.headers.get("x-pirate-verifier");
+      throw new VerifierFailure(response.status === 503 && isVerifierReason(reason) ? reason : undefined);
     }
     const bytes = await answerBytes(response);
     await verifyTag(keys.answer, response.headers.get("x-pirate-answer"), bytes, tag);

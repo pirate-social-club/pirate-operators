@@ -19,8 +19,18 @@ import {
 import {
   DNS_TYPE_CODES, isValidDnsHostname, queryDnsTcp, queryDnsUdp, type DnsQueryResult, type QueryDnsType,
 } from "../../packages/community-names/hns-regtest-dns.ts";
-import { parseTrustedHsdNodeUrl, readTrustedHsdAnchor } from "./hns-custody-gather.ts";
+import { HnsNameAbsent, parseTrustedHsdNodeUrl, readTrustedHsdAnchor } from "./hns-custody-gather.ts";
 import type { HnsEntranceDnsAuthority } from "./hns-entrance-join.ts";
+
+// This diagnostic stays inside the Linux service. Only authenticated
+// exchanges carry it back to the registrar.
+export class ObservationFailure extends Error {
+  readonly reason: "hns_name_missing" | "hns_sources_disagree";
+  constructor(reason: "hns_name_missing" | "hns_sources_disagree") {
+    super("hns_installation_unavailable");
+    this.reason = reason;
+  }
+}
 
 type ParentRequest = Readonly<{
   hostname: string;
@@ -149,12 +159,16 @@ async function delegation(opts: ReaderOptions, req: ParentRequest) {
     const snapshot = await observePair(opts, req);
     if (snapshot) return snapshot;
   }
-  throw new Error("hns_tip_disagreement");
+  throw new ObservationFailure("hns_sources_disagree");
 }
 
 async function observePair(opts: ReaderOptions, req: ParentRequest) {
+  const absent = (error: unknown) => {
+    if (error instanceof HnsNameAbsent) return null;
+    throw error;
+  };
   const [snapshot, other] = await Promise.all([
-    readParent(opts, req),
+    readParent(opts, req).catch(absent),
     opts.readIndependent(req).then(reply => {
       const now = current(req);
       assert(reply && reply.request === req && reply.hostname === req.hostname);
@@ -162,12 +176,15 @@ async function observePair(opts: ReaderOptions, req: ParentRequest) {
         reply.observedAtMs >= req.issuedAtMs && reply.observedAtMs <= now);
       const { request: _, ...evidence } = reply;
       return structuredClone(evidence);
-    }),
+    }).catch(absent),
   ]);
+  if (!snapshot || !other)
+    throw new ObservationFailure(!snapshot && !other ? "hns_name_missing" : "hns_sources_disagree");
   const { anchor, resource } = snapshot;
   if (other.chainHeight !== anchor.chainHeight || other.bestBlockHash !== anchor.bestBlockHash) return undefined;
-  assert(other.blockTimeSeconds === anchor.blockTimeSeconds && other.blockTimeSeconds * 1000 <= other.observedAtMs);
-  assert(isDeepStrictEqual(other.resource, resource));
+  if (other.blockTimeSeconds !== anchor.blockTimeSeconds || !isDeepStrictEqual(other.resource, resource))
+    throw new ObservationFailure("hns_sources_disagree");
+  assert(other.blockTimeSeconds * 1000 <= other.observedAtMs);
   return snapshot;
 }
 
@@ -247,7 +264,11 @@ async function readZone(opts: ReaderOptions, req: ParentRequest, name: ParsedEnt
       host: authority.host, port: authority.port, name: owner, type, rd: false, dnssecOk: true,
       timeoutMs: req.deadlineMs - current(req), signal: req.signal,
     });
-    assert(!answer.tc && (answer.answers.length || (type === "AAAA" && opts.ipv6 === undefined)));
+    // A required owner (including TLSA) was reported absent. This
+    // diagnostic cannot authenticate a negative answer or admit the site.
+    if (!answer.tc && answer.aa && answer.rcodeNum === 3)
+      throw new ObservationFailure("hns_name_missing");
+    assert(answer.rcodeNum === 0 && !answer.tc && (answer.answers.length || (type === "AAAA" && opts.ipv6 === undefined)));
     for (const rr of answer.answers) {
       assert(rr.name === owner && req.issuedAtMs + rr.ttl * 1000 > req.deadlineMs);
       if (rr.type === DNS_TYPE_CODES.RRSIG) {
@@ -359,7 +380,8 @@ async function read(opts: ReaderOptions, name: ParsedEntranceHostname, req: Pare
     readZone(opts, req, name, records, authority, queryDnsUdp),
     readZone(opts, req, name, records, authority, queryDnsTcp),
   ]));
-  for (const view of views) assert.deepEqual(view, views[0]);
+  for (const view of views)
+    if (!isDeepStrictEqual(view, views[0])) throw new ObservationFailure("hns_sources_disagree");
   const addresses = opts.ipv6 ? [opts.ipv4, opts.ipv6] : [opts.ipv4];
   const [v4, v6] = await Promise.all(addresses.map(host => challenge(opts, req, host, path)));
   if (v6) assert(v4.bytes.equals(v6.bytes));
@@ -402,7 +424,8 @@ export function createHnsInstallationReader(options: ReaderOptions): typeof fetc
         signal.addEventListener("abort", () => reject(new Error("read_aborted")), { once: true });
       });
       return await Promise.race([read(opts, name, req, url.pathname + url.search), cancelled]);
-    } catch {
+    } catch (error) {
+      if (error instanceof ObservationFailure) throw error;
       throw new Error("hns_installation_unavailable");
     } finally {
       stop.abort();

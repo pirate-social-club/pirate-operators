@@ -6,10 +6,11 @@ import {
   authenticate, checkChallenge, lifetimeMs, requireValid, verifierKeys, verifierWindow,
   verifyTag, type VerifierKeys,
 } from "../../packages/community/hns-verifier-exchange.ts";
-import { createRegistrarHnsReader } from "./hns-installation-reader.ts";
+import { createRegistrarHnsReader, ObservationFailure } from "./hns-installation-reader.ts";
 
 type Reader = Parameters<typeof createRegistrarHnsReader>[0];
 type Options = VerifierKeys & {
+  service?: { clientCa: string; machine: { active: number } };
   cert: Buffer;
   key: Buffer;
   site: Omit<Reader, "connectTls"> & Partial<Pick<Reader, "connectTls">>;
@@ -25,7 +26,9 @@ export function createHnsVerifier(options: Options) {
   let authenticating = 0;
   let active = 0;
 
+  const machine = options.service?.machine ?? { active: 0 };
   const server = createServer({
+    ...(options.service ? { ca: options.service.clientCa, requestCert: true, rejectUnauthorized: true } : {}),
     cert: options.cert, key: options.key, minVersion: "TLSv1.3",
     handshakeTimeout: lifetimeMs, requestTimeout: lifetimeMs, headersTimeout: lifetimeMs,
     maxHeaderSize: 4096,
@@ -38,7 +41,7 @@ export function createHnsVerifier(options: Options) {
       return;
     }
     if (authenticating >= 4) {
-      res.writeHead(503).end();
+      res.writeHead(503, { "x-pirate-verifier": "hns_verifier_busy" }).end();
       return;
     }
     const receivedAt = Date.now();
@@ -73,11 +76,15 @@ export function createHnsVerifier(options: Options) {
       for (const [key, until] of seen) if (until <= now) seen.delete(key);
       requireValid(!seen.has(id));
       status = 503;
-      requireValid(active < 2 && seen.size < 1024);
+      if (active >= 2 || machine.active >= 3 || seen.size >= 1024) {
+        res.writeHead(503, { "x-pirate-verifier": "hns_verifier_busy" }).end();
+        return;
+      }
       // Transfer the slot only after all checks, without yielding.
       authenticating--;
       checking = true;
       active++;
+      machine.active++;
       seen.set(id, rememberUntil);
       clearTimeout(timer);
       timer = setTimeout(cancel, deadline - now);
@@ -91,12 +98,18 @@ export function createHnsVerifier(options: Options) {
       const finishedAt = Date.now();
       requireValid(finishedAt >= now && finishedAt < deadline);
       res.writeHead(200, { "content-type": "application/json", "x-pirate-answer": answer }).end(bytes);
-    } catch {
-      if (!res.destroyed && !res.headersSent) res.writeHead(status).end();
+    } catch (error) {
+      if (!res.destroyed && !res.headersSent) {
+        if (status === 503) res.setHeader("x-pirate-verifier",
+          error instanceof ObservationFailure ? error.reason : "hns_verifier_unavailable");
+        res.writeHead(status).end();
+      }
     } finally {
       clearTimeout(timer);
-      if (checking) active--;
-      else authenticating--;
+      if (checking) {
+        active--;
+        machine.active--;
+      } else authenticating--;
     }
   });
   server.maxConnections = 16;

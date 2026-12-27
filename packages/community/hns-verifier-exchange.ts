@@ -3,6 +3,21 @@
 export const lifetimeMs = 10_000;
 export type VerifierKeys = { requestKey: string; answerKey: string };
 
+export type VerifierReason = "hns_verifier_busy" | "hns_sources_disagree" | "hns_name_missing" | "hns_verifier_unavailable";
+
+export function isVerifierReason(value: unknown): value is VerifierReason {
+  return value === "hns_verifier_busy" || value === "hns_sources_disagree" ||
+    value === "hns_name_missing" || value === "hns_verifier_unavailable";
+}
+
+export class VerifierFailure extends Error {
+  readonly reason: VerifierReason;
+  constructor(reason: VerifierReason = "hns_verifier_unavailable") {
+    super(reason);
+    this.reason = reason;
+  }
+}
+
 export function requireValid(ok: unknown): asserts ok {
   if (!ok) throw new Error("hns_verifier_unavailable");
 }

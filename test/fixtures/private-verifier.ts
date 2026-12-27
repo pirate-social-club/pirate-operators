@@ -7,7 +7,7 @@ import { connect, createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { build } from "esbuild";
-import { Miniflare, Response as WorkerResponse } from "miniflare";
+import { Miniflare, type Request as WorkerRequest, Response as WorkerResponse } from "miniflare";
 import type { createRegistrarHnsReader } from "../../deploy/linux/hns-installation-reader.ts";
 import { sharedLeaf } from "./shared-ingress.ts";
 
@@ -134,7 +134,7 @@ export async function privateVerifier(t: TestContext, dir: string,
     modules: true, script: outputFiles[0]!.text, compatibilityDate: "2026-08-06",
     bindings: { ROUTE: JSON.stringify(first.route) },
     outboundService: async () => new WorkerResponse(null, { status: 403 }),
-    serviceBindings: { PRIVATE: async req => {
+    serviceBindings: { PRIVATE: async (req: WorkerRequest) => {
       assert.equal(req.url, first.route.endpoint);
       const res = await send(first.config.port, first.client, req.headers.get("x-pirate-request")!,
         new Uint8Array(await req.arrayBuffer()));
