@@ -1,0 +1,13 @@
+// The real listener could open on a stale marker, proxy a different question,
+// accept a foreign key, lose an approval on interruption or replay one on return.
+import assert from "node:assert/strict";
+import test from "node:test";
+import { join } from "node:path";
+import { lowPortNamespace } from "./fixtures/low-port-namespace.ts";
+
+test("primary admission survives a restart and closes on a move or rollback", { timeout: 60000 }, async t => {
+  const run = await lowPortNamespace(t, 50000);
+  if (!run) return t.skip("this host does not allow a private network namespace");
+  assert.deepEqual(await run(80, join(import.meta.dirname, "fixtures/primary-admission.ts")),
+    ["prepared", "challenge", "approved", "restart", "moved", "reapproved", "rollback refused"]);
+});
