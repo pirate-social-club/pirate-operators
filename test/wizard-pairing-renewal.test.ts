@@ -363,7 +363,7 @@ async function service(t: TestContext, stdout: (root: string) => number) {
   child.stderr!.setEncoding("utf8").on("data", (text) => { stderr += text; });
   const messages: Array<Record<string, unknown>> = [];
   child.on("message", (message) => messages.push(message as Record<string, unknown>));
-  const origin = `http://127.0.0.1:${front}`;
+  const origin = `http://localhost:${front}`;
   const form = async () => (await fetch(origin + "/").catch(() => null))?.status;
   const deadline = performance.now() + 20_000;
   while ((await form()) !== 200) {

@@ -67,7 +67,7 @@ if (process.env[INSIDE] === undefined) {
     const base = await realpath(await mkdtemp(join(account ? "/tmp" : tmpdir(), "web2-owner-link-")));
     t.after(() => rm(base, { recursive: true, force: true }));
     if (account) await chown(base, account.uid, account.gid);
-    const [front, inner] = await allocateDistinctLoopbackPorts(2) as [number, number], origin = `http://127.0.0.1:${front}`;
+    const [front, inner] = await allocateDistinctLoopbackPorts(2) as [number, number], origin = `http://localhost:${front}`;
 
     const service = spawn(process.execPath, [fileURLToPath(new URL("./fixtures/pairing-renewal-service.ts", import.meta.url)),
       base, String(front), String(inner), "50"], { stdio: ["ignore", "ignore", "pipe", "ipc"], ...account });
@@ -257,7 +257,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")`, program];
       return { asked: async () => JSON.parse((await lines.next()).value as string) as unknown,
         async end() { child.kill("SIGKILL"); await gone; } };
     };
-    const before = await readFile(join(here, "owner-access.txt"), "utf8");
+
+    const earlierAccess = await readFile(join(here, "owner-access.txt"), "utf8");
     const thief = await listen("answers", false);
     assert.equal((await open()).error, "port_not_held_by_site");
     await thief.end();
@@ -269,6 +270,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")`, program];
     const older = await listen("older", true);
     assert.equal((await open()).error, "version_cannot_open_the_page");
     await older.end();
+    assert.equal(await readFile(join(here, "owner-access.txt"), "utf8"), earlierAccess);
+    // A release with owner links but without localhost support returns only the original fields.
+    const legacy = await listen("answers", true);
+    assert.equal((await open()).status, "owner_page_open");
+    const legacyAccess = await readFile(join(here, "owner-access.txt"), "utf8");
+    assert(legacyAccess.includes("http://127.0.0.1:" + front + "/#"));
+    await legacy.end();
+    const before = await readFile(join(here, "owner-access.txt"), "utf8");
     const silent = await listen("silent", true);
     const killed = spawn("/usr/bin/python3", ["-I", "-B", ...start], { stdio: "ignore", env: { PATH: "/usr/bin:/bin" } });
     await silent.asked();

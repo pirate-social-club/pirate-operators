@@ -3230,6 +3230,32 @@ describe("Web2 owner upgrade approval", () => {
   const sign = (request: Web2UpgradeSigningRequest, account = CONTROLLER_ACCOUNT) =>
     account.signTypedData(request.controllerCommitmentTypedData as Parameters<typeof account.signTypedData>[0]);
 
+  it("pairs the upgrade on the original address when the installed signing window only knows that address", async (t) => {
+    const fx = await createSyntheticFixture();
+    t.after(() => fx.cleanup());
+    const { cfg } = await open(fx);
+    const dist = join(fx.root, "dist");
+    await mkdir(dist, { mode: 0o700 });
+    await writeFile(join(dist, "index.html"), "<title>page</title>");
+    const legacy = "http://127.0.0.1:" + cfg.frontPort;
+    const probes: string[] = [];
+    const options = { now: () => BASE_TIME, dist, signingTransport: async (url: string, init: RequestInit) => {
+      assert.equal(init.redirect, "error");
+      probes.push(url);
+      return new Response(null, new URL(url).searchParams.get("openerOrigin") === legacy
+        ? { headers: { "content-type": "text/html" } } : { status: 404 });
+    } };
+    const page = await serveUpgradeApproval(cfg, options);
+    t.after(() => page.close());
+    assert.deepEqual(probes, ["http://localhost:" + cfg.frontPort, legacy].map(opener =>
+      ORIGIN + "/operator-signing?openerOrigin=" + encodeURIComponent(opener)));
+    assert.equal(page.origin, legacy);
+    const access = await readFile(page.accessFile, "utf8");
+    const code = /Private pairing code: (\S+)/.exec(access)![1]!;
+    assert(access.includes("Then open " + legacy + "/#" + code));
+    assert.equal((await pairBrowser(legacy, code)).status, 303);
+  });
+
   it("shows the change in the paired browser and turns one owner signature into the record preparation accepts", async (t) => {
     const fx = await createSyntheticFixture();
     t.after(() => fx.cleanup());
@@ -3238,14 +3264,17 @@ describe("Web2 owner upgrade approval", () => {
     const dist = join(fx.root, "dist");
     await mkdir(dist, { mode: 0o700 });
     await writeFile(join(dist, "index.html"), "<title>page</title>");
-    const options = { now: () => BASE_TIME, client, dist };
+    const options = { now: () => BASE_TIME, client, dist,
+      signingTransport: async () => new Response(null, { headers: { "content-type": "text/html" } }) };
     const page = await serveUpgradeApproval(cfg, options);
     t.after(() => page.close());
 
     assert.equal((await lstat(page.accessFile)).mode & 0o777, 0o600);
     const access = await readFile(join(cfg.directory, OWNER_ACCESS_FILE), "utf8");
     const code = /Private pairing code: (\S+)/.exec(access)?.[1];
-    assert(code && access.includes(`-L ${cfg.frontPort}:127.0.0.1:${cfg.frontPort}`));
+    assert.equal(page.origin, "http://localhost:" + cfg.frontPort);
+    assert(access.includes("Then open " + page.origin + "/#" + code));
+    assert(code && access.includes(`-L localhost:${cfg.frontPort}:127.0.0.1:${cfg.frontPort}`));
     for (const path of ["/api/upgrade/state", "/api/linux/state"]) assert.equal((await fetch(page.origin + path)).status, 403);
     const paired = await pairBrowser(page.origin, code);
     assert.equal(paired.headers.get("location"), "/?setup=web2-upgrade");
