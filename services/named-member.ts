@@ -16,15 +16,17 @@ export function memberAccess(config: CommunityConfig) {
 function namedAuthority(request: Request, planId: string, settled: () => Promise<CommunityConfig>) {
   const page = request.headers.get("origin");
   insist(page && !request.headers.has("cookie"), "wrong_origin", 403);
-  const authority = async () => {
-    const config = await settled(), access = memberAccess(config);
-    insist(access?.origins.includes(page), "wrong_origin", 403);
-    const { communityId, app } = config;
+  const scope = (config: CommunityConfig) => {
+    insist(memberAccess(config)?.origins.includes(page), "wrong_origin", 403);
     // A non-URL scope cannot match the canonical cookie or any payer link.
-    const origin = "named-member:" + hashJson([planId, config, page]);
-    return { communityId, origin, service: app.origin, generation: config.configurationRevision };
+    return "named-member:" + hashJson([planId, config, page]);
   };
-  return { page, authority };
+  const authority = async () => {
+    const config = await settled();
+    return { communityId: config.communityId, origin: scope(config), service: config.app.origin,
+      generation: config.configurationRevision };
+  };
+  return { page, authority, scope };
 }
 
 export async function namedAction(
@@ -34,7 +36,7 @@ export async function namedAction(
   const url = new URL(request.url), path = url.pathname + url.search;
   const route = memberAction(path, request.method, request.headers);
   insist(route && path.startsWith(actionPrefix), "not_found", 404);
-  const { page, authority } = namedAuthority(request, planId, settled);
+  const { page, authority, scope } = namedAuthority(request, planId, settled);
   const context = await authority();
   security.set("access-control-allow-origin", page);
   security.set("cache-control", "no-store");
@@ -59,7 +61,7 @@ export async function namedAction(
   // The profile write rechecks this same session row inside its DB batch.
   const principal = path === actionPrefix + "profile/owner" && request.method === "PUT"
     ? { ...session, profileScope: context.origin }
-    : path.startsWith(actionPrefix + "posts/") ? { ...session, memberScope: context.origin } : session;
+    : path.startsWith(actionPrefix + "posts/") ? { ...session, memberScope: { origin: context.origin, scope } } : session;
   bindMemberAction(inner, { communityId: context.communityId, origin: context.service }, principal);
   const response = await dispatch(inner);
   insist(response.status < 300 || response.status >= 400, "invalid_member_response", 502);

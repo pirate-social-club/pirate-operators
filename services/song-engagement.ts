@@ -1,6 +1,7 @@
 import { accountSession, authenticatedWrite, type AccountSession, type AuthContext } from "../packages/community/accounts.ts";
 import { isBlocked } from "../packages/community/blocks.ts";
 import { exact, hashJson, insist, integer, jsonBody, text, token } from "../packages/community/common.ts";
+import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { songShownFence } from "./song-changes.ts";
 import { readThread } from "./song-thread.ts";
 
@@ -14,11 +15,12 @@ interface Scope {
   communityId: string;
   postId: string;
   accountId: string;
+  sessionHash: string;
 }
 /** A trusted service must return the same opaque subject across accounts and
  * actions in this community. Null requires verification. Failure denies access. */
 export type SongVerification = (scope: Readonly<Scope>, signal: AbortSignal) =>
-  Promise<(Scope & { subject: string }) | null>;
+  Promise<(Scope & { subject: string; expiresAt: number }) | null>;
 
 async function approval(check: SongVerification | undefined, scope: Scope, signal: AbortSignal) {
   if (!check) return { access: "unavailable" };
@@ -26,9 +28,10 @@ async function approval(check: SongVerification | undefined, scope: Scope, signa
     const grant = await check(Object.freeze(scope), signal);
     if (grant === null) return { access: "verify" };
     if (grant.purpose === scope.purpose && grant.communityId === scope.communityId && grant.postId === scope.postId &&
-        grant.accountId === scope.accountId && grant.action === scope.action &&
+        grant.accountId === scope.accountId && grant.sessionHash === scope.sessionHash && grant.action === scope.action &&
+        Number.isSafeInteger(grant.expiresAt) &&
         typeof grant.subject === "string" && grant.subject.trim() && grant.subject.length <= 512)
-      return { access: "verified", subject: hashJson([scope.purpose, scope.communityId, grant.subject]) };
+      return { access: "verified", expiresAt: grant.expiresAt, subject: hashJson([scope.purpose, scope.communityId, grant.subject]) };
   } catch { /* Provider errors and proof material stay private. */ }
   return { access: "unavailable" };
 }
@@ -60,12 +63,17 @@ function parse(body: Record<string, unknown>): Action {
   }
 }
 
+type SongSession = AccountSession & {
+  memberScope?: { origin: string; scope: (config: CommunityConfig) => string };
+};
+
 interface Thread {
   db: D1Database;
   context: AuthContext;
   postId: string;
   now: () => number;
   verify?: SongVerification;
+  settled: () => Promise<CommunityConfig>;
   published: () => Promise<{ controller: string; transaction: string }>;
 }
 
@@ -74,7 +82,7 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const { search } = new URL(request.url), write = request.method === "POST";
   insist(request.method === "GET" || (write && !anonymous), "method_not_allowed", 405);
   insist(!search || (!write && /^\?cursor=[0-9a-f]{64}$/.test(search)), "invalid_cursor");
-  const session = anonymous ? undefined : write ? await authenticatedWrite(request, db, context)
+  const session: SongSession | undefined = anonymous ? undefined : write ? await authenticatedWrite(request, db, context)
     : await accountSession(request, db, context, now(), { evenBlocked: true });
   const body = write ? await jsonBody(request, 16384) : undefined;
   if (body) {
@@ -88,10 +96,24 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const owner = session?.wallet.toLowerCase() === controller.toLowerCase();
   if (action?.kind === "remove") insist(owner, "song_operator_required", 403);
   const installed = await db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='song_commands'").first();
-  const grant = !session || session.blocked ? { access: "blocked", subject: undefined }
+  const checked = !session || session.blocked ? { access: "blocked", subject: undefined }
     : await approval(installed ? verify : undefined, {
-        communityId, accountId: session.account_id, purpose: "song-engagement", action: action?.kind ?? "read", postId,
+        communityId, accountId: session.account_id, sessionHash: session.session_hash,
+        purpose: "song-engagement", action: action?.kind ?? "read", postId,
       }, request.signal);
+  // Recompute page and controller authority from one settled read after the
+  // asynchronous check. No further awaits before the guarded write batch.
+  if (action && session && checked.subject) {
+    insist(!request.signal.aborted, "request_cancelled", 409);
+    const current = await thread.settled();
+    const member = session.memberScope;
+    if (member) insist(member.scope(current) === member.origin, "community_authority_changed", 409);
+    if (action.kind === "remove") insist(session.wallet.toLowerCase() === current.controller.toLowerCase(),
+      "song_operator_required", 403);
+  }
+  const at = now();
+  const grant = checked.subject && checked.expiresAt <= at
+    ? { access: "unavailable", subject: undefined } : checked;
   const viewer = session ? { authorId: session.author_id, access: grant.access } : null;
   if (!installed) {
     insist(!write, "verification_unavailable", 503);
@@ -108,7 +130,6 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
           WHERE community_id=r.community_id AND post_id=r.post_id))`,
     values: [...shown.values, communityId, postId, transaction],
   };
-  const at = now();
   const live = session ? liveSession(context, session, at) : { sql: "1", values: [] };
   const unique = {
     sql: `NOT EXISTS (SELECT 1 FROM song_participants WHERE community_id=?
@@ -171,7 +192,7 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   return { requestId, targetId: saved.target_id };
 }
 
-function liveSession(context: AuthContext, session: AccountSession & { memberScope?: string }, at: number) {
+function liveSession(context: AuthContext, session: SongSession, at: number) {
   return {
     sql: `EXISTS (SELECT 1 FROM community_sessions s
       JOIN credential_bindings b ON b.binding_id=s.binding_id AND b.account_id=s.account_id
@@ -179,7 +200,7 @@ function liveSession(context: AuthContext, session: AccountSession & { memberSco
       JOIN application_identity i ON i.id=1 AND i.community_id=s.community_id AND i.community_origin=?
       WHERE s.session_hash=? AND s.community_id=? AND s.community_origin=? AND s.account_id=? AND s.binding_id=?
         AND s.csrf_token=? AND s.expires_at>? AND b.subject=? AND a.author_id=? AND ${isBlocked("s.account_id")}=?)`,
-    values: [context.origin, session.session_hash, context.communityId, session.memberScope ?? context.origin, session.account_id,
+    values: [context.origin, session.session_hash, context.communityId, session.memberScope?.origin ?? context.origin, session.account_id,
       session.binding_id, session.csrf_token, at, session.wallet, session.author_id, session.blocked ? 1 : 0],
   };
 }

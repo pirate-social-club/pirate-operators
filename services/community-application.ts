@@ -1753,6 +1753,7 @@ async function communityFetchBusiness(
       security.set("cache-control", "no-store");
       return reply(await songEngagement(request, {
         db: env.DB, context, postId, now: ports.now ?? Date.now, verify: env.SONG_ENGAGEMENT,
+        settled: settledMember,
         published: async () => {
           const current = await configuration(!engagement[1]);
           const records = await publicSongs(env.DB, current, publicReads, postId);

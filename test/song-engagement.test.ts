@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { SongVerification } from "../services/song-engagement.ts";
 import { communityFetch } from "../services/community-application.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 
@@ -96,9 +97,10 @@ test("a published song has one public thread without private viewer state", { ti
   assert.equal((await read(poster)).viewer?.access, "unavailable");
   let collision = false;
   // Simulated provider only. No launch URL, claim or client attestation.
-  env.SONG_ENGAGEMENT = async scope => ({
+  const verify: SongVerification = async scope => ({
     ...scope, expiresAt: Date.now() + 60_000, subject: hashText(collision ? accountId : scope.accountId),
   });
+  env.SONG_ENGAGEMENT = verify;
   assert.equal((await read(poster)).viewer?.access, "verified");
   assert.equal((await send(reader, up)).status, 403);
   assert.equal((await send(poster, { ...up, communityId: hashText("elsewhere") })).status, 409);
@@ -166,7 +168,6 @@ test("a published song has one public thread without private viewer state", { ti
     assert.deepEqual(await success(call(named, { method: "POST", headers: { ...headers, "content-type": "application/json" },
       body: JSON.stringify(original) })), root);
     if (index === 0) {
-      const verify = env.SONG_ENGAGEMENT;
       const snapshot = () => db.prepare(`SELECT
         (SELECT count(*) FROM song_commands) AS receipts,
         (SELECT count(*) FROM song_participants) AS participants,
@@ -256,15 +257,14 @@ test("a published song has one public thread without private viewer state", { ti
   assert.ok(publicRead(publicPath + cursor));
   await write(reader, request(second.authorId, { kind: "delete", commentId: page.comments.at(-1)!.id }));
   assert.deepEqual((await read(reader, cursor)).comments.map(row => row.body), ["row 25"]);
-  const check = env.SONG_ENGAGEMENT;
   const transient = await f.login("other");
   env.SONG_ENGAGEMENT = async (scope, signal) => {
     await env.DB.prepare("DELETE FROM community_sessions WHERE session_hash=?")
       .bind(hashText(transient.cookie.split("=")[1])).run();
-    return check(scope, signal);
+    return verify(scope, signal);
   };
   assert.equal((await send(transient, request(second.authorId, comment("session ended")))).status, 401);
-  env.SONG_ENGAGEMENT = check;
+  env.SONG_ENGAGEMENT = verify;
   assert.equal((await read(reader)).commentCount, 25);
   const withdrawal = await owner.write("/api/operator/songs/" + postId + "/withdraw", "POST", "{}",
     { "content-type": "application/json" });
