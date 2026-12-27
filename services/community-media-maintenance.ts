@@ -22,7 +22,7 @@ import {
 } from "../packages/community-media/contracts.ts";
 import {
   awaitsPosting,
-  droppedReason,
+  failedFileUntil,
   failedLimit,
   MAX_ATTEMPTS,
   MediaError,
@@ -162,10 +162,15 @@ async function saveRecovery(
  * first, so that a retry is refused before anything is gone, and what could not be
  * deleted is tried again by the next sweep. */
 export async function dropFailedFiles(service: CommunityMedia) {
-  for (const failed of await service.ports.repository.spareFailedFiles()) {
+  for (const failed of await service.ports.repository.failedFiles()) {
+    if (!failed.filesDropped && service.ports.now() < failedFileUntil(failed)) {
+      // Recheck room after each deletion. No host reading means keep the file.
+      if (!(service.ports.diskRoom ?? service.ports.room) || await hasRoomToKeep(service)) break;
+    }
+    // Keep the failure reason. Eviction proves nothing about publication.
     const dropped = failed.filesDropped
       ? failed
-      : await saveRecovery(service, failed, { filesDropped: true, error: droppedReason(failed) });
+      : await saveRecovery(service, failed, { filesDropped: true });
     if (!dropped) continue;
     try {
       await service.ports.bucket.delete(

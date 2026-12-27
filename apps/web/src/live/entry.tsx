@@ -3711,6 +3711,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                 version: 1,
                 postAuthors: authors,
                 danceNavigation: danceNavigation(),
+                mediaAccount: profileIntegration.ownerAccountId,
                 danceSongSwitch: danceSongSwitch(),
                 songOperator: songOperator(),
                 useSong: videoPublishing() ? (postId) => openVideoComposer(postId) : undefined,

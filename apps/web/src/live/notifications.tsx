@@ -4,6 +4,7 @@
 import { createSignal, onCleanup } from "solid-js";
 import { formatUnits } from "viem";
 import type { CommunityNotification, CommunityNotifications, MaintenanceJob } from "../api-contract.ts";
+import { FailedRecording } from "./failed-recording.tsx";
 import { liveStatusLocale } from "../live-status-locale.ts";
 import type { LocaleCode, MessageCatalog } from "../locale.ts";
 import {
@@ -146,7 +147,7 @@ const videoAdvice = (reason?: string) => {
     case "song_withdrawn":
       return "This song is no longer available.";
     default:
-      return "Post it again.";
+      return "";
   }
 };
 
@@ -190,6 +191,8 @@ const ownerNotices = {
 export function LiveNotifications(props: {
   communityId: string;
   authorId: string;
+  csrf?: () => string;
+  mediaAccount?: () => string | undefined;
   /** Opens a dance page in place. Without it the row is an ordinary link. */
   openDance?: (href: string) => void;
 }) {
@@ -260,15 +263,26 @@ export function LiveNotifications(props: {
         href: danceUrl(new URL(location.href), props.communityId, { kind: "queue" }).href,
       };
     }
-    if (item.kind === "video_failed")
+    if (item.kind === "video_failed") {
+      const until = item.retryUntil;
+      const message = item.reason === "media_account_inactive"
+        ? restrictedVideoFailedText()
+        : locale === "ar" ? "تعذّر نشر الفيديو." : "Your video couldn’t be posted.";
+      if (isAccountRestricted()) return { ...shared, tone: "problem", text: message };
+      if (!until || until <= Date.now() || !/^[a-f0-9-]{36}$/.test(item.id)) {
+        const advice = locale === "ar" ? "هذا التسجيل غير متاح."
+          : [videoAdvice(item.reason), "This recording is unavailable."].filter(Boolean).join(" ");
+        return { ...shared, tone: "problem", text: message + " " + advice };
+      }
+      const day = new Date(until).toLocaleDateString(locale, { month: "short", day: "numeric" });
       return {
         ...shared,
         tone: "problem",
-        text: item.reason === "media_account_inactive"
-          ? restrictedVideoFailedText()
-          : `Your video couldn’t be posted. ${videoAdvice(item.reason)}`,
-        ...(item.reason === "media_account_inactive" && isAccountRestricted() ? {} : { href: "/#/publish" }),
+        text: message + (locale === "ar" ? ` يمكنك المحاولة مجددًا حتى ${day}.` : ` Try again until ${day}.`),
+        action: () => <FailedRecording id={item.id} until={until} locale={locale}
+          account={props.mediaAccount} csrf={props.csrf} />,
       };
+    }
     if (item.kind === "dance_reviewed") {
       const passed = item.verdict === "pass",
         href = danceUrl(new URL(location.href), props.communityId, { kind: "result", reviewId: item.id }).href,

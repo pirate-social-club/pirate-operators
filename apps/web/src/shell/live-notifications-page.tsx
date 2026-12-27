@@ -23,6 +23,8 @@ export function LiveNotificationsPage(props: CommunityPagesProps) {
             <LiveNotifications
               communityId={props.communityId}
               authorId={authorId}
+              csrf={() => props.session?.csrf ?? ""}
+              mediaAccount={props.integrations?.mediaAccount}
               openDance={props.integrations?.danceNavigation?.open}
             />
           );

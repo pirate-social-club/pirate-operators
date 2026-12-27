@@ -28,7 +28,9 @@ const defaultQuota = {
 };
 const erasing = "json_extract(body,'$.erasePending')=1";
 const active = `(state NOT IN ('withdrawn','revoked','expired') OR ${erasing})`;
-/** Posted videos and dances that wait for a reviewer are finished: the member
+/** A failed recording still takes one of its author's unfinished places.
+ * A retry excludes its own id, so it works even at the limit.
+ * Posted videos and dances that wait for a reviewer are finished: the member
  * can do nothing more about them. A removal holds its place until it is done, or
  * until only its public post is left and that is tried at long intervals. */
 const unfinished = `${active} AND json_extract(body,'$.removalRest') IS NULL AND (coalesce(${erasing},0) OR NOT (state='ready' AND
@@ -42,12 +44,11 @@ const OWNER_PLACES = 10;
 const forMembers = (limit: number) => limit - Math.min(OWNER_PLACES, Math.floor(limit / 10));
 /** And so is the room for one more upload with its copy. */
 const OWNER_ROOM = 2 * MAX_MEDIA_BYTES;
-/** Failed recordings that stay for another try. Older ones lose their files. */
-const FAILED_FILES = 20;
 const failedFiles = `state='failed' AND (json_extract(body,'$.sourceKey') IS NOT NULL
   OR json_extract(body,'$.renditionKey') IS NOT NULL)`;
-/** When a public one failed, by the limit that it got then. A private one began then. */
-const failedAt = `expires_at - CASE purpose WHEN 'public-feed' THEN ${PUBLIC_RETENTION_MS} ELSE ${UNSUBMITTED_TTL_MS} END`;
+/** Fall back to the original limits for rows without a failure timestamp. */
+const failedAt = `coalesce(json_extract(body,'$.failedAt'),
+  expires_at - CASE purpose WHEN 'public-feed' THEN ${PUBLIC_RETENTION_MS} ELSE ${UNSUBMITTED_TTL_MS} END)`;
 const waiting = "(state='publishing' AND json_extract(body,'$.waitingSince') IS NOT NULL)";
 /** Those that may be sent to storage now, oldest first. The rest wait. One that
  * was refused rests until its time and holds up nobody. */
@@ -446,15 +447,13 @@ export class MediaRepository {
       .first<{ at: number | null }>();
     return typeof row?.at === "number" ? row.at : null;
   }
-  /** Failed ones whose files are to go: all but the newest. */
-  async spareFailedFiles(): Promise<MediaRecord[]> {
+  /** Finish interrupted deletions first, then consider the oldest failures
+   * across all recovery pages. The batch size never decides what to keep. */
+  async failedFiles(): Promise<MediaRecord[]> {
     const rows = await this.db
       .prepare(
-        `SELECT body FROM community_media WHERE community_id=?1 AND ${failedFiles}
-           AND (json_extract(body,'$.filesDropped')=1 OR id NOT IN (
-             SELECT id FROM community_media WHERE community_id=?1 AND ${failedFiles}
-               AND json_extract(body,'$.filesDropped') IS NULL
-             ORDER BY ${failedAt} DESC, id DESC LIMIT ${FAILED_FILES}))`,
+        `SELECT body FROM community_media WHERE community_id=? AND ${failedFiles}
+         ORDER BY json_extract(body,'$.filesDropped') DESC, ${failedAt}, id LIMIT 100`,
       )
       .bind(this.communityId)
       .all<{ body: string }>();
@@ -466,7 +465,7 @@ export class MediaRepository {
       .prepare(
         `SELECT body FROM community_media
          WHERE community_id=? AND purpose='public-feed' AND state='failed' AND account_id=?
-         ORDER BY COALESCE(json_extract(body,'$.sealedAt'),json_extract(body,'$.createdAt')) DESC, id DESC LIMIT ?`,
+         ORDER BY COALESCE(json_extract(body,'$.failedAt'),json_extract(body,'$.sealedAt'),json_extract(body,'$.createdAt')) DESC, id DESC LIMIT ?`,
       )
       .bind(this.communityId, accountId, limit)
       .all<{ body: string }>();

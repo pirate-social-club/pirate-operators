@@ -1,6 +1,7 @@
 import { accountSession, type AuthContext } from "../packages/community/accounts.ts";
 import type { CommunityNotification, CommunityNotifications, MaintenanceJob } from "../apps/web/src/api-contract.ts";
 import { insist } from "../packages/community/common.ts";
+import { failedFileUntil, mayRetry } from "../packages/community-media/validation.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
 import { dancesToReview, reviewedDances } from "../packages/dance/store.ts";
 import type { RewardsProfile } from "../packages/rewards/contracts.ts";
@@ -151,11 +152,14 @@ export async function communityNotificationsApi(
       at: dance.reviewed_at,
       verdict: dance.verdict,
     })),
-    // When it failed is not kept. A second try keeps the id, so it is told once.
+    // A second try keeps the id, so it is told once.
     ...videos.map((video) => ({
       kind: "video_failed" as const,
       id: video.id,
-      at: video.sealedAt ?? video.createdAt,
+      at: video.failedAt ?? video.sealedAt ?? video.createdAt,
+      ...(video.sourceKey && mayRetry(video) && video.error !== "media_source_missing" &&
+        video.error !== "song_withdrawn" && now < failedFileUntil(video)
+        ? { retryUntil: failedFileUntil(video) } : {}),
       ...(video.error ? { reason: video.error } : {}),
     })),
     ...(operator ? failing : []).map(({ job, since, code }) => ({

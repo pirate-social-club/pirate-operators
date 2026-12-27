@@ -34,6 +34,7 @@ import {
   VIDEO_CONSENT,
 } from "../packages/community-media/contracts.ts";
 import {
+  failedFileUntil,
   mayRetry,
   startsAfresh,
   mediaText,
@@ -509,8 +510,10 @@ export class CommunityMedia {
     );
     const quota = await this.quota();
     const now = this.ports.now();
+    requireMedia(now < failedFileUntil(record), "media_retry_unavailable", 409);
     const queued = await this.ports.repository.takePlace(record, {
       state: "queued",
+      failedAt: undefined,
       // A previously failed upload can acquire its first verified binding on retry.
       ...(!record.publicSong ? publicSongBinding(record, song) : {}),
       ...(startsAfresh(record) ? { attempts: 0 } : {}),
@@ -605,7 +608,7 @@ export class CommunityMedia {
         mayRetry(record) &&
         // A dance that a review released has no upload of its own.
         !!record.sourceKey &&
-        this.ports.now() < record.expiresAt,
+        this.ports.now() < failedFileUntil(record),
       expiresAt: record.expiresAt,
       ...((expired || record.state === "expired") &&
       ((record.sealedAt === undefined && !record.attempts) ||

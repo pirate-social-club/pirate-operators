@@ -172,6 +172,8 @@ export interface MediaRecord extends MediaBinding {
   renditionKey?: string;
   /** Once the converted copy of a posted video is deleted here. The key stays. */
   renditionTrimmed?: boolean;
+  /** The latest failure, independent of when the upload arrived. */
+  failedAt?: number;
   /** A failed one whose files are going or gone, so it cannot be tried again. */
   filesDropped?: boolean;
   rendition?: RenditionFacts;
