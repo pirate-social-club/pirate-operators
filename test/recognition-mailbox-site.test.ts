@@ -363,27 +363,35 @@ test("collector shutdown does not wait for oversized claim cleanup", { timeout: 
   } finally { release.resolve(); stop.abort(); await site; }
 });
 
-for (const boundary of ["stop", "lease expiry"]) {
-  test("a local read cannot start fresh configuration work after " + boundary, { timeout: 30_000 }, async t => {
+for (const boundary of ["stop", "lease expiry", "live claim"]) {
+  test("closing configuration read after a local lookup under " + boundary, { timeout: 30_000 }, async t => {
     const f = await song(t, { named: true });
     const worker = await workerMailbox(t, f.service, f, 1_500);
-    const wire = await signCanonicalRequest(f.inputs.signer, f.host.configuration, "read", { jobId: f.jobId });
+    const wire = await signCanonicalRequest(f.inputs.signer, f.host.configuration, "find_publication",
+      { postId: hashJson("absent publication"), revision: 1 });
     const pending = worker.ask(wire);
     const ports = f.host.ports.catalog!, stop = new AbortController();
-    const held = Promise.withResolvers<void>(), release = Promise.withResolvers<void>(), snapshot = Promise.withResolvers<void>();
+    const held = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
     let resumed = false, lateReads = 0, answers = 0, leaseUntil = 0;
-    const site = runRecognitionCollector({ ...ports,
-      async currentAccount(...args) {
-        await ports.currentAccount(...args);
-        held.resolve();
-        await release.promise;
-        resumed = true;
-      },
-      async ownerAuthorization() {
-        const record = await ports.ownerAuthorization();
-        if (resumed) snapshot.resolve();
-        return record;
-      },
+    // A missing publication goes straight from its real D1 lookup to the
+    // closing authority check. Hold the result after all database I/O.
+    function holdLookup<T extends object>(target: T): T {
+      return new Proxy(target, { get(object, key) {
+        const method = Reflect.get(object, key);
+        if (typeof method !== "function") return method;
+        if (key === "first") return async (...args: unknown[]) => {
+          const result = await method.apply(object, args);
+          held.resolve();
+          await release.promise;
+          resumed = true;
+          return result;
+        };
+        if (key === "withSession" || key === "prepare" || key === "bind")
+          return (...args: unknown[]) => holdLookup(method.apply(object, args));
+        return method.bind(object);
+      } });
+    }
+    const site = runRecognitionCollector({ ...ports, db: holdLookup(ports.db),
       async currentConfiguration() {
         if (resumed) lateReads++;
         return ports.currentConfiguration();
@@ -399,21 +407,31 @@ for (const boundary of ["stop", "lease expiry"]) {
     try {
       await Promise.race([held.promise, site.then(() => assert.fail("collector exited before local read"))]);
       assert.ok(leaseUntil > Date.now());
-      // Retire the question so a fresh poll cannot reclaim it during this read.
-      await worker.cancel(wire);
-      assert.equal((await pending).status, 504);
-      if (boundary === "stop") stop.abort();
-      else await delay(Math.max(0, leaseUntil - Date.now()) + 10);
+      if (boundary !== "live claim") {
+        // Retire the question so no second collector can reclaim it.
+        await worker.cancel(wire);
+        assert.equal((await pending).status, 504);
+        if (boundary === "stop") stop.abort();
+        else await delay(Math.max(0, leaseUntil - Date.now()) + 10);
+      }
       release.resolve();
-      // The local snapshot finishes after the account read. Drain its
-      // continuations before the next independent poll's backoff.
-      await snapshot.promise;
-      await setImmediate();
+      if (boundary === "live claim") {
+        assert.equal((await pending).status, 200);
+      } else {
+        // Drain the lookup continuation before the next poll's backoff.
+        await setImmediate();
+      }
       stop.abort();
       await site;
       t.diagnostic(JSON.stringify({ boundary, lateReads, answers }));
-      assert.equal(lateReads, 0);
-      assert.equal(answers, 0);
+      assert.ok(resumed);
+      if (boundary === "live claim") {
+        assert.ok(lateReads > 0);
+        assert.equal(answers, 1);
+      } else {
+        assert.equal(lateReads, 0);
+        assert.equal(answers, 0);
+      }
     } finally {
       release.resolve();
       stop.abort();
