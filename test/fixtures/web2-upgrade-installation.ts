@@ -1937,6 +1937,7 @@ export async function createDisposableInstallationFixture(
     paidLive?: boolean;
     /** Media objects stored with the seeded post, before generation one restarts. */
     seedObjects?: Record<string, string>;
+    retainedEns?: boolean;
     gen2ExtraFiles?: Record<string, string>;
     fixtureTransport?: NativeGraph["fixtureTransport"];
     lowFeeQuote?: boolean;
@@ -2305,6 +2306,10 @@ export async function createDisposableInstallationFixture(
     Object.assign(gen2Target, { dockerSha256, dockerBinaryTransition:
       deriveDockerBinaryTransition(priorPolicyBody, gen2Bootstrap.body.artifactDigest, dockerSha256) });
   }
+  const ensMirrorAdmissionFile = options.retainedEns
+    ? await (await import("./web2-upgrade-ens.ts")).installEnsPage(root, priorPolicyBody, trust, signingKey,
+        draft.enrollment.communityId, GEN1_SOURCE_HEAD, QUALIFIED_MIRROR_CID)
+    : undefined;
   const successorPolicyBody: Web2RuntimeBindingPolicy = {
     ...priorPolicyBody,
     generation: 2,
@@ -2895,6 +2900,7 @@ export async function createDisposableInstallationFixture(
     keyServer,
     ingress,
     gen1ContainerId,
+    ensMirrorAdmissionFile,
     priorPolicy,
     successorPolicy,
     gen1Bootstrap,

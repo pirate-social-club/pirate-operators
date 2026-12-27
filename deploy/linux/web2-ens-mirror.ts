@@ -273,12 +273,15 @@ function createCanonicalClientBootstrapTransport(input: {
   };
 }
 
-export async function openProductionWeb2EnsMirror(input: {
+type MirrorBinding =
+  | { signedPolicy: SignedRecord<Web2RuntimeBindingPolicy> }
+  | { bindingPolicy: Web2RuntimeBindingPolicy };
+
+export async function openProductionWeb2EnsMirror(input: MirrorBinding & {
   wizardDirectory: string;
   admissionFile?: string;
   trust: TrustAnchor;
   installationId: string;
-  bindingPolicy: Web2RuntimeBindingPolicy;
   canonicalIngress: { port: number; caFile: string };
   lease: OperationLease;
   /** The key from "Connect storage". A projected token file outranks it. */
@@ -290,9 +293,11 @@ export async function openProductionWeb2EnsMirror(input: {
   renewal?: EnsMirrorRenewalSchedulerOptions;
 }): Promise<Web2EnsMirrorSetup | undefined> {
   await input.lease.assertHeld();
+  const bindingPolicy = "signedPolicy" in input
+    ? verifyRecord(input.signedPolicy, input.trust) : input.bindingPolicy;
   // The signed policy outranks the unsigned path. Removing the path does not
   // make a named admission optional.
-  const expectedSha256 = input.bindingPolicy.ensMirrorAdmissionSha256;
+  const expectedSha256 = bindingPolicy.ensMirrorAdmissionSha256;
   const explicit =
     input.admissionFile !== undefined || expectedSha256 !== undefined;
   const admissionFile =
@@ -304,9 +309,17 @@ export async function openProductionWeb2EnsMirror(input: {
     expectedSha256,
     trust: input.trust,
     installationId: input.installationId,
-    canonicalOrigin: input.bindingPolicy.origin,
+    canonicalOrigin: bindingPolicy.origin,
   });
   if (!admission) return undefined;
+
+  // Only an admission that fixes the name can establish a publication pin.
+  // Older admissions with a Wizard-selected name keep their single-page path.
+  const named = admission.ensConfig.ens !== undefined;
+  const listenerPolicies = named && "signedPolicy" in input ? {
+    trust: input.trust,
+    installed: { policy: input.signedPolicy, admissionFile },
+  } : undefined;
 
   const stateDirectory = join(input.wizardDirectory, "ens-mirror");
   await privateDirectory(input.wizardDirectory);
@@ -316,18 +329,19 @@ export async function openProductionWeb2EnsMirror(input: {
   const clientTransport =
     input.clientBootstrapTransport ??
     createCanonicalClientBootstrapTransport({
-      expectedOrigin: input.bindingPolicy.origin,
+      expectedOrigin: bindingPolicy.origin,
       ingress: input.canonicalIngress,
     });
 
   const mirrorAdmission = createOriginMirrorAdmissionVerifier({
     transport: clientTransport,
     readConfiguredMirrors: async () =>
-      extractConfiguredMirrors(input.bindingPolicy.graph),
+      extractConfiguredMirrors(bindingPolicy.graph),
   });
 
   return createWeb2EnsMirrorSetup({
     directory: stateDirectory,
+    listenerPolicies,
     lease: input.lease,
     ipnsCredential: filebaseIpnsCredential(stateDirectory, input.lease, input.mediaStorage),
     checkedListener: {
@@ -342,13 +356,14 @@ export async function openProductionWeb2EnsMirror(input: {
     onEmptyState: () => reportEnsMirror("info", "ens_mirror_state_created",
       "web2_ens_mirror_original_missing", "confirm_publication_in_wizard"),
     async verifyAdmission() {
+      insist(!named || listenerPolicies, "ens_mirror_verify_published_admission", 409);
       const current = await readSignedWeb2EnsMirrorAdmission({
         admissionFile,
         optional: false,
         expectedSha256,
         trust: input.trust,
         installationId: input.installationId,
-        canonicalOrigin: input.bindingPolicy.origin,
+        canonicalOrigin: bindingPolicy.origin,
       });
       insist(
         current !== null &&
@@ -446,7 +461,7 @@ export async function openInstalledCommunityEnsMirror(
     ...(options.admissionFile ? { admissionFile: options.admissionFile } : {}),
     trust: binding.trust,
     installationId: policy.installationId,
-    bindingPolicy: policy,
+    signedPolicy: binding.policy,
     canonicalIngress: options.canonicalIngress,
     lease: binding.lease,
     ...(mediaStorage ? { mediaStorage } : {}),

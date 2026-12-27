@@ -1046,7 +1046,7 @@ export async function createProductionWeb2BootstrapInputs(
                 : {}),
               trust: cfg.trust,
               installationId: cfg.installationId,
-              bindingPolicy,
+              signedPolicy: cfg.bindingPolicy,
               canonicalIngress: cfg.canonicalIngress,
               lease,
               mediaStorage,
