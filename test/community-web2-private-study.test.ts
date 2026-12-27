@@ -69,11 +69,13 @@ async function ok<T>(response: Response): Promise<T> {
   assert.equal(response.status, 200, JSON.stringify(value));
   return value as T;
 }
-test(
-  "ordinary Web2 login, song, private Study, assessment and history join without public consent or payment",
+import { practicePage, practiceTab } from "./fixtures/member-practice.ts";
+for (const named of [false, true]) test(
+  named ? "a named tab resumes an open lesson with its header and original owner" : "ordinary Web2 login, song, private Study, assessment and history join without public consent or payment",
   { timeout: 120000 },
   async (t) => {
     const f = await web2FirstSongFixture({
+      ...(named && { memberOrigins: [practicePage] }),
       lyrics:
         "We sail away\nThe tide is high\nWe sing tonight\nThe stars are bright\nWe find our way\nWe greet the day",
     });
@@ -202,6 +204,15 @@ test(
     );
     const id = lesson.lessonId,
       base = "/api/study/lessons/" + id;
+    if (named) {
+      const tab = await practiceTab(app, owner);
+      const resumed = await tab("study/lessons", { requestId: crypto.randomUUID(), song, resume: true, publication: { kind: "private" } });
+      assert.equal((await ok<StudyLesson>(resumed)).lessonId, id);
+      assert.equal(resumed.headers.get("x-study-lesson"), "open");
+      assert.equal((await ok<StudyLesson>(await tab("study/lessons/" + id))).lessonId, id);
+      assert.equal((await tab("study/lessons/" + id + "/attempts", { presentationNumber: 1, takeNumber: 1 })).status, 200);
+      return;
+    }
     // Ways this can fail: the song is proved again although the feed just did; a
     // withdrawn song can still be opened or started from the kept proof; a lesson
     // starts on a kept proof; a wrong guess at the configuration decides

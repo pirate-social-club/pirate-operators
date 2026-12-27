@@ -1632,3 +1632,11 @@ for (const status of [403, 404]) test("a community " + status + " with stalled J
   expect(loads()).toBe(1);
   expect(visitor.reads).not.toContain(probe);
 });
+
+import { practice } from "./fixtures/member-practice.ts";
+for (const activity of ["study", "sing", "missing", "dance"] as const)
+  test("packed signed-in practice " + activity, async ({ page }) => {
+    test.setTimeout(75000);
+    await phone(page, host);
+    await practice(page, host, origin, canonicalOrigin, communityId, activity);
+  });

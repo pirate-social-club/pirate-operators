@@ -1,3 +1,4 @@
+import { phonePractice } from "./phone-practice.ts";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { createPublicKey, verify } from "node:crypto";
@@ -341,6 +342,7 @@ async function exercise() {
       release();
       assert(members);
       await phoneActions(f, ca.ca, members, read);
+      await phonePractice(f, ca.ca, read);
     }));
     await part("phone pool recovery", () => start(async (release, _pid, members) => {
       release();
