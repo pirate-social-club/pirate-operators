@@ -16,7 +16,7 @@ interface Visit {
   publishVideo(id: string): Promise<void>;
 }
 
-async function wallet(page: Page, visit: Visit) {
+export async function wallet(page: Page, visit: Pick<Visit, "sign" | "address" | "pageOrigin">) {
   const penpal = await readFile(new URL("../../node_modules/penpal/dist/penpal.mjs", import.meta.url));
   await page.exposeFunction("signLogin", visit.sign);
   await page.route("https://account.megaeth.com/**", route => {

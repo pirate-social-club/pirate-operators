@@ -46,37 +46,87 @@ test("retrying prepare/dispatch retains server idempotency identity and never po
   );
 });
 
-test("a changing paginated credit list refuses duplicate accounting instead of doubling pending rewards", async (t) => {
-  const original = globalThis.fetch;
-  t.after(() => {
-    globalThis.fetch = original;
+const accountId = "11111111-1111-4111-8111-111111111111";
+const creditId = (n: number) => `credit_${String(n).padStart(5, "0")}`;
+const creditPage = (ids: string[], next_cursor: string | null | undefined) =>
+  Response.json({
+    object: "reward_credit_list",
+    accountId,
+    items: ids.map((credit_id) => ({
+      credit_id,
+      account_id: accountId,
+      offer_id: "offer_0001",
+      chain_id: 6343,
+      token_address: "0x" + "33".repeat(20),
+      token_decimals: 18,
+      amount_atomic: "30000000000000000",
+      paid_atomic: "0",
+      payment_id: null,
+      claim: { status: "unclaimed", payout_status: "awaiting_payment" },
+    })),
+    next_cursor,
   });
-  let pages = 0;
-  globalThis.fetch = async () =>
-    Response.json({
-      object: "reward_credit_list",
-      accountId: "11111111-1111-4111-8111-111111111111",
-      items: [
-        {
-          credit_id: "credit_0001",
-          account_id: "11111111-1111-4111-8111-111111111111",
-          offer_id: "offer_0001",
-          chain_id: 6343,
-          token_address: "0x" + "33".repeat(20),
-          token_decimals: 18,
-          amount_atomic: "30000000000000000",
-          paid_atomic: "0",
-          payment_id: null,
-          claim: { status: "unclaimed", payout_status: "awaiting_payment" },
-        },
-      ],
-      next_cursor: pages++ === 0 ? "page_two" : null,
+
+for (const count of [0, 10_000, 10_001]) {
+  test(`wallet reads all ${count} credits through the last page`, async (t) => {
+    const ids = Array.from({ length: count }, (_, i) => creditId(i + 1));
+    let pages = 0;
+    t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
+      const start = pages++ * 100;
+      assert.ok(start === 0 || start < count);
+      assert.equal(
+        String(input),
+        "/api/rewards/credits?limit=100" + (start ? `&cursor=${ids[start - 1]}` : ""),
+      );
+      return creditPage(
+        ids.slice(start, start + 100),
+        start + 100 < count ? ids[start + 99] : null,
+      );
     });
+    const rows = await rewardsData("fixture-csrf").credits(accountId);
+    assert.deepEqual(rows.map((row) => row.credit_id), ids);
+    assert.equal(pages, Math.max(1, Math.ceil(count / 100)));
+  });
+}
+
+test("a changing paginated credit list refuses duplicate accounting instead of doubling pending rewards", async (t) => {
+  let pages = 0;
+  t.mock.method(globalThis, "fetch", async () =>
+    creditPage([creditId(1)], pages++ === 0 ? creditId(1) : null),
+  );
   await assert.rejects(
-    rewardsData("fixture-csrf").credits("11111111-1111-4111-8111-111111111111"),
+    rewardsData("fixture-csrf").credits(accountId),
     /This changed\. Refresh to check again\./,
   );
   assert.equal(pages, 2);
+});
+
+test("wallet refuses invalid credit progress before requesting another page", async (t) => {
+  for (const page of [
+    creditPage([], creditId(3)),
+    creditPage([], null),
+    creditPage([creditId(3)], undefined),
+    creditPage([creditId(3)], creditId(1)),
+    creditPage([creditId(3)], creditId(2)),
+    creditPage([creditId(3)], creditId(4)),
+    creditPage([creditId(3)], ""),
+    creditPage(["credit/3"], "credit/3"),
+    creditPage([creditId(1)], null),
+    creditPage([creditId(4), creditId(3)], null),
+    creditPage(Array.from({ length: 101 }, (_, i) => creditId(i + 3)), null),
+  ]) {
+    let pages = 0;
+    t.mock.method(globalThis, "fetch", async () => {
+      assert.ok(++pages <= 2);
+      return pages === 1 ? creditPage([creditId(2)], creditId(2)) : page;
+    });
+    await assert.rejects(
+      rewardsData("fixture-csrf").credits(accountId),
+      /Couldn’t load the rewards\.|This changed\. Refresh to check again\./,
+    );
+    assert.equal(pages, 2);
+    t.mock.restoreAll();
+  }
 });
 
 test("a claim and a new scan held up by other writers are sent again; another refusal is not", async (t) => {

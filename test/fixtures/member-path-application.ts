@@ -50,40 +50,23 @@ export async function mountMemberApp(f: Awaited<ReturnType<typeof ingressFixture
   const interruption = Promise.withResolvers<number>();
   const uploads = { audio: 0, seals: 0, video: 0 };
   let interrupted = false;
-  f.setApplicationHandler(async (req, res) => {
-    try {
-      assert.equal("https://" + req.headers.host, deployment.origin);
-      const path = req.url!, method = req.method!;
-      const headers = new Headers();
-      for (let i = 0; i < req.rawHeaders.length; i += 2) headers.append(req.rawHeaders[i], req.rawHeaders[i + 1]);
-      // Count requests reaching the application, independently of browser retries.
-      if (method === "PUT" && path.endsWith("/audio")) uploads.audio++;
-      if (method === "POST" && path.endsWith("/seal")) uploads.seals++;
-      if (method === "PUT" && path.endsWith("/upload")) uploads.video++;
-      if (!interrupted && method === "PUT" && path.endsWith("/audio")) {
-        req.once("data", () => {
-          // Drop access at Caddy between pieces. Leave the application's
-          // one in-flight PUT alone, as in a temporary client outage.
-          interrupted = true;
-          const start = performance.now();
-          renameSync(marker, marker + ".away");
-          setTimeout(() => {
-            renameSync(marker + ".away", marker);
-            interruption.resolve(performance.now() - start);
-          }, 20001);
-        });
-      }
-      const body = method === "PUT" || method === "POST" ? Readable.toWeb(req) : undefined;
-      const response = await fetch(path, { method, headers, body, duplex: "half" } as RequestInit);
-      if (response.status >= 400) {
-        const error = await response.clone().json().catch(() => null) as { error?: string } | null;
-        console.error(method, path.split("?")[0], response.status, error?.error);
-      }
-      res.writeHead(response.status, Object.fromEntries(response.headers));
-      if (response.body) await pipeline(Readable.fromWeb(response.body as never), res);
-      else res.end();
-    } catch (error) {
-      if (!res.destroyed) { console.error(error); res.destroy(); }
+  mountMemberRequests(f, app, (req, method, path) => {
+    // Count requests reaching the application, independently of browser retries.
+    if (method === "PUT" && path.endsWith("/audio")) uploads.audio++;
+    if (method === "POST" && path.endsWith("/seal")) uploads.seals++;
+    if (method === "PUT" && path.endsWith("/upload")) uploads.video++;
+    if (!interrupted && method === "PUT" && path.endsWith("/audio")) {
+      req.once("data", () => {
+        // Drop access at Caddy between pieces. Leave the application's
+        // one in-flight PUT alone, as in a temporary client outage.
+        interrupted = true;
+        const start = performance.now();
+        renameSync(marker, marker + ".away");
+        setTimeout(() => {
+          renameSync(marker + ".away", marker);
+          interruption.resolve(performance.now() - start);
+        }, 20001);
+      });
     }
   });
   return {
@@ -108,4 +91,30 @@ export async function mountMemberApp(f: Awaited<ReturnType<typeof ingressFixture
       assert.fail("video did not publish");
     },
   };
+}
+
+export function mountMemberRequests(f: Awaited<ReturnType<typeof ingressFixture>>,
+  app: Awaited<ReturnType<typeof web2FirstSongFixture>>,
+  observe?: (req: import("node:http").IncomingMessage, method: string, path: string) => void) {
+  const { deployment, fetch } = app.application;
+  f.setApplicationHandler(async (req, res) => {
+    try {
+      assert.equal("https://" + req.headers.host, deployment.origin);
+      const path = req.url!, method = req.method!;
+      const headers = new Headers();
+      for (let i = 0; i < req.rawHeaders.length; i += 2) headers.append(req.rawHeaders[i], req.rawHeaders[i + 1]);
+      observe?.(req, method, path);
+      const body = method === "PUT" || method === "POST" ? Readable.toWeb(req) : undefined;
+      const response = await fetch(path, { method, headers, body, duplex: "half" } as RequestInit);
+      if (response.status >= 400) {
+        const error = await response.clone().json().catch(() => null) as { error?: string } | null;
+        console.error(method, path.split("?")[0], response.status, error?.error);
+      }
+      res.writeHead(response.status, Object.fromEntries(response.headers));
+      if (response.body) await pipeline(Readable.fromWeb(response.body as never), res);
+      else res.end();
+    } catch (error) {
+      if (!res.destroyed) { console.error(error); res.destroy(); }
+    }
+  });
 }

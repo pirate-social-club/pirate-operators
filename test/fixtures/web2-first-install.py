@@ -138,6 +138,9 @@ class Order(setup.Setup):
 def witness(root, primary, live, mode):
     full = mode not in ("primary", "ordinary")
     hostname = "club.eth" if mode == "member-preset" else "club.77c" if full else "site.example"
+    journey = sys.argv[3:] == ["journey"]
+    if journey:
+        hostname = "upstream.test"  # Match the isolated HTTPS upstream and support ordinary publisher login.
     ip = "192.0.2.1"
     host = Host(root)
     services = root / "services"
@@ -201,7 +204,9 @@ def witness(root, primary, live, mode):
         initial.write(Path(host.docker), "fixture")
         ids.update(schema="pirate.web2-host-identities/1", communityKey="0x" + "a" * 64,
                    durableScope="fixture", upstreamCaSha256=setup.sha256(inputs / "upstream-ca.crt"))
-        ids["addresses"]["publisher"] = "0x" + "1" * 40
+        if journey:
+            ids["communityId"] = layout["services"]["communityId"]
+        ids["addresses"]["publisher"] = layout["publisher"] if journey else "0x" + "1" * 40
         initial.inbox.mkdir(mode=0o700)
         (initial.root / "public").mkdir(mode=0o700)
         initial.write(initial.inbox / "bootstrap-body.json", json.dumps(layout["bootstrap"]))
@@ -419,6 +424,10 @@ def witness(root, primary, live, mode):
             first.save("recognition", {"checkedSha256": first.saved["files"]["provision.json"]})
             prepared = run("awaiting_review", ["ens", "compose", "check", "preflight", "setup-1"])
             assert prepared.done["attempts"] == 1 and unchanged() == snapshot
+            if journey:
+                print(json.dumps(dict(approved=str(prepared.host / "provision.json"), issuer=str(initial.keys / "issuer"))),
+                      file=sys.__stdout__, flush=True)
+                assert input() == "done" and unchanged() == snapshot
             return
         if mode != "member":
             initial.directory(selection.parent)

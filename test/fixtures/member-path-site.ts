@@ -26,6 +26,14 @@ export async function memberSite(f: Awaited<ReturnType<typeof ingressFixture>>, 
   const installer = await memberInstall({ after(fn) { cleanup.push(fn); } }, communityId, publicKey);
   const { site, rootCid, admission } = await installer.install();
   assert.equal(admission.canonicalOrigin, origin);
+  const entrance = await sharedLeaf(f.root, "DNS:" + name, name);
+  const p = publicIngressFrom({ ...f.ingress, origin, httpPort: 80, httpsPort: 443,
+    tls: { kind: "hns-primary", entrance }, phone: { ipv4, publicKey, revision: 2, origins: [pageOrigin] } });
+  return serveMemberSite(f, communityId, p, site, rootCid, cleanup);
+}
+
+export async function serveMemberSite(f: Awaited<ReturnType<typeof ingressFixture>>,
+  communityId: string, p: ReturnType<typeof publicIngressFrom>, site: string, rootCid: string, cleanup: (() => Promise<void>)[] = []) {
   const leaf = await sharedLeaf(f.root, "DNS:" + host, host);
   const types: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css",
     ".woff2": "font/woff2", ".svg": "image/svg+xml", ".png": "image/png", ".json": "application/json" };
@@ -38,9 +46,6 @@ export async function memberSite(f: Awaited<ReturnType<typeof ingressFixture>>, 
       res.writeHead(200, { "Content-Type": types[extname(file)] ?? "application/octet-stream" }).end(bytes);
     });
   await writeFile(join(f.root, "server.crt"), await readFile(f.ingress.upstreamCaFile), { mode: 0o600 });
-  const entrance = await sharedLeaf(f.root, "DNS:" + name, name);
-  const p = publicIngressFrom({ ...f.ingress, origin, httpPort: 80, httpsPort: 443,
-    tls: { kind: "hns-primary", entrance }, phone: { ipv4, publicKey, revision: 2, origins: [pageOrigin] } });
   const config = renderPublicIngress(p);
   await writeFile(p.configurationFile, config, { mode: 0o600, flag: "wx" });
   const adapted = JSON.parse(execFileSync(p.executable, ["adapt", "--config", p.configurationFile, "--adapter", "caddyfile"],

@@ -49,7 +49,7 @@ import {
   signCanonicalRequest,
 } from "../../packages/recognition/canonical-protocol.ts";
 import {
-  web2SongChain,
+  type MemberInstallation, web2SongChain,
   web2Owner,
   web2Other,
   web2Controller,
@@ -102,7 +102,7 @@ import {
 
 type FixtureSong = {title:string; audio:Uint8Array<ArrayBuffer>; instrumental:Uint8Array<ArrayBuffer>; vocals:Uint8Array<ArrayBuffer>};
 
-export async function web2FirstSongFixture(options: { origin?: string; memberOrigins?: string[]; runtime?: Miniflare; localStorage?: boolean; song?: FixtureSong; matchAudio?: boolean; http?: boolean; authorizationVersion?: 1 | 2; contractController?: boolean; ownerWindowSeconds?:number; managedGate?:boolean; historyLimit?:number; evidenceDirectory?:string; lyrics?:string; nativeOriginal?: boolean; allowsDerivatives?: boolean; limits?: OwnerBudgetGrant["limits"] } = {}) {
+export async function web2FirstSongFixture(options: { member?: MemberInstallation; origin?: string; memberOrigins?: string[]; runtime?: Miniflare; localStorage?: boolean; song?: FixtureSong; matchAudio?: boolean; http?: boolean; authorizationVersion?: 1 | 2; contractController?: boolean; ownerWindowSeconds?:number; managedGate?:boolean; historyLimit?:number; evidenceDirectory?:string; lyrics?:string; nativeOriginal?: boolean; allowsDerivatives?: boolean; limits?: OwnerBudgetGrant["limits"] } = {}) {
   const evidenceDirectory=options.evidenceDirectory ?? ".local/web2-owner-signing-implementation/completion";
   const community = await communityRuntime({ runtime: options.runtime, profiles: !!options.memberOrigins }),
     mf = new Miniflare({
@@ -216,7 +216,7 @@ export async function web2FirstSongFixture(options: { origin?: string; memberOri
         journal.restoreAnchorSha256,
       )
       .run();
-    chain = await web2SongChain(recognition,{origin:options.origin,memberOrigins:options.memberOrigins,contractController:options.contractController,historyLimit:options.historyLimit,evidenceDirectory:evidenceDirectory+"/first-song"});
+    chain = await web2SongChain(recognition,{member:options.member,origin:options.origin,memberOrigins:options.memberOrigins,contractController:options.contractController,historyLimit:options.historyLimit,evidenceDirectory:evidenceDirectory+"/first-song"});
     if (options.memberOrigins) {
       await chain.publishRevision(config => ({ ...config, configurationRevision: 2 }));
       await chain.rpc("anvil_mine", ["0x40", "0x0"]);
@@ -420,7 +420,7 @@ export async function web2FirstSongFixture(options: { origin?: string; memberOri
       return pinner.view ? pinner.view(live) : live;
     };
     const scope = {schema:"pirate.web2-owner-grant-scope/1" as const,enrollmentId:hashText("actual-local-fixture-enrollment"),
-      installationId:c.profile.installationId,hostInstallationId:"web2-first-song-fixture",deploymentDigest:hashJson(deployment),
+      installationId:c.profile.installationId,hostInstallationId:options.member?.hostInstallationId ?? "web2-first-song-fixture",deploymentDigest:hashJson(deployment),
       communityId:c.profile.communityId,origin:deployment.origin,controller:c.current().controller,ownerWallet:grant.ownerWallet as `0x${string}`,
       policy:grant.policy,chainId:6343 as const,postsContract:c.current().postsContract,publisher:c.current().publisher};
     const selected={schema:"pirate.web2-configured-owner-grant/1" as const,scope,grant,admissionReference:"explicit-local-fixture-admission"},
@@ -517,7 +517,7 @@ export async function web2FirstSongFixture(options: { origin?: string; memberOri
     const installPlan = {
       schema: "pirate.linux-web2-install-plan/1" as const,
       planId: "web2-" + installationEnrollmentId.slice(2),
-      installationId: "web2-first-song-fixture-installation",
+      installationId: options.member?.hostInstallationId ?? "web2-first-song-fixture-installation",
       durableScope: "a".repeat(64),
       generation: 1,
       draft: installedDraft,
