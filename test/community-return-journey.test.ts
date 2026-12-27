@@ -116,7 +116,7 @@ test(destroyed ? "a destroyed host with an unreachable former address allows pla
     issuerDigest: canonicalPublicKeyIdentity(f.trust) });
   const inputs = ["upstream-ca.crt"];
   for (const name of inputs) await put(lost("state/inputs", name), name);
-  await put(lost("setup/public/identities.json"), { hostname: f.originHost, addresses: siteAddresses,
+  await put(lost("setup/public/identities.json"), { hostname: f.originHost, addresses: siteAddresses, durableScope: f.durableScope,
     upstreamCaSha256: createHash("sha256").update("upstream-ca.crt").digest("hex") });
   await put(lost("setup/public/host-0123456789abcdef/provision.json"), { dns: { serverIpv4: "127.0.0.4" }, rpcTransportUrl: f.proxyUrl });
   await put(lost("state/service/service-secrets/backend.json"), { bindingPolicy: signRecord(f.gen5PolicyBody, f.trust, f.signingKey) });
