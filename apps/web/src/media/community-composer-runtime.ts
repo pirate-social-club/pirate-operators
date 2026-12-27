@@ -33,6 +33,7 @@ import {
   type SongReleaseInput,
 } from "./community-song-controller.ts";
 import type { SongUploadProgress } from "./reference/src/features/posts/post-composer/types.ts";
+import { savedGeniusLink, withTriviaDraft } from "./trivia-draft.ts";
 import { CoverError } from "./community-song-cover.ts";
 import { communityHttp, CommunityPortError } from "./community-http.ts";
 import { liveStatusLocale } from "../live-status-locale.ts";
@@ -42,6 +43,8 @@ import { SONG_NOT_UPLOADED, SONG_REPLY_LOST_TEXT, songSavedReason } from "./refe
 export interface CommunityRuntimeOptions {
   current(): CommunityHostContext | null;
   refreshFeed(): Promise<void>;
+  /** Opt-in form preview only. There is no delivery or generation port. */
+  trivia?: { ready(): boolean };
   /** Explicit native-browser harness seams; defaults are actual platform/HTTP. */
   platform?: () => BrowserStoragePlatform;
   transport?: typeof fetch;
@@ -119,6 +122,16 @@ export function createCommunityComposerRuntime(
     const owner = captureCommunityOwner(() =>
       active() ? options.current() : null,
     );
+    const [geniusLink, setGeniusLink] = createSignal("", { ownedWrite: true });
+    const [savedLink, setSavedLink] = createSignal("", { ownedWrite: true });
+    const triviaReady = () => {
+      try { return active() && options.trivia?.ready() === true; } catch { return false; }
+    };
+    const restoreLink = (draft: CommunitySongDraft | null) => {
+      const value = draft && triviaReady() ? savedGeniusLink(draft) : "";
+      setSavedLink(value);
+      setGeniusLink(value);
+    };
     const observer = createSongSubmissionStore({
       observeIntervalMs: options.observeIntervalMs,
       requestTimeoutMs: options.requestTimeoutMs,
@@ -142,6 +155,7 @@ export function createCommunityComposerRuntime(
     ) => {
       if (revoked || disposed) return;
       revoked = true;
+      restoreLink(null);
       viewEpoch++;
       controller?.pause();
       owner.dispose();
@@ -197,6 +211,7 @@ export function createCommunityComposerRuntime(
       }
       if (next?.jobId && next.submissionId) seen(next.submissionId);
       const sameEdit = copied && selected()?.requestId === next?.requestId;
+      if (options.trivia && !sameEdit && (next || latest || copied)) restoreLink(next);
       setSelected(next);
       copied = next?.editing === true;
       latest = copied ? null : next;
@@ -214,7 +229,9 @@ export function createCommunityComposerRuntime(
       );
       controller = new CommunitySongController({
         owner,
-        store: storage,
+        store: options.trivia
+          ? withTriviaDraft(storage, () => triviaReady() ? geniusLink() : "")
+          : storage,
         http,
         onChange: receive,
         onList: list,
@@ -239,7 +256,7 @@ export function createCommunityComposerRuntime(
       return Boolean(
         value.primaryAudioUpload || value.instrumentalAudioUpload ||
           value.vocalAudioUpload || value.coverUpload || value.title?.trim() || value.artist?.trim() ||
-          lyrics().trim(),
+          lyrics().trim() || geniusLink().trim(),
       );
     };
     // A saved edit may look like a filled form even before anyone types.
@@ -249,7 +266,7 @@ export function createCommunityComposerRuntime(
       if (!draft) return drafting();
       if (draft.jobId) return false;
       if ((form.coverUpload ?? null) !== (draft.cover?.file ?? null)) return true;
-      return !!draft.editing && (form.title !== draft.body.title ||
+      return !!draft.editing && (geniusLink() !== savedLink() || form.title !== draft.body.title ||
         (form.artist ?? "") !== (draft.artist?.name ?? "") || lyrics() !== draft.body.lyrics ||
         form.primaryAudioUpload !== draft.files.audio ||
         form.instrumentalAudioUpload !== draft.files.instrumental ||
@@ -488,6 +505,7 @@ export function createCommunityComposerRuntime(
       setSelectedId(undefined);
       setUnchecked(undefined);
       if (clear) {
+        restoreLink(null);
         setSong({});
         setLyrics("");
         flush();
@@ -619,10 +637,18 @@ export function createCommunityComposerRuntime(
       unchecked,
       observer,
       items,
+      triviaReady,
+      geniusLink,
+      setGeniusLink: (value: string) => {
+        if (triviaReady() && !latest && !main) setGeniusLink(value);
+      },
       setSong: (next: SongComposerState) => {
         owner.assert();
-        if (!latest) setSong(next);
-        else if (!latest.jobId)
+        if (!latest) {
+          if (song().primaryAudioUpload && song().primaryAudioUpload !== next.primaryAudioUpload)
+            setGeniusLink("");
+          setSong(next);
+        } else if (!latest.jobId)
           // A saved release is fixed, except for a cover not uploaded yet.
           setSong((saved) => ({
             ...saved,
@@ -687,6 +713,7 @@ export function createCommunityComposerRuntime(
         if (main || !latest) return;
         requireController().another();
         setSelected(null);
+        restoreLink(null);
         setUnchecked(undefined);
         // Leave the bound observer running. Its replies update only the
         // original saved song, even after this form posts another one.

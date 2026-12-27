@@ -62,7 +62,7 @@ const LONG_LYRICS = [
 type Service = ReturnType<typeof service>;
 
 /** The host the application mounts, with nothing drawn around the form. */
-function HostPreview(props: { prepare?: (server: Service) => void }) {
+function HostPreview(props: { prepare?: (server: Service) => void; trivia?: boolean }) {
   const server = service();
   const prepare = untrack(() => props.prepare);
   prepare?.(server);
@@ -71,6 +71,7 @@ function HostPreview(props: { prepare?: (server: Service) => void }) {
   const scope = createCommunityComposerScope({
     current: () => context,
     refreshFeed: async () => {},
+    trivia: props.trivia ? { ready: () => true } : undefined,
     transport: server.transport,
     platform: store.platform,
     observeIntervalMs: 60_000,
@@ -173,6 +174,7 @@ export const Filled: Story = {
   render: () => <HostPreview />,
   play: async ({ canvasElement }) => {
     const canvas = await fill(canvasElement);
+    await expect(canvas.queryByLabelText("Genius.com URL")).toBeNull();
     await expect(canvas.getByLabelText(/^Title/)).toHaveValue(LONG_TITLE);
     await expect(canvas.getByLabelText(/^Lyrics/)).toHaveValue(LONG_LYRICS);
     await expect(canvas.getByRole("button", { name: "Post" })).toBeEnabled();
@@ -270,14 +272,46 @@ export const UploadFailedArabic: Story = {
   },
 };
 
+const songLink = "https://genius.com/The-tidewater-harbor-lights-lyrics";
+
+async function withLink(canvasElement: HTMLElement) {
+  const canvas = await fill(canvasElement);
+  await userEvent.click(canvas.getByLabelText("Genius.com URL"));
+  await userEvent.paste(songLink);
+  await userEvent.click(canvas.getByLabelText(/^Lyrics/));
+  await expect(canvas.getByLabelText("Genius.com URL")).toHaveValue(songLink);
+  await expect(canvas.getByRole("button", { name: "Post" })).toBeEnabled();
+  return canvas;
+}
+
+export const GeniusLink: Story = {
+  render: () => <HostPreview trivia />,
+  play: async ({ canvasElement }) => { await withLink(canvasElement); },
+};
+
+export const InvalidGeniusLink: Story = {
+  render: () => <HostPreview trivia prepare={server => { server.state.phase = "published"; }} />,
+  play: async ({ canvasElement }) => {
+    const canvas = await fill(canvasElement);
+    await userEvent.type(canvas.getByLabelText("Genius.com URL"), "https://genius.com/artists/fixture");
+    await userEvent.tab();
+    await expect(await canvas.findByText("Use the URL of one song on Genius.com.")).toBeVisible();
+    await userEvent.click(canvas.getByRole("button", { name: "Post" }));
+    await expect(await canvas.findByRole("link", { name: "View song" })).toBeVisible();
+  },
+};
+
 /** What was entered is still there behind Edit song. */
 export const UploadFailedThenEdited: Story = {
   ...UploadFailed,
+  render: () => <HostPreview trivia prepare={server => server.fail("vocals", 503)} />,
   play: async ({ canvasElement }) => {
-    const canvas = await post(canvasElement);
+    const canvas = await withLink(canvasElement);
+    await userEvent.click(canvas.getByRole("button", { name: "Post" }));
     await canvas.findByRole("heading", { name: "Couldn’t upload your song" });
     await userEvent.click(canvas.getByRole("button", { name: "Edit song" }));
     await expect(await canvas.findByLabelText(/^Title/)).toHaveValue(LONG_TITLE);
+    await expect(canvas.getByLabelText("Genius.com URL")).toHaveValue(songLink);
     await expect(canvas.getByLabelText(/^Lyrics/)).toHaveValue(LONG_LYRICS);
     await expect(await canvas.findByRole("button", { name: "Remove vocals" })).toBeVisible();
   },
