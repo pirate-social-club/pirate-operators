@@ -43,13 +43,13 @@ export async function postFromPage(service: string, path: string, init: RequestI
       // Only repeat a refusal issued before admission. The composer owns
       // reconciliation after any error with a possibly stored file.
       if (!route.upload || response.status !== 429 ||
-          (await response.clone().json().catch(() => null))?.error !== "member_upload_busy") return response;
+          (await response.clone().json().catch(() => null) as { error?: string } | null)?.error !== "member_upload_busy") return response;
       if (!notice) {
         notice = document.createElement("div");
         notice.setAttribute("role", "status");
         notice.style.cssText = "position:fixed;inset:1rem 1rem auto;z-index:9999;padding:1rem;background:#202020;color:white";
         notice.textContent = "All available upload slots are in use. Waiting to send your file.";
-        document.body.append(notice);
+        document.body.appendChild(notice);
       }
       await new Promise(resolve => setTimeout(resolve, 2000));
       init.signal?.throwIfAborted();

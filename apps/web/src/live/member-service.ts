@@ -70,6 +70,10 @@ const tabScope = "pirate.named-member.scope", tabToken = "pirate.named-member.to
 let scope = "";
 let session: { token: string; marker: string; until: number; stored: boolean } | undefined;
 let attempt = 0;
+// The standalone early script can issue only public reads. Only the main
+// application installs a loader after it has verified the community.
+type Actions = () => Promise<typeof import("./member-actions.ts")>;
+let actions: Actions | undefined;
 
 function clearTab() {
   try {
@@ -136,11 +140,12 @@ function authority(boot: CommunityClientConfig) {
 
 /** Restore only after validating the public community and feed. A session
  * read must still confirm the account before the page treats it as signed in. */
-export function configureNamedMember(boot: CommunityClientConfig) {
+export function configureNamedMember(boot: CommunityClientConfig, load?: Actions) {
   const next = authority(boot);
   const first = !scope;
   if (!next || (!first && scope !== next)) forgetNamedSession();
   scope = next;
+  actions = next ? load : undefined;
   if (scope && first) restore();
   return !!scope;
 }
@@ -255,9 +260,9 @@ function sendMemberRequest(path: string, init: RequestInit, transport = fetch) {
 
   const tab = session;
   const guide = globalThis.window?.pirateAddressGuard && /^\/api\/public\/posts\/0x[a-f0-9]{64}\/audio$/.test(path);
-  if (scope && tab && globalThis.window?.pirateAddressGuard && !guide && !publicRead(path) &&
+  if (scope && actions && tab && globalThis.window?.pirateAddressGuard && !guide && !publicRead(path) &&
       !["/api/auth/challenge", "/api/auth/verify", "/api/session", "/api/logout"].includes(path))
-    return import("./member-actions.ts").then(({ postFromPage }) =>
+    return actions().then(({ postFromPage }) =>
       postFromPage(publicService, path, init, transport, tab, () => session));
 
   if (communityOrigin !== publicService) {

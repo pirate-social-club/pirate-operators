@@ -1741,7 +1741,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     committedGen = gen;
     if (publicService) {
-      const approved = configureNamedMember(config);
+      const approved = configureNamedMember(config, () => import("./member-actions.ts"));
       setNamedReady(approved);
       if (!approved && memberGeneration) {
         sessionRead++;
