@@ -5,7 +5,7 @@
  * of the units, because it never installs text from here. */
 import assert from "node:assert/strict";
 import { constants, readFileSync } from "node:fs";
-import { open, realpath } from "node:fs/promises";
+import { access, lstat, open, readFile, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { privateKeyToAccount } from "viem/accounts";
 import { parseInstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
@@ -49,6 +49,31 @@ const why = (error: unknown) => {
   const cause = error instanceof Error ? error.cause : undefined;
   return cause === "full" || cause === "busy" ? { why: cause } : {};
 };
+
+// The current reader can still answer after its control path disappears.
+// Inspect the listener without taking the socket's only connection.
+async function requirePlaybackRestart(runtime: string, release: string) {
+  const control = join(runtime, "private-live.sock");
+  assert.equal(await realpath(control), control);
+  const socket = await lstat(control);
+  assert(socket.isSocket() && socket.uid === process.getuid!() && (socket.mode & 0o777) === 0o600);
+  await access(control, constants.W_OK);
+  const sockets = await readFile("/proc/self/net/unix", "utf8");
+  // A connected stream can have the same name. Require a listening stream.
+  assert(sockets.split("\n").some(row =>
+    /^\S+\s+\S+\s+\S+\s+00010000\s+0001\s+01\s+\d+ (.+)$/.exec(row)?.[1] === control));
+
+  // The retained service still runs the first release, even on a later upgrade.
+  const node = join(release, "toolchain/node");
+  for (const path of [node, join(release, "source/deploy/bee-writer/private-live-service.ts")]) {
+    assert.equal(await realpath(path), path);
+    const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    try {
+      assert((await file.stat()).isFile() && (await file.read(Buffer.alloc(1))).bytesRead === 1);
+    } finally { await file.close(); }
+  }
+  await access(node, constants.X_OK);
+}
 
 const actions = {
   async facts(input: { current: string }) {
@@ -169,6 +194,7 @@ const actions = {
         feedOwner: writer.feedOwner.slice(2), nodeUrl: live.swarmNodeUrl, gatewayUrl: live.swarmGatewayUrl,
         paidOwner: live.paidOwner.toLowerCase(), hostWallet: live.hostWallet.toLowerCase(),
       }, writer);
+      await requirePlaybackRestart(nativeRuntimeDirectory, peer.policy.graph.releaseRoot);
       return { code: null };
     } catch {
       return { code: "private_live_playback_unavailable" };
