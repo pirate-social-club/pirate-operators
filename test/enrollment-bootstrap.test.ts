@@ -21,6 +21,7 @@ import { parsePolicyDocument, policyDocument } from "../packages/community/hoste
 import { directoryV3Abi } from "../packages/community/web2-directory.ts";
 import { runAlchemyD1Migrations } from "./fixtures/alchemy-d1-migrations.ts";
 import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
+import { registrationIngress } from "./fixtures/origin-signer.ts";
 
 // Collect the installed stock program using the real Alchemy context and empty
 // role config, as in fixtures/hosted-community-enrollment.ts. Only planning
@@ -505,10 +506,12 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
     const trust = { keyId: "issuer", spki: keys.publicKey.export({ format: "der", type: "spki" }).toString("base64") };
     const hostPolicy = signRecord({ schema: "pirate.web2-runtime-binding-policy/1", installationId,
       graph: { installationId }, target: { installationId }, origin: selected.config.app.origin,
+      ingress: registrationIngress(selected.config.app.origin),
       issuedAt: 1, expiresAt: Number.MAX_SAFE_INTEGER }, trust, keys.privateKey.export({ format: "der", type: "pkcs8" }));
     const registration = await runOrigin(await mkdtemp(join(root, "origin-")), {
       hostInstallationId: installationId, trust, hostPolicy, preparation: selected.body,
     }, { ...readback, client: transport.client, now: transport.now, policy: parsePolicyDocument(pkg.configuration.policy),
+      primary: pkg.configuration.primary ?? null,
       target: { ...result.target, prefix }, async change() { assert.fail("no change permitted"); } }, "plan");
     assert.equal(registration.phase, "disarmed");
     assert.equal(registration.binding.registrarRevision, "9");
