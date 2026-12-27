@@ -84,9 +84,6 @@ export async function visitMember(visit: Visit) {
   });
   await network.send("Network.enable");
   const events: string[] = [];
-  page.on("console", message => {
-    if (message.text().startsWith("Part observation")) console.error(message.text());
-  });
   page.on("pageerror", error => console.error("Page error", error.message));
   page.on("response", response => {
     const { origin, pathname } = new URL(response.url());

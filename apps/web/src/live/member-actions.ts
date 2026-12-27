@@ -42,13 +42,10 @@ export async function postFromPage(service: string, path: string, init: RequestI
       }).then(async reply => {
         // Fetch resolves on headers. Keep the transfer and offset until the
         // entire bounded reply is available to the caller, even on replay.
-        if (file) console.info("Part observation", offset, reply.status, reply.body === null ? "null" : "stream");
-        if (!file || !reply.body) return reply;
+        // Chrome can expose an empty stream even for a 204 acknowledgement.
+        if (!file || !reply.body || [204, 205, 304].includes(reply.status)) return reply;
         return new Response(await reply.arrayBuffer(), reply);
-      }).catch(error => {
-        if (file) console.info("Part observation", offset, error.name, error.message);
-        return null;
-      });
+      }).catch(() => null);
       init.signal?.throwIfAborted();
       if (file && response?.status === 204 && offset + partBytes < file.size) {
         hide?.();
