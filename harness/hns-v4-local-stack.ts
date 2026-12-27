@@ -209,7 +209,7 @@ export async function startLocalV4Stack() {
       };
     };
 
-    // Prove vendored artifact and deployed bytecode match reviewed pirate-registry main 491fc951 (9c6a951c) fingerprints & immutables.
+    // Prove vendored artifact and deployed bytecode match reviewed pirate-registry fef8db0 fingerprints & immutables.
     assertPinnedV4ArtifactFingerprints();
     await verifySharedSourceV4(await sourceOptions());
 

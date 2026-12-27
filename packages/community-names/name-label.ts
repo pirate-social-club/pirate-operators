@@ -168,6 +168,15 @@ export function visualLabelLength(label: string): number {
   return parsed.visualLength;
 }
 
+/** Format `<label>.<tld>` as people read it, matching the contract's picture rule:
+ * `parseNameLabel(part)?.display ?? part` for both the label and the TLD, so plain
+ * and emoji parts show their colour display form while other `xn--` TLDs stay as is. */
+export function formatShownName(label: string, tld: string): string {
+  const shownLabel = parseNameLabel(label)?.display ?? label;
+  const shownTld = parseNameLabel(tld)?.display ?? tld;
+  return `${shownLabel}.${shownTld}`;
+}
+
 /** Parse and validate a Handshake TLD label. Any valid `xn--` punycode TLD is accepted
  * because the community proves ownership on Handshake. */
 export function parseTldLabel(rawInput: string): string | null {

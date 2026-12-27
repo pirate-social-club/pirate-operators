@@ -988,6 +988,7 @@ async function main(): Promise<void> {
     const emojiTld = "xn--qg8h";
     const emojiLabelInput = "🌊🔥❤️🇳🇱👍🏽1️⃣🎧🌙";
     const emojiLabelAscii = "xn--1-2sn360a5p05cja68nfd94cbwhy35e";
+    const expectedEmojiShown = "🌊\ufe0f🔥\ufe0f❤️🇳🇱👍🏽1️⃣🎧\ufe0f🌙\ufe0f.🌊\ufe0f";
     const tldEmoji = await provisionAndAdmitTld(emojiTld, false);
     const proofsEmoji = makeProofs(emojiTld, tldEmoji.authHash, tldEmoji.scopeAuth.evidenceHash);
     proofsByTld[emojiTld] = proofsEmoji;
@@ -1009,6 +1010,7 @@ async function main(): Promise<void> {
     const emojiClaimView = await claimViaProxy("live-journey-claim-emoji-03", emojiLabelInput, emojiTld);
     assert.equal(emojiClaimView.label, emojiLabelAscii);
     assert.equal(emojiClaimView.tld, emojiTld);
+    assert.equal(emojiClaimView.shownName, expectedEmojiShown);
 
     const visitEmoji = await resolveHsdAndOpenViaCaddy(emojiLabelAscii, emojiTld);
     assert.equal(visitEmoji.ip, "127.0.0.1");
@@ -1018,6 +1020,18 @@ async function main(): Promise<void> {
     assert.equal(visitEmoji.page.peerSpkiSha256, profileKey.spkiSha256);
     assert.ok(!/set-cookie:/i.test(visitEmoji.page.headersRaw), "emoji profile page must be cookie-free");
     assert.match(visitEmoji.page.body, /data-profile-kind="profile"/);
+    assert.ok(
+      visitEmoji.page.body.includes(`data-hostname="${emojiLabelAscii}.${emojiTld}"`),
+      "technical data-hostname attribute must keep ASCII address",
+    );
+    assert.ok(
+      visitEmoji.page.body.includes(`<title>Harbor Selector (${expectedEmojiShown})</title>`),
+      "emoji profile page title must render readable shownName",
+    );
+    assert.ok(
+      visitEmoji.page.body.includes(`<p class="handle">${expectedEmojiShown}</p>`),
+      "emoji profile page handle line must render readable shownName",
+    );
     assert.match(visitEmoji.page.body, /Harbor Selector/);
 
     // --- JOURNEY STEP 2b: Verify per-TLD DS state files AND restart the real-settings DNS updater cleanly! ---

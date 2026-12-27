@@ -38,6 +38,7 @@ import {
   type ProfileHostKeyMaterial,
 } from "../packages/community-names/profile-host-certs.ts";
 import { openReadOnlyClaimsDb } from "../packages/community-names/tld-store.ts";
+import { formatShownName } from "../packages/community-names/name-label.ts";
 import {
   isCanonicalSharedLabel,
   isCanonicalTldLabel,
@@ -206,7 +207,8 @@ function safeRelativeOrHttpsHref(baseOrigin: string, rawPath: string): string {
 }
 
 function renderPlainPageHtml(view: ProfileHostResolution): string {
-  const safeName = escapeHtml(view.hostname);
+  const safeHostname = escapeHtml(view.hostname);
+  const safeShown = escapeHtml(formatShownName(view.label, view.tld));
   const safeCommunity = escapeHtml(view.communityName);
   const safeOrigin = escapeHtml(view.communityOrigin);
   return `<!doctype html>
@@ -215,7 +217,7 @@ function renderPlainPageHtml(view: ProfileHostResolution): string {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>${safeName}</title>
+<title>${safeShown}</title>
 <style>
   body{font-family:system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1.25rem;color:#f4f4f6;background:#0b0c0e}
   main{background:#15181d;border:1px solid #272c35;border-radius:12px;padding:2rem}
@@ -226,8 +228,8 @@ function renderPlainPageHtml(view: ProfileHostResolution): string {
 </style>
 </head>
 <body>
-<main data-profile-kind="plain" data-hostname="${safeName}">
-  <h1>${safeName}</h1>
+<main data-profile-kind="plain" data-hostname="${safeHostname}">
+  <h1>${safeShown}</h1>
   <p>No member profile is connected to this name.</p>
   <p><a href="${safeOrigin}">Visit ${safeCommunity}</a></p>
 </main>
@@ -237,8 +239,10 @@ function renderPlainPageHtml(view: ProfileHostResolution): string {
 
 function renderProfilePageHtml(view: ProfileHostResolution): string {
   const profile = view.profile!;
-  const safeName = escapeHtml(view.hostname);
-  const safeDisplay = escapeHtml(profile.displayName?.trim() || view.hostname);
+  const safeHostname = escapeHtml(view.hostname);
+  const shownName = formatShownName(view.label, view.tld);
+  const safeShown = escapeHtml(shownName);
+  const safeDisplay = escapeHtml(profile.displayName?.trim() || shownName);
   const safeBio = profile.bio ? `<p class="bio">${escapeHtml(profile.bio)}</p>` : "";
   const safeCommunity = escapeHtml(view.communityName);
   const safeOrigin = escapeHtml(view.communityOrigin);
@@ -259,7 +263,7 @@ function renderProfilePageHtml(view: ProfileHostResolution): string {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>${safeDisplay} (${safeName})</title>
+<title>${safeDisplay} (${safeShown})</title>
 <style>
   body{font-family:system-ui,sans-serif;max-width:44rem;margin:3rem auto;padding:0 1.25rem;color:#f4f4f6;background:#0b0c0e}
   main{background:#15181d;border:1px solid #272c35;border-radius:12px;padding:2rem}
@@ -274,9 +278,9 @@ function renderProfilePageHtml(view: ProfileHostResolution): string {
 </style>
 </head>
 <body>
-<main data-profile-kind="profile" data-hostname="${safeName}">
+<main data-profile-kind="profile" data-hostname="${safeHostname}">
   <h1>${safeDisplay}</h1>
-  <p class="handle">${safeName}</p>
+  <p class="handle">${safeShown}</p>
   ${safeBio}
   ${postsHtml}
   <footer><a href="${safeOrigin}">Open ${safeCommunity}</a></footer>

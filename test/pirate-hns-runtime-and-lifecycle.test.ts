@@ -1,5 +1,5 @@
-// Integration and behavioral tests for pirate-hns-v4-pin-and-runtime-20261208:
-//  1. SharedNameRegistryV4 pin sync to pirate-registry main 491fc951 (9c6a951c, tree f2ff1ca5),
+// Integration and behavioral tests for the SharedNameRegistryV5 pin and runtime:
+//  1. SharedNameRegistryV5 pin sync to pirate-registry fef8db0,
 //     including 5-arg setNamespaceOperator(..., retireOperatorPolicy) and two-step operator handover.
 //  2. GET /api/pirate-names/suggest (format, reserved/premium/taken/active-slot skipping, bounded 503)
 //     and runnable HTTP claim-service server entrypoint with SQLite D1 schema bootstrap, HMAC auth,
@@ -193,7 +193,7 @@ async function startPreseededPowerDnsApi(apiKey: string) {
   };
 }
 
-test("Synced V4 491fc951/9c6a951c pin supports 5-arg setNamespaceOperator(..., retireOperatorPolicy) and two-step handover", { timeout: 60_000 }, async () => {
+test("Synced V5 fef8db0 pin supports 5-arg setNamespaceOperator(..., retireOperatorPolicy) and two-step handover", { timeout: 60_000 }, async () => {
   const stack = await startLocalV4Stack();
   try {
     assert.equal(v4RegistryArtifact.provenance.commit, PINNED_V4_FINGERPRINTS.commit);

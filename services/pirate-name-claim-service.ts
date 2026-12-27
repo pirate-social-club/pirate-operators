@@ -1,5 +1,5 @@
-// Standalone pirate-operators V4 grant-only free `label.pirate` claim service.
-// Uses the reviewed SharedNameRegistryV4 interface (pirate-registry main 491fc951 / 9c6a951c),
+// Standalone pirate-operators V5 grant-only free `label.<tld>` claim service.
+// Uses the reviewed SharedNameRegistryV5 interface (pirate-registry fef8db0),
 // enforces strict 8+ canonical labels, separates grantSigner and submitter,
 // enforces atomic D1 gas-budget + active-slot CAS guards, validates signed
 // EIP-1559 transaction bytes before persistence and broadcast, resumes saved
@@ -24,7 +24,7 @@ import {
 } from "viem";
 import { parseWeb2RegistrationTransaction } from "../packages/community/web2-registration-chain.ts";
 import { hashJson, jsonBody } from "../packages/community/common.ts";
-import { parseNameLabel } from "../packages/community-names/name-label.ts";
+import { formatShownName, parseNameLabel } from "../packages/community-names/name-label.ts";
 import { NOT_FOR_SALE, type SpecialNameRule } from "../packages/community-names/tld-admission.ts";
 import {
   claimTypedDataV4,
@@ -108,6 +108,7 @@ export interface PirateClaimSuggestionView {
   tld: string;
   label: string;
   name: string;
+  shownName: string;
   quote: PirateClaimQuoteView;
 }
 
@@ -123,6 +124,7 @@ export interface PirateClaimQuoteView {
   tld: string;
   label: string;
   name: string;
+  shownName: string;
   eligible: boolean;
   reason?: string;
   specialRuleKind?: string;
@@ -144,6 +146,7 @@ export interface PirateClaimView {
   tld: string;
   label: string;
   name: string;
+  shownName: string;
   recipient: Address;
   state: "pending" | "consumed" | "expired-unconsumed";
   transactionHash?: Hex;
@@ -592,6 +595,7 @@ export class PirateNameClaimService {
         tld: this.config.tld,
         label: canonicalLabel,
         name: `${canonicalLabel}.${this.config.tld}`,
+        shownName: formatShownName(canonicalLabel, this.config.tld),
         eligible: reason === undefined,
         ...(reason ? { reason } : {}),
         ...(specialRuleKind ? { specialRuleKind } : {}),
@@ -640,6 +644,7 @@ export class PirateNameClaimService {
           tld: this.config.tld,
           label: quote.label,
           name: quote.name,
+          shownName: quote.shownName,
           quote,
         };
       }
@@ -1923,6 +1928,7 @@ export class PirateNameClaimService {
         tld: row.tld,
         label: row.label,
         name: `${row.label}.${row.tld}`,
+        shownName: formatShownName(row.label, row.tld),
         recipient: getAddress(row.recipient),
         state: result.state,
         ...(signed ? { transactionHash: signed.hash } : {}),
@@ -1994,7 +2000,7 @@ function selectTldEntry(entries: readonly PirateTldRouteEntry[], requestedTld: s
   return match;
 }
 
-/** HTTP handler for the standalone V4 multi-TLD claim service. */
+/** HTTP handler for the standalone V5 multi-TLD claim service. */
 export async function pirateNameClaimApi(request: Request, ports: PirateClaimHttpPorts): Promise<Response | null> {
   const url = new URL(request.url);
   const path = url.pathname;

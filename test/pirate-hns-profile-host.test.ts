@@ -338,6 +338,23 @@ test("Standalone profile host serves verified app-claimed profiles over DANE TLS
       assert.match(unclaimedRes.body, /https:\/\/club\.testtld/);
       assert.ok(!unclaimedRes.body.includes("Harbor DJ"));
 
+      // 4b. Unclaimed emoji name on an emoji TLD renders readable shownName in title and h1
+      // while keeping data-hostname as the ASCII punycode address.
+      profileHost.addTld("xn--qg8h");
+      const emojiHost = "xn--1-2sn360a5p05cja68nfd94cbwhy35e.xn--qg8h";
+      const emojiShown = "🌊\ufe0f🔥\ufe0f❤️🇳🇱👍🏽1️⃣🎧\ufe0f🌙\ufe0f.🌊\ufe0f";
+      const unclaimedEmojiRes = await fetchDaneVerifiedHttps({
+        connectHost: profileHost.host,
+        connectPort: profileHost.port,
+        hostname: emojiHost,
+        expectedTlsaRecords: [profileHost.tlsaRecord],
+      });
+      assert.equal(unclaimedEmojiRes.status, 200);
+      assert.match(unclaimedEmojiRes.body, /data-profile-kind="plain"/);
+      assert.ok(unclaimedEmojiRes.body.includes(`data-hostname="${emojiHost}"`));
+      assert.ok(unclaimedEmojiRes.body.includes(`<title>${emojiShown}</title>`));
+      assert.ok(unclaimedEmojiRes.body.includes(`<h1>${emojiShown}</h1>`));
+
       // 5. Change 3 anti-deanonymization: Member A transfers `sailor01.testtld` ERC-721 to Member B's wallet!
       // Member B has an active profile ("Deck Crew"), yet `sailor01.testtld` MUST show a plain page
       // (neither Harbor DJ nor Deck Crew) because Member B never claimed it in the app!

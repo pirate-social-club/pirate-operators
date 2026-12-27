@@ -32,7 +32,7 @@ import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
 import { verifyLoginOffline } from "../harness/login-verifier.ts";
 import { loginChallenge, loginVerify } from "../packages/community/accounts.ts";
 import { validateConfig } from "../packages/community/config-manifest.ts";
-import { parseNameLabel, parseTldLabel } from "../packages/community-names/name-label.ts";
+import { formatShownName, parseNameLabel, parseTldLabel } from "../packages/community-names/name-label.ts";
 import { openReadOnlyClaimsDb } from "../packages/community-names/tld-store.ts";
 import { NOT_FOR_SALE } from "../packages/community-names/tld-admission.ts";
 import type { V4ScopeProofPort } from "../packages/community-names/v4-claims.ts";
@@ -91,6 +91,15 @@ test("Shared emoji/display label parser counts visual characters (never bytes), 
   assert.equal(parseTldLabel("har#bor"), null);
   assert.equal(parseTldLabel("%68arbor"), null);
   assert.equal(parseTldLabel("xn--zzzzzzzz"), null);
+
+  // formatShownName matches the contract picture rule: emoji label and emoji TLD show colour display,
+  // while non-emoji xn-- TLDs keep their ASCII address form.
+  assert.equal(formatShownName("sailor01", "testtld"), "sailor01.testtld");
+  assert.equal(
+    formatShownName("xn--1-2sn360a5p05cja68nfd94cbwhy35e", "xn--qg8h"),
+    "🌊\ufe0f🔥\ufe0f❤️🇳🇱👍🏽1️⃣🎧\ufe0f🌙\ufe0f.🌊\ufe0f",
+  );
+  assert.equal(formatShownName("nightowl", "xn--80ak6aa92e"), "nightowl.xn--80ak6aa92e");
 });
 
 test("Slice 2: multi-TLD claim server, persistent pirate_v4_tlds across restart, concurrent multi-TLD claims, old-DB refusal, pre-sign refusals, policyRevision auto-resign, lapsed allowance recovery, and proxy forwarding", { timeout: 90_000 }, async () => {
@@ -810,6 +819,16 @@ test("Slice 2: multi-TLD claim server, persistent pirate_v4_tlds across restart,
         },
         { proofs: emojiProofs },
       );
+      const expectedEmojiShown = "🌊\ufe0f🔥\ufe0f❤️🇳🇱👍🏽1️⃣🎧\ufe0f🌙\ufe0f.🌊\ufe0f";
+      const emojiQuoteRes = await fetch(
+        `${server.url}/api/pirate-names/quote?label=${encodeURIComponent("🌊🔥❤️🇳🇱👍🏽1️⃣🎧🌙")}&tld=xn--qg8h`,
+        { headers: { authorization: `Bearer ${tokenA}` } },
+      );
+      assert.equal(emojiQuoteRes.status, 200);
+      const emojiQuote = (await emojiQuoteRes.json()) as PirateClaimQuoteView;
+      assert.equal(emojiQuote.name, "xn--1-2sn360a5p05cja68nfd94cbwhy35e.xn--qg8h");
+      assert.equal(emojiQuote.shownName, expectedEmojiShown);
+
       const eightEmojiClaim = await fetch(`${server.url}/api/pirate-names/claims`, {
         method: "POST",
         headers: {
@@ -823,6 +842,13 @@ test("Slice 2: multi-TLD claim server, persistent pirate_v4_tlds across restart,
       assert.equal(eightEmojiView.state, "consumed");
       assert.equal(eightEmojiView.label, "xn--1-2sn360a5p05cja68nfd94cbwhy35e");
       assert.equal(eightEmojiView.tld, "xn--qg8h");
+      assert.equal(eightEmojiView.shownName, expectedEmojiShown);
+
+      const mineEmoji = (await (await fetch(`${server.url}/api/pirate-names/mine?tld=xn--qg8h`, {
+        headers: { authorization: `Bearer ${tokenA}` },
+      })).json()) as PirateNameMineView;
+      assert.equal(mineEmoji.claim?.name, "xn--1-2sn360a5p05cja68nfd94cbwhy35e.xn--qg8h");
+      assert.equal(mineEmoji.claim?.shownName, expectedEmojiShown);
 
       // Longest 63-byte emoji name (19 visible chars) succeeds within 800,000 gas limit!
       const longestEmojiLabel = "xn--1-2sn79w2xa4388nla07qpdx1dncvem88f85a00gzshxprzhai6gta8d13c";

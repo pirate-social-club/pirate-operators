@@ -1,13 +1,13 @@
-# HNS Assignment 2: V4 Claim Service, Signed `.pirate` Zone Publisher, and Mixed-Delegation Regtest
+# HNS Assignment 2: V5 Claim Service, Signed Zone Publisher, and Mixed-Delegation Regtest
 
-This document describes the standalone `pirate-operators` implementation for HNS Assignment 2 (`pirate-hns-assignment-2-claim-zone-20261208`) and its follow-up pin/runtime wiring (`pirate-hns-v4-pin-and-runtime-20261208`), built against the reviewed `SharedNameRegistryV4` interface from merged `pirate-registry` `main` `491fc951020cfc4d83d860e982bf73c50f9e0112` (commit `9c6a951c870ad1d8242ba810a8766a46f22ee767`, tree `f2ff1ca5b187d96695469652b423e828176c1953`).
+This document describes the standalone `pirate-operators` implementation for HNS Assignment 2 (`pirate-hns-assignment-2-claim-zone-20261208`) and its follow-up pin/runtime wiring, updated to the reviewed `SharedNameRegistryV5` interface from `pirate-registry` `fef8db0` (commit `fef8db00bacbc33e53cd9b3e6866dba5f15b070e`, tree `2aa6ea98e29c9b89fbb549e593b4dd2bdb4afade`).
 
 ## Source provenance and clean-break boundary
 
-All V4 contract artifacts and codec helpers live independently inside `pirate-operators` with no workspace or runtime dependency on `pirate-registry` or legacy application trees.
+All V5 contract artifacts and codec helpers live independently inside `pirate-operators` with no workspace or runtime dependency on `pirate-registry` or legacy application trees.
 
-- `packages/community-names/v4-registry-artifact.json`: copied from merged `pirate-registry` `main` `491fc951020cfc4d83d860e982bf73c50f9e0112` (commit `9c6a951c870ad1d8242ba810a8766a46f22ee767`, tree `f2ff1ca5b187d96695469652b423e828176c1953`, adding two-step operator handover and 5-argument `setNamespaceOperator(..., retireOperatorPolicy)`): `sourceSha256` `c5cd6b038d0b393f07590f91c887a6ff321def2c3cf05987739486a7cde2b11f`, `abiSha256` `dd62dcee0d5089485871625befed3719ca69676784e1fa82692df2b4b489277f`, `initCodeSha256` `5956e3efef1870897c143c638e868bf3b6d0dd5f00377d873ec7f35dab422f19`, `runtimeTemplateSha256` `afe3a8c54b66723e7f0ff39df626ba960aca69ca20ea44952e30897f27fcdeb8`, `runtimeBytes` 43,808, `initCodeBytes` 45,348, `completeInitCodeBytes` 45,444.
-- `packages/community-names/v4-codec.ts`, `v4-source.ts`, and `v4-claims.ts`: independently owned V4 identity formulas, DNS RRset codecs, safe-block EIP-1898 bytecode/immutable verifier, grant-only claim preparation (`claimFreeName(claim, grantSignature)`), resolution (`resolveSharedNameV4`), and canonical receipt reconciliation (`reconcileSharedClaimV4`).
+- `packages/community-names/v4-registry-artifact.json`: copied from `pirate-registry` `fef8db0` (commit `fef8db00bacbc33e53cd9b3e6866dba5f15b070e`, tree `2aa6ea98e29c9b89fbb549e593b4dd2bdb4afade`): `sourceSha256` `20c73c188a44e18c5a241c68a4dd719c6c8f9f26b066179bb478fc5f38976b90`, `abiSha256` `ae8d625e8f30f9e8d26d2d124ed7c4cfd3f6b2657cc47e8c4f670e76f82aafa9`, `initCodeSha256` `e62e800ed73ec4ae75203fef8d50b960ba4c831ac6ef6031b0a35907eb24af92`, `runtimeTemplateSha256` `23bd01a96333de489c95483ac4fc0b54464d97e797256667d815ec8fcad7a9f7`, `runtimeBytes` 48,803, `initCodeBytes` 50,302, `completeInitCodeBytes` 50,398.
+- `packages/community-names/v4-codec.ts`, `v4-source.ts`, and `v4-claims.ts`: independently owned V5 identity formulas, DNS RRset codecs, safe-block EIP-1898 bytecode/immutable verifier, grant-only claim preparation (`claimFreeName(claim, grantSignature)`), resolution (`resolveSharedNameV4`), and canonical receipt reconciliation (`reconcileSharedClaimV4`).
 
 ## Claim service (`services/pirate-name-claim-service.ts`)
 
