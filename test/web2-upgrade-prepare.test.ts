@@ -3647,7 +3647,7 @@ describe("Web2 owner upgrade approval", () => {
     assert.deepEqual(extractConfiguredMirrors(returned.graph), full);
     assert.equal(await act(returned, a, "renew"), "renewed");
     assert.equal(provider.target(), "/ipfs/" + b.rootCid);
-    await t.test("confirm and renew B after cancelling the reviewed return to A", async () => {
+    await t.test("confirm and renew B after cancelling the reviewed return to A", async cases => {
       const cancel = await site(a, returned);
       await cancel.sync();
       const keep = await cancel.command("--previous-ens-page");
@@ -3740,6 +3740,149 @@ describe("Web2 owner upgrade approval", () => {
       assert.equal(await reopen(kept, b, "renew"), "renewed");
       assert.deepEqual((await saved()).pendingWrite, { ...lost.pendingWrite, refreshed: true });
       assert.deepEqual(writes.slice(count), Array(3).fill("/ipfs/" + b.rootCid));
+
+      // Start each history from the same approved cancellation. The command
+      // and Settings must read the same installed journal after each restart.
+      const installed = await site(b, kept);
+      const folder = dirname(installed.path);
+      await writePrivateFile(join(folder, "filebase-ipns.token"), "invented-token");
+      const { act: openB } = pair.session(b.rootCid, dirname(folder), provider);
+      const reset = async () => {
+        point(b.rootCid);
+        await writePrivateFile(installed.path, JSON.stringify(before));
+      };
+      const journalB = () => readFile(installed.path, "utf8").then(raw => JSON.parse(raw));
+      const refuseReturn = () => assert.rejects(installed.command("--previous-ens-page"),
+        { stderr: /web2_upgrade_ens_page_changed/ });
+      const publishB = () => openB(kept, b, async setup => {
+        const view = ensPageState(await setup.read(selection));
+        assert.equal(view?.blocked, undefined);
+        assert.equal(view?.publishInput?.expectedRootCid, b.rootCid);
+        assert.equal(view?.publishInput?.expectedWaitingRootCid, undefined);
+        return (await setup.act("ens-publish", { ...view?.publishInput }, selection)).state;
+      });
+
+      for (const refreshed of [false, true]) {
+        await cases.test("lost manual B reply with " + (refreshed ? "a refreshed" : "no") + " reservation", async () => {
+          await reset();
+          if (refreshed) {
+            provider.dropReply();
+            assert.equal(await openB(kept, b, "renew"), "failed");
+            assert.equal(await openB(kept, b, "renew"), "renewed");
+          }
+          const prior = await journalB(), start = writes.length;
+          if (refreshed) assert.equal(prior.pendingWrite.refreshed, true);
+          else assert.equal(prior.pendingWrite, undefined);
+          pair.advanceDays(2);
+          provider.dropReply(false);
+          await assert.rejects(publishB(), /unconfirmed/);
+          assert.equal(provider.target(), "/ipfs/" + b.rootCid);
+          assert.deepEqual(writes.slice(start), ["/ipfs/" + b.rootCid]);
+          await refuseReturn();
+          const checkHold = async () => {
+            await openB(kept, b, async setup => {
+              const click = ensPageState(await setup.read(selection))?.publishInput;
+              assert.equal(click?.expectedRootCid, b.rootCid);
+              const confirm = () => setup.act("ens-publish", JSON.parse(input), selection);
+              if (click?.expectedWaitingRootCid) assert.equal((await confirm()).state, "confirmed");
+              else await assert.rejects(confirm(), /unconfirmed/);
+              return "checked";
+            });
+            await refuseReturn();
+            assert.deepEqual((await journalB()).published, prior.published);
+            assert.deepEqual((await journalB()).renewal, prior.renewal);
+          };
+          await checkHold();
+          assert.equal(await openB(kept, b, "renew"), "skipped");
+          const lost = await journalB();
+          assert.equal(lost.pendingWrite.rootCid, b.rootCid);
+          assert.equal(lost.pendingWrite.refreshed, undefined);
+          assert.equal(writes.length, start + 1);
+          assert.equal(await publishB(), "published");
+          assert.deepEqual(writes.slice(start), Array(2).fill("/ipfs/" + b.rootCid));
+          assert.deepEqual((await journalB()).pendingWrite, { ...lost.pendingWrite, refreshed: true });
+          assert.deepEqual(await installed.command("--previous-ens-page"), previous);
+
+          // Older writers left only the pending bit, even after dispatch.
+          await writePrivateFile(installed.path, JSON.stringify({
+            ...prior, transition: { ...prior.transition, pending: true },
+          }));
+          await checkHold();
+          assert.equal(writes.length, start + 2);
+          assert.equal(await publishB(), "published");
+          assert.deepEqual(await installed.command("--previous-ens-page"), previous);
+        });
+      }
+
+      await cases.test("recover retained B explicitly when A returns after cancellation", async () => {
+        await reset();
+        const start = writes.length;
+        point(a.rootCid);
+        assert.equal(await openB(kept, b, "renew"), "skipped");
+        const retry = await openB(kept, b, async setup => {
+          const view = await setup.read(selection);
+          assert.equal(view.targetIssue, "previous");
+          const page = ensPageState(view);
+          assert.equal(page?.blocked, undefined);
+          assert.equal(page?.publishInput?.expectedRootCid, b.rootCid);
+          assert.equal(page?.publishInput?.expectedWaitingRootCid, undefined);
+          point(selections[0]!);
+          await assert.rejects(setup.act("ens-publish", { ...page?.publishInput }, selection));
+          assert.equal(provider.target(), "/ipfs/" + selections[0]);
+          point(a.rootCid);
+          return JSON.stringify(page?.publishInput);
+        });
+        const attempt = (listed = full) => openB(kept, b, async setup =>
+          (await setup.act("ens-publish", JSON.parse(retry), selection)).state, listed);
+        await refuseReturn();
+        assert.equal(writes.length, start);
+        assert.equal(await attempt(), "published");
+        const restored = await journalB();
+        assert.equal(provider.target(), "/ipfs/" + b.rootCid);
+        assert.deepEqual(restored.transition, before.transition);
+        assert.equal(restored.publicationPin, before.publicationPin);
+        assert.equal(restored.published.rootCid, b.rootCid);
+        assert(restored.published.publishedAt > before.published.publishedAt);
+        await openB(kept, b, async setup => {
+          const view = await setup.read(selection);
+          assert.equal(view.targetIssue, undefined);
+          assert.equal(view.published?.publishedAt, restored.published.publishedAt);
+          assert.equal(ensPageState(view)?.blocked, undefined);
+          return "reopened";
+        });
+        assert.equal(await openB(kept, b, "renew"), "renewed");
+        assert((await journalB()).renewal.lastSuccessAt > restored.published.publishedAt);
+        assert.deepEqual(writes.slice(start), Array(2).fill("/ipfs/" + b.rootCid));
+
+        point(a.rootCid);
+        assert.equal(await openB(kept, b, "renew"), "skipped");
+        await assert.rejects(attempt([a.rootCid]), /list_both_pages/);
+        await assert.rejects(attempt([b.rootCid]), /list_both_pages/);
+        const held = await journalB();
+        const choice = kept.target.ensPageChange!;
+        for (const change of [
+          { ...choice, keepPublished: undefined },
+          { ...choice, publicationPin: "0".repeat(64) },
+          { ...choice, from: { ...choice.from, rootCid: selections[0]! } },
+          { ...choice, to: { ...choice.to, sourceCommit: a.body.receipt.sourceCommit } },
+        ]) {
+          await assert.rejects(openB({ ...kept, target: { ...kept.target, ensPageChange: change } }, b,
+            async setup => (await setup.act("ens-publish", JSON.parse(retry), selection)).state));
+        }
+        for (const path of [a.file, b.file, a.body.carFile, b.body.carFile]) {
+          const bytes = await readFile(path);
+          await writeFile(path, "changed");
+          try { await assert.rejects(attempt()); }
+          finally { await writeFile(path, bytes); }
+        }
+        assert.deepEqual(await journalB(), held);
+        await writePrivateFile(installed.path, JSON.stringify({
+          ...held, transition: { ...held.transition, fromPin: "0".repeat(64) },
+        }));
+        await assert.rejects(attempt());
+        assert.equal(writes.length, start + 2);
+        point(b.rootCid);
+      });
     });
     assert.equal(await act(returned, a, "publish"), "published");
     assert.equal(await act(returned, a, "renew"), "renewed");

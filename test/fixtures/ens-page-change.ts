@@ -91,5 +91,5 @@ export async function builtPages(t: { after(fn: () => Promise<void>): void },
     }
     return { provider, act };
   };
-  return { build, session, journal, wizard };
+  return { build, session, journal, wizard, advanceDays(days: number) { now += days * 86_400; } };
 }
