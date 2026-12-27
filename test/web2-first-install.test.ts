@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import "./fixtures/primary-service-key.ts"; // Disposable registrar pin only. No decision is issued.
 import { sharedLeaf } from "./fixtures/shared-ingress.ts";
-import { h, hostServicesFixture } from "./fixtures/web2-host-setup.ts";
+import type { ComposeRequest } from "../deploy/linux/web2-host-compose-cli.ts";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
@@ -14,9 +14,13 @@ import { createInterface } from "node:readline";
 import test from "node:test";
 import { promisify } from "node:util";
 import { hash } from "../deploy/linux/backend-state.ts";
-import { composeHostIngress } from "../deploy/linux/web2-host-compose.ts";
-import { hostComposeError, runHostCompose, type ComposeRequest } from "../deploy/linux/web2-host-compose-cli.ts";
 import type { HostIdentities } from "../deploy/linux/web2-host-keys.ts";
+
+// Resolve the composer only after the fixture has registered the public pin.
+// Static imports link the entire module graph before the hook can run.
+const { composeHostIngress } = await import("../deploy/linux/web2-host-compose.ts");
+const { hostComposeError, runHostCompose } = await import("../deploy/linux/web2-host-compose-cli.ts");
+const { h, hostServicesFixture } = await import("./fixtures/web2-host-setup.ts");
 
 // Supply only disposable release inputs. The installer and composer own the
 // request, receipt, policy, playback configuration and paired unit descriptions.
@@ -39,7 +43,10 @@ async function layout(root: string, hostname: string) {
 }
 
 async function compose(path: string, full: boolean) {
-  if (full) return runHostCompose("compose", path);
+  if (full) {
+    assert.deepEqual(await runHostCompose("primary-trust", path), { state: "challenge-only" });
+    return runHostCompose("compose", path);
+  }
   const { facts, output }: ComposeRequest = JSON.parse(await readFile(path, "utf8"));
   if (existsSync(join(output, "receipt.json"))) return runHostCompose("compose", path);
 
