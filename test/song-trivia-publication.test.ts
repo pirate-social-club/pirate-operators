@@ -77,6 +77,8 @@ test("concurrent songs share a single daily ceiling even with a lost completion 
   assert.equal(second.record.owner.read().state, "failed");
   assert.equal(first.record.study(), undefined);
   for (const item of [first, second]) jobs.published(item.event);
+  await Promise.all([first.record.settled(), second.record.settled()]);
+  assert.equal(attempts, 1);
   assert.equal(jobs.reserved(), 34);
 });
 
@@ -107,7 +109,7 @@ test("late registration and delivery never reactivate an older revision even whi
     if (finish) await record.settled();
     assert.equal(record.owner.read().state, finish ? "added" : "running");
     const changed = { ...event, postRevision: "second" };
-    const next = jobs.register(changed, { ...host, post: { ...host.post, postRevision: changed.postRevision } });
+    const next = jobs.register(changed, { ...host, post: { ...host.post, postRevision: changed.postRevision } }, 2);
     assert.equal(jobs.register(event, host), record);
     jobs.published(event);
     await record.settled();
@@ -158,4 +160,38 @@ test("a rate increase after registration or during the confirmation read cannot 
     assert.equal(jobs.reserved(), 0);
     assert.equal(record.owner.read().state, "failed");
   }
+});
+
+test("a published receipt runs independently of publisher sign-out and later connection loss leaves Study usable", async () => {
+  const { jobs, song, access } = setup();
+  const { f, record, event } = song("publisher");
+  access.owner = false;
+  f.role = "publisher";
+  jobs.published(event);
+  f.actor = "";
+  await record.settled();
+  assert.equal(record.study()?.questions.length, 2);
+  assert.equal(jobs.reserved(), 34);
+  access.router = false;
+  assert.equal(record.study()?.questions.length, 2);
+});
+
+test("installing a newer revision aborts old reads and an unknown older revision cannot replace it", async () => {
+  const { jobs, song } = setup();
+  const { host, record, event } = song("retire");
+  const started = Promise.withResolvers<AbortSignal>();
+  host.provider.send = async request => {
+    started.resolve(request.signal);
+    return new Promise<Response>(() => {});
+  };
+  jobs.published(event);
+  const signal = await started.promise;
+  const revise = (revision: string, order: number) => jobs.register({ ...event, postRevision: revision },
+    { ...host, post: { ...host.post, postRevision: revision } }, order);
+  const newer = revise("current", 3);
+  assert.equal(signal.aborted, true);
+  await record.settled();
+  assert.throws(() => revise("late", 2), /publication_order/);
+  assert.equal(jobs.reserved(), 0);
+  assert.equal(newer.owner.read().state, "idle");
 });

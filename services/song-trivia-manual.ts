@@ -37,7 +37,7 @@ export function manualTrivia(host: Simulation, budget = { reserved: 0 }): Manual
   function price(offer: Pending["offer"]) {
     try {
       const cents = englishMaxCents(host.inputNanoUsd, host.outputNanoUsd, offer);
-      if (Number.isSafeInteger(host.dailyCents) && host.dailyCents >= 0)
+      if (Number.isSafeInteger(budget.reserved) && budget.reserved >= 0 && Number.isSafeInteger(host.dailyCents) && host.dailyCents >= 0)
         return cents <= host.dailyCents - budget.reserved ? cents : "daily-limit" as const;
     } catch { /* invalid rate */ }
     return undefined;

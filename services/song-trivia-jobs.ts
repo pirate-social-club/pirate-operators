@@ -17,7 +17,7 @@ export function simulatedTriviaDay(communityId: string, access: () => Access) {
   };
   const revisions = new Map<string, ReturnType<typeof create>>();
   const posts = new Map<string, ReturnType<typeof create>>();
-  function create(post: TriviaPublication, host: Simulation) {
+  function create(post: TriviaPublication, host: Simulation, order: number) {
     const revision = host.post.postRevision;
     const identity = Symbol();
     const current = (): boolean => posts.get(post.postId)?.identity === identity;
@@ -33,7 +33,10 @@ export function simulatedTriviaDay(communityId: string, access: () => Access) {
       get outputNanoUsd() { return host.outputNanoUsd; },
       get dailyCents() { return access().dailyCents; },
       complete: request => host.complete(request),
-      access: () => allowed() ? host.access() : undefined,
+      // A registered publication has its own stable fixture authority. It
+      // never grants the posting session a manual owner action.
+      access: () => !allowed() ? undefined : automatic
+        ? { role: "owner", actor: "publication" } : host.access(),
     }, budget);
     function notify(value: TriviaStatus) {
       status = value;
@@ -46,7 +49,7 @@ export function simulatedTriviaDay(communityId: string, access: () => Access) {
       const offer = await service.check(url);
       const outcome = typeof offer === "object" ? await service.confirm(offer.quoteId) : offer;
       const { quiz, linked, allowed: visible } = service.view();
-      if (!visible) return { state: "failed", linked: status.linked };
+      if (!visible) return { state: "failed", linked };
       if (outcome === "applied" && quiz) {
         const count = quiz.questions.filter(q => !before.has(q.id)).length;
         if (count) return { state: "added", count, linked };
@@ -75,19 +78,22 @@ export function simulatedTriviaDay(communityId: string, access: () => Access) {
       generate(url) { start(false, url); },
     };
     return {
-      identity, revision, submissionId: post.submissionId, owner,
+      identity, revision, order, retire: () => service.cancel(), submissionId: post.submissionId, owner,
       deliver: (url: string) => start(true, url),
       settled: () => task,
       study: () => current() ? structuredClone(verified) : undefined,
     };
   }
-  function register(post: TriviaPublication, host: Simulation) {
+  function register(post: TriviaPublication, host: Simulation, order = 1) {
     if (post.communityId !== communityId || !post.postId || !post.submissionId || !host.post.postRevision || post.postRevision !== host.post.postRevision)
       throw Error("trivia_publication_invalid");
     const version = JSON.stringify([post.postId, post.postRevision]);
     const prior = revisions.get(version);
     if (prior) return prior;
-    const record = create({ ...post }, host);
+    const previous = posts.get(post.postId);
+    if (!Number.isSafeInteger(order) || order <= (previous?.order ?? 0)) throw Error("trivia_publication_order");
+    const record = create({ ...post }, host, order);
+    previous?.retire();
     revisions.set(version, record);
     posts.set(post.postId, record);
     return record;
