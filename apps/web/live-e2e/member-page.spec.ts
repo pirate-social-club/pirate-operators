@@ -10,7 +10,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MEDIA_VERSION } from "../../../packages/community-media/contracts.ts";
-import { catalogAuthorId, catalogPostId, catalogAudioPath, policy } from "./community-fixture.ts";
+import { catalogAuthorId, catalogPostId, catalogAudioPath, policy, wav } from "./community-fixture.ts";
 
 const { answer, publicKey } = JSON.parse(readFileSync("../../test/fixtures/phone-address.json", "utf8"));
 const { origin, communityId } = answer;
@@ -431,4 +431,143 @@ test("cold phone Home with and without document hints on the same packed release
   const median = (times: number[]) => [...times].sort((a, b) => a - b)[1];
   console.log("Cold Home ms", JSON.stringify({ withoutHints, withHints,
     medianWithout: median(withoutHints), medianWith: median(withHints) }));
+});
+
+for (const path of ["/", "/wallet"]) {
+  test("opening reads recover after proof and a restart on " + path, async ({ page }) => {
+    const visitor = await phone(page, host);
+    const attempts: Record<string, number> = {};
+    for (const read of ["/api/public/community", "/api/feed", "/api/capabilities", "/api/media/feed"]) {
+      await page.route(origin + read, route => {
+        attempts[read] = (attempts[read] ?? 0) + 1;
+        if (attempts[read] > 1) return route.fallback();
+        expect(visitor.reads).toContain(proof);
+        return route.fulfill({ status: 502, headers: { "access-control-allow-origin": host } });
+      });
+    }
+    await page.goto(host + path);
+    await expect(page).toHaveTitle(name, { timeout: 12_000 });
+    expect(attempts["/api/public/community"]).toBeGreaterThan(1);
+    expect(attempts["/api/feed"]).toBeGreaterThan(1);
+    await expect.poll(() => attempts["/api/capabilities"]).toBeGreaterThan(1);
+    if (path === "/") {
+      await expect(page.locator('[data-video-feed="ready"]')).toBeVisible();
+      expect(attempts["/api/media/feed"]).toBeGreaterThan(1);
+    }
+    expect(visitor.refused).toEqual([]);
+  });
+}
+
+test("a failed checker import keeps the document and retries under a fresh URL", async ({ page }) => {
+  const visitor = await phone(page, host);
+  await page.goto(host);
+  await expect(page).toHaveTitle(name);
+  const attempts: string[] = [];
+  let unavailable = true;
+  await page.route(/\/member-verify-[^/]+\.js(\?.*)?$/, route => {
+    attempts.push(route.request().url());
+    return unavailable ? route.abort() : route.fallback();
+  });
+  let sent = 0;
+  await page.route(origin + "/fixture/checker", route => {
+    sent++;
+    return route.fulfill({ headers: { "access-control-allow-origin": host }, body: "ok" });
+  });
+  await page.evaluate(address => {
+    Object.defineProperty(crypto.subtle, "importKey", { value: async () => {
+      throw new DOMException("unsupported", "NotSupportedError");
+    } });
+    const draft = document.createElement("textarea");
+    draft.id = "waiting";
+    draft.value = "still here";
+    document.body.append(draft);
+    sessionStorage.setItem("pirate.named-member.token", "fixture");
+    dispatchEvent(new Event("online"));
+    void window.pirateAddressGuard!(fetch, address + "/fixture/checker", { credentials: "omit" });
+  }, origin);
+  await expect.poll(() => attempts.length).toBeGreaterThan(1);
+  expect(new Set(attempts).size).toBe(attempts.length);
+  expect(sent).toBe(0);
+  await expect(page.locator("#waiting")).toHaveValue("still here");
+  expect(await page.evaluate(() => sessionStorage.getItem("pirate.named-member.token"))).toBe("fixture");
+  unavailable = false;
+  await expect.poll(() => sent).toBe(1);
+  await expect(page.locator("#waiting")).toHaveValue("still here");
+  expect(visitor.refused).toEqual([]);
+});
+
+async function whileUnconfirmed(page: Page, visitor: Awaited<ReturnType<typeof phone>>,
+  media: string[], event: string, act?: () => Promise<void>) {
+  const count = () => visitor.reads.filter(path => path === proof).length;
+  const before = count(), sent = [...media];
+  visitor.setReply(502);
+  await page.evaluate(type => dispatchEvent(new Event(type)), event);
+  await act?.();
+  await expect.poll(count).toBeGreaterThan(before + 1);
+  expect(media).toEqual(sent);
+  visitor.setReply(answer);
+  await page.evaluate(() => dispatchEvent(new Event("online")));
+  await expect.poll(() => media.length).toBeGreaterThan(sent.length);
+}
+
+test("new songs and a playback retry wait for the current proof", async ({ page }) => {
+  const visitor = await phone(page, host);
+  const headers = { "access-control-allow-origin": host };
+  const media: string[] = [];
+  const posts = [catalogPostId, "0x" + "4".repeat(64)].map((postId, index) => ({
+    manifest: { schema: "pirate.community-post/3", postId, authorId: catalogAuthorId,
+      title: "Track " + index, language: "en", rating: "general" },
+    audioUrl: "/api/public/posts/" + postId + "/audio", postUrl: "/#song-" + postId,
+    transactionHash: "0x" + String(index + 5).repeat(64),
+  }));
+  await page.route(origin + "/api/public/authors?*", route => route.fulfill({
+    headers, json: { schema: "pirate.community-profile-list/1", communityId, profiles: [] },
+  }));
+  await page.route(origin + "/api/feed", route => route.fulfill({
+    headers, json: { schema: "pirate.community-feed/1", communityId, posts },
+  }));
+  for (const { audioUrl } of posts) {
+    await page.route(origin + audioUrl, route => {
+      media.push(audioUrl);
+      return media.length === 1 ? route.fulfill({ status: 502, headers })
+        : route.fulfill({ headers, contentType: "audio/wav", body: wav() });
+    });
+  }
+  await page.goto(host + "/#/community");
+  await expect(page.locator("[data-community-page]")).toBeVisible();
+  const tap = (name: string) => () => page.getByRole("button", { name, exact: true }).tap();
+  await whileUnconfirmed(page, visitor, media, "online", tap("Play Track 0"));
+  await expect(page.getByText("Retry playback")).toBeVisible();
+  await whileUnconfirmed(page, visitor, media, "online", tap("Retry playback"));
+  await expect.poll(() => page.locator("audio").evaluateAll(elements =>
+    elements.some(el => (el as HTMLAudioElement).currentTime > 0))).toBe(true);
+  await whileUnconfirmed(page, visitor, media, "online", tap("Play Track 1"));
+  expect(media.at(-1)).toBe(posts[1].audioUrl);
+  expect(visitor.refused).toEqual([]);
+});
+
+test("automatic and manual video retries wait for proof", async ({ page }) => {
+  const visitor = await phone(page, host);
+  const id = "00000000-0000-4000-8000-000000000001", playbackUrl = "/api/media/" + id + "/playback";
+  const headers = { "access-control-allow-origin": host };
+  const media: string[] = [];
+  await page.route(origin + "/api/public/authors?*", route => route.fulfill({
+    headers, json: { schema: "pirate.community-profile-list/1", communityId, profiles: [] },
+  }));
+  await page.route(origin + "/api/media/feed", route => route.fulfill({
+    headers, json: { version: MEDIA_VERSION, cursor: null, items: [{ id, authorId: catalogAuthorId,
+      songPostId: catalogPostId, songKey: catalogPostId, songRevision: 1,
+      title: "Clip", readyAt: 1, durationMs: 4000, playbackUrl }] },
+  }));
+  await page.route(origin + playbackUrl, route => {
+    media.push(playbackUrl);
+    return route.fulfill({ status: 502, headers });
+  });
+  await page.goto(host);
+  const retry = page.getByRole("button", { name: "Tap to try again" });
+  await expect(retry).toBeVisible();
+  await whileUnconfirmed(page, visitor, media, "online");
+  await expect(retry).toBeVisible();
+  await whileUnconfirmed(page, visitor, media, "offline", () => retry.tap());
+  expect(visitor.refused).toEqual([]);
 });
