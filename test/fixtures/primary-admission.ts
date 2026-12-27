@@ -53,7 +53,8 @@ try {
   const failedWrite = ["return-write", "unsent-write", "archive-write", "initial-write"].includes(mode ?? "");
   const returned = failedWrite || ["return", "current", "blocked"].includes(mode ?? "");
   const interrupted = mode === "slow" || mode === "sent";
-  const recovery = returned || interrupted || ["first", "covered", "advanced", "replay-older"].includes(mode ?? "");
+  const failedRead = mode === "read-status" || mode === "read-deferred" || mode === "read-current";
+  const recovery = failedRead || returned || interrupted || ["first", "covered", "advanced", "replay-older"].includes(mode ?? "");
   const restored = ["matching", "newer", "changed", "interrupted", "delayed"].includes(mode ?? "");
   const replacement = recovery || restored || ["move", "outdated", "lost"].includes(mode ?? "");
   const registration = mode === "funded" || mode === "unfunded";
@@ -84,7 +85,7 @@ try {
     return Response.json({ ...status, primaryApproval: delivery });
   };
   const inputs = { hostedOrigin: undefined, primaryChoice, primaryIngress: p,
-    ...(replacement ? { transport, settlementReadMs: 75 } : {}),
+    ...(replacement ? { transport, settlementReadMs: failedRead ? 30000 : 75 } : {}),
     ...(registration ? { transport, settlementReadMs: 60, publisherProof: {
       ...setup.inputs.publisherProof!, selected: async () => ({ address, custodyBindingDigest: "0x" + "3".repeat(64) as Hex }),
     } } : {}) };
@@ -340,6 +341,19 @@ try {
         await web2.settled();
       } };
     };
+    // A saved 7 can be lost if a read error looks like an absent queue.
+    // Hold background polling off while the paired page drives each read.
+    if (failedRead) {
+      delivery = newer;
+      const pre = await setup.open(options);
+      await pre.send("registration-status", { revision: pre.snapshot().revision });
+      await pre.settled();
+      assert.equal(JSON.parse(await readFile(queuePath, "utf8")).sequence, 7);
+      await chmod(queuePath, 0);
+      await assert.rejects(readFile(queuePath), { code: "EACCES" });
+      if (mode !== "read-status") await chmod(wizard, 0o500);
+      delivery = mode === "read-current" ? current : next.sign({ ...body, sequence: 5 });
+    }
     const beforeMount = statusTimes.length;
     if (mode === "initial-write") {
       await chmod(wizard, 0o500);
@@ -393,7 +407,42 @@ try {
         { status, headers: { "Retry-After": "2" } });
       const success = (sequence: number) => Response.json({ schema: "pirate.hns-primary-recheck-result/1",
         enrollmentId: ids.enrollmentId, primaryApproval: next.sign({ ...body, sequence }) });
-      if (failedWrite) {
+      if (failedRead) {
+        const statusRead = () => ui.web2.send("registration-status", { revision: ui.web2.snapshot().revision });
+        assert.equal(ui.web2.snapshot().primaryApproval, "hns_primary_approval_unreadable");
+        const waiting = await statusRead();
+        assert.equal(statusTimes.length, beforeMount + 1);
+        assert.equal(waiting.primaryReady, false);
+        assert.equal(waiting.primaryRecheck, undefined);
+        delivery = undefined;
+        await chmod(wizard, 0o700);
+        // A delayed write must still wait for a readable queue.
+        assert.equal((await ui.state()).view.primaryReady, false);
+        assert.equal(await read("/"), 503);
+        assert.equal(await readFile(join(wizard, "primary-approval.json"), "utf8"), canonicalProfile(original) + "\n");
+        assert(!(await readdir(wizard)).some(name => /^primary-approval-[57][.]/.test(name)));
+        await chmod(queuePath, 0o600);
+        const saved = await readFile(queuePath, "utf8");
+        const recovered = (await ui.state()).view;
+        if (mode === "read-current") {
+          assert.equal(recovered.primaryReady, true);
+          assert.equal(statusTimes.length, beforeMount + 1, "recover the one current reply locally");
+        } else {
+          assert.equal(recovered.primaryReady, false);
+          assert.equal(recovered.primaryRecheck.state, "checking");
+          assert.equal(await readFile(queuePath, "utf8"), saved);
+          assert.equal(await read("/"), 503);
+          delivery = newer;
+          const latest = await statusRead();
+          assert.equal(latest.primaryRecheck?.challenge?.message.previousSequence, "7");
+          delivery = current;
+          assert.equal((await statusRead()).primaryReady, true);
+        }
+        await assert.rejects(readFile(queuePath), { code: "ENOENT" });
+        assert.equal(await readFile(join(wizard, "primary-approval-7.json"), "utf8"), canonicalProfile(current) + "\n");
+        assert.deepEqual((await readdir(wizard)).filter(name => /^primary-approval-\d+[.]/.test(name)).sort(),
+          ["primary-approval-4.done", "primary-approval-4.json", "primary-approval-7.done", "primary-approval-7.json"]);
+      } else if (failedWrite) {
         const queue = async () => JSON.parse(await readFile(queuePath, "utf8"));
         const running = mode === "unsent-write" || mode === "archive-write";
         assert.equal(ui.web2.snapshot().observation?.state, running ? "running" : undefined);
@@ -665,13 +714,13 @@ try {
       await opened();
       assert.equal((await ui.state()).view.primaryRecheck, undefined);
       if (recovery) {
-        const quiet = mode === "first" || mode === "current";
+        const quiet = failedRead || mode === "first" || mode === "current";
         const count = quiet ? 0 : mode === "advanced" || mode === "unsent-write" || mode === "replay-older" ? 2 : 1;
         assert.equal(prompts.size, count);
         assert.equal(replacementApprovals, count);
         assert.equal(posts.length, quiet || mode === "covered" || mode === "archive-write" ? 0 :
           mode === "sent" ? 2 : mode === "replay-older" ? 3 : 1);
-        const sequence = mode === "first" ? 1 : mode === "current" || mode === "covered" || mode === "archive-write" ? 7 :
+        const sequence = mode === "first" ? 1 : failedRead || mode === "current" || mode === "covered" || mode === "archive-write" ? 7 :
           failedWrite || mode === "return" || mode === "advanced" || mode === "replay-older" ? 8 : 5;
         assert.equal(JSON.parse(await readFile(join(wizard, "primary-approval.json"), "utf8")).body.sequence, sequence);
         assert.equal((await ui.state()).view.primaryReady, true);

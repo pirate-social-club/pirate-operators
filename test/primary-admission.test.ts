@@ -49,7 +49,8 @@ for (const mode of ["move", "outdated", "lost"]) {
 }
 
 for (const mode of ["return", "current", "blocked", "first", "slow", "sent", "covered", "advanced",
-  "return-write", "unsent-write", "archive-write", "initial-write", "replay-older"]) {
+  "return-write", "unsent-write", "archive-write", "initial-write", "replay-older",
+  "read-status", "read-deferred", "read-current"]) {
   test("paired primary recovery across installation and interrupted delivery: " + mode, { timeout: 60000 }, async t => {
     const run = await lowPortNamespace(t, 50000);
     if (!run) return t.skip("this host does not allow a private network namespace");
