@@ -176,20 +176,32 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
   }
 
   function claim(id: string): Claim | undefined {
-    return write(() => {
+    const claimed = write(() => {
       const row = job(id);
       if (row.phase !== "queued") return;
       const revision = current(row.binding);
       requireJob(revision && Number.isSafeInteger(revision.sequence + 2), "fenced");
-      const previous = decode(revision);
-      const reference = previous ? String(previous.next.songId) : row.reference;
-      requireJob(reference, "corrupt");
       const token = move(row, "claim")!;
+      let previous: Snapshot | undefined;
+      try { previous = decode(revision); }
+      catch {
+        // Commit the refusal before reporting it. Never erase damaged state
+        // or silently treat the post as eligible for another first attempt.
+        move(job(id), "fail");
+        return new TriviaFault("corrupt");
+      }
+      const reference = previous ? String(previous.next.songId) : row.reference;
+      if (!reference) {
+        move(job(id), "fail");
+        return new TriviaFault("corrupt");
+      }
       db.prepare("UPDATE trivia_posts SET sequence=sequence+2 WHERE binding=?").run(row.binding);
       const { title, artist, postRevision } = JSON.parse(row.binding) as Binding;
       return { id, token, binding: row.binding, model: row.model, previous, sequence: revision.sequence + 1,
         post: { title, artist, postRevision, reference } };
     });
+    if (claimed instanceof TriviaFault) throw claimed;
+    return claimed;
   }
   function fence(ticket: Claim) {
     const row = job(ticket.id);
@@ -248,7 +260,15 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
     write(() => {
       const row = fence(ticket);
       move(row, "fail");
-      if (row.phase === "reading") save(row.binding, checked);
+      if (row.phase !== "reading" || !checked) return;
+      // Withdrawing support remains safe on access loss. Revealing a
+      // previously suppressed item requires a currently authorized scan.
+      try { access(row); }
+      catch {
+        const visible = new Set(ticket.previous?.quiz?.questions.map(q => q.id));
+        if (checked.quiz?.questions.some(q => !visible.has(q.id))) checked = { next: checked.next };
+      }
+      save(row.binding, checked);
     });
   }
   function recover() {
@@ -260,9 +280,18 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
       }
     });
   }
+  // Recovery callers need no in-memory copy of the previous queue.
+  // Duplicate wakeups from two readers are resolved by the claim transaction.
+  function queued(limit = 32) {
+    requireJob(positive(limit) && limit <= 100, "invalid");
+    return db.prepare("SELECT id FROM trivia_jobs WHERE community=? AND phase='queued' ORDER BY rowid LIMIT ?")
+      .all(community, limit).map(row => String(row.id));
+  }
   function study(post: Binding) {
     const revision = current(binding(post));
-    return revision ? decode(revision)?.quiz : undefined;
+    if (!revision) return;
+    try { return decode(revision)?.quiz; }
+    catch { return; }
   }
   function status(post: Binding): TriviaStatus {
     const key = binding(post);
@@ -277,7 +306,7 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
     }
   }
   return {
-    register, recover, status, study, reserved: () => reserved(), phase: (id: string) => job(id).phase,
+    register, recover, queued, status, study, reserved: () => reserved(), phase: (id: string) => job(id).phase,
     withdraw: (post: Binding) => write(() => retire(binding(post), "withdraw")),
     published: (post: Binding, url: string) => enqueue(post, null, null, url),
     manual: (post: Binding, owner: string, request: string, url?: string) => enqueue(post, owner, request, url),

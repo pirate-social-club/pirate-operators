@@ -11,7 +11,7 @@ import * as Effect from "effect/Effect";
 import { transition } from "../services/song-trivia-machine.ts";
 import { triviaStore } from "../services/song-trivia-sqlite.ts";
 import { triviaStep } from "../services/song-trivia-step.ts";
-import { triviaFixture } from "./fixtures/trivia-manual.ts";
+import { passage, triviaFixture } from "./fixtures/trivia-manual.ts";
 
 function setup(t: TestContext, limit = 100) {
   const dir = mkdtempSync(join(tmpdir(), "trivia-"));
@@ -108,7 +108,9 @@ test("recovery rotates a reading claim and ignores the old worker after a succes
   assert.equal(next.store.phase(id), "reading");
   next.store.recover();
   assert.equal(next.store.phase(id), "queued");
-  await next.run(id);
+  assert.deepEqual(next.store.queued(), [id]);
+  await next.run(next.store.queued()[0]);
+  assert.deepEqual(next.store.queued(), []);
   resume.resolve();
   await assert.rejects(old);
   assert.equal(store.manual(post, "operator", "click", f.link), id);
@@ -138,6 +140,7 @@ test("dispatched crash, lost completion reply and busy final commit are terminal
     if (db.isOpen) db.close();
     const next = open();
     next.store.recover();
+    assert.deepEqual(next.store.queued(), []);
     await next.run(next.store.published(post, f.link));
     assert.equal(next.store.phase(id), "uncertain");
     assert.equal(next.store.study(post), undefined);
@@ -215,7 +218,7 @@ test("independent workers racing at the final source read cannot both reserve th
 });
 
 test("incomplete refresh preserves the quiz, mismatch suppresses it, withdrawal fences queued work", async t => {
-  const { store, post, f, open, run } = setup(t);
+  const { store, post, f, open, run, policy } = setup(t);
   await run(store.published(post, f.link));
   f.broken = true;
   await assert.rejects(run(store.manual(post, "operator", "incomplete")));
@@ -232,8 +235,18 @@ test("incomplete refresh preserves the quiz, mismatch suppresses it, withdrawal 
   await assert.rejects(run(store.manual(post, "operator", "mismatch")));
   assert.equal(open().store.study(post), undefined);
   assert.equal(store.status(post).linked, true);
+  f.host.provider.send = async request => {
+    const response = await send(request);
+    if (request.url.includes("/referents")) policy.ready = false;
+    return response;
+  };
+  await assert.rejects(run(store.manual(post, "operator", "lapsed")));
+  assert.equal(store.study(post), undefined);
+  policy.ready = true;
   f.host.provider.send = send;
+  f.notes.push(passage(3, "A red light on the tower indicates the ferry has departed. The beacon changes color once it is clear of the harbor."));
   await run(store.manual(post, "operator", "restore"));
+  assert.deepEqual(store.status(post), { state: "unchanged", linked: true });
   assert.equal(store.study(post)?.questions.length, 2);
   const id = store.manual(post, "operator", "withdraw");
   store.withdraw(post);
@@ -241,7 +254,7 @@ test("incomplete refresh preserves the quiz, mismatch suppresses it, withdrawal 
   assert.equal(store.phase(id), "stale");
   assert.equal(store.study(post), undefined);
   assert.throws(() => store.manual(post, "operator", "retry"));
-  assert.equal(f.stages.length, 3);
+  assert.deepEqual(f.stages, ["write", "verify", "verify", "write"]);
 });
 
 test("a changed annotation stays withdrawn after budget refusal and after restart", async t => {
@@ -253,4 +266,68 @@ test("a changed annotation stays withdrawn after budget refusal and after restar
   assert.equal(store.phase(id), "failed");
   assert.equal(open().store.study(post), undefined);
   assert.equal(store.reserved(), 34);
+});
+
+test("damaged stored results fail the accepted refresh without a new source read or an immortal claim", async t => {
+  const { store, post, f, db, run, open } = setup(t);
+  await run(store.published(post, f.link));
+  const count = f.requests.length;
+  const id = store.manual(post, "operator", "broken");
+  db.exec("UPDATE trivia_posts SET snapshot='{}'");
+  await assert.rejects(run(id));
+  const next = open();
+  next.store.recover();
+  assert.equal(next.store.phase(id), "failed");
+  assert.equal(next.store.status(post).state, "failed");
+  assert.equal(next.store.study(post), undefined);
+  assert.equal(f.requests.length, count);
+  assert.equal(next.store.reserved(), 34);
+  assert.equal(db.prepare("SELECT snapshot FROM trivia_posts").get()?.snapshot, "{}");
+});
+
+test("interrupting the Effect during dispatch never starts a verifier or accepts a late result", async t => {
+  const { store, f, post } = setup(t);
+  const id = store.published(post, f.link);
+  const controller = new AbortController();
+  const complete = f.host.complete;
+  f.host.complete = async request => {
+    const reply = await complete(request);
+    controller.abort();
+    return reply;
+  };
+  await assert.rejects(Effect.runPromise(triviaStep(store, id, f.host), { signal: controller.signal }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.stages, ["write"]);
+  assert.equal(store.phase(id), "uncertain");
+  assert.equal(store.study(post), undefined);
+  assert.equal(store.reserved(), 34);
+});
+
+test("queued work is discoverable after all handles close and stale workers cannot use another community", async t => {
+  const { post, policy, store, run, f, db, open } = setup(t, 34);
+  const first = store.published(post, f.link);
+  const second = { ...post, postId: "second", submissionId: "submission-two" };
+  store.register(second);
+  const secondId = store.published(second, f.link);
+  db.close();
+  const next = open();
+  next.store.recover();
+  assert.deepEqual(next.store.queued(1), [first]);
+  assert.deepEqual(next.store.queued(), [first, secondId]);
+  const other = triviaStore(next.db, "elsewhere", () => policy);
+  assert.deepEqual(other.queued(), []);
+  await assert.rejects(Effect.runPromise(triviaStep(other, first, f.host)));
+  await assert.rejects(run(first));
+  const send = f.host.provider.send;
+  f.host.provider.send = async request => {
+    const response = await send(request);
+    if (f.requests.length === 4) policy.outputNanoUsd++;
+    return response;
+  };
+  await assert.rejects(next.run(first));
+  assert.deepEqual(f.stages, []);
+  policy.outputNanoUsd--;
+  await next.run(secondId);
+  assert.equal(next.store.reserved(), 34);
+  assert.equal(other.reserved(), 0);
 });
