@@ -512,7 +512,7 @@ export async function writeCommunityCopy(input: {
         issuer, currentDigest: input.about?.runtimePolicyDigest }, input.migrationPlan);
       const journal = databases.findIndex(row => row.name === "state/" + PIN_JOURNAL);
       const pins = typeof installation === "string" ? undefined : videoPinReport(appCopy,
-        journal < 0 ? undefined : join(work, String(journal)), installation.installationId, installation.config);
+        journal < 0 ? undefined : join(work, String(journal)), installation.installationId, installation.config, ANSWERED);
       if (primary) {
         // These bytes can change after the first check. Never finish a copy with a different pair.
         const pem = bytes.get(primary.tlsCertFile);
@@ -535,7 +535,7 @@ export async function writeCommunityCopy(input: {
       if (indexGone) notComplete.push({ object: `state/${OBJECTS}`, reason: "the index of all media is missing on the server" });
       for (const object of unnamed) notComplete.push({ object, reason: "the site's index of media does not name it" });
       const media = notComplete.length;
-      for (const reason of pins?.losses ?? []) notComplete.push({ object: "state/" + PIN_JOURNAL, reason });
+      if (pins?.problem) notComplete.push({ object: "state/" + PIN_JOURNAL, reason: pins.problem });
       const renewed = files.some(row => row.name.startsWith("state/") && RENEWED.test(row.name.slice("state/".length)));
       if (renewed)
         notComplete.push({ object: "publishing permission", reason: "it was renewed, and a return cannot bring such a site back yet" });
@@ -570,6 +570,7 @@ export async function writeCommunityCopy(input: {
       await writer.file(REPORT, text.length, [text]); count++;
       // The machine that pulls reads a short answer, in which no list of media hides a file
       // that the site needs. The copy has the whole lists.
+      if (pins?.short) notComplete[media]!.reason = pins.short;
       const first = notComplete.length > ANSWERED ? [...notComplete.slice(media), ...notComplete.slice(0, media)] : notComplete;
       const more = Object.fromEntries(Object.entries(report).filter(([, rows]) => rows.length > ANSWERED).map(([list, rows]) => [list, rows.length]));
       const finished = await writer.finish({ ...holds, files: count, databases: databases.length, objects: copied.size,

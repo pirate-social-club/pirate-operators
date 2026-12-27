@@ -54,7 +54,7 @@ function confirmedPurchases(pins: DatabaseSync, installationId: string) {
 
 /** Both paths are private SQLite snapshots. Never start the executor here:
  * it would initialize a missing journal or fill in its installation ID. */
-export function videoPinReport(application: string, journal: string | undefined, installationId: string, config: VideoPinSite) {
+export function videoPinReport(application: string, journal: string | undefined, installationId: string, config: VideoPinSite, limit: number) {
   const db = new DatabaseSync(application, { readOnly: true });
   let pins: DatabaseSync | undefined;
   const carried = new Set<string>(), missing = new Map<string, string>();
@@ -70,12 +70,16 @@ export function videoPinReport(application: string, journal: string | undefined,
     for (const { id, scope, intent } of purchases(db, config)) {
       if (!carried.has(id) && !confirmed?.(id, scope, intent)) missing.set(id, scope.role);
     }
-    // A copied hold is outstanding work, but the copy has preserved it.
-    // Report each newly missing operation once, even on repeated media rows.
-    const losses = [...missing].map(([id, role]) =>
-      `Published video lacks storage records for ${role} purchase ${id} (new losses: ${missing.size})`);
-    return { carried: carried.size, losses };
-  } catch { return { carried: carried.size, losses: ["Published video storage records could not be checked"] }; }
+    // One warning per journal, one name per lost operation. The archive
+    // keeps all the names even if the short answer has to truncate them.
+    const losses = [...missing].map(([id, role]) => `${role} purchase ${id}`);
+    const prefix = `Published video lacks storage records (new losses: ${losses.length}) for `;
+    return {
+      carried: carried.size,
+      problem: losses.length ? prefix + losses.join(", ") : undefined,
+      short: losses.length > limit ? prefix + losses.slice(0, limit).join(", ") + " (full list in the copy)" : undefined,
+    };
+  } catch { return { carried: carried.size, problem: "Published video storage records could not be checked" }; }
   finally { pins?.close(); db.close(); }
 }
 
