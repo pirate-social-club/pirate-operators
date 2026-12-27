@@ -55,7 +55,14 @@ export const DOUBT_WAIT_MS = LATE_ADD_MS + REFUSAL_PAUSE_MS;
 /** The site does not wait longer for the answer. */
 const HELD_MS = 5_000;
 
-export const videoPinSchema = `CREATE TABLE IF NOT EXISTS video_pin_removals(
+// The original row may be missing or name a different file. Keep every
+// address the application bound to the same operation across returns.
+export const returnedFilesSchema = `CREATE TABLE IF NOT EXISTS pin_returned_files(
+  operation_id TEXT NOT NULL, uri TEXT NOT NULL, PRIMARY KEY(operation_id, uri)
+);`;
+
+export const videoPinSchema = `${returnedFilesSchema}
+CREATE TABLE IF NOT EXISTS video_pin_removals(
   operation_id TEXT PRIMARY KEY, completed INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS video_pin_removal_attempts(
@@ -171,6 +178,26 @@ export async function freeRefusedPin(
   return updated!.meta.changes === 1;
 }
 
+/** A held purchase owns the address from the application, never the one
+ * from its disputed row. An unbound root still forbids deletion, but cannot
+ * take over responsibility for the last real reference. */
+export async function sharedRoot(db: D1Database, id: string, uri: string) {
+  if (await hasDoubt(db, videoHold.root(uri))) {
+    const owner = await db.prepare(`SELECT 1 FROM pin_returned_files f
+      JOIN pin_returned_doubt d ON d.operation_id=? || f.operation_id
+      WHERE f.operation_id<>? AND f.uri=?`).bind(videoHold.purchase, id, uri).first();
+    insist(owner, "video_unpin_pending", 503);
+    return true;
+  }
+  const { results } = await db.prepare(
+    `SELECT f.provider_receipt_json,f.result_json FROM funded_pins f
+     WHERE f.operation_id<>? AND f.state<>'prepared' AND json_extract(f.intent_json,'$.uri')=?
+       AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=f.operation_id)
+       AND NOT EXISTS(SELECT 1 FROM pin_returned_doubt d WHERE d.operation_id=? || f.operation_id)`,
+  ).bind(id, uri, videoHold.purchase).all<{ provider_receipt_json: string | null; result_json: string | null }>();
+  return results.some(row => row.result_json !== null || pinRefusalStatus(row.provider_receipt_json) === null);
+}
+
 /** Also removes the files of songs, under the same records. */
 export async function removeRoot(
   db: D1Database,
@@ -183,7 +210,7 @@ export async function removeRoot(
 ) {
   // Song withdrawals also reach this function. Never delete a root that
   // a posted video still owns, even if its funded row was lost.
-  if (await hasDoubt(db, videoHold.root("ipfs://" + cid))) return;
+  insist(!await hasDoubt(db, videoHold.root("ipfs://" + cid)), "video_unpin_pending", 503);
   const ask = (verb: "ls" | "rm") =>
     send(
       new Request(
@@ -429,20 +456,7 @@ export function videoPins(
         pinRefusalStatus(row.provider_receipt_json) !== null;
       if (row && row.state !== "prepared" && !definitelyUnstored) {
         const uri = ipfsUri(intent.uri);
-        const { results: others } = await db
-          .prepare(
-            `SELECT f.provider_receipt_json,f.result_json FROM funded_pins f
-          WHERE f.operation_id<>? AND f.state<>'prepared' AND json_extract(f.intent_json,'$.uri')=?
-          AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=f.operation_id)`,
-          )
-          .bind(id, uri)
-          .all<{ provider_receipt_json: string | null; result_json: string | null }>();
-        const shared = await hasDoubt(db, videoHold.root(uri)) || others.some(
-          (other) =>
-            other.result_json !== null ||
-            pinRefusalStatus(other.provider_receipt_json) === null,
-        );
-        if (!shared) {
+        if (!await sharedRoot(db, id, uri)) {
           insist(row.generation, "community_pin_generation_unknown", 409);
           let settled = row.state === "confirmed";
           if (!settled) {

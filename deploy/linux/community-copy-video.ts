@@ -6,7 +6,7 @@ import { web2NativeOriginal } from "../../packages/community/web2-native-busines
 import type { MediaRecord } from "../../packages/community-media/contracts.ts";
 import { videoPinScope, type VideoPinSite } from "../../packages/community-media/video-pin.ts";
 import { videoRemoved } from "../../services/community-video-publication.ts";
-import { videoHold } from "./community-video-pins.ts";
+import { returnedFilesSchema, videoHold } from "./community-video-pins.ts";
 
 export const PIN_JOURNAL = "wizard/community-pin-journal/pin-journal.sqlite";
 const has = (db: DatabaseSync, table: string) =>
@@ -54,21 +54,26 @@ function confirmedPurchases(pins: DatabaseSync, installationId: string) {
 
 /** Both paths are private SQLite snapshots. Never start the executor here:
  * it would initialize a missing journal or fill in its installation ID. */
-export function videoPinsFit(application: string, journal: string | undefined, installationId: string, config: VideoPinSite) {
+export function videoPinProblem(application: string, journal: string | undefined, installationId: string, config: VideoPinSite) {
   const db = new DatabaseSync(application, { readOnly: true });
   let pins: DatabaseSync | undefined;
   try {
-    let confirmed: ReturnType<typeof confirmedPurchases> | undefined;
-    for (const { id, scope, intent } of purchases(db, config)) {
-      if (!confirmed) {
-        if (!journal) return false;
-        pins = new DatabaseSync(journal, { readOnly: true });
-        confirmed = confirmedPurchases(pins, installationId);
-      }
-      if (!confirmed(id, scope, intent)) return false;
+    pins = journal ? new DatabaseSync(journal, { readOnly: true }) : undefined;
+    const confirmed = pins && confirmedPurchases(pins, installationId);
+    const carried = new Set<string>(), missing = new Set<string>();
+    // A hold remains a responsibility even when a later application snapshot
+    // no longer lists the post. Only the purchase key names an operation.
+    if (pins && has(pins, "pin_returned_doubt")) {
+      for (const row of pins.prepare("SELECT operation_id FROM pin_returned_doubt WHERE operation_id GLOB ?").iterate(videoHold.purchase + "*"))
+        carried.add(String(row.operation_id).slice(videoHold.purchase.length));
     }
-    return true;
-  } catch { return false; } finally { pins?.close(); db.close(); }
+    for (const { id, scope, intent } of purchases(db, config)) {
+      if (!carried.has(id) && !confirmed?.(id, scope, intent)) missing.add(id);
+    }
+    if (carried.size || missing.size)
+      return `Published video storage records needed for withdrawal (carried holds: ${carried.size}, new losses: ${missing.size})`;
+  } catch { return "Published video storage records could not be checked"; }
+  finally { pins?.close(); db.close(); }
 }
 
 /** A signed removal carries an intent even for an upload that never started.
@@ -78,7 +83,7 @@ export function videoPinsFit(application: string, journal: string | undefined, i
 export async function keepMissingVideoPins(state: string, names: string[]) {
   const file = join(state, PIN_JOURNAL);
   let pins: DatabaseSync | undefined;
-  let remember: StatementSync | undefined;
+  let remember: StatementSync | undefined, protect: StatementSync | undefined;
   try {
     for (const name of names) {
       if (!name.startsWith("data/db/") || !name.endsWith(".sqlite")) continue;
@@ -102,8 +107,10 @@ export async function keepMissingVideoPins(state: string, names: string[]) {
           }
           confirmed ??= confirmedPurchases(pins, record.body.installationId);
           if (confirmed(id, scope, intent)) continue;
-          if (!remember) {
-            pins.exec("CREATE TABLE IF NOT EXISTS pin_returned_doubt (operation_id TEXT PRIMARY KEY)");
+          if (!remember || !protect) {
+            pins.exec(`CREATE TABLE IF NOT EXISTS pin_returned_doubt (operation_id TEXT PRIMARY KEY);
+              ${returnedFilesSchema}`);
+            protect = pins.prepare("INSERT OR IGNORE INTO pin_returned_files(operation_id, uri) VALUES(?,?)");
             remember = pins.prepare("INSERT OR IGNORE INTO pin_returned_doubt(operation_id) VALUES(?)");
           }
           // Keep the ordinary retry fence too. The application binds the
@@ -112,6 +119,7 @@ export async function keepMissingVideoPins(state: string, names: string[]) {
           remember.run(videoHold.purchase + id);
           remember.run(videoHold.intent(id, intent));
           remember.run(videoHold.root(intent.uri));
+          protect.run(id, intent.uri);
         }
       } finally { db.close(); }
     }

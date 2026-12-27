@@ -13,7 +13,7 @@ import { backup, DatabaseSync } from "node:sqlite";
 import type { D1Database } from "@cloudflare/workers-types";
 import { primaryFolder, type policyFiles, AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { BACKEND, damagedTogether, ENS_ADMISSION, IDENTITIES, installationProblems, ISSUER_PUBLIC, READ_ALONE, reads, TOGETHER, type CopiedInstallation, type CopiedSite } from "./community-copy-checks.ts";
-import { PIN_JOURNAL, videoPinsFit } from "./community-copy-video.ts";
+import { PIN_JOURNAL, videoPinProblem } from "./community-copy-video.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { recordCompleteCopy } from "./community-copy-status.ts";
 import { sqliteD1 } from "./d1-sqlite.ts";
@@ -511,7 +511,7 @@ export async function writeCommunityCopy(input: {
       const installation = await installationRecord(appCopy, { database: application[0]![1].name, files: bytes,
         issuer, currentDigest: input.about?.runtimePolicyDigest }, input.migrationPlan);
       const journal = databases.findIndex(row => row.name === "state/" + PIN_JOURNAL);
-      const missingPins = typeof installation !== "string" && !videoPinsFit(appCopy,
+      const missingPins = typeof installation !== "string" && videoPinProblem(appCopy,
         journal < 0 ? undefined : join(work, String(journal)), installation.installationId, installation.config);
       if (primary) {
         // These bytes can change after the first check. Never finish a copy with a different pair.
@@ -535,8 +535,7 @@ export async function writeCommunityCopy(input: {
       if (indexGone) notComplete.push({ object: `state/${OBJECTS}`, reason: "the index of all media is missing on the server" });
       for (const object of unnamed) notComplete.push({ object, reason: "the site's index of media does not name it" });
       const media = notComplete.length;
-      if (missingPins) notComplete.push({ object: "state/" + PIN_JOURNAL,
-        reason: "a published video lacks matching storage records needed for withdrawal" });
+      if (missingPins) notComplete.push({ object: "state/" + PIN_JOURNAL, reason: missingPins });
       const renewed = files.some(row => row.name.startsWith("state/") && RENEWED.test(row.name.slice("state/".length)));
       if (renewed)
         notComplete.push({ object: "publishing permission", reason: "it was renewed, and a return cannot bring such a site back yet" });

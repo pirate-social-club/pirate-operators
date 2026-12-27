@@ -41,6 +41,7 @@ import {
   type TrustAnchor,
 } from "./installed-records.ts";
 import { installedExecutionPaths, type Web2BootstrapRelease } from "./installed-release.ts";
+import { removalCounts } from "./web2-pin-status.ts";
 import { inspectAppRestarts, isAppRecordPhase } from "./web2-app-watch.ts";
 import { inspectOptionalNames, isNameRecordPhase, recordedProcess, type BootNameRecords } from "./web2-host-inspect-names.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
@@ -854,9 +855,7 @@ async function inspectPinJournal(
     }
     const tables = new Set((db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all() as Array<{ name: string }>).map((r) => r.name));
     const hasRem = tables.has("video_pin_removals") && tables.has("video_pin_removal_attempts");
-    const rem = hasRem
-      ? (db.prepare("SELECT count(*) FILTER (WHERE completed=0) pending, count(*) FILTER (WHERE completed=1) completed FROM video_pin_removals").get() as { pending: number; completed: number })
-      : { pending: 0, completed: 0 };
+    const rem = removalCounts(db, hasRem);
     const remSql = hasRem ? "EXISTS (SELECT 1 FROM video_pin_removals r WHERE r.operation_id=f.operation_id AND r.completed=1)" : "0";
     const pins = db.prepare(
       `WITH pins AS (SELECT f.*, ${remSql} AS removed FROM funded_pins f)
@@ -888,7 +887,7 @@ async function inspectPinJournal(
       counts: {
         prepared: Number(pins.prepared), running: Number(pins.running),
         uncertain: Number(pins.uncertain), confirmed: Number(pins.confirmed),
-        pendingRemovals: Number(rem.pending), completedRemovals: Number(rem.completed),
+        ...rem,
         reservedHolds: Number(holds.n),
       },
       ownerReleasesCount, spendingBudgetsCount,
