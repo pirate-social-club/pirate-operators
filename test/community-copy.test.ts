@@ -15,7 +15,7 @@ import { test, type TestContext } from "node:test";
 import { Miniflare } from "miniflare";
 import { copyWriter, readPublicKey } from "../deploy/linux/community-copy-format.ts";
 import { clearCopyWork, writeCommunityCopy } from "../deploy/linux/community-copy.ts";
-import { LAST_COMPLETE_COPY, readBackupCopy } from "../deploy/linux/community-copy-status.ts";
+import { LAST_COMPLETE_COPY, readBackupCopy, recordCompleteCopy } from "../deploy/linux/community-copy-status.ts";
 import { damagedTogether, type CopiedSite } from "../deploy/linux/community-copy-checks.ts";
 import { copiedNames, returnedRedirect } from "../deploy/linux/community-return-names.ts";
 import { placeHostReturn } from "../deploy/linux/web2-host-return.ts";
@@ -346,7 +346,7 @@ ${line}
   for (const name of [today, linked, inside, ...others]) await rm(join(copies, name), { recursive: true });
 
   // Nothing that failed or is cut off gets a name, and the good copy stays.
-  const names = await readdir(copies);
+  const names = await readdir(copies), prior = await readFile(join(state, LAST_COMPLETE_COPY));
   const failing: [name: string, line: string, code: string][] = [
     // The connection ends early and says nothing, or it breaks after the last byte.
     ["ssh-cut", "copy 2>/dev/null | head -c 3000000", "copy_incomplete"],
@@ -358,6 +358,7 @@ ${line}
   for (const [name, line, code] of failing) {
     await assert.rejects(run(await ssh(name, line)), (error: Error) => error.message === code, name);
     assert.deepEqual(await readdir(copies), names, name);
+    assert.deepEqual(await readFile(join(state, LAST_COMPLETE_COPY)), prior, name);
     assert.deepEqual(await leftovers(), [], name);
   }
 
@@ -898,6 +899,82 @@ async function smallSite(t: TestContext) {
   return { folder, database, notComplete: async (about?: CopiedSite) =>
     (await copyAndOpen(folder, roomy, { keys: [], tokens: [] }, await mkdtemp(join(folder, "a-")), about)).done.notComplete };
 }
+
+// Exercise both trips through the pulling tool. The transport can lose a reply,
+// alter the receipt or fail the local save after the last byte arrived.
+async function receiptPull(folder: string, publicKeyFile: string, transfer = "copy", receipt = "copy") {
+  const place = await mkdtemp(join(folder, "pull-")), ssh = join(place, "ssh");
+  await writeFile(ssh, `#!/bin/bash
+cat >/dev/null
+set -- \${@: -1}
+site=$6 key=$7
+copy() { "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${folder}" "$site" "$key"; }
+place="${place}"
+if [[ $key = saved-* ]]; then
+  test -f "$place"/*.copy || exit 1
+  ${receipt}
+else
+  ${transfer}
+fi
+`, { mode: 0o700 });
+  return { place, run: () => pull({ server: "fixture", site: SITE, publicKeyFile, folder: place, ssh }) };
+}
+
+test("a finished stream alone leaves the older backup and reminder in Settings", async t => {
+  const { folder, notComplete } = await smallSite(t), state = join(folder, "state");
+  const at = Date.now() - 3 * 86_400_000;
+  await recordCompleteCopy(state, new Date(at).toISOString());
+  assert.deepEqual(await notComplete(), []);
+  assert.deepEqual(await readBackupCopy(state), { at, overdue: true });
+});
+
+test("a failed verification or local save leaves the previous backup time intact", async t => {
+  const { folder } = await smallSite(t), state = join(folder, "state");
+  const { publicKey } = await createKey(join(folder, "recipient"));
+  const at = Date.now() - 3 * 86_400_000;
+  await recordCompleteCopy(state, new Date(at).toISOString());
+  for (const [transfer, failure] of [
+    [`copy 2> >(sed 's/"bytes":/"bytes":1/' >&2)`, /copy_not_what_the_server_sent/],
+    ['copy && unlink "$place"/.*.partial', /ENOENT/],
+  ] as const) {
+    const { run, place } = await receiptPull(folder, publicKey, transfer);
+    await assert.rejects(run(), failure);
+    assert.deepEqual(await readdir(place), ["ssh"]);
+    assert.deepEqual(await readBackupCopy(state), { at, overdue: true });
+  }
+});
+
+test("only the receipt for the verified saved file advances the backup time", { timeout: 120_000 }, async t => {
+  const { folder } = await smallSite(t), state = join(folder, "state"), marker = join(state, LAST_COMPLETE_COPY);
+  const { privateKey, publicKey } = await createKey(join(folder, "recipient"));
+  const at = Date.now() - 3 * 86_400_000;
+  await recordCompleteCopy(state, new Date(at).toISOString());
+  const prior = await readFile(marker);
+  for (const [label, receipt] of [["lost", "exit 255"], ["different", `key=saved-${"0".repeat(64)}; copy`]] as const) {
+    const { place, run } = await receiptPull(folder, publicKey, "copy", receipt);
+    await assert.rejects(run(), /copy_receipt_unconfirmed/, label);
+    assert.deepEqual(await readFile(marker), prior, label);
+    assert.deepEqual(await readBackupCopy(state), { at, overdue: true });
+    const names = await readdir(place);
+    const copies = names.filter(name => name.endsWith(".copy"));
+    assert.equal(copies.length, 1);
+    const opened = await openCopy({ copy: join(place, copies[0]!), privateKeyFile: privateKey, folder: join(place, "opened") });
+    assert.deepEqual(opened.notComplete, []);
+  }
+  const { run } = await receiptPull(folder, publicKey);
+  const saved = await run();
+  assert.deepEqual(saved.notComplete, []);
+  assert.deepEqual(await readBackupCopy(state), { at: Date.parse(String(saved.createdAt)), overdue: false });
+});
+
+test("a pull from an older site needs no second command", async t => {
+  const { folder } = await smallSite(t);
+  const { privateKey, publicKey } = await createKey(join(folder, "recipient"));
+  const { run, place } = await receiptPull(folder, publicKey, `copy 2> >(sed 's/,"receipt":"sha256"//g' >&2)`, "exit 1");
+  const saved = await run();
+  const opened = await openCopy({ copy: String(saved.copy), privateKeyFile: privateKey, folder: join(place, "opened") });
+  assert.deepEqual(opened.notComplete, []);
+});
 
 // Way to fail: the site wrote into its new index by itself, so the index is not empty
 // and the copy says that nothing is missing. This is its own test, because an older
@@ -2196,14 +2273,18 @@ test("a copy without the record of the installation is not called complete and n
     assert.equal(existsSync(join(folder, "state", LAST_COMPLETE_COPY)), false, label);
   }
 
-  // A valid upgraded site is called complete and notes when the complete copy left.
+  // A valid upgraded site is called complete and notes the time after the pull.
   const { folder, notComplete } = await smallSite(t);
   const db = new DatabaseSync(join(folder, one));
   addUpgrade(db);
   db.exec(recordSchema);
   db.close();
   assert.deepEqual(await notComplete(), []);
+  const { publicKey } = await createKey(join(folder, "recipient"));
+  const saved = await (await receiptPull(folder, publicKey)).run();
+  assert.deepEqual(saved.notComplete, []);
   const status = await readBackupCopy(join(folder, "state"));
+  assert.equal(status.at, Date.parse(String(saved.createdAt)));
   assert.equal(status.overdue, false);
   assert.equal(typeof status.at, "number");
 });
