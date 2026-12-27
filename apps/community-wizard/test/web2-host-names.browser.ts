@@ -84,7 +84,9 @@ test("the owner opens one link, enters both names and sees what to set", async (
   }
 });
 
-test("the paired owner selects the native member address and reviews the optional gateway", async ({ page }) => {
+for (const firstVisit of [false, true]) test(firstVisit
+  ? "a fresh primary reaches member approval from a blank name without contacting the resolver"
+  : "the paired owner selects the native member address and reviews the optional gateway", async ({ page }) => {
   const base = await realpath(await mkdtemp(join(tmpdir(), "member-page-")));
   for (const name of ["names", "redirects"]) await mkdir(join(base, name), { mode: 0o700 });
   const [frontPort, innerPort] = await availablePorts(2);
@@ -98,7 +100,35 @@ test("the paired owner selects the native member address and reviews the optiona
       version: "1.0.0+aaaaaaaa", inventorySha256: "b".repeat(64), packerSha256: "d".repeat(64),
       phone: { ipv4: serverIpv4, revision: 2, publicKey: Buffer.alloc(32, 7).toString("base64url") } },
   };
-  const served = await serveHostNames(cfg);
+  let lookups = 0;
+  const unavailable: typeof hostEnsName = async ({ ensName }) => {
+    lookups++;
+    return { state: "rpc_unavailable" as const, ensName, reason: "ens_rpc_unavailable" };
+  };
+  if (firstVisit) {
+    const { member, ...common } = cfg;
+    const names = { ...common, offer: ["ens" as const], freshPrimary: true as const };
+    const first = await serveHostNames(names, { readEns: unavailable });
+    try {
+      await page.goto(/^Then open (\S+)$/m.exec(await readFile(first.accessFile, "utf8"))![1]!);
+      const input = page.getByLabel("ENS name");
+      await expect(input).toHaveValue("");
+      await input.fill("site.eth");
+      await page.getByRole("button", { name: "Save" }).click();
+      await expect(page.getByRole("button", { name: "Finish" }).or(page.getByText(/Couldn.t read this name/))).toBeVisible();
+      expect(lookups).toBe(0);
+      await page.getByRole("button", { name: "Finish" }).click();
+      await expect(page.getByText("You can close this page.")).toBeVisible();
+      await first.done;
+      const saved = JSON.parse(await readFile(join(cfg.directory, "names.json"), "utf8"));
+      expect(saved.ens).toBe(member.ens);
+      cfg.member.ens = saved.ens;
+    } finally {
+      await first.close();
+      await page.goto("about:blank");
+    }
+  }
+  const served = await serveHostNames(cfg, { readEns: unavailable });
   try {
     await page.goto(/^Then open (\S+)$/m.exec(await readFile(served.accessFile, "utf8"))![1]!);
     const review = page.getByRole("button", { name: "Review addresses" });
@@ -114,6 +144,7 @@ test("the paired owner selects the native member address and reviews the optiona
     await review.click();
     for (const text of ["https://club.example", "https://site.eth", "https://site.eth.limo"])
       await expect(page.getByText(text, { exact: true })).toBeVisible();
+    expect(lookups).toBe(0);
     await page.getByRole("button", { name: "Approve addresses" }).click();
     await expect(page.getByText("You can close this page.")).toBeVisible();
     await served.done;
