@@ -33,6 +33,26 @@ import { laterToken } from "./telegram-token-change.ts";
 import { telegramWorkAuthorityLost } from "./telegram-work-claim.ts";
 import { readTelegramSpeechJob } from "./telegram-job-privacy.ts";
 
+// Telegram can restart its sequence at a lower number after a quiet week.
+// Keep the numeric key for in-flight equality checks. An older installation
+// has no timestamp, so its number cannot order a newly arriving command.
+// Call inside the same transaction as the command or stop.
+export function claimTelegramControl(grants: TelegramGrants, actor: ChatActor, id: number, createdAt: number) {
+  const owner = actorKey(actor);
+  const at = grants.store.get<number>("control-at:" + owner);
+  // Order nearby arrivals by number. Across a reset the newer arrival
+  // wins, regardless of which alarm or retry runs first.
+  if (typeof at === "number") {
+    const elapsed = createdAt - at;
+    if (elapsed <= -86_400_000) return false;
+    if (elapsed < 86_400_000 && (grants.store.get<number>("control:" + owner) ?? -1) > id)
+      return false;
+  }
+  grants.store.set("control:" + owner, id);
+  grants.store.set("control-at:" + owner, Math.max(at ?? createdAt, createdAt));
+  return true;
+}
+
 /** The durable link identifies the association. Its version is from linking. */
 function sameLinkedGrant(
   stored: TelegramGrant | null | undefined,
@@ -166,14 +186,12 @@ export class TelegramStudyService {
   }
   /** Ends the guest's open lesson. Null if there is none, if the lesson belongs
    * to an account, or if the guest has chosen something since this update. */
-  stop(actor: ChatActor, updateId: number): TelegramEndedLesson | null {
+  stop(actor: ChatActor, updateId: number, createdAt: number): TelegramEndedLesson | null {
     const grants = this.options.grants;
     return grants.store.transaction(() => {
       grants.binding(actor);
-      const controlKey = `control:${actorKey(actor)}`;
-      if ((grants.store.get<number>(controlKey) ?? -1) > updateId) return null;
       // A song picked before this must not start after it.
-      grants.store.set(controlKey, updateId);
+      if (!claimTelegramControl(grants, actor, updateId, createdAt)) return null;
       const id = grants.store.get<string>(`active-session:${actorKey(actor)}`),
         session = id
           ? grants.store.get<TelegramStudySession>(this.sessionKey(actor, id))
