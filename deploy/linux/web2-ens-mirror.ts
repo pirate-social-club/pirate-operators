@@ -361,7 +361,7 @@ export async function openProductionWeb2EnsMirror(input: MirrorBinding & {
   });
   if (!admission) return undefined;
   if (admission.receipt.schema === "pirate.member-offline-check/1") {
-    insist(expectedSha256 && extractConfiguredMirrors(input.bindingPolicy.graph).includes(admission.receipt.rootCid),
+    insist(expectedSha256 && extractConfiguredMirrors(bindingPolicy.graph).includes(admission.receipt.rootCid),
       "web2_ens_mirror_admission_pin_mismatch", 409);
   }
 
