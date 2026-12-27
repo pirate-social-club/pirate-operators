@@ -143,7 +143,7 @@ async function postOf(ports: PostingPorts, hash: Hex): Promise<Found | null> {
         { operation_id, request_hash, prepared_json } = (isCreate ? create : archived?.operation ?? journal.hide)!;
       return {
         post: { ...row, operation_id, request_hash, prepared_json },
-        confirmed: isCreate ? !!journal.transactionHash : !archived && !!journal.removed,
+        confirmed: isCreate ? !!journal.transactionHash : !archived && !!(journal.removed || journal.kept),
         ended: isCreate ? !!create?.revertedHash : !!archived,
         media,
       };
@@ -265,12 +265,12 @@ async function end(found: Found, tx: StoredTransaction, ports: PostingPorts, cos
       await videos.save(media, {
         // There is nothing left to remove. A removal that was sent keeps its
         // nonce, so it is looked after like one that is finished.
-        videoPost: { ...journal, transactionHash: undefined, operation: refused, ...(journal.hide ? { removed: true } : {}) },
+        videoPost: { ...journal, transactionHash: undefined, operation: refused, ...(journal.hide && !journal.kept ? { removed: true } : {}) },
         ...(terminal(media) ? {} : { state: "expired" as const, erasePending: true, error: OUTDATED_SONG }),
       });
     } else if (journal.transactionHash) {
       // The video is still there. The sweep signs its removal anew.
-      await videos.save(media, { videoPost: { ...journal, removed: false }, erasePending: true });
+      await videos.save(media, { videoPost: { ...journal, kept: undefined, removed: false }, erasePending: true });
     }
   }
 }

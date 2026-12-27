@@ -856,12 +856,6 @@ async function inspectPinJournal(
     const tables = new Set((db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all() as Array<{ name: string }>).map((r) => r.name));
     const hasRem = tables.has("video_pin_removals") && tables.has("video_pin_removal_attempts");
     const rem = removalCounts(db, hasRem);
-    if ("unverifiedBucketRemovals" in rem && rem.unverifiedBucketRemovals) {
-      explanations.push({
-        stage: "pin_journal", field: "unverifiedBucketRemovals", code: "community_storage_bucket_unverified",
-        explanation: "Some removals are still pending because the backup cannot verify the original storage bucket. A shared file cannot identify it.",
-      });
-    }
     const remSql = hasRem ? "EXISTS (SELECT 1 FROM video_pin_removals r WHERE r.operation_id=f.operation_id AND r.completed=1)" : "0";
     const pins = db.prepare(
       `WITH pins AS (SELECT f.*, ${remSql} AS removed FROM funded_pins f)

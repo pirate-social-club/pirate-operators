@@ -137,6 +137,7 @@ export interface VideoJournal {
     reason: "unsent" | "reverted" | "publisher_changed";
   }[];
   removed?: boolean;
+  kept?: "community_return";
   /** The chain already had the removal, and this journal did not know it. */
   hiddenBefore?: true;
   /** Set by an earlier release on a hide it could not finish. Dropped when

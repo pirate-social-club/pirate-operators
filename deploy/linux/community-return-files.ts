@@ -7,8 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { hash, privateDirectory, syncDirectory } from "./backend-state.ts";
 import { DATABASES, RENEWED, type CopyRoot } from "./community-copy-files.ts";
-import { keepMissingPublishedPins, PIN_JOURNAL } from "./community-copy-video.ts";
-import { videoHold } from "./community-video-pins.ts";
+import { saveReturnedPins, PIN_JOURNAL } from "./community-copy-video.ts";
 import { RETURNED_TOKENS, type ReturnedTokens } from "./community-media-storage.ts";
 import { RETURN_GUARD } from "./maintenance-guard.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
@@ -133,10 +132,8 @@ function storedRoots(state: string, names: string[]) {
         const liveBucket = filterGone
           ? " AND operation_id NOT IN (SELECT operation_id FROM pin_credentials WHERE generation <= ?)"
           : "";
-        const held = hasTable(db, "pin_returned_doubt")
-          ? " AND NOT EXISTS (SELECT 1 FROM pin_returned_doubt d WHERE d.operation_id=? || funded_pins.operation_id)"
-          : "";
-        const baseParams = [...(filterGone ? [gone] : []), ...(held ? [videoHold.purchase] : [])];
+        const held = " AND NOT EXISTS (SELECT 1 FROM pin_returned_files d WHERE d.operation_id=funded_pins.operation_id AND lost=1)";
+        const baseParams = filterGone ? [gone] : [];
         const pick = (extra: string, order: "ASC" | "DESC", limit: number, extraParams: (string | number)[] = []) =>
           (db
             .prepare(
@@ -328,7 +325,7 @@ export async function placeCommunityReturn(input: {
   const mark = JSON.stringify({ schema: RETURN_GUARD, copySha256 }) + "\n";
   const finished = await readOr(placed);
   if (finished !== undefined) {
-    const result = JSON.parse(finished) as { copySha256: string; placed: number; kept: string[] };
+    const result = JSON.parse(finished) as { copySha256: string; placed: number; kept: string[]; storageWarning?: string };
     assert(result.copySha256 === copySha256, "community_return_other_copy");
     await syncNames(input.state, [placed]); // The run that wrote it can have ended right after.
     return result;
@@ -371,8 +368,10 @@ export async function placeCommunityReturn(input: {
     written[root].push(target);
     count++;
   }
-  const journal = await keepMissingPublishedPins(input.state, names.state);
-  if (journal) written.state.push(journal);
+  const { file, ...warning } = await saveReturnedPins(input.state, names.state);
+  const inventory = await open(file, "r");
+  try { await inventory.sync(); } finally { await inventory.close(); }
+  written.state.push(file);
   // With only one token ever, the first one of this server has its number already.
   const highest = lastToken(join(opened, "state"), names.state), last = highest > 1 ? highest : 0;
   // Keep the generation high-water mark, but never sample a disputed
@@ -391,7 +390,7 @@ export async function placeCommunityReturn(input: {
   await write(join(input.setup, IDENTITIES), { text: JSON.stringify({ ...identities,
     swarmTokenSha256: createHash("sha256").update(token).digest("hex") }) + "\n" });
   await syncNames(input.setup, [join(input.setup, IDENTITIES)]);
-  const result = { copySha256, placed: count + 1, kept, identitiesSha256: hash(await readFile(join(input.setup, IDENTITIES))) };
+  const result = { copySha256, ...warning, placed: count + 1, kept, identitiesSha256: hash(await readFile(join(input.setup, IDENTITIES))) };
   await write(placed, { text: JSON.stringify(result) });
   await syncNames(input.state, [placed]);
   return result;

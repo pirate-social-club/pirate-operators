@@ -224,7 +224,7 @@ export async function replaceFailedHide(
   };
   insist(
     terminal(record) &&
-      !journal.removed &&
+      !journal.removed && !journal.kept &&
       journal.transactionHash &&
       operation.job_id === record.id &&
       operation.operation_id ===
@@ -341,7 +341,7 @@ export async function replaceOutdatedHide(
   insist(signedFor < config.configurationRevision, "video_configuration_behind", 503);
   insist(
     terminal(record) &&
-      !journal.removed &&
+      !journal.removed && !journal.kept &&
       journal.transactionHash &&
       operation.job_id === record.id &&
       operation.operation_id === hideId(journal.postId, history.at(-1)?.operation) &&

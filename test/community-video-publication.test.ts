@@ -5,7 +5,7 @@ import {
   ownerGrantDigest,
   validateOwnerGrant,
 } from "../packages/release/owner-grant.ts";
-import { mkdir, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, writeFile } from "node:fs/promises";
 import { placeCommunityReturn } from "../deploy/linux/community-return-files.ts";
 import { join } from "node:path";
 import {
@@ -475,7 +475,6 @@ for (const returned of [false, true]) test(
       for (const dir of ["state/maintenance", "state/data", "state/plans", "state/wizard", "state/service",
         "keys", "setup/public", "opened/keys", "opened/setup/public", "opened/state/wizard"])
         await mkdir(at(dir), { recursive: true, mode: 0o700 });
-      const { copyFile } = await import("node:fs/promises");
       await mkdir(at("opened/state/wizard/community-pin-journal"), { mode: 0o700 });
       await copyFile(at("pins/community-pin-journal/pin-journal.sqlite"), at("opened/state/wizard/community-pin-journal/pin-journal.sqlite"));
       await writeFile(at("opened/setup/public/identities.json"), "{}");
@@ -497,9 +496,11 @@ for (const returned of [false, true]) test(
       assert.equal((await play())?.status, 410);
       assert.equal((await f.service.feed()).items.length, 0);
       assert(objects.has(manifest.video.uri.slice(7)) && objects.has(event.manifestURI.slice(7)));
-      f.service.ports.video.pin = async () => assert.fail("settled withdrawal retried");
+      // Local late-object sweeps may still advance the row revision.
+      const again = t.mock.method(f.service.ports.video, "pin");
       await f.service.recover();
-      assert.equal((await f.repository.get(record.id)).revision, finished.revision);
+      assert.equal(again.mock.callCount(), 0);
+      assert.equal((await f.repository.get(record.id)).erasePending, false);
       return;
     }
     // A competing post has pinned the same output, then loses permission

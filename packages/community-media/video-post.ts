@@ -692,7 +692,7 @@ export async function verifiedVideoAt(
 ) {
   const journal = record.videoPost;
   insist(
-    journal?.transactionHash && !journal.removed,
+    journal?.transactionHash && !journal.removed && !journal.kept,
     "video_post_missing",
     503,
   );

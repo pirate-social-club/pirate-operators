@@ -10,7 +10,7 @@ import {
   videoPinSchema,
 } from "./community-video-pins.ts";
 import assert from "node:assert/strict";
-import { mkdir } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { openSqliteD1 } from "./d1-sqlite.ts";
 import { privateDirectory, type OperationLease } from "./backend-state.ts";
@@ -236,6 +236,12 @@ export async function openCommunityPinExecutor(
         .first("installation_id"),
       input.installationId,
     );
+    // A replacement journal must not silently forget an earlier return.
+    if (!await db.prepare("SELECT 1 FROM pin_returned_files WHERE operation_id='!'").first() &&
+        await stat(join(root, "../returned/placed.json")).catch(error => {
+          if (error.code !== "ENOENT") throw error;
+        }))
+      await db.exec("INSERT OR IGNORE INTO pin_returned_files(operation_id,uri,source,role) VALUES('*','','','')");
     await bucketsGone(db as unknown as D1Database, input);
   } catch (error) {
     db.close();
@@ -766,12 +772,15 @@ export async function openCommunityPinExecutor(
                 ON CONFLICT(operation_id) DO UPDATE SET sent_at=excluded.sent_at`,
                   )
                   .bind(operationId, nowMs(), operationId),
-                // Bind only a new dispatch. A later reconciliation cannot supply
-                // a missing name on behalf of the storage that received it.
+                // Bucket names serve only to check the next connection.
                 db.prepare(`INSERT INTO pin_storage_buckets(operation_id,bucket)
                   SELECT ?,? WHERE ${claimable}
                   ON CONFLICT(operation_id) DO UPDATE SET bucket=excluded.bucket`)
                   .bind(operationId, bucket ?? null, operationId),
+                // A job that survived the return protects even a later purchase.
+                db.prepare(`INSERT OR IGNORE INTO pin_returned_files(operation_id,uri,source,role)
+                  SELECT operation_id,?,source,role FROM pin_returned_files
+                  WHERE operation_id=? AND ${claimable}`).bind(intent.uri, operationId, operationId),
                 db
                   .prepare(
                     `UPDATE funded_pins SET state='running',provider_receipt_json=NULL
@@ -782,7 +791,7 @@ export async function openCommunityPinExecutor(
                   )
                   .bind(operationId),
               ]);
-              if (rows[3]!.results.length !== 1) return false;
+              if (rows[4]!.results.length !== 1) return false;
               insist(
                 (await generationForOperation()) === generation,
                 "community_pin_generation_changed",

@@ -1095,7 +1095,7 @@ for (const role of ["video", "manifest"] as const)
           const [add] = await Promise.allSettled([retry()]);
           await kept(request(published.postId, role));
           assert.equal(add.status, "rejected");
-          if (add.status === "rejected") assert.match(add.reason.message, attempt ? /video_pin_withdrawn/ : /video_pin_outcome_unknown/);
+          if (add.status === "rejected") assert.match(add.reason.message, attempt || fault === "old completion" ? /video_pin_withdrawn/ : /video_pin_outcome_unknown/);
           await assert.rejects(retry(), /video_pin_withdrawn/);
           assert.deepEqual(await pins.journal(videoId(role)), before);
           await kept(request(h("9"), role)); // Even a later request names the saved address.

@@ -7,7 +7,6 @@ import {
   type CommunityMediaStorage,
 } from "./community-media-storage.ts";
 import { privateDirectory, type OperationLease } from "./backend-state.ts";
-import { videoHold } from "./community-video-pins.ts";
 import { pinRefusalStatus } from "./pin-refusal.ts";
 import type { createManagedKeyClient } from "./managed-key-channel.ts";
 import type { IpfsTransport } from "../../packages/community/ipfs.ts";
@@ -19,17 +18,12 @@ function openRemovals(root: string) {
   const db = new DatabaseSync(file, { readOnly: true });
   try {
     if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='video_pin_removals'").get()) return [];
-    const doubt = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pin_returned_doubt'").get();
-    // For a disputed purchase only the posted intent can name the file.
-    // Include it even if the original row is absent or claims completion.
-    const linked = doubt && db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pin_returned_files'").get();
-    const ordinary = doubt ? "AND NOT EXISTS (SELECT 1 FROM pin_returned_doubt d WHERE d.operation_id=? || r.operation_id)" : "";
-    const protectedFiles = linked ? `
-      UNION SELECT f.uri FROM video_pin_removals r JOIN pin_returned_files f USING(operation_id)
-      JOIN pin_returned_doubt d ON d.operation_id=? || r.operation_id` : "";
+    const kept = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='view' AND name='kept_storage'").get()
+      ? `UNION SELECT uri FROM kept_storage k WHERE role<>'purchase' OR NOT EXISTS
+        (SELECT 1 FROM kept_storage a WHERE a.operation_id=k.operation_id AND a.role<>'purchase')` : "";
     return db.prepare(`SELECT DISTINCT json_extract(f.intent_json,'$.uri') AS uri FROM video_pin_removals r
       JOIN funded_pins f ON f.operation_id=r.operation_id WHERE r.completed=0 AND f.state<>'prepared'
-      ${ordinary} ${protectedFiles} LIMIT 100`).all(...(doubt ? [videoHold.purchase] : []), ...(linked ? [videoHold.purchase] : []))
+      ${kept} LIMIT 100`).all()
       .map(row => String(row.uri));
   } finally { db.close(); }
 }

@@ -106,7 +106,7 @@ async function outdatedPosts(ports: PostingPorts) {
       .prepare(
         `${video("operation", "json_extract(body,'$.videoPost.transactionHash') IS NULL AND json_extract(body,'$.videoPost.operation.revertedHash') IS NULL")}
          UNION ALL
-         ${video("hide", "json_extract(body,'$.videoPost.removed') IS NOT 1")}`,
+         ${video("hide", "json_extract(body,'$.videoPost.removed') IS NOT 1 AND json_extract(body,'$.videoPost.kept') IS NULL")}`,
       )
       .bind(communityId, configurationRevision, communityId, configurationRevision)
       .all<StoredPost>();

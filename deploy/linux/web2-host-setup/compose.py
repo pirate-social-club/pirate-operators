@@ -105,6 +105,8 @@ class ComposeSteps(WriterSteps):
             raise Stop("return_other_name", old=done["otherName"], chosen=self.c["hnsHostname"],
                        next="The community had another Handshake name than the choices file says. Nothing is in place yet. "
                             "Remove hnsHostname from the choices file and run setup again. Setup takes the old name and its key from the copy.")
+        if "storageWarning" in done:
+            print(json.dumps({"warning": done["storageWarning"]}), flush=True)
         if "releaseWarning" in done:
             warn = done["releaseWarning"]
             print(json.dumps({

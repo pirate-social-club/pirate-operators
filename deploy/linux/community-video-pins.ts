@@ -36,7 +36,6 @@ import {
   requireOwnerGrantTime,
   type OwnerBudgetGrant,
 } from "../../packages/release/owner-grant.ts";
-import { bucketOf } from "./community-media-storage.ts";
 import { pinRefusalStatus } from "./pin-refusal.ts";
 import type {
   CommunityPinExecutorInputs,
@@ -56,12 +55,22 @@ export const DOUBT_WAIT_MS = LATE_ADD_MS + REFUSAL_PAUSE_MS;
 /** The site does not wait longer for the answer. */
 const HELD_MS = 5_000;
 
-// The original row may be missing or name a different file. Keep every
-// address the application bound to the same operation across returns.
+// Empty URI reserves an operation before its job has a file. "!" marks
+// placement, even for an empty inventory. "*" protects every address.
 export const returnedFilesSchema = `CREATE TABLE IF NOT EXISTS pin_returned_files(
-  operation_id TEXT NOT NULL, uri TEXT NOT NULL, song INTEGER NOT NULL DEFAULT 0,
-  after_generation INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(operation_id, uri)
-);`;
+  operation_id TEXT NOT NULL, uri TEXT NOT NULL, source TEXT NOT NULL, role TEXT NOT NULL,
+  intent TEXT, lost INTEGER NOT NULL DEFAULT 0, withdrawn INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(operation_id,uri)
+);
+CREATE INDEX IF NOT EXISTS returned_uri ON pin_returned_files(uri);
+CREATE TABLE IF NOT EXISTS pin_removals_impossible(operation_id TEXT PRIMARY KEY);
+CREATE VIEW IF NOT EXISTS kept_storage AS
+  SELECT uri,source,role,withdrawn,operation_id FROM pin_returned_files
+  JOIN pin_removals_impossible USING(operation_id) WHERE uri<>''
+  ORDER BY withdrawn DESC,uri,source;
+CREATE VIEW IF NOT EXISTS kept_storage_count AS SELECT CASE
+  WHEN EXISTS(SELECT 1 FROM pin_returned_files WHERE operation_id='*') THEN 'unknown'
+  ELSE count(DISTINCT uri) END AS files FROM kept_storage;`;
 
 export const videoPinSchema = `${returnedFilesSchema}
 CREATE TABLE IF NOT EXISTS video_pin_removals(
@@ -73,23 +82,9 @@ CREATE TABLE IF NOT EXISTS video_pin_removal_attempts(
 CREATE TABLE IF NOT EXISTS pin_removals_unanswered(
   operation_id TEXT PRIMARY KEY, sent_at INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS pin_removals_impossible(
-  operation_id TEXT PRIMARY KEY
-);
 CREATE TABLE IF NOT EXISTS video_pin_removals_unconfirmed(
   operation_id TEXT PRIMARY KEY, since INTEGER NOT NULL
 );`;
-
-export const unverifiedBucket = "unverified-bucket:";
-
-/** Bare operation IDs in pin_returned_doubt also cover unpublished work.
- * These separate keys are written only from the posted application record.
- * The root protects other withdrawals even when the funded row is absent. */
-export const videoHold = {
-  purchase: "published-video:",
-  intent: (id: string, intent: unknown) => "published-intent:" + hashJson({ id, intent }),
-  root: (uri: string) => "published-root:" + uri,
-};
 
 const hasDoubt = async (db: D1Database, key: string) =>
   !!await db.prepare("SELECT 1 FROM pin_returned_doubt WHERE operation_id=?").bind(key).first();
@@ -182,53 +177,29 @@ export async function freeRefusedPin(
   return updated!.meta.changes === 1;
 }
 
-async function unknownBucket(db: D1Database, id: string): Promise<never> {
-  await db.prepare("INSERT OR IGNORE INTO pin_returned_doubt VALUES(?)").bind(unverifiedBucket + id).run();
-  throw new CommunityError("community_storage_bucket_unverified", 503);
+/** A returned address stays even when another post buys it in a new
+ * bucket. Bind its later uses too, before reporting the terminal outcome. */
+export async function keepReturned(db: D1Database, id: string, uri: string | null, source: string, role: string) {
+  if (!await db.prepare(`SELECT 1 FROM pin_returned_files
+      WHERE operation_id IN (?, '*') OR uri=? LIMIT 1`).bind(id, uri).first()) return;
+  await db.batch([
+    db.prepare(`INSERT INTO pin_returned_files(operation_id,uri,source,role) VALUES(?,?,?,?)
+      ON CONFLICT(operation_id,uri) DO UPDATE SET source=excluded.source,role=excluded.role WHERE role='purchase'`)
+      .bind(id, uri ?? "", source, role),
+    db.prepare("INSERT OR IGNORE INTO pin_removals_impossible VALUES(?)").bind(id),
+    db.prepare(`INSERT INTO video_pin_removals(operation_id,completed) VALUES(?,1)
+      ON CONFLICT(operation_id) DO UPDATE SET completed=1`).bind(id),
+  ]);
+  return Response.json({ kept: "community_return" }, { headers: { "cache-control": "no-store" } });
 }
 
-/** A held purchase owns the address from the application, never the one
- * from its disputed row. An unbound root still forbids deletion, but cannot
- * take over responsibility for the last real reference. */
-async function heldRoot(db: D1Database, id: string, uri: string) {
-  if (!await hasDoubt(db, videoHold.root(uri))) return false;
-  // Token rotations stay in one bucket. Only an explicit give-up separates
-  // the held file from a later purchase, even across another return.
-  const { results } = await db.prepare(`SELECT f.song, f.after_generation,
-      (SELECT COALESCE(max(through),0) FROM pin_buckets_gone WHERE through < c.generation) AS own
-    FROM pin_returned_files f JOIN pin_returned_doubt d ON d.operation_id=? || f.operation_id
-    JOIN pin_credentials c ON c.operation_id=?
-    WHERE f.operation_id<>? AND f.uri=?`).bind(videoHold.purchase, id, id, uri)
-    .all<{ song: number; after_generation: number; own: number }>();
-  insist(results.length, "video_unpin_pending", 503);
-  const owners = results.filter(row => row.after_generation === row.own);
-  return owners.some(row => row.song) ? "song" : owners.length ? "video" : false;
-}
-
-export async function sharedRoot(db: D1Database, id: string, uri: string, returned: boolean, endingSong = false) {
-  const held = await heldRoot(db, id, uri);
-  // A song with lost evidence cannot settle an unfinished job's cleanup.
-  insist(!endingSong || held !== "song", "video_unpin_pending", 503);
-  if (held) return true;
+export async function sharedRoot(db: D1Database, id: string, uri: string) {
   const { results } = await db.prepare(
-    `SELECT f.provider_receipt_json,f.result_json,other.bucket,
-       (SELECT bucket FROM pin_storage_buckets WHERE operation_id=?) AS own
-     FROM funded_pins f LEFT JOIN pin_storage_buckets other ON other.operation_id=f.operation_id
+    `SELECT f.provider_receipt_json,f.result_json FROM funded_pins f
      WHERE f.operation_id<>? AND f.state<>'prepared' AND json_extract(f.intent_json,'$.uri')=?
-       AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=f.operation_id)
-       AND NOT EXISTS(SELECT 1 FROM pin_returned_doubt d WHERE d.operation_id=? || f.operation_id)`,
-  ).bind(id, id, uri, videoHold.purchase).all<{
-    provider_receipt_json: string | null; result_json: string | null; own: string | null; bucket: string | null;
-  }>();
-  const owners = results.filter(row => row.result_json !== null || pinRefusalStatus(row.provider_receipt_json) === null);
-  // An in-place update keeps the original vault. Rotation cannot switch
-  // buckets while files are stored, even for rows predating bucket names.
-  if (!returned) return owners.length > 0;
-  if (owners.some(row => row.bucket === row.own)) return true;
-  // A legacy purchase could be in this bucket too. Neither delete its file
-  // nor transfer responsibility to it across an unknown boundary.
-  if (owners.some(row => !row.bucket || !row.own)) return unknownBucket(db, id);
-  return false;
+       AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=f.operation_id)`,
+  ).bind(id, uri).all<{ provider_receipt_json: string | null; result_json: string | null }>();
+  return results.some(row => row.result_json !== null || pinRefusalStatus(row.provider_receipt_json) === null);
 }
 
 /** Also removes the files of songs, under the same records. */
@@ -239,16 +210,10 @@ export async function removeRoot(
   confirmed: boolean,
   token: string,
   send: IpfsTransport,
-  input: Pick<CommunityPinExecutorInputs, "vault" | "now">,
+  now: () => number = Date.now,
 ) {
-  const now = input.now ?? Date.now;
-  // Song withdrawals also reach this function. Never delete a root that
-  // a posted video still owns, even if its funded row was lost.
-  insist(!await heldRoot(db, id, "ipfs://" + cid), "video_unpin_pending", 503);
-  if (input.vault.isReturning()) {
-    const bucket = await db.prepare("SELECT bucket FROM pin_storage_buckets WHERE operation_id=?").bind(id).first<string>("bucket");
-    if (!bucket || bucket !== bucketOf(token)) return unknownBucket(db, id);
-  }
+  insist(!await db.prepare("SELECT 1 FROM pin_returned_files WHERE operation_id IN (?, '*') OR uri=?")
+    .bind(id, "ipfs://" + cid).first(), "video_unpin_pending", 503);
   const ask = (verb: "ls" | "rm") =>
     send(
       new Request(
@@ -412,7 +377,7 @@ export async function videoHeld(
   await input.lease.assertHeld();
   const { message, scope, intent, role, bytes } = await signedVideoRequest(request, config, VIDEO_HELD_PATH);
   insist(message.action === "held" && !bytes.length && role === "video", "video_held_invalid");
-  if (await hasDoubt(db, videoHold.purchase + hashJson(scope)))
+  if (await db.prepare("SELECT 1 FROM pin_returned_files WHERE operation_id=? AND lost=1").bind(hashJson(scope)).first())
     return Response.json({ storage: "unavailable" });
   const root = ipfsUri(intent.uri).slice(7),
     limit = AbortSignal.any([request.signal, AbortSignal.timeout(HELD_MS)]);
@@ -494,7 +459,7 @@ export function videoPins(
         pinRefusalStatus(row.provider_receipt_json) !== null;
       if (row && row.state !== "prepared" && !definitelyUnstored) {
         const uri = ipfsUri(intent.uri);
-        if (!await sharedRoot(db, id, uri, input.vault.isReturning())) {
+        if (!await sharedRoot(db, id, uri)) {
           insist(row.generation, "community_pin_generation_unknown", 409);
           let settled = row.state === "confirmed";
           if (!settled) {
@@ -517,7 +482,7 @@ export function videoPins(
                 settled,
                 token,
                 send,
-                input,
+                input.now,
               ),
             await input.vault.removalGeneration(row.generation),
           );
@@ -549,6 +514,8 @@ export function videoPins(
       "video_pin_changed",
       409,
     );
+    if (later) await db.prepare(`INSERT OR IGNORE INTO pin_returned_files(operation_id,uri,source,role)
+      SELECT ?,?,source,role FROM pin_returned_files WHERE operation_id=?`).bind(id, expected.uri, first).run();
     const reservation = hashJson({ scope, intent });
     const owner = ownerBudgetKey(grant, "pin_adds");
     const pinGrant = {
@@ -806,29 +773,25 @@ export function videoPins(
     await input.lease.assertHeld();
     const parsed = await signedVideoRequest(request, config, VIDEO_PIN_PATH);
     const id = hashJson(parsed.scope);
-    // Placement runs offline. A published hold cannot change under this
-    // lease. Stop before even the outage probe or a lookup of the stale row.
-    const held = parsed.role !== "hidden" && await hasDoubt(db, videoHold.purchase + id);
+    const saved = parsed.role !== "hidden" && await db.prepare(
+      "SELECT intent,lost FROM pin_returned_files WHERE operation_id=? AND intent IS NOT NULL",
+    ).bind(id).first<{ intent: string; lost: number }>();
     if (parsed.message.action === "remove") {
       insist(
         !parsed.bytes.length && parsed.role !== "hidden",
         "video_remove_invalid",
       );
-      if (held) {
-        insist(await hasDoubt(db, videoHold.intent(id, parsed.intent)), "video_remove_changed", 409);
-        await db.prepare(`INSERT INTO video_pin_removals(operation_id) VALUES(?)
-          ON CONFLICT(operation_id) DO UPDATE SET completed=0 WHERE completed<>0`).bind(id).run();
-        throw new CommunityError("video_unpin_pending", 503);
-      }
       const existing = await db
         .prepare("SELECT intent_json FROM funded_pins WHERE operation_id=?")
         .bind(id)
         .first<{ intent_json: string }>();
       insist(
-        !existing || existing.intent_json === canonical(parsed.intent),
+        saved ? saved.intent === canonical(parsed.intent) : !existing || existing.intent_json === canonical(parsed.intent),
         "video_remove_changed",
         409,
       );
+      const kept = await keepReturned(db, id, ipfsUri(parsed.intent.uri), String(parsed.scope.postId), parsed.role);
+      if (kept) return kept;
       // Record removal intent durably before waiting behind an in-flight lookup.
       await db
         .prepare(
@@ -837,8 +800,8 @@ export function videoPins(
         .bind(id)
         .run();
     } else if (parsed.message.action === "pin") {
-      if (held) {
-        const pending = await db.prepare("SELECT 1 FROM video_pin_removals WHERE operation_id=? AND completed=0").bind(id).first();
+      if (saved && saved.lost) {
+        const pending = await db.prepare("SELECT 1 FROM video_pin_removals WHERE operation_id=?").bind(id).first();
         insist(!pending, "video_pin_withdrawn", 409);
         throw new CommunityError("video_pin_outcome_unknown", 503);
       }
