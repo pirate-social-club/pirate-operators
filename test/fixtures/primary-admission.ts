@@ -4,7 +4,7 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import type { Hex } from "viem";
 import { installationReadbackMessage, installationReadbackTypedData } from "../../packages/community/web2-installation-readback.ts";
 import { canonicalProfile, profileDigest } from "../../deploy/linux/profile-canonical.ts";
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { once } from "node:events";
 import { request } from "node:https";
 import { execFile } from "node:child_process";
@@ -50,7 +50,8 @@ try {
   const setup = await hostedOriginFixture({ after(fn) { cleanup.push(fn); } });
   const primaryChoice = { hostnameMode: "hns-primary" as const, hostname };
   const mode = process.argv[2];
-  const replacement = ["move", "outdated", "lost"].includes(mode ?? "");
+  const restored = ["matching", "newer", "changed", "interrupted", "delayed"].includes(mode ?? "");
+  const replacement = restored || ["move", "outdated", "lost"].includes(mode ?? "");
   const registration = mode === "funded" || mode === "unfunded";
   const publisher = privateKeyToAccount(generatePrivateKey());
   const address = publisher.address.toLowerCase() as Hex;
@@ -59,6 +60,7 @@ try {
   let reply: () => Response = () => { throw Error("unexpected request"); };
   const statusTimes: number[] = [];
   let status: object | undefined, delivery: unknown;
+  let offline = false;
   const transport: typeof fetch = async (url, init) => {
     const path = new URL(String(url)).pathname;
     if (path === "/prepare") return setup.inputs.transport!(url, init);
@@ -72,6 +74,7 @@ try {
     }
     assert.equal(path, "/status");
     statusTimes.push(performance.now());
+    if (offline) throw Error("status unavailable");
     return Response.json({ ...status, primaryApproval: delivery });
   };
   const inputs = { hostedOrigin: undefined, primaryChoice, primaryIngress: p,
@@ -102,7 +105,13 @@ try {
       res.once("end", () => resolve(res.statusCode!));
     }).once("error", reject).end();
   });
+  let holdListener = false, failedReads = 0;
   f.setApplicationHandler((req, res) => {
+    if (holdListener && req.url === "/.well-known/pirate-client.json") {
+      failedReads++;
+      res.writeHead(503).end();
+      return;
+    }
     if (req.url === "/health") {
       res.end(JSON.stringify({ schema: "pirate.community-application/1", infrastructure: "provisioned", signIn: "available" }));
       return;
@@ -141,6 +150,11 @@ try {
     delivery = first.sign({ ...body, ...prior });
     await acceptPrimaryApproval(site(prior), ids, delivery);
     const listener = await launch();
+    holdListener = mode === "delayed";
+    const newer = next.sign({ ...body, ...prior, sequence: 7 });
+    if (mode === "matching") delivery = next.sign({ ...body, sequence: 7 });
+    if (mode === "newer" || mode === "interrupted") delivery = newer;
+    const prompts = new Set<string>();
     const mount = async () => {
       const web2 = await setup.open(inputs);
       const server = createWizardServer(undefined, "", { infisical: false, cloudflare: false },
@@ -149,7 +163,12 @@ try {
       await once(server, "listening");
       const base = "http://127.0.0.1:" + (server.address() as { port: number }).port;
       const headers = { cookie: "fixture=paired", origin: base, "content-type": "application/json" };
-      const state = async () => (await fetch(base + "/api/web2/state", { headers })).json() as Promise<any>;
+      const state = async () => {
+        const snapshot: any = await (await fetch(base + "/api/web2/state", { headers })).json();
+        const challenge = snapshot.view.primaryRecheck?.challenge;
+        if (challenge) prompts.add(challenge.message.nonce);
+        return snapshot;
+      };
       const submit = async (snapshot: any, fields: object) => fetch(base + "/api/web2/primary-recheck", {
         method: "POST", headers: { ...headers, "x-wizard-token": snapshot.csrf },
         body: JSON.stringify({ revision: snapshot.view.revision, ...fields }),
@@ -170,9 +189,11 @@ try {
     };
     try {
       assert.equal(await read("/"), 503);
-      assert.equal((await ui.state()).view.primaryRecheck?.state, "required");
-      await ui.close();
-      ui = await mount();
+      if (!restored) {
+        assert.equal((await ui.state()).view.primaryRecheck?.state, "required");
+        await ui.close();
+        ui = await mount();
+      }
       results.push("closed");
       const request = async (state: string, previous: number) => {
         const snapshot = await waitFor(state);
@@ -203,7 +224,57 @@ try {
         { status, headers: { "Retry-After": "2" } });
       const success = (sequence: number) => Response.json({ schema: "pirate.hns-primary-recheck-result/1",
         enrollmentId: ids.enrollmentId, primaryApproval: next.sign({ ...body, sequence }) });
-      if (mode === "move") {
+      if (mode === "matching") {
+        for (let i = 0; i < 200; i++) {
+          const view = (await ui.state()).view;
+          assert.equal(prompts.size, 0, "no prompt for a matching signed status");
+          if (!view.primaryRecheck) break;
+          await delay(30);
+        }
+      } else if (mode === "interrupted") {
+        assert.equal((await waitFor("required")).view.primaryRecheck.challenge.message.previousSequence, "7");
+        await ui.close();
+        for (const problem of ["stale", "missing", "offline"]) {
+          offline = problem === "offline";
+          delivery = problem === "stale" ? first.sign({ ...body, ...prior }) : undefined;
+          ui = await mount();
+          const checking = (await ui.state()).view.primaryRecheck;
+          assert.equal(checking?.state, "checking", problem);
+          assert.equal(checking.challenge, null);
+          await ui.close();
+        }
+        offline = false;
+        delivery = next.sign({ ...body, sequence: 8 });
+        ui = await mount();
+      } else if (mode === "newer" || mode === "changed") {
+        if (mode === "changed") {
+          const stale = await waitFor("required");
+          const { nonce, previousSequence } = stale.view.primaryRecheck.challenge.message;
+          assert.equal(previousSequence, "4");
+          delivery = newer;
+          assert.equal((await ui.submit(stale, { nonce, controllerSignature: "0x1234" })).status, 409);
+          assert.equal(posts.length, 0);
+        }
+        reply = () => success(8);
+        await request("required", 7);
+      } else if (mode === "delayed") {
+        reply = () => success(5);
+        await request("required", 4);
+        for (let i = 0; i < 200 && !failedReads; i++) await delay(30);
+        assert(failedReads > 0, "the listener must retry a failed identity check");
+        const waiting = async () => {
+          assert.equal(await primaryAdmission(p, ids), null);
+          assert.equal(await read("/"), 503);
+          const view = (await ui.state()).view;
+          assert.equal(view.primaryRecheck?.state, "opening");
+          assert.equal(view.primaryRecheck.challenge, null);
+        };
+        await waiting();
+        await ui.close();
+        ui = await mount();
+        await waiting();
+        holdListener = false;
+      } else if (mode === "move") {
         reply = () => refuse("hns_primary_check_unavailable", 503);
         const sent = await request("required", 4);
         await waitFor("unavailable");
@@ -245,7 +316,14 @@ try {
       results.push("requested");
       await opened();
       assert.equal((await ui.state()).view.primaryRecheck, undefined);
-      if (mode === "move") {
+      if (restored) {
+        assert.equal(prompts.size, mode === "matching" ? 0 : mode === "changed" ? 2 : 1);
+        assert.equal(posts.length, mode === "matching" || mode === "interrupted" ? 0 : 1);
+        const revision = mode === "matching" ? 7 : mode === "delayed" ? 5 : 8;
+        assert.deepEqual((await readdir(wizard)).filter(name => /^primary-approval-\d+[.]done$/.test(name)).sort(),
+          ["primary-approval-4.done", "primary-approval-" + revision + ".done"]);
+        assert.equal(JSON.parse(await readFile(join(wizard, "primary-approval.json"), "utf8")).body.sequence, revision);
+      } else if (mode === "move") {
         assert.equal(posts.length, 4);
         assert(posts[2]!.at - posts[1]!.at >= 1950);
         assert.equal(new Set(posts.map(p => p.bytes)).size, 1);

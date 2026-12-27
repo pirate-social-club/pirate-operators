@@ -30,6 +30,15 @@ test("primary Handshake upgrade and rollback finish through the admitted listene
       "cleanup ordinary", "cleanup primary", "cleanup wrong leaf", "cleanup low space"]);
 });
 
+for (const mode of ["matching", "newer", "changed", "interrupted", "delayed"]) {
+  test("the paired Wizard checks restored status and waits for member access: " + mode, { timeout: 60000 }, async t => {
+    const run = await lowPortNamespace(t, 50000);
+    if (!run) return t.skip("this host does not allow a private network namespace");
+    assert.deepEqual(await run(80, join(import.meta.dirname, "fixtures/primary-admission.ts"), mode),
+      ["prepared", "closed", "requested", "opened", "local restart"]);
+  });
+}
+
 for (const mode of ["move", "outdated", "lost"]) {
   test("the paired Wizard replaces a saved approval after a move: " + mode, { timeout: 60000 }, async t => {
     const run = await lowPortNamespace(t, 50000);

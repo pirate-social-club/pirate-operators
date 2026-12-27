@@ -47,7 +47,7 @@ test("a moved site shows its destination, signs once and keeps waiting after rel
           methods:{status:()=>account,connect:()=>account,signData:({data})=>window.fixtureSign(data)}});
         const remote=await c.promise;await remote.ready();</script>` });
     });
-    let admitted = false;
+    let admitted = false, opening = false;
     await page.route("**/api/web2/*", async route => {
       const action = new URL(route.request().url()).pathname.split("/").at(-1);
       if (action === "primary-recheck") posts.push(route.request().postDataJSON());
@@ -57,8 +57,9 @@ test("a moved site shows its destination, signs once and keeps waiting after rel
         primaryChoice: { hostnameMode: "hns-primary", hostname: "upstream.test" },
         selection: { controller, origin: message.origin, communityId: message.communityId,
           installationId: message.installationId, name: "Studio" },
-        primaryApproval: "hns_primary_approval_mismatch",
-        primaryRecheck: { ipv4: "192.0.2.10", state: posts.length ? "refused" : "required", challenge: posts.length ? null : challenge },
+        ...(!opening && { primaryApproval: "hns_primary_approval_mismatch" }),
+        primaryRecheck: { ipv4: "192.0.2.10", state: opening ? "opening" : posts.length ? "refused" : "required",
+          challenge: posts.length ? null : challenge },
       });
       return route.fulfill({ json: reply });
     });
@@ -75,6 +76,15 @@ test("a moved site shows its destination, signs once and keeps waiting after rel
     await expect(approve).toHaveCount(0);
     expect(signed).toEqual([challenge]);
     expect(posts).toEqual([{ revision: expect.any(Number), nonce: message.nonce, controllerSignature: "0x1234" }]);
+    opening = true;
+    await expect(page.locator("main")).toContainText("Opening your community", { timeout: 10000 });
+    await page.reload();
+    await expect(page.locator("main")).toContainText("Opening your community");
+    await expect(approve).toHaveCount(0);
+    await expect(page.getByText("Your community is live")).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "Connect storage" })).toHaveCount(0);
+    expect(signed).toHaveLength(1);
+    expect(posts).toHaveLength(1);
     admitted = true;
     await expect(page.getByRole("heading", { name: "Connect storage" })).toBeVisible({ timeout: 10000 });
   } finally {
