@@ -47,8 +47,15 @@ export function FailedRecording(props: {
     if (state() === "busy") return;
     const account = props.account?.(), csrf = props.csrf;
     if (Date.now() >= props.until) return setState("gone");
+    if (isAccountRestricted()) return checkAccess();
     // The session can open Notifications before the owner profile arrives.
-    if (isAccountRestricted() || !account || !csrf || !csrf()) return checkAccess();
+    // Keep the button in place while waiting for the account.
+    if (!account || !csrf || !csrf()) {
+      checked = undefined;
+      setState("check");
+      if (!account) void props.refreshAccount?.();
+      return;
+    }
     if (retry && account !== checked) return setState("gone");
     setState("busy");
     try {
