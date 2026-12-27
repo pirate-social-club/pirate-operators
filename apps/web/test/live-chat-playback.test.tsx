@@ -364,6 +364,59 @@ test.each(["hls", "native"] as const)("a jump back is no recovery (%s)", async (
   ui.back();
 });
 
+test.each(["hls", "native"] as const)("a nudge cannot use the fraction played before a stall (%s)", async (kind) => {
+  const ui = await watch(kind);
+  ui.write("Is the album out too?");
+  await ui.settle(700);
+  ui.at.time = 88.70;
+  ui.tell("timeupdate");
+  await ui.settle(9_300);
+  ui.hidden();
+  await ui.settle(1_000);
+  ui.edge(106);
+  ui.tell("timeupdate");
+  ui.hidden();
+  // Only these tiny jumps happened after the stall.
+  for (const position of [88.80, 89, 89.30]) {
+    await ui.settle(100);
+    ui.at.time = position;
+    ui.tell("seeked", "timeupdate");
+    ui.hidden();
+  }
+  await ui.play(1);
+  ui.back();
+});
+
+test.each([
+  ["hls", 88], ["native", 88], ["hls", 89.5], ["native", 89.5],
+] as const)("rewinding during recovery needs fresh forward play (%s to %s)", async (kind, target) => {
+  const ui = await watch(kind);
+  ui.write("Is the album out too?");
+  await ui.settle(10_000);
+  ui.hidden();
+  ui.at.time = 89;
+  ui.tell("timeupdate");
+  await ui.settle(1_000);
+  ui.edge(106);
+  ui.tell("timeupdate");
+  ui.hidden();
+  if (target > 89) {
+    // A short reversal between two samples of normal playback.
+    ui.at.time = 89.65;
+    ui.tell("timeupdate");
+    ui.hidden();
+  }
+  await ui.settle(100);
+  ui.at.time = target;
+  ui.tell("seeked", "timeupdate");
+  ui.hidden();
+  ui.at.time += 0.3;
+  ui.tell("seeked", "timeupdate");
+  ui.hidden();
+  await ui.play(1);
+  ui.back();
+});
+
 test.each(["hls", "native"] as const)("a player that loses its playlist does not lose the delay (%s)", async (kind) => {
   const ui = await watch(kind);
   ui.write("Is the album out too?");
