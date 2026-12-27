@@ -7,6 +7,7 @@ import {
   rename,
   unlink,
 } from "node:fs/promises";
+import { requireRedirectName } from "../../../deploy/linux/shared-ingress.ts";
 import { communityIdentityFrom, type CommunityIdentity } from "../../../packages/community-setup/community-images.ts";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
@@ -63,6 +64,11 @@ export interface SelectionInput {
   controller: Hex;
   publisher: Hex;
 }
+export type PrimaryChoice = { hostnameMode: "hns-primary"; hostname: string };
+type SavedRequest = SelectionInput & (
+  | { originOperationId?: Hex; hostnameMode?: never; hostname?: never }
+  | (PrimaryChoice & { hostInstallationId: string; originOperationId?: never })
+);
 export type Phase =
   | "empty"
   | "prepared"
@@ -83,7 +89,7 @@ export interface Journal {
   }>;
   identity?: CommunityIdentity;
   hostedOrigin?: HostedOriginOriginal;
-  request: (SelectionInput & { originOperationId?: Hex }) | null;
+  request: SavedRequest | null;
   plan: ReturnType<typeof planDocument> | null;
   deployment: Web2CommunityDeploymentProfile | null;
   prepared: PreparedHostedEnrollment | null;
@@ -305,13 +311,24 @@ export async function createWeb2Journal(
       const plan = parsePlan(journal.plan);
       assertDeployment(policy, plan);
       const r = object(journal.request);
+      // Older readers require the exact ordinary or hosted keys and will
+      // reject a primary request instead of treating its URL as ordinary.
+      const primary = !journal.hostedOrigin && Object.hasOwn(r, "hostnameMode");
       exact(r, [
         "name",
         "origin",
         "controller",
         "publisher",
         ...(journal.hostedOrigin ? ["originOperationId"] : []),
+        ...(primary ? ["hostnameMode", "hostname", "hostInstallationId"] : []),
       ]);
+      if (primary)
+        insist(
+          r.hostnameMode === "hns-primary" &&
+            r.origin === "https://" + requireRedirectName(r.hostname) &&
+            hostInstallationId && r.hostInstallationId === hostInstallationId,
+          "web2_original_changed",
+        );
       insist(
         text(r.name, 63) === plan.config.app.label &&
           httpsOrigin(r.origin) === plan.config.app.origin &&
