@@ -468,10 +468,14 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
         // Say why before the database guard, which can only fail generically.
         await requireActive(r.db, e, r.now());
         const primary = !!r.primary?.listed(e.plan.config.app.origin);
-        const saved = await r.db.prepare("SELECT request_hash FROM hosted_preparations WHERE id=?")
-          .bind(e.id).first<{ request_hash: string }>();
+        const saved = await r.db.prepare(`SELECT p.request_hash, b.id AS bound
+          FROM hosted_preparations p LEFT JOIN hosted_enrollments b ON b.id=p.id WHERE p.id=?`)
+          .bind(e.id).first<{ request_hash: string; bound: string | null }>();
         insist((!primaryRequested || primary) && saved?.request_hash === preparationHash(e, primary),
           "hns_verifier_unavailable", 503);
+        // A new binding claims both unique IDs. An exact retry can still
+        // read its saved registration when only the route remains.
+        if (primary && !saved.bound) requirePrimaryInstallation(r, e);
         await redeemEnrollment(r.db, e, r.now());
         await executeHostedOperation(r, e, "registration", undefined, async () => {
           checked = await verifyHostedInstallation(r, e, body.installationCommitment);

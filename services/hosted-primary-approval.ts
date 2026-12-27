@@ -243,6 +243,7 @@ export async function recheckPrimary(r: HostedRuntime, body: Record<string, unkn
     if (concurrent) return result(concurrent);
     outdated(row.sequence);
   }
+  insist(requirePrimaryInstallation(r, e).previousSequence === row.sequence, refused, 503);
   const check = await observe(e, expected);
   insist("0x" + check.hostFingerprint === hostFingerprint, refused, 503);
   insist(validUntil > BigInt(r.now()), expired, 409);
