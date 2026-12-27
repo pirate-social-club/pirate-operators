@@ -13,7 +13,7 @@ import time
 
 from web2_host_setup_base import ID, MIB, Stop, require, sha256
 from web2_host_setup_download import download, https
-from web2_host_setup_space import FILES, SpaceSteps, shipment_index
+from web2_host_setup_space import FILES, SpaceSteps, checked_file, shipment_index, staged_file
 
 DRAWING_SCHEMA = "sql/0032_drawing_sender.sql"  # Only in a release built for a drawing sender.
 CADDY_URL = "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_amd64.tar.gz"
@@ -88,39 +88,8 @@ def remove_stage(path):
 class ReleaseSteps(SpaceSteps):
     def shipment(self):
         ship, incoming = self.c["shipment"], self.root / "incoming"
-        partial = self.root / "incoming.partial"
-        found = [path for path in (partial, incoming, self.inbox) if os.path.lexists(path)]
-        require(len(found) <= 1, "shipment_conflict")
-        folder = found[0] if found else partial
-        if not found:
-            folder.mkdir(mode=0o700)
-        collecting, moved = folder == partial, folder == self.inbox
-        root, who = os.geteuid(), self.h.identity()
-        service = (who.get("user", root), who.get("group", os.getegid()))
-        info = folder.lstat()
-        handed = moved or info.st_uid != root
-        require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700
-                and (not handed or (not collecting and (info.st_uid, info.st_gid) == service)),
-                "directory_unsafe", path=str(folder))
-
-        # Only the private download directory can be incomplete. The first
-        # transferred file might be gone, leaving no trace of its owner.
-        expected = FILES | {"shipment.json"}
-        present = {p.name: p.lstat() for p in folder.iterdir()}
-        parts = {name + ".part" for name in expected - present.keys()} if "url" in ship else set()
-        require(present.keys() <= expected | parts if collecting else present.keys() == expected, "shipment_files_changed")
-        for name, row in present.items():
-            owned = (row.st_uid, row.st_gid) == service and stat.S_IMODE(row.st_mode) == 0o600
-            require(stat.S_ISREG(row.st_mode) and row.st_nlink == 1
-                    and ((not collecting and owned) or (not handed and row.st_uid == root)), "shipment_file_unsafe", file=name)
-
-        def checked(f, name, pin, size):
-            if size is None:
-                raw = f.read(16 * MIB + 1)
-                require(len(raw) <= 16 * MIB and hashlib.sha256(raw).hexdigest() == pin, "shipment_digest_mismatch", file=name)
-                return raw
-            require(os.fstat(f.fileno()).st_size == size, "shipment_size_mismatch", file=name)
-            require(hashlib.file_digest(f, "sha256").hexdigest() == pin, "shipment_digest_mismatch", file=name)
+        folder, present, handed = self.shipment_inventory(create=True)
+        root = os.geteuid()
 
         def take(name, pin, size=None):
             target = folder / name
@@ -135,25 +104,17 @@ class ReleaseSteps(SpaceSteps):
                 with os.fdopen(fd, "w+b") as out, source.open("rb") as src:
                     shutil.copyfileobj(src, out, MIB)
                     out.seek(0)
-                    result = checked(out, name, pin, size)
+                    result = checked_file(out, name, pin, size)
                     os.link(f"/proc/self/fd/{fd}", target, src_dir_fd=fd, follow_symlinks=True)
                     return result
-            # The service can change entries after handoff. Read the index
-            # from the same descriptor whose bytes match the supplied pin.
-            fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with open(fd, "rb") as f:
-                info = os.fstat(fd)
-                require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-                        and os.path.samestat(info, present[name]),
-                        "shipment_file_unsafe", file=name)
-                return checked(f, name, pin, size)
+            return staged_file(folder, present, name, pin, size)
 
         index = shipment_index(take("shipment.json", ship["sha256"]))
         for name, row in index["files"].items():
             take(name, row["sha256"], row["size"])
-        if collecting:
+        if folder == self.root / "incoming.partial":
             # Publish the complete inventory atomically before changing any owner.
-            os.rename(partial, incoming)
+            os.rename(folder, incoming)
             folder = incoming
         if not handed:
             parent = os.open(self.root, os.O_DIRECTORY | os.O_RDONLY)
@@ -167,7 +128,7 @@ class ReleaseSteps(SpaceSteps):
                 (folder / name).chmod(0o600)
                 self.h.own(folder / name)
             self.h.own(folder)
-        if not moved:
+        if folder != self.inbox:
             os.rename(folder, self.inbox)
         return ship["sha256"]
 
