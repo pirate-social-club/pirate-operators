@@ -565,7 +565,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
     whenSelected = undefined;
     learningLookup++;
   }
-  const [namedReady, setNamedReady] = createSignal(false);
   const sessionReady = () => sessionStatus() !== "pending";
   // A changed route disposes the old order and wallet listeners. Who is signed
   // in to the site does not matter here: the payer has a session of their own.
