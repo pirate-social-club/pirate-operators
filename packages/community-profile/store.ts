@@ -98,7 +98,7 @@ export class CommunityProfileStore {
     };
   }
   async write(
-    session: AccountSession,
+    session: AccountSession & { profileScope?: string },
     body: Omit<ProfileMutation, "uploads">,
     now: number,
     hash: string,
@@ -130,7 +130,7 @@ export class CommunityProfileStore {
           account,
           session.binding_id,
           community,
-          this.context.origin,
+          session.profileScope ?? this.context.origin,
           now,
           session.author_id,
         ),

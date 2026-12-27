@@ -246,6 +246,7 @@ async function exercise() {
       assert.equal((await read("/", {})).status, 403);
       assert.equal((await read(api, {})).status, 403);
       for (const path of ["/", "/_operator", "/api/session", "/api/live/active", "/api/live/broadcast", api + "?extra",
+        "/api/public/authors/" + post + "/activity?limit=20&other=1", "/api/public/authors/" + post + "/private",
         "/api/public/posts/" + post + "/edit", live + "/unknown.m4s", "/.well-known/pirate-community.json?nonce=a"])
         assert.equal((await read(path)).status, 403, path);
       for (const method of ["POST", "PUT", "DELETE"]) assert.equal((await read(api, headers, method)).status, 403);
@@ -257,6 +258,7 @@ async function exercise() {
       assert.equal(f.requests(), before);
       for (const path of [api, "/.well-known/pirate-community.json", "/.well-known/pirate-client.json",
         "/api/capabilities", "/api/capabilities/opening", "/api/public/community", "/api/media/feed",
+        "/api/public/authors/" + post, "/api/public/authors/" + post + "/activity?limit=20&cursor=" + "a".repeat(64),
         "/api/public/authors?ids=" + post, "/api/public/songs?after=" + post, "/api/public/posts/" + post,
         "/api/public/posts/" + post + "/proof", "/api/media/feed?author=" + post + "&cursor=abc",
         "/api/media/feed?cursor=abc", "/api/media/feed?video=abc", live, "/api/public/live-post/show"]) {

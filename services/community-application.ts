@@ -1,3 +1,5 @@
+import { sharedNamespaceId } from "../packages/community/shared-identity.ts";
+import type { SongSite } from "./telegram-bot-view.ts";
 import { actionPrefix } from "../packages/community/member-actions.ts";
 import { memberAccess, namedAction, namedMember } from "./named-member.ts";
 import { supportsOrdinarySignIn } from "../packages/community/ordinary-sign-in.ts";
@@ -448,6 +450,7 @@ export interface CommunityDependencies {
   awaitsSafe?(): Promise<boolean>;
   /** The configuration at a safe block alone, for signed evidence. */
   settledConfiguration?(): Promise<CommunityConfig>;
+  songSite?: SongSite;
   verifyLogin: VerifyLogin;
   creatorHealth(): Promise<boolean>;
   /** Only for a request that shows something: proves the owner's permission,
@@ -1105,6 +1108,7 @@ function dependencies(
     /** For its own request only: read while the chain was slow, or before a
      * first installation has its activities. */
     once?: true;
+    hnsNamespace?: Hex;
     web2Registration?: {
       profile: ReturnType<typeof parseWeb2ProfileDocument>;
       through: bigint;
@@ -1148,6 +1152,8 @@ function dependencies(
       return {
         ...(read.eligibility.status === "available" ? {} : { once: true as const }),
         history: [...read.history],
+        ...(read.eligibility.status === "available" && read.eligibility.hnsVerified &&
+          { hnsNamespace: read.verificationSnapshot.hns.proof.namespaceId }),
         web2Registration: {
           profile,
           through: read.blockNumber,
@@ -1329,6 +1335,14 @@ function dependencies(
     awaitsSafe: async () => !!(await loadHistorySnapshot()).provisional,
     onlySlow: () => slow,
     settledConfiguration: async () => (await readSettledSnapshot(true)).history.at(-1)!,
+    async songSite() {
+      const { history, hnsNamespace } = await readSettledSnapshot(true);
+      const current = history.at(-1)!, grant = memberAccess(current);
+      if (!grant || !hnsNamespace) return;
+      const labels = new URL(deployment.origin).hostname.split(".");
+      if (labels.length !== 2 || sharedNamespaceId(labels[1]) !== hnsNamespace) return;
+      return { ...grant, origin: current.app.origin, communityId: current.communityId };
+    },
     publicReads: ordinaryPublicReads,
     freshPublicAttempt,
     async verifyLogin(address, proof, signature) {
@@ -5196,6 +5210,8 @@ export class TelegramSignupFreeStateImplementation {
       registration,
       origin,
       webhookOrigin: origin,
+      // Never redirect media, account callbacks or webhook traffic to the page.
+      ...(config.schema === "pirate.community-config/4" && config.app.memberOrigins?.length && { songSite: ports.songSite }),
       webhookSecret: input.webhookSecret,
       catalog,
       speech: {

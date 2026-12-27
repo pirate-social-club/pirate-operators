@@ -23,19 +23,31 @@ interface Options {
   answer?: typeof jsonAnswer;
   connection?: "http" | { upload: string };
   login?: "public" | "session";
+  evenBlocked?: true;
 }
 function rule(method: string, path: string, options: Options = {}) {
   const { query = "", limit = 0, answer = jsonAnswer, connection = "http", login } = options;
   const request: Record<string, RegExp> = { ...options.request };
   if (login !== "public") request.authorization = /^Bearer [a-f0-9]{64}$/;
   return { method, path: new RegExp("^" + (login ? "/api/named/" : actionPrefix) + path + query + "$"),
-    request, limit, answer, connection };
+    request, limit, answer, connection, evenBlocked: options.evenBlocked };
 }
 const write = { request: json, limit: 65536 };
 const routes = [
   rule("POST", "(challenge|verify)", { ...write, login: "public" }),
   rule("POST", "(session|logout)", { ...write, login: "session" }),
   rule("GET", "profile/owner"),
+  rule("GET", "profile/owner/mutations/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"),
+  rule("PUT", "profile/owner", { request: json, limit: 7 * mib, connection: { upload: "profile/owner" } }),
+  rule("GET", "rewards/offers"),
+  // A restriction leaves notices and already won prizes available.
+  rule("GET", "notifications", { evenBlocked: true }),
+  rule("GET", "rewards/wallet", { evenBlocked: true }),
+  rule("GET", "rewards/credits", { query: "\\?limit=100(?:&cursor=[a-zA-Z0-9_-]{8,128})?",
+    request: { "x-pirate-reward-owner": uuid }, evenBlocked: true }),
+  rule("POST", "rewards/credits/[a-zA-Z0-9_-]{8,128}/claim", { ...write, evenBlocked: true }),
+  rule("POST", "rewards/claim-verification-intents", { ...write, evenBlocked: true }),
+  rule("POST", "rewards/verification-intents/[a-zA-Z0-9_-]{8,128}/complete", { ...write, evenBlocked: true }),
   rule("GET", "uploads"),
   rule("POST", "uploads", { request: { ...json, "idempotency-key": uuid }, limit: 65536 }),
   rule("GET", upload),

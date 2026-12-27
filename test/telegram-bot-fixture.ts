@@ -1,6 +1,6 @@
 import type { TelegramManagedPublication } from "../services/telegram-managed-publication.ts";
 import { sha256 } from "viem";
-import { actor, linkFixture } from "./telegram-fixture.ts";
+import { actor as defaultActor, linkFixture } from "./telegram-fixture.ts";
 import {
   TELEGRAM_GUEST_LIMITS,
   TelegramTrialLessons,
@@ -31,6 +31,9 @@ export const voiceBytes = new Uint8Array([
 export async function botFixture(
   options: {
     path?: string;
+    communityId?: string;
+    origin?: string;
+    songSite?: () => Promise<{ communityId: string; origin: string; generation: number; origins: string[] } | undefined>;
     dailySpeech?: number;
     /** Speak as the installed bot does, which links no accounts. */
     guestsOnly?: boolean;
@@ -38,7 +41,8 @@ export async function botFixture(
     snapshot?: { key: string; value: string }[];
   } = {},
 ) {
-  const f = await linkFixture(options.path, options.snapshot),
+  const actor = { ...defaultActor, communityId: options.communityId ?? defaultActor.communityId };
+  const f = await linkFixture(options.path, options.snapshot, actor),
     { grants } = f;
   const song = {
     chainId: 6343,
@@ -260,7 +264,8 @@ export async function botFixture(
     study,
     catalog,
     linked,
-    origin: "https://community.example",
+    origin: options.origin ?? "https://community.example",
+    ...(options.songSite && { songSite: options.songSite }),
     ...(options.guestsOnly
       ? { linkingAvailable: false, combineVoicePrompt: true }
       : {}),

@@ -413,7 +413,7 @@ export class TelegramBot {
               [
                 {
                   text: "Open song",
-                  url: `${this.views.origin}/#song-${song.song.postId}`,
+                  url: await this.views.songLink(actor, song.song),
                 },
               ],
             ],

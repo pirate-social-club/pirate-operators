@@ -510,3 +510,34 @@ test("named posting authenticates before reading, retains ownership and never di
   assert.equal((await named("logout", {}, token)).status, 200);
   assert.equal((await uploads()).status, 401);
 });
+
+test("named profile change keeps the account and canonical identity through receipt recovery", async t => {
+  const { send, current, login, named } = await fixture(t, [page, other]);
+  const { token } = await login();
+  const headers = { origin: page, authorization: "Bearer " + token };
+  const prefix = "/api/named/actions/", owner = prefix + "profile/owner";
+  const get = async (path: string) => {
+    const answer = await send(path, { headers });
+    assert.equal(answer.status, 200, await answer.clone().text());
+    return await answer.json() as import("../packages/community-profile/contracts.ts").OwnerProfile;
+  };
+  const before = await get(owner);
+  const mutation = { mutationId: crypto.randomUUID(), expectedRevision: before.profile.revision,
+    displayName: "Community member", bio: null, avatarRef: null, coverRef: null };
+  const put = (origin = page) => send(owner, { method: "PUT", headers: { ...headers, ...json, origin },
+    body: JSON.stringify(mutation) });
+  assert.equal((await put(other)).status, 401);
+  const saved = await put();
+  assert.equal(saved.status, 200, await saved.clone().text());
+  const after = await get(owner);
+  assert.deepEqual(after, { ...before, profile: { ...before.profile, displayName: mutation.displayName,
+    revision: before.profile.revision + 1 } });
+  const receipt = await send(owner + "/mutations/" + mutation.mutationId, { headers });
+  assert.deepEqual(await receipt.json(), { schema: "pirate.community-profile-receipt-read/1", receipt: await saved.json() });
+  assert.deepEqual(await (await send("/api/public/authors/" + before.profile.authorId)).json(), after.profile);
+  const notifications = await send(prefix + "notifications", { headers });
+  assert.deepEqual(await notifications.json(), { schema: "pirate.community-notifications/1",
+    communityId: current.communityId, items: [] });
+  assert.equal((await named("logout", {}, token)).status, 200);
+  assert.equal((await put()).status, 401);
+});

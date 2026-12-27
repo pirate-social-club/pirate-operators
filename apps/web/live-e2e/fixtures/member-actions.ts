@@ -117,6 +117,12 @@ export async function posting(page: Page, host: string, origin: string, canonica
     calls.push(method + " " + action);
     console.log("Member action", method, action);
     if (action === "profile/owner") return json(owner);
+    if (action === "notifications") {
+      expect(method).toBe("GET");
+      expect(url.search).toBe("");
+      expect(h["x-media-account"]).toBeUndefined();
+      return json({ schema: "pirate.community-notifications/1", communityId, items: [] });
+    }
     if (action === "uploads" && method === "GET") return json({ uploads: [] });
     if (action === "uploads") {
       expect(h["idempotency-key"]).toBeTruthy();
