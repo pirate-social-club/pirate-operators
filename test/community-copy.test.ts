@@ -2245,6 +2245,33 @@ test("attended posting and every carried host survive a reopened copy", async t 
     await put(folder, { [path]: whole[part] });
   }
 
+  // Whitespace changes the byte count without changing the receipt or MAC.
+  for (const size of [2 ** 20, 2 ** 20 + 1]) {
+    const padded = Buffer.concat([whole.proof, Buffer.alloc(size - whole.proof.length, 32)]);
+    await put(folder, { [proof]: padded });
+    const verify = verifyAttendedRole(gate, SITE, whole.credential);
+    if (size === 2 ** 20) await verify;
+    else await assert.rejects(verify, /backend_file_changed/);
+    const saved = await check("proof bytes " + size, size === 2 ** 20 ? [] : [proof]);
+    assert.deepEqual(await read(saved), { ...whole, proof: padded });
+  }
+  await put(folder, { [proof]: whole.proof });
+
+  // A manual delivery has the same managed configuration but only these two files.
+  const role = { ref: "service-auth", generation: 1, bytes: 43, path: join(folder, credential) };
+  await remove(request);
+  await remove(proof);
+  for (const keys of [[], [{ ...role, attended: null }], [{ ...role, path: role.path + ".other" }]]) {
+    await put(folder, { [agent]: JSON.stringify({ keys }) });
+    await check("damaged manual role", [request, proof]);
+  }
+  await put(folder, { [agent]: JSON.stringify({ keys: [role] }) });
+  const manual = await check("manual delivery with managed inputs", []);
+  assert.deepEqual(await readFile(join(manual, credential)), whole.credential);
+  assert.deepEqual(await readFile(join(manual, record)), whole.record);
+  for (const file of [request, proof]) await assert.rejects(readFile(join(manual, file)), { code: "ENOENT" });
+  await put(folder, { [agent]: hint, [request]: whole.request, [proof]: whole.proof });
+
   const retained = second + "receipt.json";
   await put(folder, { [retained]: "{}" });
   const partial = await check("second host missing provision", [provision]);
