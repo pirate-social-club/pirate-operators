@@ -2,7 +2,7 @@
 // shown here. Publish happens on the owner's click and never by itself. The
 // server checks the name and the exact page again.
 import { createSignal, Match, Show, Switch } from "solid-js";
-import type { EnsCheckOutcome, EnsPublishOutageCode } from "../../server/web2-ens-mirror.ts";
+import type { EnsCheckOutcome, EnsPublishOutageCode, Web2EnsMirrorView } from "../../server/web2-ens-mirror.ts";
 import { Button, buttonVariants, cn, IconCheckCircle, Spinner } from "../design-system.ts";
 import {
   ENS_BLOCKED,
@@ -35,6 +35,7 @@ export interface EnsNameProps {
 export function EnsPage(
   props: EnsNameProps & {
     publish?: EnsPublishState;
+    targetIssue?: Web2EnsMirrorView["targetIssue"];
     blocked?: EnsBlocked;
     /** The first answer to Check is not here yet. */
     checking?: boolean;
@@ -62,10 +63,11 @@ export function EnsPage(
     const code = failure();
     if (code) return ENS_FAILED_FIX[code];
     if (unconfirmed()) return undefined;
+    if (props.targetIssue && !props.blocked) return "check-again";
     return props.blocked ? ENS_BLOCKED_FIX[props.blocked] : props.renewalFix;
   };
   const canCheck = () =>
-    Boolean(props.content && props.onCheck && !unconfirmed() && !failure() && props.check !== "found");
+    Boolean(props.content && props.onCheck && !props.targetIssue && !unconfirmed() && !failure() && props.check !== "found");
   // Another account's key cannot publish this name, so trying again cannot help.
   const canPublish = () =>
     Boolean(
@@ -96,7 +98,7 @@ export function EnsPage(
   /** The page says that the record is wrong. */
   const elsewhere = () => props.check === "elsewhere" && !props.waiting && !problem();
   const line = () =>
-    !props.content
+    props.targetIssue ? "Check which page this name opens." : !props.content
       ? "Publish your community’s page for this name."
       : props.check === "found"
         ? "Publish your community’s newer page for this name."
@@ -120,7 +122,7 @@ export function EnsPage(
           <div class="[overflow-wrap:anywhere]">
             <SetupHeading error={error()} line={line()} onBack={props.onBack} title={props.name} />
           </div>
-          <Show when={props.check !== "found" && props.content}>
+          <Show when={!props.targetIssue && props.check !== "found" && props.content}>
             {(content) => (
               <section
                 aria-label="Content record"

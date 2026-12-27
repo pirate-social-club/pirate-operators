@@ -522,6 +522,20 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
     await open();
     await expect(page.getByText(/^This name may no longer open your page\./)).toBeVisible();
     await expect(page.getByRole("button", { name: "Publish update", exact: true })).toBeEnabled();
+
+    // A lost browser reply must lead to a fresh read and a separate owner click.
+    const update = page.getByRole("button", { name: "Publish update", exact: true });
+    await page.route("**/ens-publish", route => route.abort(), { times: 1 });
+    await update.click();
+    const before = sentPublishes();
+    const recheck = page.waitForResponse(response => response.url().endsWith("/ens-refresh"), { timeout: 5000 });
+    await page.getByRole("button", { name: "Check again", exact: true }).click();
+    expect((await recheck).ok()).toBe(true);
+    await expect(update).toBeEnabled();
+    expect(sentPublishes()).toBe(before);
+    await update.click();
+    await expect(connected).toBeVisible();
+    expect(sentPublishes()).toBe(before + 1);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await rm(dir, { recursive: true, force: true });
