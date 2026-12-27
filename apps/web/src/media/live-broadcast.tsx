@@ -795,6 +795,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         if (disposed) return;
         setSetup(current);
         const response = await ports.goLive(current.id);
+        if (disposed) return;
         setSetup(response.setup);
         started = response.broadcast;
       }
@@ -876,7 +877,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
           ? resumeRefused(failure, resumed)
           : failure instanceof LiveDiskFull
           ? noRoomToStart(liveStatusLocale(), failure, ports.now?.())
-          : { title: "Couldn’t go live", tone: "failed", line: "Try again in a moment." });
+          : { title: "Couldn’t go live", tone: "failed",
+              line: props.initialSetup ? "Try again in a moment. Don’t pay again." : "Try again in a moment." });
       if (!broadcast()) void refreshActive();
     }
   };

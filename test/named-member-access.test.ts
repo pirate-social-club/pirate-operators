@@ -567,10 +567,10 @@ test("named Live extends just this lease and an independent payer can only reser
   assert.match(opened.token!, /^[a-f0-9]{64}$/);
   assert.equal(opened.title, title);
   const reserve = "payer/live/setup/reserve/" + invite;
-  for (const denied of [action(reserve, token, null), action(link, opened.token, undefined, other),
+  for (const denied of await Promise.all([action(reserve, token, null), action(link, opened.token, undefined, other),
     action(link.slice(0, -64) + "b".repeat(64), opened.token), action("live/active", opened.token),
-    action("uploads", opened.token), named("session", {}, opened.token)])
-    await check(await denied, 401);
+    action("uploads", opened.token), named("session", {}, opened.token)]))
+    await check(denied, 401);
   await check(await action(reserve, opened.token, null));
   await check(await action(reserve, opened.token, null));
   const id = (created.setup as unknown as { id: string }).id;

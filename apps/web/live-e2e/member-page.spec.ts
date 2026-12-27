@@ -9,6 +9,7 @@ import { gzipSync } from "node:zlib";
 import { setTimeout as pause } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { packedLive } from "./fixtures/member-live.ts";
 import { MEDIA_VERSION } from "../../../packages/community-media/contracts.ts";
 import { catalogAuthorId, catalogPostId, catalogAudioPath, policy, wav } from "./community-fixture.ts";
 
@@ -1633,7 +1634,6 @@ for (const status of [403, 404]) test("a community " + status + " with stalled J
   expect(visitor.reads).not.toContain(probe);
 });
 
-import { packedLive } from "./fixtures/member-live.ts";
 for (const delay of ["headers", "body", "expired", "ended", "short"] as const)
   test("packed Live with independent payer and " + delay, async ({ page, browser }) => {
     test.setTimeout(100_000);

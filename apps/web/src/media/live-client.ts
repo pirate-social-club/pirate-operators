@@ -22,6 +22,8 @@ import type {
 const UPLOAD_TIMEOUT_MS = 9_000;
 // The service spends at most 60 s on the final playlist before it answers.
 const END_TIMEOUT_MS = 90_000;
+// Leave time for reconciliation and the first pulse before capture expiry.
+const START_TIMEOUT_MS = 5_000;
 
 /** Bound a request without losing the caller's own cancellation. */
 async function within<T>(ms: number, run: (signal: AbortSignal) => Promise<T>, outer?: AbortSignal): Promise<T> {
@@ -99,7 +101,11 @@ export function liveClient(
       void response.body?.cancel().catch(() => {});
       throw new LiveUploadRejected(status);
     }
-    return parse<T>(response);
+    try { return await parse<T>(response); }
+    catch (error) {
+      if (response.ok && path.endsWith("/go-live")) throw new TypeError("live_service_unavailable");
+      throw error;
+    }
   };
   return {
     now: time.now,
@@ -138,7 +144,30 @@ export function liveClient(
       return reply.setup;
     },
     async goLive(id: string): Promise<LiveGoLiveResponse> {
-      return call<LiveGoLiveResponse>(`/api/live/setup/${id}/go-live`, { method: "POST" });
+      // A reply can stall before headers or while reading JSON. Reconcile
+      // with the same setup and capture while the server can still accept
+      // a pulse. A late response never owns the recorder.
+      const start = async () => {
+        const controller = new AbortController();
+        const timeout = new DOMException("live_request_timeout", "TimeoutError");
+        const until = performance.now() + START_TIMEOUT_MS;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const answer = await Promise.race([
+            call<LiveGoLiveResponse>(`/api/live/setup/${id}/go-live`, { method: "POST", signal: controller.signal }),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => { reject(timeout); controller.abort(timeout); }, START_TIMEOUT_MS);
+            }),
+          ]);
+          if (performance.now() >= until) throw timeout;
+          return answer;
+        } finally { clearTimeout(timer); }
+      };
+      try { return await start(); }
+      catch (error) {
+        if (error instanceof TypeError || (error instanceof DOMException && error.name === "TimeoutError")) return start();
+        throw error;
+      }
     },
     async heartbeat(id: string, failed: boolean, micOff = false): Promise<void> {
       await call(`/api/live/broadcast/${id}/heartbeat`, {

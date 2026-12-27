@@ -18,7 +18,7 @@ import { CopyLink, createClockOff, hasWallet, LiveOrder, PayFrame, PayHere } fro
 
 interface HostProps {
   csrf: () => string;
-  host: { mossAddress: string; livePaid?: true; expiresAt?: number; expiresInMs?: number };
+  host: { mossAddress: string; livePaid?: true; liveRemainingMs?: number; expiresAt?: number; expiresInMs?: number };
   onClose: () => void;
   /** The row of kinds above the title. */
   kinds?: PostKinds;
@@ -38,6 +38,8 @@ export function LiveBroadcastMount(props: HostProps) {
 
 function sessionDeadlineMono(host: HostProps["host"], mountedAt: number): number | undefined {
   const remembered = rememberedDeadline(host);
+  if (host.liveRemainingMs !== undefined && host.expiresInMs !== undefined && Number.isSafeInteger(host.liveRemainingMs))
+    return (remembered === undefined ? mountedAt : remembered - host.expiresInMs) + host.liveRemainingMs;
   if (remembered !== undefined) return remembered;
   return typeof host.expiresInMs === "number" && Number.isSafeInteger(host.expiresInMs)
     ? mountedAt + Math.max(0, host.expiresInMs)

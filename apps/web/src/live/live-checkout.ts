@@ -1,3 +1,4 @@
+import { liveFetch } from "./member-live.ts";
 import type { LiveSetupView } from "../../../../packages/community/live.ts";
 import type { LocaleCode } from "../locale.ts";
 import {
@@ -159,7 +160,7 @@ export function liveCheckout(
     if (options.durations) headers.set("x-live-durations", "1");
     if (options.body) headers.set("content-type", "application/json");
     const sentAt = performance.now();
-    const response = await fetch(path, {
+    const response = await liveFetch(path, {
       headers, method: options.post ? "POST" : "GET", body: options.body, signal,
       cache: "no-store", credentials: options.public ? "omit" : "same-origin",
       referrerPolicy: "no-referrer", redirect: "error",

@@ -20,26 +20,39 @@ const COOKIE = "__Host-live_payer";
 const SESSION_S = 86400;
 const CHALLENGE_MS = 300_000;
 
-const linkUrl = (context: AuthContext, link: PayerLink) => `${context.origin}/#/${link.kind}/${link.handle}`;
-const sessionScope = (context: AuthContext, link: PayerLink) => "payer-session:" + linkUrl(context, link);
+// Only the request admitted by the named dispatcher can use a bearer.
+// Keep the canonical prefix for the existing recovery and revocation rules.
+const named = /* @__PURE__ */ new WeakMap<Request, { page: string; scope: string; bearer?: string }>();
+export function bindNamedPayer(request: Request, page: string, scope: string, bearer?: string) {
+  named.set(request, { page, scope, bearer });
+}
+function linkUrl(origin: string, link: PayerLink) {
+  return origin + "/#/" + link.kind + "/" + link.handle;
+}
+function linkScope(request: Request, context: AuthContext, link: PayerLink) {
+  const grant = named.get(request);
+  return linkUrl(context.origin, link) + (grant ? ":" + grant.scope : "");
+}
+const sessionScope = (request: Request, context: AuthContext, link: PayerLink) =>
+  "payer-session:" + linkScope(request, context, link);
 const payerCookie = (value: string, maxAge: number) =>
   `${COOKIE}=${value}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=${maxAge}`;
 
 /** Only the confirmation serves the host too, so there the payer's page says whose it is.
  * Reserving and the review read the payer's session whatever the page says. */
-export const asPayer = (request: Request) => request.headers.get("x-live-payer") === "1";
+export const asPayer = (request: Request) => named.has(request) || request.headers.get("x-live-payer") === "1";
 
 export async function payerSession(
   request: Request, db: D1Database, context: AuthContext, link: PayerLink, now: number,
 ) {
   insist(new URL(request.url).origin === context.origin, "wrong_host", 403);
-  const value = request.headers.get("cookie")?.split(";").map(part => part.trim())
+  const value = named.has(request) ? named.get(request)?.bearer : request.headers.get("cookie")?.split(";").map(part => part.trim())
     .find(part => part.startsWith(COOKIE + "="))?.slice(COOKIE.length + 1);
   insist(value && /^[a-f0-9]{64}$/.test(value), "session_required", 401);
   const id = hashText(value);
   const row = await db.prepare(
     "SELECT subject,message,expires_at FROM login_challenges WHERE challenge_id=? AND community_id=? AND community_origin=? AND consumed=0 AND expires_at>?",
-  ).bind(id, context.communityId, sessionScope(context, link), now).first<{ subject: string; message: string; expires_at: number }>();
+  ).bind(id, context.communityId, sessionScope(request, context, link), now).first<{ subject: string; message: string; expires_at: number }>();
   insist(row, "session_required", 401);
   return { id, wallet: row.subject, csrf: row.message, expiresAtMs: row.expires_at };
 }
@@ -49,7 +62,7 @@ export async function payerWrite(
 ) {
   requestOrigin(request, context.origin);
   const session = await payerSession(request, db, context, link, now);
-  insist(equalTokens(request.headers.get("x-csrf-token") ?? "", session.csrf), "csrf_required", 403);
+  insist(named.has(request) || equalTokens(request.headers.get("x-csrf-token") ?? "", session.csrf), "csrf_required", 403);
   return session;
 }
 
@@ -70,10 +83,11 @@ export async function livePayerApi(
   insist(path && !url.search, "not_found", 404);
   const link = { kind: path[1], handle: path[2] } as PayerLink, action = path[3];
   insist(request.method === (action ? "POST" : "GET"), "method_not_allowed", 405);
-  const answer = (body: unknown, setCookie?: string) => {
-    const response = reply(body);
+  const grant = named.get(request);
+  const answer = (body: object, value?: string, maxAge = SESSION_S) => {
+    const response = reply(grant && value ? { ...body, token: value } : body);
     response.headers.set("cache-control", "private, no-store");
-    if (setCookie) response.headers.set("set-cookie", setCookie);
+    if (!grant && value !== undefined) response.headers.set("set-cookie", payerCookie(value, maxAge));
     return response;
   };
   // The title is all that a payer learns of the host's stream. It never holds up a session.
@@ -88,8 +102,8 @@ export async function livePayerApi(
   if (action === "sign-out") {
     const session = await payerWrite(request, db, context, link, now());
     await db.prepare("DELETE FROM login_challenges WHERE challenge_id=? AND community_origin=?")
-      .bind(session.id, sessionScope(context, link)).run();
-    return answer({ signedOut: true }, payerCookie("", 0));
+      .bind(session.id, sessionScope(request, context, link)).run();
+    return answer({ signedOut: true }, "", 0);
   }
   if (action === "continue") {
     insist(link.kind === "live-invite", "not_found", 404);
@@ -103,11 +117,11 @@ export async function livePayerApi(
       `INSERT INTO login_challenges(challenge_id,community_id,community_origin,subject,message,expires_at)
        SELECT ?,community_id,?,subject,?,expires_at FROM login_challenges
        WHERE challenge_id=? AND community_origin=? AND consumed=0 AND expires_at>? RETURNING 1`,
-    ).bind(hashText(value), sessionScope(context, { kind: "live-payment", handle }), csrf,
-      session.id, sessionScope(context, link), at).all();
+    ).bind(hashText(value), sessionScope(request, context, { kind: "live-payment", handle }), csrf,
+      session.id, sessionScope(request, context, link), at).all();
     insist(opened.results.length === 1, "session_required", 401);
     return answer({ sponsorUrl: "/api/public/live-payment/" + handle },
-      payerCookie(value, Math.floor((session.expiresAtMs - at) / 1000)));
+      value, Math.floor((session.expiresAtMs - at) / 1000));
   }
   requestOrigin(request, context.origin);
   const body = await jsonBody(request);
@@ -119,8 +133,8 @@ export async function livePayerApi(
     const message = createSiweMessage({
       address: getAddress(address),
       chainId: 100,
-      domain: new URL(context.origin).host,
-      uri: linkUrl(context, link),
+      domain: new URL(grant?.page ?? context.origin).host,
+      uri: linkUrl(grant?.page ?? context.origin, link),
       version: "1",
       nonce: token(),
       issuedAt: new Date(at),
@@ -129,14 +143,14 @@ export async function livePayerApi(
     });
     await db.prepare(
       "INSERT INTO login_challenges(challenge_id,community_id,community_origin,subject,message,expires_at) VALUES(?,?,?,?,?,?)",
-    ).bind(id, context.communityId, linkUrl(context, link), address.toLowerCase(), message, at + CHALLENGE_MS).run();
+    ).bind(id, context.communityId, linkScope(request, context, link), address.toLowerCase(), message, at + CHALLENGE_MS).run();
     return answer({ id, message });
   }
   const id = text(body.id, 64), signature = text(body.signature, 1024);
   insist(/^[a-f0-9]{64}$/.test(id) && /^0x[0-9a-f]+$/i.test(signature), "invalid_login");
   const row = await db.prepare(
     "SELECT subject,message FROM login_challenges WHERE challenge_id=? AND community_id=? AND community_origin=? AND consumed=0 AND expires_at>?",
-  ).bind(id, context.communityId, linkUrl(context, link), now()).first<{ subject: Address; message: string }>();
+  ).bind(id, context.communityId, linkScope(request, context, link), now()).first<{ subject: Address; message: string }>();
   insist(row, "expired_or_replayed_challenge", 401);
   // Only the key of an ordinary wallet can pay on Gnosis, so no contract is asked.
   insist(await verifyMessage({ address: row.subject, message: row.message, signature: signature as Hex }).catch(() => false),
@@ -148,10 +162,10 @@ export async function livePayerApi(
       `INSERT INTO login_challenges(challenge_id,community_id,community_origin,subject,message,expires_at)
        SELECT ?,community_id,?,subject,?,? FROM login_challenges
        WHERE challenge_id=? AND community_origin=? AND consumed=0 AND expires_at>? RETURNING 1`,
-    ).bind(hashText(value), sessionScope(context, link), csrf, at + SESSION_S * 1000, id, linkUrl(context, link), at),
+    ).bind(hashText(value), sessionScope(request, context, link), csrf, at + SESSION_S * 1000, id, linkScope(request, context, link), at),
     db.prepare("UPDATE login_challenges SET consumed=1 WHERE challenge_id=? AND consumed=0 AND expires_at>? RETURNING 1").bind(id, at),
   ]);
   if (opened!.results.length !== 1 || used!.results.length !== 1)
     throw new CommunityError("expired_or_replayed_challenge", 401);
-  return answer(await signedIn(row.subject, csrf), payerCookie(value, SESSION_S));
+  return answer(await signedIn(row.subject, csrf), value);
 }

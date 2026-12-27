@@ -222,6 +222,11 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
         return refuse(429, "member_upload_busy");
       }
       const { upstream, done } = connect(path, method, route.fields);
+      // Live checks the whole file size before accepting its media stream.
+      if (headers.has("x-live-capture")) {
+        if (!part || !total) { upstream.destroy(); return refuse(400); }
+        upstream.setHeader("Content-Length", total);
+      }
       accounts.set(key, count + 1);
       active++;
       const deadline = setTimeout(release, times.totalMs);

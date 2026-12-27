@@ -20,6 +20,7 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
   let setups = 0, reserves = 0, issued = 0, starts = 0, beats = 0, paid = false, lost = false, ends = 0;
   const files = new Map<string, Buffer>();
   async function open(target: Page, hosting: boolean) {
+    target.setDefaultTimeout(15_000);
     await pack(target);
     await target.route(origin + "/**", async route => {
       const r = route.request(), path = new URL(r.url()).pathname, method = r.method(), h = await r.allHeaders();
@@ -74,7 +75,8 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
         mossAddress: "0x" + "9".repeat(40), authorId: ownerAuthorId, publisher: false, livePaid: true, liveHost: true,
         publicResults: "unavailable", creator: null, pendingConnection: null });
       if (path.endsWith("/live/active")) return json({ active: null });
-      if (path.endsWith("/reserved-setup")) return json(reserves ? { setupId: setup.id } : { setupId: null });
+      if (path.endsWith("/reserved-setup")) return json(reserves ? { setupId: setup.id } :
+        { setupId: null, ...(setups && { invitation: { title: setup.title, reservationPath: invitation } }) });
       if (path.endsWith("/live/setup")) {
         setups++;
         expect(r.postDataJSON().title).toBe(setup.title);
@@ -181,8 +183,9 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
       await page.getByRole("dialog", { name: "End live?" }).getByRole("button", { name: "End live", exact: true }).click();
       await expect.poll(() => ends, { timeout: 20000 }).toBe(1);
       await tab.goto(host + liveBroadcastView(records[0]!).postPath);
-      await expect.poll(() => tab.locator("video").first().evaluate(el => el.currentTime), { timeout: 15000 }).toBeGreaterThan(0);
+      await expect.poll(() => tab.locator("video").first().evaluate((el: HTMLVideoElement) => el.currentTime), { timeout: 15000 }).toBeGreaterThan(0);
     }
+    expect([...captures][0]).toMatch(/^[0-9a-f-]{36}$/);
     expect([setups, reserves, issued, starts, records.length, captures.size]).toEqual([1, 1, 1, 2, 1, 1]);
     expect(sends()).toHaveLength(2);
     console.log("Packed Live", { delay, setups, reserves, issued, starts, beats, files: files.size, ends });

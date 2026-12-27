@@ -1,3 +1,4 @@
+import { liveFetch } from "../live/member-live.ts";
 import { liveClient } from "./live-client.ts";
 import type { ServerClock } from "./live-site-time.ts";
 import type { LiveBroadcastPorts } from "./live-broadcast.tsx";
@@ -23,7 +24,7 @@ export function browserLivePorts(csrf: () => string, clock?: ServerClock): LiveB
         }
         throw failure;
       }),
-    ...liveClient(csrf, fetch, clock),
+    ...liveClient(csrf, (path, init) => liveFetch(String(path), init), clock),
     checkCapture: async (stream) => {
       // Browsers may cache a rejected module import for this document.
       const { checkLiveCapture } = await import("./live-capture.ts").catch(() => {
