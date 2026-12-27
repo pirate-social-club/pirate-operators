@@ -8,6 +8,7 @@ import {
   integer,
   object,
 } from "../community/common.ts";
+import { isVerifierReason } from "../community/hns-verifier-exchange.ts";
 import { sharedBytes32 } from "../community/shared-identity.ts";
 import { web2ProfileDocument } from "../community/web2-directory.ts";
 import {
@@ -206,6 +207,11 @@ export function createHostedEnrollmentClient(
           throw new CommunityError("enrollment_inactive", 409);
         if (path === "/readiness" && response.status === 404 && code === "not_found")
           throw new CommunityError("hosted_readiness_unsupported", 404);
+        // Keep the pending redemption and the usual status check before
+        // retrying. Only these fixed diagnostics may reach the owner.
+        if ((uncertainServerError || (path === "/prepare" && acceptPrimary)) &&
+            response.status === 503 && isVerifierReason(code))
+          throw new CommunityError(code, 503);
         // Transient /status read failures (5xx or 408) stay failed as HTTP 503
         // hosted_status_unavailable so callers preserve the ambiguous journal
         // and retry reads without misclassifying the read as a refusal or an
@@ -285,6 +291,7 @@ export function createHostedEnrollmentClient(
     const auth = {
       enrollmentId: e.id,
       controllerSignature: signature(controllerSignature),
+      ...(acceptPrimary && path === "/redeem" ? { hostnameMode: "hns-primary" } : {}),
       ...(installationCommitment === undefined
         ? {}
         : { installationCommitment }),
@@ -329,6 +336,7 @@ export function createHostedEnrollmentClient(
           "invalid_invite",
         );
       const value = await post("/prepare", {
+        ...(acceptPrimary ? { hostnameMode: "hns-primary" } : {}),
         ...(inviteToken === undefined ? {} : { inviteToken }),
         profile: web2ProfileDocument(plan.profile),
         config: plan.config,

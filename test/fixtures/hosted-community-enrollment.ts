@@ -81,6 +81,7 @@ let artifacts:
 function compile() {
   if (artifacts) return artifacts;
   const files = [
+    "contracts/LearningResultsV5.sol",
     "contracts/community/CommunityDirectoryV3.sol",
     "contracts/community/PublicationReference.sol",
     "contracts/community/CommunityPostsV1.sol",
@@ -153,7 +154,9 @@ function compile() {
   return artifacts;
 }
 
-export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, options: { packaged?: boolean; chainId?: 31337 | 6343; lowFeeQuote?: boolean } = {}) {
+export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, options: { packaged?: boolean; chainId?: 31337 | 6343; lowFeeQuote?: boolean;
+  primary?: { configuration: { keyId: string; spki: string; routes: { origin: string; endpoint: string; binding: string; serviceId: string }[] };
+    keys: string; check(request: import("miniflare").Request): Promise<MiniflareResponse> } } = {}) {
   const chainId = options.chainId ?? 31337,
     initialTimestamp =
       options.packaged || chainId === 6343
@@ -209,6 +212,8 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       invalidPin: false,
       redirectPin: false,
       installationStatus: 200,
+      hostFingerprint: options.primary ? "1".repeat(64) : "fixture-installation",
+      directReads: [] as string[],
       installationMismatch: false,
       installationProofInvalid: false,
       readInstallation: undefined as typeof fetch | undefined,
@@ -447,7 +452,7 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
     };
     const evidenceDirectory = await mkdtemp(join(process.env.MANAGED_SERVICES_EVIDENCE_DIRECTORY ?? tmpdir(), "hosted-fixture-"));
     const evidence = async (label: string, value: unknown) => writeFile(join(evidenceDirectory, label + ".json"), JSON.stringify(value, null, 2), { mode: 0o600 });
-    const packageInput = { identity: { prefix: "pirate-hosted-local-fixture", packageProfile: "hosted-enrollment" as const, planId: publicId(),
+    const packageInput = { primary: options.primary?.configuration, identity: { prefix: "pirate-hosted-local-fixture", packageProfile: "hosted-enrollment" as const, planId: publicId(),
       state: { store: "pirate-encrypted-local" as const, stack: "pirate-hosted-local-fixture" } }, policy, rpcUrl: proxyUrl + "/", configurationGateway: proxyUrl + "/ipfs/" };
     const pkg = options.packaged ? await hostedCommunityPackage(packageInput, await ownedManagedPackageDependencies()) : undefined;
     const packageDirectory = pkg ? await mkdtemp(join(tmpdir(), "hosted-worker-package-")) : undefined;
@@ -471,9 +476,15 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       HOSTED_COMMUNITY_CONFIGURATION_SHA256: hashText(canonical(pkg.profile.configuration)),
       HOSTED_REGISTRAR_PRIVATE_KEY: "0x" + "2".padStart(64, "0"), HOSTED_REGISTRAR_UNTIL: "9999999999", HOSTED_FUNDER_PRIVATE_KEY: "0x" + "3".padStart(64, "0") } : undefined;
     let configurationOverride: Record<string, string> = {};
-    const restart = async (keys?: { registrar?: Hex | null; funder?: Hex | null; until?: number | null }) => {
+    const restart = async (keys?: { registrar?: Hex | null; funder?: Hex | null; until?: number | null; primaryKeys?: string | null; primaryConfiguration?: object }) => {
       assert(pkg && cwd && workerBindings && journal);
       const bindings: Record<string, string> = { ...workerBindings, ...configurationOverride };
+      if (keys?.primaryConfiguration) {
+        const json = canonical({ ...pkg.profile.configuration, primary: keys.primaryConfiguration });
+        configurationOverride = { HOSTED_COMMUNITY_CONFIGURATION_JSON: json, HOSTED_COMMUNITY_CONFIGURATION_SHA256: hashText(json) };
+        Object.assign(bindings, configurationOverride);
+      }
+      if (options.primary && keys?.primaryKeys !== null) bindings.HOSTED_PRIMARY_KEYS = keys?.primaryKeys ?? options.primary.keys;
       if (keys?.registrar === null) delete bindings.HOSTED_REGISTRAR_PRIVATE_KEY;
       else if (keys?.registrar) bindings.HOSTED_REGISTRAR_PRIVATE_KEY = keys.registrar;
       if (keys?.until === null || keys?.registrar === null) delete bindings.HOSTED_REGISTRAR_UNTIL;
@@ -482,11 +493,14 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       else if (keys?.funder) bindings.HOSTED_FUNDER_PRIVATE_KEY = keys.funder;
       await mf.setOptions({ modules: true, script: await readFile(join(cwd, "worker/worker.mjs"), "utf8"),
         compatibilityDate: "2026-08-06", compatibilityFlags: ["nodejs_compat"], d1Databases: { DB: "hosted-fixture" }, d1Persist: journal,
+        serviceBindings: options.primary ? { HNS_FIXTURE: options.primary.check } : {},
         bindings, outboundService: async (request: import("miniflare").Request) => {
           const url = new URL(request.url), relay = async (response: Response) =>
             new MiniflareResponse(new Uint8Array(await response.arrayBuffer()), { status: response.status, headers: Object.fromEntries(response.headers) });
-          if (url.origin === "https://community.example" && url.pathname === "/.well-known/pirate-community.json" && request.method === "GET")
+          if (["https://community.example", "https://ordinary.example"].includes(url.origin) && url.pathname === "/.well-known/pirate-community.json" && request.method === "GET") {
+            state.directReads.push(url.origin);
             return relay(await readInstallation(request.url, { method: request.method, headers: Object.fromEntries(request.headers) }));
+          }
           assert.equal(url.origin, proxyUrl, "only exact disposable fixture transport");
           const response = await fetch(request.url, { method: request.method, headers: Object.fromEntries(request.headers),
             body: request.method === "GET" || request.method === "HEAD" ? undefined : new Uint8Array(await request.arrayBuffer()), redirect: "error" });
@@ -526,7 +540,7 @@ console.log(JSON.stringify({stack:stack.name,resources:Object.values(stack.resou
 secretNames:Object.entries(resource.Props.env??{}).filter(([key,value])=>R.isRedacted(value)).map(([key])=>key).sort(),
 crons:resource.Props.crons??[],assets:resource.Props.assets??null,migrations:resource.Props.migrations??null,date:resource.Props.compatibility?.date??null})),stateCreated:existsSync(".alchemy")}));`, { mode: 0o600 });
       const roleConfig = keys ? { HOSTED_REGISTRAR_PRIVATE_KEY: "explicit-local-config-fixture-registrar", HOSTED_FUNDER_PRIVATE_KEY: "explicit-local-config-fixture-funder" } : {};
-      const env: Record<string, string> = { PATH: process.env.PATH!, TMPDIR: tmpdir(), FIXTURE_ROLE_CONFIG: JSON.stringify(roleConfig),
+      const env: Record<string, string> = { PATH: process.env.PATH!, TMPDIR: tmpdir(), FIXTURE_ROLE_CONFIG: JSON.stringify({ ...roleConfig, HOSTED_PRIMARY_KEYS: options.primary?.keys }),
         ...(keys && selection !== "no-end-time" ? { HOSTED_REGISTRAR_UNTIL: "9999999999" } : {}),
         MANAGED_SERVICE_PACKAGE_PROFILE: selection === "valid" || selection === "no-end-time" || selection === "wrong-plan" || selection === "wrong-digest" ? "hosted-enrollment" : selection,
         MANAGED_WEB2_PREFIX: pkg.profile.prefix, MANAGED_WEB2_PLAN_ID: selection === "wrong-plan" ? publicId() : pkg.profile.identity.planId,
@@ -585,7 +599,7 @@ crons:resource.Props.crons??[],assets:resource.Props.assets??null,migrations:res
             releaseArtifactDigest: ("0x" + "b".repeat(64)) as Hex,
             releaseSourceDigest: ("0x" + "c".repeat(64)) as Hex,
             targetDigest: "d".repeat(64),
-            hostFingerprint: "fixture-installation",
+            hostFingerprint: state.hostFingerprint,
           },
       });
       const signature = await (state.installationProofInvalid ? stranger : installed.publisherAccount).signTypedData(
@@ -638,6 +652,7 @@ crons:resource.Props.crons??[],assets:resource.Props.assets??null,migrations:res
     };
     const registrationInput = async (
       opts: {
+        origin?: string;
         controller?: Address;
         publisher?: Address;
       } = {},
@@ -663,9 +678,9 @@ crons:resource.Props.crons??[],assets:resource.Props.assets??null,migrations:res
         publisher: lower(opts.publisher ?? publisher.address),
         operatorPayments: zero,
         learningRecords: zero,
-        app: { label: "Hosted fixture", origin: "https://community.example" },
+        app: { label: "Hosted fixture", origin: opts.origin ?? "https://community.example" },
         feed: {
-          endpoint: "https://community.example/api/feed",
+          endpoint: (opts.origin ?? "https://community.example") + "/api/feed",
           signingKeyId: "fixture",
         },
         policies: {
@@ -697,6 +712,7 @@ crons:resource.Props.crons??[],assets:resource.Props.assets??null,migrations:res
     };
     const invite = async (
       opts: {
+        origin?: string;
         controller?: Address;
         publisher?: Address;
         allowanceId?: Hex;
@@ -754,7 +770,7 @@ crons:resource.Props.crons??[],assets:resource.Props.assets??null,migrations:res
         releaseArtifactDigest: ("0x" + "b".repeat(64)) as Hex,
         releaseSourceDigest: ("0x" + "c".repeat(64)) as Hex,
         targetDigest: "d".repeat(64),
-        hostFingerprint: "fixture-installation",
+        hostFingerprint: state.hostFingerprint,
       };
       const installationCommitment = {
         schema: "pirate.web2-installation-plan-commitment/1" as const,

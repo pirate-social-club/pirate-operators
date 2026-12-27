@@ -48,7 +48,17 @@ export function enrollmentBindingState(value: unknown, scope: {
   // A removal takes the end time first and the key after it.
   const until = map.has(untilBinding) || armed && !interrupted;
   const db = map.get("DB"), raw = canonical(configuration);
-  insist(map.size === value.length && map.size === 9 + Number(armed) + Number(until) && db?.type === "d1" &&
+  const primary = object(configuration).primary as { routes: { binding: string; serviceId: string }[] } | undefined;
+  if (primary) {
+    insist(map.get("HOSTED_PRIMARY_KEYS")?.type === "secret_text", "worker_authority_changed");
+    for (const { binding, serviceId } of primary.routes) {
+      const route = map.get(binding);
+      insist(route?.type === "vpc_service" && route.service_id === serviceId &&
+        Object.keys(route).length === 3, "worker_authority_changed");
+    }
+  }
+  const extra = primary ? 1 + primary.routes.length : 0;
+  insist(map.size === value.length && map.size === 9 + extra + Number(armed) + Number(until) && db?.type === "d1" &&
     (db.id ?? db.database_id) === databaseId && (!("database_id" in db) || db.database_id === databaseId) &&
     (!armed || map.get(registrarBinding)?.type === "secret_text") && (!until || armed && map.get(untilBinding)?.type === "plain_text" &&
       /^[1-9][0-9]{9}(?![\s\S])/.test(String(map.get(untilBinding)!.text))), "worker_authority_changed");

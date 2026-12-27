@@ -33,6 +33,18 @@ test("enrollment readback pins all five runtime fields before and after arming",
   const until = text("HOSTED_REGISTRAR_UNTIL", "1800000000");
   const read = (rows: unknown[]) => enrollmentBindingState(rows, { accountId, databaseId, prefix, configuration });
   const refuse = (rows: unknown[]) => assert.throws(() => read(rows), { message: "worker_authority_changed" });
+  const serviceId = randomUUID();
+  const primary = { ...configuration, primary: { routes: [{ binding: "HNS_FIXTURE", serviceId }] } };
+  const route = { name: "HNS_FIXTURE", service_id: serviceId, type: "vpc_service" };
+  const enabled = [...metadata, db, fixed[3], text("HOSTED_COMMUNITY_CONFIGURATION_JSON", canonical(primary)),
+    text("HOSTED_COMMUNITY_CONFIGURATION_SHA256", hashText(canonical(primary))),
+    { name: "HOSTED_PRIMARY_KEYS", type: "secret_text" }];
+  const inspect = (rows: unknown[]) => enrollmentBindingState(rows, { accountId, databaseId, prefix, configuration: primary });
+  assert.equal(inspect([...enabled, route]), false);
+  assert.equal(inspect([...enabled, route, signer, until]), true);
+  for (const extra of [[], [route, route], [{ ...route, service_id: randomUUID() }], [{ ...route, type: "service" }]])
+    assert.throws(() => inspect([...enabled, ...extra]), /worker_authority_changed/);
+  refuse([...metadata, ...fixed, route]);
   for (const armed of [false, true]) {
     const app = armed ? [...fixed, signer, until] : fixed;
     const bindings = [...metadata, ...app];

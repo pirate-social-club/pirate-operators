@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 
 process.umask(0o077);
 const [action, input] = process.argv.slice(2);
-const { directory, file, target, state, key, cut } = JSON.parse(input!);
+const { directory, file, target, state, key, cut, primary, replacement } = JSON.parse(input!);
 interface Cloud { database?: boolean; subdomain?: unknown; version: number; bindings: Record<string, unknown>[]; tags: string[]; ledger: unknown[]; log: string[] }
 const cloud: Cloud = JSON.parse(readFileSync(file, "utf8"));
 const save = () => writeFileSync(file, JSON.stringify(cloud));
@@ -38,7 +38,11 @@ function answer(method: string, path: string, body: string, form?: FormData) {
     // An upload leaves every secret bound that it does not name. Alchemy
     // deletes a removed one afterwards, and that makes another version.
     const kept = cloud.bindings.filter(row => row.type === "secret_text" && !metadata.bindings.some((b: { name: string }) => b.name === row.name));
-    const secret = metadata.bindings.find((b: { type: string }) => b.type === "secret_text")?.text;
+    const secret = metadata.bindings.find((b: { name: string }) => b.name === "HOSTED_REGISTRAR_PRIVATE_KEY")?.text;
+    if (primary) {
+      const approval = metadata.bindings.find((b: { name: string }) => b.name === "HOSTED_PRIMARY_KEYS");
+      if (approval?.type !== "secret_text" || approval.text !== primary) throw Error("changed approval binding");
+    }
     cloud.log.push(secret === undefined ? "upload" : secret === key ? "upload with key" : "upload with worthless value");
     cloud.version++;
     cloud.bindings = [...metadata.bindings, ...kept].map(({ text, ...row }) => row.type === "secret_text" ? row : { ...row, ...(text === undefined ? {} : { text }) });
@@ -83,7 +87,7 @@ const env = { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, HOME: director
   MANAGED_WEB2_PREFIX: target.prefix, MANAGED_WEB2_PLAN_ID: target.planId, MANAGED_WEB2_PACKAGE_DIGEST: target.packageDigest, PIRATE_WIZARD_STATE_PASSWORD: state };
 if (action === "create") {
   process.chdir(directory);
-  process.env = env as NodeJS.ProcessEnv;
+  process.env = { ...env, ...(primary ? { HOSTED_PRIMARY_KEYS: primary } : {}) };
   const load = (name: string) => import(pathToFileURL(join(directory, "node_modules", name)).href);
   const A = await load("alchemy/lib/Alchemist/index.js"), E = await load("effect/dist/Effect.js");
   await E.runPromise(E.gen(function* (): Generator<any, void, any> {
@@ -105,7 +109,13 @@ if (action === "arm" || action === "disarm") {
   // As `runOrigin` closes: until nothing is left of a change that broke off.
   const states = [await inspect()];
   do await changeRegistrar({ directory, pkg, target, access: "fixture-cloudflare-token", clean: { PATH: process.env.PATH!, TMPDIR: process.env.TMPDIR! },
-    armed: action === "arm", before: states.at(-1)!, authorize: async () => {}, custody: { state, read: async () => key } });
+    armed: action === "arm", before: states.at(-1)!, authorize: async () => {}, custody: { state, read: async (_path, name) => {
+      if (name === target.registrarReference) return key;
+      if (name !== "HOSTED_PRIMARY_KEYS") throw Error("unexpected secret");
+      if (action === "arm") return primary;
+      if (!replacement) throw Error("approval custody unavailable");
+      return replacement;
+    } } });
   while (states.push(await inspect()) < 4 && states.at(-1)!.interrupted);
   writeFileSync(file + ".states", JSON.stringify(states));
 }

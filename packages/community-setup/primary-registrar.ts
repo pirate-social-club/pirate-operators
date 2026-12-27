@@ -4,8 +4,8 @@
 export const primaryRegistrarKeys: readonly { keyId: string; spki: string }[] = Object.freeze([]);
 
 /** A controller requests a fresh observation, never supplies the observed
- * address or certificate key. The registrar consumes its own one-use nonce
- * and checks the installation commitment and current sequence before reading.
+ * address or certificate key. The site generates a random nonce per request.
+ * The registrar consumes the previous sequence once per installation.
  * EIP-712 domain "Pirate Handshake Primary", version "1", chainId and
  * verifyingContract from the site's directory profile, type PrimaryRecheck.
  * The order below is the signed order. IDs, fingerprint and nonce are
