@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { cp, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { Miniflare } from "miniflare";
 import { settleCommunity } from "../deploy/linux/community-return-settle.ts";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
@@ -1090,7 +1091,15 @@ async function returnFixture(t: test.TestContext, video = false) {
     const folder = join(root, name);
     await cp(from, folder, { recursive: true });
     if (returnId) {
-      const files = (await readdir(join(folder, "db"), { recursive: true })).filter(f => f.endsWith(".sqlite"));
+      const files = (await readdir(join(folder, "db"), { recursive: true })).filter(name => {
+        if (!name.endsWith(".sqlite")) return false;
+        const db = new DatabaseSync(join(folder, "db", name), { readOnly: true });
+        try {
+          return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='dance_reviews'").get();
+        } finally {
+          db.close();
+        }
+      });
       assert.equal(files.length, 1);
       const file = join(folder, "db", files[0]!);
       // A retry of the guarded return has the same identity.

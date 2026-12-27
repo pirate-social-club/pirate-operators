@@ -47,7 +47,6 @@ export type DanceReviewIntent =
   | { readonly operation: "withdraw" }
   | {
       readonly operation: "visibility";
-      readonly renewalToken?: string;
       readonly showPubliclyIfPassed: boolean;
     };
 export function createDanceReviewController(
@@ -435,13 +434,8 @@ export function createDanceReviewController(
         const view = await read(signal);
         guard();
         assertRequestedReview(view.result, options.reviewId ?? localCaptureId);
-        const renewingPass = intent.operation === "visibility" && intent.showPubliclyIfPassed &&
-          !!intent.renewalToken && view.result.kind === "review" &&
-          view.result.review.publicationChoice?.renewalToken === intent.renewalToken &&
-          view.result.review.canonical?.canonical && view.result.review.canonical.verdict === "pass" &&
-          view.result.review.canonical.finality === "safe";
         if (
-          (!danceReviewEditable(view.result) && !renewingPass) ||
+          !danceReviewEditable(view.result) ||
           JSON.stringify(view.result) !== JSON.stringify(expected)
         )
           throw Error("dance_review_changed");
@@ -521,8 +515,7 @@ export function createDanceReviewController(
         if (view.result.kind !== "review") throw Error("dance_review_closed");
         if (intent.operation === "visibility") {
           if (
-            (view.result.state !== "awaiting_review" && !renewingPass) ||
-            (intent.showPubliclyIfPassed && intent.renewalToken !== view.result.review.publicationChoice?.renewalToken) ||
+            view.result.state !== "awaiting_review" ||
             view.result.review.localDenied ||
             !options.client.updateVisibility
           )
@@ -532,7 +525,6 @@ export function createDanceReviewController(
             view.result.review.revision,
             intent.showPubliclyIfPassed,
             signal,
-            intent.renewalToken,
           );
           guard();
           if (receipt.reviewId !== view.result.review.reviewId)

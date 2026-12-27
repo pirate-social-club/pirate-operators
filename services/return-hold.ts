@@ -41,34 +41,6 @@ export async function requireReleased(env: Held, work: HeldWork) {
   if (await heldAfterReturn(env, work)) throw new CommunityError(`community_return_${work}_held`, 409);
 }
 
-interface DanceHold {
-  returnId: string;
-  accountId: string;
-  wallet: string;
-  mediaId: string;
-  mediaRevision: number;
-  digest: string;
-  choiceRevision: number;
-  releaseId: string | null;
-  granted: boolean;
-}
-
-/** Only the member's visibility command can change this marker. Keep its exact
- * bytes for the compare-and-set, including the case of a never-restored clip. */
-export async function danceHold(db: D1Database, communityId: string, reviewId: string) {
-  const key = `communityReturn:dance:${communityId}:${reviewId}`;
-  const row = await db.withSession("first-primary").prepare("SELECT value FROM karaoke_state WHERE key=?")
-    .bind(key).first<{ value: string }>();
-  const fence = row
-    ? { sql: "EXISTS(SELECT 1 FROM karaoke_state WHERE key=? AND value=?)", values: [key, row.value] }
-    : { sql: "NOT EXISTS(SELECT 1 FROM karaoke_state WHERE key=?)", values: [key] };
-  if (!row) return { key, fence, hold: null };
-  const hold = JSON.parse(row.value) as DanceHold;
-  insist(hold && /^[0-9a-f]{64}$/.test(hold.returnId) && typeof hold.granted === "boolean" &&
-    Number.isSafeInteger(hold.choiceRevision) && hold.choiceRevision > 0, "community_return_unread", 503);
-  return { key, fence, hold };
-}
-
 /** A drawing that the copy left unfinished. Entries exist from its closing on. */
 export interface ReturnedDrawing {
   offerId: string; songKey: string | null; cutoffAt: number | null;
