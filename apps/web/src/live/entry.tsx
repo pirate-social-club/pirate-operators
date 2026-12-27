@@ -469,7 +469,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     () => ({ current: session(), config: boot(), pending: settling() }),
     ({ current, config, pending }) => {
       setAccountRestricted(!pending && current?.blocked === true);
-      if (danceAuthority.update(!pending && current && config ? {
+      // Named sessions have no cookie CSRF secret and cannot own Dance.
+      if (danceAuthority.update(!publicService && !pending && current && config ? {
         communityId: config.communityId, authorId: current.authorId, csrf: current.csrf,
       } : null)) setDanceRevision(value => value + 1);
     },
@@ -1647,9 +1648,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       setOpeningCapabilities(caps);
   }
   function readPublic() {
-    // Give Home one budget for both public answers and any fallback feed.
-    // Only the winning result can reach the state updates below.
-    return homeStartup && !boot() && !opening() && !settling()
+    // Home and named session restoration both wait for these public reads.
+    // Bound the whole bootstrap, including any fallback feed.
+    return (homeStartup || memberGeneration) && !boot() && !opening() && !settling()
       ? limitedRequest(readCommunity, readBudgetMs)
       : readCommunity();
   }
@@ -2997,6 +2998,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!session()) throw new Error("Sign in was not completed.");
     await profileIntegration.controller()?.load();
   };
+  function signOut(csrf: string) {
+    // The reply can be lost even when the service signed out.
+    pendingVerification = undefined;
+    forgetSignIn();
+    forgetEarlyReads();
+    if (!publicService) return post("/api/logout", {}, csrf);
+    setSession(null);
+    return limitedRequest(signal => post("/api/logout", {}, csrf, undefined, undefined, signal));
+  }
   const profileLogout = async () => {
     const current = session();
     if (!current || busy() || settling())
@@ -3012,12 +3022,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     savedKaraokeHistory.clear();
     try {
       toast.clear();
-      // Before the answer: it can be lost although the server signed out.
-      pendingVerification = undefined;
-      forgetSignIn();
-      forgetEarlyReads();
-      if (publicService) setSession(null);
-      await post("/api/logout", {}, current.csrf);
+      await signOut(current.csrf);
       setSession(null);
       setSessionEnded(false);
       actionOwner.clear();
@@ -3801,11 +3806,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                   setRewardOffers(null);
                   savedKaraokeHistory.clear();
                   toast.clear();
-                  pendingVerification = undefined;
-                  forgetSignIn();
-                  forgetEarlyReads();
-                  if (publicService) setSession(null);
-                  await post("/api/logout", {}, current.csrf);
+                  await signOut(current.csrf);
                   setSession(null);
                   actionOwner.clear();
                   setSessionEnded(false);
