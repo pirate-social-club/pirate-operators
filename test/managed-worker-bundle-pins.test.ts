@@ -1,4 +1,3 @@
-import { hashText } from "../packages/community/common.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -50,8 +49,6 @@ test("managed Web2 Worker bundles match reviewed delivery digest pins using iden
     for (const { kind } of MANAGED_WEB2_WORKER_ENTRIES) {
       const original = originals.get(kind)!;
 
-      // Keep the measured identity visible even when the reviewed pin refuses delivery.
-      console.log(kind, hashText(original), original.slice(-200).match(/\b(\w+) as default\b/)?.[1]);
       const delivered = preparedDeliveryModule(
         original,
         kind,
