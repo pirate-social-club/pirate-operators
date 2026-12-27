@@ -21,6 +21,7 @@ import { readFile, mkdir, rename, writeFile } from "node:fs/promises";
 import { Miniflare } from "miniflare";
 import { sha256, hashTypedData, parseTransaction, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import type { CommunityQueueJob } from "../../services/community-private-dance.ts";
 import { communityRuntime } from "../community-runtime.ts";
 import { canonicalHttpFixture } from "./canonical-http.ts";
 import {
@@ -266,7 +267,7 @@ export async function web2FirstSongFixture(options: { memberOrigins?: string[]; 
       restarts = 0;
     const originalBeforeRestart = new Map<string, string>(),
       wakes: RecognitionWake[] = [],
-      jobs: Array<{ jobId: string }> = [],
+      jobs: CommunityQueueJob[] = [],
       files = new Map<string, Record<string, unknown>>(),
       sentPins: Array<{ uri: string; type: string; text: string }> = [];
     const basePinTransport = async (request: Request) => {
@@ -561,7 +562,7 @@ export async function web2FirstSongFixture(options: { memberOrigins?: string[]; 
       DB: community.db,
       MEDIA: community.media,
       JOBS: {
-        send: async (job: { jobId: string }) => {
+        send: async (job: CommunityQueueJob) => {
           jobs.push(job);
         },
       },
@@ -1082,7 +1083,7 @@ export async function web2FirstSongFixture(options: { memberOrigins?: string[]; 
     return {
       // Actual selected application fixture; callers may join further runtimes
       // without a second server, authority mock or publishing attachment.
-      application: { env, deployment, grant, fetch: call, configuration: c.current, db: community.db,
+      application: { env, deployment, grant, jobs, fetch: call, configuration: c.current, db: community.db,
         /** One complete Directory read through the counted gateway. */
         liveConfiguration: current },
       /** Hooks for what the installed community pinner is told. */

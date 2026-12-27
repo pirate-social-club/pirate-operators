@@ -17,7 +17,7 @@ import type { web2FirstSongFixture } from "./web2-first-song.ts";
 
 export async function mountMemberApp(f: Awaited<ReturnType<typeof ingressFixture>>,
   app: Awaited<ReturnType<typeof web2FirstSongFixture>>, marker: string) {
-  const { db, env, deployment, liveConfiguration, fetch } = app.application;
+  const { db, env, deployment, liveConfiguration, fetch, jobs } = app.application;
   const config = app.application.configuration();
   await enableClips(app);
   const media = new MediaRepository(db, config.communityId);
@@ -47,9 +47,6 @@ export async function mountMemberApp(f: Awaited<ReturnType<typeof ingressFixture
       });
     },
   };
-  const messages: unknown[] = [];
-  const send = env.JOBS.send.bind(env.JOBS);
-  env.JOBS.send = async (body, options) => { await send(body, options); messages.push(body); };
   const interruption = Promise.withResolvers<number>();
   let interrupted = false;
   f.setApplicationHandler(async (req, res) => {
@@ -87,12 +84,12 @@ export async function mountMemberApp(f: Awaited<ReturnType<typeof ingressFixture
   return {
     outage: interruption.promise,
     async publishSong(jobId: string, submissionId: string) {
-      assert(messages.some(m => (m as { jobId?: string }).jobId === jobId));
+      assert(jobs.some(m => "jobId" in m && m.jobId === jobId));
       const { job } = await app.finishPublication(jobId, submissionId);
       assert.equal(job.phase, "published");
     },
     async publishVideo(id: string) {
-      const body = messages.find(m => (m as { mediaId?: string }).mediaId === id);
+      const body = jobs.find(m => "mediaId" in m && m.mediaId === id);
       assert(body);
       for (let i = 0; i < 12; i++) {
         await communityQueue({ messages: [{ body, ack() {}, retry() {} }] } as never, env);
