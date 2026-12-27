@@ -295,10 +295,10 @@ export async function applicationPools(p: PublicIngress, report: (reason?: strin
       // different leaf. Verify the peer before admitting even a local proof.
       const target = new URL(p.upstream);
       const probe = connect({ host: target.hostname, port: Number(target.port || 443),
-        ca, servername: p.upstreamServerName, signal });
+        ca, servername: p.upstreamServerName });
       try {
         probe.setTimeout(5000, () => probe.destroy(Error("phone_peer_timeout")));
-        await once(probe, "secureConnect");
+        await once(probe, "secureConnect", { signal });
         signal.throwIfAborted();
         assert(probe.authorized && probe.getPeerX509Certificate()?.fingerprint256 === leaf.fingerprint256 && valid());
       } finally { probe.destroy(); }

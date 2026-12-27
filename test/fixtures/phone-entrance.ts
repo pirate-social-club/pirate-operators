@@ -359,9 +359,10 @@ try {
       { encoding: "utf8", timeout: 5000, env: { HOME: f.root } }));
     await part("ordinary name", () => start(async release => {
       release();
+      // Both named comparisons start with a cold upstream connection.
+      ordinary = await namedTransfer(f, namedCa, read);
       f.setApplicationHandler((_req, res) => { res.end("ordinary site"); });
       assert.equal((await read("/api/named/actions/profile/owner", {}, "GET", name, name)).body, "ordinary site");
-      ordinary = await namedTransfer(f, namedCa, read);
     }, true, plain, text, base));
 
     // Compare the whole named route, its certificate and the listener settings.
