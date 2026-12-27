@@ -114,8 +114,11 @@ export function SongThread(props: { discussion: Discussion; handle?: string | nu
           </div>
         )}
       </Show>
+      {/* A background read should not interrupt a player or owner action. */}
       <Show when={discussion.notice()}>
-        <div role="alert" class="flex flex-wrap items-center gap-2 text-sm">
+        <div role={discussion.thread() ? "alert" : undefined}
+          aria-live={discussion.thread() ? "assertive" : "polite"}
+          class="flex flex-wrap items-center gap-2 text-sm">
           {discussion.notice()}
           <Show when={!discussion.thread()}>
             <Button variant="secondary" disabled={discussion.busy()} onClick={() => void discussion.load()}>Retry comments</Button>
