@@ -116,6 +116,64 @@ test("interruption, refusal and editing keep only the chosen URL across reloads"
   expect(JSON.stringify([store.saved(), wire])).not.toContain("genius.com");
 });
 
+async function failedVocals() {
+  const setup = fixture();
+  const { open, server, song } = setup;
+  const page = await open();
+  page.setGeniusLink(first);
+  flush();
+  server.fail("vocals", 503);
+  await expect(page.post(song)).rejects.toThrow();
+  flush();
+  const failed = page.record()!;
+  expect(failed.pending).toBe("vocals-upload");
+  expect(failed.choiceRevision).toBe(server.uploads[0]!.choices.revision);
+  expect(failed.artist?.stored).toBe(true);
+  expect(page.geniusLink()).toBe(first);
+  return { ...setup, page, failed };
+}
+
+test("reopening and editing after upload cleanup retains the URL", async () => {
+  const { page, failed, open, server } = await failedVocals();
+  server.cleanUp();
+  page.dispose();
+  const resumed = await open();
+  expect(resumed.record()?.requestId).toBe(failed.requestId);
+  expect(resumed.record()?.submissionId).toBeUndefined();
+  expect(resumed.record()?.choiceRevision).toBeUndefined();
+  expect(resumed.geniusLink()).toBe(first);
+  await resumed.edit();
+  flush();
+  expect(resumed.geniusLink()).toBe(first);
+  expect((await open()).geniusLink()).toBe(first);
+  expect(server.keys).toEqual([failed.requestId]);
+});
+
+test("retry after cleanup retains the URL through a lost replacement reply", async () => {
+  const { page, failed, open, server, song } = await failedVocals();
+  server.cleanUp();
+  server.fail("reserve", "lose");
+  await expect(page.post(song)).rejects.toThrow();
+  flush();
+  expect(page.record()?.pending).toBe("reserve");
+  expect(page.geniusLink()).toBe(first);
+  await page.post(song);
+  flush();
+  expect(server.keys).toEqual(Array(3).fill(failed.requestId));
+  expect(server.uploads).toHaveLength(2);
+  expect(server.publishes()).toBe(1);
+  expect((await open()).geniusLink()).toBe(first);
+});
+
+test("a different choice revision on the existing upload does not inherit the URL", async () => {
+  const { page, open, server, song } = await failedVocals();
+  server.uploads[0]!.choices.revision = crypto.randomUUID();
+  await page.prepare(song);
+  flush();
+  expect(page.geniusLink()).toBe("");
+  expect((await open()).geniusLink()).toBe("");
+});
+
 test("the optional field leaves the song body, digest and upload choices unchanged", async () => {
   const linked = fixture(), plain = fixture();
   const page = await linked.open(), control = await plain.open();
