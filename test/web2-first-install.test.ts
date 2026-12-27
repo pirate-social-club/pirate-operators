@@ -8,12 +8,13 @@ import type { ComposeRequest } from "../deploy/linux/web2-host-compose-cli.ts";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
 import { promisify } from "node:util";
 import { hash } from "../deploy/linux/backend-state.ts";
+import { canonicalDigest } from "../deploy/linux/installed-records.ts";
 import type { HostIdentities } from "../deploy/linux/web2-host-keys.ts";
 
 // Resolve the composer only after the fixture has registered the public pin.
@@ -67,7 +68,33 @@ async function compose(path: string, full: boolean) {
   return { files: { "provision.json": "f".repeat(64) }, review: {} };
 }
 
-for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["primary", "base"], ["closed", "live"]]) {
+// Only the provisioner's durable, unsigned prepare output. No host or signer.
+async function prepare(path: string) {
+  const cfg = JSON.parse(await readFile(path, "utf8"));
+  const state = cfg.directories.provisionStateDirectory;
+  const attemptId = "setup-1", commitmentDigest = "a".repeat(64), dockerSocketGid = 1;
+  const { installationId, issuerDigest, bindingPolicyBody: policy } = cfg;
+  const attempt = join(state, "attempts", attemptId);
+  await mkdir(join(state, "attempts"), { recursive: true, mode: 0o700 });
+  await mkdir(attempt, { mode: 0o700 });
+  const save = (file: string, data: object) => writeFile(file, JSON.stringify(data), { mode: 0o600, flag: "wx" });
+  const id = { installationId, issuerDigest, commitmentDigest };
+  await save(join(state, "commitment.json"), { schema: "pirate.web2-host-provision-commitment-record/1",
+    ...id, policyIssuedAt: policy.issuedAt, policyExpiresAt: policy.expiresAt, recordedAt: Date.now(),
+    dockerSocketGid, unitRuntimeDirectory: cfg.directories.nativeRuntimeDirectory });
+  await save(join(attempt, "attempt.json"), { schema: "pirate.web2-provision-attempt/1",
+    ...id, attemptId, priorCommitment: null, createdAt: Date.now() });
+  for (const [kind, body] of Object.entries({ bootstrap: cfg.bootstrapBody, "binding-policy": policy })) {
+    const row = { kind, attemptId, issuerDigest, commitmentDigest, candidateDigest: canonicalDigest(body) };
+    await save(join(attempt, "request-" + kind + ".json"), { schema: "pirate.web2-provision-signing-request/1", ...row, body });
+    await save(join(attempt, "start-" + kind + ".json"), { schema: "pirate.web2-provision-signing-event/1", ...row,
+      phase: "start", at: Date.now() });
+  }
+  return { ...id, attemptId, dockerSocketGid };
+}
+
+for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["primary", "base"], ["closed", "live"],
+  ["receipt", "live"], ["before-prepare", "live"], ["after-prepare", "live"], ["saved-commitment", "live"]]) {
   test(`first install order and recovery with ${mode} ${feature}`, { timeout: 30_000 }, async t => {
     const child = spawn("/usr/bin/python3", ["-I", "-B", "test/fixtures/web2-first-install.py", mode, feature]);
     t.after(() => { child.kill(); });
@@ -76,8 +103,9 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
     child.stderr.on("data", chunk => { errors += chunk; });
     const lines = createInterface({ input: child.stdout });
     for await (const line of lines) {
-      const { request, root, hostname } = JSON.parse(line);
-      const reply = root ? await layout(root, hostname) : await compose(request, mode === "closed").catch(error => ({ error: hostComposeError(error) }));
+      const { request, root, hostname, provision } = JSON.parse(line);
+      const reply = provision ? await prepare(provision) : root ? await layout(root, hostname)
+        : await compose(request, !["ordinary", "primary"].includes(mode)).catch(error => ({ error: hostComposeError(error) }));
       child.stdin.write(JSON.stringify(reply) + "\n");
     }
     assert.deepEqual(await closed, [0, null], errors);

@@ -46,6 +46,8 @@ class Order(setup.Setup):
         reply = json.loads(input())
         if "error" in reply:
             raise setup.Stop(reply["error"])
+        if self.interrupt == "receipt":
+            raise setup.Stop("fixture_after_receipt")
         return reply
 
     def check(self): self.trace.append("check")
@@ -53,8 +55,18 @@ class Order(setup.Setup):
 
     def provision(self, action, flag, attempt):
         assert (action, flag) == ("prepare", "--attempt")
+        if self.interrupt == "before-prepare":
+            raise setup.Stop("fixture_before_prepare")
         self.trace.append(attempt)
+        if (self.host / "provision.json").exists():
+            print(json.dumps(dict(provision=str(self.host / "provision.json"))), file=sys.__stdout__, flush=True)
+            return json.loads(input())
         return {"attemptId": attempt, "commitmentDigest": "a" * 64, "dockerSocketGid": 1}
+
+    def save(self, name, result):
+        if name == "prepare" and self.interrupt == "after-prepare":
+            raise setup.Stop("fixture_after_prepare")
+        return super().save(name, result)
 
     def step(self, name, action):
         # Simulate external effects as journal markers. Never call a signer or an agent.
@@ -71,7 +83,8 @@ class Order(setup.Setup):
         self.trace.append("attend")
 
 
-def witness(root, primary, live, full):
+def witness(root, primary, live, mode):
+    full = mode not in ("primary", "ordinary")
     hostname = "club.77c" if full else "site.example"
     ip = "192.0.2.1"
     host = Host(root)
@@ -157,6 +170,52 @@ def witness(root, primary, live, full):
                 assert not {"credential", "agent_unit", "units", "ready"} & current.done.keys()
         assert (result, current.trace) == (expected, trace), (result, current.trace)
         return current
+
+    if mode == "receipt":
+        run("fixture_after_receipt", ["compose"], interrupt=mode)
+        output = Path(json.loads(request.read_bytes())["output"])
+        saved = (output / "receipt.json").read_bytes()
+        assert "playback" not in json.loads(journal.read_bytes())
+        original = services.read_bytes()
+        services.write_bytes(original + b" ")
+        run("inputs_changed_after_prepare", [], services=dict(file=str(services), sha256=setup.sha256(services)))
+        assert list(output.parent.glob("host-*")) == [output]
+        services.write_bytes(original)
+        resumed = run("awaiting_recognition_check", ["compose"])
+        assert resumed.host == output and (output / "receipt.json").read_bytes() == saved
+        return
+
+    if mode == "saved-commitment":
+        first = run("awaiting_recognition_check", ["compose"])
+        first.save("recognition", {"checkedSha256": first.saved["files"]["provision.json"]})
+        paused = run("awaiting_review", ["compose", "check", "preflight", "setup-1"])
+        paused.save("prepare", {**paused.done["prepare"], "commitment": "b" * 64})
+        run("private_live_preparation_changed", ["compose"], "b" * 64, interrupt=True)
+        assert "review" not in json.loads(journal.read_bytes())
+        return
+
+    if mode in ("before-prepare", "after-prepare"):
+        first = run("awaiting_recognition_check", ["compose"])
+        first.save("recognition", {"checkedSha256": first.saved["files"]["provision.json"]})
+        before = mode == "before-prepare"
+        run("fixture_" + mode.replace("-", "_"), ["compose", "check", "preflight"] + ([] if before else ["setup-1"]),
+            interrupt=mode)
+        counted = json.loads(journal.read_bytes())
+        assert counted["attempts"] == 1 and "prepare" not in counted
+        if before:
+            assert not (state / "provision/commitment.json").exists()
+            run("private_live_attempt_incomplete", ["compose"], "a" * 64)
+            assert json.loads(journal.read_bytes()) == counted
+            return
+        attempt = state / "provision/attempts/setup-1"
+        evidence = {f.name: f.read_bytes() for f in attempt.iterdir()}
+        assert len(evidence) == 5
+        resumed = run("awaiting_review", ["compose"])
+        assert resumed.done["prepare"] == dict(host=str(first.host), attempt="setup-1", commitment="a" * 64)
+        assert resumed.done["attempts"] == 1 and not {"review", "signed", "ready"} & resumed.done.keys()
+        assert {f.name: f.read_bytes() for f in attempt.iterdir()} == evidence
+        run("approved_commitment_mismatch", ["compose"], "b" * 64)
+        return
 
     if full:
         # A missing current decision with retained history is not a fresh Wizard.
@@ -310,4 +369,4 @@ def witness(root, primary, live, full):
 
 
 with tempfile.TemporaryDirectory(dir="/tmp") as folder, contextlib.redirect_stdout(io.StringIO()):
-    witness(Path(folder), sys.argv[1] != "ordinary", sys.argv[2] == "live", sys.argv[1] == "closed")
+    witness(Path(folder), sys.argv[1] != "ordinary", sys.argv[2] == "live", sys.argv[1])
