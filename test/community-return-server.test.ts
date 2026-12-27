@@ -111,7 +111,8 @@ exec unshare --mount bash -ec '
   await mkdir(join(old.keys, "redirects"), { mode: 0o700 });
   const leaf = await hostRedirect(join(old.keys, "redirects"), "club.18p"), issuer = await readWeb2HostIssuerPublic(join(old.keys, "issuer"));
   await withIssuerKey(join(old.keys, "issuer"), issuer, (key) => put(join(old.state, "service/service-secrets/backend.json"), {
-    bindingPolicy: signRecord({ installationId: SITE, origin: "https://" + HOSTNAME, ingress: { hnsRedirect: leaf },
+    bindingPolicy: signRecord({ installationId: SITE, origin: "https://" + HOSTNAME,
+      ingress: { tls: { kind: "public-acme", directory: "https://acme.example/directory" }, hnsRedirect: leaf },
       privatePracticeTemplate: { learning }, ...speechUnits }, issuer.trust, key) }));
   // community-copy.test.ts copies as the service account. Here the test, as root, writes the copy.
   execFileSync("chown", ["-R", "0:0", old.state, old.keys]);

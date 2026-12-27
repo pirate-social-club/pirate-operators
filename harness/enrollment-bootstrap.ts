@@ -1,3 +1,4 @@
+import { primaryConfiguration } from "../services/hosted-primary-runtime.ts";
 import { execFileSync } from "node:child_process";
 import { constants } from "node:fs";
 import { open, readdir } from "node:fs/promises";
@@ -51,7 +52,7 @@ function parse(input: unknown) {
     ...("infisicalEnvironment" in v ? { infisicalEnvironment: infisicalEnvironment(v.infisicalEnvironment) } : {}),
   };
   exact(v, [...(staging ? ["profile"] : []), ...Object.keys(infisical), "directory", "accountId", "projectId", "registrarReference", "prefix", "policy", "rpcUrl", "configurationGateway",
-    ...(staging ? [] : reviewedNames(v))]);
+    ...(staging ? [] : reviewedNames(v)), ...(!staging && "primary" in v ? ["primary"] : [])]);
   const directory = text(v.directory), prefix = text(v.prefix);
   const accountId = text(v.accountId), projectId = text(v.projectId), registrarReference = text(v.registrarReference);
   const rpcUrl = text(v.rpcUrl), configurationGateway = text(v.configurationGateway);
@@ -81,7 +82,7 @@ function parse(input: unknown) {
   const scope = { directory, accountId, projectId, registrarReference, prefix, rpcUrl, ...infisical };
   const identity = managedFreshStackIdentity({ prefix, packageProfile: "hosted-enrollment",
     planId: hashJson({ request: v, stage: "managed" }), state: { stack: prefix, store: "pirate-encrypted-local" } });
-  return { scope, policy, identity, configurationGateway, staging, reviewed };
+  return { scope, policy, identity, configurationGateway, staging, reviewed, primary: "primary" in v ? primaryConfiguration(v.primary) : undefined };
 }
 
 // Hold both the operation directory and #247's deployment lock. No stale
@@ -104,7 +105,7 @@ export async function bootstrapCommand(args: string[], simulation?: Simulation) 
   insist(request?.startsWith("/") && (action === "plan" && args.length === 2 ||
     action === "create" && args.length === 3 && /^0x[a-f0-9]{64}(?![\s\S])/.test(reviewed!)),
     "bootstrap_arguments_invalid");
-  const { scope, policy, identity, configurationGateway, staging, reviewed: values } = parse(await readPrivateJSON(request!));
+  const { scope, policy, identity, configurationGateway, staging, reviewed: values, primary } = parse(await readPrivateJSON(request!));
   const { directory, prefix, rpcUrl } = scope;
   // Nothing has begun without this folder, so do not call it an unconfirmed operation.
   if (action === "plan") await privateDirectory(directory).catch(() => { throw new CommunityError("bootstrap_directory_missing_or_not_private"); });
@@ -126,7 +127,7 @@ export async function bootstrapCommand(args: string[], simulation?: Simulation) 
       const io = connection ??= await nativeTransport(scope);
       const grant = await permission(io, policy, staging);
       await inventory(io, scope, policy);
-      const built = await hostedCommunityPackage({ identity, policy, rpcUrl, configurationGateway }, dependencies);
+      const built = await hostedCommunityPackage({ identity, policy, rpcUrl, configurationGateway, primary }, dependencies);
       await writeHostedCommunityPackage(directory, built);
       await verifyStockPackage(deployment, built.profileHash, true);
       await createJSON(directory, "plan", { planId, packageDigest: built.profileHash, grant,
@@ -145,7 +146,7 @@ export async function bootstrapCommand(args: string[], simulation?: Simulation) 
       const verify = async (rebuild: boolean) => {
         const pkg = await verifyStockPackage(deployment, packageDigest, rebuild);
         insist(same(pkg.identity, identity) && same(pkg.configuration.policy, policyDocument(policy)) &&
-          pkg.configuration.rpcUrl === rpcUrl && pkg.configuration.configurationGateway === configurationGateway &&
+          same(pkg.configuration.primary, primary) && pkg.configuration.rpcUrl === rpcUrl && pkg.configuration.configurationGateway === configurationGateway &&
           pkg.bundleSha256 === preview.bundle && pkg.dependencies.verifier === preview.dependencies,
           "bootstrap_package_changed");
         return pkg;

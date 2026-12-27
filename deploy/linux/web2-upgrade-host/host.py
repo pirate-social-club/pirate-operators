@@ -65,16 +65,23 @@ def valid_names(facts):
     if type(names["hns"]) is not bool or type(names["ens"]) is not bool:
         return False
     if "hostnameMode" not in facts:
-        return names.keys() == {"hns", "ens"}
+        return names.keys() == {"hns", "ens"} and "primaryPlacement" not in facts
     if (facts["hostnameMode"] != "hns-primary" or names.keys() != {"hns", "ens", "primary"}
-            or not names["hns"] or facts["writer"] is not None):
+            or not names["hns"] or facts["writer"] not in (None, "here")):
         return False
     primary = names["primary"]
-    pins = primary["allowedSpkiSha256"]
+    pins, name, placement = primary["allowedSpkiSha256"], primary["name"], facts["primaryPlacement"]
+    fields = {"ingressSha256", "records"}
+    if facts["writer"] == "here":
+        fields.update(("liveSha256", "writerSha256"))
+        if not all(HEX.fullmatch(placement[k]) for k in ("liveSha256", "writerSha256")):
+            return False
     return (primary.keys() == {"name", "tlsCertSha256", "allowedSpkiSha256"}
             and hns_name(primary["name"], None) and facts["origin"] == "https://" + primary["name"]
             and HEX.fullmatch(primary["tlsCertSha256"]) and type(pins) is list and 1 <= len(pins) <= 2
-            and all(HEX.fullmatch(pin) for pin in pins) and len(set(pins)) == len(pins))
+            and all(HEX.fullmatch(pin) for pin in pins) and len(set(pins)) == len(pins)
+            and placement.keys() == fields and HEX.fullmatch(placement["ingressSha256"])
+            and placement["records"] == [f"{name}. A {facts['serverIpv4']}", *(f"_443._tcp.{name}. TLSA 3 1 1 {pin}" for pin in pins)])
 
 
 def refusal(stderr):
@@ -110,16 +117,41 @@ def port_free(port):
     return True
 
 
-def healthy(origin, address=None):
+def healthy(facts):
+    """Probe the running site, including when the next upgrade has no facts yet."""
+    origin = facts["origin"]
+    if facts.get("hostnameMode") == "hns-primary":
+        return healthy_at(origin, facts.get("primaryAddress", "127.0.0.1"), facts)
+    return healthy_at(origin, "127.0.0.1") or healthy_at(origin)
+
+
+def healthy_at(origin, address=None, primary=None):
     """The community itself must answer, not only its public listener. With an
     address, ask there, under the site's own name and certificate."""
     site = urlsplit(origin)
     port = site.port or 443
-    asked = http.client.HTTPSConnection(site.hostname, port, timeout=15)
+    if primary is not None:
+        certificate = primary.get("primaryCertificate")
+        identity = primary["names"]["primary"]
+        if (address != "127.0.0.1" or site.hostname != identity["name"] or not isinstance(certificate, str)
+                or hashlib.sha256(certificate.encode()).hexdigest() != identity["tlsCertSha256"]):
+            return False
+        # Use only the verified leaf of this release, including on rollback.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        try:
+            context.load_verify_locations(cadata=certificate)
+            leaf = ssl.PEM_cert_to_DER_cert(certificate)
+        except (OSError, ValueError):
+            return False
+    else:
+        context = None
+    asked = http.client.HTTPSConnection(site.hostname, port, timeout=15, context=context)
     try:
         plain = socket.create_connection((address or site.hostname, port), timeout=15)
         try:
-            asked.sock = ssl.create_default_context().wrap_socket(plain, server_hostname=site.hostname)
+            asked.sock = (context or ssl.create_default_context()).wrap_socket(plain, server_hostname=site.hostname)
+            if primary is not None and asked.sock.getpeercert(binary_form=True) != leaf:
+                return False
         except BaseException:
             plain.close()
             raise
@@ -354,12 +386,13 @@ class Host(Machine):
         except (KeyError, TypeError, AttributeError, OSError):
             good = False
         require(good, "installed_facts_unexpected")
-        # On a repeat and just before shutdown, compare even a vanished primary
-        # before preparation can replace the saved facts or reuse an approval.
+        # Keep the primary and its placement across attempts. For other changes
+        # (including ENS), Copy.look discards the approval and prepares again.
         if self.facts is not None and ("hostnameMode" in f or "hostnameMode" in self.facts or "primary" in self.facts["names"]):
-            require(same(f, self.facts), "installed_site_changed")
-        if "primary" in f["names"]:
-            raise Stop("hns_primary_trust_unavailable", checkedPrimary={**f["names"]["primary"], "origin": f["origin"]})
+            placement = ("installationId", "communityId", "origin", "hostnameMode", "serverIpv4", "primaryPlacement")
+            require(all(same(f.get(k), self.facts.get(k)) for k in placement)
+                    and all(same(f["names"].get(k), self.facts["names"].get(k)) for k in ("hns", "primary")),
+                    "installed_site_changed")
         return f
 
     def verify_owner(self):
@@ -368,6 +401,16 @@ class Host(Machine):
         # For example, the owner has connected a bot since the approval.
         require(same(self.installed_facts(self.facts["service"]), self.facts), "installed_site_changed",
                 next="The site was not stopped. A repeat prepares the upgrade again and asks the owner again.")
+        # Preparation can record the placement. It cannot authorize a stop.
+        if "primary" in self.facts["names"]:
+            answer = self.helper("primary-approval", current=self.facts["service"])
+            if answer != {"reason": None}:
+                reason = answer.get("reason") if isinstance(answer, dict) else None
+                if reason not in ("hns_primary_approval_missing", "hns_primary_approval_damaged",
+                                  "hns_primary_approval_mismatch", "hns_primary_approval_older",
+                                  "hns_primary_approval_unreadable"):
+                    reason = "hns_primary_trust_unavailable"
+                raise Stop(reason, checkedPrimary={**self.facts["names"]["primary"], "origin": self.facts["origin"]})
         self.operation_file()
         row = self.done["owner"]
         record = json.loads(self.page_tool("verify", row["page"], row["pageSha256"]).stdout)["commitment"]
@@ -509,6 +552,24 @@ class Host(Machine):
         update = (f"sudo tar -xf {archive} --strip-components=4 release/source/deploy/bee-writer && "
                   "sudo /usr/bin/python3 -I -B install-writer.py /etc/pirate-writer/choices.json .")
         expected = self.done.get("release", {}).get("writerFiles") or {}
+        if self.facts.get("hostnameMode") == "hns-primary":
+            # Refuse an incompatible shipment before suggesting a writer
+            # replacement. Either boot will still use the first peer's pins.
+            incompatible = "private_live_writer_incompatible"
+            unavailable = "private_live_playback_unavailable"
+            require(set(expected) == set(WRITER_FILES), incompatible)
+            try:
+                stage = json.loads((SETUP / self.id / "steps.json").read_bytes())["prepare"]["host"]
+                answer = self.helper("private-playback", current=self.facts["service"], stage=stage,
+                                     originalBootstrap=str(KEYS / self.id / "signed/bootstrap.json"),
+                                     generation=self.facts["generation"], liveSha256=self.facts["primaryPlacement"]["liveSha256"],
+                                     writerFiles=expected)
+            except (Stop, OSError, ValueError, KeyError, TypeError):
+                raise Stop(unavailable) from None
+            require(answer != {"code": incompatible}, incompatible,
+                    next="Keep the current writer. This release cannot use the same writer on upgrade and return.")
+            require(answer == {"code": None}, unavailable,
+                    next="Check the installed playback configuration, playback right and known piece before repeating.")
         if set(expected) != set(WRITER_FILES) or any(writer_digest(WRITER_LIB / name) != expected[name] for name in WRITER_FILES):
             raise Stop("live_writer_outdated", cause="files_differ", command=update,
                        next="Update the storage writer on this server first, when no Live is running and no replay is still being prepared: "
@@ -518,6 +579,16 @@ class Host(Machine):
                        next="The storage writer proxy on this server is not running, did not answer, or is not listening on port 17633. "
                             f"When no Live is running and no replay is still being prepared, run `{update}` in a separate empty folder (not the release folder, or check journalctl -u {WRITER_UNIT}), "
                             "then repeat this command. The site was not stopped.")
+        if self.facts.get("hostnameMode") == "hns-primary":
+            try:
+                admitted = json.loads((WRITER_ETC / "sites.json").read_bytes())
+                public = json.loads((WRITER_ETC / "public.json").read_bytes())
+                selected = {key: public[key] for key in ("sites", "writerHost", "gatewayHost")}
+                require(same(admitted, selected["sites"]) and
+                        canonical_digest(selected) == self.facts["primaryPlacement"]["writerSha256"],
+                        "live_writer_admission_changed")
+            except (OSError, ValueError, KeyError, TypeError):
+                raise Stop("live_writer_admission_changed") from None
         if not writer_stamp_matches():
             raise Stop("live_writer_outdated", cause="proxy_outdated", command=update,
                        next="The storage writer on this server still runs an older program. When no Live is running and no replay is still being prepared, "
@@ -562,8 +633,7 @@ class Host(Machine):
 
     def site_up(self):
         """One check, on this server first."""
-        origin = self.facts["origin"]
-        return healthy(origin, "127.0.0.1") or healthy(origin)
+        return healthy(self.facts)
 
     def site_answers(self):
         """On this server first: behind some routers a server cannot reach its own
@@ -577,7 +647,9 @@ class Host(Machine):
 
     def reachable(self):
         """Only a warning, because this server may not be able to tell."""
-        return healthy(self.facts["origin"])
+        if self.facts.get("hostnameMode") == "hns-primary":
+            return None
+        return healthy_at(self.facts["origin"])
 
     def arm(self):
         """Only what the owner has signed goes on, so it never opens a page. Exit 1

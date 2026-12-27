@@ -95,6 +95,8 @@ export async function ingressFixture() {
     }
     res.end(JSON.stringify({ headers: req.headers, url: req.url }));
   });
+  let handshakes = 0;
+  upstream.on("secureConnection", () => { handshakes++; });
   upstream.listen(0, "127.0.0.1");
   await once(upstream, "listening");
   let ports: LeasedLoopbackPorts | undefined;
@@ -211,9 +213,11 @@ export async function ingressFixture() {
       ready,
       rootCertificate,
       requests: () => requests,
+      handshakes: () => handshakes,
       setCommunityResponse(status: number, communityId?: string) {
         communityResponse = { status, communityId };
       },
+      upstream,
       setApplicationHandler(handler?: (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => void | Promise<void>) {
         applicationHandler = handler;
       },

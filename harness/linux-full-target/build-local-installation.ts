@@ -29,6 +29,7 @@ export interface CandidateBuildOptions {
  migrationsFile:string;actorsFile:string;seconds:number;
  /** The built .eth page (npm run build:listener-bundle in apps/web). Without it, host setup refuses an ENS name. */
  listenerBundle?:string;
+ memberBundle?:string;
 }
 // One inventory drives both dependency discovery and isolated installed imports.
 export function installationEntryPoints(profile:CandidateBuildOptions["profile"]){
@@ -39,10 +40,12 @@ export function installationEntryPoints(profile:CandidateBuildOptions["profile"]
     // web2-host-setup-cli.py runs these on a host that has only the shipment.
     "web2-host-compose-cli","web2-host-names-cli","web2-host-session-cli","web2-lifetime-preflight","web2-provisioning-preflight","docker-image-identity",
     // harness/community-copy.ts starts this one over SSH.
-    "web2-community-copy-cli"]
+    "web2-community-copy-cli",
+    // Import the disabled host peer without starting it.
+    "private-live-service"]
   :["local-install-main"];
  return files.map((file,index)=>{
-  const source="deploy/linux/"+file+".ts";
+  const source=(file==="private-live-service"?"deploy/bee-writer/":"deploy/linux/")+file+".ts";
   const name=index===0?"installed-entrypoint-import":"installed-"+file.replace(/^web2-/,"")+"-import";
   return {source,name,importArgs(output:string,loader:string){
    const url=pathToFileURL(join(output,"source",source)).href;
@@ -96,7 +99,7 @@ type Copied={source:string;output:string;sha256:string};
 /** Tracked files that every release carries as source. */
 export const isShippedSource=(p:string)=>p.startsWith("packages/") || p.startsWith("services/") ||
  p.startsWith("harness/linux-full-target/") || p.startsWith("deploy/linux/") ||
- /^deploy\/bee-writer\/(bee-proxy\.mjs|viewer-pieces\.mjs|install-writer\.py|one_server\.py|writer_binding\.py)$/.test(p) || p.startsWith("apps/community-wizard/server/") ||
+ /^deploy\/bee-writer\/(bee-proxy\.mjs|viewer-pieces\.mjs|private-live-(peer|service)\.ts|install-writer\.py|one_server\.py|writer_binding\.py)$/.test(p) || p.startsWith("apps/community-wizard/server/") ||
  // It pins the code of the hosted Workers. `community-upgrade` compares it between two releases.
  p==="harness/managed-configuration-delivery.ts" ||
  /^(package(-lock)?\.json|tsconfig[^/]*\.json)$/.test(p);
@@ -255,6 +258,12 @@ export async function buildLocalInstallationCandidate(o:CandidateBuildOptions){
    const listed=object(JSON.parse((await bytes(join(o.listenerBundle!,"inventory.json"))).body.toString("utf8")));
    assert(listed.schema==="pirate.listener-bundle/1" && listed.sourceCommit===o.head && listed.sourceTreeDirty===false,"listener_bundle_of_another_commit");
   }
+  const memberFiles=o.memberBundle===undefined?undefined:(await manifestTree(await realpath(o.memberBundle),"member",abort.signal)).map(row=>({source:row.source,path:row.output.slice(7),sha256:row.sha256}));
+  if(memberFiles){
+   assert(memberFiles.some(row=>row.path==="pack-member.mjs"),"member_bundle_incomplete");
+   const listed=object(JSON.parse((await bytes(join(o.memberBundle!,"inventory.json"))).body.toString("utf8")));
+   assert(listed.schema==="pirate.member-bundle/1" && listed.sourceCommit===o.head && listed.sourceTreeDirty===false,"member_bundle_of_another_commit");
+  }
   const assets=await realpath(resolve(root,o.assets));inside(root,assets);await lstat(join(assets,"index.html"));
   const rawSelection=object(JSON.parse((await bytes(o.migrationsFile)).body.toString("utf8")));
   const migrations=installationMigrationSelection(rawSelection,o);
@@ -310,7 +319,7 @@ export async function buildLocalInstallationCandidate(o:CandidateBuildOptions){
   const unique=(rows:Copied[])=>{const map=new Map<string,Copied>();for(const row of rows){const old=map.get(row.output);assert(!old || old.sha256===row.sha256,"selected_output_collision");map.set(row.output,row);}return [...map.values()].sort((a,b)=>a.output.localeCompare(b.output));};
   const selectedBackend=unique(backendModules),selectedToolchain=unique(toolchainModules);
   const inventory={sourceHead:o.head,sourceTree:o.tree,...(o.profile?{profile:o.profile}:{}),backendModules:selectedBackend,toolchainModules:selectedToolchain,
-   wizardFiles,...(listenerFiles?{listenerFiles}:{}),nativeModules,node:{path:node.source,sha256:node.sha256},native:{path:native.source,sha256:native.sha256},schema:{path:schema.source,sha256:schema.sha256},
+   wizardFiles,...(listenerFiles?{listenerFiles}:{}),...(memberFiles?{memberFiles}:{}),nativeModules,node:{path:node.source,sha256:node.sha256},native:{path:native.source,sha256:native.sha256},schema:{path:schema.source,sha256:schema.sha256},
    migrations:migrationPlan.map(({name,sha256})=>({name,sha256})),
    ...(web2Schema?{web2Schema:web2Schema.overlays.map(({name,sha256})=>({name,sha256}))}:{}),actorModules,licenses};
   const inventoryBytes=Buffer.from(JSON.stringify(inventory)+"\n"),inventorySha256=hash(inventoryBytes);
@@ -327,7 +336,7 @@ export async function buildLocalInstallationCandidate(o:CandidateBuildOptions){
   const built=await buildCompleteLinuxArtifacts({...(o.profile?{profile:o.profile}:{}),...(o.privatePractice?{privatePractice:o.privatePractice}:{}),...(o.telegram?{telegram:true}:{}),...(o.live?{live:true}:{}),...(o.pirateNames?{pirateNames:true}:{}),sourceRoot:root,assetDirectory:inside(root,assets),output:join(o.outputDirectory,"release"),rawOutputDirectory:compilerRaw,lease,
    migrations,node:node.source,nodeSha256:node.sha256,esbuildCLI:esbuildCLI.source,esbuildCLISha256:esbuildCLI.sha256,
    esbuildNative:esbuildNative.source,esbuildNativeSha256:esbuildNative.sha256,signal:abort.signal,environment:env,
-   backendModules:selectedBackend,toolchainModules:selectedToolchain.map(row=>({...row,executable:row.output.endsWith("/bin/esbuild")})),wizardFiles,...(listenerFiles?{listenerFiles}:{}),
+   backendModules:selectedBackend,toolchainModules:selectedToolchain.map(row=>({...row,executable:row.output.endsWith("/bin/esbuild")})),wizardFiles,...(listenerFiles?{listenerFiles}:{}),...(memberFiles?{memberFiles}:{}),
    actorModules,migrationPlan,web2Schema,native:{path:native.source,sha256:native.sha256},schema:{path:schema.source,sha256:schema.sha256},
    nativeModules:nativeModules.map(row=>({path:row.source,output:row.output,sha256:row.sha256})),licenses});
   await lease.assertHeld();abort.signal.throwIfAborted();
@@ -349,7 +358,7 @@ export async function buildLocalInstallationCandidate(o:CandidateBuildOptions){
 }
 if(process.argv[1] && await realpath(process.argv[1])===fileURLToPath(import.meta.url)){
  const names=["source-root","head","tree","output-directory","installation-id","operation-id","host-pid-namespace",
-  "backend","assets","wizard-dist","workerd","workerd-sha256","schema","schema-sha256","migrations-file","actors-file","seconds","profile","private-practice-activities","listener-bundle"];
+  "backend","assets","wizard-dist","workerd","workerd-sha256","schema","schema-sha256","migrations-file","actors-file","seconds","profile","private-practice-activities","listener-bundle","member-bundle"];
  const options:Record<string,{type:"string"|"boolean"}>={...Object.fromEntries(names.map(name=>[name,{type:"string" as const}])),telegram:{type:"boolean" as const},live:{type:"boolean" as const},"pirate-names":{type:"boolean" as const}};
  const {values}=parseArgs({options,strict:true,allowPositionals:false});
  const get=(name:string)=>{const value=values[name];assert(typeof value==="string" && value.length,"required_build_argument: --"+name);return value;};
@@ -369,7 +378,7 @@ if(process.argv[1] && await realpath(process.argv[1])===fileURLToPath(import.met
   const result=await buildLocalInstallationCandidate({...(profile?{profile}:{}),...(privatePractice?{privatePractice}:{}),...(telegram?{telegram:true}:{}),...(live?{live:true}:{}),...(pirateNames?{pirateNames:true}:{}),sourceRoot:get("source-root"),head:get("head"),tree:get("tree"),outputDirectory:get("output-directory"),
   installationId:get("installation-id"),operationId:get("operation-id"),hostPidNamespace:get("host-pid-namespace"),backend:get("backend"),assets:get("assets"),
   wizardDist:get("wizard-dist"),workerd:get("workerd"),workerdSha256:get("workerd-sha256"),schema:get("schema"),schemaSha256:get("schema-sha256"),
-  migrationsFile:get("migrations-file"),actorsFile:get("actors-file"),...(values["listener-bundle"]===undefined?{}:{listenerBundle:get("listener-bundle")}),seconds:Number(get("seconds"))});
+  migrationsFile:get("migrations-file"),actorsFile:get("actors-file"),...(values["member-bundle"]===undefined?{}:{memberBundle:get("member-bundle")}),...(values["listener-bundle"]===undefined?{}:{listenerBundle:get("listener-bundle")}),seconds:Number(get("seconds"))});
   process.stdout.write(JSON.stringify(result)+"\n");
  }catch(error){process.exitCode=1;process.stderr.write((error instanceof Error?error.message:"candidate_build_failed")+"; original operation retained\n");}
 }

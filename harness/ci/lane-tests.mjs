@@ -6,6 +6,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
+import { SOLO_FILES } from "./solo-files.mjs";
 
 const PLAN = ".local/lane-tests.json";
 // Kept from run to run by draft.yml: the files that failed last.
@@ -95,6 +96,24 @@ function whole(name, value, most) {
   return Number(value);
 }
 
+// Estimate in request order. The previous failures that may move to the
+// front are restored only after selection. A solo round waits for both workers.
+function rootSeconds(entries, secondsPerRun, repeat) {
+  let first = 0, second = 0;
+  for (const { file } of entries) {
+    const duration = secondsPerRun(file);
+    if (SOLO_FILES.has(file)) {
+      first = second = Math.max(first, second) + duration * repeat;
+    } else {
+      for (let round = 0; round < repeat; round++) {
+        if (first <= second) first += duration;
+        else second += duration;
+      }
+    }
+  }
+  return Math.max(first, second);
+}
+
 function select() {
   const { LANE = "", TESTS = "", REPEAT = "1", MACHINE = "1/1" } = process.env;
   if (!/^[a-z0-9][a-z0-9-]{0,59}$/.test(LANE))
@@ -105,22 +124,29 @@ function select() {
 
   // The heaviest file first, each to the machine with the least work.
   const { seconds } = JSON.parse(readFileSync("harness/ci/root-test-durations.json", "utf8"));
-  const cost = ({ file }) => (seconds[file] ?? 20) * repeat;
+  const secondsPerRun = (file) => seconds[file] ?? SOLO_FILES.get(file) ?? 20;
+  // A solo round occupies both workers for its duration. Only packing
+  // counts both workers. The elapsed time below counts each round once.
+  const cost = ({ file }) => secondsPerRun(file) * repeat * (SOLO_FILES.has(file) ? 2 : 1);
   const root = entries.filter(({ kind }) => kind === "root");
   if (machines > Math.max(1, root.length)) throw new Error(`${root.length} root files need no ${machines} machines`);
   const loads = Array.from({ length: machines }, () => 0);
-  const mine = new Set();
+  const assigned = new Map();
   for (const entry of [...root].sort((a, b) => cost(b) - cost(a))) {
     const least = loads.indexOf(Math.min(...loads));
     loads[least] += cost(entry);
-    if (least === machine - 1) mine.add(entry);
+    assigned.set(entry, least);
   }
-  // Two run at a time. A filter makes the time of a file unknown.
-  const predicted = Math.round(Math.max(...loads) / 2);
-  if (predicted > LIMIT_SECONDS && !root.some(({ only }) => only))
-    throw new Error(`About ${Math.round(predicted / 60)} minutes of tests on one machine. Name fewer or ask for more machines`);
+  // Budget for the slowest machine, but show each one its own estimate.
+  // A filter makes the file duration unknown.
+  const estimates = loads.map((_, index) =>
+    rootSeconds(root.filter((entry) => assigned.get(entry) === index), secondsPerRun, repeat));
+  const longest = Math.max(...estimates);
+  if (longest > LIMIT_SECONDS && !root.some(({ only }) => only))
+    throw new Error(`About ${Math.round(longest / 60)} minutes of tests on one machine. Name fewer or ask for more machines`);
 
-  const chosen = entries.filter((entry) => entry.kind !== "root" ? machine === 1 : mine.has(entry));
+  const predicted = Math.round(estimates[machine - 1]);
+  const chosen = entries.filter((entry) => entry.kind !== "root" ? machine === 1 : assigned.get(entry) === machine - 1);
   mkdirSync(FAILED, { recursive: true });
   writeFileSync(PLAN, JSON.stringify({ lane: LANE, repeat, entries: chosen }, null, 2) + "\n");
   console.log(`Lane ${LANE}, machine ${machine} of ${machines}, ${repeat} time(s), about ${predicted} s of root tests`);
@@ -274,8 +300,8 @@ export async function runTests(entries, { repeat = 1, memory } = {}) {
   }
 
   const rows = [];
-  const next = async () => {
-    for (let batch = batches.shift(); batch; batch = batches.shift()) {
+  const next = async (queue) => {
+    for (let batch = queue.shift(); batch; batch = queue.shift()) {
       const began = Date.now();
       console.log(`started ${batch.entries.map(({ file }) => file).join(" ")}`);
       const { output, results } = await RUNNERS[batch.runner](KINDS[batch.kind], batch.entries, repeat);
@@ -304,7 +330,19 @@ export async function runTests(entries, { repeat = 1, memory } = {}) {
   };
   // Two root files at a time, as in the full suites. A browser start fills the machine itself.
   const width = batches.every(({ runner }) => runner === "node") ? 2 : 1;
-  await Promise.all(Array.from({ length: width }, next));
+  // Drain both workers before a real-time test, including each repetition.
+  // Keep failed-first ordering and ordinary parallelism on either side.
+  const parallel = [];
+  const drain = async () => {
+    if (parallel.length) await Promise.all(Array.from({ length: width }, () => next(parallel)));
+  };
+  for (const batch of batches) {
+    if (batch.entries.some(({ file }) => SOLO_FILES.has(file))) {
+      await drain();
+      await next([batch]);
+    } else parallel.push(batch);
+  }
+  await drain();
 
   const table = rows.map(({ file, only, cases, seconds, verdict }) =>
     `| \`${file}\`${only ? ` :: \`${only.replaceAll("|", "\\|")}\`` : ""} | ${verdict} | ${cases} | ${seconds} |\n`);

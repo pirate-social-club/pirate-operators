@@ -19,7 +19,7 @@ import {
 } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { createRequire } from "node:module";
-import { createServer as createNetServer } from "node:net";
+import { createServer as createNetServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { ensureRfc1918Peer } from "./fixtures/rfc1918-peer.ts";
 import { dirname, join } from "node:path";
@@ -75,6 +75,7 @@ import {
 } from "../packages/community-setup/linux-web2-profile.ts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
 import { enrollmentDocument } from "../packages/community/hosted-enrollment.ts";
+import { CHAT_HEADER, type LiveChatMessage, type LiveChatUpdate } from "../packages/community/live-chat.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 import {
   CATALOG_OWNER_POLICY_HASH,
@@ -123,6 +124,7 @@ function httpsCall(input: {
   method?: string;
   headers?: Record<string, string>;
   body?: string | Buffer;
+  freshConnections?: Set<Socket>;
 }) {
   return new Promise<{
     status: number;
@@ -134,6 +136,7 @@ function httpsCall(input: {
         hostname: "127.0.0.1",
         port: input.port,
         servername: input.serverName,
+        agent: input.freshConnections ? false : undefined,
         ca: input.ca,
         method: input.method ?? "GET",
         path: input.path,
@@ -156,6 +159,7 @@ function httpsCall(input: {
         );
       },
     );
+    if (input.freshConnections) req.once("socket", socket => input.freshConnections!.add(socket));
     req.once("error", reject);
     req.once("timeout", () => req.destroy(new Error("https_call_timeout")));
     if (input.body !== undefined) req.write(input.body);
@@ -2070,6 +2074,7 @@ if (cmd[0] === "info") {
     };
     assert.equal(watchMeta.broadcast.state, "live");
     assert.equal(watchMeta.broadcast.postPath, broadcast.postPath);
+    assert.ok(!Object.hasOwn(watchMeta, "chat"), "ordinary metadata does not opt into chat");
     assert.equal(hostPublication?.mode, "swarm");
     assert.equal(hostPublication?.playback, "direct-gateway");
     assert.match(hostPublication?.feedOwner ?? "", /^[0-9a-f]{40}$/i);
@@ -2099,6 +2104,88 @@ if (cmd[0] === "info") {
     assert.equal(liveMediaRefs.length, 2);
     assert.deepEqual(swarmUploads.get(liveMediaRefs[0]!), initBytes);
     assert.deepEqual(swarmUploads.get(liveMediaRefs[1]!), seg1Bytes);
+
+    // Reach the packaged application through the ordinary TLS entry every time.
+    // A sender's echo alone cannot show that the wrapped DB binding shares a room.
+    const sockets = new Set<Socket>();
+    const site = { port: listenPort, ca: tlsCa, serverName: originHost, host: originHost, freshConnections: sockets };
+    const readers = { host: hostAuth, guest: undefined, member: otherAuth };
+    type Role = keyof typeof readers;
+    const roles = ["host", "guest", "member"] as const;
+    let requests = 0;
+    const readChat = async (role: Role, cursor: string, state = "live") => {
+      const auth = readers[role];
+      requests++;
+      const response = await httpsCall({
+        ...site,
+        path: role === "guest" ? `/api/public/live-post/${broadcast.slug}` : `/api/public/live/${broadcast.postId}`,
+        headers: { [CHAT_HEADER]: cursor, ...(auth ? { cookie: auth.cookie } : {}) },
+      });
+      assert.equal(response.status, 200, `${role} metadata returned ${response.status}`);
+      const result = JSON.parse(response.body.toString("utf8")) as {
+        broadcast: { postId: string; state: string }; chat?: LiveChatUpdate;
+      };
+      assert.ok(result.broadcast.postId === broadcast.postId, `${role} read another post`);
+      assert.equal(result.broadcast.state, state);
+      return result.chat;
+    };
+    const postChat = async (role: Role, cursor: string, requestId: string = crypto.randomUUID()) => {
+      const auth = readers[role];
+      requests++;
+      return httpsCall({
+        ...site, path: `/api/live-chat/${broadcast.postId}`, method: "POST",
+        headers: {
+          origin, "content-type": "application/json", [CHAT_HEADER]: cursor,
+          ...(auth ? { cookie: auth.cookie, "x-csrf-token": auth.session.csrf } : {}),
+        },
+        body: JSON.stringify({ requestId, text: `From the ${role}` }),
+      });
+    };
+    const send = async (role: "host" | "member", cursor: string, requestId: string) => {
+      const response = await postChat(role, cursor, requestId);
+      assert.equal(response.status, 200, `${role} Send returned ${response.status}`);
+      const result = JSON.parse(response.body.toString("utf8")) as { message: LiveChatMessage; chat: LiveChatUpdate };
+      assert.ok(result.message.id && result.message.authorId, `${role} missing identity`);
+      assert.equal(result.message.isHost, role === "host");
+      assert.equal(result.message.text, `From the ${role}`);
+      return result;
+    };
+    // Keep any disagreement through End. Report only roles and failed comparisons.
+    const disagreements: string[] = [];
+    const checkWindow = (label: string, update: LiveChatUpdate | undefined, cursor: string,
+      reset: boolean, expected: LiveChatMessage[]) => {
+      if (!update) return void disagreements.push(label + " missing chat");
+      if (update.cursor !== cursor) disagreements.push(label + " cursor");
+      if (update.reset !== reset) disagreements.push(label + " reset");
+      if (update.messages.length !== expected.length || expected.some((m, i) => {
+        const seen = update.messages[i]!;
+        return seen.id !== m.id || seen.authorId !== m.authorId || seen.isHost !== m.isHost || seen.text !== m.text;
+      })) disagreements.push(label + " ordered messages");
+    };
+    const checkReaders = async (label: string, from: string, to: string, reset: boolean, expected: LiveChatMessage[]) => {
+      await Promise.all(roles.map(async role => {
+        checkWindow(`${label} ${role}`, await readChat(role, from), to, reset, expected);
+      }));
+    };
+    assert.equal((await postChat("guest", "start")).status, 401);
+    await checkReaders("empty", "start", "start", true, []);
+    const hostSend = await send("host", "start", crypto.randomUUID());
+    const h = hostSend.message, c1 = hostSend.chat.cursor;
+    assert.ok(c1 && c1 !== "start", "host cursor did not advance");
+    checkWindow("host echo", hostSend.chat, c1, true, [h]);
+    await checkReaders("first", "start", c1, true, [h]);
+    const memberRequest = crypto.randomUUID();
+    const memberSend = await send("member", c1, memberRequest);
+    const m = memberSend.message, c2 = memberSend.chat.cursor;
+    assert.ok(m.id !== h.id && m.authorId !== h.authorId, "two distinct messages and authors");
+    assert.ok(c2 && c2 !== c1 && c2 !== "start", "member cursor did not advance");
+    checkWindow("member echo", memberSend.chat, c2, false, [m]);
+    await checkReaders("delta", c1, c2, false, [m]);
+    const retry = await send("member", c2, memberRequest);
+    if (retry.message.id !== m.id) disagreements.push("manual retry changed ID");
+    checkWindow("retry", retry.chat, c2, false, []);
+    await checkReaders("fresh", "start", c2, true, [h, m]);
+    await checkReaders("current", c2, c2, false, []);
 
     // Host uploads segment-2 while Swarm holds its /bzz acknowledgement so a separate
     // status request on workerd proves durable activeUploads=1 across requests.
@@ -2178,6 +2265,15 @@ if (cmd[0] === "info") {
       200,
       `end broadcast failed: ${endRes.body.toString("utf8")}`,
     );
+
+    for (const role of roles) {
+      assert.ok(await readChat(role, c2, "ended") === undefined, `${role} still sees chat after End`);
+    }
+    assert.equal((await postChat("member", c2)).status, 404);
+    assert.equal(sockets.size, requests, "a chat request reused a TLS connection");
+    t.diagnostic(`Live chat fixture ${enabledBound.hostInputs.release.body.artifactDigest} used ${sockets.size} fresh TLS connections.`);
+    assert.deepEqual(disagreements, [], "the packaged application must share one chat window");
+    t.diagnostic("Host, guest and member agreed on H then M, C1 then C2, one retry ID and End.");
 
     // Signed-out viewer reloads the SAME post URL and verifies replay.
     const replayPageRes = await httpsCall({

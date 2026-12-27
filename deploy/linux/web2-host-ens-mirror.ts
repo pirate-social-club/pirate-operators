@@ -3,13 +3,16 @@
  * name the host-signed admission file. Both, and the archive that the admission
  * names, are checked before the host signs its policy, and not after. Nothing
  * here reads a storage token, publishes or uses a chain. */
-import { canonicalBareCid } from "../../apps/community-wizard/server/web2-ens-mirror-admission.ts";
+import { canonicalBareCid, type CheckedMemberReceipt } from "../../apps/community-wizard/server/web2-ens-mirror-admission.ts";
 import { insist } from "../../packages/community/common.ts";
 import type { TrustAnchor } from "./installed-records.ts";
 import { readAdmittedCar, readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
 
 /** What the reviewer compares, above all the IPNS key this host may publish to. */
 export interface HostEnsMirror {
+  /** Review only. Listing the old root alone does not prove a return. */
+  returnedRootCid?: string;
+  member?: CheckedMemberReceipt["member"];
   mirrors: string[]; ens?: string; admissionFile?: string; admissionSha256?: string; rootCid?: string; keyLabel?: string; expectedIpns?: string; allowCreate?: boolean;
 }
 
@@ -44,5 +47,6 @@ export async function hostEnsMirror(input: {
       : error.message === "ens_mirror_car_digest_mismatch" ? "digest_mismatch" : "unreadable"), { cause: error });
   });
   const { ens, keyLabel, expectedIpns, allowCreate } = ensConfig;
-  return { mirrors, ...(ens ? { ens } : {}), admissionFile, admissionSha256, rootCid: receipt.rootCid, keyLabel, ...(expectedIpns ? { expectedIpns } : {}), allowCreate };
+  return { mirrors, ...(receipt.schema === "pirate.member-offline-check/1" && { member: receipt.member }),
+    ...(ens ? { ens } : {}), admissionFile, admissionSha256, rootCid: receipt.rootCid, keyLabel, ...(expectedIpns ? { expectedIpns } : {}), allowCreate };
 }

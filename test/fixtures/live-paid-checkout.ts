@@ -39,7 +39,7 @@ const block = hash("7");
 // 72 hours of replay plus one day: the shortest order that can still start.
 const minimum = 345_600;
 
-function snapshot(q: Order, now: number, finalized: number, syncedBlock: number, tx = hash("6"), batchTTL = minimum) {
+export function snapshot(q: Order, now: number, finalized: number, syncedBlock: number, tx = hash("6"), batchTTL = minimum) {
   const { buy, batch } = request(q);
   return {
     verifiedAt: now,

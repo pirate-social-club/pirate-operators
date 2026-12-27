@@ -210,6 +210,7 @@ export class CommunityMedia {
     postId: string,
     interval?: unknown,
     danceIntent?: unknown,
+    expectedRevision?: string | null,
   ): Promise<MediaIntervalPreflightResult> {
     requireMedia(
       danceIntent === undefined ||
@@ -223,6 +224,7 @@ export class CommunityMedia {
         ? NEW_CHOREOGRAPHY_CLIP_POLICY
         : SONG_CLIP_POLICY;
     const song = await this.songFacts(actor, postId);
+    requireMedia(expectedRevision == null || expectedRevision === String(song.songRevision), "media_song_changed", 409);
     const capability = await this.capability(actor, song);
     requireMedia(capability.allowed, "media_public_posting_not_permitted", 403);
     let evaluated: MediaIntervalPreflightResult["interval"] = null;

@@ -240,7 +240,7 @@ function CommunityBanner(props: {
       <Show when={props.community.bannerSrc}>
         {(src) => (
           <>
-            <img alt="" class="size-full object-cover" src={src()} />
+            <img alt="" class="size-full object-cover" crossorigin={src().startsWith("blob:") ? "anonymous" : undefined} src={src()} />
             {/* A photo can be light or busy, so only a photo cover darkens
               beneath the overlay controls. */}
             <div
@@ -535,13 +535,20 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                   >
                     {/* Initials are 0.85em of the disc's font size: 24px on a
                       phone and 28px on desktop, both semibold. */}
-                    <CommunityAvatar
-                      avatarSrc={community().avatarSrc}
-                      class="size-20 border-0 text-[calc(24px/0.85)] md:size-24 md:text-[calc(28px/0.85)]"
-                      communityId={community().id ?? community().handle}
-                      displayName={community().name}
-                      size="lg"
-                    />
+                    <Show
+                      when={community().avatarSrc?.startsWith("blob:")}
+                      fallback={
+                        <CommunityAvatar
+                          avatarSrc={community().avatarSrc}
+                          class="size-20 border-0 text-[calc(24px/0.85)] md:size-24 md:text-[calc(28px/0.85)]"
+                          communityId={community().id ?? community().handle}
+                          displayName={community().name}
+                          size="lg"
+                        />
+                      }
+                    >
+                      <img alt="" class="size-20 rounded-full object-cover md:size-24" crossorigin="anonymous" src={community().avatarSrc} />
+                    </Show>
                   </Show>
                 </div>
                 <div class="min-w-0 flex-1">

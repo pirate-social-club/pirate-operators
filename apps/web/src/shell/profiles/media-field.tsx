@@ -1,3 +1,4 @@
+import { createMemberPicture } from "../../live/member-picture.ts";
 import { Show } from "solid-js";
 import {
   FormNote,
@@ -27,10 +28,12 @@ export function ProfileMediaField(props: {
       ref,
       typeof location === "undefined" ? undefined : location.origin,
     );
+  const savedAvatar = createMemberPicture(() => props.avatarRef ?? undefined);
+  const savedCover = createMemberPicture(() => props.coverRef ?? undefined);
   const currentAvatar = () =>
-    avatar.draft() === undefined && saved(props.avatarRef);
+    avatar.draft() === undefined && saved(savedAvatar() ?? null);
   const currentCover = () =>
-    cover.draft() === undefined && saved(props.coverRef);
+    cover.draft() === undefined && saved(savedCover() ?? null);
   const hasAvatar = () => !!(avatar.draft() || currentAvatar());
   const hasCover = () => !!(cover.draft() || currentCover());
   let avatarInput: HTMLInputElement | undefined;

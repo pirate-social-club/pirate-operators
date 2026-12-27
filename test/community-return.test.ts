@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, X509Certificate } from "node:crypto";
 import { chmod, mkdir, mkdtemp, open, readdir, readFile, readlink, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -326,6 +326,12 @@ test("only another machine with the community's certificate counts as the old si
   };
   const hostname = "community.example", port = await listen(hostname, "127.0.0.2");
   await listen("stranger.example", "127.0.0.3", port);
+  const leaf = new X509Certificate(await readFile(join(top, hostname + ".crt")));
+  const pin = createHash("sha256").update(leaf.publicKey.export({ type: "spki", format: "der" })).digest("hex");
+  const primary = (pins: string[]) => otherSites({ hostname, own: [], old: ["127.0.0.2", "127.0.0.3"], port,
+    primaryPins: pins, addresses: async () => assert.fail("a primary has no public lookup") });
+  assert.deepEqual(await primary([pin]), ["127.0.0.2"]);
+  assert.deepEqual(await primary(["f".repeat(64)]), []);
   const ask = (own: string[], old: string[], named: string[] = []) =>
     otherSites({ hostname, own, old, port, timeoutMs: 2000, addresses: async () => named });
   assert.deepEqual(await ask(["127.0.0.9"], ["127.0.0.2"]), ["127.0.0.2"], "the old address");

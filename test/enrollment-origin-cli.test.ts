@@ -7,6 +7,7 @@ import test from "node:test";
 import { signRecord } from "../deploy/linux/installed-records.ts";
 import { canonical, hashText, publicId } from "../packages/community/common.ts";
 import { allOperations } from "../packages/community/hosted-enrollment-store.ts";
+import { registrationIngress } from "./fixtures/origin-signer.ts";
 import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
 import { seal } from "../apps/managed-moderation/protected-data.ts";
 import { enrollmentBindingState } from "../harness/enrollment-origin-provider.ts";
@@ -33,6 +34,18 @@ test("enrollment readback pins all five runtime fields before and after arming",
   const until = text("HOSTED_REGISTRAR_UNTIL", "1800000000");
   const read = (rows: unknown[]) => enrollmentBindingState(rows, { accountId, databaseId, prefix, configuration });
   const refuse = (rows: unknown[]) => assert.throws(() => read(rows), { message: "worker_authority_changed" });
+  const serviceId = randomUUID();
+  const primary = { ...configuration, primary: { routes: [{ binding: "HNS_FIXTURE", serviceId }] } };
+  const route = { name: "HNS_FIXTURE", service_id: serviceId, type: "vpc_service" };
+  const enabled = [...metadata, db, fixed[3], text("HOSTED_COMMUNITY_CONFIGURATION_JSON", canonical(primary)),
+    text("HOSTED_COMMUNITY_CONFIGURATION_SHA256", hashText(canonical(primary))),
+    { name: "HOSTED_PRIMARY_KEYS", type: "secret_text" }];
+  const inspect = (rows: unknown[]) => enrollmentBindingState(rows, { accountId, databaseId, prefix, configuration: primary });
+  assert.equal(inspect([...enabled, route]), false);
+  assert.equal(inspect([...enabled, route, signer, until]), true);
+  for (const extra of [[], [route, route], [{ ...route, service_id: randomUUID() }], [{ ...route, type: "service" }]])
+    assert.throws(() => inspect([...enabled, ...extra]), /worker_authority_changed/);
+  refuse([...metadata, ...fixed, route]);
   for (const armed of [false, true]) {
     const app = armed ? [...fixed, signer, until] : fixed;
     const bindings = [...metadata, ...app];
@@ -67,6 +80,7 @@ async function registrationPorts(f: Awaited<ReturnType<typeof hostedFixture>>, l
   const sign = (selected: typeof selection) => signRecord({
     schema: "pirate.web2-runtime-binding-policy/1", installationId: hostInstallationId,
     graph: { installationId: hostInstallationId }, target: { installationId: hostInstallationId },
+    ingress: registrationIngress(selected.config.app.origin),
     origin: selected.config.app.origin, publisherCustody: { publisher: selected.config.publisher },
     preassignedCommunityKey: selected.profile.communityKey, issuedAt: 1, expiresAt: Number.MAX_SAFE_INTEGER,
   }, trust, keys.privateKey.export({ format: "der", type: "pkcs8" }));
@@ -75,7 +89,7 @@ async function registrationPorts(f: Awaited<ReturnType<typeof hostedFixture>>, l
   let current = { versionId: randomUUID().toString(), armed: false };
   let updates = 0;
   const ports: OriginPorts = {
-    policy: f.policy, client: f.runtime.client, now: f.runtime.now,
+    primary: null, policy: f.policy, client: f.runtime.client, now: f.runtime.now,
     target: { prefix: worker.pkg.profile.prefix, accountId: "disposable", workerId: "worker",
       databaseId: "database", packageDigest: worker.pkg.profileHash },
     inspect: async () => current,

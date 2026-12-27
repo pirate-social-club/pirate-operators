@@ -4,6 +4,11 @@
  * browser cookies, session files, or token files, and never emits raw private
  * identity, profile, or credential material. */
 import { createHash } from "node:crypto";
+import { request as httpsRequest } from "node:https";
+import { Readable } from "node:stream";
+import { checkServerIdentity } from "node:tls";
+import type { PublicIngress } from "./public-ingress.ts";
+import { primaryLocalEndpoint, requirePrimarySelection } from "./shared-ingress.ts";
 import { canonical, exact, object } from "../../packages/community/common.ts";
 import { Web2HostInspectError } from "./web2-host-inspect.ts";
 import {
@@ -29,6 +34,7 @@ const ADDRESS_RE = /^0x[0-9a-f]{40}$/i;
 const DECIMAL_RE = /^\d+$/;
 
 export interface ContinuityHostContext {
+  ingress?: PublicIngress;
   capturedAt: number;
   identity: {
     installationId: string;
@@ -217,6 +223,38 @@ async function readJsonResponse(res: Response, field: string): Promise<Record<st
   }
 }
 
+/** Keep the signed Host and SNI, even for private reads. Pin the exact
+ * leaf before sending any request and leave the body limits to the reader. */
+async function primaryTransport(ingress: PublicIngress) {
+  requirePrimarySelection(ingress);
+  if (ingress.tls.kind !== "hns-primary") throw Error("hns_primary_selection_invalid");
+  const endpoint = await primaryLocalEndpoint(ingress.tls.entrance);
+  return (req: Request) => new Promise<Response>((resolve, reject) => {
+    const url = new URL(req.url);
+    if (url.origin !== ingress.origin || req.method !== "GET") throw Error("continuity_origin_invalid");
+    httpsRequest({
+      hostname: endpoint.address, port: ingress.httpsPort, servername: endpoint.name,
+      ca: endpoint.certificate, agent: false, signal: req.signal, path: url.pathname + url.search,
+      headers: { ...Object.fromEntries(req.headers), host: endpoint.name },
+      checkServerIdentity: (name, peer) => sha256Hex(peer.raw) === endpoint.peerCertSha256
+        ? checkServerIdentity(name, peer) : Error("hns_tls_cert_changed"),
+    }, reply => {
+      const headers = new Headers();
+      for (let i = 0; i < reply.rawHeaders.length; i += 2)
+        headers.append(reply.rawHeaders[i]!, reply.rawHeaders[i + 1]!);
+      const status = reply.statusCode!;
+      if (status < 200 || status > 599) {
+        reply.destroy();
+        reject(Error("continuity_origin_unavailable"));
+        return;
+      }
+      const empty = [204, 205, 304].includes(status);
+      if (empty) reply.resume();
+      resolve(new Response(empty ? null : Readable.toWeb(reply) as ReadableStream<Uint8Array>, { status, headers }));
+    }).once("error", reject).end();
+  });
+}
+
 export async function captureWeb2HostContinuity(
   context: ContinuityHostContext,
   options: ContinuityInspectOptions,
@@ -245,7 +283,8 @@ export async function captureWeb2HostContinuity(
       );
     }
   }
-  const transport = options.transport ?? ((r) => fetch(r));
+  const transport = context.ingress?.tls?.kind === "hns-primary"
+    ? await primaryTransport(context.ingress) : options.transport ?? ((r: Request) => fetch(r));
 
   // 1. Public community summary
   const commRes = await originGet(canonicalOrigin, "/api/public/community", transport, { accept: "application/json" }, "/api/public/community");

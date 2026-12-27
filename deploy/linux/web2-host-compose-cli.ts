@@ -2,29 +2,39 @@
 /** Service-account half of web2-host-setup-cli.py. Each action reads one
  * private request file, so no value reaches the command line, and prints one
  * line of public JSON. Errors are fixed codes without paths or contents. */
+import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+import { playbackUnits } from "./private-live-service.ts";
+import { checkPrimaryIngress } from "./shared-ingress.ts";
+import { requireRegistrarPins } from "./primary-admission.ts";
 import assert from "node:assert/strict";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { createPublicClient, http, type Address } from "viem";
-import { hash, privateDirectory, syncDirectory } from "./backend-state.ts";
-import { readPrivateJSON, readPrivateText } from "./installed-records.ts";
+import { hash, privateDirectory, syncDirectory, writePrivateFileOnce } from "./backend-state.ts";
+import { evaluateProvisioningLifetimes } from "./web2-lifetime-preflight.ts";
+import { canonicalDigest, canonicalPublicKeyIdentity, readPrivateJSON, readPrivateText } from "./installed-records.ts";
+import type { Web2HostProvisionConfig } from "./web2-host-provision.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
-import { composeHost, composeLayout, drawingRelease, type Funding, type HostFacts, type HostIssuer } from "./web2-host-compose.ts";
+import { composeHost, composeLayout, drawingRelease, measuredHostFingerprint, type Funding, type HostFacts, type HostIssuer } from "./web2-host-compose.ts";
 import {
   createDrawingSender, createHostIdentities, createRedirectLeaf, createServiceCredential, hostRedirect, redirectRecords, type HostIdentities,
 } from "./web2-host-keys.ts";
 import { hostEnsMirror, type HostEnsMirror } from "./web2-host-ens-mirror.ts";
-import { prepareHostEns, type HostEnsRequest } from "./web2-host-ens-setup.ts";
+import { validateHostEnsConfig } from "./web2-host-ens-name.ts";
+import { checkHostEnsInputs, prepareHostEns, readSetupMember, type HostEnsRequest } from "./web2-host-ens-setup.ts";
 import { permitHostReturn, placeHostReturn, type PlaceReturn } from "./web2-host-return.ts";
 import { hostRecognitionCheck, type RecognitionRequest } from "./web2-host-recognition.ts";
 
 const LIMIT = 16 * 1024 ** 2;
 const SAFE = /^[a-z][a-z0-9_]{2,96}$/;
 
+const encode = (value: unknown) => JSON.stringify(value, null, 1) + "\n";
+
 async function write(path: string, value: unknown) {
-  const bytes = JSON.stringify(value, null, 1) + "\n";
+  const bytes = encode(value);
   const file = await open(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
   try {
     await file.writeFile(bytes);
@@ -40,10 +50,13 @@ export interface ComposeRequest {
   bootstrap: string; output: string;
   /** Set once the host is provisioned. Only the approved files count then. */
   approved?: true;
+  /** A private Live retry must reuse the original set, even before signing. */
+  playbackSetup?: "first" | "resume";
+  selectedIdentities?: HostIdentities;
 }
 
 interface ComposeReview {
-  installationId: string; origin: string; communityId: string; sourceHead: string; ensMirror?: HostEnsMirror;
+  installationId: string; origin: string; communityId: string; sourceHead: string; issuedAt: string; ensMirror?: HostEnsMirror;
 }
 
 /** Review can take hours, so the archive is checked again until the policy is
@@ -59,58 +72,152 @@ async function recheckMirror({ facts, issuer, approved }: ComposeRequest, review
   }
 }
 
+async function selectedIdentities(request: ComposeRequest) {
+  const identities = await readPrivateJSON<HostIdentities>(request.identities);
+  if (request.playbackSetup) assert(isDeepStrictEqual(identities, request.selectedIdentities), "private_live_identities_changed");
+  return identities;
+}
+
+// Validate the whole selection without publishing a plan, stage or receipt.
+// Recheck the same pins when composing, using the objects just read.
+async function composeInputs(request: ComposeRequest, now: number) {
+  const text = await readPrivateText(request.services, LIMIT);
+  assert(hash(text) === request.servicesSha256, "host_setup_services_changed");
+  const identities = await selectedIdentities(request);
+  const bootstrap = await readPrivateJSON<Web2BootstrapRelease>(request.bootstrap, LIMIT);
+  const files = await composeHost({ facts: request.facts, services: JSON.parse(text), identities, issuer: request.issuer,
+    bootstrap, now, firstSetup: request.playbackSetup === "first" });
+  return { files, identities, bootstrap };
+}
+
 /** A finished set is checked and reused, so its approval window cannot move. */
 async function compose(request: ComposeRequest) {
   const { facts, output } = request;
+  if (facts.memberSha256 !== undefined) {
+    await readSetupMember(join(facts.paths.keys, "ens"), facts.paths.state, facts.serverIpv4,
+      request.issuer.trust, facts.memberSha256);
+  }
   await privateDirectory(dirname(output));
   const receipt = join(output, "receipt.json");
+  let interrupted: { files: Record<string, string>; review: ComposeReview } | undefined;
   try {
     const saved = await readPrivateJSON<{ files: Record<string, string>; review: ComposeReview }>(receipt);
     for (const [name, sha256] of Object.entries(saved.files))
       assert(hash(await readPrivateText(join(output, name), LIMIT)) === sha256, "host_setup_composed_files_changed");
+    if (request.playbackSetup === "resume") {
+      const { bindingPolicyBody: policy } = await readPrivateJSON<{ bindingPolicyBody: Web2RuntimeBindingPolicy }>(
+        join(output, "provision.json"), LIMIT);
+      assert(policy?.ingress?.tls?.kind === "hns-primary" &&
+        policy.ingress.tls.placement?.hostFingerprint === await measuredHostFingerprint(facts),
+        "private_live_preparation_changed");
+      await checkPrimaryIngress(policy.ingress);
+      const playback = await readPrivateJSON<{ identities: HostIdentities }>(join(output, "private-live.json"), LIMIT);
+      assert(isDeepStrictEqual(playback.identities, await selectedIdentities(request)), "private_live_identities_changed");
+    }
     await recheckMirror(request, saved.review);
-    return saved;
+    if (request.playbackSetup !== "first") return saved;
+    // The receipt reached disk before setup could pin it. Reproduce every
+    // derived digest from the original inputs and issuance time before reuse.
+    interrupted = saved;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+  assert(request.playbackSetup !== "resume", "private_live_preparation_changed");
   assert(!request.approved, "host_setup_approved_files_missing");
-  const text = await readPrivateText(request.services, LIMIT);
-  assert(hash(text) === request.servicesSha256, "host_setup_services_changed");
-  const identities = await readPrivateJSON<HostIdentities>(request.identities);
-  const bootstrap = await readPrivateJSON<Web2BootstrapRelease>(request.bootstrap, LIMIT);
-  const files = await composeHost({ facts, services: JSON.parse(text), identities, issuer: request.issuer, bootstrap, now: Date.now() });
+  const { files, identities, bootstrap } = await composeInputs(request,
+    interrupted ? Date.parse(interrupted.review.issuedAt) : Date.now());
   const plan = files.provision.bindingPolicyBody.graph.probePlanFile;
-  await write(plan, []).catch(async (error: NodeJS.ErrnoException) => {
-    if (error.code !== "EEXIST" || JSON.stringify(JSON.parse(await readFile(plan, "utf8"))) !== "[]") throw error;
+  await writePrivateFileOnce(plan, Buffer.from(encode([]))).catch(async (error: NodeJS.ErrnoException) => {
+    if (error.code !== "EEXIST") throw error;
+    const existing = await readPrivateJSON<unknown>(plan).catch(() => null);
+    assert(Array.isArray(existing) && existing.length === 0,
+      request.playbackSetup ? "private_live_probe_plan_invalid" : "host_setup_probe_plan_invalid");
   });
   // Contains only derived public files. An interrupted copy is safe to discard.
   const stage = output + ".new";
-  await rm(stage, { recursive: true, force: true });
-  await mkdir(stage, { mode: 0o700 });
+  if (!interrupted) {
+    await rm(stage, { recursive: true, force: true });
+    await mkdir(stage, { mode: 0o700 });
+  }
+  const stageFile = (name: string, value: unknown) => interrupted ? hash(encode(value)) : write(join(stage, name), value);
   const digests: Record<string, string> = {};
   for (const [name, value] of Object.entries({
+    ...(facts.playback && { "private-live.json": { policy: files.provision.bindingPolicyBody, identities,
+      trust: request.issuer.trust, writerFiles: Object.fromEntries(
+        ["bee-proxy.mjs", "viewer-pieces.mjs", "install-writer.py", "one_server.py", "writer_binding.py"].map(
+          name => {
+            const pin = bootstrap.files["source/deploy/bee-writer/" + name];
+            if (request.playbackSetup) assert(pin && /^[0-9a-f]{64}$/.test(pin), "private_live_writer_inventory_missing");
+            return [name, pin];
+          })) } }),
     "provision.json": files.provision, "temporary-agent.json": files.temporaryAgent, "agent.json": files.agent,
     "funding.json": files.funding, "lifetimes.json": files.lifetimes, "preflight.json": files.preflight, "application-profile.json": files.applicationProfile,
-  })) digests[name] = await write(join(stage, name), value);
+  })) digests[name] = await stageFile(name, value);
   const policy = files.provision.bindingPolicyBody;
+  if (facts.playback) {
+    digests["private-live-units.json"] = await stageFile("private-live-units.json",
+      playbackUnits(policy as Web2RuntimeBindingPolicy, digests["private-live.json"]!));
+  }
   const saved = { files: digests, review: {
     installationId: facts.installationId, origin: policy.origin, serverIpv4: facts.serverIpv4, features: facts.features,
     communityId: identities.communityId, addresses: identities.addresses,
     ...(facts.drawing ? { drawingWallet: facts.drawing.drawingWallet } : {}),
     ...(files.ensMirror ? { ensMirror: files.ensMirror } : {}),
     ...(facts.reportUrl ? { reportUrl: facts.reportUrl } : {}),
-    ...(facts.redirect ? { hnsRecords: redirectRecords(facts.redirect, facts.serverIpv4) } : {}),
+    ...(facts.redirect || facts.primary ? { hnsRecords: redirectRecords((facts.redirect ?? facts.primary)!, facts.serverIpv4) } : {}),
     sourceHead: bootstrap.sourceHead, artifactDigest: bootstrap.artifactDigest, imageId: bootstrap.imageId,
     issuerDigest: request.issuer.issuerDigest, registrar: files.agent.registrationAuthority.registrar,
     funding: files.funding.accounts, signingOrigin: files.provision.signingOrigin, allowedOrigins: policy.graph.allowedOrigins,
     issuedAt: new Date(policy.issuedAt!).toISOString(), expiresAt: new Date(policy.expiresAt!).toISOString(),
     servicesSha256: request.servicesSha256, provisionSha256: digests["provision.json"],
+    ...(request.playbackSetup ? { playbackSha256: digests["private-live.json"],
+      playbackUnitsSha256: digests["private-live-units.json"] } : {}),
   } };
+  if (interrupted) {
+    assert.deepEqual(interrupted, saved, "private_live_preparation_changed");
+    return saved;
+  }
   await write(join(stage, "receipt.json"), saved);
   await syncDirectory(stage);
   await rename(stage, output);
   await syncDirectory(dirname(output));
   return saved;
+}
+
+/** Status recomputes the commitment but tolerates incomplete attempts. Read
+ * the exact unsigned records as the service account before host review. */
+async function playbackAttempt(path: string) {
+  const text = await readPrivateText(path, LIMIT);
+  const cfg: Web2HostProvisionConfig = JSON.parse(text);
+  const { installationId, issuerDigest, bindingPolicyBody: policy, directories } = cfg;
+  const state = directories.provisionStateDirectory, attempts = join(state, "attempts");
+  const attemptId = "setup-1", dir = join(attempts, attemptId);
+  for (const folder of [state, attempts, dir]) await privateDirectory(folder);
+  assert.deepEqual(await readdir(attempts), [attemptId]);
+  const read = (name: string) => readPrivateJSON<Record<string, unknown>>(join(dir, name + ".json"), LIMIT);
+  const record = await readPrivateJSON<Record<string, unknown>>(join(state, "commitment.json"));
+  const { commitmentDigest, dockerSocketGid, recordedAt } = record;
+  assert(typeof commitmentDigest === "string" && /^[a-f0-9]{64}$/.test(commitmentDigest));
+  assert(Number.isSafeInteger(dockerSocketGid) && Number.isSafeInteger(recordedAt));
+  const id = { installationId, issuerDigest, commitmentDigest };
+  assert.deepEqual(record, { schema: "pirate.web2-host-provision-commitment-record/1", ...id,
+    policyIssuedAt: policy.issuedAt, policyExpiresAt: policy.expiresAt, recordedAt, dockerSocketGid,
+    unitRuntimeDirectory: directories.nativeRuntimeDirectory });
+  const meta = await read("attempt");
+  assert(Number.isSafeInteger(meta.createdAt));
+  assert.deepEqual(meta, { schema: "pirate.web2-provision-attempt/1", ...id, attemptId,
+    priorCommitment: null, createdAt: meta.createdAt });
+  const starts = [];
+  assert.equal((await readdir(dir)).length, 5);
+  for (const [kind, body] of Object.entries({ bootstrap: cfg.bootstrapBody, "binding-policy": policy })) {
+    const pair: Record<string, string> = { attemptId, kind, issuerDigest, commitmentDigest, candidateDigest: canonicalDigest(body) };
+    assert.deepEqual(await read("request-" + kind), { schema: "pirate.web2-provision-signing-request/1", ...pair, body });
+    const start = await read("start-" + kind);
+    assert(Number.isSafeInteger(start.at));
+    assert.deepEqual(start, { schema: "pirate.web2-provision-signing-event/1", ...pair, phase: "start", at: start.at });
+    starts.push(start);
+  }
+  return { ...id, dockerSocketGid, starts, provisionSha256: hash(text) };
 }
 
 /** Reads balances. Nothing in setup can send a transaction. */
@@ -129,6 +236,10 @@ async function fundingStatus({ rpcUrl, accounts }: Funding) {
 
 export async function runHostCompose(action: string, requestFile: string): Promise<unknown> {
   assert(requestFile.startsWith("/"), "host_setup_arguments_invalid");
+  if (action === "primary-trust") {
+    requireRegistrarPins();
+    return { state: "challenge-only" };
+  }
   if (action === "identities") {
     const { drawing, redirect, ...request } = await readPrivateJSON<Parameters<typeof createHostIdentities>[0] &
       { drawing?: { directory: string; stateRoots: string[] };
@@ -139,10 +250,43 @@ export async function runHostCompose(action: string, requestFile: string): Promi
     return { identities, ...(drawing ? { drawing: await createDrawingSender(drawing.directory, drawing.stateRoots) } : {}),
       ...(redirect && tls ? { redirect: { tls, records: redirectRecords(tls, redirect.serverIpv4) } } : {}) };
   }
+  if (action === "playback-attempt") return playbackAttempt(requestFile);
+  if (action === "validate-playback") {
+    const request = await readPrivateJSON<ComposeRequest>(requestFile, LIMIT);
+    assert(request.playbackSetup === "first" && !request.approved, "private_live_preparation_changed");
+    const { identities, files } = await composeInputs(request, Date.now());
+    // A bad services document must remain correctable. The full preflight
+    // still rechecks the installation and remaining lifetimes after recognition.
+    try { canonicalPublicKeyIdentity(files.provision.managedInputsTrust); }
+    catch { throw Error("host_setup_trust_invalid"); }
+    const { windows, maxSafeBlockAge } = await evaluateProvisioningLifetimes(files.lifetimes);
+    assert(maxSafeBlockAge.status === "PASS", "host_setup_block_age_mismatch");
+    assert(windows.some(row => row.name === "owner_publishing_grant" && row.status === "PASS") &&
+      !windows.some(row => row.name === "dance_owner_window" && row.status !== "PASS"), "host_setup_publishing_window_invalid");
+    return { identities, servicesSha256: request.servicesSha256 };
+  }
   if (action === "compose") return compose(await readPrivateJSON<ComposeRequest>(requestFile, LIMIT));
-  if (action === "ens") {
+  if (action === "ens" || action === "validate-member") {
     // An upgrade names the community itself. It reads the installed plan.
-    const { identities, ...request } = await readPrivateJSON<HostEnsRequest & { identities?: string }>(requestFile);
+    const { identities, selection, ...request } = await readPrivateJSON<HostEnsRequest & { identities?: string;
+      selection?: { identities: HostIdentities; state: string; serverIpv4: string; issuer: HostIssuer; digest?: string };
+    }>(requestFile);
+    if (selection) {
+      assert(identities && request.hostnameMode === "hns-primary", "host_setup_ens_member_required");
+      const saved = await readPrivateJSON<HostIdentities>(identities);
+      assert(isDeepStrictEqual(saved, selection.identities), "host_setup_identities_changed");
+      const { signed, digest } = await readSetupMember(request.directory, selection.state, selection.serverIpv4,
+        selection.issuer.trust, selection.digest);
+      const named = { ...request, communityId: saved.communityId, member: signed };
+      if (action === "validate-member") {
+        await checkHostEnsInputs(named);
+        validateHostEnsConfig(named);
+        return { digest };
+      }
+      assert(selection.digest === digest, "host_setup_ens_member_changed");
+      return prepareHostEns(named);
+    }
+    assert(action === "ens" && !(identities && request.hostnameMode), "host_setup_ens_member_required");
     return prepareHostEns(identities === undefined ? request
       : { ...request, communityId: (await readPrivateJSON<HostIdentities>(identities)).communityId });
   }

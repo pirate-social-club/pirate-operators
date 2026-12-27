@@ -19,6 +19,7 @@ import {
   UNREGISTERED_OWNER_POLICY_VERSION,
 } from "../packages/community/owner-policy.ts";
 import { LIVE_MIN_SESSION_MS } from "../packages/community/live.ts";
+import { communityProfilesApi } from "../services/community-profiles.ts";
 import { communityLiveApi, liveFeedPosts } from "../services/community-live.ts";
 import { communityFetch, communityScheduled, type CommunityDependencies, type CommunityEnv } from "../services/community-application.ts";
 import { firstSong } from "../services/first-song-profile.ts";
@@ -41,7 +42,7 @@ import { releasePostsFixture } from "./fixtures/release-posts.ts";
 const learner = privateKeyToAccount(`0x${"33".repeat(32)}`);
 
 test("live publication requires the designated host wallet and the post URL reads live then replay anonymously", async () => {
-  const community = await communityRuntime();
+  const community = await communityRuntime({ profiles: true });
   try {
     const configuration = validateConfig({
       ...baselineConfiguration,
@@ -99,6 +100,7 @@ test("live publication requires the designated host wallet and the post URL read
       ports: { ownerAuthorization, allowLocalDiskFixture: true },
     });
     let hostWallet: string | undefined = publisher.address;
+    let clockOffset = 0;
     const call = async (
       path: string,
       method = "GET",
@@ -112,6 +114,7 @@ test("live publication requires the designated host wallet and the post URL read
           context,
           (value, status = 200) => Response.json(value, { status }),
           authority,
+          () => Date.now() + clockOffset,
         );
       } catch (error) {
         if (error instanceof CommunityError)
@@ -185,6 +188,15 @@ test("live publication requires the designated host wallet and the post URL read
       );
       assert.equal(response!.status, 201);
     };
+    const chatPost = startedBody.broadcast.postId;
+    const chatPath = "/api/live-chat/" + chatPost;
+    const first = { requestId: crypto.randomUUID(), text: "One more song?" };
+    function sendChat(headers: Record<string, string>, message = first, path = chatPath) {
+      return call(path, "POST", JSON.stringify(message), jsonHeaders(headers));
+    }
+    const withChat = (cursor = "start", path = "/api/public/live/" + chatPost) =>
+      call(path, "GET", undefined, { "x-live-chat": cursor });
+    assert.equal((await sendChat(learnerHeaders))!.status, 404);
     await upload("init.m4s", "fixture-init");
     assert.equal((await call(`/api/public/live/${startedBody.broadcast.postId}`))!.status, 404);
     assert.deepEqual(await liveFeedPosts(community.db, community.media, configuration.communityId), []);
@@ -198,6 +210,47 @@ test("live publication requires the designated host wallet and the post URL read
       (await publicLive!.json() as { broadcast: { state: string } }).broadcast.state,
       "live",
     );
+    type Chat = import("../packages/community/live-chat.ts").LiveChatUpdate;
+    const liveMeta = (await (await withChat())!.json()) as { broadcast: { slug: string }; chat: Chat };
+    assert.deepEqual(liveMeta.chat.messages, []);
+    assert.equal((await sendChat({ origin: context.origin }))!.status, 401);
+    assert.equal((await sendChat({ ...learnerHeaders, "x-csrf-token": "expired" }))!.status, 403);
+    assert.equal((await sendChat({ ...learnerHeaders, origin: "https://other.invalid" }))!.status, 403);
+    assert.equal((await sendChat(learnerHeaders, { ...first, text: " ".repeat(3) }))!.status, 400);
+    assert.equal((await sendChat(learnerHeaders, { ...first, text: "x".repeat(201) }))!.status, 400);
+    assert.equal((await call(chatPath, "POST", JSON.stringify({ ...first, isHost: true }), jsonHeaders(learnerHeaders)))!.status, 400);
+    const readChat = async (after: string) => ((await (await withChat(after,
+      "/api/public/live-post/" + liveMeta.broadcast.slug))!.json()) as { chat: Chat }).chat;
+    const profiles = {
+      db: community.db, context, freshController: async () => publisher.address,
+      publicPosts: async () => { throw new Error("No feed needed"); },
+    };
+    const profile = await communityProfilesApi(new Request(context.origin + "/api/profile/owner", {
+      method: "PUT", headers: jsonHeaders(learnerHeaders),
+      body: JSON.stringify({ mutationId: crypto.randomUUID(), expectedRevision: 0,
+        displayName: "viewer.example", bio: null, avatarRef: null, coverRef: null }),
+    }), profiles);
+    assert.equal(profile!.status, 200);
+    const sends = await Promise.all([sendChat(learnerHeaders), sendChat(learnerHeaders)]);
+    for (const sent of sends) assert.equal(sent!.status, 200);
+    const visible = await readChat("start");
+    assert.equal(visible.messages.length, 1);
+    assert.equal(visible.messages[0].isHost, false);
+    assert.equal(visible.messages[0].name, "viewer.example");
+    assert.equal(visible.messages[0].text, first.text);
+    assert.equal((await sendChat(learnerHeaders, { ...first, text: "Changed" }))!.status, 409);
+    assert.equal((await sendChat(learnerHeaders, { ...first, requestId: crypto.randomUUID() }))!.status, 429);
+    assert.equal((await sendChat(ownerHeaders, { ...first, text: "Yes" }))!.status, 200);
+    const delta = await readChat(visible.cursor);
+    assert.equal(delta.reset, false);
+    assert.deepEqual(delta.messages.map(m => [m.text, m.isHost]), [["Yes", true]]);
+    assert.deepEqual((await readChat(delta.cursor)).messages, []);
+    const all = await readChat("lost-cursor");
+    assert.equal(all.reset, true);
+    assert.deepEqual(all.messages, [...visible.messages, ...delta.messages]);
+    assert.doesNotMatch(JSON.stringify(all), /accountId|wallet|cookie|csrf|requestId|capture/i);
+    assert.equal((await sendChat(learnerHeaders, first, "/api/live-chat/0x" + "0".repeat(64)))!.status, 404);
+    assert.equal(Object.hasOwn((await (await call("/api/public/live/" + chatPost))!.json()) as object, "chat"), false);
     const retriedStart = await call(
       `/api/live/setup/${createdBody.setup.id}/go-live`,
       "POST",
@@ -214,6 +267,28 @@ test("live publication requires the designated host wallet and the post URL read
     );
     assert.equal(publicMedia!.status, 200);
     assert.equal(await publicMedia!.text(), "fixture-cmaf-segment");
+    // Two people sending once a second overrun a disconnected viewer's window.
+    for (let i = 0; i < 52; i++) {
+      clockOffset = (1 + Math.floor(i / 2)) * 1050;
+      assert.equal((await sendChat(i % 2 ? ownerHeaders : learnerHeaders,
+        { requestId: crypto.randomUUID(), text: String(i) }))!.status, 200);
+    }
+    const back = await readChat(all.cursor);
+    assert.equal(back.reset, true);
+    assert.deepEqual(back.messages.map(m => m.text), Array.from({ length: 50 }, (_, i) => String(i + 2)));
+    const block = await communityProfilesApi(new Request(
+      context.origin + "/api/profile/operator/block/" + visible.messages[0].authorId,
+      { method: "POST", headers: jsonHeaders(ownerHeaders), body: JSON.stringify({ blocked: true }) },
+    ), profiles);
+    assert.equal(block!.status, 200);
+    assert.equal((await sendChat(learnerHeaders))!.status, 403);
+    const filtered = await readChat(back.cursor);
+    assert.equal(filtered.reset, true);
+    assert.deepEqual(filtered.messages, back.messages.filter(m => m.isHost));
+    clockOffset = 41_000;
+    assert.equal((await sendChat(ownerHeaders))!.status, 404);
+    assert.equal(Object.hasOwn((await (await withChat())!.json()) as object, "chat"), false);
+    clockOffset = 0;
     const ended = await call(
       `/api/live/broadcast/${startedBody.broadcast.id}/end`,
       "POST",
@@ -232,6 +307,8 @@ test("live publication requires the designated host wallet and the post URL read
       "ended",
     );
 
+    assert.equal((await sendChat(ownerHeaders))!.status, 404);
+    assert.equal(Object.hasOwn((await (await withChat())!.json()) as object, "chat"), false);
     const failedCreate = await call(
       "/api/live/setup",
       "POST",
@@ -260,6 +337,7 @@ test("live publication requires the designated host wallet and the post URL read
     const artifact = {
       schema: "pirate.live-admission-integration/1",
       admittedPostId: startedBody.broadcast.postId,
+      chatOrder: all.messages.map(m => m.id),
       retriedSameBroadcast: retriedBody.broadcast.id === startedBody.broadcast.id,
       retriedSamePost: retriedBody.broadcast.postId === startedBody.broadcast.postId,
       visiblePostIds: visiblePosts.map((row) => row.postId),
@@ -1000,6 +1078,35 @@ test("paid host start requires fresh matching authority even after a lost reply"
     assert.equal((await rows()).length, 1);
     assert.deepEqual(await liveFeedPosts(env.DB, env.MEDIA, communityId), []);
     t.diagnostic(JSON.stringify({ lostReplyRecovered: true, broadcasts: 1, visible: 0, uploads: writes.length }));
+
+    await t.test("paid start refuses invalid replay hours before purchase and defaults an older setup to 72 hours", async () => {
+      const key = `live/${communityId}/setup/${next.id}.json`, path = "/api/live/setup/" + next.id;
+      const saved = JSON.parse(await (await env.MEDIA.get(key))!.text());
+      let reads = 0;
+      evidence = async () => {
+        reads++;
+        return { ...purchase(next), order: newOrder, batch: newBatch, tx: otherTx };
+      };
+      for (const replayHours of [null, "72", 0, 0.5, 1.5, 73]) {
+        await env.MEDIA.put(key, JSON.stringify({ ...saved, replayHours }));
+        const refused = await call(path + "/go-live");
+        assert.equal(refused.status, 404);
+        assert.deepEqual(await refused.json(), { error: "live_setup_not_found" });
+      }
+      assert.equal(reads, 0);
+      assert.equal((await rows()).length, 1);
+
+      delete saved.replayHours;
+      await env.MEDIA.put(key, JSON.stringify(saved));
+      const view = await call(path, { method: "GET", headers: h.ownerHeaders });
+      assert.equal((await view.json() as { setup: { replayHours: number } }).setup.replayHours, 72);
+      const started = await call(path + "/go-live");
+      assert.equal(started.status, 201);
+      const { broadcast } = await started.json() as { broadcast: { startedAtMs: number; replayUntilMs: number } };
+      assert.equal(broadcast.replayUntilMs, broadcast.startedAtMs + 72 * 3_600_000);
+      assert.equal((await call(path + "/go-live")).status, 200);
+      assert.equal((await rows()).length, 2);
+    });
   } finally {
     writer.close();
     h.closeTransport();

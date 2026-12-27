@@ -6,6 +6,7 @@
 // which claim no automated review of anything, accept one.
 import { sha256, type Hex } from "viem";
 import { artworkType, MAX_ARTWORK_BYTES } from "./artwork-image.ts";
+import { isMemberAction } from "./accounts.ts";
 import { insist } from "./common.ts";
 import {
   CATALOG_OWNER_POLICY_VERSION,
@@ -87,16 +88,17 @@ export async function saveSongArtwork(
   const bytes = await boundedArtwork(request);
   const contentType = artworkType(bytes);
   insist(contentType, "artwork_type_unsupported", 415);
-  const artwork = { sha256: sha256(bytes), version: crypto.randomUUID() };
-  if (expected !== null) {
+  const digest = sha256(bytes);
+  if (expected !== null || isMemberAction(request)) {
     const { draftArtwork, draftChoices } = JSON.parse(row.metadata_json);
-    insist((draftChoices?.revision ?? "initial") === expected, "song_choices_changed", 409);
-    // A receipt may have been lost after the picture arrived. A matching
-    // retry must not rotate the object or delete the version already chosen.
-    if (draftArtwork?.sha256 === artwork.sha256 &&
-        await media.head(artworkKey(communityId, row.post_id, draftArtwork)))
-      return { revision: expected, artwork: { sha256: artwork.sha256, byteLength: bytes.length } };
+    if (expected !== null)
+      insist((draftChoices?.revision ?? "initial") === expected, "song_choices_changed", 409);
+    // A lost reply may leave the same cover already selected.
+    if (draftArtwork?.sha256 === digest &&
+        (await media.head(artworkKey(communityId, row.post_id, draftArtwork)))?.size === bytes.length)
+      return { ...(expected !== null ? { revision: expected } : {}), artwork: { sha256: digest, byteLength: bytes.length } };
   }
+  const artwork = { sha256: digest, version: crypto.randomUUID() };
   const key = artworkKey(communityId, row.post_id, artwork);
   const saved = await media.put(key, bytes, { httpMetadata: { contentType } });
   insist(saved, "artwork_not_stored", 503);

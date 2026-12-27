@@ -1,7 +1,7 @@
 /** Notices that an application container stopped while its host service runs,
  * and asks for the same container to be started again. It only looks and waits.
  * Whether a start is allowed is decided by `repair`, behind the same checks as
- * every other start. Docker is asked nothing while the application runs. */
+ * every other start. An exited public listener needs repair even when the application still runs. */
 import { readFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -85,6 +85,7 @@ export function createAppRounds(lease: OperationLease) {
 export function createWeb2AppWatch(options: {
   /** Another operation runs, or the service is closing. */
   busy(): boolean;
+  ingressMissing?(): boolean;
   repair(): Promise<AppRepair>;
   /** Whether the application's own port accepts a connection. */
   answers(): Promise<boolean>;
@@ -101,7 +102,7 @@ export function createWeb2AppWatch(options: {
   const pause = () => attempts < SHORT_PAUSES ? FIRST_PAUSE_MS * 2 ** attempts : LONG_PAUSE_MS;
   async function look() {
     if (looking || !watched || options.busy()) return;
-    if (!byHand && watched.every(({ pid, ticks }) => ticks !== null && startTicks(pid) === ticks)) return;
+    if (!byHand && !options.ingressMissing?.() && watched.every(({ pid, ticks }) => ticks !== null && startTicks(pid) === ticks)) return;
     if (nextAt === undefined) {
       if (clock() - runsSince >= HEALTHY_MS) attempts = 0;
       nextAt = clock() + pause();
@@ -129,7 +130,8 @@ export function createWeb2AppWatch(options: {
       attempts++;
       // Docker says that it runs, but this host hides its process.
       if (outcome === "running" && watched?.some(({ pid, ticks }) => ticks === null && before.some((old) => old.pid === pid))) {
-        watched = undefined;
+        // The PID is hidden. Still notice an exit of our own listener.
+        watched = options.ingressMissing ? [] : undefined;
         logAppEvent("web2-app-not-watched", { reason: "application_process_not_visible" });
       }
     } catch (error) {

@@ -240,6 +240,7 @@ test("verifyOperatorSigningHelperPreflight verifies manifest, closure digest, pu
   const result = await verifyOperatorSigningHelperPreflight({
     signingOrigin: ORIGIN,
     expectedClosureSha256: f.closureSha256!,
+    openerOrigin: "http://localhost:43123",
     fetch: f.send,
   });
   assert.equal(result.origin, ORIGIN);

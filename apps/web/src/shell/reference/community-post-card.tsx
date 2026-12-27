@@ -1,4 +1,4 @@
-import { publicService } from "../../live/member-service.ts";
+import { memberGeneration, publicService } from "../../live/member-service.ts";
 import { liveUnavailable } from "../../live/unavailable.tsx";
 import { LivePostBody } from "../live-post-card.tsx";
 // Independently owned presentation from src/features/community/page-shell/page-shell.tsx @ c7cb87835a1858a1955c820b03d566365e6d42db
@@ -112,7 +112,7 @@ export function CommunityPostCard(props: {
         {(live) => (
           <>
             <Type class="break-words text-xl leading-7" variant="h3">
-              <Show when={!publicService && props.titleHref} fallback={live().title}>
+              <Show when={(!publicService || !!memberGeneration) && props.titleHref} fallback={live().title}>
                 {(href) => (
                   <a
                     href={href()}
@@ -124,7 +124,7 @@ export function CommunityPostCard(props: {
                 )}
               </Show>
             </Type>
-            {publicService
+            {publicService && !memberGeneration
               ? <p class="text-[15px] text-muted-foreground">{liveUnavailable}</p>
               : <LivePostBody live={live()} />}
           </>

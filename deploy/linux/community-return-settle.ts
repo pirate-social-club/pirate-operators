@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { LOST_LIVE } from "../../services/return-hold-file.ts";
+import { LOST_LIVE, REVIEW_LIVE } from "../../services/return-hold-file.ts";
 
 /** What the lost server had begun and nobody can finish. It runs on the databases
  * of a copy while no site has them open. Each part is one transaction and changes
@@ -33,33 +33,43 @@ export function settleCommunity(file: string, now = Date.now(), live?: PaidLiveN
     for (const table of ["community_sessions", "login_challenges"]) if (has(db, table)) db.exec(`DELETE FROM ${table}`);
     let broadcasts: string[] = [], paidWithoutBroadcast: string[] = [], payouts: string[] = [];
     if (has(db, "live_broadcasts")) {
-      // Never `unpublished`: a paid order without a broadcast can start one again.
+      // Never retire a copied claim as an unpublished, retryable start.
       const open = `admission_state IN ('preparing','live')
         OR (json_valid(broadcast_json) AND json_extract(broadcast_json,'$.replayPending')=1)`;
-      if (has(db, "live_swarm_publication_events")) {
-        db.prepare(`UPDATE live_swarm_publication_events SET status='skipped',error='live_replay_lost'
+      const events = has(db, "live_swarm_publication_events");
+      if (live && has(db, "live_paid_orders")) {
+        // A confirmed playlist can precede admission. Nothing in the copy
+        // proves that an unconfirmed attempt stayed unused after the snapshot.
+        const spent = events ? `EXISTS (SELECT 1 FROM live_broadcasts b JOIN live_swarm_publication_events e
+          ON e.community_id=b.community_id AND e.broadcast_id=b.broadcast_id
+          WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id AND e.kind='playlist' AND e.status='confirmed')` : "0";
+        const changed = "(lower(o.owner)<>lower(:owner) OR lower(o.host_wallet)<>lower(:host))";
+        const keys = { lost: LOST_LIVE, review: REVIEW_LIVE, owner: live.paidOwner, host: live.hostWallet };
+        // A later return with another writer moves the original review, keeping
+        // its first reference and any closure. Only this key settles a mismatch.
+        db.prepare(`UPDATE karaoke_state SET key=:lost||substr(key,length(:review)+1)
+          WHERE key IN (SELECT :review||o.nonce FROM live_paid_orders o WHERE ${changed})`).run(keys);
+        db.prepare(`INSERT OR IGNORE INTO karaoke_state(key,value)
+          SELECT iif(${changed},:lost,:review)||o.nonce,
+            json_patch(json_object('copySha256',:copy,'payer',o.payer,'paid',json(iif(o.tx IS NULL,'false','true')),
+              'settledAt',:now,'closed',json('false')), iif(${spent},'{"spent":true}','{}'))
+          FROM live_paid_orders o WHERE (o.tx IS NOT NULL OR o.expires_ms>:now)
+            AND NOT EXISTS(SELECT 1 FROM live_broadcasts b WHERE b.community_id=o.community_id
+              AND b.setup_id=o.setup_id AND b.admission_state IN ('live','ended'))
+            AND NOT EXISTS(SELECT 1 FROM karaoke_state WHERE key=:lost||o.nonce)`)
+          .run({ ...keys, copy: live.copySha256, now });
+        if (live.closed?.length) db.prepare(`UPDATE karaoke_state SET value=json_set(value,'$.closed',json('true'))
+          WHERE key IN (SELECT :lost||value FROM json_each(:closed) UNION ALL SELECT :review||value FROM json_each(:closed))
+            AND NOT COALESCE(json_extract(value,'$.closed'),0)`)
+          .run({ lost: LOST_LIVE, review: REVIEW_LIVE, closed: JSON.stringify(live.closed) });
+      }
+      if (events) {
+        // Stop delivery without erasing an outstanding dispatch marker.
+        db.prepare(`UPDATE live_swarm_publication_events SET status='skipped',error=COALESCE(error,'live_replay_lost')
           WHERE status IN ('pending','uploading') AND (community_id,broadcast_id) IN
             (SELECT community_id,broadcast_id FROM live_broadcasts WHERE ${open})`).run();
         db.prepare("UPDATE live_swarm_publications SET lease_owner=NULL,lease_expires_at_ms=0 WHERE lease_owner IS NOT NULL").run();
       }
-      // Only the writer's own key can use what was paid to it. With another writer
-      // nobody can finish these orders, so an upgrade need not wait for them. The
-      // rows stay: they are the only record of who paid. An order that was closed before
-      // is not lost by the return, so the owner is not told of it. Write these before
-      // ending preparing broadcasts so orders that had not begun stay in the notice.
-      if (live && has(db, "live_paid_orders")) db.prepare(`INSERT OR IGNORE INTO karaoke_state(key,value)
-        SELECT :key||o.nonce, json_object('copySha256',:copy,'payer',o.payer,'paid',json(iif(o.tx IS NULL,'false','true')),'settledAt',:now,
-          'closed',json(iif(o.nonce IN (SELECT value FROM json_each(:closed)),'true','false')))
-        FROM live_paid_orders o WHERE (lower(o.owner)<>lower(:owner) OR lower(o.host_wallet)<>lower(:host))
-          AND (o.tx IS NOT NULL OR o.expires_ms>:now) AND NOT EXISTS(SELECT 1 FROM live_broadcasts b
-            WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id AND b.admission_state IN ('live','ended'))`)
-        .run({ key: LOST_LIVE, copy: live.copySha256, now, owner: live.paidOwner, host: live.hostWallet, closed: JSON.stringify(live.closed ?? []) });
-      // A later copy can prove closure even when the order no longer qualifies
-      // for a new notice. Keep the first return's details and never reopen it.
-      if (live?.closed?.length && has(db, "live_paid_orders")) db.prepare(`UPDATE karaoke_state
-        SET value=json_set(value,'$.closed',json('true'))
-        WHERE key IN (SELECT :key||value FROM json_each(:closed)) AND NOT COALESCE(json_extract(value,'$.closed'),0)`)
-        .run({ key: LOST_LIVE, closed: JSON.stringify(live.closed) });
       broadcasts = (db.prepare(`UPDATE live_broadcasts SET admission_state='ended',revision=revision+1,updated_at_ms=:now,
         broadcast_json=json_set(json_remove(broadcast_json,'$.replayPending'),'$.state','ended',
           '$.endedAtMs',COALESCE(json_extract(broadcast_json,'$.endedAtMs'),:now),'$.updatedAtMs',:now,'$.replayLostAtMs',:now)

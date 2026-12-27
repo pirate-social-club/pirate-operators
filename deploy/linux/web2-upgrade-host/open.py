@@ -116,7 +116,7 @@ def ssh_command(port):
     """How the administrator reached this server, for a line that the owner can copy.
     sudo drops the address, so look at the processes that started this one. As
     `ssh_login` in owner.py and `sshForwardingHint` in operator-forwarding.ts."""
-    line, process = f"ssh -L {port}:127.0.0.1:{port}", os.getpid()
+    line, process = f"ssh -L localhost:{port}:127.0.0.1:{port}", os.getpid()
     try:
         while process > 1:
             rows = Path(f"/proc/{process}/environ").read_text(errors="replace").split("\0")
@@ -173,7 +173,9 @@ def ask(port, digest):
     except (ValueError, KeyError, TypeError):
         good = False
     require(good, "site_refused", next="Repeat the command. If it still fails, read the journal of the site.")
-    return datetime.fromtimestamp(answer["expiresAt"] / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    # Earlier services understand only the numeric Host. Never take a URL from the service.
+    host = "localhost" if answer.get("localhost") is True else "127.0.0.1"
+    return host, datetime.fromtimestamp(answer["expiresAt"] / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
 def open_page(site):
@@ -191,7 +193,7 @@ def open_page(site):
         require_site_listens(site, port)
         write(request, json.dumps({"schema": SCHEMA, "installationId": site, "codeSha256": digest}), 0o640, account.pw_gid)
         try:
-            until = ask(port, digest)
+            host, until = ask(port, digest)
         finally:
             request.unlink()
         require_site_listens(site, port)  # Still, so the owner's link leads to the site.
@@ -199,7 +201,7 @@ def open_page(site):
             "Run this on the owner's computer" + (":" if complete else ", replacing the marked parts with how you reach this server:"),
             "  " + command,
             "Leave it running. Then paste this link into the address bar of a new tab:",
-            f"  http://127.0.0.1:{port}/#{text}",
+            f"  http://{host}:{port}/#{text}",
             f"It works once, until {until} or until the site restarts.", ""]), 0o600)
         return {"status": "owner_page_open", "ssh": command, "readThisFile": str(access), "until": until,
                 "next": f"Read the link with: sudo cat {access}"}

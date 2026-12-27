@@ -17,6 +17,7 @@ export interface Web2BuildInputs {
   wizardFiles: Array<{ source: string; path: string; sha256: string }>;
   /** The page for an ENS name. Absent in a release without it. */
   listenerFiles?: Array<{ source: string; path: string; sha256: string }>;
+  memberFiles?: Array<{ source: string; path: string; sha256: string }>;
   nativeModules: Array<{ source?: string; path?: string; output: string; sha256: string }>;
   node: { path: string; sha256: string };
   native: { path: string; sha256: string };
@@ -55,6 +56,13 @@ export function normalizeWeb2BuildInputs(doc: Web2BuildInputs): Record<string, u
             .sort((a, b) => a.path.localeCompare(b.path)),
         }
       : {}),
+    ...(doc.memberFiles !== undefined
+      ? {
+          memberFiles: doc.memberFiles
+            .map(({ path, sha256 }) => ({ path, sha256 }))
+            .sort((a, b) => a.path.localeCompare(b.path)),
+        }
+      : {}),
     nativeModules: doc.nativeModules
       .map((n) => ({ output: n.output, sha256: n.sha256 }))
       .sort((a, b) => a.output.localeCompare(b.output)),
@@ -82,8 +90,9 @@ export function normalizeWeb2BuildInputs(doc: Web2BuildInputs): Record<string, u
 export function listenerFilesMatch(
   listed: unknown,
   files: Readonly<Record<string, string>>,
+  page: "listener" | "member" = "listener",
 ): boolean {
-  const present = Object.keys(files).filter((path) => path.startsWith("listener/"));
+  const present = Object.keys(files).filter((path) => path.startsWith(page + "/"));
   if (present.length === 0) return listed === undefined;
   if (!Array.isArray(listed) || listed.length !== present.length) return false;
   const rows = new Map<string, string>();
@@ -91,7 +100,7 @@ export function listenerFilesMatch(
     if (row === null || typeof row !== "object") return false;
     const { path, sha256 } = row as { path?: unknown; sha256?: unknown };
     if (typeof path !== "string" || typeof sha256 !== "string") return false;
-    rows.set("listener/" + path, sha256);
+    rows.set(page + "/" + path, sha256);
   }
   return rows.size === present.length && present.every((path) => rows.get(path) === files[path]);
 }

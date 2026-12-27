@@ -188,10 +188,16 @@ test("setup prints free and required space for each filesystem and refuses a sho
 test("a community that comes back needs room for its media a second time, until it is in place", async t => {
   const { base, start } = await host(t), media = join(base, "opened/state/data/objects");
   await mkdir(media, { recursive: true });
-  await writeFile(join(media, "song"), "");
-  await truncate(join(media, "song"), 4 * GIB); // Its size without its bytes.
   const space = (state: number) => ({ s: [1, 100 * GIB], k: [1, 100 * GIB], lib: [1, 100 * GIB], release: [2, 100 * GIB], state: [3, state],
     docker: [4, 100 * GIB], containerd: [5, 100 * GIB] });
+  assert.equal((await start("return", space(17 * GIB))).error.error, "community_return_copy_incomplete");
+  const folder = join(base, "opened/state/service/service-secrets");
+  const policy = JSON.stringify({ bindingPolicy: { body: { ingress: { tls: { kind: "local-fixture-ca" } } } } });
+  await mkdir(folder, { recursive: true });
+  await writeFile(join(folder, "backend.json"), policy);
+  // The space check counts every file. Keep the opened copy exactly four GiB.
+  await writeFile(join(media, "song"), "");
+  await truncate(join(media, "song"), 4 * GIB - Buffer.byteLength(policy));
   const row = `${join(base, "state")}: 16.0 GiB free, 17.0 GiB required`;
   assert.deepEqual((await start("return", space(16 * GIB))).error, { error: "disk_space_insufficient", filesystems: [row + ", 1.0 GiB short"], remedy });
   assert.deepEqual((await start("return", space(17 * GIB))).error, passed);

@@ -160,3 +160,13 @@ test("a pinned hosted origin cannot be replaced by a primary and still requires 
   assert.equal(checks, 1);
   assert.equal(f.attempts.length, 0);
 });
+
+test("ordinary setup has no server reapproval action", async t => {
+  const f = await hostedOriginFixture(t);
+  const ordinary = await f.open();
+  assert(!Object.hasOwn(ordinary.snapshot(), "primaryRecheck"));
+  await assert.rejects(ordinary.send("primary-recheck", {
+    revision: ordinary.snapshot().revision, controllerSignature: "0x12", nonce: "0x" + "a".repeat(64),
+  }));
+  assert.deepEqual(f.preparations, []);
+});

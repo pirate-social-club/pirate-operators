@@ -20,13 +20,13 @@ afterEach(() => {
 const button = (name: string) =>
   [...document.querySelectorAll("button")].filter((found) => found.textContent?.trim() === name).at(-1);
 
-function open(views: object[]) {
+function open(views: object[], replies: Response[] = []) {
   const released: unknown[] = [];
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     if (!String(input instanceof Request ? input.url : input).endsWith("/release"))
       return Response.json(views.length > 1 ? views.shift() : views[0]);
     released.push(JSON.parse(String(init?.body)));
-    return Response.json({ error: "community_return_rewards_off" }, { status: 409 });
+    return replies.shift() ?? Response.json({ error: "community_return_rewards_off" }, { status: 409 });
   });
   dispose = render(() => <ReturnRelease csrf="c" />, document.body.appendChild(document.createElement("div")));
   return released;
@@ -54,15 +54,29 @@ test("the owner reads which paid Live was lost with its writer", async () => {
   expect(document.body.textContent).toContain("Don’t ask anyone to pay again.");
 });
 
+test("a later receipt stays beside the reservation without resolving storage use", async () => {
+  const orderRef = "2".repeat(64), lateTx = "0x" + "6".repeat(64);
+  open([{ held: [], drawings: [], lostLives: [{ payer: "0x" + "ab".repeat(20), paid: false, orderRef, lateTx }] }]);
+  await vi.waitFor(() => expect(document.body.textContent).toContain(orderRef));
+  const order = document.querySelector('[aria-label="Live orders"]');
+  expect(order?.textContent).toContain(`Reservation ${orderRef}`);
+  expect(order?.textContent).toContain(`Payment recorded later ${lateTx}`);
+  expect(order?.textContent).toContain("The copy can’t show whether this storage was used.");
+  expect(order?.textContent).not.toContain("Publication was confirmed.");
+});
+
 test("Arabic Live notices keep the full order and payer left to right after release", async () => {
   history.replaceState(null, "", "/?lang=ar");
   const payer = "0x" + "ab".repeat(20), orderRef = "cd".repeat(32);
-  open([{ held: [], drawings: [], lostLives: [{ payer, paid: false, orderRef }] }]);
+  const lateTx = "0x" + "6".repeat(64);
+  open([{ held: [], drawings: [], lostLives: [
+    { payer, paid: false, orderRef }, { payer, paid: false, orderRef: "ab".repeat(32), lateTx },
+  ] }]);
   await vi.waitFor(() => expect(document.body.textContent).toContain("لا تطلب من أحد الدفع مرة أخرى"));
   const orders = document.querySelector('[lang="ar"][dir="rtl"]');
   expect(orders?.textContent).toContain("لا تؤكد النسخة");
   const values = [...orders!.querySelectorAll('[dir="ltr"]')].map(node => node.textContent);
-  expect(values).toEqual(expect.arrayContaining([payer, orderRef]));
+  expect(values).toEqual(expect.arrayContaining([payer, orderRef, lateTx]));
 });
 
 test("a page from before says why drawings cannot start", async () => {
@@ -75,4 +89,47 @@ test("a page from before says why drawings cannot start", async () => {
   expect(released).toEqual([{ work: "drawings", offerIds: [] }]);
   await vi.waitFor(() => expect(button("Not yet")).toBeUndefined());
   expect(button("Start drawings")).toBeUndefined();
+});
+
+test("a failed drawing release keeps the control and late receipt until a successful retry", async () => {
+  const orderRef = "0x" + "6".repeat(64);
+  const view = { held: ["broadcasts", "payouts", "drawings"], drawings: [],
+    lostLives: [{ payer: "0x" + "ab".repeat(20), paid: true, orderRef }] };
+  const released = open([view], [
+    Response.json({ error: "community_service_unavailable" }, { status: 503 }),
+    Response.json({ ...view, held: ["broadcasts", "payouts"] }),
+  ]);
+  await vi.waitFor(() => expect(button("Start drawings")).toBeDefined());
+  button("Start drawings")!.click();
+  await vi.waitFor(() => expect(button("Not yet")).toBeDefined());
+  button("Start drawings")!.click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain("That didn’t work. Try again."));
+  expect(document.body.textContent).toContain(orderRef);
+  expect(button("Start drawings")?.disabled).toBe(false);
+  button("Start drawings")!.click();
+  await vi.waitFor(() => expect(button("Start drawings")).toBeUndefined());
+  expect(button("Start broadcasts")).toBeDefined();
+  expect(button("Start payouts")).toBeDefined();
+  expect(document.body.textContent).toContain(orderRef);
+  expect(released).toEqual([{ work: "drawings", offerIds: [] }, { work: "drawings", offerIds: [] }]);
+});
+
+test("before opening broadcasts the owner sees that the copy can omit later orders even with no notices", async () => {
+  open([{ held: ["broadcasts"], drawings: [] }]);
+  await vi.waitFor(() => expect(button("Start broadcasts")).toBeDefined());
+  expect(document.body.textContent).toContain("Live orders placed after this copy may be missing.");
+  button("Start broadcasts")!.click();
+  await vi.waitFor(() => expect(button("Not yet")).toBeDefined());
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Don’t ask anyone to pay again.");
+});
+
+test("the return review distinguishes spent storage from an uncertain start on the same writer", async () => {
+  const payer = "0x" + "ab".repeat(20);
+  open([{ held: [], drawings: [], lostLives: [
+    { payer, paid: true, orderRef: "0x" + "1".repeat(64), spent: true },
+    { payer, paid: true, orderRef: "0x" + "2".repeat(64) },
+  ] }]);
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Publication was confirmed."));
+  expect(document.body.textContent).toContain("The copy can’t show whether this storage was used.");
+  expect(document.body.textContent).not.toContain("storage belonged to the old server");
 });

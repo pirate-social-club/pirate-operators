@@ -50,7 +50,7 @@ export async function returnedDatabase(folder: string) {
   assert(own.length === 1, "community_return_database_not_one");
   return own[0]!;
 }
-async function replacePrivate(file: string, value: object) {
+export async function replacePrivate(file: string, value: object) {
   const part = file + ".returning";
   await rm(part, { force: true });
   await writeFile(part, JSON.stringify(value) + "\n", { mode: 0o600, flag: "wx", flush: true });
@@ -108,7 +108,7 @@ interface ReturnInput {
   /** Asks the chain too, so it fails without a network. */
   assertApproved(plan: Web2NativeOriginal): Promise<void>;
   now?: () => number;
-  look?: Pick<OtherSite, "addresses" | "port" | "timeoutMs">;
+  look?: Pick<OtherSite, "addresses" | "port" | "timeoutMs" | "primaryPins">;
 }
 
 /** The last part of a return, right before the first start: the owner has signed

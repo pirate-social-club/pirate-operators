@@ -929,6 +929,7 @@ export async function createInstallationHarness(
     application?: Awaited<ReturnType<typeof installationAuthorityFixture>>;
     approvalExpiresAt?: number;
     pendingRegistration?: boolean;
+    primary?: { unavailable: boolean; badProbe: boolean; clientReads: number[] };
     offline?: Awaited<ReturnType<typeof renewalInstallation>>;
     practice?: Web2PrivatePracticePolicySelection;
     /** Let a first plan with activities be signed before safe, as a launch does. */
@@ -1002,7 +1003,7 @@ export async function createInstallationHarness(
   const upstreamCert = await makeSelfSignedCert(
     join(root, "certs"),
     "upstream",
-    "upstream.test",
+    options.primary ? new URL(auth.draft.origin).hostname : "upstream.test",
   );
   const ingressCert = await makeSelfSignedCert(
     join(root, "certs"),
@@ -1341,6 +1342,18 @@ export async function createInstallationHarness(
     allowedWritableRoots: [runtimeDir],
     containers: [spec],
   };
+  if (options.primary) {
+    const { sharedLeaf } = await import("./fixtures/shared-ingress.ts");
+    const entrance = await sharedLeaf(baseTmp, "DNS:" + draftHostname, draftHostname);
+    t.after(() => rm(dirname(entrance.tlsCertFile), { recursive: true, force: true }));
+    assert(process.env.PIRATE_CADDY_BINARY && process.env.PIRATE_CADDY_SHA256);
+    Object.assign(ingress, {
+      httpPort: 80, httpsPort: 443, upstreamServerName: draftHostname,
+      executable: await realpath(process.env.PIRATE_CADDY_BINARY), executableSha256: process.env.PIRATE_CADDY_SHA256,
+      configurationFile: join(planDir, "Caddyfile"),
+      tls: { kind: "hns-primary", entrance, placement: { hostFingerprint, ipv4: "192.0.2.10", ipv6: null } },
+    });
+  }
   const targetDigest = web2TargetDigest(target, ingress, runtimeDir);
 
   let currentNowMs = offline?.initialMs ?? Date.now();
@@ -1395,6 +1408,13 @@ export async function createInstallationHarness(
         req.socket.destroy();
         return;
       }
+      if (options.primary && req.url === "/.well-known/pirate-client.json") {
+        options.primary.clientReads.push(performance.now());
+        if (options.primary.unavailable) res.writeHead(503).end();
+        else res.end(JSON.stringify({ schema: "pirate.community-client-config/1",
+          communityId: auth.draft.enrollment.communityId, canonicalOrigin: auth.draft.origin }));
+        return;
+      }
       if (applicationFetch) {
         if (options.pendingRegistration && req.url?.startsWith("/.well-known/pirate-community.json") &&
             !probes.some(p => p.path === "/.well-known/pirate-community.json")) {
@@ -1432,6 +1452,7 @@ export async function createInstallationHarness(
           return;
         }
         const response = await offline.readback(req.url, prepared.binding);
+        if (options.primary?.badProbe) response.proof.nonce = `0x${"0".repeat(64)}`;
         if (fault === "wrong") response.proof.nonce = `0x${"0".repeat(64)}`;
         res
           .writeHead(200, { "content-type": "application/json" })
@@ -3618,3 +3639,149 @@ test(
     await appliedOnce();
   },
 );
+
+// The production proof callback must notice a registration without a page.
+// A failed observation must leave the child running. A lost child must be
+// replaced even though the application's PID never changed.
+test("primary Handshake service recovers its listener after registration", { timeout: 180_000 }, async t => {
+  const preload = "--import=" + new URL("./fixtures/primary-service-key.ts", import.meta.url).href;
+  if (!process.execArgv.includes(preload)) {
+    const { lowPortNamespace } = await import("./fixtures/low-port-namespace.ts");
+    const run = await lowPortNamespace(t, 170_000);
+    if (!run) return t.skip("this host does not allow a private network namespace");
+    const tap = await run(80, "--test", "--test-isolation=none", "--test-reporter=tap",
+      "--test-name-pattern=^primary Handshake service", preload, import.meta.filename);
+    assert.match(tap, /# pass 1\b/);
+    return;
+  }
+  const { issue, trust: registrar } = await import("./fixtures/primary-service-key.ts");
+  const { acceptPrimaryApproval } = await import("../deploy/linux/primary-admission.ts");
+  const { request } = await import("node:https");
+  const { setTimeout: pause } = await import("node:timers/promises");
+  const offline = await renewalInstallation(), primary = { unavailable: false, badProbe: false, clientReads: [] as number[] };
+  // Node runs teardown hooks in registration order. Stop the listener
+  // before the harness removes its ready marker and lease directory.
+  let service: Awaited<ReturnType<typeof createInstallationHarness>>["firstService"];
+  t.after(() => service?.shutdownService());
+  const h = await createInstallationHarness(t, { offline, primary });
+  service = h.firstService;
+  const { ingress } = h, { origin, tls } = ingress;
+  assert(tls.kind === "hns-primary" && tls.placement);
+  const { communityId, installationId, enrollmentId } = offline.draft.enrollment;
+  const ids = { communityId, installationId, enrollmentId };
+  const ca = await readFile(tls.entrance.tlsCertFile);
+  const read = () => new Promise<number>((resolve, reject) => {
+    request({ hostname: "127.0.0.1", port: 443, localAddress: "127.0.0.2", path: "/api/public/community",
+      servername: tls.entrance.hnsHostname, headers: { Host: tls.entrance.hnsHostname }, ca,
+      agent: false, signal: AbortSignal.timeout(3000) }, res => {
+      res.resume();
+      res.once("end", () => resolve(res.statusCode!));
+    }).once("error", reject).end();
+  });
+  const wait = async (done: () => Promise<boolean>) => {
+    for (let i = 0; i < 300; ++i) {
+      if (await done()) return;
+      await pause(100);
+    }
+    assert.fail("listener never recovered");
+  };
+  const processes = async () => {
+    const rows = [];
+    for (const file of await readdir(h.firstLease.directory)) {
+      if (!file.endsWith(".json")) continue;
+      const row = JSON.parse(await readFile(join(h.firstLease.directory, file), "utf8"));
+      if (row.phase === "public-ingress-process") rows.push(row.facts.identity);
+    }
+    return rows;
+  };
+  const application = spawn("sleep", ["300"], { stdio: "ignore" });
+  t.after(() => { application.kill(); });
+  await once(application, "spawn");
+  await h.docker.writeState({ ...(await h.docker.readState()), pid: application.pid! });
+  assert.equal((await service.apply(h.selection)).state, "running");
+  assert.equal(await read(), 503);
+  assert(offline.probes > 0 && primary.clientReads.length === 0);
+  const [original] = await processes();
+  assert(original);
+  offline.register();
+  primary.unavailable = true;
+  await acceptPrimaryApproval(ingress, ids, issue({ schema: "pirate.hns-primary-approval/1", origin, ...ids,
+    ...tls.placement, spkiSha256: tls.entrance.allowedSpkiSha256[0], issuedAt: 1700000000, sequence: 1 }));
+  await wait(async () => primary.clientReads.length >= 3);
+  const [first, second, third] = primary.clientReads;
+  assert(second! - first! >= 1800 && third! - second! >= 3800, JSON.stringify(primary.clientReads));
+  assert.equal(await read(), 503);
+  primary.unavailable = false;
+  await wait(async () => await read() === 200);
+  // Supply the upgrade command with the same signed records as the running service.
+  const { trust, bootstrap, policy } = offline.binding;
+  const current = join(h.root, "service.json"), runtimeProfileFile = join(h.root, "profile.json");
+  const wizardDirectory = join(h.planDir, "wizard");
+  const save = (file: string, value: object) => writeFile(file, JSON.stringify(value), { mode: 0o600 });
+  await mkdir(join(h.root, "service-secrets"), { mode: 0o700 });
+  await save(current, { trust, release: bootstrap, runtimeProfileFile });
+  await save(runtimeProfileFile, { wizardDirectory, frontPort: 4100, innerPort: 4101 });
+  await save(join(h.root, "service-secrets/backend.json"), {
+    bindingPolicy: policy, wizardDirectory, controlDirectory: h.firstLease.directory, dns: { serverIpv4: tls.placement.ipv4 },
+  });
+  const preflight = async (expected: "unreadable" | "approved") => {
+    const before = await h.docker.readState();
+    await promisify(execFile)("/usr/bin/python3", ["-I", "-B", join(import.meta.dirname, "fixtures/primary-upgrade-preflight.py"),
+      current, h.installationId, expected, process.execPath, preload],
+    { env: { ...process.env, TEST_REGISTRAR_SPKI: registrar.spki } });
+    assert.deepEqual(await h.docker.readState(), before);
+    assert.deepEqual(await processes(), [original]);
+    assert.deepEqual(await processIdentity(original.hostPid), original);
+  };
+  await preflight("approved");
+  const approval = join(wizardDirectory, "primary-approval.json");
+  await chmod(approval, 0);
+  try {
+    await preflight("unreadable");
+    assert.equal(await read(), 200);
+  } finally { await chmod(approval, 0o600); }
+  assert.equal(await read(), 200);
+  primary.unavailable = true;
+  assert.equal((await service.status(h.selection)).state, "unavailable");
+  assert.equal(await read(), 200);
+  primary.unavailable = false;
+  assert.equal((await service.status(h.selection)).state, "running");
+  // The watch rechecks files when the application changes PID. A temporary
+  // denial is reported without terminating the child holding the open files.
+  await chmod(tls.entrance.tlsCertFile, 0);
+  await h.docker.writeState({ ...(await h.docker.readState()), pid: process.pid });
+  application.kill();
+  await pause(6500);
+  assert.equal(await read(), 200);
+  await chmod(tls.entrance.tlsCertFile, 0o600);
+  // A failed first proof on restart leaves the same listener available.
+  primary.badProbe = true;
+  const before = offline.probes;
+  await assert.rejects(service.apply(h.selection));
+  assert(offline.probes > before);
+  primary.badProbe = false;
+  assert.equal(await read(), 200);
+  assert.deepEqual(await processes(), [original]);
+  assert.deepEqual(await processIdentity(original.hostPid), original);
+  const stat = await readFile("/proc/" + original.hostPid + "/stat", "utf8");
+  assert.equal(Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]), process.pid);
+  process.kill(original.hostPid, "SIGKILL");
+  await wait(async () => await read().catch(() => 0) === 200);
+  const children = await processes();
+  assert.equal(children.length, 2);
+  assert.notDeepEqual(children[1], original);
+  assert.equal((await h.docker.readState()).startCount, 0);
+  // A failed check of the newly started application during activation can
+  // be repeated without stopping the edge or restarting the container again.
+  await offline.retainFirst(join(h.planDir, "wizard"));
+  const digest = await h.writeSignedActivation(1, offline.first);
+  primary.unavailable = true;
+  const reads = primary.clientReads.length;
+  await assert.rejects(service.activatePublishing!(h.selection, digest));
+  assert(primary.clientReads.length > reads);
+  assert.equal(await read(), 200);
+  primary.unavailable = false;
+  assert.equal((await service.activatePublishing!(h.selection, digest)).state, "running");
+  assert.deepEqual(await processes(), children);
+  assert.equal((await h.docker.readState()).startCount, 1);
+});

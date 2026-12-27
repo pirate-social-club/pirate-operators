@@ -1,6 +1,9 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
+import { untrack } from "solid-js";
 import { expect, fireEvent, fn, userEvent, waitFor, within } from "storybook/test";
 import type { PublicLiveBroadcastView } from "../../../../packages/community/live.ts";
+import { localChat } from "../../test/live-chat-fixture.ts";
+import { SignInSheet } from "../live/sign-in-sheet.tsx";
 import { LiveWatchPage } from "./live-watch.tsx";
 
 const postId = "0x" + "ab".repeat(32);
@@ -197,6 +200,7 @@ const meta = {
     viewport: {
       options: {
         watchPhone: { name: "Watch phone", styles: { width: "390px", height: "844px" } },
+        watchSideways: { name: "Watch phone held sideways", styles: { width: "568px", height: "320px" } },
         watchDesktop: { name: "Watch desktop", styles: { width: "1280px", height: "900px" } },
       },
     },
@@ -457,5 +461,196 @@ export const InterruptedArabic: Story = {
     await expect(interrupted).toBeVisible();
     await expect(interrupted).toHaveAttribute("lang", "ar");
     await expect(interrupted).toHaveAttribute("dir", "rtl");
+  },
+};
+
+// Live chat (Paper Flows/Live/Chat, a2OD9). It never leaves the page here.
+function WatchWithChat(props: {
+  readonly locale?: "en" | "ar";
+  readonly options?: Parameters<typeof localChat>[0];
+}) {
+  const local = localChat({ hostId: authorId, ...untrack(() => props.options) });
+  return (
+    <>
+      <LiveWatchPage chat={local.chat} locale={props.locale} onBack={() => undefined} postId={postId} />
+      <SignInSheet
+        state={local.chat.access() === "signing-in" ? "working" : null}
+        onClose={() => local.setAccess("signed-out")}
+      />
+    </>
+  );
+}
+const withChat = (viewport: "watchPhone" | "watchSideways" | "watchDesktop", options?: Parameters<typeof localChat>[0], state: Parameters<typeof replay>[0] = "playing"): Story => ({
+  globals: { viewport: { value: viewport } },
+  beforeEach: replay(state),
+  render: () => <WatchWithChat options={options} />,
+});
+const field = (canvas: ReturnType<typeof within>) => canvas.findByRole("textbox", { name: "Say something" }, { timeout: 5_000 });
+
+/** The host is one line at the top, and the title gives way to the messages. */
+export const Chat: Story = {
+  ...withChat("watchPhone"),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await field(canvas);
+    await expect(within(canvas.getByRole("log", { name: "Chat" })).getByText("Host")).toBeVisible();
+    await expect(canvas.getByRole("heading", { name: "Saturday studio session" })).toHaveClass("sr-only");
+    await expect(canvas.getByRole("button", { name: "Share" })).toBeVisible();
+  },
+};
+
+/** The actions leave while somebody writes, and come back after. */
+export const ChatWriting: Story = {
+  ...withChat("watchPhone"),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.type(await field(canvas), "Is the album out too?");
+    await expect(canvas.getByRole("button", { name: "Send" })).toBeVisible();
+    await waitFor(() => expect(canvas.queryByRole("button", { name: "Share" })).toBeNull());
+    // It would lie across the messages above a phone's keyboard.
+    await waitFor(() => expect(canvas.queryByRole("button", { name: "Tap for sound" })).toBeNull());
+  },
+};
+
+export const ChatNotSent: Story = {
+  ...withChat("watchPhone", { answer: "failed" }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const text = await field(canvas);
+    await userEvent.type(text, "Is the album out too?");
+    await userEvent.click(canvas.getByRole("button", { name: "Send" }));
+    await expect(await canvas.findByText("Couldn’t send. Try again.")).toBeVisible();
+    await expect(text).toHaveValue("Is the album out too?");
+  },
+};
+
+/** Hidden, the page is as without a chat. The bubble stays in its place, and so does a draft. */
+export const ChatHidden: Story = {
+  ...withChat("watchPhone"),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.type(await field(canvas), "Later");
+    canvasElement.ownerDocument.querySelector<HTMLElement>(":focus")?.blur();
+    const hide = await canvas.findByRole("button", { name: "Hide chat" }), top = hide.getBoundingClientRect().top;
+    await userEvent.click(hide);
+    const show = await canvas.findByRole("button", { name: "Show chat" });
+    await expect(show.getBoundingClientRect().top).toBe(top);
+    await expect(canvas.queryByRole("log")).toBeNull();
+    await expect(canvas.getByRole("heading", { name: "Saturday studio session" })).not.toHaveClass("sr-only");
+    await userEvent.click(show);
+    await expect(await field(canvas)).toHaveValue("Later");
+    await userEvent.click(canvas.getByRole("button", { name: "Hide chat" }));
+  },
+};
+
+export const ChatBeforeFirstMessage: Story = {
+  ...withChat("watchPhone", { empty: true }),
+  play: async ({ canvasElement }) => {
+    await expect(await field(within(canvasElement))).toBeVisible();
+  },
+};
+
+export const ChatSignedOut: Story = {
+  ...withChat("watchPhone", { signedOut: true }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByRole("button", { name: "Sign in to chat" }, { timeout: 5_000 })).toBeVisible();
+    await expect(canvas.getByRole("log", { name: "Chat" })).toHaveTextContent("Is this the new one?");
+  },
+};
+
+/** The same sheet as everywhere, over the live, which keeps playing. */
+export const ChatSigningIn: Story = {
+  ...withChat("watchPhone", { signedOut: true }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const signIn = await canvas.findByRole("button", { name: "Sign in to chat" }, { timeout: 5_000 });
+    const video = canvasElement.querySelector("video");
+    await userEvent.click(signIn);
+    await expect(await within(canvasElement.ownerDocument.body).findByRole("dialog")).toBeVisible();
+    await expect(canvasElement.querySelector("video")).toBe(video);
+  },
+};
+
+/** What is said now would give away what comes next. */
+export const ChatBehindLive: Story = {
+  ...withChat("watchPhone", undefined, "behind"),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByRole("button", { name: "Back to live" }, { timeout: 5_000 })).toBeVisible();
+    await expect(canvas.queryByRole("log")).toBeNull();
+    await expect(canvas.queryByRole("button", { name: /chat/ })).toBeNull();
+  },
+};
+
+export const ChatNotInReplay: Story = {
+  ...withChat("watchPhone", undefined, "replay"),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await canvas.findByRole("slider", { name: "Position" }, { timeout: 5_000 });
+    await expect(canvas.queryByRole("log")).toBeNull();
+    await expect(canvas.queryByRole("button", { name: /chat/ })).toBeNull();
+  },
+};
+
+/** A small phone held sideways, with the longest chat: sound can still be turned on. */
+export const ChatSideways: Story = {
+  ...withChat("watchSideways", { full: true }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await field(canvas);
+    await expect(canvas.getByRole("log", { name: "Chat" }).querySelectorAll("[data-live-chat-message]")).toHaveLength(50);
+    await expect(canvas.getByRole("button", { name: "Tap for sound" })).toBeVisible();
+  },
+};
+
+export const ChatArabic: Story = {
+  ...withChat("watchPhone"),
+  render: () => <WatchWithChat locale="ar" />,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByRole("textbox", { name: "اكتب شيئًا" }, { timeout: 5_000 })).toBeVisible();
+    await expect(canvas.getByRole("button", { name: "إخفاء الدردشة" })).toBeVisible();
+  },
+};
+
+/** On a computer the name and the title stay on the picture. */
+export const ComputerChat: Story = {
+  ...withChat("watchDesktop"),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await field(canvas);
+    await expect(canvas.getByRole("heading", { name: "Saturday studio session" })).not.toHaveClass("sr-only");
+    const picture = canvasElement.querySelector("video")!.getBoundingClientRect();
+    await expect(canvas.getByRole("region", { name: "Chat" }).getBoundingClientRect().left).toBeGreaterThan(picture.right);
+  },
+};
+
+/** A wide picture gives the chat its room, and still fits the window. */
+export const ComputerChatWide: Story = {
+  ...withChat("watchDesktop", undefined, "wide"),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.type(await field(canvas), "Is the album out too?");
+    await expect(canvas.getByRole("button", { name: "Send" })).toBeVisible();
+    await expect(canvas.getByRole("region", { name: "Chat" }).getBoundingClientRect().right).toBeLessThanOrEqual(window.innerWidth);
+  },
+};
+
+export const ComputerChatSignedOut: Story = {
+  ...withChat("watchDesktop", { signedOut: true }),
+  play: async ({ canvasElement }) => {
+    await expect(await within(canvasElement).findByRole("button", { name: "Sign in to chat" }, { timeout: 5_000 })).toBeVisible();
+  },
+};
+
+export const ComputerChatHidden: Story = {
+  ...withChat("watchDesktop"),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await field(canvas);
+    await userEvent.click(canvas.getByRole("button", { name: "Hide chat" }));
+    await expect(await canvas.findByRole("button", { name: "Show chat" })).toBeVisible();
+    await expect(canvas.queryByRole("region", { name: "Chat" })).toBeNull();
   },
 };

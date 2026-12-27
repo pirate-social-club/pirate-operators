@@ -7,6 +7,10 @@
 // accounting uses one automatic terminal publication per take, permitted by
 // standing enrollment or, in a V4 community, by the learner's sign-in alone.
 // A reload resumes an open take or shows its canonical completion screen.
+import { memberFetch, publicService } from "../live/member-service.ts";
+import { practiceReadSignal } from "../live/practice-read.ts";
+import { songGoneWords, songIsGone } from "../study/closed-lesson.ts";
+import { memberTake } from "./member-take.ts";
 import type { JSX } from "@solidjs/web";
 import { createEffect, createMemo, createSignal, onCleanup, Show, untrack } from "solid-js";
 import {
@@ -239,7 +243,12 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       setLoaded(true);
     },
   });
+  let backing: string | undefined;
+  const media = new AbortController();
   function retirePort() {
+    media.abort();
+    if (backing) URL.revokeObjectURL(backing);
+    backing = undefined;
     if (portRetired) return;
     portRetired = true;
     port.dispose();
@@ -441,6 +450,20 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       if (!isCurrentOwner() || mine !== loads) return;
       if (!loaded.lines.length)
         throw new ShownError("This song does not have scorable lyrics yet.");
+      if (publicService) {
+        const reply = await memberFetch("/api/karaoke/posts/" + owner.postId + "/instrumental", {
+          signal: practiceReadSignal(media.signal), headers: { "x-csrf-token": owner.csrf },
+        });
+        if (!reply.ok) {
+          const error = await reply.json().catch(() => ({}));
+          throw Object.assign(new Error(), { status: reply.status, code: error.error });
+        }
+        if (reply.headers.get("content-type") !== "audio/mpeg") throw Error();
+        const file = await reply.blob();
+        if (!isCurrentOwner() || mine !== loads) return;
+        if (backing) URL.revokeObjectURL(backing);
+        backing = URL.createObjectURL(file);
+      }
       let previous: AttemptView = { state: "none" };
       let at = performance.now();
       try {
@@ -500,7 +523,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
         preparePoller.reset();
         wasWaiting = false;
         setWaitState(null);
-        setNotice(readableError(error, "Couldn’t load Karaoke."));
+        setNotice(songIsGone(error) ? songGoneWords().title : readableError(error, "Couldn’t load Karaoke."));
         setSong(null);
         if (waitsForChain(error)) {
           setChainWaits(true);
@@ -525,8 +548,14 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       return take()?.ticketId ?? "";
     },
     openSocket: () => {
-      const current = take()!,
-        url = new URL(current.socketUrl);
+      const current = take()!;
+      if (publicService) return memberTake(current.ticketId, async () => {
+        const fresh = await attemptView(true);
+        if (fresh.state !== "open" || fresh.ticket.body.ticketId !== current.ticketId ||
+          take()?.ticketId !== current.ticketId) throw Error("Karaoke was closed.");
+        return fresh.proof;
+      });
+      const url = new URL(current.socketUrl);
       url.searchParams.set("ticketId", current.ticketId);
       url.searchParams.set("proof", current.proof);
       const socket = new WebSocket(url);
@@ -1103,7 +1132,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                 when={waitState()}
                 fallback={
                   <ActivityStatusShell
-                    title={chainWaits() ? chainWaitWords().title : "Couldn’t load Karaoke"}
+                    title={chainWaits() ? chainWaitWords().title : notice() === songGoneWords().title ? songGoneWords().title : "Couldn’t load Karaoke"}
                     description={chainWaits() ? chainWaitWords().page : undefined}
                     tone="retryable"
                     error
@@ -1202,7 +1231,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                       {props.rewardSlot}
                     </>
                   }
-                  instrumentalAudioUrl={port.playbackUrl()}
+                  instrumentalAudioUrl={publicService ? backing : port.playbackUrl()}
                   lines={stageLines()}
                   initialTimeMs={resume()?.elapsedMs ?? 0}
                   openTake={resume() !== null}

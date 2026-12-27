@@ -1,4 +1,4 @@
-import { accountSession, type AuthContext } from "../packages/community/accounts.ts";
+import { accountSession, isMemberAction, type AuthContext } from "../packages/community/accounts.ts";
 import type { CommunityNotification, CommunityNotifications, MaintenanceJob } from "../apps/web/src/api-contract.ts";
 import { insist } from "../packages/community/common.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
@@ -101,7 +101,8 @@ export async function communityNotificationsApi(
     storageLate = now - STORAGE_WAIT_LATE_MS,
     media = ports.dance ? new MediaRepository(db, context.communityId) : null,
     rewardStore = ports.rewards ? new RewardStore(db, ports.rewards) : null,
-    rewardsOperator = ports.rewards !== null && wallet === ports.rewards.operatorWallet.toLowerCase();
+    ordinary = !isMemberAction(request),
+    rewardsOperator = ordinary && ports.rewards !== null && wallet === ports.rewards.operatorWallet.toLowerCase();
   const [prizes, claimedPrizes, dances, videos, removals, waiting, songFunds, videoFunds, speechAt, storageFullAt, rawStorageWaitAt, songCheckAt] =
     await Promise.all([
       rewardStore ? rewardStore.claimable(session.account_id, wallet, now, LIMIT) : [],
@@ -125,7 +126,7 @@ export async function communityNotificationsApi(
       : null;
   const fundsAt = earliest(songFunds, videoFunds),
     failing = ports.failing?.() ?? [],
-    operator = (failing.length + removals.length > 0 || waiting !== null ||
+    operator = ordinary && (failing.length + removals.length > 0 || waiting !== null ||
       fundsAt !== null || speechAt !== null || storageFullAt !== null ||
       storageWaitAt !== null || songCheckAt !== null) &&
       (await ports.controller?.().catch(() => undefined))?.toLowerCase() === wallet;

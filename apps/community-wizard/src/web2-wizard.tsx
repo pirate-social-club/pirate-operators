@@ -12,6 +12,7 @@ import {
   type CommunityAddress,
   type NameKind,
 } from "./setup/community-address.tsx";
+import { PrimaryOpeningPage, PrimaryRecheckPage } from "./setup/primary-recheck.tsx";
 import { Spinner } from "./design-system.ts";
 import { createWeb2SigningWindow } from "./web2-signing-window.ts";
 import {
@@ -417,6 +418,13 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     window.scrollTo(0, 0);
   }
   const installRunning = () => view()?.observation?.state === "running";
+  const waitingForMembers = () => Boolean(view()?.primaryChoice && !view()?.primaryReady);
+  // Keep the remaining setup steps and Settings usable while access is closed.
+  const shownRecheck = () => {
+    const request = view()?.primaryRecheck;
+    if (request && installRunning() && (!isLive() || settingsShown() || storageNeedsReturn())) return undefined;
+    return request;
+  };
   const operations = (kind: "registration" | "topup") =>
     view()?.enrollment?.operations.filter((op) => op.kind === kind) ?? [];
   const registrationConsumed = () => operations("registration")[0]?.state === "consumed";
@@ -620,6 +628,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
   createEffect(
     () => {
       const f = failure();
+      if (view()?.primaryRecheck || (waitingForMembers() && isLive())) return !busy() && f?.kind !== "session-ended" && f?.kind !== "connection-lost";
       return shouldPollWeb2State({
         viewBusy: Boolean(view()?.busy),
         localBusy: busy(),
@@ -884,7 +893,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
       name: Boolean(communityName()),
       storage: storageReady() && !pending(),
       // A renamed community returns to Domains, which saves the new name.
-      domain: dnsVerified()
+      domain: view()?.primaryChoice ? "verified" : dnsVerified()
         ? dns()?.selection?.name === communityName() ? "verified" : "none"
         : dns()?.selection ? "unverified" : "none",
       speech: speechKey.accepted() && !speechKey.pending(),
@@ -892,7 +901,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
   };
   createEffect(
     () => ({
-      screen: activeScreen(),
+      screen: view()?.primaryRecheck?.challenge ? "wallet" : activeScreen(),
       publisher: Boolean(view()?.serverPublisher),
       signingOrigin: view()?.signingOrigin ?? null,
     }),
@@ -903,7 +912,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
         setSigningPreflight("idle");
         return;
       }
-      if (!publisher) return;
+      if (!publisher && !view()?.primaryRecheck?.challenge) return;
       if (!signingOrigin) {
         signingPreflightAttempt++;
         setSigningPreflightOrigin(null);
@@ -1055,7 +1064,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     // Keep an existing hostname and its proof when the saved name changes.
     const selection = dns()?.selection;
     const next = speechKey.accepted() ? "wallet" : "speech";
-    if (supportedDraft()) return go(next);
+    if (view()?.primaryChoice || supportedDraft()) return go(next);
     if (!dnsVerified()) return;
     if (selection && communityName() !== selection.name)
       if (!(await perform(() => send("dns-select", { name: communityName(), hostname: selection.hostname }))))
@@ -1079,7 +1088,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     } else
       go(
         afterStorage({
-          address: Boolean(supportedDraft()) || (dnsVerified() && dns()?.selection?.name === communityName()),
+          address: Boolean(view()?.primaryChoice || supportedDraft()) || (dnsVerified() && dns()?.selection?.name === communityName()),
           speech: speechKey.accepted(),
         }),
       );
@@ -1339,7 +1348,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     setEnsFollowing(last === "missing");
     setEnsMirrorOpen(true);
     // Storage or the site can have changed since the last read. This only reads.
-    if (ensPage()?.blocked) void ensMirrorAct("ens-refresh", {});
+    if (ensPage()?.blocked || view()?.ensMirror?.trackingTarget) void ensMirrorAct("ens-refresh", {});
   }
   async function publishEns() {
     const input = ensPage()?.publishInput;
@@ -1352,20 +1361,22 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     const result = await ensMirrorAct("ens-publish", input);
     if (result && "outcome" in result && result.outcome.action === "ens-publish") {
       setEnsPublish(
-        result.outcome.state === "unavailable" ? { state: "failed", code: result.outcome.errorCode } : undefined,
+        result.outcome.state === "unavailable" && view()?.ensMirror?.targetIssue !== "unconfirmed"
+          ? { state: "failed", code: result.outcome.errorCode } : undefined,
       );
       return;
     }
     const refused = result && "code" in result ? ensRefusal(result.code) : undefined;
     setEnsRefused(refused);
     // A page that is no longer due was published, although its reply was lost.
-    setEnsPublish(refused || !result || !ensPage()?.publishInput ? undefined : { state: "unconfirmed" });
+    const needsCheck = ensPage()?.publishInput || view()?.ensMirror?.targetIssue === "unconfirmed";
+    setEnsPublish(refused || !result || !needsCheck ? undefined : { state: "unconfirmed" });
   }
-  /** Reads what the server recorded. It never publishes again by itself. */
+  /** Recheck the target without repeating the write. */
   async function checkEnsPublish() {
     setEnsPublish({ state: "checking" });
-    const read = await readEnsAgain();
-    setEnsPublish(read && !view()?.busy ? undefined : { state: "unconfirmed" });
+    const read = await ensMirrorAct("ens-refresh", {});
+    setEnsPublish(read && "outcome" in read ? undefined : { state: "unconfirmed" });
   }
   /** The record can take a while to be seen: the owner confirms it in another
    * app, and the network settles it. */
@@ -1557,7 +1568,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
           setTelegramCleanupAutoTried(true);
           setTelegramScreen("bot");
         } else {
-          setTelegramScreen("live");
+          setTelegramScreen(telegram()?.polling ? "bot" : "live");
         }
       } else if (outcome.state === "in-use") {
         setTelegramError({ message: "", settled: true, otherWebhook: outcome.otherWebhook });
@@ -1599,7 +1610,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
         setTelegramCleanupAutoTried(true);
         setTelegramScreen("bot");
       } else {
-        setTelegramScreen("live");
+        setTelegramScreen(telegram()?.polling ? "bot" : "live");
       }
       return;
     }
@@ -1698,7 +1709,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     // The key can be declined after its step, by a check in another window.
     if (!storageReady()) return go("storage");
     const draft = supportedDraft();
-    if (addressDraft() ? !draft : !dnsVerified()) {
+    if (addressDraft() ? !draft : !view()?.primaryChoice && !dnsVerified()) {
       const displacedByDomain = Boolean(addressDraft() && dnsVerified());
       go("addresses");
       if (displacedByDomain) setAddressError(addressCorrection("web2_verified_domain_selected"));
@@ -2315,7 +2326,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
   // attempt so the stage can run again.
   createEffect(
     () => {
-      if (!snapshot() || !continuation() || storageDetour() || speechDetour() || speechNeedsRepair() || busy() || failure()) return undefined;
+      if (shownRecheck() || !snapshot() || !continuation() || storageDetour() || speechDetour() || speechNeedsRepair() || busy() || failure()) return undefined;
       const s = stage();
       return s.page === "wait" ? s.auto : undefined;
     },
@@ -2493,6 +2504,33 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     });
   }
 
+  const [recheckError, setRecheckError] = createSignal<string>();
+  function approveServer() {
+    const current = view(), challenge = current?.primaryRecheck?.challenge;
+    if (!challenge || !current?.selection || busy() || current.busy) return;
+    if (signingPreflight() !== "ready" || signingPreflightOrigin() !== current.signingOrigin) {
+      void checkSigningPreflight();
+      return;
+    }
+    setRecheckError(undefined);
+    void perform(async () => {
+      const message = challenge.message;
+      if (current.selection!.origin !== message.origin || current.selection!.communityId !== message.communityId ||
+          current.selection!.installationId !== message.installationId ||
+          message.origin !== "https://" + current.primaryChoice?.hostname) throw Error("web2_revision_changed");
+      const controllerSignature = await sign(challenge);
+      return send("primary-recheck", { nonce: message.nonce, controllerSignature });
+    }, {
+      // A dropped POST may already be on disk. Read before offering any retry.
+      transient: (error) => {
+        setRecheckError(error instanceof WalletError && error.kind === "wrong-wallet"
+          ? "Use the wallet that controls this community."
+          : "Approval didn’t finish. Try again.");
+        return true;
+      },
+    });
+  }
+
   const approvalRows = (kind: "register" | "install" | "publish" | "activate") => {
     const v = view()!;
     if (kind === "publish") {
@@ -2509,6 +2547,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
             { label: "Sign-in and posting", value: v.selection!.origin },
           ]
         : [{ label: "Address", value: new URL(v.selection!.origin).host }]),
+      ...(v.selection!.memberOrigins ?? []).map(value => ({
+        label: "Allow member sign-in and trust code served by this site", value,
+      })),
     ];
     const f = failure();
     if (kind === "register") rows.push({ label: "Connected wallet", value: v.selection!.controller });
@@ -2520,6 +2561,20 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
   return (
     <SessionFrame ended={failure()?.kind === "session-ended"} remainingSeconds={sessionRemaining()}>
       <SetupNav value={nav}>
+        <Show when={!view()?.primaryRecheck && view()?.primaryApproval}>{reason => (
+          <p role="status" class="mx-auto max-w-lg p-4 text-center">
+            {reason() !== "hns_primary_approval_unreadable" && "The site is closed. "}{{
+              hns_primary_approval_missing: "Waiting for the registrar to approve this Handshake address.",
+              hns_primary_approval_mismatch: "The approval belongs to another site, server, address or certificate key.",
+              hns_primary_approval_damaged: "The registrar approval could not be verified or saved.",
+              hns_primary_approval_unreadable: "Could not read the approval. Trying again.",
+              hns_primary_approval_older: "A newer registrar approval is required.",
+            }[reason()]}
+          </p>
+        )}</Show>
+        <Show when={view()?.primaryDeliveryFailed}>
+          <p role="status">The latest approval was refused. The saved approval is still valid.</p>
+        </Show>
         <Switch fallback={<WaitPage kind="resuming" />}>
           <Match when={failure()?.kind === "connection-lost"}>
             <StatusPage kind="connection-lost" onAction={() => window.location.reload()} />
@@ -2529,6 +2584,21 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
           </Match>
           <Match when={!snapshot()}>
             <WaitPage kind="resuming" />
+          </Match>
+          <Match when={shownRecheck()}>
+            {request => (
+              <PrimaryRecheckPage
+                hostname={view()!.primaryChoice!.hostname}
+                ipv4={request().ipv4}
+                state={request().state}
+                disabled={busy() || view()?.busy || signingPreflight() === "idle" ||
+                  signingPreflight() === "checking" || signingPreflight() === "missing"}
+                error={request().challenge ? signingPreflight() === "unavailable" || signingPreflight() === "missing"
+                  ? "Signing is unavailable. Check the signing window and try again." : recheckError() : undefined}
+                onApprove={request().challenge ? approveServer : undefined}
+                onSettings={isLive() ? () => setSettingsOpen(true) : undefined}
+              />
+            )}
           </Match>
           <Match when={media() === null && (!continuation() || storageDetour())}>
             <StatusPage kind="cant-continue" />
@@ -2678,7 +2748,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                 <AddressesPage
                   domain={dnsVerified() ? hostname() : undefined}
                   domainStatus={pointsAway()}
-                  handshakeName={handshake()?.hostname}
+                  handshakeName={view()?.primaryChoice?.hostname ?? handshake()?.hostname}
                   handshakeStatus={handshakeStatus()}
                   onOpenHandshake={handshake() ? () => go("handshake-records") : undefined}
                   onAdd={() => go(dns()?.selection ? "records" : "add-domain")}
@@ -2871,12 +2941,16 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                   <Show
                     when={settingsShown()}
                     fallback={
-                      <StatusPage
-                        domain={new URL(s().origin).host}
-                        href={s().origin}
-                        kind="live"
-                        onSettings={() => setSettingsOpen(true)}
-                      />
+                      <Show when={!waitingForMembers()} fallback={
+                        <PrimaryOpeningPage awaitingApproval={Boolean(view()?.primaryApproval)} onSettings={() => setSettingsOpen(true)} />
+                      }>
+                        <StatusPage
+                          domain={new URL(s().origin).host}
+                          href={s().origin}
+                          kind="live"
+                          onSettings={() => setSettingsOpen(true)}
+                        />
+                      </Show>
                     }
                   >
                     <SettingsPage onBack={closeSettings}>
@@ -2999,6 +3073,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                     <EnsPage
                       blocked={ensRefused() ?? ens().blocked}
                       check={ensCheckShown()}
+                      targetIssue={view()?.ensMirror?.targetIssue}
                       checking={ensLooking() && ensSeen() !== "missing"}
                       content={ens().content}
                       name={ens().name}
@@ -3075,6 +3150,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                 >
                   {(username) => (
                     <TelegramBotPage
+                      polling={telegram()?.polling}
                       changed={telegramChanged()}
                       deliveryOff={telegram()?.state === "disconnecting"}
                       pending={telegramPending()}

@@ -24,7 +24,7 @@ const audio = frames(1600);
 export const clipSong = { title: "Feed song", audio, instrumental: audio, vocals: audio };
 
 /** The tables and the policy that videos need, for a site with a published song. */
-export async function clipHost(f: Awaited<ReturnType<typeof web2FirstSongFixture>>) {
+export async function enableClips(f: Awaited<ReturnType<typeof web2FirstSongFixture>>) {
     const { env, deployment, db } = f.application;
     const config = f.application.configuration();
     // An installed site has the media tables already.
@@ -87,6 +87,13 @@ export async function clipHost(f: Awaited<ReturnType<typeof web2FirstSongFixture
     };
     installPolicy(config.configurationRevision);
 
+    return installPolicy;
+}
+
+export async function clipHost(f: Awaited<ReturnType<typeof web2FirstSongFixture>>) {
+    const installPolicy = await enableClips(f);
+    const { env, db } = f.application;
+    const config = f.application.configuration();
     const row = await db
       .prepare(`SELECT s.post_id,s.account_id,s.author_id FROM media_submissions s
         JOIN publication_jobs j ON j.submission_id=s.submission_id WHERE j.phase='published' LIMIT 1`)

@@ -1,6 +1,7 @@
+import { isBlocked } from "../packages/community/blocks.ts";
 import type { Address, Hex } from "viem";
 import {
-  accountSession,
+  accountSession, isMemberAction, sessionOrigin,
   authenticatedWrite,
   type AccountSession,
   type AuthContext,
@@ -169,11 +170,11 @@ async function snapshot(e: Envelope, db: D1Database, original: AccountSession) {
       c.namespace,c.network,c.subject wallet
     FROM community_sessions s JOIN community_accounts a ON a.account_id=s.account_id
     JOIN credential_bindings c ON c.binding_id=s.binding_id AND c.account_id=s.account_id
-    JOIN application_identity i ON i.id=1 AND i.community_id=s.community_id AND i.community_origin=s.community_origin
+    JOIN application_identity i ON i.id=1 AND i.community_id=s.community_id AND i.community_origin=?
     WHERE s.session_hash=? AND s.community_id=? AND s.community_origin=?
-      AND s.expires_at>${DANCE_DB_NOW} AND c.namespace='moss' AND c.network=6343`,
+      AND NOT ${isBlocked("s.account_id")} AND s.expires_at>${DANCE_DB_NOW} AND c.namespace='moss' AND c.network=6343`,
     )
-    .bind(original.session_hash, e.context.communityId, e.context.origin)
+    .bind(e.context.origin, original.session_hash, e.context.communityId, sessionOrigin(e.request, e.context))
     .first<Snapshot>();
   stable(e);
   insist(
@@ -221,7 +222,7 @@ function acceptingFences(
     freezeFence(
       `EXISTS(SELECT 1 FROM community_sessions WHERE rowid=? AND session_hash=? AND account_id=?
       AND binding_id=? AND csrf_token=? AND expires_at=? AND expires_at>${DANCE_DB_NOW}
-      AND community_id=? AND community_origin=?)`,
+      AND community_id=? AND community_origin=? AND NOT ${isBlocked("community_sessions.account_id")})`,
       [
         s.session_rowid,
         s.session_hash,
@@ -230,7 +231,7 @@ function acceptingFences(
         s.csrf_token,
         s.expires_at,
         context.communityId,
-        context.origin,
+        s.community_origin,
       ],
     ),
     freezeFence(
@@ -303,7 +304,7 @@ export class DancePrivateRequestSession {
     );
     const e: Envelope = {
       request,
-      authRequest: new Request(request.url, {
+      authRequest: isMemberAction(request) ? request : new Request(request.url, {
         method: request.method,
         headers: new Headers(request.headers),
       }),

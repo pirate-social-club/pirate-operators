@@ -589,6 +589,7 @@ export async function prepareWeb2WizardRegistration(
   selected: SelectionInput,
   preassignedCommunityKey?: Hex,
   reservedInstallationId?: Hex,
+  memberOrigins?: string[],
 ) {
   const communityKey =
       preassignedCommunityKey !== undefined
@@ -616,7 +617,7 @@ export async function prepareWeb2WizardRegistration(
       postsContract: template.posts.address,
       operatorPayments: configuration.operatorPayments,
       learningRecords: "0x0000000000000000000000000000000000000000",
-      app: { label: selected.name, origin: selected.origin },
+      app: { label: selected.name, origin: selected.origin, ...(memberOrigins && { memberOrigins }) },
       feed: {
         signingKeyId: configuration.signingKeyId,
         endpoint: selected.origin + "/api/feed",

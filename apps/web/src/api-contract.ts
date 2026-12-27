@@ -8,6 +8,7 @@ export interface CommunityClientConfig {
   readonly defaultLanguage: string;
   readonly supportedLanguages: readonly string[];
   readonly mirrors: readonly string[];
+  readonly memberAccess?: { origins: readonly string[]; generation: number; authority: string };
   /** The community posts videos, so Home is their feed. */
   readonly publicVideo?: true;
   readonly signature?: never;
@@ -80,6 +81,8 @@ export interface CommunitySessionView {
   /** Whether this account is the community's designated live host. Display
    * only: the Live API refuses every other account. */
   liveHost?: boolean;
+  /** Named hosts can extend their rolling lease up to this fixed end. */
+  liveRemainingMs?: number;
   /** Only the designated host needs the paid setup controls. */
   livePaid?: true;
   /** Whether this account is the community controller. Display only: every

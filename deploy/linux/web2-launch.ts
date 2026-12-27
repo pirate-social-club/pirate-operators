@@ -56,6 +56,8 @@ import {
   web2TelegramIsWizardManaged,
   web2TelegramUsesSpeechService,
 } from "./web2-telegram-release.ts";
+import { privateKeyToAccount } from "viem/accounts";
+import { openPrivatePlayback } from "./private-live-launcher.ts";
 import { verifyWeb2LiveSecretCustody } from "./web2-live-release.ts";
 import { verifyWeb2DrawingKeyCustody } from "./web2-drawing-key.ts";
 import { verifyWeb2PirateNamesSecretCustody } from "./web2-pirate-names-release.ts";
@@ -847,13 +849,35 @@ async function launch(
       hash(await readFile(executable)) === release.files.workerd,
     "web2_native_binary_changed",
   );
+  let playback: Awaited<ReturnType<typeof openPrivatePlayback>> | undefined;
   async function phase(mode: "initialize" | "serve") {
     progress.phase = mode;
     progress.step = "start";
     assert(!stopped, "web2_native_cancelled");
     await current("pre-config");
     progress.step = "native-config";
-    const bootId = randomBytes(32).toString("hex"),
+    const placement = mode === "serve" ? graph.privatePlayback : undefined;
+    const privateLive = placement && { generation: plan.generation, originalDigest: nativeDigest(original),
+      feedOwner: placement.feedOwner.slice(2) };
+    if (placement && privateLive) {
+      const setting = (name: string) => graph.applicationBindings.find(b => b.name === name)!.text!;
+      const secret = (name: string) => readPrivateText(graph.secretBindings.find(b => b.name === name)!.path, 4096);
+      const feed = await secret("LIVE_SWARM_FEED_PRIVATE_KEY");
+      assert(privateKeyToAccount(feed as `0x${string}`).address.toLowerCase() === placement.feedOwner &&
+        hash(await secret("LIVE_SWARM_NODE_AUTH_TOKEN")) === placement.serviceHash, "private_live_custody_changed");
+      playback = await openPrivatePlayback(config.privateRuntimeDirectory, {
+        ...privateLive, hostInstallationId: plan.installationId, durableScope: plan.durableScope,
+        nodeUrl: setting("LIVE_SWARM_NODE_URL"), gatewayUrl: setting("LIVE_SWARM_GATEWAY_URL"),
+        paidOwner: setting("LIVE_PAID_OWNER"), hostWallet: setting("LIVE_HOST_WALLET"),
+      }, placement);
+      void playback.lost.then(() => {
+        if (!stopped && active) {
+          process.exitCode = 1;
+          stop();
+        } else if (!active) stopped = true;
+      });
+    }
+    const bootId = playback?.bootId ?? randomBytes(32).toString("hex"),
       socket = join(scratch, mode + ".sock");
     const file = join(scratch, mode + ".capnp");
     const communitySpeech =
@@ -869,7 +893,7 @@ async function launch(
     await writeExclusive(
       file,
       renderFullNativeConfig(
-        graph,
+        privateLive ? { ...graph, secretBindings: graph.secretBindings.filter(b => b.name !== "LIVE_SWARM_NODE_AUTH_TOKEN") } : graph,
         mode,
         bootId,
         nativeOriginalFile,
@@ -880,10 +904,12 @@ async function launch(
         communityDanceRenderer,
         nativeUpgradeFile,
         graph.stateRoots.configuration!,
+        privateLive,
       ),
     );
     await syncDirectory(scratch);
     await current("pre-spawn");
+    await playback?.check();
     progress.step = "spawn";
     assert(!stopped, "web2_native_cancelled");
     // The signed graph uses absolute schema/module paths. Cap'n Proto resolves
@@ -1025,6 +1051,7 @@ async function launch(
       await current("post-ready", mode === "serve"
         ? (authenticate, wait) => waitBesideWeb2App(authenticate, terminal, wait)
         : undefined);
+      await playback?.check();
       progress.step = "readback";
       await writeExclusive(
         join(scratch, mode + "-readback.json"),
@@ -1112,7 +1139,7 @@ async function launch(
     // The real idempotent initializer checks the retained ledger/original on every
     // boot before queue/scheduler ingress opens. It does not reset application data.
     await phase("initialize");
-    await phase("serve");
+    try { await phase("serve"); } finally { await playback?.close(); }
   } catch (error) {
     if (active) {
       // Keep the actual owner reachable on uncertain cleanup. No fresh process,

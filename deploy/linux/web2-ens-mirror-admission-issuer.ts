@@ -9,9 +9,10 @@ import { lstat, open, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, normalize, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  parseCheckedListenerReceipt,
+  parseCheckedPageReceipt,
+  parseMemberInstall,
   type Web2EnsMirrorConfig,
-} from "../../apps/community-wizard/server/web2-ens-mirror.ts";
+} from "../../apps/community-wizard/server/web2-ens-mirror-admission.ts";
 import { canonical } from "../../packages/community/common.ts";
 import { privateDirectory, privateFile, syncDirectory } from "./backend-state.ts";
 import {
@@ -32,6 +33,8 @@ export interface IssueWeb2EnsMirrorAdmissionInput {
   installationId: string;
   canonicalOrigin: string;
   receiptFile: string;
+  /** First installation only. The standalone listener CLI cannot supply this. */
+  member?: SignedRecord<unknown>;
   carFile: string;
   ensConfig: Web2EnsMirrorConfig;
   outFile: string;
@@ -171,9 +174,14 @@ export async function issueWeb2EnsMirrorAdmission(
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
 
-  // 2. Validate checked listener receipt JSON
+  // 2. Match a member receipt to the separately approved installation.
   const rawReceipt = await readBoundedNonSymlinkJson(receiptFile, MAX_RECEIPT_BYTES);
-  const receipt = parseCheckedListenerReceipt(rawReceipt);
+  const receipt = parseCheckedPageReceipt(rawReceipt);
+  if (receipt.schema === "pirate.member-offline-check/1") {
+    assert(input.member, "web2_ens_member_approval_required");
+    const approved = parseMemberInstall(verifyRecord(input.member, issuer.trust));
+    assert.equal(canonical(receipt.member), canonical(approved), "web2_ens_member_approval_changed");
+  } else assert(input.member === undefined, "web2_ens_member_receipt_required");
 
   // 3. Validate 0600 non-symlink carFile and SHA-256 digest against receipt
   const carHandle = await privateFile(carFile, MAX_CAR_BYTES);

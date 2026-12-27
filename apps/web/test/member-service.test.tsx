@@ -2,6 +2,7 @@ import { afterEach, expect, test, vi } from "vitest";
 
 const service = "https://service.invalid";
 const postId = "0x" + "a".repeat(64);
+const video = { id: "clip", playbackUrl: "/api/media/clip/playback" };
 const audio = `/api/public/posts/${postId}/audio`;
 const send = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
   Response.json({ apiBase: "https://other.invalid" }),
@@ -39,6 +40,8 @@ test("ordinary member reads and writes keep their page paths and credential mode
     ["/api/auth/challenge", "same-origin", "same-origin"],
     ["/api/media/feed?cursor=next", "omit", "same-origin"],
   ]);
+  const { videoReportLink } = await import("../src/live/member-service.ts");
+  expect(videoReportLink(video)).toBe(location.origin + video.playbackUrl);
   expect(publicPlaybackAccess(audio).playback_url).toBe(location.origin + audio);
   expect(() => publicPlaybackAccess(service + audio)).toThrow();
   for (const path of [service + "/api/session", "//other.invalid/api/session", "/\\other.invalid/api/feed"])
@@ -69,10 +72,32 @@ test("the static destination stays fixed across answers, paths, storage and late
   ]);
   for (const [, init] of send.mock.calls)
     expect(init).toMatchObject({ credentials: "omit", redirect: "error", referrerPolicy: "no-referrer" });
+  const { videoReportLink } = await import("../src/live/member-service.ts");
+  expect(videoReportLink(video)).toBe(location.origin + "/#video-" + video.id);
   expect(publicPlaybackAccess(audio, postId).playback_url).toBe(service + audio);
   for (const input of [service + audio, "https://other.invalid" + audio, audio + "?extra", "/api/session"])
     expect(() => publicPlaybackAccess(input, postId)).toThrow();
   expect(() => publicPlaybackAccess(audio, "0x" + "b".repeat(64))).toThrow();
+});
+
+// Returning a generic status at headers would lose the distinction between
+// a missing song and a gateway 404, or a policy conflict and a missing clip.
+test("a packed public refusal keeps its structured code when the body arrives", async () => {
+  document.documentElement.setAttribute("data-community-origin", "https://community.eth");
+  try {
+    const { get } = await load(service);
+    const { mediaClient } = await import("../src/media/client.ts");
+    send.mockResolvedValueOnce(Response.json({ error: "public_song_not_found" }, { status: 404 }));
+    await expect(get("/api/public/posts/" + postId)).rejects.toMatchObject({
+      status: 404, code: "public_song_not_found",
+    });
+    send.mockResolvedValueOnce(Response.json({ error: "dance_private_configuration_changed" }, { status: 409 }));
+    await expect(mediaClient(() => "").linked("00000000-0000-4000-8000-000000000001")).rejects.toMatchObject({
+      status: 409, code: "dance_private_configuration_changed",
+    });
+  } finally {
+    document.documentElement.removeAttribute("data-community-origin");
+  }
 });
 
 test("an alternate gets no private reads, writes, disguised paths or private headers", async () => {
@@ -109,3 +134,173 @@ test.each(["", "http://service.invalid", "//service.invalid", service + "/", ser
     expect(send).not.toHaveBeenCalled();
   },
 );
+
+test("an open page retries a missed renewal within its lease and stops when closed or expired", async () => {
+  vi.useFakeTimers();
+  try {
+    const policy = await import("../src/live/member-service.ts");
+    const renew = vi.fn().mockRejectedValueOnce(new TypeError("offline")).mockResolvedValue(undefined);
+    const ended = vi.fn();
+    const close = policy.keepNamedSession(600_000, renew, ended);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(renew).toHaveBeenCalledTimes(1);
+    expect(ended).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(renew).toHaveBeenCalledTimes(2);
+    close();
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(renew).toHaveBeenCalledTimes(2);
+    expect(ended).not.toHaveBeenCalled();
+    const disconnected = vi.fn().mockRejectedValue(new TypeError("offline"));
+    policy.keepNamedSession(600_000, disconnected, ended);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(ended).toHaveBeenCalledTimes(1);
+    const count = disconnected.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(disconnected).toHaveBeenCalledTimes(count);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a refused application stream restarts its pieces, a lost final body repeats just the last one", async () => {
+  const { postFromPage } = await import("../src/live/member-actions.ts");
+  const tab = { token: "a".repeat(64), marker: "fixture", until: Date.now() + 60_000 };
+  const file = new Blob([new Uint8Array(2097153)], { type: "audio/mpeg" });
+  const parts: string[] = [];
+  const transport: typeof fetch = async (_, init) => {
+    parts.push(new Headers(init?.headers).get("x-pirate-upload")!);
+    if (parts.length === 1 || parts.length === 3) return new Response(null, { status: 204 });
+    if (parts.length === 2) return Response.json({ error: "temporary" }, {
+      status: 503, headers: { "x-pirate-upload-restart": "1" },
+    });
+    if (parts.length === 4) return new Response(new ReadableStream({
+      start(stream) { stream.error(new TypeError("truncated")); },
+    }));
+    return Response.json({ uploaded: true });
+  };
+  window.pirateAddressGuard = (send, url, init) => send(url, init);
+  try {
+    const reply = await postFromPage(service, "/api/uploads/11111111-1111-4111-8111-111111111111/audio", {
+      method: "PUT", body: file, headers: { "x-csrf-token": tab.marker },
+    }, transport, tab, () => tab);
+    expect(await reply.json()).toEqual({ uploaded: true });
+    const id = parts[0]!.split(" ")[0];
+    expect(parts).toEqual([0, 2097152, 0, 2097152, 2097152].map(offset => [id, offset, file.size].join(" ")));
+  } finally { delete window.pirateAddressGuard; }
+});
+
+test("named chat reads keep only a cursor, and a declined preflight still returns ordinary Live metadata", async () => {
+  document.documentElement.setAttribute("data-member-generation", "2");
+  document.documentElement.setAttribute("data-community-id", postId);
+  window.pirateAddressGuard = (send, url, init) => send(url, init);
+  try {
+    await load(service);
+    const { liveFetch } = await import("../src/live/member-live.ts");
+    const path = "/api/public/live/" + postId;
+    send.mockRejectedValueOnce(new TypeError("declined chat preflight"));
+    const response = await liveFetch(path, { headers: { "x-live-chat": "start", authorization: "private" } });
+    expect(response.ok).toBe(true);
+    expect(send).toHaveBeenCalledTimes(2);
+    for (const [url, init] of send.mock.calls) {
+      expect(url).toBe(service + path);
+      expect(init).toMatchObject({ credentials: "omit", mode: "cors", redirect: "error", cache: "no-store" });
+    }
+    expect(Object.fromEntries(new Headers(send.mock.calls[0]![1]?.headers))).toEqual({ "x-live-chat": "start" });
+    expect([...new Headers(send.mock.calls[1]![1]?.headers)]).toEqual([]);
+    await liveFetch(path, { headers: { "x-live-chat": "start" } });
+    expect(send).toHaveBeenCalledTimes(3);
+    expect([...new Headers(send.mock.calls[2]![1]?.headers)]).toEqual([]);
+  } finally {
+    delete window.pirateAddressGuard;
+    document.documentElement.removeAttribute("data-member-generation");
+    document.documentElement.removeAttribute("data-community-id");
+  }
+});
+
+test("a named chat Send queued at the address guard cannot leave under a replacement account or an expired lease", async () => {
+  const { postFromPage } = await import("../src/live/member-actions.ts");
+  const tab = { token: "a".repeat(64), marker: "fixture", until: Date.now() + 60_000 };
+  let current: typeof tab | undefined = tab;
+  const attempt = () => postFromPage(service, "/api/live-chat/" + postId, {
+    method: "POST", headers: { "content-type": "application/json", "x-csrf-token": tab.marker, "x-live-chat": "start" },
+    body: JSON.stringify({ requestId: crypto.randomUUID(), text: "Queued" }),
+  }, send, tab, () => current);
+  let checks = 0;
+  try {
+    for (const replace of [() => { current = { ...tab }; }, () => { current = undefined; }, () => { tab.until = 0; }]) {
+      current = tab;
+      window.pirateAddressGuard = async (transport, path, options) => {
+        checks++;
+        await Promise.resolve();
+        replace();
+        return transport(path, options);
+      };
+      await expect(attempt()).rejects.toThrow();
+    }
+    expect(checks).toBe(3);
+    expect(send).not.toHaveBeenCalled();
+  } finally { delete window.pirateAddressGuard; }
+});
+
+test.each(["logout", "address loss", "replacement", "removed grant", "expired grant", "refused session"] as const)(
+  "a confirmed tab cancels named chat on %s but keeps it through renewal and confirmed Back", async change => {
+    const page = "https://site.eth.limo", canonicalOrigin = "https://community.example";
+    vi.stubGlobal("location", new URL(page));
+    const html = document.documentElement;
+    html.setAttribute("data-community-id", postId);
+    html.setAttribute("data-member-generation", "2");
+    html.setAttribute("data-community-origin", canonicalOrigin);
+    html.setAttribute("data-community-service", "https://192.0.2.1");
+    window.pirateAddressGuard = (transport, url, init) => transport(url, init);
+    try {
+      const { configureNamedMember, memberFetch, namedChatLease, resumeNamedSession } =
+        await import("../src/live/member-service.ts");
+      const boot: Parameters<typeof configureNamedMember>[0] = {
+        schema: "pirate.community-client-config/1", communityId: postId, canonicalOrigin, apiBase: "/api",
+        protocolVersions: [1], defaultLanguage: "en", supportedLanguages: ["en"], mirrors: [],
+        memberAccess: { authority: postId, generation: 2, origins: [page] },
+      };
+      sessionStorage.setItem("pirate.named-member.scope", JSON.stringify({
+        scope: JSON.stringify([page, postId, canonicalOrigin, 2, postId]), until: Date.now() + 60000,
+      }));
+      sessionStorage.setItem("pirate.named-member.token", "a".repeat(64));
+      expect(configureNamedMember(boot)).toBe(true);
+      const read = async () => {
+        const response = await memberFetch("/api/session", {}, async () =>
+          Response.json({ communityId: postId, generation: 2, expiresInMs: 60000 }));
+        return (await response.json()).csrf as string;
+      };
+      const first = await read(), signal = namedChatLease(first)!.signal;
+      expect(await read()).toBe(first);
+      resumeNamedSession();
+      expect(namedChatLease(first)).toBeUndefined();
+      const marker = await read();
+      expect(marker).not.toBe(first);
+      expect(namedChatLease(marker)!.signal).toBe(signal);
+      expect(signal.aborted).toBe(false);
+      if (change === "logout") {
+        await memberFetch("/api/logout", { method: "POST", body: "{}",
+          headers: { "content-type": "application/json", "x-csrf-token": marker } }, async () => Response.json({}));
+      } else if (change === "address loss") window.dispatchEvent(new Event("pirate-address-lost"));
+      else if (change === "replacement") {
+        sessionStorage.setItem("pirate.named-member.token", "b".repeat(64));
+        resumeNamedSession();
+      } else if (change === "expired grant") {
+        const stored = JSON.parse(sessionStorage.getItem("pirate.named-member.scope")!);
+        sessionStorage.setItem("pirate.named-member.scope", JSON.stringify({ ...stored, until: Date.now() - 1 }));
+        resumeNamedSession();
+      } else if (change === "refused session") {
+        resumeNamedSession();
+        await memberFetch("/api/session", {}, async () => new Response(null, { status: 401 }));
+      } else configureNamedMember({ ...boot, memberAccess: undefined });
+      expect(signal.aborted).toBe(true);
+      expect(namedChatLease(marker)).toBeUndefined();
+    } finally {
+      delete window.pirateAddressGuard;
+      sessionStorage.clear();
+      vi.unstubAllGlobals();
+      for (const field of ["data-community-id", "data-member-generation", "data-community-origin"])
+        html.removeAttribute(field);
+    }
+  });

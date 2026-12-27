@@ -1,3 +1,4 @@
+import { memberFetch, publicService } from "../live/member-service.ts";
 import type {
   CanonicalVideoSongFacts,
   PublishedMediaSong,
@@ -109,7 +110,9 @@ export function createCommunityVideoPorts(options: {
   ) => {
     owner.assert();
     signal.throwIfAborted();
-    const response = await (options.transport ?? fetch)(
+    const read = publicService ? (path: string, init: RequestInit) => memberFetch(path, init, options.transport)
+      : options.transport ?? fetch;
+    const response = await read(
       `/api/public/posts/${postId}/audio`,
       {
         credentials: "same-origin",
@@ -352,7 +355,7 @@ export function createCommunityVideoPorts(options: {
           try {
             answer = await http<SongIntervalPreflightResponse>(
               `/api/media/songs/${request.body.song_post_id}/preflight`,
-              jsonWrite(request.body),
+              jsonWrite(request.body, publicService ? { "x-pirate-song-revision": String(song.songRevision) } : undefined),
               signal,
             );
           } catch (error) {

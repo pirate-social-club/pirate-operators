@@ -1,3 +1,4 @@
+import { createMemberPicture } from "../../live/member-picture.ts";
 import { fallbackUserName } from "../fallback-name.ts";
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import {
@@ -59,6 +60,7 @@ export function CommunityAccountSettings(
     const view = props.integration.state().view;
     return view.kind === "ready" ? view.owner : undefined;
   };
+  const avatar = createMemberPicture(() => owner()?.profile.avatarRef ?? undefined);
   const run = async (
     operation: () => Promise<void>,
     failure: string,
@@ -198,7 +200,7 @@ export function CommunityAccountSettings(
             <div class="flex items-center gap-3 pb-4 pt-2">
               <Avatar
                 fallback={value().profile.displayName ?? fallbackUserName(value().profile.authorId)}
-                src={value().profile.avatarRef ?? undefined}
+                src={avatar()}
                 fallbackSeed={value().profile.displayName ?? fallbackUserName(value().profile.authorId)}
               />
               <div class="min-w-0">

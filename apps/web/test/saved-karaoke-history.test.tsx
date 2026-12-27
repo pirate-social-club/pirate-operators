@@ -300,6 +300,17 @@ async function leavePage(
   expect(app.history.available()).toBe(true);
   expect(app.actions.current()).toBeNull();
 }
+test("signing out while the export code opens sends no private request", async () => {
+  const api = fixture(), app = mount();
+  await leavePage(api, app);
+  const before = api.requests.length;
+  const pending = observe(app.history.download());
+  app.setSession(null);
+  expect((await pending).ok).toBe(false);
+  expect(api.requests.slice(before)).toEqual([]);
+  noFiles(api);
+});
+
 test("actual page hands off the original ticket; export survives its real page/port cleanup", async () => {
   const api = fixture(),
     app = mount();

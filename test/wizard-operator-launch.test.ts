@@ -171,7 +171,7 @@ test("the command needs the approved plan, and the private input cannot name an 
   for (const [args, value, reason] of [
     [["--origin", ORIGIN], valid, "invalid_arguments"], [[...good, "--pairing-code", "fixture"], valid, "invalid_arguments"],
     [at(ORIGIN, "approval"), valid, "invalid_arguments"],
-    [at("http://localhost:8000", approval), valid, "invalid_origin"], [at("https://127.0.0.1:8000", approval), valid, "invalid_origin"],
+    [at("http://localhost.:8000", approval), valid, "invalid_origin"], [at("http://localhost:8000", approval), valid, "invalid_tmpdir"], [at("https://127.0.0.1:8000", approval), valid, "invalid_origin"],
     [at(SITE, approval), valid, "invalid_origin"],
     [at(ORIGIN, "f".repeat(64)), valid, "identity_mismatch"],
     [good, setup({ domain: "launch.example.test" }), "invalid_stdin"], [good, setup({ communityName: NAME }), "invalid_stdin"],

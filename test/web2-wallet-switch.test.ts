@@ -99,6 +99,86 @@ async function laterValues(f: Awaited<ReturnType<typeof walletSwitchFixture>>) {
     },
   } satisfies Record<string, object>;
 }
+
+// Primary preparation is deliberately unavailable. Use the same saved installation
+// stages as the wallet checks below, with a synthetic primary request.
+const primaryChoice = { hostnameMode: "hns-primary", hostname: "community.example" } as const;
+
+test("a saved primary keeps the same wallet and host through recovery of a running installation", async (t) => {
+  const f = await walletSwitchFixture(t);
+  const prepared = await f.prepare(await f.open(), firstWallet);
+  const original = await f.read();
+  assert.equal(original.request.origin, "https://community.example");
+  assert.deepEqual(Object.keys(original.request).sort(), ["controller", "name", "origin", "publisher"]);
+  const stages = await laterValues(f);
+  const request = { ...original.request, ...primaryChoice, hostInstallationId: "test-host" };
+  const running = {
+    ...original, ...stages.controllerSignature, ...stages.installationCommitment,
+    ...stages.observation, observation: { ...stages.observation.observation, state: "running" },
+    phase: "running", request,
+  };
+  const host = { dns: undefined, primaryChoice };
+  await writeFile(f.journal, JSON.stringify(running) + "\n");
+  const bytes = await readFile(f.journal);
+  const view = (await f.open(host)).snapshot();
+  assert.deepEqual(view.primaryChoice, primaryChoice);
+  assert.deepEqual(view.selection, prepared.selection);
+  assert.equal(view.observation?.state, "running");
+  assert.equal(view.walletChangeAvailable, false);
+  assert.deepEqual(await readFile(f.journal), bytes);
+
+  // A legacy reconcile marker makes the order observable. Only the matching
+  // installation may recover it, and the rewritten request must still reopen.
+  await writeFile(f.journal, JSON.stringify({ ...running, pending: "reconcile" }) + "\n");
+  const pending = await readFile(f.journal);
+  const changed = { code: "web2_original_selection_changed" };
+  await assert.rejects(f.open(), changed);
+  await assert.rejects(f.open({ ...host, primaryChoice: { ...primaryChoice, hostname: "other.example" } }), changed);
+  assert.deepEqual(await readFile(f.journal), pending);
+  assert.equal((await f.open(host)).snapshot().registrationRetryRequired, true);
+  const recovered = await f.read();
+  assert.equal(recovered.pending, "redeem");
+  assert.deepEqual(recovered.request, request);
+  assert.deepEqual((await f.open(host)).snapshot().selection, prepared.selection);
+});
+
+test("before an install plan exists a saved primary still requires the exact original host and mode", async (t) => {
+  const f = await walletSwitchFixture(t);
+  await f.prepare(await f.open(), firstWallet);
+  const original = await f.read();
+  const request = { ...original.request, ...primaryChoice, hostInstallationId: "test-host" };
+  const effects: string[] = [];
+  const publisher = f.inputs.publisherProof!;
+  f.inputs.publisherProof = { ...publisher, selected: async () => { effects.push("publisher"); return publisher.selected(); } };
+  f.inputs.publishingDelivery = async () => { effects.push("delivery"); return "waiting"; };
+  const before = [f.attempts.length, f.pins.length, f.preparations.length, f.drafts.length];
+  const save = async (fields: object) => {
+    const bytes = JSON.stringify({ ...original, request: fields }) + "\n";
+    await writeFile(f.journal, bytes);
+    return bytes;
+  };
+  const bytes = await save(request);
+  await assert.rejects(f.open({ primaryChoice, hostInstallationId: "another-host" }), /web2_original_unreadable/);
+  await assert.rejects(f.open({ primaryChoice, hostInstallationId: undefined }), /web2_host_identity_required/);
+  await assert.rejects(f.open({ primaryChoice: JSON.parse('{"hostname":"community.example"}') }), /hns_primary_selection_invalid/);
+  await assert.rejects(f.open({ primaryChoice: JSON.parse('{"hostnameMode":"dns","hostname":"community.example"}') }), /hns_primary_selection_invalid/);
+  assert.equal(await readFile(f.journal, "utf8"), bytes);
+  for (const changes of [
+    { hostnameMode: undefined }, { hostnameMode: "dns" }, { hostnameMode: null },
+    { hostname: undefined }, { hostname: "other.example" }, { origin: "https://other.example" },
+    { hostInstallationId: undefined }, { hostInstallationId: "another-host" },
+    { originOperationId: h("1") },
+  ]) {
+    const malformed = await save({ ...request, ...changes });
+    await assert.rejects(f.open({ primaryChoice }), /web2_original_unreadable/);
+    assert.equal(await readFile(f.journal, "utf8"), malformed);
+  }
+  assert.deepEqual(effects, []);
+  assert.deepEqual([f.attempts.length, f.pins.length, f.preparations.length, f.drafts.length], before);
+  await save(request);
+  assert.deepEqual((await f.open({ primaryChoice })).snapshot().primaryChoice, primaryChoice);
+});
+
 const LATER = ["pending", "controllerSignature", "recipientProofs", "enrollment", "installDraft", "installPlan",
   "installationCommitment", "observation", "installationReselection"] as const;
 

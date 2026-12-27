@@ -95,6 +95,8 @@ import {
   applyWeb2LiveToGraph,
   validateLiveTarget,
   assertNoDirectLiveGraphBindings,
+  requirePrivateWriter,
+  selectsPaidLive,
   validateWeb2LivePolicy,
   validateLiveMigrations,
   type Web2LivePolicySelection,
@@ -128,6 +130,7 @@ export interface Web2RuntimeBindingPolicy {
     maintenanceTransition?: Web2MaintenanceTransition;
     livePolicyDigest?: string;
     dockerBinaryTransition?: Web2DockerBinaryTransition;
+    ensPageChange?: import("./web2-upgrade-names.ts").EnsPageChange;
   };
   ingress: PublicIngress;
   /** Public, non-secret publisher custody selection fixed at signing time. The
@@ -365,6 +368,13 @@ export async function validateWeb2PolicyFeatures(
   assertNoDirectQuicknetAuthority(policy.graph);
   assertNoDirectTelegramGraphBindings(policy.graph);
   if (policy.telegram) validateWeb2TelegramPolicy(policy.telegram);
+  assert(!Object.hasOwn(policy.graph, "privatePlayback"), "private_live_direct_selection");
+  if (policy.ingress?.tls?.kind === "hns-primary" && policy.live?.enabled) {
+    assert(!policy.ingress.writer && selectsPaidLive(policy.live) && policy.ingress.tls.placement, "hns_primary_live_refused");
+    requirePrivateWriter(policy.live.privateWriter, policy.ingress.tls.placement.ipv4);
+  } else if (policy.live?.enabled) {
+    assert(!Object.hasOwn(policy.live, "privateWriter"), "private_live_requires_primary");
+  }
   validateBeeSelection(policy);
   assertNoDirectLiveGraphBindings(policy.graph);
   if (policy.live) {
@@ -462,6 +472,12 @@ export async function validateWeb2SuccessorFeatures(
 ) {
   if (prior.ingress?.tls?.kind === "hns-primary")
     assert(successor.ingress?.tls?.kind === "hns-primary", "hns_primary_downgrade_refused");
+  // The target commits the complete entrance, including both paths and
+  // the ordered rollover pins. An update may neither add nor replace it.
+  if (successor.ingress?.tls?.kind === "hns-primary")
+    assert(prior.ingress?.tls?.kind === "hns-primary" && prior.origin === successor.origin &&
+      prior.installationId === successor.installationId && canonical(prior.ingress) === canonical(successor.ingress),
+      "hns_primary_binding_changed");
   const redirect = successor.ingress?.hnsRedirect;
   const kept = redirect !== undefined && prior.ingress?.hnsRedirect !== undefined &&
     canonical(redirect) === canonical(prior.ingress.hnsRedirect);

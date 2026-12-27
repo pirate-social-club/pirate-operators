@@ -11,7 +11,7 @@ const execute = promisify(execFile);
 
 /** Null only when an ordinary user may not make the namespace. As root, a missing
  * right fails the test, so the CI worker never loses this coverage. */
-export async function lowPortNamespace(t: TestContext, timeout: number) {
+export async function lowPortNamespace(t: TestContext, timeout: number, phoneAddress = false) {
   const namespaces = ["--net", "--mount"];
   const identity: string[] = [];
   const env = { ...process.env };
@@ -36,10 +36,20 @@ export async function lowPortNamespace(t: TestContext, timeout: number) {
     }
   }
   /** The JSON that the fixture prints, under this unprivileged port floor. */
-  return async (floor: number, fixture: string, ...args: string[]) => JSON.parse((await execute("/usr/bin/unshare", [...namespaces, "/bin/sh", "-ec", `
+  return async (floor: number, fixture: string, ...args: string[]) => {
+    // A selected service test runs its existing harness in the namespace.
+    // The outer runner's IPC channel does not belong to the inner runner.
+    if (fixture === "--test") delete env.NODE_TEST_CONTEXT;
+    const child = await execute("/usr/bin/unshare", [...namespaces, "/bin/sh", "-ec", `
 echo ${floor} > /proc/sys/net/ipv4/ip_unprivileged_port_start
 ip link set lo up
+${phoneAddress ? "ip addr add 192.0.2.1/32 dev lo" : ""}
 exec /usr/bin/setpriv --inh-caps=-all,+net_bind_service --ambient-caps=-all,+net_bind_service "$@"`,
     "boot", ...identity, process.execPath, ...process.execArgv.filter(flag => !flag.startsWith("--test")), fixture, ...args,
-  ], { env, timeout, maxBuffer: 2 ** 22 })).stdout);
+    ], { env, timeout, maxBuffer: 2 ** 22 }).catch(error => {
+      if (fixture === "--test") throw Error(error.stdout + error.stderr);
+      throw error;
+    });
+    return fixture === "--test" ? child.stdout : JSON.parse(child.stdout);
+  };
 }

@@ -1544,6 +1544,7 @@ export async function inspectWeb2Host(options: InspectWeb2HostOptions) {
     continuity = await captureWeb2HostContinuity(
       {
         capturedAt: nowMs,
+        ingress: policy.ingress,
         identity: {
           installationId: runtime.installationId,
           communityId,

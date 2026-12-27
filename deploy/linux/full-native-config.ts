@@ -4,6 +4,8 @@ import { communityDanceRendererSocket, communityPinSocket, communitySpeechSocket
 import { SPEECH_RAISES, speechRaiseKeys, validateMaintenanceGraph } from "./web2-maintenance-transition.ts";
 export interface NativeBinding {name:string;service?:string;text?:string;file?:string;durable?:{service:string;className:string};d1?:boolean;r2?:boolean}
 export interface NativeGraph {
+  /** Signed release only. No token or application binding. */
+  privatePlayback?: import("./web2-live-release.ts").PrivateWriter;
   installationId:string;durableScope:string;releaseRoot:string;schemaPath:string;stateRoots:Record<string,string>;socket:string;
   applicationBindings:NativeBinding[];
   actors:Array<{service:string;module:string;role:string;namespaces:Array<{className:string;key:string}>;
@@ -34,8 +36,8 @@ const binding=(v:NativeBinding)=>{
   if(v.durable!==undefined)return `(name=${q(v.name)},durableObjectNamespace=(serviceName=${q(v.durable.service)},className=${q(v.durable.className)}))`;
   assert(!/KEY|SECRET|TOKEN|PASSWORD/.test(v.name),"public_release_contains_secret_binding");return `(name=${q(v.name)},text=${q(v.text)})`;
 };
-/** Supplied separately by the installer, never by the release graph. The
- * production launcher has no writer lifetime authority and leaves this off. */
+/** Supplied separately by the installer, never by the release graph. Only
+ * a paired serve boot supplies a checked playback lifetime. */
 interface PrivateLiveRead { generation: number; originalDigest: string; feedOwner: string }
 
 function privateLiveBindings(g: NativeGraph, option: PrivateLiveRead, bootId: string) {
@@ -158,7 +160,9 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
     services.push(disk("telegram-storage", g.stateRoots.telegram!));
   }
   if (privateLive) {
-    const socket = join(dirname(g.readbackKeyFile), "community-live-writer.sock");
+    // The container mounts the preserved native runtime parent. The peer
+    // unit replaces only its own child directory, independently of boot.
+    const socket = join(dirname(g.socket), "private-live", "community-live-writer.sock");
     services.push('(name="community-live-writer",external=(address='+q("unix:"+socket)+',http=()))');
   }
   if (communityPins) services.push('(name="community-pinner",external=(address='+q("unix:"+communityPinSocket(g.readbackKeyFile))+',http=()))');

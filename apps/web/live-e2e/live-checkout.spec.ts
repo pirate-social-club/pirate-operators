@@ -1,22 +1,8 @@
 import { expect, test, type Locator, type Page, type Request, type Route } from "@playwright/test";
 import { communityId, createLiveFixtureStore, origin, serveCommunity } from "./community-fixture.ts";
 
-// Exercise the shipped app with an isolated order and a direct wallet double.
-const invite = "1".repeat(64), handle = "7".repeat(64);
-const payer = "0x" + "2".repeat(40), owner = "0x" + "3".repeat(40);
-const token = "0xdbf3ea6f5bee45c02255b2c26a16f300502f68da";
-const postage = "0x45a1502382541cd610cc9068e88727426b696293";
-const approval = "0x" + "5".repeat(64), purchase = "0x" + "6".repeat(64);
-const per = 28965150720n, total = per * 2n ** 21n;
-const amount = total.toString().slice(0,-16) + "." + total.toString().slice(-16) + " xBZZ";
-const word = (value: bigint) => value.toString(16).padStart(64,"0");
-const order = "0x" + "4".repeat(64);
-const review = {
-  community: communityId, payer, owner, order, token, perChunk: String(per), total: String(total),
-  depth: 21, bucketDepth: 16, immutable: true,
-  approval: "0x095ea7b3" + word(BigInt(postage)) + word(total),
-  purchase: "0x5239af71" + word(BigInt(owner)) + word(per) + word(21n) + word(16n) + order.slice(2) + word(1n),
-};
+import { wallet, walletSignature, invite, handle, payer, owner, order, review, purchase, approval, token, postage, amount } from "./fixtures/live-wallet.ts";
+import { holdFirstStart } from "./fixtures/live-delay.ts";
 const button = (page: Page | Locator, name: string) => page.getByRole("button", { name, exact: true });
 /** A dialog on a computer, the whole screen on a phone. */
 const card = (page: Page) => page.getByRole("dialog", { name: "Pay" })
@@ -25,6 +11,7 @@ const price = "6.08 xBZZ";
 const readPayer = (role: string) => role + " GET /api/live/payer/live-payment/" + handle;
 const checking = "Checking your payment";
 const couldNotCheck = "Couldn’t check your wallet";
+const storageWarning = "If the storage server is lost, a backup can’t recover this payment.";
 const purchaseUrl = "https://gnosisscan.io/tx/" + purchase;
 const details = (page: Page) => card(page).getByRole("link", { name: "View transaction" });
 async function expectNothingToPay(page: Page) {
@@ -40,6 +27,7 @@ async function expectPaymentLink(page: Page) {
   // Beside the link the host sees what it costs and until when.
   await expect(card(page).getByText(price, { exact: true })).toBeVisible();
   await expect(card(page).getByText("Price held until")).toBeVisible();
+  await expect(card(page).getByText(storageWarning)).toBeInViewport({ ratio: 1 });
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(payment);
 }
 async function expectInvitation(page: Page) {
@@ -320,6 +308,7 @@ test("a payer can see the fee and approve on a phone without a covered button", 
   await expect(page.getByText(/0\.0001 xDAI/)).toBeVisible();
   await page.evaluate(() => document.fonts.ready);
   await expect(card(page).getByText(price, { exact: true })).toBeInViewport({ ratio: 1 });
+  await expect(card(page).getByText(storageWarning)).toBeInViewport({ ratio: 1 });
   const approve = button(page, "Approve " + price);
   await expect(approve).toBeVisible();
   expect(await approve.evaluate(el => {
@@ -349,47 +338,6 @@ test("another account is named before Pay is offered, and switching back offers 
   expect(new Set(calls.map(call => call.method))).toEqual(new Set(["eth_accounts", "eth_chainId"]));
   expect(sends()).toEqual([]);
 });
-
-const walletSignature = "0x" + "ab".repeat(65);
-async function wallet(page: Page, buy = () => Promise.resolve(purchase)) {
-  const calls: {method: string; params?: Record<string, string>[]}[] = [];
-  let approved = false, allowed = false;
-  // Transactions stay unmined while this is false.
-  const chain = { mined: true, account: payer };
-  await page.exposeFunction("simulateWallet", (req: typeof calls[number]) => {
-    calls.push(req);
-    allowed ||= approved && chain.mined;
-    const tx = req.params?.[0];
-    switch (req.method) {
-      case "eth_requestAccounts": case "eth_accounts": return [chain.account];
-      case "eth_chainId": return "0x64";
-      case "personal_sign": return walletSignature;
-      case "eth_getCode": return "0x";
-      case "eth_getTransactionCount": return "0x1";
-      case "eth_call": return tx?.data?.startsWith("0xc81e25ab") ? "0x" + word(0n).repeat(6) : "0x" + word(allowed || tx?.data?.startsWith("0x70a08231") ? total : 0n);
-      case "eth_estimateGas": return "0xc350";
-      case "eth_gasPrice": return "0x77359400";
-      case "eth_getBalance": return "0x1000000000000000";
-      case "eth_getTransactionReceipt": {
-        const hash: unknown = req.params?.[0];
-        if (hash === approval ? !allowed : !chain.mined || hash !== purchase) return null;
-        return { status: "0x1", transactionHash: hash, from: payer, to: hash === approval ? token : postage };
-      }
-      case "eth_sendTransaction":
-        if (approved) return buy();
-        approved = true;
-        return approval;
-      default: throw new Error("Unexpected wallet request");
-    }
-  });
-  await page.addInitScript(() => {
-    Object.defineProperty(window, "ethereum", { value: {
-      request: (window as unknown as {simulateWallet: unknown}).simulateWallet,
-      on() {}, removeListener() {},
-    }});
-  });
-  return { calls, chain, sends: () => calls.filter(c => c.method === "eth_sendTransaction").map(c => c.params?.[0]) };
-}
 
 test("the payer sees each fee, chooses twice, sends the exact calls and cannot spend again after reload", async ({page}) => {
   test.setTimeout(90_000);
@@ -873,3 +821,33 @@ test("a payer without a wallet, and one who declines, are told so in English and
   await expectNothingToPay(page);
   await expect(button(card(page), "Try again")).toBeEnabled();
 });
+
+for (const delay of ["headers", "body", "expired", "ended"] as const) {
+  test("paid Go live reconciles one accepted start after delayed " + delay, async ({ page }) => {
+    test.setTimeout(60_000);
+    const { visit, state, store, calls } = checkout();
+    await holdFirstStart(page, delay);
+    await visit(page, "host", origin);
+    await button(page, "Post").click();
+    await page.getByLabel("Live title").fill("Evening session");
+    await button(page, "Continue to payment").click();
+    await expect(button(page, "Copy link")).toBeVisible();
+    state.reserved = state.ready = true;
+    await comeBack(page);
+    await button(page, "Open camera").click();
+    await button(page, "Go live").click();
+    await expect.poll(() => store.broadcasts.size).toBe(1);
+    if (delay === "expired" || delay === "ended") {
+      await expect(page.getByText(/Don’t pay again/)).toBeVisible({ timeout: 16_000 });
+      await page.evaluate(() => window.dispatchEvent(new Event("late-start")));
+      await expect(button(page, "End live")).toHaveCount(0);
+      expect(calls.filter(c => c.includes("/file/"))).toEqual([]);
+    } else {
+      await expect(button(page, "End live")).toBeVisible({ timeout: 16_000 });
+    }
+    expect(store.setups.size).toBe(1);
+    expect(store.broadcasts.size).toBe(1);
+    expect(state.camera).toBe(1);
+    expect(calls.filter(c => c.endsWith("/go-live"))).toHaveLength(2);
+  });
+}

@@ -1,3 +1,4 @@
+import { memberFetch, publicService } from "../live/member-service.ts";
 import { practiceReadSignal } from "../live/practice-read.ts";
 import { chainWaitCode, chainWaitWords } from "../live/chain-wait.ts";
 import { accountRestrictedSentence, isAccountRestricted, setAccountRestricted } from "../live/account-restricted.ts";
@@ -105,7 +106,7 @@ export async function learningRequest<T>(
       },
     );
   async function requireCurrentAccount() {
-    const response = await fetch("/api/session", {
+    const response = await memberFetch("/api/session", {
       credentials: "same-origin",
       cache: "no-store",
       signal,
@@ -119,12 +120,12 @@ export async function learningRequest<T>(
           ? "You were signed out. Sign in again."
           : "That didn’t work. Try again.",
       );
-    const session = (await response.json()) as { mossAddress?: string; blocked?: boolean } | null;
+    const session = (await response.json()) as { mossAddress?: string; blocked?: boolean; csrf?: string } | null;
     if (session?.blocked === true) {
       setAccountRestricted(true);
       throw new LearningServiceError(403, "account_blocked", accountRestrictedSentence());
     }
-    if (session?.mossAddress?.toLowerCase() !== options.account.toLowerCase())
+    if (session?.mossAddress?.toLowerCase() !== options.account.toLowerCase() || (publicService && session?.csrf !== options.csrf))
       throw new LearningServiceError(
         401,
         "study_account_changed",
@@ -145,14 +146,16 @@ export async function learningRequest<T>(
   let response: Response | undefined;
   let value: T & { error?: unknown };
   try {
-    response = await fetch(path, {
+    response = await memberFetch(path, {
       method,
       credentials: "same-origin",
       cache: "no-store",
       signal,
       headers: {
         accept: "application/json",
-        "x-study-account": options.account,
+        ...(publicService && path.startsWith("/api/public/") ? {} : {
+          "x-study-account": options.account, ...(publicService && { "x-csrf-token": options.csrf }),
+        }),
         ...(options.body === undefined
           ? {}
           : {
