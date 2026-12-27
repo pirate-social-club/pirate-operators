@@ -86,6 +86,10 @@ async function open(set: Partial<typeof server> = {}, path = "/#/publish") {
   host = document.body.appendChild(document.createElement("div"));
   host.id = "app";
   vi.resetModules();
+  if (path.startsWith("/posts/")) {
+    vi.stubGlobal("pirateEarlyReads", undefined);
+    await import("../src/live/early-reads.ts");
+  }
   const app = await import("../src/live/entry.tsx");
   dispose = app.disposeApplication;
 }
@@ -337,4 +341,28 @@ test("the wallet page stops loading when the community fails after the capabilit
   await new Promise((resolve) => setTimeout(resolve, 500));
   fail();
   await until(() => !text().includes("Loading wallet…") && button("Try again"));
+});
+
+test.each(["ready", "stalled"])("a shared watch keeps its player and existing session with a %s community read", async state => {
+  // Consume the optional page contract, including on a branch predating its UI.
+  let attached: ReturnType<typeof import("../src/live/live-chat-client.ts").createLiveChat> | undefined;
+  vi.doMock("../src/media/live-watch.tsx", () => ({
+    LiveWatchPage(props: { chat?: typeof attached }) {
+      attached = props.chat;
+      return document.createElement("video");
+    },
+  }));
+  try {
+    await open(state === "stalled" ? { community: new Promise<void>(() => {}) } : {}, "/posts/tonight/");
+    const player = await until(() => host.querySelector("video"));
+    expect(server.sessionReads).toBe(0);
+    expect(attached?.access()).toBe("signed-out");
+    attached!.signIn();
+    await vi.waitFor(() => expect(attached?.access()).toBe("ready"), { timeout: 3000 });
+    expect(server.sessionReads).toBe(1);
+    expect(host.querySelector("video")).toBe(player);
+    expect(asked.some(path => path.startsWith("/api/live-chat/"))).toBe(false);
+  } finally {
+    vi.doUnmock("../src/media/live-watch.tsx");
+  }
 });
