@@ -325,6 +325,11 @@ test("private Live installed media read, restart, replacement and retirement thr
   const manifest = "/api/public/live/" + postId + "/live.m3u8";
   await read(200, rewritten, manifest);
   assert.equal(feedReads, 1);
+  await t.test("the phone playlist names the installed reader's own file", async () => {
+    const phone = await worker!.dispatchFetch(origin + manifest, { headers: { "x-pirate-live-playlist": "relative" } });
+    assert.equal(phone.status, 200);
+    assert.equal(await phone.text(), playlist);
+  });
   for (status of [201, 202, 203, 206]) {
     await t.test("refuse inline playlist with status " + status, async () => {
       const before = feedReads;

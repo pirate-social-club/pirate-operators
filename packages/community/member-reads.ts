@@ -31,6 +31,7 @@ export function phoneRead(path: string) {
       /^\/api\/public\/posts\/0x[0-9a-f]{64}\/artwork$/.test(path)) return "image";
   if (/^\/api\/public\/authors\/0x[0-9a-f]{64}\/media\/(avatar|cover)\/[0-9a-f]{64}\.png$/.test(path)) return "image";
   if (publicRead(path) || publicAuthor(path) || path === "/api/live/posts" ||
+      /^\/api\/public\/live-payment\/[a-f0-9]{64}$/.test(path) ||
       /^\/api\/public\/live-post\/[a-z0-9][a-z0-9-]{1,80}$/.test(path) ||
       /^\/api\/public\/live\/0x[0-9a-f]{64}$/.test(path)) return "json";
   if (/^\/api\/public\/posts\/0x[0-9a-f]{64}\/audio$/.test(path)) return "audio";

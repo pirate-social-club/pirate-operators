@@ -5,7 +5,10 @@ import { parseSiweMessage } from "viem/siwe";
 import { verifyLoginOffline } from "../harness/login-verifier.ts";
 import { parseWeb2Configuration } from "../packages/community/web2-config-manifest.ts";
 import { web2ProfileDocument } from "../packages/community/web2-directory.ts";
-import { communityFetch, type CommunityEnv } from "../services/community-application.ts";
+import { communityFetch, type CommunityDependencies, type CommunityEnv } from "../services/community-application.ts";
+import { LIVE_ROOM } from "../packages/community/live.ts";
+import { liveOrders } from "../services/community-live-evidence.ts";
+import { createSwarmLiveTransport, publicationConfiguration } from "../services/community-live-swarm.ts";
 import { communityRuntime } from "./community-runtime.ts";
 import { a, h, web2DirectoryFixture } from "./fixtures/web2-directory.ts";
 
@@ -34,12 +37,28 @@ async function fixture(t: TestContext, origins?: string[]) {
     freshness: { maxSafeBlockAgeSeconds: "300" },
   };
   const state = { time: Date.now(), slow: false, afterProof: () => {} };
+  const live: Partial<CommunityEnv> = {};
+  const ports: Partial<CommunityDependencies> = {};
+  const enableHost = () => {
+    const owner = a("2");
+    Object.assign(live, {
+      LIVE_HOST_WALLET: address, LIVE_PAID_OWNER: owner,
+      LIVE_SWARM_NODE_URL: "https://writer.invalid", LIVE_SWARM_GATEWAY_URL: "https://gateway.invalid",
+      LIVE_SWARM_FEED_PRIVATE_KEY: "99".repeat(32),
+      COMMUNITY_PIN_SERVICE: { fetch: async () => Response.json({ bytes: LIVE_ROOM, below: 0 }) },
+    });
+    const writer = createSwarmLiveTransport(db, media, publicationConfiguration(live)!, { recoverOnStart: false });
+    ports.releaseRuntime = () => ({ liveTransport: writer }) as ReturnType<NonNullable<CommunityDependencies["releaseRuntime"]>>;
+    ports.liveStartAdmission = liveOrders(db, owner, { observe: async () => null, checkLocal: async () => true }, () => state.time).admission;
+    ports.liveOrderQuote = async () => ({ chainId: 100, order: h("5"), pricePerBlock: "209528",
+      perChunk: String(209528n * 138240n), first: 10, last: 30, observedAtMs: state.time, expiresAtMs: state.time + 600_000 });
+  };
   const send = (path: string, init?: RequestInit) => communityFetch(
     new Request(origin + path, init), {
-      DB: db, MEDIA: media, COMMUNITY_NAME: config.app.label, APPLICATION_PROFILE_HASH: h("a"),
+      ...live, DB: db, MEDIA: media, COMMUNITY_NAME: config.app.label, APPLICATION_PROFILE_HASH: h("a"),
       COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(deployment),
     } as CommunityEnv, {
-      now: () => state.time, configuration: async () => current, freshConfiguration: async () => current,
+      ...ports, now: () => state.time, configuration: async () => current, freshConfiguration: async () => current,
       settledConfiguration: async () => current, onlySlow: () => state.slow,
       verifyLogin: async (...args) => {
         const valid = await verifyLoginOffline(...args);
@@ -82,7 +101,7 @@ async function fixture(t: TestContext, origins?: string[]) {
     assert.ok(/^[0-9a-f]{64}$/.test(token));
     return { token, proof };
   };
-  return { db, current, origin, send, named, state, deployment, challenge, login };
+  return { db, current, origin, send, named, state, deployment, challenge, login, enableHost };
 }
 
 test("without approval the anonymous bootstrap and existing refusal and cookie boundaries remain intact", async t => {
@@ -540,4 +559,78 @@ test("named profile change keeps the account and canonical identity through rece
     communityId: current.communityId, items: [] });
   assert.equal((await named("logout", {}, token)).status, 200);
   assert.equal((await put()).status, 401);
+});
+
+test("named Live extends just this lease and an independent payer can only reserve and review the issued order", async t => {
+  const { login, named, send, enableHost, state, db, current } = await fixture(t, [page, other]);
+  enableHost();
+  const began = state.time, end = began + 30 * 86400_000;
+  const { token } = await login(), second = await login();
+  const session = async (value: string) => (await named("session", {}, value)).json() as Promise<{
+    liveHost: boolean; livePaid: boolean; expiresAt: number; liveRemainingMs: number;
+  }>;
+  const view = await session(token);
+  assert.equal(view.liveHost, true);
+  assert.equal(view.livePaid, true);
+  assert.equal(view.expiresAt, began + lease);
+  assert.equal(view.liveRemainingMs, end - began);
+  const action = (path: string, value?: string, body?: object | null, origin = page) =>
+    send("/api/named/actions/" + path, { method: body === undefined ? "GET" : "POST",
+      headers: { origin, ...(body && json), ...(value && { authorization: "Bearer " + value }) },
+      body: body ? JSON.stringify(body) : undefined });
+  const check = async (answer: Response, status = 200) => {
+    assert.equal(answer.status, status, await answer.clone().text());
+    assert.equal(answer.headers.get("set-cookie"), null);
+    return answer.json() as Promise<Record<string, string>>;
+  };
+  const title = "Evening session";
+  const setup = () => action("live/setup", token, { requestId: crypto.randomUUID(), title });
+  const created = await check(await setup(), 201);
+  assert.equal((await session(token)).expiresAt, began + 2 * lease);
+  assert.equal((await session(second.token)).expiresAt, began + lease);
+  const invite = created.reservationPath!.split("/").pop()!;
+  const link = "payer/live/payer/live-invite/" + invite;
+  const sponsor = privateKeyToAccount(generatePrivateKey());
+  const challenge = await check(await action(link + "/challenge", undefined, { address: sponsor.address }));
+  assert.equal(parseSiweMessage(challenge.message!).uri, page + "/#/live-invite/" + invite);
+  const signature = await sponsor.signMessage({ message: challenge.message! });
+  const opened = await check(await action(link + "/verify", undefined, { id: challenge.id, signature }));
+  assert.match(opened.token!, /^[a-f0-9]{64}$/);
+  assert.equal(opened.title, title);
+  const reserve = "payer/live/setup/reserve/" + invite;
+  for (const denied of await Promise.all([action(reserve, token, null), action(link, opened.token, undefined, other),
+    action(link.slice(0, -64) + "b".repeat(64), opened.token), action("live/active", opened.token),
+    action("uploads", opened.token), named("session", {}, opened.token)]))
+    await check(denied, 401);
+  await check(await action(reserve, opened.token, null));
+  await check(await action(reserve, opened.token, null));
+  const id = (created.setup as unknown as { id: string }).id;
+  const issued = await check(await action("live/setup/" + id + "/payment-link", token, null));
+  const payment = await check(await action(link + "/continue", opened.token, null));
+  assert.equal(payment.sponsorUrl, issued.sponsorUrl);
+  const handle = payment.sponsorUrl!.split("/").pop()!;
+  const review = "payer/live/payment-review/" + handle;
+  await check(await action(review, opened.token), 401);
+  const order = await check(await action(review, payment.token));
+  assert.equal(order.handle, handle);
+  assert.equal(Number(order.chainId), 100);
+  assert.equal((await db.prepare("SELECT * FROM live_paid_orders").all()).results.length, 1);
+  current.app.memberOrigins = [page];
+  await check(await action(review, payment.token), 401);
+});
+
+test("less than a day before the fixed end refuses named setup before any checkout", async t => {
+  const { login, send, enableHost, state, db } = await fixture(t, [page]);
+  enableHost();
+  const { token } = await login();
+  const end = state.time + 30 * 86400_000;
+  await db.prepare("UPDATE community_sessions SET expires_at=?").bind(end - 1).run();
+  state.time = end - 86400_000 + 1;
+  const response = await send("/api/named/actions/live/setup", {
+    method: "POST", headers: { origin: page, ...json, authorization: "Bearer " + token },
+    body: JSON.stringify({ requestId: crypto.randomUUID(), title: "Too late" }),
+  });
+  assert.equal(response.status, 401);
+  assert.equal((await response.json() as { error: string }).error, "live_session_expiring");
+  assert.equal((await db.prepare("SELECT * FROM live_paid_orders").all()).results.length, 0);
 });

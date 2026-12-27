@@ -11,7 +11,7 @@ import { openRegularNoSymlinkFile } from "./hns-redirect-entrance.ts";
 import { pipeline } from "node:stream/promises";
 import { createInterface } from "node:readline";
 import { phoneActions, type ActionTimes } from "./phone-actions.ts";
-import { uploadPaths } from "../../packages/community/member-actions.ts";
+import { liveEndPattern, uploadPaths } from "../../packages/community/member-actions.ts";
 import { phoneRead, singleSong } from "../../packages/community/member-reads.ts";
 import { hash, type OperationLease } from "./backend-state.ts";
 import { addressAnswer, type PhoneAddress } from "./phone-address.ts";
@@ -20,6 +20,7 @@ import type { PublicIngress } from "./public-ingress.ts";
 // The IP and the name share one socket. TLS clients omit SNI for an IP.
 // Each HTTP route checks its own pair before any request can leave Caddy.
 export function phoneSite({ ipv4 }: PhoneAddress) {
+  const end = "method('POST') && {http.request.orig_uri}.matches('" + liveEndPattern + "')";
   return `https://${ipv4} {
   tls {
     renewal_window_ratio 0.5
@@ -35,6 +36,8 @@ export function phoneSite({ ipv4 }: PhoneAddress) {
     method PUT
     path ${uploadPaths().join(" ")}
   }
+  @liveEnd expression \`${end}\`
+  @ordinary expression \`!(${end})\`
   @proxyAuth header Proxy-Authorization *
   @upgrade header Upgrade *
   @wrongTarget expression \`!{http.request.orig_uri}.startsWith("/") || {http.request.orig_uri} != {http.request.uri}\`
@@ -55,7 +58,11 @@ export function phoneSite({ ipv4 }: PhoneAddress) {
         compression off
       }
     }
-    timeouts {
+    timeouts @liveEnd {
+      read_timeout 5s
+      write_timeout 80s
+    }
+    timeouts @ordinary {
       read_timeout 5s
       write_timeout 25s
     }
@@ -371,6 +378,7 @@ async function forward(p: PublicIngress, pool: Pool, req: IncomingMessage, res: 
       signal, timeout: 20000,
       headers: {
         Host: new URL(p.origin).host, "X-Pirate-Setup-Peer": "external", "Accept-Encoding": "identity",
+        ...(kind === "playlist" && { "X-Pirate-Live-Playlist": "relative" }),
         ...(validator && { "If-None-Match": validator }),
         ...(range && { Range: range }),
         ...(range && req.headers["if-range"] && { "If-Range": req.headers["if-range"] }),

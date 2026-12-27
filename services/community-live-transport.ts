@@ -51,7 +51,7 @@ export interface LiveMediaTransport {
   resume?(broadcast: LiveBroadcastView, revision: number, captureId: string): Promise<void>;
   accept(input: LiveTransportUpload): Promise<void>;
   /** `withinMs` can shorten the transport's own limit for a viewer's read. */
-  readPlaylist(broadcast: LiveBroadcastView, withinMs?: number): Promise<Uint8Array | null>;
+  readPlaylist(broadcast: LiveBroadcastView, withinMs?: number, relative?: boolean): Promise<Uint8Array | null>;
   readMedia(broadcast: LiveBroadcastView, path: string): Promise<Uint8Array | null>;
   status(broadcast: LiveBroadcastView): Promise<LivePublicationView>;
   journal?(broadcast: LiveBroadcastView): Promise<LivePublicationJournal>;
@@ -62,6 +62,34 @@ export interface LiveMediaTransport {
   recover(): Promise<void>;
   close(): void;
 }
+/** After feed verification, name only the pieces this broadcast already
+ * serves. Never resolve a URL from the playlist or use a segment's position
+ * as its filename. Resumed recordings can change initialization files. */
+export function relativeLivePlaylist(verified: Uint8Array, gateway: string,
+  rows: readonly Pick<LivePublicationJournalEvent, "kind" | "path" | "reference">[]) {
+  // Match readMedia's last reference for each path.
+  const latest = new Map<string, string>();
+  for (const { kind, path, reference } of rows)
+    if (kind === "media" && reference) latest.set(path, reference);
+  const names = new Map<string, string>();
+  for (const [name, reference] of latest)
+    if (/^[0-9a-f]{64}$/.test(reference)) names.set(gateway + "/bzz/" + reference + "/", name);
+  const lines = new TextDecoder().decode(verified).split("\n");
+  for (const [i, line] of lines.entries()) {
+    const text = line.trim();
+    if (!text) continue;
+    const map = /^#EXT-X-MAP:URI="([^"]+)"$/.exec(text);
+    if (!map && text.startsWith("#")) {
+      if (text.includes("URI=") || text.startsWith("#EXT-X-MAP:")) return null;
+      continue;
+    }
+    const name = names.get(map ? map[1]! : text);
+    if (!name || !(map ? /^init(?:-r[1-9]\d{0,8})?\.m4s$/ : /^segment-[1-9]\d{0,8}\.m4s$/).test(name)) return null;
+    lines[i] = map ? '#EXT-X-MAP:URI="' + name + '"' : name;
+  }
+  return new TextEncoder().encode(lines.join("\n"));
+}
+
 export function localPublication(): LivePublicationView {
   return {
     mode: "local-service",

@@ -9,8 +9,9 @@ import { PostKindsContext, type PostKinds } from "../media/post-page.tsx";
 import { createPhoneLayout } from "../media/reference/src/features/shell/composing-surface.tsx";
 import { transactionHref } from "../media/live-storage-payment.tsx";
 import { hostChat } from "./live-chat-client.ts";
+import { publicService } from "./member-service.ts";
 import { browserLivePorts } from "../media/live-host-ports.ts";
-import { rememberedDeadline, serverClock } from "../media/live-site-time.ts";
+import { liveSessionWallEnd, rememberedDeadline, serverClock } from "../media/live-site-time.ts";
 import { CheckoutUnavailable, diskFull, diskUnknown, liveCheckout, liveHeld, networkUnconfirmed, networkWait, waitOver } from "./live-checkout.ts";
 import { liveStatusLocale, wordsAttrs } from "../live-status-locale.ts";
 import { message } from "../locale.ts";
@@ -19,7 +20,7 @@ import { CopyLink, createClockOff, hasWallet, LiveOrder, PayFrame, PayHere } fro
 
 interface HostProps {
   csrf: () => string;
-  host: { mossAddress: string; livePaid?: true; expiresAt?: number; expiresInMs?: number };
+  host: { mossAddress: string; livePaid?: true; liveRemainingMs?: number; expiresAt?: number; expiresInMs?: number };
   onClose: () => void;
   /** The row of kinds above the title. */
   kinds?: PostKinds;
@@ -39,6 +40,12 @@ export function LiveBroadcastMount(props: HostProps) {
 
 function sessionDeadlineMono(host: HostProps["host"], mountedAt: number): number | undefined {
   const remembered = rememberedDeadline(host);
+  if (host.liveRemainingMs !== undefined && host.expiresInMs !== undefined && Number.isSafeInteger(host.liveRemainingMs)) {
+    const mono = (remembered === undefined ? mountedAt : remembered - host.expiresInMs) + host.liveRemainingMs;
+    // The monotonic clock may pause even after the session body was read.
+    const wall = liveSessionWallEnd.get(host);
+    return wall === undefined ? mono : Math.min(mono, performance.now() + (wall - Date.now()));
+  }
   if (remembered !== undefined) return remembered;
   return typeof host.expiresInMs === "number" && Number.isSafeInteger(host.expiresInMs)
     ? mountedAt + Math.max(0, host.expiresInMs)
@@ -46,6 +53,8 @@ function sessionDeadlineMono(host: HostProps["host"], mountedAt: number): number
 }
 
 function broadcastChat(props: HostProps) {
+  // The static page is not the service. Host chat still polls same-origin.
+  if (publicService) return {};
   const { chat, onGoLive, dispose } = hostChat({ csrf: props.csrf, signIn: () => props.signIn?.() });
   onCleanup(dispose);
   return { chat, onGoLive };
@@ -155,12 +164,36 @@ function PaidLiveHost(props: HostProps) {
     const server = clock.serverNow();
     return server !== undefined ? performance.now() + Math.max(0, props.host.expiresAt - server) : undefined;
   };
-  const expiring = () => {
-    if (sessionExpiring()) return true;
+  const timeToSignIn = () => {
     const mono = sessionMono();
-    if (mono !== undefined) return mono - performance.now() < LIVE_MIN_SESSION_MS;
-    if (props.host.expiresAt === undefined) return false;
-    return props.host.expiresAt - Date.now() < LIVE_MIN_SESSION_MS;
+    const left = mono !== undefined ? mono - performance.now()
+      : props.host.expiresAt !== undefined ? props.host.expiresAt - Date.now() : Infinity;
+    return left - LIVE_MIN_SESSION_MS;
+  };
+  // A quote or invitation can stay open across the sign-in boundary.
+  const [checkTime, setCheckTime] = createSignal(0);
+  const recheck = () => setCheckTime(n => n + 1);
+  document.addEventListener("visibilitychange", recheck);
+  window.addEventListener("pageshow", recheck);
+  window.addEventListener("focus", recheck);
+  onCleanup(() => {
+    document.removeEventListener("visibilitychange", recheck);
+    window.removeEventListener("pageshow", recheck);
+    window.removeEventListener("focus", recheck);
+  });
+  createEffect(() => { checkTime(); return timeToSignIn(); }, left => {
+    if (!Number.isFinite(left) || left < 0) return;
+    const timer = setTimeout(recheck, Math.min(left + 1, 2_147_483_647));
+    return () => clearTimeout(timer);
+  });
+  const expiring = () => {
+    checkTime();
+    return sessionExpiring() || timeToSignIn() < 0;
+  };
+  // A click can be the first event after waking, before timers or focus.
+  const blockPayment = () => {
+    recheck();
+    return expiring();
   };
   const [releaseNotice, setReleaseNotice] = createSignal("");
   const [otherPurchaseNotice, setOtherPurchaseNotice] = createSignal(false);
@@ -363,10 +396,10 @@ function PaidLiveHost(props: HostProps) {
             <Show when={captureNotice()}><p class="text-center text-muted-foreground">{captureNotice()}</p></Show>
             <Show when={canPayHere()}>
               <Show when={!clockOff()} fallback={<Button class="w-full" size="lg" disabled>{words.pay}</Button>}>
-                <PayHere route="live-invite" handle={invite()} label={words.pay} />
+                <PayHere route="live-invite" blocked={blockPayment} handle={invite()} label={words.pay} />
               </Show>
             </Show>
-            <CopyLink route="live-invite" handle={invite()} variant={canPayHere() ? "secondary" : undefined}
+            <CopyLink route="live-invite" blocked={blockPayment} handle={invite()} variant={canPayHere() ? "secondary" : undefined}
               words={{ copy: words.copyLink, copied: words.copied, field: words.inviteLink }} />
             <Button class="w-full" size="lg" variant="ghost" onClick={() => setInvitation(undefined)}>{words.changeTitle}</Button>
           </>} />}
@@ -377,7 +410,7 @@ function PaidLiveHost(props: HostProps) {
       const { setup } = untrack(reservation)!;
       return <LiveOrder handle={handle} community={setup.communityId} client={client}
         payer={props.host.mossAddress} current={currentToken} leave={props.onClose} signIn={props.signIn}
-        share={{ title: setup.title, warning: captureNotice() }}
+        share={{ title: setup.title, warning: captureNotice(), expiring, blockPayment }}
         released={renew}
         ready={tx => setCapture({setup, handle, tx})} />;
     }}

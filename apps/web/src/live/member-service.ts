@@ -82,6 +82,7 @@ function generation() {
 export const memberGeneration = generation();
 const tabScope = "pirate.named-member.scope", tabToken = "pirate.named-member.token";
 let scope = "";
+export const namedGrant = () => scope;
 let session: { token: string; marker: string; until: number; stored: boolean } | undefined;
 let attempt = 0;
 // The standalone early script can issue only public reads. Only the main
@@ -274,7 +275,7 @@ function sendMemberRequest(path: string, init: RequestInit, transport = fetch) {
 
   const tab = session;
   const guardedPublicRead = globalThis.window?.pirateAddressGuard &&
-    (/^\/api\/public\/posts\/0x[a-f0-9]{64}\/audio$/.test(path) || (memberGeneration && publicAuthor(path)));
+    (path === "/api/live/posts" || /^\/api\/public\/posts\/0x[a-f0-9]{64}\/audio$/.test(path) || (memberGeneration && publicAuthor(path)));
   if (scope && actions && tab && globalThis.window?.pirateAddressGuard && !guardedPublicRead && !publicRead(path) &&
       !["/api/auth/challenge", "/api/auth/verify", "/api/session", "/api/logout"].includes(path))
     return actions().then(({ postFromPage }) =>

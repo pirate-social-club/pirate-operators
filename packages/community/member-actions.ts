@@ -22,18 +22,44 @@ interface Options {
   limit?: number;
   answer?: typeof jsonAnswer;
   connection?: "http" | { upload: string };
-  login?: "public" | "session";
+  login?: "public" | "session" | "payerLogin";
   evenBlocked?: true;
 }
 function rule(method: string, path: string, options: Options = {}) {
   const { query = "", limit = 0, answer = jsonAnswer, connection = "http", login } = options;
   const request: Record<string, RegExp> = { ...options.request };
-  if (login !== "public") request.authorization = /^Bearer [a-f0-9]{64}$/;
-  return { method, path: new RegExp("^" + (login ? "/api/named/" : actionPrefix) + path + query + "$"),
+  if (login !== "public" && login !== "payerLogin") request.authorization = /^Bearer [a-f0-9]{64}$/;
+  return { method, path: new RegExp("^" + (login && login !== "payerLogin" ? "/api/named/" : actionPrefix) + path + query + "$"),
     request, limit, answer, connection, evenBlocked: options.evenBlocked };
 }
 const write = { request: json, limit: 65536 };
+const setup = "live/setup/" + id, broadcast = "live/broadcast/" + id;
+const handle = "[a-f0-9]{64}", link = "payer/live/payer/live-(invite|payment)/" + handle;
+const confirm = "live/payment-confirmation/" + handle;
+export const liveEndPattern = "^" + actionPrefix + broadcast + "/end$";
+const capture = { "x-live-capture": uuid };
+const recording = { ...capture, "content-type": /^application\/octet-stream$/,
+  "x-live-upload-order": /^contiguous$/, "x-live-capture-completed-at-ms": /^[1-9]\d{0,15}$/ };
+const file = { limit: 16 * mib, connection: { upload: "live/broadcast/*/file/*" } };
 const routes = [
+  rule("GET", "live/(active|reserved-setup)"),
+  rule("POST", "live/setup", write),
+  rule("GET", setup + "(/payment-link)?"),
+  rule("POST", setup + "/payment-link"),
+  rule("POST", setup + "/go-live", { request: capture }),
+  rule("GET", broadcast),
+  rule("POST", broadcast + "/(resume|heartbeat|end)", { ...write, request: { ...json, ...capture } }),
+  rule("PUT", broadcast + "/file/(init\\.m4s|(master|live)\\.m3u8)", { ...file, request: recording }),
+  rule("PUT", broadcast + "/file/segment-[1-9][0-9]{0,8}\\.m4s", { ...file, request: { ...recording,
+    "x-live-segment-timing": /^\d{1,3}(?:\.\d{1,12})?,\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/ } }),
+  rule("POST", "(payer/)?" + confirm, { request: { "x-live-durations": /^1$/ } }),
+  rule("GET", link),
+  rule("POST", link + "/(challenge|verify)", { ...write, login: "payerLogin" }),
+  rule("POST", link + "/sign-out", write),
+  rule("POST", "payer/live/payer/live-invite/" + handle + "/continue"),
+  rule("POST", "payer/live/setup/reserve/" + handle),
+  rule("GET", "payer/live/payment-review/" + handle),
+  rule("POST", "payer/live/payment-progress/" + handle + "/(opened|sent)"),
   rule("POST", "(challenge|verify)", { ...write, login: "public" }),
   rule("POST", "(session|logout)", { ...write, login: "session" }),
   rule("GET", "profile/owner"),
@@ -75,8 +101,8 @@ const routes = [
 ];
 
 // Socket selection only. Admission still needs the complete rule below.
-export const uploadPaths = () => routes.flatMap(({ connection }) =>
-  connection === "http" ? [] : [actionPrefix + connection.upload]);
+export const uploadPaths = () => [...new Set(routes.flatMap(({ connection }) =>
+  connection === "http" ? [] : [actionPrefix + connection.upload]))];
 
 export function memberAction(path: string, method: string, headers: Headers, entrance = false) {
   const preflight = method === "OPTIONS";
@@ -91,10 +117,10 @@ export function memberAction(path: string, method: string, headers: Headers, ent
     if (!entrance && key === "x-pirate-setup-peer" && headers.get(key) === "external") continue;
     if (!preflight && fields.includes(key)) continue;
     if (preflight && (key === "access-control-request-method" || key === "access-control-request-headers")) continue;
-    if (key.startsWith("x-pirate-") || [
+    if (key.startsWith("x-pirate-") || key.startsWith("x-live-") || [
       "cookie", "proxy-authorization", "authorization", "content-encoding", "content-type",
       "idempotency-key", "x-csrf-token", "x-media-account", "x-study-account", "x-dance-account",
-      "x-live-payer", "range", "upgrade",
+      "range", "upgrade",
     ].includes(key)) return;
   }
   if (preflight) {

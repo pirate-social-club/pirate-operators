@@ -1779,6 +1779,22 @@ async function communityFetchBusiness(
       checkedConfiguration(
         await (web2 && fresh ? freshAuthority(ports, deployment)() : ports.configuration()),
       );
+    const hostAvailable = (wallet: string, sessionConfig: CommunityConfig | null) => {
+      if (!livePaymentSelected(env, ports)) return isLiveHost(env, wallet);
+      const owner = env.LIVE_PAID_OWNER;
+      const reader = ports.liveStartAdmission;
+      if (!sessionConfig || !owner || liveHostWallet(env) !== wallet.toLowerCase() ||
+          reader?.owner !== owner || typeof reader.read !== "function" || typeof reader.confirm !== "function" ||
+          typeof ports.liveOrderQuote !== "function" ||
+          "LIVE_PAYMENT_STATUS" in env) return false;
+      // Session discovery can offer checkout only with a matching writer.
+      // Every host action still verifies the setup and purchase independently.
+      try {
+        return livePaidWriterMatches(ports.releaseRuntime?.(sessionConfig)?.liveTransport, env, owner);
+      } catch {
+        return false;
+      }
+    };
     const settledMember = async () => {
       insist(ports.settledConfiguration, "community_authority_unavailable", 503);
       const current = checkedConfiguration(await ports.settledConfiguration());
@@ -2681,23 +2697,7 @@ async function communityFetchBusiness(
             sessionPublisher(session.account_id, session.wallet, sessionConfig, onDegraded),
             sessionDanceBootstrap(session.wallet, sessionConfig, onDegraded),
           ]);
-      const hostAvailable = () => {
-        if (!livePaymentSelected(env, ports)) return isLiveHost(env, session.wallet);
-        const owner = env.LIVE_PAID_OWNER;
-        const reader = ports.liveStartAdmission;
-        if (!sessionConfig || !owner || liveHostWallet(env) !== session.wallet.toLowerCase() ||
-            reader?.owner !== owner || typeof reader.read !== "function" || typeof reader.confirm !== "function" ||
-            typeof ports.liveOrderQuote !== "function" ||
-            "LIVE_PAYMENT_STATUS" in env) return false;
-        // Session discovery can offer checkout only with a matching writer.
-        // Every host action still verifies the setup and purchase independently.
-        try {
-          return livePaidWriterMatches(ports.releaseRuntime?.(sessionConfig)?.liveTransport, env, owner);
-        } catch {
-          return false;
-        }
-      };
-      const liveHost = hostAvailable();
+      const liveHost = hostAvailable(session.wallet, sessionConfig);
       const view: CommunitySessionView = {
         authenticated: true,
         ...(sessionConfig && !ports.onlySlow?.() && !sessionDegraded
@@ -3221,7 +3221,9 @@ async function communityFetchBusiness(
         config.configurationRevision > 2) insist(false, "named_member_revision_unsupported", 409);
     if (named && memberAccess(config)) {
       return await namedMember(request, named[1], env.DB, deployment.planId, security, reply,
-        settledMember, ports.verifyLogin, ports.now ?? Date.now, sessionPublisher);
+        settledMember, ports.verifyLogin, ports.now ?? Date.now, sessionPublisher,
+        (wallet, settled) => hostAvailable(wallet, settled)
+          ? { liveHost: true, ...(paidLiveSelected(env) && { livePaid: true }) } : {});
     }
     /** The Dance runtime this release installed, or null when its inputs do
      * not verify. */

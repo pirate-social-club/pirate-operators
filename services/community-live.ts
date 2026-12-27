@@ -19,6 +19,7 @@ import { captureExpired, interruptionAt, segmentTiming, LIVE_GRACE_MS, LIVE_SILE
 import {
   accountSession,
   authenticatedWrite,
+  hostSessionUntil,
   type AccountSession,
   type AuthContext,
 } from "../packages/community/accounts.ts";
@@ -740,8 +741,9 @@ function requirePaidHost(env: LiveEnv, session: AccountSession, transport: LiveM
   return { hostWallet, paidOwner };
 }
 
-function requireLiveSessionTime(session: AccountSession, nowMs: number) {
-  insist(session.expires_at - nowMs >= LIVE_MIN_SESSION_MS, "live_session_expiring", 401);
+async function requireLiveSessionTime(request: Request, db: D1Database, session: AccountSession, nowMs: number) {
+  const until = await hostSessionUntil(request, db, session, nowMs, LIVE_MIN_SESSION_MS);
+  insist(until - nowMs >= LIVE_MIN_SESSION_MS, "live_session_expiring", 401);
 }
 
 function requireSetupHost(
@@ -846,14 +848,15 @@ async function sharedPublicPlaylist(
       publicFileRefusal(stored, path, now())) return null;
   const version = await publicPlaylistVersion(env, stored);
   if (!version) return null;
+  const relative = request.headers.get("x-pirate-live-playlist") === "relative";
   const bytes = await sharePlaylistRead({
-    database: env.DB, broadcast: `${communityId}/${stored.id}`, version, waitUntil,
+    database: env.DB, broadcast: `${communityId}/${stored.id}` + (relative ? "/relative" : ""), version, waitUntil,
     budgetMs: PLAYLIST_VIEWER_BUDGET_MS,
     async read(budgetMs) {
       insist(budgetMs > 0, "live_playlist_unavailable", 503);
       const deadline = Date.now() + budgetMs;
       const transport = broadcastTransport(stored, (await resolveLivePorts(env, authority)).liveTransport);
-      const playlist = await transport?.readPlaylist(stored, deadline - Date.now());
+      const playlist = await transport?.readPlaylist(stored, deadline - Date.now(), relative);
       insist(playlist, "live_media_not_found", 404);
       return playlist;
     },
@@ -1369,7 +1372,7 @@ export async function communityLiveApi(
     const playbackTransport = broadcastTransport(stored, configuredTransport);
     if (playbackTransport) {
       const bytes = path.endsWith(".m3u8")
-        ? await playbackTransport.readPlaylist(stored)
+        ? await playbackTransport.readPlaylist(stored, undefined, request.headers.get("x-pirate-live-playlist") === "relative")
         : await playbackTransport.readMedia(stored, path);
       insist(bytes, "live_media_not_found", 404);
       if (privateRead) {
@@ -1418,7 +1421,7 @@ export async function communityLiveApi(
     insist(request.method === "POST", "method_not_allowed", 405);
     const session = await authenticatedWrite(request, env.DB, context);
     requireSetupHost(env, session, livePorts, paidStart);
-    requireLiveSessionTime(session, nowMs);
+    await requireLiveSessionTime(request, env.DB, session, nowMs);
     const body = object(await jsonBody(request));
     exact(body, ["requestId", "title"]);
     const requestId = text(body.requestId, 128);
@@ -1602,7 +1605,7 @@ export async function communityLiveApi(
       insist(false, "live_admission_migration_required", 503);
     }
     await requireReleased(env, "broadcasts");
-    requireLiveSessionTime(session, nowMs);
+    await requireLiveSessionTime(request, env.DB, session, nowMs);
     const broadcastId = crypto.randomUUID();
     const postId = publicId();
     const slug = liveSlug(stored.title, postId);

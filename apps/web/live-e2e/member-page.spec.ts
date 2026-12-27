@@ -9,6 +9,7 @@ import { gzipSync } from "node:zlib";
 import { setTimeout as pause } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { packedLive } from "./fixtures/member-live.ts";
 import { MEDIA_VERSION } from "../../../packages/community-media/contracts.ts";
 import { catalogAuthorId, catalogPostId, catalogAudioPath, policy, wav } from "./community-fixture.ts";
 
@@ -1653,3 +1654,11 @@ for (const pageOrigin of [canonicalOrigin, "https://community.eth", host]) {
     await expect(page).toHaveTitle(name);
   });
 }
+
+for (const delay of ["headers", "body", "expired", "ended", "short", "return", "pause", "gateway", "delayed", "queued",
+  "sleep-reserved", "sleep-visible", "sleep-pay", "sleep-copy"] as const)
+  test("packed Live with independent payer and " + delay, async ({ page, browser }) => {
+    test.setTimeout(100_000);
+    await packedLive(page, browser, async target => { await phone(target, host); },
+      { host, origin, communityId, canonicalOrigin }, delay);
+  });
