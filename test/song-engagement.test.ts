@@ -852,3 +852,83 @@ for (const enrollment of ["ordinary", "named"]) {
     t.diagnostic("One admitted account across both routes. The copied store cannot enroll or write.");
   });
 }
+
+// Both requests have already seen no membership when the first comment commits.
+for (const route of ["ordinary", "named"]) {
+  test(`${route} overlapping first comment recovers the committed target after a lost reply`,
+    { timeout: 180_000 }, async t => {
+    const f = await web2FirstSongFixture({ http: true, memberOrigins: pages, authorizationVersion: 2 });
+    t.after(f.close);
+    const { fetch: call, env, db, configuration, deployment } = f.application;
+    const { communityId } = configuration();
+    const poster = await f.login();
+    await f.publish(poster);
+    const { posts } = await (await call("/api/feed")).json() as { posts: { manifest: { postId: string } }[] };
+    const { postId } = posts[0].manifest;
+    const path = (route === "named" ? "/api/named/actions" : "/api") + "/posts/" + postId + "/engagement";
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (route === "named") {
+      const bearer = token(), end = Date.now() + 300_000;
+      await db.prepare(`INSERT INTO community_sessions
+        SELECT ?, community_id, ?, account_id, binding_id, ?, ? FROM community_sessions WHERE session_hash=?`)
+        .bind(hashText(bearer), "named-member:" + hashJson([deployment.planId, configuration(), pages[0]]),
+          "until:" + end + ":" + poster.session.mossAddress, end, hashText(poster.cookie.split("=")[1])).run();
+      Object.assign(headers, { origin: pages[0], authorization: "Bearer " + bearer });
+    } else Object.assign(headers, { origin: deployment.origin, cookie: poster.cookie, "x-csrf-token": poster.session.csrf });
+    const schema = await readFile("packages/community/song-engagement.sql", "utf8");
+    await db.batch(schema.split(";").map(part => part.trim()).filter(Boolean).map(sql => db.prepare(sql)));
+    let opens = 0, polls = 0;
+    env.SONG_ENGAGEMENT = songVerification({
+      purpose: "song-engagement", communityId, scope: songEngagementScope(communityId), appId: "offline-engagement",
+      enabled: () => true, membership: { database: db, current: () => true },
+    }, {
+      async open() { opens++; return { id: "local", launchUrl: "fixture://return" }; },
+      async subject() { polls++; return "123456789"; },
+    });
+    const read = () => success(call(path, { headers: route === "named"
+      ? { origin: pages[0], authorization: headers.authorization } : { cookie: poster.cookie } }));
+    const authorId = (await read()).viewer!.authorId;
+    const command = { communityId, authorId, requestId: crypto.randomUUID(), kind: "comment", parentId: null, body: "first" };
+    const send = (data: object) => call(path, { method: "POST", headers, body: JSON.stringify(data) });
+    await success(send({ ...command, verification: "open" }));
+    await success(send({ ...command, verification: "poll" }));
+    assert.equal((await read()).viewer?.access, "verified");
+
+    const overlap = async (commit: () => Promise<void>) => {
+      let published = false, ran = false;
+      const response = await communityFetch(new Request(deployment.origin + path, {
+        method: "POST", headers, body: JSON.stringify(command),
+      }), env, {
+        configuration: async () => configuration(),
+        freshConfiguration: async () => { published = true; return configuration(); },
+        settledConfiguration: async () => {
+          if (published && !ran) { ran = true; await commit(); }
+          return configuration();
+        },
+        verifyLogin: async () => assert.fail("unexpected login"),
+        creatorHealth: async () => assert.fail("unexpected creator service"),
+      });
+      assert.ok(ran, await response.clone().text());
+      return response;
+    };
+    let retry: Response | undefined;
+    const revoked = await overlap(async () => {
+      retry = await overlap(async () => {
+        // Discard the winning reply. Only the retry can supply the target ID.
+        assert.equal((await send(command)).status, 200);
+      });
+      await db.prepare("UPDATE song_memberships SET active=0").run();
+    });
+    assert.equal(revoked.status, 409);
+    assert.ok(retry);
+    const thread = await read();
+    assert.equal(thread.commentCount, 1);
+    assert.deepEqual([opens, polls], [1, 1]);
+    assert.deepEqual(await db.prepare(`SELECT (SELECT count(*) FROM song_commands) AS receipts,
+      (SELECT count(*) FROM song_participants) AS participants, (SELECT count(*) FROM song_memberships) AS members,
+      (SELECT count(*) FROM song_comments) AS comments`).first(), { receipts: 1, participants: 1, members: 1, comments: 1 });
+    await db.prepare("UPDATE song_memberships SET active=1").run();
+    assert.equal((await send({ ...command, body: "different" })).status, 409);
+    assert.deepEqual(await success(Promise.resolve(retry)), { requestId: command.requestId, targetId: thread.comments[0].id });
+  });
+}
