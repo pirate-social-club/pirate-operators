@@ -9,7 +9,7 @@ test("phone setup checks both keys and reconciles a lost Save reply without acti
   const previous = process.cwd();
   process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
   const { trivia, state, paths } = triviaProviders();
-  const f = await hostedWizardFixture({ publishing: true, scriptedInstallation: true, trivia });
+  const f = await hostedWizardFixture({ publishing: true, scriptedInstallation: true, telegram: false, trivia });
   try {
     await goLive(f);
     await context.addCookies([{ name: "wizard_fixture", value: "paired", url: f.origin }]);
@@ -72,10 +72,18 @@ test("phone setup checks both keys and reconciles a lost Save reply without acti
     await button("Save").click();
     await expect(row).toContainText("Saved, off");
     expect(saves).toBe(1);
+    await page.unroute("**/api/web2/trivia-setup");
     await page.reload();
     await openSettings(page);
     await row.click();
     await expect(page.getByText("GPT-6.3 Astra low")).toBeVisible();
+    await button("Edit model and limit").click();
+    await button("Refresh models").click();
+    await expect(button("Save changes")).toBeEnabled();
+    state.now += 16 * 60_000;
+    await button("Save changes").click();
+    await expect(page.getByText("The check expired. Try again.")).toBeVisible();
+    await expect(router).toHaveCount(0);
     await button("Replace Genius").click();
     await expect(genius).toHaveValue("");
     await genius.fill("declined");

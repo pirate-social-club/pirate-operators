@@ -24,7 +24,7 @@ export interface TriviaView {
 }
 export interface TriviaOutcome {
   action: "trivia-setup";
-  state: "ok" | "offline" | "rejected" | "saved" | "review";
+  state: "ok" | "offline" | "rejected" | "connection-saved" | "review";
   checkId?: string;
   check?: RouterCheck;
 }
@@ -109,14 +109,14 @@ export async function openCommunityTrivia(input: TriviaCustody & {
     const bytes = Buffer.concat([cipher.update(Buffer.from(sealed.ciphertext, "base64url")), cipher.final()]);
     try { return bytes.toString("utf8"); } finally { bytes.fill(0); }
   }
-  async function withKey<T>(use: (key: Uint8Array) => Promise<T>) {
+  async function withKey<T>(use: (key: Uint8Array) => Promise<T>, wait = true) {
     let acquired = false;
     return waitForKeyService(() => channel.withKey(keyRef, keyGeneration, key => {
       acquired = true;
       return use(key);
-    }), () => acquired);
+    }), () => acquired, () => wait);
   }
-  async function load(): Promise<Connection> {
+  async function load(wait = true): Promise<Connection> {
     await lease.assertHeld();
     await privateDirectory(directory);
     let record: Sealed & { generation: number };
@@ -124,7 +124,7 @@ export async function openCommunityTrivia(input: TriviaCustody & {
       record = await readPrivateJSON(join(directory, name), 16_384);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      await withKey(async () => undefined);
+      await withKey(async () => undefined, wait);
       return { view: { generation: 0, requestId: null, saved: null }, genius: null, router: null };
     }
     insist(Number.isSafeInteger(record.generation) && record.generation > 0, "trivia_record_invalid", 503);
@@ -132,9 +132,9 @@ export async function openCommunityTrivia(input: TriviaCustody & {
       const connection: Connection = JSON.parse(unseal(key, "connection", record.generation, record));
       insist(connection.view.generation === record.generation, "trivia_record_invalid", 503);
       return connection;
-    });
+    }, wait);
   }
-  async function read() { return (await load()).view; }
+  async function read(wait = true) { return (await load(wait)).view; }
   const outcome = (state: TriviaOutcome["state"], extra: Partial<Pick<TriviaOutcome, "check" | "checkId">> = {}): TriviaOutcome =>
     ({ action: "trivia-setup", state, ...extra });
 
@@ -171,7 +171,7 @@ export async function openCommunityTrivia(input: TriviaCustody & {
       if (checkId != null) current(checkId, generation);
       await replacePrivateFile(directory, name, JSON.stringify(record));
       clear();
-      return outcome("saved");
+      return outcome("connection-saved");
     }
     if (op === "disconnect") {
       fields("requestId");

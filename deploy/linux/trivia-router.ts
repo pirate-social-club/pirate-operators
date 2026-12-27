@@ -19,11 +19,11 @@ function amount(value: unknown): number {
   return value;
 }
 
-function cents(value: number) {
+function cents(value: number, total = value) {
   const scaled = Math.max(0, value) * 100;
   // Correct binary rounding just below an exact cent without rounding up
   // an actual fractional credit.
-  return Math.floor(scaled + Math.min(1e-9, Number.EPSILON * scaled));
+  return Math.floor(scaled + Math.min(1e-9, 2 * Number.EPSILON * Math.max(0, total) * 100));
 }
 
 function nanoUsd(value: unknown) {
@@ -85,7 +85,7 @@ export async function checkRouter(
       const credit = object(balance);
       const total = amount(credit.total_credits), used = amount(credit.total_usage);
       if (total < 0 || used < 0) throw Error();
-      balanceCents = cents(total - used);
+      balanceCents = cents(total - used, total);
     }
     const models = eligible(await get("models/user"), await get("endpoints/zdr"), now);
     return { allowanceCents, balanceCents, models };

@@ -356,7 +356,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
           const connection = latest.view.trivia;
           if (connection && typeof body.generation === "number" && connection.generation === body.generation + 1 &&
               typeof body.requestId === "string" && connection.requestId === body.requestId)
-            return { action: "trivia-setup", state: "saved" };
+            return { action: "trivia-setup", state: "connection-saved" };
           if (connection?.generation !== body.generation)
             leaveDetail();
         } catch (lost) {

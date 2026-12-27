@@ -1074,7 +1074,7 @@ export async function createWeb2Setup(
   }
   async function refreshTrivia() {
     if (!busy && !trivia && input.trivia)
-      trivia = await input.trivia.read().catch(() => undefined);
+      trivia = await input.trivia.read(false).catch(() => undefined);
   }
   async function refreshSpeech() {
     if (input.speechCredential && !busy)

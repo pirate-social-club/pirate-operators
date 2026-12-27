@@ -158,8 +158,8 @@ export function TriviaSetup(props: TriviaSetupProps) {
     } catch (failure) {
       if ((failure as { code?: string })?.code === "trivia_check_expired") {
         setReturning(false);
+        setPage(connected ? preferencesOnly() ? "connected" : "router" : "genius");
         setPreferencesOnly(false);
-        setPage(connected ? "router" : "genius");
         setAccepted(!!connected);
         setModel(connected?.model ?? "");
         setCheck(undefined);
@@ -176,7 +176,8 @@ export function TriviaSetup(props: TriviaSetupProps) {
       <Show when={page() !== "connected"} fallback={
         <div class="flex flex-col gap-5">
           <SetupHeading count="Connections" title="Song trivia" onBack={back}
-            line={props.saveOnly ? "Your keys are saved. Quiz generation is off." : "Manage the keys connected to this community."} />
+            line="Manage the keys connected to this community." />
+          <Show when={error() === "expired"}><SetupAlert>The check expired. Try again.</SetupAlert></Show>
           <Show when={disconnecting()} fallback={
             <>
               <For each={["Genius", "OpenRouter"]}>
@@ -200,6 +201,7 @@ export function TriviaSetup(props: TriviaSetupProps) {
               <Button class="self-start" variant="outline" onClick={() => {
                 if (!connected) return;
                 setAmount(initialLimit);
+                setError(undefined);
                 setPreferencesOnly(true);
                 setCheck(connected.check);
                 setModel(connected.model);
@@ -230,7 +232,7 @@ export function TriviaSetup(props: TriviaSetupProps) {
               : { before: "Create a key on ", link: { label: "OpenRouter", href: keys }, after: " with at least $1 available for trivia." }}
           />
           <Show when={props.saveOnly && first() && !connected && !returning()}>
-            <p class="text-sm text-muted-foreground">Posting a song does not start a quiz. Saving both keys keeps generation off.</p>
+            <p class="text-sm text-muted-foreground">Posting a song does not start a quiz.</p>
           </Show>
           <Show when={!returning()} fallback={
             <div class="flex justify-between rounded-xl bg-card p-4">Genius <span class="text-success">Connected</span></div>

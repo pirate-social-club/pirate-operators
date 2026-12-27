@@ -9,7 +9,7 @@ test("optional song trivia opens from Connections and returns without exposing t
   const previous = process.cwd();
   process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
   const { trivia } = triviaProviders();
-  const f = await hostedWizardFixture({ publishing: true, scriptedInstallation: true, trivia });
+  const f = await hostedWizardFixture({ publishing: true, scriptedInstallation: true, telegram: false, trivia });
   try {
     await goLive(f);
     await context.addCookies([{ name: "wizard_fixture", value: "paired", url: f.origin }]);

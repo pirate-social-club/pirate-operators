@@ -87,6 +87,10 @@ test("the paired Wizard checks two keys and saves an encrypted, inactive connect
   state.age = 90;
   assert.equal((await refresh())?.models[0]?.recommended, false);
   state.age = 1;
+  state.balance = 4.02;
+  state.usage = 3.02;
+  assert.equal((await refresh())?.balanceCents, 100);
+  state.usage = 0;
   state.balance = 1.15;
   assert.equal((await refresh())?.balanceCents, 115);
   state.rate = "unknown";
@@ -113,7 +117,7 @@ test("the paired Wizard checks two keys and saves an encrypted, inactive connect
   await review({ maxCents: 72 });
   save.maxCents = 80;
   assert.deepEqual((await f.state()).trivia, empty);
-  assert.equal((await send(save)).state, "saved");
+  assert.equal((await send(save)).state, "connection-saved");
   const saved = (await f.state()).trivia;
   assert.equal(saved?.generation, 1);
   assert.equal(saved?.requestId, save.requestId);
@@ -129,7 +133,7 @@ test("the paired Wizard checks two keys and saves an encrypted, inactive connect
   assert.equal(paths.length, count);
   assert.equal((await send({ ...start, generation: 1, secret: "declined" })).state, "rejected");
   assert.deepEqual((await f.state()).trivia, saved);
-  assert.equal((await send({ ...start, generation: 1 })).state, "saved");
+  assert.equal((await send({ ...start, generation: 1 })).state, "connection-saved");
   state.age = 35;
   state.balance = 0;
   const edit = { ...save, checkId: null, generation: 2, dailyCents: 200, requestId: "d".repeat(32) };
@@ -137,7 +141,7 @@ test("the paired Wizard checks two keys and saves an encrypted, inactive connect
   const increase = await send(edit);
   assert.equal(increase.state, "review");
   assert.equal(increase.check?.models[0]?.maxCents, 88);
-  assert.equal((await send({ ...edit, checkId: increase.checkId, maxCents: 88 })).state, "saved");
+  assert.equal((await send({ ...edit, checkId: increase.checkId, maxCents: 88 })).state, "connection-saved");
   const edited = (await f.state()).trivia?.saved;
   assert.equal(edited?.check.models[0]?.recommended, false);
   assert.equal(edited?.dailyCents, 200);
@@ -148,8 +152,8 @@ test("the paired Wizard checks two keys and saves an encrypted, inactive connect
   assert.equal(insufficient.state, "review");
   assert.deepEqual((await f.state()).trivia?.saved, edited);
   state.balance = 1;
-  assert.equal((await send({ ...replace, checkId: insufficient.checkId })).state, "saved");
-  assert.equal((await send({ op: "disconnect", generation: 4, requestId: "c".repeat(32) })).state, "saved");
+  assert.equal((await send({ ...replace, checkId: insufficient.checkId })).state, "connection-saved");
+  assert.equal((await send({ op: "disconnect", generation: 4, requestId: "c".repeat(32) })).state, "connection-saved");
   assert.equal((await f.state()).trivia?.saved, null);
   const expired = await send({ ...start, generation: 5 });
   state.now += 16 * 60_000;

@@ -7,7 +7,7 @@ export const routerToken = "fixture-router-never-return";
 export function triviaProviders() {
   const paths: string[] = [];
   const state = {
-    balance: 1, remaining: 2 as number | null, scope: true, management: false,
+    balance: 1, usage: 0, remaining: 2 as number | null, scope: true, management: false,
     custody: true, experimental: false, age: 4, structured: true, offline: false, redirect: false, oversized: false,
     rate: "0.00004", routes: true, now: Date.UTC(2026, 11, 27),
   };
@@ -42,7 +42,7 @@ export function triviaProviders() {
           limit: state.remaining === null ? null : 5, limit_remaining: state.remaining, label: routerToken,
         } });
       case "/api/v1/credits":
-        return state.scope ? Response.json({ data: { total_credits: state.balance, total_usage: 0 } })
+        return state.scope ? Response.json({ data: { total_credits: state.balance, total_usage: state.usage } })
           : new Response(null, { status: 403 });
       case "/api/v1/models/user":
         return Response.json({ data: routes.map(([id]) => ({ id, name: routerToken, created: state.now / 1000 - 86400 * state.age })) });
