@@ -3,8 +3,8 @@
 import assert from "node:assert/strict";
 import { X509Certificate } from "node:crypto";
 import { once } from "node:events";
-import type { Socket } from "node:net";
 import { dirname } from "node:path";
+import type { Duplex } from "node:stream";
 import { connect } from "node:tls";
 import { pathToFileURL } from "node:url";
 import { privateDirectory } from "./backend-state.ts";
@@ -85,7 +85,7 @@ async function listeners(file: string, connectTls: NonNullable<Site["connectTls"
 
 export async function startHnsVerifierService(file: string, connectTls: NonNullable<Site["connectTls"]> = connect) {
   const sites = await listeners(file, connectTls).catch(() => { throw new Error("hns_service_config_invalid"); });
-  const sockets = new Set<Socket>();
+  const sockets = new Set<Duplex>();
   async function close() {
     const timer = setTimeout(() => {
       for (const socket of sockets) socket.destroy();
