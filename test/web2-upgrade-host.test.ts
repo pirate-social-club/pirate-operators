@@ -43,7 +43,9 @@ import { promisify } from "node:util";
 import { createRedirectLeaf } from "../deploy/linux/web2-host-keys.ts";
 import { canonicalDigest, signRecord } from "../deploy/linux/installed-records.ts";
 import { sshForwardingHint } from "../deploy/linux/operator-forwarding.ts";
+import { planDocument } from "../packages/community/hosted-enrollment.ts";
 import { uploadsLeave } from "../packages/community-media/room.ts";
+import { enrollmentPlan } from "./fixtures/wizard-operator-enrollment.ts";
 import { checkoutAccount } from "./fixtures/web2-shipment-root.ts";
 
 const run = promisify(execFile);
@@ -531,13 +533,17 @@ except base.Stop as stop: print(stop.reason)`, parts, JSON.stringify(primary)]);
   assert.equal(stdout.trim(), "hns_primary_trust_unavailable");
   const wizard = join(base, "wizard"), journal = join(wizard, "web2-wizard-original.json");
   await mkdir(wizard, { mode: 0o700 });
-  const request = { origin, hostname: name, hostnameMode: "hns-primary", hostInstallationId: "site-1" };
-  for (const different of [{ origin }, { ...request, hostname: "other.hns-test" },
+  const roles = { controller: `0x${"4".repeat(40)}`, publisher: `0x${"5".repeat(40)}` } as const;
+  const site = { name: "Web2 community", origin };
+  const plan = planDocument((await enrollmentPlan(roles, site)).plan);
+  const ordinary = { ...site, ...roles };
+  const request = { ...ordinary, hostname: name, hostnameMode: "hns-primary", hostInstallationId: "site-1" };
+  for (const different of [ordinary, { ...request, hostname: "other.hns-test" },
     { ...request, origin: "https://other.hns-test" }, { ...request, hostInstallationId: "site-2" }]) {
-    await writeFile(journal, JSON.stringify({ request: different }), { mode: 0o600 });
+    await writeFile(journal, JSON.stringify({ plan, request: different }), { mode: 0o600 });
     await assert.rejects(facts(), /web2_original_selection_changed/);
   }
-  await writeFile(journal, JSON.stringify({ request }));
+  await writeFile(journal, JSON.stringify({ plan, request }));
   assert.deepEqual(await facts(), primary);
   await assert.rejects(askFacts(undefined, false, {}, origin), /web2_original_selection_changed/);
   // The service would read another request at the same URL. Even matching
@@ -545,8 +551,8 @@ except base.Stop as stop: print(stop.reason)`, parts, JSON.stringify(primary)]);
   const other = join(base, "other-wizard");
   await mkdir(other, { mode: 0o700 });
   await selectWizard(other);
-  for (const saved of [{ origin }, request]) {
-    await writeFile(join(other, "web2-wizard-original.json"), JSON.stringify({ request: saved }), { mode: 0o600 });
+  for (const saved of [ordinary, request]) {
+    await writeFile(join(other, "web2-wizard-original.json"), JSON.stringify({ plan, request: saved }), { mode: 0o600 });
     await assert.rejects(facts(), /web2_upgrade_wizard_directory_changed/);
   }
   await selectWizard(wizard);
