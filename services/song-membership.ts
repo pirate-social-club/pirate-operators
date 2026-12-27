@@ -14,11 +14,20 @@ export async function songMembership(db: D1Database, community: string, session:
     FROM song_memberships m WHERE community_id=? AND account_id=?`)
     .bind(issuer, credential, community, account)
     .first<{ subject_hash: string; request_id: string; attempt: string; valid: number }>();
+  const absent = {
+    sql: "NOT EXISTS (SELECT 1 FROM song_memberships WHERE community_id=? AND account_id=?)",
+    values: [community, account],
+  };
   if (!row) return {
-    guard: {
-      sql: "NOT EXISTS (SELECT 1 FROM song_memberships WHERE community_id=? AND account_id=?)",
-      values: [community, account],
-    },
+    guard: absent,
+    // Only a fresh attempt can enroll. A concurrent winner can supply a
+    // receipt only through the active membership that its own attempt created.
+    receiptGuard: (subject: string, request: string) => ({
+      sql: `((${absent.sql} AND NOT EXISTS (SELECT 1 FROM song_commands WHERE request_id=?))
+        OR EXISTS (SELECT 1 FROM song_memberships m WHERE m.community_id=? AND m.account_id=?
+          AND m.subject_hash=? AND m.request_id=? AND ${match}))`,
+      values: [...absent.values, request, community, account, subject, request, issuer, credential],
+    }),
     enroll: (subject: string, request: string, attempt: string) =>
       db.prepare(`INSERT INTO song_memberships
         SELECT ?,?,?,?,?,?,?,1 WHERE EXISTS (SELECT 1 FROM song_commands WHERE request_id=? AND attempt=?)`)

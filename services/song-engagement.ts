@@ -199,9 +199,11 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const membership = member?.guard ?? (!store && installed.memberships && action
     ? { sql: "NOT EXISTS (SELECT 1 FROM song_memberships WHERE community_id=?)", values: [communityId] }
     : { sql: "1", values: [] });
+  const receiptGuard = requestId && grant.subject && member?.receiptGuard
+    ? member.receiptGuard(grant.subject, requestId) : membership;
   const state = db.prepare(`SELECT (${visible.sql}) AS visible, (${live.sql}) AS live,
-    NOT (${unique.sql} AND ${membership.sql}) AS conflict`)
-    .bind(...visible.values, ...live.values, ...unique.values, ...membership.values);
+    NOT (${unique.sql} AND ${receiptGuard.sql}) AS conflict`)
+    .bind(...visible.values, ...live.values, ...unique.values, ...receiptGuard.values);
   insist(!request.signal.aborted, "request_cancelled", 409);
   if (!action || !requestId || !session) {
     const page = await readThread(db, communityId, postId, session?.account_id, search.slice(8), state);
@@ -254,7 +256,7 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
       .bind(communityId, account, subject, requestId, attempt),
     ...(enrollment ? [enrollment] : []),
     effect,
-    db.prepare("SELECT payload_hash,target_id,attempt FROM song_commands WHERE request_id=?").bind(requestId),
+    db.prepare("SELECT payload_hash,target_id FROM song_commands WHERE request_id=?").bind(requestId),
   ]);
   const status = results[0], receipt = results.at(-1)!;
   insist(status.results[0].visible, "public_song_not_found", 404);
@@ -262,7 +264,6 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const saved = receipt.results[0];
   insist(!status.results[0].conflict, "engagement_conflict", 409);
   if (!saved && action.kind === "delete") insist(false, "comment_author_required", 403);
-  if (enrollment) insist(saved?.attempt === attempt, "engagement_conflict", 409);
   insist(saved?.payload_hash === payload, "engagement_conflict", 409);
   return { requestId, targetId: saved.target_id };
 }
