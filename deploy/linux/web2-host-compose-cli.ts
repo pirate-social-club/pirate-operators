@@ -2,6 +2,7 @@
 /** Service-account half of web2-host-setup-cli.py. Each action reads one
  * private request file, so no value reaches the command line, and prints one
  * line of public JSON. Errors are fixed codes without paths or contents. */
+import { requireRegistrarPins } from "./primary-admission.ts";
 import assert from "node:assert/strict";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises";
@@ -99,7 +100,7 @@ async function compose(request: ComposeRequest) {
     ...(facts.drawing ? { drawingWallet: facts.drawing.drawingWallet } : {}),
     ...(files.ensMirror ? { ensMirror: files.ensMirror } : {}),
     ...(facts.reportUrl ? { reportUrl: facts.reportUrl } : {}),
-    ...(facts.redirect ? { hnsRecords: redirectRecords(facts.redirect, facts.serverIpv4) } : {}),
+    ...(facts.redirect || facts.primary ? { hnsRecords: redirectRecords((facts.redirect ?? facts.primary)!, facts.serverIpv4) } : {}),
     sourceHead: bootstrap.sourceHead, artifactDigest: bootstrap.artifactDigest, imageId: bootstrap.imageId,
     issuerDigest: request.issuer.issuerDigest, registrar: files.agent.registrationAuthority.registrar,
     funding: files.funding.accounts, signingOrigin: files.provision.signingOrigin, allowedOrigins: policy.graph.allowedOrigins,
@@ -129,6 +130,10 @@ async function fundingStatus({ rpcUrl, accounts }: Funding) {
 
 export async function runHostCompose(action: string, requestFile: string): Promise<unknown> {
   assert(requestFile.startsWith("/"), "host_setup_arguments_invalid");
+  if (action === "primary-trust") {
+    requireRegistrarPins();
+    return { state: "challenge-only" };
+  }
   if (action === "identities") {
     const { drawing, redirect, ...request } = await readPrivateJSON<Parameters<typeof createHostIdentities>[0] &
       { drawing?: { directory: string; stateRoots: string[] };

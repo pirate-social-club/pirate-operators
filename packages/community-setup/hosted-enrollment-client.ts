@@ -126,6 +126,8 @@ export function createHostedEnrollmentClient(
   input: HostedPolicy,
   transport: typeof fetch = (...args) => globalThis.fetch(...args),
   clock = () => Math.floor(Date.now() / 1000),
+  acceptPrimary?: (status: HostedEnrollmentStatus, approval: unknown) => Promise<void>,
+  reportPrimaryFault?: (error: unknown) => void,
 ) {
   const policy = ownPolicy(input);
   async function post(
@@ -299,7 +301,10 @@ export function createHostedEnrollmentClient(
       proofs === undefined ? auth : { ...auth, recipientProofs: proofs },
       uncertainServerError,
     );
-    const status = hostedEnrollmentStatusFrom(value);
+    const answer = acceptPrimary && (path === "/redeem" || path === "/status") && Object.hasOwn(object(value), "primaryApproval")
+      ? object(value) : undefined;
+    const { primaryApproval, ...rest } = answer ?? {};
+    const status = hostedEnrollmentStatusFrom(answer ? rest : value);
     insist(
       status.enrollmentId === e.id &&
         status.configurationUri === e.plan.uri &&
@@ -308,6 +313,15 @@ export function createHostedEnrollmentClient(
       "hosted_status_context_changed",
       409,
     );
+    if (answer && acceptPrimary) {
+      // The registration status is already authenticated. An unusable
+      // attachment must never turn a sent registration into a failed send.
+      try {
+        insist(status.operations.some(op => op.kind === "registration" && op.state !== "reverted"),
+          "hosted_status_context_changed", 409);
+        await acceptPrimary(status, primaryApproval);
+      } catch (error) { reportPrimaryFault?.(error); }
+    }
     return status;
   }
   return {

@@ -310,7 +310,7 @@ def upgrade(folder, digest, flags, site, units=None):
     from clean import clean
     from host import UNFINISHED, Host
     from owner import Approved
-    from switch import Switch
+    from switch import Switch, check_primary
     site = site or only_site(SYSTEM)
     command = [PYTHON, "-I", "-B", str(Path(__file__).resolve()), str(folder), digest, "--site", site]
     asked = [*command, *sorted(flags - {"--continue"}),
@@ -368,6 +368,7 @@ def upgrade(folder, digest, flags, site, units=None):
             h.home = h.facts["stateRoot"]
         h.clear_copies()
         if stage == "done" or (stage == "rolled_back" and "--continue" in flags):
+            check_primary(h, stage == "done")
             h.disarm()
             return finish(stage)
         web = f"pirate-web2-{site}.service"

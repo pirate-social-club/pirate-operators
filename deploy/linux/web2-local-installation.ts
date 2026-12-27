@@ -337,7 +337,10 @@ export async function createWeb2Installation(
   const chain = ownWeb2ChainAuthority(input.chain),
     ingress = publicIngressFrom(input.ingress);
   const primary = ingress.tls.kind === "hns-primary";
-  if (primary) await checkPrimaryIngress(ingress);
+  if (ingress.tls.kind === "hns-primary") {
+    await checkPrimaryIngress(ingress);
+    assert(ingress.tls.placement?.hostFingerprint === selected.hostFingerprint, "hns_primary_binding_changed");
+  }
   const release = await verifyInstalledRelease(
     selected.release,
     selected.trust,
@@ -1310,11 +1313,11 @@ export async function createWeb2Installation(
       const probe = await installationProbe(body, originalBody);
       const communityId = body.draft.enrollment.communityId;
       const proof = primary ? primaryReadback(ingress, communityId, evidence, probe) : undefined;
-      if (proof) await edge.recheckPrimary(communityId, proof);
+      const openToMembers = !proof || await edge.recheckPrimary(communityId, proof);
       step = "proof";
       // The pinned installation challenge already verified this exact proof.
       // Registered sites still need the ordinary readback as well as the client.
-      for (let pass = 0; proof?.kind !== "installation"; pass++) {
+      for (let pass = 0; openToMembers && proof?.kind !== "installation"; pass++) {
         const attempt = { tlsEstablished: false, httpStatus: null, socketTimeoutObserved: false, emptyBootResponse: false };
         try {
           await inspectCommunityIngress(ingress, body.draft.enrollment.communityId, true, undefined, probe, attempt);
@@ -1384,16 +1387,19 @@ export async function createWeb2Installation(
         if (actual === null) edge = undefined;
         else assert(sameProcess(edge.identity, actual), "original_ingress_identity_unavailable");
       }
-      let proof: ReturnType<typeof primaryReadback> | undefined;
-      if (primary) {
+      const currentProof = async () => {
         const { evidence } = await authorize(body.draft, body.planId, body.generation);
         // Only the original installation can precede registration.
         const probe = !selected.activeUpgrade && evidence.schema === "pirate.linux-web2-installation-authorization/1"
           ? await installationProbe(body, body) : undefined;
-        proof = primaryReadback(ingress, communityId, evidence, probe);
-        if (edge) await edge.recheckPrimary(communityId, proof);
-      }
-      if (!edge) edge = await startPublicIngress(ingress, lease, check, communityId, proof);
+        const proof = primaryReadback(ingress, communityId, evidence, probe);
+        if (proof.kind === "client") proof.identity = { communityId,
+          installationId: body.draft.configuration.installationId, enrollmentId: body.draft.enrollment.enrollmentId };
+        return proof;
+      };
+      const proof = primary ? await currentProof() : undefined;
+      if (edge && proof) await edge.recheckPrimary(communityId, proof);
+      if (!edge) edge = await startPublicIngress(ingress, lease, check, communityId, proof, primary ? currentProof : undefined);
     } catch (error) {
       if (error instanceof IngressStartupFailure) ingressFailure = error;
       return ingressRefused(error);

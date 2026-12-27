@@ -16,7 +16,7 @@ class NamesSteps(Record):
         """A name in the choices file stays the administrator's. One from a copy stays as it was."""
         files = json.loads((self.inbox / "bootstrap-body.json").read_bytes())["files"]
         ens = not {"ensName", "ensMirrorAdmissionFile"} & self.c.keys() and "listener/inventory.json" in files and not self.brought("ens")
-        return [*(["hns"] if "hnsHostname" not in self.c and not self.brought("hns") else []), *(["ens"] if ens else [])]
+        return [*(["hns"] if not {"hnsHostname", "hostnameMode"} & self.c.keys() and not self.brought("hns") else []), *(["ens"] if ens else [])]
 
     def names_open(self):
         require("prepare" not in self.done, "names_fixed_after_prepare", next=LATER)
@@ -71,9 +71,9 @@ class NamesSteps(Record):
 
     def check_names(self):
         names = self.done.get("names", {})
-        require(not (names.get("hns") and "hnsHostname" in self.c)
+        require(not (names.get("hns") and {"hnsHostname", "hostnameMode"} & self.c.keys())
                 and not (names.get("ens") and {"ensName", "ensMirrorAdmissionFile"} & self.c.keys()), "names_chosen_twice")
         # As for a name in the choices file: the release gives Caddy no capability.
         # A return can get a name in the choices file after `clear` looked at the ports.
-        named = names.get("hns") or self.brought("hns") or "returning" in self.c and "hnsHostname" in self.c
+        named = "hostnameMode" in self.c or names.get("hns") or self.brought("hns") or "returning" in self.c and "hnsHostname" in self.c
         require("prepare" in self.done or not named or not self.h.low_ports_restricted(), "hns_unprivileged_ports_required")

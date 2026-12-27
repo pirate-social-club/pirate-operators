@@ -262,7 +262,7 @@ class ReleaseSteps(SpaceSteps):
         for port in (80, 443, *self.c["ports"].values()):
             require(self.h.port_free(port), "port_in_use", port=port)
         # With a Handshake name, the release gives Caddy no capability.
-        require("hnsHostname" not in self.c or not self.h.low_ports_restricted(), "hns_unprivileged_ports_required")
+        require(not {"hostnameMode", "hnsHostname"} & self.c.keys() or not self.h.low_ports_restricted(), "hns_unprivileged_ports_required")
         require(Path(self.done["verify"]["plans"]) == self.state / "plans", "release_plan_directory_unsupported")
         return True
 
@@ -390,7 +390,7 @@ class ReleaseSteps(SpaceSteps):
         self.directory(self.release.parent)
         for name in ("", "roles", "agent", "agent/socket", "agent/control", "agent/handoff", "signed", "drawing",
                      # A return can stop before the copy is in place, and get its name after that.
-                     *(["redirect"] if {"hnsHostname", "returning"} & self.c.keys() else [])):
+                     *(["redirect"] if {"hnsHostname", "hostnameMode", "returning"} & self.c.keys() else [])):
             self.directory(self.keys / name)
         self.write(self.state / "inputs/ingress-ca.pem", b"".join(Path(p).read_bytes() for p in self.h.roots), owned=True)
         entry = self.h.tmpfiles / f"pirate-web2-{self.id}.conf"

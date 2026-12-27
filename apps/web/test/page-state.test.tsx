@@ -14,6 +14,8 @@
 //  8. A public page is hidden from a signed-out visitor.
 //  9. Home waits forever for headers or a body, repeats a preload, blocks
 //     retry on the session, or replaces fresh data with a late answer.
+// 10. A direct post or notifications link waits forever after the session
+//     answers, or asks for sign-in before the community has been validated.
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 vi.setConfig({ testTimeout: 180_000, hookTimeout: 180_000 });
@@ -254,14 +256,21 @@ test.each(["/#/account", "/#/settings"])("a member can still sign out from %s wh
 });
 
 const COMMUNITY = "/api/public/community", FEED = "/api/feed";
-test.each([
+const pages = [
+  { route: "/", prompt: null },
+  { route: "/#/publish", prompt: "Sign in to post" },
+  { route: "/#/notifications", prompt: "Sign in to see notifications" },
+];
+const stalledReads = [
   { path: CONFIG, body: false, early: false },
   { path: CONFIG, body: true, early: true },
   { path: COMMUNITY, body: false, early: false },
   { path: COMMUNITY, body: true, early: true },
   { path: FEED, body: false, early: false },
   { path: FEED, body: true, early: false },
-])("Home retries a silent $path (body $body, preload $early) while the session waits", async ({ path, body, early }) => {
+];
+const cases = pages.flatMap((page) => stalledReads.map((read) => ({ ...page, ...read })));
+test.each(cases)("$route retries a silent $path (body $body, preload $early)", async ({ route, prompt, path, body, early }) => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "performance"] });
   const asked: string[] = [];
   const count = (url: string) => asked.filter((read) => read === url).length;
@@ -294,15 +303,18 @@ test.each([
     return [CONFIG, COMMUNITY, FEED].includes(url) ? read(url) : answer(input);
   });
   try {
-    await open("/", { session: "pending" });
+    await open(route, { session: route === "/" ? "pending" : "out" });
     await turn();
-    expect(server.release).toBeDefined();
+    expect(server.reads).toContain("/api/session");
+    if (route === "/") expect(server.release).toBeDefined();
     expect([count(CONFIG), count(COMMUNITY), count(FEED)]).toEqual([1, 1, path === FEED ? 1 : 0]);
     await vi.advanceTimersByTimeAsync(24_999);
+    expect(text()).not.toContain("Sign in to");
     expect(buttons("Try again")).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(1);
     await turn();
     expect(text()).toContain("Can’t connect");
+    expect(text()).not.toContain("Sign in to");
     const [retry] = buttons("Try again");
     expect(retry).toBeInstanceOf(HTMLButtonElement);
     expect(retry.hasAttribute("disabled")).toBe(false);
@@ -313,9 +325,11 @@ test.each([
     await turn();
     expect([count(CONFIG), count(COMMUNITY), count(FEED)]).toEqual([2, 2, path === FEED ? 2 : 0]);
     expect(document.title).toBe("New harbor");
+    if (prompt) expect(text()).toContain(prompt);
     release();
     await turn();
     expect(document.title).toBe("New harbor");
+    if (prompt) expect(text()).toContain(prompt);
     expect(buttons("Try again")).toHaveLength(0);
   } finally {
     release();
