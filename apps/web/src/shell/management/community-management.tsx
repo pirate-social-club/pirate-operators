@@ -12,7 +12,7 @@ import {
 import type { CommunitySettings, CommunitySettingsActions, ConnectionId } from "./community-settings.ts";
 import { ManagementShell, type ManagementGroup, type ManagementSection } from "./management-shell.tsx";
 import type { OwnerProviders } from "./provider-access.ts";
-import { providerLabel } from "./provider-flow.ts";
+import { onProviderRevoked, providerLabel } from "./provider-flow.ts";
 import { ProviderPage } from "./provider-screen.tsx";
 import { TriviaSettings, triviaSidebar, type TriviaConnection } from "./trivia-settings.tsx";
 import { createRewardsPages, type RewardsPagesProps } from "./rewards-pages.tsx";
@@ -53,6 +53,7 @@ export interface CommunityManagementProps extends RewardsPagesProps {
 export function CommunityManagement(props: CommunityManagementProps) {
   const [danceId, setDanceId] = createSignal<string | null>(null);
   const rewards = createRewardsPages(props);
+  onProviderRevoked(() => props.section, () => props.providers, () => props.onSection(null));
   const [tokenStatus, setTokenStatus] = providerLabel(() => props.providers?.genius, () => props.section === "genius");
   const [keyStatus, setKeyStatus] = providerLabel(() => props.providers?.openrouter, () => props.section === "openrouter");
   /** A link being edited ("new" for an added one), or a key being replaced. */

@@ -1,6 +1,16 @@
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import type { RouterCheck, TriviaPreferences } from "../../../../../packages/community/trivia-settings.ts";
-import type { Mutation, Provider, ProviderPort, ProviderResult, ProviderSession, ProviderView } from "./provider-access.ts";
+import type { Mutation, OwnerProviders, Provider, ProviderPort, ProviderResult, ProviderSession, ProviderView } from "./provider-access.ts";
+
+// Losing the active capability retires that page. A later grant must
+// leave the user on the list until they choose a page again.
+export function onProviderRevoked(section: () => string | null | undefined,
+  providers: () => OwnerProviders | undefined, leave: () => void) {
+  createEffect(() => {
+    const name = section();
+    return (name === "genius" || name === "openrouter") && !providers()?.[name];
+  }, revoked => { if (revoked) leave(); });
+}
 
 // The list is read-only. A failed read must never advertise an empty slot.
 export function providerLabel(source: () => ProviderPort | undefined, selected: () => boolean) {

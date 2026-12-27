@@ -195,18 +195,25 @@ test("stale checks cannot overwrite newer settings and a lost save reply resolve
 test("absent and revoked owner capabilities expose no controls or follow-up save", async () => {
   const host = await setup();
   const [ports, setPorts] = createSignal<OwnerProviders>();
-  mount(() => <Management providers={ports()} start="genius" />);
+  mount(() => <Management providers={ports()} />);
   expect(content().textContent).not.toContain("Genius");
   setPorts(host.ports);
   flush();
+  await row("Genius");
   await enter("fixture-token");
   host.state.pause = true;
   await click("Save");
   await wait(() => expect(host.calls).toEqual(["token"]));
-  setPorts(undefined);
+  setPorts({ openrouter: host.ports.openrouter! });
   flush();
+  await see("OpenRouter");
+  expect(content().textContent).not.toContain("Genius");
   host.resume();
   await host.drain();
+  setPorts(host.ports);
+  flush();
+  await see("Genius");
+  await see("OpenRouter");
   expect(content().querySelector("input")).toBeNull();
   expect((await host.read()).genius.saved).toBeNull();
 });
