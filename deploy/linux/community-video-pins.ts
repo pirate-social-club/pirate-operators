@@ -189,7 +189,7 @@ async function unknownBucket(db: D1Database, id: string): Promise<never> {
 /** A held purchase owns the address from the application, never the one
  * from its disputed row. An unbound root still forbids deletion, but cannot
  * take over responsibility for the last real reference. */
-export async function sharedRoot(db: D1Database, id: string, uri: string) {
+export async function sharedRoot(db: D1Database, id: string, uri: string, returned: boolean) {
   if (await hasDoubt(db, videoHold.root(uri))) {
     const owner = await db.prepare(`SELECT 1 FROM pin_returned_files f
       JOIN pin_returned_doubt d ON d.operation_id=? || f.operation_id
@@ -208,6 +208,9 @@ export async function sharedRoot(db: D1Database, id: string, uri: string) {
     provider_receipt_json: string | null; result_json: string | null; own: string | null; bucket: string | null;
   }>();
   const owners = results.filter(row => row.result_json !== null || pinRefusalStatus(row.provider_receipt_json) === null);
+  // An in-place update keeps the original vault. Rotation cannot switch
+  // buckets while files are stored, even for rows predating bucket names.
+  if (!returned) return owners.length > 0;
   if (owners.some(row => row.bucket === row.own)) return true;
   // A legacy purchase could be in this bucket too. Neither delete its file
   // nor transfer responsibility to it across an unknown boundary.
@@ -478,7 +481,7 @@ export function videoPins(
         pinRefusalStatus(row.provider_receipt_json) !== null;
       if (row && row.state !== "prepared" && !definitelyUnstored) {
         const uri = ipfsUri(intent.uri);
-        if (!await sharedRoot(db, id, uri)) {
+        if (!await sharedRoot(db, id, uri, input.vault.isReturning())) {
           insist(row.generation, "community_pin_generation_unknown", 409);
           let settled = row.state === "confirmed";
           if (!settled) {

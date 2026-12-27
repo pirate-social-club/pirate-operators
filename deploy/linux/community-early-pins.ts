@@ -123,7 +123,7 @@ export async function removeSongPin(
   if (!done && row && row.state !== "prepared" && !definitelyUnstored) {
     const uri = ipfsUri(row.uri);
     // The same recording may belong to another song or video that stays.
-    if (!await sharedRoot(db, id, uri)) {
+    if (!await sharedRoot(db, id, uri, input.vault.isReturning())) {
       insist(row.generation, "community_pin_generation_unknown", 409);
       let settled = row.state === "confirmed";
       if (!settled) {

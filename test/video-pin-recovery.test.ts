@@ -1158,20 +1158,20 @@ test("whether the storage has a video is answered without the chain, to the publ
   assert.deepEqual([provider.adds, provider.removals], [1, 1]);
 });
 
-// A normal update predates bucket names on just the older of two
-// purchases. Either removal can get stuck, or remove the other owner's file.
+// After a normal update only the older of two purchases lacks a bucket
+// name. Either removal can get stuck, or remove the other owner's file.
 for (const kind of ["song", "video"])
   for (const olderFirst of [true, false])
     test(`without a return, shared ${kind} survives an update and releases the ${olderFirst ? "older" : "newer"} reference first`, async t => {
       const f = await setup(t, bytes, returnedKey("active", "media-files"));
-      const add = async (id: string) => {
+      const add = async (id: typeof post) => {
         if (kind === "video") return assert.equal((await f.run(id)).status, 200);
         const sha256 = ownerReleaseKey(f.grant, id);
         const result = await f.pins.pin(pinOperationId(sha256, "audio"), { sha256, period: "2026-12", maximumAdds: 3 },
           await preparePin(bytes, "audio/mpeg"), bytes, "execute");
         assert.equal(result.state, "confirmed");
       };
-      const remove = async (id: string) => {
+      const remove = async (id: typeof post) => {
         if (kind === "video") return f.run(id, true);
         const { communityId, configurationRevision, communityKey, installationId, directory, controller } = config;
         const origin = config.app.origin, issuedAt = Math.floor(Date.now() / 1000);
