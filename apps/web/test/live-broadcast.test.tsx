@@ -1416,20 +1416,79 @@ test("host chat keeps a late send from locking or changing the next post's draft
   expect(http).toHaveBeenCalledTimes(3);
 });
 
-test("host chat retains the draft when a new capture resumes the same post", async () => {
-  vi.stubGlobal("fetch", async () => publicChat(sampleBroadcast));
+async function mountResumableChat() {
   const active = vi.fn<NonNullable<LiveBroadcastPorts["active"]>>(async () => null);
   const ui = await mountHostChat({ active, resume: async () => sampleBroadcast });
+  const interrupt = async () => {
+    const session = await ui.startCapture.mock.results[0]!.value;
+    ui.startCapture.mockResolvedValueOnce({ ...session, error: new Promise<void>(() => {}) });
+    active.mockResolvedValue({ ...interrupted, id: sampleBroadcast.id });
+    ui.failUpload(new LiveUploadRejected(400));
+    await advance();
+  };
+  const resume = async () => {
+    await ui.press("Resume live");
+    await ui.press("Resume live");
+  };
+  return { ...ui, interrupt, resume };
+}
+
+test("host chat retains the draft when a new capture resumes the same post", async () => {
+  vi.stubGlobal("fetch", async () => publicChat(sampleBroadcast));
+  const ui = await mountResumableChat();
   ui.write("Still here");
-  const session = await ui.startCapture.mock.results[0]!.value;
-  ui.startCapture.mockResolvedValueOnce({ ...session, error: new Promise<void>(() => {}) });
-  active.mockResolvedValue({ ...interrupted, id: sampleBroadcast.id });
-  ui.failUpload(new LiveUploadRejected(400));
-  await advance();
-  await ui.press("Resume live");
-  await ui.press("Resume live");
+  await ui.interrupt();
+  await ui.resume();
   expect(ui.field().value).toBe("Still here");
 });
+
+test.each(["before Resume", "after Resume", "lost"] as const)(
+  "host chat keeps one accepted message for an interrupted Send with the reply %s", async timing => {
+    const message = { id: "1", authorId: "host", name: "host.example", isHost: true, text: "Still live" };
+    const accepted = { cursor: "a.1", reset: true, messages: [message] };
+    let deliver!: (response: Response) => void, lose!: (error: Error) => void;
+    const pending = new Promise<Response>((resolve, reject) => { deliver = resolve; lose = reject; });
+    // The service has already appended the message when the segment fails.
+    const http = vi.fn<typeof fetch>().mockResolvedValueOnce(publicChat(sampleBroadcast))
+      .mockReturnValueOnce(pending)
+      .mockResolvedValueOnce(Response.json({ broadcast: sampleBroadcast, chat: accepted }))
+      .mockResolvedValueOnce(Response.json({ message, chat: { cursor: "a.1", reset: false, messages: [] } }));
+    vi.stubGlobal("fetch", http);
+    const ui = await mountResumableChat();
+    ui.write(message.text);
+    await ui.send();
+    expect(ui.field().readOnly).toBe(true);
+    await ui.interrupt();
+    expect(ui.host.textContent).toContain("Live stopped");
+    await advance(5_000);
+    expect(http).toHaveBeenCalledTimes(2);
+
+    const reply = () => deliver(Response.json({ message, chat: accepted }));
+    if (timing === "before Resume") reply();
+    if (timing === "lost") lose(new Error("reply lost"));
+    await advance();
+    await ui.resume();
+    expect(http).toHaveBeenCalledTimes(3);
+    if (timing === "after Resume") {
+      expect(ui.field().readOnly).toBe(true);
+      reply();
+      await advance();
+    }
+    if (timing === "lost") {
+      expect(ui.field().value).toBe(message.text);
+      expect(ui.host.querySelector("#live-chat-problem")).toBeTruthy();
+      await ui.send();
+    }
+    const writes = http.mock.calls.filter(([, init]) => init?.method === "POST");
+    expect(writes).toHaveLength(timing === "lost" ? 2 : 1);
+    const ids = writes.map(([, init]) => JSON.parse(String(init?.body)).requestId);
+    expect(ids[0]).toBeTruthy();
+    expect(new Set(ids).size).toBe(1);
+    expect(writes.every(([url]) => url === "/api/live-chat/" + sampleBroadcast.postId)).toBe(true);
+    expect([...ui.host.querySelectorAll("[data-live-chat-message] bdi")].map(node => node.textContent)).toEqual([message.text]);
+    expect([ui.field().value, ui.field().readOnly, !!ui.host.querySelector("#live-chat-problem")]).toEqual(["", false, false]);
+  },
+);
 
 test("an End reply that does not say what was published is checked before anything is promised", async () => {
   const readBroadcast = vi.fn<LiveBroadcastPorts["readBroadcast"]>()
