@@ -229,6 +229,14 @@ test("a name that would be missing, or needs a new record, is said before anybod
   assert.match(newer.said.next, /publishes it once in the Wizard/);
   assert.match(newer.said.next, /only if.*same key.*both pages/i);
 
+  // Merely prelisting the old root in services does not prove the publication.
+  const listed = { ...review.ensMirror, rootCid: "another", mirrors: [f.rootCid, "another"] };
+  const held = await setup(f.at("run"), returned, { review: { ensMirror: listed } });
+  assert.match(held.said.next, /could not verify the published page/);
+  assert.doesNotMatch(held.said.next, /reconnect Filebase|publishes it once/i);
+  const verified = await setup(f.at("run"), returned, { review: { ensMirror: { ...listed, returnedRootCid: f.rootCid } } });
+  assert.match(verified.said.next, /only if.*same key.*both pages/i);
+
   // Without the old key, or with one that does not fit, the name needs a new record, and setup says so.
   const pair = (file: string) => join(opened, `keys/redirects/${HNS}`, file), key = await readFile(pair("leaf.key")), pem = await readFile(pair("leaf.pem"));
   await mkdir(f.at("other-leaf"), { mode: 0o700 });

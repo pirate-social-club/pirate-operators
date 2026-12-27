@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
+import type { EnsMirrorRenewalTickResult } from "../apps/community-wizard/server/web2-ens-mirror.ts";
 import { acquireOperation, hash, processIdentity } from "../deploy/linux/backend-state.ts";
 import { FILES } from "../deploy/linux/community-copy-files.ts";
 import { placeCommunityReturn } from "../deploy/linux/community-return-files.ts";
@@ -63,8 +64,10 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
     const phase = "mirror-" + ++count, control = join(f.root, phase);
     await directory(control);
     const lease = await acquireOperation(control, phase, installationId, {}, own!.pidNamespace);
+    const tick = Promise.withResolvers<EnsMirrorRenewalTickResult>();
     const site = await openInstalledCommunityEnsMirror(wizard, { policy, trust, lease }, {
       admissionFile, canonicalIngress: { port: 443, caFile: at("ca") }, fetcher: provider.fetcher, clock: () => now,
+      renewal: { onTick: tick.resolve },
       clientBootstrapTransport: async () => Response.json({ schema: "pirate.community-client-config/1",
         canonicalOrigin: origin, communityId, mirrors: active }),
     }, {
@@ -74,7 +77,7 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
     });
     assert(site);
     const selection = { communityId, origin };
-    return { ...site, publish: (root: string, confirmPublish = true) => site.setup.act("ens-publish", {
+    return { ...site, tick: tick.promise, publish: (root: string, confirmPublish = true) => site.setup.act("ens-publish", {
       expectedEns: ens, expectedRootCid: root, expectedCarSha256: hash(root === a ? "invented archive" : archive), confirmPublish,
     }, selection), refresh: () => site.setup.act("ens-refresh", {}, selection), read: () => site.setup.read(selection) };
   }
@@ -138,14 +141,16 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
       bootstrap: at("bootstrap.json"), release: release.body.root }, input => hostEnsName(input, async () => ({ kind: "ipns", ipns })));
     assert(page.state === "ready" && page.rootCid === b);
     const { admissionFile } = page;
-    const { provision: config } = await composeHost({ services, identities, issuer, bootstrap: release.body, now: Date.now(),
+    const { provision: config, ensMirror } = await composeHost({ services, identities, issuer, bootstrap: release.body, now: Date.now(),
       facts: { schema: "pirate.web2-host-facts/1", installationId, hostname, serviceUser: "pirate", features: [], returning: true,
         serverIpv4: "203.0.113.10", ports: { front: 8789, inner: 8790, upstream: 31443 }, units: { web: "web.service", agent: "agent.service" },
         containerName: "pirate-a", network: "n".repeat(64), daemonId: "ENGINE", containerConfig: { User: "1000:1000" },
         paths: { state, plans, keys, runtime: at("runtime"), issuer: issuerDir, signed: at("keys/signed"), systemd: "/etc/systemd/system",
           canonicalCa: at("ca"), caddy: at("caddy"), docker: at("docker"), dockerSocket: at("socket"), tools: release.body.root },
         ensMirrorAdmissionFile: admissionFile, ensMirrorRootCid: b, ensMirrorAdmissionSha256: hash(await readFile(admissionFile)) } });
-    const policy = sign(config.bindingPolicyBody);
+    const { issuedAt, expiresAt } = config.bindingPolicyBody;
+    assert(issuedAt !== undefined && expiresAt !== undefined);
+    const policy = sign({ ...config.bindingPolicyBody, issuedAt, expiresAt });
     await put(at("keys/signed/binding-policy.json"), policy);
     await put(at("keys/signed/bootstrap.json"), release);
     await put(provision, config);
@@ -162,6 +167,8 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
     assert.equal(calls.length, 0);
     assert.deepEqual(extractConfiguredMirrors(policy.body.graph).sort(), [a, b].sort());
 
+    assert.equal(ensMirror?.returnedRootCid, a);
+
     if (round === 1) {
       // Leave the original signed absolute path readable. It cannot substitute for the copy.
       const old = at("state/returned/keys/ens/1234567890abcdef"), prior = at("state/returned/" + backend);
@@ -173,6 +180,8 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
         [prior, changed({ ...priorBody, publisherCustody: { ...priorBody.publisherCustody!, generation: 3 } })],
         [prior, changed({ ...priorBody, graph: { ...priorBody.graph, durableScope: "0".repeat(64) } })],
         [join(dirname(admissionFile), "page/car/site.car"), Buffer.from("changed")],
+        [saved, Buffer.from(JSON.stringify({ schema: "pirate.web2-ens-mirror-original/1", revision: 0,
+          communityId: null, canonicalOrigin: null, ens: null, published: null, check: null }))],
         [saved, Buffer.from(JSON.stringify({ ...JSON.parse(before.toString()), publicationPin: "0".repeat(64) }))],
         [saved, Buffer.from(JSON.stringify({ ...JSON.parse(before.toString()), pendingWrite: { ipns, rootCid: a, startedAt: now } }))],
       ];
@@ -188,6 +197,13 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
         assert.equal(calls.length, 0);
         await writeFile(file, bytes, { mode: 0o600 });
       }
+      // A stale readback cannot override the signed list on restart.
+      const graph = structuredClone(policy.body.graph);
+      graph.applicationBindings.find(entry => entry.name === "COMMUNITY_MIRRORS_JSON")!.text = JSON.stringify([b]);
+      const omitted = await open(wizard, sign({ ...policy.body, graph }), admissionFile, [a, b]);
+      assert.equal((await omitted.setup.renewIfDue()).outcome, "skipped");
+      await assert.rejects(omitted.publish(b), /verify_published_admission/);
+      await omitted.close();
       const unlisted = await reopen([b]);
       assert.equal((await unlisted.setup.renewIfDue()).outcome, "skipped");
       await assert.rejects(unlisted.publish(b), /list_both_pages/);
@@ -200,10 +216,13 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
       assert.deepEqual([...calls], ["key/list"]);
       assert.deepEqual(await readFile(saved), before);
       fault.missingKey = false;
+      // The lost machine is no longer available for the successful switch.
+      await rm(dirname(f.ensMirrorAdmissionFile!), { recursive: true });
     }
     const restarted = await reopen();
     await assert.rejects(restarted.publish(b, false), /confirmation_required/);
-    assert.equal((await restarted.setup.renewIfDue()).outcome, "renewed");
+    restarted.start();
+    assert.equal((await restarted.tick).outcome, "renewed");
     await restarted.close();
     assert.equal(provider.target(), "/ipfs/" + a);
     assert.equal(JSON.parse((await readFile(saved)).toString()).publicationPin, JSON.parse(before.toString()).publicationPin);
@@ -211,6 +230,7 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
     await put(at(backend), { bindingPolicy: policy, ensMirrorAdmissionFile: admissionFile });
     await put(at(installation), { release });
     // A second copy takes only the files admitted by the copy inventory.
+    await directory(opened);
     for (const root of ["keys", "state", "setup"] as const) {
       await cp(at(root), copy(root), { recursive: true, filter: async (path) =>
         lstat(path).then(st => st.isDirectory() ||
@@ -228,7 +248,8 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
   await owner.close();
   now += 3 * 86400;
   const after = await open(wizard, current, ensMirrorAdmissionFile);
-  assert.equal((await after.setup.renewIfDue()).outcome, "renewed");
+  after.start();
+  assert.equal((await after.tick).outcome, "renewed");
   await after.close();
   assert.deepEqual(writes, [a, a, a, b, b].map(root => "/ipfs/" + root));
   assert(!calls.includes("key/gen"));

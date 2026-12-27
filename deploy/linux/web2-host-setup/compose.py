@@ -142,9 +142,20 @@ class ComposeSteps(WriterSteps):
                 "The copy has no key that fits its certificate, so setup made a new one: publish the new TLSA record as well."
                 if hns["newKey"] else "Its key is the old one, so leave the TLSA record as it is."))
         if now["ens"]:
-            same = ens and ens.get("publishedRootCid") == mirror["rootCid"]
-            said.append(f"When the site runs, the owner connects Filebase again. The page of {now['ens']} " + (
-                "is then renewed by itself." if same else "is a new one, so the owner then also publishes it once in the Wizard."))
+            published = ens and ens.get("publishedRootCid")
+            again = f"When the site runs, reconnect Filebase for {now['ens']}. "
+            if not published:
+                said.append(again + "Check the name and storage key in the Wizard before the first publication.")
+            elif published == mirror["rootCid"]:
+                said.append(again + "If the signed page, original key and current target are verified and no write is pending, "
+                            "the page is then renewed by itself.")
+            elif "mirrors" in mirror and (published not in mirror["mirrors"] or mirror.get("returnedRootCid") != published):
+                said.append(f"Setup could not verify the published page of {now['ens']}. "
+                            "Check the copy and the key before relying on renewal or changing the page.")
+            else:
+                said.append(again + "The owner publishes it once in the Wizard only if the same key still points to the old page, "
+                            "both pages are verified and listed, and no earlier write is awaiting confirmation. "
+                            "Otherwise check the copy and Filebase first.")
         print(json.dumps({"status": "names_returned", **now, **({"hnsRecords": self.redirect()["records"]} if self.redirect() else {}),
                           **({"speechUnits": self.done["returned"]["speechUnits"]} if self.done["returned"].get("speechUnits") else {}),
                           "next": " ".join(said) or "The community had no Handshake or .eth name."}), flush=True)

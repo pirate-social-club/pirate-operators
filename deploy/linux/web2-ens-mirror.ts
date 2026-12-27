@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile } from "node:fs/promises";
+import { lstat, mkdir, readFile } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import {
   createOriginMirrorAdmissionVerifier,
   createWeb2EnsMirrorSetup,
@@ -21,6 +21,7 @@ import type { CommunityMediaStorage } from "./community-media-storage.ts";
 import { filebaseIpnsCredential } from "./filebase-ipns-credential.ts";
 import {
   readPrivateBytes,
+  readPrivateJSON,
   verifyRecord,
   type SignedRecord,
   type TrustAnchor,
@@ -319,6 +320,24 @@ export async function openProductionWeb2EnsMirror(input: MirrorBinding & {
   const listenerPolicies = named && "signedPolicy" in input ? {
     trust: input.trust,
     installed: { policy: input.signedPolicy, admissionFile },
+    async verifyFirst() {
+      // Losing the journal must not make a returned key eligible for the
+      // first-Publish rule that accepts an observed starting target.
+      if (!admission?.ensConfig.expectedIpns) return;
+      const returned = join(dirname(input.wizardDirectory), "returned");
+      const placed = await lstat(returned).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      if (!placed) return;
+      const prior = await readPrivateJSON<{ bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy> }>(
+        join(returned, "state/service/service-secrets/backend.json"), 16 * 1024 ** 2);
+      insist(!verifyRecord(prior.bindingPolicy, input.trust).ensMirrorAdmissionSha256,
+        "ens_mirror_verify_published_admission", 409);
+    },
+    async readReturned() {
+      const { returnedEnsSource } = await import("./community-return-names.ts");
+      return returnedEnsSource(dirname(input.wizardDirectory), input.trust, bindingPolicy, admissionFile);
+    },
   } : undefined;
 
   const stateDirectory = join(input.wizardDirectory, "ens-mirror");

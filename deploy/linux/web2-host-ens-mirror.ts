@@ -10,6 +10,8 @@ import { readAdmittedCar, readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mi
 
 /** What the reviewer compares, above all the IPNS key this host may publish to. */
 export interface HostEnsMirror {
+  /** Review only. Listing the old root alone does not prove a return. */
+  returnedRootCid?: string;
   mirrors: string[]; ens?: string; admissionFile?: string; admissionSha256?: string; rootCid?: string; keyLabel?: string; expectedIpns?: string; allowCreate?: boolean;
 }
 

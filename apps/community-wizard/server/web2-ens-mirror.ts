@@ -208,6 +208,9 @@ export interface Web2EnsMirrorInputs {
     trust: TrustAnchor;
     installed: ListenerPolicy;
     retained?: ListenerPolicy;
+    /** A placed copy has its own archive path. Only the host can resolve it. */
+    readReturned?: () => Promise<ListenerPolicy & { carFile: string }>;
+    verifyFirst?: () => Promise<void>;
   };
   directory: string;
   lease?: { assertHeld(): Promise<void> };
@@ -731,7 +734,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     // Load the host verifier only for the policy-backed path.
     const { readSignedWeb2EnsMirrorAdmission, readAdmittedCar } =
       await import("../../../deploy/linux/web2-ens-mirror.ts");
-    const { trust, installed, retained } = pages;
+    const { trust, installed } = pages;
     async function checked(page: ListenerPolicy) {
       const policy = verifyRecord(page.policy, trust);
       const { installationId, origin, publisherCustody, ensMirrorAdmissionSha256 } = policy;
@@ -756,6 +759,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     insist(isDeepStrictEqual(current.admission.receipt, receipt) &&
       isDeepStrictEqual(current.admission.ensConfig, ensConfig), INVALID_POLICY, 409);
     const published = state.published;
+    if (!published && !pending?.first) await pages.verifyFirst?.();
     if (first) {
       if (pending?.first) {
         const { target, pin } = pending.first;
@@ -767,6 +771,8 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
       await readAdmittedCar(current.admission);
     }
     if (switching) {
+      const returned = pages.retained ? undefined : await pages.readReturned?.();
+      const retained = pages.retained ?? returned;
       insist(published && retained && state.publicationPin &&
         ensConfig.expectedIpns === published.ipns && !ensConfig.allowCreate, INVALID_POLICY, 409);
       const old = await checked(retained);
@@ -781,7 +787,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
         (previous.expectedIpns === published.ipns ||
           (!previous.expectedIpns && previous.allowCreate && state.createdIpns === published.ipns)),
         INVALID_POLICY, 409);
-      await readAdmittedCar(old.admission);
+      await readAdmittedCar(returned ? { ...old.admission, carFile: returned.carFile } : old.admission);
       await readAdmittedCar(current.admission);
     } else if (published && state.publicationPin) {
       insist(current.pin(published.ipns) === state.publicationPin, INVALID_POLICY, 409);
