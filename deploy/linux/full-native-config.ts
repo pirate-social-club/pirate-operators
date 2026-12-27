@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { communityDanceRendererSocket, communityPinSocket, communitySpeechSocket, communityTelegramSocket } from "./community-release-path.ts";
 import { SPEECH_RAISES, speechRaiseKeys, validateMaintenanceGraph } from "./web2-maintenance-transition.ts";
 export interface NativeBinding {name:string;service?:string;text?:string;file?:string;durable?:{service:string;className:string};d1?:boolean;r2?:boolean}
@@ -38,9 +38,9 @@ const binding=(v:NativeBinding)=>{
 };
 /** Supplied separately by the installer, never by the release graph. Only
  * a paired serve boot supplies a checked playback lifetime. */
-interface PrivateLiveRead { generation: number; originalDigest: string; feedOwner: string }
+interface PrivateLiveRead { generation: number; originalDigest: string; feedOwner: string; bootLocal?: true }
 
-function privateLiveBindings(g: NativeGraph, option: PrivateLiveRead, bootId: string) {
+function privateLiveBindings(g: NativeGraph, option: PrivateLiveRead, bootId: string, bootLocal: boolean) {
   const { generation, originalDigest, feedOwner } = option;
   assert(Number.isSafeInteger(generation) && generation > 0 && /^[a-f0-9]{64}$/.test(originalDigest) &&
     /^[a-f0-9]{40}$/.test(feedOwner), "private_live_identity_required");
@@ -57,7 +57,7 @@ function privateLiveBindings(g: NativeGraph, option: PrivateLiveRead, bootId: st
     paidOwner: setting("LIVE_PAID_OWNER"), hostWallet: setting("LIVE_HOST_WALLET") };
   return [
     binding({ name: "COMMUNITY_LIVE_WRITER_SERVICE", service: "community-live-writer" }),
-    binding({ name: "NATIVE_LIVE_WRITER_JSON", text: q(identity) }),
+    binding({ name: "NATIVE_LIVE_WRITER_JSON", text: q(bootLocal ? { ...identity, bootLocal: true } : identity) }),
     // Without the private selector even the ordinary Bee URL must be absent.
     ...g.applicationBindings.filter(b => b.name !== "LIVE_SWARM_NODE_URL").map(binding),
   ];
@@ -159,10 +159,14 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
     assert(g.stateRoots.telegram!.startsWith("/"), "native_durable_root_required");
     services.push(disk("telegram-storage", g.stateRoots.telegram!));
   }
+  // One choice controls both the private service and the application's
+  // requirement for a second, disposable reader lifetime.
+  const bootLocal = privateLive !== undefined && Object.hasOwn(privateLive, "bootLocal");
   if (privateLive) {
-    // The container mounts the preserved native runtime parent. The peer
-    // unit replaces only its own child directory, independently of boot.
-    const socket = join(dirname(g.socket), "private-live", "community-live-writer.sock");
+    const boot = dirname(runtimeSocket);
+    if (bootLocal) assert(privateLive.bootLocal === true && /^boot-[a-zA-Z0-9]{6}$/.test(basename(boot)) &&
+      runtimeSocket === join(dirname(g.socket), basename(boot), "serve.sock"), "private_live_boot_required");
+    const socket = bootLocal ? join(boot, "live.sock") : join(dirname(g.socket), "private-live", "community-live-writer.sock");
     services.push('(name="community-live-writer",external=(address='+q("unix:"+socket)+',http=()))');
   }
   if (communityPins) services.push('(name="community-pinner",external=(address='+q("unix:"+communityPinSocket(g.readbackKeyFile))+',http=()))');
@@ -185,7 +189,7 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
     +(nativeOriginalFile?'(name="NATIVE_APPLICATION_ORIGINAL_JSON",text=embed '+q(nativeOriginalFile)+'),'
       +(nativeUpgradeFile?'(name="NATIVE_APPLICATION_UPGRADE_JSON",text=embed '+q(nativeUpgradeFile)+'),':'')
       +'(name="NATIVE_READBACK_KEY",text=embed '+q(g.readbackKeyFile)+'),':'')
-    +[...hold,...(privateLive ? privateLiveBindings(g, privateLive, bootId!) : g.applicationBindings.map(binding)),...g.secretBindings.map(x=>'(name='+q(x.name)+',text=embed '+q(x.path)+')')].join(","),
+    +[...hold,...(privateLive ? privateLiveBindings(g, privateLive, bootId!, bootLocal) : g.applicationBindings.map(binding)),...g.secretBindings.map(x=>'(name='+q(x.name)+',text=embed '+q(x.path)+')')].join(","),
     telegramEnabled?ns("application","TelegramSignupFreeState","telegram-signup-free-v1-"+scope):"",
     telegramEnabled?"telegram-storage":undefined,
     "egress"));

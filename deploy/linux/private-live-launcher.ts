@@ -3,14 +3,15 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmod, mkdir } from "node:fs/promises";
+import { chmod, lstat } from "node:fs/promises";
 import { createServer, request, type IncomingMessage, type ServerResponse } from "node:http";
 import { connect } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { addAbortSignal } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { hashJson } from "../../packages/community/common.ts";
 import type { PrivateLiveServiceConfig } from "./private-live-service.ts";
+import { privateDirectory } from "./backend-state.ts";
 import { readPrivateText } from "./installed-records.ts";
 import type { PrivateWriter } from "./web2-live-release.ts";
 
@@ -117,6 +118,12 @@ export async function startPrivatePlayback(scratch: string, runtime: string, boo
   const shutdown = new AbortController();
   let active: Reader | undefined, worker: Promise<void> | undefined;
 
+  // A changed authority retires the selection until a new application
+  // boot. Transport failures instead retire only the affected reader.
+  async function authorized() {
+    try { await custody(); } catch (error) { shutdown.abort(); throw error; }
+  }
+
   async function supervise(signal: AbortSignal) {
     let backoff = 250, previous: string | undefined;
     while (!signal.aborted) {
@@ -125,8 +132,7 @@ export async function startPrivatePlayback(scratch: string, runtime: string, boo
         reader = await openPrivatePlayback(runtime, identity, probe, signal);
         assert(reader.bootId !== previous && reader.bootId !== bootId);
         previous = reader.bootId;
-        // An authority change is not a transient transport failure.
-        try { await custody(); } catch { return; }
+        await authorized();
         await reader.check();
         signal.throwIfAborted();
         active = reader;
@@ -170,38 +176,40 @@ export async function startPrivatePlayback(scratch: string, runtime: string, boo
       reader.signal.removeEventListener("abort", retire);
       caller.abort();
     });
+    const readerLifetime = hashJson({ ...identity, bootId: reader.bootId });
+    const out: Record<string, string> = {
+      "x-pirate-writer-lifetime": lifetime, "x-pirate-reader-lifetime": readerLifetime,
+    };
     try {
       await reader.check(signal);
+      await authorized();
       current();
-      if (method === "HEAD") return res.writeHead(204, { "x-pirate-writer-lifetime": lifetime }).end();
+      if (method === "HEAD") return res.writeHead(204, out).end();
       const reply = await localRead(directory, host, method, url, signal);
-      const out: Record<string, string> = { "content-type": "application/octet-stream" };
+      const status = reply.statusCode!;
       const chunks: Buffer[] = [];
       let size = 0;
       try {
         current();
-        assert(reply.headers["x-pirate-writer-lifetime"] === hashJson({ ...identity, bootId: reader.bootId }));
-        const status = reply.statusCode!;
-        if ([400, 404, 409, 413, 416, 429].includes(status)) {
-          res.setHeader("x-pirate-writer-lifetime", lifetime);
-          return refuse(status);
-        }
-        assert(status === 200 && !reply.headers["content-encoding"]);
-        if (feed) for (const name of ["swarm-feed-index", "swarm-feed-index-next"]) {
+        assert(reply.headers["x-pirate-writer-lifetime"] === readerLifetime);
+        assert([200, 400, 404, 409, 413, 416, 429].includes(status) && !reply.headers["content-encoding"]);
+        if (status === 200 && feed) for (const name of ["swarm-feed-index", "swarm-feed-index-next"]) {
           const value = reply.headers[name];
           assert(typeof value === "string" && /^[a-f0-9]{16}$/.test(value));
           out[name] = value;
         }
         for await (const chunk of reply) {
           size += chunk.length;
-          assert(size <= (media ? 16 : 1) * 1024 * 1024);
+          assert(status === 200 && size <= (media ? 16 : 1) * 1024 * 1024);
           chunks.push(chunk);
         }
-        assert(reply.complete && size > 0);
+        assert(reply.complete && (status !== 200 || size > 0));
       } finally { reply.destroy(); }
       await reader.check(signal);
+      await authorized();
       current();
-      res.writeHead(200, { ...out, "x-pirate-writer-lifetime": lifetime });
+      if (status !== 200) return res.writeHead(status, { ...out, "content-length": "0" }).end();
+      res.writeHead(200, { ...out, "content-type": "application/octet-stream" });
       for (const chunk of chunks) res.write(chunk);
       res.end();
     } catch {
@@ -213,9 +221,10 @@ export async function startPrivatePlayback(scratch: string, runtime: string, boo
     }
   }
 
-  const path = join(scratch, "private-live", writerSocket);
-  assert(Buffer.byteLength(path) <= 107);
-  await mkdir(join(scratch, "private-live"), { mode: 0o700 });
+  const path = join(scratch, "live.sock");
+  assert(dirname(scratch) === runtime && Buffer.byteLength(path) <= 107 &&
+    Buffer.byteLength(join(directory, writerSocket)) <= 107, "private_live_runtime_path");
+  await privateDirectory(scratch);
   const server = createServer({ maxHeaderSize: 16_384 }, (req, res) => {
     void serve(req, res).catch(() => res.destroy());
   });
@@ -225,7 +234,11 @@ export async function startPrivatePlayback(scratch: string, runtime: string, boo
   server.maxRequestsPerSocket = 1;
   server.setTimeout(10_000);
   await once(server.listen(path), "listening");
-  try { await chmod(path, 0o600); } catch (error) { server.close(); throw error; }
+  try {
+    await chmod(path, 0o600);
+    const info = await lstat(path);
+    assert(info.isSocket() && info.uid === process.getuid!() && (info.mode & 0o777) === 0o600);
+  } catch (error) { server.close(); throw error; }
   return {
     start(signal: AbortSignal) {
       worker = supervise(AbortSignal.any([signal, shutdown.signal]));

@@ -890,9 +890,7 @@ async function launch(
     await writeExclusive(
       file,
       renderFullNativeConfig(
-        // Scope only the rendered writer address to this boot. Keep the
-        // installed graph and the supervisor's replaceable socket separate.
-        privateLive ? { ...graph, socket, secretBindings: graph.secretBindings.filter(b => b.name !== "LIVE_SWARM_NODE_AUTH_TOKEN") } : graph,
+        privateLive ? { ...graph, secretBindings: graph.secretBindings.filter(b => b.name !== "LIVE_SWARM_NODE_AUTH_TOKEN") } : graph,
         mode,
         bootId,
         nativeOriginalFile,
@@ -903,7 +901,7 @@ async function launch(
         communityDanceRenderer,
         nativeUpgradeFile,
         graph.stateRoots.configuration!,
-        privateLive,
+        privateLive && { ...privateLive, bootLocal: true },
       ),
     );
     await syncDirectory(scratch);
