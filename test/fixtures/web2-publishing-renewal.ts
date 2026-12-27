@@ -180,7 +180,7 @@ export async function renewalFixture(
   const service = issuer("service"),
     destination = { chainId, publisher, postsContract };
   const binding = {
-    keyReference: "fixture",
+    keyReference: actors?.attendedInstallationId ? "publisher" : "fixture",
     generation: 1,
     installationId: hostInstallationId,
     publisher,

@@ -3,7 +3,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createWriteStream, existsSync, rmSync } from "node:fs";
-import { chmod, chown, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, truncate, utimes, writeFile } from "node:fs/promises";
+import { chmod, chown, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, truncate, utimes, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { encodeAbiParameters, keccak256, toHex } from "viem";
 import { tmpdir } from "node:os";
@@ -19,7 +19,14 @@ import { clearCopyWork, writeCommunityCopy } from "../deploy/linux/community-cop
 import { LAST_COMPLETE_COPY, readBackupCopy, recordCompleteCopy } from "../deploy/linux/community-copy-status.ts";
 import { damagedTogether, type CopiedSite } from "../deploy/linux/community-copy-checks.ts";
 import { copiedNames, returnedRedirect } from "../deploy/linux/community-return-names.ts";
-import { returnedHost } from "../deploy/linux/community-return-files.ts";
+import { acquireOperation, processIdentity } from "../deploy/linux/backend-state.ts";
+import { createManagedKeyClient, startManagedKeyAgent } from "../deploy/linux/managed-key-channel.ts";
+import { composeHost, type HostFacts } from "../deploy/linux/web2-host-compose.ts";
+import type { Web2BootstrapRelease } from "../deploy/linux/installed-release.ts";
+import { createWeb2ManagedServiceInputs } from "../deploy/linux/web2-managed-service-inputs.ts";
+import { selectionFor } from "../packages/release/managed-publishing-admission.ts";
+import { hostServicesFixture } from "./fixtures/web2-host-setup.ts";
+import { placeCommunityReturn, returnedHost } from "../deploy/linux/community-return-files.ts";
 import { firstImport, refusedApproval, verifyAttendedRole } from "../deploy/linux/web2-attended-import.ts";
 import { renewalFixture } from "./fixtures/web2-publishing-renewal.ts";
 import { placeHostReturn } from "../deploy/linux/web2-host-return.ts";
@@ -28,7 +35,7 @@ import { policyFiles } from "../deploy/linux/community-copy-files.ts";
 import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
 import { renderFullNativeConfig } from "../deploy/linux/full-native-config.ts";
 import { copyPlan, copyRelease, manifest, copyChecks, recordSchema } from "./fixtures/community-copy-plan.ts";
-import { canonicalDigest, signRecord } from "../deploy/linux/installed-records.ts";
+import { canonicalDigest, readPrivateJSON, signRecord } from "../deploy/linux/installed-records.ts";
 import { hostEnsName } from "../deploy/linux/web2-host-ens-name.ts";
 import { prepareHostEns } from "../deploy/linux/web2-host-ens-setup.ts";
 import { web2HostIssuerPublic } from "../deploy/linux/web2-host-issuer.ts";
@@ -2222,6 +2229,7 @@ test("attended posting and every carried host survive a reopened copy", async t 
   await put(folder, { [record]: canonical(installed), [proof]: canonical({ receipt: proposal.receipt, mac }) });
   await verifyAttendedRole(gate, SITE, Buffer.from(token));
   const files = { credential, request, proof, record };
+  let missingProof = "", ambiguous = "";
   const read = async (base: string) => ({ credential: await readFile(join(base, credential)), request: await readFile(join(base, request)),
     proof: await readFile(join(base, proof)), record: await readFile(join(base, record)) });
   const whole = await read(folder), good = await copy();
@@ -2245,6 +2253,7 @@ test("attended posting and every carried host survive a reopened copy", async t 
     else await put(folder, { [agent]: broken });
     for (const path of absent) await remove(path);
     const saved = await check(label, [...absent]);
+    if (label === "missing proof") missingProof = saved;
     for (const [part, path] of Object.entries(files)) {
       if (absent.some(name => name === path)) await assert.rejects(readFile(join(saved, path)), { code: "ENOENT" });
       else assert.deepEqual(await readFile(join(saved, path)), whole[part as keyof typeof files]);
@@ -2259,6 +2268,9 @@ test("attended posting and every carried host survive a reopened copy", async t 
     assert.deepEqual(refusedApproval(gate, SITE, await read(saved)), [part]);
     await put(folder, { [path]: whole[part] });
   }
+
+  await put(folder, { [proof]: canonical({ receipt: proposal.receipt, mac: "0".repeat(64) }) });
+  const damagedProof = await check("proof with incorrect MAC", [proof]);
 
   // Whitespace changes the byte count without changing the receipt or MAC.
   for (const size of [2 ** 20, 2 ** 20 + 1]) {
@@ -2278,9 +2290,11 @@ test("attended posting and every carried host survive a reopened copy", async t 
   await remove(proof);
   for (const keys of [[], [{ ...role, attended: null }], [{ ...role, path: role.path + ".other" }]]) {
     await put(folder, { [agent]: JSON.stringify({ keys }) });
-    await check("damaged manual role", [request, proof]);
+    const saved = await check("damaged manual role", [request, proof]);
+    if (!keys.length) ambiguous = saved;
   }
-  await put(folder, { [agent]: JSON.stringify({ keys: [role] }) });
+  const sourceRoles = [{ ref: "publisher", generation: 1, bytes: 32, path: join(folder, "keys/roles/publisher.bin") }, role];
+  await put(folder, { [agent]: JSON.stringify({ keys: sourceRoles }) });
   const manual = await check("manual delivery with managed inputs", []);
   assert.deepEqual(await readFile(join(manual, credential)), whole.credential);
   assert.deepEqual(await readFile(join(manual, record)), whole.record);
@@ -2303,6 +2317,93 @@ test("attended posting and every carried host survive a reopened copy", async t 
     assert.deepEqual(returnedHost(await readFile(join(repaired.opened, host, "provision.json"), "utf8")), JSON.parse(PROVISION));
   assert.deepEqual(refusedApproval(gate, SITE, await read(repaired.opened)), []);
   assert.deepEqual(missed, []);
+
+  // Only the managed service is simulated. Use the real role reader and first
+  // reconciliation on both the original site and a freshly composed return.
+  const at = (path: string) => join(folder, path);
+  const selection = selectionFor(installed.body.registration.body);
+  async function reconcile(keys: Parameters<typeof startManagedKeyAgent>[0]["keys"]) {
+    const directory = await mkdtemp(at("agent-")), socket = join(directory, "agent");
+    const lease = await acquireOperation(directory, "fixture", SITE, {}, (await processIdentity(process.pid))!.pidNamespace);
+    const authenticationKey = await readFile(at("keys/roles/channel.bin"));
+    const shared = { socket, lease, authenticationKey, installationId: SITE };
+    const server = await startManagedKeyAgent({ ...shared, directory, keys, signingKeyFile: at(ISSUER_KEY),
+      trust: TRUST, permittedProfileDigests: new Set(), capturedRoots: [at("state")] });
+    let calls = 0;
+    try {
+      const key = await createManagedKeyClient(shared);
+      try {
+        const currentInstalled = () => readPrivateJSON<typeof installed>(gate.managedInputsFile, 16 * 1024 ** 2);
+        const { managedGrant } = await createWeb2ManagedServiceInputs({ record: await currentInstalled(), trust: gate.inputsTrust,
+          key, lease, currentInstalled, now: () => fixture.clock.now, transport: async request => {
+            assert.equal(new URL(request.url).pathname, "/v1/managed-publishing/reconcile");
+            assert(request.headers.get("authorization") === "Bearer " + token);
+            assert.deepEqual(await request.json(), { selectionDigest: selection.selectionDigest });
+            calls++;
+            return Response.json({ selectionDigest: selection.selectionDigest, grantDigest: selection.grant.sha256,
+              admissionReference: selection.admissionReference, state: "attached" });
+          } });
+        const result = await managedGrant.reconcile(selection.selectionDigest);
+        assert.equal(calls, 1);
+        return result.state;
+      } finally { key.dispose(); }
+    } catch (error) {
+      assert.equal(calls, 0);
+      if (error instanceof Error && ["install_handover_required", "install_delivery_changed"].includes(error.message)) return error.message;
+      throw error;
+    } finally { await server.close(); }
+  }
+
+  await remove(request);
+  await remove(proof);
+  const source = await readPrivateJSON<{ keys: typeof sourceRoles }>(join(manual, agent));
+  assert.equal(await reconcile(source.keys), "attached");
+  const identities = JSON.parse(IDENTITIES);
+  const services = { ...await hostServicesFixture(identities.communityId, []), managedInputsTrust: gate.inputsTrust };
+  await put(folder, { "bin/docker": "fixture", "bin/caddy": "fixture", "bin/ca": "fixture" });
+  const facts: HostFacts = {
+    schema: "pirate.web2-host-facts/1", installationId: SITE, hostname: HOSTNAME, returning: true, features: [],
+    serverIpv4: JSON.parse(PROVISION).dns.serverIpv4, serviceUser: "pirate",
+    paths: { state: at("state"), plans: at("state/plans"), keys: at("keys"), runtime: at("runtime"), issuer: at("keys/issuer"),
+      signed: at("keys/signed"), systemd: at("systemd"), canonicalCa: at("bin/ca"), caddy: at("bin/caddy"),
+      docker: at("bin/docker"), dockerSocket: at("docker.sock"), tools: at("tools") },
+    ports: { front: 8789, inner: 8790, upstream: 31443 }, units: { web: "web.service", agent: "agent.service" },
+    containerName: "community", network: "n".repeat(64), daemonId: "fixture", containerConfig: { User: "1000:1000" },
+  };
+  const bootstrap = { root: at("release"), sourceHead: "a".repeat(40), sourceTree: "b".repeat(40),
+    files: { "application.mjs": "a".repeat(64), "source/services/community-application.ts": "b".repeat(64) },
+    artifactDigest: h("1"), sourceDigest: h("2"), imageId: "sha256:" + "3".repeat(64) } as unknown as Web2BootstrapRelease;
+  async function placed(opened: string, interrupt = false) {
+    // Preserve the original absolute paths bound into the attended request.
+    const previous = await mkdtemp(at("previous-"));
+    for (const name of ["state", "keys", "setup"]) await rename(at(name), join(previous, name));
+    for (const name of ["state/maintenance", "state/data", "state/plans", "state/wizard", "state/service", "keys", "setup/public"])
+      await mkdir(at(name), { recursive: true, mode: 0o700 });
+    const copySha256 = (await readFile(join(opened, "../site.copy"))).subarray(-32).toString("hex");
+    const input = { opened, copySha256, state: at("state"), keys: at("keys"), setup: at("setup") };
+    if (interrupt) {
+      await mkdir(at(credential), { recursive: true, mode: 0o700 });
+      await assert.rejects(placeCommunityReturn(input), { code: "EISDIR" });
+      assert.deepEqual(await readFile(at(record)), whole.record);
+      await rm(at(credential), { recursive: true });
+    }
+    const done = await placeCommunityReturn(input);
+    assert.deepEqual(await placeCommunityReturn(input), done);
+    assert(done.kept.includes(agent));
+    assert.deepEqual(await readFile(at("state/returned/" + agent)), await readFile(join(opened, agent)));
+    const fresh = await composeHost({ facts, services, bootstrap, now: Date.now(),
+      identities: JSON.parse(await readFile(at("setup/public/identities.json"), "utf8")),
+      issuer: JSON.parse(await readFile(at(ISSUER_PUBLIC), "utf8")) });
+    assert.equal(fresh.provision.managedInputsFile, gate.managedInputsFile);
+    assert.deepEqual(fresh.provision.managedInputsTrust, gate.inputsTrust);
+    return reconcile(fresh.agent.keys);
+  }
+  assert.equal(await placed(good.opened), "attached");
+  assert.equal(await placed(missingProof), "install_handover_required");
+  assert.equal(await placed(damagedProof), "install_delivery_changed");
+  assert.equal(await placed(ambiguous), "install_handover_required");
+  const ordinary = await placed(manual), retried = await placed(manual, true);
+  assert.deepEqual({ ordinary, retried }, { ordinary: "attached", retried: "attached" });
 });
 
 // Ways to fail: the copy of a site that cannot post is called whole; it is refused, so the
