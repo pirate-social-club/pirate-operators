@@ -26,7 +26,7 @@ export interface PrivateAuthority {
 interface Intent {
   id: string; request: string; binding: string; owner: string; digest: string; abandoned: number;
   genius_generation: number; router_generation: number; model: string; daily: number;
-  input: number; output: number; expires: number; phase: Phase | null;
+  input: number; output: number; expires: number; phase: Phase | null; added: number | null;
 }
 interface Revision {
   binding: string; active: number; sequence: number; snapshot: string | null; automatic: number;
@@ -210,8 +210,10 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
     return authority;
   }
   function findIntent(key: string, id: string) {
-    return db.prepare(`SELECT i.*,j.phase FROM trivia_intents i LEFT JOIN trivia_jobs j ON j.id=i.id
-      WHERE i.binding=? AND i.id=?`).get(key, id) as unknown as Intent | undefined;
+    return db.prepare(`SELECT i.*,j.phase,
+      CASE WHEN j.binding=i.binding AND j.owner=i.owner AND j.community=? AND j.digest=i.digest THEN j.added END AS added
+      FROM trivia_intents i LEFT JOIN trivia_jobs j ON j.id=i.id
+      WHERE i.binding=? AND i.id=?`).get(community, key, id) as unknown as Intent | undefined;
   }
   // A different revision can retire work, but it cannot settle an unanswered
   // provider call. Inspect jobs first, including automatic and retired ones.
@@ -261,7 +263,11 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
     requireJob(request === undefined || text(request), "invalid");
     if (request !== undefined) {
       const exact = row && findIntent(key, manualId(request));
-      return exact && exact.owner === owner ? describe(exact) : { state: "unconfirmed" };
+      if (!exact || exact.owner !== owner) return { state: "unconfirmed" };
+      const receipt = describe(exact);
+      if (receipt.state !== "done") return receipt;
+      requireJob(exact.added !== null && Number.isSafeInteger(exact.added) && exact.added >= 0, "corrupt");
+      return { ...receipt, added: exact.added };
     }
     const hold = postHold(post.postId);
     if (!hold) return { state: "none", linked: !!row?.snapshot };

@@ -8,6 +8,7 @@ import { Miniflare } from "miniflare";
 import { filesLostGuard } from "../../packages/community/lost-files.ts";
 import { songChangeApi } from "../../services/song-changes.ts";
 import { orderJournal, readAcceptedPublication, type AcceptedChange, type AcceptedTip } from "../../services/trivia-publication-order.ts";
+import { web2Other } from "./web2-first-song-chain.ts";
 import { web2FirstSongFixture } from "./web2-first-song.ts";
 
 export async function orderFixture(t: TestContext, mode: "artist" | "empty" | "legacy") {
@@ -88,7 +89,8 @@ export async function orderFixture(t: TestContext, mode: "artist" | "empty" | "l
     };
   }
   async function change(body: { title?: string; artist?: string }, refused = false) {
-    const caller = refused ? member : controller, renaming = "title" in body;
+    const transferred = configuration().controller.toLowerCase() === member.session.mossAddress.toLowerCase();
+    const caller = transferred !== refused ? member : controller, renaming = "title" in body;
     const result = await songChangeApi(new Request(origin + "/api/operator/songs/" + id + (renaming ? "/title" : "/withdraw"), {
       method: "POST", body: JSON.stringify(body),
       headers: { ...headers, origin, cookie: caller.cookie, "x-csrf-token": caller.session.csrf },
@@ -107,6 +109,17 @@ export async function orderFixture(t: TestContext, mode: "artist" | "empty" | "l
     assert.equal(result.status, 202, await result.clone().text());
   }
   return {
+    origin, controller, member, deployment, configuration, liveConfiguration: app.application.liveConfiguration,
+    signInController: () => app.login("controller"),
+    reader: () => reader!,
+    transfer: () => app.chain.transferController(web2Other),
+    revokePublisher: async () => {
+      const { postsContract, publisher } = issued;
+      await app.chain.nextRevision({
+        publisher: web2Other.address.toLowerCase() as `0x${string}`,
+        publisherRevocations: [{ postsContract, publisher, fromBlock: "0" }],
+      });
+    },
     id, community, db, change, retrySeal, accept, reopen, lost: filesLostGuard(community, id),
     tip: () => { assert.ok(witnessed); return witnessed; },
     read: (proof = witnessed) => readAcceptedPublication(reader!, proof),
