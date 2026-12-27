@@ -2,7 +2,6 @@
  * administrator's choices, the operator's public services file and facts that
  * setup measured on the host. The stock checks validate every part. Nothing
  * here signs, sends or contacts anything. */
-import { authorPaths } from "./private-live-service.ts";
 import assert from "node:assert/strict";
 import { readdir, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
@@ -23,7 +22,7 @@ import { canonicalDigest, readPrivateJSON } from "./installed-records.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
 import { publicIngressFrom, type PublicIngress } from "./public-ingress.ts";
 import { primaryAdmission, requireRegistrarPins, type PrimaryIdentity } from "./primary-admission.ts";
-import { refuseLegacyRight, requirePrivateWriter, type PrivateWriter } from "./web2-live-release.ts";
+import { authorPaths, refuseLegacyRight, requirePrivateWriter, type PrivateWriter } from "./web2-live-release.ts";
 import { requireCanonicalTrust } from "./shared-ingress.ts";
 import type { Web2HostAgentConfig } from "./web2-host-agent.ts";
 import { hostEnsMirror, hostMirrors, type HostEnsMirror } from "./web2-host-ens-mirror.ts";

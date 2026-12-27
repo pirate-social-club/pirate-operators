@@ -58,9 +58,8 @@ import {
 } from "./web2-telegram-release.ts";
 import { privateKeyToAccount } from "viem/accounts";
 import { connectAuthor, openAuthor } from "./private-live-author-launcher.ts";
-import { liveRecords } from "./private-live-installed.ts";
 import { startPrivatePlayback } from "./private-live-launcher.ts";
-import { refuseLegacyRight, verifyWeb2LiveSecretCustody } from "./web2-live-release.ts";
+import { liveRecords, refuseLegacyRight, verifyWeb2LiveSecretCustody } from "./web2-live-release.ts";
 import { verifyWeb2DrawingKeyCustody } from "./web2-drawing-key.ts";
 import { verifyWeb2PirateNamesSecretCustody } from "./web2-pirate-names-release.ts";
 import { assertStartAllowed } from "./maintenance-guard.ts";

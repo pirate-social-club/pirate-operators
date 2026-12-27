@@ -7,9 +7,9 @@ import { connect, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import { exact, hashJson, object } from "../../packages/community/common.ts";
 import { privateDirectory } from "./backend-state.ts";
-import type { LiveRecords } from "./private-live-installed.ts";
+import { authorPaths, type LiveRecords } from "./web2-live-release.ts";
 import type { startPrivatePlayback } from "./private-live-launcher.ts";
-import { authorPaths, type PrivateLiveServiceConfig } from "./private-live-service.ts";
+import type { PrivateLiveServiceConfig } from "./private-live-service.ts";
 
 type Playback = Awaited<ReturnType<typeof startPrivatePlayback>>;
 export type AuthorIdentity = PrivateLiveServiceConfig["identity"];
@@ -121,7 +121,7 @@ export async function openAuthor(connection: Awaited<ReturnType<typeof connectAu
   let playback: Playback | undefined, pair: ReturnType<Playback["reader"]>;
   let server: ReturnType<typeof createServer> | undefined;
   let withdrawn = false, ready = false;
-  const pending = new Map<number, ReturnType<typeof Promise.withResolvers<unknown>>>();
+  const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
   const fail = () => {
     socket.destroy();
     stopped.abort();
@@ -144,8 +144,7 @@ export async function openAuthor(connection: Awaited<ReturnType<typeof connectAu
     stopped.signal.throwIfAborted();
     const id = ++serial;
     assert(pending.size < 64);
-    const slot = Promise.withResolvers<unknown>();
-    pending.set(id, slot);
+    const reply = new Promise<unknown>((resolve, reject) => pending.set(id, { resolve, reject }));
     // An interrupted action must never be resumed. Keep the channel for
     // reader custody checks, even if the reader is being replaced.
     const abort = () => {
@@ -156,7 +155,7 @@ export async function openAuthor(connection: Awaited<ReturnType<typeof connectAu
     signal.addEventListener("abort", abort, { once: true });
     try {
       send({ id, nonce, command, args });
-      return await slot.promise;
+      return await reply;
     } finally {
       pending.delete(id);
       signal.removeEventListener("abort", abort);

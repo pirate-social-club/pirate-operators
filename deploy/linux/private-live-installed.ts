@@ -6,14 +6,13 @@ import { join } from "node:path";
 import { nativeDigest } from "../../packages/community/native-business-binding.ts";
 import { web2NativeOriginal, web2NativeUpgrade, web2ApplicationReleaseBody } from "../../packages/community/web2-native-business-binding.ts";
 import { hash } from "./backend-state.ts";
-import { canonicalDigest, readPrivateJSON, readPrivateText, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
-import type { Web2LaunchConfiguration } from "./web2-launch.ts";
+import { canonicalDigest, verifyRecord, type TrustAnchor } from "./installed-records.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
-import { requireLiveGraph, selectsPaidLive } from "./web2-live-release.ts";
-import { verifyWeb2HostAdmission, type Web2HostAdmission } from "./web2-profile-authority.ts";
+import { authorPaths, liveRecords, requireLiveGraph, selectsPaidLive, type LiveRecords } from "./web2-live-release.ts";
+import { verifyWeb2HostAdmission } from "./web2-profile-authority.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { exact, object } from "../../packages/community/common.ts";
-import { authorPaths, authorUid, preparePrivateLiveService, type PrivateLiveServiceConfig } from "./private-live-service.ts";
+import { authorUid, preparePrivateLiveService, type PrivateLiveServiceConfig } from "./private-live-service.ts";
 
 export interface Installation {
   policy: Web2RuntimeBindingPolicy;
@@ -53,17 +52,6 @@ async function checkWriter(files: Installation["writerFiles"]) {
   await current();
   return { proxy, current };
 }
-
-export async function liveRecords(configPath: string, bindingDirectory: string, admission: string) {
-  const launch = await readPrivateJSON<Web2LaunchConfiguration>(configPath, 16 * 1024 ** 2);
-  const record = await readPrivateJSON(join(bindingDirectory, "web2-original.json"));
-  return { launch, record, admission: await readPrivateJSON<SignedRecord<Web2HostAdmission>>(admission),
-    ...(launch.upgradeDigest === undefined ? {} : {
-      upgrade: await readPrivateText(join(bindingDirectory, "web2-upgrade.json")),
-      original: await readPrivateText(join(bindingDirectory, "web2-original-native.json")),
-    }) };
-}
-export type LiveRecords = Awaited<ReturnType<typeof liveRecords>>;
 
 export async function installedPlayback(raw: string) {
   const selected = JSON.parse(raw) as Installation;

@@ -9,7 +9,7 @@ import { hash, installationReference } from "./backend-state.ts";
 import type { NativeGraph } from "./full-native-config.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
 import { systemdRuntimeDirectoryName } from "./web2-host-provision.ts";
-import { authorStore, requirePrivateMounts, requireLiveGraph, selectsPaidLive } from "./web2-live-release.ts";
+import { authorPaths, authorStore, requirePrivateMounts, requireLiveGraph, selectsPaidLive } from "./web2-live-release.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { writerIngressFrom } from "./writer-ingress.ts";
@@ -184,15 +184,6 @@ function playbackUnit(paths: Program, runtime: string, writerInputs: string, uid
 
 // Reserved for a dedicated system account. No account or unit is installed here.
 export const authorUid = 986;
-export function authorPaths(id: string) {
-  assert(/^[a-z0-9][a-z0-9-]*$/.test(id));
-  const control = join("/run/pirate-live-author", id);
-  const socket = join(control, "author.sock");
-  assert(Buffer.byteLength(socket) <= 107, "private_live_runtime_path");
-  return { control, socket, root: join("/opt/pirate-live-author", id),
-    config: join("/etc/pirate-live-author", id, "private-author.json"), token: join(authorStore, id, "token") };
-}
-
 // The receiver's ordinary tree belongs to the launcher. Verify a different,
 // root-owned copy with the system interpreter BEFORE executing even Node.
 // Only the reviewed unit supplies the config digest. No application imports.

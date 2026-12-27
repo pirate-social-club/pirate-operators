@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { privateFile } from "./backend-state.ts";
 import { isIPv4 } from "node:net";
 import { dirname, join, resolve } from "node:path";
-import { readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
+import { readPrivateJSON, readPrivateText, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import type { Web2HostAdmission } from "./web2-profile-authority.ts";
 import type { Web2LaunchConfiguration } from "./web2-launch.ts";
 import { profileDigest } from "./profile-canonical.ts";
@@ -490,6 +490,27 @@ export async function refuseLegacyRight(inputs: string) {
 }
 
 export const authorStore = "/var/lib/pirate-live-author";
+export function authorPaths(id: string) {
+  assert(/^[a-z0-9][a-z0-9-]*$/.test(id));
+  const control = join("/run/pirate-live-author", id);
+  const socket = join(control, "author.sock");
+  assert(Buffer.byteLength(socket) <= 107, "private_live_runtime_path");
+  return { control, socket, root: join("/opt/pirate-live-author", id),
+    config: join("/etc/pirate-live-author", id, "private-author.json"), token: join(authorStore, id, "token") };
+}
+
+// Both installed peers and the launcher verify the same signed records.
+export async function liveRecords(configPath: string, bindingDirectory: string, admission: string) {
+  const launch = await readPrivateJSON<Web2LaunchConfiguration>(configPath, 16 * 1024 ** 2);
+  const record = await readPrivateJSON(join(bindingDirectory, "web2-original.json"));
+  return { launch, record, admission: await readPrivateJSON<SignedRecord<Web2HostAdmission>>(admission),
+    ...(launch.upgradeDigest === undefined ? {} : {
+      upgrade: await readPrivateText(join(bindingDirectory, "web2-upgrade.json")),
+      original: await readPrivateText(join(bindingDirectory, "web2-original-native.json")),
+    }) };
+}
+export type LiveRecords = Awaited<ReturnType<typeof liveRecords>>;
+
 function requirePrivateBindings(graph: NativeGraph, feed: string) {
   const legacy = join(dirname(feed), "swarm-auth.txt");
   const safe = (path: string) => resolve(path) === path && path !== legacy &&

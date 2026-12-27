@@ -12,9 +12,9 @@ import { hash } from "../linux/backend-state.ts";
 import { canonicalDigest } from "../linux/installed-records.ts";
 import type { Web2BootstrapRelease } from "../linux/installed-release.ts";
 import { allowed, decode, framed, type AuthorIdentity, type Operation, type Result } from "../linux/private-live-author-launcher.ts";
-import { isolated, verifyLiveRecords, type Installation, type LiveRecords } from "../linux/private-live-installed.ts";
-import { authorPaths, authorUid } from "../linux/private-live-service.ts";
-import { selectsPaidLive } from "../linux/web2-live-release.ts";
+import { isolated, verifyLiveRecords, type Installation } from "../linux/private-live-installed.ts";
+import { authorUid } from "../linux/private-live-service.ts";
+import { authorPaths, selectsPaidLive, type LiveRecords } from "../linux/web2-live-release.ts";
 import { WRITER_PORT } from "../linux/writer-ingress.ts";
 
 export function writerRight(path: string, uid: number, digest: string) {
