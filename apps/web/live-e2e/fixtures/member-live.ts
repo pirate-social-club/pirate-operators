@@ -10,7 +10,7 @@ const button = (page: Page, name: string) => page.getByRole("button", { name, ex
 
 export async function packedLive(page: Page, browser: Browser, pack: (target: Page) => Promise<void>,
   { host, origin, communityId, canonicalOrigin }: Record<"host" | "origin" | "communityId" | "canonicalOrigin", string>,
-  delay: "headers" | "body" | "expired" | "ended" | "short" | "return" | "pause" | "gateway") {
+  delay: "headers" | "body" | "expired" | "ended" | "short" | "return" | "pause" | "gateway" | "delayed" | "queued") {
   const authority = "0x" + "a".repeat(64), token = "c".repeat(64);
   const scope = JSON.stringify([host, communityId, canonicalOrigin, 2, authority]);
   const setup = liveSetupView({ id: randomUUID(), communityId, accountId: randomUUID(), title: "Evening session", createdAtMs: Date.now() });
@@ -103,10 +103,17 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
         expect(hosting).toBe(true);
         expect(h.authorization).toBe("Bearer " + token);
       }
-      if (path === "/api/named/session") return json({ authenticated: true, csrf: "", communityId, generation: 2,
-        expiresAt: Date.now() + 43200000, expiresInMs: 43200000, liveRemainingMs,
-        mossAddress: "0x" + "9".repeat(40), authorId: ownerAuthorId, publisher: false, livePaid: true, liveHost: true,
-        publicResults: "unavailable", creator: null, pendingConnection: null });
+      if (path === "/api/named/session") {
+        const view = { authenticated: true, csrf: "", communityId, generation: 2,
+          expiresAt: Date.now() + 43200000, expiresInMs: 43200000, liveRemainingMs,
+          mossAddress: "0x" + "9".repeat(40), authorId: ownerAuthorId, publisher: false, livePaid: true, liveHost: true,
+          publicResults: "unavailable", creator: null, pendingConnection: null };
+        if (delay === "delayed" && liveRemainingMs === 86410000) {
+          await new Promise(resolve => setTimeout(resolve, 12000));
+          console.log("Session in transit", { liveRemainingMs, delayMs: 12000 });
+        }
+        return json(view);
+      }
       if (path.endsWith("/live/active")) return json({ active: null });
       if (path.endsWith("/reserved-setup")) return json(reserves ? { setupId: setup.id } :
         { setupId: null, ...(setups && { invitation: { title: setup.title, reservationPath: invitation } }) });
@@ -151,9 +158,10 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
     sessionStorage.setItem("pirate.named-member.scope", JSON.stringify({ scope, until: Date.now() + 43200000 }));
     sessionStorage.setItem("pirate.named-member.token", token);
   }, { scope, token });
-  const local = delay === "return" && await wallet(page);
+  const local = (delay === "return" || delay === "delayed") && await wallet(page);
+  const suspended = delay === "pause" || delay === "queued";
   if (delay === "pause") await page.clock.install();
-  if (delay !== "short") await holdFirstStart(page, delay === "pause" || delay === "return" || delay === "gateway" ? "headers" : delay);
+  if (delay !== "short") await holdFirstStart(page, delay === "body" || delay === "ended" || delay === "expired" ? delay : "headers");
   await page.goto(host + "/#/publish");
   if (delay === "short") {
     await expect(page.getByText(/Your sign-in ends soon/)).toBeVisible();
@@ -178,9 +186,14 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
   expect(link).toBe(host + "/#/live-invite/" + invite);
   const localPay = page.getByRole("link", { name: "Pay", exact: true });
   async function shortReturn() {
-    liveRemainingMs = 86399000;
+    liveRemainingMs = delay === "delayed" ? 86410000 : 86399000;
     await page.reload();
-    await expect(page.getByText(/Your sign-in ends soon/)).toBeVisible();
+    const warning = page.getByText(/Your sign-in ends soon/);
+    if (delay === "delayed") {
+      await expect(warning.or(localPay)).toBeVisible({ timeout: 25000 });
+      expect([await localPay.count(), await button(page, "Copy payment link").count()]).toEqual([0, 0]);
+    }
+    await expect(warning).toBeVisible();
     await expect(localPay).toHaveCount(0);
     await expect(button(page, "Copy link")).toHaveCount(0);
     await expect(button(page, "Copy payment link")).toHaveCount(0);
@@ -188,7 +201,7 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
   }
   if (local) {
     await expect(localPay).toHaveAttribute("href", link);
-    await shortReturn();
+    if (delay === "return") await shortReturn();
     liveRemainingMs = 86460000;
     await page.reload();
     await expect(localPay).toHaveAttribute("href", link);
@@ -237,14 +250,43 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
     await expect(button(tab, "Pay")).toHaveCount(0);
     expect(sends()).toHaveLength(2);
     await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    if (delay === "delayed") {
+      liveRemainingMs = 86398000;
+      await page.reload();
+      await expect(button(page, "Open camera")).toBeVisible();
+      await expect(localPay).toHaveCount(0);
+      await expect(button(page, "Copy payment link")).toHaveCount(0);
+      liveRemainingMs = 2592000000;
+      await page.reload();
+    }
     await button(page, "Open camera").click();
+    if (delay === "queued") await page.evaluate(() => {
+      const guard = window.pirateAddressGuard!;
+      let attempt = 0;
+      window.pirateAddressGuard = (send, input, options) => {
+        const pending = guard(send, input, options);
+        // The second POST is waiting for its real address proof. Simulate
+        // sleep without advancing the monotonic clock or firing timers.
+        if (String(input).endsWith("/go-live") && ++attempt === 2) {
+          const now = Date.now;
+          Date.now = () => now() + 41000;
+        }
+        return pending;
+      };
+    });
     await button(page, "Go live").click();
-    if (delay === "pause") {
+    if (suspended) {
       await expect.poll(() => records.length).toBe(1);
       pauseMs = 41000;
-      await page.clock.fastForward(pauseMs);
-      await page.evaluate(() => window.dispatchEvent(new Event("late-start")));
+      if (delay === "pause") {
+        await page.clock.fastForward(pauseMs);
+        await page.evaluate(() => window.dispatchEvent(new Event("late-start")));
+      } else {
+        await expect.poll(() => page.evaluate(() => Date.now() - performance.timeOrigin - performance.now()),
+          { timeout: 15000 }).toBeGreaterThan(40000);
+      }
       await expect.poll(() => starts > 1 || button(page, "Try again").isVisible()).toBe(true);
+      console.log("Before explicit retry", { delay, starts, rows: records.length, files: files.size, beats });
       expect([starts, records.length, files.size, beats]).toEqual([1, 1, 0, 0]);
       await expect(page.getByText(/Don’t pay again/)).toBeVisible();
       await button(page, "Try again").click();
@@ -278,8 +320,8 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
       }
     }
     expect([...captures][0]).toMatch(/^[0-9a-f-]{36}$/);
-    expect([setups, reserves, issued, starts, records.length, captures.size]).toEqual([1, 1, 1, 2, delay === "pause" ? 2 : 1, 1]);
-    if (delay === "pause") expect(records[0]!.postId).not.toEqual(records[1]!.postId);
+    expect([setups, reserves, issued, starts, records.length, captures.size]).toEqual([1, 1, 1, 2, suspended ? 2 : 1, 1]);
+    if (suspended) expect(records[0]!.postId).not.toEqual(records[1]!.postId);
     expect(sends()).toHaveLength(2);
     console.log("Packed Live", { delay, setups, reserves, issued, starts, beats, files: files.size, ends });
   } finally { await tab.close(); }
