@@ -1353,8 +1353,8 @@ test(`retry selected removal after interrupted turn and lookup failure: ${failur
 
 // A definite refusal accounts for its own request only. Even two removed
 // copies of the second send leave the first open until the original deadline.
-for (const [count, operator] of [[1, false], [2, false], [1, true]] as const) for (const late of [true, false])
-test(`${operator ? "operator release, " : ""}422 after ${count} unanswered sends, first file ${late ? "appears late" : "stays hidden"}`, { timeout: 180_000 }, async t => {
+for (const [count, operator, status] of [[1, false, 422], [2, false, 422], [1, true, 422], [1, true, 429]] as const) for (const late of [true, false])
+test(`${operator ? "operator release, " : ""}${status} after ${count} unanswered sends, first file ${late ? "appears late" : "stays hidden"}`, { timeout: 180_000 }, async t => {
   const s = await stallFixture({ windowSeconds: DAYS, second: count === 2 && late });
   t.after(() => s.f.dispose());
   s.upload.push(lands(s, [() => {}], lost));
@@ -1366,16 +1366,19 @@ test(`${operator ? "operator release, " : ""}422 after ${count} unanswered sends
     row.id = id;
     row.acr_id = `custom-${id}`;
   }), lost));
-  s.upload.push(html(422));
+  s.upload.push(html(status));
   for (let i = 0; i < count; i++) {
     s.lookup.push(page());
     s.clock.offset += minutes(11);
     s.f.restart();
     await s.f.runRecording(id);
   }
-  assert.deepEqual([(await recording(s)).state, s.sent.uploads], ["failed", count + 1]);
-  if (operator) await releaseSong(s, song);
-  else {
+  assert.deepEqual([(await recording(s)).state, s.sent.uploads], [status === 429 ? "pending" : "failed", count + 1]);
+  if (operator) {
+    await releaseSong(s, song);
+    // A delayed first cleanup cannot move the deadline set by release.
+    if (status === 429) s.clock.offset += minutes(2);
+  } else {
     s.clock.offset += minutes(61);
     await s.f.runShared(song.id);
     assert.deepEqual(await resolved(s), [["catalog_unclear", "service"]]);
@@ -1391,7 +1394,8 @@ test(`${operator ? "operator release, " : ""}422 after ${count} unanswered sends
     await s.f.runShared(other.id);
     assert.equal(await s.call(other.id), undefined);
   }
-  s.clock.offset += minutes(8);
+  if (operator) assert.equal(await s.gate(), null);
+  s.clock.offset += minutes(status === 429 ? 6 : 8);
   s.f.restart();
   s.lookup.push(page());
   await s.f.runRecording(id);
@@ -1399,8 +1403,8 @@ test(`${operator ? "operator release, " : ""}422 after ${count} unanswered sends
   s.clock.offset += minutes(1);
   if (!late) s.lookup.push(page());
   await s.f.runRecording(id);
-  assert.equal((await recording(s)).state, late ? "deleted" : "deleting");
-  s.clock.offset += minutes(2);
+  assert.deepEqual([(await recording(s)).state, notices(s), await savedNotices(s)], [late ? "deleted" : "deleting", [], []]);
+  s.clock.offset += minutes(1);
   await finishCleanup(s, id, late ? [] : [song.id]);
   assert.deepEqual([remaining(s), await removals(s), s.sent.deletes], late
     ? [[], [...prior, ["71", 204]], prior.length + 1] : [[71], prior, prior.length]);
@@ -1439,37 +1443,69 @@ test("operator release after 409 warns even after removing both visible copies",
   await checkSends(s, charges, 1);
 });
 
-// A matching row without enrollment can disappear from the confirmation
-// page. Its attempt alone must neither authorize removal nor settle a send.
-for (const late of [true, false])
-test(`mixed listing after 422, ambiguous sibling ${late ? "returns marked" : "stays hidden"}`, { timeout: 180_000 }, async t => {
+// A sibling can disappear from confirmation with only a title and ID saved.
+// Neither that nor an attempt alone authorizes removal or settles a send.
+for (const [status, missing] of [[422, "enrollment"], [422, "metadata"], [429, "metadata"]] as const) for (const late of [true, false])
+test(`mixed listing after ${status}, ${missing === "metadata" ? "unmarked" : "ambiguous"} sibling ${late ? "returns marked" : "stays hidden"}`, { timeout: 180_000 }, async t => {
   const s = await stallFixture({ windowSeconds: DAYS });
   t.after(() => s.f.dispose());
-  s.upload.push(lands(s, [() => {}, () => {}], lost), html(422));
+  s.upload.push(lands(s, [() => {}, () => {}], lost), html(status));
   const song = await s.enrolled(), id = String((await recording(s)).recording_id);
   const charges = await s.read("quota_charges"), [first, sibling] = s.f.files.values();
   assert.ok(first && sibling);
   s.lookup.push(page());
   s.clock.offset += minutes(11);
   await s.f.runRecording(id);
-  s.clock.offset += minutes(61);
-  await s.f.runShared(song.id);
-  assert.deepEqual(await resolved(s), [["catalog_unclear", "service"]]);
   const meta = { ...sibling.user_defined as Row };
   delete meta.enrollment;
-  s.lookup.push(page(first, { ...sibling, user_defined: meta }), page());
-  await s.f.runRecording(id);
-  assert.deepEqual([remaining(s), await removals(s)], [[72], [["71", 204]]]);
+  const mixed = page(first, { ...sibling, user_defined: missing === "metadata" ? undefined : meta });
+  const body = await mixed.clone().text();
+  s.lookup.push(mixed, page());
+  if (status === 429) {
+    assert.equal((await recording(s)).state, "pending");
+    await cancel(s, song);
+  } else {
+    s.clock.offset += minutes(61);
+    await s.f.runShared(song.id);
+    assert.deepEqual(await resolved(s), [["catalog_unclear", "service"]]);
+    await s.f.runRecording(id);
+  }
+  assert.deepEqual([remaining(s), await removals(s), s.lookup.length], [[72], [["71", 204]], 0]);
+  const pages = (await s.read("events")).filter(e => e.kind === "receipt:lookup").map(e => JSON.parse(String(e.evidence_json)).receipt.body);
+  assert.deepEqual(pages.slice(-2), [body, await page().text()]);
   s.clock.offset += minutes(9);
   s.f.restart();
   s.lookup.push(page());
   await s.f.runRecording(id);
-  assert.deepEqual([(await recording(s)).state, s.sent.deletes, notices(s)], ["deleting", 1, []]);
+  assert.deepEqual([(await recording(s)).state, s.sent.deletes, notices(s), await savedNotices(s)], ["deleting", 1, [], []]);
   if (late) await s.f.runRecording(id);
   assert.equal((await recording(s)).state, late ? "deleted" : "deleting");
-  s.clock.offset += minutes(2);
+  s.clock.offset += minutes(1);
   await finishCleanup(s, id, late ? [] : [song.id]);
   assert.deepEqual([remaining(s), await removals(s), s.sent.deletes], late
     ? [[], [["71", 204], ["72", 204]], 2] : [[72], [["71", 204]], 1]);
+  await checkSends(s, charges, 2);
+});
+
+// Explicitly foreign rows must not create a cleanup obligation.
+test("mixed listing after 429 ignores another namespace, bucket and title", { timeout: 180_000 }, async t => {
+  const s = await stallFixture({ windowSeconds: DAYS });
+  t.after(() => s.f.dispose());
+  s.upload.push(lands(s, [() => {}], lost), html(429));
+  const song = await s.enrolled(), id = String((await recording(s)).recording_id);
+  const charges = await s.read("quota_charges"), [first] = s.f.files.values();
+  assert.ok(first);
+  s.lookup.push(page());
+  s.clock.offset += minutes(11);
+  await s.f.runRecording(id);
+  const foreign = { ...first.user_defined as Row, namespace: `0x${"f".repeat(64)}` };
+  assert.notEqual(foreign.namespace, s.f.profile.namespace);
+  s.lookup.push(page(first, { ...first, id: 72, user_defined: foreign },
+    { ...first, id: 73, bucket_id: 456, user_defined: undefined },
+    { ...first, id: 74, title: "unrelated", user_defined: undefined }), page());
+  await cancel(s, song);
+  assert.deepEqual([(await recording(s)).state, s.lookup.length], ["deleted", 0]);
+  await finishCleanup(s, id, []);
+  assert.deepEqual([s.sent.deletes, await removals(s), remaining(s)], [1, [["71", 204]], []]);
   await checkSends(s, charges, 2);
 });
