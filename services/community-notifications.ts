@@ -1,4 +1,4 @@
-import { accountSession, isMemberAction, type AuthContext } from "../packages/community/accounts.ts";
+import { accountSession, isMemberAction, namedSignInEnd, sessionOrigin, type AuthContext } from "../packages/community/accounts.ts";
 import type { CommunityNotification, CommunityNotifications, MaintenanceJob } from "../apps/web/src/api-contract.ts";
 import { insist } from "../packages/community/common.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
@@ -209,5 +209,20 @@ export async function communityNotificationsApi(
     communityId: context.communityId,
     items,
   };
+  // Named actions carry a session snapshot. Check the original row for both
+  // routes after the last asynchronous lookup, even for a blocked winner.
+  const expiresAt = await db.prepare(
+    `SELECT s.expires_at FROM community_sessions s
+     JOIN community_accounts a ON a.account_id=s.account_id
+     JOIN credential_bindings c ON c.account_id=s.account_id AND c.binding_id=s.binding_id
+     WHERE s.session_hash=? AND s.community_id=? AND s.community_origin=?
+       AND s.account_id=? AND s.binding_id=? AND s.csrf_token=? AND a.author_id=?
+       AND c.namespace='moss' AND c.network=6343 AND c.subject=?`,
+  ).bind(session.session_hash, context.communityId, sessionOrigin(request, context),
+    session.account_id, session.binding_id, session.csrf_token, session.author_id, session.wallet)
+    .first<number>("expires_at");
+  const delivery = Date.now();
+  insist(expiresAt !== null && expiresAt > delivery && session.expires_at > delivery &&
+    (ordinary || namedSignInEnd(session) > delivery), "session_required", 401);
   return Response.json(value);
 }
