@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
+import { POST_ROOM_LOW } from "../packages/community-media/room.ts";
 import { MAX_MEDIA_BYTES, MediaError, sha256 } from "../packages/community-media/validation.ts";
 import { fixture } from "./community-media-fixture.ts";
 
@@ -66,7 +67,7 @@ test("a hundred files that are no video hold no place and leave no file", { time
   await f.send("member");
 });
 
-test("the converter's fault deletes no recording, and only the newest twenty stay", { timeout: 60_000 }, async (t) => {
+test("the converter's fault deletes no recording, and another member's failure never costs it a place", { timeout: 60_000 }, async (t) => {
   const f = await site(t);
   // The converter blames the recording, or itself. Neither proves a bad file.
   const ids: string[] = [];
@@ -76,17 +77,73 @@ test("the converter's fault deletes no recording, and only the newest twenty sta
     const id = await f.send(`wallet-${n % 5}`);
     await f.service.process(id);
     ids.push(id);
-    assert.equal(await f.files(), Math.min(n + 1, 20));
+    assert.equal(await f.files(), n + 1);
   }
   const read = (n: number) => f.service.status(ids[n]!, { accountId: `wallet-${n % 5}` });
-  // The page sends its own copy anew for this reason. A file that the converter
-  // cannot read would only fail again.
-  assert.deepEqual([(await read(0)).error, (await read(0)).canRetry], ["media_source_missing", false]);
-  assert.deepEqual([(await read(1)).error, (await read(1)).canRetry], ["media_video_invalid", false]);
-  await assert.rejects(f.service.retry(ids[0]!, { accountId: "wallet-0" }), /media_retry_unavailable/);
-  for (let n = 5; n < 25; n++) assert.equal((await read(n)).canRetry, true);
+  assert.deepEqual([(await read(0)).error, (await read(0)).canRetry], ["media_processing_failed", true]);
+  assert.deepEqual([(await read(1)).error, (await read(1)).canRetry], ["media_video_invalid", true]);
+  for (let n = 0; n < 25; n++) assert.equal((await read(n)).canRetry, true);
   await f.service.recover();
-  assert.equal(await f.files(), 20);
+  assert.equal(await f.files(), 25);
+  await assert.rejects(f.reserve("wallet-0"), refusal("media_capacity_full_unfinished"));
+  await f.send("another");
+  const account = { accountId: "wallet-0" };
+  assert.equal((await f.service.retry(ids[0]!, account)).id, ids[0]);
+  await f.service.withdraw(ids[5]!, account);
+  assert.equal(await f.files(), 25);
+  await f.reserve(account.accountId);
+});
+
+const week = 7 * 86_400_000;
+
+test("retry uses the original file up to seven days from failure, even before the sweep", async (t) => {
+  const f = await site(t), actor = { accountId: "member" };
+  f.failing("media_video_invalid");
+  const first = await f.send(actor.accountId), second = await f.send(actor.accountId);
+  f.setNow(f.now() + 3 * 86_400_000);
+  await f.service.process(first);
+  await f.service.process(second);
+  const original = await f.repository.get(first);
+  f.setNow(f.now() + week - 1);
+  await f.service.recover();
+  assert.equal(await f.files(), 2);
+  assert.equal((await f.service.retry(first, actor)).state, "queued");
+  f.setNow(f.now() + 1);
+  assert.equal((await f.service.status(second, actor)).canRetry, false);
+  await assert.rejects(f.service.retry(second, actor), /media_retry_unavailable/);
+  await f.service.recover();
+  assert.equal(await f.files(), 1);
+  const kept = await f.repository.get(first);
+  assert.equal(kept.sourceKey, original.sourceKey);
+  assert.equal(kept.requestId, original.requestId);
+  await f.service.process(first);
+  assert.equal((await f.service.status(first, actor)).canRetry, true);
+  await f.service.withdraw(first, actor);
+  assert.equal(await f.files(), 0);
+});
+
+test("only known low upload room drops files, oldest failure first, stopping when room returns", async (t) => {
+  const f = await site(t);
+  f.failing("media_processing_failed");
+  const later = await f.send("first"), earlier = await f.send("second");
+  await f.service.process(earlier);
+  f.setNow(f.now() + 1000);
+  await f.service.process(later);
+  Object.assign(f.ports, { room: async () => 0, diskRoom: async () => undefined });
+  await f.service.recover();
+  assert.equal(await f.files(), 2);
+  Object.assign(f.ports, { diskRoom: async () => { throw Error("unreadable"); } });
+  await f.service.recover();
+  assert.equal(await f.files(), 2);
+  Object.assign(f.ports, { diskRoom: async () => POST_ROOM_LOW + 2 - await f.files() });
+  await f.service.recover();
+  assert.equal(await f.files(), 2);
+  Object.assign(f.ports, { diskRoom: async () => POST_ROOM_LOW + 1 - await f.files() });
+  await f.service.recover();
+  assert.equal(await f.files(), 1);
+  const lost = await f.service.status(earlier, { accountId: "second" });
+  assert.deepEqual([lost.canRetry, lost.error, lost.posted], [false, "media_processing_failed", undefined]);
+  assert.equal((await f.service.status(later, { accountId: "first" })).canRetry, true);
 });
 
 test("a file that could not be deleted goes later, and is not tried again meanwhile", async (t) => {

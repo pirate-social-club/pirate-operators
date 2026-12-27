@@ -1734,7 +1734,8 @@ test("a video that fails late is told to its author for thirty days, and then go
   await f.service.process(id);
   const told = async () => (await f.repository.failedVideos(actor.accountId, 5)).map((video) => video.id);
   const files = async () => (await f.media.list({ prefix: f.service.prefix(id) })).objects.length;
-  for (const later of [0, PUBLIC_RETENTION_MS - 1]) {
+  const week = 7 * 86_400_000;
+  for (const later of [0, week - 1]) {
     f.setNow(f.now() + later);
     await f.service.recover();
     assert.deepEqual(await told(), [id]);
@@ -1742,6 +1743,14 @@ test("a video that fails late is told to its author for thirty days, and then go
     assert.deepEqual([status.state, status.canRetry], ["failed", true]);
     assert.equal(await files(), 1);
   }
+  f.setNow(f.now() + 1);
+  await f.service.recover();
+  assert.deepEqual(await told(), [id]);
+  assert.equal((await f.service.status(id, actor)).canRetry, false);
+  assert.equal(await files(), 0);
+  f.setNow(f.now() + PUBLIC_RETENTION_MS - week - 1);
+  await f.service.recover();
+  assert.deepEqual(await told(), [id]);
   f.setNow(f.now() + 1);
   await f.service.recover();
   assert.deepEqual(await told(), []);

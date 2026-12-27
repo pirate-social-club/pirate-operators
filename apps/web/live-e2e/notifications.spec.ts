@@ -16,6 +16,9 @@ import { communityId, origin, serveCommunity as serve } from "./community-fixtur
 
 const passed = "0x" + "a".repeat(64);
 const hour = 3_600_000;
+const failedId = "11111111-1111-4111-8111-111111111111";
+const retryUntil = Date.now() + 70 * hour;
+const day = new Date(retryUntil).toLocaleDateString("en", { month: "short", day: "numeric" });
 const items = () => [
   { kind: "claim_ready", id: "credit_fixture_01", at: Date.now() - hour, amountAtomic: "12500000", tokenDecimals: 6 },
   { kind: "dance_reviewed", id: passed, at: Date.now() - 2 * hour, verdict: "pass" },
@@ -32,7 +35,7 @@ const items = () => [
   { kind: "site_job_failing", id: "live_storage:2", at: Date.now() - 59 * hour, job: "live_storage", reason: "live_disk_full" },
   { kind: "removal_unfinished", id: "video-0", at: Date.now() - 60 * hour },
   { kind: "video_failed", id: "video-1", at: Date.now() - 74 * hour, reason: "media_video_too_short" },
-  { kind: "video_failed", id: "video-2", at: Date.now() - 98 * hour, reason: "media_processing_failed" },
+  { kind: "video_failed", id: failedId, at: Date.now() - 98 * hour, reason: "media_processing_failed", retryUntil },
 ] as const;
 const danceCapability = {
   version: "pirate.dance-capability/2",
@@ -78,8 +81,8 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing. 2dNew",
       "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server. 2dNew",
       "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying. 2dNew",
-      "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one. 3dNew",
-      "Your video couldn’t be posted. Post it again. 4dNew",
+      "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one. This recording is unavailable. 3dNew",
+      `Your video couldn’t be posted. Try again until ${day}. 4dNewCheck recording`,
     ]);
     await page.screenshot({ path: test.info().outputPath(`notifications-${name}.png`) });
 
@@ -107,12 +110,18 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing. 2d",
       "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server. 2d",
       "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying. 2d",
-      "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one. 3d",
-      "Your video couldn’t be posted. Post it again. 4d",
+      "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one. This recording is unavailable. 3d",
+      `Your video couldn’t be posted. Try again until ${day}. 4dCheck recording`,
     ]);
-    await rows.last().click();
-    await expect(page).toHaveURL(`${origin}/#/publish`);
-    await page.goBack();
+    const checks: string[] = [];
+    await page.route(`${origin}/api/media/${failedId}**`, (route) => {
+      checks.push(route.request().method() + " " + new URL(route.request().url()).pathname);
+      return route.fulfill({ json: { id: failedId, purpose: "public-feed", state: "expired", canRetry: false } });
+    });
+    await rows.last().getByRole("button", { name: "Check recording" }).click();
+    await expect(rows.last()).toContainText("This recording is unavailable.");
+    await expect(page).toHaveURL(`${origin}/#/notifications`);
+    expect(checks).toEqual([`GET /api/media/${failedId}`]);
     await rows.first().click();
     await expect(page).toHaveURL(`${origin}/wallet`);
     await expect(page.getByRole("heading", { name: "Wallet", exact: true })).toBeVisible();
