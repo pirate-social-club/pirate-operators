@@ -107,23 +107,31 @@ export async function pull(input: { server: string; site: string; publicKeyFile:
 
   const partial = join(folder, `.${site}-${process.pid}-${Date.now()}.partial`);
   const file = await open(partial, "wx", 0o600);
-  const child = spawn(input.ssh ?? "/usr/bin/ssh", ["-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes",
-    "-oForwardAgent=no", "-oConnectTimeout=15", "-oServerAliveInterval=15", "-oServerAliveCountMax=8", "--", server,
-    `sudo -n bash -s -- ${site} ${publicKeyArgument(publicKey)}`], { stdio: ["pipe", "pipe", "pipe"] });
-  try {
-    let said = "", header: CopyHeader | undefined, bytes = 0, end = Buffer.alloc(0);
+  function request(argument: string) {
+    const child = spawn(input.ssh ?? "/usr/bin/ssh", ["-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes",
+      "-oForwardAgent=no", "-oConnectTimeout=15", "-oServerAliveInterval=15", "-oServerAliveCountMax=8", "--", server,
+      `sudo -n bash -s -- ${site} ${argument}`], { stdio: ["pipe", "pipe", "pipe"] });
+    let said = "";
     child.stderr.on("data", (part: Buffer) => { said = (said + part).slice(-(16 * 1024 ** 2)); });
     child.stdin.on("error", () => {}); // The exit code tells.
     child.stdin.end(SERVER_SCRIPT);
     const exit = new Promise<number | null>((done, fail) => { child.once("error", fail); child.once("close", done); });
     exit.catch(() => {});
+    return { child, reply: async () => {
+      const code = await exit;
+      let answer: Record<string, unknown> = {};
+      try { answer = JSON.parse(said.trim().split("\n").at(-1)!); } catch { /* SSH or sudo said it. */ }
+      return { code, answer, said };
+    } };
+  }
+  const { child, reply } = request(publicKeyArgument(publicKey));
+  try {
+    let header: CopyHeader | undefined, bytes = 0, end = Buffer.alloc(0);
     let incomplete: unknown;
     try {
       for await (const part of wholeCopy(child.stdout, value => { header = value; })) { await file.writeFile(part); bytes += part.length; end = Buffer.from(part.subarray(-32)); }
     } catch (error) { incomplete = error; child.kill(); child.stdout.resume(); }
-    const code = await exit;
-    let answer: Record<string, unknown> = {};
-    try { answer = JSON.parse(said.trim().split("\n").at(-1)!) as Record<string, unknown>; } catch { /* SSH or sudo said it. */ }
+    const { code, answer, said } = await reply();
     if (typeof answer.error === "string") throw new Refused(answer.error, answer);
     // A system code such as ENOSPC is about this disk, not the copy.
     if (/^E[A-Z0-9]+$/.test((incomplete as NodeJS.ErrnoException | undefined)?.code ?? "")) throw incomplete;
@@ -134,10 +142,25 @@ export async function pull(input: { server: string; site: string; publicKeyFile:
     await file.sync();
     const name = `${site}-${header.createdAt.replace(/\.\d+Z$/, "Z").replaceAll(":", "-")}.copy`;
     // Only a whole copy gets this name, and an existing file is never replaced.
-    await link(partial, join(folder, name));
+    const copy = join(folder, name);
+    await link(partial, copy);
     const directory = await open(folder, constants.O_RDONLY | constants.O_DIRECTORY);
     try { await directory.sync(); } finally { await directory.close(); }
-    return { ...answer, status: "copied", copy: join(folder, name), bytes };
+    // A legacy site has no receipt field. Never send a command it cannot handle.
+    if (answer.receipt !== undefined) {
+      const sha256 = end.toString("hex");
+      check(answer.receipt === "sha256" && Array.isArray(answer.notComplete) && !answer.notComplete.length,
+        "copy_receipt_unconfirmed", { copy });
+      // The final name must still refer to the file we wrote and synced.
+      const written = await file.stat(), saved = await lstat(copy);
+      check(saved.dev === written.dev && saved.ino === written.ino && saved.size === bytes, "copy_save_changed", { copy });
+      const confirmation = request("saved-" + sha256);
+      confirmation.child.stdout.resume();
+      const result = await confirmation.reply().catch(() => undefined);
+      check(result?.code === 0 && result.answer?.status === "confirmed" && result.answer.sha256 === sha256,
+        "copy_receipt_unconfirmed", { copy });
+    }
+    return { ...answer, status: "copied", copy, bytes };
   } finally {
     child.kill();
     await file.close();
