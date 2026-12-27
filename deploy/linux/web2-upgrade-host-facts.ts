@@ -4,8 +4,10 @@
  * private key and writes nothing. Root checks every answer, and gets only digests
  * of the units, because it never installs text from here. */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { constants, readFileSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { privateKeyToAccount } from "viem/accounts";
 import { parseInstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
 import { checkSavedWeb2Selection } from "../../apps/community-wizard/server/web2-journal.ts";
 import { redirectRecords } from "./web2-host-keys.ts";
@@ -137,6 +139,21 @@ const actions = {
       if (canonicalDigest(peer.writerFiles) !== canonicalDigest(input.writerFiles) ||
         Object.entries(input.writerFiles).some(([name, pin]) => bootstrap.files["source/deploy/bee-writer/" + name] !== pin))
         return { code: "private_live_writer_incompatible" };
+
+      // Match the launcher's exact bytes even before the first publication.
+      assert(live.nodeAuthTokenFile);
+      const feed = await readPrivateText(live.feedKeyFile, 4096);
+      assert(privateKeyToAccount(feed as `0x${string}`).address.toLowerCase() === writer.feedOwner &&
+        hash(await readPrivateText(live.nodeAuthTokenFile, 4096)) === writer.serviceHash);
+
+      // Root checks the full digests and startup stamp. The peer must also
+      // be able to reopen each dependency under the service account.
+      const library = "/opt/pirate-writer/";
+      for (const path of [...Object.keys(input.writerFiles).map(name => library + name), library + "node",
+        "/etc/pirate-writer/public.json", "/etc/pirate-writer/sites.json", "/etc/systemd/system/pirate-writer-proxy.service"]) {
+        const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+        try { await file.read(Buffer.alloc(1)); } finally { await file.close(); }
+      }
 
       const token = (await readPrivateText(join(folder, "token"), 1026)).replace(/\r?\n$/, "");
       assert(/^[\x21-\x7e]{32,1024}$/.test(token) && hash(token) === writer.playbackHash);
