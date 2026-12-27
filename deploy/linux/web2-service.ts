@@ -25,11 +25,11 @@ import {
 import { parseInstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
 import { readConsumedWeb2Original, requiresWeb2RecoveryOriginal } from "./web2-recovery-journal.ts";
 import type { HostedOriginPorts } from "../../apps/community-wizard/server/web2-hosted-origin.ts";
-import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
+import { checkSavedWeb2Selection, type Journal, type PrimaryChoice } from "../../apps/community-wizard/server/web2-journal.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { acceptStartHandover, scopeAfterStart } from "./web2-start-handover.ts";
 import { readOwnerLinkRequest } from "./web2-owner-link.ts";
-import { assertSharedDirectories, manualEntrance } from "./shared-ingress.ts";
+import { assertSharedDirectories, manualEntrance, policyPrimary } from "./shared-ingress.ts";
 import { requireBootParent } from "./local-installation.ts";
 import {
   startPairedOperator,
@@ -557,15 +557,20 @@ export class Web2ServiceStartupFailure extends AggregateError {
     this.shutdownService = shutdownService;
   }
 }
+interface ServiceGuard {
+  homeMatched: boolean;
+  policyDigest: string | null;
+  primaryChoice?: PrimaryChoice;
+}
+
 /** Acquire the verified foreground lease without starting any listeners or jobs.
- * A service start passes the digest of the signed policy its guard read, or null
- * if the guard found none. Offline tools run no guard and omit it. */
+ * Offline tools run no service guard and omit it. */
 export async function openWeb2ServiceInputs(
   config: Web2LocalInstallationConfiguration,
   configurationFile: string,
   selectHostedOrigin?: SelectWeb2HostedOrigin,
   verificationScope?: InstalledArtifactVerificationScope,
-  guardedPolicyDigest?: string | null,
+  guarded?: ServiceGuard,
 ) {
   assert(config.schema === "pirate.web2-local-installation/1");
   assert.deepEqual(Object.keys(config).sort(), [
@@ -623,6 +628,8 @@ export async function openWeb2ServiceInputs(
   for (const path of [runtime.wizardDirectory, runtime.pairingNonceDirectory])
     await privateDirectory(path);
   assert(isAbsolute(configurationFile), "installed_web2_service_configuration_required");
+  // The backend can write boot evidence as soon as it takes the lease.
+  if (guarded) await checkSavedWeb2Selection(runtime.wizardDirectory, guarded.primaryChoice);
   const backendFile = join(dirname(configurationFile), "service-secrets/backend.json");
   const loaded: {
     createWeb2BootstrapInputs(backendFile: string, start?: Web2BootstrapStart): Promise<Web2BootstrapInputs>;
@@ -633,7 +640,7 @@ export async function openWeb2ServiceInputs(
     "genuine_web2_installed_backend_required",
   );
   const start: Web2BootstrapStart = {
-    serviceStart: guardedPolicyDigest !== undefined,
+    serviceStart: guarded !== undefined,
     verificationScope: scope,
   };
   let inputs: Web2BootstrapInputs;
@@ -656,9 +663,9 @@ export async function openWeb2ServiceInputs(
     );
     // The backend read its policy again. Continue only with the exact signed
     // record the guard checked. A policy that appeared since was never checked.
-    if (guardedPolicyDigest !== undefined)
+    if (guarded !== undefined)
       assert(
-        canonicalDigest(inputs.binding.policy) === guardedPolicyDigest,
+        canonicalDigest(inputs.binding.policy) === guarded.policyDigest,
         "web2_service_policy_changed",
       );
     const ingress = inputs.binding.policy?.body?.ingress;
@@ -732,7 +739,7 @@ const WEB2_SERVICE_HOME_MISMATCH_STATUS =
 async function assertServiceDockerAccess(
   config: Web2LocalInstallationConfiguration,
   configurationFile: string,
-): Promise<{ homeMatched: boolean; policyDigest: string | null }> {
+): Promise<ServiceGuard> {
   assert(isAbsolute(configurationFile), "installed_web2_service_configuration_required");
   let backend: { bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy> };
   try {
@@ -746,7 +753,8 @@ async function assertServiceDockerAccess(
       return { homeMatched: false, policyDigest: null };
     throw error;
   }
-  const { target, nativeRuntimeDirectory } = verifyRecord(backend.bindingPolicy, config.trust);
+  const policy = verifyRecord(backend.bindingPolicy, config.trust);
+  const { target, nativeRuntimeDirectory } = policy;
   // Every Docker command requires this same exact match (backend-command.ts).
   // Refuse here, before pairing, instead of at the first command after it. A
   // target without a HOME is not compared. The Docker controller refuses it.
@@ -763,7 +771,9 @@ async function assertServiceDockerAccess(
     }
   }
   await assertWeb2DockerSocketAccess(target?.socket);
+  const primary = policyPrimary(policy);
   return {
+    primaryChoice: primary && { hostnameMode: "hns-primary", hostname: primary.hnsHostname },
     homeMatched: Boolean(signedHome),
     policyDigest: canonicalDigest(backend.bindingPolicy),
   };
@@ -783,7 +793,7 @@ export async function launchWeb2LocalInstallation(
     configurationFile,
     selectHostedOrigin,
     startupScope,
-    guarded.policyDigest,
+    guarded,
   );
   // Readable databases of a copy that a power cut ended. The start never waits for
   // this, and no failure in it reaches the start.

@@ -18,6 +18,7 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { createServer } from "node:http";
 import { registerHooks } from "node:module";
 import type { AddressInfo } from "node:net";
@@ -273,7 +274,7 @@ function grantPort(nowSeconds: number): ManagedOwnerGrantPort {
   };
 }
 
-async function createSetupHarness(t: TestContext) {
+async function createSetupHarness(t: TestContext, hostname = "community.example.com") {
   const root = await realpath(await mkdtemp(join(tmpdir(), "web2-storage-change-")));
   await privateDirectory(root);
   for (const name of ["lease", "keys", "handoff", "wizard", "dns", "plans", "admission"])
@@ -351,13 +352,14 @@ async function createSetupHarness(t: TestContext) {
       resolve6: async () => [],
     },
   });
-  await dns.select({ name: "Storage change test", hostname: "community.example.com" });
+  await dns.select({ name: "Storage change test", hostname });
   txt = dns.snapshot().challenge!.value;
   await dns.check();
 
   const ownerAccount = privateKeyToAccount(generatePrivateKey());
   const controller = ownerAccount.address.toLowerCase() as Address;
   const base = await wizardInputs();
+  base.hostInstallationId = installationId;
   const directory = base.policy.deployment.directory.toLowerCase() as Address;
   const dirCodeHash = directoryV3Build.runtimeCodeHash;
   const deploymentBlock = BigInt(base.policy.deployment.deploymentBlock);
@@ -687,7 +689,7 @@ async function createSetupHarness(t: TestContext) {
             installationId: h("0"),
             uri: pin.uri,
             sha256: pin.sha256,
-            origin: "https://community.example.com",
+            origin: "https://" + hostname,
             operationId: pin.operationId,
           };
         } else {
@@ -1027,8 +1029,16 @@ test("Point 2: confirmed upload whose old key no longer works is checked with th
   assert.equal(gwJournal?.generation, 2);
 });
 
-test("Point 4 (service startup): a site moved to another bucket with the launch version repairs itself on startup without a click, using wizard or host records, and never sends twice", { timeout: 60_000 }, async (t) => {
-  const f = await createSetupHarness(t);
+test("Point 4 (service startup): a site moved to another bucket with the launch version repairs itself on startup without a click, using wizard or host records, and never sends twice", { timeout: 60_000 }, t => serviceStartup(t));
+
+// Even a refused start can upload a missing document and recreate the DNS journal.
+for (const host of ["ordinary", "primary"] as const)
+  test(`service startup refuses the opposite saved mode on the ${host} host before pin and DNS repair`,
+    { timeout: 60_000 }, t => serviceStartup(t, host));
+
+async function serviceStartup(t: TestContext, host?: "ordinary" | "primary") {
+  const hostname = "community.example";
+  const f = await createSetupHarness(t, host ? hostname : undefined);
   await f.reachRev2Prepared();
   const rev1Cid = f.rev1.uri.slice(7);
   const rev2Cid = f.rev2.uri.slice(7);
@@ -1109,9 +1119,20 @@ test("Point 4 (service startup): a site moved to another bucket with the launch 
     await mkdir(pairingDir, { mode: 0o700 });
     await mkdir(join(svcRoot, "service-secrets"), { mode: 0o700 });
     const receivedHome = "/fixture-storage-repair-home";
+    const origin = f.savedDraft.origin;
+    const ingress = {
+      schema: "pirate.linux-public-ingress/1", origin, upstreamServerName: new URL(origin).hostname,
+      upstream: "https://127.0.0.1:43443", upstreamCaFile: "/config/root", upstreamCaSha256: "0".repeat(64),
+      executable: "/tools/caddy", executableSha256: "1".repeat(64), configurationFile: "/config/Caddyfile",
+      dataDirectory: "/state/caddy", httpPort: 80, httpsPort: 443,
+      tls: host === "primary" ? { kind: "hns-primary", entrance: {
+        hnsHostname: hostname, tlsCertFile: "/manual/leaf", tlsKeyFile: "/manual/key",
+        tlsCertSha256: "2".repeat(64), allowedSpkiSha256: ["3".repeat(64)],
+      } } : { kind: "public-acme", directory: "https://issuer.example" },
+    };
     const bindingPolicy = signRecord(
       {
-        installationId: f.installationId,
+        installationId: f.installationId, origin, ingress, graph: { installationId: f.installationId },
         bindingDirectory: join(f.root, "plans"),
         currentAdmissionFile: join(f.root, "admission", "web2-host-admission.json"),
         target: { environment: { HOME: receivedHome }, stateRoot: f.root },
@@ -1147,6 +1168,13 @@ test("Point 4 (service startup): a site moved to another bucket with the launch 
           },
           closeControl: async () => {},
           createWizard: async () => {
+            if (host) {
+              const directory = join(wizardDir, "dns-journal");
+              await mkdir(directory, { recursive: true, mode: 0o700 });
+              const dns = await createWeb2DnsSetup({ directory, hostname });
+              await createWeb2Setup(wizardDir, { ...f.base, dns, clock: () => NOW,
+                primaryChoice: host === "primary" ? { hostnameMode: "hns-primary", hostname } : undefined });
+            }
             const server = createServer((_req, res) => {
               res.writeHead(200, { "content-type": "application/json" });
               res.end(JSON.stringify({ view: {} }));
@@ -1248,6 +1276,27 @@ export async function openInstalledCommunityStorage(wizardDirectory, binding, st
 
   // First startup after update: repairs BOTH rev 1 and rev 2 into bucket 2 BEFORE resumeOriginal runs!
   const addsBeforeStart = f.filebase.adds;
+  if (host) {
+    const wizard = join(f.root, "wizard"), path = join(wizard, "web2-wizard-original.json");
+    const original = JSON.parse(await readFile(path, "utf8"));
+    if (host === "ordinary") Object.assign(original.request, { hostnameMode: "hns-primary", hostname, hostInstallationId: f.installationId });
+    const bytes = JSON.stringify(original) + "\n";
+    await writeFile(path, bytes);
+    const pins = join(wizard, "web2-configuration-pins/configuration-pins.sqlite");
+    const db = new DatabaseSync(pins);
+    assert.equal(db.prepare("DELETE FROM setup_pins WHERE operation_id=?").run(f.rev1.operationId).changes, 1);
+    db.close();
+    const before = await readFile(pins);
+    let resumed = false;
+    const failure = await launchService(wizard, async () => { resumed = true; }).catch(error => error);
+    assert.deepEqual({
+      code: failure?.code, resumed, uploads: f.filebase.adds - addsBeforeStart,
+      pinned: f.filebase.has(TOKEN_2, rev1Cid), pinsChanged: !(await readFile(pins)).equals(before),
+      dns: existsSync(join(wizard, "dns-journal")), changed: await readFile(path, "utf8") !== bytes,
+    }, { code: "web2_original_selection_changed", resumed: false, uploads: 0,
+      pinned: false, pinsChanged: false, dns: false, changed: false });
+    return;
+  }
   let resumeSawBoth = false;
   await launchService(join(f.root, "wizard"), async () => {
     resumeSawBoth = f.filebase.publicHas(rev1Cid) && f.filebase.publicHas(rev2Cid);
@@ -1319,7 +1368,7 @@ export async function openInstalledCommunityStorage(wizardDirectory, binding, st
   await launchService(join(f.root, "wizard"), async () => {});
   assert.equal(f.filebase.adds, addsBeforeStart + 4, "missing records must skip cleanly without throwing or uploading");
   assert.equal(f.filebase.removals, 0);
-});
+}
 
 test("Point 4 (upgrade CLI): upgrading a launch-version site moved to another bucket repairs missing configuration into the active bucket before authentication even when bucket 1 is closed", { timeout: 180_000 }, async (t) => {
   const buckets = new Map<string, Map<string, Uint8Array>>();

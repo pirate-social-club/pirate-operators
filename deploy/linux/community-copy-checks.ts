@@ -9,14 +9,14 @@ import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as pause } from "node:timers/promises";
 import { createWeb2ActivationJournal } from "../../apps/community-wizard/server/web2-activation-setup.ts";
 import { savedEnsMirror } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
-import { createWeb2Journal } from "../../apps/community-wizard/server/web2-journal.ts";
+import { createWeb2Journal, requireSavedWeb2Selection, type PrimaryChoice } from "../../apps/community-wizard/server/web2-journal.ts";
 import { createWeb2SigningJournal } from "../../apps/community-wizard/server/web2-signing-journal.ts";
 import { savedTelegramState } from "../../apps/community-wizard/server/web2-telegram-setup.ts";
 import { bytes32 } from "../../packages/community/common.ts";
 import type { Web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
 import { parsePolicyDocument } from "../../packages/community/hosted-enrollment.ts";
 import { APPROVED_INPUTS, NEEDED_TO_POST } from "./community-copy-files.ts";
-import { CHANGED, returnedActivation, returnedHost, returnedPublishing } from "./community-return-files.ts";
+import { CHANGED, returnedActivation, returnedHost, returnedJournal, returnedPublishing } from "./community-return-files.ts";
 import { copiedEnsAdmission, type EnsAdmission } from "./community-return-names.ts";
 import { canonicalDigest, canonicalPublicKeyIdentity, verifyRecord, type SignedRecord } from "./installed-records.ts";
 import type { Web2HostIssuerPublic } from "./web2-host-issuer.ts";
@@ -149,7 +149,7 @@ async function opens<T>(work: string, files: [name: string, body: string | Buffe
  * checked. `files` holds their bytes as they went into the copy. `work` is a private folder of this copy: the
  * Wizard's own readers take a folder, so its records are laid there. No key is. */
 export async function damagedTogether(files: ReadonlyMap<string | undefined, Buffer>, work: string,
-  identities: HostIdentities, site: CopiedSite | undefined, renewed: boolean) {
+  identities: HostIdentities, site: CopiedSite | undefined, renewed: boolean, primaryChoice?: PrimaryChoice) {
   const damaged = new Set<string>(), unchecked = new Set<string>();
   /** The signed file of the .eth name, if a return would not find it whole. */
   let nameless: string | undefined;
@@ -171,9 +171,15 @@ export async function damagedTogether(files: ReadonlyMap<string | undefined, Buf
     return !answer || !("refused" in answer);
   }
   const there = (name: string) => files.has(WIZARD + name);
-  // An address that Pirate's own service gave out needs that service's keys here. Such a site is not made by setup.
   const original = files.get(WIZARD + ORIGINAL);
-  if (site?.wizardPolicy !== undefined && original && reads(() => assert(!(json(original) as { hostedOrigin?: unknown }).hostedOrigin))) {
+  let hosted = false;
+  if (original && !reads(() => {
+    const journal = returnedJournal(original.toString("utf8"));
+    requireSavedWeb2Selection(journal, primaryChoice);
+    hosted = Boolean(journal.hostedOrigin);
+  })) damaged.add(WIZARD + ORIGINAL);
+  // Hosted addresses need the issuer's keys for the full read, but still have to fit the host mode.
+  else if (site?.wizardPolicy !== undefined && original && !hosted) {
     const open = async (directory: string) => createWeb2Journal(directory, parsePolicyDocument(site.wizardPolicy),
       site.installationId, () => Math.floor(Date.now() / 1000));
     if (!await starts([ORIGINAL], open)) damaged.add(WIZARD + ORIGINAL);
