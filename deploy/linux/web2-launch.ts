@@ -57,7 +57,7 @@ import {
   web2TelegramUsesSpeechService,
 } from "./web2-telegram-release.ts";
 import { privateKeyToAccount } from "viem/accounts";
-import { openPrivatePlayback } from "./private-live-launcher.ts";
+import { startPrivatePlayback } from "./private-live-launcher.ts";
 import { verifyWeb2LiveSecretCustody } from "./web2-live-release.ts";
 import { verifyWeb2DrawingKeyCustody } from "./web2-drawing-key.ts";
 import { verifyWeb2PirateNamesSecretCustody } from "./web2-pirate-names-release.ts";
@@ -629,6 +629,19 @@ async function launch(
   const waitSignal = options?.signal
     ? AbortSignal.any([launchAbort.signal, options.signal])
     : launchAbort.signal;
+  const admission = () =>
+    readWeb2HostAdmission({
+      path: config.currentAdmissionFile,
+      trust: config.trust,
+      now: Date.now,
+      installationId: plan.installationId,
+      draft: plan.draft,
+      releaseArtifactDigest: release.artifactDigest,
+      targetDigest: plan.targetDigest,
+      hostFingerprint: plan.hostFingerprint,
+      minimumGeneration: Math.max(config.minimumGeneration, plan.generation),
+      planId: plan.planId,
+    });
   const current = async (
     stage: "preflight" | "pre-config" | "pre-spawn" | "post-ready",
     wait: typeof waitForFreshWeb2Enrollment = waitForFreshWeb2Enrollment,
@@ -638,19 +651,6 @@ async function launch(
     progress.step = stage + "-release";
     await verifyInstalledRelease(config.release, config.trust, verificationScope);
     progress.step = stage + "-admission";
-    const admission = () =>
-      readWeb2HostAdmission({
-        path: config.currentAdmissionFile,
-        trust: config.trust,
-        now: Date.now,
-        installationId: plan.installationId,
-        draft: plan.draft,
-        releaseArtifactDigest: release.artifactDigest,
-        targetDigest: plan.targetDigest,
-        hostFingerprint: plan.hostFingerprint,
-        minimumGeneration: Math.max(config.minimumGeneration, plan.generation),
-        planId: plan.planId,
-      });
     await admission();
     // The chain is read first of all, right before each process starts, and once
     // more when the application is ready. In between nothing starts or opens
@@ -849,7 +849,7 @@ async function launch(
       hash(await readFile(executable)) === release.files.workerd,
     "web2_native_binary_changed",
   );
-  let playback: Awaited<ReturnType<typeof openPrivatePlayback>> | undefined;
+  let playback: Awaited<ReturnType<typeof startPrivatePlayback>> | undefined;
   async function phase(mode: "initialize" | "serve") {
     progress.phase = mode;
     progress.step = "start";
@@ -859,26 +859,23 @@ async function launch(
     const placement = mode === "serve" ? graph.privatePlayback : undefined;
     const privateLive = placement && { generation: plan.generation, originalDigest: nativeDigest(original),
       feedOwner: placement.feedOwner.slice(2) };
+    const bootId = randomBytes(32).toString("hex"), socket = join(scratch, mode + ".sock");
     if (placement && privateLive) {
       const setting = (name: string) => graph.applicationBindings.find(b => b.name === name)!.text!;
       const secret = (name: string) => readPrivateText(graph.secretBindings.find(b => b.name === name)!.path, 4096);
-      const feed = await secret("LIVE_SWARM_FEED_PRIVATE_KEY");
-      assert(privateKeyToAccount(feed as `0x${string}`).address.toLowerCase() === placement.feedOwner &&
-        hash(await secret("LIVE_SWARM_NODE_AUTH_TOKEN")) === placement.serviceHash, "private_live_custody_changed");
-      playback = await openPrivatePlayback(config.privateRuntimeDirectory, {
+      const custody = async () => {
+        const feed = await secret("LIVE_SWARM_FEED_PRIVATE_KEY");
+        assert(privateKeyToAccount(feed as `0x${string}`).address.toLowerCase() === placement.feedOwner &&
+          hash(await secret("LIVE_SWARM_NODE_AUTH_TOKEN")) === placement.serviceHash, "private_live_custody_changed");
+        assert.equal((await admission()).generation, plan.generation, "private_live_generation_changed");
+      };
+      await custody();
+      playback = await startPrivatePlayback(scratch, config.privateRuntimeDirectory, bootId, {
         ...privateLive, hostInstallationId: plan.installationId, durableScope: plan.durableScope,
         nodeUrl: setting("LIVE_SWARM_NODE_URL"), gatewayUrl: setting("LIVE_SWARM_GATEWAY_URL"),
         paidOwner: setting("LIVE_PAID_OWNER"), hostWallet: setting("LIVE_HOST_WALLET"),
-      }, placement);
-      void playback.lost.then(() => {
-        if (!stopped && active) {
-          process.exitCode = 1;
-          stop();
-        } else if (!active) stopped = true;
-      });
+      }, placement, custody);
     }
-    const bootId = playback?.bootId ?? randomBytes(32).toString("hex"),
-      socket = join(scratch, mode + ".sock");
     const file = join(scratch, mode + ".capnp");
     const communitySpeech =
       graph.applicationBindings.some(
@@ -893,7 +890,9 @@ async function launch(
     await writeExclusive(
       file,
       renderFullNativeConfig(
-        privateLive ? { ...graph, secretBindings: graph.secretBindings.filter(b => b.name !== "LIVE_SWARM_NODE_AUTH_TOKEN") } : graph,
+        // Scope only the rendered writer address to this boot. Keep the
+        // installed graph and the supervisor's replaceable socket separate.
+        privateLive ? { ...graph, socket, secretBindings: graph.secretBindings.filter(b => b.name !== "LIVE_SWARM_NODE_AUTH_TOKEN") } : graph,
         mode,
         bootId,
         nativeOriginalFile,
@@ -909,7 +908,6 @@ async function launch(
     );
     await syncDirectory(scratch);
     await current("pre-spawn");
-    await playback?.check();
     progress.step = "spawn";
     assert(!stopped, "web2_native_cancelled");
     // The signed graph uses absolute schema/module paths. Cap'n Proto resolves
@@ -1051,7 +1049,6 @@ async function launch(
       await current("post-ready", mode === "serve"
         ? (authenticate, wait) => waitBesideWeb2App(authenticate, terminal, wait)
         : undefined);
-      await playback?.check();
       progress.step = "readback";
       await writeExclusive(
         join(scratch, mode + "-readback.json"),
@@ -1111,6 +1108,7 @@ async function launch(
       }
       await syncDirectory(scratch);
       if (mode === "serve") {
+        playback?.start(launchAbort.signal);
         progress.step = "terminal";
         const result = await terminal;
         assert(

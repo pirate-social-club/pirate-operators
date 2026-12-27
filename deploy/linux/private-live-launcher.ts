@@ -1,23 +1,43 @@
-/** The connection to the host supervisor belongs to one native serve
- * process. Losing either end retires the other, including after a kill. */
+/** Each supervisor connection owns one disposable reader. The native
+ * application has its own stable binding and can outlive many readers. */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { request } from "node:http";
+import { once } from "node:events";
+import { chmod, mkdir } from "node:fs/promises";
+import { createServer, request, type IncomingMessage, type ServerResponse } from "node:http";
 import { connect } from "node:net";
 import { join } from "node:path";
+import { addAbortSignal } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { hashJson } from "../../packages/community/common.ts";
 import type { PrivateLiveServiceConfig } from "./private-live-service.ts";
 import { readPrivateText } from "./installed-records.ts";
 import type { PrivateWriter } from "./web2-live-release.ts";
 
 type Identity = PrivateLiveServiceConfig["identity"];
+type Probe = Pick<PrivateWriter, "probeReference" | "probeSha256">;
+const writerSocket = "community-live-writer.sock", identityPath = "/pirate-writer/identity";
+
+function localRead(directory: string, host: string, method: string, path: string, signal: AbortSignal) {
+  return new Promise<IncomingMessage>((resolve, reject) => {
+    request({ socketPath: join(directory, writerSocket), agent: false, method, path, signal,
+      headers: { host }, maxHeaderSize: 16_384 }, resolve).once("error", reject).end();
+  });
+}
 
 export async function openPrivatePlayback(runtime: string, identity: Identity,
-  probe: Pick<PrivateWriter, "probeReference" | "probeSha256">) {
+  probe: Probe, signal?: AbortSignal) {
   const directory = join(runtime, "private-live");
   const control = connect(join(runtime, "private-live.sock"));
-  const lost = new Promise<void>(resolve => control.once("close", () => resolve()));
+  const lifetime = new AbortController();
+  const lost = new Promise<void>(resolve => control.once("close", () => {
+    lifetime.abort();
+    resolve();
+  }));
   control.on("error", () => control.destroy());
+  if (signal) addAbortSignal(signal, control);
+  const deadline = setTimeout(() => control.destroy(), 15_000);
+  control.once("close", () => clearTimeout(deadline));
   const close = async () => {
     control.destroy();
     await lost;
@@ -26,21 +46,20 @@ export async function openPrivatePlayback(runtime: string, identity: Identity,
     // The peer sends its own boot nonce only after listen and atomic publication.
     const bootId = await new Promise<string>((resolve, reject) => {
       let value = "";
-      control.setTimeout(15_000, () => control.destroy());
       control.once("close", () => reject(Error("private_live_peer_lost")));
       control.on("data", chunk => {
         value += chunk.toString("latin1");
         if (value.length > 64 || !/^[a-f0-9]+$/.test(value)) return control.destroy();
         if (value.length === 64) {
-          control.setTimeout(0);
+          clearTimeout(deadline);
           resolve(value);
         }
       });
     });
     const check = await probePrivatePlayback(directory, { ...identity, bootId }, probe, () => {
       assert(!control.destroyed && !control.readableEnded, "private_live_peer_lost");
-    });
-    return { bootId, lost, check, close };
+    }, lifetime.signal);
+    return { bootId, lost, check, close, signal: lifetime.signal };
   } catch (error) {
     await close();
     throw error;
@@ -50,21 +69,20 @@ export async function openPrivatePlayback(runtime: string, identity: Identity,
 // An upgrade checks the running reader without opening a second control
 // connection. Both paths require the same lifetime around the whole GET.
 export async function probePrivatePlayback(directory: string, reader: Identity & { bootId: string },
-  probe: Pick<PrivateWriter, "probeReference" | "probeSha256">, connected?: () => void) {
+  probe: Probe, connected?: () => void, signal?: AbortSignal) {
   const lifetime = hashJson(reader);
   const current = async () => {
     connected?.();
     const raw = await readPrivateText(join(directory, "reader.json"), 16_384);
     assert.deepEqual(JSON.parse(raw), reader, "private_live_identity_changed");
+    connected?.();
   };
-  async function read(method: "HEAD" | "GET") {
+  async function read(method: "HEAD" | "GET", cancel?: AbortSignal) {
     await current();
-    const reply = await new Promise<import("node:http").IncomingMessage>((resolve, reject) => {
-      request({ socketPath: join(directory, "community-live-writer.sock"), agent: false, method,
-        signal: AbortSignal.timeout(5_000), headers: { host: new URL(reader.nodeUrl).host },
-        path: method === "HEAD" ? "/pirate-writer/identity" : "/bzz/" + probe.probeReference + "/",
-      }, resolve).once("error", reject).end();
-    });
+    const timeout = AbortSignal.timeout(5_000);
+    const reply = await localRead(directory, new URL(reader.nodeUrl).host, method,
+      method === "HEAD" ? identityPath : "/bzz/" + probe.probeReference + "/",
+      AbortSignal.any([timeout, ...(signal ? [signal] : []), ...(cancel ? [cancel] : [])]));
     try {
       assert(reply.statusCode === (method === "GET" ? 200 : 204) &&
         reply.headers["x-pirate-writer-lifetime"] === lifetime, "private_live_probe_refused");
@@ -80,9 +98,143 @@ export async function probePrivatePlayback(directory: string, reader: Identity &
     } finally { reply.destroy(); }
     await current();
   }
-  const check = () => read("HEAD");
+  const check = (cancel?: AbortSignal) => read("HEAD", cancel);
   await check();
   await read("GET");
   await check();
   return check;
+}
+
+type Reader = Awaited<ReturnType<typeof openPrivatePlayback>>;
+
+// The immutable application sees only its own boot. A GET belongs to one
+// checked reader through EOF. Never resume or replay it on a replacement.
+export async function startPrivatePlayback(scratch: string, runtime: string, bootId: string,
+  identity: Identity, probe: Probe, custody: () => Promise<void>) {
+  const directory = join(runtime, "private-live"), host = new URL(identity.nodeUrl).host;
+  const lifetime = hashJson({ ...identity, bootId });
+  const feedPath = new RegExp("^/feeds/" + identity.feedOwner + "/[a-f0-9]{64}$");
+  const shutdown = new AbortController();
+  let active: Reader | undefined, worker: Promise<void> | undefined;
+
+  async function supervise(signal: AbortSignal) {
+    let backoff = 250, previous: string | undefined;
+    while (!signal.aborted) {
+      let reader: Reader | undefined;
+      try {
+        reader = await openPrivatePlayback(runtime, identity, probe, signal);
+        assert(reader.bootId !== previous && reader.bootId !== bootId);
+        previous = reader.bootId;
+        // An authority change is not a transient transport failure.
+        try { await custody(); } catch { return; }
+        await reader.check();
+        signal.throwIfAborted();
+        active = reader;
+        backoff = 250;
+        await reader.lost;
+      } catch {
+        // Missing reader, interrupted handshake or unsuccessful whole read.
+      } finally {
+        active = undefined;
+        await reader?.close();
+      }
+      await delay(backoff, undefined, { signal }).catch(() => {});
+      backoff = Math.min(5_000, backoff * 2);
+    }
+  }
+
+  async function serve(req: IncomingMessage, res: ServerResponse) {
+    const { headers, method, url = "" } = req;
+    res.setHeader("connection", "close");
+    res.setHeader("cache-control", "no-store");
+    const refuse = (status: number) => res.writeHead(status, { "content-length": "0" }).end();
+    if (headers.host !== host || (headers["content-length"] ?? "0") !== "0" ||
+        Object.entries(req.headersDistinct).some(([name, values]) => values?.length !== 1 ||
+          !["host", "connection", "content-length", "accept", "accept-encoding", "user-agent"].includes(name)))
+      return refuse(400);
+    const media = /^\/bzz\/[a-f0-9]{64}\/$/.test(url), feed = feedPath.test(url);
+    if (method !== "GET" && method !== "HEAD") return refuse(405);
+    if (method === "HEAD" ? url !== identityPath : !media && !feed && !/^\/chunks\/[a-f0-9]{64}$/.test(url))
+      return refuse(403);
+    const reader = active;
+    if (!reader || reader.signal.aborted || shutdown.signal.aborted) return refuse(503);
+    const caller = new AbortController();
+    const signal = AbortSignal.any([reader.signal, caller.signal, AbortSignal.timeout(media ? 5_000 : 9_000)]);
+    const current = () => {
+      signal.throwIfAborted();
+      assert(active === reader && !shutdown.signal.aborted);
+    };
+    const retire = () => { if (res.headersSent && !res.writableFinished) res.destroy(); };
+    reader.signal.addEventListener("abort", retire, { once: true });
+    res.once("close", () => {
+      reader.signal.removeEventListener("abort", retire);
+      caller.abort();
+    });
+    try {
+      await reader.check(signal);
+      current();
+      if (method === "HEAD") return res.writeHead(204, { "x-pirate-writer-lifetime": lifetime }).end();
+      const reply = await localRead(directory, host, method, url, signal);
+      const out: Record<string, string> = { "content-type": "application/octet-stream" };
+      const chunks: Buffer[] = [];
+      let size = 0;
+      try {
+        current();
+        assert(reply.headers["x-pirate-writer-lifetime"] === hashJson({ ...identity, bootId: reader.bootId }));
+        const status = reply.statusCode!;
+        if ([400, 404, 409, 413, 416, 429].includes(status)) {
+          res.setHeader("x-pirate-writer-lifetime", lifetime);
+          return refuse(status);
+        }
+        assert(status === 200 && !reply.headers["content-encoding"]);
+        if (feed) for (const name of ["swarm-feed-index", "swarm-feed-index-next"]) {
+          const value = reply.headers[name];
+          assert(typeof value === "string" && /^[a-f0-9]{16}$/.test(value));
+          out[name] = value;
+        }
+        for await (const chunk of reply) {
+          size += chunk.length;
+          assert(size <= (media ? 16 : 1) * 1024 * 1024);
+          chunks.push(chunk);
+        }
+        assert(reply.complete && size > 0);
+      } finally { reply.destroy(); }
+      await reader.check(signal);
+      current();
+      res.writeHead(200, { ...out, "x-pirate-writer-lifetime": lifetime });
+      for (const chunk of chunks) res.write(chunk);
+      res.end();
+    } catch {
+      if (!caller.signal.aborted && active === reader) {
+        active = undefined;
+        void reader.close();
+      }
+      if (!res.destroyed && !res.headersSent) refuse(503);
+    }
+  }
+
+  const path = join(scratch, "private-live", writerSocket);
+  assert(Buffer.byteLength(path) <= 107);
+  await mkdir(join(scratch, "private-live"), { mode: 0o700 });
+  const server = createServer({ maxHeaderSize: 16_384 }, (req, res) => {
+    void serve(req, res).catch(() => res.destroy());
+  });
+  server.on("checkContinue", (_req, res) => res.writeHead(417, { connection: "close" }).end());
+  server.on("error", () => shutdown.abort());
+  server.maxConnections = 16;
+  server.maxRequestsPerSocket = 1;
+  server.setTimeout(10_000);
+  await once(server.listen(path), "listening");
+  try { await chmod(path, 0o600); } catch (error) { server.close(); throw error; }
+  return {
+    start(signal: AbortSignal) {
+      worker = supervise(AbortSignal.any([signal, shutdown.signal]));
+    },
+    async close() {
+      shutdown.abort();
+      const closed = new Promise<void>(resolve => server.close(() => resolve()));
+      server.closeAllConnections();
+      await Promise.all([worker, closed]);
+    },
+  };
 }
