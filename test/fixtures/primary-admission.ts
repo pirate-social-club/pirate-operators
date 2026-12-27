@@ -203,6 +203,7 @@ try {
       await writeFile(setup.journal, JSON.stringify(restoredJournal) + "\n");
       if (mode === "blocked") await chmod(wizard, 0o500);
       for (const value of [mode === "current" ? current : mode === "blocked" ? original : newer,
+        next.sign({ ...body, ...prior, ipv4: "invalid", sequence: 9 }),
         other.sign({ ...body, ...prior, sequence: 10 }), first.sign({ ...body, ...prior, sequence: 11,
           installationId: "0x" + "a".repeat(64) }), { ...body, ...prior, sequence: 12 }]) {
         delivery = value;
@@ -228,13 +229,12 @@ try {
       if (mode === "first") delivery = first.sign({ ...body, sequence: 1 });
       if (mode === "first" || mode === "current") members = "closed";
     }
-    const listener = await launch();
     holdListener = mode === "delayed";
     if (mode === "matching") delivery = current;
     if (mode === "newer" || mode === "interrupted") delivery = newer;
     let interruptedRequest: object | undefined;
     if (interrupted) {
-      const child = fork(join(import.meta.dirname, "primary-interrupt.ts"));
+      const child = fork(join(import.meta.dirname, "primary-interrupt.ts"), { serialization: "advanced" });
       const { policy, deployment, configuration, hostInstallationId, notice } = setup.inputs;
       try {
         const messages: any[] = [];
@@ -261,6 +261,7 @@ try {
       reply = () => Response.json({ schema: "pirate.hns-primary-recheck-result/1",
         enrollmentId: ids.enrollmentId, primaryApproval: next.sign({ ...body, sequence: 5 }) });
     }
+    const listener = await launch();
     const mount = async () => {
       const web2 = await setup.open(options);
       const server = createWizardServer(undefined, "", { infisical: false, cloudflare: false },
