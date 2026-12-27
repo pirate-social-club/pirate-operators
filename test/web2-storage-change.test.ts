@@ -1033,7 +1033,7 @@ test("Point 4 (service startup): a site moved to another bucket with the launch 
 
 // Even a refused start can upload a missing document and recreate the DNS journal.
 for (const host of ["ordinary", "primary"] as const)
-  test(`service startup on a ${host} host refuses the opposite saved mode before pin and DNS repair`,
+  test(`service startup refuses the opposite saved mode on the ${host} host before pin and DNS repair`,
     { timeout: 60_000 }, t => serviceStartup(t, host));
 
 async function serviceStartup(t: TestContext, host?: "ordinary" | "primary") {
@@ -1172,7 +1172,7 @@ async function serviceStartup(t: TestContext, host?: "ordinary" | "primary") {
               const directory = join(wizardDir, "dns-journal");
               await mkdir(directory, { recursive: true, mode: 0o700 });
               const dns = await createWeb2DnsSetup({ directory, hostname });
-              await createWeb2Setup(wizardDir, { ...f.base, dns,
+              await createWeb2Setup(wizardDir, { ...f.base, dns, clock: () => NOW,
                 primaryChoice: host === "primary" ? { hostnameMode: "hns-primary", hostname } : undefined });
             }
             const server = createServer((_req, res) => {

@@ -1783,6 +1783,8 @@ test("a copy must contain the current signed runtime policy even if the previous
 for (const scheduled of [false, true]) for (const primary of [false, true])
 test(`${scheduled ? "scheduled" : "manual"} copy flags a saved ${primary ? "ordinary request on a primary" : "primary request on an ordinary host"}`, async t => {
   const f = await walletSwitchFixture(t);
+  // The copy reader checks the preparation time against its own wall clock.
+  f.state.now = Math.floor(Date.now() / 1000);
   await f.prepare(await f.open(), firstWallet);
   const saved = await f.read(), { profile, uri } = saved.plan;
   const enrollment = {
