@@ -2072,6 +2072,94 @@ describe("an accepted song after the community was restored", () => {
     expect([server.uploads.length, server.publishes(), server.jobs()]).toEqual([3, 2, 2]);
   });
 
+  test("refusing a pending recording does not let a surviving edit repost a closed version", async () => {
+    const { open, server, store, state } = restored();
+    const editor = open();
+    state.missing = true;
+    await editor.fill("Earlier", "earlier");
+    await editor.tap("Post");
+    await until(() => editor.button("Post another song"));
+    const earlier = chain(store)[0]!;
+    const other = open();
+    await other.tap("Post another song");
+    await editor.tap("Post another song");
+    await other.fill("Replacement", "replacement");
+    await editor.fill("Original", "original");
+    server.fail("vocals", 503);
+    await editor.tap("Post");
+    await editor.tap("Edit song");
+    await until(() => edited(store) && editor.button("Post")?.disabled === false);
+    const original = chain(store)[0]!;
+    expect(original.previous).toEqual(earlier);
+
+    drawsPictures();
+    for (const page of [editor, other]) {
+      page.type("song-artist", "Fixture band");
+      page.choose("Upload cover art", picture());
+      await until(() => page.button("Replace cover art"));
+    }
+    state.missing = false;
+    state.missingJob = earlier.jobId!;
+    server.state.phase = "published";
+    await other.tap("Post");
+    await until(() => other.alert());
+    expect(other.alert()).toContain("another tab");
+    await other.tap("Post");
+    await until(() => other.host.querySelector('a[href^="/#song-"]'));
+    const closed = chain(store)[0]!;
+    expect(closed.previous).toEqual(original);
+    await other.tap("Close song status");
+    await until(() => chain(store)[0]?.requestId === original.requestId);
+
+    server.state.phase = "admission";
+    const writes = server.writes();
+    for (const recording of ["earlier", "replacement"]) {
+      editor.press("Remove audio");
+      editor.choose("Upload audio", mp3(recording));
+      await until(() => editor.text().includes(recording + ".mp3"));
+      editor.type("song-track-title", "Replacement");
+      await editor.tap("Post");
+      await until(() => editor.posted() || (editor.alert() && editor.button("Post")?.disabled === false));
+      expect([server.keys.length, server.sent("audio"), server.publishes(), server.jobs()], recording)
+        .toEqual([3, 3, 2, 2]);
+      expect(server.writes()).toBe(writes);
+      expect(chain(store)).toEqual([original, earlier]);
+      expect(editor.alert()).toMatch(/already.*posted/i);
+      expect(editor.title()).toBe("Replacement");
+      expect(editor.host.querySelector<HTMLInputElement>("#song-artist")?.value).toBe("Fixture band");
+      expect(editor.host.querySelector<HTMLTextAreaElement>("#song-lyrics")?.value).toBe(closed.body.lyrics);
+      expect(editor.button("Replace cover art")).toBeDefined();
+      expect(editor.text()).toContain(recording + ".mp3");
+      expect(editor.text()).toContain(closed.files.instrumental.name);
+      expect(editor.text()).toContain(closed.files.vocals.name);
+    }
+
+    editor.type("song-lyrics", "A different verse");
+    server.fail("vocals", 503);
+    await editor.tap("Post");
+    await until(() => editor.button("Try again")?.disabled === false);
+    const paused = chain(store)[0]!;
+    expect(paused.requestId).not.toBe(original.requestId);
+    expect(server.keys[3]).toBe(paused.requestId);
+    expect(paused.submissionId).toBeTruthy();
+    expect(paused).toMatchObject({
+      body: { lyrics: "A different verse" }, hashes: closed.hashes, cover: { sha256: closed.cover!.sha256 },
+      previous: earlier,
+    });
+    await editor.tap("Try again");
+    await until(() => editor.posted()?.getAttribute("data-posted-song") === paused.submissionId);
+    expect(chain(store)[0]).toMatchObject({ requestId: paused.requestId, submissionId: paused.submissionId });
+    expect([server.keys.length, server.sent("audio"), server.publishes(), server.jobs()]).toEqual([4, 4, 3, 3]);
+
+    const after = server.writes();
+    await editor.tap("Open saved song Earlier");
+    await until(() => editor.posted()?.getAttribute("data-posted-song") === earlier.submissionId);
+    await editor.tap("Post another song");
+    await until(() => editor.title() === "");
+    expect(chain(store)[1]).toEqual(earlier);
+    expect(server.writes()).toBe(after);
+  });
+
   test("selecting a song closed in another tab keeps the running song and its first minute", async () => {
     const { open, server, store, state } = restored();
     const page = open();
