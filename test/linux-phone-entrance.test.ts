@@ -14,6 +14,21 @@ test("one primary and anonymous phone entrance orders, renews, reports failure a
     t.diagnostic(JSON.stringify({ large, audience }));
   });
 
+test("paid Live Resume gets one late answer through the phone before the client deadline",
+  { timeout: 75000 }, async t => {
+    const run = await lowPortNamespace(t, 70000);
+    if (!run) return t.skip("this host does not allow a private network namespace");
+    const result = await run(80, join(import.meta.dirname, "fixtures/phone-entrance.ts"), "resume");
+    t.diagnostic(JSON.stringify(result));
+    assert.equal(result.state, "live", "Resume lost its response");
+    assert.ok(result.elapsed >= 26000 && result.elapsed < 30000);
+    assert.deepEqual([result.attempts, result.captures, result.admissions, result.beats], [1, 1, 1, 1]);
+    for (const [kind, ms] of Object.entries<number>(result.closed)) {
+      const limit = kind === "stuck" ? 30000 : 25000;
+      assert.ok(ms >= limit - 500 && ms < limit + 2500, kind + " closed after " + ms + " ms");
+    }
+  });
+
 test("one Live End waits for a progressing final playlist and reads back the replay",
   { timeout: 60000 }, async t => {
     const run = await lowPortNamespace(t, 55000);

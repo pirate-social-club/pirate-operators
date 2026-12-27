@@ -12,7 +12,7 @@ import { openRegularNoSymlinkFile } from "./hns-redirect-entrance.ts";
 import { pipeline } from "node:stream/promises";
 import { createInterface } from "node:readline";
 import { phoneActions, type ActionTimes } from "./phone-actions.ts";
-import { liveEndPattern, uploadPaths } from "../../packages/community/member-actions.ts";
+import { liveEndPattern, liveResumePattern, uploadPaths } from "../../packages/community/member-actions.ts";
 import { phoneRead, singleSong } from "../../packages/community/member-reads.ts";
 import { hash, type OperationLease } from "./backend-state.ts";
 import { addressAnswer, type PhoneAddress } from "./phone-address.ts";
@@ -21,7 +21,8 @@ import type { PublicIngress } from "./public-ingress.ts";
 // The IP and the name share one socket. TLS clients omit SNI for an IP.
 // Each HTTP route checks its own pair before any request can leave Caddy.
 export function phoneSite({ ipv4 }: PhoneAddress) {
-  const end = "method('POST') && {http.request.orig_uri}.matches('" + liveEndPattern + "')";
+  const post = (pattern: string) => "method('POST') && {http.request.orig_uri}.matches('" + pattern + "')";
+  const end = post(liveEndPattern), resume = post(liveResumePattern);
   return `https://${ipv4} {
   tls {
     renewal_window_ratio 0.5
@@ -38,7 +39,8 @@ export function phoneSite({ ipv4 }: PhoneAddress) {
     path ${uploadPaths().join(" ")}
   }
   @liveEnd expression \`${end}\`
-  @ordinary expression \`!(${end})\`
+  @liveResume expression \`${resume}\`
+  @ordinary expression \`!(${end}) && !(${resume})\`
   @proxyAuth header Proxy-Authorization *
   @upgrade {
     header Upgrade *
@@ -65,6 +67,11 @@ export function phoneSite({ ipv4 }: PhoneAddress) {
     timeouts @liveEnd {
       read_timeout 5s
       write_timeout 80s
+    }
+    # The outer clock also covers admission and handoff before the 30s wait.
+    timeouts @liveResume {
+      read_timeout 5s
+      write_timeout 40s
     }
     timeouts @ordinary {
       read_timeout 5s

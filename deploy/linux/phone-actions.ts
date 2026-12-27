@@ -7,11 +7,20 @@ import type { TLSSocket } from "node:tls";
 import type { applicationPools } from "./phone-entrance.ts";
 import { request } from "node:https";
 import {
-  actionPrefix, liveEndPattern, memberAction, partHeader, partBytes, restartHeader, temporaryUploadStatus,
+  actionPrefix, liveEndPattern, liveResumePattern, memberAction, partHeader, partBytes, restartHeader, temporaryUploadStatus,
 } from "../../packages/community/member-actions.ts";
 import type { PublicIngress } from "./public-ingress.ts";
 
-const liveEnd = new RegExp(liveEndPattern);
+const liveEnd = new RegExp(liveEndPattern), liveResume = new RegExp(liveResumePattern);
+
+// Match the service's Resume body for timing only. The service still owns
+// validation and the decision whether this capture can take over.
+function resumeBody(chunks: Buffer[]) {
+  try {
+    const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
+    return Number.isSafeInteger(value?.revision) && Object.hasOwn(value, "revision") && Object.keys(value).length === 1;
+  } catch { return false; }
+}
 
 export interface ActionTimes {
   idleMs: number;
@@ -154,14 +163,21 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       if (preflight) headers.set(check[1], route.fields.join(", "));
       const { upstream, done } = connect(path, method, preflight ? check : route.fields);
       res.once("close", () => upstream.destroy());
+      const resume: Buffer[] | undefined = method === "POST" && liveResume.test(path) ? [] : undefined;
       if (limit) {
         let size = 0;
         for await (const chunk of req) {
           size += chunk.length;
           if (size > limit) return refuse(413);
+          resume?.push(chunk);
           if (!upstream.write(chunk)) await once(upstream, "drain");
         }
       }
+      // Settling the previous capture may take 26 s. Leave the control
+      // timer in place until the bounded request has gone upstream.
+      if (resume && resumeBody(resume)) upstream.once("finish", () => {
+        if (!res.destroyed && !res.writableEnded) res.setTimeout(30_000);
+      });
       upstream.end();
       // Finalizing a progressing playlist can take 60 s. Only the accepted
       // End may wait this long, and only once its whole body is through.
