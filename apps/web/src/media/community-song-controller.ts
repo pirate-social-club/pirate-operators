@@ -128,6 +128,7 @@ export interface CommunitySongDraft {
    * this request key. The form is open, and the next Post saves it anew. */
   editing?: true;
 }
+type CapturedSong = Pick<CommunitySongDraft, "body" | "bodyDigest" | "hashes" | "files">;
 type StoredSongCover = Omit<SavedCover, "file"> & {
   file: File | StoredFileBytes | null;
 };
@@ -153,7 +154,12 @@ const validStoredCover = (cover: StoredSongCover | undefined) =>
     : boundedSongFile(cover.file, MAX_ARTWORK_BYTES) &&
       typeof cover.sha256 === "string");
 
-type SongStorage = ScopedStorage<CommunitySongDraft> & { revision?(): number | null };
+interface SongStorage extends ScopedStorage<CommunitySongDraft> {
+  revision?(): number | null;
+  lastClose?(master: string): number;
+  save(value: CommunitySongDraft, closedMaster?: string): Promise<void>;
+  remove(closedMaster?: string): Promise<void>;
+}
 
 export function createBrowserSongStorage(
   owner: CommunityOwner,
@@ -262,6 +268,7 @@ export function createBrowserSongStorage(
   return {
     exclusive: store.exclusive,
     revision: store.revision,
+    lastClose: store.lastClose,
     load: () =>
       store
         .load()
@@ -272,7 +279,7 @@ export function createBrowserSongStorage(
             "Couldn’t check your saved song. Check browser storage and try again.",
           ),
         ),
-    save: async (value: CommunitySongDraft) => {
+    save: async (value: CommunitySongDraft, closedMaster?: string) => {
       try {
         if (
           ![
@@ -287,13 +294,13 @@ export function createBrowserSongStorage(
         }
         if (!useBytes) {
           try {
-            await store.save(value);
+            await store.save(value, closedMaster);
             return;
           } catch (error) {
             if (!(error instanceof UnsupportedFileWrite)) throw error;
           }
         }
-        await store.save(await encodeDraft(value));
+        await store.save(await encodeDraft(value), closedMaster);
         useBytes = true;
       } catch (failure) {
         storageError(
@@ -302,9 +309,9 @@ export function createBrowserSongStorage(
         );
       }
     },
-    remove: () =>
+    remove: (closedMaster) =>
       store
-        .remove()
+        .remove(closedMaster)
         .catch((failure) =>
           storageError(failure, "Couldn’t remove the saved song. Try again."),
         ),
@@ -367,6 +374,8 @@ export class CommunitySongController {
   // The form owns this revision, independently of the jobs watching the
   // same slot. A tombstone also has a revision, even for a blank form.
   private formRevision?: number | null;
+  // A warning acknowledges a change without moving the form's opening time.
+  private reviewedRevision?: number | null;
   private setAside = false;
   another() {
     const draft = this.require();
@@ -374,6 +383,10 @@ export class CommunitySongController {
     // Keep the original in storage until we can save both atomically.
     this.setAside = true;
     this.record = null;
+    // An upload interrupted in another tab can sit below the job we just
+    // set aside. Offer its files and choices without sending anything.
+    for (let prior = draft.previous; prior; prior = prior.previous)
+      if (!prior.jobId && prior.pending !== "seal") return prior;
   }
   // Keep the last conflict separate from the editable copy in this.record.
   private conflict?: { song: CommunitySongDraft; prompted: boolean };
@@ -453,7 +466,10 @@ export class CommunitySongController {
         try {
           return await work();
         } finally {
-          this.formRevision = this.store.revision?.();
+          if (decision !== "keep editing" || this.record) {
+            this.formRevision = this.store.revision?.();
+            this.reviewedRevision = undefined;
+          }
         }
       });
     } finally {
@@ -681,7 +697,7 @@ export class CommunitySongController {
     this.assertActive();
     return item;
   }
-  restore() {
+  restore(keepForm?: () => boolean) {
     return this.exclusive(async () => {
       this.setAside = false;
       // An accepted job has nothing left to upload. Reading the uploads again
@@ -689,6 +705,13 @@ export class CommunitySongController {
       if (this.record?.submissionId && !this.record.jobId)
         await this.recoverUploads();
       return this.record;
+    }, async () => {
+      // The lock can be held for an entire upload. Recheck after loading
+      // and validating the slot, before announcing any saved song.
+      if (keepForm?.()) {
+        this.formRevision ??= this.store.revision?.();
+        return "keep editing";
+      }
     });
   }
   private reportUploadProgress(draft: CommunitySongDraft) {
@@ -916,9 +939,13 @@ export class CommunitySongController {
       this.uploadAbort = undefined;
     }
   }
-  private async saveNew(input?: SongReleaseInput, previous = this.record?.previous) {
+  private async saveNew(
+    input: SongReleaseInput | undefined,
+    previous = this.record?.previous,
+    captured?: CapturedSong,
+  ) {
     if (!input) throw new SongFormError("Add the full song, instrumental and vocals.");
-    const captured = await this.capture(input);
+    captured ??= await this.capture(input);
     for (let prior = previous; prior; prior = prior.previous)
       if (prior.hashes.audio === captured.hashes.audio)
         throw new SongFormError("This recording may already be posted. Choose a different song.");
@@ -947,22 +974,61 @@ export class CommunitySongController {
     const held = this.record;
     let cover: SavedCover | undefined;
     let previous: CommunitySongDraft | undefined;
+    let interrupted: CommunitySongDraft | undefined;
+    let captured: CapturedSong | undefined;
+    const matches = (next: CapturedSong, song: CommunitySongDraft) =>
+      next.bodyDigest === song.bodyDigest &&
+      next.hashes.instrumental === song.hashes.instrumental &&
+      next.hashes.vocals === song.hashes.vocals &&
+      (input?.artist?.trim() ?? "") === (song.artist?.name ?? "");
     const check = async (current: CommunitySongDraft | null) => {
       const revision = this.store.revision?.();
-      const openForm = !held && step === "post" && this.formRevision != null;
+      const opening = this.formRevision;
+      const openForm = !held && step === "post" && opening != null;
       const editing = step === "post" && held?.editing;
       const conflict = editing ? this.conflict : undefined;
-      const reviewed = revision != null && revision === this.formRevision;
-      if (reviewed && (openForm || (conflict && current))) {
-        previous = current ?? undefined;
+      const reviewed = revision != null && revision === this.reviewedRevision;
+      if (reviewed && conflict && current) {
+        previous = current;
         return "keep editing" as const;
       }
-      if (openForm) {
-        // An ordinary form may still follow an identical submission below.
-        // A reviewed different song can be closed as the prompt suggested.
-        const closed = this.conflict && revision === this.formRevision! + 1;
-        if (this.setAside || (!current && !closed)) {
-          this.formRevision = revision;
+      if (openForm && input) {
+        captured = await this.capture(input);
+        const master = captured.hashes.audio;
+        const closed = (this.store.lastClose?.(master) ?? 0) > opening;
+        const newer: CommunitySongDraft[] = [];
+        let match = current;
+        while (match && match.hashes.audio !== master) {
+          newer.push(match);
+          match = match.previous ?? null;
+        }
+        // Post can continue an identical, unsent upload wherever it is in
+        // the chain. Move only that request, keeping every newer job bound.
+        if (match && !closed && !match.jobId && !match.editing && match.pending !== "seal" &&
+            matches(captured, match) &&
+            (await savedCover(match.cover, input.cover, input.coverSource)) === match.cover) {
+          cover = match.cover;
+          if (match === current) return;
+          await this.validate(match);
+          const rest = newer.reduceRight<CommunitySongDraft | undefined>(
+            (previous, song) => ({ ...song, previous }), match.previous,
+          );
+          interrupted = { ...match, previous: rest };
+          return "keep editing" as const;
+        }
+        // A different song that the author already checked can have been
+        // closed as suggested. Its close must be the only intervening change.
+        const checkedClose = !current && this.conflict && this.reviewedRevision != null &&
+          revision === this.reviewedRevision + 1 &&
+          this.store.lastClose?.(this.conflict.song.hashes.audio) === revision;
+        if (revision === opening || reviewed || checkedClose) {
+          if (closed || match)
+            throw new SongFormError("This recording may already be posted. Choose a different song.");
+          previous = current ?? undefined;
+          return "keep editing" as const;
+        }
+        if (this.setAside || !current || closed) {
+          this.reviewedRevision = revision;
           throw new SongFormError(CHANGED);
         }
       }
@@ -970,7 +1036,7 @@ export class CommunitySongController {
       // changed here, but not whether or what the other tab posted.
       const saved = current ?? conflict?.song ?? (editing ? held : null);
       if (!input || !saved || (current?.editing && held?.requestId === current.requestId)) return;
-      const next = await this.capture(input, saved.body.rating);
+      const next = captured ?? await this.capture(input, saved.body.rating);
       cover = await savedCover(saved.cover, input.cover, input.coverSource);
       // Prepare can replace a refused cover. Post can also change the cover
       // on the unsent copy the author actually opened, until another tab does.
@@ -978,30 +1044,25 @@ export class CommunitySongController {
         current && !saved.jobId && !uncertainSeal(saved) &&
         ((step === "prepare" && !held && saved.cover?.stored === false) ||
           (held?.requestId === saved.requestId && held.cover?.sha256 === saved.cover?.sha256));
-      const matches = (song: CommunitySongDraft) =>
-        next.bodyDigest === song.bodyDigest &&
-        next.hashes.instrumental === song.hashes.instrumental &&
-        next.hashes.vocals === song.hashes.vocals &&
-        (input.artist?.trim() ?? "") === (song.artist?.name ?? "");
       // A later conflict may be an unrelated song. On every empty-slot
       // Post, also refuse a return to the original, including its cover.
-      if (!current && held && matches(held) &&
+      if (!current && held && matches(next, held) &&
           (cover?.sha256 ?? null) === (held.cover?.sha256 ?? null)) return;
       if (((openForm || editing) && current && !current.jobId) ||
-          !matches(saved) || (!canChangeCover && cover !== saved.cover)) {
+          !matches(next, saved) || (!canChangeCover && cover !== saved.cover)) {
         this.assertActive();
         if (!current) {
           // A missing slot alone is never consent to recreate a draft. Check
           // again on the next Post in case the author reverted to that song.
           if (conflict?.prompted && reviewed) return "keep editing" as const;
-          this.formRevision = revision;
+          this.reviewedRevision = revision;
           this.conflict = { song: saved, prompted: true };
           throw new SongFormError(
             "This draft is now only in this tab. The song may already be posted. Review your edits and press Post again to publish as a new song.",
           );
         }
         this.conflict = { song: saved, prompted: false };
-        this.formRevision = revision;
+        this.reviewedRevision = revision;
         throw new SongFormError(
           "A different song or version is saved in another tab. Finish and close it there, or check your recording and press Post again.",
         );
@@ -1011,11 +1072,12 @@ export class CommunitySongController {
       if (held && !this.record) throw new SavedCopyGone();
       if (held && !held.editing && this.record?.editing)
         throw new SongFormError("This song was changed in another tab.");
+      if (interrupted) await this.save(interrupted);
       if (this.record) this.reportUploadProgress(this.record);
       else this.progress({ completedFiles: 0, totalFiles: 3 });
       try {
         if (!this.record || this.record.editing) {
-          await this.saveNew(input, previous);
+          await this.saveNew(input, previous, captured);
           this.setAside = false;
         } else if (input && !this.record.jobId && cover !== this.record.cover)
           await this.save({
@@ -1437,8 +1499,8 @@ export class CommunitySongController {
       // Another tab's newer song stays where it is.
       if (held && held.requestId !== draft.requestId) throw new SavedCopyGone();
       await this.checkEnding(draft, "close");
-      if (draft.previous) await this.store.save(draft.previous);
-      else await this.store.remove();
+      if (draft.previous) await this.store.save(draft.previous, draft.hashes.audio);
+      else await this.store.remove(draft.hashes.audio);
       this.record = null;
       if (this.owner.active() && this.operationGeneration === this.generation)
         this.changed(null);

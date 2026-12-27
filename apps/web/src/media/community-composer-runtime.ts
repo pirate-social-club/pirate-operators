@@ -163,6 +163,20 @@ export function createCommunityComposerRuntime(
       }, 60_000));
     };
     onCleanup(() => deadlines.forEach(timer => clearTimeout(timer)));
+    const fillForm = (next: CommunitySongDraft) => {
+      setSong({
+        title: next.body.title,
+        artist: next.artist?.name,
+        primaryAudioUpload: next.files.audio,
+        primaryAudioLabel: next.files.audio.name,
+        instrumentalAudioUpload: next.files.instrumental,
+        vocalAudioUpload: next.files.vocals,
+        coverUpload: next.cover?.file ?? null,
+        coverLabel: next.cover?.file?.name,
+        coverSource: next.cover?.file ? next.cover.source : undefined,
+      });
+      setLyrics(next.body.lyrics);
+    };
     const receive = (next: CommunitySongDraft | null) => {
       if (!active()) return;
       // A saved copy that goes away other than by our own doing was finished
@@ -179,18 +193,7 @@ export function createCommunityComposerRuntime(
       setRecord(latest);
       // An open form keeps what it holds now, which may be newer.
       if (next && !removing && !(copied && drafting())) {
-        setSong({
-          title: next.body.title,
-          artist: next.artist?.name,
-          primaryAudioUpload: next.files.audio,
-          primaryAudioLabel: next.files.audio.name,
-          instrumentalAudioUpload: next.files.instrumental,
-          vocalAudioUpload: next.files.vocals,
-          coverUpload: next.cover?.file ?? null,
-          coverLabel: next.cover?.file?.name,
-          coverSource: next.cover?.file ? next.cover.source : undefined,
-        });
-        setLyrics(next.body.lyrics);
+        fillForm(next);
       }
     };
     try {
@@ -420,7 +423,7 @@ export function createCommunityComposerRuntime(
       setSelectedId(undefined);
       await run(
         async () => {
-          const draft = await controller!.restore();
+          const draft = await controller!.restore(() => !latest && drafting());
           owner.assert();
           // A reload loses the in-memory observers, not the jobs set aside.
           for (let prior = draft?.previous; prior; prior = prior.previous) {
@@ -631,15 +634,18 @@ export function createCommunityComposerRuntime(
         }),
       another: () => {
         if (main || !latest) return;
-        requireController().another();
+        const interrupted = requireController().another();
         setUnchecked(undefined);
         // Leave the bound observer running. Its replies update only the
         // original saved song, even after this form posts another one.
         latest = null;
         setRecord(null);
         setSelectedId(undefined);
-        setSong({});
-        setLyrics("");
+        if (interrupted) fillForm(interrupted);
+        else {
+          setSong({});
+          setLyrics("");
+        }
         setError(null);
         setPostFailed(false);
         setDraftVersion(value => value + 1);

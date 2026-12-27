@@ -84,6 +84,8 @@ const DATABASE = "pirate-community-composer-v1";
 interface Cell<T> {
   revision: number;
   value: T | null;
+  /** Song master digest to the revision that last closed it in this scope. */
+  closed?: Record<string, number>;
 }
 /** Web Locks serializes complete scoped operations across tabs; IDB revision
  * CAS also rejects stale writers. Tombstones prevent remove/recreate ABA. */
@@ -96,7 +98,12 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
   sameRelease?(before: T, after: T): boolean;
   signal?: AbortSignal;
   platform?: BrowserStoragePlatform;
-}): ScopedStorage<T> & { revision(): number | null } {
+}): Pick<ScopedStorage<T>, "exclusive" | "load"> & {
+  revision(): number | null;
+  lastClose(master: string): number;
+  save(value: T, closedMaster?: string): Promise<void>;
+  remove(closedMaster?: string): Promise<void>;
+} {
   const platform = options.platform ?? browserStoragePlatform();
   if (!platform.indexedDB || !platform.locks?.request)
     throw new Error("Safe browser storage is unavailable.");
@@ -107,7 +114,8 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
     ]),
     lockName = DATABASE + key;
   let held = false,
-    revision: number | null = null;
+    revision: number | null = null,
+    closed: Cell<T>["closed"];
   const validate = (value: T) => {
     if (
       value.accountId !== options.accountId ||
@@ -157,6 +165,7 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
         tx.oncomplete = () => {
           try {
             revision = cell?.revision ?? 0;
+            closed = options.kind === "song" ? cell?.closed : undefined;
             if (!Number.isSafeInteger(revision) || revision < 0)
               throw new Error("Invalid browser storage revision.");
           } catch (error) {
@@ -174,12 +183,16 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
       db.close();
     }
   };
-  const write = async (value: T | null) => {
+  const write = async (value: T | null, closedMaster?: string) => {
+    if (closedMaster !== undefined &&
+        (options.kind !== "song" || !/^0x[0-9a-f]{64}$/.test(closedMaster)))
+      throw new Error("Invalid closed recording digest.");
     if (!held || revision === null)
       throw new Error("Load the scoped revision before changing a release.");
     if (value) validate(value);
     const expected = revision;
     let next = expected + 1;
+    let history = closed;
     if (!Number.isSafeInteger(next))
       throw new Error("Browser storage revision exhausted.");
     const db = await open();
@@ -200,9 +213,10 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
           }
           try {
             const before = request.result?.value;
-            if (before && value && options.sameRelease?.(before, value)) next = expected;
+            if (closedMaster) history = { ...closed, [closedMaster]: next };
+            else if (before && value && options.sameRelease?.(before, value)) next = expected;
             const put = store.put(
-              { revision: next, value } satisfies Cell<T>,
+              { revision: next, value, ...(history && { closed: history }) } satisfies Cell<T>,
               key,
             );
             put.onerror = () => {
@@ -218,6 +232,7 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
         };
         tx.oncomplete = () => {
           revision = next;
+          closed = history;
           resolve();
         };
         tx.onabort = () => {
@@ -252,13 +267,15 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
           } finally {
             held = false;
             revision = null;
+            closed = undefined;
           }
         },
       ),
     revision: () => revision,
+    lastClose: (master) => closed?.[master] ?? 0,
     load: read,
-    save: (value) => write(value),
-    remove: () => write(null),
+    save: write,
+    remove: (closedMaster?: string) => write(null, closedMaster),
   };
 }
 // Some ephemeral WebKit stores reject File values with UnknownError but
