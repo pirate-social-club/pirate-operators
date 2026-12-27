@@ -75,7 +75,7 @@ type Order = "early" | "entry";
 
 async function profile(
   browser: Browser, site: string, select: () => Directory, clip: Buffer | null,
-  first: Order = "early", keepDirectory = false,
+  first: Order = "early", keepDirectory = false, member?: { signedIn: boolean },
 ) {
   const mismatch = clip === null;
   const primary = site === sites.handshake;
@@ -141,7 +141,12 @@ async function profile(
     const cors = { "access-control-allow-origin": site };
     const json = (value: object, status = 200) => route.fulfill({ headers: cors, json: value, status });
     reads.push(path);
-    if (path === session && primary) return json({}, 401);
+    if (path === session && primary) return member?.signedIn ? json({
+      authenticated: true, communityId, authorId: catalogAuthorId, mossAddress: "0x" + "1".repeat(40),
+      csrf: "fixture", creator: null, pendingConnection: null, publicResults: "unavailable", publisher: false,
+    }) : json({}, 401);
+    if (member && primary && ["/api/profile/owner", "/api/pirate-names/mine", "/api/notifications"].includes(path))
+      return json({ error: "not_found" }, 404);
     if (path === client) return json({
       schema: "pirate.community-client-config/1", publicVideo: true, communityId: returned,
       canonicalOrigin: mismatch && primary ? "https://other.invalid" : service,
@@ -212,7 +217,7 @@ async function profile(
   }
 
   return {
-    page, open, documents, assets, reads,
+    page, open, documents, assets, reads, release,
     async [Symbol.asyncDispose]() {
       release.resolve();
       await context.close();
@@ -253,6 +258,43 @@ for (const [kind, site] of Object.entries(sites)) {
     await visitor.open();
   });
 }
+
+test("Settings sign-out retires an unused Home list fetched before entry", async ({ browser }) => {
+  const site = sites.handshake;
+  const a = await directory("A", "dist/live");
+  const member = { signedIn: true };
+  await using visitor = await profile(browser, site, () => a, await recording(browser), "early", false, member);
+  const { page } = visitor;
+  const lists: boolean[] = [];
+  await page.route(site + videos, route => {
+    lists.push(member.signedIn);
+    return member.signedIn ? route.fulfill({ json: { version: MEDIA_VERSION, items: [], cursor: null } })
+      : route.fallback();
+  });
+  await page.route(site + "/api/logout", route => {
+    expect(route.request().method()).toBe("POST");
+    expect(route.request().headers()["x-csrf-token"]).toBe("fixture");
+    member.signedIn = false;
+    return route.fulfill({ json: { signedOut: true } });
+  });
+  const earlyList = page.waitForEvent("requestfinished", request => request.url() === site + videos);
+  await page.goto(site, { waitUntil: "commit" });
+  await earlyList;
+  await page.evaluate(() => { location.hash = "/settings"; });
+  visitor.release.resolve();
+  await page.getByRole("button", { name: "Sign out", exact: true }).filter({ visible: true }).click();
+  await expect(page.getByText("Signed out.")).toBeVisible();
+  expect(member.signedIn).toBe(false);
+  expect(lists).toEqual([true]);
+  await page.evaluate(() => { location.hash = "/"; });
+  await expect(page.locator('[data-media-post], [data-video-feed="empty"]')
+    .or(page.getByText("Nothing here yet", { exact: true })).first()).toBeVisible();
+  console.log("Home lists by sign-in state", lists);
+  expect(lists).toEqual([true, false]);
+  await expect(page.locator(`[data-media-post="${id}"]`)).toBeVisible();
+  expect(await page.evaluate(() => performance.now())).toBeLessThan(30_000);
+  expect(visitor.documents).toEqual(["A"]);
+});
 
 async function showCommunity(page: Page, site: string) {
   await expect(page.locator("[data-community-page]")).toBeVisible();

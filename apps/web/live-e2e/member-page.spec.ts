@@ -1342,14 +1342,37 @@ function documents(page: Page) {
   return () => count;
 }
 
-for (const [status, first] of [[403, "list"], [403, "link"], [408, "list"], [429, "link"]] as const) {
-  test("list " + status + " with linked 502, " + first + " first", async ({ page }) => {
+async function stallRefusal(page: Page, url: string, status: number) {
+  // Playwright fulfils a whole body. Keep the actual status, headers and bytes
+  // but withhold the end of the stream, including from any cloned reader.
+  await page.addInitScript(({ url, status, media }) => {
+    const send = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      const response = await send(input, init);
+      if (String(input) !== url || response.status !== status) return response;
+      const body = response.body!.pipeThrough(new TransformStream({
+        flush: () => new Promise<void>((_, reject) => {
+          const signal = init?.signal;
+          if (media) signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+        }),
+      }));
+      document.documentElement.dataset.refused = response.headers.get("content-type") ?? "";
+      return new Response(body, response);
+    };
+  }, { url, status, media: url === origin + listRead });
+}
+
+for (const [status, first, stall] of [
+  [403, "list"], [403, "link"], [408, "list"], [429, "link"], [403, "list", true],
+] as const) {
+  test("list " + status + " with linked 502, " + first + " first" + (stall ? ", stalled JSON" : ""), async ({ page }) => {
     await page.clock.install();
     const visitor = await phone(page, host);
     const loads = documents(page);
     const urls = { list: origin + listRead, link: origin + listRead + "?video=" + sharedVideo };
     const order: string[] = [];
     const counts = { list: 0, link: 0 };
+    if (stall) await stallRefusal(page, urls.list, status);
     const firstDone = page.waitForEvent("requestfinished", request => request.url() === urls[first]);
     let restored = false;
     for (const kind of ["list", "link"] as const) {
@@ -1358,6 +1381,9 @@ for (const [status, first] of [[403, "list"], [403, "link"], [408, "list"], [429
         if (restored) return route.fallback();
         if (kind !== first) await firstDone;
         order.push(kind);
+        if (stall && kind === "list") return route.fulfill({
+          status, headers: openingHeaders, contentType: "application/json", body: '{"error":',
+        });
         await route.fulfill({ headers: openingHeaders, status: kind === "list" ? status : 502,
           json: { error: "unavailable" } });
       });
@@ -1366,6 +1392,14 @@ for (const [status, first] of [[403, "list"], [403, "link"], [408, "list"], [429
     await expect.poll(() => order.length).toBe(2);
     expect(order[0]).toBe(first);
     await pause(150);
+    if (stall) {
+      await expect(page.locator("html")).toHaveAttribute("data-refused", /application\/json/);
+      await page.clock.fastForward(26_000);
+      await page.clock.fastForward(5000);
+      await pause(300);
+      console.log("stalled list", counts, loads(), visitor.reads.filter(path => path === probe).length);
+      expect(counts).toEqual({ list: 1, link: 1 });
+    }
     if (status !== 403) restored = true;
     await page.clock.fastForward(2500);
     if (status === 403) {
@@ -1386,7 +1420,7 @@ for (const [status, first] of [[403, "list"], [403, "link"], [408, "list"], [429
   });
 }
 
-test("a community 403 with stalled JSON stays refused past the opening deadline", async ({ page }) => {
+for (const status of [403, 404]) test("a community " + status + " with stalled JSON stays refused past the opening deadline", async ({ page }) => {
   await page.clock.install();
   const visitor = await phone(page, host);
   const loads = documents(page);
@@ -1395,31 +1429,19 @@ test("a community 403 with stalled JSON stays refused past the opening deadline"
   await page.route(url, route => {
     requests++;
     return restored ? route.fallback() : route.fulfill({
-      status: 403, headers: openingHeaders, contentType: "application/json", body: '{"error":',
+      status, headers: openingHeaders, contentType: "application/json", body: '{"error":',
     });
   });
-  // Playwright fulfils a whole body. Keep the actual status, headers and bytes
-  // but withhold the end of the stream, including from any cloned reader.
-  await page.addInitScript(url => {
-    const send = window.fetch.bind(window);
-    window.fetch = async (input, init) => {
-      const response = await send(input, init);
-      if (String(input) !== url || response.status !== 403) return response;
-      const body = response.body!.pipeThrough(new TransformStream({
-        flush: () => new Promise<void>(() => {}),
-      }));
-      document.documentElement.dataset.refused = response.headers.get("content-type") ?? "";
-      return new Response(body, response);
-    };
-  }, url);
+  await stallRefusal(page, url, status);
   await page.goto(host);
   await expect(page.locator("html")).toHaveAttribute("data-refused", /application\/json/);
-  await expect.soft(again(page)).toBeVisible({ timeout: 1500 });
+  if (status === 403) await expect.soft(again(page)).toBeVisible({ timeout: 1500 });
+  else await pause(150);
   await page.clock.fastForward(26_000);
   await expect(again(page)).toBeVisible();
   await page.clock.fastForward(5000);
   await pause(300);
-  console.log("stalled 403", requests, loads(), visitor.reads.filter(path => path === probe).length);
+  console.log("stalled community", status, requests, loads(), visitor.reads.filter(path => path === probe).length);
   expect.soft(requests).toBe(1);
   expect.soft(loads()).toBe(1);
   expect.soft(visitor.reads).not.toContain(probe);
@@ -1429,4 +1451,5 @@ test("a community 403 with stalled JSON stays refused past the opening deadline"
   await expect(page.getByText("Nothing here yet", { exact: true })).toBeVisible();
   expect(requests).toBe(2);
   expect(loads()).toBe(1);
+  expect(visitor.reads).not.toContain(probe);
 });
