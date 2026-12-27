@@ -308,6 +308,57 @@ test.each([
   ui.hidden();
   steps[first === "playlist" ? "picture" : "playlist"]();
   ui.tell("timeupdate");
+  await ui.play(1);
+  ui.back();
+});
+
+test.each(["hls", "native"] as const)("a playlist that moves a little does not hide that the picture stands (%s)", async (kind) => {
+  const ui = await watch(kind);
+  ui.write("Is the album out too?");
+  await ui.settle(6_000);
+  ui.edge(103);
+  await ui.settle(3_000);
+  ui.hidden();
+});
+
+test.each(["hls", "native"] as const)("an older playlist and then the same one again are no news (%s)", async (kind) => {
+  const ui = await watch(kind);
+  ui.write("Is the album out too?");
+  await ui.settle(10_000);
+  ui.edge(94);
+  ui.tell("timeupdate");
+  ui.edge(100);
+  await ui.play(4);
+  ui.hidden();
+  ui.edge(112);
+  ui.at.time = 100;
+  ui.tell("seeking", "seeked", "timeupdate");
+  ui.back();
+});
+
+test.each(["hls", "native"] as const)("a player that starts to count anew gets the chat back with its next playlist (%s)", async (kind) => {
+  const ui = await watch(kind);
+  ui.write("Is the album out too?");
+  await ui.settle(10_000);
+  ui.edge(40);
+  ui.at.time = 28;
+  ui.tell("seeking", "seeked", "timeupdate");
+  await ui.play(2);
+  ui.hidden();
+  ui.edge(46);
+  await ui.play(1);
+  ui.back();
+});
+
+test.each(["hls", "native"] as const)("a jump back is no recovery (%s)", async (kind) => {
+  const ui = await watch(kind);
+  ui.write("Is the album out too?");
+  await ui.settle(10_000);
+  ui.edge(103);
+  ui.at.time = 86;
+  ui.tell("seeking", "seeked", "timeupdate");
+  ui.hidden();
+  await ui.play(1);
   ui.back();
 });
 
@@ -353,10 +404,10 @@ test.each(["hls", "native"] as const)("a playlist that is missing for a moment t
   const field = ui.field();
   await ui.play(3);
   ui.edge(undefined);
-  await ui.play(3);
-  ui.edge(106);
-  await ui.play(6);
+  await ui.play(9);
   ui.edge(112);
+  await ui.play(6);
+  ui.edge(118);
   await ui.play(6);
   expect(ui.field()).toBe(field);
   expect(document.activeElement).toBe(field);
