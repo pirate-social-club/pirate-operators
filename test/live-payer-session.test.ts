@@ -802,7 +802,8 @@ test("a sent report always holds its 30 minutes, whatever else the page sends", 
 // surviving reservation might have been spent after the snapshot. Exercise
 // mounted handlers with seeded sessions, offline observations and no wallet.
 for (const history of ["before reservation", "before reservation, late finality", "unpaid", "late receipt",
-  "preparing", "outstanding", "confirmed", "missing setup", "expired storage", "fresh invitation"] as const)
+  "preparing", "outstanding", "confirmed", "missing setup", "expired storage", "fresh invitation",
+  "expired quote, host", "expired quote, payer", "expired quote, interrupted"] as const)
 test("return review and reopening after release: " + history, async t => {
   const dir = await mkdtemp(join(tmpdir(), "live-return-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -816,6 +817,7 @@ test("return review and reopening after release: " + history, async t => {
     await source.prepare("INSERT INTO community_accounts VALUES(?,?,1)").bind(id, "0x" + digit.repeat(64)).run();
     await source.prepare("INSERT INTO credential_bindings VALUES(?,?,'moss',6343,?,1)").bind(id, id, address).run();
   }
+  const expired = history.startsWith("expired quote");
   let objects = new Map<string, string>(), finalized = false, quotes = 0, sends = 0;
   const media = {
     async put(key: string, value: string, options?: R2PutOptions) {
@@ -836,7 +838,8 @@ test("return review and reopening after release: " + history, async t => {
         return snapshot(order, at, finalized ? 21 : 19, 30, undefined,
           returned && history === "expired storage" ? 0 : 600_000);
       },
-      async checkLocal() { return true; },
+      // The receipt is durable before the final local storage check.
+      async checkLocal() { return history !== "expired quote, interrupted"; },
     }, () => at).admission;
     const quote = app.ports.liveOrderQuote!;
     app.ports.liveOrderQuote = async scope => ({
@@ -870,7 +873,7 @@ test("return review and reopening after release: " + history, async t => {
   const who = await old.session(payment), review = "/api/live/payment-review/" + handle;
   const confirm = "/api/live/payment-confirmation/" + handle;
   assert.ok((await old.read(await old.call(review, who))).funding);
-  if (history !== "unpaid") {
+  if (history !== "unpaid" && !expired) {
     await old.read(await old.post("/api/live/payment-progress/" + handle + "/opened", who));
     await old.read(await old.post("/api/live/payment-progress/" + handle + "/sent", who));
     sends++;
@@ -893,15 +896,73 @@ test("return review and reopening after release: " + history, async t => {
   objects = saved;
   if (history === "missing setup") objects.delete(liveSetupKey(communityId, invited.id));
   const live = { paidOwner: firstOwner, hostWallet, copySha256: "a".repeat(64) };
-  settleCommunity(file, now, live);
-  assert.deepEqual(settleCommunity(file, now + 1, live).broadcasts, []);
+  const settled = expired ? now + 700_000 : now;
+  settleCommunity(file, settled, live);
+  assert.deepEqual(settleCommunity(file, settled + 1, live).broadcasts, []);
   const db = openSqliteD1(file);
   t.after(() => db.close());
-  const back = await mount(db, true), path = "/api/operator/return";
+  const back = await mount(db, true, settled), path = "/api/operator/return";
   const view = () => back.call(path, back.owner).then(r => back.read(r));
   await back.read(await back.call(path, back.broadcaster), 403);
   const before = await view();
   assert.ok(before.held!.includes("broadcasts"));
+  if (expired) {
+    assert.equal(before.lostLives, undefined);
+    assert.equal(await db.prepare("SELECT tx FROM live_paid_orders").first("tx"), null);
+    const release = (app: typeof back) => app.post(path + "/release", { ...app.owner, body: { work: "broadcasts" } })
+      .then(r => app.read(r));
+    const hostRead = (app: typeof back) => app.call("/api/live/reserved-setup", app.broadcaster).then(r => app.read(r));
+    const tx = "0x" + "6".repeat(64), expected = [{ payer, paid: true, orderRef: tx }];
+    finalized = true;
+    if (history === "expired quote, host") {
+      assert.equal((await release(back)).lostLives, undefined);
+      assert.equal((await hostRead(back)).setupId, null);
+    } else {
+      const result = await back.post(confirm, await back.session(payment));
+      if (history === "expired quote, interrupted") await back.read(result, 503);
+      else {
+        const pinned = await back.read(result);
+        assert.equal(pinned.tx, tx);
+        assert.notEqual(pinned.phase, "ready");
+      }
+    }
+    assert.equal(await db.prepare("SELECT tx FROM live_paid_orders").first("tx"), tx);
+
+    // Restart before any further payment check, including after a lost response.
+    const reopened = openSqliteD1(file);
+    t.after(() => reopened.close());
+    const again = await mount(reopened, true, settled + 2);
+    const ownerView = (app: typeof back) => app.call(path, app.owner).then(r => app.read(r));
+    await again.read(await again.call(path, again.broadcaster), 403);
+    const seen = await ownerView(again);
+    assert.equal(seen.held!.includes("broadcasts"), history !== "expired quote, host");
+    assert.deepEqual(seen.lostLives, expected);
+    assert.deepEqual((await release(again)).lostLives, expected);
+    assert.equal((await hostRead(again)).setupId, null);
+    const paying = await again.session(payment);
+    assert.equal((await again.call(review, paying)).ok, false);
+    assert.equal((await again.post("/api/live/payment-progress/" + handle + "/sent", paying)).status, 409);
+    assert.equal((await again.start(invited.id)).status, 409);
+    const next = await again.invitation(again.broadcaster, "return-invite-004");
+    assert.deepEqual(await again.read(await again.post(next.path, await again.session(next.link)), 409),
+      { error: "live_reservation_unavailable" });
+    assert.deepEqual({ quotes, sends }, { quotes: 1, sends: 0 });
+    assert.deepEqual((await ownerView(again)).lostLives, expected);
+    assert.equal(await reopened.prepare("SELECT count(*) AS n FROM karaoke_state WHERE key GLOB ?")
+      .bind(LOST_LIVE + "*").first("n"), 0);
+
+    const copy = join(dir, "next.sqlite");
+    await reopened.prepare("VACUUM INTO ?").bind(copy).run();
+    settleCommunity(copy, settled + 3, live);
+    const later = openSqliteD1(copy);
+    t.after(() => later.close());
+    const returned = await mount(later, true, settled + 4);
+    returned.hold.returnId = "c".repeat(64);
+    const second = await ownerView(returned);
+    assert.ok(second.held!.includes("broadcasts"));
+    assert.deepEqual(second.lostLives, expected);
+    return;
+  }
   const released = await back.read(await back.post(path + "/release", { ...back.owner, body: { work: "broadcasts" } }));
   assert.ok(!released.held!.includes("broadcasts"));
   assert.deepEqual(released, await view());
