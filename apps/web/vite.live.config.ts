@@ -76,8 +76,7 @@ const HOME_SHARED = [
   "/apps/web/src/media/client.ts",
   "/packages/community/public-report.ts",
   "/apps/web/src/shell/reference/community-share.ts",
-  "/apps/web/src/shell/live-post-card.tsx",
-  "/apps/web/src/media/posted-video.tsx",
+  "/apps/web/src/media/post-labels.tsx",
   "/apps/web/src/media/video-moderation.tsx",
 ];
 

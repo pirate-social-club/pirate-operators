@@ -5,6 +5,7 @@ import { writeFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { latch } from "../test/media-community-shell-fixture.ts";
 
 const physicalDevices = process.env.PIRATE_LIVE_TEST_DEVICES === "physical";
 const realSwarm = !!process.env.PIRATE_LIVE_REAL_SWARM;
@@ -359,7 +360,9 @@ test("owner broadcasts through the local community service and the public feed l
     viewer.on("request", req => { try { viewerRequests.push(new URL(req.url()).href); } catch { /* blob and data object URLs are not gateway media */ } });
     const watch = viewer.locator("[data-live-watch]");
     await expect(watch).toHaveAttribute("data-live-broadcast-state", "live");
-    await expect(viewer.getByRole("button", { name: "Sign in" })).toHaveCount(0);
+    // The optional chat button must never open sign-in just to watch.
+    await expect(viewer.getByRole("button", { name: "Sign in", exact: true })).toHaveCount(0);
+    await expect(viewer.locator("[data-sign-in-state]")).toHaveCount(0);
     const video = viewer.locator("video");
     viewerTimer = setInterval(() => void sampleViewer(), 1_000);
     const requestedLiveSeconds = Number(process.env.PIRATE_LIVE_MIN_LIVE_SECONDS ?? 3);
@@ -1262,7 +1265,7 @@ const goLive = async (page: Page, title: string) => {
   await page.getByRole("button", { name: "Continue", exact: true }).click();
   const started = page.waitForResponse(response => response.url().includes("/go-live") && response.request().method() === "POST");
   await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
-  const { broadcast } = await (await started).json() as { broadcast: { postPath: string } };
+  const { broadcast } = await (await started).json() as { broadcast: { postId: string; postPath: string } };
   return { broadcast, sound: async () => {
     const header = (await init).postDataBuffer()!.toString("latin1");
     return ["mp4a", "Opus"].filter(codec => header.includes(codec));
@@ -1313,5 +1316,293 @@ test("after the browser's AAC encoder fails, the next live in the same page uses
     const { sound } = await goLive(page, "Second try");
     expect(await sound()).toEqual(["Opus"]);
     await writeFile(test.info().outputPath("live-aac-retry.json"), JSON.stringify({ productCommit: gitText(["rev-parse", "HEAD"]), first: "encoder failed", second: "Opus" }));
+  });
+});
+
+// The actual app and community API share a single fixture instance. Three
+// isolated cookie jars use a synthetic camera and temporary fixture accounts.
+test("Live chat connects host, guest and member across two broadcasts", async ({ playwright }) => {
+  test.setTimeout(180_000);
+  await withAacHost(playwright, false, async ({ origin, browser, page: host }) => {
+    const viewer = async () => (await browser.newContext({ ignoreHTTPSErrors: true })).newPage();
+    const guest = await viewer(), member = await viewer();
+    const screens = [host, guest, member];
+    const sends: string[] = [];
+    const errors: string[] = [];
+    const sessions: string[] = [];
+    for (const screen of screens) {
+      screen.setDefaultTimeout(10_000);
+      screen.on("pageerror", error => errors.push(error.message));
+      screen.on("request", request => {
+        const path = new URL(request.url()).pathname;
+        if (path.startsWith("/api/live-chat/") && request.method() === "POST") sends.push(path);
+        if (screen === guest && path === "/api/session") sessions.push(path);
+      });
+    }
+    const signIn = async (screen: Page) => {
+      const viewerAccount = privateKeyToAccount(generatePrivateKey());
+      const challenge = await screen.request.post(origin + "/api/auth/challenge", {
+        headers: { origin }, data: { address: viewerAccount.address },
+      });
+      expect(challenge.ok()).toBe(true);
+      const { id, message } = await challenge.json();
+      const signed = await screen.request.post(origin + "/api/auth/verify", {
+        headers: { origin }, data: { id, signature: await viewerAccount.signMessage({ message }) },
+      });
+      expect(signed.ok()).toBe(true);
+    };
+    await signIn(member);
+
+    const button = (screen: Page, name: string) => screen.getByRole("button", { name, exact: true });
+    const watch = (screen: Page) => screen.locator("[data-live-watch]");
+    const log = (screen: Page) => screen.getByRole("log", { name: "Chat" });
+    const field = (screen: Page) => screen.locator('input[name="live-chat"]');
+    const video = (screen: Page) => screen.locator("[data-live-watch] video");
+    const time = (screen: Page) => video(screen).evaluate((v: HTMLVideoElement) => v.currentTime);
+    const playing = async (screen: Page) => {
+      const before = await time(screen);
+      await expect.poll(() => time(screen), { timeout: 25_000 }).toBeGreaterThan(before + 0.5);
+    };
+    const send = async (screen: Page, text: string) => {
+      await field(screen).fill(text);
+      await button(screen, "Send").click();
+      await expect(field(screen)).toHaveValue("", { timeout: 10_000 });
+    };
+    const holdOne = async (screen: Page, url: string) => {
+      const blocked = latch(), resume = latch();
+      await screen.route(url, async route => {
+        blocked.resolve();
+        await resume.promise;
+        await route.continue();
+      }, { times: 1 });
+      return { blocked, resume };
+    };
+    const cover = async (screen: Page, height: number) => screen.evaluate(height => {
+      const viewport = window.visualViewport!;
+      if (height) Object.defineProperty(viewport, "height", { configurable: true, value: innerHeight - height });
+      else Reflect.deleteProperty(viewport, "height");
+      viewport.dispatchEvent(new Event("resize"));
+    }, height);
+    const keyboard = async (screen: Page, text: string) => {
+      const size = screen.viewportSize()!;
+      const { width, height, inset } = screen === host
+        ? { width: 568, height: 320, inset: 180 } : { width: 390, height: 844, inset: 310 };
+      await screen.setViewportSize({ width, height });
+      // Wait for the overlay input. The desktop panel can still be mounted
+      // until the media query change reaches the page.
+      const phoneField = screen.locator('div[data-live-chat] input[name="live-chat"]');
+      await phoneField.fill(text);
+      await expect(button(screen, "Send")).toBeVisible();
+      await cover(screen, inset);
+      const controls = [phoneField, button(screen, "Send")];
+      if (screen === host) controls.push(button(host, "End live"), button(host, "Hide chat"));
+      for (const control of controls) {
+        await control.click({ trial: true });
+        const box = (await control.boundingBox())!;
+        expect(box.y).toBeGreaterThanOrEqual(0);
+        expect(box.y + box.height).toBeLessThanOrEqual(height - inset);
+      }
+      if (screen === host) {
+        await button(host, "End live").click();
+        const dialog = host.getByRole("dialog", { name: "End live?" });
+        await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+        await expect(dialog).toHaveCount(0);
+      }
+      await cover(screen, 0);
+      await screen.setViewportSize(size);
+      await expect(screen.locator('section[data-live-chat] input[name="live-chat"]')).toHaveValue(text);
+      console.log("live-chat keyboard checked", { width, height, inset });
+    };
+
+    // Fail one opening read, then simulate a session established in another
+    // tab. The retry must use it without waiting for a slow public response.
+    const retry = async () => {
+      const before = await video(guest).elementHandle();
+      const count = sends.length;
+      const community = origin + "/api/public/community";
+      await guest.route(community, route => route.abort(), { times: 1 });
+      await button(guest, "Sign in to chat").click();
+      await expect(button(guest, "Try again")).toBeVisible({ timeout: 10_000 });
+      await playing(guest);
+      await signIn(guest);
+      const { blocked, resume } = await holdOne(guest, community);
+      try {
+        await button(guest, "Try again").click();
+        await expect.poll(() => blocked.done).toBe(true);
+        await expect(field(guest)).toHaveValue("");
+        await playing(guest);
+        expect(await before!.evaluate(node => node === document.querySelector("[data-live-watch] video"))).toBe(true);
+        expect(sends).toHaveLength(count);
+      } finally {
+        resume.resolve();
+      }
+    };
+
+    // Let the service accept the last message. Deliver its response before
+    // or after the explicit End response, with both operations in flight.
+    const finish = async (postId: string, first: "send" | "end") => {
+      const path = origin + "/api/live-chat/" + postId;
+      const endPath = "**/api/live/broadcast/*/end";
+      const hold = latch();
+      let accepted = 0;
+      // Keep interception active until BOTH replies arrive. Expiring the
+      // last handler while the other request is held lets Chromium resume it.
+      await host.route(path, async route => {
+        const response = await route.fetch();
+        accepted = response.status();
+        await hold.promise;
+        await route.fulfill({ response });
+      });
+      const order: string[] = [];
+      const sent = host.waitForResponse(path).then(reply => { order.push("send"); return reply; });
+      const ended = host.waitForResponse(endPath).then(reply => { order.push("end"); return reply; });
+      const closing = first === "send" ? await holdOne(host, endPath) : undefined;
+      // A failed click can end the test before these two waits are reached.
+      void sent.catch(() => {});
+      void ended.catch(() => {});
+      try {
+        await field(host).fill("Thanks for watching");
+        await button(host, "Send").click();
+        await expect.poll(() => accepted).toBe(200);
+        console.log("live-chat accepted final send, waiting for", first);
+        await endLive(host);
+        if (closing) {
+          await expect.poll(() => closing.blocked.done).toBe(true);
+          hold.resolve();
+          await sent;
+          closing.resume.resolve();
+        }
+        expect((await ended).ok()).toBe(true);
+      } finally {
+        closing?.resume.resolve();
+        hold.resolve();
+      }
+      expect((await sent).ok()).toBe(true);
+      await host.unroute(path);
+      console.log("live-chat delivery order", order);
+      expect(order).toEqual(first === "send" ? ["send", "end"] : ["end", "send"]);
+      await expect(host.locator("[data-live-ended]")).toBeVisible({ timeout: 30_000 });
+      await expect(log(host)).toHaveCount(0);
+      await expect(field(host)).toHaveCount(0);
+      return order;
+    };
+    const rounds: { postId: string; messages: string[]; order: string[]; elapsedMs: number }[] = [];
+    await host.goto(origin);
+    for (const round of [1, 2]) {
+      const started = Date.now();
+      console.log("live-chat starting broadcast", round);
+      const { broadcast } = await goLive(host, "Live chat round " + round);
+      const { postId, postPath } = broadcast;
+      expect(rounds.map(r => r.postId)).not.toContain(postId);
+      const metadata = origin + "/api/public/live/" + postId;
+      const read = async () => {
+        const response = await guest.request.get(metadata, { headers: { "x-live-chat": "start" } });
+        return response.json() as Promise<{ broadcast?: { state: string }; chat?: { messages: unknown[] } }>;
+      };
+      await expect.poll(async () => (await read()).chat?.messages, { timeout: 30_000 }).toEqual([]);
+      await Promise.all([guest.goto(origin + postPath), member.goto(origin + "/#song-" + postId)]);
+      for (const screen of [guest, member])
+        await expect(watch(screen)).toHaveAttribute("data-live-broadcast-state", "live", { timeout: 15_000 });
+      await Promise.all([playing(guest), playing(member)]);
+      console.log("live-chat viewers playing", round);
+      await expect(button(guest, "Sign in to chat")).toBeVisible();
+      await expect(field(member)).toHaveValue("");
+      await expect(field(host)).toHaveValue("");
+      await expect(field(guest)).toHaveCount(0);
+      expect(sessions).toEqual([]);
+      for (const screen of screens) {
+        await expect(log(screen)).toHaveCount(1);
+        await expect(log(screen).locator("[data-live-chat-message]")).toHaveCount(0);
+      }
+      const messages = ["Welcome " + round, "We can see you " + round];
+      if (round === 1) await keyboard(host, messages[0]);
+      await send(host, messages[0]);
+      await expect(log(guest).getByText(messages[0], { exact: true })).toBeVisible({ timeout: 10_000 });
+      if (round === 1) {
+        await keyboard(member, messages[1]);
+        // Hold a single metadata read. The picture must keep advancing and the
+        // composer must survive a pause and resume without submitting itself.
+        const before = await video(member).elementHandle();
+        const { blocked, resume } = await holdOne(member, metadata);
+        try {
+          await field(member).focus();
+          await expect.poll(() => blocked.done).toBe(true);
+          await playing(member);
+          await video(member).evaluate((v: HTMLVideoElement) => v.pause());
+          await expect(log(member)).toHaveCount(0);
+          await expect(field(member)).toHaveCount(0);
+          expect(sends).toHaveLength(1);
+        } finally {
+          resume.resolve();
+        }
+        await watch(member).getByRole("button", { name: "Play", exact: true }).click();
+        await expect(field(member)).toHaveValue(messages[1]);
+        expect(await before!.evaluate(node => node === document.querySelector("[data-live-watch] video"))).toBe(true);
+        expect(sends).toHaveLength(1);
+        await field(member).press("Enter");
+        await expect(field(member)).toHaveValue("");
+      } else {
+        await send(member, messages[1]);
+      }
+      for (const screen of screens) {
+        await expect(log(screen).locator("bdi")).toHaveText(messages, { timeout: 12_000 });
+        const rows = log(screen).locator("[data-live-chat-message]");
+        await expect(rows.nth(0).getByText("Host", { exact: true })).toBeVisible();
+        await expect(rows.nth(1).getByText("Host", { exact: true })).toHaveCount(0);
+      }
+      expect(sends.filter(path => path === "/api/live-chat/" + postId)).toHaveLength(2);
+      console.log("live-chat three matching timelines", round);
+      await Promise.all([playing(guest), playing(member)]);
+      if (round === 1) {
+        await field(member).fill("Unsent before End");
+      } else {
+        // A logout in a second tab invalidates the next write even before
+        // this tab learns about it. The same player must keep going.
+        const { csrf } = await (await member.request.get(origin + "/api/session")).json();
+        const logout = await member.request.post(origin + "/api/logout", {
+          headers: { origin, "x-csrf-token": csrf }, data: {},
+        });
+        expect(logout.ok()).toBe(true);
+        const denied = member.waitForResponse(origin + "/api/live-chat/" + postId);
+        await field(member).fill("Already signed out");
+        await button(member, "Send").click();
+        expect((await denied).status()).toBe(401);
+        await expect(button(member, "Sign in to chat")).toBeVisible();
+        await playing(member);
+        console.log("live-chat signed-out write refused");
+        await retry();
+        console.log("live-chat guest retry completed");
+        await expect(log(host).locator("bdi")).toHaveText(messages);
+        expect((await read()).chat?.messages).toHaveLength(2);
+      }
+      const order = await finish(postId, round === 1 ? "send" : "end");
+      for (const screen of [guest, member]) {
+        await expect(watch(screen)).toHaveAttribute("data-live-broadcast-state", "ended", { timeout: 15_000 });
+        await expect(log(screen)).toHaveCount(0);
+        await expect(field(screen)).toHaveCount(0);
+      }
+      const ended = await read();
+      expect(ended.broadcast?.state).toBe("ended");
+      expect(ended.chat).toBeUndefined();
+      rounds.push({ postId, messages, order, elapsedMs: Date.now() - started });
+      console.log("live-chat broadcast ended", round, Date.now() - started);
+      if (round === 1) {
+        await guest.reload();
+        await expect(guest.getByLabel("Watch replay")).toBeVisible({ timeout: 15_000 });
+        await playing(guest);
+        await expect(log(guest)).toHaveCount(0);
+        await expect(button(guest, "Sign in to chat")).toHaveCount(0);
+        await button(host, "Close live setup").click();
+        await host.goto(origin + "/#/community");
+      }
+    }
+    expect(sends).toHaveLength(7);
+    expect(sessions.length).toBeGreaterThanOrEqual(2);
+    expect(errors).toEqual([]);
+    console.log("live-chat-rounds " + JSON.stringify({ rounds, attempts: sends.length, sessionReads: sessions.length }));
+    await test.info().attach("live-chat-rounds", {
+      body: JSON.stringify({ commit: gitText(["rev-parse", "HEAD"]), rounds, sends, sessions, errors }),
+      contentType: "application/json",
+    });
   });
 });

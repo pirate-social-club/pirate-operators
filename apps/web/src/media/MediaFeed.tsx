@@ -38,7 +38,7 @@ import { MEDIA_VERSION } from "../../../../packages/community-media/contracts.ts
 import type { KeptFeed, KeptPage, KeptPicture } from "./kept-feed.ts";
 import { FeedSkeleton, frameClass } from "./feed-skeleton.tsx";
 import { FeedVideoPlayer } from "./feed-video-player.tsx";
-import { songLine } from "./posted-video.tsx";
+import { songLine } from "./post-labels.tsx";
 
 export type WhenSelected = (resume: () => void) => void;
 

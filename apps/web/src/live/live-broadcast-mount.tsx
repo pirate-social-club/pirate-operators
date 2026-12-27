@@ -8,6 +8,7 @@ import { LiveTitle } from "../media/live-title.tsx";
 import { PostKindsContext, type PostKinds } from "../media/post-page.tsx";
 import { createPhoneLayout } from "../media/reference/src/features/shell/composing-surface.tsx";
 import { transactionHref } from "../media/live-storage-payment.tsx";
+import { hostChat } from "./live-chat-client.ts";
 import { browserLivePorts } from "../media/live-host-ports.ts";
 import { rememberedDeadline, serverClock } from "../media/live-site-time.ts";
 import { CheckoutUnavailable, diskFull, diskUnknown, liveCheckout, liveHeld, networkUnconfirmed, networkWait, waitOver } from "./live-checkout.ts";
@@ -44,7 +45,14 @@ function sessionDeadlineMono(host: HostProps["host"], mountedAt: number): number
     : undefined;
 }
 
+function broadcastChat(props: HostProps) {
+  const { chat, onGoLive, dispose } = hostChat({ csrf: props.csrf, signIn: () => props.signIn?.() });
+  onCleanup(dispose);
+  return { chat, onGoLive };
+}
+
 function UnpaidLiveHost(props: HostProps) {
+  const liveChat = broadcastChat(props);
   const mountedAt = performance.now();
   const lifetime = new AbortController();
   const clock = serverClock();
@@ -67,6 +75,7 @@ function UnpaidLiveHost(props: HostProps) {
   };
   return (
     <LiveBroadcastFlow
+      {...liveChat}
       onClose={props.onClose}
       onSignIn={props.signIn}
       ports={browserLivePorts(props.csrf, clock)}
@@ -117,6 +126,7 @@ async function checkBrowserStreamingSupport(): Promise<boolean> {
 }
 
 function PaidLiveHost(props: HostProps) {
+  const liveChat = broadcastChat(props);
   // The host's account is no Gnosis wallet, so whoever pays uses the link.
   const mountedAt = performance.now();
   const locale = liveStatusLocale(), words = livePayerCatalog(locale);
@@ -295,7 +305,7 @@ function PaidLiveHost(props: HostProps) {
     // A resume never reserves a new order. A new capture rechecks readiness
     // for this setup even if the preview has been open for several minutes.
     const setup = "setup" in allowed ? allowed.setup : undefined;
-    return <LiveBroadcastFlow onClose={props.onClose} onSignIn={props.signIn} initialSetup={setup}
+    return <LiveBroadcastFlow {...liveChat} onClose={props.onClose} onSignIn={props.signIn} initialSetup={setup}
       sessionExpiresAt={"setup" in allowed ? props.host.expiresAt : undefined}
       sessionExpiresMono={"setup" in allowed ? sessionMono() : undefined}
       paymentHref={"setup" in allowed ? transactionHref(allowed.tx) : undefined}

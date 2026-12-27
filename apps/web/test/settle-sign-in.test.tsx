@@ -122,6 +122,7 @@ vi.mock("../src/media/home-feed.tsx", () => ({
 let server: {
   communityId: string;
   communityName: string;
+  firstCommunity?: "offline" | "stalled";
   publicVideo: boolean;
   rewards: boolean;
   study: boolean;
@@ -176,6 +177,10 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
     });
   }
   if (url.pathname === "/api/public/community") {
+    if (times(url.pathname) === 1) {
+      if (server.firstCommunity === "offline") throw new TypeError("Offline");
+      if (server.firstCommunity === "stalled") return new Promise<Response>(() => {});
+    }
     return Response.json({
       communityId: server.communityId,
       name: server.communityName,
@@ -1986,4 +1991,74 @@ test("a second verification with two session timeouts waits for Try again before
   expect(wallet.signMessageCalls).toBe(2);
   expect(server.publicResultsOnCalls).toBe(1);
   expect(times(CONFIG)).toBe(2);
+});
+
+test("signing in for chat on a shared Live keeps the video mounted and sends nothing", async () => {
+  let finish!: () => void;
+  const verification = new Promise<void>(resolve => { finish = resolve; });
+  // The optional chat UI consumes this page contract in the separate interface change.
+  let connected: ReturnType<typeof import("../src/live/live-chat-client.ts").createLiveChat> | undefined;
+  vi.doMock("../src/media/live-watch.tsx", () => ({
+    LiveWatchPage(props: { chat?: typeof connected }) {
+      connected = props.chat;
+      return document.createElement("video");
+    },
+  }));
+  try {
+    await open({ verifyGate: () => verification }, "/posts/tonight/");
+    const player = await until(() => host.querySelector("video"));
+    expect(connected?.access()).toBe("signed-out");
+    expect(wallet.initialiseCalls).toBe(0);
+    connected!.signIn();
+    await until(() => server.verifySignals.length === 1);
+    await until(() => document.querySelector('[data-sign-in-state="working"]'));
+    expect(connected?.access()).toBe("signing-in");
+    expect(host.querySelector("video")).toBe(player);
+    finish();
+    await until(() => connected?.access() === "ready");
+    expect(host.querySelector("video")).toBe(player);
+    expect(wallet.signMessageCalls).toBe(1);
+    expect(asked.some(path => path.startsWith("/api/live-chat/"))).toBe(false);
+  } finally {
+    finish();
+    vi.doUnmock("../src/media/live-watch.tsx");
+  }
+});
+
+test.each(["offline", "stalled"] as const)("shared Live guest retries a failed community read in place (%s)", async firstCommunity => {
+  let chat: ReturnType<typeof import("../src/live/live-chat-client.ts").createLiveChat> | undefined;
+  vi.doMock("../src/media/live-watch.tsx", () => ({
+    LiveWatchPage(props: { chat?: typeof chat }) {
+      chat = props.chat;
+      return <div><video /><input aria-label="Draft" /></div>;
+    },
+  }));
+  try {
+    await open({
+      firstCommunity, defaultSession: 401,
+      onVerify: () => { server.defaultSession = { mossAddress: WALLET_A, csrf: "csrf-1" }; },
+    }, "/posts/tonight/");
+    const player = await until(() => host.querySelector("video"));
+    const draft = host.querySelector<HTMLInputElement>('[aria-label="Draft"]')!;
+    draft.value = "Still here";
+    expect(times("/api/session")).toBe(0);
+    expect(document.querySelector("[data-sign-in-state]")).toBeNull();
+    vi.useFakeTimers();
+    chat!.signIn();
+    await vi.advanceTimersByTimeAsync(26_000);
+    vi.useRealTimers();
+    expect(chat?.access()).toBe("signed-out");
+    expect(wallet.initialiseCalls).toBe(0);
+    await until(() => document.querySelector("[data-sign-in-state]"));
+    expect(button("Try again")).toBeDefined();
+    button("Try again")!.click();
+    await until(() => chat?.access() === "ready");
+    expect(times("/api/public/community")).toBeGreaterThanOrEqual(2);
+    expect(wallet.signMessageCalls).toBe(1);
+    expect(host.querySelector("video")).toBe(player);
+    expect(host.querySelector<HTMLInputElement>('[aria-label="Draft"]')?.value).toBe("Still here");
+    expect(asked.some(path => path.startsWith("/api/live-chat/"))).toBe(false);
+  } finally {
+    vi.doUnmock("../src/media/live-watch.tsx");
+  }
 });

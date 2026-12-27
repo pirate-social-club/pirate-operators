@@ -87,6 +87,13 @@ async function replayPage() {
 
 test("a pause before replay playback starts is kept until the viewer plays", async ({ page }) => {
   await using fixture = await replayPage();
+  // Exercise the built entry including its separate early-read script. Public
+  // playback must work with no chat in the reply and no session check.
+  const privateReads: string[] = [];
+  page.on("request", request => {
+    const path = new URL(request.url()).pathname;
+    if (path === "/api/session" || path.startsWith("/api/live-chat/")) privateReads.push(path);
+  });
   await page.addInitScript(() => {
     const seen = { playing: false, startedBeforePause: false, pausedWhileStarting: false, playsAfterPause: 0 };
     (window as unknown as { __pause: typeof seen }).__pause = seen;
@@ -118,4 +125,5 @@ test("a pause before replay playback starts is kept until the viewer plays", asy
   expect((await seen()).playsAfterPause).toBe(0);
   await video.evaluate((node: HTMLVideoElement) => node.play());
   await expect.poll(() => video.evaluate((node: HTMLVideoElement) => node.currentTime)).toBeGreaterThan(at + 0.25);
+  expect(privateReads).toEqual([]);
 });

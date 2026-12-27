@@ -2,10 +2,7 @@ import { publicService, publicVideoSource } from "../live/member-service.ts";
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import type { MediaFeedItem } from "../../../../packages/community-media/contracts.ts";
 import { cn, IconPlay } from "../design-system.ts";
-
-/** "Harbor Lights - The Tidewater", as Paper names the song on a video. */
-export const songLine = (song: { readonly title: string; readonly artist?: string }) =>
-  song.artist ? `${song.title} - ${song.artist}` : song.title;
+import { songLine } from "./post-labels.tsx";
 
 /** Paper draws a wide frame with the first picture blurred behind the centred
  * 252 px video, and a play mark and the song's name on the video. The
