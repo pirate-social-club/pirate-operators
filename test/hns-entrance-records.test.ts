@@ -2845,7 +2845,7 @@ test("registrar Handshake readback requires fresh independent delegation and the
     assert.equal(requests.length, siteCalls);
     assert.deepEqual(faults, []);
 
-    await t.test("workerd checks a fresh authenticated answer before the existing approval gate", async t => {
+    await t.test("workerd checks a fresh authenticated answer before the existing approval gate", async () => {
       const { verifierFixture } = await import("./fixtures/hns-verifier.ts");
       const { state, read, installationTransport } = await verifierFixture(t, dir, options);
       b.state.mode = "ok";
