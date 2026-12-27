@@ -415,6 +415,9 @@ test("packed phone posts a song with stems, artist and cover and opens its named
   await expect(page.locator("[data-composer-uploading]").getByText("Waiting to upload…")).toBeVisible();
   await expect.poll(state.posted, { timeout: 15000 }).toBe(true);
   expect(state.calls.filter(v => v.endsWith("/audio"))).toHaveLength(4);
+  expect(state.coverParts).toHaveLength(4);
+  expect(state.coverParts[0]).toBeTruthy();
+  expect(new Set(state.coverParts).size).toBe(1);
   await page.goto(host + "/#song-" + catalogPostId);
   await page.reload();
   await expect(page.locator("[data-song-player] img")).toBeVisible();

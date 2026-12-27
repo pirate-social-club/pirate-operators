@@ -45,7 +45,7 @@ export async function namedAction(
     return new Response(null, { status: 204, headers: security });
   }
   const session = await namedAccountSession(request, db, context, now(), false, false);
-  const headers = new Headers({ origin: context.service, accept: "application/json" });
+  const headers = new Headers({ origin: context.service, accept: route.answer.type });
   for (const field of route.fields)
     if (field !== "authorization") headers.set(field, request.headers.get(field)!);
   insist(route.limit || !request.body, "invalid_request");
@@ -55,7 +55,7 @@ export async function namedAction(
   bindMemberAction(inner, { communityId: context.communityId, origin: context.service }, session);
   const response = await dispatch(inner);
   insist(response.status < 300 || response.status >= 400, "invalid_member_response", 502);
-  for (const key of ["content-type", "date", "retry-after"]) {
+  for (const key of ["content-type", ...route.answer.fields]) {
     const value = response.headers.get(key);
     if (value) security.set(key, value);
   }

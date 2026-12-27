@@ -17,6 +17,7 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
   const total = 25 * 1024 * 1024;
   let size = total, offset = 0, transfer = randomUUID(), auth = 200;
   let stored = 0, posts = 0, puts = 0, received = 0, connections = 0;
+  let refusal = 0, abandoned = 0;
   let last: Buffer = Buffer.alloc(0), loseLast: (() => void) | undefined;
   const before = process.memoryUsage.rss();
   let peak = before;
@@ -34,11 +35,13 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
     }
     assert.equal(req.url, base + "/audio");
     puts++;
+    req.once("aborted", () => { abandoned++; });
     const bytes: Buffer[] = [];
     req.on("data", chunk => { received += chunk.length; bytes.push(chunk); sample(); });
     req.on("end", () => {
       last = Buffer.concat(bytes);
       assert.equal(last.length, size);
+      if (refusal) return void res.writeHead(refusal).end('{"error":"temporary"}');
       stored++;
       sample();
       loseLast?.();
@@ -59,7 +62,7 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
   assert(address && typeof address !== "string");
   const port = address.port;
   function send(data: Buffer, method = "PUT", extra = {}, lose?: "middle" | "last") {
-    return new Promise<{ status: number; age: number }>((resolve, reject) => {
+    return new Promise<{ status: number; age: number; restart?: string }>((resolve, reject) => {
       const client = request({ host: "127.0.0.1", port, method, path: base + (method === "POST" ? "/seal" : "/audio"),
         signal: AbortSignal.timeout(5000), headers: { Origin: origin, ...(
           method === "OPTIONS" ? { "Access-Control-Request-Method": "PUT",
@@ -69,7 +72,10 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
               "Content-Length": data.length }), ...extra },
       }, res => {
         res.resume();
-        res.once("end", () => resolve({ status: res.statusCode!, age: Number(res.headers["access-control-max-age"] ?? 0) }));
+        res.once("end", () => resolve({
+          status: res.statusCode!, restart: String(res.headers["x-pirate-upload-restart"]),
+          age: Number(res.headers["access-control-max-age"] ?? 0),
+        }));
       });
       client.once("error", error => lose ? resolve({ status: 0, age: 0 }) : reject(error));
       if (lose === "last") loseLast = () => { loseLast = undefined; client.destroy(Error("lost_answer")); };
@@ -144,6 +150,54 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
     auth = 200;
     assert.equal(await piece("cd"), 409);
     counts(2, 2);
+    // No further traffic while both an incomplete upload and a receipt expire.
+    const completed = randomUUID();
+    transfer = completed;
+    offset = 0;
+    assert.equal(await piece("abc"), 204);
+    offset = 3;
+    assert.equal(await piece("def"), 200);
+    const beforeIdle = abandoned;
+    transfer = randomUUID();
+    offset = 0;
+    assert.equal(await piece("abc"), 204);
+    await delay(2000);
+    assert.equal(abandoned, beforeIdle + 1, "abandoned application PUT closed without traffic");
+    offset = 3;
+    assert.equal(await piece("def"), 409);
+    transfer = completed;
+    assert.equal(await piece("def"), 409, "receipt expired");
+    counts(3, 2);
+    let files = 3;
+    for (const status of [408, 429, 500, 503, 599]) {
+      const previous: number = puts;
+      transfer = randomUUID();
+      offset = 0;
+      refusal = status;
+      assert.equal(await piece("abcdef"), status);
+      counts(files, 2);
+      refusal = 0;
+      assert.equal(await piece("abcdef"), 200, "retry reaches the same application reservation");
+      assert.equal(await piece("abcdef"), 200);
+      assert.equal(puts, previous + 2);
+      counts(++files, 2);
+    }
+    // A new application stream needs all bytes, including previously accepted pieces.
+    transfer = randomUUID();
+    assert.equal(await piece("abc"), 204);
+    offset = 3;
+    refusal = 503;
+    const failed = await send(Buffer.from("def"));
+    assert.equal(failed.status, 503);
+    assert.equal(failed.restart, "1");
+    refusal = 0;
+    offset = 0;
+    assert.equal(await piece("abc"), 204);
+    offset = 3;
+    assert.equal(await piece("def"), 200);
+    assert.equal(await piece("def"), 200);
+    assert.equal(last.toString(), "abcdef");
+    counts(files + 1, 2);
     assert.equal(preflights, 1);
     return metrics;
   } finally {

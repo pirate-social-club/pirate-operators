@@ -6,6 +6,7 @@
 // which claim no automated review of anything, accept one.
 import { sha256, type Hex } from "viem";
 import { artworkType, MAX_ARTWORK_BYTES } from "./artwork-image.ts";
+import { isMemberAction } from "./accounts.ts";
 import { insist } from "./common.ts";
 import {
   CATALOG_OWNER_POLICY_VERSION,
@@ -86,7 +87,14 @@ export async function saveSongArtwork(
   const bytes = await boundedArtwork(request);
   const contentType = artworkType(bytes);
   insist(contentType, "artwork_type_unsupported", 415);
-  const artwork = { sha256: sha256(bytes), version: crypto.randomUUID() };
+  const digest = sha256(bytes);
+  if (isMemberAction(request)) {
+    const { draftArtwork } = JSON.parse(row.metadata_json) as { draftArtwork?: StoredArtwork };
+    if (draftArtwork?.sha256 === digest &&
+        (await media.head(artworkKey(communityId, row.post_id, draftArtwork)))?.size === bytes.length)
+      return { artwork: { sha256: digest, byteLength: bytes.length } };
+  }
+  const artwork = { sha256: digest, version: crypto.randomUUID() };
   const key = artworkKey(communityId, row.post_id, artwork);
   const saved = await media.put(key, bytes, { httpMetadata: { contentType } });
   insist(saved, "artwork_not_stored", 503);

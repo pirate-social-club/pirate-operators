@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { sha256 } from "viem";
 import { communityRuntime } from "./community-runtime.ts";
-import type { AccountSession } from "../packages/community/accounts.ts";
+import { saveSongArtwork } from "../packages/community/song-artwork.ts";
+import { bindMemberAction, type AccountSession } from "../packages/community/accounts.ts";
 import { hashText, publicId } from "../packages/community/common.ts";
 import {
   reserveSubmission,
@@ -546,4 +547,29 @@ test("a delayed live R2 writer cannot replace the successor's sealed object", as
     release();
     await f.dispose();
   }
+});
+
+test("a named retry of a committed cover returns the same stored version", async t => {
+  const f = await fixture();
+  t.after(() => f.dispose());
+  const authorization = {
+    ownerWallet: f.session.wallet.toLowerCase(),
+    policy: { version: UNREGISTERED_OWNER_POLICY_VERSION, sha256: UNREGISTERED_OWNER_POLICY_HASH },
+  } as OwnerAuthorization;
+  const row = await reserveOwnerSubmission(f.db, f.session, profile, authorization,
+    { ...input, acceptedPolicy: UNREGISTERED_OWNER_POLICY_VERSION, rating: "general" },
+    "fixture-cover-retry", 1000);
+  const context = { communityId: profile.communityId, origin: "https://community.example" };
+  const put = () => {
+    const req = new Request(context.origin + "/api/uploads/" + row.submission_id + "/artwork", {
+      method: "PUT", body: Uint8Array.of(255, 216, 255, 224), headers: { "content-type": "image/jpeg" },
+    });
+    bindMemberAction(req, context, f.session);
+    return saveSongArtwork(f.db, f.media, profile.communityId, f.session.account_id, row.submission_id, req);
+  };
+  const keys = async () => (await f.media.list({ prefix: "song-artwork/" })).objects.map(o => o.key);
+  const result = await put(), before = await keys();
+  assert.equal(before.length, 1);
+  assert.deepEqual(await put(), result);
+  assert.deepEqual(await keys(), before);
 });

@@ -47,6 +47,25 @@ export async function posting(page: Page, host: string, origin: string, canonica
     sessionStorage.setItem("pirate.named-member.scope", JSON.stringify({ scope, until: Date.now() + 3600000 }));
     sessionStorage.setItem("pirate.named-member.token", token);
   }, { scope, token });
+  // Lose the first successful cover body after the browser saw its headers.
+  await page.addInitScript(() => {
+    const send = window.fetch.bind(window);
+    let lost = false;
+    window.fetch = async (input, options) => {
+      const reply = await send(input, options);
+      if (!lost && reply.ok && options?.method === "PUT" && reply.url.endsWith("/artwork")) {
+        lost = true;
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"artwork":'));
+            setTimeout(() => controller.error(new TypeError("connection lost")), 10);
+          },
+        }), { headers: reply.headers, status: reply.status });
+      }
+      return reply;
+    };
+  });
+  const coverParts: string[] = [];
   const calls: string[] = [], stems = new Map<string, { state: string }>();
   const transactionHash = "0x" + "5".repeat(64), durationSamples = 3800 * 48;
   const manifest = { schema: "pirate.community-post/3", postId, authorId, title, language: "en", rating: "general",
@@ -123,7 +142,11 @@ export async function posting(page: Page, host: string, origin: string, canonica
       return json({ artist });
     }
     if (action.endsWith("/artwork")) {
-      cover = req.postDataBuffer()!;
+      coverParts.push(h["x-pirate-upload"]!);
+      if (coverParts.length === 1) return json({ error: "media_capacity_full" }, 429);
+      if (coverParts.length === 2) return json({ error: "temporary" }, 500);
+      if (cover) expect(req.postDataBuffer()!.equals(cover)).toBe(true);
+      else cover = req.postDataBuffer()!;
       return json({ artwork: { sha256: "0x" + digest(cover), byteLength: cover.length } });
     }
     if (action.endsWith("/stems")) return json({ stems: [...stems.values()] });
@@ -164,5 +187,5 @@ export async function posting(page: Page, host: string, origin: string, canonica
     } else expect(["media", "media/" + id]).toContain(action);
     return json({ id, purpose: "public-feed", expiresAt: Date.now() + 3600000, state: movie ? "queued" : "uploading" });
   });
-  return { calls, posted: () => video ? !!movie : published };
+  return { calls, coverParts, posted: () => video ? !!movie : published };
 }

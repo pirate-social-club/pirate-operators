@@ -5,7 +5,9 @@ import type { ClientRequest, IncomingMessage, ServerResponse } from "node:http";
 import type { TLSSocket } from "node:tls";
 import type { applicationPools } from "./phone-entrance.ts";
 import { request } from "node:https";
-import { actionPrefix, memberAction, partHeader, partBytes } from "../../packages/community/member-actions.ts";
+import {
+  actionPrefix, memberAction, partHeader, partBytes, restartHeader, temporaryUploadStatus,
+} from "../../packages/community/member-actions.ts";
 import type { PublicIngress } from "./public-ingress.ts";
 
 export interface ActionTimes {
@@ -14,18 +16,19 @@ export interface ActionTimes {
   controlMs: number;
 }
 
-async function response(upstream: ClientRequest, origin: string) {
+type Answer = NonNullable<ReturnType<typeof memberAction>>["answer"];
+async function response(upstream: ClientRequest, origin: string, answer: Answer) {
   const [reply] = await once(upstream, "response") as [IncomingMessage];
   try {
     const h = reply.headers, status = reply.statusCode!;
     assert(h["access-control-allow-origin"] === origin && !h.location && !h["content-encoding"] &&
       (status < 300 || status >= 400));
-    assert(status === 204 || h["content-type"]?.split(";")[0] === "application/json");
+    assert(status === 204 || h["content-type"]?.split(";")[0] === answer.type);
     let length = 0;
     const chunks: Buffer[] = [];
     for await (const chunk of reply) {
       length += chunk.length;
-      assert(length <= 1024 * 1024);
+      assert(length <= answer.limit);
       chunks.push(chunk);
     }
     return { status, bytes: Buffer.concat(chunks), headers: h };
@@ -37,6 +40,7 @@ interface Transfer {
   upstream: ClientRequest;
   done: Promise<Reply>;
   received: number;
+  lastOffset: number;
   partPending: boolean;
   owner: string;
   total: number;
@@ -48,11 +52,23 @@ interface Transfer {
 export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof applicationPools>>, communityId: string,
   times: ActionTimes = { idleMs: 90000, totalMs: 3600000, controlMs: 25000 }) {
   const accounts = new Map<string, number>(), transfers = new Map<string, Transfer>();
-  // A lost final response can be read again for one idle period. Never
-  // retain file bytes, a live request or the bearer in this cache.
-  const receipts = new Map<string, {
-    owner: string; total: number; offset: number; hash: string; reply: Reply; until: number;
-  }>();
+  // A failed stream leaves only a restart instruction. Never retain
+  // temporary responses, file bytes, the upstream request or the bearer.
+  type Outcome = {
+    owner: string; total: number;
+    receipt?: { offset: number; hash: string; received: number; reply: Reply };
+  };
+  const outcomes = new Map<string, Outcome & { expiry: NodeJS.Timeout }>();
+  function forget(id: string) {
+    clearTimeout(outcomes.get(id)?.expiry);
+    outcomes.delete(id);
+  }
+  function remember(id: string, outcome: Outcome) {
+    forget(id);
+    if (outcomes.size >= 128) forget(outcomes.keys().next().value!);
+    const expiry = setTimeout(forget, times.idleMs, id).unref();
+    outcomes.set(id, { ...outcome, expiry });
+  }
   // The 25 MiB fixture added 64 MiB RSS. Budget 256 MiB per slot
   // including the larger video handler and allocator headroom. Eight
   // simultaneous uploads can use two of the site's eight GiB.
@@ -75,7 +91,8 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     if ((!limit && headers.has("transfer-encoding")) || Number(headers.get("content-length")) > limit) return refuse(413);
     res.setTimeout(upload ? times.idleMs : times.controlMs, () => res.destroy());
     res.setHeader("Access-Control-Allow-Origin", origin);
-    res.setHeader("Access-Control-Expose-Headers", "Date, Retry-After");
+    const { answer } = route;
+    res.setHeader("Access-Control-Expose-Headers", [...answer.fields, ...(upload ? [restartHeader] : [])].join(", "));
     res.setHeader("Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
@@ -88,7 +105,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     const cancel = () => res.destroy();
     signal.addEventListener("abort", cancel, { once: true });
     res.once("close", () => signal.removeEventListener("abort", cancel));
-    const connect = (target: string, verb: string, fields: string[]) => {
+    const connect = (target: string, verb: string, fields: string[], expected = answer) => {
       pool.signal.throwIfAborted();
       const upstream = request(p.upstream, {
         path: target, method: verb, agent: pool.agent, signal: pool.signal,
@@ -100,15 +117,18 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       upstream.on("error", () => {
         if (!pool.signal.aborted && (upstream.socket as TLSSocket | null)?.authorizationError) pool.invalidate();
       });
-      const done = response(upstream, origin);
+      const done = response(upstream, origin, expected);
       void done.catch(() => {});
       return { upstream, done };
     };
     function send(reply: Reply) {
       if (signal.aborted || res.destroyed) return;
-      if (reply.headers.date) res.setHeader("Date", reply.headers.date);
-      if (reply.headers["retry-after"]) res.setHeader("Retry-After", reply.headers["retry-after"]);
-      res.writeHead(reply.status, { "Content-Type": "application/json" });
+      for (const field of answer.fields) {
+        const value = reply.headers[field];
+        if (value) res.setHeader(field, value);
+      }
+      if (upload && temporaryUploadStatus(reply.status)) res.setHeader(restartHeader, "1");
+      res.writeHead(reply.status, { "Content-Type": answer.type });
       res.end(reply.bytes);
     }
     if (!upload) {
@@ -145,7 +165,9 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     ])).digest("hex");
 
     // Check even an exact replay before reading its bytes or serving its receipt.
-    const check = connect(actionPrefix + "profile/owner", "GET", ["authorization"]);
+    const ownerPath = actionPrefix + "profile/owner";
+    const ownerRoute = memberAction(ownerPath, "GET", new Headers({ authorization: headers.get("authorization")! }))!;
+    const check = connect(ownerPath, "GET", ownerRoute.fields, ownerRoute.answer);
     res.once("close", () => check.upstream.destroy());
     check.upstream.end();
     const owner = await check.done;
@@ -153,7 +175,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     if (owner.status !== 200) {
       if ([401, 403, 409].includes(owner.status)) {
         transfers.get(identity)?.release();
-        receipts.delete(identity);
+        forget(identity);
       }
       return refuse(owner.status);
     }
@@ -161,25 +183,28 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     const account = JSON.parse(owner.bytes.toString());
     assert(account.communityId === communityId && typeof account.accountId === "string" && account.accountId);
     const key: string = account.accountId;
-    for (const [id, entry] of receipts) if (entry.until <= Date.now()) receipts.delete(id);
     let flow = part && transfers.get(identity);
-    // A retry can overtake the original final response. Wait until it has
-    // been recorded, then compare the retry just like any other replay.
+    // The first caller may still be waiting for the application.
     if (flow && flow.owner === key && flow.received === flow.total) {
-      await flow.done;
+      await flow.done.catch(() => {});
       if (signal.aborted) return;
-      if (!receipts.has(identity)) return refuse(409);
-      flow = undefined;
+      flow = transfers.get(identity);
     }
-    const receipt = part && receipts.get(identity);
-    if ((receipt && receipt.owner !== key) || (flow && flow.owner !== key)) {
+    const outcome = part && outcomes.get(identity);
+    if ((outcome && outcome.owner !== key) || (flow && flow.owner !== key)) {
       flow?.release();
-      receipts.delete(identity);
+      forget(identity);
       return refuse(409);
     }
-    if ((receipt && (receipt.total !== total || receipt.offset !== offset)) ||
-        (flow && (flow.total !== total || flow.received < offset)) ||
-        (!receipt && !flow && offset)) return refuse(409);
+    if ((outcome && outcome.total !== total) || (flow && (flow.total !== total || flow.received < offset)))
+      return refuse(409);
+    const receipt = outcome?.receipt;
+    if (outcome && !receipt && offset) {
+      // The page lost the temporary refusal as well. It still has the file.
+      res.setHeader(restartHeader, "1");
+      return refuse(503);
+    }
+    if (!receipt && !flow && offset) return refuse(409);
     if (flow?.partPending) return refuse(503);
     if (!flow && !receipt) {
       const count = accounts.get(key) ?? 0;
@@ -206,12 +231,27 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
         if (remaining) accounts.set(key, remaining);
         else accounts.delete(key);
       }
-      flow = { upstream, done, received: 0, owner: key, total, hashes: new Map(), partPending: false, idle, release };
-      if (part) transfers.set(identity, flow);
+      flow = { upstream, done, received: 0, lastOffset: 0, owner: key, total, hashes: new Map(), partPending: false, idle, release };
+      if (part) {
+        forget(identity);
+        transfers.set(identity, flow);
+      }
       // Between parts no incoming request owns this transfer. Release
       // account and site capacity synchronously before a pool can reopen.
       signal.addEventListener("abort", release, { once: true });
-      void done.then(release, release);
+      // Some handlers reconcile an already committed reservation before
+      // consuming the whole PUT. Save that answer even between parts.
+      const current = flow;
+      function finish(reply?: Reply) {
+        if (part && !closed && current.received) {
+          const { lastOffset, received } = current;
+          const receipt = reply && !temporaryUploadStatus(reply.status)
+            ? { offset: lastOffset, hash: current.hashes.get(lastOffset)!, received, reply } : undefined;
+          remember(identity, { owner: key, total, receipt });
+        }
+        release();
+      }
+      void done.then(finish, () => finish());
     }
 
     // Older callers send a single stream, without the part protocol.
@@ -248,7 +288,20 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       if (!size || (length && size !== length)) return refuse(400);
       const bytes = buffer.subarray(0, size);
       const hash = createHash("sha256").update(bytes).digest("hex");
-      if (receipt) return hash === receipt.hash ? send(receipt.reply) : refuse(409);
+      const latest = outcomes.get(identity);
+      if (latest && (latest.owner !== key || latest.total !== total)) return refuse(409);
+      const saved = latest?.receipt;
+      if (receipt && saved !== receipt) return refuse(409);
+      if (saved) {
+        if (offset === saved.offset && hash === saved.hash) return send(saved.reply);
+        // An early reply can arrive after the last acknowledgement.
+        if (offset === saved.received && offset < total) return send(saved.reply);
+        return refuse(409);
+      }
+      if (flow && latest) {
+        res.setHeader(restartHeader, "1");
+        return refuse(503);
+      }
       if (!flow || transfers.get(identity) !== flow) return refuse(409);
       if (offset < flow.received) {
         if (flow.hashes.get(offset) !== hash) return refuse(409);
@@ -256,6 +309,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
         return;
       }
       if (flow.hashes.size >= 256) return refuse(413);
+      flow.lastOffset = offset;
       flow.hashes.set(offset, hash);
       flow.received += size;
       if (flow.received < total) {
@@ -269,8 +323,6 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       }
       flow.upstream.end(bytes);
       const reply = await flow.done;
-      if (receipts.size >= 128) receipts.delete(receipts.keys().next().value!);
-      receipts.set(identity, { owner: key, total, offset, hash, reply, until: Date.now() + times.idleMs });
       if (!res.destroyed) send(reply);
     } finally {
       if (flow) flow.partPending = false;
@@ -278,6 +330,6 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
   }
   return { serve, close() {
     for (const flow of transfers.values()) flow.release();
-    receipts.clear();
+    for (const id of outcomes.keys()) forget(id);
   } };
 }
