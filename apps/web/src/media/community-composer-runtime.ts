@@ -444,13 +444,22 @@ export function createCommunityComposerRuntime(
       if (keepForm()) return;
       // A pending Status request can keep its waiting screen during the
       // read. Never offer an old refusal or public link as a fresh answer.
-      const waiting = requestId && items().find(item => item.submissionId === selectedId() &&
+      const priorId = requestId && selectedId();
+      const waiting = requestId && items().find(item => item.submissionId === priorId &&
         item.view.status === "reconciling" && jobs.get(item.submissionId)?.binding.requestId === requestId);
       if (!waiting) setSelectedId(undefined);
       await run(
         async () => {
-          const draft = await controller!.restore(keepForm, requestId);
+          const draft = await controller!.restore(keepForm, requestId).catch(failure => {
+            // The locked read refreshed the list before rejecting the missing
+            // choice. Keep the prior observer and its original deadline.
+            if (failure instanceof SavedCopyGone && active() && priorId && latest?.submissionId === priorId &&
+                chain.some(song => song.requestId === latest?.requestId && song.submissionId === priorId))
+              setSelectedId(priorId);
+            throw failure;
+          });
           owner.assert();
+          if (requestId && draft && draft.submissionId !== priorId) setUnchecked(undefined);
           // Reattach every other accepted job, including newer ones above
           // the selected request. A pending seal has no observer until found.
           for (const prior of chain) {
@@ -602,7 +611,6 @@ export function createCommunityComposerRuntime(
       unsaved,
       selectSong: (requestId: string) => {
         if (main || !active() || unsaved()) return;
-        setUnchecked(undefined);
         setDraftVersion(value => value + 1);
         void reconcile(requestId).catch(() => {});
       },

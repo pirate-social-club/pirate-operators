@@ -1064,6 +1064,18 @@ export class CommunitySongController {
       const conflict = editing ? this.conflict : undefined;
       const reviewed = revision != null && revision === this.reviewedRevision;
       if (current?.editing && held?.requestId === current.requestId) {
+        // Another tab can post and close the form's replacement above
+        // this edit, leaving its original request intact underneath.
+        if (input && opening != null && revision !== opening) {
+          captured = await this.capture(input);
+          const close = this.store.lastClose?.(captured.hashes.audio) ?? 0;
+          if (close > opening) {
+            const choice = await savedCover(undefined, input.cover, input.coverSource);
+            const version = await songVersion(captured, input.artist, choice);
+            if (!this.store.hasClosedVersion?.(close) || (this.store.lastVersionClose?.(version) ?? 0) > opening)
+              throw new SongFormError("This recording may already be posted. Choose a different song.");
+          }
+        }
         // Replace just this live edit. An empty remainder must stay empty.
         previous = withNewer(this.newer, current.previous);
         this.newer = [];
