@@ -1,0 +1,246 @@
+import assert from "node:assert/strict";
+import { spawn, execFileSync } from "node:child_process";
+import { once } from "node:events";
+import { readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { get, type IncomingHttpHeaders } from "node:http";
+import { request } from "node:https";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { checkServerIdentity, type TLSSocket } from "node:tls";
+import * as ingress from "../../deploy/linux/public-ingress.ts";
+import { openSharedIngressFiles, verifySharedListeners, withoutCapabilities } from "../../deploy/linux/shared-ingress.ts";
+import { inspectOptionalNames, isNameRecordPhase, type BootNameRecords } from "../../deploy/linux/web2-host-inspect-names.ts";
+import type { Web2RuntimeBindingPolicy } from "../../deploy/linux/web2-runtime-binding.ts";
+import { ingressFixture } from "./linux-web2-installation.ts";
+import { sharedLeaf } from "./shared-ingress.ts";
+import { phoneIssuer } from "./phone-issuer.ts";
+
+const ip = "192.0.2.1", page = "https://page.example", name = "upstream.test";
+const api = "/api/feed", post = "0x" + "ab".repeat(32);
+const audio = "/api/public/posts/" + post + "/audio", live = "/api/public/live/" + post;
+const video = "/api/media/01234567-89ab-cdef-0123-456789abcdef/playback";
+const headers = { Origin: page, "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty" };
+const interfaces = (await readFile("/proc/net/dev", "utf8")).trim().split("\n").slice(2);
+assert.deepEqual(interfaces.map(line => line.split(":")[0].trim()), ["lo"]);
+const f = await ingressFixture();
+try {
+  const entrance = await sharedLeaf(f.root, "DNS:" + name, name);
+  const primary = { ...f.ingress, origin: "https://" + name, httpPort: 80, httpsPort: 443,
+    tls: { kind: "hns-primary", entrance } };
+  const phone = { ipv4: ip, origins: [page, "https://other.example"] };
+  const p = ingress.publicIngressFrom({ ...primary, phone });
+  for (const invalid of [undefined, {}, { ...phone, ipv4: "127.0.0.1" }, { ...phone, ipv4: "::1" },
+    { ...phone, ipv4: "10.0.0.1" }, { ...phone, origins: [] }, { ...phone, origins: ["*"] },
+    { ...phone, origins: ["http://page.example"] }, { ...phone, origins: [page + "/"] },
+    { ...phone, origins: [page, page] }, { ...phone, issuer: "https://other.example" }])
+    assert.throws(() => ingress.publicIngressFrom({ ...primary, phone: invalid }));
+  assert.throws(() => ingress.publicIngressFrom({ ...f.ingress, phone }));
+  assert.throws(() => ingress.publicIngressFrom({ ...primary, phone, tls: { kind: "public-acme", directory: page } }));
+  await assert.rejects(ingress.startPublicIngress(p, f.lease, async () => {}, post, { kind: "client" }),
+    /hns_primary_trust_unavailable/);
+  const config = ingress.renderPublicIngress(p);
+  await writeFile(p.configurationFile, config, { mode: 0o600, flag: "wx" });
+  const json = JSON.parse(execFileSync(p.executable, ["adapt", "--config", p.configurationFile, "--adapter", "caddyfile"],
+    { encoding: "utf8", timeout: 5000, env: { HOME: f.root } }));
+  const automation = json.apps.tls.automation;
+  const policy = automation.policies.find((item: { subjects?: string[] }) => item.subjects?.includes(ip));
+  assert.deepEqual(policy.subjects, [ip]);
+  assert.equal(policy.renewal_window_ratio, 0.5);
+  assert.equal(policy.issuers.length, 1);
+  const [issuer] = policy.issuers;
+  assert.equal(issuer.module, "acme");
+  assert.equal(issuer.ca, "https://acme-v02.api.letsencrypt.org/directory");
+  assert.equal(issuer.profile, "shortlived");
+  assert.equal(issuer.challenges["tls-alpn"].disabled, true);
+  assert(!issuer.challenges.http?.disabled && !issuer.challenges.dns && !issuer.test_ca);
+  const ca = await phoneIssuer(f.root, ip);
+  issuer.ca = ca.directory;
+  automation.renew_interval = "2s";
+  const namedCa = await readFile(entrance.tlsCertFile);
+  function read(path = api, fields: Record<string, string | string[]> = headers, method = "GET", host = ip, sni = "") {
+    return new Promise<{ status: number; body: string; headers: IncomingHttpHeaders; serial: string }>((resolve, reject) => {
+      request({ hostname: "127.0.0.1", servername: sni, port: 443, path, method, agent: false,
+        ca: sni ? namedCa : ca.ca, checkServerIdentity: (_, peer) => checkServerIdentity(sni || ip, peer),
+        headers: { Host: host, ...fields }, signal: AbortSignal.timeout(4000) }, res => {
+        const socket = res.socket as TLSSocket;
+        assert(socket.authorized);
+        const serial = socket.getPeerX509Certificate()!.serialNumber;
+        let body = "";
+        res.on("data", chunk => { body += chunk; });
+        res.once("error", reject);
+        res.once("end", () => resolve({ status: res.statusCode!, body, headers: res.headers, serial }));
+      }).once("error", reject).end();
+    });
+  }
+  const named = () => read("/", {}, "GET", name, name);
+  async function until(check: () => Promise<boolean>) {
+    for (let i = 0; i < 240; i++) {
+      if (await check()) return;
+      await delay(75);
+    }
+    assert.fail("fixture condition timed out " + JSON.stringify(ca.state));
+  }
+  async function start(check: (release: () => void) => Promise<void>) {
+    const { files } = await openSharedIngressFiles(p, config);
+    const gate = ingress.primaryStartupGate(f.lease.directory);
+    assert("openPhoneEntrance" in ingress && typeof ingress.openPhoneEntrance === "function");
+    const reads = await ingress.openPhoneEntrance(p, gate.fd, f.lease);
+    const [command, ...args] = withoutCapabilities("/proc/self/fd/7", ["run", "--config", "-"]);
+    const child = spawn(command, args, {
+      cwd: p.dataDirectory, env: { HOME: f.root, XDG_CONFIG_HOME: f.root, XDG_DATA_HOME: f.root },
+      stdio: ["pipe", "ignore", "pipe", ...files.map(file => file.fd), gate.fd],
+    });
+    const exited = once(child, "exit");
+    child.stderr!.pipe(process.stderr, { end: false });
+    reads.observe(child.stderr!);
+    child.stdin!.end(JSON.stringify(json));
+    try {
+      await until(async () => {
+        assert.equal(child.exitCode, null);
+        try { return (await named()).status === 503; }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ECONNREFUSED") throw error;
+          return false;
+        }
+      });
+      await verifySharedListeners(p, child.pid!);
+      await check(gate.release);
+      assert.equal(child.exitCode, null);
+    } finally {
+      if (child.exitCode === null) child.kill("SIGTERM");
+      await exited;
+      await reads.close();
+      gate.dispose();
+      await Promise.all(files.map(file => file.close()));
+    }
+  }
+  async function status() {
+    const names: BootNameRecords["names"] = [];
+    for (const file of await readdir(f.lease.directory)) {
+      if (!file.endsWith(".json")) continue;
+      const row = JSON.parse(await readFile(join(f.lease.directory, file), "utf8"));
+      if (isNameRecordPhase(row.phase)) names.push(row);
+    }
+    const view = inspectOptionalNames({ ingress: p } as unknown as Web2RuntimeBindingPolicy, undefined,
+      [{ service: "running", ingress: [{ process: "present", redirectServed: false }], names, app: [] }], []);
+    assert(!JSON.stringify(view).includes(ip));
+    return view as typeof view & { phone?: { status: string; reason: string | null } };
+  }
+  f.setApplicationHandler((req, res) => {
+    assert.equal(req.headers.host, name);
+    if (req.url === "/") return void res.end("named page");
+    for (const key of ["origin", "authorization", "cookie", "referer", "x-pirate-readback-key", "x-forwarded-host"])
+      assert.equal(req.headers[key], undefined);
+    res.setHeader("Set-Cookie", "fixture=1");
+    res.setHeader("Link", "<https://" + ip + "/>");
+    res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Credentials", "true");
+    if (req.url === "/api/media/feed?video=redirect") return void res.writeHead(302, { Location: "/" }).end();
+    if (req.url === "/api/media/feed?video=page") return void res.writeHead(200, { "Content-Type": "text/html" }).end("page");
+    if (req.url === "/api/media/feed?video=leak") return void res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(ip));
+    if (req.url === audio || req.url === video) {
+      assert.equal(req.headers.range, "bytes=1-2");
+      return void res.writeHead(206, { "Content-Type": req.url === audio ? "audio/mpeg" : "video/mp4",
+        "Content-Length": "2", "Accept-Ranges": "bytes", "Content-Range": "bytes 1-2/4" }).end("bc");
+    }
+    if (req.url?.endsWith(".m3u8")) return void res.writeHead(200, { "Content-Type": "application/vnd.apple.mpegurl" })
+      .end('#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\nsegment-1.m4s\n#EXT-X-ENDLIST\n');
+    if (req.url?.endsWith(".m4s")) return void res.writeHead(200, { "Content-Type": "video/mp4" }).end("abcd");
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ path: req.url }));
+  });
+
+  try {
+    await start(async release => {
+      release();
+      assert.equal((await named()).body, "named page");
+      await until(async () => ca.state.failures > 0 && (await status()).phone?.reason === "phone_certificate_failed");
+      assert.equal((await named()).body, "named page");
+    });
+    ca.state.failing = false;
+    let renewed = "";
+    await start(async release => {
+      await until(async () => {
+        if (!ca.state.issued) return false;
+        try { return (await read()).status === 503; } catch { return false; }
+      });
+      const first = (await read()).serial;
+      release();
+      assert.equal((await named()).body, "named page");
+      assert.equal((await read(api, headers, "GET", ip, name)).status, 421);
+      assert.equal((await read(api, headers, "GET", name)).status, 421);
+      assert.equal((await read(api, headers, "GET", "foreign.example")).status, 421);
+      assert.equal((await read(api, headers, "GET", ip + ":444")).status, 421);
+      for (const path of ["/", api, "/.well-known/acme-challenge/missing"]) {
+        const clear = await new Promise<import("node:http").IncomingMessage>((resolve, reject) =>
+          get({ host: "127.0.0.1", headers: { Host: ip }, path }, resolve).once("error", reject));
+        assert.equal(clear.statusCode, 421);
+        assert.equal(clear.headers.location, undefined);
+        clear.resume();
+      }
+      const before = f.requests();
+      for (const extra of [{ Origin: "https://foreign.example" }, { Origin: [page, page] }, { Cookie: "a=b" },
+        { Authorization: "Bearer fixture" }, { "Proxy-Authorization": "fixture" }, { "Sec-Fetch-Mode": "navigate" },
+        { "Sec-Fetch-Dest": "document" }]) {
+        const denied = await read(api, { ...headers, ...extra } as Record<string, string | string[]>);
+        assert.equal(denied.status, 403);
+        assert.equal(denied.headers["access-control-allow-origin"], undefined);
+      }
+      assert.equal((await read("/", {})).status, 403);
+      assert.equal((await read(api, {})).status, 403);
+      for (const path of ["/", "/_operator", "/api/session", "/api/live/active", "/api/live/broadcast", api + "?extra",
+        "/api/public/posts/" + post + "/edit", live + "/unknown.m4s", "/.well-known/pirate-community.json?nonce=a"])
+        assert.equal((await read(path)).status, 403, path);
+      for (const method of ["POST", "PUT", "DELETE"]) assert.equal((await read(api, headers, method)).status, 403);
+      const preflight = await read(video, { ...headers, "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": "range, if-range" }, "OPTIONS");
+      assert.equal(preflight.status, 204);
+      assert.match(preflight.headers["access-control-allow-headers"]!, /Range/i);
+      assert.equal((await read(video, { ...headers, "Access-Control-Request-Method": "POST" }, "OPTIONS")).status, 403);
+      assert.equal(f.requests(), before);
+      for (const path of [api, "/.well-known/pirate-community.json", "/.well-known/pirate-client.json",
+        "/api/capabilities", "/api/capabilities/opening", "/api/public/community", "/api/media/feed",
+        "/api/public/authors?ids=" + post, "/api/public/songs?after=" + post, "/api/public/posts/" + post,
+        "/api/public/posts/" + post + "/proof", "/api/media/feed?author=" + post + "&cursor=abc",
+        "/api/media/feed?cursor=abc", "/api/media/feed?video=abc", live, "/api/public/live-post/show"]) {
+        const response = await read(path, { ...headers, "X-Pirate-Readback-Key": "untrusted" }, "GET", ip + ":443");
+        assert.equal(response.status, 200, path);
+        assert.deepEqual(JSON.parse(response.body), { path });
+        assert.equal(response.headers["access-control-allow-origin"], page);
+        assert.match(response.headers.vary!, /Origin/);
+        for (const key of ["location", "link", "set-cookie", "access-control-allow-credentials"])
+          assert.equal(response.headers[key], undefined);
+        assert(!JSON.stringify(response).includes(ip));
+      }
+      for (const kind of ["redirect", "page", "leak"]) {
+        const blocked = await read("/api/media/feed?video=" + kind);
+        assert.equal(blocked.status, 502);
+        assert(!JSON.stringify(blocked).includes(ip));
+      }
+      for (const path of [video, audio, live + "/segment-1.m4s", live + "/init.m4s"]) {
+        const range = await read(path, { ...headers, Range: "bytes=1-2", "Sec-Fetch-Dest": path === audio ? "audio" : "video" });
+        assert.equal(range.status, 206, path);
+        assert.equal(range.body, "bc");
+        assert.equal(range.headers["content-range"], "bytes 1-2/4");
+        assert.equal(range.headers["cross-origin-resource-policy"], "cross-origin");
+        assert.match(range.headers["access-control-expose-headers"]!, /Content-Range/i);
+      }
+      assert.equal((await read(live + "/live.m3u8")).body, '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\nsegment-1.m4s\n#EXT-X-ENDLIST\n');
+      await until(async () => ca.state.issued === 2 && (renewed = (await read()).serial) !== first);
+      assert.equal((await named()).body, "named page");
+      await until(async () => (await status()).phone?.status === "enabled");
+    });
+    await start(async release => {
+      release();
+      assert.equal((await named()).body, "named page");
+      assert.equal((await read()).serial, renewed);
+      assert.equal(ca.state.issued, 2);
+      assert.equal(ca.state.challenges, 2);
+    });
+    process.stdout.write(JSON.stringify({ issued: ca.state.issued, challenges: ca.state.challenges, persisted: true }));
+  } finally { ca.close(); }
+} finally {
+  await f.close();
+  await rm(f.root, { recursive: true, force: true });
+}
