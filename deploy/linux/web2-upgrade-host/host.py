@@ -5,16 +5,18 @@ import http.client
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shlex
 import socket
 import ssl
 import stat
+import subprocess
 import time
 from urllib.parse import urlsplit
 
 from base import (
-    DOCKER, HEX, KEPT_SOCKETS, KEYS, LOCK, RECORDS, RUN, RUNTIME, SETUP, SOCKETS, SPACE_MARGIN, SYSTEM, WANTS, Stop, canonical_digest, discard_mounts, plain_path, require,
+    DOCKER, HEX, KEPT_SOCKETS, KEYS, LOCK, PYTHON, RECORDS, RUN, RUNTIME, SETUP, SOCKETS, SPACE_MARGIN, SYSTEM, WANTS, Stop, canonical_digest, discard_mounts, plain_path, require,
     require_space, same, say, sha256, sync_dir, write,
 )
 from machine import Machine
@@ -175,6 +177,22 @@ def writer_digest(path):
         return None
 
 
+# Match the author unit's account and ExecStartPre inputs. A running author
+# can still answer after losing access to its separate, root-owned copy.
+AUTHOR_UID = 986
+AUTHOR_ACCESS = """
+import json, os, sys
+root, config = sys.argv[1:]
+directories, files = json.load(sys.stdin)
+for directory in directories:
+    if not os.access(directory, os.R_OK | os.X_OK):
+        sys.exit(1)
+for path in [config, *(os.path.join(root, key) for key in files)]:
+    os.close(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK))
+sys.exit(0 if os.access(os.path.join(root, "toolchain/node"), os.X_OK) else 1)
+"""
+
+
 def private_units(h, stage, pins):
     reason = "private_live_playback_unavailable"
     for name, pin in pins.items():
@@ -193,10 +211,11 @@ def private_units(h, stage, pins):
     trusted(config)
     require(writer_digest(config) == pins[config.name], reason)
     files = json.loads(config.read_bytes())["bootstrap"]["files"]
-    seen = set()
+    seen, directories = set(), []
     def failed(error):
         raise error
     for folder, dirs, names in os.walk(root, onerror=failed):
+        directories.append(folder)
         for name in dirs:
             trusted(Path(folder, name), True)
         for name in names:
@@ -206,6 +225,15 @@ def private_units(h, stage, pins):
             require(writer_digest(path) == files[key], reason)
             seen.add(key)
     require(seen == files.keys() and {"toolchain/node", "source/deploy/bee-writer/private-live-author.ts"} <= seen, reason)
+    require(pwd.getpwuid(AUTHOR_UID).pw_shell in ("/usr/sbin/nologin", "/bin/false"), reason)
+    try:
+        access = subprocess.run([PYTHON, "-I", "-B", "-c", AUTHOR_ACCESS, root, config],
+                                input=json.dumps([directories, list(files)]).encode(), cwd="/", env={}, timeout=30,
+                                user=AUTHOR_UID, group=AUTHOR_UID, extra_groups=[],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise Stop(reason) from None
+    require(access.returncode == 0, reason)
     info = control.lstat()
     require(stat.S_ISSOCK(info.st_mode) and info.st_uid == 1000 and info.st_nlink == 1 and
             stat.S_IMODE(info.st_mode) == 0o600 and any(row.split()[3:] and row.split()[3:6] == ["00010000", "0001", "01"]
