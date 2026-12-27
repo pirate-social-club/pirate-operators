@@ -38,7 +38,10 @@ function mount(view: () => JSX.Element) {
 
 function key(node: Element, key = "Enter") {
   (node as HTMLElement).focus();
-  node.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+  // Release Enter before Escape so the menu shortcut sees a single key.
+  const init = { key, bubbles: true, cancelable: true };
+  node.dispatchEvent(new KeyboardEvent("keydown", init));
+  (node.isConnected ? node : document).dispatchEvent(new KeyboardEvent("keyup", init));
 }
 const item = (label: string) => [...document.querySelectorAll('[role="menuitem"]')]
   .find(node => node.textContent?.trim() === label);
@@ -67,12 +70,12 @@ async function songPage(host: Host, owner: boolean) {
   const pending = async () => {
     await vi.waitFor(() => {
       const message = [...node.querySelectorAll('[role="status"]')].find(el => el.textContent === "Generating trivia");
-      expect(message?.parentElement?.querySelector(".size-5")).toBeTruthy();
+      expect(message?.parentElement?.querySelector("svg.animate-spin.size-5")).toBeTruthy();
     });
     await menu();
     const action = item("Generating trivia…")!;
     expect(action.matches(":disabled,[aria-disabled=true],[data-disabled]")).toBe(true);
-    expect(action.querySelector(".size-4")).toBeTruthy();
+    expect(action.querySelector("svg.animate-spin.size-4")).toBeTruthy();
     const manual = vi.spyOn(host.store, "manual");
     key(action);
     flush();
