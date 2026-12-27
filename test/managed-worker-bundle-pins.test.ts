@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { hashText } from "../packages/community/common.ts";
 import { preparedDeliveryModule } from "../harness/managed-configuration-delivery.ts";
 import {
   buildManagedWeb2DeliveryModules,
@@ -11,7 +12,7 @@ import {
   MANAGED_WEB2_WORKER_ENTRIES,
 } from "../harness/managed-package.ts";
 
-test("managed Web2 Worker bundles match reviewed delivery digest pins using identical package build options", async () => {
+test("managed Web2 Worker bundles match reviewed delivery digest pins using identical package build options", async (t) => {
   const publishingFixture = { schema: "pirate.managed-publishing-service/1", fixture: true };
   const recognitionFixture = { schema: "pirate.shared-recognition-service/1", fixture: true };
 
@@ -25,6 +26,7 @@ test("managed Web2 Worker bundles match reviewed delivery digest pins using iden
       const original = built.outputFiles![0]!.text;
       assert(original.length > 0, `${entry} bundle must be non-empty`);
 
+      t.diagnostic(`${kind} bundle ${hashText(original)}`);
       const delivered = preparedDeliveryModule(
         original,
         kind,

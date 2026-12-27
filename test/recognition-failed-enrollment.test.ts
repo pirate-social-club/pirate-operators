@@ -13,7 +13,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ReservationStore } from "../packages/recognition/reservation-store.ts";
-import { drive } from "./recognition-reservation-helpers.ts";
+import type { CommunityFeed } from "../packages/community/application-api.ts";
+import { communityQueue } from "../services/community-application.ts";
+import { recoverCommunityJobs, type PublicationWakeMessage } from "../services/community-jobs.ts";
+import { drive, rows, submit } from "./recognition-reservation-helpers.ts";
 import { html, minutes, stallFixture, type StallFixture } from "./recognition-stall-fixture.ts";
 
 /** The owner's permission outlasts every wait here. */
@@ -81,6 +84,105 @@ for (const [name, reason, deletes, fail] of [
     assert.equal((await s.reservation(song.id)).state, "held");
     assert.equal((await s.status(song)).state, "recognition_original_unresolved", "the answer about the first song stays");
   } finally { await s.f.dispose(); }
+});
+
+// A lost reply can cause a second upload under the same charge, premature
+// adoption of a title alone, or a song stuck even after its file is identified.
+for (const restored of [true, false]) test(`lost upload with a title alone after restart: ${restored ? "the same file reaches the feed" : "the author learns it is unresolved"}`, { timeout: 300_000 }, async t => {
+  const s = await stallFixture({ windowSeconds: DAYS });
+  t.after(() => s.f.dispose());
+  const app = s.f.apps[0]!, db = app.f.community.db;
+  // Keep the scheduler's revision on every delivery, including after a lost wake.
+  const wakes: PublicationWakeMessage[] = [];
+  app.env.JOBS.send = async message => {
+    assert.ok("jobId" in message);
+    wakes.push(message);
+  };
+  const deliver = async () => {
+    const body = wakes.shift();
+    assert.ok(body, "publication needs a queued wake");
+    app.f.posts.mine();
+    let outcome = "";
+    await communityQueue({ messages: [{ body, ack() { outcome = "ack"; }, retry() { outcome = "retry"; } } as unknown as Message<PublicationWakeMessage>] }, app.env, app.ports);
+    assert.equal(outcome, "ack");
+  };
+  const tick = async () => {
+    await s.f.recoverShared();
+    for (let i = 0; i < 6 && s.f.wakes.length; i++) await s.f.deliverShared();
+    if (!wakes.length) await recoverCommunityJobs(db, app.env.JOBS, s.now());
+    if (wakes.length) await deliver();
+  };
+  const song = await submit(s.f);
+  let marker: unknown;
+  s.upload.push(lands(s, [file => { marker = file.user_defined; delete file.user_defined; }], lost));
+  await deliver();
+  await s.f.deliverShared();
+  await s.f.deliverShared();
+  const original = await recording(s), [file] = s.f.files.values();
+  assert.ok(file && marker);
+  assert.deepEqual([original.state, s.sent.uploads, s.f.files.size], ["upload_unknown", 1, 1]);
+  const charges = await s.read("quota_charges");
+  const counts = async () => {
+    const quota = await s.read("quota_charges"), jobs = await rows(db, "publication_jobs");
+    const feed = await app.call("/api/feed");
+    assert.equal(feed.status, 200);
+    const posts = (await feed.json() as CommunityFeed).posts;
+    assert.deepEqual(jobs.map(j => [j.job_id, j.submission_id]), [[song.jobId, song.submissionId]]);
+    const result = { uploads: s.sent.uploads, operations: new Set(quota.map(q => q.operation_id)).size,
+      charges: quota.length, jobs: jobs.length, posts: posts.length, broadcasts: app.f.posts.broadcasts() };
+    t.diagnostic(JSON.stringify(result));
+    return { result, posts, phase: jobs[0]!.phase };
+  };
+  // Discard in-flight messages. Both queues have to recover from their journals.
+  wakes.length = s.f.wakes.length = 0;
+  s.clock.offset += minutes(11);
+  s.f.restart();
+  // Observe the first listing before a later verification can add its charge.
+  const before = s.f.counts.lookups;
+  await s.f.recoverShared();
+  for (let i = 0; i < 6 && s.f.wakes.length && s.f.counts.lookups === before; i++) await s.f.deliverShared();
+  assert.ok(s.f.counts.lookups > before);
+  await recoverCommunityJobs(db, app.env.JOBS, s.now());
+  await deliver();
+  const pending = { uploads: 1, operations: 2, charges: 4, jobs: 1, posts: 0, broadcasts: 0 };
+  assert.deepEqual((await counts()).result, pending);
+  assert.deepEqual(await s.read("quota_charges"), charges);
+  const waiting = await recording(s);
+  assert.equal((await s.read("reservations")).length, 1);
+  assert.deepEqual([waiting.state, waiting.provider_file_id, waiting.recording_id], ["upload_unknown", null, original.recording_id]);
+  if (restored) {
+    file.user_defined = marker;
+    s.hear(String(file.acr_id));
+  } else {
+    for (let i = 0; i < 11; i++) {
+      s.clock.offset += minutes(5);
+      await tick();
+    }
+    assert.equal((await recording(s)).state, "upload_unknown");
+    s.clock.offset += minutes(6);
+  }
+  for (let i = 0; i < 30; i++) {
+    await tick();
+    if (["published", "failed"].includes(String((await rows(db, "publication_jobs"))[0]!.phase))) break;
+  }
+  const { result, posts, phase } = await counts();
+  assert.equal(s.sent.deletes, 0);
+  if (restored) {
+    const ready = await recording(s);
+    assert.deepEqual([ready.recording_id, ready.provider_file_id, ready.state], [original.recording_id, "71", "ready"]);
+    assert.equal(phase, "published");
+    assert.deepEqual(result, { uploads: 1, operations: 3, charges: 6, jobs: 1, posts: 1, broadcasts: 1 });
+    assert.equal(posts[0]!.manifest.postId, song.intent.postId);
+  } else {
+    assert.deepEqual(result, pending);
+    assert.equal(phase, "failed");
+    const view = await app.call("/api/jobs/" + encodeURIComponent(song.jobId), { headers: { cookie: song.session.cookie } });
+    assert.equal((await view.json() as Row).errorCode, "recognition_original_unresolved");
+    assert.deepEqual(await resolved(s), [["catalog_unanswered", "service"]]);
+    await removal(s);
+    assert.ok(s.alerts.some(a => a.status === "file_left"));
+    assert.equal(s.sent.deletes, 0);
+  }
 });
 
 // Changed: two files that both carry the marker used to end their song. An
