@@ -1,14 +1,15 @@
 // As in primary-admission, substitute only the public registrar pin inside
-// this offline process. No approval is supplied and member access stays shut.
+// this offline process. The restart case adds a disposable primary approval.
 import assert from "node:assert/strict";
-import { generateKeyPairSync } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { join } from "node:path";
 import type { Web2RuntimeBindingPolicy } from "../../deploy/linux/web2-runtime-binding.ts";
 import { sharedLeaf } from "./shared-ingress.ts";
 
-const trust = { keyId: "fixture", spki: generateKeyPairSync("ed25519").publicKey
+const registrar = generateKeyPairSync("ed25519");
+const trust = { keyId: "fixture", spki: registrar.publicKey
   .export({ type: "spki", format: "der" }).toString("base64") };
 registerHooks({ resolve(name, context, resolve) {
   if (name.endsWith("/primary-registrar.ts")) return { shortCircuit: true,
@@ -17,8 +18,13 @@ registerHooks({ resolve(name, context, resolve) {
 } });
 const { directoryInstanceId } = await import("../../packages/community/shared-identity.ts");
 const { hash } = await import("../../deploy/linux/backend-state.ts");
-const { openProductionWeb2EnsMirror } = await import("../../deploy/linux/web2-ens-mirror.ts");
-const { publicIngressFrom } = await import("../../deploy/linux/public-ingress.ts");
+const { signRecord, verifyRecord } = await import("../../deploy/linux/installed-records.ts");
+const { createPhoneKey } = await import("../../deploy/linux/phone-address.ts");
+const { acceptPrimaryApproval } = await import("../../deploy/linux/primary-admission.ts");
+const { startPairedOperator } = await import("../../deploy/linux/bootstrap-local-target.ts");
+const { createWeb2WizardRuntime } = await import("../../apps/community-wizard/server/web2-runtime.ts");
+const { openProductionWeb2EnsMirror, openWeb2EnsMirrorOrDisable } = await import("../../deploy/linux/web2-ens-mirror.ts");
+const { publicIngressFrom, startPublicIngress, inspectCommunityIngress } = await import("../../deploy/linux/public-ingress.ts");
 const { ingressFixture } = await import("./linux-web2-installation.ts");
 const { hostedOriginFixture, roles } = await import("./web2-hosted-origin.ts");
 const { memberInstall, pageOrigin, ipv4, dashKey } = await import("./member-install.ts");
@@ -30,7 +36,9 @@ try {
   const hostname = "upstream.test", origin = "https://" + hostname;
   const primaryChoice = { hostnameMode: "hns-primary" as const, hostname };
   const entrance = await sharedLeaf(f.root, "DNS:" + hostname, hostname);
-  const phone = { ipv4, publicKey: dashKey, revision: 2, origins: [pageOrigin] };
+  const recovery = process.argv[2] === "restart";
+  const publicKey = recovery ? await createPhoneKey(f.ingress.dataDirectory) : dashKey;
+  const phone = { ipv4, publicKey, revision: 2, origins: [pageOrigin] };
   const primaryIngress = publicIngressFrom({ ...f.ingress, origin, httpPort: 80, httpsPort: 443, phone,
     tls: { kind: "hns-primary", entrance, placement: { ipv4, ipv6: null, hostFingerprint: "1".repeat(64) } } });
   const preassignedCommunityKey = ("0x" + "d".repeat(64)) as `0x${string}`;
@@ -53,17 +61,18 @@ try {
   assert.deepEqual([setup.attempts, setup.pins, setup.preparations], [[], [], []]);
   results.push("closed");
 
-  const installer = await memberInstall(t, communityId);
+  const installer = await memberInstall(t, communityId, publicKey);
   const { admissionFile, rootCid, admission } = await installer.install();
   const installationId = installer.selected.installationId;
   const bindingPolicy = { installationId, origin, ingress: primaryIngress, preassignedCommunityKey,
     ensMirrorAdmissionSha256: hash(await readFile(admissionFile)),
     graph: { applicationBindings: [{ name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify([rootCid]) }] },
   } as Web2RuntimeBindingPolicy;
-  const ensMirror = await openProductionWeb2EnsMirror({ admissionFile, trust: installer.trust, installationId,
+  const mirrorInputs = { admissionFile, trust: installer.trust, installationId,
     wizardDirectory: join(f.root, "config"), lease: f.lease, bindingPolicy,
     canonicalIngress: { port: 443, caFile: entrance.tlsCertFile },
-    clientBootstrapTransport: async () => new Response(null, { status: 503 }) });
+    clientBootstrapTransport: async () => new Response(null, { status: 503 }) };
+  const ensMirror = await openProductionWeb2EnsMirror(mirrorInputs);
   assert(ensMirror);
   const selected = { ...inputs, ensMirror };
   for (const change of [{ publicKey: Buffer.alloc(32).toString("base64url") }, { ipv4: "192.0.2.2" },
@@ -101,6 +110,81 @@ try {
   assert.deepEqual((await setup.read()).plan.config.app, config.app);
   await assert.rejects(setup.open({ ...inputs, primaryIngress: { ...primaryIngress, phone: undefined } }));
   results.push("reopened");
+
+  if (recovery) {
+    await reopened.settled();
+    const wizard = join(f.root, "config", "wizard");
+    await mkdir(wizard, { mode: 0o700 });
+    const plan = await setup.read();
+    const ids = { communityId, installationId: config.installationId, enrollmentId: plan.prepared.enrollmentId };
+    assert(primaryIngress.tls.kind === "hns-primary");
+    await acceptPrimaryApproval(primaryIngress, ids, signRecord({
+      schema: "pirate.hns-primary-approval/1", origin, ...ids, ...primaryIngress.tls.placement,
+      spkiSha256: entrance.allowedSpkiSha256[0], sequence: 1, issuedAt: setup.state.now,
+    }, trust, registrar.privateKey.export({ type: "pkcs8", format: "der" })));
+    const signed = signRecord(bindingPolicy, installer.trust,
+      await readFile(join(installer.selected.issuerDir, "issuer-ed25519.pkcs8.der")));
+    await writeFile(join(f.root, "server.crt"), await readFile(f.ingress.upstreamCaFile), { mode: 0o600 });
+    f.setApplicationHandler((req, res) => {
+      res.end(JSON.stringify(req.url === "/.well-known/pirate-client.json"
+        ? { schema: "pirate.community-client-config/1", communityId, canonicalOrigin: origin } : { communityId }));
+    });
+    const resume = () => startPublicIngress(primaryIngress, f.lease, () => f.lease.assertHeld(),
+      communityId, { kind: "client", identity: ids });
+    const first = await resume();
+    try { await inspectCommunityIngress(primaryIngress, communityId, true); }
+    finally { await first.stop(); }
+    results.push("approved");
+
+    const journal = join(mirrorInputs.wizardDirectory, "ens-mirror", "web2-ens-mirror-original.json");
+    await writeFile(journal, "{", { mode: 0o600 });
+    let publications = 0;
+    const unexpected = async (): Promise<never> => { publications++; throw Error("unexpected publication"); };
+    const verified = { ...mirrorInputs, bindingPolicy: verifyRecord(signed, installer.trust),
+      provider: { publishEnsListener: unexpected, republishEnsListener: unexpected, checkEnsContent: unexpected } };
+    const publisher = await openWeb2EnsMirrorOrDisable(verified);
+    assert.equal(publisher, undefined);
+    const restart = { ...inputs, ensMirror: publisher, ensMirrorDown: true };
+    const pairingSecret = randomBytes(32);
+    const frontPort = f.ingress.httpPort, innerPort = f.ingress.httpsPort;
+    const base = "http://127.0.0.1:" + frontPort;
+    await writeFile(join(wizard, "index.html"), "Setup");
+    let edge: Awaited<ReturnType<typeof resume>> | undefined;
+    try {
+      const owner = await startPairedOperator({
+        installationId, frontPort, innerPort, setup: "linux-web2", pairingSecret, pairingNonceDirectory: wizard,
+        assertHeld: () => f.lease.assertHeld(),
+        createRuntime: authorization => createWeb2WizardRuntime({ ...setup.inputs, ...restart,
+          directory: setup.directory, dist: wizard, custody: f.lease, authorization }),
+        beforeListen: async () => { edge = await resume(); },
+      });
+      try {
+        await inspectCommunityIngress(primaryIngress, communityId, true);
+        const state = base + "/api/web2/state";
+        assert.equal((await fetch(state)).status, 403);
+        const paired = await fetch(base + "/pair", { method: "POST", redirect: "manual",
+          headers: { origin: base }, body: new URLSearchParams({ code: pairingSecret.toString("base64url") }) });
+        assert.equal(paired.status, 303);
+        const cookie = paired.headers.get("set-cookie")!.split(";")[0]!;
+        const response = await fetch(state, { headers: { cookie } });
+        assert.equal(response.status, 200);
+        const { view } = await response.json();
+        assert.equal(view.primaryReady, true);
+        assert.equal(view.ensMirrorDown, true);
+        assert.equal(view.ensMirror, null);
+        assert.deepEqual(view.selection.memberOrigins, [pageOrigin]);
+        assert.equal(view.selection.configurationUri, plan.plan.uri);
+        results.push("primary and paired owner");
+      } finally { await owner.close(); }
+    } finally { await edge?.stop(); }
+    assert.equal(publications, 0);
+    assert.equal(await readFile(journal, "utf8"), "{");
+    assert.deepEqual(await setup.read(), plan);
+    assert.deepEqual([setup.pins.length, setup.preparations.length], [1, 1]);
+    await rename(admissionFile, admissionFile + ".missing");
+    await assert.rejects(setup.open(restart), /ENOENT|named_member_page_required/);
+    results.push("missing page refused");
+  }
 } finally {
   await f.close();
   for (const remove of cleanup) await remove();
