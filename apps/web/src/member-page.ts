@@ -9,6 +9,7 @@ const communityId = html.communityId!, origin = html.communityService!, revision
 const storageKey = "pirate.address/" + communityId;
 const loader = { ...document.getElementById("member-loader")!.dataset };
 const status = document.getElementById("member-status")!;
+document.getElementById("member-delay")!.remove();
 const message = status.querySelector("p")!;
 status.querySelector("button")!.onclick = () => location.reload();
 let highest = revisionFloor;
@@ -57,8 +58,18 @@ async function verify(signature: Uint8Array<ArrayBuffer>, bytes: Uint8Array<Arra
   } catch {
     // A rejected import can live in the module map for the entire document.
     // Keep successful imports, but give each failed download a fresh URL.
-    checker ??= await import(/* @vite-ignore */ loader.checker! + "?attempt=" + ++tries);
-    return checker!.ed25519.verify(signature, bytes, key, { zip215: false });
+    if (!checker) {
+      const file: Promise<typeof import("./member-verify.ts")> = import(/* @vite-ignore */ loader.checker! + "?attempt=" + ++tries);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        checker = await Promise.race([file, new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("checker_timeout")), 10_000);
+        })]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return checker.ed25519.verify(signature, bytes, key, { zip215: false });
   }
 }
 
@@ -102,7 +113,7 @@ async function prove() {
       catch (error) { unavailable = true; throw error; }
     });
   } catch (error) {
-    if (unavailable) return false;
+    if (unavailable) return "unverified";
     throw error;
   }
   if (stopped || revision < floor()) throw new Error("stale_address");
@@ -120,13 +131,14 @@ async function waitForAddress() {
     const before = network;
     const confirmed = await prove();
     if (before !== network) continue;
-    if (confirmed) {
+    if (confirmed === true) {
       expires = performance.now() + 30_000;
       return;
     }
     // Only a failed opening attempt warrants a message. A slow answer
     // still has its full deadline, and a mounted page stays in place.
-    if (!expires) showFailure("This community cannot be reached.");
+    if (!expires) showFailure(confirmed === "unverified"
+      ? "This community could not be verified." : "This community cannot be reached.");
     await new Promise<void>(resolve => {
       const timer = setTimeout(resolve, delay);
       wake = () => { clearTimeout(timer); resolve(); };

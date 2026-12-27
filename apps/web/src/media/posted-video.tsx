@@ -74,7 +74,8 @@ export function PostedVideo(props: { readonly item: Pick<MediaFeedItem, "id" | "
           class="size-full object-contain"
           controls={played()}
           onLoadedData={drawBackdrop}
-          onPlay={() => setPlayed(true)}
+          onPlay={() => { if (video?.src) setPlayed(true); }}
+          onError={() => { if (window.pirateMediaWait) setPlayed(false); }}
           playsinline
           preload="metadata"
           crossorigin={publicService ? "anonymous" : undefined}
@@ -86,12 +87,24 @@ export function PostedVideo(props: { readonly item: Pick<MediaFeedItem, "id" | "
             aria-label={`Play ${props.item.title}`}
             class="absolute inset-0 grid place-items-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             onClick={() => {
-              // A refusal leaves the browser's own controls to press.
-              setPlayed(true);
-              video?.focus();
+              if (!video) return;
+              video.focus();
+              if (!window.pirateMediaWait) {
+                setPlayed(true);
+                void video.play().catch(() => {});
+                return;
+              }
               const current = source;
-              const play = () => { if (current === source) void video?.play().catch(() => {}); };
-              const wait = window.pirateMediaWait?.(video);
+              const play = () => {
+                if (!video || current !== source) return;
+                // The gesture may have cleared a failed source. Only restore
+                // the current item, even if the check outlived this card.
+                if (!video.src || video.error) video.src = publicVideoSource(props.item);
+                void video.play().catch(() => {
+                  if (current === source) setPlayed(false);
+                });
+              };
+              const wait = window.pirateMediaWait(video);
               if (wait) void wait.then(play, () => {});
               else play();
             }}

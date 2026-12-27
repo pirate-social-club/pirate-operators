@@ -683,6 +683,11 @@ const openingPages = [
   ["/", "the feed", "Nothing here yet", "/api/feed"],
   ["/", "the feed", "Nothing here yet", "/api/media/feed"],
   ["/#/community", "songs", "[data-community-page]", communityRead],
+  ["/#/join", "songs", "[data-community-page]", communityRead],
+  ["/#song-" + catalogPostId, "this song", "[data-song-player]", communityRead],
+  ["/?study=" + catalogPostId, "this song", "Not available here", communityRead],
+  ["/?sing=" + catalogPostId, "this song", "Sign in to sing", communityRead],
+  ["/?dance=" + catalogPostId, "this dance", "Not available here.", communityRead],
   ["/#/songs", "your songs", "Sign in to see your songs", communityRead],
   ["/#/account", "your profile", "Sign in to see your profile", communityRead],
   ["/#/settings", "your settings", "Sign in to change your settings", communityRead],
@@ -710,13 +715,26 @@ test("opening pages give a way out after the budget and recover only retryable r
             memberAccess: { origins: [host], generation: 2, authority: "0x" + "8".repeat(64) },
           },
         }));
+        if (path.includes(catalogPostId)) {
+          const headers = { "access-control-allow-origin": host };
+          await page.route(origin + "/api/public/authors?*", route => route.fulfill({
+            headers, json: { schema: "pirate.community-profile-list/1", communityId, profiles: [] },
+          }));
+          await page.route(origin + "/api/feed", route => route.fulfill({
+            headers, json: { schema: "pirate.community-feed/1", communityId, posts: [{
+              manifest: { schema: "pirate.community-post/3", postId: catalogPostId, authorId: catalogAuthorId,
+                title: "Opening song", language: "en", rating: "general" },
+              audioUrl: catalogAudioPath, postUrl: "/#song-" + catalogPostId, transactionHash: "0x" + "5".repeat(64),
+            }] },
+          }));
+        }
         await page.addInitScript(({ url, fault }) => {
           const send = window.fetch.bind(window);
           window.fetch = (input, options) => {
             if (String(input) !== url) return send(input, options);
             const state = document.documentElement.dataset;
             state.attempts = String(Number(state.attempts ?? 0) + 1);
-            if (state.restored || fault === "ok" || (fault === "brief" && state.attempts !== "1"))
+            if (sessionStorage.getItem("fixture.restored") || fault === "ok" || (fault === "brief" && state.attempts !== "1"))
               return send(input, options);
             const signal = options?.signal;
             if (fault === "silent") return new Promise<Response>((_, reject) =>
@@ -752,7 +770,8 @@ test("opening pages give a way out after the budget and recover only retryable r
               await expect.soft(page.locator("html")).toHaveAttribute("data-attempts", "1", { timeout: 200 });
               if (!usable) return;
             }
-            await page.evaluate(() => { document.documentElement.dataset.restored = "yes"; });
+            // Practice retry reloads the whole page.
+            await page.evaluate(() => sessionStorage.setItem("fixture.restored", "yes"));
             if (permanent) await retry.click();
             else {
               await pause(100);

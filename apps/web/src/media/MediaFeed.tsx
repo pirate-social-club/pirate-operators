@@ -30,6 +30,7 @@ import { FeedLive } from "./feed-live.tsx";
 import { FeedScroll, type FeedRowContext } from "./feed-scroll.tsx";
 import { LazyMediaMore } from "./lazy-media-more.tsx";
 import {
+  CONTROL_TIMEOUT_MS,
   MediaHttpError,
   type MediaClient,
   type MediaFeedItem,
@@ -412,6 +413,7 @@ export function MediaFeed(props: {
   let openAt = untrack(() => props.startAt);
   /** Set while what is on show has not been read again since it was kept. */
   let unread: ReturnType<typeof setTimeout> | undefined;
+  let firstDeadline: ReturnType<typeof setTimeout> | undefined;
   let keptUntil = 0;
   // The account change clears retained rows immediately. Keep only the tap
   // until the fresh page confirms which clip is actually on screen.
@@ -434,6 +436,7 @@ export function MediaFeed(props: {
   }
   onCleanup(() => {
     gone = true;
+    clearTimeout(firstDeadline);
     cancelChoice();
     settled();
     root?.removeEventListener("timeupdate", onMoving, true);
@@ -458,14 +461,25 @@ export function MediaFeed(props: {
   /** Reads on to the next page with a new video on it. Videos that can no
    * longer be shown are left out of their page, so one can be empty before the
    * last. After a few of those it stops, and its viewer can have it go on. */
-  async function read(reset = false) {
+  async function read(reset = false, background = false) {
     if (busy || (!reset && cursor === null)) return;
     const readGen = generation;
     const first = reset || !items().length;
     // A link can be playing when the first ordinary page is retried.
     let asked = first || cursor === undefined ? props.kept?.reading() : undefined;
     busy = true;
-    setReading("now");
+    const packed = first && !!window.pirateAddressGuard && !props.live;
+    if (!background) {
+      setReading("now");
+      if (packed) {
+        clearTimeout(firstDeadline);
+        retryDelay = RETRY_MS;
+        firstDeadline = setTimeout(() => {
+          if (!gone && readGen === generation) setReading("failed");
+        }, CONTROL_TIMEOUT_MS);
+      }
+    }
+    let permanent = false;
     const seen = reset ? new Set<string>() : new Set(items().map(({ id }) => id));
     let ordinary: KeptPage | undefined,
       found: readonly MediaFeedItem[] = [],
@@ -508,8 +522,10 @@ export function MediaFeed(props: {
           }
         }
       }
-    } catch {
+    } catch (error) {
       if (gone || readGen !== generation) return;
+      permanent = error instanceof MediaHttpError && error.status >= 400 && error.status < 500 &&
+        ![408, 429].includes(error.status);
       end = "failed";
     }
     feedDone = true;
@@ -527,15 +543,16 @@ export function MediaFeed(props: {
     if (end === "failed" && !linked) {
       if (gone || readGen !== generation) return;
       // Retry the first list once, or until it arrives on a packed page.
-      if (first && (retryDelay === RETRY_MS || window.pirateAddressGuard) && !props.live) {
+      if (first && !props.live && (packed ? !permanent : retryDelay === RETRY_MS)) {
         const delay = retryDelay;
         retryDelay = Math.min(delay * 2, 30_000);
         await new Promise((done) => setTimeout(done, delay));
         if (gone || readGen !== generation) return;
         busy = false;
-        return read(reset);
+        return read(reset, packed);
       }
     }
+    clearTimeout(firstDeadline);
     busy = false;
     if (placed) {
       if (found.length) setItems((before) => [...before, ...found]);
@@ -629,6 +646,8 @@ export function MediaFeed(props: {
     setReading("stopped");
   }
   function retry() {
+    // A manual retry takes precedence over the background attempt.
+    if (window.pirateAddressGuard && state() === "failed") return reload();
     if (!stale()) return void read();
     settled();
     void renew(Math.max(0, keptUntil - performance.now()));

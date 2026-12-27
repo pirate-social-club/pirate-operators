@@ -59,7 +59,12 @@ export function memberBudget(inventory: MemberInventory, files: Map<string, Buff
   }), MEMBER_HOME_JS_BUDGET_BYTES);
   if (!budget.withinBudget)
     throw new Error(`build_refused:member_home_js_budget_exceeded:${budget.totalGzipBytes}>${budget.limitGzipBytes}`);
-  return budget;
+  // A phone without native Ed25519 needs the checker before Home can run.
+  const checker = files.get(inventory.checker)!;
+  const withChecker = initialBudget([...budget.lines, {
+    path: inventory.checker, bytes: checker.length, gzipBytes: gzipBytes(checker),
+  }], MEMBER_HOME_JS_BUDGET_BYTES);
+  return { ...budget, withChecker };
 }
 
 async function readBundle(bundle: string, pins: BundlePins) {
@@ -89,6 +94,9 @@ const waiting = `<style>
 #member-status [data-feed-skeleton]>div{display:grid;gap:1rem}
 #member-status [data-feed-skeleton]>div:first-child{width:15rem;max-width:65%;gap:.75rem}
 #member-status [hidden]{display:none}
+#member-delay{position:absolute;inset:0;display:grid;place-content:center;background:#0a0a0a;visibility:hidden;animation:member-delay 0s 10s forwards}
+#member-delay a{color:inherit;padding:1rem}
+@keyframes member-delay{to{visibility:visible}}
 #member-status i{background:#222;height:.75rem;border-radius:8px}
 #member-status [data-feed-skeleton]>div:last-child i{width:2.75rem;height:2.75rem;border-radius:50%}
 @media(min-width:768px){#member-status [data-feed-skeleton]{height:min(90vh,800px);width:min(50.625vh,450px)}}
@@ -135,6 +143,7 @@ ${inventory.styles.map(path => `<link rel="preload" href="${path}" as="style">`)
 <div aria-hidden="true"><i style="width:45%"></i><i style="width:90%"></i><i style="width:70%"></i></div>
 <div aria-hidden="true"><i></i><i></i><i></i><i></i></div>
 </div>
+<div id="member-delay"><p>This page is taking longer than usual.</p><a href="">Reload page</a></div>
 <div hidden role="alert"><p></p><button type="button">Reload page</button></div>
 </main>
 <div id="app"></div>
@@ -184,6 +193,7 @@ export async function packMemberBundle(bundle: string, out: string, pins: Bundle
       packing: PACKING, fileCount: packed.fileCount, blockCount: packed.blockCount,
       carSha256: packed.carSha256, carBytes: bytes.length, releaseManifestSha256: sha256Hex(release),
       initialJsGzipBytes: budget.totalGzipBytes, withinBudget: budget.withinBudget,
+      withCheckerJsGzipBytes: budget.withChecker.totalGzipBytes, withinBudgetWithChecker: budget.withChecker.withinBudget,
     };
     await writeFile(join(out, "budget.json"), JSON.stringify(budget, null, 2) + "\n");
     await writeFile(join(car, "car.json"), JSON.stringify(receipt, null, 2) + "\n");
