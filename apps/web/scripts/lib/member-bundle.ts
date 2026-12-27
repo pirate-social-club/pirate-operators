@@ -13,6 +13,10 @@ import { digestAssets } from "./listener-site.ts";
 import { gzipBytes, initialBudget, sha256Hex, type FileDigest } from "./release.ts";
 
 export const MEMBER_HOME_JS_BUDGET_BYTES = 165_000;
+// The first limit covers what most members download before Home opens.
+// Only older browsers without native Ed25519 load the checker once.
+// It adds about 50 ms at 1.6 Mbit/s plus one request.
+export const MEMBER_HOME_WITH_CHECKER_JS_BUDGET_BYTES = 175_000;
 
 export interface MemberInventory {
   schema: "pirate.member-bundle/1";
@@ -63,7 +67,7 @@ export function memberBudget(inventory: MemberInventory, files: Map<string, Buff
   const checker = files.get(inventory.checker)!;
   const withChecker = initialBudget([...budget.lines, {
     path: inventory.checker, bytes: checker.length, gzipBytes: gzipBytes(checker),
-  }], MEMBER_HOME_JS_BUDGET_BYTES);
+  }], MEMBER_HOME_WITH_CHECKER_JS_BUDGET_BYTES);
   return { ...budget, withChecker };
 }
 
@@ -143,7 +147,7 @@ ${inventory.styles.map(path => `<link rel="preload" href="${path}" as="style">`)
 <div aria-hidden="true"><i style="width:45%"></i><i style="width:90%"></i><i style="width:70%"></i></div>
 <div aria-hidden="true"><i></i><i></i><i></i><i></i></div>
 </div>
-<div id="member-delay"><p>This page is taking longer than usual.</p><a href="">Reload page</a></div>
+<div id="member-delay"><p>This page is taking longer than usual. Reload it in your browser.</p><a href="/">Open Home</a></div>
 <div hidden role="alert"><p></p><button type="button">Reload page</button></div>
 </main>
 <div id="app"></div>
@@ -193,6 +197,7 @@ export async function packMemberBundle(bundle: string, out: string, pins: Bundle
       packing: PACKING, fileCount: packed.fileCount, blockCount: packed.blockCount,
       carSha256: packed.carSha256, carBytes: bytes.length, releaseManifestSha256: sha256Hex(release),
       initialJsGzipBytes: budget.totalGzipBytes, withinBudget: budget.withinBudget,
+      withCheckerJsLimitGzipBytes: budget.withChecker.limitGzipBytes,
       withCheckerJsGzipBytes: budget.withChecker.totalGzipBytes, withinBudgetWithChecker: budget.withChecker.withinBudget,
     };
     await writeFile(join(out, "budget.json"), JSON.stringify(budget, null, 2) + "\n");

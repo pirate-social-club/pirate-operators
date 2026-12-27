@@ -5,10 +5,22 @@ import type { EarlyReads } from "./early-read.ts";
 
 declare global {
   interface Window {
+    /** A manual retry wakes a sleeping check, without starting another one. */
+    pirateAddressRetry?: () => void;
     /** Undefined on the synchronous path, including during a tap. */
     pirateMediaWait?: (tap?: HTMLMediaElement) => Promise<void> | undefined;
     pirateAddressGuard?: (send: typeof fetch, input: RequestInfo | URL, options?: RequestInit) => Promise<Response>;
   }
+}
+
+export function permanentRefusal(error: unknown) {
+  const status = (error as { status?: unknown } | null)?.status;
+  return typeof status === "number" && status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
+
+export function openingFailure(error: unknown, shown: () => boolean) {
+  if (globalThis.window?.pirateAddressGuard && !permanentRefusal(error))
+    window.dispatchEvent(new CustomEvent("pirate-opening-failed", { detail: shown }));
 }
 
 function https(value: string) {
@@ -272,8 +284,14 @@ function sendMemberRequest(path: string, init: RequestInit, transport = fetch) {
     const send = transport;
     const guard = globalThis.window?.pirateAddressGuard;
     transport = async (input, options) => {
-      try { return await (guard ? guard(send, input, options) : send(input, options)); }
-      catch {
+      try {
+        const response = await (guard ? guard(send, input, options) : send(input, options));
+        // Preserve the status even when the entrance sends a plain or cut refusal.
+        if ((options?.method ?? "GET") !== "GET" || response.status < 400 || response.status >= 500) return response;
+        const json = response.headers.get("content-type")?.includes("application/json");
+        return json && await response.clone().json().catch(() => null)
+          ? response : Response.json({}, { status: response.status });
+      } catch {
         options?.signal?.throwIfAborted();
         throw new TypeError("Community service unavailable");
       }

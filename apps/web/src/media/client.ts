@@ -15,9 +15,9 @@ export type {
   ReadyMedia,
 } from "../../../../packages/community-media/contracts.ts";
 export interface MediaClient {
-  feed(cursor?: string): Promise<MediaFeedPage>;
+  feed(cursor?: string, signal?: AbortSignal): Promise<MediaFeedPage>;
   /** One public video, as its shared link names it. */
-  linked(id: string): Promise<MediaFeedPage>;
+  linked(id: string, signal?: AbortSignal): Promise<MediaFeedPage>;
   capability(
     songKey: string,
     songRevision: number,
@@ -120,7 +120,7 @@ export function mediaReason(code?: string): string | undefined {
     ? words(code)
     : undefined;
 }
-export const CONTROL_TIMEOUT_MS = 15_000;
+const CONTROL_TIMEOUT_MS = 15_000;
 /** Same-origin session/CSRF transport, supplied a fresh session CSRF getter. */
 export function mediaClient(
   csrf: () => string,
@@ -147,11 +147,6 @@ export function mediaClient(
       credentials,
     }, transport);
     if (response.status === 401 && credentials === "same-origin") void recheckSessionOn401();
-    // A plain refusal from the entrance can have no JSON body, or one
-    // that never finishes. The list must not retry it as a network error.
-    if (globalThis.window?.pirateAddressGuard && path === "/api/media/feed" &&
-        response.status >= 400 && response.status < 500 && ![408, 429].includes(response.status))
-      throw new MediaHttpError(response.status, "media_service_unavailable");
     // Retain the HTTP authentication status independently of body decoding.
     // Structured policy refusals keep their original code. Intermediary HTML,
     // empty bodies and rejected/malformed JSON must still produce an auth hold.
@@ -241,15 +236,15 @@ export function mediaClient(
         `/api/media${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`,
         { cache: "no-store", signal, headers: of(accountId) },
       ),
-    feed: (cursor) =>
+    feed: (cursor, signal) =>
       call(
         `/api/media/feed${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`,
-        { cache: "no-store" },
+        { cache: "no-store", signal },
         // The feed is the public signed-out readback. Never spend or depend on
         // the author's session to decide whether media is publicly posted.
         "omit",
       ),
-    linked: (id) => call(`/api/media/feed?video=${encodeURIComponent(id)}`, { cache: "no-store" }, "omit"),
+    linked: (id, signal) => call(`/api/media/feed?video=${encodeURIComponent(id)}`, { cache: "no-store", signal }, "omit"),
     capability: (songKey, songRevision, signal) =>
       call(`/api/media/capability?songKey=${encodeURIComponent(songKey)}&songRevision=${songRevision}`, { signal }),
     reserve: (intent, account, signal) =>

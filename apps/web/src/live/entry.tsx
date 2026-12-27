@@ -1,5 +1,5 @@
 import { createMemberPicture } from "./member-picture.ts";
-import { communityOrigin, configureNamedMember, expectedCommunityId, forgetNamedSession, keepNamedSession, memberFetch, memberGeneration, publicService, resumeNamedSession } from "./member-service.ts";
+import { communityOrigin, configureNamedMember, expectedCommunityId, forgetNamedSession, keepNamedSession, memberFetch, memberGeneration, openingFailure, permanentRefusal, publicService, resumeNamedSession } from "./member-service.ts";
 import "../abort-signal-any.ts";
 import { askBeforeLeaving, liveHolds } from "./live-hold.ts";
 import { createUnreadNotifications } from "./notifications-seen.ts";
@@ -47,6 +47,7 @@ import {
 import { watchHiddenMossFrame } from "./moss-frame-watch.ts";
 import type { ComposerUnavailableState } from "../media/community-host.tsx";
 import {
+  createDelayedLoading,
   DeferredFeatureBoundary,
   DeferredFeatureError,
   restoreFocus,
@@ -65,7 +66,8 @@ import {
   type CommunityLivePosts,
   type CommunitySessionView,
 } from "./api.ts";
-import { earlyRead, forgetEarlyReads } from "./early-read.ts";
+import { forgetEarlyReads } from "./early-read.ts";
+import { homeVideoList } from "./home-video-list.ts";
 import { openingFeed } from "./opening-feed.ts";
 import "./style.css";
 import type { CommunityHostContext } from "../media/community-contracts.ts";
@@ -335,9 +337,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const openingFailed = () => linkFailed() || error() || sessionStatus() === "unavailable" ||
     (capabilitiesReady() && !capabilities());
   const [studyLesson, setStudyLesson] = createSignal<string | undefined>();
+  const practiceOpen = () =>
+    singing() !== null || studying() !== null || opening() || dancing().kind !== "none";
   /** A link to a broadcast, or to a song older than the feed lists. If it is a
    * song, it joins the feed and this lets it go. */
   const unlistedPostId = createMemo(() => {
+    if (practiceOpen() || walletPage || routeNotice() || view() !== "song") return undefined;
     const postId = fragment().startsWith("#song-") ? fragment().slice(6) : "";
     const known = feed()?.posts;
     return /^0x[0-9a-f]{64}$/.test(postId) && known &&
@@ -387,29 +392,18 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   });
   let sessionRead = 0;
   let bootGeneration = 0;
-  let earlyVideos: { answer: Promise<Response>; at: number; stop: AbortController } | undefined;
+  const videos = homeVideoList();
+  onCleanup(videos.dispose);
   /** The settings and the community, asked for while the page was built. */
   let earlyPublic: ReturnType<typeof readPublic> | undefined;
-  /** The first list may be on its way already. It is used once, soon, and
-   * only for the community and the visitor the page opened with. */
-  const videoTransport: typeof fetch = (input, init) => {
-    if (input === publicService + "/api/media/feed") {
-      const early = earlyVideos;
-      earlyVideos = undefined;
-      const signal = init?.signal;
-      if (early && bootGeneration === 1 && performance.now() - early.at < 30_000 && !signal?.aborted) {
-        signal?.addEventListener("abort", () => early.stop.abort(signal.reason), { once: true });
-        return early.answer;
-      }
-      early?.stop.abort();
-    }
-    return fetch(input, init);
-  };
   let committedGen = 0;
   let capabilitiesRead: AbortController | undefined;
+  let openingRead: AbortController | undefined;
+  onCleanup(() => openingRead?.abort());
   let stagedCapabilities: {
     gen: number;
     caps: CommunityCapabilities | null;
+    failure?: unknown;
     ready: boolean;
   } | null = null;
   interface PirateNavState {
@@ -521,8 +515,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       !settling() &&
       ["on", "pending", "off"].includes(session()?.publicResults ?? ""),
   );
-  const practiceOpen = () =>
-    singing() !== null || studying() !== null || opening() || dancing().kind !== "none";
   /** What an open Study, Karaoke or Dance runs with. A full answer that fails
    * says nothing about it, so a take in progress keeps what it opened with. The
    * server still decides about every step. */
@@ -961,6 +953,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   /** For the song page. After a failure a later look stays quiet until it is
    * asked for with `again` or finds the song. */
   function lookUpSong(postId: string, again = false) {
+    if (again) window.pirateAddressRetry?.();
     setSongLookup((last) =>
       !again && last?.postId === postId && last.state === "failed"
         ? last
@@ -968,7 +961,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const settle = (state?: "failed") =>
       setSongLookup((last) =>
         last?.postId === postId ? state && { postId, state } : last);
-    readLinkedSong(postId).then(() => settle(), () => settle("failed"));
+    readLinkedSong(postId).then(() => settle(), failure => {
+      settle("failed");
+      openingFailure(failure, () => unlistedPostId() === postId && songLookup()?.state === "failed");
+    });
   }
   /** What the community's public answer calls this song in Study and Dance. */
   const songNames = (postId: string) => {
@@ -1011,8 +1007,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         setOpening(false);
         syncActivity(shown);
       },
-      () => {
-        if (current()) setLinkFailed(true);
+      failure => {
+        if (!current()) return;
+        setLinkFailed(true);
+        openingFailure(failure, () => opening() && linkFailed());
       },
     );
   }
@@ -1191,8 +1189,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     void run(signIn);
   }
   createEffect(
-    () => !walletPage && Boolean(boot() && feed() && canShow() && sessionReady()) &&
-      !(window.pirateAddressGuard && opening() && openingFailed()),
+    () => !walletPage && Boolean(boot() && feed() && canShow() && sessionReady()),
     (ready) => {
       if (!ready) return;
       // Resolve the initial URL once, after all parallel reads have committed.
@@ -1564,6 +1561,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (gen !== bootGeneration || committedGen !== gen) return;
     setCapabilities(caps);
     setCapabilitiesReady(true);
+    // Only practice needs permissions to open. A late failure must leave
+    // an activity that already opened with the quick answer alone.
+    if (!caps && opening() && stagedCapabilities?.gen === gen && stagedCapabilities.failure !== undefined)
+      openingFailure(stagedCapabilities.failure, () =>
+        gen === bootGeneration && opening() && !linkFailed() && !error() && capabilitiesReady() && !capabilities());
     // The videos are read without this answer, so it is no reason to read
     // them again under whoever is watching.
     membership.sync();
@@ -1578,6 +1580,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   /** Incremented whenever a slow-chain wait clears, so an in-flight sign-in
    * session check cannot miss a recovery that happened while settling. */
   let chainRecoveries = 0;
+  let communityWaitsForChain = false;
   function updateChainWaiting(waiting: boolean) {
     if (chainWaiting() && !waiting) chainRecoveries++;
     setChainWaiting(waiting);
@@ -1587,7 +1590,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const chainTimer = setInterval(() => {
     if (!chainWaiting() || bootPending() || document.visibilityState === "hidden") return;
     if (error()) {
-      if (!settling()) void refresh();
+      if (communityWaitsForChain && !settling()) void refresh();
       return;
     }
     // A slow answer still gets its full budget between chain checks.
@@ -1597,47 +1600,19 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     });
   }, CHAIN_WAIT_MS);
   onCleanup(() => clearInterval(chainTimer));
-  let openingHttpFailure = 0;
-  // Only packed-page opening GETs. Each attempt gets its own deadline, so
-  // even an outage longer than the first read budget can recover in place.
-  async function openingGet<T>(path: string, gen: number, parent?: AbortSignal): Promise<T> {
-    for (let delay = 500; ; delay = Math.min(30_000, delay * 2)) {
-      try {
-        return await limitedRequest(signal => get<T>(path, { signal }), readBudgetMs, parent);
-      } catch (error) {
-        if (parent?.aborted || gen !== bootGeneration || waitsForChain(error) ||
-            (error instanceof CommunityRequestError && (error.code === NOT_OPEN ||
-              (error.status < 500 && error.status !== 408 && error.status !== 429)))) throw error;
-        if (!path.startsWith("/api/capabilities") && error instanceof CommunityRequestError)
-          openingHttpFailure = gen;
-        await new Promise(resolve => setTimeout(resolve, delay));
-        if (parent?.aborted || gen !== bootGeneration ||
-            (path === "/api/capabilities/opening" && capabilitiesReady())) throw error;
-      }
-    }
-  }
   async function refreshCapabilities(gen: number) {
     capabilitiesRead?.abort();
     const request = new AbortController();
     capabilitiesRead = request;
     const practice = opening() ? firstRead?.signal : undefined;
     let resolved: CommunityCapabilities | null = null;
-    const packedOpening = window.pirateAddressGuard && !capabilities();
-    // After the normal budget, show only what is known to be available.
-    // A late successful retry can still replace this provisional answer.
-    const deadline = packedOpening ? setTimeout(() => {
-      if (request !== capabilitiesRead || gen !== bootGeneration) return;
-      stagedCapabilities = { gen, caps: null, ready: true };
-      commitCapabilities(gen, null);
-    }, readBudgetMs) : undefined;
+    let reason: unknown;
     try {
-      const caps = packedOpening
-        ? await openingGet<CommunityCapabilities>("/api/capabilities", gen, request.signal)
-        : await limitedRequest(
-            (signal) => get<CommunityCapabilities>("/api/capabilities", { signal }),
-            readBudgetMs,
-            practice ? AbortSignal.any([practice, request.signal]) : request.signal,
-          );
+      const caps = await limitedRequest(
+        (signal) => get<CommunityCapabilities>("/api/capabilities", { signal }),
+        readBudgetMs,
+        practice ? AbortSignal.any([practice, request.signal]) : request.signal,
+      );
       if (request !== capabilitiesRead || gen !== bootGeneration) return;
       resolved =
         caps &&
@@ -1654,16 +1629,16 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         if (!error()) return;
       }
       // Unknown or failed capabilities fail closed without blocking public reads.
+      reason = failure;
       resolved = null;
     } finally {
-      clearTimeout(deadline);
       if (request === capabilitiesRead) capabilitiesRead = undefined;
     }
     if (request.signal.aborted || gen !== bootGeneration) return;
     // The same answer again, while it waits, touches nothing that is open.
     if (resolved?.waiting && committedGen === gen && capabilitiesReady() &&
       JSON.stringify(resolved) === JSON.stringify(capabilities())) return;
-    stagedCapabilities = { gen, caps: resolved, ready: true };
+    stagedCapabilities = { gen, caps: resolved, failure: reason, ready: true };
     if (committedGen === gen) {
       commitCapabilities(gen, resolved);
     } else if (error()) {
@@ -1675,36 +1650,40 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   /** Asked for only until the first full answer. A failure changes nothing. */
   async function readOpeningCapabilities(gen: number) {
-    const caps = await (window.pirateAddressGuard
-      ? openingGet<CommunityCapabilities>("/api/capabilities/opening", gen)
-      : get<CommunityCapabilities>("/api/capabilities/opening", opening() ? firstRead : undefined)
-    ).catch(() => null);
-    if (gen === bootGeneration && !capabilitiesReady() && caps?.schema === "pirate.community-capabilities/1")
+    const request = new AbortController();
+    openingRead = request;
+    const practice = opening() ? firstRead?.signal : undefined;
+    const signal = practice ? AbortSignal.any([practice, request.signal]) : request.signal;
+    const caps = await get<CommunityCapabilities>("/api/capabilities/opening", { signal }).catch(() => null);
+    if (openingRead === request) openingRead = undefined;
+    if (!signal.aborted && gen === bootGeneration && !capabilitiesReady() && caps?.schema === "pirate.community-capabilities/1")
       setOpeningCapabilities(caps);
   }
   function readPublic() {
-    if (window.pirateAddressGuard && !boot()) return readCommunity(undefined, bootGeneration || 1);
-    // Named session restoration and the ordinary startup prompts both wait
-    // for these public answers and any fallback feed.
-    return (timedStartup || memberGeneration) && !boot() && !opening() && !settling()
+    // Named sign-in needs the same bounded startup read on every route.
+    // Only the winning result can reach the state updates below.
+    return (memberGeneration || (timedStartup && !opening())) && !boot() && !settling()
       ? limitedRequest(readCommunity, readBudgetMs)
       : readCommunity();
   }
-  async function readCommunity(signal?: AbortSignal, openingGen?: number) {
+  async function readCommunity(signal?: AbortSignal) {
+    // If either parallel read fails, stop its sibling before offering retry.
+    const pair = new AbortController();
+    const parent = signal ?? (!settling() && opening() ? firstRead?.signal : undefined);
+    const current = parent ? AbortSignal.any([parent, pair.signal]) : pair.signal;
     function publicRead<T>(path: string) {
-      if (openingGen !== undefined) return openingGet<T>(path, openingGen);
-      if (signal) {
-        signal.throwIfAborted();
-        return get<T>(path, { signal });
-      }
-      return settling()
-        ? limitedRequest((signal) => get<T>(path, { signal }))
-        : get<T>(path, opening() ? firstRead : undefined);
+      current.throwIfAborted();
+      return !signal && settling()
+        ? limitedRequest((signal) => get<T>(path, { signal }), SIGN_IN_REQUEST_TIMEOUT_MS, current)
+        : get<T>(path, { signal: current });
     }
     const [config, community] = await Promise.all([
       publicRead<CommunityClientConfig>("/.well-known/pirate-client.json"),
       publicRead<PublicCommunityPayload>("/api/public/community"),
-    ]);
+    ]).catch(failure => {
+      pair.abort();
+      throw failure;
+    });
     if (
       !config ||
       typeof config !== "object" ||
@@ -1814,8 +1793,17 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       }
     }
   }
+  function retryPage() {
+    window.pirateAddressRetry?.();
+    void refresh();
+  }
   async function refresh() {
     const gen = ++bootGeneration;
+    openingRead?.abort();
+    communityWaitsForChain = false;
+    // Cancel the unused first list before a retry can release both reads
+    // from the same address check.
+    if (gen > 1) videos.discard();
     stagedCapabilities = { gen, caps: null, ready: false };
     setBootPending(true);
     setPublicRefreshing(true);
@@ -1830,15 +1818,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     );
     void refreshCapabilities(gen);
     if (!capabilities()) void readOpeningCapabilities(gen);
-    // Stop waiting on-screen at the ordinary deadline. Only unfinished
-    // reads keep going, and a manual retry supersedes this generation.
-    const deadline = window.pirateAddressGuard && !boot() ? setTimeout(() => {
-      if (gen !== bootGeneration || boot()) return;
-      setOffline(openingHttpFailure !== gen);
-      setError(true);
-      setBootPending(false);
-      setPublicRefreshing(false);
-    }, readBudgetMs) : undefined;
     try {
       await loadPublicCommunity(gen);
       if (gen === bootGeneration) {
@@ -1849,13 +1828,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         forgetNotOpen();
       }
     } catch (failure) {
+      if (gen === bootGeneration) openingRead?.abort();
       if (gen === bootGeneration && !boot() && failure instanceof CommunityRequestError && failure.code === NOT_OPEN) {
         // Not a fault: one calm page, and the watch below asks again. The
         // opening deadline will have passed by the time it answers.
         firstRead = undefined;
         setNotOpen(true);
       } else if (gen === bootGeneration) {
-        const waits = waitsForChain(failure);
+        const waits = waitsForChain(failure) && !permanentRefusal(failure);
+        communityWaitsForChain = waits;
         if (waits) updateChainWaiting(true);
         const capabilitiesAnswered = waits || (stagedCapabilities?.gen === gen && stagedCapabilities.ready);
         setNotOpen(false);
@@ -1866,6 +1847,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           clearScopedState({ clearPublic: true, clearCapabilities: true });
         }
         setError(true);
+        if (!boot() && !waits && !(failure instanceof IdentityValidationError))
+          openingFailure(failure, () => gen === bootGeneration && error() && !boot() && !unavailable());
         // An answer that came first waited for the community. Release it, as one
         // that comes after the failure is, or the wallet page loads for ever.
         if (capabilitiesAnswered) setCapabilitiesReady(true);
@@ -1882,7 +1865,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         );
       }
     } finally {
-      clearTimeout(deadline);
       if (gen === bootGeneration) setBootPending(false);
       await sessionTask;
       if (gen === bootGeneration) setPublicRefreshing(false);
@@ -2168,8 +2150,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (signInSheet() !== "failed") pendingVerification = undefined;
     sessionRead++;
     forgetEarlyReads();
-    earlyVideos?.stop.abort();
-    earlyVideos = undefined;
+    videos.discard();
     invalidateDance();
     composerRuntime.invalidate();
     toast.clear();
@@ -2309,7 +2290,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       !accountInDoubt() &&
       sessionStatus() === "ready";
     if (canSkipRefresh) {
-      earlyVideos = undefined;
+      videos.discard();
       if (capabilitiesReady() && !capabilities()) {
         setCapabilitiesReady(false);
         void refreshCapabilities(bootGeneration);
@@ -2340,11 +2321,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   // them. Nothing of the list is shown until the settings say it may be.
   if (timedStartup && view() === "home") {
     void import("../media/home-feed.tsx").catch(() => undefined);
-    const stop = new AbortController();
-    const answer = earlyRead("/api/media/feed", stop.signal) ??
-      memberFetch("/api/media/feed", { credentials: "same-origin", signal: stop.signal });
-    answer.catch(() => undefined);
-    earlyVideos = { answer, stop, at: performance.now() };
+    videos.preload();
   }
   // Home shows nothing until the settings and the community are in, so these
   // leave now too, not once the page is built. The first refresh awaits them
@@ -3337,6 +3314,18 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         : []),
     ];
   };
+  // The entry can be ready while Home's own module is still on the way.
+  function LoadingHome() {
+    const delayed = createDelayedLoading(() => true, 15_000);
+    return (
+      <Show when={delayed()} fallback={<HomeWaiting />}>
+        <main class="mx-auto w-full max-w-[560px] px-4">
+          <ErrorState page tone="retryable" title="This page is taking longer than usual."
+            primaryAction={{ label: "Reload page", onClick: () => location.reload() }} />
+        </main>
+      </Show>
+    );
+  }
   const homePage = (authors?: ShellIntegrations["postAuthors"]) => (
     <Show
       when={videoHome() ? boot()?.communityId : undefined}
@@ -3348,7 +3337,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         <DeferredFeatureBoundary
           feature="Videos"
           asMain
-          loadingFallback={<HomeWaiting />}
+          loadingFallback={<LoadingHome />}
           exitLabel="Browse songs"
           onExit={() => navigateInApp("/#/community")}
         >
@@ -3364,7 +3353,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             navigate={navigateInApp}
             startAt={openVideo()}
             kept={keptVideos}
-            transport={videoTransport}
+            transport={videos.transport}
             onShown={() => setHomeShown(true)}
             onMoving={() => setHomeMoved(true)}
             onVideo={(id) => {
@@ -3517,7 +3506,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           busy={(error() && !boot() ? bootPending() : publicRefreshing()) || busy() || settling()}
           ended={sessionEnded()}
           titleInHeader={!walletPage || location.pathname === "/wallet"}
-          onRetry={() => void refresh()}
+          onRetry={retryPage}
           // Also while the community could not load: the sheet then says so.
           onSignIn={signInPossible() ? () => void startFreshSignIn() : undefined}
           onSignOut={(gateRoute() === "settings" || gateRoute() === "profile") && viewer()
@@ -3549,7 +3538,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       </Show>
       <Show when={dancing().kind !== "none" && !boot() && error()}>
         <div class="live-study-overlay [--state-above:0rem] [--state-below:0rem]">
-          <CouldNotLoad thing="this dance" detail={chainWaiting() ? loadError() ?? undefined : undefined} offline={offline()} busy={publicRefreshing()} onRetry={() => void refresh()} />
+          <CouldNotLoad thing="this dance" detail={chainWaiting() ? loadError() ?? undefined : undefined} offline={offline()} busy={publicRefreshing()} onRetry={retryPage} />
         </div>
       </Show>
       <Show when={dancing().kind !== "none" && !practiceSignIn() && (boot() || !error())}>
@@ -3720,7 +3709,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       </Show>
       {/* One missed read is made good by the next. A second one is said. */}
       <Show when={(error() || (feedMisses() > 1 && (["community", "songs"].includes(view()) || (view() === "home" && !videoHome())))) && boot() && !practiceOpen()}>
-        <CouldNotRefresh busy={publicRefreshing() || busy()} onRetry={() => void refresh()} />
+        <CouldNotRefresh busy={publicRefreshing() || busy()} onRetry={retryPage} />
       </Show>
       <Show when={!walletPage && !practiceOpen() && !paymentPage() && showsPage()}>
         <Show when={!routeNotice()} fallback={
