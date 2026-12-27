@@ -14,6 +14,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { localCanonicalCommunity } from "../packages/recognition/canonical-community.ts";
 import { RecognitionStore } from "../packages/recognition/store.ts";
+import { reservationClient } from "../packages/recognition/reservation-client.ts";
 import { ReservationStore } from "../packages/recognition/reservation-store.ts";
 import type { CommunityFeed } from "../packages/community/application-api.ts";
 import { communityQueue } from "../services/community-application.ts";
@@ -313,6 +314,144 @@ for (const [name, retry, repost, partial, restored] of [
     assert.ok(s.alerts.some(a => a.status === "file_left"));
     assert.equal(s.sent.deletes, 0);
   }
+});
+
+// A refusal can hide an earlier unanswered send when the last source leaves.
+// Cancellation must neither authorize a new upload nor erase another source.
+async function cancel(s: StallFixture, song: Song) {
+  const { publisher, transport } = song.app.f.ports.catalog!;
+  const client = reservationClient({ profile: s.f.profile, publisher, transport, now: s.now, current: async () => {}, beforeSend: async () => {} });
+  s.f.wakes.length = 0;
+  assert.equal((await client.cancel(song.intent, song.intent.configurationRevision)).state, "cancelled");
+  await s.f.deliverShared();
+}
+const remaining = (s: StallFixture) => [...s.f.files.values()].map(file => file.id);
+const notices = (s: StallFixture) => s.alerts.filter(a => a.status === "file_left").map(a => a.reservationId);
+
+for (const saved of [false, true]) for (const late of [false, true])
+test(`last source cancels after a ${saved ? "saved" : "direct"} refusal with ${late ? "a late marker" : "a title alone"}`, { timeout: 180_000 }, async t => {
+  const s = await stallFixture({ windowSeconds: DAYS });
+  t.after(() => s.f.dispose());
+  s.upload.push(lands(s, [() => {}], lost), () => {
+    if (saved) s.clock.offset += minutes(3);
+    return html(429);
+  });
+  const song = await s.enrolled(), id = String((await recording(s)).recording_id);
+  const [file] = s.f.files.values();
+  assert.ok(file);
+  const charges = await s.read("quota_charges");
+  s.f.files.clear();
+  s.clock.offset += minutes(11);
+  await s.f.runRecording(id);
+  if (saved) {
+    assert.equal((await recording(s)).state, "upload_unknown");
+    s.f.restart();
+    await s.f.runRecording(id);
+  }
+  assert.deepEqual([(await recording(s)).state, s.sent.uploads, charges.length], ["pending", 2, 4]);
+  if (!late) s.f.files.set("title", { ...file, user_defined: undefined });
+  await cancel(s, song);
+  assert.notEqual((await recording(s)).state, "deleted", "the first send can still turn up");
+  s.clock.offset += minutes(8);
+  s.f.restart();
+  if (late) s.f.files.set("late", file);
+  await s.f.runRecording(id);
+  await s.f.runRecording(id);
+  assert.deepEqual(notices(s), []);
+  if (!late) {
+    assert.notEqual((await recording(s)).state, "deleted");
+    s.clock.offset += minutes(3);
+    s.f.restart();
+    await s.f.runRecording(id);
+  }
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, remaining(s), notices(s)], ["deleted", late ? [] : [71], late ? [] : [song.id]]);
+  assert.deepEqual([s.sent.uploads, s.sent.deletes, song.app.f.posts.broadcasts()], [2, late ? 1 : 0, 0]);
+  assert.deepEqual(await s.read("quota_charges"), charges);
+  assert.deepEqual((await s.read("gate_events")).filter(e => e.reason === "catalog_file_left").map(e => e.holder), notices(s));
+});
+
+test("cancelling before a send needs no catalog cleanup", async t => {
+  const s = await stallFixture();
+  t.after(() => s.f.dispose());
+  const song = await s.song();
+  await s.f.runShared(song.id);
+  assert.equal((await recording(s)).state, "pending");
+  const lookups = s.f.counts.lookups;
+  await cancel(s, song);
+  assert.deepEqual([(await recording(s)).state, s.sent.uploads, s.sent.deletes, s.f.counts.lookups, notices(s)], ["deleted", 0, 0, lookups, []]);
+});
+
+test("cancelling another reservation leaves a published source intact", async t => {
+  const s = await stallFixture();
+  t.after(() => s.f.dispose());
+  const first = await s.song();
+  assert.equal((await drive(s.f, first.jobId)).phase, "published");
+  const publications = await s.read("publications"), files = remaining(s);
+  const other = await s.song(0, "alternate");
+  s.hear(String((await recording(s)).provider_match_id));
+  await s.f.runShared(other.id);
+  assert.equal((await s.reservation(other.id)).recording_id, publications[0]!.recording_id);
+  await cancel(s, other);
+  assert.deepEqual(await s.read("publications"), publications);
+  assert.deepEqual([(await recording(s)).state, remaining(s), s.sent.deletes, s.sent.uploads, notices(s)], ["ready", files, 0, 1, []]);
+});
+
+// Choosing a file for verification can hide a second confirmed copy. A stop
+// after the first removal must not lose it, or expand ownership on restart.
+for (const mode of ["ordinary", "interrupted", "hidden", "older", "unproven", "published"] as const)
+test(`two current copies after selection and verification: ${mode}`, { timeout: 180_000 }, async t => {
+  const s = await stallFixture({ windowSeconds: DAYS });
+  t.after(() => s.f.dispose());
+  if (mode === "older") {
+    s.upload.push(html(422));
+    await ended(s, await s.song());
+    assert.equal((await recording(s)).state, "deleted");
+    s.f.wakes.length = 0;
+  }
+  const copies: ((row: Row) => void)[] = [() => {}, () => {}];
+  if (mode === "older") copies.push(row => {
+    const marker = row.user_defined as Row;
+    assert.ok(Number(marker.enrollment) > 0);
+    marker.enrollment = 0;
+  });
+  if (mode === "unproven") copies.push(row => { delete row.user_defined; });
+  s.upload.push(lands(s, copies, lost));
+  s.identify.push(heard(), heard(mode === "published" ? "custom-71" : "custom-other"));
+  const song = await s.enrolled();
+  const id = String((await recording(s)).recording_id);
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, (await recording(s)).provider_file_id], ["processing", "71"]);
+  // A listing can stop showing a confirmed copy between selection and cleanup.
+  const hidden = [...s.f.files.entries()].find(([, file]) => file.id === 72)!;
+  if (mode === "hidden") s.f.files.delete(hidden[0]);
+  s.f.restart();
+  if (mode === "published") {
+    assert.equal((await drive(s.f, song.jobId)).phase, "published");
+    assert.deepEqual([remaining(s), s.sent.deletes, notices(s)], [[71, 72], 0, []]);
+    return;
+  }
+  s.f.flags.lostDelete = mode === "interrupted";
+  await ended(s, song);
+  assert.equal((await recording(s)).provider_file_id, "71");
+  assert.deepEqual((await resolved(s)).at(-1), ["verification_rejected", "service"]);
+  const charges = await s.read("quota_charges");
+  if (mode === "interrupted") {
+    if (!s.sent.deletes) await s.f.runRecording(id);
+    assert.equal(s.f.files.size, 1);
+    s.f.flags.lostDelete = false;
+    s.f.restart();
+  }
+  for (let i = 0; i < 4 && (await recording(s)).state !== "deleted"; i++) await s.f.runRecording(id);
+  s.clock.offset += minutes(11);
+  await s.f.runRecording(id);
+  if (mode === "hidden") s.f.files.set(...hidden);
+  const result = { state: (await recording(s)).state, files: remaining(s), notices: notices(s) };
+  t.diagnostic(JSON.stringify(result));
+  const files = mode === "older" || mode === "unproven" ? [73] : mode === "hidden" ? [72] : [];
+  assert.deepEqual(result, { state: "deleted", files, notices: mode === "unproven" || mode === "hidden" ? [song.id] : [] });
+  assert.deepEqual(await s.read("quota_charges"), charges);
+  assert.equal(s.sent.uploads, mode === "older" ? 2 : 1);
 });
 
 // Changed: two files that both carry the marker used to end their song. An
