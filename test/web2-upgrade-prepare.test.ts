@@ -1183,7 +1183,7 @@ async function createSyntheticFixture(
     await writePrivateFile(lockWizardPath, candidateLockWizard);
 
     const buildInputs = {
-      sourceHead: GEN2_SOURCE_HEAD,
+      sourceHead: opts.pages?.shipped.body.receipt.sourceCommit ?? GEN2_SOURCE_HEAD,
       sourceTree: CANDIDATE_TREE,
       profile: "web2-first-song/1",
       backendModules: [...candidateEntries.entries()]
@@ -3437,13 +3437,13 @@ describe("Web2 owner upgrade approval", () => {
     const selections = Array.from({ length: 15 }, (_, i) =>
       CID.createV1(0x70, createDigest(0x12, Buffer.from(sha256("selection-" + i), "hex"))).toString());
     const almostFull = [a.rootCid, ...selections.slice(0, 14)], full = [...almostFull, b.rootCid];
-    const site = async (current: typeof a, prior?: Web2RuntimeBindingPolicy, listed = almostFull) => {
+    const site = async (current: typeof a, prior?: Web2RuntimeBindingPolicy, listed = almostFull, candidate = b) => {
       const fx = await createSyntheticFixture({ publicPorts: true, priorGeneration: prior?.generation ?? 2,
-        listener: { prior: true, candidate: "listed" }, pages: { issuer, current, shipped: b, prior, listed } });
+        listener: { prior: true, candidate: "listed" }, pages: { issuer, current, shipped: candidate, prior, listed } });
       t.after(() => fx.cleanup());
       const { approval: _approval, primaryBuild, pairedBuild: _paired, signingAdmissionsFile: _admissions, ...rest } = fx.config;
       const shipped = await shipRelease(join(fx.root, "shipment"), {
-        ...primaryBuild, sourceHead: GEN2_SOURCE_HEAD, sourceTree: CANDIDATE_TREE, imageId: CANDIDATE_IMAGE_ID,
+        ...primaryBuild, sourceHead: candidate.body.receipt.sourceCommit, sourceTree: CANDIDATE_TREE, imageId: CANDIDATE_IMAGE_ID,
         root: fx.candidateReleaseRoot, fileModesDigest: fx.approvalBody.fileModesDigest, lockfiles: fx.approvalBody.lockfiles,
       });
       const path = join(fx.root, "wizard-data/ens-mirror/web2-ens-mirror-original.json");
@@ -3460,7 +3460,7 @@ describe("Web2 owner upgrade approval", () => {
       const command = async (option: string, plainPlan?: string) => {
         const { stdout } = await execFileAsync("/usr/bin/python3", ["-I", "-B", "test/fixtures/ens-page-command.py",
           process.execPath, JSON.stringify({ current: rest.serviceConfigurationFile, installationId: INSTALLATION_ID,
-            communityId: COMMUNITY_ID, origin: ORIGIN, handoff: !!plainPlan, plainPlan, release: fx.candidateReleaseRoot, file: b.file }), option]);
+            communityId: COMMUNITY_ID, origin: ORIGIN, handoff: !!plainPlan, plainPlan, release: fx.candidateReleaseRoot, file: candidate.file }), option]);
         return JSON.parse(stdout);
       };
       const approve = async (change: object, oldPlan?: string) => {
@@ -3647,6 +3647,166 @@ describe("Web2 owner upgrade approval", () => {
     assert.deepEqual(extractConfiguredMirrors(returned.graph), full);
     assert.equal(await act(returned, a, "renew"), "renewed");
     assert.equal(provider.target(), "/ipfs/" + b.rootCid);
+    const settings = async (installation: Awaited<ReturnType<typeof site>>, policy: Web2RuntimeBindingPolicy,
+      page: typeof a, transport = provider) => {
+      const folder = dirname(installation.path);
+      await writePrivateFile(join(folder, "filebase-ipns.token"), "invented-token");
+      const { act: openPage } = pair.session(b.rootCid, dirname(folder), transport);
+      const saved = () => readFile(installation.path, "utf8").then(raw => JSON.parse(raw));
+      const point = (root: string) => { transport.importPage(root); transport.restore(); };
+      const click = () => openPage(policy, page, async setup => {
+        const model = ensPageState(await setup.read(selection));
+        assert.equal(model?.blocked, undefined);
+        assert.equal(model?.publishInput?.expectedRootCid, b.rootCid);
+        assert.equal(model?.publishInput?.expectedCarSha256, b.body.receipt.carSha256);
+        return JSON.stringify(model?.publishInput);
+      });
+      const submit = (input: string, listed = extractConfiguredMirrors(policy.graph)) => openPage(policy, page,
+        async setup => (await setup.act("ens-publish", JSON.parse(input), selection)).state, listed);
+      const refuse = () => assert.rejects(installation.command("--previous-ens-page"),
+        { stderr: /web2_upgrade_ens_page_changed/ });
+      const renew = () => openPage(policy, page, "renew");
+      const confirmOnly = async () => {
+        const before = await saved(), count = transport.writes.length;
+        point(selections[0]!);
+        assert.equal(await renew(), "skipped");
+        point(b.rootCid);
+        const confirm = await click();
+        assert.equal(await submit(confirm), "confirmed");
+        assert.deepEqual((await saved()).published, before.published);
+        assert.deepEqual((await saved()).transition, before.transition);
+        assert.deepEqual((await saved()).renewal, before.renewal);
+        assert.equal(transport.writes.length, count);
+        return confirm;
+      };
+      return { openPage, saved, point, click, submit, refuse, renew, confirmOnly };
+    };
+
+    await t.test("retry an older uncertain B while the reviewed return to A still waits", async () => {
+      const waiting = await site(a, returned);
+      await waiting.sync();
+      const { openPage, saved, point, click, submit, refuse, renew, confirmOnly } = await settings(waiting, returned, a);
+      const stale = await confirmOnly();
+      provider.dropReply();
+      assert.equal(await renew(), "failed");
+      assert.equal(await renew(), "renewed");
+      const before = await saved(), count = writes.length;
+      assert.equal(before.pendingWrite.refreshed, true);
+      // An older writer did not say whether this was only an observation.
+      const legacy = { ...before, transition: { ...before.transition, pending: true } };
+      await writePrivateFile(waiting.path, JSON.stringify(legacy));
+      assert.equal(await renew(), "skipped");
+      await refuse();
+      await assert.rejects(submit(stale), /unconfirmed/);
+      assert.deepEqual(await saved(), legacy);
+      const retry = await click();
+      assert.notEqual(retry, stale);
+      await assert.rejects(submit(retry, [a.rootCid]));
+      await assert.rejects(submit(retry, [b.rootCid]));
+      for (const file of [a.file, b.file, a.body.carFile, b.body.carFile]) {
+        const bytes = await readFile(file);
+        await writeFile(file, "changed");
+        try { await assert.rejects(submit(retry)); }
+        finally { await writeFile(file, bytes); }
+      }
+      provider.fetcher = async (request, init) =>
+        new URL(request instanceof Request ? request.url : request).pathname.endsWith("/pin/ls")
+          ? Response.json({ Keys: {} }) : send(request, init);
+      try { await assert.rejects(submit(retry)); }
+      finally { provider.fetcher = send; }
+      point(selections[0]!);
+      try { await assert.rejects(submit(retry)); }
+      finally { point(b.rootCid); }
+      assert.equal(writes.length, count);
+      assert.deepEqual(await saved(), legacy);
+      provider.dropReply(false);
+      await assert.rejects(submit(retry), /unconfirmed/);
+      const lost = await saved();
+      assert.equal(lost.pendingWrite.refreshed, undefined);
+      assert.equal(lost.pendingWrite.startedAt, before.pendingWrite.startedAt);
+      assert.deepEqual(lost.published, before.published);
+      assert.equal(await renew(), "skipped");
+      await refuse();
+      assert.equal(await submit(await click()), "published");
+      const recovered = await saved();
+      assert.deepEqual(recovered.transition, before.transition);
+      assert.equal(recovered.publicationPin, before.publicationPin);
+      assert.equal(recovered.pendingWrite.refreshed, true);
+      assert(recovered.published.publishedAt > before.published.publishedAt);
+      await assert.rejects(submit(retry));
+      await openPage(returned, a, async setup => {
+        const view = await setup.read(selection);
+        assert.equal(view.published?.rootCid, b.rootCid);
+        assert.equal(ensPageState(view)?.publishInput?.expectedRootCid, a.rootCid);
+        return "waiting";
+      });
+      assert.equal((await waiting.command("--previous-ens-page")).ensPageChange.file, b.file);
+      assert.equal(await renew(), "renewed");
+      assert((await saved()).renewal.lastSuccessAt > recovered.published.publishedAt);
+      assert.deepEqual(writes.slice(count), Array(3).fill("/ipfs/" + b.rootCid));
+    });
+
+    await t.test("retry B after cancelling an unpublished C distinct from historical A", async () => {
+      const c = await pair.build("37".repeat(20));
+      const start = await site(a, undefined, [a.rootCid]);
+      const folder = dirname(start.path);
+      await writePrivateFile(join(folder, "filebase-ipns.token"), "invented-token");
+      const history = pair.session(a.rootCid, dirname(folder));
+      assert.equal(await history.act(start.fx.priorPolicyBody, a, "publish"), "published");
+      const live = (await start.approve(await start.command("--update-ens-page"))).request.successorPolicyBody;
+      assert.equal(await history.act(live, b, "publish"), "published");
+      const propose = await site(b, live, [], c);
+      const publishedB = await readFile(start.path, "utf8");
+      await writePrivateFile(propose.path, publishedB);
+      const proposed = (await propose.approve(await propose.command("--update-ens-page"))).request.successorPolicyBody;
+      const cancel = await site(c, proposed);
+      await writePrivateFile(cancel.path, publishedB);
+      const kept = (await cancel.approve(await cancel.command("--previous-ens-page"))).request.successorPolicyBody;
+      assert.equal(kept.target.ensPageChange?.keepPublished, true);
+      assert.equal(kept.target.ensPageChange?.from.rootCid, c.rootCid);
+      assert.deepEqual(extractConfiguredMirrors(kept.graph), [a.rootCid, b.rootCid, c.rootCid]);
+      const current = await site(b, kept);
+      await writePrivateFile(current.path, publishedB);
+      const transport = history.provider;
+      const { saved, point, click, submit, refuse, renew, confirmOnly } = await settings(current, kept, b, transport);
+      const before = await saved(), count = transport.writes.length;
+      assert.equal(before.transition.from, a.rootCid);
+      pair.advanceDays(2);
+      transport.dropReply(false);
+      await assert.rejects(submit(await click()), /unconfirmed/);
+      assert.equal(await renew(), "skipped");
+      await refuse();
+      const retry = await click();
+      assert.equal(await submit(retry), "published");
+      const recovered = await saved();
+      assert.deepEqual(recovered.transition, before.transition);
+      assert.equal(recovered.publicationPin, before.publicationPin);
+      assert.equal(recovered.published.rootCid, b.rootCid);
+      assert(recovered.published.publishedAt > before.published.publishedAt);
+      assert.equal((await current.command("--previous-ens-page")).ensPageChange.file, c.file);
+      await confirmOnly();
+      assert.equal(await renew(), "renewed");
+      assert((await saved()).renewal.lastSuccessAt > recovered.published.publishedAt);
+      point(a.rootCid);
+      assert.equal(await renew(), "skipped");
+      const recover = await click();
+      for (const file of [a.file, b.file, c.file, a.body.carFile, b.body.carFile, c.body.carFile]) {
+        const bytes = await readFile(file);
+        await writeFile(file, "changed");
+        try { await assert.rejects(submit(recover)); }
+        finally { await writeFile(file, bytes); }
+      }
+      for (const absent of [a, b, c]) {
+        await assert.rejects(submit(recover, [a, b, c].filter(p => p !== absent).map(p => p.rootCid)));
+      }
+      point(c.rootCid);
+      await assert.rejects(submit(recover));
+      assert.deepEqual(transport.writes.slice(count), Array(3).fill("/ipfs/" + b.rootCid));
+      point(a.rootCid);
+      assert.equal(await submit(await click()), "published");
+      assert.equal(transport.target(), "/ipfs/" + b.rootCid);
+      assert.deepEqual(transport.writes.slice(count), Array(4).fill("/ipfs/" + b.rootCid));
+    });
     await t.test("confirm and renew B after cancelling the reviewed return to A", async cases => {
       const cancel = await site(a, returned);
       await cancel.sync();
