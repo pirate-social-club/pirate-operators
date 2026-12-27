@@ -161,9 +161,22 @@ for (const mode of ["Add", "Refresh"]) test(mode + " acknowledgement lost across
     expect(store.study(renamed)).toBeUndefined();
     expect(store.queued()).toEqual([]);
     expect(store.reserved()).toBe(amount);
-    // Only a new deliberate request may target a verified later revision.
-    expect(store.phase(store.manual(renamed, owner, randomUUID(), f.link))).toBe("queued");
+    // A different request, edit, or owner cannot escape an unresolved dispatch.
+    const fresh = randomUUID();
+    expect(() => store.manual(renamed, owner, fresh, f.link)).toThrow("trivia_busy");
+    expect(store.manualReceipt(renamed, owner, fresh)?.state).toBe("refused");
+    policy.ownerId = "successor";
+    restart();
+    expect(() => store.manual(renamed, policy.ownerId, randomUUID(), f.link)).toThrow("trivia_busy");
+    expect(() => store.published(renamed, f.link)).toThrow("trivia_busy");
+    await run(id);
+    expect(store.phase(id)).toBe("uncertain");
     expect(store.reserved()).toBe(amount);
+    expect(store.queued()).toEqual([]);
+    expect(store.study(renamed)).toBeUndefined();
+    expect(f.stages.slice(attempts)).toEqual(["write"]);
+    expect(f.requests).toHaveLength(reads);
+    expect(db.prepare("SELECT count(*) AS n FROM trivia_jobs").get()?.n).toBe(mode === "Refresh" ? 2 : 1);
   } finally {
     await Promise.all([first.close(), second.close()]);
     if (db.isOpen) db.close();

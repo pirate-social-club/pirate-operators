@@ -14,11 +14,10 @@ import { validatePost } from "../../packages/community/post-manifest.ts";
 import { triviaFixture } from "./trivia-manual.ts";
 
 const origin = "https://fixture.invalid";
-const community = hashJson("fixture");
 const owner = "operator";
 const model = "simulator";
 
-export async function privateFixture(t: TestContext, connected = true) {
+export async function privateFixture(t: TestContext, connected = true, community: string = hashJson("fixture")) {
   const root = await mkdtemp(join(tmpdir(), "private-trivia-"));
   const file = join(root, "community-trivia", "jobs.db");
   const key = randomBytes(32);
@@ -82,7 +81,8 @@ export async function privateFixture(t: TestContext, connected = true) {
         job: { ...identity, id: "publication:" + submissionId, author, inputHash: hashJson({ submissionId }), phase: "published", manifestDigest },
         manifest,
         receipt: { ...identity, manifestDigest: state.proof ? manifestDigest : hashJson("another"), transaction: state.emptyTransaction ? "0x" + "0".repeat(64) : hashJson(id), final: true },
-        current: { community, postId: id, visible: state.visible, withdrawn: false, quarantined: state.quarantined, title: state.title, artist: f.host.post.artist, ordinal: state.ordinal },
+        current: { community, postId: id, visible: state.visible, withdrawn: false, quarantined: state.quarantined, title: state.title, artist: f.host.post.artist, ordinal: state.ordinal,
+          eventId: hashJson([id, state.ordinal]).slice(2, 34) },
       };
     },
     now: () => state.now,
@@ -121,7 +121,7 @@ export async function privateFixture(t: TestContext, connected = true) {
   }
   if (connected) { await save("openrouter"); await save("genius"); }
   async function request(body?: object, id = "post", extra = {}) {
-    const response = await opened!.handle(new Request(path + hashJson(id), {
+    const response = await opened!.handle(new Request(path + (id.startsWith("0x") ? id : hashJson(id)), {
       headers: { ...headers, ...extra }, method: body ? "POST" : "GET", body: body ? JSON.stringify(body) : undefined,
     }));
     assert.equal(response.headers.get("cache-control"), "no-store");

@@ -154,11 +154,13 @@ test("dispatched crash, lost completion reply and busy final commit are terminal
 });
 
 test("a superseded dispatch can neither publish nor reclaim its budget", async t => {
-  const { f, store, post, run, open } = setup(t, 34);
+  const { f, store, post, run, open, policy, db } = setup(t, 34);
   const newer = { ...post, order: 2, postRevision: "new" };
   const id = store.published(post, f.link);
   const other = open();
+  let completions = 0;
   f.host.complete = async () => {
+    completions++;
     other.store.register(newer);
     return {};
   };
@@ -170,11 +172,33 @@ test("a superseded dispatch can neither publish nor reclaim its budget", async t
   assert.throws(() => store.register({ ...newer, postId: "wrong" }));
   assert.throws(() => store.register({ ...newer, order: 1, postRevision: "older" }));
   assert.throws(() => store.published(post, f.link));
-  const next = store.published(newer, f.link);
-  await assert.rejects(run(next));
-  assert.equal(store.phase(next), "failed");
+  const calls = f.requests.length;
+  assert.throws(() => store.published(newer, f.link), /trivia_busy/);
   assert.equal(store.reserved(), 34);
-  assert.equal(store.study(newer), undefined);
+  db.close();
+  other.db.close();
+  policy.ownerId = "successor";
+  const next = open();
+  next.store.recover();
+  assert.throws(() => next.store.published(newer, f.link), /trivia_busy/);
+  assert.throws(() => next.store.manual(newer, "successor", "new", f.link), /trivia_busy/);
+  await next.run(id);
+  assert.deepEqual(next.store.queued(), []);
+  assert.equal(next.store.phase(id), "uncertain");
+  assert.equal(next.store.reserved(), 34);
+  assert.equal(next.store.study(newer), undefined);
+  assert.equal(f.requests.length, calls);
+  assert.equal(next.db.prepare("SELECT count(*) AS n FROM trivia_jobs").get()?.n, 1);
+
+  // The earlier dispatch also consumed the shared allowance for other songs.
+  const separate = { ...post, postId: "separate", submissionId: "separate" };
+  next.store.register(separate);
+  const second = next.store.published(separate, f.link);
+  await assert.rejects(next.run(second));
+  assert.equal(next.store.phase(second), "failed");
+  assert.equal(next.store.reserved(), 34);
+  assert.equal(next.store.study(separate), undefined);
+  assert.equal(completions, 1);
 });
 
 test("owner revocation, exact prices and UTC day are checked before each completion", async t => {
@@ -444,4 +468,20 @@ test("a storage fault inside the recording lookup is not a provider refusal", as
   assert.equal(store.reserved(), 0);
   store.recover();
   assert.equal(store.phase(id), "queued");
+});
+
+test("a before-dispatch supersession is definitive and retires the stale claim", async t => {
+  const { post, f, store, run } = setup(t);
+  const id = store.published(post, f.link);
+  const old = store.claim(id)!;
+  const updated = { ...post, order: 2, postRevision: "edited" };
+  store.register(updated);
+  assert.equal(store.phase(id), "stale");
+  assert.throws(() => store.finish(old), /trivia_fenced/);
+  assert.equal(store.reserved(), 0);
+  const fresh = store.published(updated, f.link);
+  await run(fresh);
+  assert.equal(store.phase(fresh), "done");
+  assert.equal(store.study(updated)?.questions.length, 2);
+  assert.equal(store.study(post), undefined);
 });

@@ -1,0 +1,107 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import type { TestContext } from "node:test";
+import { Miniflare } from "miniflare";
+import { filesLostGuard } from "../../packages/community/lost-files.ts";
+import { songChangeApi } from "../../services/song-changes.ts";
+import { orderJournal, readAcceptedPublication, type AcceptedChange, type AcceptedTip } from "../../services/trivia-publication-order.ts";
+import { web2FirstSongFixture } from "./web2-first-song.ts";
+
+export async function orderFixture(t: TestContext, mode: "artist" | "empty" | "legacy") {
+  const root = mkdtempSync(join(tmpdir(), "trivia-order-"));
+  const d1Persist = join(root, "application");
+  const runtime = new Miniflare({
+    modules: true, script: "export default {fetch(){throw Error('unused')}}",
+    compatibilityDate: "2026-08-06", d1Databases: ["DB"], d1Persist, r2Buckets: ["MEDIA"],
+  });
+  let reader: DatabaseSync | undefined;
+  let close: (() => Promise<void>) | undefined;
+  t.after(async () => {
+    reader?.close();
+    try { await close?.(); }
+    finally { await runtime.dispose(); rmSync(root, { recursive: true, force: true }); }
+  });
+  const app = await web2FirstSongFixture({ runtime, http: true, authorizationVersion: 2 });
+  close = app.close;
+  const { db, deployment, configuration } = app.application;
+  const issued = configuration(), community = issued.communityId, origin = deployment.origin;
+  const owner = await app.login(), member = await app.login("other");
+  const controller = owner.session.mossAddress.toLowerCase() === issued.controller.toLowerCase()
+    ? owner : await app.login("controller");
+  const install = async () => {
+    for (const sql of orderJournal) await db.prepare(sql).run();
+  };
+  if (mode !== "legacy") await install();
+  const headers = { "content-type": "application/json" };
+  const artist = mode === "empty" ? null : "Harbor Lights";
+  const published = await app.publish(owner, {
+    async beforeSeal(id) {
+      if (!artist) return;
+      const saved = await owner.write("/api/uploads/" + id + "/artist", "PUT", JSON.stringify({ artist }), headers);
+      assert.equal(saved.status, 200, await saved.clone().text());
+    },
+  });
+  if (mode === "legacy") await install();
+  const { post, receipt } = await app.assertPublicSong(published);
+  const id = post.manifest.postId, key = "publicSong:" + community + ":" + id;
+  const at = Date.now();
+
+  // Only this fixture's newly created file is opened. The live application's
+  // D1 storage is not accessible through the private host.
+  const files = readdirSync(d1Persist, { recursive: true }).filter(name => name.endsWith(".sqlite"));
+  assert.equal(files.length, 1);
+  function reopen() {
+    reader?.close();
+    reader = new DatabaseSync(join(d1Persist, files[0]!), { readOnly: true });
+  }
+  reopen();
+
+  // The observer sees successful commands and the public proof. It records
+  // just the new event token once per acceptance, never on read or reopen.
+  const changes: AcceptedChange[] = [];
+  async function observe(change: Omit<AcceptedChange, "eventId">) {
+    const eventId = await db.prepare("SELECT event FROM trivia_edit_history WHERE song=? AND ordinal=?")
+      .bind(key, changes.length + 1).first<string>("event");
+    if (mode !== "legacy") assert.ok(eventId);
+    changes.push({ ...change, eventId: eventId ?? "" });
+  }
+  await observe({ title: "Actual Web2 first song", artist, withdrawn: false });
+  let witnessed: AcceptedTip | undefined;
+  function accept(expected: number) {
+    assert.equal(changes.length, expected);
+    witnessed = {
+      issued, current: configuration(), visible: true, id, submission: published.submissionId,
+      inputHash: published.job.input_hash, transaction: post.transactionHash, blockHash: receipt.blockHash,
+      blockNumber: receipt.blockNumber.toString(), changes: changes.slice(),
+    };
+  }
+  async function change(body: { title?: string; artist?: string }, refused = false) {
+    const caller = refused ? member : controller, renaming = "title" in body;
+    const result = await songChangeApi(new Request(origin + "/api/operator/songs/" + id + (renaming ? "/title" : "/withdraw"), {
+      method: "POST", body: JSON.stringify(body),
+      headers: { ...headers, origin, cookie: caller.cookie, "x-csrf-token": caller.session.csrf },
+    }), { db, context: { communityId: community, origin }, freshConfiguration: app.application.liveConfiguration, now: () => at });
+    assert.ok(result && "postId" in result && result.postId === id);
+    const previous = changes.at(-1)!;
+    if (previous.withdrawn) return;
+    await observe({
+      title: body.title?.trim() ?? previous.title,
+      artist: body.artist === undefined ? previous.artist : body.artist.trim() || null,
+      withdrawn: !renaming,
+    });
+  }
+  async function retrySeal() {
+    const result = await owner.write("/api/uploads/" + published.submissionId + "/seal", "POST", "{}", headers);
+    assert.equal(result.status, 202, await result.clone().text());
+  }
+  return {
+    id, community, db, change, retrySeal, accept, reopen, lost: filesLostGuard(community, id),
+    tip: () => { assert.ok(witnessed); return witnessed; },
+    read: (proof = witnessed) => readAcceptedPublication(reader!, proof),
+    stored: () => db.prepare("SELECT value FROM karaoke_state WHERE key=?").bind(key).first<string>("value"),
+    count: () => db.prepare("SELECT COUNT(*) AS n FROM trivia_edit_history WHERE song=?").bind(key).first<number>("n"),
+  };
+}

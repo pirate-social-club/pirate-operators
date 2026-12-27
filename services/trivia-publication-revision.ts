@@ -15,7 +15,7 @@ export interface PublicationEvidence {
   manifest: unknown;
   receipt: Identity & { manifestDigest: string; transaction: string; final: boolean };
   current: { community: string; postId: string; visible: boolean; withdrawn: boolean; quarantined: boolean;
-    title: string; artist: string | null; ordinal: number };
+    title: string; artist: string | null; ordinal: number; eventId: string };
 }
 
 const digest = (value: string) => typeof value === "string" && /^0x[0-9a-f]{64}$/.test(value) && !/^0x0+$/.test(value);
@@ -25,7 +25,7 @@ export function publicationRevision(communityId: string, postId: string, proof?:
     requireJob(proof, "denied");
     const { accepted, job, receipt, current } = proof;
     const { submissionId, author, requestHash, input, profile } = accepted;
-    const { title, artist, ordinal: order } = current;
+    const { title, artist, ordinal: order, eventId } = current;
     const manifest = validatePost(proof.manifest);
     const audio = manifest.media.find(media => media.role === "audio");
     const hashes = [requestHash, job.inputHash, job.manifestDigest, receipt.transaction];
@@ -41,9 +41,9 @@ export function publicationRevision(communityId: string, postId: string, proof?:
       manifest.authorId === author && hashJson(manifest) === job.manifestDigest &&
       job.manifestDigest === receipt.manifestDigest && receipt.final === true &&
       current.visible === true && current.withdrawn === false && current.quarantined === false &&
-      Number.isSafeInteger(order) && order > 0, "denied");
+      Number.isSafeInteger(order) && order > 0 && typeof eventId === "string" && /^[a-f0-9]{32}$/.test(eventId), "denied");
     const postRevision = createHash("sha256").update(JSON.stringify([
-      "trivia-publication/1", communityId, postId, submissionId, author, ...hashes, title, artist, order,
+      "trivia-publication/2", communityId, postId, submissionId, author, ...hashes, title, artist, order, eventId,
     ])).digest("hex");
     return { communityId, postId, postRevision, submissionId, title, artist, order };
   } catch { throw new TriviaFault("denied"); }

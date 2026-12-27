@@ -368,3 +368,116 @@ test("close drains a dispatched wake without announcing a finished batch", { tim
   assert.equal(x.phase(), "uncertain");
   assert.equal(x.ledger().cents, 34);
 });
+
+test("a lost completion holds the post across a rename, a reversion and owner transfer without a new quote", async t => {
+  const x = await privateFixture(t);
+  const first = await x.prepare();
+  await x.request({ op: "admit", ...first });
+  x.state.fail = true;
+  await x.host().wake();
+  assert.equal(x.phase(), "uncertain");
+  const reads = x.f.requests.length, title = x.state.title;
+  let quotes = 0;
+  const quote = x.installation.quote;
+  x.installation.quote = pair => { quotes++; return quote(pair); };
+  for (const next of ["Edited song", title]) {
+    x.state.title = next;
+    x.state.ordinal++;
+    if (next === title) x.state.owner = "successor";
+    const session = { "x-fixture-principal": x.state.owner };
+    await x.reopen();
+    const view = await x.request(undefined, "post", session);
+    assert.equal(view.state, "held");
+    assert.notEqual(view.revision, first.revision);
+    assert.equal(view.request, undefined);
+    assert.equal(view.hold, undefined);
+    assert.equal((await x.request({ op: "release", revision: view.revision, hold: "a".repeat(64) }, "post", session)).state, "unconfirmed");
+    for (const action of [{ url: x.f.link }, {}])
+      assert.equal((await x.request({ op: "prepare", revision: view.revision, ...action }, "post", session)).status, 409);
+    assert.equal((await x.request({ op: "admit", ...first }, "post", session)).status, 403);
+    await x.host().wake();
+    assert.equal(x.state.calls, 1);
+    assert.equal(x.f.requests.length, reads);
+    assert.equal(quotes, 0);
+    assert.deepEqual(x.ledger(), { jobs: 1, cents: 34 });
+  }
+});
+
+test("an old prepared action requires explicit abandonment after an edit, then only fresh work can run", async t => {
+  const x = await privateFixture(t);
+  const old = await x.prepare();
+  x.state.ordinal++;
+  await x.reopen();
+  const { state, revision, hold } = await x.request();
+  assert.equal(state, "held");
+  assert.match(hold, /^[a-f0-9]{64}$/);
+  assert.equal((await x.request({ op: "prepare", revision, url: x.f.link })).status, 409);
+  assert.equal((await x.request({ op: "release", revision, hold: "0".repeat(64) })).state, "unconfirmed");
+  assert.equal((await x.request({ op: "release", revision, hold })).state, "abandoned");
+  await x.reopen();
+  assert.equal((await x.request({ op: "admit", ...old })).status, 403);
+  assert.deepEqual(x.ledger(), { jobs: 0, cents: 0 });
+  const action = await x.prepare();
+  assert.equal((await x.request({ op: "admit", ...action })).state, "running");
+  assert.notEqual((await x.request({ op: "release", revision, hold })).state, "abandoned");
+  await x.host().wake();
+  assert.equal((await x.request({ op: "receipt", revision, request: action.request })).state, "done");
+  x.state.ordinal++;
+  const resolved = await x.prepare();
+  assert.notEqual(resolved.revision, revision);
+  assert.equal((await x.request({ op: "admit", ...resolved })).state, "running");
+  await x.host().wake();
+  assert.deepEqual(x.ledger(), { jobs: 2, cents: 68 });
+});
+
+test("a successor can only release an old unadmitted request and an edit retires a queued job", async t => {
+  const x = await privateFixture(t);
+  const old = await x.prepare();
+  x.state.ordinal++;
+  x.state.owner = "successor";
+  const session = { "x-fixture-principal": x.state.owner };
+  const view = await x.request(undefined, "post", session);
+  assert.equal(view.state, "held");
+  assert.equal(view.request, undefined);
+  assert.equal((await x.request({ op: "receipt", revision: view.revision, request: old.request }, "post", session)).state,
+    "unconfirmed");
+  const release = { op: "release", revision: view.revision, hold: view.hold };
+  assert.equal((await x.request(release, "post", session)).state, "abandoned");
+  x.state.owner = "operator";
+  const queued = await x.prepare();
+  await x.request({ op: "admit", ...queued });
+  x.state.ordinal++;
+  const pending = await x.request();
+  assert.equal(pending.state, "held");
+  assert.equal(pending.hold, undefined);
+  assert.equal((await x.request({ op: "prepare", revision: pending.revision, url: x.f.link })).status, 409);
+  assert.equal(x.phase(), "queued");
+  await x.host().wake();
+  assert.equal(x.phase(), "failed");
+  const fresh = await x.prepare();
+  assert.equal(x.state.calls, 0);
+  assert.equal(x.f.requests.length, 0);
+  assert.equal((await x.request()).request, fresh.request);
+  assert.equal((await x.request({ op: "admit", ...queued })).status, 403);
+  assert.deepEqual(x.ledger(), { jobs: 1, cents: 0 });
+});
+
+test("a restored post cannot inspect or release an intent at a higher saved position", async t => {
+  const x = await privateFixture(t);
+  const old = await x.request();
+  x.state.ordinal = 2;
+  await x.prepare();
+  x.state.owner = "successor";
+  const session = { "x-fixture-principal": x.state.owner };
+  const held = await x.request(undefined, "post", session);
+  assert.ok(held.hold);
+  await x.reopen();
+  x.state.ordinal = 1;
+  assert.equal((await x.request(undefined, "post", session)).status, 403);
+  assert.equal((await x.request({ op: "release", revision: old.revision, hold: held.hold }, "post", session)).status, 403);
+  x.state.ordinal = 2;
+  x.state.title = "Different at the same position";
+  assert.equal((await x.request(undefined, "post", session)).status, 403);
+  x.state.title = x.f.host.post.title;
+  assert.equal((await x.request(undefined, "post", session)).hold, held.hold);
+});

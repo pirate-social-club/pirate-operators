@@ -163,15 +163,19 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
   function register(post: Binding) {
     write(() => registerCurrent(post));
   }
-  function registerCurrent(post: Binding) {
-    const key = binding(post);
-    if (current(key)) return;
-    const before = db.prepare("SELECT * FROM trivia_posts WHERE community=? AND post=? ORDER BY ordinal DESC LIMIT 1")
+  function position(post: Binding, key: string, fault: "fenced" | "denied") {
+    const before = db.prepare("SELECT binding,submission,ordinal,active FROM trivia_posts WHERE community=? AND post=? ORDER BY ordinal DESC LIMIT 1")
       .get(community, post.postId);
-    requireJob(!before || Number(before.ordinal) < post.order, "fenced");
+    if (before?.binding === key && before.active) return before;
+    requireJob(!before || (Number(before.ordinal) < post.order && before.submission === post.submissionId), fault);
     requireJob(!db.prepare(`SELECT 1 FROM trivia_posts WHERE community=? AND
       ((post=? AND revision=?) OR (post<>? AND submission=?))`)
-      .get(community, post.postId, post.postRevision, post.postId, post.submissionId), "invalid");
+      .get(community, post.postId, post.postRevision, post.postId, post.submissionId), fault === "denied" ? "denied" : "invalid");
+    return before;
+  }
+  function registerCurrent(post: Binding) {
+    const key = binding(post), before = position(post, key, "fenced");
+    if (before?.binding === key) return;
     if (before?.active) retire(String(before.binding), "supersede");
     db.prepare("INSERT INTO trivia_posts(binding,community,post,revision,submission,ordinal) VALUES(?,?,?,?,?,?)")
       .run(key, community, post.postId, post.postRevision, post.submissionId, post.order);
@@ -202,15 +206,26 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
   // itself is the only admission receipt. No request lookup mutates this pair.
   function privateOwner(post: Binding, owner: string) {
     requireJob(authority && text(owner) && authority.owner(post) === owner, "denied");
+    position(post, binding(post), "denied");
     return authority;
   }
-  function findIntent(key: string, id?: string) {
-    const filter = id ? "i.id=?" : "i.abandoned=0 AND (j.id IS NULL OR " + unresolved + ")";
+  function findIntent(key: string, id: string) {
     return db.prepare(`SELECT i.*,j.phase FROM trivia_intents i LEFT JOIN trivia_jobs j ON j.id=i.id
-      WHERE i.binding=? AND ${filter}`).get(key, ...(id ? [id] : [])) as unknown as Intent | undefined;
+      WHERE i.binding=? AND i.id=?`).get(key, id) as unknown as Intent | undefined;
   }
-  function occupied(key: string) {
-    return !!findIntent(key) || !!db.prepare("SELECT 1 FROM trivia_jobs WHERE binding=? AND " + unresolved).get(key);
+  // A different revision can retire work, but it cannot settle an unanswered
+  // provider call. Inspect jobs first, including automatic and retired ones.
+  function postHold(postId: string, except = "") {
+    return db.prepare(`SELECT j.id AS id,j.binding,1 AS admitted
+        FROM trivia_posts p JOIN trivia_jobs j ON j.binding=p.binding
+        WHERE p.community=? AND p.post=? AND j.id<>? AND ${unresolved}
+      UNION ALL
+      SELECT i.id,i.binding,0 AS admitted
+        FROM trivia_posts p JOIN trivia_intents i ON i.binding=p.binding
+        WHERE p.community=? AND p.post=? AND i.id<>? AND i.abandoned=0
+          AND NOT EXISTS(SELECT 1 FROM trivia_jobs j WHERE j.id=i.id)
+      ORDER BY admitted DESC,id LIMIT 1`)
+      .get(community, postId, except, community, postId, except) as { id: string; binding: string; admitted: number } | undefined;
   }
   function matchingSettings(intent: Intent) {
     requireJob(authority, "denied");
@@ -235,6 +250,7 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
   const holdId = (intent: Intent) => hash(["release", intent.binding, intent.id]);
   function describe(intent: Intent) {
     const state = intent.abandoned ? "abandoned" : intent.phase === null ? "prepared" :
+      intent.phase === "stale" ? "stale" :
       intent.phase === "done" || intent.phase === "failed" || intent.phase === "uncertain" ? intent.phase : "running";
     return { request: intent.request, state };
   }
@@ -243,23 +259,34 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
     const key = binding(post);
     const row = current(key);
     requireJob(request === undefined || text(request), "invalid");
-    const intent = row && findIntent(key, request === undefined ? undefined : manualId(request));
-    if (intent && intent.owner === owner) return describe(intent);
-    if (request !== undefined) return { state: "unconfirmed" };
-    if (intent || occupied(key)) return { state: "held", hold: intent?.phase === null ? holdId(intent) : undefined };
-    return { state: "none", linked: !!row?.snapshot };
+    if (request !== undefined) {
+      const exact = row && findIntent(key, manualId(request));
+      return exact && exact.owner === owner ? describe(exact) : { state: "unconfirmed" };
+    }
+    const hold = postHold(post.postId);
+    if (!hold) return { state: "none", linked: !!row?.snapshot };
+    const intent = findIntent(hold.binding, hold.id);
+    if (row && intent?.binding === key && intent.owner === owner) return describe(intent);
+    return { state: "held", hold: !hold.admitted && intent ? holdId(intent) : undefined };
   }
   function abandon(post: Binding, owner: string, target: { request: string } | { hold: string }) {
     return write(() => {
       privateOwner(post, owner);
       const key = binding(post);
-      const own = "request" in target;
-      const intent = current(key) && findIntent(key, own ? manualId(target.request) : undefined);
-      if (!intent || (own ? intent.owner !== owner : intent.owner === owner || holdId(intent) !== target.hold))
-        return { state: "unconfirmed" };
-      if (intent.phase !== null) return own ? describe(intent) : { state: "held" };
-      db.prepare("UPDATE trivia_intents SET abandoned=1 WHERE id=?").run(intent.id);
-      return { state: "abandoned" };
+      let intent: Intent | undefined;
+      if ("request" in target) {
+        intent = current(key) && findIntent(key, manualId(target.request));
+        if (!intent || intent.owner !== owner) return { state: "unconfirmed" };
+        if (intent.phase !== null) return describe(intent);
+      } else {
+        const hold = postHold(post.postId);
+        if (hold && !hold.admitted) intent = findIntent(hold.binding, hold.id);
+        if (!intent || intent.phase !== null || (intent.binding === key && intent.owner === owner) ||
+            holdId(intent) !== target.hold) return { state: "unconfirmed" };
+      }
+      const result = db.prepare(`UPDATE trivia_intents SET abandoned=1 WHERE id=? AND abandoned=0
+        AND NOT EXISTS(SELECT 1 FROM trivia_jobs WHERE id=?)`).run(intent.id, intent.id);
+      return { state: result.changes || intent.abandoned ? "abandoned" : "unconfirmed" };
     });
   }
   function action(post: Binding, owner: string, url?: string) {
@@ -272,8 +299,9 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
     return write(() => {
       const gate = privateOwner(post, owner);
       const { key, reference, digest } = action(post, owner, url);
+      // A new request must not resolve an existing job as a side effect.
+      requireJob(!postHold(post.postId), "busy");
       registerCurrent(post);
-      requireJob(!occupied(key), "busy");
       requireJob(!!current(key)?.snapshot === !reference, "invalid");
       const pair = gate.settings(), q = freshQuote(pair);
       requireJob(Math.min(pair.dailyCents, q.creditCeiling) > reserved(q.day), "budget");
@@ -301,12 +329,12 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
       if (existing) return existing;
       const { key, digest, reference } = action(post, owner, url);
       const intent = findIntent(key, manualId(request))!;
+      requireJob(!postHold(post.postId, intent.id), "busy");
       const pair = matchingSettings(intent);
       const q = matchingQuote(intent, pair);
       requireJob(intent.expires > q.now, "denied");
       requireJob(Math.min(pair.dailyCents, q.creditCeiling) > reserved(q.day), "budget");
       requireJob(!!current(key)?.snapshot === !reference, "invalid");
-      requireJob(!db.prepare("SELECT 1 FROM trivia_jobs WHERE binding=? AND " + unresolved).get(key), "busy");
       db.prepare(`INSERT INTO trivia_jobs(id,binding,community,digest,owner,reference,phase,model,input,output)
         VALUES(?,?,?,?,?,?,'queued',?,?,?)`)
         .run(intent.id, key, community, digest, owner, reference, intent.model, intent.input, intent.output);
@@ -342,7 +370,7 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
       requireJob(text(p.model) && positive(p.inputNanoUsd) && positive(p.outputNanoUsd) &&
         Number.isSafeInteger(p.dailyCents) && p.dailyCents >= 0, "invalid");
       requireJob((owner !== null || !row.automatic) && (reference ? !row.snapshot : !!row.snapshot), "invalid");
-      if (occupied(key)) {
+      if (postHold(post.postId)) {
         if (owner) db.prepare("INSERT INTO trivia_busy VALUES(?,?,?)").run(id, digest, hash([key, owner]));
         return false;
       }
@@ -390,10 +418,11 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
     return row;
   }
   function access(row: Job, finishing = false): Policy {
+    const post = JSON.parse(row.binding) as Binding;
+    requireJob(!postHold(post.postId, row.id), "busy");
     if (authority) {
       const intent = findIntent(row.binding, row.id);
       requireJob(intent && !intent.abandoned && row.owner === intent.owner && row.digest === intent.digest, "denied");
-      const post = JSON.parse(row.binding) as Binding;
       privateOwner(post, intent.owner);
       const pair = matchingSettings(intent);
       if (!finishing) {
@@ -429,7 +458,8 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
   }
   function dispatch(ticket: Claim, quote: Quote, checked?: Snapshot) {
     write(() => {
-      const row = fence(ticket), p = access(row), bucket = day(p.now);
+      const row = fence(ticket);
+      const p = access(row), bucket = day(p.now);
       requireJob(p.model === row.model && p.inputNanoUsd === row.input && p.outputNanoUsd === row.output, "denied");
       const total = reserved(bucket);
       requireJob(Number.isSafeInteger(p.dailyCents) && p.dailyCents >= total, "budget");
