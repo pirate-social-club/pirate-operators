@@ -101,3 +101,57 @@ export async function verifierFixture(t: TestContext, dir: string,
   };
   return { state, read, installationTransport };
 }
+
+// Drive the same HTTPS boundary with controlled issue times and duplicate IDs.
+// The clock, when frozen, affects Date only. Network deadlines remain real.
+export async function verifierWire(t: TestContext, dir: string,
+  site: Parameters<typeof createRegistrarHnsReader>[0], url: string) {
+  const { createHnsVerifier } = await import("../../deploy/linux/hns-verifier.ts");
+  const { authenticate, newExchangeId } = await import("../../packages/community/hns-verifier-exchange.ts");
+  const leaf = await sharedLeaf(dir, "DNS:verifier.invalid", "verifier.invalid");
+  const cert = await readFile(leaf.tlsCertFile), key = await readFile(leaf.tlsKeyFile);
+  const secret = randomBytes(32);
+  const options = { site, cert, key, requestKey: secret.toString("hex"), answerKey: newExchangeId() };
+  async function listen() {
+    const server = createHnsVerifier(options);
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    return server;
+  }
+  let server = await listen();
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  function post(tag: string) {
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    return request({
+      method: "POST", path: "/check", host: "127.0.0.1", port: address.port, agent: false,
+      servername: "verifier.invalid", ca: cert,
+      headers: { "content-type": "application/json", "x-pirate-request": tag },
+    });
+  }
+  return {
+    async restart() {
+      server.close();
+      await once(server, "close");
+      server = await listen();
+    },
+    async partial() {
+      const wire = post(newExchangeId());
+      wire.on("error", () => {}); // The deadline destroys the connection.
+      const arrived = once(server, "request");
+      wire.write("{");
+      await arrived;
+      return wire;
+    },
+    async send(issuedAt = Date.now(), id = newExchangeId()) {
+      const body = Buffer.from(JSON.stringify({ url, issuedAt, id }));
+      const wire = post(await authenticate(secret, body));
+      const reply = once(wire, "response");
+      wire.end(body);
+      const [res] = await reply;
+      res.resume();
+      await once(res, "end");
+      return res.statusCode as number;
+    },
+  };
+}

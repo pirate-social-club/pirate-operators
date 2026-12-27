@@ -497,6 +497,7 @@ function parseQueryPacket(buf: Buffer): { id: number; rd: boolean; qname: string
 }
 
 interface WireServerFaults {
+  stall?: { open: Set<import("node:net").Socket>; udpPorts: Set<number> };
   aa?: boolean;
   ra?: boolean;
   tamperRrsigType?: number;
@@ -578,6 +579,13 @@ async function startSignedWireServer(options: {
 
   for (let attempt = 0; attempt < 5; attempt++) {
     tcpServer = createTcpServer((socket) => {
+      if (faults.stall) {
+        const { open } = faults.stall;
+        open.add(socket);
+        socket.on("close", () => open.delete(socket));
+        socket.resume();
+        return;
+      }
       let buf: Buffer = Buffer.alloc(0);
       socket.on("data", (chunk: Buffer) => {
         buf = buf.length === 0 ? Buffer.from(chunk) : Buffer.concat([buf, chunk]);
@@ -607,6 +615,10 @@ async function startSignedWireServer(options: {
     });
     if (bound) {
       udpSocket.on("message", (msg, rinfo) => {
+        if (faults.stall) {
+          faults.stall.udpPorts.add(rinfo.port);
+          return;
+        }
         const reply = buildReply(msg);
         udpSocket.send(reply, rinfo.port, rinfo.address);
       });
@@ -2585,39 +2597,30 @@ test("registrar Handshake readback requires fresh independent delegation and the
     }
   });
 
-  for (const failure of ["caller cancellation", "one malformed TCP answer"]) {
+  for (const failure of ["caller cancellation", "one malformed TCP answer", "reader deadline"]) {
     await t.test(failure + " closes all outstanding DNS sockets", async (t) => {
-      const host = "127.0.0.1";
       const open = new Set<import("node:net").Socket>();
       const udpPorts = new Set<number>();
-      const tcp = createTcpServer(socket => {
-        open.add(socket);
-        socket.on("close", () => open.delete(socket));
-        socket.resume();
-      });
-      tcp.listen(0, host);
-      await once(tcp, "listening");
-      const address = tcp.address();
-      assert.ok(address && typeof address !== "string");
-      const udp = dgram.createSocket("udp4");
+      dns.faults.stall = { open, udpPorts };
       t.after(() => {
+        delete dns.faults.stall;
         for (const socket of open) socket.destroy();
-        tcp.close();
-        udp.close();
       });
-      udp.on("message", (_, peer) => udpPorts.add(peer.port));
-      udp.bind(address.port, host);
-      await once(udp, "listening");
-      const pending = createHnsInstallationReader({ ...input, authorities: [{ ns, host, port: address.port }] });
+      const pending = createHnsInstallationReader(input);
       const stop = new AbortController();
+      const start = Date.now();
       const result = refused((url, init) => pending(url, { ...init, signal: stop.signal }));
       const until = Date.now() + 2000;
       while ((open.size < 6 || udpPorts.size < 6) && Date.now() < until) await delay(10);
       assert.equal(open.size, 6);
       assert.equal(udpPorts.size, 6);
       if (failure === "caller cancellation") stop.abort();
-      else [...open][0]!.write(Buffer.alloc(2));
+      if (failure === "one malformed TCP answer") [...open][0]!.write(Buffer.alloc(2));
       await result;
+      if (failure === "reader deadline") {
+        assert.ok(Date.now() - start >= 9900 && Date.now() - start < 12000);
+        assert.equal(stop.signal.aborted, false);
+      }
       const end = Date.now() + 1000;
       while (open.size && Date.now() < end) await delay(10);
       assert.equal(open.size, 0);
@@ -2627,6 +2630,10 @@ test("registrar Handshake readback requires fresh independent delegation and the
         probe.bind(port);
         await once(probe, "listening");
         probe.close();
+      }
+      if (failure === "reader deadline") {
+        delete dns.faults.stall;
+        await verify(pending);
       }
     });
   }
@@ -2718,6 +2725,7 @@ test("registrar Handshake readback requires fresh independent delegation and the
     const faults: string[] = [];
     const older = nowSeconds - 1200;
     const lag = "b".repeat(64);
+    const gate = Promise.withResolvers<void>();
     async function source(address: string) {
       const credential = randomBytes(24).toString("hex");
       const expected = "Basic " + Buffer.from("x:" + credential).toString("base64");
@@ -2735,6 +2743,7 @@ test("registrar Handshake readback requires fresh independent delegation and the
           res.writeHead(403).end();
           return;
         }
+        if (state.mode === "hold") await gate.promise;
         if (state.mode === "redirect") return res.writeHead(307, { Location: "/other" }).end();
         if (state.mode === "down") return res.writeHead(503).end("unavailable");
         if (state.mode === "stall") {
@@ -2844,6 +2853,99 @@ test("registrar Handshake readback requires fresh independent delegation and the
     assert.ok(b.state.closed);
     assert.equal(requests.length, siteCalls);
     assert.deepEqual(faults, []);
+
+    const { verifierWire } = await import("./fixtures/hns-verifier.ts");
+    const challenge = requests.at(-1)!;
+    b.state.mode = "ok";
+    await t.test("unfinished bodies leave authenticated check slots free and time out separately", async t => {
+      const wire = await verifierWire(t, dir, options, challenge);
+      const first = await wire.partial(), second = await wire.partial();
+      assert.equal(await wire.send(), 200);
+      assert.ok(!first.destroyed && !second.destroyed);
+      const third = await wire.partial(), fourth = await wire.partial();
+      const count = calls();
+      assert.equal(await wire.send(), 503);
+      assert.equal(calls(), count);
+      const waiting = [first, second, third, fourth];
+      const until = Date.now() + 3500;
+      while (waiting.some(req => !req.destroyed) && Date.now() < until) await delay(20);
+      assert.ok(waiting.every(req => req.destroyed));
+      assert.equal(await wire.send(), 200);
+    });
+
+    await t.test("two active checks refuse a third without consuming its ID, then recover", async t => {
+      const wire = await verifierWire(t, dir, options, challenge);
+      const before = b.state.calls;
+      b.state.mode = "hold";
+      const pair = Promise.all([wire.send(), wire.send()]);
+      const issuedAt = Date.now(), id = randomBytes(32).toString("hex");
+      try {
+        const until = Date.now() + 2000;
+        while (b.state.calls < before + 2 && Date.now() < until) await delay(10);
+        assert.equal(b.state.calls, before + 2);
+        assert.equal(await wire.send(issuedAt, id), 503);
+        assert.equal(b.state.calls, before + 2);
+      } finally {
+        b.state.mode = "ok";
+        gate.resolve();
+        assert.deepEqual(await pair, [200, 200]);
+      }
+      assert.equal(await wire.send(issuedAt, id), 200);
+    });
+
+    await t.test("one second of clock offset either way, bounded admission and replay retention", async t => {
+      const wire = await verifierWire(t, dir, options, challenge);
+      const now = Date.now();
+      t.mock.timers.enable({ apis: ["Date"], now });
+      const id = randomBytes(32).toString("hex");
+      assert.equal(await wire.send(now - 1000), 200);
+      assert.equal(await wire.send(now + 1000, id), 200);
+      const before = calls();
+      assert.equal(await wire.send(now + 1001), 403);
+      assert.equal(await wire.send(now - 11000), 403);
+      t.mock.timers.tick(11500);
+      assert.equal(await wire.send(now + 1000, id), 403);
+      assert.equal(await wire.send(Date.now(), id), 403);
+      assert.equal(calls(), before);
+      t.mock.timers.tick(500);
+      assert.equal(await wire.send(now + 1000, id), 403);
+      assert.equal(await wire.send(Date.now(), id), 200);
+    });
+
+    await t.test("full ID table keeps earlier refusals until expiry and admits fresh checks afterward", async t => {
+      const wire = await verifierWire(t, dir, options, challenge);
+      const now = Date.now();
+      t.mock.timers.enable({ apis: ["Date"], now });
+      const first = randomBytes(32).toString("hex"), last = randomBytes(32).toString("hex");
+      // Failed reads consume IDs too. Keep both validators offline while filling.
+      a.state.mode = b.state.mode = "down";
+      try {
+        assert.equal(await wire.send(now, first), 503);
+        for (let i = 1; i < 1023; i++) assert.equal(await wire.send(), 503);
+        assert.equal(await wire.send(now, last), 503);
+      } finally {
+        a.state.mode = b.state.mode = "ok";
+      }
+      assert.equal(await wire.send(now, first), 403);
+      assert.equal(await wire.send(now, last), 403);
+      assert.equal(await wire.send(), 503);
+      t.mock.timers.tick(11000);
+      assert.equal(await wire.send(now, first), 403);
+      assert.equal(await wire.send(Date.now(), first), 200);
+    });
+
+    await t.test("restart loses duplicate IDs but an unexpired repeat must read the site again", async t => {
+      const wire = await verifierWire(t, dir, options, challenge);
+      const now = Date.now(), id = randomBytes(32).toString("hex");
+      const before = requests.length;
+      assert.equal(await wire.send(now, id), 200);
+      assert.equal(await wire.send(now, id), 403);
+      assert.equal(requests.length, before + 1);
+      await wire.restart();
+      assert.equal(await wire.send(now, id), 200);
+      assert.equal(requests.length, before + 2);
+      assert.equal(await wire.send(now, id), 403);
+    });
 
     await t.test("workerd checks a fresh authenticated answer before the existing approval gate", async () => {
       const { verifierFixture } = await import("./fixtures/hns-verifier.ts");
