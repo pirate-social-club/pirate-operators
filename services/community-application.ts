@@ -231,7 +231,7 @@ import {
 } from "./community-public.ts";
 import { authenticatedRegistrationBlock } from "./community-registration-block.ts";
 import { attended, type PublicResultStore } from "./public-result-store.ts";
-import { ChainUnreachable, watchChain } from "./public-chain-watch.ts";
+import { authorityRefused, ChainUnreachable, watchChain } from "./public-chain-watch.ts";
 import { collectorClient, collectorDatabase, collectorFetch, guarded, type CollectorCheck, type CollectorPorts } from "./collector-operations.ts";
 import { batchedReadClient } from "../packages/community/chain-batch-limits.ts";
 import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
@@ -1184,6 +1184,7 @@ function dependencies(
       settled = await readSettledSnapshot(asked, source);
     } catch (error) {
       refusal = error;
+      if (authorityRefused(error)) lastController.delete(deployment.directoryProfile.communityId);
       // Whichever request finds it, it ends the kept answers of all of them.
       if (env.PUBLIC_RESULTS && isWeb2Deployment(deployment) &&
           error instanceof CommunityError && error.code === "community_configuration_changed")
@@ -2636,12 +2637,19 @@ async function communityFetchBusiness(
         storageWaiting: pinDisk
           ? async () => (await pinDisk())?.storageWaitingAt ?? null
           : undefined,
-        // While the chain cannot be read, its last known owner is still told so.
+        // An outage can use the last known owner. A refusal ends that fallback.
         controller: async () => (await configuration().catch((error: unknown) => {
+          if (authorityRefused(error)) lastController.delete(context.communityId);
           const controller = lastController.get(context.communityId);
           if (controller) return { controller };
           throw error;
         })).controller,
+        recheckNamed: async scope => {
+          const current = await settledMember();
+          const allowed = memberAccess(current)?.origins.some(page =>
+            scope === "named-member:" + hashJson([deployment.planId, current, page]));
+          insist(allowed, "wrong_origin", 403);
+        },
         now: ports.now,
       });
       for (const [name, value] of security) listed.headers.set(name, value);

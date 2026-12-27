@@ -86,6 +86,8 @@ export async function communityNotificationsApi(
     /** Earliest time posts began waiting on unreachable or refusing storage. */
     storageWaiting?: () => Promise<number | null>;
     controller?: () => Promise<string>;
+    /** The mounted service must still authorize the exact named page at delivery. */
+    recheckNamed?: (scope: string) => Promise<void>;
     now?: () => number;
   },
 ): Promise<Response> {
@@ -209,6 +211,8 @@ export async function communityNotificationsApi(
     communityId: context.communityId,
     items,
   };
+  const scope = sessionOrigin(request, context);
+  if (!ordinary) await ports.recheckNamed?.(scope);
   // Named actions carry a session snapshot. Check the original row for both
   // routes after the last asynchronous lookup, even for a blocked winner.
   const expiresAt = await db.prepare(
@@ -218,7 +222,7 @@ export async function communityNotificationsApi(
      WHERE s.session_hash=? AND s.community_id=? AND s.community_origin=?
        AND s.account_id=? AND s.binding_id=? AND s.csrf_token=? AND a.author_id=?
        AND c.namespace='moss' AND c.network=6343 AND c.subject=?`,
-  ).bind(session.session_hash, context.communityId, sessionOrigin(request, context),
+  ).bind(session.session_hash, context.communityId, scope,
     session.account_id, session.binding_id, session.csrf_token, session.author_id, session.wallet)
     .first<number>("expires_at");
   const delivery = Date.now();
