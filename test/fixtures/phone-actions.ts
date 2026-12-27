@@ -191,5 +191,10 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
     for (const { client } of stalled) client.end("y");
   }
   for (const { result } of stalled) assert.ok([0, 502, 503].includes(await result));
-  assert.equal(uploads, saved + 3, "old parts were forwarded after reopening");
+  for (const serial of [0, 1]) {
+    const last = { "X-Pirate-Upload": serial + id.slice(1) + " 1 2" };
+    assert.equal(await send(path, last), 200);
+    assert.equal(await send(path, last), 200, "the completed part still has a receipt");
+  }
+  assert.equal(uploads, saved + 3, "old parts or replays wrote extra files");
 }
