@@ -957,9 +957,70 @@ const listRead = "/api/media/feed";
 const sharedVideo = "00000000-0000-4000-8000-000000000001";
 const again = (page: Page) => page.getByRole("button", { name: "Try again", exact: true });
 
+// Observe the real fetch and body without replacing either promise. Browser
+// events can arrive later than the signal or the rejected fetch in the page.
+async function traceOpening(page: Page, path: string) {
+  const target = origin + path;
+  const prefix = "opening trace ";
+  page.on("console", entry => {
+    if (entry.text().startsWith(prefix)) console.log(entry.text());
+  });
+  const seen = new Map<object, number>();
+  const observe = (event: string) => (request: { url(): string }) => {
+    if (request.url() !== target) return;
+    if (!seen.has(request)) seen.set(request, seen.size + 1);
+    console.log(prefix + path, event, seen.get(request));
+  };
+  page.on("request", observe("request"));
+  page.on("requestfinished", observe("requestfinished"));
+  page.on("requestfailed", observe("requestfailed"));
+  await page.addInitScript(({ target, path, prefix }) => {
+    const log = (event: string) => console.log(prefix + path + " " + event + " @" + Math.round(performance.now()));
+    const send = window.fetch.bind(window);
+    let count = 0;
+    window.fetch = (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url !== target) return send(input, init);
+      const id = ++count;
+      const mark = (event: string) => log(event + " " + id);
+      mark("fetch");
+      init?.signal?.addEventListener("abort", () => mark("abort"), { once: true });
+      const pending = send(input, init);
+      pending.then(response => {
+        mark("headers");
+        for (const method of ["json", "text", "arrayBuffer"] as const) {
+          const consume = response[method].bind(response);
+          Object.defineProperty(response, method, { configurable: true, value: () => {
+            mark("read " + method);
+            const body = consume();
+            body.then(() => mark("body done"), () => mark("body failed"));
+            return body;
+          } });
+        }
+      }, () => mark("fetch rejected"));
+      return pending;
+    };
+    new PerformanceObserver(list => {
+      for (const entry of list.getEntriesByName(target)) log("resource end " + Math.round(entry.startTime + entry.duration));
+    }).observe({ type: "resource" });
+    const feeds = new Map<Element, number>();
+    let last = "";
+    new MutationObserver(() => {
+      const feed = document.querySelector("main[data-video-feed]");
+      if (feed && !feeds.has(feed)) feeds.set(feed, feeds.size + 1);
+      const retry = [...document.querySelectorAll("button")].find(button => button.textContent?.trim() === "Try again");
+      const owner = !retry ? "none" : feed?.contains(retry) ? "videos" : "page";
+      const next = "feed " + (feed ? feeds.get(feed) + " " + feed.getAttribute("data-video-feed") : "absent") +
+        " retry " + owner;
+      if (next !== last) log(last = next);
+    }).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-video-feed"] });
+  }, { target, path, prefix });
+}
+
 test("manual retry wakes the longest address pause before the opening budget expires", async ({ page }) => {
   await page.clock.install();
   const visitor = await phone(page, host);
+  await traceOpening(page, listRead);
   let attempts = 0;
   const checks = () => visitor.reads.filter(path => path === proof).length;
   await page.route(origin + communityRead, route => {
@@ -979,14 +1040,44 @@ test("manual retry wakes the longest address pause before the opening budget exp
   }
   await pause(100);
   const before = checks();
+  const completed = page.waitForEvent("requestfinished", request => request.url() === origin + listRead);
   visitor.setReply(answer);
   await again(page).click();
   await expect.poll(checks).toBeGreaterThan(before);
   await expect(page).toHaveTitle(name);
+  await completed;
+  await expect(page.getByText("Nothing here yet", { exact: true })).toBeVisible();
   await page.clock.fastForward(25_000);
   await expect(again(page)).toHaveCount(0);
   expect(attempts).toBe(2);
   expect(visitor.reads).not.toContain(probe);
+});
+
+test("a stalled replacement video list owns its retry after the title returns", async ({ page }) => {
+  await page.clock.install();
+  await phone(page, host);
+  await traceOpening(page, listRead);
+  await page.route(origin + communityRead, route =>
+    route.fulfill({ status: 502, headers: openingHeaders }), { times: 1 });
+  await page.goto(host);
+  await expect(again(page)).toBeVisible();
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let waiting = false;
+  await page.route(origin + listRead, async route => {
+    waiting = true;
+    await held;
+    await route.fallback();
+  }, { times: 1 });
+  try {
+    await again(page).click();
+    await expect(page).toHaveTitle(name);
+    await expect.poll(() => waiting).toBe(true);
+    await page.clock.fastForward(25_000);
+    await expect(page.locator('main[data-video-feed="failed"]').getByRole("button", { name: "Try again" })).toBeVisible();
+  } finally { release(); }
+  await again(page).click();
+  await expect(page.getByText("Nothing here yet")).toBeVisible();
 });
 
 function packedSong(postId: string) {
@@ -1134,9 +1225,10 @@ test("chain waiting cannot retry a permanent community refusal", async ({ page }
   expect(requests).toBe(2);
 });
 
-for (const path of [clientRead, listRead]) {
+for (const path of [clientRead, listRead, "/api/capabilities/opening"]) {
   test("superseded public request stops before its replacement " + path, async ({ page }) => {
     const visitor = await phone(page, host);
+    await traceOpening(page, path);
     const url = origin + path;
     let started = 0, active = 0, peak = 0, cancelled = 0;
     page.on("request", request => {
@@ -1150,7 +1242,7 @@ for (const path of [clientRead, listRead]) {
     const held = new Promise<void>(resolve => { release = resolve; });
     await page.route(url, async route => { await held; await route.fallback(); }, { times: 1 });
     try {
-      if (path === clientRead) {
+      if (path !== listRead) {
         await page.route(origin + communityRead, route =>
           route.fulfill({ status: 502, headers: openingHeaders }), { times: 1 });
         await page.goto(host);
