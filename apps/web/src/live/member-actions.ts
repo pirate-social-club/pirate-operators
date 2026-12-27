@@ -11,7 +11,7 @@ export async function postFromPage(service: string, path: string, init: RequestI
   const method = init.method ?? "GET";
   const headers = new Headers(init.headers);
   if (init.credentials === "include" || headers.has("authorization") ||
-      (method !== "GET" && headers.get("x-csrf-token") !== tab.marker))
+      ((method !== "GET" || headers.has("x-csrf-token")) && headers.get("x-csrf-token") !== tab.marker))
     throw new Error("Sign in again to continue.");
   headers.delete("x-csrf-token");
   headers.set("authorization", "Bearer " + tab.token);
@@ -24,7 +24,8 @@ export async function postFromPage(service: string, path: string, init: RequestI
   const guard = window.pirateAddressGuard!;
   // Keep each request inside the shared listener's five-minute write
   // deadline. A continuation is acknowledged only by the entrance.
-  const file = route.upload && init.body instanceof Blob ? init.body : null;
+  const file = path === "/api/profile/owner" && typeof init.body === "string" ? new Blob([init.body]) :
+    route.upload && init.body instanceof Blob ? init.body : null;
   const transfer = file && crypto.randomUUID();
   let offset = 0, furthest = 0, pause = 500, deadline = 0, hide: (() => void) | undefined;
   const active = () => current() === tab && tab.until > Date.now();

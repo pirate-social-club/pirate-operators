@@ -6,9 +6,11 @@ import type { TLSSocket } from "node:tls";
 import type { applicationPools } from "./phone-entrance.ts";
 import { request } from "node:https";
 import {
-  actionPrefix, memberAction, partHeader, partBytes, restartHeader, temporaryUploadStatus,
+  actionPrefix, liveEndPattern, memberAction, partHeader, partBytes, restartHeader, temporaryUploadStatus,
 } from "../../packages/community/member-actions.ts";
 import type { PublicIngress } from "./public-ingress.ts";
+
+const liveEnd = new RegExp(liveEndPattern);
 
 export interface ActionTimes {
   idleMs: number;
@@ -149,6 +151,9 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
         }
       }
       upstream.end();
+      // Finalizing a progressing playlist can take 60 s. Only the accepted
+      // End may wait this long, and only once its whole body is through.
+      if (method === "POST" && liveEnd.test(path)) res.setTimeout(75_000);
       const reply = await done;
       if (preflight && reply.status === 204) {
         res.setHeader("Access-Control-Max-Age", "600");
@@ -222,6 +227,11 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
         return refuse(429, "member_upload_busy");
       }
       const { upstream, done } = connect(path, method, route.fields);
+      // Live checks the whole file size before accepting its media stream.
+      if (headers.has("x-live-capture")) {
+        if (!part || !total) { upstream.destroy(); return refuse(400); }
+        upstream.setHeader("Content-Length", total);
+      }
       accounts.set(key, count + 1);
       active++;
       const deadline = setTimeout(release, times.totalMs);

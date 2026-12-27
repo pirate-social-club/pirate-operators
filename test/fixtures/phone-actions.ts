@@ -10,6 +10,9 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
   const ip = "192.0.2.1", page = "https://page.example", prefix = "/api/named/actions/";
   const id = "11111111-1111-4111-8111-111111111111", path = prefix + "uploads/" + id + "/audio";
   const auth = (digit: string) => "Bearer " + digit.repeat(64);
+  const segment = prefix + "live/broadcast/" + id + "/file/segment-1.m4s";
+  const timing = "2.0,2026-12-27T12:00:00.000Z";
+  let recorded = "";
   let uploadSocket: import("node:net").Socket | undefined;
   let received = 0, uploads = 0, calls = 0;
   f.setApplicationHandler((req, res) => {
@@ -27,6 +30,14 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
       if (token === auth("0")) res.statusCode = 401;
       const digit = token === auth("b") ? "2" : token === auth("c") ? "3" : token === auth("e") ? "4" : token === auth("f") ? "5" : "1";
       return void res.end(JSON.stringify({ communityId: "0x" + "ab".repeat(32), accountId: digit + id.slice(1) }));
+    }
+    if (req.url === segment) {
+      assert.equal(req.headers["content-length"], "2");
+      assert.equal(req.headers["x-live-capture"], id);
+      assert.equal(req.headers["x-live-segment-timing"], timing);
+      req.on("data", chunk => { recorded += chunk; });
+      req.on("end", () => res.end('{"stored":true}'));
+      return;
     }
     assert.equal(req.url, path);
     assert.equal(req.method, "PUT");
@@ -197,4 +208,15 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
     assert.equal(await send(path, last), 200, "the completed part still has a receipt");
   }
   assert.equal(uploads, saved + 3, "old parts or replays wrote extra files");
+
+  const media = { "Content-Type": "application/octet-stream", "X-Live-Capture": id, "X-Live-Upload-Order": "contiguous",
+    "X-Live-Capture-Completed-At-Ms": "1798372800000", "X-Live-Segment-Timing": timing };
+  const piece = (offset: number) => ({ ...media, "X-Pirate-Upload": id + " " + offset + " 2" });
+  assert.equal(await send(segment, { ...piece(0), "X-Live-Payer": "1" }), 403);
+  assert.equal(await send(segment, { ...piece(0), "X-Pirate-Upload": id + " 0 16777217" }), 413);
+  assert.equal(await send(segment, piece(0)), 204);
+  assert.equal(await send(segment, piece(1)), 200);
+  assert.equal(await send(segment, piece(1)), 200);
+  assert.equal(recorded, "xx");
+
 }

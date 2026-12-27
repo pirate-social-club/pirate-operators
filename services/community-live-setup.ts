@@ -1,7 +1,7 @@
 import { LIVE_VERSION, type LiveSetupView } from "../packages/community/live.ts";
 import { maxSavedReplayHours, replayHours } from "./community-live-receipt.ts";
 
-export type StoredLiveSetup = LiveSetupView & { paidOwner?: string };
+export type StoredLiveSetup = LiveSetupView & { paidOwner?: string; returnId?: string };
 type SetupScope = { setupId: string; communityId: string; accountId: string };
 export type PaidSetupScope = SetupScope & { owner: string };
 

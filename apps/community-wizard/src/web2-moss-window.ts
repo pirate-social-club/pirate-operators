@@ -29,7 +29,7 @@ export const DANCE_CONFIGURE_OWNER_SELECTOR=toFunctionSelector(
 export const signingWire=(value:unknown):unknown=>JSON.parse(JSON.stringify(value,(_k,v)=>typeof v==="bigint"?String(v):v));
 export function loopbackSigningOpener(value:string) {
   const url=new URL(value);
-  insist(url.origin===value&&url.protocol==="http:"&&url.hostname==="127.0.0.1"&&/^[1-9][0-9]{0,4}$/.test(url.port)&&Number(url.port)<=65535,"web2_wallet_opener_invalid");
+  insist(url.origin===value&&url.protocol==="http:"&&(url.hostname==="localhost"||url.hostname==="127.0.0.1")&&/^[1-9][0-9]{0,4}$/.test(url.port)&&Number(url.port)<=65535,"web2_wallet_opener_invalid");
   return url.origin;
 }
 export function mossSigningOrigin(value:string) {

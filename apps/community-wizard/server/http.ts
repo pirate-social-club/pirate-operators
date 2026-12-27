@@ -13,6 +13,7 @@ import type { LinuxSetup } from "./linux-setup.ts";
 import type { Web2Setup } from "./web2-setup.ts";
 import type { Web2UpgradeApprovalView } from "../../../deploy/linux/web2-upgrade-approval-view.ts";
 import type { HostNamesView } from "../../../packages/community-setup/host-names.ts";
+import { operatorRequestOrigin } from "../../../deploy/linux/operator-forwarding.ts";
 import { KeyServiceRefused, refusalText } from "../../../deploy/linux/key-service-refusal.ts";
 import { CommunityError } from "../../../packages/community/common.ts";
 import { STATE_WRITER_CODE, stateWriterMessage } from "../../../packages/community-setup/state-writer-conflicts.ts";
@@ -86,8 +87,7 @@ export function createWizardServer(
       res.writeHead(503).end();
       return;
     }
-    const host = `127.0.0.1:${address.port}`,
-      origin = `http://${host}`;
+    const origin = operatorRequestOrigin(req, address.port);
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", integrations.web2 || integrations.upgrade ? "strict-origin" : "no-referrer");
@@ -112,8 +112,8 @@ export function createWizardServer(
     };
     try {
       if (
-        req.headers.host !== host ||
-        (req.headers.origin && req.headers.origin !== origin) ||
+        !origin ||
+        req.headers["sec-fetch-site"] === "same-site" ||
         req.headers["sec-fetch-site"] === "cross-site"
       )
         throw new SetupError(
@@ -512,6 +512,10 @@ const web2Corrections: Record<string,string> = {
   invalid_community_image: "The image couldn’t be saved. Choose another image or remove it and continue.",
   web2_original_selection_changed: "This server already has a community in setup. Reload the page.",
   hosted_request_refused: "The registration service refused this step or didn’t answer. Try again in a minute.",
+  hns_verifier_busy: "The Handshake checker is busy. Try registration again in a minute.",
+  hns_sources_disagree: "The two Handshake sources disagree. Wait for them to agree before retrying.",
+  hns_name_missing: "The checker couldn’t find the Handshake name. Check the name and its DNS records.",
+  hns_verifier_unavailable: "The Handshake check is unavailable. Try again later or contact the registrar.",
   hosted_status_unavailable: "The registration service didn’t answer. Try again in a minute.",
   speech_credential_unavailable: "This server can’t keep an ElevenLabs key.",
   speech_credential_key_invalid: "That doesn’t look like an ElevenLabs key. Copy it again.",
@@ -533,6 +537,7 @@ const web2Corrections: Record<string,string> = {
   web2_wallet_change_unavailable: "The wallet can’t be changed anymore. Continue with the wallet you connected.",
   web2_handshake_unavailable: "This site has no Handshake name configured.",
   hns_primary_selection_invalid: "Choose a two-label Handshake name in lowercase.",
+  hns_primary_approval_invalid: "The registrar approval could not be verified or saved. Check the registration status.",
   hns_primary_trust_unavailable: "Setup stopped because this server can’t independently verify the primary Handshake name.",
 };
 async function asset(res: ServerResponse, path: string, type: string) {

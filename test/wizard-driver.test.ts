@@ -60,13 +60,15 @@ function assertNoRawLeaks(serialized: string, forbidden: string[]) {
 }
 
 test("strict loopback origin rejects normalization aliases and non-loopback forms", () => {
+  assert.equal(validateLoopbackOrigin("http://localhost:4321"), "http://localhost:4321");
   assert.equal(validateLoopbackOrigin("http://127.0.0.1:4321"), "http://127.0.0.1:4321");
   for (const bad of [
     "http://127.0.0.1:4321/",
     "HTTP://127.0.0.1:4321",
     "http://127.0.0.1:04321",
     "http://0x7f000001:4321",
-    "http://localhost:4321",
+    "http://localhost.:4321",
+    "http://localhost:04321",
     "https://127.0.0.1:4321",
     "http://[::1]:4321",
     "http://127.0.0.1:4321/path",

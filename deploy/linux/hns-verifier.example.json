@@ -1,0 +1,23 @@
+{
+  "schema": "pirate.hns-verifier/1",
+  "cert": "<origin certificate chain PEM>",
+  "key": "<origin private key PEM>",
+  "sites": [
+    {
+      "port": 9443,
+      "clientCa": "<dedicated client trust anchor PEM>",
+      "requestKey": "<independent random 32 bytes as lowercase hex>",
+      "answerKey": "<independent random 32 bytes as lowercase hex>",
+      "site": {
+        "hostname": "community.example",
+        "ipv4": "<approved literal IPv4>",
+        "spkiSha256": "<approved lowercase SHA-256 hex>",
+        "authorities": [
+          { "ns": "ns1.example.", "host": "<approved literal IP>", "port": 53 }
+        ],
+        "primary": { "nodeUrl": "https://primary.invalid/", "credential": "<primary RPC credential>" },
+        "secondary": { "nodeUrl": "https://secondary.invalid/", "credential": "<secondary RPC credential>" }
+      }
+    }
+  ]
+}

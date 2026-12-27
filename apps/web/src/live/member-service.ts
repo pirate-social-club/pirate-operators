@@ -1,6 +1,6 @@
 import { namedHost } from "../../../../packages/community/named-host.ts";
 import type { CommunityClientConfig } from "../api-contract.ts";
-import { client, identity, publicRead } from "../../../../packages/community/member-reads.ts";
+import { client, identity, publicAuthor, publicRead } from "../../../../packages/community/member-reads.ts";
 import type { EarlyReads } from "./early-read.ts";
 
 declare global {
@@ -82,6 +82,7 @@ function generation() {
 export const memberGeneration = generation();
 const tabScope = "pirate.named-member.scope", tabToken = "pirate.named-member.token";
 let scope = "";
+export const namedGrant = () => scope;
 let session: { token: string; marker: string; until: number; stored: boolean } | undefined;
 let attempt = 0;
 // The standalone early script can issue only public reads. Only the main
@@ -273,8 +274,9 @@ function sendMemberRequest(path: string, init: RequestInit, transport = fetch) {
     return transport(path, { ...init, mode: "same-origin" });
 
   const tab = session;
-  const guide = globalThis.window?.pirateAddressGuard && /^\/api\/public\/posts\/0x[a-f0-9]{64}\/audio$/.test(path);
-  if (scope && actions && tab && globalThis.window?.pirateAddressGuard && !guide && !publicRead(path) &&
+  const guardedPublicRead = globalThis.window?.pirateAddressGuard &&
+    (path === "/api/live/posts" || /^\/api\/public\/posts\/0x[a-f0-9]{64}\/audio$/.test(path) || (memberGeneration && publicAuthor(path)));
+  if (scope && actions && tab && globalThis.window?.pirateAddressGuard && !guardedPublicRead && !publicRead(path) &&
       !["/api/auth/challenge", "/api/auth/verify", "/api/session", "/api/logout"].includes(path))
     return actions().then(({ postFromPage }) =>
       postFromPage(publicService, path, init, transport, tab, () => session));
@@ -307,7 +309,7 @@ function sendMemberRequest(path: string, init: RequestInit, transport = fetch) {
 
   // All public reads stay anonymous, including after a named sign-in.
   const headers = new Headers(init.headers);
-  if ((!guide && !publicRead(path)) || (init.method ?? "GET") !== "GET" ||
+  if ((!guardedPublicRead && !publicRead(path)) || (init.method ?? "GET") !== "GET" ||
       init.body != null || init.credentials === "include" ||
       [...headers].some(([key, value]) => key !== "accept" || value !== "application/json"))
     throw new Error("Community request requires the page origin");

@@ -9,7 +9,7 @@ import { bindPrivateWriter, privateBee, type PrivateLiveWriter, type BoundPrivat
 import { Bee, FeedIndex, PrivateKey, Topic, type FeedWriter, type Reference } from "@ethersphere/bee-js";
 import { CommunityError } from "../packages/community/common.ts";
 import { LIVE_BROADCAST_VERSION, type LiveBroadcastView, type LivePublicationView } from "../packages/community/live.ts";
-import type { LiveMediaTransport, LivePublicationJournalEvent, LiveTransportUpload } from "./community-live-transport.ts";
+import { relativeLivePlaylist, type LiveMediaTransport, type LivePublicationJournalEvent, type LiveTransportUpload } from "./community-live-transport.ts";
 
 export interface SwarmLiveConfig {
   readonly nodeUrl: string;
@@ -2656,7 +2656,7 @@ export function createSwarmLiveTransport(
       runtime.ingestSha256.set(sequence, ingestSha256);
       wake(input.broadcast, runtime);
     },
-    async readPlaylist(broadcast, withinMs = PLAYLIST_READ_BUDGET_MS) {
+    async readPlaylist(broadcast, withinMs = PLAYLIST_READ_BUDGET_MS, relative = false) {
       const budgetMs = Math.min(withinMs, PLAYLIST_READ_BUDGET_MS);
       const deadline = performance.now() + budgetMs;
       const controller = new AbortController();
@@ -2680,9 +2680,13 @@ export function createSwarmLiveTransport(
       try {
         const second = retry();
         // A failed read must not outrun a still-pending verified result.
-        const bytes = await Promise.race([
+        const verified = Promise.race([
           first.then(result => result ?? second),
           second.then(result => result ?? first),
+        ]);
+        const bytes = await Promise.race([
+          relative ? verified.then(async playlist => playlist &&
+            relativeLivePlaylist(playlist, config.gatewayUrl.replace(/\/+$/, ""), await events(broadcast))) : verified,
           expired,
         ]);
         if (!bytes || performance.now() >= deadline) throw new CommunityError("live_playlist_unavailable", 503);

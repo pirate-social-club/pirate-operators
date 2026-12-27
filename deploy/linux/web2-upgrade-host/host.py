@@ -112,16 +112,41 @@ def port_free(port):
     return True
 
 
-def healthy(origin, address=None):
+def healthy(facts):
+    """Probe the running site, including when the next upgrade has no facts yet."""
+    origin = facts["origin"]
+    if facts.get("hostnameMode") == "hns-primary":
+        return healthy_at(origin, facts.get("primaryAddress", "127.0.0.1"), facts)
+    return healthy_at(origin, "127.0.0.1") or healthy_at(origin)
+
+
+def healthy_at(origin, address=None, primary=None):
     """The community itself must answer, not only its public listener. With an
     address, ask there, under the site's own name and certificate."""
     site = urlsplit(origin)
     port = site.port or 443
-    asked = http.client.HTTPSConnection(site.hostname, port, timeout=15)
+    if primary is not None:
+        certificate = primary.get("primaryCertificate")
+        identity = primary["names"]["primary"]
+        if (address != "127.0.0.1" or site.hostname != identity["name"] or not isinstance(certificate, str)
+                or hashlib.sha256(certificate.encode()).hexdigest() != identity["tlsCertSha256"]):
+            return False
+        # Use only the verified leaf of this release, including on rollback.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        try:
+            context.load_verify_locations(cadata=certificate)
+            leaf = ssl.PEM_cert_to_DER_cert(certificate)
+        except (OSError, ValueError):
+            return False
+    else:
+        context = None
+    asked = http.client.HTTPSConnection(site.hostname, port, timeout=15, context=context)
     try:
         plain = socket.create_connection((address or site.hostname, port), timeout=15)
         try:
-            asked.sock = ssl.create_default_context().wrap_socket(plain, server_hostname=site.hostname)
+            asked.sock = (context or ssl.create_default_context()).wrap_socket(plain, server_hostname=site.hostname)
+            if primary is not None and asked.sock.getpeercert(binary_form=True) != leaf:
+                return False
         except BaseException:
             plain.close()
             raise
@@ -373,7 +398,14 @@ class Host(Machine):
                 next="The site was not stopped. A repeat prepares the upgrade again and asks the owner again.")
         # Preparation can record the placement. It cannot authorize a stop.
         if "primary" in self.facts["names"]:
-            raise Stop("hns_primary_trust_unavailable", checkedPrimary={**self.facts["names"]["primary"], "origin": self.facts["origin"]})
+            answer = self.helper("primary-approval", current=self.facts["service"])
+            if answer != {"reason": None}:
+                reason = answer.get("reason") if isinstance(answer, dict) else None
+                if reason not in ("hns_primary_approval_missing", "hns_primary_approval_damaged",
+                                  "hns_primary_approval_mismatch", "hns_primary_approval_older",
+                                  "hns_primary_approval_unreadable"):
+                    reason = "hns_primary_trust_unavailable"
+                raise Stop(reason, checkedPrimary={**self.facts["names"]["primary"], "origin": self.facts["origin"]})
         self.operation_file()
         row = self.done["owner"]
         record = json.loads(self.page_tool("verify", row["page"], row["pageSha256"]).stdout)["commitment"]
@@ -568,8 +600,7 @@ class Host(Machine):
 
     def site_up(self):
         """One check, on this server first."""
-        origin = self.facts["origin"]
-        return healthy(origin, "127.0.0.1") or healthy(origin)
+        return healthy(self.facts)
 
     def site_answers(self):
         """On this server first: behind some routers a server cannot reach its own
@@ -583,7 +614,9 @@ class Host(Machine):
 
     def reachable(self):
         """Only a warning, because this server may not be able to tell."""
-        return healthy(self.facts["origin"])
+        if self.facts.get("hostnameMode") == "hns-primary":
+            return None
+        return healthy_at(self.facts["origin"])
 
     def arm(self):
         """Only what the owner has signed goes on, so it never opens a page. Exit 1

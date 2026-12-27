@@ -27,7 +27,8 @@ test("the owner can leave after registration, and the page notices when publishi
   });
   try {
     await context.addCookies([{ name: "wizard_fixture", value: "paired", url: f.origin }]);
-    await context.clock.install();
+    const start = Date.now();
+    await context.clock.install({ time: start });
     let stateReads = 0;
     let actions = 0;
     page.on("request", (request) => {
@@ -76,7 +77,9 @@ test("the owner can leave after registration, and the page notices when publishi
     // A reload keeps the page. It then only reads: not before 1 second, and
     // at once when the tab is shown again. Pause the clock across reload so
     // real time cannot shrink the measured window or mask a longer interval.
-    await context.clock.pauseAt(await page.evaluate(() => Date.now()));
+    // A timestamp sampled from the running page can be past by the time
+    // pauseAt arrives. This target stays ahead for the entire test budget.
+    await context.clock.pauseAt(start + test.info().timeout);
     await page.reload();
     await expect(heading("Waiting for publishing")).toBeVisible();
     actions = 0;

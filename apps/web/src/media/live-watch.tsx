@@ -1,3 +1,4 @@
+import { liveFetch } from "../live/member-live.ts";
 import { publicService } from "../live/member-service.ts";
 import { phoneRead } from "../../../../packages/community/member-reads.ts";
 import { publicReport } from "../../../../packages/community/public-report.ts";
@@ -154,9 +155,10 @@ export function LiveWatchPage(props: {
     setState("unavailable");
   };
 
+  const read: typeof fetch = (path, init) => liveFetch(String(path), init);
   const readCurrent = () => props.slug
-    ? readPublicLivePostBySlug(props.slug)
-    : readPublicLiveBroadcast(props.postId!);
+    ? readPublicLivePostBySlug(props.slug, read)
+    : readPublicLiveBroadcast(props.postId!, read);
 
   const readBroadcast = async (explicit = false) => {
     if (reading) {

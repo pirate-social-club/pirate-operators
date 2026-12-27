@@ -579,12 +579,14 @@ import { createRequire } from "node:module";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
-import { hostedCommunityConfiguration } from "../services/hosted-community-runtime.ts";
+import { primaryMigration } from "../packages/community/hosted-enrollment-store.ts";
+import { hostedCommunityConfiguration, type HostedCommunityConfiguration } from "../services/hosted-community-runtime.ts";
 import { policyDocument, type HostedPolicy } from "../packages/community/hosted-enrollment.ts";
 
 /** Separate fresh hosted D1, no adoption of historical or managed journals. */
 export async function hostedCommunityPackage(input: {
   identity: Parameters<typeof managedFreshStackIdentity>[0]; policy: HostedPolicy; rpcUrl: string; configurationGateway: string;
+  primary?: HostedCommunityConfiguration["primary"];
 }, dependencies?: ManagedPackageDependencyInput) {
   const selected = structuredClone(input), identity = managedFreshStackIdentity(selected.identity);
   insist(identity.packageProfile === "hosted-enrollment", "hosted_package_profile_required");
@@ -596,6 +598,7 @@ export async function hostedCommunityPackage(input: {
   let migrations: { name: string; hash: string }[];
   try {
     await writeFile(join(dir, "0001_hosted_enrollment.sql"), sql, { mode: 0o600 });
+    if (selected.primary) await writeFile(join(dir, primaryMigration.name), primaryMigration.sql, { mode: 0o600 });
     const wizard = createRequire(join(dependencyInput.modules, "../package.json")), cloud = createRequire(wizard.resolve("@alchemy.run/cloudflare/D1/Database")),
       E = await import(pathToFileURL(wizard.resolve("effect/Effect")).href),
       N = await import(pathToFileURL(wizard.resolve("@effect/platform-node/NodeServices")).href),
@@ -605,6 +608,7 @@ export async function hostedCommunityPackage(input: {
   } finally { await rm(dir, { recursive: true }); }
   const configuration = hostedCommunityConfiguration({ schema: "pirate.hosted-community-runtime/1", policy: policyDocument(selected.policy),
     rpcUrl: selected.rpcUrl, configurationGateway: selected.configurationGateway,
+    ...(selected.primary ? { primary: selected.primary } : {}),
     schemaContext: { schema: "pirate.hosted-schema-alchemy/1", table: "__alchemy_migrations", migrations } });
   const bundle = await build({ entryPoints: ["services/hosted-community-worker.ts"], bundle: true, write: false,
     platform: "browser", format: "esm", target: "es2024", external: ["node:*"], minify: true, metafile: true, logLevel: "silent", legalComments: "none" });
@@ -625,10 +629,11 @@ export async function writeHostedCommunityPackage(directory: string, pkg: Awaite
   const config = hostedCommunityConfiguration(pkg.profile.configuration);
   insist(pkg.profile.packageProfile === "hosted-enrollment" && pkg.profile.identity.packageProfile === "hosted-enrollment" &&
     pkg.profile.prefix === pkg.profile.identity.prefix && hashJson(pkg.profile) === pkg.profileHash && sha256(pkg.bytes) === pkg.profile.bundleSha256 &&
-    config.schemaContext.migrations.length === 1 && config.schemaContext.migrations[0]!.hash === sha256(pkg.sql).slice(2) &&
+    config.schemaContext.migrations.length === (config.primary ? 2 : 1) && config.schemaContext.migrations[0]!.hash === sha256(pkg.sql).slice(2) &&
     canonical(pkg.profile.migrations) === canonical(config.schemaContext.migrations), "hosted_package_changed");
   await newManagedPackageDirectory(directory);
   const cwd = await writeManagedPackage(directory, pkg.bytes, [], await freshWriterDependencies(pkg.dependencyInput, dependencies));
+  if (config.primary) await writeFile(join(cwd, "migrations", primaryMigration.name), primaryMigration.sql, { mode: 0o600 });
   await writeFile(join(cwd, "migrations/0001_hosted_enrollment.sql"), pkg.sql, { mode: 0o600 });
   await writeFile(join(cwd, "managed-web2-package.json"), canonical(pkg.profile), { mode: 0o600 });
   return cwd;

@@ -310,9 +310,10 @@ Historical profiles keep their original routes. The static handler enforces
 exact HTTPS origin/Host, GET/HEAD, fixed closure paths, response digest pins
 and bounded files. The entry requires exactly
 `/operator-signing?openerOrigin=` plus encodeURIComponent of the canonical public
-`http://127.0.0.1:<explicit nonzero port <=65535>` origin. No localhost, IPv6,
-duplicate/extra parameter, encoded key alias or alternate query encoding is
-accepted. Assets remain queryless and encoded path aliases refuse. URL-normalized
+`http://localhost:PORT` or legacy `http://127.0.0.1:PORT` origin. The port
+must be explicit, nonzero and at most 65535. The default HTTP port,
+IPv6 literals, extra or duplicate parameters, encoded key aliases and
+alternate query encodings are refused. Assets remain queryless and encoded path aliases refuse. URL-normalized
 dot paths outside the static route remain backend-unavailable 503 with no data.
 It forwards no incoming cookies, authorization or signing data to the ASSETS binding.
 

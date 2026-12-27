@@ -87,7 +87,7 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
 
   let createdKey = false;
   let pinnedRoot = false;
-  let publishedPath = "";
+  let publishedPath = "", providerWrites = 0;
   let ensContenthash: Hex = "0x";
   let failEnsRpc = false;
   let activeMirrors: string[] = [priorMirrorCid];
@@ -124,6 +124,7 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
         );
       }
       if (url.pathname === "/api/v0/name/publish") {
+        providerWrites++;
         publishedPath = url.searchParams.get("arg") ?? "";
         return Response.json({ Name: ipnsKey, Value: publishedPath });
       }
@@ -522,6 +523,39 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
     await open();
     await expect(page.getByText(/^This name may no longer open your page\./)).toBeVisible();
     await expect(page.getByRole("button", { name: "Publish update", exact: true })).toBeEnabled();
+
+    // A lost browser reply must lead to a fresh read and a separate owner click.
+    const update = page.getByRole("button", { name: "Publish update", exact: true });
+    await page.route("**/ens-publish", route => route.abort(), { times: 1 });
+    await update.click();
+    const before = sentPublishes();
+    const recheck = page.waitForResponse(response => response.url().endsWith("/ens-refresh"), { timeout: 5000 });
+    await page.getByRole("button", { name: "Check again", exact: true }).click();
+    expect((await recheck).ok()).toBe(true);
+    await expect(update).toBeEnabled();
+    expect(sentPublishes()).toBe(before);
+    await update.click();
+    await expect(connected).toBeVisible();
+    expect(sentPublishes()).toBe(before + 1);
+
+    // Lose the HTTP reply after the mounted handler completed publication.
+    nowSec += IPNS_PUBLISH_TTL_SECONDS + 1;
+    ensMirrorCache = await ensMirror.read(selection);
+    await page.reload();
+    await open();
+    await expect(update).toBeEnabled();
+    const written = providerWrites;
+    await page.route("**/ens-publish", async route => {
+      const reply = await route.fetch();
+      expect(reply.status()).toBe(200);
+      expect((await reply.json()).view.outcome.state).toBe("published");
+      await route.abort();
+    }, { times: 1 });
+    await update.click();
+    await expect(connected).toBeVisible();
+    await expect(update).toHaveCount(0);
+    expect(providerWrites).toBe(written + 1);
+    expect(sentPublishes()).toBe(before + 2);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await rm(dir, { recursive: true, force: true });

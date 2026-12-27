@@ -134,7 +134,7 @@ class Approved(Names, Copy):
         return {"config": str(config), "controlDirectory": value["controlDirectory"], "old": text, "new": new}
 
     def web(self):
-        """As `agent`. Only the release folder changes. The group, the runtime
+        """Update the release folder and file limit. The group, the runtime
         folder and the configuration come from the installed unit, and the
         site.conf drop-in stays."""
         unit, user = f"pirate-web2-{self.h.id}.service", self.h.user()
@@ -142,10 +142,12 @@ class Approved(Names, Copy):
         group = re.search(r"^SupplementaryGroups=([1-9][0-9]*)$", text, re.M)
         runtime = re.search(r"^RuntimeDirectory=(\S+)$", text, re.M)
         group, runtime = group and group[1], runtime and runtime[1]
-        require(text == web_unit(self.h.id, user, root, config, group, runtime) and root == self.h.facts["priorRoot"]
+        previous = "LimitNOFILE=" not in text
+        require(text == web_unit(self.h.id, user, root, config, group, runtime, previous=previous)
+                and root == self.h.facts["priorRoot"]
                 and config == self.h.facts["service"], "installed_unit_unknown", unit=unit)
         new = web_unit(self.h.id, user, self.h.done["place"]["root"], config, group, runtime)
-        found = self.h.helper("web-unit", service=config, bootstrap=self.h.done["issue"]["bootstrapFile"], unit={
+        found = self.h.helper("web-unit", previous=previous, service=config, bootstrap=self.h.done["issue"]["bootstrapFile"], unit={
             "installationId": self.h.id, "unitName": unit, "serviceUser": user, "keyAgentUnit": f"pirate-web2-agent-{self.h.id}.service",
             **({"dockerSocketGid": int(group)} if group else {}), **({"runtimeDirectory": "/run/" + runtime} if runtime else {})})
         require(found == {"old": digest(text), "new": digest(new)}, "unit_differs_from_release", unit=unit)

@@ -111,7 +111,7 @@ export function createLiveFixtureStore(): LiveFixtureStore {
     broadcastsByPost: new Map(),
   };
 }
-function liveSetupView(setup: LiveFixtureSetup) {
+export function liveSetupView(setup: LiveFixtureSetup) {
   return {
     schema: "pirate.community-live/1",
     id: setup.id,
@@ -123,7 +123,7 @@ function liveSetupView(setup: LiveFixtureSetup) {
     updatedAtMs: Date.now(),
   };
 }
-function liveBroadcastView(broadcast: LiveFixtureBroadcast) {
+export function liveBroadcastView(broadcast: LiveFixtureBroadcast) {
   return {
     schema: "pirate.community-live-broadcast/1",
     id: broadcast.id,

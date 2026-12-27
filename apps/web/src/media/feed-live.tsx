@@ -2,7 +2,7 @@ import { Match, Show, Switch } from "solid-js";
 import type { PublicLivePostView } from "../api-contract.ts";
 import { buttonVariants, cn, IconBroadcast, Spinner } from "../design-system.ts";
 import { LiveBadge, liveMinutes, livePosterClass } from "./post-labels.tsx";
-import { publicService } from "../live/member-service.ts";
+import { memberGeneration, publicService } from "../live/member-service.ts";
 import { liveUnavailable } from "../live/unavailable.tsx";
 import { frameClass } from "./feed-skeleton.tsx";
 
@@ -37,7 +37,7 @@ export function FeedLive(props: { live: PublicLivePostView; host?: string; commu
     >
       <div class={cn(frameClass, livePosterClass)}>
         <Show
-          when={publicService || props.live.state === "ended"}
+          when={publicService && !memberGeneration || props.live.state === "ended"}
           fallback={
             <a
               class="block size-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
@@ -53,7 +53,7 @@ export function FeedLive(props: { live: PublicLivePostView; host?: string; commu
           {info()}
           <div class="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/65 px-6 pb-16 text-center text-white md:pb-0">
             <Switch>
-              <Match when={publicService}>
+              <Match when={publicService && !memberGeneration}>
                 <h2 class="text-xl font-semibold leading-7">{liveUnavailable}</h2>
               </Match>
               <Match when={props.live.replay === "preparing"}>

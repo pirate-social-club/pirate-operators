@@ -480,15 +480,42 @@ export async function createUpgradeApproval(cfg: Web2UpgradeApprovalConfiguratio
   };
 }
 
+type SigningTransport = (url: string, init: RequestInit) => Promise<Response>;
+
+/** The installed helper can predate the release that serves this page. Probe
+ * only public opener metadata, before pairing. An outage is no evidence of an
+ * old helper, and the server may not have the same connectivity as the owner. */
+async function needsNumericOpener(origin: string, port: number, send: SigningTransport = fetch) {
+  const url = new URL(origin);
+  insist(url.protocol === "https:" && url.origin === origin, "web2_wallet_signing_origin_invalid");
+  async function probe(host: string) {
+    const opener = "http://" + host + ":" + port;
+    const reply = await send(origin + "/operator-signing?openerOrigin=" + encodeURIComponent(opener), {
+      method: "GET", redirect: "error", headers: { accept: "text/html" }, signal: AbortSignal.timeout(5_000),
+    });
+    await reply.body?.cancel();
+    return reply;
+  }
+  try {
+    const local = await probe("localhost");
+    if (local.status !== 404 && local.status !== 403) return false;
+    const numeric = await probe("127.0.0.1");
+    return numeric.status === 200 && numeric.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() === "text/html";
+  } catch {
+    return false;
+  }
+}
+
 /** On two spare loopback ports, because the live service still holds the Wizard's. */
 export async function serveUpgradeApproval(cfg: Web2UpgradeApprovalConfiguration, options: Options & {
-  dist?: string; clock?: PairedOperatorClock;
+  dist?: string; clock?: PairedOperatorClock; signingTransport?: SigningTransport;
 } = {}) {
   const clock = options.clock ?? defaultPairedOperatorClock;
   const approval = await createUpgradeApproval(cfg, { ...options, now: options.now ?? clock.now });
   const page = await servePairedPage({
     installationId: approval.review.prior.installationId, setup: "web2-upgrade", directory: cfg.directory,
     dist: options.dist ?? join(approval.review.release.root, "wizard"), frontPort: cfg.frontPort, innerPort: cfg.innerPort,
+    numericOpener: await needsNumericOpener(approval.review.view.signing.origin, cfg.frontPort, options.signingTransport),
     ssh: cfg.ssh, clock, integrations: (authorizeUpgrade) => ({ upgrade: approval, authorizeUpgrade }),
   });
   return { ...page, done: approval.done };

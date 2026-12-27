@@ -8,6 +8,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { insist, jsonBody } from "../packages/community/common.ts";
 import { address } from "../packages/community/manifest-core.ts";
 import { megaethReadClient } from "../packages/community/chain.ts";
+import { collectorClient, collectorFetch, type CollectorCheck } from "./collector-operations.ts";
 import { batchedReadClient } from "../packages/community/chain-batch-limits.ts";
 import { storyReadClient } from "../packages/community/registration-chain.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
@@ -138,7 +139,7 @@ const postingLimits = {
 export function ownerSongRuntime(
   env: FirstSongRuntimeEnv,
   configuration: CommunityConfig,
-  currentConfiguration: () => Promise<CommunityConfig>,
+  currentConfiguration: (check?: CollectorCheck) => Promise<CommunityConfig>,
   managedReady: (grant: OwnerBudgetGrant) => Promise<boolean> = (grant) =>
     managedOwnerReleaseConfigured(env, grant, deployment),
   deployment: CommunityDeploymentProfile = firstSong,
@@ -239,7 +240,11 @@ export function ownerSongRuntime(
       "recognition_deployment_profile_changed",503);
     const pin=recognitionProfile(JSON.parse(env.RECOGNITION_PROFILE_JSON));
     insist(canonical(pin)===canonical(configuration.policies.recognition) && pin.signer!==grant!.ownerWallet,"recognition_pin_changed",503);
-    runtime.catalog={db:env.DB,media:env.MEDIA,currentConfiguration,ownerAuthorization:async()=>ownerAuthorization,ownerVerification:runtime.ownerVerification,
+    // Only the collector gets a separate batch queue. Check at the actual
+    // fetch, including delayed retries and fallback from a refused batch.
+    const claimClient = (client: typeof managedChainClient, check: CollectorCheck) =>
+      collectorClient(client === managedChainClient ? batchedReadClient(observe, deployment.rpcUrl, collectorFetch(check)) : client, check);
+    runtime.catalog={collectorClient:claimClient,db:env.DB,media:env.MEDIA,currentConfiguration,ownerAuthorization:async()=>ownerAuthorization,ownerVerification:runtime.ownerVerification,
       posting:runtime.posting,publisher,transport:env.CATALOG_TRANSPORT,now:env.CLOCK_NOW,
       beforeCatalogDispatch:async(operation,finalFence)=>{
         const now=Math.floor((env.CLOCK_NOW ?? Date.now)()/1000);
@@ -261,11 +266,20 @@ export function ownerSongRuntime(
         const afterFence=Math.floor((env.CLOCK_NOW ?? Date.now)()/1000);
         insist(afterFence>=owner.validFrom&&afterFence<owner.expiresAt,"owner_authorization_outside_window",403);
       },...(proofReadsDirectory ? {dispatchProvesAuthority:true as const} : {}),currentAccount:env.CATALOG_ACCOUNT_FENCE,
-      authorizeRecognition:async(id,request)=>{
+      authorizeRecognition:async(id,request,check)=>{
         // The grant's scope was checked against `configuration` above, and this
         // proof ends by finding the live Directory still equal to it.
-        if(!proofReadsDirectory)requireOwnerGrantScope(grant!,await currentConfiguration());
-        const owner=await requireAuthorizedOwner(ownerAuthorization,configuration,grant!.ownerWallet,undefined,runtime.ownerVerification);
+        if(!proofReadsDirectory)requireOwnerGrantScope(grant!,await currentConfiguration(check));
+        const verification = runtime.ownerVerification;
+        // A collector can lose its claim while waiting for the block. Keep
+        // its check local to this proof, never on the shared runtime.
+        const proof = check && verification ? {
+          ...verification,
+          client: claimClient(verification.client, check),
+          currentConfiguration() { check(); return currentConfiguration(check); },
+        } : verification;
+        const owner=await requireAuthorizedOwner(ownerAuthorization,configuration,grant!.ownerWallet,undefined,proof);
+        check?.();
         await reserveOwnerBudget(env.DB,grant!,"recognition_requests",id,request,"1",undefined,async()=>ownerSpendingCondition(owner,grant!));
         // The service rechecks this window immediately before it sends, including for a replayed reservation.
         return {validFrom:Math.max(owner.validFrom,grant!.validFrom),expiresAt:Math.min(owner.expiresAt,grant!.expiresAt)};}};
@@ -275,7 +289,7 @@ export function ownerSongRuntime(
 export function firstSongRuntime(
   env: FirstSongRuntimeEnv,
   configuration: CommunityConfig,
-  currentConfiguration: () => Promise<CommunityConfig>,
+  currentConfiguration: (check?: CollectorCheck) => Promise<CommunityConfig>,
   deployment: CommunityDeploymentProfile = firstSong,
   observe?: (method: string, ms: number) => void,
 ): FirstSongDriverPorts {

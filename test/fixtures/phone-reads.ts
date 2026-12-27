@@ -17,7 +17,9 @@ const playlist = live + "/live.m3u8", segment = live + "/segment-1.m4s";
 const video = "/api/media/01234567-89ab-cdef-0123-456789abcdef/playback";
 const proof = "/.well-known/pirate-address.json?nonce=" + "cd".repeat(32);
 const headers = { Origin: origin, "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty" };
-const images = ["/api/public/community/avatar.jpg", "/api/public/community/cover.jpg", "/api/public/posts/" + post + "/artwork"];
+const images = ["/api/public/community/avatar.jpg", "/api/public/community/cover.jpg", "/api/public/posts/" + post + "/artwork",
+  "/api/public/authors/" + post + "/media/avatar/" + "1".repeat(64) + ".png",
+  "/api/public/authors/" + post + "/media/cover/" + "2".repeat(64) + ".png"];
 
 // Use ordinary HTTP clients and the same isolated listener as the issuer test.
 // No refused request may reach even the application's public routes.
@@ -153,7 +155,7 @@ export async function phoneReads(f: Awaited<ReturnType<typeof ingressFixture>>, 
   await check("picture reads", async () => {
     const image = { ...headers, "Sec-Fetch-Dest": "image" };
     for (const path of images) {
-      for (imageType of path.endsWith("/artwork") ? ["image/jpeg", "image/png", "image/webp"] : ["image/jpeg"]) {
+      for (imageType of path.endsWith(".png") ? ["image/png"] : path.endsWith("/artwork") ? ["image/jpeg", "image/png", "image/webp"] : ["image/jpeg"]) {
         const picture = await read(path, image);
         assert.equal(picture.status, 200);
         assert.equal(picture.headers["content-type"], imageType);

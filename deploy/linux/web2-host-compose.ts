@@ -16,11 +16,12 @@ import { quicknetRelayOrigins, quicknetRuntimePin, web2RewardProfile } from "../
 import { parseCanonicalDanceSourceV2 } from "../../services/dance-canonical-verdict-publisher.ts";
 import { parseSpeechAdmissionPolicy } from "../../services/study-speech-admission.ts";
 import { hash } from "./backend-state.ts";
-import type { CopiedLearning } from "./community-return-names.ts";
+import { returnedEnsSource, type CopiedLearning } from "./community-return-names.ts";
 import { hnsEntranceTlsFrom, type HnsRedirectTls } from "./hns-redirect-entrance.ts";
 import { canonicalDigest } from "./installed-records.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
 import { publicIngressFrom, type PublicIngress } from "./public-ingress.ts";
+import { requireRegistrarPins } from "./primary-admission.ts";
 import { requireCanonicalTrust } from "./shared-ingress.ts";
 import type { Web2HostAgentConfig } from "./web2-host-agent.ts";
 import { hostEnsMirror, hostMirrors, type HostEnsMirror } from "./web2-host-ens-mirror.ts";
@@ -294,8 +295,7 @@ export async function composeHost(input: {
   bootstrap: Web2BootstrapRelease; now: number;
 }): Promise<HostFiles> {
   const { facts, identities, issuer, bootstrap } = input;
-  // Do not accept a manual route or certificate from a live setup file.
-  assert(!Object.hasOwn(facts, "primary"), "hns_primary_trust_unavailable");
+  if (Object.hasOwn(facts, "primary")) requireRegistrarPins();
   const { paths, ports, installationId, hostname } = facts;
   insist(facts.schema === "pirate.web2-host-facts/1" && identities.hostname === hostname, "host_setup_facts_invalid");
   refusePlaceholders(input.services);
@@ -411,15 +411,18 @@ export async function composeHost(input: {
       source: applicationSource, sourceSha256: bootstrap.files["source/" + applicationSource] },
   };
   const ingress = await composeHostIngress(facts, identities);
-  requireCanonicalTrust(ingress);
   const machineId = (await readFile("/etc/machine-id", "utf8")).trim();
   insist(/^[a-f0-9]{32}$/.test(machineId), "host_setup_machine_id_invalid");
+  const hostFingerprint = canonicalDigest({ machineId, daemonId: facts.daemonId, installationId, stateRoot: paths.state });
+  if (ingress.tls.kind === "hns-primary")
+    ingress.tls.placement = { ipv4: facts.serverIpv4, ipv6: null, hostFingerprint };
+  requireCanonicalTrust(ingress);
   const scope = identities.durableScope;
   const binding = {
     schema: "pirate.web2-runtime-binding-policy/1", installationId, generation: 1,
     bootstrapArtifactDigest: bootstrap.artifactDigest, bootstrapSourceDigest: bootstrap.sourceDigest,
     issuedAt, expiresAt, origin, preassignedCommunityKey: identities.communityKey, publisherCustody,
-    hostFingerprint: canonicalDigest({ machineId, daemonId: facts.daemonId, installationId, stateRoot: paths.state }),
+    hostFingerprint,
     currentAdmissionFile: at("admission", "web2-host-admission.json"), bindingDirectory: paths.plans,
     nativeRuntimeDirectory: paths.runtime, ingress,
     graph: {
@@ -449,6 +452,17 @@ export async function composeHost(input: {
     ...(has("telegram") ? { telegram: wizardManagedTelegram(at("data", "telegram")) } : {}),
     ...(ensMirror?.admissionSha256 ? { ensMirrorAdmissionSha256: ensMirror.admissionSha256 } : {}),
   } as unknown as Web2RuntimeBindingPolicy;
+  if (facts.returning && root && ensMirror?.admissionFile) {
+    // Failure to prove an old publication never grants it a place in the list.
+    const source = await returnedEnsSource(paths.state, issuer.trust, binding, ensMirror.admissionFile, bootstrap)
+      .catch(() => undefined);
+    if (source) ensMirror.returnedRootCid = source.rootCid;
+    if (source && !ensMirror.mirrors.includes(source.rootCid)) {
+      ensMirror.mirrors = hostMirrors([...ensMirror.mirrors, source.rootCid]);
+      const entry = binding.graph.applicationBindings.find(row => row.name === "COMMUNITY_MIRRORS_JSON")!;
+      entry.text = JSON.stringify(ensMirror.mirrors);
+    }
+  }
   // The same checks run again after signing. Failing here costs no signature.
   await validateWeb2PolicyFeatures(binding, { ...bootstrap, root: paths.tools });
   if (drawing) await (await drawingRelease()).verifyWeb2DrawingKeySelection(binding.graph, practice);
@@ -519,7 +533,7 @@ export async function composeHost(input: {
     preflight: {
       lifetimes, enrollment: { origin: policy.serviceOrigin },
       signingHelper: { signingOrigin: services.signing.origin, expectedClosureSha256: services.signing.closure,
-        openerOrigin: "http://127.0.0.1:" + ports.front },
+        openerOrigin: "http://localhost:" + ports.front },
       // This is always a first installation, which may start from the current block.
       rpc: { url: services.rpcUrl, expectedChainId: 6343, maxSafeBlockAgeSeconds: policy.maxSafeBlockAgeSeconds,
         confirmation: "included" },

@@ -33,6 +33,9 @@ export function remainingDurationMs(
   return undefined;
 }
 
+/** Fixed Live sign-in end on the device wall clock, independent of rolling renewal. */
+export const liveSessionWallEnd = new WeakMap<object, number>();
+
 const anchoredDeadlines = new WeakMap<object, number>();
 
 /** Associates an object returned from the server with a monotonic `performance.now()` deadline. */

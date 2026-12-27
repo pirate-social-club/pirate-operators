@@ -70,12 +70,14 @@ if (!page.pirateEarlyReads && (publicService || !location.pathname.startsWith("/
     fetchCode("dance");
   } else if (pathname === "/wallet") {
     // Fails where there are none, and then the page decides for itself.
-    const rewards = settings.then(async (response) => {
-      const said = (await response.clone().json()) as { rewardsPage?: unknown } | null;
-      if (!response.ok || said?.rewardsPage !== true) throw new Error("no_rewards");
-    });
-    ask("/api/rewards/wallet", rewards);
-    ask("/api/rewards/credits?limit=100", rewards);
+    if (!publicService) {
+      const rewards = settings.then(async (response) => {
+        const said = (await response.clone().json()) as { rewardsPage?: unknown } | null;
+        if (!response.ok || said?.rewardsPage !== true) throw new Error("no_rewards");
+      });
+      ask("/api/rewards/wallet", rewards);
+      ask("/api/rewards/credits?limit=100", rewards);
+    }
     fetchCode("wallet");
   } else if (pathname === "/") {
     const params = search ? new URLSearchParams(search) : null;
@@ -101,7 +103,7 @@ if (!page.pirateEarlyReads && (publicService || !location.pathname.startsWith("/
       } else if (
         hash === "#/account" ||
         hash === "#/settings" ||
-        (!publicService && /^#profile-0x[0-9a-f]{64}$/.test(hash))
+        ((!publicService || memberGeneration) && /^#profile-0x[0-9a-f]{64}$/.test(hash))
       ) {
         fetchCode("profile");
       }

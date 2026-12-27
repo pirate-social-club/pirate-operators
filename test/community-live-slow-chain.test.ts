@@ -131,8 +131,10 @@ test("a running Live keeps up with a slow and with a failing chain", { timeout: 
     answer = async (response: Response) =>
       [response.status, ((await response.json()) as { error?: string }).error] as const,
     timed = async (kind: string, ask: () => Promise<Response>) => {
-      const start = performance.now(), response = await ask(), text = await response.text();
-      return { kind, status: response.status, ms: Math.round(performance.now() - start), text };
+      const start = performance.now(), readsBefore = readings, response = await ask(),
+        headersMs = Math.round(performance.now() - start), text = await response.text();
+      return { kind, status: response.status, ms: Math.round(performance.now() - start), text,
+        start, headersMs, readsBefore, readsAfter: readings };
     };
 
   chain.delayReplies(3_000);
@@ -141,7 +143,7 @@ test("a running Live keeps up with a slow and with a failing chain", { timeout: 
   await settled();
 
   readings = 0;
-  const answers: Promise<{ kind: string; status: number; ms: number; text: string; second: number }>[] = [],
+  const answers: Promise<Awaited<ReturnType<typeof timed>> & { second: number }>[] = [],
     ask = (second: number, kind: string, request: () => Promise<Response>) =>
       answers.push(timed(kind, request).then((result) => ({ ...result, second }))),
     taken = new Set<number>(),
@@ -200,6 +202,15 @@ test("a running Live keeps up with a slow and with a failing chain", { timeout: 
       slowestMs: Object.fromEntries(["piece", "playlist", "pulse", "viewer"].map((kind) => [kind, slowest(kind)])),
     };
   t.diagnostic(JSON.stringify(summary));
+  // CI keeps the log but not the local request file. Show the worst playlist
+  // beside overlapping requests and the next scheduled piece, even on failure.
+  const peak = results.find(r => r.kind === "playlist" && r.ms === summary.slowestMs.playlist);
+  if (peak) {
+    const window = results.filter(r => r.start + r.ms >= peak.start - 1_000 && r.start <= peak.start + peak.ms + 1_000)
+      .map(({ kind, second, start, headersMs, ms, readsBefore, readsAfter }) =>
+        ({ kind, second, startMs: Math.round(start - began), headersMs, ms, readsBefore, readsAfter }));
+    t.diagnostic(JSON.stringify({ playlistSecond: peak.second, window }));
+  }
   await mkdir(".local", { recursive: true });
   await writeFile(".local/live-slow-chain.json", JSON.stringify({ summary,
     results: results.map(({ text: _text, ...result }) => result) }, null, 1));

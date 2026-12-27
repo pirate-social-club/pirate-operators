@@ -249,7 +249,7 @@ function studyAvailable(
 export function App(props: { integrations?: ShellIntegrations } = {}) {
   const slug = /^\/posts\/([a-z0-9][a-z0-9-]{1,80})\/?$/.exec(location.pathname)?.[1];
   if (slug) {
-    if (publicService) return <UnavailablePage title={liveUnavailable} />;
+    if (publicService && !memberGeneration) return <UnavailablePage title={liveUnavailable} />;
     // A shared watch link stays public. Only a tap mounts the session and
     // sign-in flow, alongside the player so it never has to start again.
     const [requested, request] = createSignal(false);
@@ -363,8 +363,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
       ? postId
       : undefined;
   });
-  // Live watch polls the page origin. A file host can only show the public song.
-  const liveWatchPostId = () => publicService ? undefined : unlistedPostId();
+  const liveWatchPostId = () => {
+    const id = unlistedPostId();
+    return !publicService || (memberGeneration && id && listedBroadcast(id)) ? id : undefined;
+  };
   const listedBroadcast = (postId: string) =>
     feed()?.livePosts?.some((post) => post.postId === postId);
   /** The song a link asks for, until the server has said whether it exists. */
@@ -562,11 +564,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
     whenSelected = undefined;
     learningLookup++;
   }
+  const [namedReady, setNamedReady] = createSignal(false);
   const sessionReady = () => sessionStatus() !== "pending";
   // A changed route disposes the old order and wallet listeners. Who is signed
   // in to the site does not matter here: the payer has a session of their own.
   const paymentPage = createMemo(() => {
-    if (publicService) return null;
+    if (publicService && !namedReady()) return null;
     const route = fragment(), community = boot()?.communityId;
     return location.pathname === "/" && /^#\/live-(?:invite|payment)\/[a-f0-9]{64}$/.test(route) &&
       community && sessionReady() ? {route, community} : null;
@@ -582,7 +585,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
   // starting sign-in would discard that answer. Capabilities may still load.
   // Only the community's own no takes the button away: a failed read of what it
   // offers is no answer, and without a button there is no way on.
-  const [namedReady, setNamedReady] = createSignal(false);
   const signInPossible = () => sessionReady() && (publicService ? namedReady() : capabilities()?.signIn !== false);
   const signInAvailable = () => Boolean(boot()) && signInPossible();
   const [danceSwitchPending, setDanceSwitchPending] = createSignal<
@@ -2385,7 +2387,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
   else if (opening()) early(learningPages);
   else if (location.pathname === "/") {
     if (
-      (!publicService && publicProfileAuthor(fragment())) ||
+      ((!publicService || memberGeneration) && publicProfileAuthor(fragment())) ||
       view() === "account" ||
       view() === "settings"
     )
@@ -2473,7 +2475,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
       liveDueAt = liveMissingUntil;
       return;
     }
-    if (!publicService && !liveReadOpen && performance.now() >= liveDueAt) void readLive();
+    // A packed page learns of the first broadcast with the ordinary feed.
+    // Poll only while one is live, so Home has no extra opening requests.
+    if ((!publicService || (namedReady() && feed()?.livePosts?.some(post => post.state === "live"))) &&
+        !liveReadOpen && performance.now() >= liveDueAt) void readLive();
     if (
       feedReadsOpen > 0 ||
       (!feedLeft && (bootPending() || performance.now() < feedDueAt))
@@ -3254,7 +3259,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
     }
     return undefined;
   };
-  const accountAvatarSrc = () => {
+  const accountAvatarSrc = createMemberPicture(() => {
     const current = session();
     if (!current || settling()) return undefined;
     const profileState = profileIntegration.state().view;
@@ -3266,7 +3271,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
       return profileState.owner.profile.avatarRef ?? undefined;
     }
     return undefined;
-  };
+  });
   const videoHome = () => boot()?.publicVideo === true;
   // Only the first answer is waited for here: a community that could not be
   // read shows its own page, which says so and can try again. The page is built
@@ -4121,14 +4126,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
       </Show>
   );
   if (props.onChatAuth) return signInLayer();
-  // Only the batched author labels support anonymous cross-origin reads.
+  // Older anonymous pages only support batched author labels.
   // Resolve unsupported links before mounting their pages, even during boot.
   const unavailable = () => {
     const route = gateRoute();
-    if (route === "author") return "Profiles are unavailable on this site";
-    if (route === "order") return liveUnavailable;
+    if (route === "author" && !memberGeneration) return "Profiles are unavailable on this site";
+    if (route === "order" && (!memberGeneration || (boot() && !namedReady()))) return liveUnavailable;
     const postId = unlistedPostId();
-    if (postId && listedBroadcast(postId)) return liveUnavailable;
+    if (!memberGeneration && postId && listedBroadcast(postId)) return liveUnavailable;
   };
   const community = () => (
     <Show when={!notOpen()} fallback={

@@ -75,6 +75,15 @@ alone do not repair it. Authenticated host/setup input `signingOrigin` selects
 one exact HTTPS origin. It is public configuration, never a form-selected URL.
 Each actual Connect or signing gesture synchronously opens an owned top-level
 `/operator-signing?openerOrigin=<loopback-origin>` window before awaiting work.
+The opener is exactly `http://localhost:PORT` or, for older links, `http://127.0.0.1:PORT`.
+MOSS runs from the configured HTTPS signing origin. Changing the opener
+leaves that wallet origin and the community’s sign-in origin unchanged.
+Update both the hosted route and its window assets before issuing localhost
+links. Verify the new closure digest. An older window refuses localhost
+during setup preflight. An upgrade checks the installed window first and
+uses the numeric address only if that window refuses localhost and serves
+the numeric version. Never substitute one origin for the other in a message.
+
 Only public opener metadata enters that URL. The exact request, fresh 32-byte
 channel nonce, digest, expected controller and testnet selection cross a bound
 postMessage channel with explicit target origins. Both sides check the exact

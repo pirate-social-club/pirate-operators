@@ -47,7 +47,13 @@ interface ActionRecord {
   action: TelegramAction;
   expiresAt: number;
 }
+/** Read a current, controller-approved grant only for a verified Handshake primary. */
+export type SongSite = () => Promise<{
+  origin: string; communityId: string; generation: number; origins: readonly string[];
+} | undefined>;
+
 export class TelegramBotViews {
+  readonly songSite?: SongSite;
   readonly linking: TelegramLinking;
   readonly study: TelegramStudyService;
   readonly catalog: TelegramCatalogPort;
@@ -62,6 +68,7 @@ export class TelegramBotViews {
     catalog: TelegramCatalogPort;
     linked: TelegramLinkedStudyPort;
     origin: string;
+    songSite?: SongSite;
     presentation?: TelegramPresentationPort;
     linkingAvailable?: boolean;
     combineVoicePrompt?: boolean;
@@ -71,6 +78,7 @@ export class TelegramBotViews {
     this.catalog = options.catalog;
     this.linked = options.linked;
     this.origin = httpsOrigin(options.origin);
+    this.songSite = options.songSite;
     this.presentation = options.presentation ?? nativeTelegramPresentation;
     this.linkingAvailable = options.linkingAvailable ?? true;
     this.combineVoicePrompt = options.combineVoicePrompt ?? false;
@@ -321,6 +329,22 @@ export class TelegramBotViews {
         : [[this.button(job.actor, "Songs", { kind: "songs", page: 0 })]];
     return [...messages, this.presentation.result(view, facts, buttons)];
   }
+  async songLink(actor: ChatActor, song: { communityId: string; postId: string }) {
+    const path = "/#song-" + song.postId;
+    // The bot outlives changes to the page grant. Never retain a selection.
+    try {
+      const grant = await this.songSite?.();
+      if (grant?.generation === 2 && grant.origin === this.origin &&
+          grant.communityId === actor.communityId && song.communityId === actor.communityId) {
+        const pages = grant.origins.filter(page => {
+          const url = new URL(page);
+          return page === httpsOrigin(page) && !url.port && /^.+\.eth\..+$/.test(url.hostname);
+        });
+        if (pages.length === 1) return pages[0] + path;
+      }
+    } catch { /* No fresh grant. Keep the original destination. */ }
+    return this.origin + path;
+  }
   async rewards(actor: ChatActor): Promise<TelegramNativeMessage> {
     const { song, grant } = await this.selected(actor);
     let text = `${song.title}\n\n${publicOfferText(song.offers, this.linking.grants.now())}`;
@@ -339,7 +363,7 @@ export class TelegramBotViews {
         [
           {
             text: "Continue on website",
-            url: `${this.origin}/#song-${song.song.postId}`,
+            url: await this.songLink(actor, song.song),
           },
         ],
       ],

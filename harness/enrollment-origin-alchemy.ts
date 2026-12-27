@@ -23,7 +23,16 @@ const OPEN_SECONDS = 15 * 60;
 export const EMPTIED = "1000000000";
 const plain = ["DB", "HOSTED_COMMUNITY_CONFIGURATION_JSON", "HOSTED_COMMUNITY_CONFIGURATION_SHA256",
   "HOSTED_COMMUNITY_PROFILE"];
-const names = (armed: boolean) => armed ? [...plain, registrarBinding, untilBinding].sort() : plain;
+export function enrollmentNames(pkg: StockPackage, armed: boolean) {
+  const primary = pkg.configuration.primary;
+  return [...plain, ...(armed ? [registrarBinding, untilBinding] : []),
+    ...(primary ? ["HOSTED_PRIMARY_KEYS", ...primary.routes.map(route => route.binding)] : [])].sort();
+}
+
+export function checkPrivateServices(pkg: StockPackage, env: Record<string, unknown>) {
+  for (const { binding, serviceId } of pkg.configuration.primary?.routes ?? [])
+    insist(same(env[binding], { Type: "Cloudflare.VpcService.VpcService", serviceId }), "unexpected_private_service");
+}
 const ids = ["HostedDatabase", "HostedService"];
 const persisted = (value: unknown) => JSON.parse(JSON.stringify(value));
 
@@ -56,21 +65,24 @@ export async function managedCustody(projectId: string, clean: Record<string, st
   return { read, state: await read("/runner", "PIRATE_WIZARD_STATE_PASSWORD") };
 }
 
+async function storedResource(directory: string, prefix: string, material: string, name: string) {
+  const relative = prefix + "/managed/" + name + ".json";
+  const bytes = await readPrivateText(join(directory, ".alchemy/state", relative), 4 * 1024 * 1024);
+  return object(JSON.parse(unseal(bytes, material, "alchemy-state:" + relative)));
+}
+
 // A matching public version alone cannot prove completion after a lost reply.
 // Join both live resources and the exact encrypted output before advancing.
 // Returns true when the last change of the service broke off. Alchemy then holds
 // the state it wanted, and the last confirmed one as `old`.
 export async function checkStoredService(directory: string, target: OriginPorts["target"],
   pkg: StockPackage, material: string, observed: WorkerState) {
-  async function load(name: string) {
-    const relative = target.prefix + "/managed/" + name + ".json";
-    const bytes = await readPrivateText(join(directory, ".alchemy/state", relative), 4 * 1024 * 1024);
-    return object(JSON.parse(unseal(bytes, material, "alchemy-state:" + relative)));
-  }
+  const load = (name: string) => storedResource(directory, target.prefix, material, name);
   const db = await load("HostedDatabase"), service = await load("HostedService");
   const output = await load("__stack_output__");
   const attr = object(service.attr), database = object(db.attr), env = object(object(service.props).env);
   const config = canonical(pkg.configuration);
+  checkPrivateServices(pkg, env);
   const interrupted = service.status === "updating";
   const confirmed = interrupted ? object(service.old) : service;
   insist([db, confirmed].every(row => row.providerMode === "live" &&
@@ -81,12 +93,27 @@ export async function checkStoredService(directory: string, target: OriginPorts[
     service.logicalId === ids[1] && service.resourceType === "Cloudflare.Worker" &&
     attr.accountId === target.accountId && attr.workerId === target.workerId && attr.workerName === target.prefix &&
     attr.url === pkg.configuration.policy.serviceOrigin && (interrupted || attr.versionId === observed.versionId) &&
-    (interrupted ? [true, false] : [observed.armed]).some(armed => same(Object.keys(env).sort(), names(armed))) &&
+    (interrupted ? [true, false] : [observed.armed]).some(armed => same(Object.keys(env).sort(), enrollmentNames(pkg, armed))) &&
     env.HOSTED_COMMUNITY_PROFILE === "hosted-enrollment" && env.HOSTED_COMMUNITY_CONFIGURATION_JSON === config &&
     env.HOSTED_COMMUNITY_CONFIGURATION_SHA256 === hashText(config) && object(env.DB).databaseId === target.databaseId &&
     same(output, { profile: "hosted-enrollment", database: target.databaseId, origin: attr.url,
       planId: pkg.identity.planId }), "alchemy_readback_mismatch");
   return interrupted;
+}
+
+// Removing the registrar must preserve the installed approval secret even
+// during a custody rotation. The plan below still requires an exact noop.
+function installedApproval(service: Record<string, unknown>) {
+  const name = "HOSTED_PRIMARY_KEYS";
+  insist(Array.isArray(service.bindings), "unexpected_binding_set");
+  const matches = service.bindings.map(object).filter(row => row.sid === name);
+  insist(matches.length === 1, "unexpected_binding_set");
+  const entries = object(matches[0]!.data).bindings;
+  insist(Array.isArray(entries) && entries.length === 1, "unexpected_binding_set");
+  const value = object(entries[0]).text;
+  insist(typeof value === "string" && value.length >= 32 &&
+    same(entries, [{ name, type: "secret_text", text: value }]), "unexpected_binding_set");
+  return value;
 }
 
 async function environment(change: Change) {
@@ -100,6 +127,16 @@ async function environment(change: Change) {
     MANAGED_WEB2_PLAN_ID: pkg.identity.planId, MANAGED_WEB2_PACKAGE_DIGEST: target.packageDigest,
     PIRATE_WIZARD_STATE_PASSWORD: custody.state,
   };
+  if (pkg.configuration.primary) {
+    if (armed) env.HOSTED_PRIMARY_KEYS = await custody.read("/services/hosted-enrollment", "HOSTED_PRIMARY_KEYS");
+    else {
+      const service = await storedResource(change.directory, target.prefix, custody.state, "HostedService");
+      const installed = installedApproval(service);
+      if (service.status === "updating")
+        insist(installedApproval(object(service.old)) === installed, "unexpected_binding_update");
+      env.HOSTED_PRIMARY_KEYS = installed;
+    }
+  }
   if (armed) {
     const material = await custody.read("/services/hosted-enrollment", target.registrarReference);
     insist(/^0x[a-f0-9]{64}(?![\s\S])/.test(material) &&
@@ -187,14 +224,16 @@ export async function changeRegistrar(change: Change) {
           same(db.props, { name: db.attr.databaseName, migrations: "./migrations" }) &&
           same(persisted(native.resources.HostedDatabase.resource.Props), db.props), "database_change_refused");
         const previous = service.props.env;
+        checkPrivateServices(pkg, previous);
+        checkPrivateServices(pkg, app.props.env);
         // What Alchemy last wanted. After a break it can differ from what serves.
         const wanted = Object.hasOwn(previous, registrarBinding);
         insist((interrupted || wanted === before.armed && before.armed !== armed) &&
-          same(Object.keys(previous).sort(), names(wanted)) &&
+          same(Object.keys(previous).sort(), enrollmentNames(pkg, wanted)) &&
           same(previous.DB, db.attr) && previous.HOSTED_COMMUNITY_CONFIGURATION_JSON === config &&
           previous.HOSTED_COMMUNITY_CONFIGURATION_SHA256 === hashText(config) &&
           previous.HOSTED_COMMUNITY_PROFILE === "hosted-enrollment" &&
-          same(Object.keys(app.props.env).sort(), names(bound)), "unexpected_binding_set");
+          same(Object.keys(app.props.env).sort(), enrollmentNames(pkg, bound)), "unexpected_binding_set");
         const strip = (value: unknown) => {
           const props = persisted(value);
           delete props.env[registrarBinding];
@@ -204,7 +243,7 @@ export async function changeRegistrar(change: Change) {
         insist(same(strip(app.props), strip(service.props)) && app.props.main === "./worker/worker.mjs" &&
           app.props.bundle === false && app.props.name === target.prefix, "unexpected_service_change");
         const namesOf = (items: { sid: string }[]) => items.map(item => item.sid).sort();
-        insist(same(namesOf(app.bindings), names(wanted || bound)) && same(namesOf(service.bindings), names(wanted)),
+        insist(same(namesOf(app.bindings), enrollmentNames(pkg, wanted || bound)) && same(namesOf(service.bindings), enrollmentNames(pkg, wanted)),
           "unexpected_binding_delta");
         for (const item of app.bindings) {
           const old = service.bindings.find((b: { sid: string }) => b.sid === item.sid);

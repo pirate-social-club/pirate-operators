@@ -128,6 +128,7 @@ export interface Web2RuntimeBindingPolicy {
     maintenanceTransition?: Web2MaintenanceTransition;
     livePolicyDigest?: string;
     dockerBinaryTransition?: Web2DockerBinaryTransition;
+    ensPageChange?: import("./web2-upgrade-names.ts").EnsPageChange;
   };
   ingress: PublicIngress;
   /** Public, non-secret publisher custody selection fixed at signing time. The

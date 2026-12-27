@@ -15,6 +15,7 @@ import {
   hnsEntranceTlsFrom, hnsRedirectTlsFrom, openRegularNoSymlinkFile, probeEntranceHttps, requireDestinationIdentity,
   validateHnsHostname, type HnsRedirectTls,
 } from "./hns-redirect-entrance.ts";
+import { requireCanonicalTrust } from "./primary-admission.ts";
 import type { PublicIngress } from "./public-ingress.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 
@@ -172,7 +173,7 @@ async function readLeaf(h: HnsRedirectTls, files: FileHandle[]) {
   } finally {
     key.fill(0);
   }
-  return hash(cert.raw);
+  return { peerCertSha256: hash(cert.raw), certificate: pem.toString("utf8") };
 }
 
 async function openUpstreamTrust(p: PublicIngress, files: FileHandle[]) {
@@ -182,16 +183,21 @@ async function openUpstreamTrust(p: PublicIngress, files: FileHandle[]) {
 }
 
 /** Read only the signed leaf. This checks identity, never authority to serve it. */
-export async function verifiedPrimaryIdentity(h: HnsRedirectTls) {
+export async function primaryLocalEndpoint(h: HnsRedirectTls) {
   const files: FileHandle[] = [];
   try {
-    await readLeaf(h, files);
-    return { tlsCertSha256: h.tlsCertSha256, allowedSpkiSha256: h.allowedSpkiSha256 };
+    const leaf = await readLeaf(h, files);
+    return { ...leaf, address: "127.0.0.1", name: h.hnsHostname,
+      identity: { tlsCertSha256: h.tlsCertSha256, allowedSpkiSha256: h.allowedSpkiSha256 } };
   } catch {
     throw new Error("hns_primary_identity_unavailable");
   } finally {
     await Promise.all(files.map(file => file.close()));
   }
+}
+
+export async function verifiedPrimaryIdentity(h: HnsRedirectTls) {
+  return (await primaryLocalEndpoint(h)).identity;
 }
 
 export async function verifyRedirectLeaf(h: HnsRedirectTls) {
@@ -219,11 +225,7 @@ function openEntrance(p: PublicIngress, files: FileHandle[]) {
   return openLeaf(p.hnsRedirect, files);
 }
 
-// A local leaf and operator pins do not prove control of the primary name.
-// No reviewed delegation or canonical client trust path exists yet.
-export function requireCanonicalTrust(p: PublicIngress) {
-  assert(p.tls.kind === "public-acme" || p.tls.kind === "local-fixture-ca", "hns_primary_trust_unavailable");
-}
+export { requireCanonicalTrust };
 
 export async function checkPrimaryIngress(p: PublicIngress, stopOwned?: () => Promise<void>) {
   try {
@@ -231,7 +233,11 @@ export async function checkPrimaryIngress(p: PublicIngress, stopOwned?: () => Pr
     await verifySharedInputs(p);
     requireCanonicalTrust(p);
   } catch (error) {
-    await stopOwned?.();
+    // A denied or interrupted read proves nothing about the open files.
+    // Missing, replaced and invalid inputs do require stopping this child.
+    const { code, syscall } = error as NodeJS.ErrnoException;
+    if (!syscall || !code || ["ENOENT", "ENOTDIR", "EISDIR", "ELOOP", "ENAMETOOLONG"].includes(code))
+      await stopOwned?.();
     throw error;
   }
 }
@@ -328,6 +334,7 @@ export async function verifySharedBinding(
   ]);
   if (primary) {
     await checkPrimaryIngress(p);
+    assert(requireCanonicalTrust(p)?.hostFingerprint === policy.hostFingerprint, "hns_primary_binding_changed");
     return undefined;
   }
   try {
@@ -344,7 +351,7 @@ export async function verifySharedBinding(
 export async function openSharedIngressFiles(p: PublicIngress, configuration: string) {
   const files: FileHandle[] = [];
   try {
-    const peerCertSha256 = await openEntrance(p, files);
+    const { peerCertSha256 } = await openEntrance(p, files);
     await openUpstreamTrust(p, files);
     const config = await privateFile(p.configurationFile, limit);
     files.push(config);

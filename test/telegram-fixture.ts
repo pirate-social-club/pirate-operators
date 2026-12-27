@@ -65,7 +65,9 @@ export function journalFixture(path = ":memory:") {
 export async function linkFixture(
   path = ":memory:",
   snapshot: { key: string; value: string }[] = [],
+  member?: ChatActor,
 ) {
+  const communityId = member?.communityId ?? actor.communityId;
   const journal = journalFixture(path),
     brokerJournal = journalFixture();
   for (const row of snapshot) journal.store.set(row.key, JSON.parse(row.value));
@@ -93,7 +95,7 @@ export async function linkFixture(
     generation: 1,
     enabled: true,
   });
-  grants.start(actor);
+  grants.start(member ?? actor);
   const keys = await crypto.subtle.generateKey(
     {
       name: "RSASSA-PKCS1-v1_5",

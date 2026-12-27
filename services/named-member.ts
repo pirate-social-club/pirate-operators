@@ -1,7 +1,8 @@
+import { bindNamedPayer } from "./live-payer.ts";
 import { actionPrefix, memberAction } from "../packages/community/member-actions.ts";
 import { getAddress, isAddress } from "viem";
 import {
-  bindMemberAction, ensureCommunityIdentity, namedAccountSession, namedLoginVerify, type VerifyLogin,
+  bindMemberAction, ensureCommunityIdentity, namedSignInEnd, namedAccountSession, namedLoginVerify, type VerifyLogin,
 } from "../packages/community/accounts.ts";
 import { exact, hashJson, insist, jsonBody, text, token } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
@@ -22,7 +23,7 @@ function namedAuthority(request: Request, planId: string, settled: () => Promise
     const { communityId, app } = config;
     // A non-URL scope cannot match the canonical cookie or any payer link.
     const origin = "named-member:" + hashJson([planId, config, page]);
-    return { communityId, origin, service: app.origin, generation: config.configurationRevision };
+    return { communityId, origin, config, service: app.origin, generation: config.configurationRevision };
   };
   return { page, authority };
 }
@@ -44,15 +45,33 @@ export async function namedAction(
     security.set("access-control-allow-headers", route.fields.join(", "));
     return new Response(null, { status: 204, headers: security });
   }
-  const session = await namedAccountSession(request, db, context, now(), false, false);
+  const name = path.slice(actionPrefix.length);
+  const payer = name.startsWith("payer/");
+  const session = payer ? undefined : await namedAccountSession(request, db, context, now(), "action", route);
   const headers = new Headers({ origin: context.service, accept: route.answer.type });
   for (const field of route.fields)
     if (field !== "authorization") headers.set(field, request.headers.get(field)!);
+  if (route.upload && headers.has("x-live-capture")) {
+    const length = Number(request.headers.get("content-length"));
+    insist(Number.isSafeInteger(length) && length > 0 && length <= route.limit, "invalid_live_media");
+    headers.set("content-length", String(length));
+  }
   insist(route.limit || !request.body, "invalid_request");
-  const inner = new Request(context.service + "/api/" + path.slice(actionPrefix.length), {
+  // A private credits page requires both the captured account and the
+  // verified session. The browser can supply only the account, never CSRF.
+  if (session && name.startsWith("rewards/credits?") && headers.has("x-pirate-reward-owner"))
+    headers.set("x-csrf-token", session.csrf_token);
+  const inner = new Request(context.service + "/api/" + (payer ? name.slice(6) : name), {
     method: request.method, headers, body: request.body, signal: request.signal, duplex: "half",
   } as RequestInit);
-  bindMemberAction(inner, { communityId: context.communityId, origin: context.service }, session);
+  if (session) {
+    // The profile write rechecks this same session row inside its DB batch.
+    const principal = name === "profile/owner" && request.method === "PUT"
+      ? { ...session, profileScope: context.origin } : session;
+    bindMemberAction(inner, { communityId: context.communityId, origin: context.service }, principal, context);
+  } else {
+    bindNamedPayer(inner, page, context.origin, request.headers.get("authorization")?.slice(7));
+  }
   const response = await dispatch(inner);
   insist(response.status < 300 || response.status >= 400, "invalid_member_response", 502);
   for (const key of ["content-type", ...route.answer.fields]) {
@@ -66,6 +85,7 @@ export async function namedMember(
   request: Request, action: string, db: D1Database, planId: string, security: Headers,
   reply: (body: unknown) => Response, settled: () => Promise<CommunityConfig>,
   verify: VerifyLogin, now: () => number, publisher: (account: string, wallet: string) => Promise<boolean>,
+  host: (wallet: string, config: CommunityConfig) => { liveHost?: boolean; livePaid?: boolean },
 ) {
   const { page, authority } = namedAuthority(request, planId, settled);
   const context = await authority();
@@ -111,16 +131,19 @@ export async function namedMember(
   }
   exact(body, fields);
   insist(needsToken, "not_found", 404);
-  const session = await namedAccountSession(request, db, context, now(), action === "logout");
+  const session = await namedAccountSession(request, db, context, now(), action);
   if (action === "logout") {
     await db.prepare("DELETE FROM community_sessions WHERE session_hash=?").bind(session.session_hash).run();
     return reply({ signedOut: true });
   }
+  const live = host(session.wallet, context.config);
   return reply({
+    ...(live.liveHost && { ...live, liveRemainingMs: namedSignInEnd(session) - now() }),
     authenticated: true, communityId: context.communityId, generation: context.generation,
     authorId: session.author_id,
     mossAddress: session.wallet, expiresAt: session.expires_at, expiresInMs: session.expires_at - now(),
     csrf: "", creator: null, pendingConnection: null, publicResults: "unavailable",
-    publisher: await publisher(session.account_id, session.wallet),
+    ...(session.blocked && { blocked: true }),
+    publisher: !session.blocked && await publisher(session.account_id, session.wallet),
   });
 }

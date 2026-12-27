@@ -2,16 +2,17 @@ import { accountSession, authenticatedWrite, type AuthContext } from "../package
 import { CommunityError, exact, hashText, insist, jsonBody } from "../packages/community/common.ts";
 import { current } from "../packages/rewards/group-slots.ts";
 import type { OfferRow, RewardStore } from "../packages/rewards/store.ts";
-import { LOST_LIVE, RETURN_HOLD, type LostLive, type ReturnHold } from "./return-hold-file.ts";
+import { liveSetupKey, type StoredLiveSetup } from "./community-live-setup.ts";
+import { LOST_LIVE, REVIEW_LIVE, RETURN_HOLD, type LostLive, type ReturnHold } from "./return-hold-file.ts";
 import type { UpgradeHold } from "./upgrade-hold.ts";
 
 /** After a return the owner releases each of these on the site. */
 export const HELD_WORK = ["broadcasts", "payouts", "drawings"] as const;
 export type HeldWork = (typeof HELD_WORK)[number];
-type Held = UpgradeHold & { DB: D1Database };
+type Held = UpgradeHold & { DB: D1Database; MEDIA?: R2Bucket };
 
 /** Null only without the file. Anything unreadable throws. */
-async function returnHold(env: UpgradeHold): Promise<ReturnHold | null> {
+export async function returnHold(env: UpgradeHold): Promise<ReturnHold | null> {
   if (!env.UPGRADE_HOLD) return null;
   const answer = await env.UPGRADE_HOLD.fetch("http://upgrade-hold/" + RETURN_HOLD);
   if (answer.status === 404) return null;
@@ -70,21 +71,41 @@ async function returnedDrawings(store: RewardStore): Promise<ReturnedDrawing[]> 
 
 /** Each lost order keeps the digest of its first return. Its unique nonce
  * links the notice to the community even after another copy. */
-async function lostLives(db: D1Database, communityId: string) {
-  const session = db.withSession("first-primary");
+async function lostLives(env: Held, communityId: string, hold: ReturnHold) {
+  const session = env.DB.withSession("first-primary");
   if (!await session.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='live_paid_orders'").first()) return [];
-  const { results } = await session.prepare(`SELECT k.value, o.tx, o.nonce FROM live_paid_orders o
-    JOIN karaoke_state k ON k.key=?||o.nonce
-    WHERE o.community_id=? AND NOT COALESCE(json_extract(k.value,'$.closed'),0) ORDER BY k.key`)
-    .bind(LOST_LIVE, communityId).all<{ value: string; tx: string | null; nonce: string }>();
-  return results.map((row) => {
-    const { payer, paid } = JSON.parse(row.value) as LostLive;
+  const { results } = await session.prepare(`SELECT k.value, o.tx, o.nonce, o.setup_id, o.payer FROM live_paid_orders o
+    LEFT JOIN karaoke_state k ON k.key IN (?||o.nonce,?||o.nonce)
+    WHERE o.community_id=? AND NOT COALESCE(json_extract(k.value,'$.closed'),0)
+      AND (k.key IS NOT NULL OR (o.tx IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM live_broadcasts b WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id
+          AND b.admission_state<>'unpublished')))
+    ORDER BY o.nonce`).bind(LOST_LIVE, REVIEW_LIVE, communityId)
+    .all<{ value: string | null; tx: string | null; nonce: string; setup_id: string; payer: string }>();
+  const lives = [];
+  for (const row of results) {
+    // An expired quote had no notice. Its receipt may have been pinned later,
+    // even if confirmation was interrupted. Use the same private binding as
+    // host selection so a purchase made on this return stays out of review.
+    let notice: Pick<LostLive, "payer" | "paid" | "spent">;
+    if (row.value === null) {
+      insist(env.MEDIA, "community_return_unread", 503);
+      const object = await env.MEDIA.get(liveSetupKey(communityId, row.setup_id));
+      const setup = object && JSON.parse(await object.text()) as StoredLiveSetup;
+      if (setup?.returnId === hold.returnId) continue;
+      notice = { payer: row.payer, paid: true };
+    } else notice = JSON.parse(row.value);
+    const { payer, paid, spent } = notice;
     // Only a recorded purchase has a public transaction. Keep a reservation's
     // reference independent of later payment signals and the return that found it.
-    if (!paid) return { payer, paid, orderRef: hashText(`live-return:${row.nonce}`).slice(2) };
+    if (!paid) {
+      lives.push({ payer, paid, orderRef: hashText(`live-return:${row.nonce}`).slice(2) });
+      continue;
+    }
     insist(row.tx && /^0x(?!0{64}$)[0-9a-f]{64}$/.test(row.tx) && row.tx !== row.nonce, "community_return_unread", 503);
-    return { payer, paid, orderRef: row.tx };
-  });
+    lives.push({ payer, paid, orderRef: row.tx, ...(spent && { spent }) });
+  }
+  return lives;
 }
 
 /** GET /api/operator/return, and POST /api/operator/return/release. */
@@ -108,6 +129,9 @@ export async function returnReleaseApi(request: Request, env: Held, ports: {
     insist(!releasing, "community_return_not_held", 409);
     return { held: [], drawings: [] };
   }
+  // Finish reading Live setups before checking the drawings and committing
+  // any release. A failed lookup must leave the work on hold.
+  const lives = await lostLives(env, context.communityId, hold);
   const store = ports.rewards(), drawings = store ? await returnedDrawings(store) : [];
   // After a return Rewards is off until the Wizard has found the owner's approval
   // again. A drawing of the copy cannot be named until then.
@@ -134,6 +158,6 @@ export async function returnReleaseApi(request: Request, env: Held, ports: {
   }
   const held: HeldWork[] = [];
   for (const work of HELD_WORK) if (!await released(env.DB, hold, work)) held.push(work);
-  const lives = await lostLives(env.DB, context.communityId), lost = lives.length ? { lostLives: lives } : {};
+  const lost = lives.length ? { lostLives: lives } : {};
   return held.includes("drawings") ? { held, drawings, ...(rewardsOff && { rewardsOff }), ...lost } : { held, drawings: [], ...lost };
 }

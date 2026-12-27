@@ -100,7 +100,7 @@ export function requireNoneOnItsWay({ heldUntilMs }: { heldUntilMs?: number }) {
  * promises more than a start will accept.
  */
 export async function secondStorage(
-  env: Env, host: HostOrders, order: string, released: readonly string[], forHost: boolean, now: number,
+  env: Env, host: HostOrders, order: string, current: ReadonlySet<string>, forHost: boolean, now: number,
   measure: (setupId: string, order: string) => Promise<number | null>,
 ): Promise<{ own: boolean; untilMs: number } | undefined> {
   const { results } = await env.DB.prepare(`SELECT setup_id, nonce FROM live_paid_orders o
@@ -108,7 +108,8 @@ export async function secondStorage(
       WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id AND b.admission_state<>'unpublished')
     ORDER BY expires_ms, setup_id`)
     .bind(...values(host)).all<{ setup_id: string; nonce: string }>();
-  const paid = results.filter(row => !released.includes(row.nonce));
+  // A receipt pinned during the lookup has not had its setup checked yet.
+  const paid = results.filter(row => current.has(row.nonce));
   const at = paid.findIndex(row => row.nonce === order);
   if (at < 0 || paid.length < 2) return;
   const own = !forHost && at > 0;

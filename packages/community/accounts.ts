@@ -389,10 +389,12 @@ export interface BlockedAccess {
 }
 // Only the exact, internally dispatched request carries this authority.
 // Clones and outgoing requests cannot inherit it through headers.
-const actions = /* @__PURE__ */ new WeakMap<Request, { context: AuthContext; session: AccountSession }>();
+const actions = /* @__PURE__ */ new WeakMap<Request, {
+  context: AuthContext; session: AccountSession; named?: AuthContext;
+}>();
 export const isMemberAction = (request: Request) => actions.has(request);
-export function bindMemberAction(request: Request, context: AuthContext, session: AccountSession) {
-  actions.set(request, { context, session });
+export function bindMemberAction(request: Request, context: AuthContext, session: AccountSession, named?: AuthContext) {
+  actions.set(request, { context, session, named });
 }
 
 export async function accountSession(
@@ -407,6 +409,7 @@ export async function accountSession(
   if (action) {
     insist(context.communityId === action.context.communityId && context.origin === action.context.origin &&
       action.session.expires_at > time, "session_required", 401);
+    insist(evenBlocked || !action.session.blocked, "account_blocked", 403);
     return action.session;
   }
   const value = request.headers
@@ -420,29 +423,50 @@ export async function accountSession(
 }
 
 export async function namedAccountSession(
-  request: Request, db: D1Database, context: AuthContext, time: number, logout: boolean, renew = true,
+  request: Request, db: D1Database, context: AuthContext, time: number,
+  purpose: "session" | "logout" | "action", { evenBlocked = false }: BlockedAccess = {},
 ) {
   const token = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.get("authorization") ?? "");
   insist(token && context.origin.startsWith("named-member:"), "session_required", 401);
-  const session = await readSession(db, context, token[1], time, logout);
-  if (logout) return session;
+  const session = await readSession(db, context, token[1], time, purpose !== "action" || evenBlocked);
+  if (purpose === "logout") return session;
+  const end = namedSignInEnd(session);
+  insist(end > time, "session_required", 401);
+  if (purpose !== "session") return session;
+  return renewNamedLease(db, context, session, time, end, NAMED_SESSION_MS);
+}
+
+export function namedSignInEnd(session: AccountSession) {
   const bound = /^until:([0-9]+):(0x[0-9a-f]{40})$/.exec(session.csrf_token);
   const end = Number(bound?.[1]);
-  insist(bound?.[2] === session.wallet && Number.isSafeInteger(end) && end > time, "session_required", 401);
-  if (!renew) return session;
+  insist(bound?.[2] === session.wallet && Number.isSafeInteger(end), "session_required", 401);
+  return end;
+}
+
+/** Only after Live has verified host authority. A duplicate Go Live that
+ * finds the existing broadcast never needs to start a second lease. */
+export async function hostSessionUntil(request: Request, db: D1Database, session: AccountSession, time: number, minimum: number) {
+  const named = actions.get(request)?.named;
+  if (!named) return session.expires_at;
+  const end = namedSignInEnd(session);
+  insist(end - time >= minimum, "live_session_expiring", 401);
+  return (await renewNamedLease(db, named, session, time, end, minimum)).expires_at;
+}
+
+async function renewNamedLease(db: D1Database, context: AuthContext, session: AccountSession, time: number, end: number, duration: number) {
   // Never recreate a row, renew after expiry or shorten a concurrent renewal.
-  // The checked account and binding must still own this exact session.
+  // The account, binding and restriction must still match the session we return.
   const renewed = await db.prepare(
     `UPDATE community_sessions SET expires_at=MIN(?, MAX(expires_at, ?))
      WHERE session_hash=? AND community_id=? AND community_origin=? AND expires_at>?
        AND account_id=? AND binding_id=? AND csrf_token=?
        AND EXISTS (SELECT 1 FROM credential_bindings WHERE account_id=? AND binding_id=?
          AND namespace='moss' AND network=6343 AND subject=?)
-       AND NOT ${isBlocked("community_sessions.account_id")}
+       AND ${isBlocked("community_sessions.account_id")}=?
      RETURNING expires_at`,
-  ).bind(end, time + NAMED_SESSION_MS, session.session_hash, context.communityId, context.origin, time,
+  ).bind(end, time + duration, session.session_hash, context.communityId, context.origin, time,
     session.account_id, session.binding_id, session.csrf_token, session.account_id,
-    session.binding_id, session.wallet).first<{ expires_at: number }>();
+    session.binding_id, session.wallet, session.blocked ? 1 : 0).first<{ expires_at: number }>();
   insist(renewed, "session_required", 401);
   return { ...session, expires_at: renewed.expires_at };
 }
