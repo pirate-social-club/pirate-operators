@@ -3,7 +3,7 @@ import { signature } from "../../../packages/community/hosted-enrollment.ts";
 import type { PrimaryRecheckRequest } from "../../../packages/community-setup/primary-registrar.ts";
 import type { createHostedEnrollmentClient } from "../../../packages/community-setup/hosted-enrollment-client.ts";
 import {
-  acceptPrimaryApproval, primaryRecheckFile, primarySequence, requireCanonicalTrust, type PrimaryIdentity,
+  primaryRecheckFile, primarySequence, requireCanonicalTrust, type PrimaryIdentity,
 } from "../../../deploy/linux/primary-admission.ts";
 import type { PublicIngress } from "../../../deploy/linux/public-ingress.ts";
 import type { Journal } from "./web2-journal.ts";
@@ -157,7 +157,8 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
     await flushMismatch();
     verified = eligible;
   }
-  async function deliver(client: ReturnType<typeof createHostedEnrollmentClient>, status: () => Promise<unknown>) {
+  async function deliver(client: ReturnType<typeof createHostedEnrollmentClient>, status: () => Promise<unknown>,
+    receive: (ids: PrimaryIdentity, approval: unknown) => Promise<void>) {
     const { request } = saved;
     if (!request || saved.state === "unsent") return;
     if (saved.retryAt > Date.now()) return;
@@ -168,7 +169,7 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
         insist(sequence === saved.sequence + 1, "hns_primary_approval_invalid");
         // A replay can return its original approval after another move.
         if (sequence >= saved.newest) {
-          await acceptPrimaryApproval(p, ids, reply.approval);
+          await receive(ids, reply.approval);
           return;
         }
       } else if (reply.kind === "expired" || reply.kind === "unauthorized") {
@@ -191,11 +192,7 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
     floor, view, submit, prepareDispatch, deliver, mismatch, flushMismatch,
     unsent: () => saved.state === "unsent",
     superseded: (nonce: unknown) => nonce === supersededNonce,
-    checkStatus(approval: unknown) {
-      const sequence = primarySequence(p, ids, approval);
-      insist(sequence >= Math.max(saved.sequence, saved.newest), "hns_primary_approval_older");
-      return sequence;
-    },
+    minimum: () => Math.max(saved.sequence, saved.newest),
     pending: () => Boolean(saved.request),
     delay: () => saved.retryAt > Date.now() ? Math.min(600000, saved.retryAt - Date.now()) : fallback,
   };

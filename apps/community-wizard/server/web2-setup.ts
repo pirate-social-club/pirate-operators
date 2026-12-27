@@ -1,6 +1,7 @@
 import { openPrimaryRecheck, type PrimaryRecheckView } from "./web2-primary-recheck.ts";
 import {
-  acceptPrimaryApproval, primaryAdmission, primaryRecheckFile, requireCanonicalTrust, type PrimaryRefusal,
+  acceptPrimaryApproval, primaryAdmission, primaryIdentity, primaryRecheckFile, primarySequence,
+  requireCanonicalTrust, type PrimaryIdentity, type PrimaryRefusal,
 } from "../../../deploy/linux/primary-admission.ts";
 import { inspectCommunityIngress, type PublicIngress } from "../../../deploy/linux/public-ingress.ts";
 import { requireRedirectName } from "../../../deploy/linux/shared-ingress.ts";
@@ -558,10 +559,35 @@ export async function createWeb2Setup(
     refreshing = next.catch(() => {});
     return next;
   }
+  // A verified observation can precede both the first queue write and the
+  // numbered archive. Keep it for this enrollment until local recovery.
+  let retained: { ids: PrimaryIdentity; sequence: number; retry?: unknown } | undefined;
+  async function receiveApproval(ids: PrimaryIdentity, approval: unknown) {
+    insist(ingress && journal.prepared?.enrollmentId === ids.enrollmentId &&
+      journal.plan?.config.communityId === ids.communityId && journal.plan.config.installationId === ids.installationId,
+      "hosted_status_context_changed", 409);
+    const sequence = primarySequence(ingress, ids, approval);
+    insist(sequence >= Math.max(retained?.sequence ?? 0, recheck?.minimum() ?? 0), "hns_primary_approval_older");
+    try {
+      await acceptPrimaryApproval(ingress, ids, approval);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "";
+      if (reason === "hns_primary_approval_mismatch") {
+        retained = { ids, sequence };
+        await recheck?.mismatch(sequence, installationReady());
+      } else if (reason !== "hns_primary_approval_older") {
+        retained = { ids, sequence, retry: structuredClone(approval) };
+      }
+      throw error;
+    }
+    retained = undefined;
+    deliveryFault = undefined;
+  }
   function refreshPrimary() {
     return serializePrimary(async () => {
       if (!ingress || !journal.plan || !journal.prepared) {
         primaryApproval = undefined;
+        retained = undefined;
         recheck = undefined;
         opening = undefined;
         primaryReady = false;
@@ -569,11 +595,22 @@ export async function createWeb2Setup(
       }
       const { communityId, installationId } = journal.plan.config;
       const ids = { communityId, installationId, enrollmentId: journal.prepared.enrollmentId };
+      if (retained && canonical(retained.ids) !== canonical(ids)) {
+        retained = undefined;
+        recheck = undefined;
+      }
+      if (retained?.retry) {
+        // Retry the same signed bytes through normal intake even if the
+        // next status is absent or stale. Never dispatch while unresolved.
+        try { await receiveApproval(ids, retained.retry); }
+        catch { deliveryFault = "hns_primary_approval_damaged"; }
+      }
       let floor = 0;
       primaryApproval = await primaryAdmission(ingress, ids, false, sequence => { floor = sequence; }) ?? undefined;
       if (primaryApproval || !installationReady()) primaryReady = false;
       if (primaryApproval) opening = undefined;
       if (!primaryApproval) {
+        retained = undefined;
         lastStatusQueue = undefined;
         const file = primaryRecheckFile(ingress);
         const queued = recheck || opening || await file.read().catch(() => null);
@@ -614,24 +651,20 @@ export async function createWeb2Setup(
           primaryApproval = "hns_primary_approval_unreadable";
           recheck = undefined;
         }
+        if (recheck && retained && !retained.retry) {
+          // Persist a previously observed mismatch, but require a fresh
+          // confirmation before offering a challenge or a first send.
+          try { await recheck.mismatch(retained.sequence, false); }
+          catch { deliveryFault = "hns_primary_approval_damaged"; }
+        }
       }
     });
   }
-  const replacement = () => installationReady() && primaryApproval === "hns_primary_approval_mismatch" &&
+  const replacement = () => !retained?.retry && installationReady() && primaryApproval === "hns_primary_approval_mismatch" &&
     enrollmentStep(journal) === "registered" ? recheck : undefined;
   await refreshPrimary();
   const registrar = createHostedEnrollmentClient(policy, input.transport, clock, ingress && (async (status, approval) => {
-    await serializePrimary(async () => {
-      const queue = recheck;
-      const sequence = queue?.checkStatus(approval);
-      try { await acceptPrimaryApproval(ingress, status, approval); }
-      catch (error) {
-        if (sequence && error instanceof Error && error.message === "hns_primary_approval_mismatch")
-          await queue?.mismatch(sequence, installationReady());
-        throw error;
-      }
-      deliveryFault = undefined;
-    });
+    await serializePrimary(() => receiveApproval(primaryIdentity(status), approval));
     await refreshPrimary();
   }), error => {
     const message = error instanceof Error ? error.message : "";
@@ -692,7 +725,10 @@ export async function createWeb2Setup(
               if (queue === replacement()) await queue.prepareDispatch();
             });
           }
-          if (queue === replacement()) await queue.deliver(registrar, status);
+          if (queue === replacement()) await queue.deliver(registrar, status, (ids, approval) =>
+            serializePrimary(async () => {
+              if (queue === replacement()) await receiveApproval(ids, approval);
+            }));
           await refreshPrimary();
           attempts = 0;
         } else {
