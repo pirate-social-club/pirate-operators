@@ -21,7 +21,7 @@ type Saved = {
 };
 export interface PrimaryRecheckView {
   ipv4: string;
-  state: Prompt | Waiting;
+  state: Prompt | Waiting | "opening";
   challenge: ReturnType<typeof typed> | null;
 }
 
@@ -69,7 +69,7 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
     const sequence = integer(row.sequence, 1, Number.MAX_SAFE_INTEGER);
     if (row.binding === binding && sequence >= floor) {
       const pending = row.request !== null;
-      const states = pending ? ["waiting", "unavailable", "refused", "checking"] : ["expired", "unauthorized", "outdated"];
+      const states = pending ? ["waiting", "unavailable", "refused", "checking"] : ["required", "expired", "unauthorized", "outdated"];
       insist(typeof row.state === "string" && states.includes(row.state), "invalid_primary_recheck");
       integer(row.retryAt, 0, Number.MAX_SAFE_INTEGER);
       integer(row.newest, 0, Number.MAX_SAFE_INTEGER);
@@ -87,6 +87,10 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
     }
   }
 
+  // A status can supply the right approval before there is a signed request.
+  // Keep the queue until the running listener actually admits members.
+  if (saved !== loaded) await file.write(saved);
+  let verified = false;
   let challenge: ReturnType<typeof typed> | null = null;
   async function save(next: Saved) {
     await file.write(next);
@@ -94,22 +98,42 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
     challenge = null;
   }
   function view(): PrimaryRecheckView {
+    if (!saved.request && !verified) return { ipv4, state: "checking", challenge: null };
     if (!saved.request && (!challenge || Number(challenge.message.validUntil) <= now())) {
       challenge = typed(profile, { ...fixed, previousSequence: String(saved.sequence),
         nonce: publicId(), validUntil: String(now() + 30 * 86400) });
     }
     return { ipv4, state: saved.state, challenge };
   }
-  async function submit(body: Record<string, unknown>) {
+  function checkSubmission(body: Record<string, unknown>) {
     exact(body, ["nonce", "controllerSignature"]);
     insist(!saved.request && challenge && challenge.message.nonce === body.nonce &&
       Number(challenge.message.validUntil) > now(), "web2_revision_changed", 409);
-    const request: PrimaryRecheckRequest = { schema: "pirate.hns-primary-recheck/1",
+    return { schema: "pirate.hns-primary-recheck/1" as const,
       message: challenge.message, controllerSignature: signature(body.controllerSignature) };
+  }
+  async function submit(body: Record<string, unknown>) {
+    const request = checkSubmission(body);
     // Use the disk order on the very first send as well as after a restart.
     await save({ ...saved, request: JSON.parse(canonical(request)), state: "waiting", retryAt: 0 });
   }
-  let observed = 0;
+  async function mismatch(sequence: number) {
+    // A status read cannot cancel an unanswered POST. Only a confirmed
+    // conflict can retire that request and ask for a new signature.
+    if (sequence < Math.max(saved.sequence, saved.newest)) return;
+    if (saved.request && saved.state !== "checking") {
+      if (sequence > Math.max(saved.sequence, saved.newest)) await save({ ...saved, newest: sequence });
+      return;
+    }
+    if (saved.request && sequence === saved.sequence) return;
+    if (sequence > saved.sequence) {
+      verified = false;
+      challenge = null;
+      await save({ ...saved, state: saved.request ? "outdated" : "required",
+        sequence, request: null, retryAt: 0, newest: 0 });
+    }
+    verified = true;
+  }
   async function deliver(client: ReturnType<typeof createHostedEnrollmentClient>, status: () => Promise<unknown>) {
     const { request } = saved;
     if (!request) return;
@@ -117,37 +141,37 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
     if (saved.state !== "checking") {
       const reply = await client.recheck(request);
       if (reply.kind === "approval") {
-        insist(primarySequence(p, ids, reply.approval) === saved.sequence + 1, "hns_primary_approval_invalid");
-        await acceptPrimaryApproval(p, ids, reply.approval);
-        return;
-      }
-      if (reply.kind === "expired" || reply.kind === "unauthorized") {
+        const sequence = primarySequence(p, ids, reply.approval);
+        insist(sequence === saved.sequence + 1, "hns_primary_approval_invalid");
+        // A replay can return its original approval after another move.
+        if (sequence >= saved.newest) {
+          await acceptPrimaryApproval(p, ids, reply.approval);
+          return;
+        }
+      } else if (reply.kind === "expired" || reply.kind === "unauthorized") {
+        verified = false;
         await save({ ...saved, state: reply.kind, request: null, retryAt: 0 });
+        await status();
         return;
-      }
-      if (reply.kind !== "outdated") {
+      } else if (reply.kind !== "outdated") {
         await save({ ...saved, state: reply.kind, retryAt: retryTime(reply.retryAfter, fallback) });
         return;
       }
       // A conflict is only a hint. Wait for a signed status before asking
       // again. A matching approval goes directly through normal intake.
-      await save({ ...saved, state: "checking", newest: reply.newest, retryAt: 0 });
+      const newest = reply.kind === "outdated" ? Math.max(saved.newest, reply.newest) : saved.newest;
+      await save({ ...saved, state: "checking", newest, retryAt: 0 });
     }
-    observed = 0;
     await status();
-    if (observed >= saved.newest && observed > saved.sequence)
-      await save({ ...saved, state: "outdated", sequence: observed, request: null, newest: 0 });
   }
   return {
-    floor, view, submit, deliver,
+    floor, view, checkSubmission, submit, deliver, mismatch,
     checkStatus(approval: unknown) {
       const sequence = primarySequence(p, ids, approval);
       insist(sequence >= Math.max(saved.sequence, saved.newest), "hns_primary_approval_older");
       return sequence;
     },
-    mismatch(sequence: number) { observed = sequence; },
     pending: () => Boolean(saved.request),
     delay: () => saved.retryAt > Date.now() ? Math.min(600000, saved.retryAt - Date.now()) : fallback,
-    clear: file.clear,
   };
 }

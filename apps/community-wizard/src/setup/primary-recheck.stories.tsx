@@ -27,6 +27,14 @@ export const Waiting: Story = {
 export const CheckingLatest: Story = {
   render: () => <PrimaryRecheckPage {...destination} state="checking" />,
 };
+export const Opening: Story = {
+  render: () => <PrimaryRecheckPage {...destination} state="opening" />,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByRole("status")).toHaveTextContent("Opening your community");
+    await expect(canvas.queryByRole("button")).toBeNull();
+  },
+};
 export const NameNotReady: Story = {
   render: () => <PrimaryRecheckPage {...destination} state="refused" />,
 };

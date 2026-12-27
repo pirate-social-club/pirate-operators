@@ -12,6 +12,7 @@ const lines = {
   unavailable: "We can’t check the name right now. We’ll keep trying, even if you close this page.",
   refused: "Check that your Handshake records point to this server. Changes can take many hours. We’ll keep checking.",
   checking: "We’re checking whether a newer approval already covers this server.",
+  opening: "Opening your community. This server is approved. We’ll keep checking until members can get in.",
 };
 
 export function PrimaryRecheckPage(props: {

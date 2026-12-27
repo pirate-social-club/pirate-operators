@@ -1,6 +1,8 @@
 import { openPrimaryRecheck, type PrimaryRecheckView } from "./web2-primary-recheck.ts";
-import { acceptPrimaryApproval, primaryAdmission, requireCanonicalTrust, type PrimaryRefusal } from "../../../deploy/linux/primary-admission.ts";
-import type { PublicIngress } from "../../../deploy/linux/public-ingress.ts";
+import {
+  acceptPrimaryApproval, primaryAdmission, primaryRecheckFile, requireCanonicalTrust, type PrimaryRefusal,
+} from "../../../deploy/linux/primary-admission.ts";
+import { inspectCommunityIngress, type PublicIngress } from "../../../deploy/linux/public-ingress.ts";
 import { requireRedirectName } from "../../../deploy/linux/shared-ingress.ts";
 import { supportsOrdinarySignIn } from "../../../packages/community/ordinary-sign-in.ts";
 import type { RenewalConsentView } from "./web2-renewal-consent.ts";
@@ -542,12 +544,24 @@ export async function createWeb2Setup(
     ingress.origin === "https://" + primaryChoice.hostname, "web2_original_selection_changed", 409);
   let primaryApproval: PrimaryRefusal | undefined, deliveryFault: PrimaryRefusal | undefined;
   let recheck: Awaited<ReturnType<typeof openPrimaryRecheck>> | undefined;
+  let lastStatusQueue: typeof recheck;
+  let opening: PrimaryRecheckView | undefined;
+  let checkedQueue = false;
   let refreshing = Promise.resolve();
+  // A settlement read and a paired submission may finish together. Order
+  // their local checks and writes without holding the queue over a status RPC.
+  function serializePrimary(action: () => Promise<void>) {
+    const next = refreshing.then(action);
+    refreshing = next.catch(() => {});
+    return next;
+  }
   function refreshPrimary() {
-    const next = refreshing.then(async () => {
+    return serializePrimary(async () => {
       if (!ingress || !journal.plan || !journal.prepared) {
         primaryApproval = undefined;
         recheck = undefined;
+        opening = undefined;
+        checkedQueue = false;
         return;
       }
       const { communityId, installationId } = journal.plan.config;
@@ -555,15 +569,28 @@ export async function createWeb2Setup(
       let floor = 0;
       primaryApproval = await primaryAdmission(ingress, ids, false, sequence => { floor = sequence; }) ?? undefined;
       if (!primaryApproval) {
-        if (recheck) {
+        // Ordinary starts and first registration have no replacement queue.
+        // A restart between file acceptance and release still has that file.
+        const file = primaryRecheckFile(ingress);
+        if (recheck || opening || (!checkedQueue && await file.read().catch(() => undefined) !== null)) {
           deliveryFault = undefined;
-          await recheck.clear();
+          lastStatusQueue = undefined;
           recheck = undefined;
+          opening = { ipv4: requireCanonicalTrust(ingress)!.ipv4, state: "opening", challenge: null };
+          // This pinned loopback read uses the public member route. The two
+          // well-known identity routes can answer while members still get 503.
+          try {
+            await inspectCommunityIngress(ingress, communityId, true, AbortSignal.timeout(3000));
+            await file.clear();
+            opening = undefined;
+          } catch { return; }
         }
+        checkedQueue = true;
       } else if (floor && recheck?.floor !== floor && enrollmentStep(journal) === "registered" &&
           input.serviceHomeMatched !== false && (!requiredController || requiredController === journal.request?.controller) &&
           (!input.returned || journal.observation?.state === "running")) {
         try {
+          opening = undefined;
           recheck = await openPrimaryRecheck(ingress, journal, ids, floor, clock, input.settlementReadMs);
         } catch {
           // A failed private read must not stop the service or prompt the
@@ -573,22 +600,22 @@ export async function createWeb2Setup(
         }
       }
     });
-    refreshing = next.catch(() => {});
-    return next;
   }
   const replacement = () => primaryApproval === "hns_primary_approval_mismatch" &&
     enrollmentStep(journal) === "registered" ? recheck : undefined;
   await refreshPrimary();
   const registrar = createHostedEnrollmentClient(policy, input.transport, clock, ingress && (async (status, approval) => {
-    const queue = replacement();
-    const sequence = queue?.checkStatus(approval);
-    try { await acceptPrimaryApproval(ingress, status, approval); }
-    catch (error) {
-      if (sequence && error instanceof Error && error.message === "hns_primary_approval_mismatch")
-        queue?.mismatch(sequence);
-      throw error;
-    }
-    deliveryFault = undefined;
+    await serializePrimary(async () => {
+      const queue = replacement();
+      const sequence = queue?.checkStatus(approval);
+      try { await acceptPrimaryApproval(ingress, status, approval); }
+      catch (error) {
+        if (sequence && error instanceof Error && error.message === "hns_primary_approval_mismatch")
+          await queue?.mismatch(sequence);
+        throw error;
+      }
+      deliveryFault = undefined;
+    });
     await refreshPrimary();
   }), error => {
     const message = error instanceof Error ? error.message : "";
@@ -643,7 +670,10 @@ export async function createWeb2Setup(
           await queue.deliver(registrar, status);
           await refreshPrimary();
           attempts = 0;
-        } else await status();
+        } else {
+          lastStatusQueue = queue;
+          await status();
+        }
       } finally {
         const pending = replacement();
         if (pending?.pending()) primaryWatch.schedule(pending.delay());
@@ -652,12 +682,13 @@ export async function createWeb2Setup(
       if (primaryApproval) return;
     }
     attempts = 0;
-    primaryWatch.schedule();
+    primaryWatch.schedule(opening ? 1500 : undefined);
   }
-  const primaryWatch = createBackgroundRead(() => {
+  function readPrimary() {
     reading ??= checkPrimaryStatus().finally(() => { reading = undefined; });
     return reading;
-  }, input.settlementReadMs);
+  }
+  const primaryWatch = createBackgroundRead(readPrimary, input.settlementReadMs);
   const publishing = await createWeb2PublishingSetup(directoryInput, {
     hostInstallationId: input.hostInstallationId,
     publisher: input.publisherProof,
@@ -1128,7 +1159,18 @@ export async function createWeb2Setup(
   }
   /** Runs before each state read. An action in progress reads it itself. */
   async function refreshRegistrationService() {
-    if (!busy && ingress) await refreshPrimary();
+    if (!busy && ingress) {
+      await refreshPrimary();
+      const queue = replacement();
+      if (queue && !queue.pending() && (queue !== lastStatusQueue || reading)) {
+        // A slow registrar leaves the checking page visible. Only a verified
+        // answer can enable the button, even after this state read returns.
+        await Promise.race([
+          readPrimary().catch(() => {}),
+          new Promise(resolve => setTimeout(resolve, 1000).unref()),
+        ]);
+      }
+    }
     if (!busy && needsRegistrar()) await registrarOpen();
   }
   const postingWallet = input.publishing
@@ -1168,7 +1210,7 @@ export async function createWeb2Setup(
     const block = enrollmentStep(journal) === "approve" ? approvalBlock() : undefined;
     const renewal = block ? undefined : approvalRenewal();
     const publishingView = publishing.snapshot(nowSeconds);
-    const primaryRecheck = replacement()?.view();
+    const primaryRecheck = opening ?? replacement()?.view();
     const view: Web2WizardView = structuredClone({
       schema: "pirate.web2-wizard-view/1",
       revision: journal.revision,
@@ -1351,9 +1393,18 @@ export async function createWeb2Setup(
         await refreshPrimary();
         const queue = replacement();
         insist(queue && enrollmentStep(journal) === "registered", "web2_revision_changed", 409);
-        await queue.submit(body);
-        attempts = 0;
-        primaryWatch.schedule(0);
+        queue.checkSubmission(body);
+        // Status can change while the owner is in the wallet. Keep the
+        // signature usable on a lost read, but reject a superseded nonce.
+        await registrar.status(journal.prepared!, journal.controllerSignature!).catch(() => {});
+        await refreshPrimary();
+        await serializePrimary(async () => {
+          if (!primaryApproval) return;
+          insist(replacement() === queue, "web2_revision_changed", 409);
+          await queue.submit(body);
+          attempts = 0;
+          primaryWatch.schedule(0);
+        });
       } finally { busy = false; }
       return snapshot();
     }
@@ -2473,7 +2524,7 @@ export async function createWeb2Setup(
   };
   if (ingress) {
     const pending = replacement();
-    primaryWatch.schedule(pending?.pending() ? pending.delay() : undefined);
+    primaryWatch.schedule(pending?.pending() ? pending.delay() : opening ? 1500 : undefined);
   }
   return {
     snapshot,
