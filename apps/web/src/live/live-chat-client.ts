@@ -22,12 +22,23 @@ function valid(update: unknown): update is LiveChatUpdate {
       (m.avatar === undefined || (typeof m.avatar === "string" && m.avatar.startsWith("/api/public/"))));
 }
 
-export function createLiveChat(auth: ChatAuth, watching?: () => string | undefined) {
+interface NamedChat {
+  fetch: typeof fetch;
+  lease: (marker: string) => { signal: AbortSignal; until: number } | undefined;
+}
+
+export function createLiveChat(auth: ChatAuth, watching?: () => string | undefined, named?: NamedChat) {
+  const [available, setAvailable] = createSignal(false, { ownedWrite: true });
   const [messages, setMessages] = createSignal<LiveChatMessage[]>([], { ownedWrite: true });
   const [rejected, setRejected] = createSignal("");
-  let post = "", cursor = "start", revision = 0, sending = false;
+  let post = "", cursor = "start", revision = 0;
+  let sending: AbortController | undefined;
   let room = 0;
-  let retry: { token: string; text: string; requestId: string } | undefined;
+  let retry: { owner: string | AbortSignal; text: string; requestId: string } | undefined;
+  function forgetRetry() {
+    if (retry && typeof retry.owner !== "string") retry.owner.removeEventListener("abort", forgetRetry);
+    retry = undefined;
+  }
   function access(): "signing-in" | "ready" | "signed-out" {
     if (auth.signingIn?.()) return "signing-in";
     const token = auth.csrf();
@@ -37,8 +48,10 @@ export function createLiveChat(auth: ChatAuth, watching?: () => string | undefin
     revision++;
     room++;
     post = "";
-    sending = false;
-    retry = undefined;
+    sending?.abort();
+    sending = undefined;
+    setAvailable(false);
+    forgetRetry();
     cursor = "start";
     setMessages([]);
   }
@@ -66,12 +79,19 @@ export function createLiveChat(auth: ChatAuth, watching?: () => string | undefin
         return;
       }
       if (at !== revision || (stillPolling && !stillPolling())) return;
-      if (broadcast.state !== "live" || !/^0x[0-9a-f]{64}$/.test(broadcast.postId) || !valid(update)) return clear();
+      if (broadcast.state !== "live" || !/^0x[0-9a-f]{64}$/.test(broadcast.postId)) return clear();
+      if (!valid(update)) {
+        // Plain metadata can still confirm this post while CORS is unavailable.
+        // Hide the controls but retain a lost Send's identity until recovery.
+        if (named && post === broadcast.postId) return setAvailable(false);
+        return clear();
+      }
       if (post !== broadcast.postId) {
         clear();
         if (!update.reset) return;
         post = broadcast.postId;
       }
+      setAvailable(true);
       if (!sending) apply(update);
     } };
   }
@@ -80,16 +100,31 @@ export function createLiveChat(auth: ChatAuth, watching?: () => string | undefin
     const expected = watching?.();
     if (expected && expected !== target) return "failed";
     if (!target || !text || text.length > CHAT_LENGTH || sending || access() !== "ready") return "failed";
-    sending = true;
+    const lease = named?.lease(token);
+    if (named && (!lease || lease.signal.aborted || !available())) return "failed";
+    const attempt = new AbortController();
+    sending = attempt;
+    const timeout = AbortSignal.timeout(lease ? Math.min(8000, Math.max(0, lease.until - Date.now())) : 8000);
+    // Ordinary End already retires replies by room. Only named requests may
+    // still be queued at the address guard when we leave.
+    const signal = lease ? AbortSignal.any([attempt.signal, lease.signal, timeout]) : timeout;
+    const current = () => room === currentRoom && !signal.aborted && auth.csrf() === token &&
+      (!lease || named?.lease(token)?.signal === lease.signal);
     try {
-      if (retry?.token !== token || retry.text !== text)
-        retry = { token, text, requestId: crypto.randomUUID() };
-      const response = await fetch("/api/live-chat/" + target, {
-        method: "POST", mode: "same-origin", credentials: "same-origin", signal: AbortSignal.timeout(8000),
+      // A confirmed named login can get a fresh local marker on Back.
+      // Its lease identifies the writer across that change.
+      const owner = lease?.signal ?? token;
+      if (retry?.owner !== owner || retry.text !== text) {
+        forgetRetry();
+        retry = { owner, text, requestId: crypto.randomUUID() };
+        lease?.signal.addEventListener("abort", forgetRetry, { once: true });
+      }
+      const response = await (named?.fetch ?? fetch)("/api/live-chat/" + target, {
+        method: "POST", mode: "same-origin", credentials: "same-origin", signal,
         headers: { "content-type": "application/json", "x-csrf-token": token, [CHAT_HEADER]: cursor },
         body: JSON.stringify({ requestId: retry.requestId, text }),
       });
-      if (currentRoom !== room) return "failed";
+      if (!current()) return "failed";
       if (response.status === 429) return "too-fast";
       if (response.status === 401 || response.status === 403) {
         setRejected(token);
@@ -97,25 +132,25 @@ export function createLiveChat(auth: ChatAuth, watching?: () => string | undefin
       }
       if (!response.ok) return "failed";
       const reply = await response.json() as { message?: LiveChatMessage; chat?: unknown };
-      if (room !== currentRoom || !valid(reply.chat) || !reply.message?.id || auth.csrf() !== token) return "failed";
+      if (!current() || !valid(reply.chat) || !reply.message?.id) return "failed";
       const accepted = (m: LiveChatMessage) => m.id === reply.message!.id;
       if (!reply.chat.messages.some(accepted) && (reply.chat.reset || !messages().some(accepted))) return "failed";
       revision++;
       apply(reply.chat);
-      retry = undefined;
+      forgetRetry();
       return "sent";
     } catch {
       // Keep the request id if the service accepted it and the reply was lost.
       return "failed";
     } finally {
-      if (currentRoom === room) sending = false;
+      if (sending === attempt) sending = undefined;
     }
   }
-  return { messages, access, signIn: () => auth.signIn(), send, read, clear };
+  return { messages, access, signIn: () => auth.signIn(), send, read, clear, available };
 }
 
-export function hostChat(auth: ChatAuth) {
-  const chat = createLiveChat(auth);
+export function hostChat(auth: ChatAuth, named?: NamedChat) {
+  const chat = createLiveChat(auth, undefined, named);
   let current: { postId: string; pause: () => void } | undefined;
   function dispose() {
     current?.pause();
@@ -135,7 +170,7 @@ export function hostChat(auth: ChatAuth) {
     current = capture;
     const reader = { read: () => chat.read(() => !paused) };
     async function poll() {
-      const view = await readPublicLiveBroadcast(postId, fetch, reader).catch(() => undefined);
+      const view = await readPublicLiveBroadcast(postId, named?.fetch ?? fetch, reader).catch(() => undefined);
       if (!paused && view?.state !== "ended") timer = setTimeout(poll, 2000);
     }
     void poll();

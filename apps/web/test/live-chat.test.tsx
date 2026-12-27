@@ -177,3 +177,55 @@ test("a previous host send and end cannot change the next broadcast", async () =
   flush();
   expect(host.chat.messages().map(m => m.id)).toEqual(["1"]);
 });
+
+test.each(["replacement", "logout", "room"] as const)("named chat cancels a pending private reply on %s", async change => {
+  const late = pendingReply(), lease = new AbortController();
+  let marker = "first";
+  const transport = vi.fn<typeof fetch>().mockReturnValueOnce(late.answer);
+  const chat = createLiveChat({ csrf: () => marker, signIn: vi.fn() }, undefined, {
+    fetch: transport, lease: () => ({ signal: lease.signal, until: Date.now() + 60000 }),
+  });
+  const leave = watchLiveChat({ postId }, chat);
+  stop.push(leave);
+  await readPublicLiveBroadcast(postId, async () => Response.json({ broadcast, chat: start }));
+  flush();
+  const result = chat.send("Hi");
+  expect(transport).toHaveBeenCalledOnce();
+  const signal = transport.mock.calls[0]![1]!.signal!;
+  expect(signal.aborted).toBe(false);
+  if (change === "room") chat.clear();
+  else {
+    marker = change === "logout" ? "" : "second";
+    lease.abort();
+  }
+  expect(signal.aborted).toBe(true);
+  late.finish(Response.json({ message: second, chat: next }));
+  expect(await result).toBe("failed");
+  flush();
+  expect(chat.messages().map(m => m.id)).toEqual(change === "room" ? [] : ["1"]);
+});
+
+test("only a confirmed return to the same named login can reuse a lost Send", async () => {
+  let marker = "original", confirmed = marker, owner = new AbortController();
+  const post = vi.fn<typeof fetch>().mockRejectedValue(new TypeError("reply lost"));
+  const chat = createLiveChat({ csrf: () => marker, signIn: vi.fn() }, undefined, {
+    fetch: post, lease: key => key === confirmed ? { signal: owner.signal, until: Date.now() + 60000 } : undefined,
+  });
+  stop.push(watchLiveChat({ postId }, chat));
+  await readPublicLiveBroadcast(postId, async () => Response.json({ broadcast, chat: start }));
+  flush();
+  expect(await chat.send("Hi")).toBe("failed");
+  confirmed = "restored";
+  expect(await chat.send("Hi")).toBe("failed");
+  expect(post).toHaveBeenCalledOnce();
+  marker = confirmed;
+  expect(await chat.send("Hi")).toBe("failed");
+  owner.abort();
+  owner = new AbortController();
+  confirmed = marker = "replacement";
+  expect(post).toHaveBeenCalledTimes(2);
+  expect(await chat.send("Hi")).toBe("failed");
+  const ids = post.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).requestId);
+  expect(ids[1]).toBe(ids[0]);
+  expect(ids[2]).not.toBe(ids[0]);
+});
