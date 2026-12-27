@@ -1331,6 +1331,7 @@ test("Live chat connects host, guest and member across two broadcasts", async ({
     const errors: string[] = [];
     const sessions: string[] = [];
     for (const screen of screens) {
+      screen.setDefaultTimeout(10_000);
       screen.on("pageerror", error => errors.push(error.message));
       screen.on("request", request => {
         const path = new URL(request.url()).pathname;
@@ -1450,6 +1451,7 @@ test("Live chat connects host, guest and member across two broadcasts", async ({
       const order: string[] = [];
       const sent = host.waitForResponse(path).then(reply => { order.push("send"); return reply; });
       const ended = host.waitForResponse(endPath).then(reply => { order.push("end"); return reply; });
+      const closing = first === "send" ? await holdOne(host, endPath) : undefined;
       // A failed click can end the test before these two waits are reached.
       void sent.catch(() => {});
       void ended.catch(() => {});
@@ -1457,20 +1459,22 @@ test("Live chat connects host, guest and member across two broadcasts", async ({
         await field(host).fill("Thanks for watching");
         await button(host, "Send").click();
         await expect.poll(() => accepted).toBe(200);
-        if (first === "send") {
-          await host.route(endPath, async route => {
-            hold.resolve();
-            try { await sent; } finally { await route.continue(); }
-          });
-        }
+        console.log("live-chat accepted final send, waiting for", first);
         await endLive(host);
+        if (closing) {
+          await expect.poll(() => closing.blocked.done).toBe(true);
+          hold.resolve();
+          await sent;
+          closing.resume.resolve();
+        }
         expect((await ended).ok()).toBe(true);
       } finally {
+        closing?.resume.resolve();
         hold.resolve();
       }
       expect((await sent).ok()).toBe(true);
-      if (first === "send") await host.unroute(endPath);
       await host.unroute(path);
+      console.log("live-chat delivery order", order);
       expect(order).toEqual(first === "send" ? ["send", "end"] : ["end", "send"]);
       await expect(host.locator("[data-live-ended]")).toBeVisible({ timeout: 30_000 });
       await expect(log(host)).toHaveCount(0);
@@ -1481,6 +1485,7 @@ test("Live chat connects host, guest and member across two broadcasts", async ({
     await host.goto(origin);
     for (const round of [1, 2]) {
       const started = Date.now();
+      console.log("live-chat starting broadcast", round);
       const { broadcast } = await goLive(host, "Live chat round " + round);
       const { postId, postPath } = broadcast;
       expect(rounds.map(r => r.postId)).not.toContain(postId);
@@ -1494,6 +1499,7 @@ test("Live chat connects host, guest and member across two broadcasts", async ({
       for (const screen of [guest, member])
         await expect(watch(screen)).toHaveAttribute("data-live-broadcast-state", "live", { timeout: 15_000 });
       await Promise.all([playing(guest), playing(member)]);
+      console.log("live-chat viewers playing", round);
       await expect(button(guest, "Sign in to chat")).toBeVisible();
       await expect(field(member)).toHaveValue("");
       await expect(field(host)).toHaveValue("");
@@ -1540,6 +1546,7 @@ test("Live chat connects host, guest and member across two broadcasts", async ({
         await expect(rows.nth(1).getByText("Host", { exact: true })).toHaveCount(0);
       }
       expect(sends.filter(path => path === "/api/live-chat/" + postId)).toHaveLength(2);
+      console.log("live-chat three matching timelines", round);
       await Promise.all([playing(guest), playing(member)]);
       if (round === 1) {
         await field(member).fill("Unsent before End");
@@ -1557,7 +1564,9 @@ test("Live chat connects host, guest and member across two broadcasts", async ({
         expect((await denied).status()).toBe(401);
         await expect(button(member, "Sign in to chat")).toBeVisible();
         await playing(member);
+        console.log("live-chat signed-out write refused");
         await retry();
+        console.log("live-chat guest retry completed");
         await expect(log(host).locator("bdi")).toHaveText(messages);
         expect((await read()).chat?.messages).toHaveLength(2);
       }
@@ -1571,6 +1580,7 @@ test("Live chat connects host, guest and member across two broadcasts", async ({
       expect(ended.broadcast?.state).toBe("ended");
       expect(ended.chat).toBeUndefined();
       rounds.push({ postId, messages, order, elapsedMs: Date.now() - started });
+      console.log("live-chat broadcast ended", round, Date.now() - started);
       if (round === 1) {
         await guest.reload();
         await expect(guest.getByLabel("Watch replay")).toBeVisible({ timeout: 15_000 });
