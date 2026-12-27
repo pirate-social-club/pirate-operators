@@ -227,6 +227,7 @@ def witness(root, primary, live, mode):
     if mode.startswith("member"):
         selection = initial.keys / "ens/member.json"
         if mode != "member":
+            initial.directory(selection.parent)
             initial.write(selection, json.dumps(member["selected"]))
             without_services = {k: v for k, v in choices.items() if k != "services"}
             path.write_text(json.dumps(without_services))
