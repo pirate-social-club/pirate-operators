@@ -276,6 +276,7 @@ export interface DnsWireQueryOptions {
   rd?: boolean;
   dnssecOk?: boolean;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 function buildDnsQueryPacket(options: {
@@ -383,34 +384,42 @@ async function resolveDnsTarget(
 export async function queryDnsUdp(options: DnsWireQueryOptions): Promise<DnsQueryResult> {
   const { host, port, name, type, rd = true, dnssecOk = true, timeoutMs = 4000 } = options;
   assertValidDnsPort(port);
+  const { signal } = options;
+  signal?.throwIfAborted();
   const target = await resolveDnsTarget(host);
+  signal?.throwIfAborted();
   const { id, packet } = buildDnsQueryPacket({ name, type, rd, dnssecOk });
 
   return new Promise((resolve, reject) => {
     const socket = dgram.createSocket(target.family === 6 ? "udp6" : "udp4");
     const errors: string[] = [];
-    const timer = setTimeout(() => {
+    let settled = false;
+    const finish = (err: Error | null, result?: DnsQueryResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
       socket.close();
+      if (err) reject(err);
+      else resolve(result!);
+    };
+    const abort = () => finish(new Error("DNS UDP query cancelled"));
+    signal?.addEventListener("abort", abort, { once: true });
+    const timer = setTimeout(() => {
       const detail = errors.length > 0 ? ` (parse errors: ${errors.join("; ")})` : "";
-      reject(new Error(`DNS UDP timeout querying ${name} ${type} at ${target.canonicalAddress}:${port}${detail}`));
+      finish(new Error(`DNS UDP timeout querying ${name} ${type} at ${target.canonicalAddress}:${port}${detail}`));
     }, timeoutMs);
     socket.on("message", (msg, rinfo) => {
       const sender = canonicalizeIpAddress(rinfo.address);
       if (!sender || sender.address !== target.canonicalAddress || rinfo.port !== port) return;
       try {
         const parsed = parseDnsResponse(new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength), id);
-        clearTimeout(timer);
-        socket.close();
-        resolve(parsed);
+        finish(null, parsed);
       } catch (err) {
         errors.push(err instanceof Error ? err.message : String(err));
       }
     });
-    socket.on("error", (err) => {
-      clearTimeout(timer);
-      socket.close();
-      reject(err);
-    });
+    socket.on("error", finish);
     socket.send(packet, port, target.sendAddress);
   });
 }
@@ -419,7 +428,10 @@ export async function queryDnsUdp(options: DnsWireQueryOptions): Promise<DnsQuer
 export async function queryDnsTcp(options: DnsWireQueryOptions): Promise<DnsQueryResult> {
   const { host, port, name, type, rd = true, dnssecOk = true, timeoutMs = 4000 } = options;
   assertValidDnsPort(port);
+  const { signal } = options;
+  signal?.throwIfAborted();
   const target = await resolveDnsTarget(host);
+  signal?.throwIfAborted();
   const { id, packet } = buildDnsQueryPacket({ name, type, rd, dnssecOk });
   const framed = new Uint8Array(2 + packet.length);
   new DataView(framed.buffer).setUint16(0, packet.length);
@@ -434,17 +446,20 @@ export async function queryDnsTcp(options: DnsWireQueryOptions): Promise<DnsQuer
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
       socket.destroy();
       if (err) reject(err);
       else resolve(result!);
     };
 
+    const abort = () => finish(new Error("DNS TCP query cancelled"));
+    signal?.addEventListener("abort", abort, { once: true });
     const timer = setTimeout(() => {
       finish(new Error(`DNS TCP timeout querying ${name} ${type} at ${target.canonicalAddress}:${port}`));
     }, timeoutMs);
 
     socket.on("connect", () => {
-      socket.write(framed);
+      if (!settled) socket.write(framed);
     });
     socket.on("data", (chunk: Buffer) => {
       received = received.length === 0 ? Buffer.from(chunk) : Buffer.concat([received, chunk]);

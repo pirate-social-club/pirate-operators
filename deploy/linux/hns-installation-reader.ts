@@ -245,7 +245,7 @@ async function readZone(opts: ReaderOptions, req: ParentRequest, name: ParsedEnt
   const read = async (owner: string, type: QueryDnsType) => {
     const answer = await query({
       host: authority.host, port: authority.port, name: owner, type, rd: false, dnssecOk: true,
-      timeoutMs: req.deadlineMs - current(req),
+      timeoutMs: req.deadlineMs - current(req), signal: req.signal,
     });
     assert(!answer.tc && (answer.answers.length || (type === "AAAA" && opts.ipv6 === undefined)));
     for (const rr of answer.answers) {
@@ -301,7 +301,10 @@ async function challenge(opts: ReaderOptions, req: ParentRequest, host: string, 
   });
   try {
     await once(socket, "secureConnect");
-    assert(socket.authorized && socket.getProtocol() === "TLSv1.3" && socket.remoteAddress === host);
+    const peer = socket.remoteAddress;
+    assert(socket.authorized && socket.getProtocol() === "TLSv1.3");
+    assert(peer && !peer.includes("%") && isIP(peer) === isIP(host) &&
+      canonicalizeIpAddress(peer) === canonicalizeIpAddress(host));
     const cert = socket.getPeerX509Certificate();
     assert(cert && (!candidate || cert.raw.equals(candidate.raw)));
     const nowMs = current(req);
