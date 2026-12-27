@@ -14,6 +14,7 @@ export interface ScreenHost {
     pause: boolean;
     unavailable: boolean;
     authorized: boolean;
+    custody: boolean;
     offline: boolean;
     drop: boolean;
     alternative: boolean;

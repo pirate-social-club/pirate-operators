@@ -1,92 +1,10 @@
-import { createRequire } from "node:module";
-import { render, type JSX } from "@solidjs/web";
 import { createSignal, flush } from "solid-js";
-import { afterEach, expect, test, vi } from "vitest";
-import type { ScreenHost } from "../../../test/fixtures/trivia-screen-contract.ts";
+import { expect, test, vi } from "vitest";
 import { ProviderSetup } from "../../community-wizard/src/setup/provider-setup.tsx";
 import { Management } from "../src/shell/management/provider-management-fixture.tsx";
 import type { OwnerProviders } from "../src/shell/management/provider-access.ts";
 
-// Load the Node 24 host under Node conditions, outside the browser module graph.
-const { openScreenHost }: { openScreenHost(): Promise<ScreenHost> } =
-  createRequire(import.meta.url)("../../../test/fixtures/trivia-screen-host.ts");
-const cleanup: Array<() => void | Promise<void>> = [];
-afterEach(async () => {
-  for (const close of cleanup.splice(0).reverse()) await close();
-  document.body.replaceChildren();
-  vi.unstubAllGlobals();
-});
-
-async function setup() {
-  const host = await openScreenHost();
-  vi.stubGlobal("fetch", vi.fn(async () => { throw Error("Unexpected network"); }));
-  cleanup.push(async () => {
-    await host.close();
-    expect(fetch).not.toHaveBeenCalled();
-  });
-  return host;
-}
-
-function mount(view: () => JSX.Element) {
-  const root = document.createElement("div");
-  document.body.append(root);
-  const dispose = render(view, root);
-  const close = () => { if (root.isConnected) { dispose(); root.remove(); } };
-  cleanup.push(close);
-  return close;
-}
-
-const content = () => document.querySelector("main")!;
-const wait = (check: () => void) => vi.waitFor(check, { timeout: 3000, interval: 15 });
-const see = (label: string) => wait(() => expect(content().textContent).toContain(label));
-const button = (label: string) => [...content().querySelectorAll("button")].find(el =>
-  el.textContent?.trim() === label || el.getAttribute("aria-label") === label);
-async function click(label: string) {
-  await wait(() => expect(button(label)?.disabled, label).toBe(false));
-  button(label)!.click();
-  flush();
-}
-async function row(name: string) {
-  const find = () => [...content().querySelectorAll("button")].find(el => el.textContent?.startsWith(name));
-  await wait(() => expect(find(), name).toBeTruthy());
-  find()!.click();
-  flush();
-}
-async function enter(text: string, selector = "input[type=password]") {
-  const input = () => content().querySelector<HTMLInputElement>(selector);
-  await wait(() => expect(input()?.disabled).toBe(false));
-  input()!.value = text;
-  input()!.dispatchEvent(new Event("input", { bubbles: true }));
-  flush();
-}
-function privateFields() {
-  expect(document.body.textContent).not.toContain("fixture-");
-  for (const input of document.querySelectorAll("input")) expect(input.value).not.toContain("fixture-");
-  for (const storage of [localStorage, sessionStorage]) expect(JSON.stringify(storage)).not.toContain("fixture-");
-}
-
-async function genius(token = "fixture-token") {
-  await enter(token);
-  expect(content().textContent).not.toMatch(/OpenRouter|Daily limit|Model/);
-  await click("Save");
-  await see("Connected");
-  privateFields();
-}
-async function router(key = "fixture-key") {
-  await enter(key);
-  expect(content().textContent).not.toContain("Genius");
-  await click("Continue");
-  await see("Daily limit");
-  expect(content().querySelector("input[type=password]")).toBeNull();
-  privateFields();
-  expect(content().textContent).not.toContain("Genius");
-  expect(button("Save")?.disabled).toBe(true);
-}
-async function choose() {
-  await click("Model, Choose a model");
-  await row("Studio low");
-  await see("per question");
-}
+import { setup, mount, content, wait, see, button, click, row, enter, genius, router, choose } from "./trivia-screen-actions.ts";
 
 test.each(["Genius", "OpenRouter"])("save %s first in setup and read both back in owner Management", async first => {
   const host = await setup();

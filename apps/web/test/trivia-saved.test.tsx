@@ -1,0 +1,295 @@
+import { flush } from "solid-js";
+import { expect, test, vi } from "vitest";
+import { ProviderSetup } from "../../community-wizard/src/setup/provider-setup.tsx";
+import { Management } from "../src/shell/management/provider-management-fixture.tsx";
+import { StudyingRouteView } from "../src/study/studying-route-view.tsx";
+import { createStoryLessonClient, createStoryRecorder, storyLessonPayload } from "../src/study/studying-story-fixtures.ts";
+import { integrationFixture } from "./trivia-integration-fixture.ts";
+import { savedReadiness } from "./trivia-readiness.ts";
+import { setup, cleanup, mount, click, enter, row, wait, see, genius, router, choose } from "./trivia-screen-actions.ts";
+
+async function configured(limit = "0.72") {
+  const service = await setup();
+  const settings = savedReadiness(service);
+  const song = integrationFixture(settings);
+  cleanup.push(async () => { await settings.drain(); song.close(); });
+  const close = mount(() => <ProviderSetup providers={settings.ports} onBack={vi.fn()} />);
+  expect(song.composer.triviaReady()).toBe(false);
+  await row("Genius");
+  await genius();
+  expect(song.composer.triviaReady()).toBe(false);
+  await click("Back");
+  await row("OpenRouter");
+  await router();
+  await choose();
+  await enter(limit, "input[inputmode=decimal]");
+  await click("Save");
+  await see("Connected");
+  close();
+  expect(song.composer.triviaReady()).toBe(true);
+  expect(song.source.requests).toEqual([]);
+  expect(song.source.stages).toEqual([]);
+  const publish = async () => {
+    expect((await song.postSong()).view.status).toBe("published");
+    await wait(() => expect(song.receipts).toHaveLength(1));
+    return song.receipts[0];
+  };
+  const manage = (name: "genius" | "openrouter") =>
+    mount(() => <Management providers={settings.ports} start={name} />);
+  async function disconnect(name: "genius" | "openrouter") {
+    const leave = manage(name);
+    await click("Disconnect");
+    await click(name === "genius" ? "Disconnect Genius" : "Disconnect OpenRouter");
+    await see(name === "genius" ? "Client access token" : "OpenRouter key");
+    leave();
+    expect(song.composer.triviaReady()).toBe(false);
+  }
+  async function restart() {
+    await settings.reopen();
+    song.restart();
+    song.reopenComposer();
+    await song.composer.reconcile();
+    flush();
+  }
+  return { song, settings, publish, manage, disconnect, restart };
+}
+
+test("saved setup survives reopen and sends an accepted post to ungraded Study even after disconnect", async () => {
+  const { song, restart, publish, disconnect } = await configured();
+  const id = await publish();
+  await restart();
+  expect(song.events).toHaveLength(1);
+  expect(song.source.requests).toEqual([]);
+  expect(song.store.status(song.post).state).toBe("running");
+  await song.run(id);
+  expect(song.store.status(song.post)).toMatchObject({ state: "added", count: 2 });
+  expect(song.store.reserved()).toBe(34);
+  expect(song.source.stages).toEqual(["write", "verify", "verify"]);
+  const postId = song.post.postId;
+  const question = song.study(postId)!.questions[0];
+  await disconnect("openrouter");
+  await restart();
+  expect(song.composer.triviaReady()).toBe(false);
+  expect(song.study(postId)!.questions[0]).toEqual(question);
+  const attempt = vi.fn(async (): Promise<never> => { throw Error("Unexpected attempt"); });
+  const start = vi.fn(async () => {});
+  const client = createStoryLessonClient({
+    loadLesson: async () => ({ ...storyLessonPayload, post_id: postId }), submitAttempt: attempt,
+  });
+  mount(() => <StudyingRouteView postId={postId} client={client} trivia={song.study}
+    recorder={{ ...createStoryRecorder(), start }} feedback={{ unlock: vi.fn(), play: vi.fn(), dispose: vi.fn() }} />);
+  await wait(() => expect(document.body.textContent).toContain(question.prompt));
+  const press = (label: string) => [...document.querySelectorAll("button")].find(b => b.textContent?.trim() === label)!.click();
+  press(question.choices[question.answer]);
+  await wait(() => expect(document.body.textContent).toContain("Correct"));
+  press("Next");
+  await wait(() => expect(document.body.textContent).toContain(storyLessonPayload.exercises[0].prompt_text));
+  expect(attempt).not.toHaveBeenCalled();
+  expect(start).not.toHaveBeenCalled();
+  expect(song.source.stages).toHaveLength(3);
+});
+
+test("one saved daily limit covers distinct posts and a restart without double reservation", async () => {
+  const { song, publish, manage, restart } = await configured("1.44");
+  const first = await publish();
+  await song.run(first);
+  const next = (index: number) => {
+    const post = { ...song.post, postId: "other-" + index, submissionId: "upload-" + index, postRevision: "revision-" + index };
+    song.store.register(post);
+    return { post, id: song.store.published(post, song.source.link) };
+  };
+  const second = next(2);
+  expect(song.store.status(second.post).state).toBe("running");
+  expect(song.store.status(song.post).state).toBe("added");
+  await song.run(second.id);
+  expect(song.store.reserved()).toBe(68);
+  const previous = next(3);
+  const close = manage("openrouter");
+  await click("Edit model and limit");
+  await enter("0.72", "input[inputmode=decimal]");
+  await click("Save");
+  await see("Connected");
+  await see("$0.72");
+  close();
+  await expect(song.run(previous.id)).rejects.toThrow();
+  expect(song.store.phase(previous.id)).toBe("failed");
+  const last = next(4);
+  await expect(song.run(last.id)).rejects.toThrow();
+  expect(song.store.phase(last.id)).toBe("failed");
+  expect(song.store.reserved()).toBe(68);
+  await restart();
+  expect(song.deliver(song.events[0])).toBe(first);
+  await song.run(first);
+  expect(song.source.stages).toHaveLength(6);
+  expect(song.store.reserved()).toBe(68);
+});
+
+test.each(["genius", "openrouter"] as const)("queued work cannot switch to a replacement %s credential", async name => {
+  const { song, manage, restart, publish } = await configured();
+  const id = await publish();
+  const close = manage(name);
+  if (name === "genius") {
+    await click("Replace token");
+    await genius("fixture-new-token");
+  } else {
+    await click("Replace key");
+    await router("fixture-new-key");
+    await choose();
+    await enter("0.72", "input[inputmode=decimal]");
+    await click("Save");
+    await see("Connected");
+  }
+  close();
+  await restart();
+  expect(song.composer.triviaReady()).toBe(true);
+  expect(song.deliver(song.events[0])).toBe(id);
+  await expect(song.run(id)).rejects.toThrow();
+  expect(song.store.phase(id)).toBe("failed");
+  expect(song.source.requests).toEqual([]);
+  expect(song.store.reserved()).toBe(0);
+});
+
+test("a changed connection during the last verifier fences the result and keeps the reservation", async () => {
+  const { song, manage, restart, publish } = await configured();
+  const id = await publish();
+  const complete = song.source.host.complete;
+  const held = gate();
+  song.source.host.complete = async request => {
+    const answer = await complete(request);
+    if (song.source.stages.length === 3) await held.promise;
+    return answer;
+  };
+  const task = song.run(id);
+  try {
+    await wait(() => expect(song.source.stages).toHaveLength(3));
+    const close = manage("genius");
+    await click("Replace token");
+    await genius("fixture-new-token");
+    close();
+    expect(song.composer.triviaReady()).toBe(true);
+  } finally { held.release(); }
+  await expect(task).rejects.toThrow();
+  await restart();
+  expect(song.store.phase(id)).toBe("uncertain");
+  expect(song.store.reserved()).toBe(34);
+  expect(song.study(song.post.postId)).toBeUndefined();
+  await song.run(id);
+  expect(song.source.stages).toHaveLength(3);
+});
+
+function gate() {
+  let release!: () => void;
+  const promise = new Promise<void>(resolve => { release = resolve; });
+  return { promise, release };
+}
+
+test("a disconnect wins over a delayed publication read and never blocks the song", async () => {
+  const { song, settings, disconnect, restart } = await configured();
+  const held = gate();
+  settings.holdNextRead(held.promise);
+  try {
+    expect((await song.postSong()).view.status).toBe("published");
+    await wait(() => expect(song.events).toHaveLength(1));
+    await disconnect("genius");
+  } finally { held.release(); }
+  await settings.drain();
+  await restart();
+  expect(song.composer.triviaReady()).toBe(false);
+  expect(song.server.publishes()).toBe(1);
+  expect(song.jobCount()).toBe(0);
+  expect(song.source.requests).toEqual([]);
+});
+
+test("unavailable or changed policy closes readiness and an explicit wake consumes the refusal", async () => {
+  const { song, settings, publish } = await configured();
+  const id = await publish();
+  for (const state of [{ balance: 71 }, { balance: null, allowance: null }, { models: false },
+    { price: 73 }, { question: 23 }, { offline: true }, { unavailable: true }, { custody: false }, { allowance: 71 }]) {
+    await settings.change(state);
+    expect(song.composer.triviaReady()).toBe(false);
+    await settings.change({ balance: 100, allowance: 620, models: true, price: 72, question: 22, offline: false, unavailable: false, custody: true });
+    expect(song.composer.triviaReady()).toBe(true);
+  }
+  await settings.change({ unavailable: true });
+  await expect(song.run(id)).rejects.toThrow();
+  expect(song.store.phase(id)).toBe("failed");
+  expect(song.store.reserved()).toBe(0);
+  expect(song.source.requests).toEqual([]);
+  expect(song.source.stages).toEqual([]);
+});
+
+
+test("readback after refusal, a lost receipt and an inconclusive edit never silently changes a pending replacement", async () => {
+  const { song, settings, manage } = await configured();
+  const close = manage("openrouter");
+  await click("Replace key");
+  await router("fixture-new-key");
+  await choose();
+  await settings.sync();
+  expect(song.composer.triviaReady()).toBe(true);
+  await settings.change({ balance: 99 });
+  await click("Save");
+  await see("Review");
+  expect(song.composer.triviaReady()).toBe(true);
+  await click("Skip");
+  await see("Connected");
+  await settings.change({ balance: 100, loseReply: true });
+  await click("Edit model and limit");
+  await enter("1.50", "input[inputmode=decimal]");
+  await click("Save");
+  await see("Connected");
+  await see("$1.50");
+  expect(settings.policy().dailyCents).toBe(150);
+  await settings.change({ drop: true });
+  await click("Edit model and limit");
+  await enter("2.00", "input[inputmode=decimal]");
+  await click("Save");
+  await see("Change unconfirmed");
+  expect(song.composer.triviaReady()).toBe(false);
+  close();
+  await settings.sync();
+  expect(song.composer.triviaReady()).toBe(true);
+  expect(settings.policy().dailyCents).toBe(150);
+  expect(song.source.stages).toEqual([]);
+});
+
+test("an alternate model may be saved but never substitutes for the simulated generation model", async () => {
+  const { song, settings, manage, publish } = await configured();
+  const id = await publish();
+  await settings.change({ alternative: true });
+  const close = manage("openrouter");
+  await click("Edit model and limit");
+  await click("Model, Studio low");
+  await row("Studio alternate");
+  await enter("1.00", "input[inputmode=decimal]");
+  await click("Save");
+  await see("Connected");
+  await see("Studio alternate");
+  close();
+  expect(song.composer.triviaReady()).toBe(false);
+  await expect(song.run(id)).rejects.toThrow();
+  expect(song.store.phase(id)).toBe("failed");
+  expect(song.source.requests).toEqual([]);
+  expect(song.store.reserved()).toBe(0);
+});
+
+test("disconnect while reading rejects before the first simulated completion", async () => {
+  const { song, publish, disconnect } = await configured();
+  const id = await publish();
+  const held = gate();
+  const send = song.source.host.provider.send;
+  song.source.host.provider.send = async request => {
+    const value = await send(request);
+    await held.promise;
+    return value;
+  };
+  const task = song.run(id);
+  try {
+    await wait(() => expect(song.source.requests.length).toBeGreaterThan(0));
+    await disconnect("genius");
+  } finally { held.release(); }
+  await expect(task).rejects.toThrow();
+  expect(song.store.phase(id)).toBe("failed");
+  expect(song.store.reserved()).toBe(0);
+  expect(song.source.stages).toEqual([]);
+});

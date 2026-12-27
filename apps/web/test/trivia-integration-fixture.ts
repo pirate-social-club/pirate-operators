@@ -16,6 +16,8 @@ import { triviaDraft } from "../src/media/trivia-draft.ts";
 import { browser, hostContext, mp3, service } from "../src/media/community-song.fixtures.ts";
 import type { ShellIntegrations } from "../src/shell/interfaces.ts";
 
+import type { savedReadiness } from "./trivia-readiness.ts";
+
 type Event = TriviaPublication & { url: string };
 type Published = Parameters<ReturnType<typeof triviaStore>["register"]>[0] & {
   publisherId: string; transactionHash: string;
@@ -66,7 +68,7 @@ function publicationService(server: ReturnType<typeof service>, context: ReturnT
   return { transport, body: () => body };
 }
 
-export function integrationFixture() {
+export function integrationFixture(settings?: ReturnType<typeof savedReadiness>) {
   const directory = mkdtempSync(join(tmpdir(), "trivia-join-"));
   const file = join(directory, "jobs.db");
   const source = triviaFixture(), server = service(), context = hostContext(), storage = browser();
@@ -74,7 +76,11 @@ export function integrationFixture() {
     now: Date.UTC(2026, 11, 27), model: "simulator", inputNanoUsd: 8000, outputNanoUsd: 40000 };
   server.state.phase = "published";
   let db = new DatabaseSync(file);
-  const connect = () => triviaStore(db, context.owner.communityId, () => policy);
+  const connect = () => {
+    const store = triviaStore(db, context.owner.communityId, () => settings ? { ...policy, ...settings.policy() } : policy);
+    settings?.attach(db);
+    return store;
+  };
   let store = connect();
   let trusted: Published | undefined;
   const servicePort = publicationService(server, context, post => {
@@ -94,12 +100,15 @@ export function integrationFixture() {
   const events: Event[] = [], receipts: string[] = [];
   let beforeAccept: ((event: Event) => void) | undefined;
   const trivia: PublicationTrivia = {
-    ready: () => policy.genius && policy.router,
+    ready: () => settings?.ready() ?? (policy.genius && policy.router),
     published(event) {
       events.push(event);
-      beforeAccept?.(event);
-      receipts.push(deliver(event));
-      throw Error("Lost enqueue acknowledgement");
+      const accept = () => {
+        beforeAccept?.(event);
+        receipts.push(deliver(event));
+        throw Error("Lost enqueue acknowledgement");
+      };
+      return settings ? settings.handover(accept) : accept();
     },
   };
   const open = () => createRoot(() => createCommunityComposerRuntime({
@@ -163,7 +172,11 @@ export function integrationFixture() {
     ]),
     study: (postId: string) => trusted && trusted.postId === postId ? store.study(trusted) : undefined,
     async run(id: string) {
-      try { await Effect.runPromise(triviaStep(store, id, source.host)); }
+      if (settings) await settings.beforeWake();
+      // Reading, dispatch and result acceptance all consult the same job's
+      // captured connection generations, including after a reconnect.
+      const worker = settings ? triviaStore(db, context.owner.communityId, () => ({ ...policy, ...settings.policy(id) })) : store;
+      try { await Effect.runPromise(triviaStep(worker, id, source.host)); }
       finally { notify(); }
     },
     reopenComposer() { composer.dispose(); composer = open(); },

@@ -17,12 +17,15 @@ export async function openScreenHost(): Promise<ScreenHost> {
   const state: ScreenHost["state"] = {
     now: Date.UTC(2026, 11, 27), allowance: 620, balance: 100, price: 72, question: 22,
     models: true, loseReply: false, pause: false, unavailable: false,
-    authorized: true, offline: false, drop: false, alternative: false, lastKey: undefined,
+    custody: true, authorized: true, offline: false, drop: false, alternative: false, lastKey: undefined,
   };
   let resume = () => {};
   const open = () => openTriviaConnections({
     root, lease, installationId, keyGeneration: 1, keyRef: "community-trivia",
-    channel: { withKey: (_ref, _generation, action) => action(key) },
+    channel: { withKey: (_ref, _generation, action) => {
+      if (!state.custody) throw Error("Fixture custody unavailable");
+      return action(key);
+    } },
     now: () => state.now,
     async verifyToken(token) {
       calls.push("token");
@@ -98,7 +101,9 @@ export async function openScreenHost(): Promise<ScreenHost> {
     ports: { genius: port("genius"), openrouter: port("openrouter") },
     state, calls, resume: () => resume(), drain,
     async read() {
-      available();
+      // Host policy reads are independent of the owner page's session.
+      await closing;
+      if (state.unavailable) throw Error("Fixture unavailable");
       return { genius: await reader.genius.read(), openrouter: await reader.openrouter.read() };
     },
     async reopen() {
