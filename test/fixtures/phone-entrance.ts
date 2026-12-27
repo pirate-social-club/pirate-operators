@@ -18,6 +18,7 @@ import { FILES, policyFiles } from "../../deploy/linux/community-copy-files.ts";
 import { placeCommunityReturn } from "../../deploy/linux/community-return-files.ts";
 import { namedTransfer, phoneReads } from "./phone-reads.ts";
 import { phoneLive, phoneOverload, upstreamTimings } from "./phone-live.ts";
+import { poolRecovery, type MemberControls } from "./phone-pool.ts";
 import { phoneIssuer } from "./phone-issuer.ts";
 
 const ip = "192.0.2.1", page = "https://page.example", name = "upstream.test";
@@ -29,6 +30,8 @@ const interfaces = (await readFile("/proc/net/dev", "utf8")).trim().split("\n").
 assert.deepEqual(interfaces.map(line => line.split(":")[0].trim()), ["lo"]);
 const f = await ingressFixture();
 try {
+  // The fixture uses a self-signed application leaf as its own authority.
+  await writeFile(join(f.root, "server.crt"), await readFile(f.ingress.upstreamCaFile), { mode: 0o600 });
   const entrance = await sharedLeaf(f.root, "DNS:" + name, name);
   const primary = { ...f.ingress, origin: "https://" + name, httpPort: 80, httpsPort: 443,
     tls: { kind: "hns-primary", entrance } };
@@ -102,7 +105,7 @@ try {
     assert.fail("fixture condition timed out " + JSON.stringify(ca.state));
   }
   let timings: ReturnType<typeof upstreamTimings> | undefined;
-  async function start(check: (release: () => void, pid: number) => Promise<void>, shortTimeout = false,
+  async function start(check: (release: () => void, pid: number, members?: MemberControls) => Promise<void>, shortTimeout = false,
     site = p, text = config, adapted = json) {
     const { files } = await openSharedIngressFiles(site, text);
     const gate = ingress.primaryStartupGate(f.lease.directory);
@@ -128,7 +131,7 @@ try {
         }
       });
       await verifySharedListeners(p, child.pid!);
-      await check(gate.release, child.pid!);
+      await check(gate.release, child.pid!, reads);
       assert.equal(child.exitCode, null);
     } finally {
       if (child.exitCode === null) child.kill("SIGTERM");
@@ -324,6 +327,11 @@ try {
         assert.equal((await read(video)).status, 503);
         assert.equal((await named()).body, "named page");
       } finally { await rename(moved, p.upstreamCaFile); }
+    }));
+    await part("phone pool recovery", () => start(async (release, _pid, members) => {
+      release();
+      assert(members);
+      await poolRecovery(f, read, members, status);
     }));
     type Transfer = Awaited<ReturnType<typeof namedTransfer>>;
     let selected!: Transfer, ordinary!: Transfer;
