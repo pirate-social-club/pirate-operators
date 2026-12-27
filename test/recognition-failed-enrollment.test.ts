@@ -97,6 +97,7 @@ for (const restored of [true, false]) test(`lost upload with a title alone after
   app.env.JOBS.send = async message => {
     assert.ok("jobId" in message);
     wakes.push(message);
+    return { metadata: { metrics: { backlogCount: wakes.length, backlogBytes: JSON.stringify(wakes).length } } };
   };
   const deliver = async () => {
     const body = wakes.shift();

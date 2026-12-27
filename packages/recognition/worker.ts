@@ -360,8 +360,9 @@ export async function advanceEnrollment(
       }
       if (found.outcome === "retryable") return "waiting";
       if (r.state === "upload_unknown") {
-        // The provider took the file and does not show it.
-        if (answered === "accepted") return await notRight("not_listed");
+        // A title alone proves neither ownership nor absence. Keep looking
+        // under the same limit as an accepted file missing from the listing.
+        if (found.unproven || answered === "accepted") return await notRight("not_listed");
         if (!sent || !store.uploadOver(sent.sentAt)) return "waiting";
         r = await store.transition(r, "pending", { reason: UPLOAD_REPEATED });
       }
