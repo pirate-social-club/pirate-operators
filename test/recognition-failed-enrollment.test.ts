@@ -1277,6 +1277,46 @@ test(`saved upload${echo ? "" : " without enrollment"} before selection, hidden 
   await checkSends(s, charges, 1);
 });
 
+// The receipt is saved before processing fields are decoded. Its ID is
+// still owed, but only a fresh complete match can authorize removal.
+for (const field of ["acr_id", "state"]) for (const returns of [true, false])
+test(`saved upload without ${field} before selection, hidden file ${returns ? "returns" : "has a foreign marker"}`, { timeout: 180_000 }, async t => {
+  const s = await stallFixture({ windowSeconds: DAYS });
+  t.after(() => s.f.dispose());
+  s.upload.push(lands(s, [() => {}, () => {}], row => {
+    const partial = { ...row };
+    delete partial[field];
+    return Response.json({ data: partial });
+  }));
+  const song = await s.enrolled(), id = String((await recording(s)).recording_id);
+  const charges = await s.read("quota_charges"), [first, second] = s.f.files.values();
+  assert.ok(first && second);
+  const answer = (await s.read("events")).find(e => e.kind === "receipt:upload")!;
+  const { receipt, attempt } = JSON.parse(String(answer.evidence_json));
+  const saved = JSON.parse(receipt.body).data;
+  assert.deepEqual([receipt.status, saved.id, saved[field], saved.user_defined.enrollment, saved.user_defined.upload_attempt],
+    [200, 71, undefined, 0, attempt]);
+  assert.deepEqual([(await recording(s)).state, (await recording(s)).provider_file_id], ["upload_unknown", null]);
+  s.f.restart();
+  s.lookup.push(page(second), page(), page());
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, (await recording(s)).provider_file_id], ["processing", "72"]);
+  await cancel(s, song);
+  s.clock.offset += minutes(9);
+  s.f.restart();
+  await s.f.runRecording(id);
+  assert.deepEqual([remaining(s), await removals(s), notices(s)], [[71], [["72", 204]], []]);
+  assert.deepEqual([(await recording(s)).state, s.lookup.length], ["deleting", 0]);
+  if (!returns) s.lookup.push(page({ ...first, user_defined: { ...first.user_defined as Row, namespace: `0x${"f".repeat(64)}` } }));
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, s.lookup.length], [returns ? "deleted" : "deleting", 0]);
+  s.clock.offset += minutes(1);
+  await finishCleanup(s, id, returns ? [] : [song.id]);
+  assert.deepEqual([remaining(s), s.sent.deletes, await removals(s)], returns
+    ? [[], 2, [["72", 204], ["71", 204]]] : [[71], 1, [["72", 204]]]);
+  await checkSends(s, charges, 1);
+});
+
 // The retry is selected and removed before a listing ever names it. An old
 // answer or one contradicting its own dispatch cannot settle both sends.
 for (const marker of ["matching", "legacy", "contradictory"] as const)
