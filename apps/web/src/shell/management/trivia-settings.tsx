@@ -46,7 +46,7 @@ export function TriviaSettings(props: { connection: TriviaConnection }) {
   const [error, setError] = createSignal("");
   const selection = () => data().check?.models.find(m => m.id === (editing() ? model() : data().model));
   const credit = () => routerCredit(data().check!);
-  const problem = () => preferenceError(selection(), dailyLimit(amount()));
+  const problem = () => preferenceError(selection(), dailyLimit(amount()), true);
   const funding = () => data().check && creditProblem(data().check!, selection()?.maxCents ?? 1);
   const stopped = () => selection() && data().dailyCents - data().spentCents < selection()!.maxCents;
   const reset = () => {

@@ -358,7 +358,7 @@ function GeniusLinkField(props: { binding: NonNullable<CommunityReleaseUI["trivi
   const wrong = () => left() && props.binding.value().trim() !== "" && !geniusURL(props.binding.value());
   return <section>
     <FieldLabel htmlFor="song-genius" label="Genius.com URL" />
-    <Input id="song-genius" inputmode="url" autocomplete="off" maxLength={1024}
+    <Input id="song-genius" inputmode="url" autocomplete="off" maxlength={1024}
       disabled={props.locked} value={props.binding.value()} onBlur={() => setLeft(true)}
       aria-invalid={wrong() ? "true" : undefined} aria-describedby={wrong() ? "song-genius-error" : undefined}
       class={wrong() ? "border-destructive" : undefined}

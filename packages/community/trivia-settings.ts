@@ -5,6 +5,8 @@ export interface TriviaModel {
   id: string;
   name: string;
   maxCents: number;
+  /** Standalone writer and verifier at the checked rates, rounded up. */
+  questionCents?: number;
   recommended?: boolean;
 }
 
@@ -43,11 +45,13 @@ export function routerCredit({ allowanceCents, balanceCents }: RouterCheck) {
   return { cents, label, amount: cents === null ? "Unavailable" : dollars(Math.max(0, cents)) };
 }
 
-export function preferenceError(model: TriviaModel | undefined, limit: number | null): string | null {
+export function preferenceError(model: TriviaModel | undefined, limit: number | null, independent = false): string | null {
   if (!model) return "Choose a model.";
   if (!Number.isSafeInteger(model.maxCents) || model.maxCents < 0) return "Refresh model pricing.";
   if (limit === null) return "Enter a positive amount with up to two decimal places.";
-  if (limit < model.maxCents) return "The daily limit must cover one song.";
+  if (limit < model.maxCents) return independent
+    ? "Set a daily limit of at least " + dollars(model.maxCents) + " for this model."
+    : "The daily limit must cover one song.";
   return null;
 }
 

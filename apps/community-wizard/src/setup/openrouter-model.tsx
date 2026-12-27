@@ -1,6 +1,6 @@
 import { createSignal, Show } from "solid-js";
 import { ModelPicker } from "../../../web/src/shell/trivia-model-picker.tsx";
-import { dailyLimit, dollars, type RouterCheck, type TriviaPreferences } from "../../../../packages/community/trivia-settings.ts";
+import { creditProblem, dailyLimit, dollars, preferenceError, routerCredit, type RouterCheck, type TriviaPreferences } from "../../../../packages/community/trivia-settings.ts";
 import { SetupAction, SetupField, SetupHeading } from "./setup-shell.tsx";
 
 /** Model and limit after a successful key check. Save and refresh are scoped
@@ -20,9 +20,16 @@ export function OpenRouterModel(props: {
   const [error, setError] = createSignal("");
   const selected = () => check().models.find(item => item.id === model());
   const limit = () => dailyLimit(amount());
+  const problem = () => {
+    const entry = selected();
+    const issue = preferenceError(entry, limit(), true);
+    if (issue || !entry) return issue;
+    if (routerCredit(check()).cents === null) return "Refresh models to check available credit.";
+    return creditProblem(check(), Math.max(100, entry.maxCents))?.action;
+  };
   let working = false;
   async function change(save: boolean) {
-    if (working) return;
+    if (working || (save && problem())) return;
     const entry = selected(), dailyCents = limit();
     working = true;
     setBusy(true);
@@ -52,9 +59,9 @@ export function OpenRouterModel(props: {
       busy={busy()} onRefresh={() => void change(false)} />
     <Show when={!open()}>
       <SetupField label="Daily limit (USD)" value={amount()} onInput={setAmount} inputmode="decimal" disabled={busy()}
-        error={limit() === null ? "Enter a positive amount with up to two decimal places." : undefined} />
+        error={selected() ? problem() ?? undefined : undefined} />
       <Show when={error()}><p role="alert" class="text-destructive-text">{error()}</p></Show>
-      <SetupAction label="Save" onClick={() => void change(true)} disabled={busy() || !limit() || !selected()} />
+      <SetupAction label="Save" onClick={() => void change(true)} disabled={busy() || !!problem()} />
     </Show>
   </>;
 }

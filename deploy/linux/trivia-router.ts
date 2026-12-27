@@ -1,3 +1,4 @@
+import { englishMaxCents } from "../../services/song-trivia-prompts.ts";
 import { readBoundedStream } from "../../packages/community/ipfs.ts";
 import { object } from "../../packages/community/common.ts";
 import type { RouterCheck, TriviaModel } from "../../packages/community/trivia-settings.ts";
@@ -53,7 +54,8 @@ function eligible(catalog: unknown, providers: unknown, now: number) {
     const p = endpoint.pricing;
     const input = nanoUsd(p?.prompt), output = nanoUsd(p?.completion);
     if (!input || !output || nanoUsd(p.request ?? "0") !== 0 || nanoUsd(p.internal_reasoning ?? "0") !== 0) continue;
-    models.push({ id, name, recommended: recommended && recent, maxCents: setupSampleCents(input, output) });
+    models.push({ id, name, recommended: recommended && recent, maxCents: setupSampleCents(input, output),
+      questionCents: englishMaxCents(input, output, { maxQuestions: 1, maxCalls: 2 }) });
   }
   return models;
 }

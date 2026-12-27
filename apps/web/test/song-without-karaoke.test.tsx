@@ -93,34 +93,14 @@ test("a song with an artist does not look for an unconfigured quiz", async () =>
   }
 });
 
-test("listeners answer once, see the source and play again without a graded attempt", async () => {
-  const path = `/api/public/posts/${postId}/trivia`;
-  const read = vi.fn(async (url: string): Promise<Response> => {
-    if (url !== path || read.mock.calls.length > 1) throw Error("unexpected song read");
-    return Response.json({
-      songId: 4, questions: [
-        { prompt: "Which year?", choices: ["2004", "2008", "2010", "2012"], answer: 1 },
-        { prompt: "Which instrument?", choices: ["Piano", "Flute", "Violin", "Cello"], answer: 2, referentId: 52 },
-      ],
-    });
-  });
+test("even a configured song keeps questions and source links inside the private Study flow", async () => {
+  const read = vi.fn();
   vi.stubGlobal("fetch", read);
   try {
     const { root } = await songPage(undefined, null, { ...song, artist: "Harbor Ensemble" }, true);
-    const button = (label: string) => [...root.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
-    await vi.waitFor(() => expect(button("2004")).toBeTruthy());
-    expect(read.mock.calls[0]?.[0]).toBe(path);
-    button("2004")!.click();
-    await vi.waitFor(() => expect(root.textContent).toContain("Correct answer: 2008"));
-    expect(button("2008")?.disabled).toBe(true);
-    button("Next question")!.click();
-    await vi.waitFor(() => expect(button("Violin")).toBeTruthy());
-    button("Violin")!.click();
-    await vi.waitFor(() => expect(root.textContent).toContain("1 of 2 correct"));
-    expect(root.querySelector('a[href="https://genius.com/52"]')).toBeTruthy();
-    button("Play again")!.click();
-    await vi.waitFor(() => expect(button("2004")?.disabled).toBe(false));
-    expect(read).toHaveBeenCalledTimes(1);
+    expect(root.textContent).not.toMatch(/Next question|Play again|Correct answer|Trivia:/);
+    expect(root.querySelector('a[href^="https://genius.com/"]')).toBeNull();
+    expect(read.mock.calls.some(([url]) => String(url).endsWith("/trivia"))).toBe(false);
   } finally {
     vi.unstubAllGlobals();
   }

@@ -1,7 +1,7 @@
 // Independently owned copy of pirate-web-solid c7cb87835a1858a1955c820b03d566365e6d42db src/features/studying/studying-route-view.tsx.
 import { validTrivia, type VersionedTrivia } from "../../../../packages/community/song-trivia.ts";
 import type { JSX } from "@solidjs/web";
-import { createSignal, onCleanup, Show } from "solid-js";
+import { createMemo, createSignal, onCleanup, Show } from "solid-js";
 
 import { Button, Type } from "../design-system.ts";
 
@@ -629,14 +629,29 @@ function LoadedStudyingLesson(
   // alter the operator lesson, attempt counter, presentation order or score.
   const [through, setThrough] = createSignal(-1);
   const [answer, setAnswer] = createSignal<{ id: string; choice: string }>();
-  const privateCard = (): MultipleChoiceSurfaceState | undefined => {
+  const cursorKey = "study-trivia/" + props.postId;
+  let cursor = 0;
+  try {
+    const saved = Number(sessionStorage.getItem(cursorKey));
+    if (Number.isSafeInteger(saved) && saved >= 0) cursor = saved;
+  } catch { /* Storage is optional. Never store answers. */ }
+  const asked = new Set<string>();
+  const question = createMemo(() => {
     const spoken = lesson().surface, step = lessonProgressOf(lesson()).resolvedCount;
     if (spoken.kind !== "say_it_back" || spoken.phase !== "idle" || step <= through() ||
         !props.trivia || props.payload.post_id !== props.postId) return;
     try {
       const quiz = props.trivia(props.postId);
       if (!quiz || quiz.language !== "en" || !validTrivia(quiz)) return;
-      const q = quiz.questions[step];
+      for (let i = 0; i < quiz.questions.length; i++) {
+        const at = (cursor % quiz.questions.length + i) % quiz.questions.length;
+        const q = quiz.questions[at];
+        if (!asked.has(q.id)) return { q, next: (at + 1) % quiz.questions.length };
+      }
+    } catch { return; }
+  });
+  const privateCard = createMemo((): MultipleChoiceSurfaceState | undefined => {
+      const q = question()?.q;
       if (!q) return;
       const selected = answer()?.id === q.id ? answer()?.choice : undefined;
       return {
@@ -649,8 +664,7 @@ function LoadedStudyingLesson(
         selectedOptionId: selected,
         result: selected ? (selected === q.answerId ? "correct" : "wrong") : undefined,
       };
-    } catch { return; }
-  };
+  });
 
   const completed = () => {
     const surface = lesson().surface;
@@ -693,7 +707,11 @@ function LoadedStudyingLesson(
                         setAnswer({ id: card.exercise.id, choice });
                     }}
                     onPrimaryAction={() => {
-                      if (!privateCard()) return handlePrimaryAction();
+                      const current = question();
+                      if (!current) return handlePrimaryAction();
+                      asked.add(current.q.id);
+                      cursor = current.next;
+                      try { sessionStorage.setItem(cursorKey, String(cursor)); } catch { /* Memory only. */ }
                       setThrough(lessonProgressOf(lesson()).resolvedCount);
                       setAnswer(undefined);
                     }}

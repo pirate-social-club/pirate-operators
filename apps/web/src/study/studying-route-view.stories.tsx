@@ -491,23 +491,29 @@ export const Completion: Story = {
 
 const attemptedTrivia = fn(async (): Promise<never> => { throw Error("Unexpected graded attempt"); });
 export const PrivateTrivia: Story = {
-  render: () => <StudyingRouteView postId={storyPostId} client={createStoryLessonClient({ submitAttempt: attemptedTrivia })}
+  render: () => {
+    sessionStorage.setItem("study-trivia/" + storyPostId, "10");
+    return <StudyingRouteView postId={storyPostId} client={createStoryLessonClient({ submitAttempt: attemptedTrivia })}
     trivia={() => ({
       songId: 41, language: "en", revision: "preview",
-      questions: [{ id: "ticket", choiceIds: ["a", "b", "c", "d"], answerId: "b", answer: 1, referentId: 31,
-        prompt: "Why does the narrator keep the ticket?",
+      questions: Array.from({ length: 12 }, (_, index) => ({ id: "ticket-" + index, choiceIds: ["a", "b", "c", "d"], answerId: "b", answer: 1, referentId: 31,
+        prompt: "Question " + (index + 1) + ". Why does the narrator keep the ticket?",
         choices: ["To remember the date of departure", "To leave a way back open", "To prove the fare was paid", "To save a seat for a friend"],
-        explanation: "Private explanation marker." }],
-    })} />,
+        explanation: "Private explanation marker." })),
+    })} />;
+  },
   play: async ({ canvasElement }) => {
     attemptedTrivia.mockClear();
     const page = within(canvasElement);
     await expect(await page.findByRole("button", { name: "Skip" })).toBeEnabled();
+    await expect(page.getByText(/Question 11\./)).toBeVisible();
     await userEvent.click(page.getByText("To remember the date of departure"));
     await expect(await page.findByText("Incorrect")).toBeVisible();
     await expect(page.queryByText(/Private explanation marker|Genius/)).toBeNull();
     await userEvent.click(page.getByRole("button", { name: "Next" }));
     await expect(await page.findByText("Yo no sé por qué te fuiste tan temprano")).toBeVisible();
+    await expect(sessionStorage.getItem("study-trivia/" + storyPostId)).toBe("11");
+    sessionStorage.removeItem("study-trivia/" + storyPostId);
     await expect(attemptedTrivia).not.toHaveBeenCalled();
   },
 };

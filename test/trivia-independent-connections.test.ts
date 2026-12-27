@@ -116,6 +116,8 @@ test("OpenRouter saves alone after credit and price review, retaining an indepen
   const { genius: g, openrouter: r } = await f.open();
   const checked = await r.act(router);
   assert.equal(checked.check?.models[0]?.maxCents, 72);
+  // One writer plus one verifier at the fixture rates, rounded up.
+  assert.equal(checked.check?.models[0]?.questionCents, 22);
   f.state.balance = 0;
   const confirm = { ...save, ...preferences, checkId: checked.checkId };
   const low = await r.act(confirm);

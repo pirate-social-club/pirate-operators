@@ -1,3 +1,4 @@
+import { triviaDraft } from "./trivia-draft.ts";
 import { geniusURL, type PublicationTrivia } from "../../../../packages/community/trivia-jobs.ts";
 import {
   createEffect,
@@ -132,6 +133,7 @@ export function createCommunityComposerRuntime(
     let latest: CommunitySongDraft | null = null;
     const refreshed = new Set<string>();
     const links = new Map<string, { url: string; postRevision: string }>();
+    let submitting: string | undefined;
     const [geniusLink, setGeniusLink] = createSignal("", { ownedWrite: true });
     function triviaReady() {
       try { return active() && options.trivia?.ready() === true; } catch { return false; }
@@ -167,6 +169,13 @@ export function createCommunityComposerRuntime(
         setSong({}); setGeniusLink("");
         setLyrics("");
         setError(new SavedCopyGone().message);
+      }
+      if (options.trivia && next && !removing) {
+        const sidecar = triviaDraft(next);
+        if (submitting !== undefined && !next.jobId && !next.editing && next.pending === "seal")
+          sidecar.save(submitting);
+        else if (submitting === undefined && latest?.requestId !== next.requestId)
+          setGeniusLink(sidecar.read() ?? "");
       }
       copied = next?.editing === true;
       latest = copied ? null : next;
@@ -446,6 +455,7 @@ export function createCommunityComposerRuntime(
       const id = latest?.submissionId;
       if (!active() || main || !id || (latest?.job?.phase !== "published" && latest?.job?.posted !== true)) return;
       if (items().find((item) => item.submissionId === id)?.view.status !== "published") return;
+      if (options.trivia && latest) triviaDraft(latest).save();
       observer.dismiss(id);
       jobs.delete(id);
       setSelectedId(undefined);
@@ -584,14 +594,19 @@ export function createCommunityComposerRuntime(
           try {
             const c = requireController();
             const link = triviaReady() && geniusURL(geniusLink());
+            submitting = link || "";
             const view = await c.post(input, () => {
+              // Arm only an explicit Post at its seal boundary. Recovery of
+              // that request in this runtime can still see a late success.
+              const draft = c.current;
+              if (link && draft?.submissionId && triviaReady())
+                links.set(draft.submissionId, { url: link, postRevision: draft.bodyDigest });
               if (active()) setPublishing(true);
             }, unread);
             owner.assert();
-            const draft = c.current!;
-            if (link && draft.submissionId && triviaReady()) links.set(draft.submissionId, { url: link, postRevision: draft.bodyDigest });
-            return adopt(draft, view);
+            return adopt(c.current!, view);
           } finally {
+            submitting = undefined;
             if (active()) {
               setUploading(false);
               setPublishing(false);
@@ -628,7 +643,7 @@ export function createCommunityComposerRuntime(
       closeSaved: () =>
         run(async () => {
           const c = requireController(),
-            held = latest?.requestId,
+            prior = latest, held = latest?.requestId,
             id = latest?.submissionId,
             sent = !!latest?.jobId,
             job = latest?.job,
@@ -667,6 +682,7 @@ export function createCommunityComposerRuntime(
           }
           setSelectedId(undefined);
           if (!keep) {
+            if (options.trivia && prior) triviaDraft(prior).save();
             setSong({}); setGeniusLink("");
             setLyrics("");
           }
