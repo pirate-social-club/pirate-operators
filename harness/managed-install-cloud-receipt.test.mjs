@@ -1,5 +1,5 @@
 // Runs the real inspect() of managed-install-cloud.ts against the invented Cloudflare, with real receipts from managed-worker-update.mjs.
-// Replaced by stand-ins: the encrypted Alchemy state, the community read, and small helpers of the repository that this file may not load.
+// Only the cloud installer sees the stand-ins. Its dependencies use their real shared helpers.
 import assert from "node:assert/strict"
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { registerHooks } from "node:module"
@@ -7,23 +7,18 @@ import { join } from "node:path"
 import * as m from "./managed-worker-update.mjs"
 import { A, NEW, OLD, ORIGIN, P, R, TID, TOKEN, WID, clone, pack, root, uuid, world } from "./managed-worker-update.fixture.mjs"
 
-const COMMON = `import { createHash } from "node:crypto"
-  const sort = x => Array.isArray(x) ? x.map(sort) : x && typeof x === "object" ? Object.fromEntries(Object.keys(x).sort().map(k => [k, sort(x[k])])) : x
-  export class CommunityError extends Error { constructor(code, status = 400) { super(code); this.code = code; this.status = status } }
-  export const canonical = x => JSON.stringify(sort(x)), hashJson = x => "0x" + createHash("sha256").update(canonical(x)).digest("hex")
-  export const insist = (ok, code, status) => { if (!ok) throw new CommunityError(code, status) }
-  export const object = x => x, exact = (x, keys) => insist(canonical(Object.keys(x).sort()) === canonical([...keys].sort()), "fields")`
 const STAND_INS = {
-  "../packages/community/common.ts": COMMON,
-  "../deploy/linux/backend-state.ts": `import { createHash } from "node:crypto"; export const hash = x => createHash("sha256").update(x).digest("hex")`,
   "../packages/release/managed-publishing-admission.ts": `export const managedDigest = x => x, managedPrivatePracticeTarget = () => null`,
   "../services/shared-recognition-configuration.ts": `export const readPinnedManagedCommunity = async () => ({ configurationRevision: 1, policies: { recognition: {} } })`,
   "./managed-install-stack.ts": `export const required = k => { if (!process.env[k]) throw Error("missing " + k); return process.env[k] }; export const stack = async (...all) => globalThis.deploying ? globalThis.deploying(all[3]) : structuredClone(globalThis.installedStack), preflightStack = async () => {}`,
   "./managed-web2-operations.ts": `export const recognitionMigrations = () => [{ name: "0001_recognition.sql" }]`,
 }
-const url = x => "data:text/javascript," + encodeURIComponent(x)
-registerHooks({ resolve: (name, context, next) => STAND_INS[name] ? { url: url(STAND_INS[name]), format: "module", shortCircuit: true } : next(name, context) })
-const { cloud } = await import("./managed-install-cloud.ts"), { hashJson } = await import(url(COMMON))
+const installer = new URL("./managed-install-cloud.ts", import.meta.url).href
+registerHooks({ resolve: (name, context, next) => context.parentURL === installer && Object.hasOwn(STAND_INS, name)
+  ? { url: "data:text/javascript," + encodeURIComponent(STAND_INS[name]), format: "module", shortCircuit: true }
+  : next(name, context) })
+const { cloud } = await import("./managed-install-cloud.ts")
+const { hashJson } = await import("../packages/community/common.ts")
 
 let passed = 0, failed = 0
 const t = async (name, f) => { try { await f(); passed++; console.log("pass " + name) } catch (e) { failed++; console.log("FAIL " + name + ": " + (e.stack ?? e)) } }
