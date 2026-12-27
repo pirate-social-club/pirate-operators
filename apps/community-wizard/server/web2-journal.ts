@@ -162,6 +162,19 @@ async function readOriginal(path: string): Promise<Journal> {
   );
   const journal: Journal = JSON.parse(await readFile(path, "utf8"));
   object(journal);
+  // Both readers must reject a partial selection before the service can repair anything.
+  if (journal.plan) {
+    const r = object(journal.request);
+    const primary = !journal.hostedOrigin && Object.hasOwn(r, "hostnameMode");
+    exact(r, [
+      "name",
+      "origin",
+      "controller",
+      "publisher",
+      ...(journal.hostedOrigin ? ["originOperationId"] : []),
+      ...(primary ? ["hostnameMode", "hostname", "hostInstallationId"] : []),
+    ]);
+  } else insist(journal.request === null, "web2_original_changed");
   return journal;
 }
 
@@ -343,19 +356,8 @@ export async function createWeb2Journal(
     if (journal.plan) {
       const plan = parsePlan(journal.plan);
       assertDeployment(policy, plan);
-      const r = object(journal.request);
-      // Older readers require the exact ordinary or hosted keys and will
-      // reject a primary request instead of treating its URL as ordinary.
-      const primary = !journal.hostedOrigin && Object.hasOwn(r, "hostnameMode");
-      exact(r, [
-        "name",
-        "origin",
-        "controller",
-        "publisher",
-        ...(journal.hostedOrigin ? ["originOperationId"] : []),
-        ...(primary ? ["hostnameMode", "hostname", "hostInstallationId"] : []),
-      ]);
-      if (primary)
+      const r = journal.request!;
+      if (r.hostnameMode !== undefined)
         insist(
           r.hostnameMode === "hns-primary" &&
             r.origin === "https://" + requireRedirectName(r.hostname) &&
@@ -381,9 +383,7 @@ export async function createWeb2Journal(
       );
     } else
       insist(
-        journal.request === null &&
-          journal.deployment === null &&
-          journal.prepared === null,
+        journal.deployment === null && journal.prepared === null,
         "web2_original_changed",
       );
     checkHostedOriginal(journal, policy, hostInstallationId, hostedOrigin, clock());
