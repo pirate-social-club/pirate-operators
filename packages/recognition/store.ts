@@ -431,7 +431,7 @@ export class RecognitionStore {
         WHERE kind IN ('processing','failed','deleting','receipt:delete','receipt:lookup','receipt:upload') ORDER BY event_id`)
       .bind(r.recording_id).all<{ event_id: number; kind: string; evidence_json: string }>();
     const missing = new Set<string>(), removed = new Set<string>();
-    const uncertain = new Set<string>(), earlier = new Set<string>();
+    const uncertain = new Set<string>(), earlier = new Set<string>(), unmarked = new Set<string>();
     const lastTried = new Map<string, number>(), dispatch = new Map<string, number | null>();
     for (const row of results) {
       const { attempt, copies, fileId, receipt, trying } = JSON.parse(row.evidence_json);
@@ -443,6 +443,7 @@ export class RecognitionStore {
           // enrollment echo. A listing without it cannot identify a send.
           if (row.kind === "receipt:lookup" && copy.enrollment !== enrollment.current) {
             if (copy.enrollment !== null && enrollment.earlier.has(copy.enrollment)) earlier.add(copy.fileId);
+            else if (copy.unmarked) unmarked.add(copy.fileId);
             else uncertain.add(copy.fileId);
             continue;
           }
@@ -465,6 +466,9 @@ export class RecognitionStore {
       } else missing.add(fileId);
     }
     const accounted = new Set([...removed].map(fileId => dispatch.get(fileId)));
+    // Once a removal could otherwise settle the send, check every page
+    // for unresolved siblings. A lone title retains its usual failure path.
+    if (removed.size) for (const id of unmarked) uncertain.add(id);
     const unresolved = [...uncertain].some(id => !earlier.has(id) && !removed.has(id));
     return { missing, removed, lastTried, accounted, unresolved };
   }

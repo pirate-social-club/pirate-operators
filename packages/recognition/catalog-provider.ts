@@ -131,8 +131,26 @@ export function acrCatalog(
       try { data = providerJson(receipt).data; } catch { return []; }
       const rows = kind === "receipt:upload" ? [data] : data;
       if (!Array.isArray(rows)) return [];
-      return markedFiles(r, rows)
-        .map(m => ({ fileId: m.file.fileId, enrollment: m.enrollment, uploadAttempt: m.uploadAttempt }));
+      const marked = markedFiles(r, rows);
+      const copies = marked.map(m => ({ fileId: m.file.fileId, enrollment: m.enrollment, uploadAttempt: m.uploadAttempt }));
+      if (kind !== "receipt:lookup" || marked.length === rows.length) return copies;
+      // A title can identify a possible sibling, never a dispatch or a
+      // removable file. Keep these IDs out of find() and upload answers.
+      const decoded = new Set(marked.map(m => m.row));
+      const different = (value: unknown, expected: string) => {
+        if (value == null || value === expected) return false;
+        try { return bytes32(value) !== expected; } catch { return false; }
+      };
+      const id = (value: unknown) => typeof value === "string" || Number.isSafeInteger(value) ? String(value) : "";
+      const unmarked = rows.flatMap(row => {
+        if (decoded.has(row) || row?.title !== title(r) || id(row.bucket_id) !== options.bucketId ||
+          !/^[1-9][0-9]*$/.test(id(row.id))) return [];
+        const meta = row.user_defined;
+        if (different(meta?.namespace, namespace) || different(meta?.recording_id, r.recording_id) ||
+          different(meta?.audio_sha256, r.audio_sha256)) return [];
+        return [{ fileId: String(row.id), enrollment: null, uploadAttempt: null, unmarked: true }];
+      });
+      return [...copies, ...unmarked];
     },
     async find(r, signal, beforeSend, { current, earlier }): Promise<CatalogLookup> {
       const url = new URL(base);

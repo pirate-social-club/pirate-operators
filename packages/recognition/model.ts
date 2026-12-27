@@ -162,7 +162,7 @@ export interface RecognitionCatalog {
     kind: "receipt:lookup" | "receipt:upload",
     recording: Recording,
     receipt: import("../moderation/provider-http.ts").ProviderResponse,
-  ): { fileId: string; enrollment: number | null; uploadAttempt: number | null }[];
+  ): { fileId: string; enrollment: number | null; uploadAttempt: number | null; unmarked?: boolean }[];
   /** Only files of this `enrollment` are found, unless one is known by its
    * identity. A file that an earlier song of the recording left is no match. */
   find(

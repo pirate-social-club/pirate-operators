@@ -367,17 +367,19 @@ export async function advanceEnrollment(
       const { accounted, unresolved } = await history();
       if (unresolved) return "waiting";
       const { last, possibleUploads } = await store.uploadHistory(r);
-      // A definite rejection settles only its own send. Earlier unanswered
-      // sends still get the removal window, even if one left several IDs.
-      const rejection = last?.receipt && uploadOutcome(last.receipt) === "rejected" ? last.receipt : null;
-      const definite = rejection && definitelyRefused(rejection);
-      const rejectedRetry = possibleUploads.length > 0 && definite;
-      if (possibleUploads.length > 1 || rejectedRetry) {
+      // A definite refusal settles only its own send, whether the service
+      // or the file was at fault. A conflict may still have stored a file.
+      const receipt = last?.receipt;
+      const outcome = receipt && uploadOutcome(receipt);
+      const definite = receipt && (outcome === "refused" || outcome === "rejected") && definitelyRefused(receipt);
+      const refusedRetry = possibleUploads.length > 0 && definite;
+      if (possibleUploads.length > 1 || refusedRetry) {
         if (possibleUploads.some(attempt => !accounted.has(attempt))) return "waiting";
       }
       // Releasing the gate cannot settle a conflict, even after all
       // visible files are gone. Preserve the fallback for unclear failures.
-      if ((rejection && !definite) || (!primary && ended.reason === "catalog_unclear" && !rejectedRetry))
+      if ((outcome === "rejected" && !definite) ||
+        (!primary && ended.reason === "catalog_unclear" && !refusedRetry))
         return await leave();
       if (rest.unproven || removed.size < possibleUploads.length)
         return ended.reason === "withdrawn" || removed.size ? "waiting" : await leave();
