@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { MediaRepository } from "../packages/community-media/repository.ts";
 import { POST_ROOM_LOW } from "../packages/community-media/room.ts";
-import { PUBLIC_RETENTION_MS, sha256 } from "../packages/community-media/validation.ts";
+import { MAX_MEDIA_BYTES, PUBLIC_RETENTION_MS, sha256 } from "../packages/community-media/validation.ts";
 import { CommunityMedia } from "../services/community-media.ts";
 import { actor } from "./community-media-fixture.ts";
 import { damagedVideo, recoverInChild } from "./video-replacement-cleanup-fixture.ts";
@@ -106,6 +106,17 @@ for (const fault of [
     });
     const mismatches: string[] = [];
     const reopen = () => new CommunityMedia({ ...f.ports, repository });
+    async function checkHostRoom(stage: string, pending: number) {
+      // A maximum upload and its conversion leave the owner room for another pair.
+      const fit = 4 * MAX_MEDIA_BYTES + pending;
+      const member = reopen();
+      member.ports.active = async () => true;
+      const intent = { ...f.intent, requestId: `host_room_${stage}`, bytes: MAX_MEDIA_BYTES };
+      member.ports.room = async () => fit - 1;
+      await assert.rejects(member.reserve(actor, intent), /^Error: media_capacity_full$/, stage);
+      member.ports.room = async () => fit;
+      assert.equal((await member.reserve(actor, intent)).state, "uploading", stage);
+    }
     async function inventory(stage: string, visible: boolean, original = true, reserved = !visible) {
       const row = await repository.get(id);
       assert.equal(row.accountId, actor.accountId);
@@ -144,11 +155,13 @@ for (const fault of [
         assert.ok(writing.claim && writing.leaseUntil);
         f.setNow(writing.leaseUntil);
         if (withdrawn) {
+          await checkHostRoom("processing", MAX_MEDIA_BYTES);
           // Only the owner making this request is active. The worker stays blocked.
           const owner = reopen();
           owner.ports.active = async () => true;
           await owner.withdraw(id, actor);
           await inventory("withdrawn", false, false);
+          await checkHostRoom("withdrawn", bytes.length);
         } else {
           await recoverInChild(reopen());
           await inventory("independent sweep", false);
@@ -169,6 +182,7 @@ for (const fault of [
       if (withdrawn) {
         await reopen().recover();
         assert.equal((await inventory("erased", false, false, false)).erasePending, false);
+        await checkHostRoom("erased", 0);
       }
       if (absent || withdrawn) {
         assert.equal(renders, 1);
@@ -233,6 +247,7 @@ for (const fault of [
     }
     const failed = await check("restart", "failed");
     assert.equal(failed.error, "media_account_inactive");
+    if (fault === "rejected removal") await checkHostRoom("confirmed", 0);
     await next.recover();
     await check("sweep", "failed");
     assert.deepEqual(f.effects(), [0, 0]);
