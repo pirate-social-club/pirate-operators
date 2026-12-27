@@ -120,6 +120,12 @@ export function mediaReason(code?: string): string | undefined {
     ? words(code)
     : undefined;
 }
+// The fallback GET answers a read, even when it returns an HTTP refusal.
+// Keep that distinction local to the response, outside the stored media status.
+const retryReads = new WeakSet<object>();
+export const isRetryRead = (value: unknown) =>
+  typeof value === "object" && value !== null && retryReads.has(value);
+
 const CONTROL_TIMEOUT_MS = 15_000;
 /** Same-origin session/CSRF transport, supplied a fresh session CSRF getter. */
 export function mediaClient(
@@ -231,9 +237,16 @@ export function mediaClient(
     };
     try { return await once(path, init); }
     catch (error) {
-      if (credentials === "same-origin" && timedOut && !outer?.aborted)
-        return once(retryPath ?? path, retryPath ? { headers: init.headers } : init);
-      throw error;
+      if (credentials !== "same-origin" || !timedOut || outer?.aborted) throw error;
+      if (!retryPath) return once(path, init);
+      try {
+        const status = await once(retryPath, { headers: init.headers });
+        if (status && typeof status === "object") retryReads.add(status);
+        return status;
+      } catch (readError) {
+        if (readError instanceof MediaHttpError) retryReads.add(readError);
+        throw readError;
+      }
     }
   }
   const of = (account?: string): Record<string, string> =>

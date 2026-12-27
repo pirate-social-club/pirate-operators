@@ -11,7 +11,7 @@ import {
   MEDIA_VERSION,
   VIDEO_CONSENT,
 } from "../../../../packages/community-media/contracts.ts";
-import { MediaHttpError, postingRefusal, type MediaClient } from "./client.ts";
+import { isRetryRead, MediaHttpError, postingRefusal, type MediaClient } from "./client.ts";
 import { videoPostText } from "./video-post-locale.ts";
 
 export const MEDIA_ATTEMPT_VERSION = "pirate.media-attempt/1" as const;
@@ -448,6 +448,8 @@ export class MediaAttemptController {
       // Show its progress, but only a direct reply acknowledges the command.
       const unanswered = unansweredPublicSend(accepted) && (
         (accepted.pending === "upload" && status.state === "uploading") ||
+        // A sealed job can expire without saying whether publication happened.
+        (status.state === "expired" && status.posted !== false) ||
         (source === "poll" && held(status) && !(status.state === "ready" && status.ready))
       );
       const pending =
@@ -553,12 +555,17 @@ export class MediaAttemptController {
           status = await this.wire((signal) =>
             this.ports.client.abandon(record.status!.id, record.accountId, signal));
       }
-      await this.accept(status, active); // Persist late replies even if paused meanwhile.
+      // Persist late replies even if paused meanwhile. A timed-out retry may
+      // instead have returned a snapshot from the same endpoint as a poll.
+      if (command === "retry" && isRetryRead(status))
+        await this.applyPoll(this.require(), status, active);
+      else await this.accept(status, active);
       active.assert();
       if (command === "withdraw" && !terminal(status))
         throw new Error("Withdrawal is not yet confirmed");
     } catch (error) {
-      await this.refusal(error, command, priorUnknown, active);
+      if (command === "retry" && isRetryRead(error)) await this.readFailure(error, active);
+      else await this.refusal(error, command, priorUnknown, active);
       throw error;
     }
   }
@@ -670,7 +677,6 @@ export class MediaAttemptController {
       return;
     }
     if (!record.status) return;
-    const pending = record.pending;
     // Lost upload/retry acknowledgements read canonical job state first. A
     // receiving/queued/processing response never triggers another upload.
     let status: MediaStatus;
@@ -678,25 +684,40 @@ export class MediaAttemptController {
       status = await this.wire((signal) =>
         this.ports.client.status(record.status!.id, record.accountId, signal));
     } catch (error) {
-      if (unknownToHost(error)) return this.missing(active);
-      if (notSignedIn(error)) {
-        // A refused read says nothing about the pending mutation's outcome.
-        // Preserve its exact command/dispatch witness, bytes and identity.
-        await this.update(
-          (current) => ({ ...current!, authenticationHold: true }),
-          active,
-        );
-      }
-      throw error;
+      return this.readFailure(error, active);
     }
+    return this.applyPoll(record, status, active, submitting);
+  }
+  private async readFailure(error: unknown, active: OperationFence) {
+    if (unknownToHost(error)) return this.missing(active);
+    if (notSignedIn(error)) {
+      // A refused read says nothing about the pending mutation's outcome.
+      // Preserve its exact command/dispatch witness, bytes and identity.
+      await this.update(
+        (current) => ({ ...current!, authenticationHold: true }),
+        active,
+      );
+    }
+    throw error;
+  }
+  private async applyPoll(
+    record: MediaAttempt,
+    status: MediaStatus,
+    active: OperationFence,
+    submitting = false,
+  ): Promise<void | "unsent"> {
+    const pending = record.pending;
     if (missingPublicSource(record, status)) return this.hold(active);
     if (record.intent.publicationConsent === VIDEO_CONSENT) {
       // A restored queue can fail permission before looking for the source.
       // Neither that failure nor another queue snapshot settles a prior hold.
       if (record.missing && !(status.state === "ready" && status.ready))
         return this.hold(active);
-      if (status.state === "failed" && (
-        this.apart || record.status.state === "ready" || unansweredPublicSend(record)
+      // Expiry can be the first observation of that same failure.
+      const failed = status.state === "failed" ||
+        (status.state === "expired" && status.posted !== false && !!status.error);
+      if (failed && (
+        this.apart || record.status?.state === "ready" || unansweredPublicSend(record)
       )) return this.hold(active);
     }
     // A restored reservation describes the host before the bytes arrived.
@@ -961,7 +982,10 @@ export class MediaAttemptController {
           return { ...again, pending: "reserve", commandDispatched: false };
         }, active);
       const outcome = known ? undefined : await this.reconcile(active, true);
-      if (this.require().missing) return this.originalPost(active);
+      const checked = this.require();
+      if (checked.missing) return this.originalPost(active);
+      if (checked.status?.state === "expired" && unansweredPublicSend(checked))
+        throw new ShownError(videoPostText("unconfirmed"));
       if (outcome === "unsent" || mediaMaySendAnew(this.record)) {
         await this.renew(active);
         await this.execute("reserve", active);
@@ -1059,7 +1083,7 @@ export class MediaAttemptController {
       if (startOver && !latest.missing && unansweredPublicSend(latest))
         await this.reconcile(active);
       const record = this.require();
-      if (record.missing || (startOver && unansweredPublicSend(record)))
+      if (record.missing || unansweredPublicSend(record))
         throw new ShownError(videoPostText("unconfirmed"));
       if (startOver && mediaHeldByHost(record)) {
         // Leave the post alone. Replacement checks it again.
