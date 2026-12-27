@@ -1300,6 +1300,8 @@ test(`${scheduled ? "scheduled" : "manual"} copies require readable paid Live se
         assert.deepEqual(seen, [{ communityId, accountId: hostAccount, hostWallet, setupId: id }]);
       } finally { liveTransport.close(); db.close(); }
     })],
+    ["older setup", save(JSON.stringify({ ...setup, replayHours: undefined }), true)],
+    ["invalid replay duration", save(JSON.stringify({ ...setup, replayHours: 0 }))],
     ["empty", save("")], ["malformed", save("{")],
     ["wrong owner", save(JSON.stringify({ ...setup, paidOwner: a("7") }))],
     ["wrong account", save(JSON.stringify({ ...setup, accountId: "other" }))],
