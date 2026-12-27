@@ -9,6 +9,7 @@ import type {
 } from "../../../../packages/community-media/contracts.ts";
 import {
   MEDIA_VERSION,
+  VIDEO_CONSENT,
 } from "../../../../packages/community-media/contracts.ts";
 import { MediaHttpError, postingRefusal, type MediaClient } from "./client.ts";
 import { videoPostText } from "./video-post-locale.ts";
@@ -31,6 +32,9 @@ export interface MediaAttempt {
    * Missing on a legacy pending record is conservatively uncertain. */
   readonly commandDispatched?: boolean;
   readonly authenticationHold?: boolean;
+  /** A missing owner row cannot revoke an earlier upload acknowledgement. */
+  readonly missing?: true;
+  readonly authorId?: string;
   /** The author stopped the upload. Status reads continue, but only a new
    * submission sends the bytes again, also after a reload. */
   readonly stopped?: true;
@@ -115,6 +119,8 @@ export interface MediaAttemptPorts {
   accountId: string;
   communityId: string;
   createId?: () => string;
+  /** The signed-in community owner, checked again after a public read. */
+  currentAuthor?: () => string;
   onChange?: (
     record: MediaAttempt | null,
     notificationCurrent: () => boolean,
@@ -143,7 +149,7 @@ export function mediaMaySendAgain(record: MediaAttempt | null): boolean {
  * copy here is all there is, so it can go under a new one. */
 export function mediaMaySendAnew(record: MediaAttempt | null): boolean {
   return Boolean(
-    record &&
+    record && !record.missing &&
       !record.pending &&
       ((record.status?.state === "expired" && record.status.posted === false) ||
         (record.status?.state === "failed" && record.status.error === "media_source_missing") ||
@@ -155,12 +161,12 @@ const held = (status: MediaStatus | null | undefined) =>
 /** The host has the whole video, so the author is done here. A later failure is
  * announced in Notifications. */
 export function mediaHeldByHost(record: MediaAttempt | null): boolean {
-  return Boolean(record && !record.pending && held(record.status));
+  return Boolean(record && !record.missing && !record.pending && held(record.status));
 }
 /** Presentation projection only; the copied XState chart still owns flow. */
 export function mediaNeedsStartOver(record: MediaAttempt | null): boolean {
   return Boolean(
-    record &&
+    record && !record.missing &&
       !mediaMaySendAnew(record) &&
       (record.pending === "withdraw" ||
         terminal(record.status) ||
@@ -173,7 +179,7 @@ export function mediaNeedsStartOver(record: MediaAttempt | null): boolean {
  * never go through. */
 export function mediaMayStartOver(record: MediaAttempt | null): boolean {
   return Boolean(
-    record &&
+    record && !record.missing &&
       !mediaNeedsStartOver(record) &&
       (record.stopped ||
         mediaMaySendAgain(record) ||
@@ -420,6 +426,7 @@ export class MediaAttemptController {
       const {
         rejection: _rejection,
         authenticationHold: _hold,
+        missing: _missing,
         stopped,
         ...accepted
       } = current!;
@@ -455,6 +462,8 @@ export class MediaAttemptController {
     active: OperationFence,
   ) {
     if (!(error instanceof MediaHttpError)) return;
+    if (unknownToHost(error) && (command === "upload" || command === "retry"))
+      return this.missing(active);
     const settled = settles(command, error.code);
     const hold = !settled && notSignedIn(error);
     const uncertain = priorUnknown && !settled;
@@ -574,20 +583,38 @@ export class MediaAttemptController {
       try {
         await this.execute("withdraw", active);
       } catch (error) {
-        if (unknownToHost(error)) return this.over(active);
+        if (unknownToHost(error)) return this.missing(active);
         if (!(error instanceof MediaHttpError && error.code === "media_already_held")) throw error;
         // Finished in another tab, or all bytes had arrived before the stop.
         // That is a posted video, and starting over does not take it down.
         this.withdrawalRequested = false;
         await this.update((current) => {
           const { rejection: _rejection, stopped: _stopped, ...kept } = current!;
-          return { ...kept, pending: null, commandDispatched: false };
+          // The hold itself confirms dispatch, even if the next read is lost.
+          return { ...kept, pending: null, commandDispatched: true };
         }, active);
         await this.reconcile(active);
       }
   }
-  private async over(active: OperationFence) {
-    const { id, purpose, expiresAt } = this.require().status!;
+  private async missing(active: OperationFence) {
+    const record = this.require();
+    const { id, purpose, expiresAt, state } = record.status!;
+    if (!this.apart && terminal(record.status)) return;
+    // A stale page can predate another tab's upload. Only the shared copy
+    // can prove the bytes never left. Older pending uploads lack a fence.
+    const dispatched = record.pending === "upload" || record.pending === "retry";
+    const unsent = state === "uploading" && record.commandDispatched === false &&
+      record.pending !== "withdraw";
+    // Pre-consent local clips could not enter permanent publication.
+    if (this.apart || record.missing || (!unsent && (
+      record.intent.publicationConsent === VIDEO_CONSENT || dispatched ||
+      (record.pending === null && record.commandDispatched === true) ||
+      (state === "uploading" && record.pending === "withdraw")
+    ))) {
+      if (!record.missing)
+        await this.update(current => ({ ...current!, missing: true }), active);
+      return;
+    }
     await this.accept(
       { id, purpose, expiresAt, state: "expired", canRetry: false, posted: false },
       active,
@@ -599,7 +626,7 @@ export class MediaAttemptController {
       await this.execute("reserve", active);
       return;
     }
-    if (record.pending === "withdraw") {
+    if (record.pending === "withdraw" && !record.missing) {
       await this.finishWithdrawal(active);
       return;
     }
@@ -612,7 +639,7 @@ export class MediaAttemptController {
       status = await this.wire((signal) =>
         this.ports.client.status(record.status!.id, record.accountId, signal));
     } catch (error) {
-      if (unknownToHost(error)) return this.over(active);
+      if (unknownToHost(error)) return this.missing(active);
       if (notSignedIn(error)) {
         // A refused read says nothing about the pending mutation's outcome.
         // Preserve its exact command/dispatch witness, bytes and identity.
@@ -622,6 +649,15 @@ export class MediaAttemptController {
         );
       }
       throw error;
+    }
+    if (record.missing) {
+      // A restored reservation can also predate the original upload.
+      if (status.state === "uploading" || status.state === "receiving" ||
+          (status.state === "ready" && !status.ready)) return;
+      if (pending === "withdraw" && !terminal(status)) {
+        active.assert();
+        return this.finishWithdrawal(active);
+      }
     }
     await this.accept(status, active);
     active.assert();
@@ -761,7 +797,7 @@ export class MediaAttemptController {
         durationSamples: input.durationSamples,
         purpose: "public-feed",
         publicConsent: input.publicConsent,
-        publicationConsent: "pirate.public-video/1",
+        publicationConsent: VIDEO_CONSENT,
         ...(input.danceIntent && input.danceIntent !== "none"
           ? { danceIntent: input.danceIntent }
           : {}),
@@ -773,6 +809,7 @@ export class MediaAttemptController {
         () => ({
           version: MEDIA_ATTEMPT_VERSION,
           accountId: this.ports.accountId,
+          authorId: this.ports.currentAuthor?.(),
           communityId: this.ports.communityId,
           file: input.file,
           rating: input.rating,
@@ -808,6 +845,33 @@ export class MediaAttemptController {
       return { ...kept, intent, intentDigest, status: null, pending: "reserve", commandDispatched: false };
     }, active);
   }
+  /** A linked feed item is public evidence only. It is never a ready receipt. */
+  private async originalPost(active: OperationFence): Promise<{ id: string; postId: string; state?: never }> {
+    const record = this.require();
+    const id = record.status!.id;
+    const author = this.ports.currentAuthor?.();
+    const unconfirmed = new ShownError(videoPostText("unconfirmed"));
+    if (!author || !/^0x[0-9a-f]{64}$/.test(author) || /^0x0+$/.test(author) ||
+        (record.authorId !== undefined && record.authorId !== author))
+      throw unconfirmed;
+    const page = await this.wire(signal => this.ports.client.linked(id, signal))
+      .catch(() => undefined);
+    // Canonical key order used by the publisher's pirate.video-id/1.
+    const postId = "0x" + await digestBytes(new TextEncoder().encode(JSON.stringify({
+      communityId: record.communityId, mediaId: id, schema: "pirate.video-id/1",
+    })));
+    active.assert();
+    const item = page?.items?.[0];
+    if (page?.version !== MEDIA_VERSION || !Array.isArray(page.items) ||
+        page.items.length !== 1 || page.cursor !== null || !item ||
+        item.id !== id || item.postId !== postId || item.authorId !== author ||
+        item.songKey !== record.intent.songKey || item.songRevision !== record.intent.songRevision ||
+        this.ports.currentAuthor?.() !== author)
+      throw unconfirmed;
+    if (!this.apart) await this.ports.storage.remove();
+    this.forget(active);
+    return { id: item.id, postId: item.postId };
+  }
   submit() {
     return this.exclusive(async (active) => {
       if (mediaNeedsStartOver(this.record))
@@ -830,6 +894,7 @@ export class MediaAttemptController {
           return { ...again, pending: "reserve", commandDispatched: false };
         }, active);
       if (!known) await this.reconcile(active);
+      if (this.require().missing) return this.originalPost(active);
       if (mediaMaySendAnew(this.record)) {
         await this.renew(active);
         await this.execute("reserve", active);
@@ -868,7 +933,9 @@ export class MediaAttemptController {
   /** Accepts only the video this page shows, or any before one was read. */
   private shown() {
     const id = this.record?.intent.requestId;
-    return (stored: MediaAttempt | null) => id === undefined || stored?.intent.requestId === id;
+    const mediaId = this.record?.status?.id;
+    return (stored: MediaAttempt | null) => id === undefined ||
+      (stored?.intent.requestId === id && (!mediaId || stored.status?.id === mediaId));
   }
   withdraw() {
     if (this.withdrawal) return this.withdrawal;
@@ -912,6 +979,7 @@ export class MediaAttemptController {
     const isShown = this.shown();
     return this.exclusive(async (active, stored) => {
       if (!isShown(stored)) return this.forget(active);
+      if (this.require().missing) throw new ShownError(videoPostText("unconfirmed"));
       // Discard never resumes bytes or retries processing as a side effect.
       if (terminal(this.require().status))
         await this.accept(this.require().status!, active);
@@ -936,6 +1004,7 @@ export class MediaAttemptController {
   }
   async startOver() {
     const record = this.require();
+    if (record.missing) throw new ShownError(videoPostText("unconfirmed"));
     // Leave the host's post alone. Check it again before replacing the
     // saved copy with the next video.
     if (mediaHeldByHost(record) && record.status?.steps?.length) {

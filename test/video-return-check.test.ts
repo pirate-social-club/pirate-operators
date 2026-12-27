@@ -32,6 +32,7 @@ async function recording(t: TestContext) {
   const charges: string[] = [];
   const postId = (mediaId: string) => hashJson({ schema: "pirate.video-id/1", communityId, mediaId });
   let loseReply = true;
+  let afterHeld: typeof initial | undefined;
   let external: "local" | "visible" | "unavailable" = "local";
   const wire = async (path: string, init: RequestInit = {}) => {
     const method = init.method ?? "GET";
@@ -51,6 +52,11 @@ async function recording(t: TestContext) {
     }
     if (method === "GET") return response;
     assert.equal(headers.get("x-media-account"), actor.accountId);
+    if (method === "DELETE" && response.status === 404) return response;
+    if (method === "DELETE" && response.status === 409 && afterHeld) {
+      site = afterHeld;
+      return response;
+    }
     assert.ok(response.ok, await response.clone().text());
     const { id } = await response.clone().json() as MediaStatus;
     const row = await site.repository.get(id);
@@ -83,7 +89,8 @@ async function recording(t: TestContext) {
     return response;
   };
   const client = mediaClient(() => "fixture", wire);
-  const tab = () => new MediaAttemptController({ storage, client, communityId, ...actor });
+  const tab = (currentAuthor = () => authorId) =>
+    new MediaAttemptController({ storage, client, communityId, currentAuthor, ...actor });
   const first = tab();
   await first.begin(input);
   const original = value();
@@ -114,6 +121,8 @@ async function recording(t: TestContext) {
   };
   return {
     initial, first, input, tab, id, request, client, value, counts, checkCopy, calls, lose, posts,
+    storage,
+    restoreAfterHeld(copy: typeof initial) { afterHeld = copy; },
     async restore(copy: typeof initial, visibility: "visible" | "unavailable") {
       site = copy;
       external = visibility;
@@ -225,4 +234,127 @@ test("an intact site resolves a lost reply and allows an intentional new post of
   await page.submit();
   assert.deepEqual(f.counts(), { reservations: 2, requests: 2, uploads: 2, posts: 2, charges: 2 });
   assert.equal((await f.initial.service.feed()).items.length, 2);
+});
+
+test("only the original public video can settle a missing upload", async (t) => {
+  const f = await recording(t);
+  const copy = await fixture(t);
+  await f.lose();
+  await f.restore(copy, "visible");
+  const [key, item] = [...f.posts][0]!;
+  const page = f.tab();
+  await page.openNew();
+  const other = hashJson({ accountId: "other" });
+  const elsewhere = hashJson({ schema: "pirate.video-id/1", communityId: "elsewhere", mediaId: f.id });
+  for (const change of [
+    { authorId: other }, { postId: elsewhere }, { postId: undefined },
+    { authorId: undefined }, { songRevision: item.songRevision + 1 }, { id: crypto.randomUUID() },
+  ]) {
+    f.posts.set(key, { ...item, ...change });
+    await assert.rejects(page.submit());
+    await f.checkCopy();
+    assert.equal(f.value().pending, "upload");
+    assert.equal(f.value().commandDispatched, true);
+    assert.deepEqual(f.counts(), once);
+  }
+  f.posts.set(key, item);
+  const changed = f.tab(() => other);
+  await changed.openNew();
+  await assert.rejects(changed.submit());
+  await f.checkCopy();
+  const result = await page.submit();
+  assert.equal(result.id, f.id);
+  assert.equal(result.postId, key);
+  assert.equal(f.value(), null);
+  assert.ok(f.calls.every(call => call.startsWith("GET ")));
+  assert.deepEqual(f.counts(), once);
+});
+
+test("a missing row also blocks linked readback and a legacy upload stays recoverable", async (t) => {
+  const f = await recording(t);
+  const copy = await fixture(t);
+  await f.lose();
+  await f.restore(copy, "unavailable");
+  const linked = await copy.http("/api/media/feed?video=" + f.id, null);
+  assert.equal(linked?.status, 404);
+  const { commandDispatched: _unknown, ...legacy } = f.value();
+  await f.storage.exclusive(() => f.storage.save(legacy));
+  const page = f.tab();
+  await page.openNew();
+  await assert.rejects(page.submit());
+  assert.equal(f.value().pending, "upload");
+  assert.notEqual(f.value().commandDispatched, false);
+  await f.checkCopy();
+  assert.ok(f.calls.every(call => call.startsWith("GET ")));
+  await f.restore(copy, "visible");
+  assert.equal((await page.submit()).id, f.id);
+  assert.equal(f.value(), null);
+  assert.deepEqual(f.counts(), once);
+});
+
+test("a missing withdrawal cannot release an upload whose reply was lost", async (t) => {
+  const f = await recording(t);
+  const copy = await fixture(t);
+  await f.lose();
+  await f.restore(copy, "unavailable");
+  const page = f.tab();
+  await page.withdraw();
+  assert.ok(f.calls.includes("DELETE /api/media/" + f.id + " 404"));
+  await f.checkCopy();
+  const next = f.tab();
+  await next.openNew();
+  await assert.rejects(next.submit());
+  await assert.rejects(next.discard());
+  await f.checkCopy();
+  assert.equal(f.value().commandDispatched, true);
+  assert.deepEqual(f.counts(), once);
+});
+
+test("a stale unsent tab cannot replace a post released by another tab after a restore", async (t) => {
+  const f = await recording(t);
+  const copy = await fixture(t);
+  copy.allowPublic();
+  const stale = f.tab();
+  await stale.openNew();
+  await f.lose();
+  assert.equal(await f.tab().openNew(), null);
+  await f.restore(copy, "unavailable");
+  await assert.rejects(stale.submit());
+  assert.equal(f.value(), null);
+  assert.ok(f.calls.every(call => call.startsWith("GET ")));
+  assert.deepEqual(f.counts(), once);
+});
+
+test("an acknowledged upload cannot be renewed just because its row disappeared", async (t) => {
+  const f = await recording(t);
+  const copy = await fixture(t);
+  copy.allowPublic();
+  await f.lose();
+  const page = f.tab();
+  assert.equal((await page.restore()).status.state, "ready");
+  assert.equal(f.value().pending, null);
+  await f.restore(copy, "unavailable");
+  const next = f.tab();
+  await next.openNew();
+  await assert.rejects(next.submit());
+  await f.checkCopy();
+  assert.equal(f.value().status.state, "ready");
+  assert.deepEqual(f.counts(), once);
+});
+
+test("a lost status after the host refuses withdrawal of a held file keeps the dispatch", async (t) => {
+  const f = await recording(t);
+  const copy = await fixture(t);
+  copy.allowPublic();
+  await f.lose();
+  f.restoreAfterHeld(copy);
+  await f.tab().withdraw();
+  assert.ok(f.calls.includes("DELETE /api/media/" + f.id + " 409"));
+  assert.ok(f.calls.includes("GET /api/media/" + f.id + " 404"));
+  const next = f.tab();
+  await next.openNew();
+  await assert.rejects(next.submit());
+  await f.checkCopy();
+  assert.equal(f.value().commandDispatched, true);
+  assert.deepEqual(f.counts(), once);
 });

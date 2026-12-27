@@ -263,6 +263,7 @@ export function createCommunityVideoPorts(options: {
     hold: "Public video rights are denied; canonical media timing and processor selection remain separate producer gates.",
     ports: {
       storage: options.storage,
+      currentAuthor: () => owner.current.owner.authorId,
       songReader: reader,
       readMobileSong,
       songPicker: async (communityId, cursor) => {
