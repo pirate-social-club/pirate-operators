@@ -1,3 +1,4 @@
+import type { Command } from "./song-discussion-client.ts";
 import type { ContentAction } from "./reference/content-overflow-menu.tsx";
 import type { JSX } from "@solidjs/web";
 import type { CommunityFeed, CommunitySessionView } from "../api-contract.ts";
@@ -68,6 +69,10 @@ export interface ShellPublicVideo {
 export interface ShellIntegrations {
   version: 1;
   communityMembership?: ShellCommunityMembership;
+  /** Verify only the submitted command. A fresh private read must still confirm access. */
+  verifySongEngagement?: (scope: Readonly<{
+    communityId: string; postId: string; authorId: string; csrf: string; signal: AbortSignal; command: Readonly<Command>;
+  }>) => Promise<boolean>;
   /** Normal song action, not a declaration of recording readiness. */
   danceNavigation?: ShellDanceNavigation;
   /** Controller-only switch for POST /api/dance/songs/:postId/switch. */

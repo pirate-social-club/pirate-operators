@@ -116,6 +116,7 @@ export async function serveAccounts(page: Page) {
         contentType: "application/javascript",
         body: `
       export const mega = { async initialise(){}, async status(){return (await fetch("/__fixture/wallet-status")).json()},
+        async disconnect(){return {status:"disconnected"}},
         async connect(){return (await fetch("/__fixture/wallet")).json()},
         async signMessage(){return {status:"success",signature:"fixture-sign-in"}},
         async signData(){return {status:"success",signature:"fixture-enrollment"}} };`,
@@ -256,6 +257,11 @@ export async function serveAccounts(page: Page) {
       });
     if (path === "/api/media/feed")
       return json({ error: "not_found" }, 404);
+    // This fixture has no discussion service. Writes remain unexpected.
+    if (route.request().method() === "GET" &&
+        (path === `/api/public/posts/${song.postId}/engagement` ||
+         path === `/api/posts/${song.postId}/engagement`))
+      return route.fulfill({ status: 404, body: "not_found" });
     if (path === "/api/feed")
       return json({
         schema: "pirate.community-feed/1",
@@ -365,6 +371,7 @@ export async function serveAccounts(page: Page) {
     firstLesson: original,
     url: `${origin}/?study=${song.postId}`,
     lessonUrl: (id: string) => `${origin}/?study=${song.postId}&lesson=${id}`,
+    currentAuthorId: () => cookie && authorIds[cookie],
     /** The cookie now belongs to this account, as after another tab signs in. */
     signedInAs(account: Account | null) {
       cookie = account;

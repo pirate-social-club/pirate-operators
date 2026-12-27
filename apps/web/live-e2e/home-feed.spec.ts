@@ -1661,7 +1661,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
         await using site = await home({ capabilities: { publicVideo: true, publicVideoPublishing: true } });
         await page.goto(`${site.origin}/#song-${song.postId}`);
         await menu.click();
-        await expect(page.getByRole("menuitem", { name: "Publication receipt" })).toBeVisible();
+        await expect(page.getByRole("menuitem", { name: "Public record" })).toBeVisible();
         await expect(use).toHaveCount(0);
       }
       await using site = await home({
@@ -2082,7 +2082,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await page.keyboard.press("Escape");
       await page.goto(`${site.origin}/#song-${SONGS[0]!.postId}`);
       await page.getByRole("button", { name: "Post options" }).filter({ visible: true }).click();
-      await expect(page.getByRole("menuitem", { name: "Publication receipt" })).toBeVisible();
+      await expect(page.getByRole("menuitem", { name: "Public record" })).toBeVisible();
       await expect(page.getByRole("menuitem", { name: "Report" })).toHaveCount(0);
     });
 

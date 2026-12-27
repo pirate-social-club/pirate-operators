@@ -199,7 +199,11 @@ const meta = {
     ageLabel: "2h",
     comments: MEMBER_COMMENTS,
     member: true,
-    menuActions: [{ label: "Publication receipt", run: fn() }],
+    menuActions: [
+      { label: "Make a video", run: fn() },
+      { label: "Share", run: fn() },
+      { label: "Copy IPFS CID", run: fn() },
+    ],
     signedIn: true,
     onBack: fn(),
     onOpenCommunity: fn(),
@@ -219,7 +223,7 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-// The mounted route, with only what the app reads today: no votes or comments.
+// The mounted route without a discussion service.
 export const AppRoute: Story = {
   parameters: { controls: { disable: true } },
   render: () => <ShellCompositionPreview scenario="song-detail-rewards" />,
@@ -232,7 +236,8 @@ export const AppRoute: Story = {
     await expect(page.queryByRole("region", { name: "Karaoke draw" })).toBeNull();
     await userEvent.click(page.getByRole("button", { name: "Rewards, 1 activity" }));
     const sheet = within(await within(document.body).findByRole("dialog", { name: "Rewards" }));
-    await expect(sheet.queryByRole("link", { name: "Study" })).toBeNull();
+    await expect(sheet.getByRole("link", { name: "Study" })).toHaveAttribute("href", "/?study=a");
+    await expect(sheet.getAllByRole("button", { name: "Lottery terms" })).toHaveLength(1);
     await expect(sheet.getByRole("link", { name: "Karaoke" })).toHaveAttribute("href", "/?sing=a");
     await expect(sheet.queryByRole("region", { name: "Karaoke draw" })).toBeNull();
     await expect(sheet.queryByRole("link", { name: "Wallet" })).toBeNull();
@@ -254,7 +259,7 @@ export const AppRouteVisitor: Story = {
     );
     await expect(activities.getByRole("link", { name: "Study" })).toHaveAttribute("href", "/?study=a");
     await expect(activities.getByRole("link", { name: "Karaoke" })).toHaveAttribute("href", "/?sing=a");
-    await expect(page.queryByRole("button", { name: /^Rewards, / })).toBeNull();
+    await expect(page.getByRole("button", { name: "Rewards, 0 activities" })).toHaveTextContent("0");
   },
 };
 
@@ -266,7 +271,7 @@ export const AppRouteCheckingSession: Story = {
     await expect(
       await page.findByRole("navigation", { name: "Song activities" }),
     ).toBeVisible();
-    await expect(page.queryByRole("button", { name: /^Rewards, / })).toBeNull();
+    await expect(page.getByRole("button", { name: "Rewards, 0 activities" })).toHaveTextContent("0");
   },
 };
 
@@ -278,12 +283,13 @@ export const AppRouteWithoutRewards: Story = {
     const activities = within(await page.findByRole("navigation", { name: "Song activities" }));
     await expect(activities.getByRole("link", { name: "Study" })).toHaveAttribute("href", "/?study=a");
     await expect(activities.getByRole("link", { name: "Karaoke" })).toHaveAttribute("href", "/?sing=a");
-    await expect(page.queryByRole("group", { name: "Post actions" })).toBeNull();
+    await expect(within(page.getByRole("group", { name: "Post actions" })).getByRole("button", { name: "Rewards, 0 activities" })).toBeVisible();
     await expect(page.queryByRole("form", { name: "Comment on this song" })).toBeNull();
     const options = page.getByRole("button", { name: "Post options" });
     await userEvent.click(options);
     const menu = within(canvasElement.ownerDocument.body);
-    await expect(await menu.findByText("Publication receipt")).toBeVisible();
+    await expect(await menu.findByRole("menuitem", { name: "Copy IPFS CID" })).toBeVisible();
+    await expect(menu.getByRole("menuitem", { name: "Share" })).toBeVisible();
     await userEvent.keyboard("{Escape}");
   },
 };

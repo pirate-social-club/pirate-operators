@@ -4,7 +4,11 @@ import type { LocaleCode, MessageCatalog } from "../locale.ts";
 
 const en = {
   noKaraoke: "Karaoke isn’t available for this song. Its words couldn’t be matched to the singing.",
+  makeVideo: "Make a video",
   share: "Share",
+  copyCid: "Copy IPFS CID",
+  cidCopied: "CID copied",
+  cidFailed: "Couldn’t copy the CID.",
   report: "Report",
   linkCopied: "Link copied",
   copyFailed: "Couldn’t copy the link.",
@@ -14,7 +18,11 @@ type Key = keyof typeof en;
 
 const ar: MessageCatalog<Key> = {
   noKaraoke: "الكاريوكي غير متاح لهذه الأغنية. تعذّرت مطابقة كلماتها مع الغناء.",
+  makeVideo: "إنشاء فيديو",
   share: "مشاركة",
+  copyCid: "نسخ معرّف المحتوى على IPFS",
+  cidCopied: "تم نسخ معرّف المحتوى",
+  cidFailed: "تعذّر نسخ معرّف المحتوى.\u200f",
   report: "إبلاغ",
   linkCopied: "تم نسخ الرابط",
   copyFailed: "تعذّر نسخ الرابط.\u200f",

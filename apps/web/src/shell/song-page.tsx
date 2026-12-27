@@ -1,4 +1,4 @@
-import { memberFetch, publicService } from "../live/member-service.ts";
+import { readSongAudioCid } from "./song-proof-client.ts";
 import { createSignal, For, onCleanup, Show, type Accessor } from "solid-js";
 import { publicReport } from "../../../../packages/community/public-report.ts";
 import { Button, buttonVariants, toast } from "../design-system.ts";
@@ -7,7 +7,7 @@ import type { CommunityPagesProps } from "./community-pages.tsx";
 import { songOffersStudy } from "./decentralized-adapter.ts";
 import { createOpenDraws, LOTTERY } from "./open-draws.ts";
 import type { CommunityPost } from "./reference/community-model.ts";
-import { reportContent } from "./reference/community-more-menu.tsx";
+import { reportContent, shareCommunityLink } from "./reference/community-more-menu.tsx";
 import type { ContentAction } from "./reference/content-overflow-menu.tsx";
 import {
   SongDetailScreen,
@@ -18,6 +18,8 @@ import {
   SongOperatorDialog,
   type SongOperatorAction,
 } from "./song-operator-dialog.tsx";
+import { createSongDiscussion } from "./song-discussion.ts";
+import { SongActions, SongThread } from "./song-thread.tsx";
 import { songPageText } from "./song-page-locale.ts";
 
 /** "1 in 2", in lowest terms. Nothing from 99 in 100: "999999 in 1000000" helps nobody. */
@@ -77,26 +79,6 @@ function KaraokeDraw(props: {
   );
 }
 
-async function showReceipt(postId: string) {
-  const path = `/api/public/posts/${postId}/proof`;
-  if (!publicService) {
-    window.open(path, "_blank", "noopener,noreferrer");
-    return;
-  }
-  // A navigation to the service could expose its address and send cookies.
-  try {
-    const response = await memberFetch(path);
-    if (!response.ok) throw new Error("Receipt unavailable");
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(new Blob([await response.arrayBuffer()], { type: "application/json" }));
-    link.download = `${postId}.json`;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(link.href), 30_000);
-  } catch {
-    toast.error("Couldn’t load the publication receipt.");
-  }
-}
-
 export function SongPage(
   props: CommunityPagesProps & {
     readonly posts: Accessor<CommunityPost[]>;
@@ -107,6 +89,41 @@ export function SongPage(
     props.feed?.posts.find(
       (song) => song.manifest.postId === props.hash.slice(6),
     );
+  let copying: AbortController | undefined;
+  onCleanup(() => copying?.abort());
+  async function copyCid() {
+    copying?.abort();
+    const request = new AbortController();
+    copying = request;
+    const song = post(), communityId = props.communityId;
+    const current = () => !request.signal.aborted && props.communityId === communityId &&
+      post()?.manifest.postId === song?.manifest.postId && post()?.manifest.authorId === song?.manifest.authorId &&
+      post()?.transactionHash === song?.transactionHash;
+    try {
+      if (!song || props.feed?.communityId !== communityId) throw new Error("Song unavailable");
+      const read = async () => {
+        const signal = AbortSignal.any([request.signal, AbortSignal.timeout(15_000)]);
+        const cid = await readSongAudioCid(communityId, song, signal);
+        if (!current()) throw new Error("Song changed");
+        return cid;
+      };
+      // Start the write in the tap on browsers that require user activation.
+      if (typeof ClipboardItem === "function" && typeof navigator.clipboard?.write === "function") {
+        const text = read().then(cid => new Blob([cid], { type: "text/plain" }));
+        // Permission can fail before the browser consumes the promised data.
+        void text.catch(() => {});
+        await navigator.clipboard.write([new ClipboardItem({ "text/plain": text })]);
+      } else {
+        await navigator.clipboard.writeText(await read());
+      }
+      if (current()) toast.success(songPageText("cidCopied"));
+    } catch {
+      if (current()) toast.error(songPageText("cidFailed"));
+    } finally {
+      request.abort();
+      if (copying === request) copying = undefined;
+    }
+  }
   const report = (postId: string): ContentAction[] => {
     const { reportUrl } = publicReport(props.reportUrl);
     return reportUrl
@@ -121,6 +138,7 @@ export function SongPage(
   };
   const cardPost = () =>
     props.posts().find((post) => post.kind === "song" && post.id === props.hash.slice(6));
+  const discussion = createSongDiscussion(props, () => cardPost()?.id);
   const [songEdit, setSongEdit] = createSignal<{
     action: SongOperatorAction;
     postId: string;
@@ -220,20 +238,12 @@ export function SongPage(
           ),
         },
       }));
-  // Offers need a session, so a visitor sees only the activity links. Only
-  // Karaoke can earn, and only in an open draw: the gift lists nothing else.
+  // List each available activity. Only an open draw adds a reward.
   const songEarn = (): SongEarnActivity[] =>
-    props.session && props.rewards
-      ? songActivities()
-          .filter(({ id }) => id === "karaoke" && drawRewards().length > 0)
-          .map(({ id, label, href, onClick }) => ({
-            kind: id,
-            label,
-            href,
-            onClick,
-            rewards: drawRewards(),
-          }))
-      : [];
+    songActivities().map(({ id, label, href, onClick }) => ({
+      kind: id, label, href, onClick,
+      rewards: id === "karaoke" ? drawRewards() : [],
+    }));
   // These offers name no activity, so no pill can carry their terms.
   const ticketTerms = () => (
     <For each={songOffers().filter((offer) => offer.mode !== "quicknet-6343")}>
@@ -279,20 +289,29 @@ export function SongPage(
       error={props.linkedSong?.state === "failed" || (!props.feed && props.error)}
       activities={songActivities()}
       earnActivities={songEarn()}
+      mainClass={discussion.target() ? "pb-44 md:pb-12" : "pb-32 md:pb-12"}
+      cardActions={<SongActions discussion={discussion} title={cardPost()?.mediaTitle ?? cardPost()?.title ?? "song"} />}
+      discussion={<SongThread discussion={discussion} handle={props.accountHandle} avatar={props.accountAvatarSrc} />}
       menuActions={
         cardPost()
           ? [
               ...(mayPost() && props.integrations?.useSong
                 ? [
                     {
-                      label: "Use this song",
+                      label: songPageText("makeVideo"),
                       run: () => props.integrations!.useSong!(cardPost()!.id),
                     },
                   ]
                 : []),
               {
-                label: "Publication receipt",
-                run: () => void showReceipt(cardPost()!.id),
+                label: songPageText("share"),
+                run: () => void shareCommunityLink(
+                  `${location.origin}/#song-${cardPost()!.id}`, cardPost()!.title,
+                ),
+              },
+              {
+                label: songPageText("copyCid"),
+                run: () => void copyCid(),
               },
               ...report(cardPost()!.id),
               ...(props.integrations?.songOperator

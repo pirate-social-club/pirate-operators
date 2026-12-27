@@ -1,0 +1,1080 @@
+import { expect, test, type Page } from "@playwright/test";
+import { accounts, openSettings, origin as accountsOrigin, serveAccounts } from "./account-fixture.ts";
+import { catalogAudioPath, catalogPostId, communityId, origin, ownerAuthorId, serveCommunity } from "./community-fixture.ts";
+
+const songUrl = origin + "/#song-" + catalogPostId;
+
+test("a cold song link plays on the first tap and opens activities with zero rewards", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  await serveCommunity(page, false, false, false, "strict-origin", { songs: true });
+  let audioReads = 0;
+  page.on("request", request => {
+    if (new URL(request.url()).pathname === catalogAudioPath) audioReads++;
+  });
+  await page.goto(songUrl);
+  const play = page.getByRole("button", { name: "Play Published fixture song", exact: true });
+  await expect(play).toBeVisible();
+  expect(audioReads).toBe(0);
+  await play.click();
+  await expect(page.locator("[data-song-time]")).toBeVisible();
+  await expect.poll(() => audioReads).toBe(1);
+  await expect.poll(() => page.locator("[data-song-player] audio")
+    .evaluate((audio: HTMLAudioElement) => audio.currentTime)).toBeGreaterThan(0);
+  expect(audioReads).toBe(1);
+  await page.getByRole("button", { name: "Rewards, 0 activities" }).click({ timeout: 5000 });
+  const sheet = page.getByRole("dialog", { name: "Rewards" });
+  await expect(sheet.getByRole("link", { name: "Karaoke" })).toHaveAttribute("href", "/?sing=" + catalogPostId);
+  await expect(sheet.getByRole("button", { name: "Lottery terms" })).toHaveCount(0);
+  await page.screenshot({ path: test.info().outputPath("visitor-activities.png") });
+});
+
+// Explicit HTTP examples for the built page. No storage, verifier or provider is exercised.
+const post = "/api/posts/" + catalogPostId + "/engagement";
+const anonymous = "/api/public/posts/" + catalogPostId + "/engagement";
+const first = {
+  id: "root", parentId: null, authorId: ownerAuthorId, handle: "member", body: "First verse",
+  createdAt: 1800000000000, score: 4, viewerVote: null, voteVersion: 0, moderation: null,
+};
+const second = { ...first, id: "reply", parentId: first.id, body: "Second verse" };
+const thread = {
+  communityId, postId: catalogPostId, viewer: null, score: 8, viewerVote: null,
+  voteVersion: 0, commentCount: 2, comments: [first, second], nextCursor: null,
+};
+const member = { ...thread, viewer: { authorId: ownerAuthorId, access: "verified" } };
+const votes = (page: Page, label: string) => page.getByRole("group", { name: "Votes on " + label, exact: true });
+
+async function checkLayout(page: Page) {
+  const actions = page.getByRole("group", { name: "Post actions", exact: true });
+  const row = await actions.boundingBox();
+  expect(row!.height).toBeLessThanOrEqual(52);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  const last = page.getByText("Second verse");
+  await last.scrollIntoViewIfNeeded();
+  const reply = await last.boundingBox();
+  expect(reply!.width).toBeGreaterThan(0);
+  expect(await last.evaluate(element => {
+    const rect = element.getBoundingClientRect();
+    return element.contains(document.elementFromPoint(rect.left + 5, rect.top + rect.height / 2));
+  })).toBe(true);
+}
+
+test("visitor reads replies, signs in from a vote and waits for verified readback", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await serveAccounts(page);
+  const viewer = { authorId: "0x" + "c".repeat(64), access: "verified" };
+  const writes: unknown[] = [];
+  let allow!: () => void;
+  const held = new Promise<void>(resolve => { allow = resolve; });
+  await page.route(accountsOrigin + anonymous, route => route.fulfill({ json: { ...thread, participation: true } }));
+  await page.route(accountsOrigin + post, async route => {
+    if (route.request().method() === "GET") {
+      await held;
+      return route.fulfill({ json: writes.length ? { ...thread, viewer, score: 9, viewerVote: "up", voteVersion: 1 } : { ...thread, viewer } });
+    }
+    const command = route.request().postDataJSON();
+    writes.push(command);
+    return route.fulfill({ json: { requestId: command.requestId, targetId: catalogPostId } });
+  });
+  await page.goto(accountsOrigin + "/#song-" + catalogPostId);
+  await expect(page.getByText("Second verse")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Join to comment" })).toBeEnabled();
+  await checkLayout(page);
+  await page.screenshot({ path: test.info().outputPath("visitor-thread.png") });
+  const up = votes(page, "Fixture song").getByRole("button", { name: "Upvote" });
+  const read = page.waitForRequest(accountsOrigin + post);
+  await up.click();
+  expect((await read).method()).toBe("GET");
+  expect(writes).toEqual([]);
+  allow();
+  await expect(up).toHaveAttribute("aria-pressed", "true");
+  expect(writes).toEqual([{ communityId, authorId: viewer.authorId, kind: "vote", commentId: null,
+    vote: "up", version: 0, requestId: expect.any(String) }]);
+});
+
+test("member switches and clears post and comment votes from authoritative scores", async ({ page }) => {
+  await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+  const steps = [
+    { vote: "up", button: "Upvote", delta: 1 },
+    { vote: "down", button: "Downvote", delta: -1 },
+    { vote: null, button: "Downvote", delta: 0 },
+  ];
+  let response: unknown = member;
+  const writes: unknown[] = [];
+  await page.route(origin + post, route => {
+    const request = route.request();
+    if (request.method() === "GET") return route.fulfill({ json: response });
+    const command = request.postDataJSON();
+    expect(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
+    writes.push(command);
+    return route.fulfill({ json: { requestId: command.requestId, targetId: command.commentId ?? catalogPostId } });
+  });
+  await page.goto(songUrl);
+  for (const comment of [false, true]) {
+    const group = votes(page, comment ? "comment by member" : "Published fixture song");
+    const base = comment ? 4 : 8;
+    for (const [version, step] of steps.entries()) {
+      await expect(group.getByRole("button", { name: step.button })).toBeEnabled();
+      const state = { score: base + step.delta, voteVersion: version + 1, viewerVote: step.vote };
+      response = comment
+        ? { ...member, voteVersion: 3, comments: [{ ...first, ...state }, second] }
+        : { ...member, ...state };
+      await group.getByRole("button", { name: step.button }).click();
+      await expect(group).toHaveText(String(base + step.delta));
+      await expect(group.getByRole("button", { name: step.button })).toHaveAttribute("aria-pressed", String(step.vote !== null));
+      expect(writes.at(-1)).toEqual({ requestId: expect.any(String), authorId: ownerAuthorId, communityId,
+        kind: "vote", commentId: comment ? first.id : null, vote: step.vote, version });
+    }
+  }
+  expect(writes).toHaveLength(6);
+});
+
+test("paged replies, Back, refusal and an uncertain send keep the right draft and request", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+  const writes: Record<string, unknown>[] = [];
+  await page.route(origin + post + "**", route => {
+    const request = route.request();
+    if (request.method() === "GET") {
+      if (writes.length >= 3) return route.fulfill({ json: { ...member, commentCount: 3,
+        comments: [first, second, { ...second, id: "new", body: "Last verse" }] } });
+      if (new URL(request.url()).searchParams.get("cursor") === "next")
+        return route.fulfill({ json: { ...member, comments: [second] } });
+      return route.fulfill({ json: { ...member, comments: [first], nextCursor: "next" } });
+    }
+    const command = request.postDataJSON();
+    writes.push(command);
+    if (writes.length === 1) return route.fulfill({ status: 403, json: { error: "refused" } });
+    if (writes.length === 2) return route.abort("failed");
+    return route.fulfill({ json: { requestId: command.requestId, targetId: "new" } });
+  });
+  await page.goto(songUrl);
+  await page.getByRole("button", { name: "More comments" }).click();
+  await expect(page.getByText("Second verse")).toBeVisible();
+  await checkLayout(page);
+  const draft = page.getByRole("textbox", { name: "Add a comment" });
+  await draft.fill("Keep this");
+  await page.evaluate(() => { location.hash = "/songs"; });
+  await expect(page.getByRole("heading", { name: "Your songs" })).toBeVisible();
+  await page.goBack();
+  await expect(draft).toHaveValue("Keep this");
+  await page.getByRole("button", { name: "Reply", exact: true }).click();
+  const reply = page.getByRole("textbox", { name: "Add a reply" });
+  await reply.fill("🌊".repeat(1001));
+  const send = page.getByRole("button", { name: "Send reply" });
+  await expect(send).toBeDisabled();
+  await reply.fill("  Last verse ");
+  await page.screenshot({ path: test.info().outputPath("member-reply.png") });
+  await send.click();
+  await expect(page.getByText("Couldn’t save this change.")).toBeVisible();
+  await expect(reply).toHaveValue("  Last verse ");
+  await send.click();
+  await page.getByRole("button", { name: "Send reply again" }).click();
+  await expect(page.getByText("Last verse", { exact: true })).toBeVisible();
+  await expect(draft).toHaveValue("Keep this");
+  expect(writes).toHaveLength(3);
+  expect(writes[1]).toEqual({ requestId: expect.any(String), authorId: ownerAuthorId, communityId,
+    kind: "comment", body: "Last verse", parentId: first.id });
+  expect(writes[2]).toEqual(writes[1]);
+});
+
+test("only permitted moderation is shown and deletion waits for the server", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await serveCommunity(page, true, false, false, "strict-origin", { songs: true, operator: true });
+  const rows = [{ ...first, moderation: "delete" },
+    { ...second, authorId: "0x" + "b".repeat(64), handle: "visitor", moderation: "remove" }];
+  const writes: unknown[] = [];
+  await page.route(origin + post, route => {
+    const request = route.request();
+    if (request.method() === "GET")
+      return route.fulfill({ json: { ...member, commentCount: rows.length, comments: rows } });
+    const command = request.postDataJSON();
+    writes.push(command);
+    const targetId = rows.pop()!.id;
+    return route.fulfill({ json: { requestId: command.requestId, targetId } });
+  });
+  await page.goto(songUrl);
+  await expect(page.getByText("Second verse")).toBeVisible();
+  await checkLayout(page);
+  for (const [label, commentId] of [["Remove", second.id], ["Delete", first.id]]) {
+    await page.getByRole("button", { name: "Comment options" }).last().click();
+    await expect(page.getByRole("menuitem")).toHaveText([label]);
+    await page.screenshot({ path: test.info().outputPath(label + ".png") });
+    await page.getByRole("menuitem", { name: label }).click();
+    await expect(page.getByText(commentId === first.id ? first.body : second.body)).toHaveCount(0);
+    expect(writes.at(-1)).toMatchObject({ kind: label.toLowerCase(), commentId });
+  }
+  await expect(page.getByRole("button", { name: "Comments, 0" })).toBeVisible();
+});
+
+for (const label of ["Delete", "Remove"]) {
+  test(`lost ${label} waits for the same permission without locking the draft`, async ({ page }) => {
+    await serveCommunity(page, true, false, false, "strict-origin", { songs: true, operator: true });
+    const kind = label.toLowerCase();
+    const row = { ...second, authorId: label === "Delete" ? ownerAuthorId : "0x" + "b".repeat(64) };
+    const writes: string[] = [];
+    let state = "allowed";
+    await page.route(origin + post, route => {
+      const request = route.request();
+      if (request.method() === "GET") {
+        const comments = state === "missing" ? [first] : [first, { ...row, moderation: state === "allowed" ? kind : null }];
+        return route.fulfill({ json: { ...member, comments, commentCount: comments.length } });
+      }
+      writes.push(request.postData()!);
+      if (writes.length === 1) {
+        state = "revoked";
+        return route.abort("failed");
+      }
+      state = "missing";
+      return route.fulfill({ json: { requestId: request.postDataJSON().requestId, targetId: row.id } });
+    });
+    await page.goto(songUrl);
+    const draft = page.getByRole("textbox", { name: "Add a comment" });
+    const options = page.getByRole("button", { name: "Comment options" });
+    const retry = page.getByRole("button", { name: "Retry change" });
+    const uncertain = page.getByText(/Couldn’t confirm your change/);
+    await draft.fill("Keep this draft");
+    await options.click();
+    await page.getByRole("menuitem", { name: label }).click();
+    const checkUnlocked = async () => {
+      await expect(uncertain).toBeVisible();
+      await expect(options).toHaveCount(0);
+      await expect(retry).toHaveCount(0);
+      await expect(draft).toHaveValue("Keep this draft");
+      await expect(draft).toBeEditable();
+      await expect(page.getByRole("button", { name: "Send comment" })).toBeEnabled();
+      await expect(page.getByText(/Couldn’t save this change/)).toHaveCount(0);
+      expect(writes).toHaveLength(1);
+    };
+    await checkUnlocked();
+    await expect(page.getByText(row.body)).toBeVisible();
+    expect(JSON.parse(writes[0]!)).toEqual({ communityId, authorId: ownerAuthorId, kind,
+      commentId: row.id, requestId: expect.any(String) });
+    for (state of ["missing", "allowed"]) {
+      await page.evaluate(() => { location.hash = "/songs"; });
+      await expect(page.getByRole("heading", { name: "Your songs" })).toBeVisible();
+      await page.goBack();
+      if (state === "missing") {
+        await checkUnlocked();
+        await expect(page.getByText(row.body)).toHaveCount(0);
+      }
+    }
+    await expect(options).toBeEnabled();
+    await expect(retry).toHaveCount(0);
+    expect(writes).toHaveLength(1);
+    await options.click();
+    await page.getByRole("menuitem", { name: label }).click();
+    await expect(uncertain).toHaveCount(0);
+    await expect(draft).toBeEditable();
+    await expect(draft).toHaveValue("Keep this draft");
+    expect(writes).toEqual([writes[0], writes[0]]);
+  });
+}
+
+for (const initial of ["Remove", "Delete"]) {
+  test(`losing ${initial} first cannot switch the next moderation choice on refresh`, async ({ page }) => {
+    await serveCommunity(page, true, false, false, "strict-origin", { songs: true, operator: true });
+    const remove = { ...first, authorId: "0x" + "b".repeat(64), handle: "visitor", moderation: "remove" };
+    const own = { ...second, parentId: null, moderation: "delete" };
+    const [earlier, later] = initial === "Remove" ? [remove, own] : [own, remove];
+    let visible = earlier;
+    const writes: string[] = [];
+    await page.route(origin + post, route => {
+      const request = route.request();
+      if (request.method() === "GET")
+        return route.fulfill({ json: { ...member, commentCount: 1, comments: [visible] } });
+      writes.push(request.postData()!);
+      if (writes.length === 1) visible = later;
+      if (writes.length <= 2) return route.abort("failed");
+      const command = request.postDataJSON();
+      if (writes.length === 3) visible = later;
+      return route.fulfill({ json: { requestId: command.requestId, targetId: command.commentId } });
+    });
+    await page.goto(songUrl);
+    const choose = async (row: typeof earlier) => {
+      await expect(page.getByText(row.body)).toBeVisible();
+      await page.getByRole("button", { name: "Comment options" }).click();
+      await page.getByRole("menuitem", { name: row.moderation === "delete" ? "Delete" : "Remove" }).click();
+    };
+    await choose(earlier);
+    await choose(later);
+    await expect.poll(() => writes.length).toBe(2);
+    await expect(page.getByText(/Couldn’t confirm your change/)).toBeVisible();
+    const original = writes.slice();
+    for (const [index, row] of [earlier, later].entries())
+      expect(JSON.parse(original[index]!)).toEqual({ communityId, authorId: ownerAuthorId,
+        kind: row.moderation, commentId: row.id, requestId: expect.any(String) });
+    expect(JSON.parse(original[0]!).requestId).not.toBe(JSON.parse(original[1]!).requestId);
+
+    visible = earlier;
+    // Exercise the old two-tap failure as well as the explicit row selection.
+    const generic = page.getByRole("button", { name: "Retry change" });
+    if (await generic.isVisible()) await generic.click();
+    else await choose(later);
+    await expect(page.getByText(earlier.body)).toBeVisible();
+    expect(writes).toEqual(original);
+    if (await generic.isVisible()) {
+      await generic.click();
+      await expect(page.getByText(/Couldn’t confirm your change/)).toBeVisible();
+    }
+    expect(writes).toEqual(original);
+    await expect(generic).toHaveCount(0);
+    await choose(earlier);
+    await expect(page.getByText(later.body)).toBeVisible();
+    expect(writes).toEqual([...original, original[0]]);
+    await choose(later);
+    await expect(page.getByText(/Couldn’t confirm your change/)).toHaveCount(0);
+    await expect.poll(() => writes.slice(2)).toEqual(original);
+  });
+}
+
+test("a foreign thread cannot enable posting and a stale vote refreshes without replay", async ({ page }) => {
+  await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+  const writes: unknown[] = [];
+  let view: unknown = { ...member, communityId: "0x" + "9".repeat(64) };
+  await page.route(origin + post, route => {
+    const request = route.request();
+    if (request.method() === "GET") return route.fulfill({ json: view });
+    const command = request.postDataJSON();
+    writes.push(command);
+    if (writes.length === 1) {
+      view = { ...member, viewerVote: "down", voteVersion: 7, score: 6 };
+      return route.fulfill({ status: 409, json: { error: "stale" } });
+    }
+    view = { ...member, viewerVote: "down", voteVersion: 7, score: 6, commentCount: 3,
+      comments: [{ ...first, id: "new", body: "Opening line" }, first, second] };
+    return route.fulfill({ json: { requestId: command.requestId, targetId: "new" } });
+  });
+  await page.goto(songUrl);
+  const retry = page.getByRole("button", { name: "Retry comments" });
+  await expect(retry).toBeEnabled();
+  await expect(page.getByText("First verse")).toHaveCount(0);
+  await expect(page.getByRole("textbox", { name: "Add a comment" })).toHaveCount(0);
+  view = member;
+  await retry.click();
+  const group = votes(page, "Published fixture song");
+  await group.getByRole("button", { name: "Upvote" }).click();
+  await expect(group.getByRole("button", { name: "Downvote" })).toHaveAttribute("aria-pressed", "true");
+  await expect(group).toHaveText("6");
+  await expect(page.getByText("Couldn’t save this change.")).toBeVisible();
+  expect(writes).toHaveLength(1);
+  const input = page.getByRole("textbox", { name: "Add a comment" });
+  await input.fill("  Opening line  ");
+  await page.getByRole("button", { name: "Send comment" }).click();
+  await expect(input).toHaveValue("");
+  await expect(page.getByText("Opening line")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Comments, 3" })).toBeVisible();
+  expect(writes).toHaveLength(2);
+  expect(writes[1]).toEqual({ communityId, authorId: ownerAuthorId, requestId: expect.any(String),
+    kind: "comment", parentId: null, body: "Opening line" });
+});
+
+test("an unverified member can read but no claim or write starts without a verifier", async ({ page }) => {
+  await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+  const writes: string[] = [];
+  page.on("request", request => {
+    if (request.method() !== "GET") writes.push(new URL(request.url()).pathname);
+  });
+  await page.route(origin + post, route => route.fulfill({
+    json: { ...member, viewer: { authorId: ownerAuthorId, access: "verify" } },
+  }));
+  await page.goto(songUrl);
+  await expect(page.getByText(/Human verification is unavailable/)).toBeVisible();
+  await expect(page.getByText("Second verse")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Reply", exact: true })).toBeDisabled();
+  await expect(votes(page, "Published fixture song").getByRole("button", { name: "Upvote" })).toBeDisabled();
+  await expect(page.getByRole("textbox", { name: "Add a comment" })).toHaveCount(0);
+  expect(writes).toEqual([]);
+});
+
+test("a missing thread stays quiet while a failed read retries into a read-only thread", async ({ page }) => {
+  await serveAccounts(page);
+  let status = 404;
+  await page.route(accountsOrigin + anonymous, route => route.fulfill({ status, json: status === 200 ? thread : {} }));
+  const absent = page.waitForResponse(accountsOrigin + anonymous);
+  await page.goto(accountsOrigin + "/#song-" + catalogPostId);
+  expect((await absent).status()).toBe(404);
+  const retry = page.getByRole("button", { name: "Retry comments" });
+  const join = page.getByRole("button", { name: "Join to comment" });
+  await expect(page.getByRole("button", { name: "Play Fixture song" })).toBeVisible();
+  await expect(retry).toHaveCount(0);
+  status = 405;
+  const unmounted = page.waitForResponse(accountsOrigin + anonymous);
+  await page.reload();
+  expect((await unmounted).status()).toBe(405);
+  await expect(page.getByRole("button", { name: "Play Fixture song" })).toBeVisible();
+  await expect(retry).toHaveCount(0);
+  await expect(page.getByText(/Couldn’t load comments/)).toHaveCount(0);
+  status = 503;
+  await page.reload();
+  await expect(retry).toBeEnabled();
+  await expect(join).toHaveCount(0);
+  status = 200;
+  await retry.click();
+  await expect(page.getByText("Second verse")).toBeVisible();
+  await expect(join).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Reply", exact: true })).toBeDisabled();
+  await expect(votes(page, "Fixture song").getByRole("button", { name: "Upvote" })).toBeDisabled();
+});
+
+for (const participation of [false, "true", true]) {
+  test(`guest participation ${JSON.stringify(participation)} cannot bypass fresh permission`, async ({ page }) => {
+    await serveAccounts(page);
+    const writes: string[] = [];
+    await page.route(accountsOrigin + anonymous, route => route.fulfill({ json: { ...thread, participation } }));
+    await page.route(accountsOrigin + post, route => {
+      if (route.request().method() === "POST") writes.push(route.request().postData()!);
+      return route.fulfill({ json: { ...thread, viewer: { authorId: "0x" + "c".repeat(64), access: "verify" } } });
+    });
+    await page.goto(accountsOrigin + "/#song-" + catalogPostId);
+    await expect(page.getByText("Second verse")).toBeVisible();
+    const up = votes(page, "Fixture song").getByRole("button", { name: "Upvote" });
+    if (participation === true) await up.click();
+    await expect(page.getByText(/Human verification is unavailable/)).toBeVisible();
+    await expect(up).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Verify", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Join to comment" })).toHaveCount(0);
+    expect(writes).toEqual([]);
+  });
+}
+
+for (const action of ["vote", "reply", "vote after 404", "vote after 405", "vote after 503",
+  "retry sign-in", "cancel sign-in", "switch during sign-in",
+  "switch after failed connection", "retry failed connection", "choose another account"]) {
+  test(`visitor on row 26 after sign-in: ${action}`, async ({ page }) => {
+    const state = await serveAccounts(page);
+    const switching = action.startsWith("switch");
+    const connection = action.endsWith("failed connection");
+    const choose = action === "choose another account";
+    const remembered = switching || connection || choose;
+    if (remembered) {
+      state.walletStaysConnected();
+      await page.addInitScript(() => localStorage.setItem("last-sign-in", "signed-out"));
+    }
+    const viewer = { authorId: "0x" + (switching || choose ? "d" : "c").repeat(64), access: "verified" };
+    const rows = Array.from({ length: 26 }, (_, index) => ({ ...first, id: (index + 1).toString(16).padStart(64, "0"),
+      handle: "member " + (index + 1), body: "Verse " + (index + 1) }));
+    const target = rows[25]!;
+    const writes: unknown[] = [];
+    const paged = { ...thread, commentCount: 26 };
+    const firstPage = { ...paged, comments: rows.slice(0, 25), nextCursor: rows[24]!.id };
+    await page.route(accountsOrigin + anonymous + "**", route => route.fulfill({
+      json: { ...(new URL(route.request().url()).search ? { ...paged, comments: [target] } : firstPage), participation: true },
+    }));
+    const interrupted = action.startsWith("vote after ");
+    const status = interrupted ? Number(action.slice(-3)) : 503;
+    const changed = action === "vote after 503";
+    let failRead = action === "reply" || interrupted;
+    await page.route(accountsOrigin + post + "**", route => {
+      const request = route.request();
+      if (request.method() === "POST") {
+        const command = request.postDataJSON();
+        writes.push(command);
+        return route.fulfill({ json: { requestId: command.requestId, targetId: target.id } });
+      }
+      if (failRead) {
+        failRead = false;
+        return route.fulfill({ status, json: {} });
+      }
+      if (!new URL(request.url()).search) return route.fulfill({ json: { ...firstPage, viewer } });
+      expect(new URL(request.url()).searchParams.get("cursor")).toBe(rows[24]!.id);
+      return route.fulfill({ json: { ...paged, viewer, comments: [{ ...target, voteVersion: 4 + writes.length,
+        viewerVote: writes.length ? "up" : changed ? "down" : null }] } });
+    });
+    if (connection) await page.route(accountsOrigin + "/__fixture/wallet",
+      route => route.fulfill({ json: {} }), { times: 1 });
+    if (action.endsWith("sign-in")) await page.route(accountsOrigin + "/api/auth/challenge",
+      route => route.fulfill({ status: 503, json: {} }), { times: 1 });
+    await page.goto(accountsOrigin + "/#song-" + catalogPostId);
+    await page.getByRole("button", { name: "More comments" }).click();
+    await expect(page.getByText("Verse 26", { exact: true })).toBeVisible();
+    const up = votes(page, "comment by member 26").getByRole("button", { name: "Upvote" });
+    if (action === "reply") {
+      await page.getByRole("button", { name: "Reply", exact: true }).last().click();
+      await page.getByRole("button", { name: "Retry comments" }).click();
+      await expect(page.getByText("Replying to member 26")).toBeVisible();
+      await expect(page.getByRole("textbox", { name: "Add a reply" })).toBeFocused();
+      expect(writes).toEqual([]);
+      return;
+    }
+    const challenges: string[] = [], permissions: string[] = [];
+    page.on("request", request => {
+      if (request.url().includes("/api/learning/")) permissions.push(request.url());
+      if (request.url() === accountsOrigin + "/api/auth/challenge") challenges.push(request.postDataJSON().address);
+    });
+    await up.click();
+    if (interrupted) {
+      const retry = page.getByRole("button", { name: "Retry comments" });
+      await expect(page.getByText(/Couldn’t load comments/)).toBeVisible();
+      await expect(up).toHaveCount(0);
+      await retry.click();
+      await expect(up).toBeEnabled();
+      if (changed) await expect(votes(page, "comment by member 26").getByRole("button", { name: "Downvote" }))
+        .toHaveAttribute("aria-pressed", "true");
+      await expect(up).toHaveAttribute("aria-pressed", "false");
+      expect(writes).toEqual([]);
+      await up.click();
+    }
+    const keep = page.getByRole("dialog", { name: "Sign in" }).getByRole("button", { name: "Continue", exact: true });
+    if (choose) {
+      await expect(keep).toBeVisible();
+      state.walletIs("second");
+      await page.getByRole("button", { name: "Use another account" }).click();
+    } else if (remembered) await keep.click();
+    if (connection || action.endsWith("sign-in")) {
+      const retry = page.getByRole("button", { name: "Try again" });
+      await expect(retry).toBeVisible();
+      if (action === "cancel sign-in") {
+        await page.keyboard.press("Escape");
+        await expect(retry).toHaveCount(0);
+        await page.getByRole("button", { name: "Join to comment" }).click();
+        await expect(page.getByRole("textbox", { name: "Add a comment" })).toBeFocused();
+        expect(writes).toEqual([]);
+        return;
+      }
+      if (connection) expect(challenges).toEqual([]);
+      if (switching) state.walletIs("second");
+      await retry.click();
+      if (remembered) await keep.click();
+      if (switching) {
+        await expect(page.getByRole("textbox", { name: "Add a comment" })).toBeEditable();
+        expect(challenges).toEqual(connection ? [accounts.second] : [accounts.first, accounts.second]);
+        await expect(up).toBeEnabled();
+        expect(writes).toEqual([]);
+        await up.click();
+      }
+    }
+    await expect(up).toHaveAttribute("aria-pressed", "true");
+    expect(permissions).toEqual([]);
+    if (choose || connection && !switching) expect(challenges).toEqual([choose ? accounts.second : accounts.first]);
+    expect(writes).toEqual([{ communityId, authorId: viewer.authorId, kind: "vote", commentId: target.id,
+      vote: "up", version: 4, requestId: expect.any(String) }]);
+  });
+}
+
+test("a removed parent leaves the refused reply readable and separate from the root draft", async ({ page }) => {
+  await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+  const writes: unknown[] = [];
+  await page.route(origin + post, route => {
+    if (route.request().method() === "GET") return route.fulfill({ json: writes.length
+      ? { ...member, comments: [], commentCount: 0 } : member });
+    writes.push(route.request().postDataJSON());
+    return route.fulfill({ status: 409, json: { error: "engagement_conflict" } });
+  });
+  await page.goto(songUrl);
+  const root = page.getByRole("textbox", { name: "Add a comment" });
+  await root.fill("Root draft");
+  await page.getByRole("button", { name: "Reply", exact: true }).click();
+  const reply = page.getByRole("textbox", { name: "Add a reply" });
+  await reply.fill("Keep this reply");
+  const send = page.getByRole("button", { name: "Send reply" });
+  await send.click();
+  await expect(page.getByText(/original comment is no longer available/)).toBeVisible();
+  await expect(reply).toHaveValue("Keep this reply");
+  await expect(send).toBeDisabled();
+  await reply.press("Enter");
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(root).toHaveValue("Root draft");
+  expect(writes).toEqual([{ communityId, authorId: ownerAuthorId, kind: "comment", parentId: first.id,
+    body: "Keep this reply", requestId: expect.any(String) }]);
+});
+
+test("a returning uncertain reply cannot displace a draft whose parent just vanished", async ({ page }) => {
+  await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+  const newer = { ...first, id: "newer", body: "Newer comment" };
+  let visible = first;
+  const writes: string[] = [];
+  await page.route(origin + post, route => {
+    const request = route.request();
+    if (request.method() === "GET")
+      return route.fulfill({ json: { ...member, comments: [visible], commentCount: 1 } });
+    writes.push(request.postData()!);
+    if (writes.length === 1) {
+      visible = newer;
+      return route.abort("failed");
+    }
+    return route.fulfill({ json: { requestId: request.postDataJSON().requestId, targetId: "saved" } });
+  });
+  await page.goto(songUrl);
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const reply = page.getByRole("textbox", { name: "Add a reply" });
+  await button("Reply").click();
+  await reply.fill("Unconfirmed first reply");
+  await button("Send reply").click();
+  await expect(page.getByText(newer.body)).toBeVisible();
+  await button("Cancel").click();
+  await button("Reply").click();
+  await reply.fill("Keep the newer draft");
+  visible = first;
+  await button("Retry comments").click();
+  await expect(page.getByText(first.body)).toBeVisible();
+  await expect(reply).toHaveValue("Keep the newer draft");
+  await expect(page.getByText(/You can copy your reply/)).toBeVisible();
+  await expect(button("Send reply")).toBeDisabled();
+  await button("Cancel").click();
+  await expect(page.getByRole("textbox", { name: "Add a comment" })).toBeEditable();
+  expect(writes).toHaveLength(1);
+  await button("Reply").click();
+  await expect(reply).toHaveValue("Unconfirmed first reply");
+  await button("Send reply again").click();
+  await expect(page.getByRole("textbox", { name: "Add a comment" })).toBeEditable();
+  expect(writes).toEqual([writes[0], writes[0]]);
+});
+
+test("a lost reply waits for its missing parent and follows it onto a later page", async ({ page }) => {
+  await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+  const writes: string[] = [];
+  let returned = false;
+  const newer = { ...first, id: "newer", body: "Newer comment" };
+  await page.route(origin + post + "**", route => {
+    const request = route.request();
+    if (request.method() === "POST") {
+      writes.push(request.postData()!);
+      if (writes.length === 1) return route.abort("failed");
+      return route.fulfill({ json: { requestId: request.postDataJSON().requestId, targetId: "saved" } });
+    }
+    if (!writes.length) return route.fulfill({ json: member });
+    if (new URL(request.url()).searchParams.get("cursor") === "later")
+      return route.fulfill({ json: { ...member, comments: [first] } });
+    return route.fulfill({ json: { ...member, comments: [newer], commentCount: returned ? 2 : 1,
+      nextCursor: returned ? "later" : null } });
+  });
+  await page.goto(songUrl);
+  const root = page.getByRole("textbox", { name: "Add a comment" });
+  const reply = page.getByRole("textbox", { name: "Add a reply" });
+  const retry = page.getByRole("button", { name: "Send reply again" });
+  await root.fill("Separate draft");
+  await page.getByRole("button", { name: "Reply", exact: true }).click();
+  await reply.fill("Unconfirmed reply");
+  await page.getByRole("button", { name: "Send reply" }).click();
+  await expect(page.getByText(/original comment is no longer available/)).toBeVisible();
+  await expect(page.getByText(/Couldn’t confirm your change/)).toBeVisible();
+  await expect(reply).toHaveValue("Unconfirmed reply");
+  await expect(reply).not.toBeEditable();
+  await expect(retry).toBeDisabled();
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(root).toHaveValue("Separate draft");
+  await expect(root).toBeEditable();
+  await root.fill("Edited root draft");
+  returned = true;
+  await page.getByRole("button", { name: "Retry comments" }).click();
+  await expect(page.getByText(first.body)).toBeVisible();
+  await expect(retry).toBeEnabled();
+  await expect(reply).toHaveValue("Unconfirmed reply");
+  await expect(reply).not.toBeEditable();
+  expect(writes).toHaveLength(1);
+  expect(JSON.parse(writes[0]!)).toEqual({ communityId, authorId: ownerAuthorId, kind: "comment",
+    parentId: first.id, body: "Unconfirmed reply", requestId: expect.any(String) });
+  await retry.click();
+  await expect(root).toHaveValue("Edited root draft");
+  await expect(root).toBeEditable();
+  await expect(retry).toHaveCount(0);
+  expect(writes).toEqual([writes[0], writes[0]]);
+});
+
+test("a refused retry after a lost receipt keeps the command until acknowledged", async ({ page }) => {
+  await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+  const writes: string[] = [];
+  const saved = { ...first, id: "a".repeat(64), body: "One comment", moderation: "delete", score: 0 };
+  await page.route(origin + post, route => {
+    const request = route.request();
+    if (request.method() === "GET") return route.fulfill({ json: { ...member,
+      comments: writes.length ? [saved] : [], commentCount: writes.length ? 1 : 0 } });
+    writes.push(request.postData()!);
+    if (writes.length === 1) return route.abort("failed");
+    if (writes.length === 2) return route.fulfill({ status: 403, json: { error: "verification_required" } });
+    return route.fulfill({ json: { requestId: request.postDataJSON().requestId, targetId: saved.id } });
+  });
+  await page.goto(songUrl);
+  const draft = page.getByRole("textbox", { name: "Add a comment" });
+  const send = page.getByRole("button", { name: "Send comment" });
+  const retry = page.getByRole("button", { name: "Send comment again" });
+  await draft.fill("  One comment  ");
+  await send.click();
+  await expect(page.getByText("One comment", { exact: true })).toBeVisible();
+  await retry.click();
+  await expect.poll(() => writes.length).toBe(2);
+  await expect(retry).toBeEnabled();
+  await expect(draft).toHaveValue("  One comment  ");
+  await expect(draft).not.toBeEditable();
+  await expect(page.getByRole("button", { name: "Send comment", exact: true })).toHaveCount(0);
+  await retry.click();
+  await expect(draft).toHaveValue("");
+  await expect(draft).toBeEditable();
+  await expect(retry).toHaveCount(0);
+  expect(writes).toEqual([writes[0], writes[0], writes[0]]);
+});
+
+const accountSong = accountsOrigin + "/#song-" + catalogPostId;
+const verified = { ...thread, viewer: { authorId: "0x" + "c".repeat(64), access: "verified" } };
+
+test("Join after sign-out restores a removed reply until Cancel restores the root draft", async ({ page }) => {
+  const state = await serveAccounts(page);
+  state.signedInAs("first");
+  const writes: string[] = [];
+  let removed = false;
+  await page.route(accountsOrigin + post, route => {
+    if (route.request().method() === "POST") writes.push(route.request().postData()!);
+    return route.fulfill({ json: removed ? { ...verified, comments: [], commentCount: 0 } : verified });
+  });
+  await page.route(accountsOrigin + anonymous, route => route.fulfill({
+    json: { ...thread, participation: true, comments: [], commentCount: 0 },
+  }));
+  await page.goto(accountSong);
+  const root = page.getByRole("textbox", { name: "Add a comment" });
+  const reply = page.getByRole("textbox", { name: "Add a reply" });
+  await root.fill("Root draft");
+  await page.getByRole("button", { name: "Reply", exact: true }).click();
+  await reply.fill("Keep this reply");
+  await openSettings(page);
+  await page.getByRole("button", { name: "Sign out", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Sign in", exact: true }).first()).toBeVisible();
+  removed = true;
+  await page.evaluate(id => { location.hash = "song-" + id; }, catalogPostId);
+  const join = page.getByRole("button", { name: "Join to comment" });
+  await expect(join).toBeEnabled();
+  await expect(reply).toHaveCount(0);
+  await expect(root).toHaveCount(0);
+  await join.click();
+  await expect(reply).toHaveValue("Keep this reply");
+  await expect(page.getByText(/You can copy your reply/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Send reply" })).toBeDisabled();
+  await reply.press("Enter");
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(root).toHaveValue("Root draft");
+  expect(writes).toEqual([]);
+});
+
+test("revocation on More suspends participation and rechecks the session before a guest returns", async ({ page }) => {
+  const state = await serveAccounts(page);
+  state.signedInAs("first");
+  const writes: string[] = [];
+  await page.route(accountsOrigin + post + "**", route => {
+    const request = route.request();
+    if (request.method() === "POST") writes.push(request.postData()!);
+    if (new URL(request.url()).search) return route.fulfill({ status: 401, json: {} });
+    return route.fulfill({ json: { ...verified, comments: [first], nextCursor: "next" } });
+  });
+  await page.route(accountsOrigin + anonymous, route => route.fulfill({ json: { ...thread, participation: true } }));
+  await page.goto(accountSong);
+  const draft = page.getByRole("textbox", { name: "Add a comment" });
+  await draft.fill("Personal draft");
+  state.signedInAs(null);
+  const held = state.holdSessionReply();
+  const check = page.waitForRequest(accountsOrigin + "/api/session", { timeout: 5000 });
+  await page.getByRole("button", { name: "More comments" }).click();
+  try {
+    await check;
+    await expect(draft).toHaveCount(0);
+    await expect(votes(page, "Fixture song")).toHaveCount(0);
+  } finally {
+    held.release();
+  }
+  await expect(page.getByText("Second verse")).toBeVisible();
+  await expect(draft).toHaveCount(0);
+  await page.getByRole("button", { name: "Join to comment" }).click();
+  await expect(draft).toHaveValue("Personal draft");
+  expect(writes).toEqual([]);
+});
+
+test("More detects a changed account cookie and keeps an uncertain reply with its author", async ({ page }) => {
+  const state = await serveAccounts(page);
+  state.signedInAs("first");
+  const writes: string[] = [];
+  let checks = 0, transient = true;
+  let release!: () => void;
+  const fresh = new Promise<void>(resolve => { release = resolve; });
+  let holdFresh = false;
+  await page.route(accountsOrigin + post + "**", async route => {
+    const request = route.request();
+    if (request.method() === "POST") {
+      writes.push(request.postData()!);
+      if (writes.length === 1) return route.abort("failed");
+      return route.fulfill({ json: { requestId: request.postDataJSON().requestId, targetId: "saved" } });
+    }
+    const authorId = state.currentAuthorId();
+    const viewer = { authorId, access: "verified" };
+    if (new URL(request.url()).search) {
+      if (transient) return route.fulfill({ status: 503, json: {} });
+      return route.fulfill({ json: { ...thread, viewer, comments: [second] } });
+    }
+    if (holdFresh) await fresh;
+    const row = authorId === verified.viewer.authorId
+      ? { ...first, moderation: "remove" } : { ...first, body: "Fresh page" };
+    return route.fulfill({ json: { ...thread, viewer, comments: [row], nextCursor: "next" } });
+  });
+  await page.goto(accountSong);
+  const root = page.getByRole("textbox", { name: "Add a comment" });
+  const reply = page.getByRole("textbox", { name: "Add a reply" });
+  const more = page.getByRole("button", { name: "More comments" });
+  const options = page.getByRole("button", { name: "Comment options" });
+  const retry = page.getByRole("button", { name: "Send reply again" });
+  const reload = page.getByRole("button", { name: "Retry comments" });
+  await root.fill("Root draft");
+  page.on("request", request => {
+    if (request.url() === accountsOrigin + "/api/session") checks++;
+  });
+  await more.click();
+  await expect(page.getByText(/Couldn’t load comments/)).toBeVisible();
+  await expect(root).toBeEditable();
+  await expect(root).toHaveValue("Root draft");
+  expect(checks).toBe(0);
+  transient = false;
+  await page.getByRole("button", { name: "Reply", exact: true }).click();
+  await reply.fill("Keep this reply");
+  await page.getByRole("button", { name: "Send reply" }).click();
+  await expect(retry).toBeEnabled();
+  await expect(options).toBeVisible();
+  expect(writes).toHaveLength(1);
+  expect(JSON.parse(writes[0]!)).toEqual({ kind: "comment", parentId: first.id, body: "Keep this reply",
+    authorId: verified.viewer.authorId, communityId, requestId: expect.any(String) });
+
+  const suspended = async () => {
+    for (const control of [root, reply, more, retry, options, votes(page, "Fixture song"),
+      page.getByText("First verse"), page.getByText("Second verse"), page.getByText("Fresh page")])
+      await expect(control).toHaveCount(0);
+    expect(writes).toHaveLength(1);
+  };
+  state.signedInAs("second");
+  state.failSessionChecks(1);
+  await more.click();
+  await suspended();
+  await expect(reload).toBeEnabled();
+  expect(checks).toBe(1);
+
+  const held = state.holdSessionReply();
+  const check = page.waitForRequest(accountsOrigin + "/api/session", { timeout: 5000 });
+  await reload.click();
+  try {
+    await check;
+    await expect(reload).toBeDisabled();
+    await suspended();
+    holdFresh = true;
+    const read = page.waitForRequest(accountsOrigin + post, { timeout: 5000 });
+    held.release();
+    await read;
+    await suspended();
+  } finally {
+    held.release();
+    release();
+  }
+  await expect(page.getByText("Fresh page")).toBeVisible();
+  await expect(root).toBeEditable();
+  await expect(root).toHaveValue("");
+  await expect(reply).toHaveCount(0);
+  await expect(options).toHaveCount(0);
+  await expect(retry).toHaveCount(0);
+  await expect(page.getByText("Second verse")).toHaveCount(0);
+  await page.getByRole("button", { name: "Reply", exact: true }).click();
+  await expect(reply).toHaveValue("");
+  await reply.fill("Other account draft");
+  state.signedInAs("first");
+  await more.click();
+  await expect(reply).toHaveValue("Keep this reply");
+  await expect(reply).not.toBeEditable();
+  await expect(retry).toBeEnabled();
+  expect(writes).toHaveLength(1);
+  await retry.click();
+  await expect(root).toHaveValue("Root draft");
+  await expect(root).toBeEditable();
+  expect(writes).toEqual([writes[0], writes[0]]);
+});
+
+// The song can become invisible on the first installation (404), or the
+// discussion route can disappear (405). Checking either outcome must only read.
+for (const status of [404, 405]) {
+  for (const outcome of ["lost", "503", "refused", "saved"]) {
+    test(`missing discussion after ${outcome} reply, GET ${status}`, async ({ page }) => {
+      const state = await serveAccounts(page);
+      state.signedInAs("first");
+      const writes: string[] = [];
+      let missing = false, failures = 0;
+      const error = status === 404 ? "public_song_not_found" : "method_not_allowed";
+      await page.route(accountsOrigin + post + "**", route => {
+        const request = route.request();
+        if (request.method() === "GET") {
+          if (missing) {
+            failures++;
+            return route.fulfill({ status, json: { error } });
+          }
+          const viewer = { authorId: state.currentAuthorId(), access: "verified" };
+          return route.fulfill({ json: { ...thread, viewer, nextCursor: "next" } });
+        }
+        writes.push(request.postData()!);
+        missing = writes.length === 1;
+        if (outcome === "lost" && writes.length === 1) return route.abort("failed");
+        if (outcome === "503" && writes.length === 1) return route.fulfill({ status: 503, json: {} });
+        if (outcome === "refused" || (outcome === "lost" && writes.length === 2)) {
+          missing = true;
+          return route.fulfill({ status, json: { error } });
+        }
+        return route.fulfill({ json: { requestId: request.postDataJSON().requestId, targetId: "saved" } });
+      });
+      await page.goto(accountSong);
+      const root = page.getByRole("textbox", { name: "Add a comment" });
+      const reply = page.getByRole("textbox", { name: "Add a reply" });
+      const button = (name: string) => page.getByRole("button", { name, exact: true });
+      const reload = button("Retry comments");
+      const retry = button("Send reply again");
+      await root.fill("Different draft");
+      await button("Reply").click();
+      await reply.fill("Private reply");
+      await button("Send reply").click();
+      const notice = outcome === "saved" ? "Change saved." : outcome === "refused"
+        ? "Couldn’t save this change." : "Couldn’t confirm your change.";
+      const unavailable = async (count: number) => {
+        await expect.poll(() => failures).toBe(count);
+        await expect(reload).toBeEnabled();
+        await expect(page.getByText(notice, { exact: false })).toBeVisible();
+        for (const control of [root, reply, retry, button("More comments"), votes(page, "Fixture song"),
+          page.getByText("First verse")]) await expect(control).toHaveCount(0);
+      };
+      await unavailable(1);
+      await reload.click();
+      await unavailable(2);
+      expect(writes).toHaveLength(1);
+      expect(JSON.parse(writes[0]!)).toEqual({ kind: "comment", parentId: first.id, body: "Private reply",
+        communityId, authorId: verified.viewer.authorId, requestId: expect.any(String) });
+      missing = false;
+      if (status === 405) state.signedInAs("second");
+      await reload.click();
+      if (status === 405) {
+        await expect(root).toHaveValue("");
+        await expect(retry).toHaveCount(0);
+        await expect(page.getByText(notice, { exact: false })).toHaveCount(0);
+        await button("Reply").click();
+        await expect(reply).toHaveValue("");
+        state.signedInAs("first");
+        await button("More comments").click();
+      }
+      if (outcome === "saved") {
+        await expect(root).toHaveValue("Different draft");
+        await expect(retry).toHaveCount(0);
+        await button("Reply").click();
+        await expect(reply).toHaveValue("");
+        await expect(button("Send reply")).toBeDisabled();
+      } else {
+        await expect(reply).toHaveValue("Private reply");
+        if (outcome === "refused") {
+          await expect(reply).toBeEditable();
+          await expect(retry).toHaveCount(0);
+          await button("Cancel").click();
+          await expect(root).toHaveValue("Different draft");
+        } else {
+          await expect(retry).toBeEnabled();
+          await expect(button("Send reply")).toHaveCount(0);
+          expect(writes).toHaveLength(1);
+          if (outcome === "lost") {
+            await retry.click();
+            await unavailable(3);
+            missing = false;
+            await reload.click();
+            await expect(retry).toBeEnabled();
+            await expect(reply).toHaveValue("Private reply");
+            expect(writes).toEqual([writes[0], writes[0]]);
+          }
+          await retry.click();
+          await expect(root).toHaveValue("Different draft");
+          await expect(retry).toHaveCount(0);
+          expect(writes).toEqual(Array(outcome === "lost" ? 3 : 2).fill(writes[0]));
+          return;
+        }
+      }
+      expect(writes).toHaveLength(1);
+    });
+  }
+}
+
+test("405 refuses a command visibly but an unmounted discussion GET stays quiet", async ({ page }) => {
+  const state = await serveAccounts(page);
+  state.signedInAs("first");
+  let writes = 0;
+  await page.route(accountsOrigin + post + "**", route => {
+    if (route.request().method() === "POST") writes++;
+    else if (!new URL(route.request().url()).search)
+      return route.fulfill({ json: { ...verified, comments: [first], nextCursor: "next" } });
+    return route.fulfill({ status: 405, json: {} });
+  });
+  await page.goto(accountSong);
+  const draft = page.getByRole("textbox", { name: "Add a comment" });
+  await draft.fill("Still here");
+  await page.getByRole("button", { name: "Send comment" }).click();
+  await expect(page.getByText("Couldn’t save this change.")).toBeVisible();
+  await expect(draft).toHaveValue("Still here");
+  await page.getByRole("button", { name: "More comments" }).click();
+  await expect(draft).toHaveCount(0);
+  await expect(page.getByText("First verse")).toHaveCount(0);
+  await expect(page.getByText(/Couldn’t load comments/)).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Retry comments" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Play Fixture song" })).toBeVisible();
+  expect(writes).toBe(1);
+});
+
+for (const comment of [false, true]) {
+  test(`a second tab supersedes a lost ${comment ? "comment" : "post"} vote without a replacement`, async ({ page }) => {
+    const state = await serveAccounts(page);
+    state.signedInAs("first");
+    const other = await state.secondTab();
+    const writes: string[] = [];
+    const group = (tab: Page) => votes(tab, comment ? "comment by member" : "Fixture song");
+    const down = { viewerVote: "down", voteVersion: 1, score: 3 };
+    const current = comment ? { ...verified, comments: [{ ...first, ...down }, second] } : { ...verified, ...down };
+    for (const tab of [page, other]) {
+      await tab.route(accountsOrigin + post, route => {
+        const request = route.request();
+        if (request.method() === "GET") {
+          if (comment && writes.length === 2) return route.fulfill({ status: 503, json: {} });
+          if (comment && writes.length === 3) return route.fulfill({ json: { ...verified, ...down, comments: [second] } });
+          return route.fulfill({ json: writes.length ? current : verified });
+        }
+        const command = request.postDataJSON();
+        writes.push(request.postData()!);
+        if (writes.length === 2) return route.abort("failed");
+        if (command.kind === "vote" && writes.length > 2)
+          return route.fulfill({ status: 409, json: { error: "engagement_conflict" } });
+        return route.fulfill({ json: { requestId: command.requestId, targetId: command.commentId ?? catalogPostId } });
+      });
+      await tab.goto(accountSong);
+      await expect(group(tab).getByRole("button", { name: "Upvote" })).toBeEnabled();
+    }
+    const draft = page.getByRole("textbox", { name: "Add a comment" });
+    await draft.fill("After conflict");
+    await group(other).getByRole("button", { name: "Downvote" }).click();
+    await expect(group(other).getByRole("button", { name: "Downvote" })).toHaveAttribute("aria-pressed", "true");
+    await group(page).getByRole("button", { name: "Upvote" }).click();
+    const retry = page.getByRole("button", { name: "Retry comments" });
+    if (comment) {
+      await expect(page.getByRole("button", { name: "Retry comments" })).toBeEnabled();
+      await page.evaluate(() => { location.hash = "/songs"; });
+      await expect(page.getByRole("heading", { name: "Your songs" })).toBeVisible();
+      await page.goBack();
+      await expect(page.getByRole("button", { name: "Retry comments" })).toBeEnabled();
+      await page.route(accountsOrigin + post, route => route.fulfill({ json: verified }), { times: 1 });
+      await page.getByRole("button", { name: "Retry comments" }).click();
+      const up = group(page).getByRole("button", { name: "Upvote" });
+      await up.click();
+      await expect(page.getByText("First verse")).toHaveCount(0);
+      await expect(retry).toBeEnabled();
+      await expect(draft).toBeEditable();
+      await expect(up).toHaveCount(0);
+      expect(writes).toHaveLength(3);
+      await page.route(accountsOrigin + post, route => route.fulfill({ json: verified }), { times: 1 });
+      await retry.click();
+      await expect(up).toBeEnabled();
+      expect(writes).toHaveLength(3);
+      await up.click();
+    }
+    await expect(group(page).getByRole("button", { name: "Downvote" })).toHaveAttribute("aria-pressed", "true");
+    await expect(draft).toBeEditable();
+    await expect(draft).toHaveValue("After conflict");
+    await expect(retry).toHaveCount(0);
+    expect(writes).toHaveLength(comment ? 4 : 2);
+    expect(JSON.parse(writes[1]!)).toMatchObject({ kind: "vote", vote: "up", version: 0,
+      authorId: verified.viewer.authorId, commentId: comment ? first.id : null });
+    for (const body of writes.slice(2)) expect(body).toBe(writes[1]);
+    await page.getByRole("button", { name: "Send comment" }).click();
+    await expect(draft).toHaveValue("");
+    expect(writes).toHaveLength(comment ? 5 : 3);
+    expect(JSON.parse(writes.at(-1)!)).toMatchObject({ kind: "comment", body: "After conflict" });
+    await other.close();
+  });
+}
