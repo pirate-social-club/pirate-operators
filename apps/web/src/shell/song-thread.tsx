@@ -22,16 +22,18 @@ function Votes(props: {
 export function SongActions(props: { discussion: Discussion; title: string }) {
   const discussion = props.discussion;
   return (
-    <Show when={discussion.thread()}>
-      {thread => (
-        <>
-          <Votes discussion={discussion} row={thread()} label={props.title} id={null} />
+    <>
+      <Show when={discussion.songVote()}>
+        {vote => <Votes discussion={discussion} row={vote()} label={props.title} id={null} />}
+      </Show>
+      <Show when={discussion.thread()}>
+        {thread => (
           <CommentPill count={thread().commentCount} disabled={discussion.locked()}
             class="focus-visible:ring-2 focus-visible:ring-ring max-[360px]:px-3"
             onComment={() => void discussion.compose()} />
-        </>
-      )}
-    </Show>
+        )}
+      </Show>
+    </>
   );
 }
 
@@ -74,6 +76,7 @@ function Message(props: { row: Comment; discussion: Discussion }) {
 
 export function SongThread(props: { discussion: Discussion; handle?: string | null; avatar?: string | null }) {
   const discussion = props.discussion;
+  const held = () => !!discussion.songVote() && !discussion.thread();
   const label = () => discussion.replying() ? "Add a reply" : "Add a comment";
   const verifyRetry = () => !discussion.verified() && discussion.pendingComment() && !discussion.missingParent();
   const sendLabel = () => (discussion.replying() ? "Send reply" : "Send comment") +
@@ -127,10 +130,16 @@ export function SongThread(props: { discussion: Discussion; handle?: string | nu
         )}
       </Show>
       {/* A background read should not interrupt a player or owner action. */}
-      <Show when={discussion.notice()}>
+      <Show when={held() || discussion.notice()}>
         <div role={discussion.thread() ? "alert" : undefined}
           aria-live={discussion.thread() ? "assertive" : "polite"}
           class="flex flex-wrap items-center gap-2 text-sm">
+          <Show when={held()}>
+            <span>Comments are temporarily unavailable.</span>
+            <Show when={discussion.uncertain() && !discussion.busy()}>
+              <span role="alert">Couldn’t confirm your change.</span>
+            </Show>
+          </Show>
           {discussion.notice()}
           <Show when={!discussion.thread()}>
             <Button variant="secondary" disabled={discussion.busy()} onClick={() => void discussion.load()}>Retry comments</Button>

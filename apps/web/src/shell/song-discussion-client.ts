@@ -15,11 +15,13 @@ export interface Comment extends Score {
   body: string;
   moderation: "delete" | "remove" | null;
 }
-export interface Thread extends Score {
+export interface SongVote extends Score {
   communityId: string;
   postId: string;
   viewer: { authorId: string; access: "verified" | "verify" | "blocked" | "unavailable" } | null;
   participation?: boolean;
+}
+export interface Thread extends SongVote {
   commentCount: number;
   comments: Comment[];
   nextCursor: string | null;
@@ -45,11 +47,9 @@ function validComment(row: Comment, anonymous: boolean) {
 
 export class DiscussionSessionExpired extends Error {}
 
-export async function readThread(
-  communityId: string, postId: string, authorId: string | undefined, signal: AbortSignal, cursor?: string,
-): Promise<Thread | undefined> {
+async function fetchEngagement(postId: string, authorId: string | undefined, signal: AbortSignal, query: string) {
   const path = `/api/${authorId ? "" : "public/"}posts/${postId}/engagement`;
-  const response = await memberFetch(path + (cursor ? "?cursor=" + encodeURIComponent(cursor) : ""), {
+  const response = await memberFetch(path + query, {
     credentials: authorId ? "same-origin" : "omit", cache: "no-store", redirect: "error", signal,
   }).catch(error => {
     // Older named clients reject unsupported paths before making a request.
@@ -60,8 +60,10 @@ export async function readThread(
   // Older services return 405 for an unmounted discussion GET.
   if (!response || response.status === 404 || response.status === 405) return undefined;
   if (authorId && response.status === 401) throw new DiscussionSessionExpired();
-  if (!response.ok) throw new Error("Discussion unavailable");
-  const data: Thread = await response.json();
+  return response;
+}
+
+function validateSong(data: SongVote, communityId: string, postId: string, authorId: string | undefined) {
   if (data.communityId !== communityId || data.postId !== postId) throw new Error("Invalid discussion");
   // Another tab can change the session cookie between pages of the same song.
   if (authorId) {
@@ -69,7 +71,39 @@ export async function readThread(
     if (typeof viewer !== "string" || !viewer) throw new Error("Invalid discussion");
     if (viewer !== authorId) throw new DiscussionSessionExpired();
   } else if (data.viewer !== null) throw new Error("Invalid discussion");
-  if (!validScore(data, !authorId) || !Number.isSafeInteger(data.commentCount) || data.commentCount < 0 ||
+  if (!validScore(data, !authorId)) throw new Error("Invalid discussion");
+}
+
+export async function readSongVote(
+  communityId: string, postId: string, authorId: string | undefined, signal: AbortSignal,
+): Promise<SongVote> {
+  const response = await fetchEngagement(postId, authorId, signal, "?view=vote");
+  if (response?.status !== 200) throw new Error("Song vote unavailable");
+  const data: SongVote = await response.json();
+  validateSong(data, communityId, postId, authorId);
+  // A combined page is never a vote-only response, even with empty comments.
+  const fields = ["communityId", "postId", "viewer", "score", "viewerVote", "voteVersion", "participation"];
+  if (Object.keys(data).some(key => !fields.includes(key)) ||
+      (data.participation !== undefined && (authorId || data.participation !== true)) ||
+      (data.viewer ? !["verified", "verify", "blocked", "unavailable"].includes(data.viewer.access) ||
+        Object.keys(data.viewer).length !== 2 : data.voteVersion !== 0))
+    throw new Error("Invalid song vote");
+  return data;
+}
+
+export async function readThread(
+  communityId: string, postId: string, authorId: string | undefined, signal: AbortSignal, cursor?: string,
+): Promise<Thread | "held" | undefined> {
+  const response = await fetchEngagement(postId, authorId, signal, cursor ? "?cursor=" + encodeURIComponent(cursor) : "");
+  if (!response) return undefined;
+  if (response.status === 503) {
+    const body = await response.json();
+    if (body?.error === "song_discussion_temporarily_unavailable" && Object.keys(body).length === 1) return "held";
+  }
+  if (!response.ok) throw new Error("Discussion unavailable");
+  const data: Thread = await response.json();
+  validateSong(data, communityId, postId, authorId);
+  if (!Number.isSafeInteger(data.commentCount) || data.commentCount < 0 ||
       !Array.isArray(data.comments) || !data.comments.every(row => validComment(row, !authorId)) ||
       !(data.nextCursor === null || (typeof data.nextCursor === "string" && data.nextCursor)))
     throw new Error("Invalid discussion");
