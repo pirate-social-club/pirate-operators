@@ -112,7 +112,7 @@ export function SongPage(
   // Feed refreshes keep an in-progress quiz. A changed song starts a fresh read.
   const trivia = createMemo(() => {
     const song = post();
-    return song?.artist ? {
+    return props.trivia && song?.artist ? {
       postId: song.manifest.postId, title: song.manifest.title,
       artist: song.artist, transactionHash: song.transactionHash,
     } : null;

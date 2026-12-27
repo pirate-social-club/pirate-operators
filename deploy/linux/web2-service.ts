@@ -80,6 +80,7 @@ import {
 
 import { openInstalledCommunityStorage, type CommunityPackageStorage } from "./community-release-bootstrap.ts";
 import { repairWeb2ConfigurationPins } from "./web2-configuration-pin-repair.ts";
+import { openCommunityTrivia, type CommunityTrivia, type TriviaCustody } from "./community-trivia.ts";
 import { openInstalledCommunitySpeech, type CommunityPackageSpeech } from "./community-speech-bootstrap.ts";
 import { fetchCommunitySpeechSocket } from "./community-speech-socket.ts";
 import { openInstalledCommunityTelegram, type CommunityPackageTelegram } from "./community-telegram-bootstrap.ts";
@@ -123,6 +124,7 @@ export interface Web2BootstrapInputs {
   resumeRenewalCutover?(wizardDirectory: string): Promise<void>;
   communityStorage?: CommunityPackageStorage;
   communitySpeech?: CommunityPackageSpeech;
+  communityTrivia?: TriviaCustody;
   communityTelegram?: CommunityPackageTelegram;
   communityDanceRenderer?: CommunityPackageDanceRenderer;
   communityEnsMirror?: CommunityPackageEnsMirror;
@@ -135,6 +137,7 @@ export interface Web2BootstrapInputs {
     dist: string;
     installation: LinuxWeb2Installation;
     mediaStorage?: CommunityMediaStorage;
+    trivia?: CommunityTrivia | null;
     speechCredential?: CommunitySpeechCredential;
     speechService?: (request: Request) => Promise<Response>;
     telegram?: Web2TelegramSetup;
@@ -832,6 +835,7 @@ export async function launchWeb2LocalInstallation(
       hadRenewalCutover ? undefined : startupScope,
     ),
     secret = randomBytes(32);
+  let trivia: CommunityTrivia | null | undefined;
   let storage: Awaited<ReturnType<typeof openInstalledCommunityStorage>> | undefined;
   let speech: Awaited<ReturnType<typeof openInstalledCommunitySpeech>> | undefined;
   let telegram: Awaited<ReturnType<typeof openInstalledCommunityTelegram>> | undefined;
@@ -840,6 +844,12 @@ export async function launchWeb2LocalInstallation(
     | undefined;
   try {
     if (inputs.communityStorage) storage = await openInstalledCommunityStorage(runtime.wizardDirectory, inputs.binding, inputs.communityStorage, startupScope);
+    if (inputs.communityTrivia) {
+      trivia = await openCommunityTrivia({
+        ...inputs.communityTrivia, root: runtime.wizardDirectory, lease: inputs.binding.lease,
+        installationId: runtime.installationId,
+      }).catch(() => null);
+    }
     if (inputs.communitySpeech) {
       speech = await openInstalledCommunitySpeech(
         runtime.wizardDirectory,
@@ -921,6 +931,7 @@ export async function launchWeb2LocalInstallation(
           dist: execution.wizardDist,
           installation: installation.port,
           authorization,
+          ...(trivia !== undefined ? { trivia } : {}),
           ...(storage ? {mediaStorage:storage.vault} : {}),
           ...(speech
             ? {
@@ -942,6 +953,7 @@ export async function launchWeb2LocalInstallation(
     const closeSetup = () =>
       (setupClose ??= paired
         .close(() => installation.port.close())
+        .then(() => trivia?.dispose())
         .catch((error) => {
           setupClose = undefined;
           throw error;
@@ -991,6 +1003,7 @@ export async function launchWeb2LocalInstallation(
       await ensMirror?.close();
       await installation.shutdownService();
       if (error instanceof PairedOperatorStartupFailure) await error.close();
+      trivia?.dispose();
       await closeRenderer();
       await telegram?.close();
       await speech?.close();

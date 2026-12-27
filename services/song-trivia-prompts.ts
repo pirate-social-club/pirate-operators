@@ -45,6 +45,19 @@ const solver = [
   "Explain the connection to a listener in fresh words. Do not mention grading, a choice, position or option letter.",
 ].join(" ");
 
+export function outputLimit(stage: "write" | "verify", limit: number) {
+  return stage === "write" ? 500 + 450 * limit : 900;
+}
+
+// Match the trial's reservation per request. One writer, one independent
+// check per question. A future inference host must enforce these bounds.
+export function englishMaxCents(inputNanoUsd: number, outputNanoUsd: number) {
+  const calls = 6;
+  const output = outputLimit("write", 5) + 5 * outputLimit("verify", 1);
+  const nanoUsd = calls * 8192 * inputNanoUsd + (output + calls * 124) * outputNanoUsd;
+  return Math.ceil(nanoUsd / 10_000_000);
+}
+
 export function completionRequest(stage: "write" | "verify", payload: object, limit: number) {
   const writing = stage === "write";
   // Hosts differ on numeric and array bounds. Enforce those locally.
@@ -53,7 +66,7 @@ export function completionRequest(stage: "write" | "verify", payload: object, li
   const { $schema, ...shape } = z.toJSONSchema(schema, { target: "draft-7" });
   return {
     stage,
-    max_tokens: writing ? 500 + 450 * limit : 900,
+    max_tokens: outputLimit(stage, limit),
     messages: [
       { role: "system", content: writing ? writer : solver },
       { role: "user", content: JSON.stringify(payload) },

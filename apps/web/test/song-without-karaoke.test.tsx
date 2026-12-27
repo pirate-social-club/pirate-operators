@@ -28,7 +28,7 @@ const song = {
   transactionHash: "0x" + "c".repeat(64),
 } as unknown as PublicSongView;
 
-async function songPage(without: string[] | undefined, viewer: string | null, post = song) {
+async function songPage(without: string[] | undefined, viewer: string | null, post = song, trivia = false) {
   const root = document.createElement("div");
   document.body.append(root);
   dispose.push(
@@ -37,7 +37,7 @@ async function songPage(without: string[] | undefined, viewer: string | null, po
         <CommunityPages
           view="song" hash={"#song-" + postId} name="Community" communityId="community"
           feed={{ posts: [post] } as never} settling={false} busy={false} error={false}
-          study karaoke songsWithoutKaraoke={without} publisher={false} canSignIn rewards={false}
+          study karaoke trivia={trivia} songsWithoutKaraoke={without} publisher={false} canSignIn rewards={false}
           offers={null}
           session={viewer ? ({ authorId: viewer } as CommunitySessionView) : null}
           context={() => { throw new Error("unexpected feature"); }}
@@ -81,6 +81,18 @@ test("the author reads it in Arabic, from right to left", async () => {
   expect(words?.textContent).toContain("الكاريوكي غير متاح لهذه الأغنية.");
 });
 
+test("a song with an artist does not look for an unconfigured quiz", async () => {
+  const read = vi.fn();
+  vi.stubGlobal("fetch", read);
+  try {
+    await songPage(undefined, null, { ...song, artist: "Harbor Ensemble" });
+    expect(read).not.toHaveBeenCalledWith(`/api/public/posts/${postId}/trivia`);
+    expect(read.mock.calls.some(([url]) => String(url).endsWith("/trivia"))).toBe(false);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 test("listeners answer once, see the source and play again without a graded attempt", async () => {
   const path = `/api/public/posts/${postId}/trivia`;
   const read = vi.fn(async (url: string): Promise<Response> => {
@@ -94,7 +106,7 @@ test("listeners answer once, see the source and play again without a graded atte
   });
   vi.stubGlobal("fetch", read);
   try {
-    const { root } = await songPage(undefined, null, { ...song, artist: "Harbor Ensemble" });
+    const { root } = await songPage(undefined, null, { ...song, artist: "Harbor Ensemble" }, true);
     const button = (label: string) => [...root.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
     await vi.waitFor(() => expect(button("2004")).toBeTruthy());
     expect(read.mock.calls[0]?.[0]).toBe(path);

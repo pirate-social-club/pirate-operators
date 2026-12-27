@@ -60,6 +60,8 @@ import {
 } from "./setup/setup-pages.tsx";
 import { DifferentWalletPage, RegisterApprovalPage } from "./setup/wallet-pages.tsx";
 import { CommunityNameStep } from "./web2-identity.tsx";
+import type { TriviaOutcome } from "../../../deploy/linux/community-trivia.ts";
+import { PairedTrivia } from "./setup/paired-trivia.tsx";
 import { GeniusPage } from "./setup/genius-page.tsx";
 import { SpeechPage } from "./setup/speech-pages.tsx";
 import { saveRefusal, type SaveRefusal } from "./setup/save-refusal.ts";
@@ -249,7 +251,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
   /** What waited for the owner when they left Settings. It does not open Settings again. */
   const [needsLeft, setNeedsLeft] = createSignal<readonly OwnerNeed[]>([]);
   /** The page open above Settings, for the rows that have no other state of their own. */
-  const [settingsDetail, setSettingsDetail] = createSignal<"storage" | "wallet" | "room" | "backup">();
+  const [settingsDetail, setSettingsDetail] = createSignal<"storage" | "wallet" | "room" | "backup" | "trivia">();
   const [telegramScreen, setTelegramScreen] = createSignal<"auto" | "live" | "connect" | "bot">("auto");
   const [telegramReplacing, setTelegramReplacing] = createSignal(false);
   const [telegramToken, setTelegramToken] = createSignal("");
@@ -337,6 +339,37 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     media()?.state === "saved" &&
     media()?.observation?.outcome !== "declined" &&
     !media()?.configurationMissing;
+  async function changeTrivia(body: Record<string, unknown>): Promise<TriviaOutcome> {
+    if (busy() || view()?.busy) throw Error("trivia_busy");
+    setBusy(true);
+    try {
+      const snap = await send("trivia-setup", body);
+      setSnapshot(snap);
+      const result = snap.view.outcome;
+      if (result?.action !== "trivia-setup") throw Error("trivia_reply_invalid");
+      return result;
+    } catch (error) {
+      if (isWeb2SessionEnded(error)) setFailure({ kind: "session-ended" });
+      else {
+        try {
+          const latest = await api.state();
+          setSnapshot(latest);
+          const connection = latest.view.trivia;
+          if (connection && typeof body.generation === "number" && connection.generation === body.generation + 1 &&
+              typeof body.requestId === "string" && connection.requestId === body.requestId)
+            return { action: "trivia-setup", state: "saved" };
+          if (connection?.generation !== body.generation || (error as { status?: number }).status === 409)
+            leaveDetail();
+        } catch (lost) {
+          if (isWeb2SessionEnded(lost)) setFailure({ kind: "session-ended" });
+        }
+      }
+      throw Error("trivia_unconfirmed");
+    } finally {
+      setBusy(false);
+    }
+  }
+  // The original single-provider adapter is only supplied by the legacy fixture.
   const [geniusOpen, setGeniusOpen] = createSignal(false);
   const genius = () => view()?.genius;
   async function changeGenius(token: string | null) {
@@ -2559,7 +2592,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
           <Match when={!snapshot()}>
             <WaitPage kind="resuming" />
           </Match>
-          <Match when={geniusOpen()}>
+          <Match when={geniusOpen() && !failure() && !view()?.trivia}>
             <GeniusPage
               connected={genius()?.connected ?? false}
               busy={speechBusy()}
@@ -2647,7 +2680,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
               </Match>
               <Match when={speechDetour() || speechNeedsRepair() || activeScreen() === "speech"}>
                 <SpeechPage
-                  trivia={!continuation() && genius() ? { connected: genius()!.connected, open: () => setGeniusOpen(true) } : undefined}
+                  trivia={!view()?.trivia && !continuation() && genius() ? { connected: genius()!.connected, open: () => setGeniusOpen(true) } : undefined}
                   busy={speechBusy()}
                   confirming={recoveringSpeechSave() || speechKey.confirming()}
                   checkFirst={speechKey.checkFirst()}
@@ -2941,9 +2974,22 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                           </Show>
                         </SettingsGroup>
                       </Show>
-                      <Show when={speech() || media() || telegram()}>
+                      <Show when={speech() || media() || telegram() || view()?.trivia || view()?.triviaUnavailable}>
                         <SettingsGroup label="Connections">
-                          <Show when={genius()}>
+                          <Show when={view()?.triviaUnavailable}>
+                            <p class="px-4 py-3 text-sm text-muted-foreground">Song trivia is unavailable.</p>
+                          </Show>
+                          <Show when={view()?.trivia}>
+                            {connection => (
+                              <SettingsRow
+                                name="Song trivia"
+                                kind="Genius and OpenRouter"
+                                onOpen={() => setSettingsDetail("trivia")}
+                                value={{ text: connection().saved ? "Saved, off" : "Not connected" }}
+                              />
+                            )}
+                          </Show>
+                          <Show when={!view()?.trivia && genius()}>
                             {(saved) => (
                               <SettingsRow
                                 name="Genius"
@@ -3011,6 +3057,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                   </Show>
                 }
               >
+                <Match when={settingsDetail() === "trivia" && view()?.trivia}>
+                  {connection => <PairedTrivia view={connection()} send={changeTrivia} onLeave={leaveDetail} />}
+                </Match>
                 <Match when={settingsDetail() === "storage" && media()}>
                   {(storage) => (
                     <StorageStatusPage
