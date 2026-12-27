@@ -1,10 +1,10 @@
-// Unselected Linux playback peer. The installed unit commits to the launcher's
+// Disabled by default. The installed unit commits to the launcher's
 // exact projection. No caller chooses the destination, method or headers.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { lstat, readdir } from "node:fs/promises";
+import { lstat, readdir, readFile, readlink } from "node:fs/promises";
 import { get } from "node:http";
-import { isIPv4 } from "node:net";
+import { isIPv4, Socket } from "node:net";
 import { basename, join } from "node:path";
 import { Readable } from "node:stream";
 import { exact, object } from "../../packages/community/common.ts";
@@ -58,10 +58,13 @@ function playback(host: string, ip: string, token: string) {
 }
 
 async function run() {
-  assert(process.argv.length === 4);
-  const raw = await readPrivateText(process.argv[2]!, 16_384);
+  const installed = process.argv[4] === "--installed";
+  const paired = process.argv.length === 5 && (installed || process.argv[4] === "--paired");
+  assert(process.argv.length === 4 || paired);
+  const raw = await readPrivateText(process.argv[2]!, installed ? 16 * 1024 ** 2 : 16_384);
   assert(hash(raw) === process.argv[3]);
-  const config = object(JSON.parse(raw));
+  const text = installed ? await (await import("../linux/private-live-installed.ts")).installedPlayback(raw) : raw;
+  const config = object(JSON.parse(text));
   exact(config, ["directory", "uid", "identity", "serviceIP", "playbackHash", "playbackTokenFile", "writerInputs"]);
   const { directory, uid, serviceIP, playbackHash, playbackTokenFile, writerInputs } = config;
   assert(typeof directory === "string" && directory === process.env.RUNTIME_DIRECTORY &&
@@ -72,6 +75,17 @@ async function run() {
   assert(typeof writerInputs === "string");
   const masked = await lstat(writerInputs);
   assert(masked.isDirectory() && (masked.mode & 0o777) === 0);
+  // Fail closed even if the manager ignored PrivatePIDs or the original
+  // directory was chmod 000. procfs must show this namespace's init.
+  assert(process.pid === 1 || (process.pid === 2 && process.ppid === 1));
+  const pidNamespace = await readlink("/proc/self/ns/pid");
+  assert(pidNamespace !== "pid:[4026531836]" && pidNamespace === await readlink("/proc/1/ns/pid"));
+  const mounts = (await readFile("/proc/self/mountinfo", "utf8")).split("\n");
+  assert(mounts.some(line => line.split(" ")[4] === writerInputs));
+  const status = await readFile("/proc/self/status", "utf8");
+  assert(/^CapEff:\s+0+$/m.test(status) && /^CapPrm:\s+0+$/m.test(status) && /^NoNewPrivs:\s+1$/m.test(status));
+  await readdir(writerInputs).then(() => assert.fail("private_live_inputs_accessible"),
+    (error: NodeJS.ErrnoException) => assert(error.code === "EACCES"));
   assert(typeof serviceIP === "string" && isIPv4(serviceIP) && typeof playbackTokenFile === "string");
   const token = (await readPrivateText(playbackTokenFile, 1026)).replace(/\r?\n$/, "");
   assert(/^[\x21-\x7e]{32,1024}$/.test(token) && hash(token) === playbackHash, "private_live_auth_invalid");
@@ -86,7 +100,18 @@ async function run() {
     await peer.close();
     throw error;
   }
-  const stop = () => { void peer.close().catch(() => process.exit(1)); };
+  let channel: Socket | undefined;
+  const stop = () => {
+    channel?.destroy();
+    void peer.close().catch(() => process.exit(1));
+  };
+  if (paired) {
+    const control = channel = new Socket({ fd: 0, readable: true, writable: true });
+    control.once("error", () => control.destroy());
+    control.once("close", stop);
+    control.once("data", () => control.destroy());
+    control.write(JSON.parse(reader).bootId);
+  }
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);
 }

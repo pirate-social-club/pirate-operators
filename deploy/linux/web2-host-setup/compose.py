@@ -382,6 +382,25 @@ class ComposeSteps(WriterSteps):
         require(len(data) <= ADMISSION_LIMIT, "host_setup_ens_mirror_admission_unreadable")
         return hashlib.sha256(data).hexdigest()
 
+    def private_writer(self, public):
+        etc = self.h.writer_etc
+        made = self.done["identities"]["identities"]
+        try:
+            site, = json.loads((etc / "sites.json").read_bytes())
+            proxy = json.loads((etc / "public.json").read_bytes())
+            probe = json.loads((etc / "playback-probe.json").read_bytes())
+            writer = {"serviceIP": self.c["serverIpv4"], "serviceHash": made["swarmTokenSha256"],
+                      "playbackHash": site["playbackHash"], "feedOwner": made["addresses"]["live-feed"]}
+            expected = dict(writer, feedOwner=writer["feedOwner"].removeprefix("0x"), id=self.id[:54].rstrip("-"),
+                            allowedOrigins=["https://" + self.c["hostname"]])
+            require(site == expected and proxy["sites"] == [expected] and set(probe) == {"probeReference", "probeSha256"}
+                    and public["swarmNodeUrl"] == "https://" + proxy["writerHost"]
+                    and public["swarmGatewayUrl"] == "https://" + proxy["gatewayHost"], "live_writer_admission_changed")
+            return {"writerHost": proxy["writerHost"], "gatewayHost": proxy["gatewayHost"],
+                    "paidOwner": public["paidOwner"], "privateWriter": {**writer, **probe}}
+        except (OSError, ValueError, KeyError, TypeError):
+            raise Stop("hns_primary_live_refused", next="This site needs a separate local playback right and a known readable piece.") from None
+
     def compose(self):
         facts = self.facts()
         if self.admission_file():
@@ -391,9 +410,16 @@ class ComposeSteps(WriterSteps):
             facts["ensMirrorRootCid"] = self.done["ens"]["rootCid"]
         services, text = self.root / "requests" / "services.json", self.services()
         self.write(services, text, owned=True)
-        writer = self.writer(text)
-        if writer:
-            facts["writer"] = writer
+        if "primary" in facts and "live" in facts["features"]:
+            # Never send the legacy --site request: it replaces the playback right.
+            # No setup option issues this right. Require an existing local one.
+            require(self.writer_here(text), "hns_primary_live_refused",
+                    next="A Handshake primary needs a local writer with a private playback connection.")
+            facts["playback"] = self.private_writer(self.writer_ready())
+        else:
+            writer = self.writer(text)
+            if writer:
+                facts["writer"] = writer
         pin = self.c["services"]["sha256"]
         name = hashlib.sha256((json.dumps(facts, sort_keys=True) + pin).encode()).hexdigest()[:16]
         output = self.root / "public" / ("host-" + name)

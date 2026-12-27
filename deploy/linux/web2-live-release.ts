@@ -3,6 +3,7 @@
  * private-practice release wiring so Live remains an explicit operator opt-in. */
 import assert from "node:assert/strict";
 import { privateFile } from "./backend-state.ts";
+import { isIPv4 } from "node:net";
 import { join } from "node:path";
 import { readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import type { Web2HostAdmission } from "./web2-profile-authority.ts";
@@ -47,6 +48,29 @@ export function validateLiveMigrations(files: Record<string, unknown>) {
     assert(has(name), "web2_live_migration_missing:" + name);
 }
 
+/** Only a local playback peer has a loopback route to this writer. Neither
+ * the service file nor a public ingress can supply the placement. */
+export interface PrivateWriter {
+  serviceIP: string;
+  serviceHash: string;
+  playbackHash: string;
+  feedOwner: string;
+  probeReference: string;
+  probeSha256: string;
+}
+
+export function requirePrivateWriter(value: PrivateWriter | undefined, address: string) {
+  const reason = "hns_primary_live_refused";
+  assert(value && Object.keys(value).sort().join() ===
+    "feedOwner,playbackHash,probeReference,probeSha256,serviceHash,serviceIP" &&
+    isIPv4(address) && value.serviceIP === address &&
+    typeof value.feedOwner === "string" && /^0x(?!0{40}$)[a-f0-9]{40}$/.test(value.feedOwner) &&
+    value.playbackHash !== value.serviceHash, reason);
+  for (const digest of [value.playbackHash, value.serviceHash, value.probeReference, value.probeSha256])
+    assert(typeof digest === "string" && /^(?!0{64}$)[a-f0-9]{64}$/.test(digest), reason);
+  return value;
+}
+
 export type Web2LivePolicySelection =
   | {
       schema: "pirate.web2-live-policy/1";
@@ -62,7 +86,7 @@ export type Web2LivePolicySelection =
       nodeAuthTokenFile?: string;
     } & (
       | { postageBatchId: string; paidOwner?: never; gnosisRpcUrls?: never }
-      | { paidOwner: string; gnosisRpcUrls: readonly [string, string]; postageBatchId?: never }
+      | { paidOwner: string; gnosisRpcUrls: readonly [string, string]; privateWriter?: PrivateWriter; postageBatchId?: never }
     ));
 
 const SECRET_LITERAL_FIELDS = new Set([
@@ -92,7 +116,7 @@ const ENABLED_POLICY_KEYS = new Set([
 
 const PAID_POLICY_KEYS = new Set([
   ...[...ENABLED_POLICY_KEYS].filter(key => key !== "postageBatchId"),
-  "paidOwner", "gnosisRpcUrls",
+  "paidOwner", "gnosisRpcUrls", "privateWriter",
 ]);
 
 const DISABLED_POLICY_KEYS = new Set(["schema", "enabled"]);
@@ -241,6 +265,13 @@ export function validateWeb2LivePolicy(
     const owner = assertNonZeroAddress(raw.paidOwner, "web2_live_paid_owner_invalid");
     assert(owner !== selection.hostWallet.toLowerCase(), "web2_live_paid_host_collision");
     paymentReaders(raw.gnosisRpcUrls, selection.swarmNodeUrl);
+    if (Object.hasOwn(raw, "privateWriter")) {
+      const writer = raw.privateWriter as PrivateWriter;
+      requirePrivateWriter(writer, writer?.serviceIP);
+      assert(selection.nodeAuthTokenFile);
+      const urls = [selection.swarmNodeUrl, selection.swarmGatewayUrl];
+      assert(urls.every(url => new URL(url).origin === url && !new URL(url).port) && urls[0] !== urls[1]);
+    }
   } else {
     assertNonZeroBatchId(selection.postageBatchId, "web2_live_postage_batch_id_invalid");
   }
@@ -319,6 +350,8 @@ export function applyWeb2LiveToGraph(
     );
   }
 
+  if (selectsPaidLive(selection) && selection.privateWriter)
+    graph.privatePlayback = structuredClone(selection.privateWriter);
   graph.applicationBindings = [
     ...graph.applicationBindings,
     { name: "LIVE_HOST_WALLET", text: hostWallet },
@@ -460,6 +493,7 @@ export function requireLiveGraph(policy: Web2RuntimeBindingPolicy, graph: Native
   }, policy.live).graph;
   const selected = (binding: { name: string }) => binding.name.startsWith("LIVE_");
   const projection = (g: NativeGraph) => profileDigest({
+    ...(g.privatePlayback && { privatePlayback: g.privatePlayback }),
     application: g.applicationBindings.filter(selected),
     secrets: g.secretBindings.filter(selected),
     origins: g.allowedOrigins,

@@ -35,14 +35,14 @@ PARTS = {
     "download": "81b9e3a8c546c00c100797a4308d127c5c5017317e5b78160c57dacb312be6d8",
     "updates": "85ee3be9c5c8a7609c5b1c75874b515b9d51082ed22165135f9ff62ace2e5040",
     "choices": "63f82fe7a060d778f62713226c63987ff17fa008ead5ee2d58b88833c07d7174",
-    "host": "471cb451594fc6b682664c4d8030e0cddbf885c87d3e4dfe1cf5019751e3bda9",
+    "host": "140bcf139e8670dfe3da5cd7787e1b7ca7f30d2d3f07cb2813463e9781a0c5ab",
     "record": "dcbcf32ef027a98008b605634145db12e8e8a6f4edd890911f41dfd174029b89",
     "room": "892f0ab71c04e0486f6f625853acbe768156811450d06617413f7edcaa7147f1",
     "space": "85782d04676b703bf105c3590c8f9be37166b5393e71d437c091ec76c6dd33f9",
     "release": "67d0687e9ccb0a940d33dcc7c2b6368ce0235a599d89addf5112bfc3f33a8a56",
     "names": "1634f3f3edb5cf28f32dceb6aed4ce46027d6f5bcbe0175484821e000733ec8a",
     "writer": "07a0799338cb73023593f1b80628f5fe2b6ff894ac45ef8edc7b9cf12cf8f4d3",
-    "compose": "6194105da5654360180c730d992a2ab3b890e7f4cfe85905e4eab40e0e578d1f",
+    "compose": "5cc729586beed9e1281b1ff66cf52bcf71a802174d2abe3829a8ef4dc6de17b5",
     "approval": "2cf826024e42608503b741a80bd27f8349f2cfb8b1bb2426f416f0bd4146cd63",
     "units": "c7f4c72194acf10a6565fde2b6bf19f22e7f58b0149771089ed7e503301171bc",
     "attended": "f87b13d115adfcf9cee494820e998a9b91d278c3517d0ba3a31e1510699f7934",
@@ -250,9 +250,9 @@ def main(args, host):
             if choices:
                 check_return_choice(choices)
             # Never take a recognition credential without its services file.
-            # The primary listener cannot share an installation with a writer.
+            # A primary still needs independent trust before any host step.
             if choices and choices.get("hostnameMode") == "hns-primary":
-                require(PRIMARY_REGISTRAR_SHA256 and "live" not in choices["features"]
+                require(PRIMARY_REGISTRAR_SHA256
                         and ("recognition" not in choices or "services" in choices),
                         "hns_primary_trust_unavailable")
             key = take_key(choices["recognition"]["credentials"]) if choices and "recognition" in choices else None

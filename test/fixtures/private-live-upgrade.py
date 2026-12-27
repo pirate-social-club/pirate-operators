@@ -57,6 +57,9 @@ proxy.write_bytes(good)
 stopped = server()
 stopped.writer_ok = False
 refuses(stopped, "live_writer_not_running")
+(etc / "sites.json").write_text("[]")
+refuses(server(), "live_writer_admission_changed")
+(etc / "sites.json").write_text(json.dumps([site]))
 for reason in ("web2_live_paid_capture_active", "web2_live_paid_replay_unsettled"):
     busy = server()
     busy.live = reason

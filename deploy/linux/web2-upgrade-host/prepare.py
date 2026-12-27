@@ -257,6 +257,9 @@ class Copy:
                     and same(policy.get("generation"), facts["nextGeneration"])
                     and canonical_digest(policy.get("ingress")) == facts["primaryPlacement"]["ingressSha256"],
                     "installed_site_changed")
+            if facts.get("writer") == "here":
+                require(canonical_digest(policy.get("live")) == facts["primaryPlacement"]["liveSha256"],
+                        "installed_site_changed")
         target = policy["target"]
         require("dockerBinaryTransition" not in target and target["dockerSha256"] == self.h.facts["dockerSha256"],
                 "docker_client_change_needs_its_own_operation")

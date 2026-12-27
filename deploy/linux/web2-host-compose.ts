@@ -18,10 +18,11 @@ import { parseSpeechAdmissionPolicy } from "../../services/study-speech-admissio
 import { hash } from "./backend-state.ts";
 import type { CopiedLearning } from "./community-return-names.ts";
 import { hnsEntranceTlsFrom, type HnsRedirectTls } from "./hns-redirect-entrance.ts";
-import { canonicalDigest } from "./installed-records.ts";
+import { canonicalDigest, readPrivateJSON } from "./installed-records.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
 import { publicIngressFrom, type PublicIngress } from "./public-ingress.ts";
-import { requireRegistrarPins } from "./primary-admission.ts";
+import { primaryAdmission, requireRegistrarPins, type PrimaryIdentity } from "./primary-admission.ts";
+import { requirePrivateWriter, type PrivateWriter } from "./web2-live-release.ts";
 import { requireCanonicalTrust } from "./shared-ingress.ts";
 import type { Web2HostAgentConfig } from "./web2-host-agent.ts";
 import { hostEnsMirror, hostMirrors, type HostEnsMirror } from "./web2-host-ens-mirror.ts";
@@ -68,7 +69,7 @@ export interface HostFacts {
   reportUrl?: string;
   /** The optional Handshake name that redirects to this site. */
   redirect?: HnsRedirectTls;
-  /** Private host selection only. No setup input supplies or admits this yet. */
+  /** A primary still requires independent registrar admission. */
   primary?: HnsRedirectTls;
   /** The amounts that upgrades of a community that comes back had raised. */
   speechUnits?: SpeechRaises;
@@ -76,6 +77,8 @@ export interface HostFacts {
   learning?: CopiedLearning;
   /** This community comes back from a copy, so its publisher has paid for posts already. */
   returning?: true;
+  /** Existing local admission. It is never a public writer listener. */
+  playback?: { writerHost: string; gatewayHost: string; paidOwner: string; privateWriter: PrivateWriter };
   /** The Swarm writer on this same server, as its own installer reported it. */
   writer?: { writerHost: string; gatewayHost: string; paidOwner: string; siteNetwork: string };
 }
@@ -266,19 +269,26 @@ export function selectHostTls(facts: Pick<HostFacts, "primary" | "redirect" | "w
   return { kind: "hns-primary", entrance: hnsEntranceTlsFrom(facts.primary) };
 }
 
-type HostIngressFacts = Pick<HostFacts, "schema" | "hostname" | "features" | "primary" | "redirect" | "writer" | "serverIpv4"> & {
+type HostIngressFacts = Pick<HostFacts, "schema" | "hostname" | "features" | "primary" | "redirect" | "writer" | "playback" | "serverIpv4"> & {
   paths: Pick<HostFacts["paths"], "state" | "caddy">;
   ports: Pick<HostFacts["ports"], "upstream">;
 };
 
 /** Describe the listener. Only setup can admit it into the binding policy. */
-export async function composeHostIngress(facts: HostIngressFacts, identities: Pick<HostIdentities, "hostname" | "upstreamCaSha256">) {
+export async function composeHostIngress(facts: HostIngressFacts, identities: Pick<HostIdentities, "hostname" | "upstreamCaSha256">,
+  verified?: { hostFingerprint: string; identities: HostIdentities }) {
   const { paths, hostname } = facts;
   insist(facts.schema === "pirate.web2-host-facts/1" && identities.hostname === hostname, "host_setup_facts_invalid");
   const tls = selectHostTls(facts);
-  assert(tls.kind !== "hns-primary" || !facts.features.includes("live"), "hns_primary_live_refused");
+  const privateLive = tls.kind === "hns-primary" && facts.features.includes("live");
+  if (privateLive) {
+    const writer = requirePrivateWriter(facts.playback?.privateWriter, facts.serverIpv4);
+    assert(verified && verified.identities === identities && writer.serviceHash === verified.identities.swarmTokenSha256 &&
+      writer.feedOwner === verified.identities.addresses["live-feed"], "hns_primary_live_refused");
+    tls.placement = { ipv4: facts.serverIpv4, ipv6: null, hostFingerprint: verified.hostFingerprint };
+  } else assert(!facts.playback, "private_live_requires_primary");
   const at = (...parts: string[]) => join(paths.state, ...parts);
-  return publicIngressFrom({
+  const ingress = publicIngressFrom({
     schema: "pirate.linux-public-ingress/1", origin: "https://" + hostname, upstream: hostUpstream(facts.ports.upstream),
     upstreamServerName: hostname, upstreamCaFile: at("inputs", "upstream-ca.crt"), upstreamCaSha256: identities.upstreamCaSha256,
     executable: paths.caddy, executableSha256: await fileDigest(paths.caddy), configurationFile: at("Caddyfile"),
@@ -288,6 +298,15 @@ export async function composeHostIngress(facts: HostIngressFacts, identities: Pi
     ...(facts.writer ? { writer: { writerHost: facts.writer.writerHost, gatewayHost: facts.writer.gatewayHost,
       siteNetwork: facts.writer.siteNetwork, siteIpv4: facts.serverIpv4 } } : {}),
   });
+  if (privateLive) {
+    // A challenge-only start is insufficient for this selection. The public
+    // listener independently checks the actual enrolled identity on every boot.
+    const approval = await readPrivateJSON<{ body: PrimaryIdentity }>(at("wizard", "primary-approval.json"), 8192)
+      .catch(() => { throw Error("hns_primary_approval_missing"); });
+    const refusal = await primaryAdmission(ingress, { ...approval.body, communityId: verified!.identities.communityId }, true);
+    if (refusal) throw Error(refusal);
+  }
+  return ingress;
 }
 
 export async function composeHost(input: {
@@ -319,7 +338,7 @@ export async function composeHost(input: {
 
   let live: Json | undefined;
   if (has("live")) {
-    const { writer } = facts;
+    const writer = facts.playback ?? facts.writer;
     // The writer on this server names itself, so the services file must not.
     const chosen = writer ? { ...fields(row.live, ["hostWallet", "gnosisRpcUrls"]), swarmNodeUrl: "https://" + writer.writerHost,
       swarmGatewayUrl: "https://" + writer.gatewayHost, paidOwner: writer.paidOwner } : object(row.live);
@@ -327,6 +346,7 @@ export async function composeHost(input: {
     const selected = fields(chosen, ["hostWallet", "swarmNodeUrl", "swarmGatewayUrl",
       ...(paid ? ["paidOwner", "gnosisRpcUrls"] : ["postageBatchId"])]);
     live = { schema: "pirate.web2-live-policy/1", enabled: true, ...selected,
+      ...(facts.playback && { privateWriter: facts.playback.privateWriter }),
       feedKeyFile: input_("live-feed.hex"), nodeAuthTokenFile: input_("swarm-auth.txt") };
     origins.push(selected.swarmNodeUrl, ...(paid ? selected.gnosisRpcUrls as string[] : []));
   }
@@ -410,10 +430,10 @@ export async function composeHost(input: {
     application: { role: "application", module: "application.mjs", sha256: bootstrap.files["application.mjs"],
       source: applicationSource, sourceSha256: bootstrap.files["source/" + applicationSource] },
   };
-  const ingress = await composeHostIngress(facts, identities);
   const machineId = (await readFile("/etc/machine-id", "utf8")).trim();
   insist(/^[a-f0-9]{32}$/.test(machineId), "host_setup_machine_id_invalid");
   const hostFingerprint = canonicalDigest({ machineId, daemonId: facts.daemonId, installationId, stateRoot: paths.state });
+  const ingress = await composeHostIngress(facts, identities, { identities, hostFingerprint });
   if (ingress.tls.kind === "hns-primary")
     ingress.tls.placement = { ipv4: facts.serverIpv4, ipv6: null, hostFingerprint };
   requireCanonicalTrust(ingress);

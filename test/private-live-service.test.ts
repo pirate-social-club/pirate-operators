@@ -165,7 +165,7 @@ test("the program binds one fresh reader to the local writer and frees all stall
   const proxy: Server = startProxy({ ...pins, sites: [current, older, second] }, { beePort: address.port });
   servers.push(proxy);
   await once(proxy, "listening");
-  function direct(path: string, bearer = token, method = "GET", headers: Record<string, string | string[]> = {}) {
+  function direct(path: string, bearer = token, method = "GET", headers: import("node:http").OutgoingHttpHeaders = {}) {
     return new Promise<number>((resolve, reject) => {
       request({ host: "127.0.0.1", port: WRITER_PORT, path, method, agent: false,
         headers: { host: writerHost, "x-real-ip": serviceIP, authorization: "Bearer " + bearer, ...headers } }, res => {
@@ -231,8 +231,9 @@ test("the program binds one fresh reader to the local writer and frees all stall
     const args = [program, config, plan.digest, ...(control ? ["--paired"] : [])];
     const stdio: (Socket | "pipe")[] = [control ?? "pipe", "pipe", "pipe"];
     // Model the unit's inaccessible inputs directory. The hosted root runner needs a private mount.
-    const child = isolate && process.geteuid!() === 0
-      ? spawn("unshare", ["--mount", ...(privatePids ? ["--pid", "--fork", "--kill-child", "--mount-proc"] : []), "sh", "-ec", 'mount -t tmpfs -o mode=000 none "$1" && shift && exec "$@"',
+    const map = process.geteuid!() === 0 ? [] : ["--user", "--map-current-user", "--keep-caps"];
+    const child = isolate
+      ? spawn("unshare", [...map, "--mount", ...(privatePids ? ["--pid", "--fork", "--kill-child", "--mount-proc"] : []), "sh", "-ec", 'mount -t tmpfs -o mode=000 none "$1" && shift && exec setpriv --no-new-privs --bounding-set=-all "$@"',
         "sh", inputs, process.execPath, ...args], { env, stdio })
       : spawn(process.execPath, args, { env });
     children.add(child);
@@ -244,7 +245,6 @@ test("the program binds one fresh reader to the local writer and frees all stall
       return code;
     });
     function signal(name: NodeJS.Signals) {
-      if (process.geteuid!() !== 0) return child.kill(name);
       const pid = Number(readFileSync("/proc/" + child.pid + "/task/" + child.pid + "/children", "utf8").trim());
       assert(pid > 1);
       return process.kill(pid, name);

@@ -17,7 +17,7 @@ import type { Web2BootstrapRelease } from "./installed-release.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { requireNoFreeLive, requireSettledPaidLive } from "./web2-live-paid-state.ts";
-import { selectsPaidLive } from "./web2-live-release.ts";
+import { requirePrivateWriter, selectsPaidLive, validateWeb2LivePolicy } from "./web2-live-release.ts";
 import { requireNoOldRewardPayment } from "./web2-reward-payment-state.ts";
 import { renderSystemdSystemUnit, resolveSystemdBootExecStart } from "./web2-host-provision.ts";
 import { UPGRADE_DATABASE_COPIES } from "../../packages/community-media/room.ts";
@@ -59,6 +59,20 @@ const actions = {
       join(policy.bindingDirectory, "web2-original.json"), MAX), boot.trust);
     const primary = policyPrimary(policy);
     const endpoint = primary && await primaryLocalEndpoint(primary);
+    const live = policy.live;
+    let localPlayback;
+    if (primary && live?.enabled) {
+      assert(selectsPaidLive(live) && policy.ingress.tls.kind === "hns-primary" &&
+        policy.ingress.tls.placement?.ipv4 === backend.dns.serverIpv4, "hns_primary_live_refused");
+      const writer = requirePrivateWriter(live.privateWriter, backend.dns.serverIpv4);
+      validateWeb2LivePolicy(live);
+      const { serviceIP, serviceHash, playbackHash, feedOwner } = writer;
+      const site = { id: primary.hnsHostname.replaceAll(".", "-").slice(0, 54).replace(/-+$/, ""),
+        serviceIP, serviceHash, playbackHash, feedOwner: feedOwner.slice(2), allowedOrigins: [policy.origin] };
+      localPlayback = { liveSha256: canonicalDigest(live), writerSha256: canonicalDigest({
+        sites: [site], writerHost: new URL(live.swarmNodeUrl).hostname, gatewayHost: new URL(live.swarmGatewayUrl).hostname,
+      }) };
+    } else if (selectsPaidLive(live)) assert(!live.privateWriter, "private_live_requires_primary");
     const { frontPort, innerPort, wizardDirectory } = await readPrivateJSON<{
       frontPort: number; innerPort: number; wizardDirectory: string;
     }>(boot.runtimeProfileFile, MAX);
@@ -82,6 +96,7 @@ const actions = {
         primaryAddress: endpoint.address,
         hostnameMode: "hns-primary",
         primaryPlacement: {
+          ...localPlayback,
           ingressSha256: canonicalDigest(policy.ingress),
           records: redirectRecords(primary, backend.dns.serverIpv4),
         },
@@ -91,7 +106,7 @@ const actions = {
         ...(endpoint && { primary: { name: endpoint.name, ...endpoint.identity } }),
         ens: policy.ensMirrorAdmissionSha256 !== undefined || backend.ensMirrorAdmissionFile !== undefined,
       },
-      writer: selectsPaidLive(policy.live) ? (policy.ingress.writer !== undefined ? "here" : "elsewhere") : null,
+      writer: selectsPaidLive(policy.live) ? (localPlayback || policy.ingress.writer !== undefined ? "here" : "elsewhere") : null,
       containers: policy.target.containers.map(({ key, name, user, argv, network, ports }) => ({ key, name, user, argv, network, ports })),
     };
   },

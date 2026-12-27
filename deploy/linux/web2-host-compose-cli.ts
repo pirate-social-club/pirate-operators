@@ -2,6 +2,8 @@
 /** Service-account half of web2-host-setup-cli.py. Each action reads one
  * private request file, so no value reaches the command line, and prints one
  * line of public JSON. Errors are fixed codes without paths or contents. */
+import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+import { playbackUnits } from "./private-live-service.ts";
 import { requireRegistrarPins } from "./primary-admission.ts";
 import assert from "node:assert/strict";
 import { constants } from "node:fs";
@@ -90,10 +92,18 @@ async function compose(request: ComposeRequest) {
   await mkdir(stage, { mode: 0o700 });
   const digests: Record<string, string> = {};
   for (const [name, value] of Object.entries({
+    ...(facts.playback && { "private-live.json": { policy: files.provision.bindingPolicyBody, identities,
+      trust: request.issuer.trust, writerFiles: Object.fromEntries(
+        ["bee-proxy.mjs", "viewer-pieces.mjs", "install-writer.py", "one_server.py", "writer_binding.py"].map(
+          name => [name, bootstrap.files["source/deploy/bee-writer/" + name]])) } }),
     "provision.json": files.provision, "temporary-agent.json": files.temporaryAgent, "agent.json": files.agent,
     "funding.json": files.funding, "lifetimes.json": files.lifetimes, "preflight.json": files.preflight, "application-profile.json": files.applicationProfile,
   })) digests[name] = await write(join(stage, name), value);
   const policy = files.provision.bindingPolicyBody;
+  if (facts.playback) {
+    digests["private-live-units.json"] = await write(join(stage, "private-live-units.json"),
+      playbackUnits(policy as Web2RuntimeBindingPolicy, digests["private-live.json"]!));
+  }
   const saved = { files: digests, review: {
     installationId: facts.installationId, origin: policy.origin, serverIpv4: facts.serverIpv4, features: facts.features,
     communityId: identities.communityId, addresses: identities.addresses,

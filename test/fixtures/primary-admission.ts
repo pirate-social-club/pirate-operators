@@ -178,7 +178,23 @@ try {
       results.push("stopped polling");
     } finally { await page.settled(); await listener.stop(); }
   } else if (mode === "upgrade") {
+    const { composeHostIngress } = await import("../../deploy/linux/web2-host-compose.ts");
+    const local = { serviceIP: placement.ipv4, serviceHash: "2".repeat(64), playbackHash: "3".repeat(64),
+      feedOwner: "0x" + "4".repeat(40), probeReference: "5".repeat(64), probeSha256: "6".repeat(64) };
+    const identities = { hostname, communityId, upstreamCaSha256: f.ingress.upstreamCaSha256,
+      swarmTokenSha256: local.serviceHash, addresses: { "live-feed": local.feedOwner } } as
+      import("../../deploy/linux/web2-host-keys.ts").HostIdentities;
+    const compose = (privateWriter = local) => composeHostIngress({
+      schema: "pirate.web2-host-facts/1", hostname, primary: entrance, serverIpv4: placement.ipv4, features: ["live"],
+      paths: { state: config, caddy: f.ingress.executable }, ports: { upstream: Number(new URL(f.ingress.upstream).port) },
+      playback: { privateWriter, writerHost: "writer.example", gatewayHost: "gateway.example", paidOwner: "0x" + "7".repeat(40) },
+    }, identities, { identities, hostFingerprint: placement.hostFingerprint });
+    await assert.rejects(compose(), /hns_primary_approval_missing/);
     await acceptPrimaryApproval(p, ids, good);
+    await assert.rejects(compose({ ...local, playbackHash: local.serviceHash }), /hns_primary_live_refused/);
+    const selected = await compose();
+    assert.deepEqual(selected.tls, p.tls);
+    assert(!Object.hasOwn(selected, "writer"));
     const listener = await launch();
     try {
       assert.equal(await read("/health"), 200);
