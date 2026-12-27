@@ -12,6 +12,7 @@
 // 11. a refusal of the service's own access ends songs, or is charged again and again
 import assert from "node:assert/strict";
 import test from "node:test";
+import { localCanonicalCommunity } from "../packages/recognition/canonical-community.ts";
 import { ReservationStore } from "../packages/recognition/reservation-store.ts";
 import type { CommunityFeed } from "../packages/community/application-api.ts";
 import { communityQueue } from "../services/community-application.ts";
@@ -88,10 +89,37 @@ for (const [name, reason, deletes, fail] of [
 
 // A lost reply can cause a second upload under the same charge, premature
 // adoption of a title alone, or a song stuck even after its file is identified.
-for (const restored of [true, false]) test(`lost upload with a title alone after restart: ${restored ? "the same file reaches the feed" : "the author learns it is unresolved"}`, { timeout: 300_000 }, async t => {
-  const s = await stallFixture({ windowSeconds: DAYS });
+// Retry preparation can forget the first send. On a repost, an incomplete
+// marker can make the current file look like one from an earlier enrollment.
+for (const [name, retry, repost, partial, restored] of [
+  ["lost upload with a title alone after restart: the same file reaches the feed", null, false, null, true],
+  ["lost upload with a title alone after restart: the author learns it is unresolved", null, false, null, false],
+  ["a title appears after the retry cannot read audio", "audio", false, null, true],
+  ["a title appears after a pre-send release of the retry", "release", false, null, true],
+  ["a missing enrollment cannot identify even the first upload", null, false, "missing", true],
+  ["a repost with a missing enrollment", null, true, "missing", true],
+  ["a repost with a malformed enrollment", null, true, "malformed", true],
+  ["a repost with a later enrollment", null, true, "later", true],
+] as const) test(name, { timeout: 300_000 }, async t => {
+  let release = false;
+  const s = await stallFixture({ windowSeconds: DAYS, ...(retry === "release" ? {
+    providerTimer: {
+      set() { if (release) throw Error("simulated failure arming the retry deadline"); },
+      clear() {},
+    },
+  } : {}) });
   t.after(() => s.f.dispose());
   const app = s.f.apps[0]!, db = app.f.community.db;
+  let previous: Song | undefined;
+  if (repost) {
+    s.upload.push(html(422));
+    previous = await s.song();
+    await ended(s, previous);
+    await removal(s);
+    assert.equal((await recording(s)).state, "deleted");
+    s.f.wakes.length = 0;
+  }
+  const priorUploads = s.sent.uploads, priorCharges = await s.read("quota_charges");
   // Keep the scheduler's revision on every delivery, including after a lost wake.
   const wakes: PublicationWakeMessage[] = [];
   app.env.JOBS.send = async message => {
@@ -114,22 +142,35 @@ for (const restored of [true, false]) test(`lost upload with a title alone after
     if (wakes.length) await deliver();
   };
   const song = await submit(s.f);
-  let marker: unknown;
-  s.upload.push(lands(s, [file => { marker = file.user_defined; delete file.user_defined; }], lost));
+  let marker: Row | undefined;
+  s.upload.push(lands(s, [file => {
+    marker = file.user_defined as Row;
+    if (!partial) delete file.user_defined;
+    else {
+      const listed = { ...marker };
+      if (partial === "missing") delete listed.enrollment;
+      else listed.enrollment = partial === "malformed" ? "invalid" : Number(marker.enrollment) + 1;
+      file.user_defined = listed;
+    }
+  }], lost));
   await deliver();
   await s.f.deliverShared();
   await s.f.deliverShared();
   const original = await recording(s), [file] = s.f.files.values();
   assert.ok(file && marker);
-  assert.deepEqual([original.state, s.sent.uploads, s.f.files.size], ["upload_unknown", 1, 1]);
+  const deleted = (await s.read("events")).find(e => e.kind === "deleted");
+  assert.equal(marker.enrollment, previous ? deleted!.event_id : 0);
+  if (previous) assert.ok(Number(marker.enrollment) > 0);
+  assert.deepEqual([original.state, s.sent.uploads - priorUploads, s.f.files.size], ["upload_unknown", 1, 1]);
   const charges = await s.read("quota_charges");
+  const currentJobs = async () => (await rows(db, "publication_jobs")).filter(j => j.job_id !== previous?.jobId);
   const counts = async () => {
-    const quota = await s.read("quota_charges"), jobs = await rows(db, "publication_jobs");
+    const quota = (await s.read("quota_charges")).slice(priorCharges.length), jobs = await currentJobs();
     const feed = await app.call("/api/feed");
     assert.equal(feed.status, 200);
     const posts = (await feed.json() as CommunityFeed).posts;
     assert.deepEqual(jobs.map(j => [j.job_id, j.submission_id]), [[song.jobId, song.submissionId]]);
-    const result = { uploads: s.sent.uploads, operations: new Set(quota.map(q => q.operation_id)).size,
+    const result = { uploads: s.sent.uploads - priorUploads, operations: new Set(quota.map(q => q.operation_id)).size,
       charges: quota.length, jobs: jobs.length, posts: posts.length, broadcasts: app.f.posts.broadcasts() };
     t.diagnostic(JSON.stringify(result));
     return { result, posts, phase: jobs[0]!.phase };
@@ -137,22 +178,47 @@ for (const restored of [true, false]) test(`lost upload with a title alone after
   // Discard in-flight messages. Both queues have to recover from their journals.
   wakes.length = s.f.wakes.length = 0;
   s.clock.offset += minutes(11);
+  const firstListing = async () => {
+    const before = s.f.counts.lookups;
+    await s.f.recoverShared();
+    for (let i = 0; i < 6 && s.f.wakes.length && s.f.counts.lookups === before; i++) await s.f.deliverShared();
+    assert.equal(s.f.counts.lookups - before, 1);
+  };
+  if (retry) {
+    // The provider received the file, but its listing is still empty. Stop
+    // either at the audio read or after the retry commits, before transport.
+    s.f.files.clear();
+    const community = app.f.configuration.communityId;
+    let reads = 0;
+    if (retry === "audio") {
+      const { beginAttempt, ...ports } = localCanonicalCommunity(app.f.canonicalPorts);
+      s.f.communityOverrides.set(community, { ...ports, async audio() {
+        reads++;
+        throw Error("simulated audio outage");
+      } });
+    } else release = true;
+    await firstListing();
+    const released = (await s.read("events")).filter(e => e.kind === "upload_released");
+    assert.deepEqual([reads, released.length, s.sent.uploads], [release ? 0 : 1, release ? 1 : 0, 1]);
+    s.f.communityOverrides.delete(community);
+    release = false;
+    s.f.files.set("visible", file);
+    s.f.wakes.length = 0;
+    s.clock.offset += minutes(3);
+  }
   s.f.restart();
   // Observe the first listing before a later verification can add its charge.
-  const before = s.f.counts.lookups;
-  await s.f.recoverShared();
-  for (let i = 0; i < 6 && s.f.wakes.length && s.f.counts.lookups === before; i++) await s.f.deliverShared();
-  assert.ok(s.f.counts.lookups > before);
+  await firstListing();
   await recoverCommunityJobs(db, app.env.JOBS, s.now());
   await deliver();
   const pending = { uploads: 1, operations: 2, charges: 4, jobs: 1, posts: 0, broadcasts: 0 };
   assert.deepEqual((await counts()).result, pending);
   assert.deepEqual(await s.read("quota_charges"), charges);
   const waiting = await recording(s);
-  assert.equal((await s.read("reservations")).length, 1);
+  assert.equal((await s.read("reservations")).length, previous ? 2 : 1);
   assert.deepEqual([waiting.state, waiting.provider_file_id, waiting.recording_id], ["upload_unknown", null, original.recording_id]);
   if (restored) {
-    file.user_defined = marker;
+    file.user_defined = previous ? { ...marker, enrollment: String(marker.enrollment) } : marker;
     s.hear(String(file.acr_id));
   } else {
     for (let i = 0; i < 11; i++) {
@@ -164,7 +230,7 @@ for (const restored of [true, false]) test(`lost upload with a title alone after
   }
   for (let i = 0; i < 30; i++) {
     await tick();
-    if (["published", "failed"].includes(String((await rows(db, "publication_jobs"))[0]!.phase))) break;
+    if (["published", "failed"].includes(String((await currentJobs())[0]!.phase))) break;
   }
   const { result, posts, phase } = await counts();
   assert.equal(s.sent.deletes, 0);

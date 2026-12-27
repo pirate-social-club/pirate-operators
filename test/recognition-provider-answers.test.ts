@@ -274,3 +274,12 @@ test("a file is recognized by its enrollment number when the provider gives it b
   await s.until(5);
   assert.deepEqual([await s.state(), s.sent.uploads.length], ["ready", 1]);
 });
+
+for (const enrollment of [0, "0"]) test(`an earlier enrollment (zero as ${typeof enrollment}) leaves the current upload absent`, async t => {
+  const s = await gate(t, {
+    upload: during(1, lost), keeps: 1,
+    listing: () => listed(file => file.id === 1 ? { ...file, user_defined: { ...(file.user_defined as Row), enrollment } } : file),
+  });
+  await s.until(12);
+  assert.deepEqual([await s.state(), s.sent.uploads, await s.charged()], ["ready", [0, 10], 2]);
+});
