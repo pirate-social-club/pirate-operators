@@ -168,7 +168,7 @@ test("paged replies, Back, refusal and an uncertain send keep the right draft an
   await expect(page.getByText("Couldn’t save this change.")).toBeVisible();
   await expect(reply).toHaveValue("  Last verse ");
   await send.click();
-  await page.getByRole("button", { name: "Retry change" }).click();
+  await page.getByRole("button", { name: "Send reply again" }).click();
   await expect(page.getByText("Last verse", { exact: true })).toBeVisible();
   await expect(draft).toHaveValue("Keep this");
   expect(writes).toHaveLength(3);
@@ -258,13 +258,72 @@ for (const label of ["Delete", "Remove"]) {
         await expect(page.getByText(row.body)).toHaveCount(0);
       }
     }
-    await expect(retry).toBeEnabled();
+    await expect(options).toBeEnabled();
+    await expect(retry).toHaveCount(0);
     expect(writes).toHaveLength(1);
-    await retry.click();
+    await options.click();
+    await page.getByRole("menuitem", { name: label }).click();
     await expect(uncertain).toHaveCount(0);
     await expect(draft).toBeEditable();
     await expect(draft).toHaveValue("Keep this draft");
     expect(writes).toEqual([writes[0], writes[0]]);
+  });
+}
+
+for (const initial of ["Remove", "Delete"]) {
+  test(`losing ${initial} first cannot switch the next moderation choice on refresh`, async ({ page }) => {
+    await serveCommunity(page, true, false, false, "strict-origin", { songs: true, operator: true });
+    const remove = { ...first, authorId: "0x" + "b".repeat(64), handle: "visitor", moderation: "remove" };
+    const own = { ...second, parentId: null, moderation: "delete" };
+    const [earlier, later] = initial === "Remove" ? [remove, own] : [own, remove];
+    let visible = earlier;
+    const writes: string[] = [];
+    await page.route(origin + post, route => {
+      const request = route.request();
+      if (request.method() === "GET")
+        return route.fulfill({ json: { ...member, commentCount: 1, comments: [visible] } });
+      writes.push(request.postData()!);
+      if (writes.length === 1) visible = later;
+      if (writes.length <= 2) return route.abort("failed");
+      const command = request.postDataJSON();
+      if (writes.length === 3) visible = later;
+      return route.fulfill({ json: { requestId: command.requestId, targetId: command.commentId } });
+    });
+    await page.goto(songUrl);
+    const choose = async (row: typeof earlier) => {
+      await expect(page.getByText(row.body)).toBeVisible();
+      await page.getByRole("button", { name: "Comment options" }).click();
+      await page.getByRole("menuitem", { name: row.moderation === "delete" ? "Delete" : "Remove" }).click();
+    };
+    await choose(earlier);
+    await choose(later);
+    await expect.poll(() => writes.length).toBe(2);
+    await expect(page.getByText(/Couldn’t confirm your change/)).toBeVisible();
+    const original = writes.slice();
+    for (const [index, row] of [earlier, later].entries())
+      expect(JSON.parse(original[index]!)).toEqual({ communityId, authorId: ownerAuthorId,
+        kind: row.moderation, commentId: row.id, requestId: expect.any(String) });
+    expect(JSON.parse(original[0]!).requestId).not.toBe(JSON.parse(original[1]!).requestId);
+
+    visible = earlier;
+    // Exercise the old two-tap failure as well as the explicit row selection.
+    const generic = page.getByRole("button", { name: "Retry change" });
+    if (await generic.isVisible()) await generic.click();
+    else await choose(later);
+    await expect(page.getByText(earlier.body)).toBeVisible();
+    expect(writes).toEqual(original);
+    if (await generic.isVisible()) {
+      await generic.click();
+      await expect(page.getByText(/Couldn’t confirm your change/)).toBeVisible();
+    }
+    expect(writes).toEqual(original);
+    await expect(generic).toHaveCount(0);
+    await choose(earlier);
+    await expect(page.getByText(later.body)).toBeVisible();
+    expect(writes).toEqual([...original, original[0]]);
+    await choose(later);
+    await expect(page.getByText(/Couldn’t confirm your change/)).toHaveCount(0);
+    await expect.poll(() => writes.slice(2)).toEqual(original);
   });
 }
 
@@ -519,6 +578,48 @@ test("a removed parent leaves the refused reply readable and separate from the r
     body: "Keep this reply", requestId: expect.any(String) }]);
 });
 
+test("a returning uncertain reply cannot displace a draft whose parent just vanished", async ({ page }) => {
+  await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+  const newer = { ...first, id: "newer", body: "Newer comment" };
+  let visible = first;
+  const writes: string[] = [];
+  await page.route(origin + post, route => {
+    const request = route.request();
+    if (request.method() === "GET")
+      return route.fulfill({ json: { ...member, comments: [visible], commentCount: 1 } });
+    writes.push(request.postData()!);
+    if (writes.length === 1) {
+      visible = newer;
+      return route.abort("failed");
+    }
+    return route.fulfill({ json: { requestId: request.postDataJSON().requestId, targetId: "saved" } });
+  });
+  await page.goto(songUrl);
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const reply = page.getByRole("textbox", { name: "Add a reply" });
+  await button("Reply").click();
+  await reply.fill("Unconfirmed first reply");
+  await button("Send reply").click();
+  await expect(page.getByText(newer.body)).toBeVisible();
+  await button("Cancel").click();
+  await button("Reply").click();
+  await reply.fill("Keep the newer draft");
+  visible = first;
+  await button("Retry comments").click();
+  await expect(page.getByText(first.body)).toBeVisible();
+  await expect(reply).toHaveValue("Keep the newer draft");
+  await expect(page.getByText(/You can copy your reply/)).toBeVisible();
+  await expect(button("Send reply")).toBeDisabled();
+  await button("Cancel").click();
+  await expect(page.getByRole("textbox", { name: "Add a comment" })).toBeEditable();
+  expect(writes).toHaveLength(1);
+  await button("Reply").click();
+  await expect(reply).toHaveValue("Unconfirmed first reply");
+  await button("Send reply again").click();
+  await expect(page.getByRole("textbox", { name: "Add a comment" })).toBeEditable();
+  expect(writes).toEqual([writes[0], writes[0]]);
+});
+
 test("a lost reply waits for its missing parent and follows it onto a later page", async ({ page }) => {
   await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
   const writes: string[] = [];
@@ -540,7 +641,7 @@ test("a lost reply waits for its missing parent and follows it onto a later page
   await page.goto(songUrl);
   const root = page.getByRole("textbox", { name: "Add a comment" });
   const reply = page.getByRole("textbox", { name: "Add a reply" });
-  const retry = page.getByRole("button", { name: "Retry change" });
+  const retry = page.getByRole("button", { name: "Send reply again" });
   await root.fill("Separate draft");
   await page.getByRole("button", { name: "Reply", exact: true }).click();
   await reply.fill("Unconfirmed reply");
@@ -549,7 +650,7 @@ test("a lost reply waits for its missing parent and follows it onto a later page
   await expect(page.getByText(/Couldn’t confirm your change/)).toBeVisible();
   await expect(reply).toHaveValue("Unconfirmed reply");
   await expect(reply).not.toBeEditable();
-  await expect(retry).toHaveCount(0);
+  await expect(retry).toBeDisabled();
   await page.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(root).toHaveValue("Separate draft");
   await expect(root).toBeEditable();
@@ -586,7 +687,7 @@ test("a refused retry after a lost receipt keeps the command until acknowledged"
   await page.goto(songUrl);
   const draft = page.getByRole("textbox", { name: "Add a comment" });
   const send = page.getByRole("button", { name: "Send comment" });
-  const retry = page.getByRole("button", { name: "Retry change" });
+  const retry = page.getByRole("button", { name: "Send comment again" });
   await draft.fill("  One comment  ");
   await send.click();
   await expect(page.getByText("One comment", { exact: true })).toBeVisible();
@@ -595,7 +696,7 @@ test("a refused retry after a lost receipt keeps the command until acknowledged"
   await expect(retry).toBeEnabled();
   await expect(draft).toHaveValue("  One comment  ");
   await expect(draft).not.toBeEditable();
-  await expect(send).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Send comment", exact: true })).toHaveCount(0);
   await retry.click();
   await expect(draft).toHaveValue("");
   await expect(draft).toBeEditable();
@@ -706,7 +807,7 @@ test("More detects a changed account cookie and keeps an uncertain reply with it
   const reply = page.getByRole("textbox", { name: "Add a reply" });
   const more = page.getByRole("button", { name: "More comments" });
   const options = page.getByRole("button", { name: "Comment options" });
-  const retry = page.getByRole("button", { name: "Retry change" });
+  const retry = page.getByRole("button", { name: "Send reply again" });
   const reload = page.getByRole("button", { name: "Retry comments" });
   await root.fill("Root draft");
   page.on("request", request => {
@@ -813,7 +914,7 @@ for (const status of [404, 405]) {
       const reply = page.getByRole("textbox", { name: "Add a reply" });
       const button = (name: string) => page.getByRole("button", { name, exact: true });
       const reload = button("Retry comments");
-      const retry = button("Retry change");
+      const retry = button("Send reply again");
       await root.fill("Different draft");
       await button("Reply").click();
       await reply.fill("Private reply");
@@ -860,7 +961,7 @@ for (const status of [404, 405]) {
           await expect(root).toHaveValue("Different draft");
         } else {
           await expect(retry).toBeEnabled();
-          await expect(button("Send reply")).toBeDisabled();
+          await expect(button("Send reply")).toHaveCount(0);
           expect(writes).toHaveLength(1);
           if (outcome === "lost") {
             await retry.click();
@@ -940,7 +1041,7 @@ for (const comment of [false, true]) {
     await group(other).getByRole("button", { name: "Downvote" }).click();
     await expect(group(other).getByRole("button", { name: "Downvote" })).toHaveAttribute("aria-pressed", "true");
     await group(page).getByRole("button", { name: "Upvote" }).click();
-    const retry = page.getByRole("button", { name: "Retry change" });
+    const retry = page.getByRole("button", { name: "Retry comments" });
     if (comment) {
       await expect(page.getByRole("button", { name: "Retry comments" })).toBeEnabled();
       await page.evaluate(() => { location.hash = "/songs"; });
@@ -949,11 +1050,18 @@ for (const comment of [false, true]) {
       await expect(page.getByRole("button", { name: "Retry comments" })).toBeEnabled();
       await page.route(accountsOrigin + post, route => route.fulfill({ json: verified }), { times: 1 });
       await page.getByRole("button", { name: "Retry comments" }).click();
-      await retry.click();
+      const up = group(page).getByRole("button", { name: "Upvote" });
+      await up.click();
       await expect(page.getByText("First verse")).toHaveCount(0);
       await expect(retry).toBeEnabled();
-      await expect(draft).not.toBeEditable();
+      await expect(draft).toBeEditable();
+      await expect(up).toHaveCount(0);
+      expect(writes).toHaveLength(3);
+      await page.route(accountsOrigin + post, route => route.fulfill({ json: verified }), { times: 1 });
       await retry.click();
+      await expect(up).toBeEnabled();
+      expect(writes).toHaveLength(3);
+      await up.click();
     }
     await expect(group(page).getByRole("button", { name: "Downvote" })).toHaveAttribute("aria-pressed", "true");
     await expect(draft).toBeEditable();

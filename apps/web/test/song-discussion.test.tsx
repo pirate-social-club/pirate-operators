@@ -92,7 +92,8 @@ test.each(["cancel", ...invalidated, "unverified", "changed version", "verified"
 
 // The sign-in callback can finish after the recovery GET. Neither should
 // start command verification for a vote made before the interruption.
-test("late sign-in confirmation cannot turn Retry comments into a vote", async () => {
+test.each([503, 404, 405])("Retry comments cannot verify or vote after a guest read fails with %s", async status => {
+  const late = status === 503;
   const [viewer, setViewer] = createSignal<CommunitySessionView | null>(null);
   let confirm!: (author: string) => void;
   const signedIn = new Promise<string>(resolve => { confirm = resolve; });
@@ -106,13 +107,13 @@ test("late sign-in confirmation cannot turn Retry comments into a vote", async (
       writes.push(command);
       return Response.json({ requestId: command.requestId, targetId: postId });
     }
-    if (!anonymous && !failed) {
+    if (!anonymous && !failed && (late || verify.mock.calls.length)) {
       failed = true;
-      return Response.json({}, { status: 503 });
+      return Response.json({}, { status });
     }
     return Response.json({ communityId, postId, participation: true, score: 0,
       viewer: anonymous ? null : { authorId, access: "verified" }, viewerVote: null,
-      voteVersion: anonymous ? 0 : 7, comments: [], commentCount: 0, nextCursor: null });
+      voteVersion: anonymous ? 0 : failed ? 7 : 6, comments: [], commentCount: 0, nextCursor: null });
   });
   const host = document.createElement("div");
   document.body.append(host);
@@ -129,18 +130,23 @@ test("late sign-in confirmation cannot turn Retry comments into a vote", async (
   const retry = () => [...host.querySelectorAll("button")].find(button => button.textContent.trim() === "Retry comments");
   await vi.waitFor(() => expect(up()?.disabled).toBe(false));
   up()!.click();
+  if (!late) confirm(authorId);
+  await vi.waitFor(() => expect(failed).toBe(true));
+  expect(verify).toHaveBeenCalledTimes(late ? 0 : 1);
+  if (!late) expect(verify.mock.calls[0]![0].command).toMatchObject({ kind: "vote", version: 6 });
   await vi.waitFor(() => expect(retry()?.disabled).toBe(false));
+  expect(host.textContent).toContain("Couldn’t load comments.");
   retry()!.click();
   await vi.waitFor(() => expect(up()?.disabled).toBe(false));
-  confirm(authorId);
+  if (late) confirm(authorId);
   await new Promise(resolve => setTimeout(resolve, 0));
   flush();
-  expect(verify).not.toHaveBeenCalled();
+  expect(verify).toHaveBeenCalledTimes(late ? 0 : 1);
   expect(writes).toEqual([]);
   up()!.click();
   await vi.waitFor(() => expect(writes).toHaveLength(1));
-  expect(verify).toHaveBeenCalledOnce();
-  expect(verify.mock.calls[0]![0].command).toEqual(writes[0]);
+  expect(verify).toHaveBeenCalledTimes(late ? 1 : 2);
+  expect(verify.mock.calls.at(-1)![0].command).toEqual(writes[0]);
   expect(writes[0]).toMatchObject({ kind: "vote", version: 7, vote: "up", commentId: null, authorId });
 });
 
@@ -180,6 +186,7 @@ test.each([false, true])("verify after a lost comment response before retrying t
       onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
   ), host);
   const input = () => host.querySelector<HTMLInputElement>('input[aria-label="Add a comment"]');
+  const resend = () => host.querySelector<HTMLButtonElement>('button[aria-label="Send comment again"]');
   const action = (text: string) => [...host.querySelectorAll("button")].find(button => button.textContent.trim() === text);
   await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
   input()!.value = "  One comment  ";
@@ -190,27 +197,27 @@ test.each([false, true])("verify after a lost comment response before retrying t
   action("Verify")!.click();
   await vi.waitFor(() => expect(verify).toHaveBeenCalledTimes(2));
   await vi.waitFor(() => expect(action("Verify")?.disabled).toBe(false));
-  expect(action("Retry change")).toBeUndefined();
+  expect(resend()).toBeNull();
   access = "verified";
   action("Verify")!.click();
-  await vi.waitFor(() => expect(action("Retry change")?.disabled).toBe(false));
+  await vi.waitFor(() => expect(resend()?.disabled).toBe(false));
   expect(verify).toHaveBeenCalledTimes(3);
   expect(input()?.value).toBe("  One comment  ");
   expect(input()?.readOnly).toBe(true);
   expect(writes).toHaveLength(1);
   expect(JSON.parse(writes[0]!)).toEqual({ kind: "comment", parentId: null, body: "One comment",
     communityId, authorId, requestId: expect.any(String) });
-  action("Retry change")!.click();
+  resend()!.click();
   if (refused) {
     await vi.waitFor(() => expect(action("Verify")?.disabled).toBe(false));
     expect(writes).toEqual([writes[0], writes[0]]);
     access = "verified";
     action("Verify")!.click();
-    await vi.waitFor(() => expect(action("Retry change")?.disabled).toBe(false));
+    await vi.waitFor(() => expect(resend()?.disabled).toBe(false));
     expect(input()?.readOnly).toBe(true);
     expect(input()?.value).toBe("  One comment  ");
     expect(writes).toHaveLength(2);
-    action("Retry change")!.click();
+    resend()!.click();
   }
   await vi.waitFor(() => expect(input()?.value).toBe(""));
   for (const [scope] of verify.mock.calls) expect(scope.command).toEqual(JSON.parse(writes[0]!));
@@ -317,6 +324,7 @@ test.each(["first read", "send", "retry", "late More", "public"])("discussion 40
       onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
   ), host);
   const input = () => host.querySelector<HTMLInputElement>('input[aria-label="Add a comment"]');
+  const resend = () => host.querySelector<HTMLButtonElement>('button[aria-label="Send comment again"]');
   const action = (text: string) => [...host.querySelectorAll("button")].find(button => button.textContent.trim() === text);
   const send = () => host.querySelector<HTMLButtonElement>('button[aria-label="Send comment"]')!.click();
   if (phase === "late More" || phase === "send" || phase === "retry") {
@@ -340,8 +348,8 @@ test.each(["first read", "send", "retry", "late More", "public"])("discussion 40
     }
     send();
     if (phase === "retry") {
-      await vi.waitFor(() => expect(action("Retry change")?.disabled).toBe(false));
-      action("Retry change")!.click();
+      await vi.waitFor(() => expect(resend()?.disabled).toBe(false));
+      resend()!.click();
     }
   }
   await vi.waitFor(() => expect(action("Retry comments")?.disabled).toBe(false));
@@ -353,18 +361,18 @@ test.each(["first read", "send", "retry", "late More", "public"])("discussion 40
   expect(check).toHaveBeenCalledOnce();
   action("Retry comments")!.click();
   if (phase === "retry") {
-    await vi.waitFor(() => expect(action("Retry change")?.disabled).toBe(false));
+    await vi.waitFor(() => expect(resend()?.disabled).toBe(false));
     expect(input()?.readOnly).toBe(true);
     setViewer(other);
     flush();
     await vi.waitFor(() => expect(input()?.value).toBe(""));
-    expect(action("Retry change")).toBeUndefined();
+    expect(resend()).toBeNull();
     setViewer(account);
     flush();
-    await vi.waitFor(() => expect(action("Retry change")?.disabled).toBe(false));
+    await vi.waitFor(() => expect(resend()?.disabled).toBe(false));
     expect(input()?.value).toBe("Original draft");
     expect(writes).toEqual([writes[0], writes[0]]);
-    action("Retry change")!.click();
+    resend()!.click();
     await vi.waitFor(() => expect(input()?.value).toBe(""));
     expect(writes).toEqual([writes[0], writes[0], writes[0]]);
   } else {
