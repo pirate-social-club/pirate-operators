@@ -5,6 +5,7 @@ import { web2ApplicationRelease } from "./application-native-readback.ts";
 import { privatePlaybackOrigin } from "./private-playback-origin.ts";
 import { publicationConfiguration } from "./community-live-swarm.ts";
 import { invalidPaidWriter } from "./community-live-writer.ts";
+import type { PrivateFileRelease } from "./community-live.ts";
 import type { LinuxCommunityEnv } from "./linux-community.ts";
 import type { PrivateLiveWriter } from "./live-private-writer.ts";
 
@@ -114,6 +115,7 @@ function privateReader(env: LinuxCommunityEnv, request: Request, release?: Relea
   }
   // The application still waits for visibility after EOF. Only a supervised
   // media read has pinned a reader, and a refusal must keep its own status.
+  const fileRelease: PrivateFileRelease | undefined = supervised ? {} : undefined;
   async function finishRead(answer: Response) {
     if (!answer.ok || !readerLifetime) return answer;
     const deadline = AbortSignal.any([request.signal, AbortSignal.timeout(2000)]);
@@ -121,20 +123,24 @@ function privateReader(env: LinuxCommunityEnv, request: Request, release?: Relea
       await verifyRelease();
       if (deadline.aborted) invalidPaidWriter();
       await check(deadline);
+      if (deadline.aborted || !fileRelease?.refresh) invalidPaidWriter();
+      return fileRelease.refresh();
     }
     let expired!: () => void;
     try {
-      await Promise.race([verify(), new Promise<never>((_, reject) => {
+      const decide = await Promise.race([verify(), new Promise<never>((_, reject) => {
         expired = () => reject(new Error("live_reader_unavailable"));
         deadline.addEventListener("abort", expired, { once: true });
         if (deadline.aborted) expired();
-      })]);
+      })]).catch(invalidPaidWriter);
       if (!current() || deadline.aborted) invalidPaidWriter();
+      // No more waits. Preserve the route's refusal and check expiry now.
+      decide();
       return answer;
-    } catch {
+    } catch (error) {
       retired = true;
       void answer.body?.cancel().catch(() => {});
-      return invalidPaidWriter();
+      throw error;
     } finally { deadline.removeEventListener("abort", expired); }
   }
   const binding = {
@@ -173,7 +179,7 @@ function privateReader(env: LinuxCommunityEnv, request: Request, release?: Relea
     },
   };
   const selection: PrivateLiveWriter = { ...site, current: () => current() ? binding : undefined };
-  return { LIVE_PRIVATE_WRITER: selection, LIVE_SWARM_NODE_URL: nodeUrl, finishRead };
+  return { LIVE_PRIVATE_WRITER: selection, LIVE_SWARM_NODE_URL: nodeUrl, fileRelease, finishRead };
 }
 
 // The native graph has no author by default. Do not pass either service,

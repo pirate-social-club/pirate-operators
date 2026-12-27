@@ -1,4 +1,5 @@
 import { installedLiveAuthor, installedLiveRead, withoutLiveHandles } from "./linux-live-writer.ts";
+import { privateFileRelease } from "./community-live.ts";
 import { RequestTiming } from "./request-timing.ts";
 import { nativeApplicationOriginal, web2ApplicationOriginal, web2ApplicationRelease } from "./application-native-readback.ts";
 import {
@@ -76,6 +77,7 @@ export default {
         ...(ctx?{LIVE_WAIT_UNTIL:(promise:Promise<unknown>)=>ctx.waitUntil(promise)}:{})};
       const requestEnv = live && "LIVE_PRIVATE_WRITER" in live
         ? { ...application, LIVE_PRIVATE_WRITER: live.LIVE_PRIVATE_WRITER,
+          [privateFileRelease]: reader && "fileRelease" in reader ? reader.fileRelease : undefined,
           LIVE_SWARM_NODE_URL: live.LIVE_SWARM_NODE_URL, LIVE_SWARM_FEED_PRIVATE_KEY: env.LIVE_SWARM_FEED_PRIVATE_KEY }
         : { ...application, ...live };
       const response=await communityFetch(request, requestEnv, undefined, {timing,original});

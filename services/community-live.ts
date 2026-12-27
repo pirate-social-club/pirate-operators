@@ -48,7 +48,13 @@ import {
 import { sharePlaylistRead } from "./community-live-playlist-share.ts";
 import { localPublication, type LiveMediaTransport } from "./community-live-transport.ts";
 
+// Only the installed, supervised reader supplies this request-local handoff.
+export const privateFileRelease = Symbol("privateFileRelease");
+export interface PrivateFileRelease {
+  refresh?: () => Promise<() => void>;
+}
 interface LiveEnv extends LiveConfigEnvironment, UpgradeHold {
+  [privateFileRelease]?: PrivateFileRelease;
   PUBLIC_REPORT_URL?: string;
   DB: D1Database;
   MEDIA: R2Bucket;
@@ -586,6 +592,7 @@ async function adoptLegacyBroadcast(db: D1Database, broadcast: StoredLiveBroadca
     broadcast.postId, broadcast.slug, admissionState, JSON.stringify(broadcast),
     broadcast.startedAtMs, broadcast.createdAtMs, broadcast.updatedAtMs,
   ).run();
+  return true;
 }
 async function legacyLiveBroadcasts(bucket: R2Bucket, communityId: string) {
   const rows: StoredLiveBroadcast[] = [];
@@ -630,6 +637,9 @@ async function broadcastAuthorityBySetup(db: D1Database, communityId: string, se
 }
 async function visibleBroadcastAuthority(db: D1Database, communityId: string, column: "post_id" | "slug", value: string) {
   if (!(await liveBroadcastTableExists(db))) return null;
+  return visibleBroadcastRow(db, communityId, column, value);
+}
+async function visibleBroadcastRow(db: D1Database, communityId: string, column: "post_id" | "slug", value: string) {
   const row = await db.prepare(
     `SELECT admission_state,broadcast_json,revision FROM live_broadcasts
      WHERE community_id=? AND ${column}=? AND admission_state IN ('live','ended')`,
@@ -1360,7 +1370,7 @@ export async function communityLiveApi(
     const postId = publicLive[1]!;
     const visibleAuthority = await visibleBroadcastAuthority(env.DB, context.communityId, "post_id", postId);
     const legacyStored = visibleAuthority ? null : await legacyBroadcastByPostId(env.MEDIA, context.communityId, postId);
-    if (legacyStored) await adoptLegacyBroadcast(env.DB, legacyStored);
+    const adopted = legacyStored && await adoptLegacyBroadcast(env.DB, legacyStored);
     const stored = visibleAuthority?.broadcast ?? legacyStored;
     insist(stored && stored.postId === postId, "live_broadcast_not_found", 404);
     if (!publicLive[2]) return metadata(stored, visibleAuthority?.admissionState === "live");
@@ -1376,16 +1386,25 @@ export async function communityLiveApi(
         : await playbackTransport.readMedia(stored, path);
       insist(bytes, "live_media_not_found", 404);
       if (privateRead) {
-        // Independent reads skip the shared playlist's final visibility check.
-        const current = (await visibleBroadcastAuthority(env.DB, context.communityId, "post_id", postId))?.broadcast;
-        insist(current && current.id === stored.id && current.communityId === context.communityId &&
-          current.postId === postId && current.mediaTransport === "swarm", "live_broadcast_not_found", 404);
-        const refused = publicFileRefusal(current, path, now());
-        if (refused) throw refused;
-        // A slower feed attempt can retire this writer while the winning
-        // read verifies its version or waits for the final visibility check.
-        insist(env.LIVE_PAID_OWNER && livePaidWriterMatches(playbackTransport, env, env.LIVE_PAID_OWNER),
-          "live_paid_writer_invalid", 503);
+        const release = env[privateFileRelease];
+        // The initial lookup or adoption already proved the table exists.
+        // Spend the two remaining reads on visibility either side of HEAD.
+        const lookup = release && (visibleAuthority || adopted) ? visibleBroadcastRow : visibleBroadcastAuthority;
+        const refresh = async () => {
+          const current = (await lookup(env.DB, context.communityId, "post_id", postId))?.broadcast;
+          return () => {
+            insist(current && current.id === stored.id && current.communityId === context.communityId &&
+              current.postId === postId && current.mediaTransport === "swarm", "live_broadcast_not_found", 404);
+            const refused = publicFileRefusal(current, path, now());
+            if (refused) throw refused;
+            // A slower feed attempt can retire the winner during either wait.
+            insist(env.LIVE_PAID_OWNER && livePaidWriterMatches(playbackTransport, env, env.LIVE_PAID_OWNER),
+              "live_paid_writer_invalid", 503);
+          };
+        };
+        const decide = await refresh();
+        decide();
+        if (release) release.refresh = refresh;
       }
       const bodyBytes = new Uint8Array(bytes.byteLength);
       bodyBytes.set(bytes);
