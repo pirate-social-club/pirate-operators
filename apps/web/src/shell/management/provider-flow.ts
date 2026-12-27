@@ -39,6 +39,7 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
   const [view, setView] = createSignal<ProviderView>();
   const [quote, setQuote] = createSignal<Quote>();
   const [message, say] = createSignal("");
+  const [refused, setRefused] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [secret, setSecret] = createSignal("");
   let live = true, pending = false;
@@ -88,6 +89,7 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
   async function run(work: () => Promise<void>) {
     if (!live || pending) return;
     pending = true;
+    setRefused(false);
     setBusy(true);
     say("");
     try { await work(); }
@@ -101,7 +103,7 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
         mutation = undefined;
         await read(code === "trivia_check_expired" ? "Check again. The previous check expired." : "Settings changed. Check again.");
       } else if (mutation) await read();
-      else if (code === "trivia_key_invalid") reset("entry", "This value was not accepted.");
+      else if (code === "trivia_key_invalid") failed({ state: "rejected" });
       else unavailable();
     } finally {
       pending = false;
@@ -117,7 +119,10 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
   function failed(result: ProviderResult, editing = false) {
     if (result.state === "rejected") {
       if (editing) invalidate("The saved key was not accepted. Replace it or refresh.");
-      else reset("entry", "This value was not accepted. Try another.");
+      else {
+        reset("entry", "This value was not accepted. Try another.");
+        setRefused(true);
+      }
     } else if (result.state === "offline") {
       if (editing) invalidate("Couldn’t refresh models. Refresh again before saving.");
       else say(page() === "entry" ? "Couldn’t check the connection. Enter the value again." : "Couldn’t check the connection. Nothing was saved.");
@@ -195,9 +200,9 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
   const reload = () => run(() => read());
   queueMicrotask(() => { if (live) void reload(); });
   return {
-    page, saved, quote, message, busy, secret, reload, check, save,
+    page, saved, quote, message, refused, busy, secret, reload, check, save,
     ending: () => view()?.ending,
-    enter(value: string) { if (!pending) { setSecret(value); say(""); } },
+    enter(value: string) { if (!pending) { setSecret(value); setRefused(false); say(""); } },
     refresh: () => page() === "connected" ? run(async () => { await refreshSaved(); }) : discard("refresh"),
     skip: () => discard("leave"),
     keep: () => discard("keep"),

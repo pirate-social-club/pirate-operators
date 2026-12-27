@@ -135,11 +135,12 @@ export function ProviderPage(props: {
       {heading(ui.saved() ? name : "Connect " + name, typing() ? line : undefined)}
       <KeyField label={label} state={typing() ? ui.saved() ? "replacing" : "empty" : connected() ? "saved" : "checked"}
         busy={ui.busy()} value={ui.secret()} ending={ui.ending()} onInput={ui.enter} onReplace={ui.replace}
-        onKeep={ui.saved() ? ui.keep : undefined} error={typing() ? ui.message() : undefined} />
-      <Show when={!typing() && ui.message()}>{message => <p class={alert} role="alert">{message()}</p>}</Show>
+        onKeep={ui.saved() ? ui.keep : undefined} error={typing() && ui.refused() ? ui.message() : undefined} />
+      <Show when={(!typing() || !ui.refused()) && ui.message()}>{message => <p class={alert} role="alert">{message()}</p>}</Show>
       <Show when={settings()} keyed>{saved => <>
-        <Show when={typing() || !ui.quote()}>
-          <p class="text-sm text-muted-foreground">{typing() ? "Saved key settings" : "Credit at last save"}</p>
+        <Show when={typing() || (connected() && !ui.quote()?.checkId)}>
+          <p class="text-sm text-muted-foreground">{typing() ? "Saved key settings" :
+            ui.quote() && ui.quote()?.check !== saved.check ? "Credit at last check" : "Credit at last save"}</p>
         </Show>
         <Show when={ui.page() !== "models" && ui.page()} keyed>{mode =>
           <RouterEditor editing initial={saved} check={ui.quote()?.check ?? saved.check}

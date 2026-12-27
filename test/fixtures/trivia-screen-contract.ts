@@ -16,6 +16,7 @@ export interface ScreenHost {
     authorized: boolean;
     custody: boolean;
     offline: boolean;
+    rejectKey?: boolean;
     drop: boolean;
     alternative: boolean;
     lastKey: "original" | "replacement" | undefined;

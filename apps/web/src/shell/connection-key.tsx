@@ -1,4 +1,4 @@
-import { Show } from "solid-js";
+import { Show, createEffect, createUniqueId, untrack } from "solid-js";
 
 const box = "min-h-12 w-full rounded-xl border bg-background text-base";
 
@@ -15,7 +15,15 @@ export function KeyField(props: {
   onReplace(): void;
   onKeep?: () => void;
 }) {
+  const errorId = createUniqueId();
   const typing = () => props.state === "empty" || props.state === "replacing";
+  let input: HTMLInputElement | undefined, replace: HTMLButtonElement | undefined;
+  let previous = untrack(() => props.state);
+  createEffect(() => [props.state, props.busy] as const, ([state, busy]) => {
+    if (busy || previous === state) return;
+    previous = state;
+    queueMicrotask(() => (typing() ? input : replace)?.focus());
+  });
   const ending = () => props.state === "saved" && typeof props.ending === "string" &&
     /^[A-Za-z0-9._~+\/=-]{4}$/.test(props.ending) ? props.ending : "";
   return <div class="flex flex-col gap-2">
@@ -26,7 +34,7 @@ export function KeyField(props: {
           <bdi dir="ltr" aria-hidden="true"><span class="text-muted-foreground">••••••••</span>{ending()}</bdi>
         </span>
         <div class="flex items-center">
-          <button type="button" disabled={props.busy} onClick={props.onReplace}
+          <button ref={el => { replace = el; }} type="button" disabled={props.busy} onClick={props.onReplace}
             class="min-h-11 rounded-lg px-3 text-sm font-medium text-primary-text hover:underline">Replace</button>
           <Show when={props.state === "checked" && props.onKeep}><Keep busy={props.busy} run={props.onKeep!} /></Show>
         </div>
@@ -36,8 +44,8 @@ export function KeyField(props: {
       <div class="relative">
         <label class="flex flex-col gap-2 text-sm font-medium leading-5">
           <span>{props.label}<span aria-hidden="true" class="ms-[3px] font-normal text-destructive-text">*</span></span>
-          <input type="password" autocomplete="off" spellcheck={false} required value={props.value}
-            disabled={props.busy} aria-invalid={props.error ? "true" : undefined}
+          <input ref={el => { input = el; }} type="password" autocomplete="off" spellcheck={false} required value={props.value}
+            disabled={props.busy} aria-describedby={props.error ? errorId : undefined} aria-invalid={props.error ? "true" : undefined}
             class={box + " px-3 " + (props.error ? "border-destructive " : "border-border ") + (props.onKeep ? "pe-12" : "")}
             onInput={event => props.onInput(event.currentTarget.value)} />
         </label>
@@ -46,7 +54,7 @@ export function KeyField(props: {
         </Show>
       </div>
     </Show>
-    <Show when={props.error}><p role="alert" class="text-sm leading-5 text-destructive-text">{props.error}</p></Show>
+    <Show when={props.error}><p id={errorId} role="alert" class="text-sm leading-5 text-destructive-text">{props.error}</p></Show>
   </div>;
 }
 

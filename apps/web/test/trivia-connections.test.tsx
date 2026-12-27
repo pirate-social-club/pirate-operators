@@ -71,7 +71,7 @@ test("skip, replace and disconnect affect only the selected connection", async (
   const before = await host.read();
   await click("Replace");
   expect(button("Skip")).toBeUndefined();
-  expect(button("Check")?.disabled).toBe(true);
+  await wait(() => expect(button("Check")?.disabled).toBe(true));
   await router("fixture-new-key-9c1e");
   expect(content().textContent).not.toContain("9c1e");
   await click("Keep the saved key");
@@ -109,6 +109,7 @@ test("skip, replace and disconnect affect only the selected connection", async (
   await enter("invalid");
   await click("Save");
   await see("not accepted");
+  expect(content().querySelector("input")?.getAttribute("aria-invalid")).toBe("true");
   expect((await host.read()).genius).toEqual(before.genius);
   host.state.loseReply = true;
   await genius("fixture-new-token-x7Qd");
@@ -325,6 +326,7 @@ test("an offline check shows a recoverable error without keeping the entered sec
   await enter("fixture-token");
   await click("Save");
   await see("Couldn’t check");
+  expect(content().querySelector("input")?.getAttribute("aria-invalid")).not.toBe("true");
   expect(content().querySelector<HTMLInputElement>("input")!.value).toBe("");
   host.state.offline = false;
   host.state.loseReply = true;
@@ -356,6 +358,7 @@ test("an offline refresh disables the expired offer until the saved key is check
   host.state.offline = true;
   await click("Refresh");
   await see("Couldn’t refresh");
+  await see("Credit at last save");
   expect(button("Save")?.disabled).toBe(true);
   host.state.offline = false;
   await click("Refresh");
@@ -517,4 +520,60 @@ test("a maximum increase and a later expired edit cannot silently consume confir
   await click("Save");
   await connected();
   expect((await host.read()).openrouter.saved?.dailyCents).toBe(170);
+});
+
+test("checking a replacement locks the saved controls and X restores the original receipt", async () => {
+  const host = await setup();
+  await host.saveElsewhere();
+  mount(() => <Management providers={host.ports} start="openrouter" />);
+  const before = await host.read();
+  await click("Replace");
+  await see("Saved key settings");
+  expect(button("Refresh")?.disabled).toBe(true);
+  expect(button("Disconnect")?.disabled).toBe(true);
+  expect(content().querySelector<HTMLInputElement>("input[inputmode=decimal]")?.disabled).toBe(true);
+  await enter("fixture-key");
+  const calls = host.calls.length;
+  host.state.pause = true;
+  try {
+    await click("Check");
+    await wait(() => expect(host.calls.length).toBeGreaterThan(calls));
+    expect(button("Keep the saved key")?.disabled).toBe(true);
+  } finally { host.resume(); }
+  await see("Not saved");
+  expect(button("Disconnect")?.disabled).toBe(true);
+  await click("Keep the saved key");
+  await connected();
+  expect(await host.read()).toEqual(before);
+});
+
+test("a saved key rejection keeps its controls, a price drop saves, revocation retires the edit", async () => {
+  const host = await setup();
+  await host.saveElsewhere();
+  const before = await host.read();
+  const [ports, grant] = createSignal<OwnerProviders>(host.ports);
+  mount(() => <Management providers={ports()} start="openrouter" />);
+  host.state.rejectKey = true;
+  await click("Refresh");
+  await see("saved key was not accepted");
+  await see("Credit at last save");
+  await connected();
+  expect(await host.read()).toEqual(before);
+  host.state.rejectKey = false;
+  await click("Refresh");
+  await enter("1.40", "input[inputmode=decimal]");
+  await click("Save");
+  await connected();
+  host.state.price = 60;
+  await enter("1.60", "input[inputmode=decimal]");
+  await click("Save");
+  await connected();
+  expect((await host.read()).openrouter.saved?.dailyCents).toBe(160);
+  await enter("1.70", "input[inputmode=decimal]");
+  grant({ genius: host.ports.genius! });
+  flush();
+  await see("Genius");
+  expect(content().textContent).not.toMatch(/credit|balance|daily limit/i);
+  expect(button("Save")).toBeUndefined();
+  expect((await host.read()).openrouter.saved?.dailyCents).toBe(160);
 });

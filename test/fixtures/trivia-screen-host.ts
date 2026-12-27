@@ -39,7 +39,7 @@ export async function openScreenHost(): Promise<ScreenHost> {
       if (state.pause) await new Promise<void>(resolve => { resume = resolve; });
       if (state.offline) return "offline";
       state.lastKey = value.startsWith("fixture-new-key") ? "replacement" : "original";
-      if (!["fixture-key", "fixture-new-key", "fixture-new-key-9c1e"].includes(value)) return "rejected";
+      if (state.rejectKey || !["fixture-key", "fixture-new-key", "fixture-new-key-9c1e"].includes(value)) return "rejected";
       return { balanceCents: state.balance, allowanceCents: state.allowance,
         models: [
           ...(state.models ? [{ id: "studio-low", name: "Studio low", recommended: true,

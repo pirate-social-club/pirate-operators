@@ -13,7 +13,7 @@ export function simulatedEnding() {
     function observe(action: ProviderAction, result: ProviderResult) {
       if ((action.op === "check" || action.op === "refresh") && result.checkId) {
         const ending = action.op === "check"
-          ? action.secret.length > 4 ? action.secret.slice(-4) : undefined
+          ? action.secret.length >= 10 ? action.secret.slice(-4) : undefined
           : confirmed?.generation === action.generation ? confirmed.ending : undefined;
         pending = { id: result.checkId, ending };
       } else if (action.op === "save" && result.state === "review" && result.checkId) {
