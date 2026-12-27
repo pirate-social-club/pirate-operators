@@ -1,7 +1,7 @@
 # Registrar Handshake verifier (disabled)
 
 This is a registration read, separate from startup trust. The example unit
-has no installation target. No Worker selects this mode. The machine and
+has no installation target. The default package omits the primary table. The machine and
 independent secondary validator operator are still open decisions.
 
 ## Admission
@@ -13,7 +13,7 @@ Publish no ports, tunnel ingress rules or public DNS routes. Limit egress to
 the approved validators, authorities, TLS peers and necessary infrastructure.
 Require a synchronized clock, with at most one second of relative skew.
 
-For each site, a future reviewed Alchemy configuration needs one HTTPS-only
+For each site, the reviewed Alchemy configuration binds one existing HTTPS-only
 [Workers VPC Service](https://developers.cloudflare.com/workers-vpc/configuration/vpc-services/)
 through the outbound tunnel to its own loopback port. Require full origin
 verification, the correct server CA and SNI, TLS 1.3, and a dedicated client
@@ -22,11 +22,19 @@ Worker may have the bindings. Restrict and audit binding and tunnel privileges.
 The certificate identifies the service, including every Worker that can bind
 it. Verify this beta feature and the isolation policy before any selection.
 
-In this mode supply `registrarInstallationTransport` as the runtime's
-`readInstallation`. List only approved Handshake primaries. Each row needs
-`kind` set to `hns-primary`, the exact canonical HTTPS origin, the private
-service binding, the verifier's HTTPS endpoint ending in `/check` and both
-exchange keys. A listed origin never retries through direct fetch. Keep its
+The optional enrollment package field `primary` contains `keyId`, the
+registrar approval public key `spki` in base64 DER and one to eight `routes`.
+Each route gives the canonical HTTPS `origin`, the verifier's HTTPS `endpoint`
+ending in `/check`, its unique `binding` starting with `HNS_` and the VPC
+`serviceId`. The locked provider cannot configure both certificate references.
+Set and verify those separately on the private service before binding it.
+Keep `HOSTED_PRIMARY_KEYS` in hosted enrollment custody. Its JSON contains
+`privateKey` in base64 PKCS8 DER and `routes` keyed by binding, each with
+the independent hex `requestKey` and `answerKey`. This approval key is
+separate from all chain keys and never enters the verifier.
+
+The registrar uses `registrarInstallationTransport` for the table.
+A listed origin never retries through direct fetch. Keep its
 row in place during outages or rotation. Losing a whole row makes that
 origin unlisted. Treat an unavailable table as configuration failure.
 
@@ -35,7 +43,13 @@ or separate Handshake intent flag. A name absent from public DNS will fail
 ordinary resolution. If the same name also works on public HTTPS, only the
 table selects Handshake verification. An origin match selects a transport.
 The registrar still requires the exact installation, fresh publisher proof
-and controller commitment for the enrollment. No Worker selects this yet.
+and controller commitment for the enrollment. The verifier authenticates
+the connected addresses and leaf SPKI digest together with the exact reply
+bytes. The current registration profile accepts IPv4 only. Its optional
+second migration retains the checked commitment and signed approvals.
+Preserve that history during upgrades and key rotation. Release the successor
+public pin to sites before switching the registrar, and keep the old public
+pin while any saved approval still uses it.
 
 ## One process
 

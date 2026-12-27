@@ -11,7 +11,8 @@ import {
   jsonBody,
   object,
 } from "../packages/community/common.ts";
-import { VerifierFailure, isVerifierReason } from "../packages/community/hns-verifier-exchange.ts";
+import { primaryError, recheckPrimary, registrationApproval, rememberInstallation } from "./hosted-primary-approval.ts";
+import { VerifierFailure, isVerifierReason, observedPeer } from "../packages/community/hns-verifier-exchange.ts";
 import { preparePin, readBounded } from "../packages/community/ipfs.ts";
 import { validateWeb2Configuration } from "../packages/community/web2-config-manifest.ts";
 import {
@@ -172,11 +173,7 @@ export async function publicHostedStatus(r: HostedRuntime, e: Enrollment, purpos
  * The response is not evidence transported across time: it must be a fresh
  * no-store readback from the enrollment's exact origin, and every validated
  * configuration field must equal the configuration committed in the enrollment. */
-export async function verifyHostedInstallation(
-  r: HostedRuntime,
-  e: Enrollment,
-  commitmentValue: unknown,
-): Promise<void> {
+async function checkPublisher(r: HostedRuntime, e: Enrollment) {
   const origin = new URL(e.plan.config.app.origin);
   insist(origin.protocol === "https:", "installation_origin_not_https", 409);
   const url = new URL("/.well-known/pirate-community.json", origin);
@@ -185,6 +182,7 @@ export async function verifyHostedInstallation(
   url.searchParams.set("communityId", e.plan.profile.communityId);
   url.searchParams.set("installationId", e.plan.profile.installationId);
   url.searchParams.set("nonce", nonce);
+  insist(!r.primary?.listed(origin.origin) || r.readInstallation, "hns_verifier_unavailable", 503);
   const transport = r.readInstallation ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
   let response: Response;
   try {
@@ -258,6 +256,11 @@ export async function verifyHostedInstallation(
     "installation_proof_invalid",
     409,
   );
+  return { installed, proof, observed: observedPeer(response), hostFingerprint: proof.hostFingerprint };
+}
+
+export async function verifyHostedInstallation(r: HostedRuntime, e: Enrollment, commitmentValue: unknown) {
+  const { installed, proof, observed } = await checkPublisher(r, e);
   let commitment;
   try {
     commitment = parseInstallationPlanCommitment(commitmentValue);
@@ -293,6 +296,7 @@ export async function verifyHostedInstallation(
   );
   assertFreshBlock(safe, r.policy, r.now());
   insist(valid, "installation_plan_commitment_invalid", 409);
+  return { observed, commitment, hostFingerprint: commitment.hostFingerprint };
 }
 
 /** Whether the registrar could sign now. It never signs, and opens nothing:
@@ -316,6 +320,19 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
   return async function fetch(request: Request): Promise<Response> {
     try {
       const path = new URL(request.url).pathname;
+      if (path === "/primary-recheck" && r.primary) {
+        checkHostedRequest(r, request);
+        try {
+          const body = await jsonBody(request, 40 * 1024);
+          await assertHostedSchema(r.db, r.schemaContext);
+          return hostedResponse(await recheckPrimary(r, body, e => checkPublisher(r, e)));
+        } catch (error) {
+          const failure = primaryError(error);
+          const reply = hostedResponse({ error: failure.code, ...failure.details }, failure.status);
+          if (failure.status === 503) reply.headers.set("retry-after", "60");
+          return reply;
+        }
+      }
       insist(
         ["/prepare", "/readiness", "/redeem", "/status"].includes(path),
         "not_found",
@@ -430,6 +447,7 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
       }
       exact(body, Object.hasOwn(body, "installationCommitment") ? ["enrollmentId", "controllerSignature", "installationCommitment"] : ["enrollmentId", "controllerSignature"]);
       const e = await authenticateHostedRequest(r, body, "setup");
+      let checked: Awaited<ReturnType<typeof verifyHostedInstallation>> | undefined;
       if (path === "/redeem") {
         insist(
           e.policyHash === policyHash(r.policy),
@@ -439,9 +457,17 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
         // Say why before the database guard, which can only fail generically.
         await requireActive(r.db, e, r.now());
         await redeemEnrollment(r.db, e, r.now());
-        await executeHostedOperation(r, e, "registration", undefined, () => verifyHostedInstallation(r, e, body.installationCommitment));
+        await executeHostedOperation(r, e, "registration", undefined, async () => {
+          checked = await verifyHostedInstallation(r, e, body.installationCommitment);
+          if (r.primary?.listed(e.plan.config.app.origin)) await rememberInstallation(r, e, checked);
+        });
       }
-      return hostedResponse(await publicHostedStatus(r, e, "setup"));
+      const status = await publicHostedStatus(r, e, "setup");
+      // Registration remains readable if the verifier or signing key is down.
+      // A later authenticated status can recover from the saved commitment.
+      const primaryApproval = await registrationApproval(r, e, status.operations.find(op => op.kind === "registration"),
+        checked, commitment => verifyHostedInstallation(r, e, commitment)).catch(() => undefined);
+      return hostedResponse(primaryApproval ? { ...status, primaryApproval } : status);
     } catch (error) {
       return hostedError(error);
     }

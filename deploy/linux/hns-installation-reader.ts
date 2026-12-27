@@ -1,5 +1,6 @@
-// Unwired registrar-side transport for verifyHostedInstallation only. No site
+// Private registrar-side transport for verifyHostedInstallation only. No site
 // input configures the readers, expected endpoints, pin or network policy.
+import { peerResponse } from "../../packages/community/hns-verifier-exchange.ts";
 import assert from "node:assert/strict";
 import { X509Certificate } from "node:crypto";
 import { once } from "node:events";
@@ -290,7 +291,7 @@ async function readZone(opts: ReaderOptions, req: ParentRequest, name: ParsedEnt
     expectedIpv4: [opts.ipv4], expectedIpv6: opts.ipv6 ? [opts.ipv6] : [], expectedSpkiSha256: [opts.spkiSha256],
     nowSeconds: Math.floor(current(req) / 1000),
   });
-  assert(proof.valid);
+  if (!proof.valid) throw new ObservationFailure("hns_sources_disagree");
   assert.deepEqual(ns.answers.filter(rr => rr.type === DNS_TYPE_CODES.NS)
     .map(rr => nameserver(rr.decoded)).sort(), targets);
   const denial = opts.ipv6 === undefined ? signedNoAaaa(req, name, dnskey, aaaa) : undefined;
@@ -324,15 +325,15 @@ async function challenge(opts: ReaderOptions, req: ParentRequest, host: string, 
     await once(socket, "secureConnect");
     const peer = socket.remoteAddress;
     assert(socket.authorized && socket.getProtocol() === "TLSv1.3");
-    assert(peer && !peer.includes("%") && isIP(peer) === isIP(host) &&
-      canonicalizeIpAddress(peer) === canonicalizeIpAddress(host));
+    if (!peer || peer.includes("%") || isIP(peer) !== isIP(host) ||
+      canonicalizeIpAddress(peer) !== canonicalizeIpAddress(host)) throw new ObservationFailure("hns_sources_disagree");
     const cert = socket.getPeerX509Certificate();
-    assert(cert && (!candidate || cert.raw.equals(candidate.raw)));
+    if (!cert || candidate && !cert.raw.equals(candidate.raw)) throw new ObservationFailure("hns_sources_disagree");
     const nowMs = current(req);
     const leaf = validateEntranceLeafCertificate({
       cert, expectedHostname: req.hostname, nowMs, minRemainingValidityMs: req.deadlineMs - nowMs,
     });
-    assert(leaf.spkiSha256 === opts.spkiSha256);
+    if (leaf.spkiSha256 !== opts.spkiSha256) throw new ObservationFailure("hns_sources_disagree");
     // HTTP framing on this already verified TLS socket. No pool, new lookup,
     // redirect or second connection between the peer check and the GET.
     current(req);
@@ -367,7 +368,8 @@ async function challenge(opts: ReaderOptions, req: ParentRequest, host: string, 
     }
     assert(message.complete);
     current(req);
-    return { headers, bytes: Buffer.concat(chunks) };
+    return { headers, bytes: Buffer.concat(chunks), spkiSha256: leaf.spkiSha256,
+      peer: isIP(peer) === 6 ? new URL("https://[" + peer + "]").hostname.slice(1, -1) : peer };
   } finally {
     socket.destroy();
   }
@@ -384,12 +386,13 @@ async function read(opts: ReaderOptions, name: ParsedEntranceHostname, req: Pare
     if (!isDeepStrictEqual(view, views[0])) throw new ObservationFailure("hns_sources_disagree");
   const addresses = opts.ipv6 ? [opts.ipv4, opts.ipv6] : [opts.ipv4];
   const [v4, v6] = await Promise.all(addresses.map(host => challenge(opts, req, host, path)));
-  if (v6) assert(v4.bytes.equals(v6.bytes));
+  if (v6) assert(v4.bytes.equals(v6.bytes) && v4.spkiSha256 === v6.spkiSha256);
   assert(isDeepStrictEqual(await readParent(opts, req), before));
   current(req);
   // The existing registrar owns all configuration, proof, nonce, commitment
   // and application-chain checks. This transport never issues a verdict.
-  return new Response(new Uint8Array(v4.bytes), { headers: v4.headers });
+  return peerResponse(new Response(new Uint8Array(v4.bytes), { headers: v4.headers }),
+    { ipv4: v4.peer, ipv6: v6?.peer ?? null, spkiSha256: v4.spkiSha256 });
 }
 
 export function createHnsInstallationReader(options: ReaderOptions): typeof fetch {

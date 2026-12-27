@@ -3,7 +3,7 @@
 import { createServer } from "node:https";
 import { connect } from "node:tls";
 import {
-  authenticate, checkChallenge, lifetimeMs, requireValid, verifierKeys, verifierWindow,
+  authenticate, checkChallenge, lifetimeMs, observationLimit, observedPeer, requireValid, verifierKeys, verifierWindow,
   verifyTag, type VerifierKeys,
 } from "../../packages/community/hns-verifier-exchange.ts";
 import { createRegistrarHnsReader, ObservationFailure } from "./hns-installation-reader.ts";
@@ -92,7 +92,11 @@ export function createHnsVerifier(options: Options) {
         method: "GET", cache: "no-store", redirect: "manual", signal: stop.signal,
         headers: { accept: "application/json" },
       });
-      const bytes = new Uint8Array(await reply.arrayBuffer());
+      const observed = observedPeer(reply);
+      requireValid(observed);
+      const metadata = Buffer.from(JSON.stringify({ observed }) + "\n");
+      requireValid(metadata.length <= observationLimit);
+      const bytes = Buffer.concat([metadata, Buffer.from(await reply.arrayBuffer())]);
       const answer = await authenticate(keys.answer, bytes, tag);
       stop.signal.throwIfAborted();
       const finishedAt = Date.now();

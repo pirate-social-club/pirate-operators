@@ -1,9 +1,11 @@
 // Disabled. Only a trusted registrar selection for this exact primary may
 // supply HostedRuntime.readInstallation. Never infer Handshake from a suffix.
 import {
-  authenticate, checkChallenge, lifetimeMs, newExchangeId, remaining, requireValid,
+  authenticate, checkChallenge, lifetimeMs, observationLimit, peerResponse, newExchangeId, remaining, requireValid,
   verifierKeys, verifyTag, isVerifierReason, VerifierFailure, type VerifierKeys,
 } from "../packages/community/hns-verifier-exchange.ts";
+
+export { observedPeer } from "../packages/community/hns-verifier-exchange.ts";
 
 type Selection = { kind: "web2" } | (VerifierKeys & {
   kind: "hns-primary";
@@ -14,7 +16,7 @@ type Selection = { kind: "web2" } | (VerifierKeys & {
 async function answerBytes(response: Response) {
   requireValid(response.body);
   const reader = response.body.getReader();
-  const bytes = new Uint8Array(128 * 1024);
+  const bytes = new Uint8Array(128 * 1024 + observationLimit);
   let length = 0;
   try {
     for (;;) {
@@ -98,6 +100,17 @@ function hnsTransport(selection: Extract<Selection, { kind: "hns-primary" }>, se
     await verifyTag(keys.answer, response.headers.get("x-pirate-answer"), bytes, tag);
     signal.throwIfAborted();
     remaining(issuedAt);
-    return new Response(bytes, { headers: { "content-type": "application/json", "cache-control": "no-store" } });
+    const end = bytes.indexOf(10);
+    requireValid(end > 0 && end < observationLimit && bytes.length - end - 1 <= 128 * 1024);
+    const line = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, end));
+    const { ipv4, ipv6, spkiSha256 } = JSON.parse(line).observed;
+    const observed = { ipv4, ipv6, spkiSha256 };
+    requireValid(line === JSON.stringify({ observed }) && typeof ipv4 === "string" &&
+      /^([0-9]{1,3}\.){3}[0-9]{1,3}$/.test(ipv4) && new URL("https://" + ipv4).hostname === ipv4 &&
+      (ipv6 === null || typeof ipv6 === "string" && new URL("https://[" + ipv6 + "]").hostname === "[" + ipv6 + "]") &&
+      typeof spkiSha256 === "string" && /^[a-f0-9]{64}$/.test(spkiSha256));
+    return peerResponse(new Response(bytes.subarray(end + 1), {
+      headers: { "content-type": "application/json", "cache-control": "no-store" },
+    }), observed);
   };
 }

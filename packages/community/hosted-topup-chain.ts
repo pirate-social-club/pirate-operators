@@ -66,7 +66,8 @@ export interface HostedRuntime {
   funder: HostedSigner;
   /** Retrieve public immutable configuration bytes through the selected pin service. */
   readConfiguration: (uri: string) => Promise<Response>;
-  /** Optional injection point for tests of the real public HTTPS installation readback. */
+  primary?: { listed(origin: string): boolean; sign(body: object): Promise<object> };
+  /** A listed origin can only use its configured private verifier. */
   readInstallation?: typeof fetch;
 }
 interface TransferIntent {

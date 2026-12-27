@@ -1,3 +1,4 @@
+import { primaryConfiguration, primaryRuntime, type PrimaryConfiguration } from "./hosted-primary-runtime.ts";
 import { createPublicClient, http, type Hex } from "viem";
 import { readRetryingFetch } from "../packages/community/chain.ts";
 import { requireDedicatedManagedSigner } from "../packages/release/managed-publishing-admission.ts";
@@ -12,8 +13,10 @@ export interface HostedCommunityConfiguration {
   rpcUrl: string;
   configurationGateway: string;
   schemaContext: HostedSchemaContext;
+  primary?: PrimaryConfiguration;
 }
-export interface HostedCommunityEnv {
+type PrimaryEnv = Parameters<typeof primaryRuntime>[1];
+export interface HostedCommunityEnv extends PrimaryEnv {
   DB: D1Database;
   HOSTED_COMMUNITY_PROFILE: "hosted-enrollment";
   HOSTED_COMMUNITY_CONFIGURATION_JSON: string;
@@ -26,7 +29,9 @@ export interface HostedCommunityEnv {
 }
 export function hostedCommunityConfiguration(input: unknown): Readonly<HostedCommunityConfiguration> {
   const value = object(structuredClone(input));
-  exact(value, ["schema", "policy", "rpcUrl", "configurationGateway", "schemaContext"]);
+  exact(value, ["schema", "policy", "rpcUrl", "configurationGateway", "schemaContext", ...("primary" in value ? ["primary"] : [])]);
+  const schemaContext = ownHostedSchemaContext(value.schemaContext);
+  insist(schemaContext.migrations.length === ("primary" in value ? 2 : 1), "hosted_schema_mismatch", 503);
   insist(value.schema === "pirate.hosted-community-runtime/1", "hosted_configuration_unavailable", 503);
   const policy = parsePolicyDocument(value.policy);
   const endpoint = (raw: unknown, gateway: boolean) => {
@@ -39,7 +44,7 @@ export function hostedCommunityConfiguration(input: unknown): Readonly<HostedCom
   };
   return Object.freeze({ schema: "pirate.hosted-community-runtime/1", policy: Object.freeze(policyDocument(policy)),
     rpcUrl: endpoint(value.rpcUrl, false), configurationGateway: endpoint(value.configurationGateway, true),
-    schemaContext: ownHostedSchemaContext(value.schemaContext) });
+    schemaContext, ...("primary" in value ? { primary: primaryConfiguration(value.primary) } : {}) });
 }
 /** Request-owned ports. Public role identity never requires a current effect key.
  * A role secret is read/decoded only to sign or to check that signing is
@@ -84,6 +89,7 @@ export function configuredHostedRuntime(env: HostedCommunityEnv): HostedRuntime 
     });
   };
   return { db: env.DB, policy, schemaContext: config.schemaContext,
+    ...(config.primary ? primaryRuntime(config.primary, env) : {}),
     client: createPublicClient({ transport: http(config.rpcUrl, { retryCount: 0, timeout: 10000, fetchOptions: { redirect: "manual" }, fetchFn: readRetryingFetch() }) }),
     now: () => Math.floor(Date.now() / 1000), registrar: signer("registrar"), funder: signer("funder"),
     readConfiguration: async uri => {

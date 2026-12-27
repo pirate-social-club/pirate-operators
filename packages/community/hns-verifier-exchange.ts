@@ -1,5 +1,5 @@
 // Private registrar protocol. A tag authenticates the exact bytes, including
-// the complete challenge URL. The answer covers that tag and the site bytes.
+// the complete challenge URL. The answer covers that tag and the observed peer and site bytes.
 export const lifetimeMs = 10_000;
 export type VerifierKeys = { requestKey: string; answerKey: string };
 
@@ -81,4 +81,15 @@ export async function authenticate(secret: Uint8Array<ArrayBuffer>, body: Uint8A
 export async function verifyTag(secret: Uint8Array<ArrayBuffer>, tag: unknown, body: Uint8Array, requestTag?: string) {
   const key = await crypto.subtle.importKey("raw", secret, algorithm, false, ["verify"]);
   requireValid(await crypto.subtle.verify("HMAC", key, unhex(tag), macInput(body, requestTag)));
+}
+
+// Preserve the exact site bytes after a single bounded metadata line. Never
+// infer observations from the site's headers or JSON, even on an HTTPS read.
+export interface ObservedPeer { ipv4: string; ipv6: string | null; spkiSha256: string }
+export const observationLimit = 256;
+const peers = new WeakMap<Response, Readonly<ObservedPeer>>();
+export function observedPeer(response: Response) { return peers.get(response); }
+export function peerResponse(response: Response, observed: ObservedPeer) {
+  peers.set(response, Object.freeze(observed));
+  return response;
 }
