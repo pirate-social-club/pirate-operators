@@ -16,7 +16,7 @@ import type {
 import { earlyRead } from "./early-read.ts";
 import { recheckSessionOn401 } from "./session-recheck.ts";
 import { liveStatusLocale } from "../live-status-locale.ts";
-import { parseHttpDate, rememberDeadline, remainingDurationMs } from "../media/live-site-time.ts";
+import { liveSessionWallEnd, parseHttpDate, rememberDeadline, remainingDurationMs } from "../media/live-site-time.ts";
 import { ShownError } from "../ui/readable-error.ts";
 import { chainWaitCode, chainWaitWords } from "./chain-wait.ts";
 import {
@@ -111,6 +111,7 @@ export async function get<T>(
     const remaining = remainingDurationMs(view.expiresInMs, view.expiresAt, parseHttpDate(response.headers?.get("date") ?? null));
     // Named Live reports a fixed sign-in end. The address check and the
     // entire response body can precede receivedAt, including device sleep.
+    if (typeof view.liveRemainingMs === "number") liveSessionWallEnd.set(body, sessionStart.wall + view.liveRemainingMs);
     const anchor = view.liveRemainingMs === undefined ? receivedAt
       : Math.min(sessionStart.mono, performance.now() - (Date.now() - sessionStart.wall));
     if (remaining !== undefined) rememberDeadline(body, anchor + remaining);

@@ -22,10 +22,17 @@ import {
 } from "./live-checkout.ts";
 import { initialPayment, paymentTransition, paymentView, type PaymentState, type Refusal, youCanLeave } from "./live-payment-state.ts";
 
-export function ShareLink(props: {label: string; route: "live-payment" | "live-invite"; handle: string}) {
+interface LinkProps {
+  route: "live-payment" | "live-invite";
+  handle: string;
+  blocked?: () => boolean;
+}
+
+export function ShareLink(props: LinkProps & { label: string }) {
   const [action, setAction] = createSignal("Copy link");
   const url = () => location.origin + "/#/" + props.route + "/" + props.handle;
   const copy = async () => {
+    if (props.blocked?.()) return;
     try { await navigator.clipboard.writeText(url()); setAction("Copied"); }
     catch { setAction("Select the link to copy"); }
   };
@@ -33,26 +40,28 @@ export function ShareLink(props: {label: string; route: "live-payment" | "live-i
     <span>{props.label}</span>
     <div class="flex min-w-0 flex-wrap gap-2">
       <Input aria-label={props.label} class="min-w-0 flex-1" readonly value={url()}
+        onCopy={event => { if (props.blocked?.()) event.preventDefault(); }}
         onFocus={event => event.currentTarget.select()} />
       <Button variant="outline" onClick={() => void copy()}>{action()}</Button>
     </div>
   </label>;
 }
 
-export function CopyLink(props: {
-  route: "live-payment" | "live-invite"; handle: string; variant?: "secondary";
+export function CopyLink(props: LinkProps & {
+  variant?: "secondary";
   words?: { copy: string; copied: string; field: string };
 }) {
   const words = () => props.words ?? { copy: "Copy payment link", copied: "Copied", field: "Payment link" };
   const [state, setState] = createSignal<"ready" | "copied" | "select">("ready");
   const copy = async () => {
+    if (props.blocked?.()) return;
     try {
       await navigator.clipboard.writeText(location.origin + "/#/" + props.route + "/" + props.handle);
       setState("copied");
     } catch { setState("select"); }
   };
   return <Show when={state() !== "select"} fallback={
-    <ShareLink label={words().field} route={props.route} handle={props.handle} />
+    <ShareLink blocked={props.blocked} label={words().field} route={props.route} handle={props.handle} />
   }>
     <Button class="w-full" size="lg" variant={props.variant} onClick={() => void copy()}>
       {state() === "copied" ? words().copied : words().copy}
@@ -64,8 +73,10 @@ export const hasWallet = () =>
   typeof (window as Window & { ethereum?: { request?: unknown } }).ethereum?.request === "function";
 /** Opens the payer's own page beside the host's, which stays and follows the
  * payment. The wallet itself is not asked anything here. */
-export function PayHere(props: { route: "live-payment" | "live-invite"; handle: string; label: string }) {
+export function PayHere(props: LinkProps & { label: string }) {
+  const guard = (event: Event) => { if (props.blocked?.()) event.preventDefault(); };
   return <a class={cn(buttonVariants({ size: "lg" }), "w-full")} target="_blank" rel="noopener noreferrer"
+    onClick={guard} onAuxClick={guard} onContextMenu={guard}
     href={location.origin + "/#/" + props.route + "/" + props.handle}>{props.label}</a>;
 }
 
@@ -231,7 +242,7 @@ export function LiveOrder(props: {
   /** What the payer pays for. */
   title?: string;
   /** The host's own stream. Its link can go to a sponsor while nothing is paid. */
-  share?: { title: string; warning?: string; expiring?: () => boolean };
+  share?: { title: string; warning?: string; expiring?: () => boolean; blockPayment?: () => boolean };
 }) {
   type Public = Awaited<ReturnType<LiveCheckout["status"]>>;
   type Order = { value: Public; payment: PaymentState };
@@ -635,10 +646,10 @@ export function LiveOrder(props: {
         <Show when={props.share?.warning && !screen(value).amount}><p class="text-center text-muted-foreground">{props.share?.warning}</p></Show>
         <Show when={hasWallet() && !screen(value).button}>
           <Show when={!clockOff()} fallback={<Button class="w-full" size="lg" disabled>Pay</Button>}>
-            <PayHere route="live-payment" handle={props.handle} label="Pay" />
+            <PayHere route="live-payment" blocked={props.share?.blockPayment} handle={props.handle} label="Pay" />
           </Show>
         </Show>
-        <CopyLink route="live-payment" handle={props.handle} variant="secondary" />
+        <CopyLink route="live-payment" blocked={props.share?.blockPayment} handle={props.handle} variant="secondary" />
       </Show>
       <Show when={wrongWallet() && props.otherWallet}>
         {press => <OtherWallet press={press()} />}
