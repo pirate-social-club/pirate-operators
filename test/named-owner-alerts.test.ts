@@ -80,3 +80,39 @@ test("one named installation separates controller, rewards operator and member a
       await expectNotices(late, unpaid);
     });
   });
+
+test("a conflicting chain tip ends the last controller's outage alerts", { timeout: 180_000 }, async t => {
+  const { controller, chain, transfer } = await namedOwnerAlerts(t);
+  const realNow = Date.now;
+  t.after(() => { Date.now = realNow; });
+  const kinds = async () => {
+    const response = await controller.notices();
+    assert.equal(response.status, 200, await response.clone().text());
+    const { items } = await response.json() as { items: { kind: string }[] };
+    return items.map(item => item.kind);
+  };
+  const all = ["site_job_failing", "storage_plan_full", "prize_claimed"];
+  assert.deepEqual(await kinds(), all);
+  await chain.holdSafe();
+  Date.now = () => realNow() + 700_000;
+  assert.deepEqual(await kinds(), all, "an outage alone does not revoke the controller");
+  await transfer();
+  await chain.rpc("evm_setNextBlockTimestamp", [Math.floor(Date.now() / 1_000)]);
+  await chain.rpc("anvil_mine", ["0x2", "0x0"]);
+  const refused = await kinds();
+  Date.now = () => realNow() + 1_400_000;
+  assert.deepEqual([refused, await kinds()], [["prize_claimed"], ["prize_claimed"]]);
+});
+
+test("a transfer revokes the named page while its winner waits for storage", { timeout: 180_000 }, async t => {
+  const { member, memberPage, during, transfer } = await namedOwnerAlerts(t);
+  const late = await during(memberPage.notices, transfer);
+  const direct = await member.notices();
+  assert.equal(direct.status, 200);
+  const { items } = await direct.json() as { items: { kind: string }[] };
+  assert.deepEqual(items.map(item => item.kind), ["site_job_failing", "storage_plan_full", "claim_ready"]);
+  for (const response of [await memberPage.notices(), late]) {
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.deepEqual([response.status, await response.json()], [403, { error: "wrong_origin" }]);
+  }
+});

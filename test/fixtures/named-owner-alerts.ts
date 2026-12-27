@@ -115,7 +115,7 @@ export async function namedOwnerAlerts(t: TestContext) {
     }
   }
   return {
-    communityId, since, full, settled, controller, member, direct, during,
+    communityId, since, full, settled, controller, member, direct, during, chain: site.chain,
     controllerPage: await named(web2Controller), memberPage: await named(web2Other),
     transfer: () => site.chain.transferController(web2Other),
     block: () => db.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,'1')").bind(blockKey(winner)).run(),
