@@ -15,11 +15,13 @@ import { hostedFixture, lower } from "./fixtures/hosted-community-enrollment.ts"
 // Exercise the packaged Worker, actual D1 migrations, signatures and Directory.
 // Simulate only the private service here. The entrance suite exercises the TLS peer.
 test("a private registration survives lost signing, controller rechecks and overlapping moves",
-  t => exerciseRegistration(t, false));
+  t => exerciseRegistration(t, "moves"));
 test("status recovers the first approval after private practice during a signing outage",
-  t => exerciseRegistration(t, true));
+  t => exerciseRegistration(t, "practice"));
+test("only the reviewed enrollment can claim a primary installation",
+  t => exerciseRegistration(t, "competing"));
 
-async function exerciseRegistration(t: TestContext, practiceFirst: boolean) {
+async function exerciseRegistration(t: TestContext, scenario: "moves" | "practice" | "competing") {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const trust = { keyId: "current", spki: publicKey.export({ type: "spki", format: "der" }).toString("base64") };
   const route = { origin: "https://community.example", endpoint: "https://verifier.invalid/check",
@@ -49,7 +51,7 @@ async function exerciseRegistration(t: TestContext, practiceFirst: boolean) {
   t.after(() => f.close());
   readSite = f.runtime.readInstallation!;
   const worker = f.worker!;
-  if (!practiceFirst) {
+  if (scenario === "moves") {
     const pkg = worker.pkg;
     console.log("Primary package", pkg.profile.bundleSha256, pkg.profileHash, hashJson(pkg.profile.sourceHashes));
     assert.deepEqual(pkg.profile.configuration.primary, configuration);
@@ -82,6 +84,42 @@ async function exerciseRegistration(t: TestContext, practiceFirst: boolean) {
   const status = () => f.post("/status", auth);
   const redeem = () => f.post("/redeem", registrationAuth);
   const body = (record: unknown) => verifyRecord(record as SignedRecord<Record<string, unknown>>, trust);
+  if (scenario === "competing") {
+    const listed = await f.prepare({ body: { ...site.body, inviteToken: null } });
+    assert.equal(listed.e.plan.commitment, e.plan.commitment);
+    assert.notEqual(listed.e.id, e.id);
+    assert.equal(listed.e.inviteId, null);
+    installation.enrollmentId = listed.e.id;
+    await worker.restart({ primaryConfiguration: reviewed });
+    assert.deepEqual(await redeem(), { status: 503, body: { error: "hns_verifier_unavailable" } });
+    await t.test("refusing the invited ID leaves the installation and invite unused", async () => {
+      const effects = await f.db.prepare(`SELECT
+        (SELECT count(*) FROM hosted_enrollments) AS bindings,
+        (SELECT count(*) FROM hosted_enrollments WHERE invite_id=?) AS consumed,
+        (SELECT count(*) FROM hosted_invites WHERE id=? AND revoked=0) AS available,
+        (SELECT count(*) FROM hosted_operations) AS operations,
+        (SELECT count(*) FROM spending_reservations) AS reservations`).bind(site.id, site.id).first();
+      assert.deepEqual({ ...effects, reads, direct: f.state.directReads, sent: f.state.sendCount },
+        { bindings: 0, consumed: 0, available: 1, operations: 0, reservations: 0, reads: 0, direct: [], sent: 0 });
+    });
+    const claim = () => f.post("/redeem", listed.registrationAuth);
+    const accepted = await claim();
+    assert.equal(accepted.status, 200, JSON.stringify(accepted));
+    assert.equal(body(accepted.body.primaryApproval).enrollmentId, listed.e.id);
+    const count = reads;
+    await f.mine();
+    const settled = await f.post("/status", listed.auth);
+    assert.deepEqual(settled.body.primaryApproval, accepted.body.primaryApproval);
+    assert(Array.isArray(settled.body.operations));
+    assert.deepEqual(settled.body.operations.map(op => [op.kind, op.state]), [["registration", "consumed"]]);
+    assert.deepEqual(await claim(), settled);
+    await worker.restart({ primaryConfiguration: configuration, primaryKeys: null });
+    assert.deepEqual(await claim(), settled);
+    assert.equal(reads, count);
+    assert.equal(f.state.sendCount, 1);
+    return;
+  }
+
   async function preparePractice() {
     // Private practice changes exactly two fields. The controller account on
     // the disposable chain submits the same directory call as activation.
@@ -110,7 +148,7 @@ async function exerciseRegistration(t: TestContext, practiceFirst: boolean) {
     return { practice, pinned, current, publish };
   }
 
-  if (!practiceFirst) {
+  if (scenario === "moves") {
     assert.equal((await status()).body.primaryApproval, undefined);
     await worker.restart({ primaryConfiguration: omitted });
     const client = createHostedEnrollmentClient(f.policy, (url, init) => worker.request(new URL(String(url)).pathname, init),
@@ -172,7 +210,7 @@ async function exerciseRegistration(t: TestContext, practiceFirst: boolean) {
   assert.equal(sent.body.primaryApproval, undefined);
   assert.equal(f.state.sendCount, 1);
   await f.mine();
-  if (practiceFirst) {
+  if (scenario === "practice") {
     const disarmed = { registrar: null, funder: null };
     const pending = async () => {
       const response = await status();
@@ -294,7 +332,10 @@ async function exerciseRegistration(t: TestContext, practiceFirst: boolean) {
   assert.deepEqual(second.body, { schema: "pirate.hns-primary-recheck-result/1", enrollmentId: e.id, primaryApproval: second.body.primaryApproval });
 
   const contenders = [await move(2), await move(2)];
+  const beforeStale = reads;
   assert.deepEqual(await recheck(contenders[0]), { status: 503, body: { error: "hns_primary_check_refused" } });
+  assert.deepEqual((await status()).body.primaryApproval, second.body.primaryApproval);
+  assert.equal(reads - beforeStale, 0, "stale inventory must not call the private verifier");
   installation.previousSequence = 2;
   await worker.restart({ primaryConfiguration: reviewed });
   const gate = Promise.withResolvers<void>();
