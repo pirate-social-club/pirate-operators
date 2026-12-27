@@ -20,6 +20,7 @@ import {
 } from "../design-system.ts";
 import { ErrorState, WHOLE_PAGE_HEIGHT } from "../ui/error-state.tsx";
 import { RewardGift, rewardGiftClass, rewardGiftLabel } from "./reward-gift.tsx";
+import { SongLeaderRow, type SongLeader } from "./song-leader-row.tsx";
 import { SongPlayer } from "./reference/song-player.tsx";
 import {
   ContentOverflowMenu,
@@ -70,6 +71,7 @@ export interface SongDetailScreenProps {
   readonly activities?: readonly SongDetailActivity[];
   /** Rows in the gift panel. Only rows with rewards contribute to the count. */
   readonly earnActivities?: readonly SongEarnActivity[];
+  readonly leader?: SongLeader;
   readonly discussion?: JSX.Element;
   readonly menuActions?: readonly ContentAction[];
   readonly cardActions?: JSX.Element;
@@ -400,6 +402,9 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                     {props.extraContent}
                   </article>
 
+                  <Show when={props.leader}>
+                    {(leader) => <SongLeaderRow {...leader()} />}
+                  </Show>
                   {discussion()}
                 </div>
               );

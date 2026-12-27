@@ -19,6 +19,7 @@ import {
   type SongOperatorAction,
 } from "./song-operator-dialog.tsx";
 import { createSongDiscussion } from "./song-discussion.ts";
+import { songLeader } from "./song-leader-row.tsx";
 import { SongActions, SongThread } from "./song-thread.tsx";
 import { songPageText } from "./song-page-locale.ts";
 
@@ -291,6 +292,7 @@ export function SongPage(
       earnActivities={songEarn()}
       mainClass={discussion.target() ? "pb-44 md:pb-12" : "pb-32 md:pb-12"}
       cardActions={<SongActions discussion={discussion} title={cardPost()?.mediaTitle ?? cardPost()?.title ?? "song"} />}
+      leader={songLeader(props, post)}
       discussion={<SongThread discussion={discussion} handle={props.accountHandle} avatar={props.accountAvatarSrc} />}
       menuActions={
         cardPost()

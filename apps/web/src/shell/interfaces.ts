@@ -34,6 +34,31 @@ export interface ShellSongOperator {
   /** How many posted member videos leave the site with this song. */
   videos?(postId: string, signal: AbortSignal): Promise<number>;
 }
+
+export interface SongLeaderboardScope {
+  readonly chainId: number;
+  readonly posts: string;
+  readonly communityId: string;
+  readonly postId: string;
+  readonly transactionHash: string;
+  readonly viewerId: string;
+}
+
+export interface ShellSongLeaderboard {
+  /** Reactive snapshot. Return undefined when off. Invalidate on session changes,
+   * refresh and expiry. Only complete, verified public standings qualify. */
+  read(scope: SongLeaderboardScope): {
+    scope: SongLeaderboardScope;
+    verified: boolean;
+    fresh: boolean;
+    board: { kind: "loading" | "unavailable" | "signed-out" } | {
+      kind: "ready";
+      rows: readonly { rank: number; handle: string; current: number }[];
+    };
+  } | undefined;
+  open(page: { scope: SongLeaderboardScope; title: string; onBack: () => void }): void;
+}
+
 export interface ShellCommunityMembership {
   /** Only an accepted observational Join readback may set this. */
   readonly joined: boolean;
@@ -79,6 +104,7 @@ export interface ShellIntegrations {
   danceSongSwitch?: ShellDanceSongSwitch;
   /** Controller-only POST /api/operator/songs/:postId/title and /withdraw. */
   songOperator?: ShellSongOperator;
+  songLeaderboard?: ShellSongLeaderboard;
   /** Opens the video composer with this song. Absent where nobody may post a video. */
   useSong?: (postId: string) => void;
   /** Reads the public videos and asks before one is removed. It shows none. */
