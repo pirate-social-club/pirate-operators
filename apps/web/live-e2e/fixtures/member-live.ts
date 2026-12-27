@@ -10,7 +10,9 @@ const button = (page: Page, name: string) => page.getByRole("button", { name, ex
 
 export async function packedLive(page: Page, browser: Browser, pack: (target: Page) => Promise<void>,
   { host, origin, communityId, canonicalOrigin }: Record<"host" | "origin" | "communityId" | "canonicalOrigin", string>,
-  delay: "headers" | "body" | "expired" | "ended" | "short" | "return" | "pause" | "gateway" | "delayed" | "queued") {
+  delay: "headers" | "body" | "expired" | "ended" | "short" | "return" | "pause" | "gateway" | "delayed" | "queued"
+    | "sleep-reserved" | "sleep-visible" | "sleep-pay" | "sleep-copy") {
+  const sleep = delay.startsWith("sleep-");
   const authority = "0x" + "a".repeat(64), token = "c".repeat(64);
   const scope = JSON.stringify([host, communityId, canonicalOrigin, 2, authority]);
   const setup = liveSetupView({ id: randomUUID(), communityId, accountId: randomUUID(), title: "Evening session", createdAtMs: Date.now() });
@@ -108,13 +110,19 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
           expiresAt: Date.now() + 43200000, expiresInMs: 43200000, liveRemainingMs,
           mossAddress: "0x" + "9".repeat(40), authorId: ownerAuthorId, publisher: false, livePaid: true, liveHost: true,
           publicResults: "unavailable", creator: null, pendingConnection: null };
-        if (delay === "delayed" && liveRemainingMs === 86410000) {
+        if ((delay === "delayed" && liveRemainingMs === 86410000) || (sleep && liveRemainingMs === 86420000)) {
           await new Promise(resolve => setTimeout(resolve, 12000));
           console.log("Session in transit", { liveRemainingMs, delayMs: 12000 });
         }
         return json(view);
       }
       if (path.endsWith("/live/active")) return json({ active: null });
+      if (path.endsWith("/reserved-setup") && delay === "sleep-reserved" && liveRemainingMs === 86420000) {
+        await page.evaluate(() => {
+          const now = Date.now;
+          Date.now = () => now() + 12000;
+        });
+      }
       if (path.endsWith("/reserved-setup")) return json(reserves ? { setupId: setup.id } :
         { setupId: null, ...(setups && { invitation: { title: setup.title, reservationPath: invitation } }) });
       if (path.endsWith("/live/setup")) {
@@ -158,7 +166,7 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
     sessionStorage.setItem("pirate.named-member.scope", JSON.stringify({ scope, until: Date.now() + 43200000 }));
     sessionStorage.setItem("pirate.named-member.token", token);
   }, { scope, token });
-  const local = (delay === "return" || delay === "delayed") && await wallet(page);
+  const local = (delay === "return" || delay === "delayed" || sleep) && await wallet(page);
   const suspended = delay === "pause" || delay === "queued";
   if (delay === "pause") await page.clock.install();
   if (delay !== "short") await holdFirstStart(page, delay === "body" || delay === "ended" || delay === "expired" ? delay : "headers");
@@ -186,10 +194,34 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
   expect(link).toBe(host + "/#/live-invite/" + invite);
   const localPay = page.getByRole("link", { name: "Pay", exact: true });
   async function shortReturn() {
-    liveRemainingMs = delay === "delayed" ? 86410000 : 86399000;
+    liveRemainingMs = sleep ? 86420000 : delay === "delayed" ? 86410000 : 86399000;
     await page.reload();
     const warning = page.getByText(/Your sign-in ends soon/);
-    if (delay === "delayed") {
+    if (sleep && delay !== "sleep-reserved") {
+      await expect(localPay).toHaveAttribute("href", host + "/#/live-payment/" + handle, { timeout: 25000 });
+      const copyPayment = button(page, "Copy payment link");
+      await expect(copyPayment).toBeVisible();
+      const target = delay === "sleep-copy" ? copyPayment : localPay;
+      // Wake and act in the same task, before any timer can run.
+      const effects = await target.evaluate((element, mode) => {
+        const now = Date.now;
+        Date.now = () => now() + 12000;
+        if (mode === "sleep-visible") {
+          document.dispatchEvent(new Event("visibilitychange"));
+          return [];
+        }
+        const actions: string[] = [];
+        navigator.clipboard.writeText = async () => { actions.push("copy"); };
+        window.addEventListener("click", event => {
+          if (element instanceof HTMLAnchorElement && !event.defaultPrevented) actions.push("navigate");
+          event.preventDefault();
+        }, { once: true });
+        (element as HTMLElement).click();
+        return actions;
+      }, delay);
+      expect(effects).toEqual([]);
+    }
+    if (delay === "delayed" || delay === "sleep-reserved") {
       await expect(warning.or(localPay)).toBeVisible({ timeout: 25000 });
       expect([await localPay.count(), await button(page, "Copy payment link").count()]).toEqual([0, 0]);
     }
@@ -223,6 +255,11 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
       await page.reload();
       await expect(localPay).toHaveAttribute("href", host + "/#/live-payment/" + handle);
       expect(local.sends()).toEqual([]);
+      if (sleep) {
+        expect(await copy("Copy payment link")).toBe(tab.url());
+        expect([setups, reserves, issued, starts, sends().length]).toEqual([1, 1, 1, 0, 0]);
+        return;
+      }
     }
     const payment = await copy("Copy payment link");
     expect(payment).toBe(host + "/#/live-payment/" + handle);
