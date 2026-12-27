@@ -87,31 +87,78 @@ def remove_stage(path):
 
 class ReleaseSteps(SpaceSteps):
     def shipment(self):
-        # Only this program can write here until every digest has matched.
         ship, incoming = self.c["shipment"], self.root / "incoming"
-        incoming.mkdir(mode=0o700, exist_ok=True)
-        info = incoming.lstat()
-        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid(), "directory_unsafe", path=str(incoming))
+        moved = os.path.lexists(self.inbox)
+        require(not (moved and os.path.lexists(incoming)), "shipment_conflict")
+        folder = self.inbox if moved else incoming
+        if not os.path.lexists(folder):
+            folder.mkdir(mode=0o700)
+        root, who = os.geteuid(), self.h.identity()
+        service = (who.get("user", root), who.get("group", os.getegid()))
+        info = folder.lstat()
+        handed = moved or info.st_uid != root
+        require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700
+                and (not handed or (info.st_uid, info.st_gid) == service),
+                "directory_unsafe", path=str(folder))
+
+        # The files change hands first. Once even one belongs to the service,
+        # the shipment must be complete. Never repair it from a second source.
+        expected = FILES | {"shipment.json"}
+        present = {p.name: p.lstat() for p in folder.iterdir()}
+        complete = handed or any(row.st_uid != root for row in present.values())
+        parts = {name + ".part" for name in expected - present.keys()} if "url" in ship else set()
+        require(present.keys() == expected if complete else present.keys() <= expected | parts, "shipment_files_changed")
+        for name, row in present.items():
+            owned = (row.st_uid, row.st_gid) == service and stat.S_IMODE(row.st_mode) == 0o600
+            require(stat.S_ISREG(row.st_mode) and row.st_nlink == 1
+                    and (owned or (not handed and row.st_uid == root)), "shipment_file_unsafe", file=name)
+
+        def checked(f, name, pin, size):
+            if size is None:
+                raw = f.read(16 * MIB + 1)
+                require(len(raw) <= 16 * MIB and hashlib.sha256(raw).hexdigest() == pin, "shipment_digest_mismatch", file=name)
+                return raw
+            require(os.fstat(f.fileno()).st_size == size, "shipment_size_mismatch", file=name)
+            require(hashlib.file_digest(f, "sha256").hexdigest() == pin, "shipment_digest_mismatch", file=name)
+
         def take(name, pin, size=None):
-            target = incoming / name
-            if target.is_file() and not target.is_symlink() and sha256(target) == pin:
-                return target
-            if "url" in ship:
-                download(f"{https(ship['url'])}/{name}", target, pin, size)
-            else:
+            target = folder / name
+            if name not in present:
+                if "url" in ship:
+                    download(f"{https(ship['url'])}/{name}", target, pin, size)
+                    return target.read_bytes() if size is None else None
                 source = Path(ship["directory"]) / name
                 require(source.is_file() and not source.is_symlink(), "shipment_file_missing", file=name)
-                shutil.copyfile(source, target)
-                require(sha256(target) == pin, "shipment_digest_mismatch", file=name)
-            return target
-        index = shipment_index(take("shipment.json", ship["sha256"]).read_bytes())
+                # A stopped copy must not leave a partial file under a final name.
+                fd = os.open(folder, os.O_TMPFILE | os.O_RDWR, 0o600)
+                with os.fdopen(fd, "w+b") as out, source.open("rb") as src:
+                    shutil.copyfileobj(src, out, MIB)
+                    out.seek(0)
+                    result = checked(out, name, pin, size)
+                    os.link(f"/proc/self/fd/{fd}", target, src_dir_fd=fd, follow_symlinks=True)
+                    return result
+            # The service can change entries after handoff. Read the index
+            # from the same descriptor whose bytes match the supplied pin.
+            fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with open(fd, "rb") as f:
+                info = os.fstat(fd)
+                require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                        and os.path.samestat(info, present[name]),
+                        "shipment_file_unsafe", file=name)
+                return checked(f, name, pin, size)
+
+        index = shipment_index(take("shipment.json", ship["sha256"]))
         for name, row in index["files"].items():
             take(name, row["sha256"], row["size"])
-        for name in (*FILES, "shipment.json"):
-            (incoming / name).chmod(0o600)
-            self.h.own(incoming / name)
-        self.h.own(incoming)
-        os.rename(incoming, self.inbox)
+        if not handed:
+            for name in (*FILES, "shipment.json"):
+                if name in present and present[name].st_uid != root:
+                    continue
+                (folder / name).chmod(0o600)
+                self.h.own(folder / name)
+            self.h.own(folder)
+        if not moved:
+            os.rename(folder, self.inbox)
         return ship["sha256"]
 
     def verify(self):
