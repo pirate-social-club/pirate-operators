@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { cp, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
 import { Miniflare } from "miniflare";
 import { PIN_JOURNAL } from "../../deploy/linux/community-copy-video.ts";
@@ -111,7 +112,15 @@ export async function videoSite(t: TestContext) {
         setup: join(folder, "setup"), copySha256: "a".repeat(64) });
       data = join(state, "data");
       const dbRoot = join(data, "db");
-      const files = (await readdir(dbRoot, { recursive: true })).filter(name => name.endsWith(".sqlite"));
+      const files = (await readdir(dbRoot, { recursive: true })).filter(name => {
+        if (!name.endsWith(".sqlite")) return false;
+        const db = new DatabaseSync(join(dbRoot, name), { readOnly: true });
+        try {
+          return db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='community_media'").get();
+        } finally {
+          db.close();
+        }
+      });
       assert.equal(files.length, 1);
       settleCommunity(join(dbRoot, files[0]!));
       const placed = join(state, PIN_JOURNAL);
