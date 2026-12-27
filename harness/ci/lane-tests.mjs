@@ -98,10 +98,10 @@ function whole(name, value, most) {
 
 // Estimate in request order. The previous failures that may move to the
 // front are restored only after selection. A solo round waits for both workers.
-function rootSeconds(entries, seconds, repeat) {
+function rootSeconds(entries, secondsPerRun, repeat) {
   let first = 0, second = 0;
   for (const { file } of entries) {
-    const duration = seconds[file] ?? SOLO_FILES.get(file) ?? 20;
+    const duration = secondsPerRun(file);
     if (SOLO_FILES.has(file)) {
       first = second = Math.max(first, second) + duration * repeat;
     } else {
@@ -124,7 +124,10 @@ function select() {
 
   // The heaviest file first, each to the machine with the least work.
   const { seconds } = JSON.parse(readFileSync("harness/ci/root-test-durations.json", "utf8"));
-  const cost = ({ file }) => (seconds[file] ?? 20) * repeat;
+  const secondsPerRun = (file) => seconds[file] ?? SOLO_FILES.get(file) ?? 20;
+  // A solo round occupies both workers for its duration. Only packing
+  // counts both workers. The elapsed time below counts each round once.
+  const cost = ({ file }) => secondsPerRun(file) * repeat * (SOLO_FILES.has(file) ? 2 : 1);
   const root = entries.filter(({ kind }) => kind === "root");
   if (machines > Math.max(1, root.length)) throw new Error(`${root.length} root files need no ${machines} machines`);
   const loads = Array.from({ length: machines }, () => 0);
@@ -134,10 +137,10 @@ function select() {
     loads[least] += cost(entry);
     assigned.set(entry, least);
   }
-  // Keep machine assignments stable. Budget for the slowest machine, but
-  // show each one its own estimate. A filter makes the file duration unknown.
+  // Budget for the slowest machine, but show each one its own estimate.
+  // A filter makes the file duration unknown.
   const estimates = loads.map((_, index) =>
-    rootSeconds(root.filter((entry) => assigned.get(entry) === index), seconds, repeat));
+    rootSeconds(root.filter((entry) => assigned.get(entry) === index), secondsPerRun, repeat));
   const longest = Math.max(...estimates);
   if (longest > LIMIT_SECONDS && !root.some(({ only }) => only))
     throw new Error(`About ${Math.round(longest / 60)} minutes of tests on one machine. Name fewer or ask for more machines`);
