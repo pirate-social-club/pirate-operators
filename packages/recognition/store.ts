@@ -424,6 +424,24 @@ export class RecognitionStore {
       outstanding: attempts.findLast(send => !send.receipt || providerAnswer("upload", send.receipt).stored),
     };
   }
+  /** Remember confirmed copies across selection and acknowledged removals
+   * across restarts. An ID in this history alone never authorizes a new removal. */
+  async cleanupFiles(r: Recording) {
+    const { results } = await this.database.withSession("first-primary")
+      .prepare(`WITH ${RecognitionStore.own} SELECT evidence_json FROM own
+        WHERE kind IN ('processing','receipt:delete') ORDER BY event_id`)
+      .bind(r.recording_id).all<{ evidence_json: string }>();
+    const missing = new Set<string>(), removed = new Set<string>();
+    for (const row of results) {
+      const { copies, fileId, receipt } = JSON.parse(row.evidence_json);
+      for (const id of copies ?? []) missing.add(id);
+      if (fileId && (receipt?.status === 404 || (receipt?.status >= 200 && receipt.status < 300))) {
+        removed.add(fileId);
+        missing.delete(fileId);
+      }
+    }
+    return { missing, removed };
+  }
   uploadOver(sentAt: number) {
     return this.now() - sentAt >= LONGEST_PAUSE_MS;
   }
@@ -657,7 +675,7 @@ export class RecognitionStore {
       )
       .bind(
         `receipt:${kind}`,
-        canonical({ attempt: r.attempt, receipt: value }),
+        canonical({ attempt: r.attempt, receipt: value, ...(kind === "delete" ? { fileId: r.provider_file_id } : {}) }),
         this.now(),
         r.recording_id,
         this.namespace,

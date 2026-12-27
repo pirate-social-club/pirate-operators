@@ -254,16 +254,17 @@ export async function advanceEnrollment(
           authorizeEffect: deps.authorizeEffect,
           verifyFreshAuthority: async () => {},
         };
-  const accept = async (file: CatalogFile) => {
+  const accept = async (file: CatalogFile, candidates: CatalogFile[] = []) => {
     insist(
       exactCatalogFile(r!, file),
       "recognition_catalog_identity_changed",
       409,
     );
+    const copies = candidates.map(f => f.fileId).filter(id => id !== file.fileId);
     r = await store.transition(
       r!,
       file.state === "error" ? "failed" : "processing",
-      { file },
+      copies.length ? { file, copies } : { file },
       file,
     );
   };
@@ -285,11 +286,16 @@ export async function advanceEnrollment(
     const publication = await store.source(id);
     if (!publication) {
       if (r.state === "pending") {
-        r = await store.transition(r, "deleted", {
-          reason: "withdrawn_before_upload",
-        });
-        return "deleted";
+        if (!(await store.uploadHistory(r)).outstanding) {
+          r = await store.transition(r, "deleted", { reason: "withdrawn_before_upload" });
+          return "deleted";
+        }
+        // A refused retry can leave an earlier send unanswered. Start the
+        // cancellation clock once, before even the first lookup can fail.
+        r = await store.transition(r, "deleting", { reason: "withdrawn_after_upload" });
       }
+      if (r.provider_file_id && r.state !== "deleting")
+        r = await store.transition(r, "deleting", { fileId: r.provider_file_id });
       const ended = await endedRecording(store.database, id) ?? await cancelledRecording(store.database, r);
       // The next songs wait for this removal, so it does not go on for ever.
       // The note comes first: a stop between the two repeats only the second.
@@ -300,7 +306,7 @@ export async function advanceEnrollment(
       };
       if (ended && store.now() - ended.at >= REMOVAL_GIVEN_UP_AFTER_MS)
         return await leave();
-      if (!r.provider_file_id) {
+      if (!r.provider_file_id && r.state !== "deleting") {
         const found = await deps.catalog.find(r, signal, beforeSend("lookup"), enrollment);
         if (found.outcome === "exact") {
           await accept(found.file);
@@ -324,16 +330,31 @@ export async function advanceEnrollment(
         // Absence after an unknown send is not proof that no provider object exists.
         return "waiting";
       }
-      if (r.state !== "deleting")
-        r = await store.transition(r, "deleting", {
-          fileId: r.provider_file_id,
-        });
-      const removed = await deps.catalog.remove(
-        r,
-        signal,
-        beforeSend("delete"),
-      );
-      if (removed !== "deleted") return "waiting";
+      const { missing, removed } = await store.cleanupFiles(r);
+      if (r.provider_file_id && !removed.has(r.provider_file_id) &&
+        await deps.catalog.remove(r, signal, beforeSend("delete")) !== "deleted")
+        return "waiting";
+      if (ended || !r.provider_file_id) {
+        // Look past the selected ID. Only complete markers for this enrollment
+        // can authorize another removal. A hidden copy still needs a notice.
+        const list = () => deps.catalog.find({ ...r!, provider_file_id: null }, signal, beforeSend("lookup"), enrollment);
+        const found = await list();
+        if (found.outcome === "retryable") return "waiting";
+        const files = found.outcome === "exact" ? [found.file] : found.outcome === "ambiguous" ? found.files : [];
+        // With no known ID, an empty or title-only listing may be temporary.
+        if (!r.provider_file_id && !files.length) return "waiting";
+        for (const file of files) {
+          if (file.fileId === r.provider_file_id || removed.has(file.fileId)) return "waiting";
+          if (await deps.catalog.remove({ ...r, provider_file_id: file.fileId }, signal, beforeSend("delete")) !== "deleted")
+            return "waiting";
+          missing.delete(file.fileId);
+        }
+        // An exact match can share its title with an unmarked row. Check the
+        // remainder after the marked files have gone.
+        const rest = files.length ? await list() : found;
+        if (rest.outcome !== "none") return "waiting";
+        if (rest.unproven || missing.size) return ended ? await leave() : "waiting";
+      }
       r = await store.transition(r, "deleted", { fileId: r.provider_file_id });
       return "deleted";
     }
@@ -358,7 +379,7 @@ export async function advanceEnrollment(
         // is its own, and the other one counts as a copy of the same recording.
         const file = found.files.find((f) => f.state === "ready") ?? found.files.find((f) => f.state === "processing");
         if (file) {
-          await accept(file);
+          await accept(file, found.files);
           return "progress";
         }
         r = await store.transition(r, "failed", {
