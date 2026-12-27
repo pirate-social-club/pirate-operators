@@ -1,4 +1,5 @@
 import { expect, test as base, type Page } from "@playwright/test";
+import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { hostedOriginFixture, origin, roles } from "../../../test/fixtures/web2-hosted-origin.ts";
 import { createWizardServer } from "../server/http.ts";
@@ -229,8 +230,7 @@ for (const kind of ["ens", "hns"] as const) {
   );
 }
 
-test("DNS-only setup still requires proof and omits communityAddress", async ({ page, start }) => {
-  const f = await start([], true);
+async function selectDomain(page: Page) {
   await expect(page.getByText(/Handshake|ENS name/)).toHaveCount(0);
   await button(page, "Add Web2 domain").click();
   await page.getByLabel("Domain").fill("audio.example");
@@ -238,6 +238,37 @@ test("DNS-only setup still requires proof and omits communityAddress", async ({ 
   await button(page, "Check").click();
   await expect(page.getByRole("img", { name: "Connected" })).toBeVisible();
   await button(page, "Continue").click();
+}
+
+test("explicit primary choice reaches prepare and matching DNS proof cannot admit it", async ({ page, start }) => {
+  const f = await start([], true);
+  const primary = { hostname: "audio.example", hostnameMode: "hns-primary" };
+  // Only the fixture supplies the choice. Leave the prepare request and its handler untouched.
+  await page.route("**/api/web2/dns-check", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.view.primaryChoice = primary;
+    await route.fulfill({ response, json });
+  });
+  await selectDomain(page);
+  const revision = f.web2.snapshot().revision;
+  const saved = await readFile(f.journal);
+  const [reply] = await Promise.all([
+    page.waitForResponse("**/api/web2/prepare"),
+    button(page, "Connect wallet").click(),
+  ]);
+  expect(reply.request().postDataJSON()).toEqual({ revision, ...roles, ...primary });
+  expect(reply.status()).toBe(503);
+  expect(await reply.json()).toMatchObject({ code: "hns_primary_trust_unavailable" });
+  expect(await readFile(f.journal)).toEqual(saved);
+  expect(f.web2.snapshot().selection).toBeNull();
+  expect(f.attempts).toHaveLength(0);
+  expect(f.preparations).toHaveLength(0);
+});
+
+test("DNS-only setup still requires proof and omits communityAddress", async ({ page, start }) => {
+  const f = await start([], true);
+  await selectDomain(page);
   const revision = f.web2.snapshot().revision;
   await button(page, "Connect wallet").click();
   await expect(page.getByRole("heading", { name: "Register your community" })).toBeVisible();

@@ -1720,11 +1720,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
   }
   async function chooseWallet(input: { another: boolean; clear?: boolean; draft?: CommunityAddress }) {
     const { another, clear, draft } = input;
+    const primary = view()?.primaryChoice;
     setConnectError(undefined);
     setAddressError(undefined);
     setRefusedWallet(undefined);
     let connected: string | undefined;
     await perform(async () => {
+      // A partial or conflicting choice must not fall back to ordinary or hosted setup.
+      if (primary !== undefined && (draft || primary?.hostnameMode !== "hns-primary" || !primary.hostname))
+        throw Error("hns_primary_selection_invalid");
       let refused: unknown;
       let clearing: Promise<void> | undefined;
       // The window is already open here. A refusal closes it before MOSS signs out.
@@ -1751,6 +1755,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
         publisher: view()!.serverPublisher?.address ?? "",
         noticeAccepted: true,
         ...(draft && { communityAddress: draft }),
+        ...(primary && { hostnameMode: primary.hostnameMode, hostname: primary.hostname }),
       });
     });
     const f = failure();
