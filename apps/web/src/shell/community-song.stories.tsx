@@ -1,3 +1,4 @@
+import type { OwnerTrivia, TriviaStatus } from "../../../../packages/community/trivia-jobs.ts";
 import { createSignal, onCleanup, Show } from "solid-js";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, fn, userEvent, within, waitFor } from "storybook/test";
@@ -15,7 +16,7 @@ import {
 } from "./song-detail-screen.tsx";
 
 import type { VersionedTrivia } from "../../../../packages/community/song-trivia.ts";
-import { SongTriviaQuiz, SongTriviaControls, type AnnotationCheck } from "./song-trivia.tsx";
+import { ManagedSongTrivia, SongTriviaQuiz, SongTriviaControls, type AnnotationCheck } from "./song-trivia.tsx";
 
 const readStoryPlayback = async () => publicPlaybackAccess("/storybook/silence.wav");
 
@@ -475,24 +476,18 @@ function TriviaSong(props: { quiz?: VersionedTrivia; empty?: boolean; publisher?
   );
 }
 
-// Same mounted route as AppRouteWithoutRewards. The simulated host refuses
-// an offer after a source edit. No provider code runs in the browser.
+// Preserve the old one-use quote regression in isolation from the song route.
 export const TriviaChangedBeforeConfirmation: Story = {
-  parameters: { controls: { disable: true } },
-  render: () => <ShellCompositionPreview scenario="song-detail" songTrivia={song =>
-    song.postId === "a" ? {
+  render: () => {
+    const [open, setOpen] = createSignal(true);
+    return <ManagedSongTrivia managing={open()} onDone={() => setOpen(false)} actions={{
       view: () => ({ allowed: true, owner: true, linked: false, hidden: false }),
       check: async reference => reference === "41" ? exampleQuote : "needs-id",
-      confirm: async () => "stale",
-      hide: async () => {},
-      cancel: () => {},
-    } : undefined
-  } />,
+      confirm: async () => "stale", hide: async () => {}, cancel: () => {},
+    }} />;
+  },
   play: async ({ canvasElement }) => {
     const page = within(canvasElement);
-    await userEvent.click(await page.findByRole("button", { name: "Post options" }));
-    const menu = within(canvasElement.ownerDocument.body);
-    await userEvent.click(await menu.findByRole("menuitem", { name: "Manage trivia" }));
     const field = await page.findByRole("textbox", { name: "Genius song URL or ID" });
     await userEvent.type(field, "https://genius.com/Harbor-lights-last-train-lyrics{Enter}");
     await expect(await page.findByText(/Enter the numeric Genius song ID/)).toBeVisible();
@@ -505,6 +500,73 @@ export const TriviaChangedBeforeConfirmation: Story = {
     await expect(page.getByRole("button", { name: "Check source" })).toBeEnabled();
     await userEvent.click(page.getByRole("button", { name: "Done" }));
     await expect(page.queryByRole("region", { name: "Song trivia" })).toBeNull();
+  },
+};
+
+let finishTrivia: (value: TriviaStatus) => void;
+const startTrivia = fn((_url?: string) => {});
+function OwnerPreview(props: { linked?: boolean; running?: boolean }) {
+  let status: TriviaStatus = { state: props.running ? "running" : "idle", linked: !!props.linked };
+  const listeners = new Set<() => void>();
+  finishTrivia = value => { status = value; listeners.forEach(listener => listener()); };
+  const actions: OwnerTrivia = {
+    read: () => status,
+    subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    generate(url) { startTrivia(url); finishTrivia({ ...status, state: "running" }); },
+  };
+  return <ShellCompositionPreview scenario="song-detail" songTrivia={song => song.postId === "a" ? actions : undefined} />;
+}
+
+export const AddTrivia: Story = {
+  render: () => <OwnerPreview />,
+  play: async ({ canvasElement }) => {
+    startTrivia.mockClear();
+    const page = within(canvasElement.ownerDocument.body);
+    await userEvent.click(await page.findByRole("button", { name: "Post options" }));
+    await userEvent.click(await page.findByRole("menuitem", { name: "Add trivia" }));
+    const field = await page.findByRole("textbox", { name: "Genius.com URL" });
+    await expect(page.getByRole("button", { name: "Generate" })).toBeDisabled();
+    const url = "https://genius.com/The-tidewater-harbor-lights-lyrics";
+    await userEvent.type(field, url);
+    await userEvent.click(page.getByRole("button", { name: "Generate" }));
+    await expect(startTrivia).toHaveBeenCalledWith(url);
+    await expect(await page.findByText("Generating trivia")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Dismiss trivia message" }));
+    await userEvent.click(page.getByRole("button", { name: "Post options" }));
+    const item = await page.findByRole("menuitem", { name: "Generating trivia…" });
+    await expect(item.matches(":disabled,[aria-disabled=true],[data-disabled]")).toBe(true);
+    await userEvent.keyboard("{Escape}");
+    finishTrivia({ state: "added", linked: true, count: 2 });
+    await expect(await page.findByText("2 questions added")).toBeVisible();
+    await expect(page.queryByRole("region", { name: "Song trivia" })).toBeNull();
+    await expect(startTrivia).toHaveBeenCalledTimes(1);
+  },
+};
+export const RefreshTrivia: Story = {
+  render: () => <OwnerPreview linked />,
+  play: async ({ canvasElement }) => {
+    startTrivia.mockClear();
+    const page = within(canvasElement.ownerDocument.body);
+    await userEvent.click(await page.findByRole("button", { name: "Post options" }));
+    await userEvent.click(await page.findByRole("menuitem", { name: "Refresh trivia" }));
+    await expect(await page.findByText("Generating trivia")).toBeVisible();
+    finishTrivia({ state: "unchanged", linked: true });
+    await expect(await page.findByText("No new annotations")).toBeVisible();
+    await expect(startTrivia).toHaveBeenCalledTimes(1);
+  },
+};
+export const TriviaOnReturn: Story = {
+  render: () => <OwnerPreview running />,
+  play: async ({ canvasElement }) => {
+    startTrivia.mockClear();
+    const page = within(canvasElement.ownerDocument.body);
+    await expect(await page.findByText("Generating trivia")).toBeVisible();
+    await userEvent.click(await page.findByRole("button", { name: "Post options" }));
+    await expect(await page.findByRole("menuitem", { name: "Generating trivia…" })).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    finishTrivia({ state: "failed", linked: false });
+    await expect(await page.findByText("Couldn’t generate trivia. Try again.")).toBeVisible();
+    await expect(startTrivia).not.toHaveBeenCalled();
   },
 };
 

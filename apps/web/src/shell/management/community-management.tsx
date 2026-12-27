@@ -89,7 +89,7 @@ export function CommunityManagement(props: CommunityManagementProps) {
           { id: "elevenlabs", label: "ElevenLabs", value: state(connections.elevenlabs) },
           { id: "storage", label: "Storage", value: state(connections.storage) },
           { id: "telegram", label: "Telegram", value: connections.telegram ?? state(false) },
-          ...(props.trivia ? [{ id: "trivia" as const, label: "Song trivia", value: triviaSidebar(props.trivia) }] : []),
+          ...(props.trivia ? [{ id: "trivia" as const, label: "OpenRouter", value: triviaSidebar(props.trivia) }] : []),
         ],
       },
     ];

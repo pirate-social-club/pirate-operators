@@ -6,6 +6,8 @@ const link = "text-sm font-medium text-primary-text hover:underline disabled:opa
 /** Shared by both Solid catalogs. Only the host's eligible models are offered. */
 export function ModelPicker(props: {
   check: RouterCheck;
+  /** The legacy setup fixture carries a historical whole-song sample. */
+  perQuestion?: boolean;
   model: string;
   onModel: (value: string) => void;
   busy: boolean;
@@ -47,8 +49,9 @@ export function ModelPicker(props: {
           <p role={props.model && !selected() ? "alert" : "status"}
             class={props.model && !selected() ? "min-h-5 text-sm text-destructive-text" : "min-h-5 text-sm text-muted-foreground"}>
             {!props.check.models.length ? "No compatible models. Refresh models or change key."
+              : selected() && props.perQuestion ? "About " + dollars(selected()!.maxCents) + " per question"
               : selected() ? "Up to " + dollars(selected()!.maxCents) + " per song to write and check."
-              : props.model ? "Model unavailable. Choose another." : "Prices include writing and checking."}
+              : props.model ? "Model unavailable. Choose another." : props.perQuestion ? "" : "Prices include writing and checking."}
           </p>
         </>
       }>
@@ -75,7 +78,7 @@ export function ModelPicker(props: {
                   <span class="min-w-0 break-words">{item.name}
                     <Show when={item.recommended}><span class="block text-xs text-primary-text">Recommended for quality</span></Show>
                     <bdi class="block break-all text-xs text-muted-foreground">{item.id}</bdi></span>
-                  <span class="shrink-0 text-sm text-muted-foreground">Up to {dollars(item.maxCents)} / song</span>
+                  <span class="shrink-0 text-sm text-muted-foreground">{props.perQuestion ? "About " + dollars(item.maxCents) + " / question" : "Up to " + dollars(item.maxCents) + " / song"}</span>
                 </button>
               )}
             </For>

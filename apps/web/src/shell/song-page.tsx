@@ -19,7 +19,7 @@ import {
   SongOperatorDialog,
   type SongOperatorAction,
 } from "./song-operator-dialog.tsx";
-import { ManagedSongTrivia, SongTriviaPanel } from "./song-trivia.tsx";
+import { watchTrivia, TriviaAction } from "./trivia-action.tsx";
 import { songPageText } from "./song-page-locale.ts";
 
 /** "1 in 2", in lowest terms. Nothing from 99 in 100: "999999 in 1000000" helps nobody. */
@@ -109,20 +109,12 @@ export function SongPage(
     props.feed?.posts.find(
       (song) => song.manifest.postId === props.hash.slice(6),
     );
-  // Feed refreshes keep an in-progress quiz. A changed song starts a fresh read.
-  const trivia = createMemo(() => {
-    const song = post();
-    return props.trivia && song?.artist ? {
-      postId: song.manifest.postId, title: song.manifest.title,
-      artist: song.artist, transactionHash: song.transactionHash,
-    } : null;
-  }, { equals: (before, after) => sameValues(before, after) });
   const triviaHost = createMemo(() => props.integrations?.songTrivia);
   const target = createMemo(() => {
     const song = post(), session = props.session;
     if (!triviaHost() || !song?.artist || !session || session.blocked || props.settling || props.sessionPending ||
         props.feed?.communityId !== props.communityId || (session.communityId && session.communityId !== props.communityId) ||
-        (!session.operator && session.authorId !== song.manifest.authorId)) return null;
+        !session.operator) return null;
     return {
       communityId: props.communityId, postId: song.manifest.postId, transactionHash: song.transactionHash,
       title: song.manifest.title, artist: song.artist, publisherId: song.manifest.authorId,
@@ -134,7 +126,7 @@ export function SongPage(
     const actions = song && triviaHost()?.(song);
     return actions && song ? { actions, song } : null;
   }, { equals: (before, after) => sameValues(before, after) });
-  const [managing, setManaging] = createSignal<ReturnType<typeof management>>(null);
+  const trivia = watchTrivia(() => management()?.actions);
   const report = (postId: string): ContentAction[] => {
     const { reportUrl } = publicReport(props.reportUrl);
     return reportUrl
@@ -323,13 +315,13 @@ export function SongPage(
                 run: () => void showReceipt(cardPost()!.id),
               },
               ...report(cardPost()!.id),
-              ...(management() ? [{ label: "Manage trivia", run: () => setManaging(management()) }] : []),
               ...(props.integrations?.songOperator
                 ? [
                     { label: "Edit song", run: () => editSong("title") },
+                    ...trivia.menu(),
                     { label: "Withdraw song", run: () => editSong("withdraw") },
                   ]
-                : []),
+                : trivia.menu()),
             ]
           : undefined
       }
@@ -351,14 +343,7 @@ export function SongPage(
               />
             )}
           </Show>
-          <Show when={management()} keyed fallback={
-            <Show when={trivia()} keyed>
-              {song => <SongTriviaPanel postId={song.postId} />}
-            </Show>
-          }>
-            {binding => <ManagedSongTrivia actions={binding.actions} managing={managing() === binding}
-              onDone={() => setManaging(null)} />}
-          </Show>
+          <TriviaAction binding={trivia} />
           <Show when={karaokeNotice()}>
             {(words) => (
               <p

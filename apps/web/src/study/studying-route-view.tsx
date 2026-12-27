@@ -1,4 +1,5 @@
 // Independently owned copy of pirate-web-solid c7cb87835a1858a1955c820b03d566365e6d42db src/features/studying/studying-route-view.tsx.
+import { validTrivia, type VersionedTrivia } from "../../../../packages/community/song-trivia.ts";
 import type { JSX } from "@solidjs/web";
 import { createSignal, onCleanup, Show } from "solid-js";
 
@@ -58,6 +59,8 @@ const STUDY_CORRECT_SHOWN_MS = 1_000;
 // Mirrors the legacy `study-route.tsx` controller minus Telegram handoff.
 
 export interface StudyingRouteViewProps {
+  /** Optional private readback scoped to this song. Never a graded attempt. */
+  trivia?: (postId: string) => VersionedTrivia | undefined;
   rewardSlot?: JSX.Element;
   feedback?: ReturnType<typeof createStudyFeedbackAudio>;
   loadingSlot?: JSX.Element;
@@ -622,6 +625,33 @@ function LoadedStudyingLesson(
     if (!props.feedback) sounds.dispose();
   });
 
+  // At most one optional card before each fresh spoken exercise. Do not
+  // alter the operator lesson, attempt counter, presentation order or score.
+  const [through, setThrough] = createSignal(-1);
+  const [answer, setAnswer] = createSignal<{ id: string; choice: string }>();
+  const privateCard = (): MultipleChoiceSurfaceState | undefined => {
+    const spoken = lesson().surface, step = lessonProgressOf(lesson()).resolvedCount;
+    if (spoken.kind !== "say_it_back" || spoken.phase !== "idle" || step <= through() ||
+        !props.trivia || props.payload.post_id !== props.postId) return;
+    try {
+      const quiz = props.trivia(props.postId);
+      if (!quiz || quiz.language !== "en" || !validTrivia(quiz)) return;
+      const q = quiz.questions[step];
+      if (!q) return;
+      const selected = answer()?.id === q.id ? answer()?.choice : undefined;
+      return {
+        kind: "multiple_choice", trivia: true, attemptNumber: 1,
+        exercise: {
+          id: q.id, lineNumber: 0, maxAttempts: 1, prompt: q.prompt, question: "Trivia:",
+          options: q.choices.map((text, i) => ({ id: q.choiceIds[i], text })),
+          correctOptionId: q.answerId,
+        },
+        selectedOptionId: selected,
+        result: selected ? (selected === q.answerId ? "correct" : "wrong") : undefined,
+      };
+    } catch { return; }
+  };
+
   const completed = () => {
     const surface = lesson().surface;
     return props.renderComplete && surface.kind === "complete"
@@ -656,8 +686,17 @@ function LoadedStudyingLesson(
                     lessonProgress={lessonProgressOf(lesson())}
                     onExit={props.onExit}
                     onKaraoke={props.onKaraoke}
-                    onOptionSelect={handleOptionSelect}
-                    onPrimaryAction={handlePrimaryAction}
+                    onOptionSelect={choice => {
+                      const card = privateCard();
+                      if (!card) return handleOptionSelect(choice);
+                      if (!card.result && card.exercise.options.some(option => option.id === choice))
+                        setAnswer({ id: card.exercise.id, choice });
+                    }}
+                    onPrimaryAction={() => {
+                      if (!privateCard()) return handlePrimaryAction();
+                      setThrough(lessonProgressOf(lesson()).resolvedCount);
+                      setAnswer(undefined);
+                    }}
                     onStudyAgain={props.onStudyAgain}
                     rewardLabel={props.payload.reward_label}
                     rewardSlot={
@@ -675,7 +714,7 @@ function LoadedStudyingLesson(
                         {props.rewardSlot}
                       </>
                     }
-                    state={lesson().surface}
+                    state={privateCard() ?? lesson().surface}
                   />
                 }
               >

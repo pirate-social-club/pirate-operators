@@ -62,7 +62,7 @@ const LONG_LYRICS = [
 type Service = ReturnType<typeof service>;
 
 /** The host the application mounts, with nothing drawn around the form. */
-function HostPreview(props: { prepare?: (server: Service) => void }) {
+function HostPreview(props: { onPublished?: (url: string) => void; prepare?: (server: Service) => void }) {
   const server = service();
   const prepare = untrack(() => props.prepare);
   prepare?.(server);
@@ -71,6 +71,7 @@ function HostPreview(props: { prepare?: (server: Service) => void }) {
   const scope = createCommunityComposerScope({
     current: () => context,
     refreshFeed: async () => {},
+    trivia: props.onPublished ? { ready: () => true, published: event => props.onPublished!(event.url) } : undefined,
     transport: server.transport,
     platform: store.platform,
     observeIntervalMs: 60_000,
@@ -173,6 +174,7 @@ export const Filled: Story = {
   render: () => <HostPreview />,
   play: async ({ canvasElement }) => {
     const canvas = await fill(canvasElement);
+    await expect(canvas.queryByLabelText("Genius.com URL")).toBeNull();
     await expect(canvas.getByLabelText(/^Title/)).toHaveValue(LONG_TITLE);
     await expect(canvas.getByLabelText(/^Lyrics/)).toHaveValue(LONG_LYRICS);
     await expect(canvas.getByRole("button", { name: "Post" })).toBeEnabled();
@@ -375,4 +377,49 @@ export const CommunityUnavailable: Story = {
       }}
     />
   ),
+};
+
+const publishedLink = fn((_url: string) => { throw Error("Unavailable simulation"); });
+const sourceURL = "https://genius.com/The-tidewater-harbor-lights-lyrics";
+
+export const GeniusLink: Story = {
+  render: () => <HostPreview prepare={server => { server.state.phase = "published"; }} onPublished={publishedLink} />,
+  play: async ({ canvasElement }) => {
+    publishedLink.mockClear();
+    const canvas = await fill(canvasElement);
+    const field = canvas.getByLabelText("Genius.com URL");
+    await userEvent.click(field);
+    await userEvent.paste(sourceURL);
+    await expect(publishedLink).not.toHaveBeenCalled();
+    await userEvent.click(canvas.getByRole("button", { name: "Post" }));
+    await expect(await canvas.findByRole("link", { name: "View song" })).toBeVisible();
+    await waitFor(() => expect(publishedLink).toHaveBeenCalledWith(sourceURL));
+    await expect(publishedLink).toHaveBeenCalledTimes(1);
+  },
+};
+
+export const InvalidGeniusLink: Story = {
+  render: GeniusLink.render,
+  play: async ({ canvasElement }) => {
+    publishedLink.mockClear();
+    const canvas = await fill(canvasElement);
+    await userEvent.type(canvas.getByLabelText("Genius.com URL"), "https://other.invalid/song");
+    await userEvent.tab();
+    await expect(await canvas.findByText("Use the URL of one song on Genius.com.")).toBeVisible();
+    await userEvent.click(canvas.getByRole("button", { name: "Post" }));
+    await expect(await canvas.findByRole("link", { name: "View song" })).toBeVisible();
+    await expect(publishedLink).not.toHaveBeenCalled();
+  },
+};
+
+export const FailedPostWithLink: Story = {
+  render: () => <HostPreview prepare={server => { server.state.phase = "failed"; server.state.errorCode = "recognition_original_unresolved"; }} onPublished={publishedLink} />,
+  play: async ({ canvasElement }) => {
+    publishedLink.mockClear();
+    const canvas = await fill(canvasElement);
+    await userEvent.type(canvas.getByLabelText("Genius.com URL"), sourceURL);
+    await userEvent.click(canvas.getByRole("button", { name: "Post" }));
+    await expect(await canvas.findByRole("heading", { name: "Couldn’t post this song" })).toBeVisible();
+    await expect(publishedLink).not.toHaveBeenCalled();
+  },
 };

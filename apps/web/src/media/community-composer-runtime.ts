@@ -1,3 +1,4 @@
+import { geniusURL, type PublicationTrivia } from "../../../../packages/community/trivia-jobs.ts";
 import {
   createEffect,
   createRoot,
@@ -42,6 +43,8 @@ import { SONG_NOT_UPLOADED, SONG_REPLY_LOST_TEXT, songFailureSentence, songSaved
 export interface CommunityRuntimeOptions {
   current(): CommunityHostContext | null;
   refreshFeed(): Promise<void>;
+  /** Available only to simulations. No URL enters the signed song body. */
+  trivia?: PublicationTrivia;
   /** Explicit native-browser harness seams; defaults are actual platform/HTTP. */
   platform?: () => BrowserStoragePlatform;
   transport?: typeof fetch;
@@ -128,6 +131,11 @@ export function createCommunityComposerRuntime(
     const jobs = new Map<string, ReturnType<typeof bindCommunitySongJob>>();
     let latest: CommunitySongDraft | null = null;
     const refreshed = new Set<string>();
+    const links = new Map<string, { url: string; postRevision: string }>();
+    const [geniusLink, setGeniusLink] = createSignal("", { ownedWrite: true });
+    function triviaReady() {
+      try { return active() && options.trivia?.ready() === true; } catch { return false; }
+    }
     const invalidate = (
       reason = "Sign in again to continue.",
     ) => {
@@ -156,7 +164,7 @@ export function createCommunityComposerRuntime(
       // A saved copy that goes away other than by our own doing was finished
       // in another tab. Its form must not stay behind, ready to post again.
       if ((latest || copied) && !next && !removing) {
-        setSong({});
+        setSong({}); setGeniusLink("");
         setLyrics("");
         setError(new SavedCopyGone().message);
       }
@@ -254,6 +262,16 @@ export function createCommunityComposerRuntime(
             !refreshed.has(item.submissionId)
           ) {
             refreshed.add(item.submissionId);
+            const link = links.get(item.submissionId);
+            links.delete(item.submissionId);
+            if (link && item.view.postId) {
+              const event = { communityId: item.communityId, postId: item.view.postId, submissionId: item.submissionId, ...link };
+              // The post has already succeeded. A rejected or lost reply
+              // cannot change its outcome or ask the author to post again.
+              void Promise.resolve().then(() => {
+                if (triviaReady()) return options.trivia?.published(event);
+              }).catch(() => {});
+            }
             queueMicrotask(() => {
               if (!active()) return;
               void options.refreshFeed().catch(() => {
@@ -431,7 +449,7 @@ export function createCommunityComposerRuntime(
       observer.dismiss(id);
       jobs.delete(id);
       setSelectedId(undefined);
-      setSong({});
+      setSong({}); setGeniusLink("");
       setLyrics("");
       latest = null;
       setRecord(null);
@@ -519,6 +537,7 @@ export function createCommunityComposerRuntime(
     return {
       owner,
       authority,
+      triviaReady, geniusLink, setGeniusLink,
       active,
       fault,
       record,
@@ -564,11 +583,14 @@ export function createCommunityComposerRuntime(
           setUploadProgress(null);
           try {
             const c = requireController();
+            const link = triviaReady() && geniusURL(geniusLink());
             const view = await c.post(input, () => {
               if (active()) setPublishing(true);
             }, unread);
             owner.assert();
-            return adopt(c.current!, view);
+            const draft = c.current!;
+            if (link && draft.submissionId && triviaReady()) links.set(draft.submissionId, { url: link, postRevision: draft.bodyDigest });
+            return adopt(draft, view);
           } finally {
             if (active()) {
               setUploading(false);
@@ -628,7 +650,7 @@ export function createCommunityComposerRuntime(
                 jobs.delete(id);
               }
               setSelectedId(undefined);
-              setSong({});
+              setSong({}); setGeniusLink("");
               setLyrics("");
               flush();
               receive(now);
@@ -645,7 +667,7 @@ export function createCommunityComposerRuntime(
           }
           setSelectedId(undefined);
           if (!keep) {
-            setSong({});
+            setSong({}); setGeniusLink("");
             setLyrics("");
           }
           setDraftVersion((value) => value + 1);

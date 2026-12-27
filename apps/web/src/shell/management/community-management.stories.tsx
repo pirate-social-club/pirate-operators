@@ -77,7 +77,7 @@ function ManagementFixture(props: FixtureProps) {
   const [dances, setDances] = createSignal(DANCES);
   const [refreshed, setRefreshed] = createSignal(false);
   const [preferences, setPreferences] = createSignal<Parameters<TriviaConnection["save"]>[0]>({
-    model: "openai/gpt-6.3-astra", dailyCents: 100, prepared: [],
+    model: "openai/gpt-6.3-astra", dailyCents: 100,
   });
   const trivia = (): TriviaConnection | undefined => !props.trivia ? undefined : {
     ...preferences(),
@@ -86,7 +86,7 @@ function ManagementFixture(props: FixtureProps) {
       allowanceCents: props.trivia === "uncapped" || props.trivia === "unknown" ? null : 620,
       balanceCents: props.trivia === "restricted" || props.trivia === "unknown" ? null : refreshed() ? 310 : props.trivia === "depleted" ? 0 : 1840,
       models: [
-        ...(props.trivia === "removed" ? [] : [{ id: "openai/gpt-6.3-astra", name: "GPT-6.3 Astra · Low", maxCents: 72, recommended: true }]),
+        ...(props.trivia === "removed" ? [] : [{ id: "openai/gpt-6.3-astra", name: "GPT-6.3 Astra · Low", maxCents: 1, recommended: true }]),
         { id: "mistralai/mistral-5-flash", name: "Mistral 5 Flash", maxCents: 1 },
         { id: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash 1214", maxCents: 2 },
       ],
@@ -94,7 +94,6 @@ function ManagementFixture(props: FixtureProps) {
     checked: refreshed() ? "Checked just now" : "Checked 5 minutes ago",
     spentCents: props.trivia === "daily" ? 100 : 12,
     songs: props.trivia === "daily" ? 20 : 3,
-    geniusConnected: props.trivia !== "genius",
     refresh: async () => {
       if (props.trivia === "failed") throw new Error("Fixture offline");
       setRefreshed(true);
@@ -691,32 +690,15 @@ export const SongTrivia: Story = {
   },
 };
 
-export const TriviaPreparedLanguages: Story = {
+export const OpenRouterOnly: Story = {
   args: { section: "trivia", trivia: "ready" },
   play: async ({ canvasElement }) => {
     const page = whole(canvasElement);
-    const edit = () => userEvent.click(page.getByRole("button", { name: "Edit model and limit" }));
-    await expect(page.getByText("English only")).toBeVisible();
-    await edit();
-    await userEvent.click(await page.findByText("Prepared languages"));
-    const choices = page.getAllByRole("checkbox");
-    await expect(choices).toHaveLength(4);
-    for (const [i, name] of ["Spanish", "Russian", "Simplified Chinese", "Japanese"].entries()) {
-      await expect(choices[i]).toHaveAccessibleName(name);
-      await expect(choices[i]).not.toBeChecked();
-    }
-    for (const choice of choices.slice(0, 3)) await userEvent.click(choice);
-    await expect(choices[3]).toBeDisabled();
-    await userEvent.click(choices[2]);
-    await userEvent.click(choices[3]);
-    await userEvent.click(page.getByRole("button", { name: "Save changes" }));
-    await expect(await page.findByText("English, Spanish, Russian, Japanese")).toBeVisible();
-    await edit();
-    await userEvent.click(await page.findByText("Prepared languages"));
-    await expect(page.getByRole("checkbox", { name: "Japanese" })).toBeChecked();
-    await userEvent.click(page.getByRole("checkbox", { name: "Japanese" }));
-    await userEvent.click(page.getByRole("button", { name: "Cancel" }));
-    await expect(await page.findByText("English, Spanish, Russian, Japanese")).toBeVisible();
+    await expect(page.queryByText(/Genius|Quiz languages/)).toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "Edit model and limit" }));
+    await expect(await page.findByRole("textbox", { name: "Daily limit (USD)" })).toHaveValue("1.00");
+    await expect(page.queryByText(/Prepared languages|Genius/)).toBeNull();
+    await expect(page.queryByRole("checkbox")).toBeNull();
   },
 };
 
@@ -774,7 +756,8 @@ export const TriviaPhoneList: Story = {
 export const TriviaGeniusDisconnected: Story = {
   args: { section: "trivia", trivia: "genius" },
   play: async ({ canvasElement }) => {
-    await expect(whole(canvasElement).getByText(/Reconnect Genius/)).toBeVisible();
+    await expect(whole(canvasElement).queryByText(/Genius/)).toBeNull();
+    await expect(whole(canvasElement).getByRole("button", { name: "Edit model and limit" })).toBeEnabled();
   },
 };
 export const TriviaUncapped: Story = {
