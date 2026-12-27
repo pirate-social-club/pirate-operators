@@ -29,10 +29,12 @@ import {
   mkdtemp,
   readFile,
   rm,
+  rmdir,
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { isDeepStrictEqual } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { Miniflare } from "miniflare";
 import type { Address, Hex } from "viem";
@@ -1364,7 +1366,6 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
         assertApproved: async () => { throw Error("past the counts"); } }), /past the counts/);
       await keep("returned/site.json", site);
     }
-    // Cut after settling, before the plan.
     // Same tables, different recorded release commit in state/returned: refused before settling or changing Telegram, naming both releases.
     await mkdir(join(state, "returned/state/service"), { recursive: true, mode: 0o700 });
     await keep("returned/state/service/web2-local-installation.json", { release: { body: { sourceHead: "4".repeat(40) } } });
@@ -1379,23 +1380,40 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     assert.equal(await readFile(botFile, "utf8"), bot);
     await blocked();
     await rm(join(state, "returned/state/service/web2-local-installation.json"));
+    // A directory in place of the hold must stop the return before settlement.
+    const holdFile = join(plans, RETURN_HOLD);
+    await mkdir(holdFile);
+    await assert.rejects(finish(), { code: "EISDIR" });
+    assert.deepEqual(digests(), oldDigests);
+    assert.equal(await readFile(botFile, "utf8"), bot);
+    await blocked();
+    await rmdir(holdFile);
+
+    // Cut after settling, before the plan.
     let approvals = 0;
     await assert.rejects(finish({ assertApproved: async () => { if (++approvals === 2) throw Error("cut"); } }), /cut/);
     assert.deepEqual(digests(), oldDigests);
     assert.equal(JSON.parse(await readFile(botFile, "utf8")).state, "disconnected");
     await blocked();
-    // Cut after the plan, before the hold and the start block.
-    await mkdir(join(plans, RETURN_HOLD));
-    await assert.rejects(finish(), { code: "EISDIR" });
-    assert.deepEqual(digests(), [[newDigest], [newDigest]]);
-    await blocked();
-    await rm(join(plans, RETURN_HOLD), { recursive: true });
-
-    assert.equal((await finish())?.replaced, false);
-    assert.deepEqual(digests(), [[newDigest], [newDigest]]);
-    const { returnId, ...hold } = JSON.parse(await readFile(join(plans, RETURN_HOLD), "utf8"));
+    const holdBytes = await readFile(holdFile);
+    const { returnId, ...hold } = JSON.parse(holdBytes.toString("utf8"));
     assert.deepEqual(hold, { schema: "pirate.community-return-hold/1", copySha256: permit.copySha256 });
     assert.match(returnId, /^[0-9a-f]{64}$/);
+
+    // Cut at final approval, after both tables commit and before startup is allowed.
+    const newDigests = [[newDigest], [newDigest]];
+    const afterCommit = Error("cut after plan commit");
+    await assert.rejects(finish({ assertApproved: async (plan) => {
+      assert.equal(nativeDigest(plan), newDigest);
+      if (isDeepStrictEqual(digests(), newDigests)) throw afterCommit;
+    } }), (error: unknown) => error === afterCommit);
+    assert.deepEqual(digests(), newDigests);
+    assert.deepEqual(await readFile(holdFile), holdBytes);
+    await blocked();
+
+    assert.equal((await finish())?.replaced, false);
+    assert.deepEqual(digests(), newDigests);
+    assert.deepEqual(await readFile(holdFile), holdBytes);
     assert.deepEqual(JSON.parse(await readFile(join(state, "returned/plan.json"), "utf8")), kept, "the old plan is kept");
     await assert.rejects(lstat(guardFile), { code: "ENOENT" });
     await assertStartAllowed(maintenance);
@@ -1408,7 +1426,7 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     await assert.rejects(retry({ plan: newOriginal("fp-2", issuer.sign({ ...otherPlan, generation: 2 })) }), /community_return_plan_changed/);
     await keep("plans/" + RETURN_HOLD, { ...hold, returnId, copySha256: "b".repeat(64) });
     await assert.rejects(retry(), /community_return_hold_changed/);
-    await keep("plans/" + RETURN_HOLD, { ...hold, returnId });
+    await writeFile(holdFile, holdBytes);
     const baseline = join(state, "returned/site.json");
     const saved = await readFile(baseline);
     await assert.rejects(retry({ assertApproved: async () => { throw Error("approval lost"); } }), /approval lost/);

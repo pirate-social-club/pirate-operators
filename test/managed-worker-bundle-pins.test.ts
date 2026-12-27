@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { compareWorker } from "./managed-worker-comparison.ts";
 import { hashText } from "../packages/community/common.ts";
 import { preparedDeliveryModule } from "../harness/managed-configuration-delivery.ts";
 import {
@@ -45,6 +46,7 @@ test("managed Web2 Worker bundles match reviewed delivery digest pins using iden
         if (meta.inputs[path])
           t.diagnostic(`managed input ${kind} ${path} emitted ${output.inputs[path]?.bytesInOutput ?? 0} bytes`);
       }
+      compareWorker(t, kind, entry, built.outputFiles![0]!.contents, original, meta);
     }
     for (const { kind } of MANAGED_WEB2_WORKER_ENTRIES) {
       const original = originals.get(kind)!;

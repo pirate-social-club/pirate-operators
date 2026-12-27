@@ -288,7 +288,8 @@ async function startFixture(options: FixtureOptions = {}) {
       return sendRange(req, res, clip, "video/mp4");
     }
     if (path === "/api/notifications") {
-      return json(res, { items: [] });
+      if (!signedIn) return json(res, { error: "session_required" }, 401);
+      return json(res, { schema: "pirate.community-notifications/1", communityId: COMMUNITY, viewerAuthorId: AUTHOR_ID, items: [] });
     }
     if (path === "/api/profile/owner") {
       if (!signedIn) {

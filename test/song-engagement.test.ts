@@ -721,8 +721,10 @@ test("only the admitted bridge enrolls, reuses a receipt and retires on uncertai
   await f.publish(poster);
   const { posts } = await (await call("/api/feed")).json() as { posts: { manifest: { postId: string } }[] };
   const path = "/api/posts/" + posts[0].manifest.postId + "/engagement";
-  const sql = await readFile("apps/community-wizard/infra/migrations/0033_song_engagement.sql", "utf8");
-  await db.batch(sql.split(";").map(part => part.trim()).filter(Boolean).map(part => db.prepare(part)));
+  for (const file of ["0019_community_profiles.sql", "0033_song_engagement.sql"]) {
+    const sql = await readFile(`apps/community-wizard/infra/migrations/${file}`, "utf8");
+    await db.batch(sql.split(";").map(part => part.trim()).filter(Boolean).map(part => db.prepare(part)));
+  }
   const read = () => success(call(path, { headers: { cookie: poster.cookie } }));
   const send = (body: object) => poster.write(path, "POST", JSON.stringify(body), { "content-type": "application/json" });
   const comment = { communityId, authorId: (await read()).viewer!.authorId,

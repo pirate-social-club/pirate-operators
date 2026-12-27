@@ -782,14 +782,15 @@ for (const returned of [false, true]) test(
     assert.ok((await lease()).url.endsWith(routine.id + "/playback"));
     const lagging = {
       ...posts.client,
-      getBlockNumber: async () => beforeHide.blockNumber - 1n,
+      getBlockNumber: async () => (await logs())[2]!.blockNumber,
     } as PublicClient;
     await assert.rejects(lease(lagging), temporary);
+    const confirmedHead = (await snapshot()).blockNumber;
     const reorganizing = {
       ...posts.client,
       getBlock: async ({ blockNumber }: { blockNumber: bigint }) => {
         const block = await posts.client.getBlock({ blockNumber });
-        return blockNumber === beforeHide.blockNumber + 1n && ++observations > 1
+        return blockNumber === confirmedHead && ++observations > 1
           ? { ...block, hash: hashText("changed-head") }
           : block;
       },

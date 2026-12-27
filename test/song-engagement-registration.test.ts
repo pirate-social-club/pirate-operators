@@ -51,8 +51,10 @@ test("one offline app keeps prize verification and discussion enrollment indepen
   await f.publish(poster);
   const { posts } = await (await call("/api/feed")).json() as { posts: { manifest: { postId: string } }[] };
   const path = "/api/posts/" + posts[0].manifest.postId + "/engagement";
-  const schema = await readFile("apps/community-wizard/infra/migrations/0033_song_engagement.sql", "utf8");
-  await db.batch(schema.split(";").map(s => s.trim()).filter(Boolean).map(s => db.prepare(s)));
+  for (const file of ["0019_community_profiles.sql", "0033_song_engagement.sql"]) {
+    const schema = await readFile(`apps/community-wizard/infra/migrations/${file}`, "utf8");
+    await db.batch(schema.split(";").map(s => s.trim()).filter(Boolean).map(s => db.prepare(s)));
+  }
   const read = async () => {
     const response = await call(path, { headers: { cookie: poster.cookie } });
     assert.equal(response.status, 200);
