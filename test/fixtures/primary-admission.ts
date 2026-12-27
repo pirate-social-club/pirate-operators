@@ -49,10 +49,13 @@ try {
   const setup = await hostedOriginFixture({ after(fn) { cleanup.push(fn); } });
   const primaryChoice = { hostnameMode: "hns-primary" as const, hostname };
   const mode = process.argv[2];
+  const replacement = ["move", "outdated", "lost"].includes(mode ?? "");
   const registration = mode === "funded" || mode === "unfunded";
   const publisher = privateKeyToAccount(generatePrivateKey());
   const address = publisher.address.toLowerCase() as Hex;
-  setup.state.funded = mode === "funded";
+  setup.state.funded = replacement || mode === "funded";
+  const posts: { at: number; bytes: string }[] = [];
+  let reply: () => Response = () => { throw Error("unexpected request"); };
   const statusTimes: number[] = [];
   let status: object | undefined, delivery: unknown;
   const transport: typeof fetch = async (url, init) => {
@@ -61,11 +64,17 @@ try {
     const { enrollmentId } = JSON.parse(String(init?.body));
     if (path === "/readiness")
       return Response.json({ schema: "pirate.hosted-enrollment-readiness/1", enrollmentId, registration: "open" });
+    if (path === "/primary-recheck") {
+      posts.push({ at: Date.now(), bytes: String(init?.body) });
+      assert.equal(init?.method, "POST");
+      return reply();
+    }
     assert.equal(path, "/status");
     statusTimes.push(performance.now());
     return Response.json({ ...status, primaryApproval: delivery });
   };
   const inputs = { hostedOrigin: undefined, primaryChoice, primaryIngress: p,
+    ...(replacement ? { transport, settlementReadMs: 75 } : {}),
     ...(registration ? { transport, settlementReadMs: 60, publisherProof: {
       ...setup.inputs.publisherProof!, selected: async () => ({ address, custodyBindingDigest: "0x" + "3".repeat(64) as Hex }),
     } } : {}) };
@@ -117,7 +126,140 @@ try {
     }
     assert.fail("still closed after durable approval");
   };
-  if (registration) {
+  if (replacement) {
+    const { createWizardServer } = await import("../../apps/community-wizard/server/http.ts");
+    const { once } = await import("node:events");
+    const tx = "0x" + "5".repeat(64);
+    status = { schema: "pirate.hosted-enrollment-status/1", ...ids, profile: journal.plan.profile,
+      configurationUri: journal.plan.uri, operations: [{ kind: "registration", state: "consumed", transactionHash: tx,
+        receipt: { blockNumber: "10", blockHash: tx, transactionHash: tx } }] };
+    const authorized = await page.send("authorize", { revision: page.snapshot().revision, signature: "0x01" });
+    const initial = await page.send("registration-status", { revision: authorized.revision });
+    assert(!Object.hasOwn(initial, "primaryRecheck"));
+    await page.settled();
+    const prior = { ipv4: "192.0.2.14", hostFingerprint: "2".repeat(64) };
+    delivery = first.sign({ ...body, ...prior });
+    await acceptPrimaryApproval(site(prior), ids, delivery);
+    const listener = await launch();
+    const mount = async () => {
+      const web2 = await setup.open(inputs);
+      const server = createWizardServer(undefined, "", { infisical: false, cloudflare: false },
+        { web2, authorizeWeb2: async req => { assert.equal(req.headers.cookie, "fixture=paired"); } });
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const base = "http://127.0.0.1:" + (server.address() as { port: number }).port;
+      const headers = { cookie: "fixture=paired", origin: base, "content-type": "application/json" };
+      const state = async () => (await fetch(base + "/api/web2/state", { headers })).json() as Promise<any>;
+      const submit = async (snapshot: any, fields: object) => fetch(base + "/api/web2/primary-recheck", {
+        method: "POST", headers: { ...headers, "x-wizard-token": snapshot.csrf },
+        body: JSON.stringify({ revision: snapshot.view.revision, ...fields }),
+      });
+      return { state, submit, async close() {
+        await new Promise<void>(resolve => server.close(() => resolve()));
+        await web2.settled();
+      } };
+    };
+    let ui = await mount();
+    const waitFor = async (state: string) => {
+      for (let i = 0; i < 250; ++i) {
+        const snapshot = await ui.state();
+        if (snapshot.view.primaryRecheck?.state === state) return snapshot;
+        await delay(30);
+      }
+      assert.fail("missing replacement state " + state);
+    };
+    try {
+      assert.equal(await read("/"), 503);
+      assert.equal((await ui.state()).view.primaryRecheck?.state, "required");
+      await ui.close();
+      ui = await mount();
+      results.push("closed");
+      const request = async (state: string, previous: number) => {
+        const snapshot = await waitFor(state);
+        const { challenge, ipv4 } = snapshot.view.primaryRecheck;
+        assert.equal(ipv4, placement.ipv4);
+        const { nonce } = challenge.message;
+        assert.match(nonce, /^0x[0-9a-f]{64}$/);
+        assert.deepEqual(challenge, {
+          domain: { name: "Pirate Handshake Primary", version: "1", chainId: 6343,
+            verifyingContract: journal.plan.profile.directory },
+          primaryType: "PrimaryRecheck",
+          types: { PrimaryRecheck: ["origin:string", "communityId:bytes32", "installationId:bytes32",
+            "enrollmentId:bytes32", "hostFingerprint:bytes32", "previousSequence:uint64", "nonce:bytes32",
+            "validUntil:uint64"].map(field => { const [name, type] = field.split(":"); return { name, type }; }) },
+          message: { origin, ...ids, hostFingerprint: "0x" + placement.hostFingerprint,
+            previousSequence: String(previous), nonce, validUntil: String(setup.state.now + 30 * 86400) },
+        });
+        const signed = { nonce, controllerSignature: "0x1234" };
+        assert(!(await ui.submit(snapshot, { ...signed, ipv4: prior.ipv4 })).ok);
+        assert(!(await ui.submit(snapshot, { ...signed, nonce: "0x" + "a".repeat(64) })).ok);
+        const response = await ui.submit(snapshot, signed);
+        assert.equal(response.status, 200);
+        assert(!(await response.text()).includes(signed.controllerSignature));
+        return { schema: "pirate.hns-primary-recheck/1", message: challenge.message,
+          controllerSignature: signed.controllerSignature };
+      };
+      const refuse = (error: string, status = 409, extra = {}) => Response.json({ error, ...extra },
+        { status, headers: { "Retry-After": "2" } });
+      const success = (sequence: number) => Response.json({ schema: "pirate.hns-primary-recheck-result/1",
+        enrollmentId: ids.enrollmentId, primaryApproval: next.sign({ ...body, sequence }) });
+      if (mode === "move") {
+        reply = () => refuse("hns_primary_check_unavailable", 503);
+        const sent = await request("required", 4);
+        await waitFor("unavailable");
+        await ui.close();
+        assert.equal(posts.length, 1);
+        assert.deepEqual(JSON.parse(posts[0]!.bytes), sent);
+        reply = () => refuse("hns_primary_check_refused", 503);
+        ui = await mount();
+        await waitFor("refused");
+        assert(posts[1]!.at - posts[0]!.at >= 1950);
+        assert.equal(await read("/"), 503);
+        reply = () => {
+          if (posts.length === 3) throw Error("lost answer");
+          return success(5);
+        };
+      } else {
+        reply = () => refuse("hns_primary_recheck_expired");
+        const expired = await request("required", 4);
+        await waitFor("expired");
+        reply = () => refuse("hns_primary_recheck_unauthorized");
+        const renewed = await request("expired", 4);
+        assert.notEqual(renewed.message.nonce, expired.message.nonce);
+        await waitFor("unauthorized");
+        let reads = 0;
+        reply = () => {
+          reads = statusTimes.length;
+          delivery = next.sign({ ...body, ...(mode === "lost" ? {} : prior), sequence: 7 });
+          return refuse("hns_primary_recheck_outdated", 409, { newestSequence: 7 });
+        };
+        await request("unauthorized", 4);
+        if (mode === "outdated") {
+          await waitFor("outdated");
+          assert(statusTimes.length > reads);
+          assert.equal(await read("/"), 503);
+          reply = () => success(8);
+          await request("outdated", 7);
+        }
+      }
+      results.push("requested");
+      await opened();
+      assert.equal((await ui.state()).view.primaryRecheck, undefined);
+      if (mode === "move") {
+        assert.equal(posts.length, 4);
+        assert(posts[2]!.at - posts[1]!.at >= 1950);
+        assert.equal(new Set(posts.map(p => p.bytes)).size, 1);
+      } else assert.equal(posts.length, mode === "lost" ? 3 : 4);
+      results.push("opened");
+      await ui.close();
+      const before = [statusTimes.length, posts.length];
+      ui = await mount();
+      await delay(350);
+      assert.equal((await ui.state()).view.primaryRecheck, undefined);
+      assert.deepEqual([statusTimes.length, posts.length], before);
+      results.push("local restart");
+    } finally { await ui.close(); await listener.stop(); }
+  } else if (registration) {
     const binding = { generation: 1, planId: "installation", durableScope: "1".repeat(64),
       releaseArtifactDigest: ("0x" + "2".repeat(64)) as Hex, releaseSourceDigest: ("0x" + "3".repeat(64)) as Hex,
       targetDigest: "4".repeat(64), hostFingerprint: placement.hostFingerprint };
