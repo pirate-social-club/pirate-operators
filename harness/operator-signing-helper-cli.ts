@@ -23,7 +23,7 @@ import { withPrivateTemporaryFolder } from "./private-temporary-folder.ts";
 
 const ACCOUNT_ID_RE = /^[a-f0-9]{32}$/;
 const PROJECT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const LOOPBACK_OPENER_RE = /^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/;
+const LOOPBACK_OPENER_RE = /^http:\/\/(?:localhost|127\.0\.0\.1):[1-9][0-9]{0,4}$/;
 const STATE_PASSWORD_NAME = "PIRATE_WIZARD_STATE_PASSWORD";
 const POST_DEPLOY_PREFLIGHT_ATTEMPTS = 6;
 const POST_DEPLOY_PREFLIGHT_WAIT_MS = 5_000;
