@@ -302,6 +302,8 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     await expect(page.getByText("3 of 3", { exact: true })).toBeVisible();
     await expect(page.getByText("Lets this server publish your songs.", { exact: true })).toBeVisible();
     await layout("publish-approve");
+    await page.locator("main details summary").click();
+    await expect(page.locator("main details").getByText(f.prepareInput.controller, { exact: true })).toBeVisible();
 
     // Storage stays reachable from the step list after enrollment and
     // installation: rotating the key returns to the same approval without

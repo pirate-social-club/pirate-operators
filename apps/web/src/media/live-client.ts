@@ -1,3 +1,4 @@
+import { CHAT_HEADER } from "../../../../packages/community/live-chat.ts";
 import type { LiveUploadMetadata } from "./live-capture.ts";
 import {
   parseHttpDate,
@@ -177,36 +178,55 @@ export function liveClient(
   };
 }
 
-export async function readPublicLiveBroadcast(
+interface ChatReader {
+  read(): {
+    cursor: string;
+    receive: (broadcast: PublicLiveBroadcastView, chat: unknown) => void;
+  };
+}
+
+type WatchLink = { readonly postId?: string; readonly slug?: string };
+function address(link: WatchLink) {
+  return link.slug ? `/api/public/live-post/${link.slug}` : `/api/public/live/${link.postId}`;
+}
+
+// The public player already asks for this metadata on its own clock. Only a
+// mounted chat on that exact link can opt those requests in.
+const watching = new Map<WatchLink, ChatReader>();
+export function watchLiveChat(link: WatchLink, chat: ChatReader) {
+  watching.set(link, chat);
+  return () => { watching.delete(link); };
+}
+
+export function readPublicLiveBroadcast(
   postId: string,
   transport: typeof fetch = fetch,
-): Promise<PublicLiveBroadcastView> {
-  const response = await transport(`/api/public/live/${postId}`, {
+  host?: ChatReader,
+) {
+  return readMetadata(address({ postId }), transport, host);
+}
+
+export function readPublicLivePostBySlug(slug: string, transport: typeof fetch = fetch) {
+  return readMetadata(address({ slug }), transport);
+}
+
+async function readMetadata(path: string, transport: typeof fetch, host?: ChatReader) {
+  const viewer = !host && [...watching.keys()].find(link => address(link) === path);
+  const reader = host ?? (viewer ? watching.get(viewer) : undefined);
+  const chat = reader?.read();
+  const response = await transport(path, {
     credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(10_000),
+    ...(chat ? { headers: { [CHAT_HEADER]: chat.cursor } } : {}),
   });
   const receivedAt = performance.now();
   const dateMs = parseHttpDate(response.headers?.get("date") ?? null);
-  const reply = await parse<{ broadcast: PublicLiveBroadcastView }>(response);
+  const reply = await parse<{ broadcast: PublicLiveBroadcastView; chat?: unknown }>(response);
   if (reply.broadcast.state === "ended") {
     const remaining = remainingDurationMs(reply.broadcast.replayRemainingMs, reply.broadcast.replayUntilMs, dateMs);
     if (remaining !== undefined) rememberDeadline(reply.broadcast, receivedAt + remaining);
   }
-  return reply.broadcast;
-}
-
-export async function readPublicLivePostBySlug(
-  slug: string,
-  transport: typeof fetch = fetch,
-): Promise<PublicLiveBroadcastView> {
-  const response = await transport(`/api/public/live-post/${slug}`, {
-    credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(10_000),
-  });
-  const receivedAt = performance.now();
-  const dateMs = parseHttpDate(response.headers?.get("date") ?? null);
-  const reply = await parse<{ broadcast: PublicLiveBroadcastView }>(response);
-  if (reply.broadcast.state === "ended") {
-    const remaining = remainingDurationMs(reply.broadcast.replayRemainingMs, reply.broadcast.replayUntilMs, dateMs);
-    if (remaining !== undefined) rememberDeadline(reply.broadcast, receivedAt + remaining);
+  if (chat && (!viewer || (watching.get(viewer) === reader && address(viewer) === path))) {
+    try { chat.receive(reply.broadcast, reply.chat); } catch { /* Keep playback independent. */ }
   }
   return reply.broadcast;
 }

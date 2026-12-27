@@ -85,6 +85,7 @@ export function takingAway(request: Request) {
 }
 
 const BROADCAST = [
+  ["POST", /^\/api\/live-chat\/0x[0-9a-f]{64}$/],
   // Viewers: the page, the playlist and the segments, live and as a replay.
   ["GET", /^\/api\/public\/live\/0x[0-9a-f]{64}(?:\/[^/]+)?$/],
   ["HEAD", /^\/api\/public\/live\/0x[0-9a-f]{64}(?:\/[^/]+)?$/],

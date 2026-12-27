@@ -31,8 +31,9 @@ function fetchCode(
 }
 
 const page = globalThis as { pirateEarlyReads?: EarlyReads };
-// The application was quicker, and has asked for itself.
-if (!page.pirateEarlyReads) {
+// Only the community origin serves a shared Live player. A separate member
+// page still needs its public configuration, even for an unsupported link.
+if (!page.pirateEarlyReads && (publicService || !location.pathname.startsWith("/posts/"))) {
   const reads: EarlyReads = (page.pirateEarlyReads = new Map());
   // Keep the origin and community together even if the markup changes.
   Object.defineProperties(reads, {
