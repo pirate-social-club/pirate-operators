@@ -34,7 +34,7 @@ export interface MediaAttempt {
   readonly authenticationHold?: boolean;
   /** An old client also wrote posted=false on 404, without this witness. */
   readonly confirmedUnposted?: true;
-  /** The host's copy is absent or predates a possible upload. */
+  /** Local media state cannot settle an earlier public upload. */
   readonly missing?: true;
   readonly authorId?: string;
   /** The author stopped the upload. Status reads continue, but only a new
@@ -146,12 +146,15 @@ export function mediaMaySendAgain(record: MediaAttempt | null): boolean {
         (record.status.state === "uploading" && noRoom(record.rejection))),
   );
 }
-/** The host never had this recording, lost it, or could not post it before the
- * community's settings changed. The old reservation is of no use any more. The
- * copy here is all there is, so it can go under a new one. */
+/** A public post can outlive its source. The publisher deletes the original
+ * after verification, even if the database later returns to the queued row. */
+const missingPublicSource = (record: MediaAttempt, status = record.status) =>
+  record.intent.publicationConsent === VIDEO_CONSENT && status?.error === "media_source_missing";
+
+/** Only a recording known to be unposted can go under a new reservation. */
 export function mediaMaySendAnew(record: MediaAttempt | null): boolean {
   return Boolean(
-    record && !record.missing &&
+    record && !record.missing && !missingPublicSource(record) &&
       !record.pending &&
       ((record.status?.state === "expired" && record.status.posted === false) ||
         (record.status?.state === "failed" && record.status.error === "media_source_missing") ||
@@ -339,9 +342,13 @@ export class MediaAttemptController {
           const stored = await this.ports.storage.load();
           if (stored) await this.validate(stored);
           const adopt = adopts(stored);
-          if (adopt) this.record = stored;
+          // Earlier clients could have saved this failure without the hold.
+          if (adopt) this.record = stored && missingPublicSource(stored)
+            ? { ...stored, missing: true } : stored;
           this.apart = !adopt && this.record !== null;
           this.loaded = true;
+          // A stale Start over must honor a hold found by another tab.
+          if (adopt && this.record?.missing) this.withdrawalRequested = false;
           if (adopt && stored && this.withdrawing(stored) && !terminal(stored.status))
             await this.update(
               (current) => ({ ...current!, pending: "withdraw" }),
@@ -433,11 +440,15 @@ export class MediaAttemptController {
         stopped,
         ...accepted
       } = current!;
+      // A same-ID replay may itself be refused. An open reservation
+      // cannot erase the unanswered PUT that preceded it.
+      const replay = accepted.pending === "upload" && accepted.commandDispatched !== false &&
+        accepted.intent.publicationConsent === VIDEO_CONSENT && status.state === "uploading";
       const pending =
         (this.withdrawing(accepted) || accepted.pending === "withdraw") &&
         !terminal(status)
           ? "withdraw"
-          : null;
+          : replay ? "upload" : null;
       return {
         ...accepted,
         status,
@@ -471,7 +482,11 @@ export class MediaAttemptController {
       return this.missing(active);
     const settled = settles(command, error.code);
     const hold = !settled && notSignedIn(error);
-    const uncertain = priorUnknown && !settled;
+    // The account check precedes reading the PUT body. Only this first
+    // refusal leaves the file unsent. Reconnecting must not send it.
+    const refusedBeforeBody = command === "upload" && !priorUnknown &&
+      error.status === 409 && error.code === "media_account_changed";
+    const uncertain = (priorUnknown && !settled) || (hold && !refusedBeforeBody);
     if (hold || settled || definitive(error))
       await this.update(
         (current) => ({
@@ -479,11 +494,10 @@ export class MediaAttemptController {
           pending:
             command === "withdraw" || this.withdrawing(current!)
               ? "withdraw"
-              : hold || uncertain
+              : uncertain
                 ? command
                 : null,
           commandDispatched:
-            hold ||
             uncertain ||
             command === "withdraw" ||
             this.withdrawing(current!),
@@ -666,6 +680,7 @@ export class MediaAttemptController {
       }
       throw error;
     }
+    if (missingPublicSource(record, status)) return this.hold(active);
     // A restored reservation describes the host before the bytes arrived.
     // Only the shared copy can prove that this upload never left the device.
     const beforeUpload = status.state === "uploading" || status.state === "receiving" ||
@@ -994,7 +1009,7 @@ export class MediaAttemptController {
       await this.exclusive(async (current, stored) => {
         // Another tab let this one go: it was posted or withdrawn there.
         if (!isShown(stored)) return this.forget(current);
-        this.require();
+        if (this.require().missing) throw new ShownError(videoPostText("unconfirmed"));
         if (!terminal(this.record!.status))
           await this.update(
             (record) => ({ ...record!, pending: "withdraw" }),
@@ -1037,6 +1052,11 @@ export class MediaAttemptController {
     }, isShown);
   }
   async startOver() {
+    const shown = this.require();
+    // A press can beat the first status poll after an interrupted upload.
+    if (!shown.missing && shown.intent.publicationConsent === VIDEO_CONSENT &&
+        shown.pending === "upload" && shown.commandDispatched !== false)
+      await this.exclusive(active => this.reconcile(active), this.shown());
     const record = this.require();
     if (record.missing) throw new ShownError(videoPostText("unconfirmed"));
     // Leave the host's post alone. Check it again before replacing the
