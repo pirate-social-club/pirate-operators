@@ -275,6 +275,67 @@ async function comeBack(t: TestContext, f: Awaited<ReturnType<typeof setup>>, re
 const save = (vault: Awaited<ReturnType<typeof setup>>["vault"], token: string, baseGeneration: number | null, oldStorageGone?: boolean) =>
   vault.checkAndSave({ requestId: crypto.randomUUID().replaceAll("-", ""), token, baseGeneration, ...(oldStorageGone ? { oldStorageGone } : {}) });
 
+// A matching file is portable across buckets. Only a saved bucket name
+// identifies the destination of an old removal.
+const returnedKey = (id: string, bucket: string) =>
+  Buffer.from(`${id}:fixture-${id}:${bucket}`).toString("base64");
+
+for (const giveUp of [false, true])
+  test(`returned storage checks the bucket even with a shared file, ${giveUp ? "old storage gone" : "right key follows"}`, async t => {
+    const original = returnedKey("original", "media-files");
+    const replacement = returnedKey("replacement", "other-files");
+    const f = await setup(t, bytes, original);
+    assert.equal((await f.run()).status, 200);
+    const site = await comeBack(t, f, false);
+    f.provider.accepted = replacement;
+    f.provider.retained = false; // Only the other file in provider.kept is present here.
+    const rejected = await save(site.vault, replacement, null);
+    assert.equal(rejected.state, "other-bucket");
+    assert.equal(await site.vault.activeGeneration(), null);
+    if (giveUp) {
+      assert.equal((await save(site.vault, replacement, null, true)).state, "saved");
+      assert.equal(await site.vault.goneThrough(), 1);
+      const before = f.provider.lookups;
+      assert.equal((await site.run(true)).status, 200);
+      assert.deepEqual([f.provider.lookups, f.provider.removals], [before, 0]);
+      const db = new DatabaseSync(join(site.stateRoot, "community-pin-journal/pin-journal.sqlite"), { readOnly: true });
+      try {
+        assert(db.prepare("SELECT 1 FROM pin_removals_impossible WHERE operation_id=?").get(hashJson(videoPinScope(config, post, "video"))));
+      } finally { db.close(); }
+    } else {
+      const right = returnedKey("rotated", "media-files");
+      f.provider.accepted = right;
+      f.provider.retained = true;
+      assert.equal((await save(site.vault, right, null)).state, "saved");
+      assert.equal((await site.run(true)).status, 200);
+      assert.equal(f.provider.removals, 1);
+    }
+  });
+
+test("returned storage without the old bucket name leaves withdrawal open across restart despite a shared file", async t => {
+  const f = await setup(t);
+  assert.equal((await f.run()).status, 200);
+  const site = await comeBack(t, f, false);
+  f.provider.retained = false;
+  f.provider.accepted = returnedKey("replacement", "other-files");
+  assert.equal((await save(site.vault, f.provider.accepted, null)).state, "saved");
+  const before = f.provider.lookups;
+  await assert.rejects(site.run(true), /community_storage_bucket_unverified/);
+  await site.pins.close();
+  const journalPath = join(site.stateRoot, "community-pin-journal/pin-journal.sqlite");
+  const read = await statusReader({ ...f, journalPath });
+  assert.partialDeepStrictEqual(await read(), {
+    providerPresenceChecked: false, pendingRemovals: 1, completedRemovals: 0, unverifiedBucketRemovals: 1,
+  });
+  const { lease, channel, send } = f, stateRoot = site.stateRoot;
+  const vault = await openCommunityMediaVault({ stateRoot, lease, channel, keyRef: "community-media", keyGeneration: 1, installationId, send });
+  const pins = await openCommunityPinExecutor({ stateRoot, lease, vault, installationId, send });
+  try {
+    await assert.rejects(pins.video(await request(post, true), config, f.grant, async () => {}), /community_storage_bucket_unverified/);
+  } finally { await pins.close(); }
+  assert.deepEqual([f.provider.lookups, f.provider.removals], [before, 0]);
+});
+
 // Ways to fail: the new server has no token of the old number, so a file that was
 // half sent and one that must go wait for ever; the old number means a later token
 // of the new server; a file is sent and paid for twice; a site that never replaced
