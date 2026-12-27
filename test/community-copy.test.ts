@@ -45,6 +45,8 @@ import { removeProfileMedia } from "../services/community-profile-removal.ts";
 import { privateKeyToAccount } from "viem/accounts";
 import { siteAddresses, siteIssuer, siteKeys } from "./fixtures/site-keys.ts";
 import { a, h, web2DirectoryFixture } from "./fixtures/web2-directory.ts";
+import { firstWallet, hostname, walletSwitchFixture } from "./fixtures/web2-wallet-switch.ts";
+import { policyDocument } from "../packages/community/hosted-enrollment.ts";
 import * as ensSite from "./fixtures/web2-host-ens.ts";
 
 const SITE = "community-example";
@@ -406,10 +408,10 @@ const roomy = async () => ({ device: 1, free: 2 ** 50 });
 
 // An unused pair must not replace the signed primary. Moving the copy must keep
 // the name and pins, even though setup cannot install a primary yet.
-async function primarySite(t: TestContext) {
+async function primarySite(t: TestContext, name = "site.hns-test") {
   const folder = await realpath(await mkdtemp(join(tmpdir(), "h-")));
   t.after(() => rm(folder, { recursive: true, force: true }));
-  const name = "site.hns-test", origin = "https://" + name, backend = BACKEND;
+  const origin = "https://" + name, backend = BACKEND;
   const sign = (body: object) => JSON.stringify({ bindingPolicy: signRecord(body, TRUST, ISSUER[ISSUER_KEY]) });
   await put(folder, { ...KEPT, "state/data/db/.keep": "", "plan.json": JSON.stringify(copyPlan),
     "setup/public/identities.json": JSON.stringify({ ...JSON.parse(IDENTITIES), hostname: name }) });
@@ -1777,9 +1779,35 @@ test("a copy must contain the current signed runtime policy even if the previous
   assert.deepEqual((await notComplete(about)).map(row => row.object), [BACKEND]);
 });
 
+// A complete copy must reopen under its signed host mode, even at the same URL.
+for (const scheduled of [false, true]) for (const primary of [false, true])
+test(`${scheduled ? "scheduled" : "manual"} copy flags a saved ${primary ? "ordinary request on a primary" : "primary request on an ordinary host"}`, async t => {
+  const f = await walletSwitchFixture(t);
+  // The copy reader checks the preparation time against its own wall clock.
+  f.state.now = Math.floor(Date.now() / 1000);
+  await f.prepare(await f.open(), firstWallet);
+  const saved = await f.read(), { profile, uri } = saved.plan;
+  const enrollment = {
+    schema: "pirate.hosted-enrollment-status/1", enrollmentId: saved.prepared.enrollmentId,
+    communityId: profile.communityId, installationId: profile.installationId, profile, configurationUri: uri,
+    operations: [{ kind: "registration", state: "consumed", transactionHash: h("f"), receipt: null }],
+  };
+  const { folder, policy } = await primarySite(t, hostname);
+  const binding = primary ? policy : { installationId: SITE, origin: policy.origin, graph: {} };
+  const wizard = { policy: policyDocument(f.inputs.policy) };
+  await put(folder, { [BACKEND]: JSON.stringify({ bindingPolicy: signRecord(binding, TRUST, ISSUER[ISSUER_KEY]), wizard }) });
+  const file = "state/wizard/web2-wizard-original.json";
+  const request = { ...saved.request, hostnameMode: "hns-primary", hostname, hostInstallationId: SITE };
+  const select = (matches: boolean) => async () => {
+    await put(folder, { [file]: JSON.stringify({ ...saved, enrollment, request: primary === matches ? request : saved.request }) });
+    return matches ? undefined : file;
+  };
+  await checkCopies(t, scheduled, [["matching mode", select(true)], ["changed mode", select(false)]], undefined, false, folder);
+});
+
 type CopyFixture = (folder: string, db: DatabaseSync) => Promise<string | undefined>;
-async function checkCopies(t: TestContext, scheduled: boolean, changes: readonly (readonly [string, string | CopyFixture])[], reason?: RegExp, upgraded = false) {
-  const { folder } = await smallSite(t);
+async function checkCopies(t: TestContext, scheduled: boolean, changes: readonly (readonly [string, string | CopyFixture])[], reason?: RegExp, upgraded = false, wizardSite?: string) {
+  const folder = wizardSite ?? (await smallSite(t)).folder;
   const one = "state/data/db/one.sqlite", path = join(folder, one), original = await readFile(path);
   const marker = join(folder, "state", LAST_COMPLETE_COPY);
   const { privateKey, publicKey } = await createKey(join(folder, "recipient"));
@@ -1787,7 +1815,7 @@ async function checkCopies(t: TestContext, scheduled: boolean, changes: readonly
   await writeFile(ssh, `#!/bin/bash
 cat >/dev/null
 set -- \${@: -1}
-exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${folder}" "$6" "$7"
+exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${folder}" "$6" "$7"${wizardSite ? ' "" wizard' : ""}
 `, { mode: 0o700 });
   let good = "", goodBytes: Buffer;
   for (const [label, prepare] of changes) {
@@ -1823,7 +1851,7 @@ exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${f
     const opened = join(place, "opened");
     const report = await openCopy({ copy: result.copy, privateKeyFile: privateKey, folder: opened });
     assert.deepEqual(report.notComplete, result.notComplete, label);
-    for (const name of [ISSUER_PUBLIC, ISSUER_KEY, BACKEND, identitiesFile]) {
+    for (const name of [ISSUER_PUBLIC, ISSUER_KEY, BACKEND, identitiesFile, "state/wizard/web2-wizard-original.json"]) {
       if (existsSync(join(folder, name))) assert.deepEqual(await readFile(join(opened, name)), await readFile(join(folder, name)), label);
       else assert(!existsSync(join(opened, name)), label);
     }

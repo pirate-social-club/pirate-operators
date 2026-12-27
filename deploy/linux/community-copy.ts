@@ -542,7 +542,8 @@ export async function writeCommunityCopy(input: {
       if (!registrationReads(bytes.get(REGISTRATION)))
         notComplete.push({ object: REGISTRATION, reason: "it is damaged or names no finished registration, and a return stops without one" });
       for (const object of unread) notComplete.push({ object, reason: "it is damaged, and a return stops with it" });
-      const { damaged, unchecked, nameless } = await damagedTogether(bytes, work, identities, input.about, renewed);
+      const { damaged, unchecked, nameless } = await damagedTogether(bytes, work, identities, input.about, renewed,
+        primary && { hostnameMode: "hns-primary", hostname: primary.hnsHostname });
       for (const object of damaged)
         if (!notComplete.some(row => row.object === object))
           notComplete.push({ object, reason: "it is damaged, and a site that comes back would not start or could not post with it" });
