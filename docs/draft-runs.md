@@ -5,6 +5,31 @@ A lane does not write its own workflow. Push the branch, then start
 early feedback only: `release-ready` still needs the complete run.
 The branch must already contain this version of `draft.yml`.
 
+## Choose the first check
+
+On a draft targeting `main` or any pull request targeting `join/**`, check
+what the automatic run already covers. Use `Draft-Tests` below for eligible
+root tests. Use a named run for gaps such as browser interactions. If you
+are iterating with named runs before opening a draft, finish that round
+first. Automatic and named runs can both start for the same commit.
+
+Combine related tests in one run per commit. Reuse a task-specific lane
+name across edits so the next run prioritizes previous failures. Reusing
+a lane can cancel its previous run even on a different branch. A push or
+a switch to ready for review can also cancel an earlier pull request run.
+
+To demonstrate a fix, record the original commit, base, run ID and test
+selection. Once the named run is tied to that commit, the repair can run
+alongside it with unchanged tests. Give each run its own stable lane,
+such as `song-witness` and `song-repair`. Keep the files, filters, repeat
+count and machine count the same. Repeat any `Draft-Tests` lines in the
+new commit message.
+
+Before accepting the fix, save the original failure and confirm that the
+same case ran and passed on the repair. Check both final job results.
+A cancellation or an earlier failure cannot prove the case failed.
+If the test changes, run that version on the original code too.
+
 Start one run. A new run with the same lane name cancels the older one of that name,
 and no other. Give two runs that belong side by side two names.
 
