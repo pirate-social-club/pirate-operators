@@ -99,20 +99,21 @@ export function replayEvent(replay: Replay, row: AcceptedMedia) {
           row.payload_sha256 !== final.final_payload_sha256 || !/^[0-9a-f]{16}$/.test(String(row.feed_index)) ||
           !/^[0-9a-f]{64}$/.test(String(row.payload_sha256)) || !/^[0-9a-f]{40}$/.test(String(final.feed_owner)) ||
           final.feed_topic !== createHash("sha256").update(`pirate-live/${row.community_id}/${row.broadcast_id}`).digest("hex") ||
-          typeof final.gateway_url !== "string" || !final.gateway_url) return;
+          typeof final.gateway_url !== "string" || !final.gateway_url || final.gateway_url.endsWith("/")) return;
     }
     replay.playlist = String(row.key);
   } else if (replay.playlist && row.part === "media") {
     const path = String(row.path);
-    if (!replay.media.get(path)) replay.media.set(path, /^[0-9a-f]{64}$/.test(String(row.reference)));
+    // Newest first. An older URL cannot replace a missing one in the published playlist.
+    if (!replay.media.has(path)) replay.media.set(path, /^[0-9a-f]{64}$/.test(String(row.reference)));
   }
 }
 
-export function playable(replay: Replay, playlist: CopiedBlob["playlist"]) {
-  if (!playlist || (replay.closed && !playlist.ended)) return false;
+export function playable(replay: Replay, playlist: CopiedBlob["playlist"], feedAddress: string | undefined) {
+  if (!playlist || replay.closed && (!playlist.ended || feedAddress !== "0x" + replay.final?.feed_owner)) return false;
   // Match the writer's 3,800-byte inline limit after rewriting. Recovery
   // can journal a pointer payload without saving the pointer on the event.
-  const gateway = String(replay.final?.gateway_url).replace(/\/+$/, "");
+  const gateway = replay.final?.gateway_url ?? "";
   const linkBytes = Buffer.byteLength(gateway + "/bzz/") + 64 + 1;
   const pointed = replay.closed && playlist.fixedBytes + playlist.links * linkBytes > 3_800;
   const present = (path: string) => pointed ? replay.media.get(path) : replay.media.has(path);

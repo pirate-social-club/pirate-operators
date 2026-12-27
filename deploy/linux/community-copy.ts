@@ -613,7 +613,7 @@ export async function writeCommunityCopy(input: {
         else if (/^[0-9a-f]{32}$/.test(md5) && sent?.md5 !== md5)
           damagedMedia.set(name, "its file has other content than the index says");
         const replay = replays.get(name);
-        if (replay?.playlist === object && playable(replay, sent?.playlist)) replays.delete(name);
+        if (replay?.playlist === object && playable(replay, sent?.playlist, identities?.addresses?.["live-feed"])) replays.delete(name);
         if (whole && sent && expected?.every(row => agrees(row, index, sent))) accepted.delete(object);
       }
       for (const folder of replays.keys()) if (!damagedMedia.has(folder))
