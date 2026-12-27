@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import type { RenewalConsentView } from "./web2-renewal-consent.ts";
 import {
   OPERATOR_SIGNING_MANIFEST_PATH,
@@ -74,6 +75,7 @@ import type {
   Web2DnsSetup,
 } from "./web2-dns-setup.ts";
 import type { PublisherProofSigner } from "../../../deploy/linux/web2-operator-inputs.ts";
+import { readPrivateJSON } from "../../../deploy/linux/installed-records.ts";
 import { ownerOnly } from "../../../packages/community/owner-policy.ts";
 import type { OwnerBudgetGrant } from "../../../packages/release/owner-grant.ts";
 import {
@@ -148,6 +150,8 @@ const OWNER_APPROVAL_ACTIONS = [
 ];
 /** An unsigned approval with less time than this is not offered. */
 const APPROVAL_HOLD_SECONDS = 900;
+/** Opening the registrar took 24 seconds in the measured install. */
+const COMPARISON_SECONDS = 180;
 function inputAddress(value: unknown, role: "controller" | "publisher") {
   insist(
     typeof value === "string" &&
@@ -199,8 +203,9 @@ export interface Web2WizardView {
   /** Whether the registrar can register now, from the first approval until a
    * registration is sent. A service that cannot be read is closed. One without
    * this check, or with another form of it, is outdated and must be upgraded.
+   * While it is opening, approval 2 can be given and the registration waits.
    * Absent where setup does not need the registrar. */
-  registrationService?: "open" | "closed" | "outdated";
+  registrationService?: "open" | "opening" | "closed" | "outdated";
   controllerAuthorized: boolean;
   /** The last approval expired, and the one in `challenge` replaces it. */
   approvalExpired: boolean;
@@ -862,14 +867,25 @@ export async function createWeb2Setup(
       deliveryRefusal = code;
     }
   }
-  let registrationService: "open" | "closed" | "outdated" = "closed";
+  let registrationService: "open" | "opening" | "closed" | "outdated" = "closed";
   let registrationServiceRefusal: string | undefined;
   /** Installing leads straight to registering. The first approval does not need
    * the registrar, and it stays closed until the owner has given that one. */
   const needsRegistrar = () => ["install", "register"].includes(enrollmentStep(journal));
+  /** The operator's program compared the wallets, the address and the community of
+   * this enrollment with its settings, and opens the registrar right after. The site
+   * can be installed meanwhile. If the opening fails, the offer ends by itself. */
+  async function operatorCompared() {
+    const row = await readPrivateJSON<Record<string, unknown>>(join(directoryInput, "web2-operator-comparison.json")).catch(() => null);
+    if (row?.schema !== "pirate.web2-operator-comparison/1" || row.enrollmentId !== journal.prepared!.enrollmentId) return false;
+    const age = clock() - Number(row.comparedAt);
+    return Number.isSafeInteger(row.comparedAt) && age >= 0 && age < COMPARISON_SECONDS;
+  }
   async function registrarOpen(): Promise<boolean> {
     try {
       registrationService = await registrar.readiness(journal.prepared!);
+      if (registrationService === "closed" && enrollmentStep(journal) === "install" && await operatorCompared())
+        registrationService = "opening";
       registrationServiceRefusal = undefined;
     } catch (error) {
       const code = error instanceof CommunityError ? error.code : "hosted_readiness_unreadable";

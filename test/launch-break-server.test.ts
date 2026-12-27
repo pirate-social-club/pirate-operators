@@ -7,10 +7,11 @@
 // 3. It goes on with another site, or with two records.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { readPrivateJSON } from "../deploy/linux/installed-records.ts";
 import type { BreakPlan } from "../harness/launch-break-inputs.ts";
 import { serverScript } from "../harness/launch-break-server.ts";
 
@@ -43,4 +44,30 @@ test("the wait for approval 1 can start before the setup page and ends only with
   assert.equal(ask("other"), "refused");
   await writeFile(at(wizard), "{}{}");
   assert.equal(ask(), "refused", "two records");
+});
+
+// The word of the operator's program that the plan matches its settings. How it could fail:
+// 1. The setup server cannot read it, because another account or everyone owns the file.
+// 2. A second run leaves the time of the first, or half a file.
+// 3. It is written for another site.
+test("the comparison is left for the setup server, and a second run renews it", async t => {
+  const home = await mkdtemp(join(tmpdir(), "launch-server-")), state = join(home, "state");
+  t.after(() => rm(home, { recursive: true, force: true }));
+  await mkdir(join(state, "wizard"), { recursive: true });
+  await writeFile(join(home, "server.env"), `SITE=site\nSTATE=${state}\nas_service() { (cd / && env -i PATH=/usr/bin:/bin "$@"); }\n`);
+  const id = "0x" + "4".repeat(64), file = join(state, "wizard/web2-operator-comparison.json");
+  const tell = (site = "site") => spawnSync("/bin/bash", ["-c", serverScript({ site, state } as BreakPlan, "compared", undefined, id)],
+    { encoding: "utf8", env: { HOME: home, PATH: "/usr/bin:/bin" } });
+  assert.notEqual(tell("other").status, 0);
+  assert.deepEqual(await readdir(join(state, "wizard")), []);
+  for (let run = 0; run < 2; run++) {
+    await writeFile(file, "from before", { mode: 0o600 });
+    const from = Math.floor(Date.now() / 1000), { status, stdout } = tell();
+    assert.equal(status, 0);
+    assert.deepEqual(JSON.parse(stdout), { told: true });
+    const { comparedAt, ...rest } = await readPrivateJSON<{ comparedAt: number }>(file);
+    assert.deepEqual(rest, { schema: "pirate.web2-operator-comparison/1", enrollmentId: id });
+    assert(comparedAt >= from && comparedAt <= Date.now() / 1000);
+    assert.deepEqual(await readdir(join(state, "wizard")), ["web2-operator-comparison.json"]);
+  }
 });

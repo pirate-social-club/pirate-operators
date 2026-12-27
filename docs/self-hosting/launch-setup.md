@@ -6,7 +6,7 @@ The operator starts one program before the setup page is opened. It does the ope
 | --- | --- |
 | is not there yet | checks the operator tools, the files in the settings, the login and the registration service, and says when the page can be opened |
 | enters the name, the keys and the DNS record | waits |
-| gives approval 1 | plans the registration, compares address, wallets and community with the settings, and opens it. One process plans and opens: it opens only when the program names the plan it compared, and ends without opening if the program stops or a minute passes |
+| gives approval 1 | plans the registration, compares address, wallets and community with the settings, and opens it. One process plans and opens: it opens only when the program names the plan it compared, and ends without opening if the program stops or a minute passes. While it opens, the program tells the server that the comparison passed, and the page offers approval 2 |
 | gives approval 2 | closes the service, reads the registration, signs, packages, deploys, prepares and seals the databases, and hands the result to the server |
 | reviews the limits and gives approval 3, then approval 4 unless the site has songs only | waits for the restart of the last approval, attaches publishing and checks its health |
 
@@ -67,6 +67,8 @@ While registration is open, the service at Cloudflare holds the registrar key. I
 The last limit is inside the service. Opening writes an end time beside the key, and the service neither prepares nor sends a registration after it. The key itself stays in the service until it is closed, so start the same command again when the computer is back: it closes the service first.
 
 Only a registration service that was created with this release has this limit. The tools of this release refuse an older one. Close it with the tools that opened it, and create a new service.
+
+The page offers approval 2 for up to 3 minutes after the comparison, also while registration is still opening. If the opening then fails, the site may already be installed. Start the same command again: it compares and opens again, and the site registers without another signature.
 
 If nothing was sent, the same command makes a new plan in the next folder, `attempt-2`, and opens registration again when the owner is ready. If something was sent, it waits for that result and never sends another. If the owner closed the setup page, ask them to open it again. If other sites use the same registration service, agree on the time with them first.
 

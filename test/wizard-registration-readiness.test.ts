@@ -16,8 +16,13 @@
 //    reading of the registrar.
 // 8. The approval given as the registrar closes is lost, or signed again.
 // 9. The wait survives registration, or the open registrar registers twice.
+// 10. Approval 2 is offered before the operator's program compared this enrollment,
+//     on the word for another one, or long after a program that never opened.
+// 11. The site is installed on that word, the opening fails, and the owner is stuck
+//     or must sign again when the registrar opens later.
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import test from "node:test";
 import { hostedWizardFixture } from "./fixtures/web2-hosted-wizard.ts";
 
@@ -79,6 +84,56 @@ test("approval 1 ignores a closed registrar, approval 2 waits for it, and setup 
     assert.equal(f.redeemDeliveries(), 1);
     assert.equal(f.broadcasts(), 1);
     await f.artifact("registration-readiness", view);
+  } finally {
+    await f.close();
+  }
+});
+
+test("approval 2 may come once the operator has compared, and registers after a later opening", async () => {
+  const f = await hostedWizardFixture({ scriptedInstallation: true });
+  try {
+    f.closeRegistrar();
+    await approve(f);
+    const { enrollmentId } = (await saved(f)).prepared;
+    const compared = (enrollment: string, age: number, more = {}) => writeFile(join(f.directory, "web2-operator-comparison.json"),
+      JSON.stringify({ schema: "pirate.web2-operator-comparison/1", enrollmentId: enrollment,
+        comparedAt: Math.floor(Date.now() / 1000) - age, ...more }), { mode: 0o600 });
+    const service = async () => (await f.state()).registrationService;
+    await f.send("installation-prepare", {});
+    assert.equal(await service(), "closed", "nobody has compared");
+    await compared("0x" + "9".repeat(64), 0);
+    assert.equal(await service(), "closed", "another enrollment");
+    await compared(enrollmentId, 600);
+    assert.equal(await service(), "closed", "a program that never opened");
+    await compared(enrollmentId, -600);
+    assert.equal(await service(), "closed", "a time that has not come");
+    await compared(enrollmentId, 0, { comparedAt: "now" });
+    assert.equal(await service(), "closed", "no time");
+    await writeFile(join(f.directory, "web2-operator-comparison.json"), "{");
+    assert.equal(await service(), "closed", "half a file");
+    await compared(enrollmentId, 0);
+    assert.equal(await service(), "opening");
+    f.interceptHosted((path, forward) => path === "/readiness" ? Promise.resolve(Response.json({ error: "x" }, { status: 503 })) : forward());
+    assert.equal(await service(), "closed", "a service that cannot be read is not one that is opening");
+    f.interceptHosted((_path, forward) => forward());
+
+    // The opening fails after approval 2. The site is installed and waits.
+    let view = await f.install();
+    const { installationCommitment } = await saved(f);
+    assert(installationCommitment);
+    assert.equal(view.enrollmentStep, "register");
+    assert.equal(view.registrationService, "closed");
+    assert.equal(view.registrationRetryRequired, false);
+    assert.equal(f.redeemDeliveries(), 0);
+    await f.restart();
+    // The operator starts again, compares and opens.
+    f.openRegistrar();
+    await f.send("reconcile", {});
+    await f.mine();
+    view = await f.send("reconcile", {});
+    assert.equal(view.enrollmentStep, "registered");
+    assert.deepEqual((await saved(f)).installationCommitment, installationCommitment, "no second signature is asked for");
+    assert.deepEqual([f.applies(), f.redeemDeliveries(), f.broadcasts()], [1, 1, 1]);
   } finally {
     await f.close();
   }

@@ -404,7 +404,8 @@ export async function createWeb2BootstrapInstallation(
           "original_web2_runtime_unavailable",
           503,
         );
-        const scope = createInstalledArtifactVerificationScope();
+        // This only asks. The activation that follows reads all bytes itself.
+        const scope = observingScope();
         insist(
           await binder.retained(
             undefined,

@@ -236,9 +236,9 @@ export const terminal: Ports = {
           sdk => infisicalRoleStore(sdk, plan.automationProject, recognizeDenial(postOnce), site).create(where, value)) };
       } };
   },
-  async host(plan, action, data) {
+  async host(plan, action, data, enrollment) {
     const env = environment();
-    const script = serverScript(plan, action, data);
+    const script = serverScript(plan, action, data, enrollment);
     const connection = connections.get(plan.admin) ?? sharedConnection(["--", plan.admin], env.XDG_RUNTIME_DIR);
     connections.set(plan.admin, connection);
     const result = await invoke("The server (" + action + ")", "/usr/bin/ssh", [...connection.options(action), "--", plan.admin,

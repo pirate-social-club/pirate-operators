@@ -103,7 +103,7 @@ If the owner must reload during a wait, the page first shows “Picking up where
 | --- | --- | --- |
 | Connect your wallet | Waiting for network confirmation… | The checked block is too old. The page checks again every five seconds |
 | Waiting for a new approval | Leave this page open. Setup continues by itself at the time shown. | Fewer than 15 minutes are left on the unsigned approval. At its end the page renews it once and offers Approval 1 |
-| Waiting for registration to open | Leave this page open. Setup continues by itself. | Approval 1 is done and the registrar is not armed, or its service cannot be read. The page checks again every 3 seconds with no time limit |
+| Waiting for registration to open | Leave this page open. Setup continues by itself. | Approval 1 is done and the registrar is not armed, or its service cannot be read. With the one-start setup, approval 2 is offered as soon as its comparison has passed. The page checks again every 3 seconds with no time limit |
 | The registration service needs an update | Tell the person who runs it. Setup continues by itself after the update. | The enrollment service has no usable `/readiness`. The Wizard logs `hosted_readiness_unsupported`. [Upgrade the service](../../deploy/linux/README-web2-upgrade.md#upgrading-the-wizard-and-the-enrollment-service) |
 | Registering your community | Waiting for the network to confirm | The page checks the same transaction every three seconds for up to 15 minutes |
 | Registering your community | Waiting for the network to confirm. | The registration is included but not safe. The page checks every three seconds with no time limit |

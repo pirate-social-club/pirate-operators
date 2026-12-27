@@ -1433,6 +1433,24 @@ test(
       `live chain checks must remain active in checkPublishingActivation (saw ${checkPubRpc})`,
     );
 
+    // 5b. Approval 4 asks "may it start" and then starts, in one request. The question
+    // changes nothing, so an unchanged release is compared by path. The start still
+    // reads every byte itself. How this could fail: the start takes over the
+    // question's result, or a changed file passes the question (step 8).
+    // This fixture has no activities, so both refuse after the release was checked.
+    capture.reset();
+    await assert.rejects(
+      port1.checkPrivatePracticeActivation!(selection),
+      /web2_private_practice_template_unavailable/,
+    );
+    assert.equal(capture.count(), 0, "the question must not read an unchanged release again");
+    capture.reset();
+    await assert.rejects(
+      port1.activatePrivatePractice!(selection, "0x" + "1".repeat(64)),
+      /web2_private_practice_template_unavailable/,
+    );
+    assert.equal(capture.count(), 1, "the start must read the whole release itself");
+
     // 6. Clean stop + retained restart: 1 scan across openWeb2ServiceInputs + binder + beforeListen resumeOriginal.
     await session1.shutdownService();
     session1Closed = true;
@@ -1510,6 +1528,17 @@ test(
       capture.count(),
       1,
       "tampered port.apply() must perform 1 fresh scan and refuse",
+    );
+
+    capture.reset();
+    await assert.rejects(
+      port2.checkPrivatePracticeActivation!(selection),
+      /complete_release_bytes_changed/,
+    );
+    assert.equal(
+      capture.count(),
+      1,
+      "tampered port.checkPrivatePracticeActivation() must perform 1 fresh scan and refuse",
     );
 
     await session2.shutdownService();
