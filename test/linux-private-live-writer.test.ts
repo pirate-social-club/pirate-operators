@@ -243,7 +243,7 @@ test("private Live installed media read, restart, replacement and retirement thr
     const headers: Record<string, string> = { [header]: active };
     const proof = evidence ? evidence() : readerProof;
     if (proof !== undefined) headers[readerHeader] = proof;
-    if (path === probe) { probes++; finalProbe?.(); return new LocalResponse(null, { status: 204, headers }); }
+    if (path === probe) { probes++; await finalProbe?.(); return new LocalResponse(null, { status: 204, headers }); }
     const body = path === feedPath ? pointer || rewritten : path === playlistObject ? rewritten : "piece";
     if (path === feedPath) {
       feedReads++;
@@ -704,6 +704,49 @@ test("private Live installed media read, restart, replacement and retirement thr
   await afterEOF("GET", path, "release");
   await afterEOF("GET", manifest, "unpublished");
   await afterEOF("HEAD", path, "ended");
+  for (const method of ["GET", "HEAD"]) for (const route of [manifest, path]) {
+    for (const change of ["withdrawal", "expiry"]) {
+      const media = route === manifest ? "playlist" : "file";
+      await t.test(method + " supervised " + media + " " + change + " during last identity HEAD", async () => {
+        const before = probes, attempts = feedReads + reads.length;
+        const reached = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+        const replayUntilMs = Date.now() + 600;
+        if (change === "expiry") {
+          const replay = { ...broadcast, state: "ended", endedAtMs: now, replayUntilMs };
+          await visibility.bind("ended", JSON.stringify(replay), broadcast.id).run();
+        }
+        finalProbe = async () => {
+          if (probes - before !== 3) return;
+          reached.resolve();
+          await resume.promise;
+        };
+        try {
+          const pending = worker!.dispatchFetch(origin + route, { method });
+          await Promise.race([reached.promise, pending.then(() => assert.fail("last HEAD not reached"))]);
+          assert.equal(feedReads + reads.length - attempts, 1);
+          if (change === "withdrawal") {
+            await visibility.bind("unpublished", JSON.stringify(broadcast), broadcast.id).run();
+          } else {
+            assert.ok(Date.now() < replayUntilMs);
+            while (Date.now() < replayUntilMs)
+              await new Promise(resolve => setTimeout(resolve, replayUntilMs - Date.now()));
+          }
+          resume.resolve();
+          const response = await pending, body = await response.text();
+          assert.equal(probes - before, 3);
+          assert.equal(feedReads + reads.length - attempts, 1);
+          assert.equal(response.status, change === "withdrawal" ? 404 : 410, body);
+          assert(!body.includes("piece") && !body.includes("#EXTM3U") && !body.includes(reference));
+          if (method === "HEAD") assert.equal(body, "");
+          else assert.equal(JSON.parse(body).error, change === "withdrawal" ? "live_broadcast_not_found" : "live_replay_expired");
+        } finally {
+          resume.resolve();
+          finalProbe = undefined;
+          await visibility.bind("live", JSON.stringify(broadcast), broadcast.id).run();
+        }
+      });
+    }
+  }
   await t.test("a playlist pointer and its referenced bytes require one reader", async () => {
     pointer = JSON.stringify({ schema: "pirate.live-playlist-reference/1", reference: playlistReference });
     await supervised.prepare("UPDATE live_swarm_publication_events SET payload_sha256=? WHERE sequence=2")
