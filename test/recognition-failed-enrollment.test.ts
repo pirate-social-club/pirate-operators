@@ -371,6 +371,158 @@ test(`last source cancels after a ${saved ? "saved" : "direct"} refusal with ${l
   assert.deepEqual((await s.read("gate_events")).filter(e => e.reason === "catalog_file_left").map(e => e.holder), notices(s));
 });
 
+// A restart can lose either the acknowledgement or the obligation. Only a
+// saved answer followed by a complete listing settles the last known copy.
+for (const answer of [204, 404, "lost"] as const)
+test(`restart after a late cancellation removal: ${answer}`, { timeout: 180_000 }, async t => {
+  const s = await stallFixture({ windowSeconds: DAYS });
+  t.after(() => s.f.dispose());
+  s.upload.push(lands(s, [() => {}], lost), html(429));
+  const song = await s.enrolled(), id = String((await recording(s)).recording_id);
+  const [file] = s.f.files.entries();
+  s.f.files.clear();
+  s.clock.offset += minutes(11);
+  await s.f.runRecording(id);
+  assert.equal((await recording(s)).state, "pending");
+  await cancel(s, song);
+  s.f.files.set(...file!);
+  s.removal.answer = () => {
+    s.f.files.clear();
+    s.f.flags.outage = true; // no confirmation before restart
+    if (answer === "lost") throw Error("simulated lost removal answer");
+    return new Response(null, { status: answer });
+  };
+  await s.f.runRecording(id);
+  const receipts = (await s.read("events")).filter(e => e.kind === "receipt:delete").map(e => JSON.parse(String(e.evidence_json)));
+  assert.deepEqual(receipts.map(e => [e.fileId, e.receipt.status]), answer === "lost" ? [] : [["71", answer]]);
+  assert.deepEqual([(await recording(s)).state, (await recording(s)).provider_file_id], ["deleting", null]);
+  s.clock.offset += minutes(8);
+  s.f.restart();
+  s.f.flags.outage = false;
+  // Even a saved answer cannot finish cleanup on an incomplete page.
+  for (let i = 0; i < 20; i++) s.f.files.set(String(i), { title: file![1].title });
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, notices(s)], ["deleting", []]);
+  s.f.files.clear();
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, notices(s)], [answer === "lost" ? "deleting" : "deleted", []]);
+  s.clock.offset += minutes(3);
+  s.f.restart();
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, s.sent.deletes, notices(s)], ["deleted", 1, answer === "lost" ? [song.id] : []]);
+});
+
+// A copy first marked during cleanup can disappear after a failed removal.
+// Its old marker keeps the work open but cannot authorize another request.
+for (const selected of [true, false]) for (const returns of [true, false])
+test(`late copy after ${selected ? "verification" : "ambiguous enrollment"} ${returns ? "returns" : "stays hidden"}`, { timeout: 180_000 }, async t => {
+  const s = await stallFixture({ windowSeconds: DAYS });
+  t.after(() => s.f.dispose());
+  const markers = new Map<Row, unknown>();
+  const hide = (row: Row) => { markers.set(row, row.user_defined); delete row.user_defined; };
+  s.upload.push(lands(s, [selected ? () => {} : hide, hide], lost));
+  const song = await s.enrolled(), id = String((await recording(s)).recording_id);
+  await s.f.runRecording(id);
+  if (selected) {
+    s.identify.push(heard("another-song"));
+    await s.f.runRecording(id);
+  } else s.clock.offset += minutes(61);
+  assert.deepEqual([(await recording(s)).state, (await recording(s)).provider_file_id], ["failed", selected ? "71" : null]);
+  for (const [row, marker] of markers) row.user_defined = marker;
+  const attempts: string[] = [];
+  s.removal.answer = file => {
+    attempts.push(file);
+    return file === "72" ? html(503) : undefined;
+  };
+  await ended(s, song);
+  if (!attempts.includes("72")) await s.f.runRecording(id);
+  assert.ok(attempts.includes("72"));
+  assert.deepEqual(remaining(s), [72]);
+  const [copy] = s.f.files.entries(), before = attempts.length;
+  s.f.files.clear();
+  delete s.removal.answer;
+  s.clock.offset += minutes(8);
+  s.f.restart();
+  await s.f.runRecording(id);
+  assert.notEqual((await recording(s)).state, "deleted", "the hidden copy has no successful removal");
+  assert.deepEqual([s.sent.deletes, notices(s)], [before, []]);
+  if (returns) {
+    s.f.files.set(...copy!);
+    await s.f.runRecording(id);
+    await s.f.runRecording(id);
+    assert.deepEqual([(await recording(s)).state, remaining(s), s.sent.deletes], ["deleted", [], before + 1]);
+  }
+  s.clock.offset += minutes(3);
+  s.f.restart();
+  await s.f.runRecording(id);
+  await s.f.runRecording(id);
+  if (!returns) s.f.files.set(...copy!);
+  assert.deepEqual([(await recording(s)).state, remaining(s), notices(s)], ["deleted", returns ? [] : [72], returns ? [] : [song.id]]);
+  assert.deepEqual((await s.read("gate_events")).filter(e => e.reason === "catalog_file_left").map(e => e.holder), notices(s));
+});
+
+test("a copy seen only on the confirmation listing still needs a receipt", { timeout: 180_000 }, async t => {
+  const s = await stallFixture({ windowSeconds: DAYS });
+  t.after(() => s.f.dispose());
+  s.upload.push(lands(s, [() => {}, () => {}], lost), html(429));
+  const song = await s.enrolled(), id = String((await recording(s)).recording_id);
+  const [first, second] = s.f.files.entries();
+  s.f.files.clear();
+  s.clock.offset += minutes(11);
+  await s.f.runRecording(id);
+  await cancel(s, song);
+  s.f.files.set(...first!);
+  s.removal.answer = file => {
+    if (file === "71") s.f.files.set(...second!);
+    return file === "72" ? html(503) : undefined;
+  };
+  await s.f.runRecording(id);
+  assert.deepEqual(remaining(s), [72]);
+  s.f.files.clear();
+  s.f.restart();
+  s.clock.offset += minutes(8);
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, notices(s)], ["deleting", []]);
+  s.clock.offset += minutes(3);
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, notices(s)], ["deleted", [song.id]]);
+});
+
+// The fixture supplies withdrawal facts directly to the store. Only the last
+// withdrawal should start cleanup, and a failing primary must not stall it.
+for (const fails of [false, true])
+test(`final withdrawal of two copies with a ${fails ? "failing" : "successful"} primary removal`, { timeout: 180_000 }, async t => {
+  const s = await stallFixture({ windowSeconds: DAYS });
+  t.after(() => s.f.dispose());
+  s.upload.push(lands(s, [() => {}, () => {}], lost));
+  s.identify.push(heard(), heard("custom-71"));
+  const first = await s.song();
+  assert.equal((await drive(s.f, first.jobId)).phase, "published");
+  const last = await s.song(0, "alternate");
+  s.hear("custom-71");
+  assert.equal((await drive(s.f, last.jobId)).phase, "published");
+  const store = new RecognitionStore(s.f.db, s.f.profile.namespace, s.now);
+  const withdraw = async (song: Song) => store.withdraw(JSON.parse(String((await s.reservation(song.id)).publication_json)), `0x${"1".repeat(64)}`);
+  const id = await withdraw(first);
+  s.clock.offset += minutes(11);
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, remaining(s), s.sent.deletes], ["ready", [71, 72], 0]);
+  assert.equal(await withdraw(last), id);
+  s.removal.fails = fails;
+  await s.f.runRecording(id);
+  s.clock.offset += minutes(8);
+  s.f.restart();
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, remaining(s), notices(s)], [fails ? "deleting" : "deleted", fails ? [71, 72] : [], []]);
+  s.clock.offset += minutes(3);
+  s.f.restart();
+  await s.f.runRecording(id);
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, notices(s)], ["deleted", fails ? [last.id] : []]);
+  assert.deepEqual((await s.read("gate_events")).filter(e => e.reason === "catalog_file_left").map(e => e.holder), notices(s));
+  assert.equal(s.sent.uploads, 1);
+});
+
 test("cancelling before a send needs no catalog cleanup", async t => {
   const s = await stallFixture();
   t.after(() => s.f.dispose());
