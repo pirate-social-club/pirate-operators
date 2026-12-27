@@ -42,6 +42,11 @@ function pairedIdentity(env: LinuxCommunityEnv, release?: Release) {
   const identity = (() => {
     try { return object(JSON.parse(raw)); } catch { return invalidPaidWriter(); }
   })();
+  // Only the native renderer selects supervision. Keep the complete raw
+  // binding for replacement checks, but neither peer hashes the selector.
+  const supervised = Object.hasOwn(identity, "bootLocal");
+  if (supervised && identity.bootLocal !== true) invalidPaidWriter();
+  delete identity.bootLocal;
   const { nodeUrl, paidOwner, hostWallet, feedOwner, originalDigest } = identity;
   if ("role" in identity || originalDigest !== nativeDigest(original) || identity.generation !== generation ||
       identity.hostInstallationId !== hostInstallationId || identity.durableScope !== durableScope ||
@@ -52,24 +57,45 @@ function pairedIdentity(env: LinuxCommunityEnv, release?: Release) {
       typeof nodeUrl !== "string" || typeof identity.bootId !== "string" || !/^[a-f0-9]{64}$/.test(identity.bootId) ||
       typeof feedOwner !== "string" || !/^[a-f0-9]{40}$/.test(feedOwner)) invalidPaidWriter();
   const site = { installationId, communityId, origin, generation: String(generation) };
-  return { raw, identity, site, nodeUrl, paidOwner, hostWallet, feedOwner, originalDigest, generation };
+  return { raw, identity, supervised, site, nodeUrl, paidOwner, hostWallet, feedOwner, originalDigest, generation };
 }
 
 function privateReader(env: LinuxCommunityEnv, request: Request, release?: Release) {
   const service = env.COMMUNITY_LIVE_WRITER_SERVICE;
   if (!service || typeof service.fetch !== "function" || !["GET", "HEAD"].includes(request.method)) invalidPaidWriter();
-  const { raw, identity, site, nodeUrl, paidOwner, hostWallet, feedOwner, originalDigest, generation } =
+  const { raw, identity, supervised, site, nodeUrl, paidOwner, hostWallet, feedOwner, originalDigest, generation } =
     pairedIdentity(env, release);
   const lifetime = hashJson(identity), send = service.fetch;
-  let retired = false;
-  const current = () => !retired && env.COMMUNITY_LIVE_WRITER_SERVICE === service && service.fetch === send &&
-    env.NATIVE_LIVE_WRITER_JSON === raw && !request.signal.aborted;
+  // A supervised reader can restart without changing the application
+  // boot. All attempts and referenced objects in this request share a pin.
+  let retired = false, readerLifetime: string | undefined;
+  const current = () => {
+    if (env.COMMUNITY_LIVE_WRITER_SERVICE !== service || service.fetch !== send ||
+        env.NATIVE_LIVE_WRITER_JSON !== raw || request.signal.aborted) retired = true;
+    return !retired;
+  };
+  function sameReader(reply: Response) {
+    if (!supervised) return true;
+    const proof = reply.headers.get("x-pirate-reader-lifetime");
+    if (!proof || !/^0x[0-9a-f]{64}$/.test(proof)) return false;
+    readerLifetime ??= proof;
+    return readerLifetime === proof;
+  }
+  function lost(read: Request, error: unknown): never {
+    // Cancelling a losing attempt must not invalidate the winner.
+    if (supervised && !read.signal.aborted) retired = true;
+    throw error;
+  }
   // The peer must know its own installed lifetime independently. Do not send
   // it a browser assertion or a value it could just echo back to us.
   async function local(read: Request) {
     if (!current()) invalidPaidWriter();
-    const reply = await send.call(service, read);
-    if (!current() || reply.redirected || reply.headers.get("x-pirate-writer-lifetime") !== lifetime) {
+    let reply: Response;
+    try { reply = await send.call(service, read); }
+    catch (error) { return lost(read, error); }
+    // Validate even a refusal before the transport can consider a retry.
+    if (!current() || reply.redirected || reply.headers.get("x-pirate-writer-lifetime") !== lifetime ||
+        !sameReader(reply)) {
       retired = true;
       void reply.body?.cancel().catch(() => {});
       invalidPaidWriter();
@@ -79,6 +105,7 @@ function privateReader(env: LinuxCommunityEnv, request: Request, release?: Relea
   async function check(signal: AbortSignal) {
     const response = await local(new Request(nodeUrl + "/pirate-writer/identity",
       { method: "HEAD", redirect: "manual", signal }));
+    if (response.status !== 204 && supervised) retired = true;
     if (response.status !== 204 || signal.aborted) invalidPaidWriter();
   }
   const binding = {
@@ -98,7 +125,7 @@ function privateReader(env: LinuxCommunityEnv, request: Request, release?: Relea
       const reader = response.body.getReader();
       const body = new ReadableStream<Uint8Array>({
         async pull(controller) {
-          const chunk = await reader.read();
+          const chunk = await reader.read().catch(error => lost(read, error));
           if (!chunk.done) return controller.enqueue(chunk.value);
           // A failed release proof retires the selection even if another
           // attempt already passed EOF. Keep cancellation of a losing read separate.
