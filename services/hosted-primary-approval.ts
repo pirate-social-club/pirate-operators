@@ -5,7 +5,7 @@ import { observeWeb2Registration } from "../packages/community/web2-registration
 import { verifyAccountTypedData } from "../packages/community/account-signature-verifier.ts";
 import { bytes32, canonical, CommunityError, exact, hashJson, hashText, insist, object, text } from "../packages/community/common.ts";
 import { assertDeployment, assertFreshBlock, safeView, signature, type Enrollment } from "../packages/community/hosted-enrollment.ts";
-import { allOperations, loadEnrollment } from "../packages/community/hosted-enrollment-store.ts";
+import { allOperations, loadEnrollment, loadOriginalPolicy } from "../packages/community/hosted-enrollment-store.ts";
 import { unsignedOperation, type HostedRuntime } from "../packages/community/hosted-topup-chain.ts";
 import type { ObservedPeer } from "../packages/community/hns-verifier-exchange.ts";
 import { directoryV3Abi, web2Binding } from "../packages/community/web2-directory.ts";
@@ -91,11 +91,20 @@ export async function registrationApproval(r: HostedRuntime, e: Enrollment,
     const tx = await r.client.getTransaction({ hash: operation.transactionHash });
     if (tx.hash !== operation.transactionHash) return;
   }
-  // Only recovery after inclusion can use a successor. A dispatch alone
-  // still requires the original configuration, as does first registration.
-  const current = !checked && operation.state === "consumed" ? await currentConfiguration(r, e) : undefined;
-  const check = checked ?? await recover(JSON.parse(row.record), current?.expected ?? e.plan.config);
-  if (current) await confirmSafeView(r, current.safe);
+  let check = checked;
+  if (!check) {
+    const commitment = JSON.parse(row.record);
+    if (operation.state === "consumed") {
+      // Match status settlement to the original registrar permission.
+      const original = { ...r, policy: await loadOriginalPolicy(r.db, e) };
+      const { expected, safe } = await currentConfiguration(original, e);
+      check = await recover(commitment, expected);
+      await confirmSafeView(original, safe);
+    } else {
+      // A dispatch alone still requires the original configuration.
+      check = await recover(commitment, e.plan.config);
+    }
+  }
   insist(canonical(check.commitment) === row.record, refused, 503);
   await issue(r, e, check, 0, hashJson({ firstApproval: e.id }));
   return JSON.parse((await newest(r, e))!.record);
