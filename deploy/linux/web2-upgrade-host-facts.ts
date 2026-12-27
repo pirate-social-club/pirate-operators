@@ -57,10 +57,13 @@ const actions = {
     const original = verifyRecord(await readPrivateJSON<SignedRecord<Web2InstallPlan>>(
       join(policy.bindingDirectory, "web2-original.json"), MAX), boot.trust);
     const primary = policyPrimary(policy);
-    await checkSavedWeb2Selection(backend.wizardDirectory, primary && {
+    const { frontPort, innerPort, wizardDirectory } = await readPrivateJSON<{
+      frontPort: number; innerPort: number; wizardDirectory: string;
+    }>(boot.runtimeProfileFile, MAX);
+    assert(typeof wizardDirectory === "string" && wizardDirectory === backend.wizardDirectory, "web2_upgrade_wizard_directory_changed");
+    await checkSavedWeb2Selection(wizardDirectory, primary && {
       hostnameMode: "hns-primary", hostname: primary.hnsHostname,
     }, policy.installationId);
-    const { frontPort, innerPort } = await readPrivateJSON<{ frontPort: number; innerPort: number }>(boot.runtimeProfileFile, MAX);
     return {
       service: input.current, installationId: policy.installationId, origin: policy.origin, generation: policy.generation,
       nextGeneration: policy.generation + 1, priorRoot: bootstrap.root, priorExpiresAt: policy.expiresAt,
@@ -69,7 +72,7 @@ const actions = {
       databaseDirectory: policy.graph.stateRoots.database, maintenanceDirectory: policy.target.maintenanceDirectory,
       databaseCopies: UPGRADE_DATABASE_COPIES,
       socketDirectory: dirname(policy.graph.readbackKeyFile), docker: policy.target.docker, dockerSha256: policy.target.dockerSha256,
-      ports: [frontPort, innerPort], controlDirectory: backend.controlDirectory, telegram: web2TelegramPolicyIsWizardManaged(policy.telegram) ? await installedTelegram(backend.wizardDirectory) : null,
+      ports: [frontPort, innerPort], controlDirectory: backend.controlDirectory, telegram: web2TelegramPolicyIsWizardManaged(policy.telegram) ? await installedTelegram(wizardDirectory) : null,
       communityId: original.draft.enrollment.communityId, serverIpv4: backend.dns.serverIpv4,
       // A missing identity must not turn a primary into an optional redirect.
       ...(primary && {

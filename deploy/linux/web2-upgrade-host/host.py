@@ -356,10 +356,13 @@ class Host(Machine):
         except (KeyError, TypeError, AttributeError, OSError):
             good = False
         require(good, "installed_facts_unexpected")
-        # On a repeat and just before shutdown, compare even a vanished primary
-        # before preparation can replace the saved facts or reuse an approval.
+        # Keep the primary and its placement across attempts. For other changes
+        # (including ENS), Copy.look discards the approval and prepares again.
         if self.facts is not None and ("hostnameMode" in f or "hostnameMode" in self.facts or "primary" in self.facts["names"]):
-            require(same(f, self.facts), "installed_site_changed")
+            placement = ("installationId", "communityId", "origin", "hostnameMode", "serverIpv4", "primaryPlacement")
+            require(all(same(f.get(k), self.facts.get(k)) for k in placement)
+                    and all(same(f["names"].get(k), self.facts["names"].get(k)) for k in ("hns", "primary")),
+                    "installed_site_changed")
         return f
 
     def verify_owner(self):
