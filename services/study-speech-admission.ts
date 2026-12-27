@@ -282,6 +282,7 @@ export class CommunitySpeechAdmission {
   private policy: SpeechAdmissionPolicy;
   private now: () => number;
   private limits: SpeechAdmissionPolicy;
+  private heldThrough = -1;
   constructor(
     storage: AdmissionStorage,
     policy: SpeechAdmissionPolicy,
@@ -315,6 +316,15 @@ export class CommunitySpeechAdmission {
       storage.sql.exec(
         "CREATE TABLE IF NOT EXISTS speech_member_day_exhausted (day INTEGER NOT NULL, member_digest TEXT NOT NULL, PRIMARY KEY (day, member_digest))",
       );
+      // Only a stopped return can install this hold, before the ledger opens.
+      // It is independent of the policy, raised limits and reservation outcomes.
+      if (storage.sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='speech_return_hold'").toArray().length) {
+        const { through_day } = storage.sql
+          .exec<{ through_day: number }>("SELECT through_day FROM speech_return_hold WHERE id=1")
+          .one();
+        check(Number.isSafeInteger(through_day) && through_day >= 0, "speech_return_hold_invalid");
+        this.heldThrough = through_day;
+      }
       const old = storage.sql
         .exec<{
           policy: string;
@@ -425,6 +435,7 @@ export class CommunitySpeechAdmission {
       }
       const now = this.now(),
         day = Math.floor(now / 86400000);
+      check(day > this.heldThrough, SPEECH_COMMUNITY_LIMIT);
       // Only undispatched reservations may expire. Unknown provider work is
       // never refunded by timeout or clock rollover.
       for (const row of this.storage.sql
@@ -487,6 +498,7 @@ export class CommunitySpeechAdmission {
   hasCapacity(channel: SpeechChannel, units = 1): boolean {
     if (!Number.isSafeInteger(units) || units <= 0 || units > this.limits.dailyUnits) return false;
     const now = this.now(), day = Math.floor(now / 86400000);
+    if (day <= this.heldThrough) return false;
     const usage = this.storage.sql
       .exec<{ total: number; other: number; trial: number }>(
         `SELECT COALESCE(SUM(units),0) total, COALESCE(SUM(CASE WHEN channel!='website-study' THEN units ELSE 0 END),0) other, COALESCE(SUM(CASE WHEN channel='telegram-trial' THEN units ELSE 0 END),0) trial FROM speech_reservations WHERE day=? AND (state IN ('dispatched','succeeded','unknown') OR (state='reserved' AND expires_at>?))`,
@@ -500,13 +512,19 @@ export class CommunitySpeechAdmission {
     return this.storage.transactionSync(() => {
       const row = this.read(requestId);
       check(row, "speech_reservation_not_found");
+      // Telegram can resume a dispatched row even on a false permit. Never
+      // return such a permit for a dispatch copied from the previous writer.
+      const now = this.now();
+      const held = row.day <= this.heldThrough || Math.floor(now / 86400000) <= this.heldThrough;
+      check(!held || row.state !== "dispatched", "speech_dispatch_already_claimed");
       if (row.state !== "reserved")
         return { dispatch: false, reservation: row };
-      if (row.expiresAt <= this.now())
+      if (row.expiresAt <= now)
         return {
           dispatch: false,
           reservation: this.save({ ...row, state: "cancelled" }),
         };
+      if (held) return { dispatch: false, reservation: row };
       return {
         dispatch: true,
         reservation: this.save({ ...row, state: "dispatched" }),

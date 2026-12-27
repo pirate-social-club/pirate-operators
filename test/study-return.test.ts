@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { placeCommunityReturn } from "../deploy/linux/community-return-files.ts";
+import { holdReturnedSpeech } from "../deploy/linux/community-return-speech.ts";
 import { settleOperator } from "../deploy/linux/community-return-settle.ts";
 import { digest } from "../packages/protocol/index.ts";
 import type { StudyAttempt } from "../packages/study/contracts.ts";
@@ -202,3 +205,85 @@ test("return distinguishes a changed speech baseline from a raise without losing
       profileHash: [digest(profile), digest(changed.profile)], calls: f.calls(),
     }));
   });
+
+test("a placed speech ledger withholds even unexpired work through the return day", async (t) => {
+  const root = scratch(t), opened = join(root, "opened");
+  const ledger = "data/operator/budget.sqlite";
+  for (const folder of ["state/data/operator", "state/wizard", "keys", "setup/public"])
+    await mkdir(join(opened, folder), { recursive: true, mode: 0o700 });
+  await writeFile(join(opened, "setup/public/identities.json"), "{}");
+  await writeFile(join(opened, "state/wizard/web2-wizard-original.json"), JSON.stringify({
+    schema: "pirate.web2-wizard-original/1", revision: 1,
+    enrollment: { operations: [{ kind: "registration", state: "consumed" }] },
+  }));
+  const policy = {
+    communityId: digest("community"), keyGeneration: "shared", dailyUnits: 5,
+    websiteStudyReservedUnits: 3, telegramTrialUnits: 1, perAccountDailyUnits: 2,
+  };
+  const midnight = Date.UTC(2026, 11, 28);
+  let now = midnight - 30_000;
+  const request = (requestId: string, channel: SpeechChannel = "website-study") => ({
+    communityId: policy.communityId, keyGeneration: policy.keyGeneration, units: 1,
+    requestId, channel, memberDigest: digest("member"), payloadDigest: digest(requestId),
+  });
+  const copy = join(opened, "state", ledger);
+  const original = openBudget(copy, policy, () => now);
+  try {
+    original.admission.reserve(request("lost"));
+    assert(original.admission.dispatch("lost").dispatch);
+    original.admission.resolve("lost", "unknown", digest("response missing"));
+    original.admission.reserve(request("waiting"));
+    original.admission.reserve(request("in-flight", "telegram-trial"));
+    assert(original.admission.dispatch("in-flight").dispatch);
+    assert(original.admission.hasCapacity("website-study"));
+  } finally { original.close(); }
+  const snapshot = readFileSync(copy);
+  const other = join(root, "other.sqlite");
+  settleOperator(other, 7);
+  const before = readFileSync(other);
+  assert.throws(() => holdReturnedSpeech([other], now), /community_return_speech_missing/);
+  assert.deepEqual(readFileSync(other), before);
+  for (const round of ["first", "second"]) {
+    now = midnight - 1;
+    const state = join(root, round, "state"), keys = join(root, round, "keys"), setup = join(root, round, "setup");
+    for (const folder of ["maintenance", "data", "plans", "wizard", "service", "inputs"])
+      await mkdir(join(state, folder), { recursive: true, mode: 0o700 });
+    for (const folder of [keys, join(setup, "public")])
+      await mkdir(folder, { recursive: true, mode: 0o700 });
+    await placeCommunityReturn({ opened, state, keys, setup, copySha256: "a".repeat(64) });
+    const file = join(state, ledger);
+    assert.deepEqual(readFileSync(file), snapshot);
+    settleOperator(file, 7);
+    holdReturnedSpeech([other, file], now);
+    holdReturnedSpeech([file], now);
+    const site = openBudget(file, policy, () => now, 6);
+    try {
+      const { admission } = site;
+      const lost = admission.get("lost");
+      assert.equal(lost?.state, "unknown");
+      assert.equal(admission.dispatch("waiting").dispatch, false);
+      assert.throws(() => admission.dispatch("in-flight"), /speech_dispatch_already_claimed/);
+      admission.resolve("waiting", "refused", digest("unsent"));
+      for (const channel of ["website-study", "website-karaoke", "telegram-trial", "telegram-linked", "processing"] as const) {
+        assert.equal(admission.hasCapacity(channel), false);
+        assert.throws(() => admission.reserve(request(channel, channel)), /speech_budget_exhausted/);
+      }
+      assert.deepEqual(admission.get("lost"), lost);
+    } finally { site.close(); }
+    const reopened = openBudget(file, policy, () => now);
+    try {
+      const { admission } = reopened;
+      assert.equal(admission.hasCapacity("website-study"), false);
+      if (round === "first") continue;
+      now = midnight;
+      assert.equal(admission.dispatch("lost").dispatch, false);
+      assert.equal(admission.get("lost")?.state, "unknown");
+      assert.throws(() => admission.dispatch("in-flight"), /speech_dispatch_already_claimed/);
+      assert.equal(admission.get("in-flight")?.state, "dispatched");
+      assert(admission.hasCapacity("website-study"));
+      admission.reserve(request("fresh"));
+      assert(admission.dispatch("fresh").dispatch);
+    } finally { reopened.close(); }
+  }
+  assert.deepEqual(readFileSync(copy), snapshot);
+});
