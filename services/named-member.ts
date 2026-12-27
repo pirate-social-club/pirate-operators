@@ -58,7 +58,8 @@ export async function namedAction(
   } as RequestInit);
   // The profile write rechecks this same session row inside its DB batch.
   const principal = path === actionPrefix + "profile/owner" && request.method === "PUT"
-    ? { ...session, profileScope: context.origin } : session;
+    ? { ...session, profileScope: context.origin }
+    : path.startsWith(actionPrefix + "posts/") ? { ...session, memberScope: context.origin } : session;
   bindMemberAction(inner, { communityId: context.communityId, origin: context.service }, principal);
   const response = await dispatch(inner);
   insist(response.status < 300 || response.status >= 400, "invalid_member_response", 502);

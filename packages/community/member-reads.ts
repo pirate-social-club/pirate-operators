@@ -13,8 +13,12 @@ export function publicAuthor(path: string) {
   return /^\/api\/public\/authors\/0x[0-9a-f]{64}(?:\/activity\?limit=20(?:&cursor=[0-9a-f]{64})?)?$/.test(path);
 }
 
+export function publicEngagement(path: string) {
+  return /^\/api\/public\/posts\/0x[0-9a-f]{64}\/engagement(?:\?cursor=[0-9a-f]{64})?$/.test(path);
+}
+
 export function publicRead(path: string) {
-  return publicReads.has(path) ||
+  return publicReads.has(path) || publicEngagement(path) ||
     singleSong(path) || /^\/api\/public\/posts\/0x[0-9a-f]{64}\/proof$/.test(path) ||
     /^\/api\/public\/authors\?ids=0x[0-9a-f]{64}(?:,0x[0-9a-f]{64}){0,31}$/.test(path) ||
     /^\/api\/public\/songs\?after=0x[0-9a-f]{64}$/.test(path) ||

@@ -1,6 +1,8 @@
 import { sharedNamespaceId } from "../packages/community/shared-identity.ts";
 import type { SongSite } from "./telegram-bot-view.ts";
 import { actionPrefix } from "../packages/community/member-actions.ts";
+import { publicEngagement } from "../packages/community/member-reads.ts";
+import { songEngagement, type SongVerification } from "./song-engagement.ts";
 import { memberAccess, namedAction, namedMember } from "./named-member.ts";
 import { supportsOrdinarySignIn } from "../packages/community/ordinary-sign-in.ts";
 import { freeOutdatedNonce } from "./outdated-publisher-nonce.ts";
@@ -345,6 +347,8 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv, UpgradeHold
   QUICKNET_KARAOKE_SOURCE?: string;
   DB: D1Database;
   MEDIA: R2Bucket;
+  /** No production binding until engagement has a separate verification scope. */
+  SONG_ENGAGEMENT?: SongVerification;
   /** Set by the process entry point. Without it every public read is verified anew. */
   PUBLIC_RESULTS?: PublicResultStore;
   /** Set only by the scheduler, which renews answers before they run out. */
@@ -1651,6 +1655,7 @@ async function communityFetchBusiness(
       (request.method === "GET" &&
         (url.pathname === "/.well-known/pirate-client.json" ||
           url.pathname === "/api/public/community" ||
+          publicEngagement(url.pathname + url.search) ||
           url.pathname === "/api/public/songs" ||
           url.pathname === "/api/live/posts" ||
           url.pathname === "/api/feed")) ||
@@ -1742,6 +1747,20 @@ async function communityFetchBusiness(
     if (web2 && url.pathname.startsWith(actionPrefix))
       return await namedAction(request, env.DB, deployment.planId, security, settledMember, ports.now ?? Date.now,
         inner => answerRequest(inner, env, providedPorts, timing, undefined));
+    const engagement = web2 && /^\/api\/(public\/)?posts\/(0x[0-9a-f]{64})\/engagement$/.exec(url.pathname);
+    if (engagement) {
+      const postId = engagement[2];
+      security.set("cache-control", "no-store");
+      return reply(await songEngagement(request, {
+        db: env.DB, context, postId, now: ports.now ?? Date.now, verify: env.SONG_ENGAGEMENT,
+        published: async () => {
+          const current = await configuration(!engagement[1]);
+          const records = await publicSongs(env.DB, current, publicReads, postId);
+          insist(records.length === 1, "public_song_not_found", 404);
+          return { controller: current.controller, transaction: records[0].transactionHash };
+        },
+      }, !!engagement[1]));
+    }
     // The bot keeps the message first and works on it later, so taking it does
     // not wait for the chain.
     if (url.pathname === "/api/telegram/webhook" && !url.search) {

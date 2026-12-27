@@ -1,0 +1,185 @@
+import { accountSession, authenticatedWrite, type AccountSession, type AuthContext } from "../packages/community/accounts.ts";
+import { isBlocked } from "../packages/community/blocks.ts";
+import { exact, hashJson, insist, integer, jsonBody, text, token } from "../packages/community/common.ts";
+import { songShownFence } from "./song-changes.ts";
+import { readThread } from "./song-thread.ts";
+
+type Action =
+  | { kind: "vote"; commentId: string | null; choice: number; version: number }
+  | { kind: "comment"; parentId: string | null; body: string }
+  | { kind: "remove" | "delete"; commentId: string };
+interface Scope {
+  purpose: "song-engagement";
+  action: Action["kind"] | "read";
+  communityId: string;
+  postId: string;
+  accountId: string;
+}
+/** A trusted service must return the same opaque subject across accounts and
+ * actions in this community. Null requires verification. Failure denies access. */
+export type SongVerification = (scope: Readonly<Scope>, signal: AbortSignal) =>
+  Promise<(Scope & { subject: string }) | null>;
+
+async function approval(check: SongVerification | undefined, scope: Scope, signal: AbortSignal) {
+  if (!check) return { access: "unavailable" };
+  try {
+    const grant = await check(Object.freeze(scope), signal);
+    if (grant === null) return { access: "verify" };
+    if (grant.purpose === scope.purpose && grant.communityId === scope.communityId && grant.postId === scope.postId &&
+        grant.accountId === scope.accountId && grant.action === scope.action &&
+        typeof grant.subject === "string" && grant.subject.trim() && grant.subject.length <= 512)
+      return { access: "verified", subject: hashJson([scope.purpose, scope.communityId, grant.subject]) };
+  } catch { /* Provider errors and proof material stay private. */ }
+  return { access: "unavailable" };
+}
+
+function commentId(value: unknown) {
+  insist(typeof value === "string" && /^[0-9a-f]{64}$/.test(value), "invalid_comment");
+  return value;
+}
+function parse(body: Record<string, unknown>): Action {
+  const keys = ["communityId", "authorId", "requestId", "kind"];
+  switch (body.kind) {
+    case "vote":
+      exact(body, [...keys, "vote", "commentId", "version"]);
+      insist(body.vote === "up" || body.vote === "down" || body.vote === null, "invalid_vote");
+      return { kind: body.kind, commentId: body.commentId === null ? null : commentId(body.commentId),
+        choice: body.vote === null ? 0 : body.vote === "up" ? 1 : -1,
+        version: integer(body.version, 0, Number.MAX_SAFE_INTEGER - 1) };
+    case "comment": {
+      exact(body, [...keys, "body", "parentId"]);
+      const value = text(body.body, 16384).trim();
+      insist(value && [...value].length <= 1000, "invalid_comment");
+      return { kind: body.kind, parentId: body.parentId === null ? null : commentId(body.parentId), body: value };
+    }
+    case "delete":
+    case "remove":
+      exact(body, [...keys, "commentId"]);
+      return { kind: body.kind, commentId: commentId(body.commentId) };
+    default: insist(false, "invalid_action");
+  }
+}
+
+interface Thread {
+  db: D1Database;
+  context: AuthContext;
+  postId: string;
+  now: () => number;
+  verify?: SongVerification;
+  published: () => Promise<{ controller: string; transaction: string }>;
+}
+
+export async function songEngagement(request: Request, thread: Thread, anonymous: boolean) {
+  const { db, context, postId, now, verify } = thread, { communityId } = context;
+  const { search } = new URL(request.url), write = request.method === "POST";
+  insist(request.method === "GET" || (write && !anonymous), "method_not_allowed", 405);
+  insist(!search || (!write && /^\?cursor=[0-9a-f]{64}$/.test(search)), "invalid_cursor");
+  const session = anonymous ? undefined : write ? await authenticatedWrite(request, db, context)
+    : await accountSession(request, db, context, now(), { evenBlocked: true });
+  const body = write ? await jsonBody(request, 16384) : undefined;
+  if (body) {
+    insist(body.communityId === communityId, "wrong_community", 409);
+    insist(body.authorId === session!.author_id, "wrong_author", 403);
+    insist(typeof body.requestId === "string" &&
+      /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(body.requestId), "invalid_request_id");
+  }
+  const action = body && parse(body);
+  const { controller, transaction } = await thread.published();
+  const owner = session?.wallet.toLowerCase() === controller.toLowerCase();
+  if (action?.kind === "remove") insist(owner, "song_operator_required", 403);
+  const installed = await db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='song_commands'").first();
+  const grant = !session || session.blocked ? { access: "blocked", subject: undefined }
+    : await approval(installed ? verify : undefined, {
+        communityId, accountId: session.account_id, purpose: "song-engagement", action: action?.kind ?? "read", postId,
+      }, request.signal);
+  const viewer = session ? { authorId: session.author_id, access: grant.access } : null;
+  if (!installed) {
+    insist(!write, "verification_unavailable", 503);
+    insist(!search, "invalid_cursor");
+    return { communityId, postId, viewer, voteVersion: 0, viewerVote: null, score: 0,
+      commentCount: 0, comments: [], nextCursor: null };
+  }
+
+  const shown = songShownFence(communityId, postId);
+  const visible = {
+    sql: shown.sql + ` AND EXISTS (SELECT 1 FROM public_post_revisions r
+      WHERE r.community_id=? AND r.post_id=? AND r.transaction_hash=? AND r.quarantined=0
+        AND r.revision=(SELECT max(revision) FROM public_post_revisions
+          WHERE community_id=r.community_id AND post_id=r.post_id))`,
+    values: [...shown.values, communityId, postId, transaction],
+  };
+  const at = now();
+  const live = session ? liveSession(context, session, at) : { sql: "1", values: [] };
+  const unique = {
+    sql: `NOT EXISTS (SELECT 1 FROM song_participants WHERE community_id=?
+      AND ((account_id=? AND subject_hash<>?) OR (subject_hash=? AND account_id<>?)))`,
+    values: [communityId, session?.account_id ?? null, grant.subject ?? null, grant.subject ?? null, session?.account_id ?? null],
+  };
+  const state = db.prepare(`SELECT (${visible.sql}) AS visible, (${live.sql}) AS live, NOT ${unique.sql} AS conflict`)
+    .bind(...visible.values, ...live.values, ...unique.values);
+  insist(!request.signal.aborted, "request_cancelled", 409);
+  if (!action || !body || !session) {
+    const page = await readThread(db, communityId, postId, session?.account_id, search.slice(8), state);
+    if (viewer && page.conflict) viewer.access = "blocked";
+    return { communityId, postId, viewer, ...page.summary, comments: page.rows.map(({ authorId, ...row }) => ({
+      ...row, authorId, moderation: viewer?.access !== "verified" ? null : authorId === session?.author_id ? "delete" : owner ? "remove" : null,
+    })), nextCursor: page.nextCursor };
+  }
+  insist(grant.access !== "verify", "verification_required", 403);
+  insist(grant.subject, "verification_unavailable", 503);
+  const account = session.account_id, subject = grant.subject;
+  const requestId = body.requestId, payload = hashJson([communityId, postId, account, body]);
+  const attempt = token(), target = action.kind === "comment" ? token() : action.commentId ?? postId;
+  const referenced = action.kind === "comment" ? action.parentId : action.commentId;
+  const guards = [visible, live, unique];
+  if (referenced) guards.push({
+    sql: `EXISTS (SELECT 1 FROM song_comments WHERE community_id=? AND post_id=? AND id=? AND body IS NOT NULL
+      AND NOT ${isBlocked("song_comments.account_id")}${action.kind === "delete" ? " AND account_id=?" : ""})`,
+    values: [communityId, postId, referenced, ...(action.kind === "delete" ? [account] : [])],
+  });
+  if (action.kind === "vote") guards.push({
+    sql: `coalesce((SELECT version FROM song_votes WHERE community_id=? AND post_id=? AND target_id=? AND account_id=?),0)=?`,
+    values: [communityId, postId, target, account, action.version],
+  });
+  // Only the attempt that inserted the receipt can mutate. Replays read that
+  // same receipt even after the target was removed or the vote was replaced.
+  const accepted = "EXISTS (SELECT 1 FROM song_commands WHERE request_id=? AND attempt=?)";
+  const effect = action.kind === "vote" ? db.prepare(
+    `INSERT INTO song_votes SELECT ?,?,?,?,?,? WHERE ${accepted}
+     ON CONFLICT(community_id,post_id,target_id,account_id) DO UPDATE SET choice=excluded.choice, version=excluded.version`
+  ).bind(communityId, postId, target, account, action.choice, action.version + 1, requestId, attempt)
+  : action.kind === "comment" ? db.prepare(
+    `INSERT INTO song_comments(id,community_id,post_id,account_id,parent_id,root_seq,created_at,body)
+     SELECT ?,?,?,?,?, (SELECT coalesce(root_seq,seq) FROM song_comments WHERE id=?),?,? WHERE ${accepted}`
+  ).bind(target, communityId, postId, account, action.parentId, action.parentId, at, action.body, requestId, attempt)
+  : db.prepare(`UPDATE song_comments SET body=NULL WHERE id=? AND ${accepted}`).bind(target, requestId, attempt);
+  const [status, , , , receipt] = await db.batch<Record<string, unknown>>([
+    state,
+    db.prepare(`INSERT INTO song_commands SELECT ?,?,?,? WHERE ${guards.map(g => g.sql).join(" AND ")}
+      ON CONFLICT(request_id) DO NOTHING`).bind(requestId, payload, attempt, target, ...guards.flatMap(g => g.values)),
+    db.prepare(`INSERT INTO song_participants SELECT ?,?,? WHERE ${accepted} ON CONFLICT DO NOTHING`)
+      .bind(communityId, account, subject, requestId, attempt),
+    effect,
+    db.prepare("SELECT payload_hash,target_id FROM song_commands WHERE request_id=?").bind(requestId),
+  ]);
+  insist(status.results[0].visible, "public_song_not_found", 404);
+  insist(status.results[0].live, "session_required", 401);
+  const saved = receipt.results[0];
+  insist(!status.results[0].conflict, "engagement_conflict", 409);
+  if (!saved && action.kind === "delete") insist(false, "comment_author_required", 403);
+  insist(saved?.payload_hash === payload, "engagement_conflict", 409);
+  return { requestId, targetId: saved.target_id };
+}
+
+function liveSession(context: AuthContext, session: AccountSession & { memberScope?: string }, at: number) {
+  return {
+    sql: `EXISTS (SELECT 1 FROM community_sessions s
+      JOIN credential_bindings b ON b.binding_id=s.binding_id AND b.account_id=s.account_id
+      JOIN community_accounts a ON a.account_id=s.account_id
+      JOIN application_identity i ON i.id=1 AND i.community_id=s.community_id AND i.community_origin=?
+      WHERE s.session_hash=? AND s.community_id=? AND s.community_origin=? AND s.account_id=? AND s.binding_id=?
+        AND s.csrf_token=? AND s.expires_at>? AND b.subject=? AND a.author_id=? AND ${isBlocked("s.account_id")}=?)`,
+    values: [context.origin, session.session_hash, context.communityId, session.memberScope ?? context.origin, session.account_id,
+      session.binding_id, session.csrf_token, at, session.wallet, session.author_id, session.blocked ? 1 : 0],
+  };
+}
