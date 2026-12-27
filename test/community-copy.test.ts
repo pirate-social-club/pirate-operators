@@ -1370,19 +1370,20 @@ test("a copy names a missing song cover or profile picture, and ignores replaced
     bytes.set(sig);
     return new Request(`${origin}/artwork`, { method: "PUT", body: bytes });
   };
-  const insertSubmission = (id: string, postId: string, objectKey: string) =>
-    d1.prepare(
+  const insertSubmission = async (id: string, postId: string, objectKey: string) => {
+    await media.put(objectKey, new Uint8Array(128));
+    await d1.prepare(
       `INSERT INTO media_submissions(submission_id,account_id,author_id,post_id,idempotency_key,request_hash,metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,object_key,upload_state,created_at)
        VALUES(?,'acct-owner',?,?,?,?,'${JSON.stringify({ acceptedPolicy: UNREGISTERED_OWNER_POLICY_VERSION })}','${ownerWallet}','null','0x${"00".repeat(32)}',128,?,'uploaded',1)`,
     ).bind(id, ownerAuthor, postId, id, hashText(id), objectKey).run();
-  const sealWithCurrentDraft = async (id: string, jobId: string, objectKey: string) => {
+  };
+  const sealWithCurrentDraft = async (id: string, jobId: string) => {
     const row = await d1.prepare("SELECT metadata_json FROM media_submissions WHERE submission_id=?").bind(id).first<{ metadata_json: string }>();
     const { draftArtwork, ...rest } = JSON.parse(row!.metadata_json) as { draftArtwork?: { sha256: `0x${string}`; version: string }; [k: string]: unknown };
     await d1.prepare("UPDATE media_submissions SET upload_state='sealed',metadata_json=?,sealed_at=1 WHERE submission_id=?").bind(canonical(rest), id).run();
     const authority = { communityId, ...(draftArtwork ? { artwork: draftArtwork } : {}) };
     await d1.prepare("INSERT INTO publication_jobs(job_id,submission_id,input_hash,authority_json,phase,due_at,created_at,updated_at) VALUES(?,?,?,?,'published',1,1,1)")
       .bind(jobId, id, hashText(jobId), canonical(authority)).run();
-    await media.put(objectKey, new Uint8Array([1, 2, 3]));
     return draftArtwork;
   };
 
@@ -1392,14 +1393,14 @@ test("a copy names a missing song cover or profile picture, and ignores replaced
   await insertSubmission("sub-kept", keptPost, "staging/sub-kept/audio");
   await saveSongArtwork(d1, media, communityId, "acct-owner", "sub-kept", picture([0xff, 0xd8, 0xff, 0xe0], 1));
   await saveSongArtwork(d1, media, communityId, "acct-owner", "sub-kept", picture([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 2));
-  const sealedArtwork = await sealWithCurrentDraft("sub-kept", "job-kept", "staging/sub-kept/audio");
+  const sealedArtwork = await sealWithCurrentDraft("sub-kept", "job-kept");
   assert(sealedArtwork);
   const sealedCoverKey = artworkKey(communityId, keptPost, sealedArtwork);
 
   await insertSubmission("sub-removed", removedPost, "staging/sub-removed/audio");
   await saveSongArtwork(d1, media, communityId, "acct-owner", "sub-removed", picture([0xff, 0xd8, 0xff, 0xe0], 3));
   await removeSongArtwork(d1, media, communityId, "acct-owner", "sub-removed");
-  assert.equal(await sealWithCurrentDraft("sub-removed", "job-removed", "staging/sub-removed/audio"), undefined);
+  assert.equal(await sealWithCurrentDraft("sub-removed", "job-removed"), undefined);
 
   await insertSubmission("sub-draft", draftPost, "staging/sub-draft/audio");
   await saveSongArtwork(d1, media, communityId, "acct-owner", "sub-draft", picture([0xff, 0xd8, 0xff, 0xe0], 4));
