@@ -93,7 +93,7 @@ export function LiveWatchPage(props: {
   };
   const [farBack, setFarBack] = createSignal(false);
   /** The picture runs late, in either player. Only the chat asks. */
-  const [late, setLate] = createSignal(false);
+  const [late, setLate] = createSignal(false, { ownedWrite: true });
   // Only a live can be behind live: a replay stands wherever its viewer left it.
   const behindLive = () => farBack() && broadcast()?.state === "live";
   // What the page draws in place of the browser's own controls.
@@ -333,27 +333,64 @@ export function LiveWatchPage(props: {
     const target = Math.max(seekable.start(last), seekable.end(last) - 12);
     if (Number.isFinite(target) && target > media.currentTime) media.currentTime = target;
   };
-  let playlist: { readonly edge: number; readonly seenAtMs: number } | undefined;
-  /** Seconds between the picture and the live, as far as the page can tell. The
-   * live goes on while its playlist stands still, so the playlist's age counts. */
-  const lateBy = (media: HTMLVideoElement) => {
-    const edge = hls ? hls.latestLevelDetails?.edge
-      : media.seekable?.length ? media.seekable.end(media.seekable.length - 1) : undefined;
-    if (edge === undefined) {
-      playlist = undefined;
-      return 0;
-    }
+  // What the page last saw move, the playlist and the picture apart. Both are
+  // kept while the player has nothing to say.
+  let playlistSeen: { readonly edge: number; readonly movedAtMs: number } | undefined;
+  let pictureSeen: { readonly at?: number; readonly lateBy: number; readonly movedAtMs: number } | undefined;
+  /** While the picture is late: what has moved since. Only both let the chat back. */
+  let recovery: { readonly playlist: boolean; readonly picture: boolean } | undefined;
+  let delayPostId = "";
+  /** Another player counts from another start. What is known about the same live stays. */
+  const renewDelay = (postId: string) => {
+    const same = delayPostId === postId;
+    delayPostId = postId;
+    playlistSeen = undefined;
+    pictureSeen = same && pictureSeen ? { lateBy: pictureSeen.lateBy, movedAtMs: pictureSeen.movedAtMs } : undefined;
+    recovery = same && recovery ? { playlist: false, picture: false } : undefined;
+    setLate(!!recovery);
+  };
+  /** The chat waits while the picture is 20 seconds behind the live, or more. */
+  const noteDelay = () => {
+    if (!video || video.ended) return;
+    // A place that was only asked for is not on the screen yet.
+    const onScreen = !video.seeking && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
+    if (!pictureSeen && !onScreen) return;
     const nowMs = performance.now();
-    // hls.js corrects an edge by a hair as it reads the pieces. That is no news.
-    if (!playlist || Math.abs(edge - playlist.edge) > 0.5) playlist = { edge, seenAtMs: nowMs };
-    return edge - media.currentTime + (nowMs - playlist.seenAtMs) / 1_000;
+    const secondsSince = (ms: number) => (nowMs - ms) / 1_000;
+    const edge = hls ? hls.latestLevelDetails?.edge
+      : video.seekable?.length ? video.seekable.end(video.seekable.length - 1) : undefined;
+    // Only a player that started anew has an edge this far behind the last one.
+    if (edge !== undefined && playlistSeen && edge < playlistSeen.edge - 20) renewDelay(delayPostId);
+    // hls.js corrects an edge by a hair as it reads the pieces, and an older
+    // playlist can come once more. Neither is news.
+    const playlistMoved = edge !== undefined && !!playlistSeen && edge > playlistSeen.edge + 0.5;
+    if (edge !== undefined && (!playlistSeen || playlistMoved)) playlistSeen = { edge, movedAtMs: nowMs };
+    const at = onScreen ? video.currentTime : pictureSeen?.at;
+    // The live goes on while its playlist stands still, so the playlist's age counts.
+    const byPlaylist = playlistSeen && at !== undefined ? playlistSeen.edge - at + secondsSince(playlistSeen.movedAtMs) : 0;
+    let played = at !== undefined && pictureSeen?.at !== undefined ? at - pictureSeen.at : 0;
+    // hls.js nudges a stuck picture by up to 0.6 seconds in all. That is not playing on.
+    const elsewhere = Math.abs(played) >= 0.75;
+    const pictureMoved = elsewhere && played > 0;
+    if (!pictureSeen || elsewhere || (at !== undefined && pictureSeen.at === undefined)) {
+      pictureSeen = { at, lateBy: byPlaylist, movedAtMs: nowMs };
+      played = 0;
+    }
+    // While the picture stands, it falls behind by the time that passes, whatever
+    // the playlist does. That time is in both, so the larger one counts.
+    const lateBy = Math.max(byPlaylist, pictureSeen.lateBy + secondsSince(pictureSeen.movedAtMs) - played);
+    if (recovery) {
+      recovery = { playlist: recovery.playlist || playlistMoved, picture: recovery.picture || pictureMoved };
+      if (onScreen && edge !== undefined && recovery.playlist && recovery.picture && lateBy < 20) recovery = undefined;
+    } else if (lateBy >= 20) recovery = { playlist: playlistMoved, picture: false };
+    setLate(!!recovery);
   };
   const noteBehindLive = () => {
-    const watching = !!video && !video.ended && measurements().firstPictureMs !== undefined;
     // hls.js returns to the live edge by itself. The phone's own player stays
     // where the viewer paused or went back to, so there the page offers the way.
-    setFarBack(!hls && watching && video!.seekable?.length > 0 && farBehind(video!));
-    setLate(watching && lateBy(video!) >= 20);
+    setFarBack(!hls && !!video && video.seekable?.length > 0 && !video.ended &&
+      measurements().firstPictureMs !== undefined && farBehind(video));
+    noteDelay();
   };
   const backToLive = () => {
     if (!video) return;
@@ -387,8 +424,8 @@ export function LiveWatchPage(props: {
       setPaused(video.paused);
       return;
     }
+    noteDelay();
     if (!video.paused && !farBehind(video)) return;
-    setLate(lateBy(video) >= 20);
     // Resume where the viewer is at once, and move only after a fresh read.
     void play();
     void rejoinLive(video, hls);
@@ -408,6 +445,7 @@ export function LiveWatchPage(props: {
     // A retry left over from an earlier post must not replace this player.
     clearTimeout(retryTimer);
     clearPlayer();
+    renewDelay(current.postId);
     attachAttempt += 1;
     // This video element starts anew, unless the viewer had paused. The page asks
     // for playback itself: a browser that refuses the attribute alone says nothing.

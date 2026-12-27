@@ -286,7 +286,9 @@ test.each(["hls", "native"] as const)("a new playlist does not bring the chat ba
     ui.tell("seeking", "seeked", "timeupdate");
     ui.hidden();
   }
-  await ui.settle(2_000);
+  // The playlist stops again before the picture plays on, so it looks 17 seconds late and is 28.
+  await ui.settle(10_000);
+  await ui.play(1);
   ui.hidden();
   ui.edge(112);
   ui.at.time = 100;
@@ -443,7 +445,7 @@ test.each(["hls", "native"] as const)("a playlist that moves in jumps leaves som
       ui.at.time += 1;
       ui.tell("timeupdate");
     }
-    ui.edge(ui.at.edge + wait);
+    ui.edge(ui.at.edge! + wait);
   }
   expect(ui.field()).toBe(field);
   expect(document.activeElement).toBe(field);
