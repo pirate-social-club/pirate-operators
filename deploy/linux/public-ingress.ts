@@ -308,13 +308,7 @@ ${options}${p.tls.kind === "local-fixture-ca" ? "  default_bind 127.0.0.1\n" : "
   storage file_system ${q(p.dataDirectory)}
   servers {
     strict_sni_host ${p.phone ? `insecure_off
-    protocols h1 h2
-    max_header_size 16KiB
-    timeouts {
-      read_header 5s
-      write 5m
-      idle 30s
-    }` : "on"}
+    protocols h1 h2` : "on"}
   }
 ${issuer}
 }
@@ -552,6 +546,7 @@ async function launchPublicIngress(
     if (child.exitCode !== null || child.signalCode !== null)
       return await terminal;
     assertOwnedChild();
+    phone?.closeMembers();
     child.kill("SIGTERM");
     const graceful = await Promise.race([
       terminal,

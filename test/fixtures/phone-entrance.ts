@@ -16,7 +16,9 @@ import { ingressFixture } from "./linux-web2-installation.ts";
 import { sharedLeaf } from "./shared-ingress.ts";
 import { FILES, policyFiles } from "../../deploy/linux/community-copy-files.ts";
 import { placeCommunityReturn } from "../../deploy/linux/community-return-files.ts";
-import { phoneReads } from "./phone-reads.ts";
+import { namedTransfer, phoneReads } from "./phone-reads.ts";
+import { phoneLive, phoneOverload, upstreamTimings } from "./phone-live.ts";
+import { poolRecovery, type MemberControls } from "./phone-pool.ts";
 import { phoneIssuer } from "./phone-issuer.ts";
 
 const ip = "192.0.2.1", page = "https://page.example", name = "upstream.test";
@@ -28,6 +30,8 @@ const interfaces = (await readFile("/proc/net/dev", "utf8")).trim().split("\n").
 assert.deepEqual(interfaces.map(line => line.split(":")[0].trim()), ["lo"]);
 const f = await ingressFixture();
 try {
+  // The fixture uses a self-signed application leaf as its own authority.
+  await writeFile(join(f.root, "server.crt"), await readFile(f.ingress.upstreamCaFile), { mode: 0o600 });
   const entrance = await sharedLeaf(f.root, "DNS:" + name, name);
   const primary = { ...f.ingress, origin: "https://" + name, httpPort: 80, httpsPort: 443,
     tls: { kind: "hns-primary", entrance } };
@@ -100,11 +104,13 @@ try {
     }
     assert.fail("fixture condition timed out " + JSON.stringify(ca.state));
   }
-  async function start(check: (release: () => void) => Promise<void>) {
-    const { files } = await openSharedIngressFiles(p, config);
+  let timings: ReturnType<typeof upstreamTimings> | undefined;
+  async function start(check: (release: () => void, pid: number, members?: MemberControls) => Promise<void>, shortTimeout = false,
+    site = p, text = config, adapted = json) {
+    const { files } = await openSharedIngressFiles(site, text);
     const gate = ingress.primaryStartupGate(f.lease.directory);
     assert("openPhoneEntrance" in ingress && typeof ingress.openPhoneEntrance === "function");
-    const reads = await ingress.openPhoneEntrance(p, gate.fd, f.lease, post);
+    const reads = site.phone && await ingress.openPhoneEntrance(site, gate.fd, f.lease, post, timings?.observe);
     const [command, ...args] = withoutCapabilities("/proc/self/fd/7", ["run", "--config", "-"]);
     const child = spawn(command, args, {
       cwd: p.dataDirectory, env: { HOME: f.root, XDG_CONFIG_HOME: f.root, XDG_DATA_HOME: f.root },
@@ -112,8 +118,9 @@ try {
     });
     const exited = once(child, "exit");
     child.stderr!.pipe(process.stderr, { end: false });
-    reads.observe(child.stderr!);
-    child.stdin!.end(JSON.stringify(json));
+    reads?.observe(child.stderr!);
+    child.stdin!.end(JSON.stringify(adapted, (key, value) =>
+      shortTimeout && key === "write_timeout" && value ? 150_000_000 : value));
     try {
       await until(async () => {
         assert.equal(child.exitCode, null);
@@ -124,12 +131,12 @@ try {
         }
       });
       await verifySharedListeners(p, child.pid!);
-      await check(gate.release);
+      await check(gate.release, child.pid!, reads);
       assert.equal(child.exitCode, null);
     } finally {
       if (child.exitCode === null) child.kill("SIGTERM");
       await exited;
-      await reads.close();
+      await reads?.close();
       gate.dispose();
       await Promise.all(files.map(file => file.close()));
     }
@@ -275,15 +282,112 @@ try {
       assert.equal((await named()).body, "named page");
       await until(async () => (await status()).phone?.status === "enabled");
     });
-    await start(async release => {
+    const failures: unknown[] = [];
+    async function part(label: string, run: () => Promise<void>) {
+      try {
+        await run();
+        console.error(label + " passed");
+      } catch (error) {
+        console.error(label, error);
+        failures.push(error);
+      }
+    }
+    await part("phone restart and pool closure", () => start(async release => {
       release();
       assert.equal((await named()).body, "named page");
       assert.equal((await read()).serial, renewed);
       assert.equal(ca.state.issued, 2);
       assert.equal(ca.state.challenges, 2);
-      await phoneReads(f, read, ca.ca, namedCa);
+      await part("phone reads", () => phoneReads(f, read, ca.ca, namedCa));
+
+      // An interrupted media response must not become a complete cache hit.
+      let broken: import("node:net").Socket | undefined, closed = false;
+      f.setApplicationHandler(async (req, res) => {
+        if (req.url === "/") return void res.end("named page");
+        res.writeHead(200, { "Content-Type": "video/mp4", "Content-Length": 8,
+          "Cache-Control": "private, max-age=60", ETag: '"part"' });
+        if (!broken) {
+          broken = req.socket;
+          res.write("abcd");
+          await delay(25);
+          return void res.destroy();
+        }
+        assert.notEqual(req.socket, broken);
+        req.socket.once("close", () => { closed = true; });
+        res.end("abcdefgh");
+      });
+      const partial = await read(video).catch(() => undefined);
+      assert(!partial || partial.status === 502);
+      assert.equal((await read(video)).body, "abcdefgh");
+      assert(!closed);
+      const moved = p.upstreamCaFile + ".away";
+      await rename(p.upstreamCaFile, moved);
+      try {
+        await until(async () => closed);
+        assert.equal((await read(video)).status, 503);
+        assert.equal((await named()).body, "named page");
+      } finally { await rename(moved, p.upstreamCaFile); }
+    }));
+    await part("phone pool recovery", () => start(async (release, _pid, members) => {
+      release();
+      assert(members);
+      await poolRecovery(f, read, members, status);
+    }));
+    type Transfer = Awaited<ReturnType<typeof namedTransfer>>;
+    let selected!: Transfer, ordinary!: Transfer;
+    await part("selected name", () => start(async release => {
+      release();
+      selected = await namedTransfer(f, namedCa, read);
+    }, true));
+    const plain = ingress.publicIngressFrom(primary);
+    const text = ingress.renderPublicIngress(plain);
+    await writeFile(plain.configurationFile, text);
+    const base = JSON.parse(execFileSync(plain.executable, ["adapt", "--config", plain.configurationFile, "--adapter", "caddyfile"],
+      { encoding: "utf8", timeout: 5000, env: { HOME: f.root } }));
+    await part("ordinary name", () => start(async release => {
+      release();
+      ordinary = await namedTransfer(f, namedCa, read);
+    }, true, plain, text, base));
+
+    // Compare the whole named route, its certificate and the listener settings.
+    // The shared socket adds IP automation, default SNI and explicit authority
+    // checks. HTTP/3 is disabled there. Caddy numbers handler groups globally.
+    function namedConfig(config: typeof json) {
+      const server = Object.values<Record<string, any>>(config.apps.http.servers)
+        .find(s => s.listen.includes(":443"))!;
+      const { routes, automatic_https, strict_sni_host, protocols, tls_connection_policies, ...limits } = server;
+      const route = routes.find((r: { match?: { host?: string[] }[] }) => r.match?.some(m => m.host?.includes(name)));
+      assert(route);
+      const groups = new Map<string, number>();
+      const named = JSON.parse(JSON.stringify(route, (key, value) => {
+        if (key !== "group") return value;
+        if (!groups.has(value)) groups.set(value, groups.size);
+        return groups.get(value);
+      }));
+      const tls = tls_connection_policies.filter((policy: { match?: { sni?: string[] } }) =>
+        policy.match?.sni?.includes(name)).map(({ default_sni, ...policy }: Record<string, unknown>) => policy);
+      return { named, limits, tls, certificate: config.apps.tls.certificates.load_files };
+    }
+    await part("named comparison", async () => {
+      assert.deepEqual(namedConfig(json), namedConfig(base));
+      assert(selected && ordinary);
+      console.error("named header probes", JSON.stringify({ selected: selected.large, ordinary: ordinary.large }));
+      assert.deepEqual(selected, ordinary);
     });
-    process.stdout.write(JSON.stringify({ issued: ca.state.issued, challenges: ca.state.challenges, persisted: true }));
+    await writeFile(p.configurationFile, config);
+    let refused = 0, audience: Awaited<ReturnType<typeof phoneLive>> | undefined;
+    await part("overload", () => start(async release => {
+      release();
+      refused = await phoneOverload(f, read);
+    }));
+    timings = upstreamTimings();
+    await part("Live audience", () => start(async (release, pid) => {
+      release();
+      audience = await phoneLive(f, read, ca.ca, pid, timings!);
+    }));
+    if (failures.length) throw new AggregateError(failures, "phone entrance");
+    process.stdout.write(JSON.stringify({ issued: ca.state.issued, challenges: ca.state.challenges, persisted: true,
+      large: selected.large, audience: { ...audience, refused } }));
   } finally { ca.close(); }
 } finally {
   await f.close();

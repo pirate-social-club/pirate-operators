@@ -5,9 +5,13 @@ const publicReads = new Set([
   "/api/feed", "/api/media/feed",
 ]);
 
+export function singleSong(path: string) {
+  return /^\/api\/public\/posts\/0x[0-9a-f]{64}$/.test(path);
+}
+
 export function publicRead(path: string) {
   return publicReads.has(path) ||
-    /^\/api\/public\/posts\/0x[0-9a-f]{64}(?:\/proof)?$/.test(path) ||
+    singleSong(path) || /^\/api\/public\/posts\/0x[0-9a-f]{64}\/proof$/.test(path) ||
     /^\/api\/public\/authors\?ids=0x[0-9a-f]{64}(?:,0x[0-9a-f]{64}){0,31}$/.test(path) ||
     /^\/api\/public\/songs\?after=0x[0-9a-f]{64}$/.test(path) ||
     /^\/api\/media\/feed\?author=0x[0-9a-f]{64}(?:&cursor=[^&#?]+)?$/.test(path) ||
