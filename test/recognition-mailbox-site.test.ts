@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { once } from "node:events";
 import { createServer } from "node:net";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { Effect } from "effect";
 import { BaseError, ContractFunctionExecutionError, createPublicClient, http, HttpRequestError, TimeoutError, zeroAddress } from "viem";
 import { isSharedConfiguration } from "../packages/community/config-manifest.ts";
@@ -336,6 +336,91 @@ test("stopping during a read, signed wait or returning response discards outstan
   assert.ok(timings.every(ms => ms < 1_000), JSON.stringify(timings));
   assert.ok(discarded.every(n => n > 0));
 });
+
+test("collector shutdown does not wait for oversized claim cleanup", { timeout: 30_000 }, async t => {
+  const f = await song(t, { named: true });
+  const worker = await workerMailbox(t, f.service, f);
+  const stop = new AbortController(), cleaning = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const site = runRecognitionCollector(f.host.ports.catalog!, worker.selection, async request => {
+    if (new URL(request.url).pathname.split("/")[4] !== "collect") return worker.send(request);
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new Uint8Array(128 * 1024)); },
+      cancel() {
+        cleaning.resolve();
+        return release.promise;
+      },
+    }));
+  }, stop.signal);
+  try {
+    await Promise.race([cleaning.promise, site.then(() => assert.fail("collector exited before cleanup"))]);
+    const start = performance.now();
+    stop.abort();
+    const timer = setTimeout(() => release.resolve(), 1_300);
+    try { await site; } finally { clearTimeout(timer); }
+    const stopMs = performance.now() - start;
+    t.diagnostic(JSON.stringify({ phase: "oversized claim cleanup", stopMs }));
+    assert.ok(stopMs < 1_000, `collector stop took ${stopMs} ms`);
+  } finally { release.resolve(); stop.abort(); await site; }
+});
+
+for (const boundary of ["stop", "lease expiry"]) {
+  test("a local read cannot start fresh configuration work after " + boundary, { timeout: 30_000 }, async t => {
+    const f = await song(t, { named: true });
+    const worker = await workerMailbox(t, f.service, f, 1_500);
+    const wire = await signCanonicalRequest(f.inputs.signer, f.host.configuration, "read", { jobId: f.jobId });
+    const pending = worker.ask(wire);
+    const ports = f.host.ports.catalog!, stop = new AbortController();
+    const held = Promise.withResolvers<void>(), release = Promise.withResolvers<void>(), snapshot = Promise.withResolvers<void>();
+    let resumed = false, lateReads = 0, answers = 0, leaseUntil = 0;
+    const site = runRecognitionCollector({ ...ports,
+      async currentAccount(...args) {
+        await ports.currentAccount(...args);
+        held.resolve();
+        await release.promise;
+        resumed = true;
+      },
+      async ownerAuthorization() {
+        const record = await ports.ownerAuthorization();
+        if (resumed) snapshot.resolve();
+        return record;
+      },
+      async currentConfiguration() {
+        if (resumed) lateReads++;
+        return ports.currentConfiguration();
+      },
+    }, worker.selection, async request => {
+      const verb = new URL(request.url).pathname.split("/")[4];
+      if (verb === "answer") answers++;
+      const result = await worker.send(request);
+      if (verb === "collect" && result.status === 200)
+        leaseUntil = (await result.clone().json() as { leaseUntil: number }).leaseUntil;
+      return result;
+    }, stop.signal);
+    try {
+      await Promise.race([held.promise, site.then(() => assert.fail("collector exited before local read"))]);
+      assert.ok(leaseUntil > Date.now());
+      // Retire the question so a fresh poll cannot reclaim it during this read.
+      await worker.cancel(wire);
+      assert.equal((await pending).status, 504);
+      if (boundary === "stop") stop.abort();
+      else await delay(Math.max(0, leaseUntil - Date.now()) + 10);
+      release.resolve();
+      // The local snapshot finishes after the account read. Drain its
+      // continuations before the next independent poll's backoff.
+      await snapshot.promise;
+      await setImmediate();
+      stop.abort();
+      await site;
+      t.diagnostic(JSON.stringify({ boundary, lateReads, answers }));
+      assert.equal(lateReads, 0);
+      assert.equal(answers, 0);
+    } finally {
+      release.resolve();
+      stop.abort();
+      await site;
+    }
+  });
+}
 
 test("expiry during a valid signed wait is a poll timeout and cannot revive its proof", { timeout: 45_000 }, async t => {
   const f = await song(t, { named: true });
