@@ -91,6 +91,7 @@ import { ownerOnly } from "../../../packages/community/owner-policy.ts";
 import type { OwnerBudgetGrant } from "../../../packages/release/owner-grant.ts";
 import {
   createWeb2Journal,
+  requireSavedWeb2Selection,
   selectionClearable,
   web2Wire as wire,
   type PrimaryChoice,
@@ -498,17 +499,7 @@ export async function createWeb2Setup(
       ports,
     );
   const { journal, save, checkInstallationPlan, checkObservation, enrollmentDraft } = store;
-  // Check both directions before recovery can write. An ordinary request
-  // never acquires a primary mode, even at the same URL.
-  if (primaryChoice)
-    insist(!journal.hostedOrigin, "web2_original_selection_changed", 409);
-  if (journal.request)
-    insist(
-      journal.request.hostnameMode === primaryChoice?.hostnameMode &&
-        journal.request.hostname === primaryChoice?.hostname,
-      "web2_original_selection_changed",
-      409,
-    );
+  requireSavedWeb2Selection(journal, primaryChoice);
   const hosted = hostedOriginSetup(
     journal,
     save,

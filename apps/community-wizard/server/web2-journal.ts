@@ -134,6 +134,50 @@ export const web2Wire = <T>(v: T): T =>
     JSON.stringify(v, (_k, x) => (typeof x === "bigint" ? String(x) : x)),
   );
 
+export function requireSavedWeb2Selection(journal: Journal, primaryChoice: PrimaryChoice | undefined) {
+  // Check both directions before recovery can write. An ordinary request
+  // never acquires a primary mode, even at the same URL.
+  if (primaryChoice)
+    insist(!journal.hostedOrigin, "web2_original_selection_changed", 409);
+  if (journal.request)
+    insist(
+      journal.request.hostnameMode === primaryChoice?.hostnameMode &&
+        journal.request.hostname === primaryChoice?.hostname,
+      "web2_original_selection_changed",
+      409,
+    );
+}
+
+async function readOriginal(path: string): Promise<Journal> {
+  const meta = await lstat(path);
+  insist(
+    meta.isFile() &&
+      !meta.isSymbolicLink() &&
+      meta.nlink === 1 &&
+      meta.uid === process.getuid!() &&
+      !(meta.mode & 0o077) &&
+      meta.size <= MAX,
+    "web2_original_unreadable",
+    503,
+  );
+  const journal: Journal = JSON.parse(await readFile(path, "utf8"));
+  object(journal);
+  return journal;
+}
+
+/** Before taking the service lease, read only the selection. Opening the full
+ * Wizard still validates the journal it actually uses, including hosted proofs. */
+export async function checkSavedWeb2Selection(directory: string, primaryChoice: PrimaryChoice | undefined) {
+  let journal: Journal;
+  try {
+    journal = await readOriginal(join(directory, "web2-wizard-original.json"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw new CommunityError("web2_original_unreadable", 503);
+  }
+  requireSavedWeb2Selection(journal, primaryChoice);
+}
+
 export async function createWeb2Journal(
   directoryInput: string,
   policy: Readonly<HostedPolicy>,
@@ -203,18 +247,7 @@ export async function createWeb2Journal(
   await markerExists();
   let journal: Journal;
   try {
-    const meta = await lstat(path);
-    insist(
-      meta.isFile() &&
-        !meta.isSymbolicLink() &&
-        meta.nlink === 1 &&
-        meta.uid === process.getuid!() &&
-        !(meta.mode & 0o077) &&
-        meta.size <= MAX,
-      "web2_original_unreadable",
-      503,
-    );
-    journal = JSON.parse(await readFile(path, "utf8"));
+    journal = await readOriginal(path);
     const legacy = journal as unknown as Record<string, unknown>;
     if (Object.hasOwn(legacy, "inviteToken")) {
       insist(
