@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
@@ -3746,8 +3746,11 @@ describe("Web2 owner upgrade approval", () => {
       assert.deepEqual(writes.slice(count), Array(3).fill("/ipfs/" + b.rootCid));
     });
 
-    await t.test("retry B after cancelling an unpublished C distinct from historical A", async () => {
-      const c = await pair.build("37".repeat(20));
+    const c = await pair.build("37".repeat(20));
+    const flat = join(dirname(dirname(a.file)), "admission.json");
+    const custom = join(dirname(dirname(flat)), "first-page.json");
+    const retryAfterCancellation = async (a: typeof b, layout: string) => {
+      assert.equal(a.body.ensConfig.ens, "community-test.eth");
       const start = await site(a, undefined, [a.rootCid]);
       const folder = dirname(start.path);
       await writePrivateFile(join(folder, "filebase-ipns.token"), "invented-token");
@@ -3766,17 +3769,31 @@ describe("Web2 owner upgrade approval", () => {
       assert.equal(kept.target.ensPageChange?.from.rootCid, c.rootCid);
       assert.deepEqual(extractConfiguredMirrors(kept.graph), [a.rootCid, b.rootCid, c.rootCid]);
       const current = await site(b, kept);
-      await writePrivateFile(current.path, publishedB);
+      // The installed Settings directory survives both approvals.
+      await cp(folder, dirname(current.path), { recursive: true });
       const transport = history.provider;
-      const { saved, point, click, submit, refuse, renew, confirmOnly } = await settings(current, kept, b, transport);
+      const { openPage, saved, point, click, submit, refuse, renew, confirmOnly } = await settings(current, kept, b, transport);
       const before = await saved(), count = transport.writes.length;
       assert.equal(before.transition.from, a.rootCid);
       pair.advanceDays(2);
-      transport.dropReply(false);
+      transport.dropReply(layout !== "generated");
       await assert.rejects(submit(await click()), /unconfirmed/);
       assert.equal(await renew(), "skipped");
       await refuse();
       const retry = await click();
+      assert.deepEqual(transport.writes.slice(count), ["/ipfs/" + b.rootCid]);
+      const held = await saved();
+      assert.equal(held.transition.pending, true);
+      const original = await readFile(a.file);
+      await rm(a.file);
+      try {
+        await assert.rejects(submit(retry));
+        // Same signed body and root, different file digest.
+        await writePrivateFile(a.file, Buffer.concat([original, Buffer.from(" ")]));
+        await assert.rejects(submit(retry));
+      } finally { await writePrivateFile(a.file, original); }
+      assert.deepEqual(await saved(), held);
+      assert.equal(transport.writes.length, count + 1);
       assert.equal(await submit(retry), "published");
       const recovered = await saved();
       assert.deepEqual(recovered.transition, before.transition);
@@ -3806,7 +3823,34 @@ describe("Web2 owner upgrade approval", () => {
       assert.equal(await submit(await click()), "published");
       assert.equal(transport.target(), "/ipfs/" + b.rootCid);
       assert.deepEqual(transport.writes.slice(count), Array(4).fill("/ipfs/" + b.rootCid));
-    });
+      transport.dropReply();
+      assert.equal(await renew(), "failed");
+      assert.equal(await openPage(kept, b, async setup => (await setup.renewIfDue()).outcome), "backoff");
+      assert.equal(transport.writes.length, count + 5);
+      assert.equal(await renew(), "renewed");
+      assert.deepEqual(transport.writes.slice(count), Array(6).fill("/ipfs/" + b.rootCid));
+
+      // A pre-upgrade journal has no retained location. Only exact source bytes suffice.
+      const legacy = await site(b, kept);
+      await writePrivateFile(legacy.path, JSON.stringify(held));
+      const older = await settings(legacy, kept, b, transport);
+      if (layout === "custom") {
+        await assert.rejects(older.submit(await older.click()));
+        assert.deepEqual(await older.saved(), held);
+        assert.equal(transport.writes.length, count + 6);
+        await writePrivateFile(flat, original);
+      }
+      try { assert.equal(await older.submit(await older.click()), "published"); }
+      finally { if (layout === "custom") await rm(flat); }
+      assert.deepEqual(transport.writes.slice(count), Array(7).fill("/ipfs/" + b.rootCid));
+    };
+    for (const [layout, file] of [["generated", a.file], ["flat", flat], ["custom", custom]] as const) {
+      await t.test("retry B after cancelling an unpublished C distinct from historical A, " + layout, async () => {
+        if (file !== a.file) await rename(a.file, file);
+        try { await retryAfterCancellation({ ...a, file }, layout); }
+        finally { if (file !== a.file) await rename(file, a.file); }
+      });
+    }
     await t.test("confirm and renew B after cancelling the reviewed return to A", async cases => {
       const cancel = await site(a, returned);
       await cancel.sync();
