@@ -1282,6 +1282,19 @@ test("a failed add cannot be charged to another owner or exclude a live shared r
   assert.equal(f.provider.adds, 2);
 });
 
+test("ordinary uncertain readback cannot settle from a later purchase of identical bytes", async t => {
+  const f = await setup(t);
+  f.provider.loseAdd = true;
+  assert.equal((await f.run()).status, 202);
+  f.provider.loseAdd = false;
+  assert.equal((await f.run(second)).status, 200);
+  const holds = f.reservations();
+  await f.restart();
+  assert.equal((await f.run()).status, 202);
+  assert.deepEqual(f.reservations(), holds);
+  assert.equal(f.provider.adds, 2);
+});
+
 test("no dispatch without both reservations and current authorization", async (t) => {
   const f = await setup(t);
   await assert.rejects(
