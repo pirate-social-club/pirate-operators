@@ -66,7 +66,8 @@ import {
   type CommunityLivePosts,
   type CommunitySessionView,
 } from "./api.ts";
-import { earlyRead, forgetEarlyReads } from "./early-read.ts";
+import { forgetEarlyReads } from "./early-read.ts";
+import { homeVideoList } from "./home-video-list.ts";
 import { openingFeed } from "./opening-feed.ts";
 import "./style.css";
 import type { CommunityHostContext } from "../media/community-contracts.ts";
@@ -391,31 +392,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   });
   let sessionRead = 0;
   let bootGeneration = 0;
-  let earlyVideos: { answer: Promise<Response>; at: number; stop: AbortController } | undefined;
-  function discardEarlyVideos() {
-    earlyVideos?.stop.abort();
-    earlyVideos = undefined;
-  }
-  onCleanup(discardEarlyVideos);
+  const videos = homeVideoList();
+  onCleanup(videos.dispose);
   /** The settings and the community, asked for while the page was built. */
   let earlyPublic: ReturnType<typeof readPublic> | undefined;
-  /** The first list may be on its way already. It is used once, soon, and
-   * only for the community and the visitor the page opened with. */
-  const videoTransport: typeof fetch = (input, init) => {
-    if (input === publicService + "/api/media/feed") {
-      const early = earlyVideos;
-      earlyVideos = undefined;
-      const signal = init?.signal;
-      if (early && performance.now() - early.at < 30_000 && !signal?.aborted) {
-        signal?.addEventListener("abort", () => early.stop.abort(signal.reason), { once: true });
-        return early.answer;
-      }
-      early?.stop.abort();
-    }
-    return fetch(input, init);
-  };
   let committedGen = 0;
   let capabilitiesRead: AbortController | undefined;
+  let openingRead: AbortController | undefined;
+  onCleanup(() => openingRead?.abort());
   let stagedCapabilities: {
     gen: number;
     caps: CommunityCapabilities | null;
@@ -1665,10 +1649,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   /** Asked for only until the first full answer. A failure changes nothing. */
   async function readOpeningCapabilities(gen: number) {
-    const caps = await get<CommunityCapabilities>(
-      "/api/capabilities/opening", opening() ? firstRead : undefined,
-    ).catch(() => null);
-    if (gen === bootGeneration && !capabilitiesReady() && caps?.schema === "pirate.community-capabilities/1")
+    const request = new AbortController();
+    openingRead = request;
+    const practice = opening() ? firstRead?.signal : undefined;
+    const signal = practice ? AbortSignal.any([practice, request.signal]) : request.signal;
+    const caps = await get<CommunityCapabilities>("/api/capabilities/opening", { signal }).catch(() => null);
+    if (openingRead === request) openingRead = undefined;
+    if (!signal.aborted && gen === bootGeneration && !capabilitiesReady() && caps?.schema === "pirate.community-capabilities/1")
       setOpeningCapabilities(caps);
   }
   function readPublic() {
@@ -1811,10 +1798,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   async function refresh() {
     const gen = ++bootGeneration;
+    openingRead?.abort();
     communityWaitsForChain = false;
     // Cancel the unused first list before a retry can release both reads
     // from the same address check.
-    if (gen > 1) discardEarlyVideos();
+    if (gen > 1) videos.discard();
     stagedCapabilities = { gen, caps: null, ready: false };
     setBootPending(true);
     setPublicRefreshing(true);
@@ -1839,6 +1827,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         forgetNotOpen();
       }
     } catch (failure) {
+      if (gen === bootGeneration) openingRead?.abort();
       if (gen === bootGeneration && !boot() && failure instanceof CommunityRequestError && failure.code === NOT_OPEN) {
         // Not a fault: one calm page, and the watch below asks again. The
         // opening deadline will have passed by the time it answers.
@@ -2160,7 +2149,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (signInSheet() !== "failed") pendingVerification = undefined;
     sessionRead++;
     forgetEarlyReads();
-    discardEarlyVideos();
+    videos.discard();
     invalidateDance();
     composerRuntime.invalidate();
     toast.clear();
@@ -2300,7 +2289,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       !accountInDoubt() &&
       sessionStatus() === "ready";
     if (canSkipRefresh) {
-      earlyVideos = undefined;
+      videos.discard();
       if (capabilitiesReady() && !capabilities()) {
         setCapabilitiesReady(false);
         void refreshCapabilities(bootGeneration);
@@ -2331,11 +2320,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   // them. Nothing of the list is shown until the settings say it may be.
   if (timedStartup && view() === "home") {
     void import("../media/home-feed.tsx").catch(() => undefined);
-    const stop = new AbortController();
-    const answer = earlyRead("/api/media/feed", stop.signal) ??
-      memberFetch("/api/media/feed", { credentials: "same-origin", signal: stop.signal });
-    answer.catch(() => undefined);
-    earlyVideos = { answer, stop, at: performance.now() };
+    videos.preload();
   }
   // Home shows nothing until the settings and the community are in, so these
   // leave now too, not once the page is built. The first refresh awaits them
@@ -3363,7 +3348,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             navigate={navigateInApp}
             startAt={openVideo()}
             kept={keptVideos}
-            transport={videoTransport}
+            transport={videos.transport}
             onShown={() => setHomeShown(true)}
             onMoving={() => setHomeMoved(true)}
             onVideo={(id) => {

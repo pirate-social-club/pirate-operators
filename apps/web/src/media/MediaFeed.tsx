@@ -665,16 +665,8 @@ export function MediaFeed(props: {
     setStale(false);
     setItems([]);
     setHasMore(true);
-    if (!busy) return void read(true);
-    // Give the browser a turn to cancel the previous fetch. If the link
-    // changes again before the next frame, only the last one starts a list.
-    const { signal } = reads;
-    setReading("now");
-    requestAnimationFrame(() => {
-      if (signal.aborted) return;
-      busy = false;
-      void read(true);
-    });
+    busy = false;
+    void read(true);
   }
   onSettled(() => {
     if (kept) void renew(kept.msLeft);
