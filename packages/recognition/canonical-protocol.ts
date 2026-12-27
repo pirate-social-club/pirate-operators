@@ -19,7 +19,7 @@ const requestDomain = {
   name: "Pirate Canonical Community Request",
   version: "1",
 } as const;
-const responseDomain = {
+export const responseDomain = {
   name: "Pirate Canonical Community Response",
   version: "1",
 } as const;
@@ -65,7 +65,7 @@ const sign = (
     primaryType: "Commitment",
     message: { payloadSha256: hashJson(payload) },
   });
-async function recovered(
+export async function recovered(
   domain: typeof requestDomain | typeof responseDomain,
   payload: unknown,
   signature: unknown,
@@ -310,9 +310,4 @@ export async function verifyCanonicalResponse(
     "canonical_response_signer_changed",
     403,
   );
-}
-
-/** A streaming receiver can check the publisher before it has the bytes. */
-export function canonicalResponseSigner(payload: unknown, signature: unknown) {
-  return recovered(responseDomain, payload, signature);
 }

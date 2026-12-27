@@ -16,7 +16,7 @@ import { verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/lin
 import { RECOGNITION_QUOTA_MAXIMUM } from "../packages/recognition/effect-budget.ts";
 import { recognitionProfile, type RecognitionProfile } from "../packages/recognition/intent.ts";
 import { validateProviderBinding, type ManagedCatalogBinding } from "../packages/recognition/provider-binding.ts";
-import { canonicalCommunityClient, type CanonicalClientInputs } from "../packages/recognition/canonical-transport.ts";
+import { canonicalCommunityClient } from "../packages/recognition/canonical-transport.ts";
 import { sharedRecognitionRuntime } from "./shared-recognition-runtime.ts";
 import type { RecognitionWake } from "../packages/recognition/wake.ts";
 import type { CanonicalCommunity } from "../packages/recognition/canonical-community.ts";
@@ -198,8 +198,7 @@ export async function provisionSharedRecognitionInputs(db: D1Database, record: S
 }
 /** Every event captures its own registry and credentials. No shared authority Map. */
 export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose: "read" | "effect" = "effect",
-  transports?: (trust: TrustAnchor) => (scope: ManagedPublishingRegistration["scope"], signer: CanonicalClientInputs["signer"],
-    profile: RecognitionProfile) => CanonicalClientInputs["transport"]) {
+  transports?: import("./shared-recognition-collector.ts").CollectorTransports) {
   insist(typeof env.RECOGNITION_CONFIGURATION_JSON === "string" && env.RECOGNITION_CONFIGURATION_JSON.length <= 1024 * 1024 &&
     typeof env.SERVICE_CONFIGURATION_TRUST_JSON === "string" && env.SERVICE_CONFIGURATION_TRUST_JSON.length <= 8192,
     "recognition_configuration_unavailable", 503);
