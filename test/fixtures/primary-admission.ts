@@ -50,10 +50,10 @@ try {
   const setup = await hostedOriginFixture({ after(fn) { cleanup.push(fn); } });
   const primaryChoice = { hostnameMode: "hns-primary" as const, hostname };
   const mode = process.argv[2];
-  const failedWrite = mode === "return-write" || mode === "unsent-write";
+  const failedWrite = ["return-write", "unsent-write", "archive-write", "initial-write"].includes(mode ?? "");
   const returned = failedWrite || ["return", "current", "blocked"].includes(mode ?? "");
   const interrupted = mode === "slow" || mode === "sent";
-  const recovery = returned || interrupted || ["first", "covered", "advanced"].includes(mode ?? "");
+  const recovery = returned || interrupted || ["first", "covered", "advanced", "replay-older"].includes(mode ?? "");
   const restored = ["matching", "newer", "changed", "interrupted", "delayed"].includes(mode ?? "");
   const replacement = recovery || restored || ["move", "outdated", "lost"].includes(mode ?? "");
   const registration = mode === "funded" || mode === "unfunded";
@@ -202,6 +202,8 @@ try {
       const { returnedJournal } = await import("../../deploy/linux/community-return-files.ts");
       const restoredJournal = returnedJournal(await readFile(setup.journal, "utf8"));
       await writeFile(setup.journal, JSON.stringify(restoredJournal) + "\n");
+    }
+    if (returned && mode !== "initial-write") {
       if (mode === "blocked") await chmod(wizard, 0o500);
       for (const value of [mode === "current" ? current : mode === "blocked" || failedWrite ? original : newer,
         next.sign({ ...body, ...prior, ipv4: "invalid", sequence: 9 }),
@@ -222,7 +224,7 @@ try {
       }
       delivery = original;
     }
-    if (mode === "first" || (returned && mode !== "return-write")) {
+    if (mode === "first" || (returned && mode !== "return-write" && mode !== "initial-write")) {
       const startup = await setup.open(options);
       await install(startup);
       await startup.settled();
@@ -287,6 +289,11 @@ try {
         await web2.settled();
       } };
     };
+    const beforeMount = statusTimes.length;
+    if (mode === "initial-write") {
+      await chmod(wizard, 0o500);
+      delivery = newer;
+    }
     let ui = await mount();
     const waitFor = async (state: string) => {
       for (let i = 0; i < 250; ++i) {
@@ -337,34 +344,47 @@ try {
         enrollmentId: ids.enrollmentId, primaryApproval: next.sign({ ...body, sequence }) });
       if (failedWrite) {
         const queue = async () => JSON.parse(await readFile(queuePath, "utf8"));
-        const running = mode === "unsent-write";
+        const running = mode === "unsent-write" || mode === "archive-write";
         assert.equal(ui.web2.snapshot().observation?.state, running ? "running" : undefined);
-        assert.equal((await queue()).sequence, 4);
-        assert.equal((await queue()).request, null);
-        if (running) {
-          const initial = await waitFor("required");
-          const { nonce, previousSequence } = initial.view.primaryRecheck.challenge.message;
-          assert.equal(previousSequence, "4");
-          pauseStatus = async () => {
-            if ((await queue()).state !== "unsent") return;
+        if (mode === "initial-write") {
+          // A second read proves that the first status finished in this same Wizard.
+          for (let i = 0; i < 200 && statusTimes.length < beforeMount + 2; i++) await delay(20);
+          assert(statusTimes.length >= beforeMount + 2);
+          await assert.rejects(readFile(queuePath), { code: "ENOENT" });
+          assert.equal(ui.web2.snapshot().primaryReady, false);
+        } else {
+          assert.equal((await queue()).sequence, 4);
+          assert.equal((await queue()).request, null);
+          if (running) {
+            const initial = await waitFor("required");
+            const { nonce, previousSequence } = initial.view.primaryRecheck.challenge.message;
+            assert.equal(previousSequence, "4");
+            pauseStatus = async () => {
+              if ((await queue()).state !== "unsent") return;
+              await chmod(wizard, 0o500);
+              delivery = mode === "archive-write" ? current : newer;
+            };
+            replacementApprovals++;
+            await ui.submit(initial, { nonce, controllerSignature: "0x1234" });
+          } else {
             await chmod(wizard, 0o500);
             delivery = newer;
-          };
-          replacementApprovals++;
-          await ui.submit(initial, { nonce, controllerSignature: "0x1234" });
-        } else {
-          await chmod(wizard, 0o500);
-          delivery = newer;
+          }
+          for (let i = 0; i < 200 && ui.web2.snapshot().primaryApproval !== "hns_primary_approval_damaged"; i++) await delay(20);
+          assert.equal(ui.web2.snapshot().primaryApproval, "hns_primary_approval_damaged");
+          const unchanged = await queue();
+          assert.equal(unchanged.sequence, 4);
+          assert.equal(unchanged.state, running ? "unsent" : "required");
+          assert.equal(unchanged.request?.message.previousSequence, running ? "4" : undefined);
+          assert.equal(posts.length, 0);
+          assert.equal(prompts.size, running ? 1 : 0);
+          if (!running) assert.equal(ui.web2.snapshot().primaryRecheck, undefined);
+          if (mode === "archive-write") {
+            assert(!(await readdir(wizard)).some(name => name.includes("primary-approval-7.")));
+            assert.equal(await readFile(join(wizard, "primary-approval.json"), "utf8"), canonicalProfile(original) + "\n");
+            assert.equal(await read("/api/public/community"), 503);
+          }
         }
-        for (let i = 0; i < 200 && ui.web2.snapshot().primaryApproval !== "hns_primary_approval_damaged"; i++) await delay(20);
-        assert.equal(ui.web2.snapshot().primaryApproval, "hns_primary_approval_damaged");
-        const unchanged = await queue();
-        assert.equal(unchanged.sequence, 4);
-        assert.equal(unchanged.state, running ? "unsent" : "required");
-        assert.equal(unchanged.request?.message.previousSequence, running ? "4" : undefined);
-        assert.equal(posts.length, 0);
-        assert.equal(prompts.size, running ? 1 : 0);
-        if (!running) assert.equal(ui.web2.snapshot().primaryRecheck, undefined);
 
         // Restore writes in the same process. Only stale 4 is available
         // until the Wizard has persisted 7 and restarted on that file.
@@ -375,26 +395,70 @@ try {
         if (!running) await install(ui.web2);
         assert.equal(installationApprovals, 1);
         reply = () => refuse("hns_primary_check_unavailable", 503);
-        for (let i = 0; i < 200; i++) {
-          const view = (await ui.state()).view;
-          if (posts.length || view.primaryRecheck?.challenge || view.primaryApproval === "hns_primary_approval_older") break;
-          await delay(20);
+        if (mode === "archive-write") {
+          await ui.web2.send("registration-status", { revision: ui.web2.snapshot().revision });
+          assert(statusTimes.length > before);
+          for (let i = 0; i < 200 && !posts.length && await primaryAdmission(p, ids); i++) {
+            await ui.state();
+            await delay(20);
+          }
+          assert.equal(posts.length, 0, "no first POST after matching 7");
+          assert.equal(prompts.size, 1);
+          assert.equal(await readFile(join(wizard, "primary-approval-7.json"), "utf8"), canonicalProfile(current) + "\n");
+        } else {
+          for (let i = 0; i < 200; i++) {
+            const view = (await ui.state()).view;
+            if (posts.length || view.primaryRecheck?.challenge || view.primaryApproval === "hns_primary_approval_older") break;
+            await delay(20);
+          }
+          assert(statusTimes.length > before);
+          assert.equal(prompts.size, running ? 1 : 0, "no new prompt for stale 4");
+          assert.equal(posts.length, 0, "no first POST for stale 4");
+          const recovered = await queue();
+          assert.equal(recovered.sequence, 7);
+          assert.equal(recovered.request, null);
+          await ui.close();
+          ui = await mount();
+          assert.equal((await ui.state()).view.primaryRecheck.state, "checking");
+          assert.equal(prompts.size, running ? 1 : 0);
+          assert.equal(posts.length, 0);
+          delivery = newer;
+          reply = () => success(8);
+          await request("required", 7);
+          assert.equal(JSON.parse(posts[0]!.bytes).message.previousSequence, "7");
         }
-        assert(statusTimes.length > before);
-        assert.equal(prompts.size, running ? 1 : 0, "no new prompt for stale 4");
-        assert.equal(posts.length, 0, "no first POST for stale 4");
-        const recovered = await queue();
-        assert.equal(recovered.sequence, 7);
-        assert.equal(recovered.request, null);
+      } else if (mode === "replay-older") {
+        reply = () => refuse("hns_primary_check_unavailable", 503);
+        const sent = await request("required", 4);
+        await waitFor("unavailable");
+        const queue = async () => JSON.parse(await readFile(queuePath, "utf8"));
+        const pending = await queue();
+        assert.deepEqual(pending.request, sent);
+        assert(pending.retryAt >= posts[0]!.at + 2000);
+        for (const value of [newer, other.sign({ ...body, sequence: 9 }),
+          next.sign({ ...body, sequence: 10, enrollmentId: "0x" + "b".repeat(64) }),
+          next.sign({ ...body, sequence: 11, spkiSha256: "invalid" })]) {
+          delivery = value;
+          await ui.web2.send("registration-status", { revision: ui.web2.snapshot().revision });
+          assert.deepEqual(await queue(), { ...pending, newest: 7 });
+          assert.equal((await ui.state()).view.primaryRecheck.challenge, null);
+        }
+        assert.equal(posts.length, 1);
+        delivery = original;
+        reply = () => success(5);
         await ui.close();
         ui = await mount();
-        assert.equal((await ui.state()).view.primaryRecheck.state, "checking");
-        assert.equal(prompts.size, running ? 1 : 0);
-        assert.equal(posts.length, 0);
+        await waitFor("checking");
+        assert.equal(posts.length, 2);
+        assert.equal(posts[1]!.bytes, posts[0]!.bytes);
+        assert(posts[1]!.at >= pending.retryAt);
+        assert.equal(prompts.size, 1);
+        assert.equal((await ui.state()).view.primaryReady, false);
+        assert.equal(await read("/api/public/community"), 503);
+        await assert.rejects(readFile(join(wizard, "primary-approval-5.json")), { code: "ENOENT" });
         delivery = newer;
         reply = () => success(8);
-        await request("required", 7);
-        assert.equal(JSON.parse(posts[0]!.bytes).message.previousSequence, "7");
+        await request("outdated", 7);
       } else if (mode === "return") {
         for (const problem of ["stale", "missing", "offline"]) {
           offline = problem === "offline";
@@ -551,12 +615,13 @@ try {
       assert.equal((await ui.state()).view.primaryRecheck, undefined);
       if (recovery) {
         const quiet = mode === "first" || mode === "current";
-        const count = quiet ? 0 : mode === "advanced" || mode === "unsent-write" ? 2 : 1;
+        const count = quiet ? 0 : mode === "advanced" || mode === "unsent-write" || mode === "replay-older" ? 2 : 1;
         assert.equal(prompts.size, count);
         assert.equal(replacementApprovals, count);
-        assert.equal(posts.length, quiet || mode === "covered" ? 0 : mode === "sent" ? 2 : 1);
-        const sequence = mode === "first" ? 1 : mode === "current" || mode === "covered" ? 7 :
-          failedWrite || mode === "return" || mode === "advanced" ? 8 : 5;
+        assert.equal(posts.length, quiet || mode === "covered" || mode === "archive-write" ? 0 :
+          mode === "sent" ? 2 : mode === "replay-older" ? 3 : 1);
+        const sequence = mode === "first" ? 1 : mode === "current" || mode === "covered" || mode === "archive-write" ? 7 :
+          failedWrite || mode === "return" || mode === "advanced" || mode === "replay-older" ? 8 : 5;
         assert.equal(JSON.parse(await readFile(join(wizard, "primary-approval.json"), "utf8")).body.sequence, sequence);
         assert.equal((await ui.state()).view.primaryReady, true);
       } else if (restored) {
