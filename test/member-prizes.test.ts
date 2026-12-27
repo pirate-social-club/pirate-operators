@@ -34,7 +34,7 @@ async function winner(t: TestContext, page: string, scenario: "active" | "restri
       body: JSON.stringify({ communityId: context.communityId, generation: 2 }),
     });
     const response = await namedMember(request, "session", f.db, plan, new Headers(), body => Response.json(body),
-      async () => grant, async () => assert.fail("unexpected login"), Date.now, async () => false);
+      async () => grant, async () => assert.fail("unexpected login"), Date.now, async () => false, () => ({}));
     const view = await response.json() as { blocked?: boolean; communityId: string; mossAddress: string };
     assert.deepEqual([view.blocked, view.communityId, view.mossAddress], [true, context.communityId, f.principals[0].wallet]);
   };

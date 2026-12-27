@@ -1272,6 +1272,24 @@ function videoIds(host: HTMLElement) {
 }
 
 for (const first of ["link", "feed"]) {
+  test(`a refused list prevents retry of a changed dance configuration (${first} first)`, async () => {
+    const page = deferred<MediaFeedPage>(), link = deferred<MediaFeedPage>();
+    const feed = vi.fn(() => page.promise), linked = vi.fn(() => link.promise);
+    const { host } = mountFeed({ feed, linked }, { linked: makeItem(1).id });
+    await settle();
+    const conflict = () => link.reject(new MediaHttpError(409, "dance_private_configuration_changed"));
+    const refusal = () => page.reject(new MediaHttpError(403, "media_authentication_required"));
+    for (const reply of first === "link" ? [conflict, refusal] : [refusal, conflict]) {
+      reply();
+      await settle();
+    }
+    await vi.advanceTimersByTimeAsync(2_500);
+    await settle();
+    expect(feed).toHaveBeenCalledTimes(1);
+    expect(linked).toHaveBeenCalledTimes(1);
+    expect(videoIds(host)).toEqual([]);
+  });
+
   test(`a dance configuration conflict waits for a fresh shared video check (${first} first)`, async () => {
     const kept = keepHome();
     const shared = makeItem(1), other = makeItem(2);

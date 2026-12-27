@@ -340,6 +340,12 @@ const refused = (error: unknown) =>
   error instanceof MediaHttpError &&
   [401, 403, 404, 410].includes(error.status);
 
+// A configuration change invalidates this read. Check again under the new
+// configuration, unless the other request in the pair was refused.
+const configurationChanged = (error: unknown) =>
+  error instanceof MediaHttpError && error.status === 409 && error.code === "dance_private_configuration_changed";
+const permanentFeedRefusal = (error: unknown) => permanentRefusal(error) && !configurationChanged(error);
+
 export function MediaFeed(props: {
   client: Pick<MediaClient, "feed"> & Partial<Pick<MediaClient, "linked">>;
   /** The video a shared link names. It comes first, before the newest. */
@@ -522,7 +528,7 @@ export function MediaFeed(props: {
     } catch (error) {
       if (signal.aborted) return;
       // Retrying the pair would repeat a refused list, even if the link failed temporarily.
-      if (!permanentRefusal(failure)) failure = error;
+      if (!permanentFeedRefusal(failure)) failure = error;
       end = "failed";
       found = [];
       cursor = undefined;
@@ -531,7 +537,7 @@ export function MediaFeed(props: {
       if (signal.aborted) return;
       // The first list is tried once more by itself. A broadcast is on show
       // without it, and does not wait for that.
-      if (first && !retried && !props.live && !permanentRefusal(failure) &&
+      if (first && !retried && !props.live && !permanentFeedRefusal(failure) &&
           !(failure instanceof DOMException && failure.name === "TimeoutError")) {
         retried = true;
         await new Promise((done) => setTimeout(done, RETRY_MS));
@@ -570,7 +576,7 @@ export function MediaFeed(props: {
       return items.length ? items : missing();
     } catch (error) {
       if (error instanceof MediaHttpError) {
-        if (error.status === 409 && error.code === "dance_private_configuration_changed") throw error;
+        if (configurationChanged(error)) throw error;
         if ([403, 404, 409, 410].includes(error.status)) return missing();
       }
       throw error;
