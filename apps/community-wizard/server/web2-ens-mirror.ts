@@ -112,6 +112,7 @@ export interface Web2EnsMirrorView {
   /** A read can describe the target but never establish a new validity period. */
   trackingTarget?: true;
   canConfirmCurrent?: true;
+  confirmationSourceRootCid?: string;
   targetIssue?: "prior-update" | "unconfirmed" | "previous" | "destination" | "other" | "unavailable";
   publishedStale?: boolean;
   /** Not renewed for two days, whatever the reason. A renewal that is skipped,
@@ -580,10 +581,12 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
 
   function freshness(published: PersistedEnsMirrorJournal["published"]) {
     const age = published ? clock() - published.publishedAt : 0;
+    const confirmation = published && targetIssue === "prior-update" ? heldCurrent() : undefined;
     return {
       trackingTarget: published && trackingTarget() ? true as const : undefined,
       targetIssue: published ? targetIssue : undefined,
-      canConfirmCurrent: published && targetIssue === "prior-update" && heldCurrent() ? true as const : undefined,
+      canConfirmCurrent: confirmation ? true as const : undefined,
+      confirmationSourceRootCid: confirmation?.keepPublished ? confirmation.from.rootCid : undefined,
       publishedStale: Boolean(
         published && age >= (published.ttlSeconds ?? LEGACY_IPNS_PUBLISH_TTL_SECONDS),
       ),
@@ -729,7 +732,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
 
   // Only a publication made under its verified policy can authorize the
   // two-page path. Never derive the old pin from whatever is installed now.
-  async function verifyPages(switching: boolean, checkArchive = false) {
+  async function verifyPages(switching: boolean, options: { checkArchive?: boolean; confirmKept?: boolean } = {}) {
     const pages = input.listenerPolicies;
     const pending = state.pendingWrite;
     const first = guardStartingTarget();
@@ -794,8 +797,19 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
           (approved?.action === "previous" && ensConfig.allowCreate && state.createdIpns === published.ipns)),
         INVALID_POLICY, 409);
       const old = await checked(retained, !!approved);
-      if (approved) insist(old.pin(published.ipns) === approved.publicationPin, INVALID_POLICY, 409);
       const { receipt: original, ensConfig: previous } = old.admission;
+      // Cancelling a return signs the destination that stayed published.
+      // The source still has to match the transition's independent fromPin.
+      if (options.confirmKept) {
+        insist(approved?.keepPublished === true && approved.action === "previous" &&
+          approved.to.file === installed.admissionFile &&
+          approved.to.carSha256 === receipt.carSha256 && approved.to.sourceCommit === receipt.sourceCommit &&
+          approved.to.releaseManifestSha256 === receipt.releaseManifestSha256 &&
+          approved.from.carSha256 === original.carSha256 && approved.from.sourceCommit === original.sourceCommit &&
+          approved.from.releaseManifestSha256 === original.releaseManifestSha256 &&
+          approved.publicationPin === current.pin(published.ipns) &&
+          approved.publicationPin === state.publicationPin, INVALID_POLICY, 409);
+      } else if (approved) insist(old.pin(published.ipns) === approved.publicationPin, INVALID_POLICY, 409);
       const change = installedTransition();
       const confirmed = original.rootCid === published.rootCid ? original : receipt;
       insist(old.identity === current.identity && old.pin(published.ipns) === (change?.fromPin ?? state.publicationPin) &&
@@ -810,7 +824,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
       await readAdmittedCar(current.admission);
     } else if (published && state.publicationPin) {
       insist(current.pin(published.ipns) === state.publicationPin, INVALID_POLICY, 409);
-      if (checkArchive) {
+      if (options.checkArchive) {
         insist(published.rootCid === receipt.rootCid && published.carSha256 === receipt.carSha256 &&
           published.sourceCommit === receipt.sourceCommit &&
           ((ensConfig.expectedIpns === published.ipns && !ensConfig.allowCreate) ||
@@ -851,13 +865,15 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
       await input.verifyAdmission?.();
       const waiting = receipt.rootCid !== destination;
       insist(!waiting || published.rootCid === destination, INVALID_POLICY, 409);
-      await verifyPages(published.rootCid !== receipt.rootCid);
+      const samePage = published.rootCid === receipt.rootCid;
+      await verifyPages(confirmCurrent || !samePage, { confirmKept: confirmCurrent && samePage });
       const path = await input.ipnsCredential.useIpnsToken(async token => {
         if (confirmCurrent) insist(await holdsPin(published.rootCid, token, input.fetcher ?? fetch) === "held", UNCONFIRMED, 409);
         return readEnsListenerTarget({ token, expectedIpns: published.ipns, keyLabel: ensConfig.keyLabel, fetcher: input.fetcher });
       });
       if (path === "/ipfs/" + destination) {
-        targetIssue = state.targetConflict || transition?.pending ? (waiting ? "prior-update" : "destination") : undefined;
+        targetIssue = state.targetConflict || transition?.pending
+          ? (waiting || heldCurrent() ? "prior-update" : "destination") : undefined;
         return true;
       }
       targetIssue = transition && path === "/ipfs/" + transition.from &&
@@ -938,14 +954,19 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     return publicationPin ? { ...prior, first: undefined, refreshed: true as const } : prior;
   }
 
-  // Only the source of the installed proposal can be confirmed here. Once
-  // the destination was reserved, only the existing switch retry may settle it.
+  // Confirm the published source while an update waits, or the destination
+  // explicitly kept after cancelling a return. An in-flight switch still
+  // records its source as published and must go through the write retry.
   function heldCurrent() {
     const { published, targetConflict, transition } = state;
     const change = input.listenerPolicies?.installed.policy.body.target?.ensPageChange;
-    return published && change && change.from.rootCid === published.rootCid &&
-      change.to.rootCid === receipt.rootCid && published.rootCid !== receipt.rootCid &&
-      (targetConflict || (transition?.pending && transition.to === published.rootCid));
+    if (!published || !change || change.to.rootCid !== receipt.rootCid) return;
+    if (change.keepPublished) {
+      if (change.action === "previous" && transition?.pending &&
+        transition.from === change.from.rootCid && transition.to === receipt.rootCid &&
+        published.rootCid === transition.to && change.publicationPin === transition.toPin) return change;
+    } else if (change.from.rootCid === published.rootCid && published.rootCid !== receipt.rootCid &&
+      (targetConflict || (transition?.pending && transition.to === published.rootCid))) return change;
   }
 
   function blocked(rootCid: string): boolean {
@@ -1031,11 +1052,13 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
         );
         if (confirming) {
           const { published, transition } = state;
-          insist(heldCurrent() && published && body.expectedWaitingRootCid === receipt.rootCid &&
+          const confirmation = heldCurrent();
+          insist(confirmation && published && body.expectedWaitingRootCid === receipt.rootCid &&
             body.expectedRootCid === published.rootCid && body.expectedCarSha256 === published.carSha256,
             UNCONFIRMED, 409);
-          const site = await readAdmission(verifiedSelection, published.rootCid);
-          insist(site.state === "admitted" && site.activeMirrors?.includes(published.rootCid) &&
+          const source = confirmation.from.rootCid;
+          const site = await readAdmission(verifiedSelection, source);
+          insist(site.state === "admitted" && site.activeMirrors?.includes(source) &&
             site.activeMirrors.includes(receipt.rootCid), "ens_mirror_list_both_pages", 409);
           // Recheck both signed archives, storage retention, key and actual
           // target. Confirmation neither writes a pointer nor extends its TTL.
@@ -1065,7 +1088,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
         const repair = !!transition && !transition.pending && (!state.pendingWrite || !!state.pendingWrite.refreshed);
         const switching = previous !== null && (previous.rootCid !== receipt.rootCid || !!transition);
         const needsBoth = switching && !repair;
-        const pin = await verifyPages(needsBoth, repair).catch(() => {
+        const pin = await verifyPages(needsBoth, { checkArchive: repair }).catch(() => {
           // A failed observation cannot release an unresolved target.
           throw new CommunityError(state.targetConflict ? UNCONFIRMED : INVALID_POLICY, 409);
         });

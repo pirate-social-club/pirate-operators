@@ -89,7 +89,8 @@ export function ensRenewalAlert(view: Web2EnsMirrorView): string | undefined {
   if (view.targetIssue) {
     const issue = {
       "prior-update": view.canConfirmCurrent
-        ? "The name points to the published page again. Confirm it to resume renewal. The update will still wait."
+        ? "The name points to the published page again. Confirm it to resume renewal." +
+          (view.checkedListener?.rootCid === view.published.rootCid ? "" : " The update will still wait.")
         : "The previous page needs confirmation. Open the last update and confirm it before publishing another.",
       previous: "The name points to the previous page.",
       destination: "The new page is visible, but publication is unconfirmed.",
@@ -149,7 +150,8 @@ export function ensPageState(view: Web2EnsMirrorView | null | undefined): EnsPag
   const retry = view.published?.rootCid === page?.rootCid;
   const blocked: EnsBlocked | undefined = !page
     ? "page-missing"
-    : (waiting && !view.activeMirrors?.includes(page.rootCid)) ||
+    : (waiting && (!view.activeMirrors?.includes(page.rootCid) ||
+        (view.confirmationSourceRootCid && !view.activeMirrors.includes(view.confirmationSourceRootCid)))) ||
         view.mirrorAdmission === "pending" || (view.mirrorAdmission === "unavailable" && (!retry || waiting))
       ? "update-pending"
       : !view.storageReady
