@@ -4,8 +4,10 @@ import { TriviaFault } from "./song-trivia-machine.ts";
 import { checkTriviaSource, confirmTriviaSource, type TriviaProvider } from "./song-trivia-reader.ts";
 import type { Snapshot, triviaStore } from "./song-trivia-sqlite.ts";
 
-interface Simulation {
+export interface Simulation {
   provider: TriviaProvider;
+  /** A private installation must recheck its lease before each boundary. */
+  checkpoint?(): Promise<void>;
   complete(request: Parameters<Completion>[0] & { model: string }): Promise<unknown>;
 }
 
@@ -34,11 +36,30 @@ export function triviaStep(store: ReturnType<typeof triviaStore>, id: string, po
   return Effect.tryPromise({
     try: async (interrupted) => {
       const signal = ports.provider.signal ? AbortSignal.any([interrupted, ports.provider.signal]) : interrupted;
-      const provider = { ...ports.provider, signal };
       const active = () => { if (signal.aborted) throw new TriviaFault("denied"); };
       active();
       const ticket = store.claim(id);
       if (!ticket) return;
+      const source = ports.provider;
+      async function checkpoint() {
+        try { await ports.checkpoint?.(); }
+        catch { throw new TriviaFault("denied"); }
+      }
+      const provider: TriviaProvider = {
+        ...source, signal,
+        async send(request) {
+          if (ports.checkpoint) await checkpoint();
+          active();
+          store.authorize(ticket);
+          return source.send(request);
+        },
+        identify: source.identify && (async reference => {
+          if (ports.checkpoint) await checkpoint();
+          active();
+          store.authorize(ticket);
+          return source.identify!(reference);
+        }),
+      };
       const { previous, post, sequence } = ticket;
       let checked: Snapshot | undefined;
       function mismatch() {
@@ -55,9 +76,14 @@ export function triviaStep(store: ReturnType<typeof triviaStore>, id: string, po
         if (previous) checked = { next: plan.next, quiz: plan.quiz };
         active();
         const quote = plan.offer;
-        if (!quote) return store.finish(ticket, checked);
+        if (!quote) {
+          if (ports.checkpoint) await checkpoint();
+          active();
+          return store.finish(ticket, checked);
+        }
         store.authorize(ticket);
-        const result = await confirmTriviaSource(post, sequence + 1, provider, plan.next, quote, request => {
+        const result = await confirmTriviaSource(post, sequence + 1, provider, plan.next, quote, async request => {
+          if (ports.checkpoint) await checkpoint();
           active();
           store.dispatch(ticket, quote, checked);
           return bounded(ports, request, ticket.model, signal);
@@ -68,6 +94,7 @@ export function triviaStep(store: ReturnType<typeof triviaStore>, id: string, po
             checked = { next: result.plan.next, quiz: result.plan.quiz };
           throw new TriviaFault("provider");
         }
+        if (ports.checkpoint) await checkpoint();
         active();
         // An unchanged fingerprint preserves all retained items, even if
         // the free scan temporarily hid a lone question without artist support.

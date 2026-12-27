@@ -13,6 +13,21 @@ interface Policy {
   genius: boolean; router: boolean; ownerId?: string; dailyCents: number; now: number;
   model: string; inputNanoUsd: number; outputNanoUsd: number;
 }
+export interface ConnectionPair { geniusGeneration: number; routerGeneration: number; model: string }
+export interface ExecutionQuote extends ConnectionPair {
+  inputNanoUsd: number; outputNanoUsd: number; creditCeiling: number; expires: number; day: number;
+}
+export interface PrivateAuthority {
+  owner(post: Binding): string;
+  settings(): ConnectionPair & { dailyCents: number };
+  quote(pair: ConnectionPair): ExecutionQuote | undefined;
+  now(): number;
+}
+interface Intent {
+  id: string; request: string; binding: string; owner: string; digest: string; abandoned: number;
+  genius_generation: number; router_generation: number; model: string; daily: number;
+  input: number; output: number; expires: number; phase: Phase | null;
+}
 interface Revision {
   binding: string; active: number; sequence: number; snapshot: string | null; automatic: number;
 }
@@ -68,7 +83,7 @@ function decode(row: Revision): Snapshot | undefined {
 
 // Isolated fixture database only. The caller owns the file and the exclusive
 // startup recovery boundary. Opening another handle does not restart a job.
-export function triviaStore(db: DatabaseSync, community: string, policy: () => Policy) {
+export function triviaStore(db: DatabaseSync, community: string, policy: () => Policy, authority?: PrivateAuthority) {
   requireJob(text(community), "invalid");
   db.exec(`
     PRAGMA busy_timeout=500;
@@ -94,6 +109,13 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
     ) STRICT;
     CREATE UNIQUE INDEX IF NOT EXISTS trivia_unresolved ON trivia_jobs(binding) WHERE ${unresolved};
     CREATE INDEX IF NOT EXISTS trivia_daily ON trivia_jobs(community,day);
+    CREATE TABLE IF NOT EXISTS trivia_intents(
+      id TEXT PRIMARY KEY, request TEXT NOT NULL UNIQUE, binding TEXT NOT NULL REFERENCES trivia_posts(binding),
+      owner TEXT NOT NULL, digest TEXT NOT NULL, abandoned INTEGER NOT NULL DEFAULT 0,
+      genius_generation INTEGER NOT NULL, router_generation INTEGER NOT NULL,
+      model TEXT NOT NULL, daily INTEGER NOT NULL, input INTEGER NOT NULL, output INTEGER NOT NULL, expires INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS trivia_for_post ON trivia_intents(binding,abandoned);
     CREATE TABLE IF NOT EXISTS trivia_busy(id TEXT PRIMARY KEY, digest TEXT NOT NULL, scope TEXT NOT NULL) STRICT;
   `);
   function write<T>(work: () => T): T {
@@ -139,19 +161,20 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
     db.prepare("UPDATE trivia_posts SET active=0,snapshot=NULL WHERE binding=?").run(key);
   }
   function register(post: Binding) {
-    write(() => {
-      const key = binding(post);
-      if (current(key)) return;
-      const before = db.prepare("SELECT * FROM trivia_posts WHERE community=? AND post=? ORDER BY ordinal DESC LIMIT 1")
-        .get(community, post.postId);
-      requireJob(!before || Number(before.ordinal) < post.order, "fenced");
-      requireJob(!db.prepare(`SELECT 1 FROM trivia_posts WHERE community=? AND
-        ((post=? AND revision=?) OR (post<>? AND submission=?))`)
-        .get(community, post.postId, post.postRevision, post.postId, post.submissionId), "invalid");
-      if (before?.active) retire(String(before.binding), "supersede");
-      db.prepare("INSERT INTO trivia_posts(binding,community,post,revision,submission,ordinal) VALUES(?,?,?,?,?,?)")
-        .run(key, community, post.postId, post.postRevision, post.submissionId, post.order);
-    });
+    write(() => registerCurrent(post));
+  }
+  function registerCurrent(post: Binding) {
+    const key = binding(post);
+    if (current(key)) return;
+    const before = db.prepare("SELECT * FROM trivia_posts WHERE community=? AND post=? ORDER BY ordinal DESC LIMIT 1")
+      .get(community, post.postId);
+    requireJob(!before || Number(before.ordinal) < post.order, "fenced");
+    requireJob(!db.prepare(`SELECT 1 FROM trivia_posts WHERE community=? AND
+      ((post=? AND revision=?) OR (post<>? AND submission=?))`)
+      .get(community, post.postId, post.postRevision, post.postId, post.submissionId), "invalid");
+    if (before?.active) retire(String(before.binding), "supersede");
+    db.prepare("INSERT INTO trivia_posts(binding,community,post,revision,submission,ordinal) VALUES(?,?,?,?,?,?)")
+      .run(key, community, post.postId, post.postRevision, post.submissionId, post.order);
   }
   const manualId = (request: string) => hash(["manual", community, request]);
   // One snapshot checks the current revision and owner-scoped result. A lost
@@ -175,6 +198,128 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
     return { revision: post.postRevision, receipt: hash(["receipt", row.id ?? row.refused]), state };
   }
 
+  // Private requests have a server-issued intent before admission. The job
+  // itself is the only admission receipt. No request lookup mutates this pair.
+  function privateOwner(post: Binding, owner: string) {
+    requireJob(authority && text(owner) && authority.owner(post) === owner, "denied");
+    return authority;
+  }
+  function findIntent(key: string, id?: string) {
+    const filter = id ? "i.id=?" : "i.abandoned=0 AND (j.id IS NULL OR " + unresolved + ")";
+    return db.prepare(`SELECT i.*,j.phase FROM trivia_intents i LEFT JOIN trivia_jobs j ON j.id=i.id
+      WHERE i.binding=? AND ${filter}`).get(key, ...(id ? [id] : [])) as unknown as Intent | undefined;
+  }
+  function occupied(key: string) {
+    return !!findIntent(key) || !!db.prepare("SELECT 1 FROM trivia_jobs WHERE binding=? AND " + unresolved).get(key);
+  }
+  function matchingSettings(intent: Intent) {
+    requireJob(authority, "denied");
+    const pair = authority.settings();
+    requireJob(pair.geniusGeneration === intent.genius_generation && pair.routerGeneration === intent.router_generation &&
+      pair.model === intent.model && pair.dailyCents === intent.daily, "denied");
+    return pair;
+  }
+  function freshQuote(pair: ConnectionPair) {
+    requireJob(authority, "denied");
+    const now = authority.now(), q = authority.quote(pair);
+    requireJob(q && q.geniusGeneration === pair.geniusGeneration && q.routerGeneration === pair.routerGeneration &&
+      q.model === pair.model && positive(q.inputNanoUsd) && positive(q.outputNanoUsd) &&
+      positive(q.expires) && q.expires > now && q.day === day(now) && positive(q.creditCeiling), "denied");
+    return { ...q, now };
+  }
+  function matchingQuote(intent: Intent, pair: ConnectionPair) {
+    const q = freshQuote(pair);
+    requireJob(q.inputNanoUsd === intent.input && q.outputNanoUsd === intent.output, "denied");
+    return q;
+  }
+  const holdId = (intent: Intent) => hash(["release", intent.binding, intent.id]);
+  function describe(intent: Intent) {
+    const state = intent.abandoned ? "abandoned" : intent.phase === null ? "prepared" :
+      intent.phase === "done" || intent.phase === "failed" || intent.phase === "uncertain" ? intent.phase : "running";
+    return { request: intent.request, state };
+  }
+  function inspect(post: Binding, owner: string, request?: string) {
+    privateOwner(post, owner);
+    const key = binding(post);
+    const row = current(key);
+    requireJob(request === undefined || text(request), "invalid");
+    const intent = row && findIntent(key, request === undefined ? undefined : manualId(request));
+    if (intent && intent.owner === owner) return describe(intent);
+    if (request !== undefined) return { state: "unconfirmed" };
+    if (intent || occupied(key)) return { state: "held", hold: intent?.phase === null ? holdId(intent) : undefined };
+    return { state: "none", linked: !!row?.snapshot };
+  }
+  function abandon(post: Binding, owner: string, target: { request: string } | { hold: string }) {
+    return write(() => {
+      privateOwner(post, owner);
+      const key = binding(post);
+      const own = "request" in target;
+      const intent = current(key) && findIntent(key, own ? manualId(target.request) : undefined);
+      if (!intent || (own ? intent.owner !== owner : intent.owner === owner || holdId(intent) !== target.hold))
+        return { state: "unconfirmed" };
+      if (intent.phase !== null) return own ? describe(intent) : { state: "held" };
+      db.prepare("UPDATE trivia_intents SET abandoned=1 WHERE id=?").run(intent.id);
+      return { state: "abandoned" };
+    });
+  }
+  function action(post: Binding, owner: string, url?: string) {
+    const reference = url === undefined ? null : songReference(url);
+    requireJob(url === undefined || (reference && /^https:\/\//iu.test(url.trim())), "invalid");
+    const key = binding(post);
+    return { key, reference: reference ?? null, digest: hash([key, owner, reference]) };
+  }
+  function prepare(post: Binding, owner: string, url?: string) {
+    return write(() => {
+      const gate = privateOwner(post, owner);
+      const { key, reference, digest } = action(post, owner, url);
+      registerCurrent(post);
+      requireJob(!occupied(key), "busy");
+      requireJob(!!current(key)?.snapshot === !reference, "invalid");
+      const pair = gate.settings(), q = freshQuote(pair);
+      requireJob(q.creditCeiling > reserved(q.day), "budget");
+      requireJob(positive(pair.geniusGeneration) && positive(pair.routerGeneration) &&
+        text(pair.model) && positive(pair.dailyCents), "denied");
+      const request = randomUUID().replaceAll("-", "");
+      db.prepare(`INSERT INTO trivia_intents(id,request,binding,owner,digest,genius_generation,router_generation,
+        model,daily,input,output,expires) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(manualId(request), request, key, owner, digest, pair.geniusGeneration, pair.routerGeneration,
+          pair.model, pair.dailyCents, q.inputNanoUsd, q.outputNanoUsd, q.expires);
+      return { state: "prepared", request };
+    });
+  }
+  function prior(post: Binding, owner: string, request: string, url?: string) {
+    privateOwner(post, owner);
+    const { key, digest } = action(post, owner, url);
+    const intent = current(key) && findIntent(key, manualId(request));
+    if (!intent || intent.owner !== owner) return { state: "unconfirmed" };
+    requireJob(intent.digest === digest, "invalid");
+    if (intent.abandoned || intent.phase !== null) return describe(intent);
+  }
+  function admit(post: Binding, owner: string, request: string, url?: string) {
+    return write(() => {
+      const existing = prior(post, owner, request, url);
+      if (existing) return existing;
+      const { key, digest, reference } = action(post, owner, url);
+      const intent = findIntent(key, manualId(request))!;
+      const pair = matchingSettings(intent);
+      const q = matchingQuote(intent, pair);
+      requireJob(intent.expires > q.now, "denied");
+      requireJob(q.creditCeiling > reserved(q.day), "budget");
+      requireJob(!!current(key)?.snapshot === !reference, "invalid");
+      requireJob(!db.prepare("SELECT 1 FROM trivia_jobs WHERE binding=? AND " + unresolved).get(key), "busy");
+      db.prepare(`INSERT INTO trivia_jobs(id,binding,community,digest,owner,reference,phase,model,input,output)
+        VALUES(?,?,?,?,?,?,'queued',?,?,?)`)
+        .run(intent.id, key, community, digest, owner, reference, intent.model, intent.input, intent.output);
+      db.prepare("UPDATE trivia_posts SET automatic=1 WHERE binding=?").run(key);
+      return { state: "running", request };
+    });
+  }
+  function privateQueue() {
+    requireJob(authority, "denied");
+    return db.prepare(`SELECT j.id FROM trivia_jobs j JOIN trivia_intents i ON i.id=j.id AND i.binding=j.binding
+      WHERE j.community=? AND i.abandoned=0 AND phase='queued' ORDER BY j.rowid LIMIT 32`).all(community).map(row => String(row.id));
+  }
+
   function enqueue(post: Binding, owner: string | null, request: string | null, url?: string) {
     const key = binding(post);
     const reference = url === undefined ? null : songReference(url);
@@ -182,7 +327,9 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
     requireJob(owner === null ? !!reference : text(owner) && !!request && text(request), "invalid");
     const id = request === null ? hash(["auto", key]) : manualId(request);
     const digest = hash([key, owner, reference]);
+    requireJob(!authority, "denied");
     const accepted = write(() => {
+      requireJob(!db.prepare("SELECT 1 FROM trivia_intents WHERE id=?").get(id), "denied");
       const row = current(key), p = policy();
       requireJob(row && p.genius && p.router && (!owner || p.ownerId === owner), "denied");
       const prior = db.prepare("SELECT digest FROM trivia_jobs WHERE id=?").get(id);
@@ -195,7 +342,7 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
       requireJob(text(p.model) && positive(p.inputNanoUsd) && positive(p.outputNanoUsd) &&
         Number.isSafeInteger(p.dailyCents) && p.dailyCents >= 0, "invalid");
       requireJob((owner !== null || !row.automatic) && (reference ? !row.snapshot : !!row.snapshot), "invalid");
-      if (db.prepare("SELECT 1 FROM trivia_jobs WHERE binding=? AND " + unresolved).get(key)) {
+      if (occupied(key)) {
         if (owner) db.prepare("INSERT INTO trivia_busy VALUES(?,?,?)").run(id, digest, hash([key, owner]));
         return false;
       }
@@ -242,7 +389,25 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
     requireJob(row.token === ticket.token && row.binding === ticket.binding && current(row.binding), "fenced");
     return row;
   }
-  function access(row: Job) {
+  function access(row: Job, finishing = false): Policy {
+    if (authority) {
+      const intent = findIntent(row.binding, row.id);
+      requireJob(intent && !intent.abandoned && row.owner === intent.owner && row.digest === intent.digest, "denied");
+      const post = JSON.parse(row.binding) as Binding;
+      privateOwner(post, intent.owner);
+      const pair = matchingSettings(intent);
+      if (!finishing) {
+        const q = matchingQuote(intent, pair);
+        return { genius: true, router: true, ownerId: intent.owner, now: q.now,
+          model: pair.model, inputNanoUsd: q.inputNanoUsd, outputNanoUsd: q.outputNanoUsd,
+          dailyCents: Math.min(pair.dailyCents, q.creditCeiling) };
+      }
+      // No later call can result from finishing. Price expiry or rollover
+      // must not discard a verified quiz after the last completion.
+      return { genius: true, router: true, ownerId: intent.owner, now: authority.now(),
+        model: pair.model, inputNanoUsd: row.input, outputNanoUsd: row.output, dailyCents: pair.dailyCents };
+    }
+    requireJob(!findIntent(row.binding, row.id), "denied");
     const p = policy();
     requireJob(p.genius && p.router && (!row.owner || p.ownerId === row.owner), "denied");
     return p;
@@ -290,7 +455,7 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
   function finish(ticket: Claim, snapshot?: Snapshot, count = 0) {
     write(() => {
       const row = fence(ticket);
-      access(row);
+      access(row, true);
       move(row, count ? "added" : "unchanged", count);
       save(row.binding, snapshot);
     });
@@ -302,7 +467,7 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
       if (row.phase !== "reading" || !checked) return;
       // Withdrawing support remains safe on access loss. Revealing a
       // previously suppressed item requires a currently authorized scan.
-      try { access(row); }
+      try { access(row, true); }
       catch {
         const visible = new Set(ticket.previous?.quiz?.questions.map(q => q.id));
         if (checked.quiz?.questions.some(q => !visible.has(q.id))) checked = { next: checked.next };
@@ -345,6 +510,7 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
     }
   }
   return {
+    privateRequests: { inspect, abandon, prepare, prior, admit, queued: privateQueue },
     register, recover, queued, status, study, reserved: () => reserved(), phase: (id: string) => job(id).phase,
     withdraw: (post: Binding) => write(() => retire(binding(post), "withdraw")),
     published: (post: Binding, url: string) => enqueue(post, null, null, url),

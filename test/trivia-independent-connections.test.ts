@@ -10,7 +10,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { acquireOperation, processIdentity } from "../deploy/linux/backend-state.ts";
 import { checkRouter } from "../deploy/linux/trivia-router.ts";
-import { openCommunityTrivia } from "../deploy/linux/community-trivia.ts";
+import { openTriviaVault } from "../deploy/linux/trivia-vault.ts";
 import { openTriviaConnections } from "../deploy/linux/trivia-connections.ts";
 import { geniusToken, model, routerToken, triviaProviders } from "./fixtures/trivia-providers.ts";
 
@@ -40,7 +40,6 @@ async function fixture(t: TestContext) {
       },
     },
     now: trivia.now,
-    send: trivia.send, // Legacy fixture only.
     async verifyToken(value: string): Promise<"ok" | "rejected"> {
       return value === geniusToken ? "ok" : "rejected";
     },
@@ -53,6 +52,30 @@ async function fixture(t: TestContext) {
   }
   const file = join(root, "community-trivia", "connection.json");
   return { input, open, file, state, paths, bytes: () => readFile(file, "utf8") };
+}
+
+// Write only the original sealed fixture format. The independent tests must
+// never initialize the retired paired verifier or its search transport.
+async function legacyRecord(input: Awaited<ReturnType<typeof fixture>>["input"]) {
+  const vault = await openTriviaVault(input);
+  const check = await input.verifyKey(routerToken);
+  assert.ok(typeof check !== "string");
+  const generation = 1;
+  const view = { generation, requestId: save.requestId, saved: { model, dailyCents: preferences.dailyCents, check } };
+  await vault.replace(await vault.withKey(async key => {
+    const pair = { view, genius: vault.seal(key, "genius", generation, geniusToken),
+      router: vault.seal(key, "router", generation, routerToken) };
+    return { generation, ...vault.seal(key, "connection", generation, JSON.stringify(pair)) };
+  }));
+  return {
+    async read() {
+      const row = await vault.read();
+      assert.ok(row && row.format === undefined && row.generation === generation);
+      const pair = JSON.parse(row.json);
+      assert.deepEqual(pair.view, view);
+      return view;
+    },
+  };
 }
 
 // Intercept only this test's atomic replacement, after its draft has synced.
@@ -155,12 +178,8 @@ test("OpenRouter saves alone after credit and price review, retaining an indepen
 
 test("a legacy pair is readable without writes and the first independent change preserves its sibling through restart", async t => {
   const f = await fixture(t);
-  const legacy = await openCommunityTrivia(f.input);
-  const first = await legacy.act({ ...genius, op: "genius", requestId: receipt("f") });
-  const second = await legacy.act({ ...router, op: "router", checkId: first.checkId });
-  await legacy.act({ ...save, ...preferences, checkId: second.checkId });
+  const legacy = await legacyRecord(f.input);
   const prior = await legacy.read();
-  legacy.dispose();
   const original = await f.bytes();
   const split = await f.open();
   assert.deepEqual(await split.openrouter.read(), prior);
@@ -349,11 +368,7 @@ test("refused keys expire, low credit blocks replacement but permits saved prefe
 
 test("changing legacy OpenRouter first leaves the original Genius token usable and corruption fails closed", async t => {
   const f = await fixture(t);
-  const legacy = await openCommunityTrivia(f.input);
-  const one = await legacy.act({ ...genius, op: "genius", requestId: receipt("e") });
-  const two = await legacy.act({ ...router, op: "router", checkId: one.checkId });
-  await legacy.act({ ...save, ...preferences, checkId: two.checkId });
-  legacy.dispose();
+  await legacyRecord(f.input);
   const { genius: g, openrouter: r } = await f.open();
   await r.act(disconnect);
   assert.equal((await g.act({ op: "refresh", generation: 1 })).state, "ok");

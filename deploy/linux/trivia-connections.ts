@@ -1,9 +1,13 @@
 import { randomBytes } from "node:crypto";
 import { exact, insist, text } from "../../packages/community/common.ts";
-import { creditProblem, preferenceError, routerCredit, type RouterCheck } from "../../packages/community/trivia-settings.ts";
-import type { TriviaView } from "./community-trivia.ts";
+import { creditProblem, preferenceError, routerCredit, type RouterCheck, type TriviaPreferences } from "../../packages/community/trivia-settings.ts";
 import { openTriviaVault, secret, type Sealed, type VaultInput } from "./trivia-vault.ts";
 
+interface TriviaView {
+  generation: number;
+  requestId: string | null;
+  saved: (TriviaPreferences & { check: RouterCheck }) | null;
+}
 interface GeniusView extends Omit<TriviaView, "saved"> { saved: true | null }
 interface Slot<View> { view: View; credential: Sealed | null }
 interface Records {
@@ -53,11 +57,17 @@ export async function openTriviaConnections(input: VaultInput & {
   verifyToken: (token: string) => Promise<"ok" | Failure>;
   verifyKey: (key: string) => Promise<RouterCheck | Failure>;
   now?: () => number;
+  // The installation rechecks this page's authority after async operations.
+  authorize?: () => void;
+  beforeReplace?: () => () => void;
 }) {
   const vault = await openTriviaVault(input);
   const now = input.now ?? Date.now;
   let disposed = false;
-  const live = () => insist(!disposed, "trivia_connections_disposed", 409);
+  function live() {
+    insist(!disposed, "trivia_connections_disposed", 409);
+    input.authorize?.();
+  }
 
   async function verify<T>(check: (value: string) => Promise<T>, value: string): Promise<T | "offline"> {
     try { return await check(value); } catch { return "offline"; }
@@ -218,7 +228,9 @@ export async function openTriviaConnections(input: VaultInput & {
         });
         await input.lease.assertHeld();
         guard();
-        await vault.replace(record);
+        const settled = input.beforeReplace?.();
+        try { await vault.replace(record); }
+        finally { settled?.(); }
         // A newer generation may already have a check while directory sync
         // is finishing. Never wipe its pending credential.
         if (sequence === turn || pending?.generation === generation) clear();
@@ -230,6 +242,11 @@ export async function openTriviaConnections(input: VaultInput & {
 
   const genius = connection("genius"), router = connection("router");
   return {
+    async snapshot() {
+      // Both slots come from one authenticated version of the settings file.
+      const { genius, router } = await load();
+      return { genius: genius.view, router: router.view };
+    },
     genius: { read: async () => (await load()).genius.view, act: genius.act },
     openrouter: { read: async () => (await load()).router.view, act: router.act },
     async dispose() {
