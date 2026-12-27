@@ -88,7 +88,7 @@ export async function journalSite(t: TestContext, enabled = true) {
   for (const [name, value] of Object.entries(files)) {
     const target = join(root, name);
     await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-    await writeFile(target, typeof value === "string" || Buffer.isBuffer(value) ? value : JSON.stringify(value), { mode: 0o600 });
+    await writeFile(target, typeof value === "string" || value instanceof Uint8Array ? value : JSON.stringify(value), { mode: 0o600 });
   }
   await mkdir(join(state, "data/db"), { recursive: true, mode: 0o700 });
   if (enabled) await mkdir(stateRoot, { mode: 0o700 });
