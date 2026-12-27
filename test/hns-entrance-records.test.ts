@@ -2952,6 +2952,13 @@ test("registrar Handshake readback requires fresh independent delegation and the
     await t.test("private verifier admits only the registrar under public load and bounds each site and the machine", async t => {
       const { privateVerifier } = await import("./fixtures/private-verifier.ts");
       const service = await privateVerifier(t, dir, options, challenge);
+      await t.test("the private reply authenticates the actual challenge peer and leaf", async () => {
+        const { observedPeer } = await import("../services/hns-verifier-client.ts");
+        const reply = await service.read(challenge, { method: "GET", cache: "no-store", redirect: "manual",
+          signal: AbortSignal.timeout(10000) });
+        assert.deepEqual(observedPeer(reply), { ipv4: "127.0.0.1", ipv6: null, spkiSha256: pin });
+        assert.equal(observedPeer(new Response(await reply.text(), { headers: reply.headers })), undefined);
+      });
       const start = requests.length;
       const initial = calls();
       await t.test("an ordinary origin needs no table row and keeps the exact direct challenge", async () => {

@@ -25,7 +25,7 @@ import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
 // Collect the installed stock program using the real Alchemy context and empty
 // role config, as in fixtures/hosted-community-enrollment.ts. Only planning
 // metadata and provider effects below are simulated.
-async function collect(directory: string, pkg: StockPackage, adopt: boolean | undefined) {
+async function collect(directory: string, pkg: StockPackage, adopt: boolean | undefined, config = {}) {
   const require = createRequire(join(directory, "package.json"));
   const load = (id: string) => import(pathToFileURL(require.resolve(id)).href);
   const outer = process.env;
@@ -42,7 +42,7 @@ async function collect(directory: string, pkg: StockPackage, adopt: boolean | un
     const bindings: Record<string, any[]> = {};
     const stack = { name: module.default.stackName, stage: "managed", resources, bindings, actions: {} };
     const program = module.selectedManagedResources.pipe(
-      E.provideService(StackContext, stack), E.provideService(C.ConfigProvider, C.fromUnknown({})));
+      E.provideService(StackContext, stack), E.provideService(C.ConfigProvider, C.fromUnknown(config)));
     await E.runPromise(adopt === undefined ? program : E.provideService(program, AdoptPolicy, adopt));
     assert(Array.isArray(bindings.HostedService), "stock binding collection missing");
     const database = resources.HostedDatabase, service = resources.HostedService;
@@ -545,4 +545,24 @@ test("the executable has no arm, dependency override or unreviewed create mode",
     assert.equal(result.status, 2);
     assert.deepEqual(JSON.parse(result.stdout), { error: "bootstrap_arguments_invalid" });
   }
+});
+
+test("the installed stack binds only the reviewed private service and separate approval secret", async t => {
+  const pair = generateKeyPairSync("ed25519");
+  const route = { origin: "https://community.example", endpoint: "https://verifier.invalid/check",
+    binding: "HNS_FIXTURE", serviceId: randomUUID() };
+  const keys = JSON.stringify({ privateKey: pair.privateKey.export({ type: "pkcs8", format: "der" }).toString("base64"),
+    routes: { HNS_FIXTURE: { requestKey: publicId().slice(2), answerKey: publicId().slice(2) } } });
+  const configuration = { keyId: "current", spki: pair.publicKey.export({ type: "spki", format: "der" }).toString("base64"),
+    routes: [route] };
+  const f = await hostedFixture({}, { packaged: true, primary: { keys, configuration, async check() { throw Error("unexpected read"); } } });
+  t.after(() => f.close());
+  const { cwd, pkg } = f.worker!;
+  const { snapshot, Output } = await collect(cwd, pkg.profile, false, { HOSTED_PRIMARY_KEYS: keys });
+  requireCreatePlan(snapshot, pkg.profile, Output);
+  const bindings = snapshot.native.resources.HostedService.bindings;
+  const entry = bindings.find(item => item.sid === route.binding);
+  assert.deepEqual(entry?.data.bindings, [{ name: route.binding, type: "vpc_service", serviceId: route.serviceId }]);
+  entry!.data.bindings[0].serviceId = randomUUID();
+  assert.throws(() => requireCreatePlan(snapshot, pkg.profile, Output));
 });

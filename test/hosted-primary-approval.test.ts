@@ -1,0 +1,160 @@
+import assert from "node:assert/strict";
+import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
+import test from "node:test";
+import { Response as WorkerResponse, type Request as WorkerRequest } from "miniflare";
+import { verifyRecord, type SignedRecord } from "../deploy/linux/installed-records.ts";
+import { hashJson, publicId } from "../packages/community/common.ts";
+import { authenticate, verifyTag } from "../packages/community/hns-verifier-exchange.ts";
+import { hostedCommunityConfiguration } from "../services/hosted-community-runtime.ts";
+import { hostedFixture, lower } from "./fixtures/hosted-community-enrollment.ts";
+
+// Exercise the packaged Worker, actual D1 migrations, signatures and Directory.
+// Simulate only the private service here. The entrance suite exercises the TLS peer.
+test("a private registration survives lost signing, controller rechecks and overlapping moves", async t => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const trust = { keyId: "current", spki: publicKey.export({ type: "spki", format: "der" }).toString("base64") };
+  const route = { origin: "https://community.example", endpoint: "https://verifier.invalid/check",
+    binding: "HNS_FIXTURE", serviceId: randomUUID() };
+  const configuration = { ...trust, routes: [route] };
+  const request = randomBytes(32), answer = randomBytes(32);
+  const keys = { privateKey: privateKey.export({ type: "pkcs8", format: "der" }).toString("base64"),
+    routes: { HNS_FIXTURE: { requestKey: request.toString("hex"), answerKey: answer.toString("hex") } } };
+  const observed = { ipv4: "192.0.2.10", ipv6: null, spkiSha256: randomBytes(32).toString("hex") };
+  let reads = 0, fault = "", readSite: typeof fetch, wait: (() => Promise<void>) | undefined;
+  async function check(req: WorkerRequest) {
+    assert.equal(req.url, route.endpoint);
+    const tag = req.headers.get("x-pirate-request")!;
+    const input = new Uint8Array(await req.arrayBuffer());
+    await verifyTag(new Uint8Array(request), tag, input);
+    reads++;
+    if (fault === "missing") return new WorkerResponse(null, { status: 503, headers: { "x-pirate-verifier": "hns_name_missing" } });
+    const site = await readSite(JSON.parse(new TextDecoder().decode(input)).url);
+    const bytes = Buffer.from(JSON.stringify({ observed }) + "\n" + await site.text());
+    const mac = await authenticate(new Uint8Array(answer), bytes, tag);
+    if (fault === "tamper") bytes[bytes.indexOf("192.0.2.10") + 9] = 49;
+    if (wait) await wait();
+    return new WorkerResponse(new Uint8Array(bytes), { headers: { "content-type": "application/json",
+      "cache-control": "no-store", "x-pirate-answer": mac } });
+  }
+  const f = await hostedFixture({}, { packaged: true, primary: { configuration, keys: JSON.stringify(keys), check } });
+  t.after(() => f.close());
+  readSite = f.runtime.readInstallation!;
+  const worker = f.worker!;
+  const pkg = worker.pkg;
+  console.log("Primary package", pkg.profile.bundleSha256, pkg.profileHash, hashJson(pkg.profile.sourceHashes));
+  assert.deepEqual(pkg.profile.configuration.primary, configuration);
+  const profile = await worker.collectProfile(false);
+  assert.equal(profile.exit, 0);
+  assert.deepEqual(profile.resources.flatMap(r => r.secretNames), ["HOSTED_PRIMARY_KEYS"]);
+  for (const routes of [[route, route], [route, { ...route, origin: "https://other.example/" }],
+    [{ ...route, endpoint: "http://other.example/check" }], [{ ...route, binding: "DB" }],
+    [{ ...route, serviceId: "bad" }]]) {
+    assert.throws(() => hostedCommunityConfiguration({ ...pkg.profile.configuration,
+      primary: { ...configuration, routes } }));
+  }
+
+  const artifact = f.compiled.MockAccount!;
+  const deploy = await f.wallet.deployContract({ abi: artifact.abi, bytecode: artifact.bytecode });
+  const controller = lower((await f.local.waitForTransactionReceipt({ hash: deploy })).contractAddress!);
+  const init = await f.wallet.writeContract({ address: controller, abi: artifact.abi,
+    functionName: "initialize", args: [f.accounts.controller.address] });
+  await f.local.waitForTransactionReceipt({ hash: init });
+  await f.mine();
+  const { registrationAuth, auth, e } = await f.prepare(await f.invite({ controller }));
+  const ids = { origin: route.origin, communityId: e.plan.profile.communityId,
+    installationId: e.plan.profile.installationId, enrollmentId: e.id };
+  const status = () => f.post("/status", auth);
+  const redeem = () => f.post("/redeem", registrationAuth);
+  const body = (record: unknown) => verifyRecord(record as SignedRecord<Record<string, unknown>>, trust);
+  assert.equal((await status()).body.primaryApproval, undefined);
+  fault = "tamper";
+  assert.equal((await redeem()).status, 503);
+  assert.equal(f.state.sendCount, 0);
+  fault = "";
+  f.state.installationProofInvalid = true;
+  assert.equal((await redeem()).status, 409);
+  assert.equal(f.state.sendCount, 0);
+  f.state.installationProofInvalid = false;
+  // A signing failure after a successful registration must not lose its commitment.
+  await worker.restart({ primaryKeys: JSON.stringify({ ...keys, privateKey: "missing" }) });
+  const sent = await redeem();
+  assert.equal(sent.status, 200, JSON.stringify(sent));
+  assert.equal(sent.body.primaryApproval, undefined);
+  assert.equal(f.state.sendCount, 1);
+  await f.mine();
+  await worker.restart({ registrar: null });
+  f.state.hostFingerprint = "2".repeat(64);
+  assert.equal((await status()).body.primaryApproval, undefined);
+  f.state.hostFingerprint = "1".repeat(64);
+  const first = (await status()).body.primaryApproval;
+  const signed = body(first);
+  assert.deepEqual(signed, { schema: "pirate.hns-primary-approval/1", ...ids, ...observed,
+    issuedAt: signed.issuedAt, hostFingerprint: f.state.hostFingerprint, sequence: 1 });
+  assert(Number.isSafeInteger(signed.issuedAt));
+  const before = reads;
+  assert.deepEqual((await redeem()).body.primaryApproval, first);
+  assert.equal(reads, before);
+
+  const now = Math.floor(Date.now() / 1000);
+  async function move(previousSequence: number, until = now + 30 * 86400, signer = f.accounts.controller) {
+    const message = { ...ids, hostFingerprint: ("0x" + f.state.hostFingerprint) as `0x${string}`,
+      previousSequence: String(previousSequence), nonce: publicId(), validUntil: String(until) };
+    const controllerSignature = await signer.signTypedData({
+      domain: { name: "Pirate Handshake Primary", version: "1", chainId: e.plan.profile.chainId, verifyingContract: f.directory },
+      primaryType: "PrimaryRecheck", types: { PrimaryRecheck: [
+        { name: "origin", type: "string" }, { name: "communityId", type: "bytes32" },
+        { name: "installationId", type: "bytes32" }, { name: "enrollmentId", type: "bytes32" },
+        { name: "hostFingerprint", type: "bytes32" }, { name: "previousSequence", type: "uint64" },
+        { name: "nonce", type: "bytes32" }, { name: "validUntil", type: "uint64" },
+      ] }, message: { ...message, previousSequence: BigInt(previousSequence), validUntil: BigInt(until) },
+    });
+    return { schema: "pirate.hns-primary-recheck/1", message, controllerSignature };
+  }
+  const recheck = (input: unknown) => f.post("/primary-recheck", input);
+  const refused = async (input: unknown, reason: string) => {
+    const response = await recheck(input);
+    assert.equal(response.status, 409, JSON.stringify(response));
+    assert.equal(response.body.error, "hns_primary_recheck_" + reason);
+  };
+  f.state.hostFingerprint = "2".repeat(64);
+  const change = await move(1);
+  await refused(await move(1, now - 1), "expired");
+  await refused(await move(1, now + 91 * 86400), "expired");
+  await refused({ ...change, ipv4: observed.ipv4 }, "unauthorized");
+  await refused(await move(1, undefined, f.accounts.stranger), "unauthorized");
+  assert.equal(reads, before);
+  fault = "missing";
+  const retry = await worker.request("/primary-recheck", { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify(change) });
+  assert.equal(retry.status, 503);
+  assert(Number(retry.headers.get("retry-after")) > 0);
+  assert.deepEqual(await retry.json(), { error: "hns_primary_check_refused" });
+  fault = "";
+  observed.ipv4 = "192.0.2.11";
+  observed.spkiSha256 = randomBytes(32).toString("hex");
+  const second = await recheck(change);
+  assert.equal(second.status, 200, JSON.stringify(second));
+  const moved = body(second.body.primaryApproval);
+  assert.deepEqual(moved, { ...signed, ...observed, issuedAt: moved.issuedAt, sequence: 2, hostFingerprint: f.state.hostFingerprint });
+  assert.deepEqual(second.body, { schema: "pirate.hns-primary-recheck-result/1", enrollmentId: e.id, primaryApproval: second.body.primaryApproval });
+
+  const contenders = [await move(2), await move(2)];
+  const gate = Promise.withResolvers<void>();
+  let arrivals = 0;
+  wait = async () => { if (++arrivals === 2) gate.resolve(); await gate.promise; };
+  const timer = setTimeout(() => gate.resolve(), 4000);
+  const replies = await Promise.all(contenders.map(recheck));
+  clearTimeout(timer);
+  assert.equal(arrivals, 2);
+  assert.deepEqual(replies.map(r => r.status).sort(), [200, 409]);
+  assert.deepEqual(replies.find(r => r.status === 409)!.body,
+    { error: "hns_primary_recheck_outdated", newestSequence: 3 });
+  const latest = replies.find(r => r.status === 200)!.body.primaryApproval;
+  assert.equal(body(latest).sequence, 3);
+  const count = reads;
+  await worker.restart({ registrar: null });
+  assert.deepEqual((await status()).body.primaryApproval, latest);
+  assert.deepEqual(await recheck(change), second);
+  assert.equal(reads, count);
+  assert.equal(f.state.sendCount, 1);
+});
