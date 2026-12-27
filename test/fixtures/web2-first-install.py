@@ -256,6 +256,17 @@ def witness(root, primary, live, mode):
                 assert not (state / "provision").exists()
 
                 admission = next(file for file in snapshot if file.name == "admission.json")
+                incomplete = json.loads(pending)
+                del incomplete["member"]["issuing"]
+                initial.write(journal, json.dumps(incomplete))
+                run("host_setup_ens_admission_changed", [], observed_key=visible)
+                assert json.loads(journal.read_bytes()) == incomplete and artifacts() == snapshot
+                initial.write(journal, pending)
+                admission.parent.rename(root / "missing")
+                run("host_setup_ens_admission_changed", [], observed_key=visible)
+                assert not artifacts() and journal.read_bytes() == pending
+                (root / "missing").rename(admission.parent)
+                assert artifacts() == snapshot
                 admission.rename(root / "held")
                 run("host_setup_ens_admission_changed", ["ens"], observed_key=visible)
                 assert not admission.exists() and journal.read_bytes() == pending

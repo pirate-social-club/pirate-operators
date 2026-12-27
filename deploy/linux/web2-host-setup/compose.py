@@ -382,14 +382,19 @@ class ComposeSteps(WriterSteps):
                     if not re.fullmatch("[0-9a-f]{16}", folder.name):
                         continue
                     require(stat.S_ISDIR(folder.lstat().st_mode), "host_setup_ens_admission_changed")
-                    pending = folder / "admission.json"
-                    try:
-                        pending.lstat()
-                    except FileNotFoundError:
-                        continue
-                    require("existingAdmission" not in request, "host_setup_ens_admission_changed")
-                    request["existingAdmission"] = str(pending)
+                    require("existingAdmission" not in request and "issuing" in member, "host_setup_ens_admission_changed")
+                    request["existingAdmission"] = str(folder / "admission.json")
+                if "existingAdmission" not in request:
+                    # Reserve one issuing call durably. Losing the entire folder
+                    # after that call is not permission to start another one.
+                    require("issuing" not in member, "host_setup_ens_admission_changed")
+                    self.save("member", {**member, "issuing": chosen})
         made = self.node("web2-host-compose-cli.ts", "--action", "ens", "--request", self.request("ens", request), installed=True)
+        if ("selection" in request and "existingAdmission" not in request
+                and made["state"] in ("rpc_unavailable", "key_not_named", "key_differs")):
+            # These lookup results precede packing, so a first key can still be named.
+            self.save("member", member)
+        require(made["state"] != "pointer_changed", "host_setup_ens_member_changed", next=restore)
         if made["state"] == "rpc_unavailable":
             if "member" in self.done:
                 advice = "Keep the member name and run setup again when the lookup is available."
@@ -409,6 +414,8 @@ class ComposeSteps(WriterSteps):
             else:
                 advice = "This name already uses an IPNS key. Name that key as ensKey in the choices file, or remove ensName."
             raise Stop("ens_" + made["state"], ensName=made["ensName"], ipns=made["ipns"], next=advice)
+        if "selection" in request:
+            require(self.done["member"].get("issuing") == chosen, "host_setup_ens_member_changed", next=restore)
         if previous is not None:
             require(previous["content"] == made["content"], "host_setup_ens_member_changed", next=restore)
             require(previous["rootCid"] == made["rootCid"] and previous["admissionFile"] == made["admissionFile"],
