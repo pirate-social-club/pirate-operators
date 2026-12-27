@@ -17,15 +17,10 @@ import { wordsAttrs } from "../../live-status-locale.ts";
 import { PostPage } from "../post-page.tsx";
 import { SongStep, type CommunityReleaseUI } from "./song-step.tsx";
 import {
-  SONG_FAILED_HEADING,
   SONG_NOT_POSTED,
   SONG_NOT_UPLOADED,
-  SONG_ON_HOLD_HEADING,
-  SONG_POSTED_HEADING,
-  SONG_POSTED_TEXT,
   SONG_REPLY_LOST_TEXT,
   SONG_UNCONFIRMED_HEADING,
-  SONG_UNKNOWN_END_TEXT,
   uploadFailedCatalog,
 } from "../reference/src/features/posts/song-submission/song-failure.ts";
 import {
@@ -44,19 +39,7 @@ export type SavedSong =
   /** Never sent for publishing: it can be posted, or edited. */
   | { readonly kind: "unposted"; /** The last try to post it failed. */ readonly failed: boolean; readonly startAgain: () => void }
   /** The publish request may have arrived and no job is known: the same request is sent again. */
-  | { readonly kind: "unconfirmed"; readonly another?: () => void }
-  /** On the chain and not listed yet: it is not posted again. */
-  | { readonly kind: "saved"; readonly startAgain: () => void }
-  /** The job ended and its own screen is not showing. `reason` is the sentence
-   * of a listed code; without one the same song is not posted again. */
-  | {
-      readonly kind: "finished";
-      readonly published: boolean;
-      /** What to say of a held song, or null when it is not held. */
-      readonly held: string | null;
-      readonly reason: string | null;
-      readonly startAgain: () => void;
-    };
+  | { readonly kind: "unconfirmed"; readonly another?: () => void };
 
 export interface CommunitySongComposerProps extends PostComposerProps {
   release: CommunityReleaseUI;
@@ -173,42 +156,26 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
   const settled = () => {
     const saved = props.saved;
     if (!saved || saved.kind === "unposted") return undefined;
-    if (saved.kind === "unconfirmed") {
-      if (props.submit?.loading === true)
-        return { mark: "waiting" as const, title: SONG_PUBLISHING_TEXT, detail: UPLOAD_CHECK_PROCESSING_TEXT };
-      return {
-        mark: "unknown" as const,
-        title: SONG_UNCONFIRMED_HEADING,
-        detail: props.release.issue() || props.submit?.error || SONG_REPLY_LOST_TEXT,
-        action: (
-          <div class="flex flex-col gap-2">
-            <Button
-              class="w-full"
-              disabled={!props.release.authorized() || props.submit?.disabled === true}
-              onClick={() => props.submit?.onSubmit?.()}
-              size="lg"
-            >
-              Try again
-            </Button>
-            {saved.another && again("Post another song", saved.another)}
-          </div>
-        ),
-      };
-    }
-    const another = again("Post another song", saved.startAgain);
-    // The saved copy alone does not say yet whether the list has it.
-    if (saved.kind === "finished" && saved.published && props.submit?.loading === true)
-      return { mark: "done" as const, title: SONG_POSTED_HEADING, detail: props.titleValue ?? "" };
-    if (saved.kind === "saved" || saved.published)
-      return { mark: "done" as const, title: SONG_POSTED_HEADING, detail: SONG_POSTED_TEXT, action: another };
-    if (saved.reason)
-      return {
-        mark: "failed" as const, title: SONG_FAILED_HEADING, detail: saved.reason,
-        action: again("Edit song", saved.startAgain),
-      };
-    return saved.held
-      ? { mark: "held" as const, title: SONG_ON_HOLD_HEADING, detail: saved.held, action: another }
-      : { mark: "unknown" as const, title: SONG_UNCONFIRMED_HEADING, detail: SONG_UNKNOWN_END_TEXT, action: another };
+    if (props.submit?.loading === true)
+      return { mark: "waiting" as const, title: SONG_PUBLISHING_TEXT, detail: UPLOAD_CHECK_PROCESSING_TEXT };
+    return {
+      mark: "unknown" as const,
+      title: SONG_UNCONFIRMED_HEADING,
+      detail: props.release.issue() || props.submit?.error || SONG_REPLY_LOST_TEXT,
+      action: (
+        <div class="flex flex-col gap-2">
+          <Button
+            class="w-full"
+            disabled={!props.release.authorized() || props.submit?.disabled === true}
+            onClick={() => props.submit?.onSubmit?.()}
+            size="lg"
+          >
+            Try again
+          </Button>
+          {saved.another && again("Post another song", saved.another)}
+        </div>
+      ),
+    };
   };
 
   const content = () => (

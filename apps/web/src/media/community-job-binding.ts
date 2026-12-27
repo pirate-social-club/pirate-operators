@@ -63,8 +63,7 @@ export function bindCommunitySongJob(options: {
     async save(value) {
       const { job } = assert(value);
       // A poll that merely confirms the accepted job is still at admission
-      // or repeats the same status has no new receipt to save. Advancing the
-      // revision on every clock tick would invalidate an open second form.
+      // or repeats the same status has no new receipt to save.
       if (job && value.pending === observed.pending &&
           (snapshot(job) === snapshot(observed.job) ||
            (!observed.job && !job.posted && !job.errorCode && !job.steps && !job.progress &&

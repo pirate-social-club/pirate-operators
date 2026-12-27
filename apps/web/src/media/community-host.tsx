@@ -1,6 +1,5 @@
 import {
   createEffect,
-  createMemo,
   createSignal,
   onCleanup,
   Show,
@@ -23,12 +22,6 @@ import {
   type CommunityHostContext,
 } from "./community-contracts.ts";
 import { readSongFile } from "./community-song-cover.ts";
-import {
-  RUNNING_PHASES,
-  songFailureSentence,
-  songHoldText,
-  songSavedOnServer,
-} from "./reference/src/features/posts/song-submission/song-failure.ts";
 import { mediaClient } from "./client.ts";
 import { createBrowserMediaStorage } from "./community-browser-storage.ts";
 import { communityHttp } from "./community-http.ts";
@@ -301,99 +294,13 @@ function CommunityHostView(
       };
     },
   };
-  // The job can be published before the feed shows the song. The page still says
-  // it is publishing then, so another song is not offered for the first minute.
-  // The feed can also have dropped the song for good; that must not block posting.
-  const selectedItem = () => r.items().find(item => item.submissionId === r.selectedId());
-  const reconciling = () => selectedItem()?.view.status === "reconciling";
-  const waitMs = 60_000;
-  const [reconcileTimedOut, setReconcileTimedOut] = createSignal(false, {
-    ownedWrite: true,
-  });
-  const waitingForFeed = createMemo(
-    () => reconciling() && r.record()?.job?.phase === "published",
-  );
-  createEffect(
-    () => waitingForFeed(),
-    (waiting) => {
-      setReconcileTimedOut(false);
-      if (!waiting) return;
-      const timer = setTimeout(() => setReconcileTimedOut(true), waitMs);
-      return () => clearTimeout(timer);
-    },
-  );
-  // A failed or held snapshot without a current job answer is not a
-  // confirmed refusal. A stalled job can be set aside, never retired here.
-  // Ignore observation times: another identical poll is not progress.
-  const stalledAt = createMemo(() => {
-    const draft = r.record(), job = draft?.job, view = selectedItem()?.view;
-    if (!draft?.jobId || draft.submissionId !== r.selectedId() ||
-        (view?.status !== "reconciling" && view?.status !== "processing") ||
-        job?.phase === "published" || (job && songSavedOnServer(job))) return;
-    if (view.status === "processing" && !selectedItem()?.slow && job && job.phase !== "uncertain" &&
-        RUNNING_PHASES.includes(job.phase)) return;
-    return JSON.stringify([draft.jobId, job?.phase, job?.catalog?.state, job?.catalog?.stage, job?.progress?.completed,
-      job?.steps?.map(step => [step.key, step.state])]);
-  });
-  const [stalled, setStalled] = createSignal<string | undefined>(undefined, { ownedWrite: true });
-  createEffect(
-    () => stalledAt(),
-    (progress) => {
-      setStalled(undefined);
-      if (!progress) return;
-      const timer = setTimeout(() => setStalled(progress), waitMs);
-      return () => clearTimeout(timer);
-    },
-  );
-  /** The list has the song. That can be before its job has ended. */
-  const listed = () => {
-    const id = r.record()?.submissionId;
-    return !!id && r.items().find((item) => item.submissionId === id)?.view.status === "published";
-  };
-  /** The saved copy, when the job has ended one way or the other. */
-  const finished = () => {
-    const saved = r.record();
-    return (
-      (!reconciling() || reconcileTimedOut()) &&
-      !!saved?.job &&
-      (listed() || ["held", "failed", "published"].includes(saved.job.phase)) &&
-      !saved.pending &&
-      capability().allowed
-    );
-  };
-  /** On the chain and not listed yet: the saved copy has nothing left to do. */
-  const onChain = () => {
-    const job = r.record()?.job;
-    return !!job && !(job.steps && waitingForFeed() && !reconcileTimedOut()) &&
-      songSavedOnServer(job) && capability().allowed;
-  };
-  /** Posted and not seen in the list yet: it says so, whatever the job does next. */
-  const awaitingList = () => {
-    const draft = r.record();
-    return (
-      draft?.job?.posted === true && !listed()
-    );
-  };
-  const startAgain = () => {
-    void r.closeSaved().catch(() => {});
-  };
-  /** Where the saved copy stands, for the form's footer. */
+  const edit = () => { void r.edit().catch(() => {}); };
+  // Once a job exists its own screen owns both the words and the actions.
   const saved = (): SavedSong | undefined => {
     const draft = r.record();
-    if (!draft) return undefined;
-    if (finished() && !awaitingList())
-      return {
-        kind: "finished",
-        published: listed() || draft.job!.phase === "published",
-        held: draft.job!.phase === "held" ? songHoldText(draft.job!.errorCode) : null,
-        reason: songFailureSentence(draft.job!.errorCode),
-        startAgain,
-      };
-    if (onChain()) return { kind: "saved", startAgain };
-    // The server has it: the song's own screen says where it is.
-    if (draft.jobId) return undefined;
+    if (!draft || draft.jobId) return;
     if (draft.pending === "seal") return { kind: "unconfirmed", another: r.another };
-    return { kind: "unposted", failed: r.postFailed(), startAgain };
+    return { kind: "unposted", failed: r.postFailed(), startAgain: edit };
   };
   const port: SongComposerPort = {
     owner: r.observer,
@@ -458,21 +365,9 @@ function CommunityHostView(
     },
     unresolved: () => r.busy(), // The close callback pauses; it never discards this obligation.
     publish: () => r.post(input()),
-    setAside: (submissionId) =>
-      submissionId === r.record()?.submissionId && stalled() && stalled() === stalledAt() && capability().allowed
-        ? r.another : undefined,
-    startAgain: (submissionId) => {
-      if (r.record()?.submissionId !== submissionId) return;
-      const view = r.items().find(item => item.submissionId === submissionId)?.view;
-      if (view?.status === "published") {
-        // Feed proof can give a link without a final job receipt.
-        const job = r.record()?.job;
-        return job?.posted || job?.phase === "published" ? undefined : r.another;
-      }
-      if (view?.status === "processing_failed" && view.reasonCode === "publication_job_not_found")
-        return r.another;
-      if (finished() || onChain()) return startAgain;
-    },
+    actions: id => id === r.record()?.submissionId && !r.busy() && capability().allowed
+      ? { edit, another: r.another, elapsed: r.elapsed().has(id), unchecked: r.unchecked() === id }
+      : undefined,
     render: (events) => (
       <CommunitySongComposer
         {...composer}

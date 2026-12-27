@@ -92,6 +92,8 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
   communityId: string;
   kind: "song" | "media";
   validate(value: T): void;
+  /** A progress update under the same lock leaves open forms current. */
+  sameRelease?(before: T, after: T): boolean;
   signal?: AbortSignal;
   platform?: BrowserStoragePlatform;
 }): ScopedStorage<T> & { revision(): number | null } {
@@ -176,8 +178,8 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
     if (!held || revision === null)
       throw new Error("Load the scoped revision before changing a release.");
     if (value) validate(value);
-    const expected = revision,
-      next = expected + 1;
+    const expected = revision;
+    let next = expected + 1;
     if (!Number.isSafeInteger(next))
       throw new Error("Browser storage revision exhausted.");
     const db = await open();
@@ -197,6 +199,8 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
             return;
           }
           try {
+            const before = request.result?.value;
+            if (before && value && options.sameRelease?.(before, value)) next = expected;
             const put = store.put(
               { revision: next, value } satisfies Cell<T>,
               key,

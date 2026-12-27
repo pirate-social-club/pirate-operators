@@ -16,6 +16,7 @@ export type SongSubmissionView =
       /** Server-reported reason code when reconciling/paused, if any. */
       readonly reasonCode?: string | null;
       readonly progress?: SongPublishProgress;
+      readonly confirmed?: true;
       readonly steps?: readonly PostingStep[];
       readonly observedAt?: number;
     }
@@ -46,6 +47,7 @@ export type SongSubmissionView =
         | "publication_outdated_posted"
         | "publication_posted";
       readonly progress?: SongPublishProgress;
+      readonly confirmed?: true;
       readonly steps?: readonly PostingStep[];
       readonly observedAt?: number;
     }
@@ -63,6 +65,7 @@ export type SongSubmissionView =
     }
   | {
       readonly status: "published";
+      readonly jobMissing?: true;
       readonly submissionId: string;
       readonly postHref: string;
       readonly karaokePending?: true;

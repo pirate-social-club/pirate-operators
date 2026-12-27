@@ -247,7 +247,14 @@ export function createSongObservationMachine(
         },
       },
       unanswered: {
-        entry: assign({ failures: ({ context }) => context.failures + 1 }),
+        entry: assign({
+          failures: ({ context }) => context.failures + 1,
+          // A previous refusal cannot authorize an edit after losing the job.
+          view: ({ context: { view } }): SongSubmissionView =>
+            view.status === "processing_failed" && !view.retryable
+              ? { status: "reconciling", submissionId: view.submissionId, resumable: false }
+              : view,
+        }),
         always: [
           { guard: ({ context }) => context.again, target: "reading" },
           { target: "waiting" },

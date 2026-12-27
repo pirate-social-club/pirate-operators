@@ -46,6 +46,7 @@ import {
 
 /** A validation message written for the song form. */
 export class SongFormError extends Error {}
+const CHANGED = "This song changed in another tab. Check it and press Post again.";
 /** The community is still working on an earlier attempt, or clearing it away. */
 export const STILL_FINISHING = "Still finishing the last upload. Try again in a few minutes.";
 /** The author stopped the post, or left while it was running. Nothing went wrong. */
@@ -163,6 +164,12 @@ export function createBrowserSongStorage(
     accountId: owner.accountId,
     communityId: owner.communityId,
     kind: "song",
+    // New posts and edits take new request IDs. An unfinished upload can
+    // also change its cover. Polls, including those below it, do neither.
+    sameRelease: (before, after) =>
+      before.requestId === after.requestId &&
+      before.cover?.sha256 === after.cover?.sha256 &&
+      before.artist?.name === after.artist?.name,
     signal: owner.signal,
     platform,
     validate: (value) => {
@@ -190,7 +197,7 @@ export function createBrowserSongStorage(
   // lock may be upload or validation failures and need their own handling.
   function storageError(failure: unknown, message: string): never {
     throw new SongFormError(failure instanceof ReleaseChanged
-      ? "This song changed in another tab. Reload to continue."
+      ? CHANGED
       : message);
   }
   const decodeDraft = (draft: StoredSongDraft): CommunitySongDraft => {
@@ -252,18 +259,9 @@ export function createBrowserSongStorage(
         : {}),
     };
   };
-  // The scoped store clears its revision when it releases the lock. Keep
-  // the last one seen here for a form opened between storage operations.
-  let seenRevision: number | null = null;
   return {
-    exclusive: work => store.exclusive(async () => {
-      try {
-        return await work();
-      } finally {
-        seenRevision = store.revision() ?? seenRevision;
-      }
-    }),
-    revision: () => store.revision() ?? seenRevision,
+    exclusive: store.exclusive,
+    revision: store.revision,
     load: () =>
       store
         .load()
@@ -366,14 +364,15 @@ function waitsOnPermission(
  * provider or synthesized receipt. */
 export class CommunitySongController {
   private record: CommunitySongDraft | null = null;
-  private setAside?: { requestId: string; revision: number | null | undefined };
+  // The form owns this revision, independently of the jobs watching the
+  // same slot. A tombstone also has a revision, even for a blank form.
+  private formRevision?: number | null;
+  private setAside = false;
   another() {
     const draft = this.require();
     if (this.busy || (!draft.jobId && draft.pending !== "seal")) throw new SavedCopyGone();
     // Keep the original in storage until we can save both atomically.
-    // Closing another song can restore this exact request ID. Only the
-    // original browser revision identifies what this form started from.
-    this.setAside = { requestId: draft.requestId, revision: this.store.revision?.() };
+    this.setAside = true;
     this.record = null;
   }
   // Keep the last conflict separate from the editable copy in this.record.
@@ -445,12 +444,17 @@ export class CommunitySongController {
         this.assertActive();
         // A confirmed new post saves directly from the open editing form.
         // Announcing an empty slot first would erase the form before that save.
-        if (decision === "keep editing") return await work();
-        this.conflict = undefined;
-        this.record = saved;
-        this.changed(saved);
-        this.assertActive();
-        return await work();
+        if (decision !== "keep editing") {
+          this.conflict = undefined;
+          this.record = saved;
+          this.changed(saved);
+          this.assertActive();
+        }
+        try {
+          return await work();
+        } finally {
+          this.formRevision = this.store.revision?.();
+        }
       });
     } finally {
       this.busy = false;
@@ -679,7 +683,7 @@ export class CommunitySongController {
   }
   restore() {
     return this.exclusive(async () => {
-      this.setAside = undefined;
+      this.setAside = false;
       // An accepted job has nothing left to upload. Reading the uploads again
       // would only let a failed read keep the song from being watched.
       if (this.record?.submissionId && !this.record.jobId)
@@ -944,15 +948,24 @@ export class CommunitySongController {
     let cover: SavedCover | undefined;
     let previous: CommunitySongDraft | undefined;
     const check = async (current: CommunitySongDraft | null) => {
-      if (this.setAside) {
-        if (!current || current.requestId !== this.setAside.requestId ||
-            this.setAside.revision == null || this.store.revision?.() !== this.setAside.revision)
-          throw new SongFormError("This song changed in another tab. Reload to continue.");
-        previous = current;
-        return "keep editing" as const;
-      }
+      const revision = this.store.revision?.();
+      const openForm = !held && step === "post" && this.formRevision != null;
       const editing = step === "post" && held?.editing;
       const conflict = editing ? this.conflict : undefined;
+      const reviewed = revision != null && revision === this.formRevision;
+      if (reviewed && (openForm || (conflict && current))) {
+        previous = current ?? undefined;
+        return "keep editing" as const;
+      }
+      if (openForm) {
+        // An ordinary form may still follow an identical submission below.
+        // A reviewed different song can be closed as the prompt suggested.
+        const closed = this.conflict && revision === this.formRevision! + 1;
+        if (this.setAside || (!current && !closed)) {
+          this.formRevision = revision;
+          throw new SongFormError(CHANGED);
+        }
+      }
       // If the other tab already closed, the open copy can tell us what
       // changed here, but not whether or what the other tab posted.
       const saved = current ?? conflict?.song ?? (editing ? held : null);
@@ -974,20 +987,23 @@ export class CommunitySongController {
       // Post, also refuse a return to the original, including its cover.
       if (!current && held && matches(held) &&
           (cover?.sha256 ?? null) === (held.cover?.sha256 ?? null)) return;
-      if (!matches(saved) || (!canChangeCover && cover !== saved.cover)) {
+      if (((openForm || editing) && current && !current.jobId) ||
+          !matches(saved) || (!canChangeCover && cover !== saved.cover)) {
         this.assertActive();
         if (!current) {
           // A missing slot alone is never consent to recreate a draft. Check
           // again on the next Post in case the author reverted to that song.
-          if (conflict?.prompted) return "keep editing" as const;
+          if (conflict?.prompted && reviewed) return "keep editing" as const;
+          this.formRevision = revision;
           this.conflict = { song: saved, prompted: true };
           throw new SongFormError(
             "This draft is now only in this tab. The song may already be posted. Review your edits and press Post again to publish as a new song.",
           );
         }
-        if (editing) this.conflict = { song: saved, prompted: false };
+        this.conflict = { song: saved, prompted: false };
+        this.formRevision = revision;
         throw new SongFormError(
-          "A different song or version is saved in another tab. Keep this tab open. Finish and close the saved song there, then press Post here.",
+          "A different song or version is saved in another tab. Finish and close it there, or check your recording and press Post again.",
         );
       }
     };
@@ -1000,7 +1016,7 @@ export class CommunitySongController {
       try {
         if (!this.record || this.record.editing) {
           await this.saveNew(input, previous);
-          this.setAside = undefined;
+          this.setAside = false;
         } else if (input && !this.record.jobId && cover !== this.record.cover)
           await this.save({
             ...this.record, cover,
@@ -1064,7 +1080,7 @@ export class CommunitySongController {
     }, async saved => {
       if (held && (held.requestId !== saved?.requestId || held.cover?.sha256 !== saved.cover?.sha256 ||
           held.artist?.name !== saved.artist?.name))
-        throw new SongFormError("This song changed in another tab. Reload to continue.");
+        throw new SongFormError(CHANGED);
     });
   }
   /** Post: save, upload and publish under one lock, so that a stop at any
@@ -1137,46 +1153,12 @@ export class CommunitySongController {
       throw new Error("Published feed/proof identity changed.");
     return true;
   }
-  private async observeSaved(
-    signal?: AbortSignal,
-  ): Promise<SongSubmissionView> {
-    const draft = this.require();
-    if (!draft.jobId || !draft.submissionId)
-      throw new Error("Publication job is not confirmed.");
-    let answer: CommunityJobView;
-    try {
-      answer = await this.http<CommunityJobView>(
-        `/api/jobs/${encodeURIComponent(draft.jobId)}`,
-        { headers: { "x-pirate-posting-steps": "1" } },
-        signal,
-      );
-    } catch (failure) {
-      this.assertActive();
-      if (!(failure instanceof CommunityPortError) || failure.status !== 404 ||
-          failure.code !== "publication_job_not_found") throw failure;
-      // An absent account job is not a refusal. Keep its receipt and files.
-      // Even the owned upload read cannot rule out publication or a charge.
-      const listed = await this.provedInFeed(draft, true, signal).catch(() => false);
-      this.assertActive();
-      if (listed) return {
-        status: "published", submissionId: draft.submissionId,
-        postId: draft.postId!, postHref: `/#song-${draft.postId}`,
-      };
-      if (draft.job && (songSavedOnServer(draft.job) ||
-          ["published", "held", "failed"].includes(draft.job.phase))) throw failure;
-      return {
-        status: "processing_failed", submissionId: draft.submissionId,
-        reasonCode: failure.code, retryable: false,
-      };
-    }
-    const detailed = Array.isArray(answer.steps) && answer.steps.length > 0;
-    // An older server without steps can omit "posted". A detailed answer
-    // without it means the song is no longer confirmed on the chain.
-    const unposted = detailed && answer.posted !== true;
-    const job: CommunityJobView =
-      !unposted && draft.job?.posted === true && draft.job.jobId === answer.jobId
-        ? { ...answer, posted: true }
-        : answer;
+  private async readJob(draft: CommunitySongDraft, signal?: AbortSignal) {
+    const job = await this.http<CommunityJobView>(
+      `/api/jobs/${encodeURIComponent(draft.jobId!)}`,
+      { headers: { "x-pirate-posting-steps": "1" } },
+      signal,
+    );
     // A page opened before an update must survive what the server says after it.
     // The job's identity and what may be resumed are held to what this page
     // knows; a phase or a reason it does not know reads as running.
@@ -1198,6 +1180,43 @@ export class CommunitySongController {
         ))
     )
       throw new Error("Job reply changed saved publication authority.");
+    return job;
+  }
+
+  private async observeSaved(
+    signal?: AbortSignal,
+  ): Promise<SongSubmissionView> {
+    const draft = this.require();
+    if (!draft.jobId || !draft.submissionId)
+      throw new Error("Publication job is not confirmed.");
+    let answer: CommunityJobView;
+    try {
+      answer = await this.readJob(draft, signal);
+    } catch (failure) {
+      this.assertActive();
+      if (!(failure instanceof CommunityPortError) || failure.status !== 404 ||
+          failure.code !== "publication_job_not_found") throw failure;
+      // An absent account job is not a refusal. Keep its receipt and files.
+      // Even the owned upload read cannot rule out publication or a charge.
+      const listed = await this.provedInFeed(draft, true, signal).catch(() => false);
+      this.assertActive();
+      if (listed) return {
+        status: "published", submissionId: draft.submissionId, jobMissing: true,
+        postId: draft.postId!, postHref: `/#song-${draft.postId}`,
+      };
+      return {
+        status: "processing_failed", submissionId: draft.submissionId,
+        reasonCode: failure.code, retryable: false,
+      };
+    }
+    const detailed = Array.isArray(answer.steps) && answer.steps.length > 0;
+    // An older server without steps can omit "posted". A detailed answer
+    // without it means the song is no longer confirmed on the chain.
+    const unposted = detailed && answer.posted !== true;
+    const job: CommunityJobView =
+      !unposted && draft.job?.posted === true && draft.job.jobId === answer.jobId
+        ? { ...answer, posted: true }
+        : answer;
     await this.save({
       ...this.require(),
       job,
@@ -1238,6 +1257,7 @@ export class CommunitySongController {
           submissionId: job.submissionId,
           resumable: false,
           reasonCode: null,
+          ...(saved ? { confirmed: true as const } : {}),
           ...(!detailed ? progress : {}),
         };
       };
@@ -1319,7 +1339,7 @@ export class CommunitySongController {
         (job.postedAt != null && (job.observedAt ?? 0) - job.postedAt >= 60_000)) return receipt;
     return {
       status: "processing", submissionId: job.submissionId, phase: "publish",
-      steps: job.steps, observedAt: job.observedAt,
+      steps: job.steps, observedAt: job.observedAt, confirmed: true,
       ...(receipt.status === "published" ? { postHref: receipt.postHref } : {}),
     };
   }
@@ -1360,6 +1380,24 @@ export class CommunitySongController {
       retry: (signal) => this.resume(signal),
     };
   }
+  /** Called under the browser lock. A saved receipt can explain a wait,
+   * but only this answer can release the recording or its request key. */
+  private async checkEnding(draft: CommunitySongDraft, action: "edit" | "close") {
+    if (!draft.jobId) {
+      if (action === "edit" && draft.pending !== "seal") return;
+      throw new SongFormError("This song was already sent.");
+    }
+    const job = await this.readJob(draft);
+    this.assertActive();
+    const refused = job.phase === "held" || job.phase === "failed";
+    if (action === "edit") {
+      if (refused && !job.posted && !draft.pending && songFailureSentence(job.errorCode)) return;
+      throw new Error("This song was already sent.");
+    }
+    if (!songSavedOnServer(job) && (draft.pending || !(refused || job.phase === "published")))
+      throw new Error("The saved release has not reached a known closure point.");
+  }
+
   /** Edit song: give up what was sent, and keep what the form holds, so that a
    * reload finds it. Only for a song that was never sent to be published, or
    * that ended with a reason proving it was not. Another tab may have finished
@@ -1371,12 +1409,7 @@ export class CommunitySongController {
       if (held && held.requestId !== this.record.requestId)
         throw new SongFormError("This song was changed in another tab.");
       const { submissionId, postId, jobId, job, cover: before, ...kept } = this.record;
-      const refused =
-        !!job && ["held", "failed"].includes(job.phase) && job.posted !== true &&
-        !kept.pending && songFailureSentence(job.errorCode) !== null;
-      // A publish request whose reply was lost may still post the song.
-      if (jobId ? !refused : kept.pending === "seal")
-        throw new SongFormError("This song was already sent.");
+      await this.checkEnding(this.record, "edit");
       const chosen = await savedCover(undefined, cover, source);
       await this.save({
         ...kept,
@@ -1403,13 +1436,7 @@ export class CommunitySongController {
       const draft = this.record;
       // Another tab's newer song stays where it is.
       if (held && held.requestId !== draft.requestId) throw new SavedCopyGone();
-      const ended =
-        !!draft.job && ["held", "failed", "published"].includes(draft.job.phase) && !draft.pending;
-      // A song that is already on the chain needs nothing more from this browser.
-      if (!draft.jobId || !draft.job || !(ended || songSavedOnServer(draft.job)))
-        throw new Error(
-          "The saved release has not reached a known closure point.",
-        );
+      await this.checkEnding(draft, "close");
       if (draft.previous) await this.store.save(draft.previous);
       else await this.store.remove();
       this.record = null;
