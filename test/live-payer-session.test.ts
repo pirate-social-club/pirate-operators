@@ -826,18 +826,18 @@ test("return review and reopening after release: " + history, async t => {
     async get(key: string) { return objects.has(key) ? new Response(objects.get(key)) : null; },
     async list() { return { delimitedPrefixes: [], truncated: false }; },
   } as unknown as R2Bucket;
-  const mount = async (sql: typeof source, returned: boolean) => {
+  const mount = async (sql: typeof source, returned: boolean, at = now) => {
     const db = sql as unknown as D1Database;
-    const app = await site(undefined, { community: { db, media, dispose: async () => {} }, owner: firstOwner, now });
+    const app = await site(undefined, { community: { db, media, dispose: async () => {} }, owner: firstOwner, now: at });
     app.hold.on = returned;
     app.ports.liveStartAdmission = liveOrders(db, firstOwner, {
       async observe(order) {
         if (history === "unpaid") return null;
-        return snapshot(order, now, finalized ? 21 : 19, 30, undefined,
+        return snapshot(order, at, finalized ? 21 : 19, 30, undefined,
           returned && history === "expired storage" ? 0 : 600_000);
       },
       async checkLocal() { return true; },
-    }, () => now).admission;
+    }, () => at).admission;
     const quote = app.ports.liveOrderQuote!;
     app.ports.liveOrderQuote = async scope => ({
       ...await quote(scope), order: "0x" + String(++quotes).padStart(64, "5"),
@@ -999,4 +999,35 @@ test("return review and reopening after release: " + history, async t => {
   assert.deepEqual(before.lostLives, expected);
   assert.deepEqual(released.lostLives, expected);
   assert.deepEqual((await view()).lostLives, expected);
+
+  if (history === "unpaid") {
+    // The old quote expires with no receipt. Its payment is observed only
+    // after an unrelated new order has been reserved and paid.
+    const at = now + 700_000, later = await mount(db, true, at);
+    const fresh = await later.invitation(later.broadcaster, "return-invite-003");
+    await later.read(await later.post(fresh.path, await later.session(fresh.link)));
+    const sharing = await later.read(await later.post("/api/live/setup/" + fresh.id + "/payment-link", later.broadcaster));
+    const pay = sharing.sponsorUrl!.split("/").at(-1)!;
+    const authorized = await later.session("live-payment/" + pay);
+    assert.ok((await later.read(await later.call("/api/live/payment-review/" + pay, authorized))).funding);
+    let oldArrived = false;
+    later.ports.liveStartAdmission = liveOrders(later.db, firstOwner, {
+      async observe(order) {
+        const copied = order.order.endsWith("1");
+        if (copied && !oldArrived) return null;
+        return snapshot(order, at, 21, 30, copied ? undefined : `0x${"8".repeat(64)}`, 600_000);
+      },
+      async checkLocal() { return true; },
+    }, () => at).admission;
+    const paid = () => later.post("/api/live/payment-confirmation/" + pay, authorized).then(r => later.read(r));
+    assert.equal((await paid()).phase, "ready");
+    oldArrived = true;
+    const original = await later.read(await later.post(confirm, await later.session(payment)));
+    assert.equal(original.tx, "0x" + "6".repeat(64));
+    assert.notEqual(original.phase, "ready");
+    assert.equal((await paid()).second, undefined);
+    assert.equal((await later.read(await later.call("/api/live/reserved-setup", later.broadcaster))).setupId, fresh.id);
+    assert.deepEqual((await view()).lostLives, expected);
+    await later.read(await later.start(fresh.id), 201);
+  }
 });

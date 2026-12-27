@@ -295,9 +295,10 @@ async function releaseOrder(
   insist(await releasedOrder(env.MEDIA, communityId, setupId, order, tx), "live_payment_unavailable", 503);
   return true;
 }
-// Selection only reads the records. A new reservation also rechecks an order
-// that blocks it, since its sponsor cannot verify another sponsor's purchase.
-async function releasedOrders(
+// A copied purchase is neither available nor released. Keep it out of host
+// selection and second-storage promises, but never pass it as a release to
+// the reservation insert. Only current orders can earn a new release.
+async function paidOrderHolds(
   env: LiveEnv, communityId: string, accountId: string, hostWallet: string, owner: string,
   recheck?: LiveStartAdmission,
 ) {
@@ -307,21 +308,29 @@ async function releasedOrders(
         WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id AND b.admission_state<>'unpublished')`)
     .bind(communityId, accountId, hostWallet, owner)
     .all<{ setup_id: string; nonce: string; tx: string }>();
-  async function released(row: typeof results[number]) {
-    const { setup_id: setupId, nonce: order, tx } = row;
-    if (await releasedOrder(env.MEDIA, communityId, setupId, order, tx)) return true;
-    if (!recheck?.confirm) return false;
-    const hold = await returnHold(env);
-    if (hold && (await readJson<StoredLiveSetup>(env.MEDIA, key(communityId, setupId)))?.returnId !== hold.returnId) return false;
+  const released: string[] = [], copied: string[] = [], current = new Set<string>();
+  const hold = results.length ? await returnHold(env) : null;
+  for (const { setup_id: setupId, nonce: order, tx } of results) {
+    if (await releasedOrder(env.MEDIA, communityId, setupId, order, tx)) {
+      released.push(order);
+      continue;
+    }
+    if (hold && (await readJson<StoredLiveSetup>(env.MEDIA, key(communityId, setupId)))?.returnId !== hold.returnId) {
+      copied.push(order);
+      continue;
+    }
+    current.add(order);
+    if (!recheck?.confirm) continue;
     const result = await recheck.confirm({ communityId, setupId, accountId, hostWallet }, order, hostWallet, accountId)
       .catch(() => null);
     // An outage or an incomplete reading leaves the paid order in place.
-    return !!result && "tx" in result && result.tx === tx && !!result.short &&
-      await releaseOrder(env, { communityId, setupId, order }, tx, result.short);
+    if (result && "tx" in result && result.tx === tx && result.short &&
+      await releaseOrder(env, { communityId, setupId, order }, tx, result.short)) {
+      current.delete(order);
+      released.push(order);
+    }
   }
-  const names: string[] = [];
-  for (const row of results) if (await released(row)) names.push(row.nonce);
-  return names;
+  return { released, copied, current };
 }
 
 // A signed payment can be mined long after its price expires, with nobody left to
@@ -392,17 +401,12 @@ async function otherPaid(
   const scope = [env, communityId, accountId, hostWallet, owner] as const;
   // A late payment is recorded when it is read. Ask only if a wallet was opened.
   if ((await openedPayments(env, link, now())).any) await latePayment(...scope, now, reader).catch(() => null);
-  let released = await releasedOrders(...scope);
-  const count = await env.DB.prepare(`SELECT COUNT(*) AS n FROM live_paid_orders o
-    WHERE community_id=? AND account_id=? AND host_wallet=? AND owner=? AND tx IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM live_broadcasts b
-        WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id AND b.admission_state<>'unpublished')`)
-    .bind(communityId, accountId, hostWallet, owner).first<{ n: number }>();
-  if ((count?.n ?? 0) - released.length < 2) return undefined;
+  let holds = await paidOrderHolds(...scope);
+  if (holds.current.size < 2) return undefined;
   const funded = new Map<string, number>();
   if (knownFundedUntilMs !== undefined) funded.set(order, knownFundedUntilMs);
   if (reader.confirm) {
-    released = await releasedOrders(...scope, {
+    holds = await paidOrderHolds(...scope, {
       ...reader,
       confirm: async (binding, candidate, actor, account) => {
         if (candidate === order) return null;
@@ -413,7 +417,7 @@ async function otherPaid(
       },
     });
   }
-  return secondStorage(env, link, order, released, forHost, now(), async (setupId, candidate) => {
+  return secondStorage(env, link, order, holds.current, forHost, now(), async (setupId, candidate) => {
     const cached = funded.get(candidate);
     if (cached !== undefined) return cached;
     const purchase = await reader.read({ communityId, setupId, accountId, hostWallet }).catch(() => null);
@@ -459,7 +463,8 @@ async function currentReservedSetup(
     if (hold && (await readJson<StoredLiveSetup>(env.MEDIA, key(communityId, late.setupId)))?.returnId !== hold.returnId) return null;
     return { ...late, unpurchased: false };
   }
-  const released = JSON.stringify(await releasedOrders(env, communityId, accountId, hostWallet, owner));
+  const { released, copied } = await paidOrderHolds(env, communityId, accountId, hostWallet, owner);
+  const excluded = JSON.stringify([...released, ...copied]);
   // Finality can arrive after a reservation has expired. Recover the oldest
   // paid order first, whenever it was mined, with the active unpaid one last.
   async function next() {
@@ -472,11 +477,11 @@ async function currentReservedSetup(
             OR (b.admission_state='preparing' AND
               COALESCE(json_extract(b.broadcast_json,'$.hostCapture.lastAtMs'),0)+${LIVE_SILENCE_MS + LIVE_GRACE_MS}>?)))
       ORDER BY (o.tx IS NULL), o.expires_ms, o.setup_id
-      LIMIT 1`).bind(communityId, accountId, hostWallet, owner, now(), released, Date.now())
+      LIMIT 1`).bind(communityId, accountId, hostWallet, owner, now(), excluded, Date.now())
       .first<{setup_id: string; nonce: string; tx: string | null}>();
   }
   const row = await next();
-  if (!row || typeof row.setup_id !== "string" || !/^[a-f0-9-]{36}$/.test(row.setup_id)) return null;
+  if (!row || (row.tx === null && copied.length) || typeof row.setup_id !== "string" || !/^[a-f0-9-]{36}$/.test(row.setup_id)) return null;
   const setupId = row.setup_id;
   const setup = await readJson<StoredLiveSetup>(env.MEDIA, key(communityId, setupId));
   if (!setup || !setupForOrder(setup, { setupId, communityId, accountId, owner }) ||
@@ -1161,7 +1166,8 @@ export async function communityLiveApi(
     async () => {
       await requireLatestInvitation(env, setup);
       const scope = [env, context.communityId, setup.accountId, hostWallet, owner] as const;
-      const released = await releasedOrders(...scope, paidStart);
+      const { released, copied } = await paidOrderHolds(...scope, paidStart);
+      insist(!copied.length, "live_reservation_unavailable", 409);
       // The insert itself refuses beside a known order. Only an expired one needs the chain.
       if (paidStart && !await currentReservedSetup(...scope, now)) {
         // Read before the chain, so that a payment cannot arrive between the two.
