@@ -336,7 +336,9 @@ async function installedSite(t: TestContext) {
   const service = join(base, "service.json"), profile = join(base, "profile.json");
   const admission = join(base, "admission.json"), original = join(base, "web2-original.json");
   await mkdir(join(base, "service-secrets"), { mode: 0o700 });
-  await writeFile(profile, JSON.stringify({ frontPort: 4100, innerPort: 4101 }), { mode: 0o600 });
+  const selectWizard = (wizardDirectory: string) =>
+    writeFile(profile, JSON.stringify({ frontPort: 4100, innerPort: 4101, wizardDirectory }), { mode: 0o600 });
+  await selectWizard(join(base, "wizard"));
   await writeFile(admission, JSON.stringify(signed({ expiresAt: 1_900_000_000_000 })), { mode: 0o600 });
   await writeFile(original, JSON.stringify(signed({ draft: { enrollment: { communityId: "0x" + "aa".repeat(32) } } })), { mode: 0o600 });
 
@@ -365,7 +367,7 @@ async function installedSite(t: TestContext) {
     return JSON.parse((await going).stdout) as Record<string, unknown>;
   };
 
-  return { base, askFacts };
+  return { base, askFacts, selectWizard };
 }
 
 // An interrupted preparation could forget a primary, accept a boolean as a
@@ -385,7 +387,7 @@ test("primary Handshake preparation and the last check before shutdown compare e
   const facts = await askFacts(undefined, false, ingress, origin);
   const primary = { name, tlsCertSha256: leaf.tlsCertSha256, allowedSpkiSha256 };
   const names = { hns: true, ens: false, primary };
-  const read = async (current: object, stage: "first" | "repeat" | "switch") => {
+  const read = async (current: object, stage: "first" | "repeat" | "switch" | "interrupted" | "rolled_back") => {
     const { stdout } = await run(python, ["-I", "-B", "-c", `
 import json, sys, tempfile
 from pathlib import Path
@@ -412,8 +414,16 @@ try:
             h.state = Path(directory)
             if stage == "repeat":
                 h.save = unexpected
+            if stage in ("interrupted", "rolled_back"):
+                h.done.update(window={}, candidate={}, owner={})
+                if stage == "rolled_back":
+                    h.save_stage("rolled_back")
+                    h.save_stage("ready")
+                attempt = h.attempt()
             step.look()
             saved = h.done if stage == "repeat" else json.loads((h.state / "steps.json").read_text())
+            if stage in ("interrupted", "rolled_back"):
+                assert saved["attempt"] > attempt and not {"window", "candidate", "owner"}.intersection(saved)
             print(json.dumps(["prepared", saved["facts"]]))
 except base.Stop as stop:
     print(json.dumps([stop.reason, stop.facts.get("checkedPrimary")]))
@@ -449,11 +459,22 @@ except base.Stop as stop:
       { ...facts, serverIpv4: "192.0.2.11", primaryPlacement: placement(name, allowedSpkiSha256, "192.0.2.11") },
       { ...facts, primaryPlacement: { ...placement(name, allowedSpkiSha256), ingressSha256: "d".repeat(64) } },
       changed({ tlsCertSha256: "a".repeat(64) }), changed({ allowedSpkiSha256: [...leaf.allowedSpkiSha256, "c".repeat(64)] }),
-      changed({ allowedSpkiSha256: [...allowedSpkiSha256].reverse() }), { ...facts, names: { ...names, ens: true } },
+      changed({ allowedSpkiSha256: [...allowedSpkiSha256].reverse() }),
       { ...changed({ name: "other.hns-test" }), origin: "https://other.hns-test" },
       await askFacts(undefined, false, { hnsRedirect: leaf }, origin), await askFacts(undefined, false, {}, origin),
     ]) assert.deepEqual(await read(different, stage), ["installed_site_changed", null]);
   }
+  // Connecting a bot or adding ENS invalidates the approval. A plain repeat
+  // must be able to record the new facts and start a fresh attempt.
+  for (const updated of [
+    { ...facts, telegram: { botId: "12345", generation: 1 } },
+    { ...facts, names: { ...names, ens: true } },
+  ]) {
+    assert.deepEqual(await read(updated, "switch"), ["installed_site_changed", null]);
+    for (const stage of ["interrupted", "rolled_back"] as const)
+      assert.deepEqual(await read(updated, stage), ["prepared", updated]);
+  }
+
   // The host reads the prepared request again before offering it for approval.
   const { stdout } = await run(python, ["-I", "-B", "-c", `
 import json, sys
@@ -484,7 +505,7 @@ print("checked request")
 
 // A primary must never be offered another name or mistaken for the optional redirect.
 test("primary Handshake upgrade facts keep the verified name and refuse unsupported upgrades", async t => {
-  const { base, askFacts } = await installedSite(t);
+  const { base, askFacts, selectWizard } = await installedSite(t);
   const name = "site.hns-test", origin = "https://" + name;
   const entrance = await createRedirectLeaf(base, name);
   const ingress = {
@@ -519,6 +540,16 @@ except base.Stop as stop: print(stop.reason)`, parts, JSON.stringify(primary)]);
   await writeFile(journal, JSON.stringify({ request }));
   assert.deepEqual(await facts(), primary);
   await assert.rejects(askFacts(undefined, false, {}, origin), /web2_original_selection_changed/);
+  // The service would read another request at the same URL. Even matching
+  // requests cannot make two different Wizard directories interchangeable.
+  const other = join(base, "other-wizard");
+  await mkdir(other, { mode: 0o700 });
+  await selectWizard(other);
+  for (const saved of [{ origin }, request]) {
+    await writeFile(join(other, "web2-wizard-original.json"), JSON.stringify({ request: saved }), { mode: 0o600 });
+    await assert.rejects(facts(), /web2_upgrade_wizard_directory_changed/);
+  }
+  await selectWizard(wizard);
   await rm(journal);
   await assert.rejects(facts({ hnsRedirect: entrance }), /hns_primary_selection_invalid/);
   await assert.rejects(facts({ tls: { kind: "hns-primary", entrance: { ...entrance, allowedSpkiSha256: ["0".repeat(64)] } } }),
@@ -583,6 +614,20 @@ for phase in [*model["ROTATED"], "starting", None]:
     assert command(s) == 5 and web not in s.running and web not in s.on, (phase, s.said)
     s.restart()
     s.answers.reverse()
+    # Keep the correct generation, root and address. Change one field per boot.
+    installed = s.answers[generation - 1]
+    names, placement = installed["names"], installed["primaryPlacement"]
+    primary = names["primary"]
+    for changed in [
+        dict(installed, names=dict(names, primary=dict(primary, tlsCertSha256="a" * 64))),
+        dict(installed, names=dict(names, primary=dict(primary, allowedSpkiSha256=[primary["allowedSpkiSha256"][0], "b" * 64]))),
+        dict(installed, primaryPlacement=dict(placement, ingressSha256="d" * 64)),
+    ]:
+        s.answers[generation - 1] = changed
+        assert command(s, "--continue") == 5 and "installed_site_changed" in s.said, (phase, s.said)
+        assert web not in s.running and web not in s.on, phase
+        s.restart()
+    s.answers[generation - 1] = installed
     assert command(s, "--continue") == code and s.boot == generation and s.site_answers(), s.said
 print("checked both directions")
 `, join(import.meta.dirname, "fixtures/web2-upgrade-host-model.py"), JSON.stringify([prior, next])]);
