@@ -20,15 +20,12 @@ let network = 0;
 let wake: (() => void) | undefined;
 
 function showFailure(text: string) {
-  clearTimeout(slow);
   status.removeAttribute("data-video-feed");
   status.setAttribute("aria-busy", "false");
   status.querySelector<HTMLElement>("[data-feed-skeleton]")!.hidden = true;
   message.textContent = text;
   message.parentElement!.hidden = false;
 }
-
-const slow = setTimeout(() => showFailure("This community cannot be reached."), 3000);
 
 function stop() {
   if (stopped) return;
@@ -117,8 +114,7 @@ async function prove() {
 // Every new service request waits on the same question. A network change
 // during a check requires a fresh nonce before that queue can be released.
 async function waitForAddress() {
-  // Allow a slow first reply time to arrive before offering a reload. Once
-  // the app has mounted, a short interruption can recover more quickly.
+  // After opening, recover from a short interruption more quickly.
   let delay = status.isConnected ? 4000 : 500;
   while (!stopped) {
     const before = network;
@@ -128,6 +124,9 @@ async function waitForAddress() {
       expires = performance.now() + 30_000;
       return;
     }
+    // Only a failed opening attempt warrants a message. A slow answer
+    // still has its full deadline, and a mounted page stays in place.
+    if (!expires) showFailure("This community cannot be reached.");
     await new Promise<void>(resolve => {
       const timer = setTimeout(resolve, delay);
       wake = () => { clearTimeout(timer); resolve(); };
@@ -185,7 +184,6 @@ const guarded: NonNullable<Window["pirateAddressGuard"]> = async (send, input, o
 
 function start() {
   if (stopped) return;
-  clearTimeout(slow);
   status.setAttribute("data-video-feed", "loading");
   status.setAttribute("aria-busy", "true");
   status.querySelector<HTMLElement>("[data-feed-skeleton]")!.hidden = false;

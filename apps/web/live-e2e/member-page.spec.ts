@@ -281,6 +281,26 @@ test("a restart pauses new sends and preserves drafts, session and an in-flight 
   expect(visitor.refused).toEqual([]);
 });
 
+test("a slow first proof keeps the loading view until the answer arrives", async ({ page }) => {
+  let release!: () => void;
+  const holdProof = new Promise<void>(resolve => { release = resolve; });
+  const visitor = await phone(page, host, undefined, false, { holdProof });
+  try {
+    await page.goto(host, { waitUntil: "domcontentloaded" });
+    await expect.poll(() => visitor.reads).toEqual([proof]);
+    await pause(5000);
+    await expect(page.getByText(failure, { exact: true })).toBeHidden();
+    await expect(page.getByRole("button", { name: "Reload page" })).toBeHidden();
+    await expect(page.locator('[data-video-feed="loading"] [data-feed-skeleton]')).toBeVisible();
+    expect(visitor.reads).toEqual([proof]);
+  } finally {
+    release();
+  }
+  await expect(page).toHaveTitle(name);
+  await expect(page.locator('[data-video-feed="ready"]')).toBeVisible();
+  expect(visitor.refused).toEqual([]);
+});
+
 test("a first 502 recovers with blocked storage and no premature app reads", async ({ page }) => {
   await page.addInitScript(() => Object.defineProperty(window, "localStorage", {
     get() { throw new DOMException("blocked", "SecurityError"); },
@@ -545,7 +565,7 @@ test("new songs and a playback retry wait for the current proof", async ({ page 
   });
   const tap = (name: string) => () => page.getByRole("button", { name, exact: true }).tap();
   await whileUnconfirmed(page, visitor, media, "online", tap("Play Track 0"));
-  await expect(page.getByText("Retry playback")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Retry playback", exact: true })).toBeVisible();
   await whileUnconfirmed(page, visitor, media, "online", tap("Retry playback"));
   await expect.poll(() => page.locator('audio[data-tapped="yes"]').evaluateAll(elements =>
     elements.some(el => (el as HTMLAudioElement).currentTime > 0))).toBe(true);
