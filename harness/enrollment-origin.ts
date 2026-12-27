@@ -1,11 +1,12 @@
 // A review selects one registration to follow. Authority belongs to the
 // entire stock service, including other eligible communities.
+import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { Hex } from "viem";
 import { createJSON, installationReference, privateDirectory } from "../deploy/linux/backend-state.ts";
 import { readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
 import { publicIngressFrom } from "../deploy/linux/public-ingress.ts";
-import { canonical, exact, hashJson, hashText, insist, object } from "../packages/community/common.ts";
+import { canonical, CommunityError, exact, hashJson, hashText, insist, integer, object } from "../packages/community/common.ts";
 import { assertDeployment, policyHash } from "../packages/community/hosted-enrollment.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 import { parseWeb2ProfileDocument } from "../packages/community/web2-directory.ts";
@@ -78,10 +79,30 @@ async function selection(value: unknown, io: OriginPorts) {
 type Binding = Awaited<ReturnType<typeof selection>>["binding"];
 type Pending = { nonce: number; requestHash: Hex };
 type Preview = { binding: Binding; before: WorkerState; pending: Pending | null; nonce: number; originalHash: Hex | null };
-type Safe = NonNullable<Awaited<ReturnType<typeof safeRegistration>>>;
+type Readback = Awaited<ReturnType<typeof safeRegistration>>;
+type Safe = NonNullable<Readback["registration"]>;
 type Witness = Awaited<ReturnType<typeof includedRegistration>> &
   { review: Hex; armedVersionId?: string; disarmedVersionId?: string };
-type Report = { binding: Binding; review: Hex; phase: string; pending: Pending | null; originalHash: Hex | null; registration?: Safe; inclusionFile?: string };
+
+function diagnostic(state: Awaited<ReturnType<typeof ledger>>, limit: number,
+  observation: Readback["observation"], priorEvidence: string | null) {
+  const { holds } = state;
+  insist(holds, "registration_holds_missing");
+  const otherPending = integer(state.competing, 0, Number.MAX_SAFE_INTEGER);
+  const handoff: string[] = [];
+  if (observation !== "safe" && state.original) handoff.push("original");
+  if (otherPending) handoff.push("other-pending");
+  if (holds.unmatched) handoff.push("unmatched-hold");
+  if (holds.coverage === "incomplete") handoff.push("incomplete-coverage");
+  if (holds.count && !handoff.length) handoff.push("pending-hold");
+  if (observation !== "safe" && !handoff.length) handoff.push("registration");
+  return { state: state.state, remainingAttempts: limit - integer(state.attempts, 0, limit),
+    authorizationExpiresAt: state.prepared?.expiresAt ?? null, observation,
+    receiptRecorded: state.receipt !== null, priorEvidence, otherPending, holds, handoff };
+}
+
+type Report = { binding: Binding; review: Hex; phase: string; pending: Pending | null; originalHash: Hex | null;
+  registration?: Safe; inclusionFile?: string; diagnostic?: ReturnType<typeof diagnostic> };
 
 /** Before a registration. An unfinished change would only be refused at opening, after approval 1. */
 export async function settledService(io: Pick<OriginPorts, "inspect">): Promise<WorkerState> {
@@ -93,7 +114,7 @@ export async function settledService(io: Pick<OriginPorts, "inspect">): Promise<
 export async function runOrigin(directory: string, input: unknown, io: OriginPorts,
   action: string, reviewed?: string): Promise<Report> {
   await privateDirectory(directory);
-  insist(["plan","arm-service","observe","observe-inclusion","disarm"].includes(action) && (action === "plan") === (reviewed === undefined),
+  insist(["plan","arm-service","observe","observe-inclusion","diagnose","disarm"].includes(action) && (action === "plan") === (reviewed === undefined),
     "origin_action_invalid");
   const selected = await selection(input, io), { binding } = selected;
   if (action !== "disarm") insist(selected.primary !== null, "host_selection_changed");
@@ -106,8 +127,8 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
   }
   async function remember(name: string, value: unknown) {
     const saved = await read(name);
-    if (saved === null) await createJSON(directory, name, value);
-    else insist(canonical(saved) === canonical(value), "origin_evidence_changed");
+    if (saved !== null) insist(canonical(saved) === canonical(value), "origin_evidence_changed");
+    else if (action !== "diagnose") await createJSON(directory, name, value);
   }
   let preview = await read<Preview>("preview");
   const justPlanned = !preview;
@@ -136,24 +157,44 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
     if (!justPlanned) await check(before);
     return report(originalHash ? "observe-only" : "disarmed");
   }
+  // A journal witness can survive a rollback. Point to it as history only.
+  async function priorEvidence(hash: Hex | undefined, registration: (Safe & { review: Hex }) | null) {
+    const name = registration ? "registration.json" : (await readdir(directory))
+      .filter(file => /^inclusion(?:-[1-9][0-9]*)?\.json$/.test(file))
+      .sort((a, b) => a.length - b.length || a.localeCompare(b)).at(-1);
+    if (!name) return null;
+    const saved = registration ?? await read<Witness>(name.slice(0, -5));
+    insist(hash && saved?.review === review && saved.transactionHash === hash, "origin_evidence_changed");
+    return name;
+  }
   async function observe(removed: boolean): Promise<Report> {
     const registration = await read<Safe & { review: Hex }>("registration");
-    const state = await ledger(io, selected);
+    const state = await ledger(io, selected, action === "diagnose");
     if (originalHash) insist(state.original?.transactionHash === originalHash, "registration_original_changed");
     if (pending) insist(canonical(state.pending) === canonical(pending), "planned_original_changed");
     if (state.pending) await remember("pending", { review, ...state.pending });
     else insist(!await read("pending"), "registration_original_missing");
     if (state.original) await remember("original", { review, transactionHash: state.original.transactionHash });
     else insist(!await read("original"), "registration_original_missing");
-    const safe = await safeRegistration(io, state);
+    const { observation, registration: safe } = await safeRegistration(io, state, action === "diagnose").catch(error => {
+      if (action !== "diagnose" || error instanceof CommunityError) throw error;
+      return { observation: "unavailable", registration: null } as const;
+    });
+    if (registration && safe) {
+      insist(registration.review === review && registration.transactionHash === safe.transactionHash &&
+        registration.blockHash === safe.blockHash && registration.nonce === safe.nonce, "safe_registration_changed");
+    }
+    if (action === "diagnose") {
+      const details = diagnostic(state, io.policy.maxBroadcastAttempts, observation,
+        await priorEvidence(state.original?.transactionHash, registration));
+      return { ...report(details.handoff.length ? "unresolved" : "confirmed"), diagnostic: details,
+        pending: state.pending, originalHash: state.original?.transactionHash ?? null, registration: safe ?? undefined };
+    }
     if (!safe) {
       insist(!registration, "safe_registration_no_longer_confirmed");
       return { ...report(state.state === "consumed" ? "confirming" : state.state), pending: state.pending };
     }
-    if (registration) {
-      insist(registration.review === review && registration.transactionHash === safe.transactionHash &&
-        registration.blockHash === safe.blockHash && registration.nonce === safe.nonce, "safe_registration_changed");
-    } else await remember("registration", { review, ...safe });
+    if (!registration) await remember("registration", { review, ...safe });
     return { ...report(removed ? "closed" : "safe"), pending: state.pending, registration: safe };
   }
   /** From the start of the change on, the removal may or may not have reached the
@@ -220,8 +261,15 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
     if (!saved) await remember(name, witness);
     return { ...report("included"), pending: state.pending, inclusionFile: name + ".json" };
   }
+  // One pass only, after removal or from a disarmed observe-only plan.
+  if (action === "diagnose" && !originalHash) {
+    insist(started?.review === review && closing?.review === review && closed &&
+      !closed.armed && !closed.interrupted && closed.versionId !== before.versionId, "verified_disarm_required");
+    await check(closed);
+    return observe(true);
+  }
   if (originalHash) {
-    insist(action === "observe" && !started && !closing && !closed, "observe_original_only");
+    insist((action === "observe" || action === "diagnose") && !started && !closing && !closed, "observe_original_only");
     await check(before);
     return observe(true);
   }
