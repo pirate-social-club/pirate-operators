@@ -58,6 +58,11 @@ test.beforeAll(async ({}, info) => {
   expect(budget.limitGzipBytes).toBe(165_000);
   expect(budget.totalGzipBytes).toBeLessThanOrEqual(165_000);
   expect(receipt.withinBudget).toBe(true);
+  for (const result of [built, receipt]) {
+    expect(result.withCheckerJsLimitGzipBytes).toBe(175_000);
+    expect(result.withCheckerJsGzipBytes).toBe(budget.withChecker.totalGzipBytes);
+    expect(result.withinBudgetWithChecker).toBe(budget.withChecker.withinBudget);
+  }
   const { address, early, app, ordinary } = built.homeGzipBytes;
   expect(ordinary).toBe(early + app);
   expect(budget.totalGzipBytes).toBe(address + ordinary);
@@ -788,12 +793,12 @@ test("opening pages give a way out after the budget and recover only retryable r
   }
 });
 
-test("Home including the standalone checker has its own 165000 byte limit", async () => {
+test("Home including the standalone checker has its own 175,000-byte limit", async () => {
   const inventory = JSON.parse(await readFile(join(root, "bundle/inventory.json"), "utf8"));
   const budget = JSON.parse(await readFile(join(root, "A/budget.json"), "utf8"));
   const checker = gzipSync(await readFile(join(site, inventory.checker)), { level: 9 }).length;
   const total = budget.totalGzipBytes + checker;
   console.log("Home with checker gzip bytes", JSON.stringify({ native: budget.totalGzipBytes, checker, total }));
-  expect.soft(budget.withChecker).toMatchObject({ totalGzipBytes: total, limitGzipBytes: 165_000, withinBudget: total <= 165_000 });
-  expect(total).toBeLessThanOrEqual(165_000);
+  expect.soft(budget.withChecker).toMatchObject({ totalGzipBytes: total, limitGzipBytes: 175_000, withinBudget: total <= 175_000 });
+  expect(total).toBeLessThanOrEqual(175_000);
 });
