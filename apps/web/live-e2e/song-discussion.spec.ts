@@ -1078,3 +1078,203 @@ for (const comment of [false, true]) {
     await other.close();
   });
 }
+
+for (const kind of ["comment", "reply"]) {
+  test(`lost ${kind} survives reload and removal until an explicit retry is acknowledged`, async ({ page }) => {
+    const state = await serveAccounts(page);
+    state.signedInAs("first");
+    const body = "One interrupted message";
+    const parentId = kind === "reply" ? first.id : null;
+    const saved = { ...first, id: "saved", parentId, body };
+    const writes: { requestId: string; body: string; parentId: string | null }[] = [];
+    let removed = false;
+    await page.route(accountsOrigin + post, route => {
+      const request = route.request();
+      if (request.method() === "GET") {
+        const comments = writes.length && !removed ? [first, saved] : [first];
+        const viewer = { authorId: state.currentAuthorId(), access: "verified" };
+        return route.fulfill({ json: { ...thread, viewer, comments, commentCount: comments.length } });
+      }
+      const command = request.postDataJSON();
+      writes.push(command);
+      if (writes.length === 1) return route.abort("failed");
+      if (writes.length === 5) return route.fulfill({ status: 403, json: { error: "verification_required" } });
+      return route.fulfill({ json: { requestId: command.requestId, targetId: saved.id } });
+    });
+    const root = page.getByRole("textbox", { name: "Add a comment" });
+    const submit = async (target: string, text: string) => {
+      if (target === "reply") await page.getByRole("button", { name: "Reply", exact: true }).click();
+      await page.getByRole("textbox", { name: "Add a " + target }).fill(text);
+      await page.getByRole("button", { name: "Send " + target, exact: true }).click();
+    };
+    const retry = page.getByRole("button", { name: "Send " + kind + " again" });
+    await page.goto(accountSong);
+    await expect(root).toBeEditable();
+    const before = await page.evaluate(() => Object.keys(sessionStorage));
+    await submit(kind, "  " + body + "  ");
+    await expect(retry).toBeEnabled();
+    await expect(page.getByText(body, { exact: true })).toBeVisible();
+    expect(writes).toEqual([{ kind: "comment", body, parentId, authorId: verified.viewer.authorId, communityId,
+      requestId: expect.any(String) }]);
+    const pending = await page.evaluate(keys => Object.entries(sessionStorage).filter(([key]) => !keys.includes(key)), before);
+    expect(pending).toEqual([[expect.stringMatching(/^pirate\.comment\.v1\.[a-f0-9]{64}$/), writes[0]!.requestId]]);
+
+    removed = true;
+    state.signedInAs("second");
+    await page.reload();
+    await expect(root).toBeEditable();
+    await expect(root).toHaveValue("");
+    await expect(page.getByText(body, { exact: true })).toHaveCount(0);
+    expect(writes).toHaveLength(1);
+    await submit(kind, body);
+    await expect(root).toHaveValue("");
+    await expect(root).toBeEditable();
+    expect(writes[1]).toMatchObject({ authorId: state.currentAuthorId() });
+    state.signedInAs("first");
+    await page.reload();
+    await expect(root).toBeEditable();
+    // Neither a different target nor a changed draft may consume the pending ID.
+    await submit(kind === "reply" ? "comment" : "reply", body);
+    await expect(root).toHaveValue("");
+    await expect(root).toBeEditable();
+    await submit(kind, body + " edited");
+    await expect(root).toHaveValue("");
+    await expect(root).toBeEditable();
+    expect(new Set(writes.map(write => write.requestId)).size).toBe(4);
+
+    await submit(kind, body);
+    await expect(retry).toBeEnabled();
+    expect(writes[4]).toEqual(writes[0]);
+    await page.reload();
+    await expect(root).toBeEditable();
+    expect(writes).toHaveLength(5);
+    await submit(kind, body);
+    await expect(root).toHaveValue("");
+    await expect(root).toBeEditable();
+    expect(writes[5]).toEqual(writes[0]);
+    expect(await page.evaluate(key => sessionStorage.getItem(key), pending[0]![0])).toBeNull();
+    await submit(kind, body);
+    await expect(root).toHaveValue("");
+    await expect(root).toBeEditable();
+    expect(writes).toHaveLength(7);
+    expect(writes[6]!.requestId).not.toBe(writes[0]!.requestId);
+  });
+}
+
+for (const failure of ["throw", "ignore", "read-only", "read"]) {
+  const kind = failure === "ignore" ? "reply" : "comment";
+  test(`an old receipt cannot clear an identical ${kind} after failed cleanup (${failure})`, async ({ page }) => {
+    await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+    const writes: string[] = [];
+    if (failure === "read") await page.setViewportSize({ width: 1280, height: 800 });
+    await page.route(origin + post, async route => {
+      const request = route.request();
+      if (request.method() === "GET") return route.fulfill({ json: member });
+      writes.push(request.postDataJSON().requestId);
+      if (failure === "read" && writes.length === 1) {
+        // Arm only after dispatch so reservation and its readback succeed.
+        await page.evaluate(() => {
+          const get = Storage.prototype.getItem;
+          Storage.prototype.getItem = function (this: Storage, key: string) {
+            if (this !== sessionStorage || !key.startsWith("pirate.comment.")) return get.call(this, key);
+            Storage.prototype.getItem = get;
+            performance.mark("cleanup-read-failed");
+            throw new DOMException("Read denied");
+          };
+        });
+      }
+      // Return the first receipt again, even if its comment has disappeared.
+      const replay = writes.length <= 2;
+      return route.fulfill({ json: { requestId: replay ? writes[0] : writes[2], targetId: replay ? "old" : "new" } });
+    });
+    await page.goto(songUrl);
+    const root = page.getByRole("textbox", { name: "Add a comment" });
+    const draft = page.getByRole("textbox", { name: "Add a " + kind });
+    const send = page.getByRole("button", { name: "Send " + kind, exact: true });
+    const body = "Same words";
+    const compose = async () => {
+      if (kind === "reply") await page.getByRole("button", { name: "Reply", exact: true }).click();
+      await draft.fill(body);
+    };
+    await compose();
+    if (failure !== "read") await page.evaluate(mode => {
+      const remove = Storage.prototype.removeItem;
+      Storage.prototype.removeItem = function (this: Storage, key: string) {
+        if (this !== sessionStorage || !key.startsWith("pirate.comment.")) return remove.call(this, key);
+        Storage.prototype.removeItem = remove;
+        if (mode === "ignore") return;
+        if (mode === "read-only") {
+          const set = Storage.prototype.setItem;
+          Storage.prototype.setItem = function (this: Storage, name: string, value: string) {
+            if (this === sessionStorage && name === key) throw new DOMException("Read only");
+            return set.call(this, name, value);
+          };
+        }
+        throw new DOMException("Removal denied");
+      };
+    }, failure);
+    await send.click();
+    if (failure !== "read")
+      await expect(page.getByText("Change saved. Couldn’t clear the request in this tab.")).toBeVisible();
+    await expect(root).toHaveValue("");
+    if (failure === "read") {
+      await expect(root).toBeEditable();
+      expect(await page.evaluate(() => performance.getEntriesByName("cleanup-read-failed").length)).toBe(1);
+      // Reopen the song on a new history entry before losing the in-memory guard.
+      await page.locator("[data-post-page-header]").getByRole("link").click();
+      await expect(page).toHaveURL(origin + "/#/community");
+      await page.getByRole("link", { name: "Published fixture song", exact: true }).click();
+      await expect(page).toHaveURL(songUrl);
+    }
+    if (failure !== "throw") await page.reload();
+    await expect(root).toBeEditable();
+    expect(writes).toHaveLength(1);
+    await compose();
+    if (failure === "read-only") {
+      await page.evaluate(() => {
+        const set = Storage.prototype.setItem;
+        Storage.prototype.setItem = function (this: Storage, key: string, value: string) {
+          if (this !== sessionStorage || !key.startsWith("pirate.comment.")) return set.call(this, key, value);
+          Storage.prototype.setItem = set;
+          throw new DOMException("Read only");
+        };
+      });
+      await send.click();
+      await expect(page.getByText("Couldn’t save the request in this tab. This attempt wasn’t sent.")).toBeVisible();
+      await expect(draft).toBeEditable();
+      await expect(draft).toHaveValue(body);
+      expect(writes).toHaveLength(1);
+    }
+    await send.click();
+    const retry = page.getByRole("button", { name: "Send " + kind + " again" });
+    await expect(retry).toBeEnabled();
+    await expect(draft).toHaveValue(body);
+    expect(writes).toHaveLength(2);
+    expect(writes[1]).not.toBe(writes[0]);
+    await retry.click();
+    await expect(root).toHaveValue("");
+    await expect(root).toBeEditable();
+    expect(writes).toEqual([writes[0], writes[1], writes[1]]);
+  });
+}
+
+test("denied tab storage leaves the comment editable without dispatch", async ({ page }) => {
+  await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+  const writes: string[] = [];
+  await page.route(origin + post, route => {
+    if (route.request().method() === "GET") return route.fulfill({ json: member });
+    writes.push(route.request().postData()!);
+    return route.abort("failed");
+  });
+  await page.goto(songUrl);
+  const draft = page.getByRole("textbox", { name: "Add a comment" });
+  await draft.fill("Still unsent");
+  await page.evaluate(() => {
+    Storage.prototype.setItem = () => { throw new DOMException("Storage full", "QuotaExceededError"); };
+  });
+  await page.getByRole("button", { name: "Send comment" }).click();
+  await expect(page.getByText("Couldn’t save the request in this tab. This attempt wasn’t sent.")).toBeVisible();
+  await expect(draft).toBeEditable();
+  await expect(draft).toHaveValue("Still unsent");
+  expect(writes).toEqual([]);
+});

@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { pendingCommentSlot, type PendingComment } from "./pending-comment.ts";
 import type { CommunityPagesProps } from "./community-pages.tsx";
 import { recheckSessionOn401 } from "../live/session-recheck.ts";
 import { DiscussionSessionExpired, readThread, sendCommand, type Action, type Command, type Thread, type Vote } from "./song-discussion-client.ts";
@@ -13,6 +14,7 @@ interface Drafts {
 // Survives route changes only in this tab. No session credentials go into drafts.
 const drafts = new Map<string, Drafts>();
 type Intent = { kind: "compose"; parentId: string | null } | Omit<Extract<Action, { kind: "vote" }>, "version">;
+const storageFailure = "Couldn’t save the request in this tab. This attempt wasn’t sent.";
 const refused = "Couldn’t save this change.";
 const unavailable = "Couldn’t load comments. Please try again.";
 
@@ -209,31 +211,40 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     setBusy(scope, false);
   };
 
-  async function send(scope: Scope, command: Command) {
+  async function send(scope: Scope, command: Command, slot?: PendingComment) {
     const session = props.session;
     if (!active(scope) || !session?.csrf || session.authorId !== command.authorId ||
         props.communityId !== command.communityId || !verified()) return;
     if (!permitted(command)) return;
     if (command.kind === "comment" && (command.parentId !== draft().target || command.body !== body())) return;
-    const retrying = draft().uncertain?.includes(command);
-    if (!retrying) save({ ...draft(), uncertain: [command, ...(draft().uncertain ?? [])] });
+    if (command.kind === "comment" && !slot?.reserve(command.requestId)) {
+      setNotice(storageFailure);
+      return;
+    }
+    // A recovered send can be refused before the service looks up the first receipt.
+    const pending = draft().uncertain?.includes(command);
+    const retrying = pending || !!slot?.storedId;
+    if (!pending) save({ ...draft(), uncertain: [command, ...(draft().uncertain ?? [])] });
     let accepted: boolean;
     try {
       accepted = await sendCommand(post()!, session.csrf, command, scope.stop.signal);
     } catch (error) {
       if (!active(scope)) return;
       if (error instanceof DiscussionSessionExpired) {
-        if (!retrying) save({ ...draft(), uncertain: without(command), readback: "refused" });
+        if (!retrying) {
+          slot?.clear(command.requestId);
+          save({ ...draft(), uncertain: without(command), readback: "refused" });
+        }
         await suspend();
       } else await read(scope);
       return;
     }
     if (!active(scope)) return;
-    // A retry can be refused before the service looks up the first receipt.
     if (!accepted && retrying) {
       await read(scope);
       return;
     }
+    const cleared = !slot || slot.clear(command.requestId);
     const saved = { ...draft(), text: new Map(draft().text), uncertain: without(command) };
     if (accepted && command.kind === "comment") {
       saved.text.delete(command.parentId);
@@ -241,11 +252,13 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     }
     save({ ...saved, readback: accepted ? "saved" : "refused" });
     const fresh = await read(scope);
+    if (fresh && !cleared && active(scope))
+      setNotice((accepted ? "Change saved. " : refused + " ") + "Couldn’t clear the request in this tab.");
     if (fresh && accepted && command.kind === "comment") focus();
   }
   // The current song and author scope the draft. Only an explicit selection
   // of the same action on the same target can reuse an unconfirmed request.
-  const command = (action: Action): Command => {
+  const command = (action: Action, storedId?: string | null): Command => {
     const authorId = props.session!.authorId;
     const communityId = props.communityId;
     const pending = draft().uncertain?.find(item => {
@@ -255,7 +268,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       if (action.kind === "comment" || item.commentId !== action.commentId) return false;
       return item.kind !== "vote" || (action.kind === "vote" && item.vote === action.vote && item.version === action.version);
     });
-    return pending ?? Object.freeze({ ...action, communityId, authorId, requestId: crypto.randomUUID() });
+    return pending ?? Object.freeze({ ...action, communityId, authorId, requestId: storedId ?? crypto.randomUUID() });
   };
 
   async function authorize(scope: Scope, next: Command) {
@@ -367,11 +380,19 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     const scope = current;
     if (!scope || !active(scope) || locked() || !canDraft()) return;
     if (!verified() && (action.kind !== "comment" || pendingComment())) return;
-    const next = command(action);
-    if (!permitted(next)) return;
-    const retrying = draft().uncertain?.includes(next);
     setBusy(scope, true);
     try {
+      const slot = action.kind === "comment"
+        ? await pendingCommentSlot(props.communityId, post()!, props.session!.authorId, action) : undefined;
+      if (!active(scope)) return;
+      if (action.kind === "comment" && !slot) {
+        setNotice(storageFailure);
+        return;
+      }
+      const next = command(action, slot?.storedId);
+      if (!permitted(next)) return;
+      const pending = draft().uncertain?.includes(next);
+      const retrying = pending || !!slot?.storedId;
       // A separate Verify tap unlocks only this exact retry. It never sends.
       const approved = scope.approved === next;
       scope.approved = undefined;
@@ -380,8 +401,8 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       // Without a hook, refresh reply and moderation targets before retrying.
       const needsRow = next.kind === "comment" ? next.parentId !== null : next.kind !== "vote";
       if (retrying && (approved || (needsRow && !props.integrations?.verifySongEngagement)) && !await read(scope)) return;
-      if (!active(scope) || (retrying && !draft().uncertain?.includes(next))) return;
-      await send(scope, next);
+      if (!active(scope) || (pending && !draft().uncertain?.includes(next))) return;
+      await send(scope, next, slot);
     } finally {
       setBusy(scope, false);
     }
