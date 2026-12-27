@@ -96,7 +96,10 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
       const row = records[0];
       if (!row) return json({}, 404);
       if (method !== "GET") captures.add(h["x-live-capture"]!);
-      if (path.endsWith("/heartbeat")) { beats++; return json({ received: true }); }
+      if (path.endsWith("/heartbeat")) {
+        if (++beats === 1) return route.abort("connectionreset");
+        return json({ received: true });
+      }
       if (path.includes("/file/")) {
         expect(h["x-pirate-upload"]).toBeTruthy();
         files.set(path.split("/").pop()!, r.postDataBuffer()!);
@@ -147,7 +150,14 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
     const payment = await copy("Copy payment link");
     expect(payment).toBe(host + "/#/live-payment/" + handle);
     expect(tab.url()).toBe(payment);
-    await tab.reload();
+    // Open the payment URL with no invitation session. Reauthenticate
+    // for the same order, without borrowing the host's grant.
+    if (delay === "headers") {
+      await tab.evaluate(() => sessionStorage.clear());
+      await tab.goto("about:blank");
+      await tab.goto(payment);
+      await button(tab, "Sign in to pay").click();
+    } else await tab.reload();
     expect(sends()).toEqual([]);
     await button(tab, "Pay").click();
     await button(tab, "Approve 6.08 xBZZ").click();
@@ -166,7 +176,7 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
       expect(files.size).toBe(0);
     } else {
       await expect(button(page, "End live")).toBeVisible({ timeout: 16000 });
-      await expect.poll(() => beats > 0 && files.has("segment-2.m4s"), { timeout: 20000 }).toBe(true);
+      await expect.poll(() => beats > 1 && files.has("segment-2.m4s"), { timeout: 20000 }).toBe(true);
       await button(page, "End live").click();
       await page.getByRole("dialog", { name: "End live?" }).getByRole("button", { name: "End live", exact: true }).click();
       await expect.poll(() => ends, { timeout: 20000 }).toBe(1);
