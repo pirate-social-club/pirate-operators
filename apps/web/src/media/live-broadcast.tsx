@@ -133,13 +133,16 @@ export interface LiveBroadcastPorts {
   }) => Promise<LiveCaptureSession>;
 }
 
+type StopMonitor = (reason?: "interrupted") => void;
+
 export interface LiveBroadcastFlowProps {
   readonly ports: LiveBroadcastPorts;
   readonly onClose: () => void;
   readonly onSignIn?: () => void;
   readonly sessionExpiresAt?: number;
   readonly sessionExpiresMono?: number;
-  readonly onGoLive?: (broadcast: LiveBroadcastView) => void;
+  /** An interruption pauses monitoring. End or leaving still retires a paused room. */
+  readonly onGoLive?: (broadcast: LiveBroadcastView) => void | StopMonitor;
   /** Recovered setup for the same owner/browser session. */
   readonly initialSetup?: LiveSetupView;
   /** Where the payment can be looked up, once there is one. */
@@ -207,6 +210,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const [title, setTitle] = createSignal(untrack(() => props.initialSetup?.title ?? props.typedTitle?.read() ?? ""));
   const [setup, setSetup] = createSignal<LiveSetupView | null>(props.initialSetup ?? null);
   const [host, setHost] = createSignal<HostPhase>({ phase: "preview" });
+  const [chatView, setChatView] = createSignal(createLiveChatView());
+  let chatPostId: string | undefined;
   const phase = () => host().phase;
   const busy = () => phase() === "starting" || phase() === "ending";
   const broadcast = () => {
@@ -314,12 +319,15 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     if (current !== null) refreshTimer = setTimeout(refreshActive, 2_000);
   };
   void refreshActive();
-  let stopPulses: (() => void) | undefined;
+  let stopPulses: StopMonitor | undefined;
   let endRequest: Promise<LiveBroadcastView> | undefined;
   let updateMonitoredTracks: ((media: MediaStream) => void) | undefined;
   let reportCameraLoss: (() => void) | undefined;
   const switchingVideoTracks = new Set<MediaStreamTrack>();
-  const monitor = (id: string, session: LiveCaptureSession, initialMedia: MediaStream) => {
+  const monitor = (started: LiveBroadcastView, session: LiveCaptureSession, initialMedia: MediaStream) => {
+    const { id } = started;
+    // An unpublished post can keep returning 404 even after the host confirms End.
+    const stopChat = props.onGoLive?.(started);
     let stopped = false, pending = false;
     const heartbeat = ports.heartbeat;
     const watchedTracks = new Set<MediaStreamTrack>();
@@ -352,7 +360,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       const device = [...watchedTracks].find(track => track.readyState === "ended")?.kind;
       const ending = liveStopped(words, !device ? "upload" : device === "audio" ? "microphone" : "camera");
       const full = !device && noRoom(failure);
-      stop();
+      stop("interrupted");
       if (full) leaveCamera(serverFull);
       else setHost(state => state.phase === "broadcasting" ? { ...state, phase: "interrupted", incomplete: true, ending, cause: device ? "device" : "upload" } : state);
       if (device && unacknowledged.size === 0) setConfirmEnd(false);
@@ -381,7 +389,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         }
       }
     };
-    const stop = () => {
+    const stop: StopMonitor = reason => {
+      // End can follow an interruption after the heartbeat has already stopped.
+      if (typeof stopChat === "function") stopChat(reason);
+      if (stopped) return;
       stopped = true;
       if (!disposed) setReconnecting(false);
       clearInterval(timer);
@@ -849,9 +860,12 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         await session.cancel();
         return;
       }
+      // Resume keeps the draft. A new post needs new signals so even a late
+      // Send can only update the old field.
+      if (chatPostId && chatPostId !== started.postId) setChatView(createLiveChatView());
+      chatPostId = started.postId;
       setHost({ phase: "broadcasting", broadcast: started, session, incomplete: false });
-      monitor(started.id, session, currentStream);
-      props.onGoLive?.(started);
+      monitor(started, session, currentStream);
     } catch (failure) {
       if (disposed) return;
       const code = errorCode(failure);
@@ -923,7 +937,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const state = host();
     if (state.phase !== "interrupted") return;
     stopAsking?.();
-    stopPulses?.();
+    stopPulses?.("interrupted");
     unacknowledged.clear();
     void state.session.cancel().catch(() => undefined);
     // Resume opens once the server has named the revision to go on from.
@@ -1048,10 +1062,13 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     </Button>
   );
   const chatWords = liveChatWords(locale);
-  const chatView = createLiveChatView();
   const keyboard = createKeyboardCover();
   const chatting = () => phase() === "broadcasting" ? props.chat : undefined;
-  const chat = () => chatView.open() ? chatting() : undefined;
+  // Each mounted field captures one view for the lifetime of its sends.
+  const chat = createMemo(() => {
+    const client = chatting(), view = chatView();
+    return client && view.open() ? { client, view } : undefined;
+  });
   const chatButton = (mobile: boolean) => (
     <Show when={chatting()}>
       <LiveChatToggle
@@ -1059,7 +1076,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         iconClass={mobile ? "size-8" : "size-6"}
         strokeClass={mobile ? "h-9" : "h-7"}
         variant={mobile ? "ghost" : "outline"}
-        view={chatView}
+        view={chatView()}
         words={chatWords}
       />
     </Show>
@@ -1150,7 +1167,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       <video autoplay class="absolute inset-0 h-full w-full object-cover" muted playsinline ref={setVideoElement} />
       <div class="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/70 via-black/10 to-black/20" aria-hidden="true" />
       <Show when={chat()}>
-        <div class={`pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/65 to-transparent ${chatView.writing() ? "h-[90%]" : "h-[66%]"}`} aria-hidden="true" />
+        <div class={`pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/65 to-transparent ${chatView().writing() ? "h-[90%]" : "h-[66%]"}`} aria-hidden="true" />
       </Show>
       {/* Over the chat, and only its buttons take a touch. */}
       <header class={`absolute inset-x-0 top-0 ${chat() ? "pointer-events-none z-30 *:pointer-events-auto" : "z-20"} flex items-start justify-between pe-1 ps-4 pt-[calc(env(safe-area-inset-top)+0.5rem)]`}>
@@ -1190,12 +1207,12 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         style={chat() ? { "padding-bottom": keyboard() ? `${keyboard() + 12}px` : "calc(env(safe-area-inset-bottom, 0px) + 1.25rem)" } : {}}
       >
         {switchLine()}
-        <Show when={chat()}>
-          {(shown) => (
+        <Show when={chat()} keyed>
+          {({ client, view }) => (
             <div class="flex min-h-0 min-w-0 flex-col justify-end gap-4" data-live-chat>
-              <LiveChatMessages chat={shown()} picture view={chatView} words={chatWords}
+              <LiveChatMessages chat={client} picture view={view} words={chatWords}
                 class="me-16 max-h-[min(16.5rem,35dvh)] *:pt-6 [mask-image:linear-gradient(transparent,black_1.5rem)] [@media(max-height:500px)]:me-0" />
-              <LiveChatField chat={shown()} picture view={chatView} words={chatWords} />
+              <LiveChatField chat={client} picture view={view} words={chatWords} />
             </div>
           )}
         </Show>
@@ -1260,10 +1277,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
             </Show>
           </div>
         </section>
-        <Show when={chat()}>
-          {(shown) => (
+        <Show when={chat()} keyed>
+          {({ client, view }) => (
             <div class="contents" {...liveStatusLocaleAttrs(locale)}>
-              <LiveChatPanel chat={shown()} view={chatView} words={chatWords}
+              <LiveChatPanel chat={client} view={view} words={chatWords}
                 class="h-[420px] w-full max-w-[640px] @3xl:h-[calc(100dvh-4rem)] @3xl:w-[318px]" />
             </div>
           )}
