@@ -1,3 +1,4 @@
+import { songReference } from "../../../../packages/community/genius-reference.ts";
 import { createEffect, createSignal, For, Show } from "solid-js";
 import { validTrivia, type SongTrivia, type VersionedTrivia } from "../../../../packages/community/song-trivia.ts";
 import { dollars } from "../../../../packages/community/trivia-settings.ts";
@@ -148,23 +149,6 @@ interface TriviaQuote {
 export type AnnotationCheck =
   | "eligible" | "genius-unavailable" | "no-source" | "unsuitable" | "unresolved" | "unchanged" | "daily-limit" | "depleted" | "declined" | "full"
   | TriviaQuote;
-
-// Local format check only. The host must resolve the exact recording via the
-// Genius API. Never fetch a pasted URL or infer an ID from digits in a slug.
-function songReference(input: string): string | undefined {
-  const value = input.trim();
-  const id = /^(?:https:\/\/(?:www\.)?genius\.com\/songs\/([1-9]\d*)\/?(?:[?#].*)?|([1-9]\d*))$/i.exec(value);
-  const digits = id?.[1] ?? id?.[2];
-  if (digits && Number.isSafeInteger(Number(digits))) return digits;
-  const slug = /^https:\/\/(?:www\.)?genius\.com\/([^/?#\s]+-lyrics)\/?(?:[?#].*)?$/i.exec(value)?.[1];
-  if (!slug) return;
-  try {
-    const decoded = decodeURIComponent(slug);
-    if (/^[\p{L}\p{N}][\p{L}\p{N}\p{M}'’.-]*-lyrics$/iu.test(decoded)) return "https://genius.com/" + decoded;
-  } catch {
-    // An incomplete escape is an invalid song URL.
-  }
-}
 
 /** Only an explicit source check reads Genius.
  * Create quiz and Add questions confirm one specific quote. */
