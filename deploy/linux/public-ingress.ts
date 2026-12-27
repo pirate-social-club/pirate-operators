@@ -307,7 +307,14 @@ ${options}${p.tls.kind === "local-fixture-ca" ? "  default_bind 127.0.0.1\n" : "
   https_port ${p.httpsPort}
   storage file_system ${q(p.dataDirectory)}
   servers {
-    strict_sni_host ${p.phone ? "insecure_off" : "on"}
+    strict_sni_host ${p.phone ? `insecure_off
+    protocols h1 h2
+    max_header_size 16KiB
+    timeouts {
+      read_header 5s
+      write 5m
+      idle 30s
+    }` : "on"}
   }
 ${issuer}
 }
