@@ -49,7 +49,7 @@ import { readProfileImage, saveProfile } from "../packages/community-profile/med
 import { CommunityProfileStore } from "../packages/community-profile/store.ts";
 import { profileMutation } from "../packages/community-profile/validation.ts";
 import { accountSession } from "../packages/community/accounts.ts";
-import { Bee, Bytes, PrivateKey } from "@ethersphere/bee-js";
+import { Bee, Bytes } from "@ethersphere/bee-js";
 import { bindPrivateWriter } from "../services/live-private-writer.ts";
 import { LIVE_BROADCAST_VERSION, LIVE_VERSION, type LiveBroadcastView } from "../packages/community/live.ts";
 import { RELEASE_POLICY } from "../packages/community/manifest-core.ts";
@@ -1576,14 +1576,13 @@ async function replayParts(folder: string) {
 }
 
 const replayNode = "https://writer.invalid", gatewayUrl = "https://playback.invalid";
-const feedPrivateKey = hashText("public replay fixture only").slice(2);
-const feedOwner = new PrivateKey(feedPrivateKey).publicKey().address().toHex();
+const feedOwner = siteAddresses["live-feed"].slice(2);
 type ReplayPart = Awaited<ReturnType<typeof replayParts>>[number];
 
 function replayJournal(id: string, parts: ReplayPart[], closed: boolean, community = "c") {
   const topic = hashText(`pirate-live/${community}/${id}`).slice(2);
-  const media = parts.filter(p => p.kind === "media");
   const playlists = parts.filter(p => p.kind === "playlist").map((p, i) => {
+    const media = parts.filter(part => part.kind === "media" && part.sequence < p.sequence).reverse();
     const text = media.reduce((body, part) => body.replace(part.path, gatewayUrl + "/bzz/" + part.digest + "/"), p.bytes.toString());
     const reference = Buffer.byteLength(text) > 3800 ? hashText(text).slice(2) : undefined;
     const payload = reference ? JSON.stringify({ schema: "pirate.live-playlist-reference/1", reference }) : text;
@@ -1608,8 +1607,9 @@ function replayJournal(id: string, parts: ReplayPart[], closed: boolean, communi
 // Simulate only the feed wire and its signed envelope. The viewer must select the
 // exact slot and verify the returned playlist against the reopened journal and bucket.
 async function viewReplay(opened: string, media: R2Bucket, { topic, final }: ReturnType<typeof replayJournal>) {
+  const feedPrivateKey = (await readFile(join(opened, "state/inputs/live-feed.hex"), "utf8")).slice(2);
   const db = openSqliteD1(join(opened, app)) as unknown as D1Database & { close(): void };
-  const site = { installationId: "copy", generation: "1", origin: "https://site.invalid", communityId: "c" };
+  const site = { installationId: SITE, generation: "1", origin: "https://site.invalid", communityId: "c" };
   const writer = { nodeUrl: replayNode, paidOwner: a("2"), hostWallet: a("3"), feedOwner };
   const identifier = keccak256(`0x${topic}${final.index}`).slice(2);
   const chunk = keccak256(`0x${identifier}${feedOwner}`).slice(2);
@@ -1665,8 +1665,9 @@ test("a retained replay needs the published playlist, initialization and every r
     });
     const missed: string[] = [];
     const check = async (label: string) => {
-      const { problems } = await copy();
+      const { opened, problems } = await copy();
       if (problems.length !== 1 || problems[0] !== broadcast) missed.push(label);
+      return opened;
     };
     // Keep a complete older slot and every object while damaging only the final evidence.
     const bytes = Buffer.from(direct.final.bytes.toString().replace("#EXTM3U", "#EXTM3U\n#" + "x".repeat(3900)));
@@ -1690,8 +1691,7 @@ test("a retained replay needs the published playlist, initialization and every r
       ["recovered pointer without segment reference", "UPDATE live_swarm_publication_events SET reference=NULL WHERE sequence IN (3,5)"],
     ] as const) {
       await reset(pointed.sql + damage);
-      const { opened, problems } = await copy();
-      if (problems.length !== 1 || problems[0] !== broadcast) missed.push(label);
+      const opened = await check(label);
       if (label === "missing segment reference") await withStore(opened, async returned => {
         for (const part of [...parts, last]) {
           const file = await returned.get(broadcast + part.suffix);
@@ -1704,6 +1704,47 @@ test("a retained replay needs the published playlist, initialization and every r
     const repaired = await copy();
     assert.deepEqual(repaired.problems, []);
     await withStore(repaired.opened, returned => viewReplay(repaired.opened, returned, pointed));
+
+    for (const journal of [direct, pointed]) {
+      const kind = journal.final.reference ? "pointer" : "inline";
+      for (const [label, change] of [
+        ["different feed owner", `feed_owner='${siteAddresses.operator.slice(2)}'`],
+        ["gateway with trailing slash", "gateway_url=gateway_url||'/'"],
+      ] as const) {
+        await reset(journal.sql + "UPDATE live_swarm_publications SET " + change);
+        const opened = await check(kind + " " + label);
+        await withStore(opened, returned => assert.rejects(viewReplay(opened, returned, journal), /live_playlist_unavailable/));
+      }
+    }
+
+    // Replace the last segment with a distinct valid fragment (an empty MP4 free box).
+    // The older feed slot still names the first version. The final pointer names the second.
+    const prior = parts[2]!;
+    const nextBytes = Buffer.concat([prior.bytes, Buffer.from([0, 0, 0, 8]), Buffer.from("free")]);
+    const next = { ...prior, sequence: 5, suffix: "/swarm-version/00000005/" + prior.path,
+      bytes: nextBytes, digest: createHash("sha256").update(nextBytes).digest("hex") };
+    const closing = { ...last, sequence: 6, suffix: "/swarm-version/00000006/live.m3u8" };
+    const replaced = replayJournal(view.id, [...parts, next, closing], true);
+    assert(replaced.final.reference);
+    assert(replaced.final.text.includes(gatewayUrl + "/bzz/" + next.digest + "/"));
+    assert(!replaced.final.text.includes(prior.digest));
+    await save(next);
+    await save(closing);
+    await reset(replaced.sql + "UPDATE live_swarm_publication_events SET reference=NULL WHERE sequence=5");
+    const broken = await check("missing replacement reference");
+    await withStore(broken, async returned => {
+      for (const part of [prior, next]) {
+        const file = await returned.get(broadcast + part.suffix);
+        assert.deepEqual(Buffer.from(await file!.arrayBuffer()), part.bytes);
+      }
+      await assert.rejects(viewReplay(broken, returned, replaced), /live_playlist_unavailable/);
+    });
+    await database(app, `UPDATE live_swarm_publication_events SET reference='${next.digest}' WHERE sequence=5`);
+    const restored = await copy();
+    assert.deepEqual(restored.problems, []);
+    await withStore(restored.opened, returned => viewReplay(restored.opened, returned, replaced));
+    await media.delete(broadcast + next.suffix);
+    await media.delete(broadcast + closing.suffix);
     await reset("");
     await database(app, "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.mediaTransport','local-service')");
     assert.deepEqual((await copy()).problems, []);
