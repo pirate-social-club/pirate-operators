@@ -470,7 +470,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     () => ({ current: session(), config: boot(), pending: settling() }),
     ({ current, config, pending }) => {
       setAccountRestricted(!pending && current?.blocked === true);
-      if (danceAuthority.update(!pending && current && config ? {
+      // Named sessions have no cookie CSRF secret and cannot own Dance.
+      if (danceAuthority.update(!publicService && !pending && current && config ? {
         communityId: config.communityId, authorId: current.authorId, csrf: current.csrf,
       } : null)) setDanceRevision(value => value + 1);
     },
@@ -1367,7 +1368,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setSession(next);
     if (!next) forgetEarlyReads();
     if (next) {
-      if (!publicService && !settling()) rememberSession(next.mossAddress);
+      if (!settling()) rememberSession(next.mossAddress);
       setSessionEnded(false);
     } else if (before && confirmedAnonymous) sessionLost();
     setSessionStatus(ready ? "ready" : "unavailable");
@@ -1683,9 +1684,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   function readPublic() {
     if (window.pirateAddressGuard && !boot()) return readCommunity(undefined, bootGeneration || 1);
-    // Share one startup budget across both public answers and any fallback feed.
-    // Only the winning result can reach the state updates below.
-    return timedStartup && !boot() && !opening() && !settling()
+    // Named session restoration and the ordinary startup prompts both wait
+    // for these public answers and any fallback feed.
+    return (timedStartup || memberGeneration) && !boot() && !opening() && !settling()
       ? limitedRequest(readCommunity, readBudgetMs)
       : readCommunity();
   }
@@ -2231,7 +2232,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       if (sessionStatus() !== "ready") throw new Error(sessionRetryMessage);
       const existing = session();
       if (existing) {
-        if (!publicService) rememberSession(existing.mossAddress);
+        rememberSession(existing.mossAddress);
         setSignInSheet(null);
         return;
       }
@@ -2325,7 +2326,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (settled.mossAddress.toLowerCase() !== signedAddress.toLowerCase()) {
       throw new SignInAccountChangedError();
     }
-    if (!publicService) rememberSignIn(signedAddress);
+    rememberSignIn(signedAddress);
     setSignInSheet(null);
     toast.success("Signed in");
   }
@@ -3047,6 +3048,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!session()) throw new Error("Sign in was not completed.");
     await profileIntegration.controller()?.load();
   };
+  function signOut(csrf: string) {
+    // The reply can be lost even when the service signed out.
+    pendingVerification = undefined;
+    forgetSignIn();
+    forgetEarlyReads();
+    if (!publicService) return post("/api/logout", {}, csrf);
+    setSession(null);
+    return limitedRequest(signal => post("/api/logout", {}, csrf, undefined, undefined, signal));
+  }
   const profileLogout = async () => {
     const current = session();
     if (!current || busy() || settling())
@@ -3062,12 +3072,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     savedKaraokeHistory.clear();
     try {
       toast.clear();
-      // Before the answer: it can be lost although the server signed out.
-      pendingVerification = undefined;
-      if (!publicService) forgetSignIn();
-      forgetEarlyReads();
-      if (publicService) setSession(null);
-      await post("/api/logout", {}, current.csrf);
+      await signOut(current.csrf);
       setSession(null);
       setSessionEnded(false);
       actionOwner.clear();
@@ -3852,11 +3857,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                   setRewardOffers(null);
                   savedKaraokeHistory.clear();
                   toast.clear();
-                  pendingVerification = undefined;
-                  if (!publicService) forgetSignIn();
-                  forgetEarlyReads();
-                  if (publicService) setSession(null);
-                  await post("/api/logout", {}, current.csrf);
+                  await signOut(current.csrf);
                   setSession(null);
                   actionOwner.clear();
                   setSessionEnded(false);

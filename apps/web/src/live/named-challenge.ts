@@ -14,7 +14,9 @@ export function checkNamedChallenge(
   if (!expectedCommunityId || !memberGeneration || !communityOrigin || address === zeroAddress ||
       challenge.kind !== undefined || !/^[a-f0-9]{64}$/.test(challenge.id) ||
       !nonce || !/^[a-f0-9]{64}$/.test(nonce) || !issuedAt || !expirationTime ||
-      issuedAt.getTime() > now || expirationTime.getTime() <= now ||
+      // The service enforces expiry and single use. A phone clock can drift.
+      Math.abs(issuedAt.getTime() - now) > 86_400_000 ||
+      expirationTime.getTime() - issuedAt.getTime() !== 300_000 ||
       challenge.message !== ordinarySignInMessage(location.origin, address, nonce, issuedAt.getTime(), {
         service: communityOrigin, communityId: expectedCommunityId, generation: memberGeneration,
       }))
