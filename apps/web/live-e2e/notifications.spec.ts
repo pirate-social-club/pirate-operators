@@ -130,12 +130,15 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
 
 // A blocked member can still read the same notice, but not their owner profile
 // or the recording. Only the mounted session read learns when access returns.
-for (const when of ["opening", "checking", "retrying", "changing accounts"] as const)
+for (const when of ["opening", "checking", "retrying", "changing accounts",
+  "checking inactive media", "retrying inactive media", "checking another notice", "posting denied"] as const)
   test(`failed recording needs a fresh check and a press after a block while ${when}`, async ({ page }) => {
     const upload = { kind: "video_failed" as const, id: failedId, at: Date.now() - hour,
       reason: "media_account_inactive" as const, retryUntil };
+    const delayed = when === "checking another notice", retrying = when.startsWith("retrying");
+    const other = { ...upload, id: "22222222-2222-4222-8222-222222222222", at: upload.at + 1 };
     const { accountId } = await serve(page, true, false, true, "strict-origin", {
-      ...options(), notifications: [upload],
+      ...options(), notifications: delayed ? [other, upload] : [upload],
     });
     let blocked = when === "opening", switched = false, reads = 0;
     const refusal = { status: 403, json: { error: "account_blocked" } };
@@ -154,28 +157,60 @@ for (const when of ["opening", "checking", "retrying", "changing accounts"] as c
       ? route.fulfill({ json: { schema: "pirate.community-notifications/1", communityId, items: [] } })
       : route.fallback());
     const calls: string[] = [];
+    let restrictDuringRequest = when.endsWith("inactive media");
+    const otherCalls: string[] = [];
+    let release = () => {};
+    const held = new Promise<void>(resolve => { release = resolve; });
+    if (delayed) await page.route(`${origin}/api/media/${other.id}**`, async route => {
+      const request = route.request(), method = request.method();
+      otherCalls.push(method + " " + request.headers()["x-media-account"]);
+      if (otherCalls.length === 1) await held;
+      await route.fulfill({ json: {
+        id: other.id, purpose: "public-feed", state: method === "GET" ? "failed" : "queued",
+        canRetry: method === "GET", expiresAt: retryUntil,
+      } });
+    });
     await page.route(`${origin}/api/media/${failedId}**`, route => {
       const request = route.request(), method = request.method();
       calls.push(method + " " + request.headers()["x-media-account"]);
+      if (when === "posting denied")
+        return route.fulfill({ status: 403, json: { error: "media_public_posting_not_permitted" } });
+      if (restrictDuringRequest && (!retrying || method === "POST")) {
+        restrictDuringRequest = false;
+        blocked = true;
+        return route.fulfill({ status: 403, json: { error: "media_account_inactive" } });
+      }
       return route.fulfill(blocked ? refusal : { json: {
         id: failedId, purpose: "public-feed", state: method === "GET" ? "failed" : "queued",
         canRetry: method === "GET", expiresAt: retryUntil,
       } });
     });
     await page.goto(origin + "/#/notifications");
-    const row = page.getByRole("list", { name: "Activity" }).getByRole("listitem");
+    const rows = page.getByRole("list", { name: "Activity" }).getByRole("listitem");
+    const row = delayed ? rows.last() : rows;
     const button = (name: string) => row.getByRole("button", { name, exact: true });
     await expect(row).toContainText("Your video couldn’t be posted.");
     const get = "GET " + accountId, post = "POST " + accountId;
     if (!blocked) {
       await expect(row).not.toContainText("Waiting for your profile");
-      if (when === "retrying") await button("Check recording").click();
-      blocked = true;
-      await button(when === "retrying" ? "Try again" : "Check recording").click();
+      if (delayed) {
+        await expect(rows).toHaveCount(2);
+        await rows.first().getByRole("button", { name: "Check recording" }).click();
+        await expect.poll(() => otherCalls).toEqual([get]);
+      }
+      if (retrying) await button("Check recording").click();
+      if (!restrictDuringRequest && when !== "posting denied") blocked = true;
+      await button(retrying ? "Try again" : "Check recording").click();
+      if (when === "posting denied") {
+        await expect(row).toContainText("This recording is unavailable.");
+        await expect(row.getByRole("button")).toHaveCount(0);
+        expect(calls).toEqual([get]);
+        return;
+      }
     }
     await expect(button("Check access")).toBeVisible();
     await expect(button("Try again")).toHaveCount(0);
-    const before = when === "opening" ? [] : when === "retrying" ? [get, post] : [get];
+    const before = when === "opening" ? [] : retrying ? [get, post] : [get];
     expect(calls).toEqual(before);
     const previous = reads;
     blocked = false;
@@ -192,6 +227,18 @@ for (const when of ["opening", "checking", "retrying", "changing accounts"] as c
     await expect(button("Check recording")).toBeVisible();
     await expect(row).not.toContainText("Waiting for your profile");
     expect(calls).toEqual(before);
+    if (delayed) {
+      release();
+      const first = rows.first();
+      await expect(first.getByRole("button", { name: "Check recording" })).toBeVisible();
+      expect(otherCalls).toEqual([get]);
+      await first.getByRole("button", { name: "Check recording" }).click();
+      await expect(first.getByRole("button", { name: "Try again" })).toBeVisible();
+      expect(otherCalls).toEqual([get, get]);
+      await first.getByRole("button", { name: "Try again" }).click();
+      await expect(first).toContainText("Trying again.");
+      expect(otherCalls).toEqual([get, get, post]);
+    }
     await button("Check recording").click();
     await expect(button("Try again")).toBeVisible();
     expect(calls).toEqual([...before, get]);

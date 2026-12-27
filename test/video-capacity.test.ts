@@ -14,6 +14,8 @@ import { backupCopyOverdue, COPY_FUTURE_MS, COPY_OVERDUE_MS, LAST_COMPLETE_COPY,
 import { postRoomAfterUpgrade, readPostRoom } from "../deploy/linux/community-post-room.ts";
 import { readFilesystemSpace } from "../deploy/linux/web2-upgrade-space.ts";
 import { copyNeeds, DISK_RESERVE, mediaDisk, mediaRoom, POST_ROOM_LOW, postRoom, readMediaDisk, uploadsLeave, WRITE_BACK_ROOM_MIN } from "../packages/community-media/room.ts";
+import { MediaRepository } from "../packages/community-media/repository.ts";
+import { CommunityMedia } from "../services/community-media.ts";
 import { CommunityError } from "../packages/community/common.ts";
 import { VIDEO_HELD_PATH, VIDEO_PIN_PATH } from "../packages/community-media/video-pin.ts";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
@@ -1772,7 +1774,8 @@ test("a waiting video whose song was withdrawn fails with that reason", async (t
   assert.equal((await f.service.status(id, actor)).state, "failed");
 });
 
-for (const end of ["expire", "publish", "damaged copy", "lost source", "permission lost"] as const)
+for (const end of ["expire", "publish", "damaged copy", "lost source", "permission lost",
+  "restart", "restart without source", "restart with wrong digest"] as const)
   test(`interrupted conversion keeps every file accounted for across blocked retries and ${end}`, async (t) => {
     const f = await videos(t);
     const { id } = await f.reserve({ ...upload, requestId: "interrupted_video" });
@@ -1814,7 +1817,7 @@ for (const end of ["expire", "publish", "damaged copy", "lost source", "permissi
       renders++;
       return processor.render(...args);
     } };
-    if (end === "damaged copy") {
+    if (end === "damaged copy" || end.startsWith("restart")) {
       const damaged = f.source.slice();
       damaged[0] = damaged[0]! ^ 1;
       await f.media.put(copy, damaged);
@@ -1835,6 +1838,94 @@ for (const end of ["expire", "publish", "damaged copy", "lost source", "permissi
       f.setNow(f.now() + 7 * 86_400_000);
       await f.service.recover();
       assert.deepEqual(await files(), []);
+      return;
+    }
+    if (end.startsWith("restart")) {
+      // Stop before the conversion commit. Even reconciliation cannot read
+      // from the stopped process. Reopen against the same database and bucket.
+      let interrupted = "";
+      f.repository.save = async (record, changes, fence) => {
+        if (!changes.renditionKey) return save(record, changes, fence);
+        interrupted = changes.renditionKey;
+        f.repository.get = async () => { throw Error("worker stopped"); };
+        throw Error("worker stopped");
+      };
+      await assert.rejects(f.service.process(id), /worker stopped/);
+      const repository = new MediaRepository(f.db, f.song.communityId);
+      const reopen = () => new CommunityMedia({ ...f.service.ports, repository });
+      const next = reopen();
+      const stopped = await repository.get(id);
+      assert.equal(stopped.state, "processing");
+      assert.notEqual(interrupted, copy);
+      f.setNow(stopped.leaseUntil! - 1);
+      await next.recover();
+      assert.deepEqual(await repository.get(id), stopped);
+      assert.deepEqual(await files(), [source, interrupted].sort());
+      assert.equal(f.posts.broadcasts(), 0);
+      f.setNow(stopped.leaseUntil!);
+      if (end !== "restart") {
+        if (end === "restart without source") await f.media.delete(source);
+        else {
+          const wrong = f.source.slice();
+          wrong[0] = wrong[0]! ^ 1;
+          await f.media.put(source, wrong);
+        }
+        await next.recover();
+        await next.process(id);
+        const status = await next.status(id, actor);
+        assert.deepEqual([status.state, status.error, status.posted], ["failed", "media_source_missing", undefined]);
+        assert.equal(f.posts.broadcasts(), 0);
+        assert.equal(renders, 1);
+        assert.deepEqual(await files(), end === "restart without source" ? [] : [source]);
+        return;
+      }
+      // A slow erasure may finish after a second sweep and a new conversion.
+      const slow = reopen(), deleting = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+      slow.ports.bucket = new Proxy(f.media, {
+        get(target, prop) {
+          if (prop === "delete") return async (key: string | string[]) => {
+            if ([key].flat().includes(interrupted)) {
+              deleting.resolve();
+              await resume.promise;
+            }
+            await target.delete(key);
+          };
+          const value = Reflect.get(target, prop);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      const late = slow.recover();
+      await Promise.race([late, deleting.promise]);
+      try {
+        await next.recover();
+        assert.equal((await repository.get(id)).state, "queued");
+        await next.process(id);
+      } finally {
+        resume.resolve();
+        await late;
+      }
+      const posting = await repository.get(id);
+      assert.equal(posting.state, "publishing");
+      assert.notEqual(posting.renditionKey, interrupted);
+      assert.equal(renders, 2);
+      assert.deepEqual(new Uint8Array(await (await f.media.get(source))!.arrayBuffer()), f.source);
+      assert.deepEqual(new Uint8Array(await (await f.media.get(posting.renditionKey!))!.arrayBuffer()), f.source);
+      f.posts.mine();
+      await next.process(id);
+      const posted = await repository.get(id);
+      assert.equal(posted.state, "ready");
+      assert.equal(f.posts.broadcasts(), 1);
+      const accounted = async (keys: string[]) => {
+        const bytesPerCommunity = (keys.length + 1) * f.source.length;
+        assert.equal(await repository.hasSpace(f.source.length, { bytesPerCommunity }), true);
+        assert.equal(await repository.hasSpace(f.source.length, { bytesPerCommunity: bytesPerCommunity - 1 }), false);
+        assert.deepEqual(await files(), keys);
+      };
+      await accounted([posted.renditionKey!]);
+      f.setNow(f.now() + PUBLIC_RETENTION_MS);
+      next.ports.diskRoom = async () => POST_ROOM_LOW - 1;
+      await next.recover();
+      await accounted([]);
       return;
     }
     if (end === "damaged copy") {
