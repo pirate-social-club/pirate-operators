@@ -29,6 +29,22 @@ test("managed Web2 Worker bundles match reviewed delivery digest pins using iden
       originals.set(kind, original);
       const symbol = /([a-zA-Z_$][\w$]*) as default\b/.exec(original.slice(original.lastIndexOf("export{")))?.[1];
       t.diagnostic(`${kind} bundle ${hashText(original)} default ${symbol}`);
+      const meta = built.metafile!;
+      const output = Object.values(meta.outputs)[0]!;
+      for (const path of [
+        "packages/recognition/canonical-protocol.ts",
+        "packages/recognition/collector-channel.ts",
+        "packages/recognition/collector-stream.ts",
+        "services/shared-recognition-configuration.ts",
+        "services/shared-recognition-runtime.ts",
+        "services/shared-recognition-collector.ts",
+        "services/shared-recognition-worker.ts",
+        "services/recognition-mailbox.ts",
+        "services/community-recognition-collector.ts",
+      ]) {
+        if (meta.inputs[path])
+          t.diagnostic(`managed input ${kind} ${path} emitted ${output.inputs[path]?.bytesInOutput ?? 0} bytes`);
+      }
     }
     for (const { kind } of MANAGED_WEB2_WORKER_ENTRIES) {
       const original = originals.get(kind)!;
