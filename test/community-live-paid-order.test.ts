@@ -1024,7 +1024,7 @@ test("private Live publishes once through Bee and reads verified pointers and me
   await writer.drain(f.view);
   assert.equal((await f.state()).admission,"live");
   assert.deepEqual(f.bee.history,[expected]);
-  assert.equal(await (await f.viewer("live.m3u8",writer))?.text(),expected);
+  assert.equal(await (await f.viewer("live.m3u8",writer))?.text(),source);
   assert.equal(await (await f.viewer(segment(1),writer))?.text(),segment(1));
   const journal=await writer.journal!(f.view);
   assert.equal(journal.gatewayUrl,gateway);
@@ -1118,7 +1118,7 @@ for(const [change,code,status] of [
         assert.equal(result.value?.status,status);
         bodies.push(await result.value?.text());
       }
-      assert.deepEqual(bodies,[expected,"",segment(1),""]);
+      assert.deepEqual(bodies,[manifest(1,true),"",segment(1),""]);
     }
   });
 }

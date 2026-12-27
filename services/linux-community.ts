@@ -1,4 +1,5 @@
-import { installedLiveRead } from "./linux-live-writer.ts";
+import { installedLiveAuthor, installedLiveRead, withoutLiveHandles } from "./linux-live-writer.ts";
+import { privateFileRelease } from "./community-live.ts";
 import { RequestTiming } from "./request-timing.ts";
 import { nativeApplicationOriginal, web2ApplicationOriginal, web2ApplicationRelease } from "./application-native-readback.ts";
 import {
@@ -19,6 +20,7 @@ import { warmAfterFirstAnswer, warmBesideOpening, warmPublicResults } from "./pu
 export interface LinuxCommunityEnv extends CommunityEnv, UpgradeHold {
   COMMUNITY_DEPLOYMENT_PROFILE_JSON: string;
   COMMUNITY_LIVE_WRITER_SERVICE?: Pick<Fetcher, "fetch">;
+  COMMUNITY_LIVE_AUTHOR_SERVICE?: Pick<Fetcher, "fetch">;
   NATIVE_LIVE_WRITER_JSON?: string;
 }
 type Web2Original=Awaited<ReturnType<typeof web2ApplicationOriginal>>;
@@ -60,25 +62,27 @@ export default {
     }
     try {
       // A first visit asks for many of these at once, beside what it waits for.
-      const file=await releaseFile(request,env,deployment.origin);
+      const clean=withoutLiveHandles(env);
+      const file=await releaseFile(request,clean,deployment.origin);
       if(file)return file;
       const timing=new RequestTiming();
       const release=isWeb2Deployment(deployment)
         ? await timing.measure("native_original",()=>web2ApplicationRelease(env)) : undefined;
       const original=release?.original;
-      const bound=await installedOriginal(env,deployment,original);
-      const live = installedLiveRead(env, request, release);
-      // Keep native handles at the entry. Only the public Live read gets
-      // the scoped reader, even when that read starts background warm-up.
-      const application: CommunityEnv & Partial<LinuxCommunityEnv> = {...bound,PUBLIC_RESULTS:keptPublicAnswers,
+      const bound=await installedOriginal(clean,deployment,original);
+      const author = await installedLiveAuthor(env, request, release);
+      const reader = author ? undefined : installedLiveRead(env, request, release);
+      const live = author?.scope ?? reader;
+      const application: CommunityEnv = {...bound,PUBLIC_RESULTS:keptPublicAnswers,
         ...(ctx?{LIVE_WAIT_UNTIL:(promise:Promise<unknown>)=>ctx.waitUntil(promise)}:{})};
-      if ("COMMUNITY_LIVE_WRITER_SERVICE" in application || "NATIVE_LIVE_WRITER_JSON" in application) {
-        delete application.COMMUNITY_LIVE_WRITER_SERVICE;
-        delete application.NATIVE_LIVE_WRITER_JSON;
-        if (!live || !("LIVE_PRIVATE_WRITER" in live)) delete application.LIVE_SWARM_FEED_PRIVATE_KEY;
-      }
-      const requestEnv=live ? {...application,...live} : application;
-      const answer=await communityFetch(request, requestEnv, undefined, {timing,original});
+      const requestEnv = live && "LIVE_PRIVATE_WRITER" in live
+        ? { ...application, LIVE_PRIVATE_WRITER: live.LIVE_PRIVATE_WRITER,
+          [privateFileRelease]: reader && "fileRelease" in reader ? reader.fileRelease : undefined,
+          LIVE_SWARM_NODE_URL: live.LIVE_SWARM_NODE_URL, LIVE_SWARM_FEED_PRIVATE_KEY: env.LIVE_SWARM_FEED_PRIVATE_KEY }
+        : { ...application, ...live };
+      const response=await communityFetch(request, requestEnv, undefined, {timing,original});
+      const finish = author?.finish ?? (reader && "finishRead" in reader ? reader.finishRead : undefined);
+      const answer=finish ? await finish(response) : response;
       if(isWeb2Deployment(deployment)){
         const origin=deployment.origin;
         // Beside each other: a request waits a moment for the opening by itself,
@@ -95,12 +99,14 @@ export default {
   },
   async queue(batch, env) {
     const deployment = readCommunityDeploymentProfile(env.COMMUNITY_DEPLOYMENT_PROFILE_JSON);
-    const bound=isWeb2Deployment(deployment)?await installedOriginal(env,deployment):env;
+    const clean = withoutLiveHandles(env);
+    const bound=isWeb2Deployment(deployment)?await installedOriginal(clean,deployment):clean;
     await communityQueue(batch, bound);
   },
   async scheduled(_event, env) {
     const deployment = readCommunityDeploymentProfile(env.COMMUNITY_DEPLOYMENT_PROFILE_JSON);
-    const bound=isWeb2Deployment(deployment)?await installedOriginal(env,deployment):env;
+    const clean = withoutLiveHandles(env);
+    const bound=isWeb2Deployment(deployment)?await installedOriginal(clean,deployment):clean;
     await communityTick(bound);
   },
 } satisfies ExportedHandler<LinuxCommunityEnv, CommunityQueueJob>;
@@ -114,7 +120,7 @@ export class TelegramSignupFreeState {
   private implementation?: TelegramSignupFreeStateImplementation;
   constructor(ctx: DurableObjectState, env: LinuxCommunityEnv) {
     this.ctx = ctx;
-    this.env = env;
+    this.env = withoutLiveHandles(env);
   }
   private async ready() {
     const deployment = readCommunityDeploymentProfile(

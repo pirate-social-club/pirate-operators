@@ -36,7 +36,8 @@ async function layout(root: string, hostname: string, communityId = h("c")) {
   const plan = JSON.stringify({ schema: "pirate.linux-migration-plan/1", migrations });
   await writeFile(join(root, "migration-plan.json"), plan);
   const files = Object.fromEntries([...migrations.map(m => ["sql/" + m.name, m.sha256]),
-    ["migration-plan.json", hash(plan)], ...["application.mjs", "source/services/community-application.ts",
+    ["migration-plan.json", hash(plan)], ...["application.mjs", "source/services/community-application.ts", "toolchain/node",
+      "source/deploy/bee-writer/private-live-author.ts",
       ...["bee-proxy.mjs", "viewer-pieces.mjs", "install-writer.py", "one_server.py", "writer_binding.py"]
         .map(name => "source/deploy/bee-writer/" + name)].map(name => [name, hash(name)])]);
   return { tls, services: { ...services, live: { hostWallet: "0x" + "9".repeat(40),
@@ -109,7 +110,7 @@ export async function firstInstall(t: TestContext, mode: string, feature: string
   let lookups = 0, pageLookups = 0;
   for await (const line of lines) {
     const { request, root, hostname, provision, evidence, interruptPlan, validate, ens, action, observedKey,
-      review, decision, approved, issuer } = JSON.parse(line);
+      review, decision, approved, issuer, playbackConfig } = JSON.parse(line);
     if (approved) {
       assert(journey && !visited && mode === "member-approved");
       t.mock.restoreAll(); // Retire the ENS-only fetch before using loopback.
@@ -159,6 +160,20 @@ export async function firstInstall(t: TestContext, mode: string, feature: string
       assert.equal((await page.finish({ digest: current.digest })).state, "done");
       await page.done;
       child.stdin.write(JSON.stringify({ status: "done", origins, digest: current.digest }) + "\n");
+      continue;
+    }
+    if (playbackConfig) {
+      const { installedPlayback } = await import("../../deploy/linux/private-live-installed.ts");
+      const raw = await readFile(playbackConfig, "utf8");
+      const { policy } = JSON.parse(raw);
+      const folder = join(policy.target.stateRoot, "private-playback");
+      assert.equal(playbackConfig, join(folder, "private-live.json"));
+      assert.equal(hash(await readFile(join(folder, "token"))), policy.live.privateWriter.playbackHash);
+      assert(!existsSync(policy.currentAdmissionFile));
+      assert(!existsSync(join(policy.bindingDirectory, "web2-original.json")));
+      await assert.rejects(installedPlayback(raw), { code: "ENOENT", path: join(policy.bindingDirectory, "web2-launch.json") });
+      t.diagnostic("Setup stopped before attendance. The installed peer refused the missing web2-launch.json.");
+      child.stdin.write(JSON.stringify({ closed: true }) + "\n");
       continue;
     }
     hasKey = observedKey === true;

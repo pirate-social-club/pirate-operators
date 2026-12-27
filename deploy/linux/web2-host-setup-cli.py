@@ -42,7 +42,7 @@ PARTS = {
     "release": "ee80c3b54eeaf2ce781bdd6f8c8bac3754806615f90c8e69c95980fcba898d3d",
     "names": "3c0b9cac0f85622f2928a4893267febc802196d0d1be49167c2e915cad5d6fff",
     "writer": "07a0799338cb73023593f1b80628f5fe2b6ff894ac45ef8edc7b9cf12cf8f4d3",
-    "compose": "38367fdb3d689d1d663c4e7c43298a9cefb6ed614c9ffe40b61e7153e06c2024",
+    "compose": "f8eda8dcc5445614a4efcab8584eca8d5125ecfdcb5ea06cce289de6829768d7",
     "approval": "df2b110076b172bf99f55f83eb09e94b98f731e13155a1fd6a8c2be4d334167b",
     "units": "f0642f10ef22ae0f4253244084c5111d1b8b8defec6eca3dc3069e39dc765e2a",
     "attended": "f87b13d115adfcf9cee494820e998a9b91d278c3517d0ba3a31e1510699f7934",
@@ -144,6 +144,9 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
     def steps(self):
         # A Unix socket path is limited to 107 bytes. Check before keys exist.
         require(len(str(self.keys / "agent/socket/temporary")) < 104, "choices_hostname_too_long")
+        if "returning" in self.c and "returned" in self.done:
+            require("playback" not in self.done and "playback_intent" not in self.done
+                    and not ("hostnameMode" in self.c and "live" in self.c["features"]), "private_live_return_refused")
         if self.asking:
             self.names_open()
         if "choices" in self.done:
@@ -169,6 +172,7 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
             trust = self.node("web2-host-compose-cli.ts", "--action", "primary-trust", "--request", self.root / "steps.json")
             require(trust == {"state": "challenge-only"}, "hns_primary_trust_unavailable")
         if "returning" in self.c:
+            require(not ("hostnameMode" in self.c and "live" in self.c["features"]), "private_live_return_refused")
             self.remove_opened()
         self.step("issuer", self.issuer)
         public = self.step("identities", self.identities)
@@ -215,7 +219,7 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
             # Staging cannot prove that either launch path has a working reader.
             raise Stop("private_live_installation_required", ready=False,
                        next="The site is closed. Setup still needs to install and verify the private playback right, "
-                            "configuration, socket and service before the Wizard can start.")
+                            "author runtime, configurations, sockets and services before the Wizard can start.")
         self.step("credential", self.credential)
         self.step("agent_unit", lambda: self.agent("emit-unit"))
         self.step("units", self.install_units)

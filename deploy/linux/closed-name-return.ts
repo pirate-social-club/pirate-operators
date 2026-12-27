@@ -18,7 +18,7 @@ import { primaryAdmission, primaryPlacement } from "./primary-admission.ts";
 import type { PublicIngress } from "./public-ingress.ts";
 import { policyPrimary, verifiedPrimaryIdentity } from "./shared-ingress.ts";
 import { requireHostIdentities, type HostIdentities } from "./web2-host-keys.ts";
-import { requirePrivateWriter, selectsPaidLive } from "./web2-live-release.ts";
+import { assertNoDirectLiveGraphBindings, requirePrivateWriter, selectsPaidLive } from "./web2-live-release.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 
 const backend = "state/service/service-secrets/backend.json";
@@ -76,6 +76,7 @@ async function priorEnrollment(state: string, trust: TrustAnchor, policy: Web2Ru
 export async function assertClosedNameReturn(input: {
   state: string; keys: string; installationId: string; trust: TrustAnchor; identities: HostIdentities;
   ingress: PublicIngress; controller: string; drawingWallet?: string;
+  liveSelected: boolean; approval: "prior" | "current";
 }) {
   const { state, keys, installationId, trust, identities, ingress } = input;
   const checkGuard = await placedCopy(state, identities);
@@ -96,9 +97,16 @@ export async function assertClosedNameReturn(input: {
   const prior = primaryPlacement(policy.ingress.tls.placement);
   assert(prior.hostFingerprint === policy.hostFingerprint && prior.hostFingerprint !== tls.placement.hostFingerprint &&
     prior.ipv4 !== tls.placement.ipv4 && prior.ipv6 === tls.placement.ipv6, "community_return_other_machine");
-  assert(selectsPaidLive(policy.live) &&
-    requirePrivateWriter(policy.live.privateWriter, prior.ipv4).feedOwner === identities.addresses["live-feed"],
-    "hns_primary_live_refused");
+  if (input.liveSelected === true) {
+    assert(selectsPaidLive(policy.live) &&
+      requirePrivateWriter(policy.live.privateWriter, prior.ipv4).feedOwner === identities.addresses["live-feed"],
+      "hns_primary_live_refused");
+  } else {
+    assert(input.liveSelected === false && !Object.hasOwn(policy, "live") && !Object.hasOwn(policy, "liveClient") &&
+      !Object.hasOwn(policy.target, "livePolicyDigest") && !Object.hasOwn(policy.graph, "privatePlayback"),
+      "hns_primary_live_refused");
+    assertNoDirectLiveGraphBindings(policy.graph);
+  }
 
   const site = await readPrivateJSON<ReturnedSite>(join(state, "returned/site.json"), 65536);
   const accounts = { ...identities.addresses, ...(input.drawingWallet && { drawing: input.drawingWallet }) };
@@ -114,8 +122,10 @@ export async function assertClosedNameReturn(input: {
 
   const ids = await priorEnrollment(state, trust, policy, identities, input.controller);
   // A mismatch on the new host returns before checking the commit digest.
-  // Keep the restored paths and change only placement for the read-only check.
-  const refusal = await primaryAdmission({ ...ingress, tls: { ...tls, placement: prior } }, ids, true);
+  // Verify the committed decision against the restored enrollment, including
+  // on a retry after the registrar has approved the new placement.
+  const placement = input.approval === "prior" ? prior : tls.placement;
+  const refusal = await primaryAdmission({ ...ingress, tls: { ...tls, placement } }, ids, true);
   if (refusal) throw Error(refusal);
   return checkGuard;
 }

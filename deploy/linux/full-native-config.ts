@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { communityDanceRendererSocket, communityPinSocket, communitySpeechSocket, communityTelegramSocket } from "./community-release-path.ts";
 import { SPEECH_RAISES, speechRaiseKeys, validateMaintenanceGraph } from "./web2-maintenance-transition.ts";
 export interface NativeBinding {name:string;service?:string;text?:string;file?:string;durable?:{service:string;className:string};d1?:boolean;r2?:boolean}
@@ -38,9 +38,9 @@ const binding=(v:NativeBinding)=>{
 };
 /** Supplied separately by the installer, never by the release graph. Only
  * a paired serve boot supplies a checked playback lifetime. */
-interface PrivateLiveRead { generation: number; originalDigest: string; feedOwner: string }
+interface PrivateLiveRead { generation: number; originalDigest: string; feedOwner: string; bootLocal?: true; author?: true }
 
-function privateLiveBindings(g: NativeGraph, option: PrivateLiveRead, bootId: string) {
+function privateLiveBindings(g: NativeGraph, option: PrivateLiveRead, bootId: string, bootLocal: boolean) {
   const { generation, originalDigest, feedOwner } = option;
   assert(Number.isSafeInteger(generation) && generation > 0 && /^[a-f0-9]{64}$/.test(originalDigest) &&
     /^[a-f0-9]{40}$/.test(feedOwner), "private_live_identity_required");
@@ -56,8 +56,9 @@ function privateLiveBindings(g: NativeGraph, option: PrivateLiveRead, bootId: st
     durableScope: g.durableScope, nodeUrl: setting("LIVE_SWARM_NODE_URL"), gatewayUrl: setting("LIVE_SWARM_GATEWAY_URL"),
     paidOwner: setting("LIVE_PAID_OWNER"), hostWallet: setting("LIVE_HOST_WALLET") };
   return [
+    ...(Object.hasOwn(option, "author") ? [binding({ name: "COMMUNITY_LIVE_AUTHOR_SERVICE", service: "community-live-author" })] : []),
     binding({ name: "COMMUNITY_LIVE_WRITER_SERVICE", service: "community-live-writer" }),
-    binding({ name: "NATIVE_LIVE_WRITER_JSON", text: q(identity) }),
+    binding({ name: "NATIVE_LIVE_WRITER_JSON", text: q(bootLocal ? { ...identity, bootLocal: true } : identity) }),
     // Without the private selector even the ordinary Bee URL must be absent.
     ...g.applicationBindings.filter(b => b.name !== "LIVE_SWARM_NODE_URL").map(binding),
   ];
@@ -67,13 +68,15 @@ function privateLiveBindings(g: NativeGraph, option: PrivateLiveRead, bootId: st
  * or final Directory binding refuse; the caller supplies exact accepted bytes. */
 export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"cold-reconcile"="serve",bootId?:string,nativeOriginalFile?:string,runtimeSocket=g.socket,communityPins=false,communitySpeech=false,communityTelegram=false,communityDanceRenderer=false,nativeUpgradeFile?:string,upgradeJournalRoot?:string,privateLive?:PrivateLiveRead) {
   validateMaintenanceGraph(g);
-  const reserved = ["LIVE_PRIVATE_WRITER", "COMMUNITY_LIVE_WRITER_SERVICE", "NATIVE_LIVE_WRITER_JSON"];
+  const reserved = ["LIVE_PRIVATE_WRITER", "COMMUNITY_LIVE_WRITER_SERVICE", "COMMUNITY_LIVE_AUTHOR_SERVICE", "NATIVE_LIVE_WRITER_JSON"];
+  const privateService = (name?: string) => name === "community-live-writer" || name === "community-live-author";
   const declared = [...g.applicationBindings, ...g.actors.flatMap(a => a.bindings)];
   assert(![...declared, ...g.secretBindings].some(b => reserved.includes(b.name)) &&
-    !declared.some(b => b.service === "community-live-writer" || b.durable?.service === "community-live-writer") &&
-    !g.actors.some(a => a.service === "community-live-writer"), "reserved_private_live_binding");
+    !declared.some(b => privateService(b.service) || privateService(b.durable?.service)) &&
+    !g.actors.some(a => privateService(a.service)), "reserved_private_live_binding");
   if (privateLive !== undefined)
     assert(privateLive && mode === "serve" && nativeOriginalFile, "private_live_original_required");
+  if (g.privatePlayback) assert(!g.secretBindings.some(b => b.name === "LIVE_SWARM_NODE_AUTH_TOKEN"), "private_live_direct_token");
   const initialize=mode!=="serve";
   assert(runtimeSocket===g.socket || runtimeSocket.startsWith("/run/") && !runtimeSocket.split("/").includes(".."),"private_per_boot_control_socket_required");
   assert(initialize || (typeof bootId==="string" && /^[a-f0-9]{64}$/.test(bootId)),"fresh_actual_process_boot_identity_required");
@@ -159,10 +162,20 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
     assert(g.stateRoots.telegram!.startsWith("/"), "native_durable_root_required");
     services.push(disk("telegram-storage", g.stateRoots.telegram!));
   }
+  // One choice controls both the private service and the application's
+  // requirement for a second, disposable reader lifetime.
+  const bootLocal = privateLive !== undefined && Object.hasOwn(privateLive, "bootLocal");
   if (privateLive) {
-    // The container mounts the preserved native runtime parent. The peer
-    // unit replaces only its own child directory, independently of boot.
-    const socket = join(dirname(g.socket), "private-live", "community-live-writer.sock");
+    const boot = dirname(runtimeSocket);
+    if (bootLocal) assert(privateLive.bootLocal === true && /^boot-[a-zA-Z0-9]{6}$/.test(basename(boot)) &&
+      runtimeSocket === join(dirname(g.socket), basename(boot), "serve.sock"), "private_live_boot_required");
+    if (Object.hasOwn(privateLive, "author")) {
+      const author = join(boot, "author.sock");
+      assert(privateLive.author === true && bootLocal && g.privatePlayback &&
+        g.privatePlayback.feedOwner === "0x" + privateLive.feedOwner && Buffer.byteLength(author) <= 107, "private_live_boot_required");
+      services.push('(name="community-live-author",external=(address='+q("unix:"+author)+',http=()))');
+    }
+    const socket = bootLocal ? join(boot, "live.sock") : join(dirname(g.socket), "private-live", "community-live-writer.sock");
     services.push('(name="community-live-writer",external=(address='+q("unix:"+socket)+',http=()))');
   }
   if (communityPins) services.push('(name="community-pinner",external=(address='+q("unix:"+communityPinSocket(g.readbackKeyFile))+',http=()))');
@@ -185,7 +198,8 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
     +(nativeOriginalFile?'(name="NATIVE_APPLICATION_ORIGINAL_JSON",text=embed '+q(nativeOriginalFile)+'),'
       +(nativeUpgradeFile?'(name="NATIVE_APPLICATION_UPGRADE_JSON",text=embed '+q(nativeUpgradeFile)+'),':'')
       +'(name="NATIVE_READBACK_KEY",text=embed '+q(g.readbackKeyFile)+'),':'')
-    +[...hold,...(privateLive ? privateLiveBindings(g, privateLive, bootId!) : g.applicationBindings.map(binding)),...g.secretBindings.map(x=>'(name='+q(x.name)+',text=embed '+q(x.path)+')')].join(","),
+    +[...hold,...(privateLive ? privateLiveBindings(g, privateLive, bootId!, bootLocal) : g.applicationBindings.filter(b =>
+      !g.privatePlayback || b.name !== "LIVE_SWARM_NODE_URL").map(binding)),...g.secretBindings.map(x=>'(name='+q(x.name)+',text=embed '+q(x.path)+')')].join(","),
     telegramEnabled?ns("application","TelegramSignupFreeState","telegram-signup-free-v1-"+scope):"",
     telegramEnabled?"telegram-storage":undefined,
     "egress"));

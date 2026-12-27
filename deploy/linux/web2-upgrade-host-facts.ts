@@ -5,7 +5,9 @@
  * of the units, because it never installs text from here. */
 import assert from "node:assert/strict";
 import { constants, readFileSync } from "node:fs";
-import { access, lstat, open, readFile, realpath } from "node:fs/promises";
+import { get } from "node:http";
+import { hashJson } from "../../packages/community/common.ts";
+import { access, lstat, open, readFile, readdir, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { privateKeyToAccount } from "viem/accounts";
 import { parseInstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
@@ -76,7 +78,8 @@ async function requirePlaybackRestart(runtime: string, original: Web2RuntimeBind
   await verifyWeb2BootstrapRelease(record, trust);
 
   const node = join(release, "toolchain/node");
-  for (const path of [node, join(release, "source/deploy/bee-writer/private-live-service.ts")]) {
+  for (const path of [node, join(release, "source/deploy/bee-writer/private-live-service.ts"),
+    join(release, "source/deploy/bee-writer/private-live-author.ts")]) {
     assert.equal(await realpath(path), path);
     const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
     try {
@@ -84,6 +87,48 @@ async function requirePlaybackRestart(runtime: string, original: Web2RuntimeBind
     } finally { await file.close(); }
   }
   await access(node, constants.X_OK);
+}
+
+// Never take the activation socket away from the running launcher.
+async function authorBoot(runtime: string, reader: Parameters<typeof probePrivatePlayback>[1], artifact: string) {
+  let boot: string | undefined;
+  for (const entry of await readdir(runtime)) {
+    if (!/^boot-[a-zA-Z0-9]{6}$/.test(entry)) continue;
+    const folder = join(runtime, entry), socketPath = join(folder, "author.sock");
+    const socket = await lstat(socketPath).catch((e: NodeJS.ErrnoException) => {
+      if (e.code !== "ENOENT") throw e;
+      return undefined;
+    });
+    if (!socket) continue;
+    const dir = await lstat(folder);
+    assert(dir.isDirectory() && dir.uid === process.getuid!() && (dir.mode & 0o7777) === 0o700 &&
+      socket.isSocket() && socket.uid === dir.uid && (socket.mode & 0o7777) === 0o600 &&
+      socket.nlink === 1 && await realpath(socketPath) === socketPath);
+    const proof = await new Promise<string | undefined>((resolve, reject) => {
+      get({ socketPath, method: "HEAD", path: "/pirate-writer/identity", agent: false,
+        headers: { host: new URL(reader.nodeUrl).host }, signal: AbortSignal.timeout(2000) }, reply => {
+        reply.once("error", reject).once("end", () => {
+          const value = reply.headers["x-pirate-writer-lifetime"];
+          if (reply.complete && reply.statusCode === 204 && typeof value === "string") resolve(value);
+          else reject(Error("private_author_unavailable"));
+        }).resume();
+      }).once("error", (error: NodeJS.ErrnoException) => {
+        if (error.code === "ECONNREFUSED") resolve(undefined);
+        else reject(error);
+      });
+    });
+    if (proof === undefined) continue;
+    const saved = await readPrivateJSON<{ installationId: string; generation: number; originalDigest: string;
+      artifactDigest: string; reply: { initialized: boolean; bootId: string } }>(join(folder, "serve-readback.json"), MAX);
+    const { bootId } = saved.reply;
+    assert(!boot && saved.installationId === reader.hostInstallationId && saved.generation === reader.generation &&
+      saved.originalDigest === reader.originalDigest && saved.artifactDigest === artifact && saved.reply.initialized === true &&
+      /^[a-f0-9]{64}$/.test(bootId) && bootId !== reader.bootId &&
+      proof === hashJson({ ...reader, bootId, role: "author" }) && (await lstat(socketPath)).ino === socket.ino);
+    boot = bootId;
+  }
+  assert(boot);
+  return boot;
 }
 
 const actions = {
@@ -153,7 +198,7 @@ const actions = {
   // A running peer has already read its token. Check the next boot's
   // files as the service account, then ask the current peer for the piece.
   async "private-playback"(input: { current: string; stage: string; generation: number; liveSha256: string;
-    originalBootstrap: string; writerFiles: Record<string, string> }) {
+    originalBootstrap: string; pins: Record<string, string>; writerFiles: Record<string, string> }) {
     try {
       const { boot, backend, bootstrap, policy } = await installed(input.current);
       const { live, nativeRuntimeDirectory, installationId, generation, graph } = policy;
@@ -163,7 +208,8 @@ const actions = {
       const folder = join(policy.target.stateRoot, "private-playback");
       const receipt = await readPrivateJSON<{ files: Record<string, string> }>(join(input.stage, "receipt.json"), MAX);
       const raw = await readPrivateText(join(folder, "private-live.json"), MAX);
-      assert(hash(raw) === receipt.files["private-live.json"]);
+      for (const [name, pin] of Object.entries(input.pins)) assert(receipt.files[name] === pin);
+      assert(hash(raw) === input.pins["private-live.json"]);
       const peer = JSON.parse(raw);
       assert.deepEqual(peer.trust, boot.trust);
       assert.deepEqual(peer.policy.live, live);
@@ -177,10 +223,9 @@ const actions = {
         return { code: "private_live_writer_incompatible" };
 
       // Match the launcher's exact bytes even before the first publication.
-      assert(live.nodeAuthTokenFile);
+      assert(!live.nodeAuthTokenFile && peer.identities.swarmTokenSha256 === writer.serviceHash);
       const feed = await readPrivateText(live.feedKeyFile, 4096);
-      assert(privateKeyToAccount(feed as `0x${string}`).address.toLowerCase() === writer.feedOwner &&
-        hash(await readPrivateText(live.nodeAuthTokenFile, 4096)) === writer.serviceHash);
+      assert(privateKeyToAccount(feed as `0x${string}`).address.toLowerCase() === writer.feedOwner);
 
       // Root checks the full digests and startup stamp. The peer must also
       // be able to reopen each dependency under the service account.
@@ -200,13 +245,16 @@ const actions = {
       const { bootId, originalDigest } = await readPrivateJSON<{ bootId: string; originalDigest: string }>(
         join(directory, "reader.json"), 16_384);
       assert([bootId, originalDigest].every(value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value)));
-      await probePrivatePlayback(directory, {
+      const reader = {
         bootId, originalDigest, generation, hostInstallationId: installationId, durableScope: graph.durableScope,
         feedOwner: writer.feedOwner.slice(2), nodeUrl: live.swarmNodeUrl, gatewayUrl: live.swarmGatewayUrl,
         paidOwner: live.paidOwner.toLowerCase(), hostWallet: live.hostWallet.toLowerCase(),
-      }, writer);
+      };
+      const check = await probePrivatePlayback(directory, reader, writer);
       await requirePlaybackRestart(nativeRuntimeDirectory, peer.policy, input.originalBootstrap, boot.trust);
-      return { code: null };
+      const bootIdApp = await authorBoot(nativeRuntimeDirectory, reader, bootstrap.artifactDigest);
+      await check();
+      return { code: null, application: bootIdApp, reader: bootId };
     } catch {
       return { code: "private_live_playback_unavailable" };
     }

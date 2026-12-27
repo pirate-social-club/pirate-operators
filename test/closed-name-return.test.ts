@@ -2,7 +2,7 @@
 // the new site, or strict admission could prevent even a closed recheck.
 import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { issue } from "./fixtures/primary-service-key.ts";
 import type { PlaceReturn } from "../deploy/linux/web2-host-return.ts";
@@ -17,8 +17,37 @@ const { assertStartAllowed, RETURN_GUARD } = await import("../deploy/linux/maint
 const { finishCommunityReturn } = await import("../deploy/linux/community-return-finish.ts");
 const { verifyRecord } = await import("../deploy/linux/installed-records.ts");
 
-test("move an approved private Live primary to a closed replacement", async t => {
-  const f = await closedCopy(t);
+test("a tokenless private Live copy is refused before chain reads or placement", async t => {
+  const f = await closedCopy(t, true);
+  const { request, policy, original } = f;
+  const { opened, state } = request;
+  const { live } = policy;
+  assert(live?.enabled && "privateWriter" in live && live.paidOwner && live.privateWriter);
+  assert.equal(live.privateWriter.serviceHash, original.swarmTokenSha256);
+  assert.equal(live.privateWriter.feedOwner, original.addresses["live-feed"]);
+  assert.equal(Object.hasOwn(live, "nodeAuthTokenFile"), false);
+  await assert.rejects(readFile(join(opened, "state/inputs/swarm-auth.txt")), { code: "ENOENT" });
+  const saved = await readFile(f.savedProvision, "utf8");
+  const backend = JSON.parse(await readFile(join(opened, "state/service/service-secrets/backend.json"), "utf8"));
+  const signed = verifyRecord(backend.bindingPolicy, f.fresh.issuer.trust);
+  assert.deepEqual(signed, policy);
+  assert.deepEqual(JSON.parse(saved).bindingPolicyBody, signed);
+  const inventory = async () => (await readdir(dirname(state), { recursive: true })).sort();
+  const before = await inventory();
+  await new Promise<void>(resolve => f.prior.close(() => resolve()));
+  await assert.rejects(placeHostReturn({ ...request, hostnameMode: "hns-primary" }, f.look),
+    { message: "private_live_return_refused" });
+  assert.deepEqual(f.methods, []);
+  assert.deepEqual(f.reads, []);
+  for (const file of ["returned/site.json", "returned/placed.json", "maintenance/maintenance-guard.json"])
+    await assert.rejects(readFile(join(state, file)), { code: "ENOENT" });
+  assert.deepEqual(await inventory(), before);
+  assert.equal(await readFile(f.savedProvision, "utf8"), saved);
+});
+
+test("move an approved primary without Live to a closed replacement", async t => {
+  const f = await closedCopy(t, false);
+  assert.equal(Object.hasOwn(f.policy, "live"), false);
   const { request, look, leaf, approval, ids, original } = f;
   const { state, keys, hostname, serverIpv4, copySha256 } = request;
   const maintenance = join(state, "maintenance"), plans = join(state, "plans");
@@ -77,12 +106,13 @@ test("move an approved private Live primary to a closed replacement", async t =>
   });
 
   const strict = () => composeHostIngress(facts, identities, { identities, hostFingerprint });
-  await t.test("the copied decision cannot admit private Live at the new address", async () => {
+  await t.test("the copied decision cannot admit the ordinary primary at the new address", async () => {
     await assert.rejects(strict(), /hns_primary_approval_mismatch/);
     await closed();
   });
   await t.test("setup can prepare a closed return to request fresh approval before serving", async () => {
     const { provision } = await composeHost(moved);
+    assert.equal(Object.hasOwn(provision.bindingPolicyBody, "live"), false);
     const ingress = provision.bindingPolicyBody.ingress;
     assert.equal(ingress.origin, approval.origin);
     assert.deepEqual(ingress.tls, { kind: "hns-primary", entrance: tls, placement });

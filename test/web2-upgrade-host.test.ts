@@ -671,17 +671,18 @@ test("primary Handshake paid Live verifies its local writer before outage and on
     tls: { kind: "hns-primary", entrance, placement: { ipv4: serviceIP, ipv6: null, hostFingerprint: "3".repeat(64) } },
   };
   const nodeAuthTokenFile = join(base, "swarm-auth.txt"), feedKeyFile = join(base, "live-feed.hex");
-  await writeFile(nodeAuthTokenFile, "d".repeat(64), { mode: 0o600 });
+
   await writeFile(feedKeyFile, "0x" + "1".padStart(64, "0"), { mode: 0o600 });
   const privateWriter = { serviceIP, serviceHash: sha256("d".repeat(64)), playbackHash: sha256("fixture-".repeat(5)),
     feedOwner: "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf", probeReference: "4".repeat(64), probeSha256: sha256("whole piece") };
   const paid = { schema: "pirate.web2-live-policy/1", enabled: true, hostWallet: "0x" + "11".repeat(20),
-    swarmNodeUrl: "https://writer.example", swarmGatewayUrl: "https://gateway.example", nodeAuthTokenFile,
+    swarmNodeUrl: "https://writer.example", swarmGatewayUrl: "https://gateway.example",
     feedKeyFile, paidOwner: "0x" + "22".repeat(20), gnosisRpcUrls: ["https://a.example", "https://b.example"] };
   const live = { ...paid, privateWriter };
+  await assert.rejects(askFacts({ ...live, nodeAuthTokenFile }, false, ingress, origin));
   const files: Record<string, string> = {};
   for (const file of ["bee-proxy.mjs", "viewer-pieces.mjs", "install-writer.py", "one_server.py", "writer_binding.py",
-    "private-live-service.ts", "private-live-peer.ts"])
+    "private-live-service.ts", "private-live-peer.ts", "private-live-author.ts"])
     files["source/deploy/bee-writer/" + file] = await readFile(join(linux, "../bee-writer", file), "utf8");
   files["source/deploy/linux/private-live-installed.ts"] = await readFile(join(linux, "private-live-installed.ts"), "utf8");
   const prior = await askFacts(live, false, ingress, origin, 1, files);

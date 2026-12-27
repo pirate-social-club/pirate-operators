@@ -73,7 +73,13 @@ export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, 
     return { otherName: names.hns.name };
   const publicFiles = join(input.opened, "setup/public");
   const hosts = await Promise.all((await readdir(publicFiles)).filter((name) => /^host-[a-f0-9]{16}$/.test(name))
-    .map(async (name) => returnedHost(await readPrivateText(join(publicFiles, name, "provision.json"), LIMIT))));
+    .map(async (name) => {
+      const raw = await readPrivateText(join(publicFiles, name, "provision.json"), LIMIT);
+      const policy = JSON.parse(raw).bindingPolicyBody;
+      assert(!policy?.live?.privateWriter && !(policy?.live?.enabled && policy?.ingress?.tls?.kind === "hns-primary"),
+        "private_live_return_refused");
+      return returnedHost(raw);
+    }));
   const host = hosts.find((row) => row.dns.serverIpv4 === input.oldServer);
   assert(host, "community_return_old_server_not_confirmed");
   const identities = await readPrivateJSON<HostIdentities>(join(publicFiles, "identities.json"));

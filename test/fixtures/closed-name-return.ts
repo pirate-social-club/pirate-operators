@@ -28,7 +28,8 @@ import { loadMigrationAndSchemaPlan } from "./web2-upgrade-installation.ts";
 
 const installationId = "community-example", oldServer = "127.0.0.2", serverIpv4 = "192.0.2.11";
 
-export async function closedCopy(t: TestContext) {
+export async function freshPrimary(t: TestContext, profile: "ordinary" | "private" | "legacy") {
+  const privateLive = profile !== "ordinary";
   const root = await mkdtemp(join(tmpdir(), "closed-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const opened = join(root, "opened"), target = join(root, "new");
@@ -46,6 +47,7 @@ export async function closedCopy(t: TestContext) {
   const sign = (body: object) => signRecord(body, issuer.trust, keys["keys/issuer/issuer-ed25519.pkcs8.der"]);
   const hostname = "community.example";
   const readIdentity = (base: string) => createHostIdentities({ hostname, communityKey: h("d"),
+    ...(profile === "private" && { serviceHash: "2".repeat(64) }),
     record: join(base, "setup/public"), inputs: join(base, "state/inputs"), roles: join(base, "keys/roles") });
   const original = await readIdentity(opened);
   const leaf = await createRedirectLeaf(join(opened, "keys/redirect"), hostname);
@@ -60,23 +62,34 @@ export async function closedCopy(t: TestContext) {
       .map(name => [name, hash(name)])]);
   const bootstrap = { root: join(root, "release"), sourceHead, sourceTree: "b".repeat(40), files,
     artifactDigest: h("1"), sourceDigest: h("2"), imageId: "sha256:" + "3".repeat(64) } as unknown as Web2BootstrapRelease;
-  const services = { ...await hostServicesFixture(original.communityId, ["live"]),
-    live: { hostWallet: a("9"), gnosisRpcUrls: ["https://one-rpc.example", "https://two-rpc.example"] } };
+  const features: HostFacts["features"] = privateLive ? ["live"] : [];
+  const services = { ...await hostServicesFixture(original.communityId, features),
+    ...(privateLive && { live: { hostWallet: a("9"), gnosisRpcUrls: ["https://one-rpc.example", "https://two-rpc.example"] } }) };
   const factsFor = (base: string, identities: HostIdentities, primary: typeof leaf, ip: string): HostFacts => ({
     schema: "pirate.web2-host-facts/1", installationId, hostname, serverIpv4: ip, primary,
-    serviceUser: "pirate", features: ["live"], ...(base === target && { returning: true as const }),
+    serviceUser: "pirate", features, ...(base === target && { returning: true as const }),
     paths: { state: join(base, "state"), plans: join(base, "state/plans"), keys: join(base, "keys"),
       runtime: join(base, "runtime"), issuer: join(base, "keys/issuer"), signed: join(base, "keys/signed"),
       systemd: join(base, "units"), canonicalCa: join(root, "ca"), caddy: join(root, "caddy"),
       docker: join(root, "docker"), dockerSocket: join(base, "docker.sock"), tools: root },
     ports: { front: 8789, inner: 8790, upstream: 31443 }, units: { web: "web.service", agent: "agent.service" },
     containerName: "community", network: "a".repeat(64), daemonId: "ENGINE", containerConfig: { User: "1000:1000" },
-    playback: { writerHost: "writer.example", gatewayHost: "gateway.example", paidOwner: a("7"),
+    ...(privateLive && { playback: { writerHost: "writer.example", gatewayHost: "gateway.example", paidOwner: a("7"),
       privateWriter: { serviceIP: ip, serviceHash: identities.swarmTokenSha256, feedOwner: identities.addresses["live-feed"],
-        playbackHash: "3".repeat(64), probeReference: "5".repeat(64), probeSha256: "6".repeat(64) } },
+        playbackHash: "3".repeat(64), probeReference: "5".repeat(64), probeSha256: "6".repeat(64) } } }),
   });
-  const inputs = { services, issuer, bootstrap, now: Date.now(), firstSetup: true };
-  const { provision } = await composeHost({ ...inputs, facts: factsFor(opened, original, leaf, oldServer), identities: original });
+  const inputs = { services, issuer, bootstrap, now: Date.now(), firstSetup: privateLive };
+  const fresh = { ...inputs, facts: factsFor(opened, original, leaf, oldServer), identities: original };
+  const replacement = (primary: typeof leaf, identities: HostIdentities) =>
+    ({ ...inputs, identities, facts: factsFor(target, identities, primary, serverIpv4) });
+  return { fresh, replacement, opened, target, put, sign, hostname, leaf, plan, migrationPlan, sourceHead, readIdentity };
+}
+
+export async function closedCopy(t: TestContext, privateLive: boolean) {
+  const { fresh, replacement, opened, target, put, sign, hostname, leaf, plan, migrationPlan, sourceHead, readIdentity } =
+    await freshPrimary(t, privateLive ? "private" : "ordinary");
+  const { identities: original, issuer } = fresh;
+  const { provision } = await composeHost(fresh);
   const policy = provision.bindingPolicyBody;
   await put(join(opened, "state/service/service-secrets/backend.json"), { bindingPolicy: sign(policy) });
   await put(join(opened, "state/service/web2-local-installation.json"), { release: { body: { sourceHead } } });
@@ -123,11 +136,12 @@ export async function closedCopy(t: TestContext) {
     await recordRelease(db, plan);
   } finally { db.close(); }
 
-  const reads: string[] = [];
+  const reads: string[] = [], methods: string[] = [];
   const rpc = createServer(async (request, response) => {
     let raw = "";
     for await (const chunk of request) raw += chunk;
     const { id, method, params } = JSON.parse(raw);
+    methods.push(method);
     if (method === "eth_getTransactionCount") reads.push(params[0]);
     else assert.equal(method, "eth_chainId");
     response.setHeader("content-type", "application/json");
@@ -138,8 +152,9 @@ export async function closedCopy(t: TestContext) {
   t.after(() => { rpc.close(); rpc.closeAllConnections(); });
   const address = rpc.address();
   assert(address && typeof address !== "string");
-  await put(join(opened, "setup/public/host-0123456789abcdef/provision.json"),
-    { dns: { serverIpv4: oldServer }, rpcTransportUrl: "http://127.0.0.1:" + address.port });
+  const savedProvision = join(opened, "setup/public/host-0123456789abcdef/provision.json");
+  await put(savedProvision,
+    { ...provision, rpcTransportUrl: "http://127.0.0.1:" + address.port });
   const copySha256 = hash("simulated copy " + originalDigest);
   await put(join(opened, "copy-sha256"), copySha256);
   const prior = tlsServer({ key: await readFile(leaf.tlsKeyFile), cert: await readFile(leaf.tlsCertFile) });
@@ -151,10 +166,10 @@ export async function closedCopy(t: TestContext) {
   const look = { port: listener.port, addresses: async () => assert.fail("no public lookup for a primary") };
   const request = { opened, hostname, oldServer, serverIpv4, copySha256, migrationPlan, sourceHead,
     keys: join(target, "keys"), setup: join(target, "setup"), state: join(target, "state") };
-  return { request, look, prior, reads, leaf, approval, ids, original, policy, plan, originalDigest, put,
+  return { request, look, prior, reads, methods, leaf, approval, ids, original, policy, plan, originalDigest, put,
+    fresh, replacement, savedProvision,
     nativePlan: (fingerprint: string) => nativeCanonical(native(fingerprint)),
     async moved(primary: typeof leaf) {
-      const identities = await readIdentity(target);
-      return { ...inputs, identities, facts: factsFor(target, identities, primary, serverIpv4) };
+      return replacement(primary, await readIdentity(target));
     } };
 }
