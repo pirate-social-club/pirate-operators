@@ -220,6 +220,8 @@ export interface Web2EnsMirrorInputs {
   };
   checkedListener: {
     receipt: CheckedListenerReceipt;
+    /** Refuse a missing local archive before probing the running site. */
+    checkArchive?(): Promise<void>;
     loadCar(): Promise<Uint8Array>;
   };
   ensConfig: Web2EnsMirrorConfig;
@@ -1026,7 +1028,8 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
         const switching = previous !== null && (previous.rootCid !== receipt.rootCid || !!transition);
         const needsBoth = switching && !repair;
         const pin = await verifyPages(needsBoth, repair).catch(() => {
-          throw new CommunityError(INVALID_POLICY, 409);
+          // A failed observation cannot release an unresolved target.
+          throw new CommunityError(state.targetConflict ? UNCONFIRMED : INVALID_POLICY, 409);
         });
         const persistedIpns =
           state.published?.ipns ?? state.createdIpns ?? undefined;
@@ -1056,6 +1059,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
             site.activeMirrors.includes(receipt.rootCid),
             "ens_mirror_list_both_pages", 409);
         };
+        await input.checkedListener.checkArchive?.();
         await requireAdmission();
         if (state.targetConflict || (state.transition && !state.transition.pending)) {
           await observeTarget();

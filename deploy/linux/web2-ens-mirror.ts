@@ -365,6 +365,11 @@ export async function openProductionWeb2EnsMirror(input: MirrorBinding & {
     ipnsCredential: filebaseIpnsCredential(stateDirectory, input.lease, input.mediaStorage),
     checkedListener: {
       receipt: admission.receipt,
+      async checkArchive() {
+        await input.lease.assertHeld();
+        const handle = await privateFile(admission.carFile, MAX_CAR_BYTES);
+        await handle.close();
+      },
       async loadCar() {
         await input.lease.assertHeld();
         return readAdmittedCar(admission);

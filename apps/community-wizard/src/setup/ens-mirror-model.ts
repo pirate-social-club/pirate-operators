@@ -140,9 +140,12 @@ export function ensPageState(view: Web2EnsMirrorView | null | undefined): EnsPag
   if (!view?.ens) return null;
   const page = view.checkedListener;
   const outcome = view.check?.outcome;
+  // Keep the retry for a previously published page during an outage.
+  // Publish always rechecks the running site before using storage.
+  const retry = view.published?.rootCid === page?.rootCid;
   const blocked: EnsBlocked | undefined = !page
     ? "page-missing"
-    : view.mirrorAdmission !== "admitted"
+    : view.mirrorAdmission === "pending" || (view.mirrorAdmission === "unavailable" && !retry)
       ? "update-pending"
       : !view.storageReady
         ? "storage-missing"
