@@ -86,7 +86,7 @@ async function fixture(t: TestContext) {
     communityFetch(new Request(origin + url, init), { DB: db } as CommunityEnv, ports);
   const record = () => recordLaunchDays(db, deployment, postId, authority, now);
   const board = async () => (await get()).json();
-  return { db, get, board, record, observe, replay, authority, ports, path, cookie, entry, song };
+  return { sqlite, db, get, board, record, observe, replay, authority, ports, path, cookie, entry, song };
 }
 
 test("only same-origin session GET can read a configured song, with no identity parameters", async t => {
@@ -167,6 +167,47 @@ test("missing authority, changed scope, stale attribution or a lost session with
   };
   assert.deepEqual(await board(), unavailable);
 });
+
+for (const change of ["withdrawal", "block", "generation"] as const) {
+  test(`a ${change} during the second attribution scan withholds the board`, async t => {
+    const { sqlite, db, record, board, entry, song, replay } = await fixture(t);
+    // The viewer stays signed in even if the ranked learner is blocked.
+    await db.prepare("INSERT INTO community_accounts VALUES('viewer',?,0)").bind(word(101)).run();
+    await db.prepare("INSERT INTO credential_bindings VALUES('view','viewer','moss',6343,?,0)")
+      .bind("0x" + "ab".repeat(20)).run();
+    await db.prepare("UPDATE community_sessions SET account_id='viewer', binding_id='view'").run();
+    await record();
+    assert.deepEqual(await board(), { kind: "ready", rows: [{ rank: 1, handle: "member-1", current: 1 }] });
+
+    let scanning = false, changed = false;
+    replay.stillCurrent = async () => {
+      scanning = true;
+      return !changed || change !== "generation";
+    };
+    // Delay delivery of the first binding result after the initial freshness check.
+    const prepare = sqlite.prepare;
+    sqlite.prepare = sql => {
+      const statement = prepare(sql);
+      if (scanning && !changed) {
+        const all = statement.all.bind(statement);
+        statement.all = async <T>() => {
+          const rows = await all<T>();
+          if (change === "withdrawal") {
+            await db.prepare("INSERT INTO karaoke_state VALUES(?,?)")
+              .bind(`publicSong:${song.communityId}:${song.postId}`, JSON.stringify({ withdrawnAt: friday + 10000 })).run();
+          } else if (change === "block") {
+            await db.prepare("INSERT INTO karaoke_state VALUES(?,?)").bind("blocked:" + entry.accountId, "{}").run();
+          }
+          changed = true;
+          return rows;
+        };
+      }
+      return statement;
+    };
+    assert.deepEqual(await board(), unavailable);
+    assert.equal(changed, true);
+  });
+}
 
 test("a replay cannot replace a missing signed result with a claimed pass", async t => {
   const { authority, record, replay, board, entry } = await fixture(t);

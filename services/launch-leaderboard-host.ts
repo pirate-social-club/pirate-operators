@@ -8,7 +8,7 @@ import type { Web2CommunityDeploymentProfile } from "./community-deployment-prof
 import { launchObservation, type LaunchEntry } from "./launch-leaderboard-evidence.ts";
 import { readSongLeaderboard, type SongLeaderboardHost } from "./launch-leaderboard-read.ts";
 import { launchLeaderboard, type LaunchObservation } from "./launch-leaderboard.ts";
-import { songChange } from "./song-changes.ts";
+import { songChange, songChangeKey } from "./song-changes.ts";
 
 // Private, immutable server snapshot. Complete means continuous coverage of every
 // selected activity, including pending, corrected, withdrawn and orphaned decisions.
@@ -109,9 +109,12 @@ export async function recordLaunchDays(
   insist(await current(), changed);
 }
 
+type CheckedBinding = Pick<LaunchEntry, "accountId" | "bindingId" | "learner"> & { blocked: boolean };
+
 async function attribution(db: D1Database, replay: LaunchReplay) {
   insist(replay.attributionVerified === true, changed);
   const handles = new Map<string, string | null>();
+  const bindings = new Map<string, CheckedBinding>();
   for (const { accountId, bindingId, learner, handle } of replay.entries) {
     const blocked = await binding(db, accountId, bindingId, learner);
     insist(handle === null || (typeof handle === "string" && handle.trim() &&
@@ -119,8 +122,41 @@ async function attribution(db: D1Database, replay: LaunchReplay) {
     const visible = blocked ? null : handle;
     insist(!handles.has(learner) || handles.get(learner) === visible, changed);
     handles.set(learner, visible);
+    const prior = bindings.get(accountId);
+    insist(!prior || (prior.bindingId === bindingId && prior.learner === learner && prior.blocked === blocked), changed);
+    bindings.set(accountId, { accountId, bindingId, learner, blocked });
   }
-  return handles;
+  return { handles, bindings };
+}
+
+// A local withdrawal, block or logout can commit while another binding is being read.
+// Check the local inputs together on the primary after the last authority call.
+async function stillReadable(
+  db: D1Database, replay: LaunchReplay, bindings: Map<string, CheckedBinding>,
+  active: AccountSession, origin: string,
+) {
+  const expected = [...bindings.values()];
+  expected.push({ accountId: active.account_id, bindingId: active.binding_id, learner: active.wallet, blocked: false });
+  if (await replay.stillCurrent() !== true) return false;
+  const row = await db.withSession("first-primary").prepare(
+    `SELECT 1 AS ok FROM community_sessions s
+     JOIN application_identity i ON i.id=1 AND i.community_id=s.community_id AND i.community_origin=s.community_origin
+     WHERE s.session_hash=? AND s.community_id=? AND s.community_origin=? AND s.account_id=? AND s.binding_id=?
+       AND s.expires_at=?
+       AND NOT EXISTS (SELECT 1 FROM karaoke_state WHERE key=${songChangeKey("s.community_id", "?")}
+         AND json_type(value,'$.withdrawnAt') IS NOT NULL)
+       AND NOT EXISTS (
+         SELECT 1 FROM json_each(?) e WHERE NOT EXISTS (
+           SELECT 1 FROM credential_bindings b JOIN community_accounts a ON a.account_id=b.account_id
+           WHERE b.account_id=json_extract(e.value,'$.accountId') AND b.namespace='moss' AND b.network=6343
+           GROUP BY b.account_id HAVING count(*)=1 AND b.binding_id=json_extract(e.value,'$.bindingId')
+             AND b.subject=json_extract(e.value,'$.learner')
+             AND ${isBlocked("b.account_id")}=json_extract(e.value,'$.blocked')
+         )
+       )`,
+  ).bind(active.session_hash, replay.song.communityId, origin, active.account_id, active.binding_id,
+    active.expires_at, replay.song.postId, JSON.stringify(expected)).first();
+  return !!row;
 }
 
 export async function launchSongBoard(
@@ -141,7 +177,7 @@ export async function launchSongBoard(
   try {
     const { song, config, replay, evaluatedAt, observations, current } =
       await prepare(db, deployment, postId, authority, now);
-    const handles = await attribution(db, replay);
+    const { handles } = await attribution(db, replay);
     return await readSongLeaderboard(song, {
       db, config,
       snapshot: async () => ({
@@ -149,10 +185,11 @@ export async function launchSongBoard(
         replay: [...observations.values()],
         stillCurrent: async () => {
           if (!await current()) return false;
-          const latest = await attribution(db, replay);
+          const { handles: latest, bindings } = await attribution(db, replay);
           for (const [learner, handle] of handles) if (latest.get(learner) !== handle) return false;
           const active = await session();
           if (await binding(db, active.account_id, active.binding_id, active.wallet)) return false;
+          if (!await stillReadable(db, replay, bindings, active, context.origin)) return false;
           const end = now();
           return active.session_hash === viewer.session_hash && active.account_id === viewer.account_id &&
             active.binding_id === viewer.binding_id && active.wallet === viewer.wallet &&
