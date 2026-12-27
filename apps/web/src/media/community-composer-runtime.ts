@@ -559,7 +559,8 @@ export function createCommunityComposerRuntime(
       asked = true;
       if (!unsaved()) {
         requested = jobs.get(id)?.binding.requestId;
-        setSelectedId(id);
+        // Switching requests must await the fresh answer and its controls.
+        if (latest?.submissionId === id) setSelectedId(id);
       }
       return true;
     };
