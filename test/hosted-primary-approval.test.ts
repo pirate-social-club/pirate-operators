@@ -9,6 +9,7 @@ import { preparePin } from "../packages/community/ipfs.ts";
 import { canonical, hashJson, hashText, publicId } from "../packages/community/common.ts";
 import { authenticate, verifyTag } from "../packages/community/hns-verifier-exchange.ts";
 import { hostedCommunityConfiguration } from "../services/hosted-community-runtime.ts";
+import { createHostedEnrollmentClient } from "../packages/community-setup/hosted-enrollment-client.ts";
 import { hostedFixture, lower } from "./fixtures/hosted-community-enrollment.ts";
 
 // Exercise the packaged Worker, actual D1 migrations, signatures and Directory.
@@ -74,6 +75,10 @@ async function exerciseRegistration(t: TestContext, practiceFirst: boolean) {
   const { registrationAuth, auth, e } = await f.prepare(site);
   const ids = { origin: route.origin, communityId: e.plan.profile.communityId,
     installationId: e.plan.profile.installationId, enrollmentId: e.id };
+  const installation = { ...ids, ...observed, hostFingerprint: f.state.hostFingerprint,
+    previousSequence: 0, routeHash: hashJson(route) };
+  const reviewed = { ...configuration, installations: [installation] };
+  const omitted = { ...configuration, routes: [{ ...route, origin: "https://other.example" }] };
   const status = () => f.post("/status", auth);
   const redeem = () => f.post("/redeem", registrationAuth);
   const body = (record: unknown) => verifyRecord(record as SignedRecord<Record<string, unknown>>, trust);
@@ -85,7 +90,7 @@ async function exerciseRegistration(t: TestContext, practiceFirst: boolean) {
       args: [f.directory, e.plan.profile.directoryCodeHash, ids.communityId] });
     const learningRecords = lower((await f.local.waitForTransactionReceipt({ hash: creation })).contractAddress!);
     const practice = { learningRecords, learningRecordsRuntimeHash: keccak256((await f.local.getCode({ address: learningRecords }))!) };
-    const pinned = { ...configuration, routes: [{ ...route, practice }] };
+    const pinned = { ...reviewed, routes: [{ ...route, practice }] };
     const current = { ...e.plan.config, configurationRevision: 2, learningRecords };
     const publish = async (config: typeof current) => {
       const bytes = new TextEncoder().encode(canonical(config));
@@ -107,12 +112,42 @@ async function exerciseRegistration(t: TestContext, practiceFirst: boolean) {
 
   if (!practiceFirst) {
     assert.equal((await status()).body.primaryApproval, undefined);
-    await worker.restart({ primaryKeys: null });
+    await worker.restart({ primaryConfiguration: omitted });
+    const client = createHostedEnrollmentClient(f.policy, (url, init) => worker.request(new URL(String(url)).pathname, init),
+      undefined, async () => { throw Error("unexpected delivery"); });
+    await t.test("Wizard primary selection requires a route before preparation", async () => {
+      await assert.rejects(client.prepare(e.plan, site.secret), { code: "hns_verifier_unavailable" });
+    });
+    await t.test("dropping a prepared route cannot switch the installation to public HTTPS", async () => {
+      const result = await redeem();
+      assert.deepEqual({ status: result.status, direct: f.state.directReads, sent: f.state.sendCount },
+        { status: 503, direct: [], sent: 0 });
+      assert.deepEqual(result.body, { error: "hns_verifier_unavailable" });
+    });
+    for (const bad of [
+      configuration,
+      { ...reviewed, routes: omitted.routes },
+      { ...reviewed, routes: [{ ...route, serviceId: randomUUID() }] },
+      { ...reviewed, installations: [{ ...installation, enrollmentId: publicId() }] },
+    ]) {
+      await worker.restart({ primaryConfiguration: bad });
+      assert.deepEqual(await redeem(), { status: 503, body: { error: "hns_verifier_unavailable" } });
+    }
+    assert.equal(reads, 0);
+    await worker.restart({ primaryConfiguration: reviewed, primaryKeys: null });
+    const prepared = await client.prepare(e.plan, site.secret);
+    assert.equal(prepared.enrollmentId, e.id);
+    await assert.rejects(client.redeem(prepared, auth.controllerSignature, registrationAuth.installationCommitment),
+      { code: "hns_verifier_unavailable" });
     const unavailable = await redeem();
     assert.deepEqual(unavailable, { status: 503, body: { error: "hns_verifier_unavailable" } });
     assert.deepEqual(f.state.directReads, []);
     assert.equal(f.state.sendCount, 0);
     await worker.restart();
+    observed.ipv4 = "192.0.2.99";
+    assert.deepEqual(await redeem(), { status: 503, body: { error: "hns_primary_check_refused" } });
+    assert.equal(f.state.sendCount, 0);
+    observed.ipv4 = installation.ipv4;
     fault = "tamper";
     assert.equal((await redeem()).status, 503);
     assert.equal(f.state.sendCount, 0);
@@ -124,7 +159,7 @@ async function exerciseRegistration(t: TestContext, practiceFirst: boolean) {
   }
   // A signing failure after a successful registration must not lose its commitment.
   const primaryKeys = JSON.stringify({ ...keys, privateKey: "missing" });
-  await worker.restart({ primaryKeys });
+  await worker.restart({ primaryConfiguration: reviewed, primaryKeys });
   const sent = await redeem();
   assert.equal(sent.status, 200, JSON.stringify(sent));
   assert.equal(sent.body.primaryApproval, undefined);
@@ -149,7 +184,7 @@ async function exerciseRegistration(t: TestContext, practiceFirst: boolean) {
 
     // Restoring signing cannot authorize an unreviewed target, an unrelated
     // edit, another host or a response without the publisher's proof.
-    await worker.restart({ ...disarmed, primaryConfiguration: configuration });
+    await worker.restart({ ...disarmed, primaryConfiguration: reviewed });
     await pending();
     await worker.restart({ ...disarmed, primaryConfiguration: pinned });
     Object.assign(site.config, e.plan.config);
@@ -182,7 +217,12 @@ async function exerciseRegistration(t: TestContext, practiceFirst: boolean) {
     assert.equal(f.state.sendCount, 1);
     return;
   }
-  await worker.restart({ registrar: null });
+  await worker.restart({ registrar: null, primaryConfiguration: omitted });
+  const pendingReads = reads;
+  assert.equal((await status()).body.primaryApproval, undefined);
+  assert.equal(reads, pendingReads);
+  assert.deepEqual(f.state.directReads, []);
+  await worker.restart({ registrar: null, primaryConfiguration: reviewed });
   f.state.hostFingerprint = "2".repeat(64);
   assert.equal((await status()).body.primaryApproval, undefined);
   f.state.hostFingerprint = "1".repeat(64);
@@ -223,6 +263,10 @@ async function exerciseRegistration(t: TestContext, practiceFirst: boolean) {
   await refused({ ...change, ipv4: observed.ipv4 }, "unauthorized");
   await refused(await move(1, undefined, f.accounts.stranger), "unauthorized");
   assert.equal(reads, before);
+  const destination = { ipv4: "192.0.2.11", spkiSha256: randomBytes(32).toString("hex") };
+  const old = { ...observed };
+  Object.assign(installation, destination, { previousSequence: 1, hostFingerprint: f.state.hostFingerprint });
+  await worker.restart({ primaryConfiguration: reviewed });
   fault = "missing";
   const retry = await worker.request("/primary-recheck", { method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify(change) });
@@ -230,8 +274,12 @@ async function exerciseRegistration(t: TestContext, practiceFirst: boolean) {
   assert(Number(retry.headers.get("retry-after")) > 0);
   assert.deepEqual(await retry.json(), { error: "hns_primary_check_refused" });
   fault = "";
-  observed.ipv4 = "192.0.2.11";
-  observed.spkiSha256 = randomBytes(32).toString("hex");
+  for (const stale of [{ ...destination, ipv4: old.ipv4 }, { ...destination, spkiSha256: old.spkiSha256 }]) {
+    Object.assign(observed, stale);
+    assert.deepEqual(await recheck(change), { status: 503, body: { error: "hns_primary_check_refused" } });
+    assert.deepEqual((await status()).body.primaryApproval, first);
+  }
+  Object.assign(observed, destination);
   const second = await recheck(change);
   assert.equal(second.status, 200, JSON.stringify(second));
   const moved = body(second.body.primaryApproval);
@@ -239,6 +287,9 @@ async function exerciseRegistration(t: TestContext, practiceFirst: boolean) {
   assert.deepEqual(second.body, { schema: "pirate.hns-primary-recheck-result/1", enrollmentId: e.id, primaryApproval: second.body.primaryApproval });
 
   const contenders = [await move(2), await move(2)];
+  assert.deepEqual(await recheck(contenders[0]), { status: 503, body: { error: "hns_primary_check_refused" } });
+  installation.previousSequence = 2;
+  await worker.restart({ primaryConfiguration: reviewed });
   const gate = Promise.withResolvers<void>();
   let arrivals = 0;
   wait = async () => { if (++arrivals === 2) gate.resolve(); await gate.promise; };
@@ -252,7 +303,7 @@ async function exerciseRegistration(t: TestContext, practiceFirst: boolean) {
   const latest = replies.find(r => r.status === 200)!.body.primaryApproval;
   assert.equal(body(latest).sequence, 3);
   const count = reads;
-  await worker.restart({ registrar: null });
+  await worker.restart({ registrar: null, primaryConfiguration: omitted, primaryKeys: null });
   assert.deepEqual((await status()).body.primaryApproval, latest);
   assert.deepEqual(await recheck(change), second);
   assert.equal(reads, count);
@@ -260,6 +311,8 @@ async function exerciseRegistration(t: TestContext, practiceFirst: boolean) {
 
   const { practice, pinned, current, publish } = await preparePractice();
   f.state.hostFingerprint = "3".repeat(64);
+  Object.assign(installation, { previousSequence: 3, hostFingerprint: f.state.hostFingerprint,
+    ipv4: "192.0.2.12", spkiSha256: randomBytes(32).toString("hex") });
   const next = await move(3);
   const snapshot = await f.rpc("evm_snapshot");
   await worker.restart({ primaryConfiguration: pinned });
@@ -267,9 +320,9 @@ async function exerciseRegistration(t: TestContext, practiceFirst: boolean) {
   await refused(next, "unauthorized");
   assert.equal(await f.rpc("evm_revert", [snapshot]), true);
   await publish(current);
-  await worker.restart({ primaryConfiguration: configuration });
+  await worker.restart({ primaryConfiguration: reviewed });
   await refused(next, "unauthorized");
-  await worker.restart({ primaryConfiguration: { ...configuration, routes: [
+  await worker.restart({ primaryConfiguration: { ...reviewed, routes: [
     { ...route, practice: { ...practice, learningRecordsRuntimeHash: publicId() } },
   ] } });
   await refused(next, "unauthorized");
@@ -279,12 +332,13 @@ async function exerciseRegistration(t: TestContext, practiceFirst: boolean) {
   assert.deepEqual(stale, { status: 503, body: { error: "hns_primary_check_refused" } });
   Object.assign(site.config, current);
   observed.ipv4 = "192.0.2.12";
-  observed.spkiSha256 = randomBytes(32).toString("hex");
+  observed.spkiSha256 = installation.spkiSha256;
   const fourth = await recheck(next);
   assert.equal(fourth.status, 200, JSON.stringify(fourth));
   const active = body(fourth.body.primaryApproval);
   assert.deepEqual(active, { ...signed, ...observed, issuedAt: active.issuedAt, sequence: 4, hostFingerprint: f.state.hostFingerprint });
-  await worker.restart({ primaryKeys: JSON.stringify({ routes: keys.routes }) });
+  installation.previousSequence = 4;
+  await worker.restart({ primaryConfiguration: pinned, primaryKeys: JSON.stringify({ routes: keys.routes }) });
   const withoutSigner = await recheck(await move(4));
   assert.deepEqual(withoutSigner, { status: 503, body: { error: "hns_primary_check_unavailable" } });
   const afterMove = reads;
@@ -300,7 +354,7 @@ async function exerciseRegistration(t: TestContext, practiceFirst: boolean) {
   }
   assert.equal(reads, afterMove);
   assert.deepEqual(f.state.directReads, []);
-  await worker.restart({ primaryKeys: null });
+  await worker.restart({ primaryConfiguration: { ...reviewed, routes: omitted.routes }, primaryKeys: null });
   const ordinary = await f.prepare(await f.invite({ origin: "https://ordinary.example" }));
   const registered = await f.post("/redeem", ordinary.registrationAuth);
   assert.equal(registered.status, 200, JSON.stringify(registered));
@@ -312,7 +366,7 @@ async function exerciseRegistration(t: TestContext, practiceFirst: boolean) {
   assert.deepEqual(f.state.directReads, ["https://ordinary.example"]);
   assert.equal(reads, afterMove);
   assert.equal(f.state.sendCount, 2);
-  await worker.restart();
+  await worker.restart({ primaryConfiguration: pinned });
   await publish({ ...current, configurationRevision: 3 });
   await refused(await move(4), "unauthorized");
   assert.equal(reads, afterMove);
