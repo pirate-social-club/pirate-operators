@@ -6,7 +6,7 @@ import { request } from "node:http";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { hashJson } from "../../packages/community/common.ts";
-import type { PrivateLiveServiceConfig } from "../bee-writer/private-live-service.ts";
+import type { PrivateLiveServiceConfig } from "./private-live-service.ts";
 import { readPrivateText } from "./installed-records.ts";
 import type { PrivateWriter } from "./web2-live-release.ts";
 

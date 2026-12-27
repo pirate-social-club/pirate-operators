@@ -5,7 +5,6 @@ import assert from "node:assert/strict";
 import { dirname, join, resolve } from "node:path";
 import { nativeDigest } from "../../packages/community/native-business-binding.ts";
 import type { Web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
-import type { PrivateLiveServiceConfig } from "../bee-writer/private-live-service.ts";
 import { hash, installationReference } from "./backend-state.ts";
 import type { NativeGraph } from "./full-native-config.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
@@ -14,6 +13,19 @@ import { requireLiveGraph, selectsPaidLive } from "./web2-live-release.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { writerIngressFrom } from "./writer-ingress.ts";
+
+export interface PrivateLiveServiceConfig {
+  directory: string;
+  uid: number;
+  identity: {
+    hostInstallationId: string; durableScope: string; generation: number; originalDigest: string;
+    feedOwner: string; nodeUrl: string; gatewayUrl: string; paidOwner: string; hostWallet: string;
+  };
+  serviceIP: string;
+  playbackHash: string;
+  playbackTokenFile: string;
+  writerInputs: string;
+}
 
 interface VerifiedInstallation {
   policy: Web2RuntimeBindingPolicy;

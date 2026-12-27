@@ -225,6 +225,10 @@ test("the program binds one fresh reader to the local writer and frees all stall
     assert(condition());
   }
   const inputs = join(root, "inputs");
+  // A capability-free process cannot traverse a private runner home.
+  // Give it a read-only view of the checkout inside its mount namespace.
+  const source = join(parent, "source");
+  mkdirSync(source, { mode: 0o700 });
   function start(isolate = true, privatePids = true, control?: Socket) {
     const actual = readFileSync(auth, "utf8");
     const env = { ...process.env, RUNTIME_DIRECTORY: directory };
@@ -233,8 +237,10 @@ test("the program binds one fresh reader to the local writer and frees all stall
     // Model the unit's inaccessible inputs directory. The hosted root runner needs a private mount.
     const map = process.geteuid!() === 0 ? [] : ["--user", "--map-current-user", "--keep-caps"];
     const child = isolate
-      ? spawn("unshare", [...map, "--mount", ...(privatePids ? ["--pid", "--fork", "--kill-child", "--mount-proc"] : []), "sh", "-ec", 'mount -t tmpfs -o mode=000 none "$1" && shift && exec setpriv --no-new-privs --bounding-set=-all "$@"',
-        "sh", inputs, process.execPath, ...args], { env, stdio })
+      ? spawn("unshare", [...map, "--mount", ...(privatePids ? ["--pid", "--fork", "--kill-child", "--mount-proc"] : []), "sh", "-ec",
+        'mount -t tmpfs -o mode=000 none "$1"; mount --bind "$PWD" "$2"; mount -o remount,bind,ro "$2"; ' +
+        'cd "$2"; shift 2; exec setpriv --no-new-privs --bounding-set=-all "$@"',
+        "sh", inputs, source, process.execPath, ...args], { env, stdio })
       : spawn(process.execPath, args, { env });
     children.add(child);
     let log = "";
@@ -249,12 +255,15 @@ test("the program binds one fresh reader to the local writer and frees all stall
       assert(pid > 1);
       return process.kill(pid, name);
     }
-    return { child, done, signal };
+    const failure = () => log.match(/private_live_service_failed [a-z]+|EACCES|EPERM|ERR_MODULE_NOT_FOUND|mount:|setpriv:|unshare:/)?.[0];
+    return { child, done, signal, failure };
   }
   // Refuse a missing isolation boundary even with the correct playback credential.
   mkdirSync(inputs, { mode: 0o700 });
   writeFileSync(writerAuth, writerToken, { mode: 0o600 });
-  assert.equal(await start(false).done, 1);
+  const exposed = start(false);
+  assert.equal(await exposed.done, 1);
+  assert.equal(exposed.failure(), "private_live_service_failed mount");
   assert(!existsSync(ready));
   if (process.geteuid!() !== 0) chmodSync(inputs, 0);
   if (process.geteuid!() === 0) {
@@ -262,12 +271,15 @@ test("the program binds one fresh reader to the local writer and frees all stall
     await until(() => existsSync(ready) || bare.child.exitCode !== null);
     assert(!existsSync(ready), "a masked directory alone cannot authorize a peer");
     assert.equal(await bare.done, 1);
+    assert.equal(bare.failure(), "private_live_service_failed pid");
   }
   writeFileSync(config, plan.config.replace(owner, "e".repeat(40)));
   assert.equal(await start().done, 1);
   writeFileSync(config, plan.config);
   writeFileSync(auth, "e".repeat(64));
-  assert.equal(await start().done, 1);
+  const denied = start();
+  assert.equal(await denied.done, 1);
+  assert.equal(denied.failure(), "private_live_service_failed credential");
   writeFileSync(auth, token);
   writeFileSync(join(directory, "unknown"), "keep");
   assert.equal(await start().done, 1);
@@ -288,6 +300,10 @@ test("the program binds one fresh reader to the local writer and frees all stall
   async function boot() {
     const running = start();
     await until(() => existsSync(ready) || running.child.exitCode !== null);
+    if (!existsSync(ready)) {
+      const code = await running.done;
+      assert.fail("reader missing after peer exit " + code + " at " + running.failure());
+    }
     const raw = readFileSync(ready, "utf8");
     const { graph, bootId, privateLive } = plan.reader(raw);
     const native = renderFullNativeConfig(graph, "serve", bootId, "/fixture/original", graph.socket,

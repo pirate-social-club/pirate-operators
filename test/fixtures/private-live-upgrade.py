@@ -40,7 +40,7 @@ def server(rollback=False):
     s = Installed(phases=model["ROTATED"], fail_at="starting" if rollback else None, always=True)
     s.answers, s.facts = [prior, successor], None
     s.done["facts"] = s.facts = s.installed_facts(prior["service"])
-    s.done.update(place={"root": successor["priorRoot"]}, release={"writerFiles": expected})
+    s.done.update(place={"root": successor["priorRoot"]}, release={"root": successor["priorRoot"], "writerFiles": expected})
     return s
 
 
