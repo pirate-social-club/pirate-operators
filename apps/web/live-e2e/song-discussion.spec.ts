@@ -403,6 +403,7 @@ for (const action of ["vote", "reply", "vote after 404", "vote after 405", "vote
     }));
     const interrupted = action.startsWith("vote after ");
     const status = interrupted ? Number(action.slice(-3)) : 503;
+    const changed = action === "vote after 503";
     let failRead = action === "reply" || interrupted;
     await page.route(accountsOrigin + post + "**", route => {
       const request = route.request();
@@ -418,7 +419,7 @@ for (const action of ["vote", "reply", "vote after 404", "vote after 405", "vote
       if (!new URL(request.url()).search) return route.fulfill({ json: { ...firstPage, viewer } });
       expect(new URL(request.url()).searchParams.get("cursor")).toBe(rows[24]!.id);
       return route.fulfill({ json: { ...paged, viewer, comments: [{ ...target, voteVersion: 4 + writes.length,
-        viewerVote: writes.length ? "up" : null }] } });
+        viewerVote: writes.length ? "up" : changed ? "down" : null }] } });
     });
     if (connection) await page.route(accountsOrigin + "/__fixture/wallet",
       route => route.fulfill({ json: {} }), { times: 1 });
@@ -448,6 +449,8 @@ for (const action of ["vote", "reply", "vote after 404", "vote after 405", "vote
       await expect(up).toHaveCount(0);
       await retry.click();
       await expect(up).toBeEnabled();
+      if (changed) await expect(votes(page, "comment by member 26").getByRole("button", { name: "Downvote" }))
+        .toHaveAttribute("aria-pressed", "true");
       await expect(up).toHaveAttribute("aria-pressed", "false");
       expect(writes).toEqual([]);
       await up.click();
@@ -514,6 +517,57 @@ test("a removed parent leaves the refused reply readable and separate from the r
   await expect(root).toHaveValue("Root draft");
   expect(writes).toEqual([{ communityId, authorId: ownerAuthorId, kind: "comment", parentId: first.id,
     body: "Keep this reply", requestId: expect.any(String) }]);
+});
+
+test("a lost reply waits for its missing parent and follows it onto a later page", async ({ page }) => {
+  await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+  const writes: string[] = [];
+  let returned = false;
+  const newer = { ...first, id: "newer", body: "Newer comment" };
+  await page.route(origin + post + "**", route => {
+    const request = route.request();
+    if (request.method() === "POST") {
+      writes.push(request.postData()!);
+      if (writes.length === 1) return route.abort("failed");
+      return route.fulfill({ json: { requestId: request.postDataJSON().requestId, targetId: "saved" } });
+    }
+    if (!writes.length) return route.fulfill({ json: member });
+    if (new URL(request.url()).searchParams.get("cursor") === "later")
+      return route.fulfill({ json: { ...member, comments: [first] } });
+    return route.fulfill({ json: { ...member, comments: [newer], commentCount: returned ? 2 : 1,
+      nextCursor: returned ? "later" : null } });
+  });
+  await page.goto(songUrl);
+  const root = page.getByRole("textbox", { name: "Add a comment" });
+  const reply = page.getByRole("textbox", { name: "Add a reply" });
+  const retry = page.getByRole("button", { name: "Retry change" });
+  await root.fill("Separate draft");
+  await page.getByRole("button", { name: "Reply", exact: true }).click();
+  await reply.fill("Unconfirmed reply");
+  await page.getByRole("button", { name: "Send reply" }).click();
+  await expect(page.getByText(/original comment is no longer available/)).toBeVisible();
+  await expect(page.getByText(/Couldn’t confirm your change/)).toBeVisible();
+  await expect(reply).toHaveValue("Unconfirmed reply");
+  await expect(reply).not.toBeEditable();
+  await expect(retry).toHaveCount(0);
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(root).toHaveValue("Separate draft");
+  await expect(root).toBeEditable();
+  await root.fill("Edited root draft");
+  returned = true;
+  await page.getByRole("button", { name: "Retry comments" }).click();
+  await expect(page.getByText(first.body)).toBeVisible();
+  await expect(retry).toBeEnabled();
+  await expect(reply).toHaveValue("Unconfirmed reply");
+  await expect(reply).not.toBeEditable();
+  expect(writes).toHaveLength(1);
+  expect(JSON.parse(writes[0]!)).toEqual({ communityId, authorId: ownerAuthorId, kind: "comment",
+    parentId: first.id, body: "Unconfirmed reply", requestId: expect.any(String) });
+  await retry.click();
+  await expect(root).toHaveValue("Edited root draft");
+  await expect(root).toBeEditable();
+  await expect(retry).toHaveCount(0);
+  expect(writes).toEqual([writes[0], writes[0]]);
 });
 
 test("a refused retry after a lost receipt keeps the command until acknowledged", async ({ page }) => {
