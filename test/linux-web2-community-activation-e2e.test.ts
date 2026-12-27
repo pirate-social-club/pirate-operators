@@ -4802,7 +4802,8 @@ test(
         const answersAgain = await nobodyAnswers();
         cleanups.push(async () => answersAgain());
         const returnedPolicy = await returnToNewServer({
-          root: sandbox, hostname: hostnameOrigin, trust: releaseTrust, rpcUrl: rpcProxy.url, policy: bindingPolicyBody,
+          root: sandbox, hostname: hostnameOrigin, trust: releaseTrust, rpcUrl: rpcProxy.url,
+          durableScope: originalPlan.durableScope, policy: verifyRecord(signedBindingPolicy, releaseTrust),
           addresses: { publisher: publisherAccount.address.toLowerCase(), operator: operatorAddress,
             "live-feed": privateKeyToAccount(liveFeedKey).address.toLowerCase() },
           about: { installationId, origin: bindingPolicyBody.origin, wizardPolicy: policyDocument(wizardPolicy),
