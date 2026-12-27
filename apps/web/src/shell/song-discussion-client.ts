@@ -43,6 +43,8 @@ function validComment(row: Comment, anonymous: boolean) {
     (row.moderation == null || (!anonymous && ["delete", "remove"].includes(row.moderation)));
 }
 
+export class DiscussionSessionExpired extends Error {}
+
 export async function readThread(
   communityId: string, postId: string, authorId: string | undefined, signal: AbortSignal, cursor?: string,
 ): Promise<Thread | undefined> {
@@ -56,6 +58,7 @@ export async function readThread(
     throw error;
   });
   if (!response || response.status === 404) return undefined;
+  if (authorId && response.status === 401) throw new DiscussionSessionExpired();
   if (!response.ok) throw new Error("Discussion unavailable");
   const data: Thread = await response.json();
   if (data.communityId !== communityId || data.postId !== postId ||
@@ -75,6 +78,7 @@ export async function sendCommand(postId: string, csrf: string, command: Command
     headers: { "content-type": "application/json", "x-csrf-token": csrf },
     body: JSON.stringify(command),
   });
+  if (response.status === 401) throw new DiscussionSessionExpired();
   if (response.status >= 400 && response.status < 500 && response.status !== 408) return false;
   if (response.status !== 200) throw new Error("Missing acknowledgement");
   const result = await response.json();

@@ -100,7 +100,7 @@ export function SongThread(props: { discussion: Discussion; handle?: string | nu
                     {discussion.missingParent() ? "The original comment is no longer available. You can copy your reply."
                       : "Replying to " + (discussion.target()?.handle || "Community member")}
                   </span>
-                  <Button variant="ghost" disabled={discussion.locked()} onClick={() => void discussion.compose()}>Cancel</Button>
+                  <Button variant="ghost" disabled={discussion.locked()} onClick={discussion.cancelReply}>Cancel</Button>
                 </div>
               </Show>
               <form aria-label="Comment on this song" class="flex w-full items-center gap-2"

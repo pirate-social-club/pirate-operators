@@ -1991,6 +1991,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   let pendingVerification: Verification | undefined;
   class SessionTimeout extends Error {}
   type SongSignIn = { address?: string; switched?: boolean; author?: string };
+  function bindSongAccount(song: SongSignIn | undefined, address: string) {
+    if (!song) return;
+    const selected = address.toLowerCase();
+    song.address ??= selected;
+    if (song.address !== selected) song.switched = true;
+  }
   async function signInOnce(
     mega: Awaited<ReturnType<typeof moss>>,
     attempt: number,
@@ -2004,12 +2010,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     );
     if (account?.status === "cancelled") throw new SignInCancelledByUser();
     if (!account?.address) throw new WalletOpenError();
-    // The challenge can fail before a session exists. Bind this tap at selection.
-    if (song) {
-      const address = account.address.toLowerCase();
-      song.address ??= address;
-      if (song.address !== address) song.switched = true;
-    }
+    bindSongAccount(song, account.address);
     let waitedForChain = false;
     const onWait = () => { waitedForChain = true; };
     // Plain SIWE, or the V4 sign-in: one SIWE text that is both the sign-in
@@ -2190,6 +2191,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     const { mega, status } = await reachWallet(attempt);
     const known = await accountForSignIn(mega, status, attempt);
+    // Continue accepts this address even if opening the wallet then fails.
+    if (known) bindSongAccount(song, known);
     return holdWallet("shared", () => signInOnce(mega, attempt, known, false, song));
   }
   async function settleSignIn(attempt: number, song?: SongSignIn) {

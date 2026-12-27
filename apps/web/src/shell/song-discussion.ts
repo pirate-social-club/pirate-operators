@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import type { CommunityPagesProps } from "./community-pages.tsx";
-import { readThread, sendCommand, type Action, type Command, type Thread, type Vote } from "./song-discussion-client.ts";
+import { recheckSessionOn401 } from "../live/session-recheck.ts";
+import { DiscussionSessionExpired, readThread, sendCommand, type Action, type Command, type Thread, type Vote } from "./song-discussion-client.ts";
 
 interface Drafts {
   target: string | null;
@@ -67,13 +68,23 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   let joining: Join | undefined;
   const [confirmed, setConfirmed] = createSignal<string>();
   const active = (scope: Scope) => scope === current && scope.key === identity() && !scope.stop.signal.aborted;
+  const suspend = () => {
+    // A failed recheck can keep the old session. Only a new thread can grant access.
+    joining = undefined;
+    setData(undefined);
+    setNotice(unavailable);
+    return recheckSessionOn401();
+  };
   const read = async (scope: Scope, more = false) => {
     const author = props.session?.authorId;
     const id = post()!;
     let result = more ? thread() : undefined;
     try {
       const intent = joining?.intent;
+      const pending = draft().uncertain;
+      const vote = pending?.kind === "vote" ? pending : undefined;
       const wanted = (intent?.kind === "vote" ? intent.commentId : intent?.parentId) ?? draft().target;
+      let superseded = false;
       let count = more ? 1 : scope.pages;
       for (let i = 0; i < count; i++) {
         const cursor = result?.nextCursor ?? undefined;
@@ -86,21 +97,31 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
           return;
         }
         if (cursor && cursor === page.nextCursor) throw new Error("Cursor did not advance");
+        // Inspect only freshly fetched rows. More also retains older rows for display.
+        if (vote && page.viewer?.authorId === vote.authorId && page.communityId === vote.communityId) {
+          const target = vote.commentId === null ? page : page.comments.find(row => row.id === vote.commentId);
+          if (target && target.voteVersion > vote.version) superseded = true;
+        }
         const rows = new Map(result?.comments.map(row => [row.id, row]));
         const before = rows.size;
         for (const row of page.comments) rows.set(row.id, row);
         result = { ...page, comments: [...rows.values()] };
         if (!page.nextCursor) break;
         // New replies can move a target past the page where it was tapped.
-        if (!more && i + 1 === count && wanted && !rows.has(wanted) && rows.size < page.commentCount &&
-            rows.size > before) count++;
+        const missing = (wanted && !rows.has(wanted)) || (vote?.commentId && !rows.has(vote.commentId));
+        if (!more && i + 1 === count && missing && rows.size < page.commentCount && rows.size > before) count++;
       }
       scope.pages = more ? scope.pages + 1 : count;
       setData(result);
-      setNotice("");
+      if (superseded && draft().uncertain === vote) {
+        save({ ...draft(), uncertain: undefined });
+        setNotice("Your vote has changed since this request.");
+      } else setNotice("");
       return result;
-    } catch {
-      if (active(scope)) {
+    } catch (error) {
+      if (!active(scope)) return;
+      if (error instanceof DiscussionSessionExpired) await suspend();
+      else {
         if (!more) setData(undefined);
         setNotice(unavailable);
       }
@@ -149,8 +170,12 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     let accepted: boolean;
     try {
       accepted = await sendCommand(post()!, session.csrf, command, scope.stop.signal);
-    } catch {
-      if (active(scope)) await read(scope);
+    } catch (error) {
+      if (!active(scope)) return;
+      if (error instanceof DiscussionSessionExpired) {
+        if (!retrying) save({ ...draft(), uncertain: undefined });
+        await suspend();
+      } else await read(scope);
       return;
     }
     if (!active(scope)) return;
@@ -215,10 +240,10 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
           setNotice("Couldn’t verify your account.");
           return;
         }
-        // Join must not replace the only way to reach a removed parent's draft.
-        if (intent?.kind === "compose" && missingParent() && text()) return;
       }
       if (!intent || !verified() || draft().uncertain) return;
+      // Only Cancel can leave a saved reply whose parent has disappeared.
+      if (intent.kind === "compose" && missingParent() && text()) return;
       const id = intent.kind === "vote" ? intent.commentId : intent.parentId;
       const row = id ? thread()?.comments.find(row => row.id === id) : thread();
       if (!row) {
@@ -256,6 +281,12 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     bind: (element: HTMLInputElement) => { input = element; },
     vote: (commentId: string | null, vote: Vote) => request({ kind: "vote", commentId, vote }),
     compose: (parentId: string | null = null) => request({ kind: "compose", parentId }),
+    cancelReply: () => {
+      if (!locked() && verified()) {
+        save({ ...draft(), target: null });
+        focus();
+      }
+    },
     submit: () => !missingParent() && body() && !tooLong() && change({ kind: "comment", body: body(), parentId: draft().target }),
     moderate: (commentId: string, kind: "delete" | "remove") => change({ kind, commentId }),
     retry: () => change(),
