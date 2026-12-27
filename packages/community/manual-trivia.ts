@@ -11,7 +11,7 @@ export interface TriviaQuote {
 }
 
 export type AnnotationCheck =
-  | "stale" | "incomplete" | "needs-id" | "suppressed" | "restored" | "mismatch"
+  | "no-access" | "stale" | "incomplete" | "needs-id" | "suppressed" | "restored" | "mismatch"
   | "eligible" | "genius-unavailable" | "no-source" | "unsuitable" | "unresolved" | "unchanged" | "daily-limit" | "depleted" | "declined" | "full"
   | TriviaQuote;
 

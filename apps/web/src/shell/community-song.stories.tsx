@@ -287,6 +287,7 @@ export const AppRouteWithoutRewards: Story = {
     await userEvent.click(options);
     const menu = within(canvasElement.ownerDocument.body);
     await expect(await menu.findByText("Publication receipt")).toBeVisible();
+    await expect(menu.queryByText("Manage trivia")).toBeNull();
     await userEvent.keyboard("{Escape}");
   },
 };
@@ -473,6 +474,39 @@ function TriviaSong(props: { quiz?: VersionedTrivia; empty?: boolean; publisher?
     />
   );
 }
+
+// Same mounted route as AppRouteWithoutRewards. The simulated host refuses
+// an offer after a source edit. No provider code runs in the browser.
+export const TriviaChangedBeforeConfirmation: Story = {
+  parameters: { controls: { disable: true } },
+  render: () => <ShellCompositionPreview scenario="song-detail" songTrivia={song =>
+    song.postId === "a" ? {
+      view: () => ({ owner: true, linked: false, hidden: false }),
+      check: async reference => reference === "41" ? exampleQuote : "needs-id",
+      confirm: async () => "stale",
+      hide: async () => {},
+      cancel: () => {},
+    } : undefined
+  } />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await userEvent.click(await page.findByRole("button", { name: "Post options" }));
+    const menu = within(canvasElement.ownerDocument.body);
+    await userEvent.click(await menu.findByRole("menuitem", { name: "Manage trivia" }));
+    const field = await page.findByRole("textbox", { name: "Genius song URL or ID" });
+    await userEvent.type(field, "https://genius.com/Harbor-lights-last-train-lyrics{Enter}");
+    await expect(await page.findByText(/Enter the numeric Genius song ID/)).toBeVisible();
+    await userEvent.clear(field);
+    await userEvent.type(field, "41{Enter}");
+    await userEvent.click(await page.findByRole("button", { name: "Create quiz" }));
+    await expect(await page.findByText(/offer is no longer current/)).toBeVisible();
+    await expect(page.queryByText(/may have cost credits/)).toBeNull();
+    await expect(page.queryByRole("button", { name: "Create quiz" })).toBeNull();
+    await expect(page.getByRole("button", { name: "Check source" })).toBeEnabled();
+    await userEvent.click(page.getByRole("button", { name: "Done" }));
+    await expect(page.queryByRole("region", { name: "Song trivia" })).toBeNull();
+  },
+};
 
 export const Trivia: Story = { render: () => <TriviaSong /> };
 export const TriviaSource: Story = { render: () => <TriviaSong owner unlinked /> };

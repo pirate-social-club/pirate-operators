@@ -80,3 +80,54 @@ test("revoking an active operation before a solver prevents further calls and pu
   assert.deepEqual(f.stages, ["write"]);
   assert.equal(actions.view().quiz, undefined);
 });
+
+test("a failed writer consumes its offer without automatic retry or leaked provider details", async () => {
+  const f = triviaFixture();
+  let calls = 0;
+  const actions = manualTrivia({
+    ...f.host,
+    complete: async () => { calls++; throw Error("private-field-marker"); },
+  });
+  const quote = await actions.check("41");
+  assert.ok(typeof quote === "object");
+  await assert.rejects(actions.confirm(quote.quoteId), { message: "trivia_completion_failed" });
+  assert.equal(await actions.confirm(quote.quoteId), "stale");
+  assert.equal(calls, 1);
+  assert.equal(actions.view().quiz, undefined);
+});
+
+test("an empty first attempt leaves the field open and only a new explicit confirmation can retry", async () => {
+  const f = triviaFixture();
+  let empty = true;
+  const actions = manualTrivia({ ...f.host, complete: request => empty ? Promise.resolve({ questions: [] }) : f.host.complete(request) });
+  const offer = await actions.check("41");
+  assert.ok(typeof offer === "object");
+  assert.equal(await actions.confirm(offer.quoteId), "empty");
+  assert.equal(actions.view().linked, false);
+  assert.equal(await actions.confirm(offer.quoteId), "stale");
+  empty = false;
+  const next = await actions.check(f.link);
+  assert.ok(typeof next === "object");
+  assert.notEqual(next.quoteId, offer.quoteId);
+  assert.deepEqual(f.stages, []);
+  assert.equal(await actions.confirm(next.quoteId), "applied");
+  assert.equal(actions.view().quiz?.questions.length, 2);
+  f.role = "publisher";
+  await assert.rejects(actions.hide(true));
+  assert.equal(actions.view().hidden, false);
+});
+
+test("leaving during a read aborts the transport and prevents late effects", async () => {
+  const f = triviaFixture();
+  const start = Promise.withResolvers<AbortSignal>();
+  const actions = manualTrivia({ ...f.host, provider: {
+    send: request => { start.resolve(request.signal); return new Promise(() => {}); },
+  } });
+  const pending = actions.check("41");
+  const signal = await start.promise;
+  actions.cancel();
+  assert.ok(signal.aborted);
+  assert.equal(await pending, "stale");
+  assert.equal(actions.view().linked, false);
+  assert.deepEqual(f.stages, []);
+});

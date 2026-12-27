@@ -34,8 +34,12 @@ test("recording failures stop before passages and do not invent an absence or a 
   const { requests, provider } = simulation();
   assert.equal((await checkTriviaSource({ ...post, reference: "00" }, 1, provider)).kind, "invalid");
   assert.equal((await checkTriviaSource(post, 1, { send: provider.send })).kind, "needs_id");
+  const state = { songId: 41, sequence: 1, postRevision: "older", items: [] };
+  assert.equal((await checkTriviaSource(post, 2, provider, state)).kind, "mismatch");
+  assert.equal((await checkTriviaSource(post, 0, provider, { ...state, sequence: -1 })).kind, "incomplete");
+  assert.equal((await checkTriviaSource(post, 1, { ...provider, timeoutMs: NaN })).kind, "incomplete");
   assert.deepEqual(requests, []);
-  for (const metadata of [null, {}, { ...song, title: 3 }, { ...song, url: null }, { ...song, primary_artist: {} }]) {
+  for (const metadata of [null, {}, { ...song, title: 3 }, { ...song, url: null }, { ...song, url: "41" }, { ...song, primary_artist: {} }]) {
     const f = simulation(undefined, metadata);
     assert.equal((await checkTriviaSource(post, 1, f.provider)).kind, "unavailable");
     assert.equal(f.requests.length, 1);
@@ -49,7 +53,7 @@ test("only screened, distinct passages count and a verified badge alone never ea
   const one = passage(1);
   const second = passage(2, radio);
   for (const extra of [
-    { ...second, type: "description" }, ...[
+    { ...second, type: "description" }, { ...second, deleted: true }, { ...second, hidden: true }, ...[
       { hidden: true }, { deleted: true }, { state: "rejected", verified: true },
       { state: "unreviewed" }, { votes_total: 0 }, { votes_total: -1, verified: true },
     ].map(fields => ({ ...second, annotations: [{ ...second.annotations[0], ...fields }] })),

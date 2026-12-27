@@ -8,6 +8,7 @@ export interface TriviaProvider {
   send: (request: Request) => Promise<Response>;
   identify?: RecordingLookup["identify"];
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export interface TriviaPost {
@@ -58,7 +59,7 @@ function project(ref: z.infer<typeof passage>, expected: number): Annotation[] {
 async function readBody(response: Response, signal: AbortSignal) {
   if (response.redirected || response.status !== 200 || !response.body || signal.aborted) {
     void response.body?.cancel().catch(() => {});
-    if ([401, 403].includes(response.status)) throw new Declined();
+    if (!response.redirected && !signal.aborted && [401, 403].includes(response.status)) throw new Declined();
     throw Error();
   }
   const reader = response.body.getReader();
@@ -120,10 +121,15 @@ function signature(notes: Annotation[]) {
 // an injected resolver or transport that ignores cancellation.
 async function read(post: TriviaPost, sequence: number, provider: TriviaProvider, state?: TriviaState) {
   const { postRevision, reference, title, artist } = post;
-  if (!postRevision || !Number.isSafeInteger(sequence) || sequence <= (state?.sequence ?? 0)) return incomplete;
+  if (!postRevision || !Number.isSafeInteger(sequence) || sequence < 1 || provider.signal?.aborted ||
+      (state && (!Number.isSafeInteger(state.sequence) || state.sequence < 0 || sequence <= state.sequence))) return incomplete;
+  if (state && state.postRevision !== postRevision) return { kind: "mismatch", sequence } as const;
+  const duration = Math.min(15_000, provider.timeoutMs ?? 15_000);
+  if (!Number.isSafeInteger(duration) || duration < 1) return incomplete;
   const controller = new AbortController();
   const { signal } = controller;
-  const duration = Math.min(15_000, provider.timeoutMs ?? 15_000);
+  const abort = () => controller.abort();
+  provider.signal?.addEventListener("abort", abort, { once: true });
   const end = performance.now() + duration;
   const timer = setTimeout(() => controller.abort(), duration);
   function guard() {
@@ -149,7 +155,7 @@ async function read(post: TriviaPost, sequence: number, provider: TriviaProvider
     if (recording.kind === "mismatch") return { kind: "mismatch", sequence } as const;
     if (recording.kind !== "matched") return recording;
     const { songId } = recording;
-    if (state && (state.songId !== songId || state.postRevision !== postRevision))
+    if (state && state.songId !== songId)
       return { kind: "mismatch", sequence } as const;
     const first = await pages(songId, get);
     const last = first.page === 1 ? first : await pages(songId, get);
@@ -158,11 +164,13 @@ async function read(post: TriviaPost, sequence: number, provider: TriviaProvider
     return { kind: "complete", sequence, postRevision, songId, notes: last.notes } as const;
   }
   try {
-    return await Promise.race([scan(), new Promise<typeof incomplete>(resolve =>
-      signal.addEventListener("abort", () => resolve(incomplete), { once: true }))]);
+    const stopped = new Promise<typeof incomplete>(resolve =>
+      signal.addEventListener("abort", () => resolve(incomplete), { once: true }));
+    return await Promise.race([stopped, scan()]);
   } catch (error) {
     return error instanceof Declined ? { kind: "declined" } as const : incomplete;
   } finally {
+    provider.signal?.removeEventListener("abort", abort);
     clearTimeout(timer);
   }
 }

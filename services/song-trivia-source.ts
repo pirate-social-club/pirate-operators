@@ -20,7 +20,8 @@ export async function checkRecording(
       id?: unknown; title?: unknown; primary_artist?: { name?: unknown }; url?: unknown;
     } | null;
     if (!song || !Number.isSafeInteger(song.id) || Number(song.id) <= 0 || !label(song.title) ||
-        !label(song.primary_artist?.name) || (byLink && !songReference(song.url))) return { kind: "unavailable" } as const;
+        !label(song.primary_artist?.name) || (byLink && (typeof song.url !== "string" ||
+          !/^https:\/\//iu.test(song.url) || !songReference(song.url)))) return { kind: "unavailable" } as const;
     if (song.id !== id || label(song.title) !== label(expected.title) ||
         label(song.primary_artist?.name) !== label(expected.artist) ||
         (byLink && songReference(song.url) !== reference)) return { kind: "mismatch" } as const;

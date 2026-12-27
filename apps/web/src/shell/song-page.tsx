@@ -117,9 +117,11 @@ export function SongPage(
       artist: song.artist, transactionHash: song.transactionHash,
     } : null;
   }, { equals: (before, after) => sameValues(before, after) });
+  const triviaHost = createMemo(() => props.integrations?.songTrivia);
   const target = createMemo(() => {
     const song = post(), session = props.session;
-    if (!props.integrations?.songTrivia || !song?.artist || !session || props.settling ||
+    if (!triviaHost() || !song?.artist || !session || session.blocked || props.settling || props.sessionPending ||
+        props.feed?.communityId !== props.communityId || (session.communityId && session.communityId !== props.communityId) ||
         (!session.operator && session.authorId !== song.manifest.authorId)) return null;
     return {
       communityId: props.communityId, postId: song.manifest.postId, transactionHash: song.transactionHash,
@@ -128,10 +130,10 @@ export function SongPage(
   }, { equals: (before, after) => sameValues(before, after) });
   const management = createMemo(() => {
     const song = target();
-    const actions = song && props.integrations?.songTrivia?.(song);
-    return actions ? { actions } : undefined;
-  });
-  const [managing, setManaging] = createSignal<ReturnType<typeof management>>();
+    const actions = song && triviaHost()?.(song);
+    return actions && song ? { actions, song } : null;
+  }, { equals: (before, after) => sameValues(before, after) });
+  const [managing, setManaging] = createSignal<ReturnType<typeof management>>(null);
   const report = (postId: string): ContentAction[] => {
     const { reportUrl } = publicReport(props.reportUrl);
     return reportUrl
@@ -354,7 +356,7 @@ export function SongPage(
             </Show>
           }>
             {binding => <ManagedSongTrivia actions={binding.actions} managing={managing() === binding}
-              onDone={() => setManaging(undefined)} />}
+              onDone={() => setManaging(null)} />}
           </Show>
           <Show when={karaokeNotice()}>
             {(words) => (

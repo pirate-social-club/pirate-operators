@@ -30,9 +30,16 @@ export function manualTrivia(host: Simulation): ManualTrivia {
   const { maxCents } = host;
   let state: TriviaState | undefined, quiz: VersionedTrivia | undefined;
   let pending: Pending | undefined;
+  let reading: AbortController | undefined;
+  function provider() {
+    reading = new AbortController();
+    return { ...host.provider, signal: reading.signal };
+  }
   let hidden = false, sequence = 0, epoch = 0;
   function cancel() {
     epoch++;
+    reading?.abort();
+    reading = undefined;
     pending = undefined;
   }
   function valid(version: number, actor: string, owner = false) {
@@ -54,10 +61,11 @@ export function manualTrivia(host: Simulation): ManualTrivia {
   async function check(reference?: string): Promise<AnnotationCheck> {
     cancel();
     const access = host.access();
-    if (!access?.actor || hidden || (state && reference !== undefined)) return "stale";
+    if (!access?.actor) return "no-access";
+    if (hidden || (state && reference !== undefined)) return "stale";
     const version = epoch;
     const post = { title, artist, postRevision, reference: state ? String(state.songId) : reference ?? "" };
-    const result = await checkTriviaSource(post, ++sequence, host.provider, state);
+    const result = await checkTriviaSource(post, ++sequence, provider(), state);
     if (!valid(version, access.actor)) return "stale";
     if (result.kind === "invalid") return "unresolved";
     if (result.kind === "needs_id") return "needs-id";
@@ -84,8 +92,9 @@ export function manualTrivia(host: Simulation): ManualTrivia {
     const version = epoch;
     const current = () => valid(version, held.actor, true);
     if (!current()) return "stale";
-    const result = await confirmTriviaSource(held.post, ++sequence, host.provider, held.state, held.offer, async request => {
-      if (!current()) throw Error("stale");
+    let remaining = held.offer.maxCalls;
+    const result = await confirmTriviaSource(held.post, ++sequence, provider(), held.state, held.offer, async request => {
+      if (!current() || remaining-- < 1) throw Error("stale");
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         return await Promise.race([host.complete(request), new Promise<never>((_, reject) => {
@@ -105,7 +114,9 @@ export function manualTrivia(host: Simulation): ManualTrivia {
     }
     if (result.kind !== "applied") return failure(result.kind);
     const added = result.next.items.length > held.state.items.length;
-    save(result);
+    // A first attempt with no winners did not establish a source. A
+    // subsequent attempt requires re-entry or another check and a new quote.
+    if (state || added) save(result);
     return added && result.quiz ? "applied" : "empty";
   }
 

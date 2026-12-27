@@ -44,17 +44,53 @@ test("manual link check, cancel, create, play and free visibility updates", asyn
     await see("1 of 2");
     click("To imagine going back");
     await see("Correct");
+    expect(root.textContent).not.toContain("Correct answer");
     setManage(true);
     await see("Check for updates");
     click("Hide trivia");
     await see("Trivia is hidden");
     click("Show trivia");
     await see("Check for updates");
-    f.notes.pop();
+    const original = f.notes[1].annotations[0].body.plain;
+    f.notes[1].annotations[0].body.plain += " Edited.";
+    click("Check for updates");
+    await see("Some questions are no longer supported");
+    expect(button("Add questions")).toBeDefined();
+    click("Cancel");
+    f.notes[1].annotations[0].body.plain = original;
+    click("Done");
+    expect(root.querySelector('[aria-label="Song trivia"]')).toBeNull();
+    expect(f.stages).toEqual(["write", "verify", "verify"]);
+  } finally {
+    dispose();
+    root.remove();
+  }
+});
+
+test("one missing source hides the quiz and returning evidence restores it without another completion", async () => {
+  const f = triviaFixture();
+  const actions = manualTrivia(f.host);
+  const offer = await actions.check("41");
+  if (typeof offer !== "object") throw Error("Expected a quote");
+  expect(await actions.confirm(offer.quoteId)).toBe("applied");
+  const root = document.createElement("div");
+  document.body.append(root);
+  const [manage, setManage] = createSignal(true);
+  const dispose = render(() => <ManagedSongTrivia actions={actions} managing={manage()} onDone={() => setManage(false)} />, root);
+  const see = async (text: string) => vi.waitFor(() => { flush(); expect(root.textContent).toContain(text); });
+  const click = (name: string) => { flush(); [...root.querySelectorAll("button")].find(b => b.textContent?.trim() === name)!.click(); flush(); };
+  try {
+    const missing = f.notes.pop()!;
     click("Check for updates");
     await see("Some questions are no longer supported");
     click("Done");
     expect(root.querySelector('[aria-label="Song trivia"]')).toBeNull();
+    setManage(true);
+    f.notes.push(missing);
+    click("Check for updates");
+    await see("supported again");
+    click("Done");
+    await see("1 of 2");
     expect(f.stages).toEqual(["write", "verify", "verify"]);
   } finally {
     dispose();

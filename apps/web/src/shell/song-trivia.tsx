@@ -148,23 +148,38 @@ export function ManagedSongTrivia(props: {
 }) {
   const actions = props.actions;
   const [view, setView] = createSignal(actions.view());
+  const [notice, setNotice] = createSignal("");
   onCleanup(actions.cancel);
   async function refresh<T>(work: () => Promise<T>) {
-    try { return await work(); }
-    finally { setView(actions.view()); }
+    const before = view();
+    const outcome = await work();
+    const after = actions.view();
+    setView(after);
+    setNotice("");
+    if (!before.hidden && !after.hidden && before.linked && outcome !== "applied" &&
+        outcome !== "suppressed" && outcome !== "restored" && outcome !== "mismatch" &&
+        before.quiz?.revision !== after.quiz?.revision) {
+      const lost = before.quiz?.questions.some(q => !after.quiz?.questions.some(next => next.id === q.id));
+      const back = after.quiz?.questions.some(q => !before.quiz?.questions.some(old => old.id === q.id));
+      setNotice(lost && back ? "Some questions were hidden and others are supported again." :
+        lost ? "Some questions are no longer supported and have been hidden." :
+          "Previously hidden questions are supported again.");
+    }
+    return outcome;
   }
   return (
     <Show when={props.managing} fallback={
       <Show when={view().quiz} keyed>{quiz => <SongTriviaQuiz data={quiz} />}</Show>
     }>
       <SongTriviaControls
+        notice={notice()}
         hasQuiz={view().linked}
         hidden={view().hidden}
         onCheck={reference => refresh(() => actions.check(reference))}
         onHide={hidden => refresh(() => actions.hide(hidden))}
         onAdd={view().owner ? quote => refresh(() => actions.confirm(quote.quoteId)) : undefined}
         onCancel={actions.cancel}
-        onDone={() => { actions.cancel(); props.onDone(); }}
+        onDone={() => { actions.cancel(); setNotice(""); props.onDone(); }}
       />
     </Show>
   );
@@ -173,6 +188,7 @@ export function ManagedSongTrivia(props: {
 /** Only an explicit source check reads Genius.
  * Create quiz and Add questions confirm one specific quote. */
 export function SongTriviaControls(props: {
+  notice?: string;
   initial?: AnnotationCheck;
   initialSource?: string;
   hasQuiz: boolean;
@@ -197,6 +213,7 @@ export function SongTriviaControls(props: {
   const message = () => {
     if (checking()) return props.hasQuiz ? "Checking for updates…" : "Checking source…";
     if (adding()) return "Preparing questions…";
+    if (result() === "no-access") return "You no longer have permission to manage this song.";
     if (result() === "incomplete") return "Couldn’t finish checking Genius. Try again.";
     if (result() === "needs-id") return "Couldn’t verify that link. Enter the numeric Genius song ID.";
     if (result() === "mismatch") return props.hasQuiz
@@ -313,6 +330,7 @@ export function SongTriviaControls(props: {
                 </div>
               )}
             </Show>
+            <Show when={props.notice}><p>{props.notice}</p></Show>
             <p>{message()}</p>
           </>
         }><p>Trivia is hidden from listeners.</p></Show>
