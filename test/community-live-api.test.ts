@@ -1000,6 +1000,35 @@ test("paid host start requires fresh matching authority even after a lost reply"
     assert.equal((await rows()).length, 1);
     assert.deepEqual(await liveFeedPosts(env.DB, env.MEDIA, communityId), []);
     t.diagnostic(JSON.stringify({ lostReplyRecovered: true, broadcasts: 1, visible: 0, uploads: writes.length }));
+
+    await t.test("paid start refuses invalid replay hours before purchase and defaults an older setup to 72 hours", async () => {
+      const key = `live/${communityId}/setup/${next.id}.json`, path = "/api/live/setup/" + next.id;
+      const saved = JSON.parse(await (await env.MEDIA.get(key))!.text());
+      let reads = 0;
+      evidence = async () => {
+        reads++;
+        return { ...purchase(next), order: newOrder, batch: newBatch, tx: otherTx };
+      };
+      for (const replayHours of [null, "72", 0, 0.5, 1.5, 73]) {
+        await env.MEDIA.put(key, JSON.stringify({ ...saved, replayHours }));
+        const refused = await call(path + "/go-live");
+        assert.equal(refused.status, 404);
+        assert.deepEqual(await refused.json(), { error: "live_setup_not_found" });
+      }
+      assert.equal(reads, 0);
+      assert.equal((await rows()).length, 1);
+
+      delete saved.replayHours;
+      await env.MEDIA.put(key, JSON.stringify(saved));
+      const view = await call(path, { method: "GET", headers: h.ownerHeaders });
+      assert.equal((await view.json() as { setup: { replayHours: number } }).setup.replayHours, 72);
+      const started = await call(path + "/go-live");
+      assert.equal(started.status, 201);
+      const { broadcast } = await started.json() as { broadcast: { startedAtMs: number; replayUntilMs: number } };
+      assert.equal(broadcast.replayUntilMs, broadcast.startedAtMs + 72 * 3_600_000);
+      assert.equal((await call(path + "/go-live")).status, 200);
+      assert.equal((await rows()).length, 2);
+    });
   } finally {
     writer.close();
     h.closeTransport();

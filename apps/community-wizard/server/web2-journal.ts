@@ -7,6 +7,7 @@ import {
   rename,
   unlink,
 } from "node:fs/promises";
+import { requireRedirectName } from "../../../deploy/linux/shared-ingress.ts";
 import { communityIdentityFrom, type CommunityIdentity } from "../../../packages/community-setup/community-images.ts";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
@@ -63,6 +64,11 @@ export interface SelectionInput {
   controller: Hex;
   publisher: Hex;
 }
+export type PrimaryChoice = { hostnameMode: "hns-primary"; hostname: string };
+type SavedRequest = SelectionInput & (
+  | { originOperationId?: Hex; hostnameMode?: never; hostname?: never }
+  | (PrimaryChoice & { hostInstallationId: string; originOperationId?: never })
+);
 export type Phase =
   | "empty"
   | "prepared"
@@ -83,7 +89,7 @@ export interface Journal {
   }>;
   identity?: CommunityIdentity;
   hostedOrigin?: HostedOriginOriginal;
-  request: (SelectionInput & { originOperationId?: Hex }) | null;
+  request: SavedRequest | null;
   plan: ReturnType<typeof planDocument> | null;
   deployment: Web2CommunityDeploymentProfile | null;
   prepared: PreparedHostedEnrollment | null;
@@ -127,6 +133,63 @@ export const web2Wire = <T>(v: T): T =>
   JSON.parse(
     JSON.stringify(v, (_k, x) => (typeof x === "bigint" ? String(x) : x)),
   );
+
+export function requireSavedWeb2Selection(journal: Journal, primaryChoice: PrimaryChoice | undefined) {
+  // Check both directions before recovery can write. An ordinary request
+  // never acquires a primary mode, even at the same URL.
+  if (primaryChoice)
+    insist(!journal.hostedOrigin, "web2_original_selection_changed", 409);
+  if (journal.request)
+    insist(
+      journal.request.hostnameMode === primaryChoice?.hostnameMode &&
+        journal.request.hostname === primaryChoice?.hostname,
+      "web2_original_selection_changed",
+      409,
+    );
+}
+
+async function readOriginal(path: string): Promise<Journal> {
+  const meta = await lstat(path);
+  insist(
+    meta.isFile() &&
+      !meta.isSymbolicLink() &&
+      meta.nlink === 1 &&
+      meta.uid === process.getuid!() &&
+      !(meta.mode & 0o077) &&
+      meta.size <= MAX,
+    "web2_original_unreadable",
+    503,
+  );
+  const journal: Journal = JSON.parse(await readFile(path, "utf8"));
+  object(journal);
+  // Both readers must reject a partial selection before the service can repair anything.
+  if (journal.plan) {
+    const r = object(journal.request);
+    const primary = !journal.hostedOrigin && Object.hasOwn(r, "hostnameMode");
+    exact(r, [
+      "name",
+      "origin",
+      "controller",
+      "publisher",
+      ...(journal.hostedOrigin ? ["originOperationId"] : []),
+      ...(primary ? ["hostnameMode", "hostname", "hostInstallationId"] : []),
+    ]);
+  } else insist(journal.request === null, "web2_original_changed");
+  return journal;
+}
+
+/** Before taking the service lease, read only the selection. Opening the full
+ * Wizard still validates the journal it actually uses, including hosted proofs. */
+export async function checkSavedWeb2Selection(directory: string, primaryChoice: PrimaryChoice | undefined) {
+  let journal: Journal;
+  try {
+    journal = await readOriginal(join(directory, "web2-wizard-original.json"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw new CommunityError("web2_original_unreadable", 503);
+  }
+  requireSavedWeb2Selection(journal, primaryChoice);
+}
 
 export async function createWeb2Journal(
   directoryInput: string,
@@ -197,18 +260,7 @@ export async function createWeb2Journal(
   await markerExists();
   let journal: Journal;
   try {
-    const meta = await lstat(path);
-    insist(
-      meta.isFile() &&
-        !meta.isSymbolicLink() &&
-        meta.nlink === 1 &&
-        meta.uid === process.getuid!() &&
-        !(meta.mode & 0o077) &&
-        meta.size <= MAX,
-      "web2_original_unreadable",
-      503,
-    );
-    journal = JSON.parse(await readFile(path, "utf8"));
+    journal = await readOriginal(path);
     const legacy = journal as unknown as Record<string, unknown>;
     if (Object.hasOwn(legacy, "inviteToken")) {
       insist(
@@ -304,14 +356,14 @@ export async function createWeb2Journal(
     if (journal.plan) {
       const plan = parsePlan(journal.plan);
       assertDeployment(policy, plan);
-      const r = object(journal.request);
-      exact(r, [
-        "name",
-        "origin",
-        "controller",
-        "publisher",
-        ...(journal.hostedOrigin ? ["originOperationId"] : []),
-      ]);
+      const r = journal.request!;
+      if (r.hostnameMode !== undefined)
+        insist(
+          r.hostnameMode === "hns-primary" &&
+            r.origin === "https://" + requireRedirectName(r.hostname) &&
+            hostInstallationId && r.hostInstallationId === hostInstallationId,
+          "web2_original_changed",
+        );
       insist(
         text(r.name, 63) === plan.config.app.label &&
           httpsOrigin(r.origin) === plan.config.app.origin &&
@@ -331,9 +383,7 @@ export async function createWeb2Journal(
       );
     } else
       insist(
-        journal.request === null &&
-          journal.deployment === null &&
-          journal.prepared === null,
+        journal.deployment === null && journal.prepared === null,
         "web2_original_changed",
       );
     checkHostedOriginal(journal, policy, hostInstallationId, hostedOrigin, clock());

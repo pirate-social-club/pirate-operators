@@ -1670,9 +1670,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   function readPublic() {
     if (window.pirateAddressGuard && !boot()) return readCommunity(undefined, bootGeneration || 1);
-    // Give Home one budget for both public answers and any fallback feed.
+    // Share one startup budget across both public answers and any fallback feed.
     // Only the winning result can reach the state updates below.
-    return homeStartup && !boot() && !opening() && !settling()
+    return timedStartup && !boot() && !opening() && !settling()
       ? limitedRequest(readCommunity, readBudgetMs)
       : readCommunity();
   }
@@ -2309,11 +2309,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   // Owner-only publishing has no creator connection step. Preserved creator
   // connection routes stay on the server for the deferred integration.
 
+  // Home and these sign-in prompts wait for the community to be verified.
+  const timedStartup = !walletPage && !opening() && initialDance.kind === "none" &&
+    location.pathname === "/" && (view() === "home" || view() === "publish" || view() === "notifications");
   // Home's list and its code are asked for beside the settings, not after
   // them. Nothing of the list is shown until the settings say it may be.
-  const homeStartup = !walletPage && !opening() && initialDance.kind === "none" &&
-    location.pathname === "/" && view() === "home";
-  if (homeStartup) {
+  if (timedStartup && view() === "home") {
     void import("../media/home-feed.tsx").catch(() => undefined);
     const stop = new AbortController();
     const answer = earlyRead("/api/media/feed", stop.signal) ??
