@@ -936,7 +936,10 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
             // retries a reservation or an outside provider purchase.
             if (!(error instanceof CommunityError && error.code === "recognition_catalog_pending")) throw error;
           }
-          if (attempt % 10 === 0) await recover();
+          // A status read can take eight seconds. Ten more reads after a
+          // recording lease expires can outlast the publication lease.
+          // The helper already skips active claims and coalesces wakes.
+          await recover();
           await new Promise(resolve => setTimeout(resolve, 50));
         }
         throw Error("actual recognition original did not become ready");

@@ -83,8 +83,9 @@ export function speechValue(state: string, accepted: boolean, refused = false, a
 }
 
 export function telegramValue(bot: NonNullable<Web2WizardView["telegram"]>): RowValue {
-  if (bot.state === "disconnecting") return needsAttention;
+  if (bot.state === "disconnecting" || (bot.polling && bot.polling !== "connected")) return needsAttention;
   if (bot.state !== "connected") return notConnected;
   // Without a connected bot the row opens Connect Telegram, which says nothing of an earlier one.
-  return bot.cleanupPending || !bot.username ? needsAttention : { text: botName(bot.username) };
+  if (bot.cleanupPending || !bot.username) return needsAttention;
+  return bot.polling === "connected" ? connected : { text: botName(bot.username) };
 }

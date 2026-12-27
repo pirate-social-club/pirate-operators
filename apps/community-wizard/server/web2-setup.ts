@@ -2195,6 +2195,11 @@ export async function createWeb2Setup(
             ? journal.request.origin
             : null;
         insist(liveOrigin, "web2_telegram_origin_required", 409);
+        // The setup-only fallback has no service loop. Never let it register
+        // a public webhook for a Handshake primary, even on a restored site.
+        insist(Boolean(primaryChoice) === Boolean(telegram.startPolling) &&
+          (!primaryChoice || liveOrigin === "https://" + primaryChoice.hostname),
+          "web2_telegram_delivery_unavailable", 503);
         outcome = await telegram.act(action, body, { origin: liveOrigin });
       } else {
         outcome = await telegram.act(action, body, {
