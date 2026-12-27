@@ -3186,7 +3186,7 @@ async function communityFetchBusiness(
       const dance = await danceRuntime();
       const access = web2 ? memberAccess(config) : undefined;
       const boot: CommunityClientConfig = {
-        ...(access && { memberAccess: access }),
+        ...(access && { memberAccess: { ...access, authority: hashJson([deployment.planId, config]) } }),
         schema: "pirate.community-client-config/1",
         communityId: config.communityId,
         canonicalOrigin: config.app.origin,

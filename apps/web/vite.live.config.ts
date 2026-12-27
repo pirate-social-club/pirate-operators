@@ -136,6 +136,7 @@ function splitDesignSystem(): Plugin {
  * stand on it, less the ones the application brings itself. */
 function earlyReads(): Plugin {
   const id = fileURLToPath(new URL("./src/live/early-reads.ts", import.meta.url));
+  const service = fileURLToPath(new URL("./src/live/member-service.ts", import.meta.url)) + "?early";
   return {
     name: "pirate-early-reads",
     apply: "build",
@@ -143,8 +144,9 @@ function earlyReads(): Plugin {
     // Bundle the same policy into the async script. Sharing a chunk here
     // would make its first requests wait for another module to arrive.
     resolveId(source, importer) {
-      if (importer === id && source === "./member-service.ts")
-        return fileURLToPath(new URL("./src/live/member-service.ts", import.meta.url)) + "?early";
+      if (importer === id && source === "./member-service.ts") return service;
+      if (importer === service && source === "../../../../packages/community/named-host.ts")
+        return fileURLToPath(new URL("../../packages/community/named-host.ts", import.meta.url)) + "?early";
     },
     buildStart() {
       this.emitFile({ type: "chunk", id, name: "early-reads" });

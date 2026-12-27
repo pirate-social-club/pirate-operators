@@ -1,3 +1,4 @@
+import { namedHost } from "../../../../packages/community/named-host.ts";
 import type { CommunityClientConfig } from "../api-contract.ts";
 import type { EarlyReads } from "./early-read.ts";
 
@@ -26,11 +27,14 @@ export const publicService = publicOrigin();
 function canonicalOrigin() {
   if (!publicService) return "";
   const reads = (globalThis as { pirateEarlyReads?: EarlyReads }).pirateEarlyReads;
-  const value = reads instanceof Map && Object.hasOwn(reads, "publicService")
-    ? reads.communityOrigin : document.documentElement.getAttribute("data-community-origin");
+  // The early script already validated an explicit name. Its fallback can
+  // still be a numeric destination for an older anonymous page.
+  if (reads instanceof Map && Object.hasOwn(reads, "publicService"))
+    return reads.communityOrigin ?? publicService;
+  const value = document.documentElement.getAttribute("data-community-origin");
   if (value == null) return publicService;
   const url = https(value);
-  if (!/[a-z]$/.test(url.hostname)) throw new Error("Invalid community name");
+  if (!namedHost(url.hostname)) throw new Error("Invalid community name");
   return url.origin;
 }
 export const communityOrigin = canonicalOrigin();
@@ -55,25 +59,77 @@ function generation() {
   return value === "2" ? 2 : null;
 }
 export const memberGeneration = generation();
-let approved = false;
-let session: { token: string } | undefined;
+const tabScope = "pirate.named-member.scope", tabToken = "pirate.named-member.token";
+let scope = "";
+let session: { token: string; until: number; stored: boolean } | undefined;
 let attempt = 0;
+
+function clearTab() {
+  try {
+    sessionStorage.removeItem(tabToken);
+    sessionStorage.removeItem(tabScope);
+  } catch { /* Storage can be disabled. */ }
+}
 
 export function forgetNamedSession() {
   session = undefined;
   attempt++;
+  clearTab();
 }
 
-/** Called after validating the public community and feed. A stale page cannot
- * follow a service into a new generation. A reload starts without a session. */
-export function configureNamedMember(boot: CommunityClientConfig) {
+function save(token: string, remaining: number) {
+  const until = Date.now() + remaining;
+  let stored = false;
+  try {
+    sessionStorage.removeItem(tabToken);
+    sessionStorage.setItem(tabScope, JSON.stringify({ scope, until }));
+    sessionStorage.setItem(tabToken, token);
+    stored = true;
+  } catch { clearTab(); }
+  // Parallel reads of the same session may both confirm it.
+  if (session?.token === token) Object.assign(session, { until, stored });
+  else session = { token, until, stored };
+}
+
+function restore() {
+  try {
+    // Check the public metadata before reading any bearer value.
+    const grant = JSON.parse(sessionStorage.getItem(tabScope) ?? "null");
+    if (scope && grant?.scope === scope && Number.isSafeInteger(grant.until) && grant.until > Date.now()) {
+      const token = sessionStorage.getItem(tabToken);
+      if (token && /^[a-f0-9]{64}$/.test(token)) {
+        session = { token, until: grant.until, stored: true };
+        return;
+      }
+    }
+  } catch { /* Missing, corrupt or disabled storage. */ }
+  forgetNamedSession();
+}
+
+/** A cached document may have been put away before a later page signed out. */
+export function resumeNamedSession() {
+  if (session?.stored || !session) restore();
+}
+
+function authority(boot: CommunityClientConfig) {
   const grant = boot.memberAccess;
-  approved = !!(publicService && expectedCommunityId && memberGeneration &&
-    boot.communityId === expectedCommunityId && boot.canonicalOrigin === communityOrigin && /[a-z]$/.test(https(communityOrigin).hostname) &&
-    grant?.generation === memberGeneration && Array.isArray(grant.origins) &&
-    location.protocol === "https:" && /[a-z]$/.test(location.hostname) && grant.origins.includes(location.origin));
-  if (!approved) forgetNamedSession();
-  return approved;
+  if (!publicService || !expectedCommunityId || !memberGeneration ||
+      boot.communityId !== expectedCommunityId || boot.canonicalOrigin !== communityOrigin ||
+      !namedHost(https(communityOrigin).hostname) || grant?.generation !== memberGeneration ||
+      !/^0x[0-9a-f]{64}$/.test(grant.authority) || !Array.isArray(grant.origins) ||
+      location.protocol !== "https:" || !namedHost(location.hostname) || !grant.origins.includes(location.origin)) return "";
+  return JSON.stringify([location.origin, expectedCommunityId, communityOrigin, memberGeneration, grant.authority]);
+}
+
+/** Restore only after validating the public community and feed. A session
+ * read must still confirm the account before the page treats it as signed in. */
+export function configureNamedMember(boot: CommunityClientConfig) {
+  const next = authority(boot);
+  const first = !scope;
+  if (!next || (!first && scope !== next)) forgetNamedSession();
+  scope = next;
+  if (scope && first) restore();
+  return !!scope;
 }
 
 async function namedRequest(path: string, init: RequestInit, transport: typeof fetch) {
@@ -91,8 +147,9 @@ async function namedRequest(path: string, init: RequestInit, transport: typeof f
   if (!body || Array.isArray(body) || typeof body !== "object" ||
       Object.keys(body).length !== keys.length || keys.some(key => typeof body[key] !== "string"))
     throw new Error("Invalid named member request");
+  if (session && session.until <= Date.now()) forgetNamedSession();
   const current = session;
-  if (logout) session = undefined;
+  if (logout) forgetNamedSession();
   const request = read ? attempt : ++attempt;
   if ((read || logout) && !current) return new Response(null, { status: 401 });
   const response = await transport(publicService + "/api/named/" + action, {
@@ -103,21 +160,38 @@ async function namedRequest(path: string, init: RequestInit, transport: typeof f
     body: JSON.stringify({ ...body, communityId: expectedCommunityId, generation: memberGeneration }),
     signal: init.signal, mode: "cors", credentials: "omit", cache: "no-store", redirect: "error",
     referrerPolicy: "no-referrer",
+  }).catch(async failure => {
+    if (read && session === current && !init.signal?.aborted) {
+      // Removal can hide the refusal behind CORS. Check the anonymous
+      // bootstrap before treating it as a temporary network outage.
+      const boot = await memberFetch(client, { signal: init.signal }, transport)
+        .then(answer => answer.ok ? answer.json() as Promise<CommunityClientConfig> : null)
+        .catch(() => null);
+      if (boot && session === current && authority(boot) !== scope) {
+        forgetNamedSession();
+        scope = "";
+        return new Response(null, { status: 401 });
+      }
+    }
+    throw failure;
   });
-  if (read && session === current && [401, 403, 409].includes(response.status)) session = undefined;
+  if (read && session === current && [401, 403, 409].includes(response.status)) forgetNamedSession();
   if (read && response.ok) {
-    const view = await response.clone().json() as { communityId?: string; generation?: number };
-    if (current !== session || view.communityId !== expectedCommunityId || view.generation !== memberGeneration) {
+    const view = await response.clone().json() as { communityId?: string; generation?: number; expiresInMs: number };
+    if (!current || current !== session || view.communityId !== expectedCommunityId || view.generation !== memberGeneration ||
+        !Number.isSafeInteger(view.expiresInMs) || view.expiresInMs <= 0) {
       if (current === session) forgetNamedSession();
       return new Response(null, { status: 401 });
     }
+    save(current.token, view.expiresInMs);
   }
   if (action !== "verify" || !response.ok) return response;
-  const result = await response.json() as { token?: string };
-  if (!approved || request !== attempt || init.signal?.aborted ||
+  const result = await response.json() as { token?: string; expiresInMs: number };
+  if (!scope || request !== attempt || init.signal?.aborted ||
+      !Number.isSafeInteger(result.expiresInMs) || result.expiresInMs <= 0 ||
       typeof result.token !== "string" || !/^[0-9a-f]{64}$/.test(result.token))
     throw new Error("Invalid named member verification");
-  session = { token: result.token };
+  save(result.token, result.expiresInMs);
   return Response.json({ authenticated: true });
 }
 
@@ -190,7 +264,7 @@ function sendMemberRequest(path: string, init: RequestInit, transport = fetch) {
       }
     };
   }
-  if (approved && ["/api/auth/challenge", "/api/auth/verify", "/api/session", "/api/logout"].includes(path))
+  if (scope && ["/api/auth/challenge", "/api/auth/verify", "/api/session", "/api/logout"].includes(path))
     return namedRequest(path, init, transport);
 
   // All public reads stay anonymous, including after a named sign-in.

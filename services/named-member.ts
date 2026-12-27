@@ -4,7 +4,7 @@ import {
 } from "../packages/community/accounts.ts";
 import { exact, hashJson, insist, jsonBody, text, token } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
-import { ordinarySignInMessage, supportsOrdinarySignIn } from "../packages/community/ordinary-sign-in.ts";
+import { ordinarySignInMessage } from "../packages/community/ordinary-sign-in.ts";
 
 export function memberAccess(config: CommunityConfig) {
   if (config.schema !== "pirate.community-config/4" || config.chainId !== 6343 ||
@@ -20,7 +20,7 @@ export async function namedMember(
   verify: VerifyLogin, now: () => number,
 ) {
   const page = request.headers.get("origin");
-  insist(page && supportsOrdinarySignIn(page) && !request.headers.has("cookie"), "wrong_origin", 403);
+  insist(page && !request.headers.has("cookie"), "wrong_origin", 403);
   const authority = async () => {
     const config = await settled(), access = memberAccess(config);
     insist(access?.origins.includes(page), "wrong_origin", 403);

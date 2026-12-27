@@ -1,3 +1,5 @@
+import { namedHost } from "../community/named-host.ts";
+
 /** The names page of host setup: what it shows, and the two spellings that the
  * page's server, web2-host-setup/choices.py and web2-upgrade-host/names.py accept. */
 export type HostNameKind = "hns" | "ens";
@@ -24,7 +26,7 @@ const label = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?";
  * program can read an address. */
 export function normalizeHandshakeName(input: string): string | null {
   const name = input.trim().toLowerCase().replace(/\.$/, "");
-  if (!new RegExp(`^${label}\\.(?!0x[0-9a-f]*$)(?=[0-9-]*[a-z])${label}$`).test(name)) return null;
+  if (name.split(".").length !== 2 || !namedHost(name)) return null;
   if (name.endsWith(".localhost") || name.split(".").some((part) => part.slice(2, 4) === "--")) return null;
   return name;
 }
