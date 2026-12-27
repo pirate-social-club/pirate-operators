@@ -5,6 +5,8 @@ import { X509Certificate } from "node:crypto";
 import { once } from "node:events";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { isIP } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import type { TLSSocket } from "node:tls";
 import { canonicalizeIpAddress, verifyRrsetRrsig, type DnskeyRecord } from "../../packages/community-names/hns-ds-lifecycle.ts";
 import { normalizeFqdn } from "../../packages/community-names/pirate-zone-publisher.ts";
@@ -17,7 +19,7 @@ import {
 import {
   DNS_TYPE_CODES, isValidDnsHostname, queryDnsTcp, queryDnsUdp, type DnsQueryResult, type QueryDnsType,
 } from "../../packages/community-names/hns-regtest-dns.ts";
-import { readTrustedHsdAnchor } from "./hns-custody-gather.ts";
+import { parseTrustedHsdNodeUrl, readTrustedHsdAnchor } from "./hns-custody-gather.ts";
 import type { HnsEntranceDnsAuthority } from "./hns-entrance-join.ts";
 
 type ParentRequest = Readonly<{
@@ -57,6 +59,64 @@ interface ReaderOptions {
   }): TLSSocket;
 }
 
+type Source = { nodeUrl: string; credential: string };
+type ParentClient = Pick<ReaderOptions, "nodeUrl" | "rpc" | "maxHeaderAgeSeconds">;
+
+// Registrar configuration only. Distinct hosts and credentials cannot prove
+// independent operators or validators. Verify both separately from the site.
+type RegistrarOptions = Omit<ReaderOptions, keyof ParentClient | "readIndependent"> & {
+  primary: Source;
+  secondary: Source;
+  // With random blocks every 600 s on average, 12 intervals reject about
+  // exp(-7200 / 600) = 0.000614% of healthy reads due to block gaps alone.
+  maxHeaderAgeSeconds?: number;
+};
+
+function endpoint(source: Source) {
+  const url = parseTrustedHsdNodeUrl(source.nodeUrl);
+  const credential = source.credential.trim();
+  assert(credential.length > 0 && credential.length <= 512 && !/[\r\n\0]/.test(credential));
+  return {
+    host: url.hostname.replace(/\.+$/, ""), nodeUrl: url.href,
+    authorization: "Basic " + Buffer.from("x:" + credential).toString("base64"),
+  };
+}
+
+function client({ nodeUrl, authorization }: ReturnType<typeof endpoint>, maxHeaderAgeSeconds: number): ParentClient {
+  return {
+    nodeUrl, maxHeaderAgeSeconds,
+    rpc(url, init) {
+      assert(url === nodeUrl && init?.method === "POST" && init.signal);
+      const headers = new Headers(init.headers);
+      headers.set("authorization", authorization);
+      return fetch(nodeUrl, { ...init, headers, cache: "no-store", redirect: "error" });
+    },
+  };
+}
+
+export function createRegistrarHnsReader(options: RegistrarOptions): typeof fetch {
+  try {
+    const { primary, secondary, maxHeaderAgeSeconds = 7200, ...site } = options;
+    assert(Number.isSafeInteger(maxHeaderAgeSeconds) && maxHeaderAgeSeconds >= 1 && maxHeaderAgeSeconds <= 86400);
+    const first = endpoint(primary), second = endpoint(secondary);
+    assert(first.host !== second.host && first.authorization !== second.authorization);
+    assert(first.host !== site.hostname && second.host !== site.hostname);
+    const independent = client(second, maxHeaderAgeSeconds);
+    return createHnsInstallationReader({
+      ...site, ...client(first, maxHeaderAgeSeconds),
+      async readIndependent(request) {
+        const { anchor, resource } = await readParent(independent, request);
+        return {
+          request, hostname: request.hostname, observedAtMs: current(request), resource,
+          chainHeight: anchor.chainHeight, bestBlockHash: anchor.bestBlockHash, blockTimeSeconds: anchor.blockTimeSeconds,
+        };
+      },
+    });
+  } catch {
+    throw new Error("hns_reader_config_invalid");
+  }
+}
+
 function current(req: ParentRequest) {
   req.signal.throwIfAborted();
   const now = Date.now();
@@ -64,7 +124,7 @@ function current(req: ParentRequest) {
   return now;
 }
 
-async function readParent(opts: ReaderOptions, req: ParentRequest) {
+async function readParent(opts: ParentClient, req: ParentRequest) {
   const { anchor, resource } = await readTrustedHsdAnchor({
     nodeUrl: opts.nodeUrl, expectedNetwork: "main", useSafeTree: true,
     maxBlockHeaderAgeSeconds: opts.maxHeaderAgeSeconds,
@@ -81,6 +141,18 @@ async function readParent(opts: ReaderOptions, req: ParentRequest) {
 }
 
 async function delegation(opts: ReaderOptions, req: ParentRequest) {
+  // A block can reach the two validators at different times. Discard both
+  // observations on skew and leave time for DNS and HTTPS on the same clock.
+  for (const wait of [0, 250, 750, 1500]) {
+    if (wait) await delay(wait, undefined, { signal: req.signal });
+    current(req);
+    const snapshot = await observePair(opts, req);
+    if (snapshot) return snapshot;
+  }
+  throw new Error("hns_tip_disagreement");
+}
+
+async function observePair(opts: ReaderOptions, req: ParentRequest) {
   const [snapshot, other] = await Promise.all([
     readParent(opts, req),
     opts.readIndependent(req).then(reply => {
@@ -93,9 +165,9 @@ async function delegation(opts: ReaderOptions, req: ParentRequest) {
     }),
   ]);
   const { anchor, resource } = snapshot;
-  assert(other.chainHeight === anchor.chainHeight && other.bestBlockHash === anchor.bestBlockHash &&
-    other.blockTimeSeconds === anchor.blockTimeSeconds && other.blockTimeSeconds * 1000 <= other.observedAtMs);
-  assert.deepEqual(other.resource, resource);
+  if (other.chainHeight !== anchor.chainHeight || other.bestBlockHash !== anchor.bestBlockHash) return undefined;
+  assert(other.blockTimeSeconds === anchor.blockTimeSeconds && other.blockTimeSeconds * 1000 <= other.observedAtMs);
+  assert(isDeepStrictEqual(other.resource, resource));
   return snapshot;
 }
 
@@ -128,7 +200,7 @@ function delegationRecords(opts: ReaderOptions, resource: HsdResource) {
     }
   }
   assert(parentDs.length && targets.size);
-  assert.deepEqual(new Set(opts.authorities.map(a => a.ns)), targets);
+  assert(isDeepStrictEqual(new Set(opts.authorities.map(a => a.ns)), targets));
   return { parentDs, targets: [...targets].sort() };
 }
 
@@ -288,7 +360,7 @@ async function read(opts: ReaderOptions, name: ParsedEntranceHostname, req: Pare
   const addresses = opts.ipv6 ? [opts.ipv4, opts.ipv6] : [opts.ipv4];
   const [v4, v6] = await Promise.all(addresses.map(host => challenge(opts, req, host, path)));
   if (v6) assert(v4.bytes.equals(v6.bytes));
-  assert.deepEqual(await readParent(opts, req), before);
+  assert(isDeepStrictEqual(await readParent(opts, req), before));
   current(req);
   // The existing registrar owns all configuration, proof, nonce, commitment
   // and application-chain checks. This transport never issues a verdict.
