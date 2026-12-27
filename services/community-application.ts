@@ -1530,6 +1530,31 @@ async function answerRequest(
     throw error;
   }
 }
+function checkSiteConfiguration(config: CommunityConfig, deployment: CommunityDeploymentProfile) {
+  insist(
+    config.communityId === deployment.directoryProfile.communityId &&
+      config.app.origin === deployment.origin,
+    "community_configuration_changed",
+    503,
+  );
+  if (isWeb2Deployment(deployment)) insist(config.schema === "pirate.community-config/4" &&
+    config.chainId === deployment.directoryProfile.chainId && config.directory === deployment.directoryProfile.directory &&
+    config.communityKey === deployment.directoryProfile.communityKey && config.installationId === deployment.directoryProfile.installationId &&
+    config.postsContract === deployment.posts.address, "community_configuration_changed", 503);
+  lastController.set(deployment.directoryProfile.communityId, config.controller);
+  return config;
+}
+
+/** The same fresh authority and runtime for direct and collected canonical questions. */
+export function canonicalCatalog(env: CommunityEnv, config: CommunityConfig,
+  timing = new RequestTiming(), ports = dependencies(env, timing, "included"), deployment = deploymentProfile(env)) {
+  const runtime = ports.releaseRuntime?.(config) ??
+    firstSongRuntime(env, config, async () =>
+      checkSiteConfiguration(await freshAuthority(ports, deployment)(), deployment), deployment, timing.chainCall);
+  insist(runtime.catalog, "canonical_community_unconfigured", 503);
+  return runtime.catalog;
+}
+
 function freshAuthority(ports: CommunityDependencies, deployment: CommunityDeploymentProfile) {
   if (isWeb2Deployment(deployment)) insist(ports.freshConfiguration, "fresh_community_authority_required", 503);
   return ports.freshConfiguration??ports.configuration;
@@ -1699,20 +1724,7 @@ async function communityFetchBusiness(
       client: megaethReadClient(undefined, deployment.rpcUrl),
       profile: publicPostsProfile(deployment),
     };
-    const checkedConfiguration = (config: CommunityConfig) => {
-      insist(
-        config.communityId === context.communityId &&
-          config.app.origin === context.origin,
-        "community_configuration_changed",
-        503,
-      );
-      if (isWeb2Deployment(deployment)) insist(config.schema === "pirate.community-config/4" &&
-        config.chainId === deployment.directoryProfile.chainId && config.directory === deployment.directoryProfile.directory &&
-        config.communityKey === deployment.directoryProfile.communityKey && config.installationId === deployment.directoryProfile.installationId &&
-        config.postsContract === deployment.posts.address, "community_configuration_changed", 503);
-      lastController.set(context.communityId, config.controller);
-      return config;
-    };
+    const checkedConfiguration = (config: CommunityConfig) => checkSiteConfiguration(config, deployment);
     const configuration = async (fresh = false) =>
       checkedConfiguration(
         await (web2 && fresh ? freshAuthority(ports, deployment)() : ports.configuration()),
@@ -1745,10 +1757,8 @@ async function communityFetchBusiness(
       // the read that delivery opened with. Every later read here is live.
       const held = await runningDeliveryConfiguration(request, env.DB, context.communityId);
       const config = held ? checkedConfiguration(held) : await configuration(true);
-      const runtime = ports.releaseRuntime?.(config) ??
-        firstSongRuntime(env, config, () => configuration(true), deployment, timing.chainCall);
-      insist(runtime.catalog, "canonical_community_unconfigured", 503);
-      return communityCanonicalFetch(request, runtime.catalog, local ? "community-pinner" : "managed", config);
+      return communityCanonicalFetch(request, canonicalCatalog(env, config, timing, ports, deployment),
+        local ? "community-pinner" : "managed", config);
     }
     if (
       ports.privateDance &&
