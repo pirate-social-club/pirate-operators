@@ -27,16 +27,23 @@ function open(data: string) {
 export async function videoSite(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), "video-consent-"));
   let data = join(root, "original"), runtime = open(data);
+  let close: (() => Promise<void>) | undefined;
+  let stopped: Promise<void> | undefined;
+  const stop = () => stopped ??= runtime.dispose();
   t.after(async () => {
-    await runtime.dispose();
-    await rm(root, { recursive: true, force: true });
+    // The HTTP and chain fixtures write their last records under root on close.
+    try { await close?.(); }
+    finally {
+      await stop();
+      await rm(root, { recursive: true, force: true });
+    }
   });
   const f = await web2FirstSongFixture({
     runtime, http: true, authorizationVersion: 2, nativeOriginal: true, localStorage: true,
     song: clipSong, allowsDerivatives: true, evidenceDirectory: join(root, "trace"),
     limits: { songs: 30, pinAdds: 300, pinBytes: String(1024 ** 3), recognitionRequests: 300, postFeeWei: "9000000000000000" },
   });
-  t.after(f.close);
+  close = f.close;
   const app = f.application, author = await f.login();
   f.chain.releaseSafe();
   await f.publish(author);
@@ -68,11 +75,16 @@ export async function videoSite(t: TestContext) {
     return wakes.map(job => job.mediaId);
   }
 
-  async function restart() {
-    await runtime.dispose();
+  async function start() {
     runtime = open(data);
+    stopped = undefined;
     await app.rebind(runtime);
     app.jobs.length = 0;
+  }
+
+  async function restart() {
+    await stop();
+    await start();
   }
 
   async function copy() {
@@ -88,14 +100,13 @@ export async function videoSite(t: TestContext) {
       schema: "pirate.web2-wizard-original/1", revision: 1,
       enrollment: { operations: [{ kind: "registration", state: "consumed" }] },
     }));
-    await runtime.dispose();
+    await stop();
     await cp(data, join(opened, "state/data"), { recursive: true });
     f.pinJournal(db => db.prepare("VACUUM INTO ?").run(journal));
-    runtime = open(data);
-    await app.rebind(runtime);
+    await start();
 
     return async () => {
-      await runtime.dispose();
+      await stop();
       await placeCommunityReturn({ opened, state, keys: join(folder, "keys"),
         setup: join(folder, "setup"), copySha256: "a".repeat(64) });
       data = join(state, "data");
@@ -113,9 +124,7 @@ export async function videoSite(t: TestContext) {
           db.exec(`INSERT OR REPLACE INTO main.${table} SELECT * FROM placed.${table}`);
       });
       await f.restartLocalPinner!();
-      runtime = open(data);
-      await app.rebind(runtime);
-      app.jobs.length = 0;
+      await start();
     };
   }
 
