@@ -43,7 +43,7 @@ export const web2Owner = privateKeyToAccount(`0x${"51".repeat(32)}`),
   web2Publisher = privateKeyToAccount(`0x${"11".repeat(32)}`);
 export const web2Admin = privateKeyToAccount(`0x${"61".repeat(32)}`);
 
-export async function web2SongChain(recognition: RecognitionProfile, options: {memberOrigins?: string[];contractController?:boolean;evidenceDirectory?:string;historyLimit?:number} = {}) {
+export async function web2SongChain(recognition: RecognitionProfile, options: {origin?:string;memberOrigins?: string[];contractController?:boolean;evidenceDirectory?:string;historyLimit?:number} = {}) {
   // Long-running installed demos must retain the original configuration states.
   // This bound applies only to the disposable node, never a community server.
   if (options.historyLimit !== undefined) {
@@ -360,7 +360,7 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {m
         functionName:"initialize",args:[web2Controller.address],gasPrice:1000000n})});
       controller=deployed.address;
     }
-    const origin = options.memberOrigins ? "https://upstream.test" : "https://web2.community.example";
+    const origin = options.origin ?? (options.memberOrigins ? "https://upstream.test" : "https://web2.community.example");
     let config = validateWeb2Configuration(
       {
         schema: "pirate.community-config/4",
