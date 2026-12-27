@@ -413,6 +413,8 @@ export interface Web2SetupInputs {
   /** Optional additive ENS listener mirror adapter (ordinary Web2 only). */
   ensMirror?: Web2EnsMirrorSetup;
   ensMirrorDown?: boolean;
+  /** Recheck the pinned page without opening publication state. */
+  readMemberPageForRecovery?: Web2EnsMirrorSetup["readMemberPage"];
   /** From the signed policy, never from the browser. */
   handshake?: Web2HandshakeRecords | null;
   /** Explicitly configured Handshake-capable DNS resolver for read-only zone checks. */
@@ -500,14 +502,14 @@ export async function createWeb2Setup(
       : undefined;
   // Only the checked host page supplies a primary's origins. Revision one
   // carries them for approval, with member access still off.
-  const readMemberPage = input.ensMirror?.readMemberPage;
+  const readMemberPage = input.ensMirrorDown ? input.readMemberPageForRecovery : input.ensMirror?.readMemberPage;
   const page = await readMemberPage?.();
   const ingress = input.primaryIngress;
   if (ingress) insist(primaryChoice && ingress.tls.kind === "hns-primary" &&
     ingress.origin === "https://" + primaryChoice.hostname, "web2_original_selection_changed", 409);
   if (page || ingress?.phone || (primaryChoice && hostedMemberOrigins)) {
     insist(primaryChoice && ingress?.phone && page && preassignedCommunityKey && !hostedMemberOrigins &&
-      !input.ensMirrorDown && page.installationId === input.hostInstallationId &&
+      (!input.ensMirrorDown || !input.ensMirror) && page.installationId === input.hostInstallationId &&
       page.canonicalOrigin === ingress.origin && page.generation === 2 &&
       page.expectedCommunityId === directoryInstanceId(policy.deployment.chainId, preassignedCommunityKey) &&
       ingress.tls.kind === "hns-primary" && ingress.tls.placement?.ipv4 === page.phone.ipv4 &&
@@ -532,6 +534,11 @@ export async function createWeb2Setup(
     );
   const { journal, save, checkInstallationPlan, checkObservation, enrollmentDraft } = store;
   requireSavedWeb2Selection(journal, primaryChoice);
+  // A publisher outage can preserve a selection, never create one.
+  function requireExistingMemberPlan() {
+    if (page && input.ensMirrorDown) insist(journal.plan, "named_member_page_required", 409);
+  }
+  requireExistingMemberPlan();
   const hosted = hostedOriginSetup(
     journal,
     save,
@@ -1539,6 +1546,7 @@ export async function createWeb2Setup(
         "web2_original_selection_changed", 409);
     }
     if (requiresPrimaryChoice(action) && ingress) {
+      requireExistingMemberPlan();
       try { requireCanonicalTrust(ingress); }
       catch { throw new CommunityError("hns_primary_trust_unavailable", 503); }
     }

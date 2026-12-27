@@ -5,6 +5,7 @@ import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { join } from "node:path";
+import type { Web2WizardView } from "../../apps/community-wizard/server/web2-setup.ts";
 import type { Web2RuntimeBindingPolicy } from "../../deploy/linux/web2-runtime-binding.ts";
 import { sharedLeaf } from "./shared-ingress.ts";
 
@@ -23,7 +24,7 @@ const { createPhoneKey } = await import("../../deploy/linux/phone-address.ts");
 const { acceptPrimaryApproval } = await import("../../deploy/linux/primary-admission.ts");
 const { startPairedOperator } = await import("../../deploy/linux/bootstrap-local-target.ts");
 const { createWeb2WizardRuntime } = await import("../../apps/community-wizard/server/web2-runtime.ts");
-const { openProductionWeb2EnsMirror, openWeb2EnsMirrorOrDisable } = await import("../../deploy/linux/web2-ens-mirror.ts");
+const { openProductionWeb2EnsMirror, openWeb2EnsMirrorOrDisable, readMemberPageForRecovery } = await import("../../deploy/linux/web2-ens-mirror.ts");
 const { publicIngressFrom, startPublicIngress, inspectCommunityIngress } = await import("../../deploy/linux/public-ingress.ts");
 const { ingressFixture } = await import("./linux-web2-installation.ts");
 const { hostedOriginFixture, roles } = await import("./web2-hosted-origin.ts");
@@ -144,7 +145,8 @@ try {
       provider: { publishEnsListener: unexpected, republishEnsListener: unexpected, checkEnsContent: unexpected } };
     const publisher = await openWeb2EnsMirrorOrDisable(verified);
     assert.equal(publisher, undefined);
-    const restart = { ...inputs, ensMirror: publisher, ensMirrorDown: true };
+    const restart = { ...inputs, ensMirror: publisher, ensMirrorDown: true,
+      readMemberPageForRecovery: () => readMemberPageForRecovery(verified) };
     const pairingSecret = randomBytes(32);
     const frontPort = f.ingress.httpPort, innerPort = f.ingress.httpsPort;
     const base = "http://127.0.0.1:" + frontPort;
@@ -168,10 +170,11 @@ try {
         const cookie = paired.headers.get("set-cookie")!.split(";")[0]!;
         const response = await fetch(state, { headers: { cookie } });
         assert.equal(response.status, 200);
-        const { view } = await response.json();
+        const { view } = await response.json() as { view: Web2WizardView };
         assert.equal(view.primaryReady, true);
         assert.equal(view.ensMirrorDown, true);
         assert.equal(view.ensMirror, null);
+        assert(view.selection);
         assert.deepEqual(view.selection.memberOrigins, [pageOrigin]);
         assert.equal(view.selection.configurationUri, plan.plan.uri);
         results.push("primary and paired owner");
@@ -181,8 +184,16 @@ try {
     assert.equal(await readFile(journal, "utf8"), "{");
     assert.deepEqual(await setup.read(), plan);
     assert.deepEqual([setup.pins.length, setup.preparations.length], [1, 1]);
+    const fresh = await hostedOriginFixture(t);
+    await assert.rejects(fresh.open(restart), /named_member_page_required/);
+    await assert.rejects(setup.open({ ...restart, primaryIngress: { ...primaryIngress,
+      phone: { ...phone, origins: ["https://site.eth"] } } }), /named_member_page_required/);
+    await writeFile(admission.carFile, "replaced");
+    await assert.rejects(setup.open(restart), /ens_mirror_car_digest_mismatch/);
+    await writeFile(admission.carFile, car);
     await rename(admissionFile, admissionFile + ".missing");
-    await assert.rejects(setup.open(restart), /ENOENT|named_member_page_required/);
+    await assert.rejects(setup.open(restart), { code: "ENOENT" });
+    assert.deepEqual(await setup.read(), plan);
     results.push("missing page refused");
   }
 } finally {
