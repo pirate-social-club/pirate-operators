@@ -145,7 +145,9 @@ function allowance(perPeer: number, total: number, waitingPerPeer: number) {
 function readLimits() {
   return {
     short: allowance(6, 50, 320),
-    playback: allowance(6, 24, 24),
+    // One in-flight piece for each of 50 viewers (ten behind one address),
+    // with 14 spare slots (two shared) and room for one more wave to wait.
+    playback: allowance(12, 64, 32),
     proof: allowance(2, 10, 8),
   };
 }
