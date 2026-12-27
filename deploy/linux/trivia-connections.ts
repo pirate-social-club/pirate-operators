@@ -96,7 +96,7 @@ export async function openTriviaConnections(input: VaultInput & {
   function connection(kind: "genius" | "router") {
     let pending: Pending | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let sequence = 0, skips = 0;
+    let sequence = 0, checks = 0;
     function clear() {
       sequence++;
       clearTimeout(timer);
@@ -117,27 +117,28 @@ export async function openTriviaConnections(input: VaultInput & {
       const fields = (...keys: string[]) => exact(body, ["op", "generation", ...keys]);
       const { op, generation, checkId } = body;
       insist(Number.isSafeInteger(generation) && typeof generation === "number" && generation >= 0, stale, 409);
-      const turn = sequence, initialSkips = skips;
-      const slot = (await load())[kind];
-      insist(slot.view.generation === generation, stale, 409);
+      const turn = sequence, previousCheck = checks;
       if (op === "skip") {
         fields();
-        // Only a current page can invalidate an unfinished check. A write
-        // past its last guard must finish before skip can report success.
-        skips++;
-        clear();
+        // Check the generation and cancel together under the writer lock.
+        // A replacement already holding it wins and makes this skip stale.
         return update(input.lease, async (): Promise<Outcome> => {
           insist((await load())[kind].view.generation === generation, stale, 409);
+          checks++;
+          clear();
           return { state: "ok" };
         });
       }
+      const slot = (await load())[kind];
+      insist(slot.view.generation === generation, stale, 409);
       if (op === "check" || op === "refresh") {
         if (op === "check") fields("secret");
         else fields();
         const entered = op === "check" ? secret(body.secret) : undefined;
         const credential = slot.credential;
         insist(entered || credential, "trivia_key_required", 409);
-        insist(initialSkips === skips, expired, 409);
+        insist(previousCheck === checks, expired, 409);
+        checks++;
         clear();
         const started = sequence;
         const value = entered ?? await vault.withKey(async key => vault.unseal(key, kind, generation, credential!));

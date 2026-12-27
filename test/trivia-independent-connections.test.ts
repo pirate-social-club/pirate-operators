@@ -406,7 +406,10 @@ test("a new check after rename survives the previous writer finishing and dispos
   beforeRename(t, f.file, async () => { started.resolve(); await release.promise; });
   const write = g.act({ ...disconnect, generation: 2 });
   await started.promise;
-  const disposing = service.dispose();
+  let drained = false;
+  const disposing = service.dispose().then(() => { drained = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(drained, false);
   release.resolve();
   await disposing;
   assert.equal((await (await f.open()).genius.read()).saved, null);
@@ -437,4 +440,20 @@ test("skipping a pending check during a disconnect cannot cancel the disconnect"
   await write;
   await skip;
   assert.equal((await g.read()).saved, null);
+});
+
+test("a delayed skip cannot consume a check staged for a later saved revision", async t => {
+  const f = await fixture(t);
+  const { genius: g } = await f.open();
+  const checked = await g.act(genius);
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  beforeRename(t, f.file, async () => { started.resolve(); await finish.promise; });
+  const saving = g.act({ ...save, checkId: checked.checkId });
+  await started.promise;
+  const skipping = assert.rejects(g.act({ op: "skip", generation: 0 }), /generation_changed/);
+  finish.resolve();
+  await saving;
+  const next = await g.act({ ...genius, generation: 1 });
+  await skipping;
+  assert.equal((await g.act({ ...save, checkId: next.checkId, generation: 1, requestId: receipt("d") })).state, "connection-saved");
 });
