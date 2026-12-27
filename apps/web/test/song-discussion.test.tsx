@@ -350,6 +350,10 @@ test.each(["first read", "send", "retry", "late More", "public"])("discussion 40
     if (phase === "retry") {
       await vi.waitFor(() => expect(resend()?.disabled).toBe(false));
       resend()!.click();
+      await vi.waitFor(() => {
+        expect(refused).toBe(true);
+        expect(check).toHaveBeenCalledOnce();
+      });
     }
   }
   await vi.waitFor(() => expect(action("Retry comments")?.disabled).toBe(false));
