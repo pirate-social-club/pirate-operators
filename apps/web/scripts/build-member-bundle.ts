@@ -56,7 +56,7 @@ export async function buildMemberBundle(input: { sourceCommit: string; outDir: s
       protocolVersions: [PROTOCOL_VERSION], packing: PACKING,
       loader: "/" + start[0].file, early: early[1], entry: "/" + graph[0].file, hints,
       styles: [...new Set(graph.flatMap(chunk => chunk.css ?? []))].map(file => "/" + file),
-      initial: [...new Set([...ordinaryHome, ...start.map(chunk => "/" + chunk.file)])],
+      initial: [...new Set([...start.map(chunk => "/" + chunk.file), ...ordinaryHome])],
       assets: digestAssets(files),
     };
     const budget = memberBudget(inventory, files);

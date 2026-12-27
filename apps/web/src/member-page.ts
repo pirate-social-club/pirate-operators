@@ -1,5 +1,5 @@
 // This is the only executable module in the packed document. Even the async
-// early reads and route hints wait for the first address check.
+// early reads wait for the first address check. Preloaded modules are inert.
 import "./abort-signal-any.ts";
 import { addressBinary, addressPath, checkAddressAnswer } from "../../../packages/community/phone-address.ts";
 import { namedHost } from "../../../packages/community/named-host.ts";
@@ -18,6 +18,17 @@ const active = new AbortController();
 let network = 0;
 let wake: (() => void) | undefined;
 
+function showFailure(text: string) {
+  clearTimeout(slow);
+  status.removeAttribute("data-video-feed");
+  status.setAttribute("aria-busy", "false");
+  status.querySelector<HTMLElement>("[data-feed-skeleton]")!.hidden = true;
+  message.textContent = text;
+  message.parentElement!.hidden = false;
+}
+
+const slow = setTimeout(() => showFailure("This community cannot be reached."), 3000);
+
 function stop() {
   if (stopped) return;
   stopped = true;
@@ -34,7 +45,7 @@ function stop() {
     media.replaceChildren();
     (media as HTMLMediaElement).load();
   }
-  message.textContent = "This community cannot be reached.";
+  showFailure("This community cannot be reached.");
   document.body.replaceChildren(status);
 }
 
@@ -90,7 +101,9 @@ async function prove() {
 // Every new service request waits on the same question. A network change
 // during a check requires a fresh nonce before that queue can be released.
 async function waitForAddress() {
-  let delay = 500;
+  // Allow a slow first reply time to arrive before offering a reload. Once
+  // the app has mounted, a short interruption can recover more quickly.
+  let delay = status.isConnected ? 4000 : 500;
   while (!stopped) {
     const before = network;
     const confirmed = await prove();
@@ -99,7 +112,6 @@ async function waitForAddress() {
       expires = performance.now() + 30_000;
       return;
     }
-    if (status.isConnected) message.textContent = "This community cannot be reached.";
     await new Promise<void>(resolve => {
       const timer = setTimeout(resolve, delay);
       wake = () => { clearTimeout(timer); resolve(); };
@@ -157,6 +169,11 @@ const guarded: NonNullable<Window["pirateAddressGuard"]> = async (send, input, o
 
 function start() {
   if (stopped) return;
+  clearTimeout(slow);
+  status.setAttribute("data-video-feed", "loading");
+  status.setAttribute("aria-busy", "true");
+  status.querySelector<HTMLElement>("[data-feed-skeleton]")!.hidden = false;
+  message.parentElement!.hidden = true;
   window.pirateAddressGuard = guarded;
   const loader = document.getElementById("member-loader")!.dataset;
   const load = (src: string, required: boolean) => {
@@ -164,7 +181,7 @@ function start() {
     script.type = "module";
     script.src = src;
     if (required) {
-      script.onerror = () => { if (!stopped) message.textContent = "This page could not be loaded."; };
+      script.onerror = () => { if (!stopped) showFailure("This page could not be loaded."); };
       script.onload = () => { if (!stopped) status.remove(); };
     }
     document.head.append(script);
