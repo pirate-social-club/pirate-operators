@@ -599,3 +599,182 @@ test("automatic and manual video retries wait for proof", async ({ page }) => {
   await whileUnconfirmed(page, visitor, media, "offline", () => retry.tap());
   expect(visitor.refused).toEqual([]);
 });
+
+test("missing first script leaves a working HTML reload after ten seconds", async ({ page }) => {
+  const visitor = await phone(page, host, /\/member-page-[^/]+\.js$/);
+  const url = host + "/wallet?return=1";
+  await page.goto(url);
+  const message = page.getByText("This page is taking longer than usual.", { exact: true });
+  await expect(message).toBeHidden();
+  await expect(message).toBeVisible({ timeout: 12_000 });
+  expect(visitor.reads).toEqual([]);
+  await page.unrouteAll({ behavior: "wait" });
+  await phone(page, host);
+  await page.getByRole("link", { name: "Reload page", exact: true }).click();
+  await expect(page).toHaveTitle(name);
+  await expect(page).toHaveURL(url);
+});
+
+test("a stalled opening checker has a deadline and can recover", async ({ page }) => {
+  const visitor = await phone(page, host, undefined, true);
+  const tries: string[] = [];
+  let release!: () => void;
+  const stalled = new Promise<void>(resolve => { release = resolve; });
+  await page.route(/\/member-verify-[^/]+\.js(\?.*)?$/, async route => {
+    tries.push(route.request().url());
+    if (tries.length !== 1) return route.fallback();
+    await stalled;
+    await route.abort();
+  });
+  try {
+    await page.goto(host, { waitUntil: "domcontentloaded" });
+    await expect(page.getByText("This community could not be verified.", { exact: true })).toBeVisible({ timeout: 12_000 });
+    await expect(page.getByText(failure, { exact: true })).toBeHidden();
+    expect(visitor.reads).toEqual([proof]);
+    await expect(page).toHaveTitle(name, { timeout: 8000 });
+    expect(new Set(tries).size).toBe(2);
+  } finally {
+    release();
+  }
+});
+
+test("a community video recovers its source after a failed load and tap during proof", async ({ page }) => {
+  const visitor = await phone(page, host);
+  const id = "00000000-0000-4000-8000-000000000001", playbackUrl = "/api/media/" + id + "/playback";
+  const headers = { "access-control-allow-origin": host };
+  for (const path of ["/api/capabilities/opening", "/api/capabilities"])
+    await page.route(origin + path, route => route.fulfill({ headers, json: {
+      schema: "pirate.community-capabilities/1", policyVersion: policy, publicVideo: true,
+      signIn: false, creatorConnection: false, upload: false, publication: false,
+    } }));
+  await page.route(origin + "/api/public/authors?*", route => route.fulfill({
+    headers, json: { schema: "pirate.community-profile-list/1", communityId, profiles: [] },
+  }));
+  await page.route(origin + "/api/media/feed", route => route.fulfill({
+    headers, json: { version: MEDIA_VERSION, cursor: null, items: [{ id, authorId: catalogAuthorId,
+      songPostId: catalogPostId, songKey: catalogPostId, songRevision: 1,
+      title: "Clip", readyAt: 1, durationMs: 4000, playbackUrl }] },
+  }));
+  const clip = await readFile("node_modules/@pirate/web-solid-ui/src/patterns/engagement/vertical-feed/fixtures/clip-1.mp4");
+  const media: string[] = [];
+  let available = false;
+  await page.route(origin + playbackUrl, route => {
+    media.push(playbackUrl);
+    if (!available) return route.fulfill({ status: 502, headers });
+    return route.fulfill({ headers, contentType: "video/mp4", body: clip });
+  });
+  await page.goto(host + "/#/community");
+  const video = page.locator("[data-media-post] video").first();
+  const play = page.getByRole("button", { name: "Play Clip", exact: true });
+  await expect.poll(() => video.evaluate((el: HTMLVideoElement) => !!el.error)).toBe(true);
+  await whileUnconfirmed(page, visitor, media, "online", () => play.tap());
+  await expect(play).toBeVisible();
+  available = true;
+  await whileUnconfirmed(page, visitor, media, "online", () => play.tap());
+  await expect(video).toHaveAttribute("src", origin + playbackUrl);
+  await expect.poll(() => video.evaluate((el: HTMLVideoElement) => el.videoWidth)).toBeGreaterThan(0);
+  expect(visitor.refused).toEqual([]);
+});
+
+const communityRead = "/api/public/community";
+const openingPages = [
+  ["/", "the feed", "Nothing here yet", communityRead],
+  ["/", "the feed", "Nothing here yet", "/.well-known/pirate-client.json"],
+  ["/", "the feed", "Nothing here yet", "/api/feed"],
+  ["/", "the feed", "Nothing here yet", "/api/media/feed"],
+  ["/#/community", "songs", "[data-community-page]", communityRead],
+  ["/#/songs", "your songs", "Sign in to see your songs", communityRead],
+  ["/#/account", "your profile", "Sign in to see your profile", communityRead],
+  ["/#/settings", "your settings", "Sign in to change your settings", communityRead],
+  ["/#/notifications", "notifications", "Sign in to see notifications", communityRead],
+  ["/#/publish", "this page", "Sign in to post", communityRead],
+  ["/wallet", "your wallet", "Sign in to see your wallet", communityRead],
+  ["/verify/very", "your wallet", "Sign in to see your wallet", communityRead],
+  ["/operator/rewards", "your wallet", "Sign in to see your wallet", communityRead],
+] as const;
+
+test("opening pages give a way out after the budget and recover only retryable reads", async ({ browser }) => {
+  test.setTimeout(300_000);
+  const faults = ["ok", "brief", "502", "403", "404", "silent", "partial"] as const;
+  for (const [path, thing, ready, read] of openingPages) {
+    for (const fault of faults) await test.step([path, read, fault].join(" "), async () => {
+      const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+      try {
+        await page.clock.install();
+        await phone(page, host);
+        // An anonymous tab with an approved origin gets signed-out prompts.
+        // No token, wallet interaction or sign-in request is involved.
+        await page.route(origin + "/.well-known/pirate-client.json", route => route.fulfill({
+          headers: { "access-control-allow-origin": host }, json: {
+            schema: "pirate.community-client-config/1", communityId, canonicalOrigin, publicVideo: true,
+            memberAccess: { origins: [host], generation: 2, authority: "0x" + "8".repeat(64) },
+          },
+        }));
+        await page.addInitScript(({ url, fault }) => {
+          const send = window.fetch.bind(window);
+          window.fetch = (input, options) => {
+            if (String(input) !== url) return send(input, options);
+            const state = document.documentElement.dataset;
+            state.attempts = String(Number(state.attempts ?? 0) + 1);
+            if (state.restored || fault === "ok" || (fault === "brief" && state.attempts !== "1"))
+              return send(input, options);
+            const signal = options?.signal;
+            if (fault === "silent") return new Promise<Response>((_, reject) =>
+              signal?.addEventListener("abort", () => reject(signal.reason), { once: true }));
+            if (fault === "partial") return Promise.resolve(new Response(new ReadableStream({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode('{"unfinished":'));
+                signal?.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+              },
+            })));
+            return Promise.resolve(new Response("Unavailable", { status: fault === "brief" ? 502 : Number(fault) }));
+          };
+        }, { url: origin + read, fault });
+        await page.goto(host + path);
+        await page.locator("#member-status").waitFor({ state: "detached" });
+        await page.locator("html[data-attempts]").waitFor({ state: "attached", timeout: 5000 });
+        const open = ready.startsWith("[") ? page.locator(ready) : page.getByText(ready, { exact: true });
+        const retry = page.getByRole("button", { name: "Try again", exact: true });
+        const permanent = fault === "403" || fault === "404";
+        const stalled = fault === "silent" || fault === "partial";
+        if (fault !== "ok") {
+          // The early script can send before the app starts its own deadline.
+          if (read === "/api/media/feed") await expect(page).toHaveTitle(name);
+          await pause(150);
+          await page.clock.fastForward(fault === "brief" ? 2500 : 26_000);
+          if (fault !== "brief") {
+            const label = stalled && read !== "/api/media/feed" ? "Can’t connect" : "Couldn’t load " + thing;
+            const error = page.getByText(label, { exact: true });
+            await expect.soft(error).toBeVisible({ timeout: 750 });
+            const usable = await retry.isVisible() && await retry.isEnabled();
+            expect.soft(usable).toBe(true);
+            if (permanent) {
+              await expect.soft(page.locator("html")).toHaveAttribute("data-attempts", "1", { timeout: 200 });
+              if (!usable) return;
+            }
+            await page.evaluate(() => { document.documentElement.dataset.restored = "yes"; });
+            if (permanent) await retry.click();
+            else {
+              await pause(100);
+              await page.clock.fastForward(31_000);
+            }
+          }
+        }
+        await expect.soft(open).toBeVisible({ timeout: 2000 });
+        await expect.soft(retry).toHaveCount(0, { timeout: 250 });
+      } finally {
+        await page.close();
+      }
+    });
+  }
+});
+
+test("Home including the standalone checker has its own 165000 byte limit", async () => {
+  const inventory = JSON.parse(await readFile(join(root, "bundle/inventory.json"), "utf8"));
+  const budget = JSON.parse(await readFile(join(root, "A/budget.json"), "utf8"));
+  const checker = gzipSync(await readFile(join(site, inventory.checker)), { level: 9 }).length;
+  const total = budget.totalGzipBytes + checker;
+  console.log("Home with checker gzip bytes", JSON.stringify({ native: budget.totalGzipBytes, checker, total }));
+  expect.soft(budget.withChecker).toMatchObject({ totalGzipBytes: total, limitGzipBytes: 165_000, withinBudget: total <= 165_000 });
+  expect(total).toBeLessThanOrEqual(165_000);
+});
