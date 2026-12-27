@@ -163,34 +163,48 @@ test("idle collection avoids repeated authority reads, recovers temporary failur
     const attempts: number[] = [];
     const waiting = Promise.withResolvers<void>();
     let idle = 0;
-    const active = new Map<Request, number>();
+    const active = new Map<Request, { since: number; settled: Promise<number> }>();
+    const started = performance.now();
     const site = runRecognitionCollector(f.host.ports.catalog!, worker.selection, async request => {
       if (request.url.endsWith("/challenge/collect")) {
         attempts.push(performance.now());
         if (attempts.length <= 3) return new Response(null, { status: 503 });
         if (attempts.length <= 6) throw new TypeError("transient transport loss");
       }
-      active.set(request, performance.now());
-      const result = await worker.send(request).finally(() => active.delete(request));
+      const finished = Promise.withResolvers<number>();
+      active.set(request, { since: performance.now(), settled: finished.promise });
+      const result = await worker.send(request).finally(() => {
+        active.delete(request);
+        finished.resolve(performance.now());
+      });
       if (result.status === 204 && request.url.endsWith("/collect") && ++idle === 3) waiting.resolve();
       return result;
     }, stop.signal);
     try {
       await Promise.race([waiting.promise, site.then(() => assert.fail("collector stopped while idle"))]);
+      const idleMs = performance.now() - started;
       assert.equal(reads, 0);
       assert.ok(attempts[3]! - attempts[0]! >= 150 && attempts[6]! - attempts[3]! >= 350);
       assert.ok(attempts.length <= 12);
+      const reading = performance.now();
       assert.deepEqual((await worker.client.read(f.jobId)).intent, f.intent);
       assert.ok(reads >= 3);
       const start = performance.now();
-      const outstanding = Array.from(active, ([req, since]) => ({
-        phase: new URL(req.url).pathname.split("/")[4], elapsedMs: start - since,
-      }));
+      const outstanding = Array.from(active);
       stop.abort();
+      const abortMs = performance.now() - start;
       await site;
-      t.diagnostic(JSON.stringify({ outstanding, activeAtStop: active.size, clientMs: performance.now() - start }));
-      assert.ok(performance.now() - start < 1_000);
-      t.diagnostic(JSON.stringify({ attempts: attempts.length, idle, reads, stopMs: performance.now() - start }));
+      const stopMs = performance.now() - start;
+      t.diagnostic(JSON.stringify({ idleMs, readMs: start - reading, abortMs, stopMs,
+        attempts: attempts.length, idle, reads, outstanding: outstanding.length, activeAtStop: active.size }));
+      // The caller can stop before the underlying adapter finishes. Observe
+      // both clocks even when the client misses its deadline.
+      for (const [request, { since, settled }] of outstanding) {
+        t.diagnostic(JSON.stringify({ phase: new URL(request.url).pathname.split("/")[4],
+          pendingMs: start - since, settledMs: (await settled) - start, aborted: request.signal.aborted }));
+        assert.ok(request.signal.aborted);
+      }
+      assert.ok(stopMs < 1_000, `collector stop took ${stopMs} ms`);
     } finally { stop.abort(); await site; }
   });
 
@@ -237,25 +251,31 @@ test("stopping during a read, signed wait or returning response discards outstan
   const ports = f.host.ports.catalog!;
   const timings: number[] = [];
   const discarded: number[] = [];
-  for (const phase of ["site read", "challenge", "registry after wait", "claim returning", "answer returning"]) {
+  for (const phase of ["site read", "challenge", "idle wait", "registry after wait", "claim returning", "answer returning"]) {
     const stop = new AbortController();
     const held = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
     let registryReads = 0, sends = 0, answers = 0, late = 0, cancelled = 0;
+    const readDone = Promise.withResolvers<number>();
+    const waits: Promise<number>[] = [];
     const worker = await workerMailbox(t, { ...f.service, async collectorConfiguration(id) {
       // The opening request reads first. All other reads follow a signed wait.
       if (++registryReads > 1 && phase === "registry after wait" && !stop.signal.aborted) {
         held.resolve();
         await release.promise;
+        try { return await f.service.collectorConfiguration(id); }
+        finally { readDone.resolve(performance.now()); }
       }
       return f.service.collectorConfiguration(id);
     } }, f);
     const wire = await signCanonicalRequest(f.inputs.signer, f.host.configuration, "read", { jobId: f.jobId });
-    const pending = phase === "site read" || phase === "challenge" ? undefined : worker.ask(wire);
+    const pending = ["site read", "challenge", "idle wait"].includes(phase) ? undefined : worker.ask(wire);
     const started = performance.now();
     const site = runRecognitionCollector({ ...ports, async currentConfiguration() {
       if (phase === "site read") {
         held.resolve();
         await release.promise;
+        try { return await ports.currentConfiguration(); }
+        finally { readDone.resolve(performance.now()); }
       }
       return ports.currentConfiguration();
     } }, worker.selection, async request => {
@@ -263,7 +283,13 @@ test("stopping during a read, signed wait or returning response discards outstan
       sends++;
       const verb = new URL(request.url).pathname.split("/")[4];
       if (verb === "answer") answers++;
-      const response = await worker.send(request);
+      const sending = worker.send(request);
+      if (phase === "idle wait" && verb === "collect") {
+        const settled = () => performance.now();
+        waits.push(sending.then(settled, settled));
+        if (waits.length === 3) held.resolve();
+      }
+      const response = await sending;
       if (phase === "challenge" && verb === "challenge" ||
           phase === "claim returning" && verb === "collect" && response.status === 200 ||
           phase === "answer returning" && verb === "answer") {
@@ -283,6 +309,7 @@ test("stopping during a read, signed wait or returning response discards outstan
     }, stop.signal);
     try {
       await Promise.race([held.promise, site.then(() => assert.fail("collector exited before " + phase))]);
+      if (phase === "idle wait") await delay(50);
       const stopping = performance.now();
       stop.abort();
       const drained = delay(1_300).then(() => { release.resolve(); return performance.now(); });
@@ -290,9 +317,13 @@ test("stopping during a read, signed wait or returning response discards outstan
       const stopMs = performance.now() - stopping;
       timings.push(stopMs);
       const released = await drained;
+      const readMs = phase === "site read" || phase === "registry after wait"
+        ? (await readDone.promise) - stopping : undefined;
+      const settledMs = (await Promise.all(waits)).map(time => time - stopping);
       await delay(50);
-      t.diagnostic(JSON.stringify({ phase, workMs: stopping - started, stopMs,
-        heldMs: released - stopping, sends, answers, late, cancelled }));
+      t.diagnostic(JSON.stringify({ phase, workMs: stopping - started, stopMs, settledMs,
+        heldMs: released - stopping, readMs, sends, answers, late, cancelled }));
+      if (phase === "idle wait") assert.equal(settledMs.filter(ms => ms >= 0).length, 3);
       if (phase === "claim returning" || phase === "challenge") discarded.push(cancelled);
       assert.equal(late, 0);
       assert.equal(answers, phase === "answer returning" ? 1 : 0);
@@ -616,11 +647,14 @@ test("stopping during wrapped configuration backoff does not start a poll", { ti
   }, stop.signal);
   try {
     await Promise.race([fourth.promise, site.then(() => assert.fail("collector exited before backoff"))]);
+    const waiting = performance.now();
     await delay(25);
     const start = performance.now();
     stop.abort();
     await site;
-    assert.ok(performance.now() - start < 1_000);
+    const stopMs = performance.now() - start;
+    t.diagnostic(JSON.stringify({ phase: "configuration backoff", waitMs: start - waiting, stopMs, reads, sends }));
+    assert.ok(stopMs < 1_000);
     assert.equal(reads, 4);
     assert.equal(sends, 0);
   } finally { stop.abort(); await site; }

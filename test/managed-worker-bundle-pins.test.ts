@@ -30,6 +30,22 @@ test("managed Web2 Worker bundles match reviewed delivery digest pins using iden
       // Report both measured identities even if the first pin rejects.
       const symbol = original.match(/([\w$]+) as default[},]/)?.[1];
       t.diagnostic(`managed digest ${kind} ${hashText(original)} default ${symbol}`);
+      const meta = built.metafile!;
+      const output = Object.values(meta.outputs)[0]!;
+      for (const path of [
+        "packages/recognition/canonical-protocol.ts",
+        "packages/recognition/collector-channel.ts",
+        "packages/recognition/collector-stream.ts",
+        "services/shared-recognition-configuration.ts",
+        "services/shared-recognition-runtime.ts",
+        "services/shared-recognition-collector.ts",
+        "services/shared-recognition-worker.ts",
+        "services/recognition-mailbox.ts",
+        "services/community-recognition-collector.ts",
+      ]) {
+        if (meta.inputs[path])
+          t.diagnostic(`managed input ${kind} ${path} emitted ${output.inputs[path]?.bytesInOutput ?? 0} bytes`);
+      }
       applications.push({ kind, original });
     }
     for (const { kind, original } of applications) {
