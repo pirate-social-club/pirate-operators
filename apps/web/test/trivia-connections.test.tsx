@@ -388,3 +388,36 @@ test("leaving a connection directly for its sibling refreshes the status of the 
   await see("OpenRouter key");
   await wait(() => expect(sidebar.textContent).toContain("GeniusConnected"));
 });
+
+
+test("closing the list before the deferred label read prevents a call on the retired port", async () => {
+  const host = await setup();
+  const read = vi.fn(host.ports.genius!.read);
+  const providers = { genius: { ...host.ports.genius!, read } };
+  const list = () => mount(() => <ProviderSetup providers={providers} onBack={vi.fn()} />);
+  const close = list();
+  flush();
+  close();
+  await Promise.resolve();
+  expect(read).not.toHaveBeenCalled();
+  list();
+  await see("Not connected");
+  expect(read).toHaveBeenCalledTimes(1);
+});
+
+test("revoking only the open setup port restores the other row and its saved status", async () => {
+  const host = await setup();
+  await host.saveElsewhere("openrouter");
+  const [ports, replace] = createSignal<OwnerProviders>(host.ports);
+  mount(() => <ProviderSetup providers={ports()} onBack={vi.fn()} />);
+  await row("Genius");
+  await see("Client access token");
+  replace({ openrouter: host.ports.openrouter! });
+  flush();
+  await see("Connected");
+  expect(content().textContent).not.toContain("Genius");
+  replace(host.ports);
+  flush();
+  await see("Settings");
+  expect(content().querySelector("input[type=password]")).toBeNull();
+});

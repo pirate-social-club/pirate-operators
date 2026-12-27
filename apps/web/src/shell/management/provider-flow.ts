@@ -11,8 +11,8 @@ export function providerLabel(source: () => ProviderPort | undefined, selected: 
     const read = ++revision;
     setValue("Checking…");
     // Let the outgoing page dispose its handle before the sidebar reads.
-    if (port) void Promise.resolve().then(() => port.read()).then(
-      row => { if (read === revision) setValue(row.saved ? "Connected" : "Not connected"); },
+    if (port) void Promise.resolve().then(() => read === revision ? port.read() : undefined).then(
+      row => { if (row && read === revision) setValue(row.saved ? "Connected" : "Not connected"); },
       () => { if (read === revision) setValue("Unavailable"); },
     );
     return () => { revision++; };
