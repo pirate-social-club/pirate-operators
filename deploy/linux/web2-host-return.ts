@@ -8,7 +8,7 @@ import { createPublicClient, http, type Address } from "viem";
 import { createJSON, privateDirectory } from "./backend-state.ts";
 import { copiedReleaseNote, placeCommunityReturn, returnedHost } from "./community-return-files.ts";
 import { returnedDatabase, type ReturnedSite } from "./community-return-finish.ts";
-import { copiedLearning, copiedNames, copiedSpeechUnits, returnedRedirect } from "./community-return-names.ts";
+import { copiedLearning, copiedNames, copiedSpeechUnits, returnedRedirect, type CopiedNames } from "./community-return-names.ts";
 import { otherSites, type OtherSite } from "./community-return-other-site.ts";
 import { checkReturnRelease, readReturnedPlan, type CommunityReturn, type ReturnMigrationPlan } from "./community-return-plan.ts";
 import { openSqliteD1, sqliteD1 } from "./d1-sqlite.ts";
@@ -119,8 +119,7 @@ export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, 
     ...(Object.keys(speechUnits).length ? { speechUnits } : {}), ...(learning ? { learning } : {}),
     ...(release.warning ? { releaseWarning: release.warning } : {}) };
 }
-async function returnedPrimary(keys: string, hns: { name: string; folder: string;
-  primary: { records?: string[]; tlsCertSha256: string; allowedSpkiSha256: string[] } }) {
+async function returnedPrimary(keys: string, hns: Extract<CopiedNames["hns"], { primary: object }>) {
   const { records, ...pins } = hns.primary;
   assert(records);
   const tls = { ...pins, hnsHostname: hns.name, tlsCertFile: join(keys, hns.folder, "leaf.pem"),

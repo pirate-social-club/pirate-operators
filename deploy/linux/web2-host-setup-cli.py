@@ -151,14 +151,17 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
         self.h.home = str(self.state)
         self.step("clear", self.clear)
         self.together("tools", "image", "folders")
-        if "hostnameMode" in self.c:
-            trust = self.node("web2-host-compose-cli.ts", "--action", "primary-trust", "--request", self.root / "steps.json")
-            require(trust == {"state": "challenge-only"}, "hns_primary_trust_unavailable")
         if "returning" in self.c:
             if "returned" in self.done:
                 self.placement(self.done["returned"])
             else:
                 self.step("returned", lambda: self.placement(self.returned()))
+        # Return checks the release pins before placement and can still report
+        # the copied identity on refusal. Recheck before cleanup on a resume.
+        if "hostnameMode" in self.c:
+            trust = self.node("web2-host-compose-cli.ts", "--action", "primary-trust", "--request", self.root / "steps.json")
+            require(trust == {"state": "challenge-only"}, "hns_primary_trust_unavailable")
+        if "returning" in self.c:
             self.remove_opened()
         self.step("issuer", self.issuer)
         public = self.step("identities", self.identities)

@@ -143,7 +143,10 @@ export function acceptPrimaryApproval(p: PublicIngress, ids: PrimaryIdentity, va
       const existing = await readPrivateText(join(dir, current), 8192);
       let prior: Approval | undefined;
       try { prior = checked(JSON.parse(existing)); } catch { /* Keep the immutable sequence floor. */ }
-      if (prior) assert(body.sequence > prior.sequence || existing === bytes, "hns_primary_approval_older");
+      if (prior) {
+        assert(body.sequence > prior.sequence || existing === bytes, "hns_primary_approval_older");
+        if (existing === bytes && await primaryAdmission(p, identity) === null) return;
+      }
     }
     const file = join(dir, archive(body.sequence));
     if (body.sequence > latest) await writePrivateFileOnce(file, Buffer.from(bytes));

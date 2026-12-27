@@ -50,6 +50,7 @@ import { openCommunityTelegramSetup } from "./community-telegram-bootstrap.ts";
 import { openWeb2EnsMirrorOrDisable } from "./web2-ens-mirror.ts";
 import type { EnsListenerProvider } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
 import type { SpeechProbeTransport } from "./community-speech-credential.ts";
+import { primaryCa } from "./primary-admission.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
 import { hasManualEntrance, policyPrimary, reportRedirectDisabled, verifySharedBinding } from "./shared-ingress.ts";
 import { verifyPaidLiveRelease, web2TargetDigest, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
@@ -933,7 +934,9 @@ export async function createProductionWeb2BootstrapInputs(
           assert.equal(url.origin, cfg.bindingPolicy.body.origin);
           assert.equal(url.pathname, "/api/internal/community-pin-source");
           assert.equal(request.method, "POST");
-          const ca = await readFile(ingress.caFile), payload = Buffer.from(await request.arrayBuffer());
+          const ca = bindingPolicy.ingress.tls.kind === "hns-primary"
+            ? await primaryCa(bindingPolicy.ingress) : await readFile(ingress.caFile);
+          const payload = Buffer.from(await request.arrayBuffer());
           return new Promise<Response>((resolve, reject) => {
             const call = httpsRequest({ hostname: "127.0.0.1", port: ingress.port, servername: url.hostname, ca, agent: false,
               method: request.method, path: url.pathname, headers: { ...Object.fromEntries(request.headers), host: url.host } }, (reply) => {

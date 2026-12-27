@@ -15,6 +15,7 @@ import {
   hnsEntranceTlsFrom, hnsRedirectTlsFrom, openRegularNoSymlinkFile, probeEntranceHttps, requireDestinationIdentity,
   validateHnsHostname, type HnsRedirectTls,
 } from "./hns-redirect-entrance.ts";
+import { requireCanonicalTrust } from "./primary-admission.ts";
 import type { PublicIngress } from "./public-ingress.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 
@@ -219,8 +220,7 @@ function openEntrance(p: PublicIngress, files: FileHandle[]) {
   return openLeaf(p.hnsRedirect, files);
 }
 
-export { requireCanonicalTrust } from "./primary-admission.ts";
-import { requireCanonicalTrust } from "./primary-admission.ts";
+export { requireCanonicalTrust };
 
 export async function checkPrimaryIngress(p: PublicIngress, stopOwned?: () => Promise<void>) {
   try {
