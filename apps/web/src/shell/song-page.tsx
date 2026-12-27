@@ -1,4 +1,4 @@
-import { memberFetch, publicService } from "../live/member-service.ts";
+import { readSongAudioCid } from "./song-proof-client.ts";
 import { createSignal, For, onCleanup, Show, type Accessor } from "solid-js";
 import { publicReport } from "../../../../packages/community/public-report.ts";
 import { Button, buttonVariants, toast } from "../design-system.ts";
@@ -79,26 +79,6 @@ function KaraokeDraw(props: {
   );
 }
 
-async function showReceipt(postId: string) {
-  const path = `/api/public/posts/${postId}/proof`;
-  if (!publicService) {
-    window.open(path, "_blank", "noopener,noreferrer");
-    return;
-  }
-  // A navigation to the service could expose its address and send cookies.
-  try {
-    const response = await memberFetch(path);
-    if (!response.ok) throw new Error("Receipt unavailable");
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(new Blob([await response.arrayBuffer()], { type: "application/json" }));
-    link.download = `${postId}.json`;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(link.href), 30_000);
-  } catch {
-    toast.error("Couldn’t load the public record.");
-  }
-}
-
 export function SongPage(
   props: CommunityPagesProps & {
     readonly posts: Accessor<CommunityPost[]>;
@@ -109,6 +89,41 @@ export function SongPage(
     props.feed?.posts.find(
       (song) => song.manifest.postId === props.hash.slice(6),
     );
+  let copying: AbortController | undefined;
+  onCleanup(() => copying?.abort());
+  async function copyCid() {
+    copying?.abort();
+    const request = new AbortController();
+    copying = request;
+    const song = post(), communityId = props.communityId;
+    const current = () => !request.signal.aborted && props.communityId === communityId &&
+      post()?.manifest.postId === song?.manifest.postId && post()?.manifest.authorId === song?.manifest.authorId &&
+      post()?.transactionHash === song?.transactionHash;
+    try {
+      if (!song || props.feed?.communityId !== communityId) throw new Error("Song unavailable");
+      const read = async () => {
+        const signal = AbortSignal.any([request.signal, AbortSignal.timeout(15_000)]);
+        const cid = await readSongAudioCid(communityId, song, signal);
+        if (!current()) throw new Error("Song changed");
+        return cid;
+      };
+      // Start the write in the tap on browsers that require user activation.
+      if (typeof ClipboardItem === "function" && typeof navigator.clipboard?.write === "function") {
+        const text = read().then(cid => new Blob([cid], { type: "text/plain" }));
+        // Permission can fail before the browser consumes the promised data.
+        void text.catch(() => {});
+        await navigator.clipboard.write([new ClipboardItem({ "text/plain": text })]);
+      } else {
+        await navigator.clipboard.writeText(await read());
+      }
+      if (current()) toast.success(songPageText("cidCopied"));
+    } catch {
+      if (current()) toast.error(songPageText("cidFailed"));
+    } finally {
+      request.abort();
+      if (copying === request) copying = undefined;
+    }
+  }
   const report = (postId: string): ContentAction[] => {
     const { reportUrl } = publicReport(props.reportUrl);
     return reportUrl
@@ -283,7 +298,7 @@ export function SongPage(
               ...(mayPost() && props.integrations?.useSong
                 ? [
                     {
-                      label: "Use this song",
+                      label: songPageText("makeVideo"),
                       run: () => props.integrations!.useSong!(cardPost()!.id),
                     },
                   ]
@@ -295,8 +310,8 @@ export function SongPage(
                 ),
               },
               {
-                label: "Public record",
-                run: () => void showReceipt(cardPost()!.id),
+                label: songPageText("copyCid"),
+                run: () => void copyCid(),
               },
               ...report(cardPost()!.id),
               ...(props.integrations?.songOperator

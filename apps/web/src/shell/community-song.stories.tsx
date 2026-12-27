@@ -199,7 +199,11 @@ const meta = {
     ageLabel: "2h",
     comments: MEMBER_COMMENTS,
     member: true,
-    menuActions: [{ label: "Public record", run: fn() }],
+    menuActions: [
+      { label: "Make a video", run: fn() },
+      { label: "Share", run: fn() },
+      { label: "Copy IPFS CID", run: fn() },
+    ],
     signedIn: true,
     onBack: fn(),
     onOpenCommunity: fn(),
@@ -284,7 +288,8 @@ export const AppRouteWithoutRewards: Story = {
     const options = page.getByRole("button", { name: "Post options" });
     await userEvent.click(options);
     const menu = within(canvasElement.ownerDocument.body);
-    await expect(await menu.findByText("Public record")).toBeVisible();
+    await expect(await menu.findByRole("menuitem", { name: "Copy IPFS CID" })).toBeVisible();
+    await expect(menu.getByRole("menuitem", { name: "Share" })).toBeVisible();
     await userEvent.keyboard("{Escape}");
   },
 };
