@@ -23,17 +23,25 @@ node harness/community-copy.ts pull --server ADMIN@SERVER --site SITE \
 
 It asks no questions, so a daily timer can run it. For that, the SSH key of the timer and `sudo` on the server must work without a password. Such an SSH key gives full control of the server, so protect the machine as you protect the server. The server's host key must already be known. The server needs a release that contains this command, or it answers `version_cannot_copy`.
 
-A finished copy is one file, `SITE-2026-12-24T05-40-12Z.copy`, with the time at which it began, in UTC. It gets that name only after all of it arrived, its checksum was right and its length and checksum were the ones that the server reported. Anything else is removed, and the command ends with code 1. A file that ends in `.partial` is never a copy. One can stay when you stop the command, and a run for the same site on a later day removes it. Other files in the folder are never touched. Let the timer tell you when the command ends with anything but 0, because a failed copy leaves only the older ones.
+A finished copy is one file, `SITE-2026-12-24T05-40-12Z.copy`, with the time at which it began, in UTC. It gets that name only after all of it arrived, its checksum was right and its length and checksum were the ones that the server reported. A failed verification removes the partial file and ends with code 1. A file that ends in `.partial` is never a copy. One can stay when you stop the command, and a run for the same site on a later day removes it. Other files in the folder are never touched. Let the timer tell you when the command ends with anything but 0, so you know when to check the result.
 
 | Exit code | What it means |
 | --- | --- |
 | 0 | The copy is there and nothing is missing from it. |
 | 3 | The copy is there, but not everything is right. The error is `copy_not_complete`, and `notComplete` names each thing and the reason. If something was missing on the server, the copy can still be used without it. If it names `publishing permission`, the site was renewed and setup refuses the copy. If a reason says that a return stops, or that the site would not start or could not post, use an older copy that is whole, or repair the server and pull again. |
-| 1 | There is no new copy. The error says why. |
+| 1 | The command failed. If the error is `copy_receipt_unconfirmed`, the saved file stays at the path in `copy`. Check Settings and pull again. |
 
 With code 3, repair the server and pull again. Keep the older copies until a pull ends with 0. A renewed site has nothing to repair, and every pull of it ends with 3.
 
 The command never removes an old copy. Do that yourself, and only when a newer copy ended with code 0: a copy is also made when media is missing on the server, for example because its disk was not mounted. Watch the room on this machine: each copy contains all media.
+
+## When Settings shows the backup
+
+The site offers a receipt only for a copy with nothing reported missing. After checking the stream and syncing the file and its final name to disk, the pulling tool makes a second SSH connection to confirm the checksum. The site accepts only the checksum of its latest complete offer for that site. It records the time the copy began. A newer offer supersedes an unanswered one.
+
+Without a matching confirmation, Settings keeps the previous time and the usual reminder. If the connection breaks after the site accepts confirmation, the tool may report `copy_receipt_unconfirmed` even though Settings already shows the new time. Keep the saved file in either case.
+
+The copy format and the first SSH command are unchanged. An older tool can still save a copy from an updated site, but cannot update its reminder. An updated tool makes only the first connection to an older site that offers no receipt. Older sites may still count a stream before it is saved. Update both ends to rely on the displayed time.
 
 ## What it needs and does on the server
 

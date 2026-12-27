@@ -6,8 +6,8 @@ import { web2HostIssuerPublic } from "../../deploy/linux/web2-host-issuer.ts";
 import { verifyRecord } from "../../deploy/linux/installed-records.ts";
 import type { Web2RuntimeBindingPolicy } from "../../deploy/linux/web2-runtime-binding.ts";
 import { join } from "node:path";
-import { readPublicKey } from "../../deploy/linux/community-copy-format.ts";
-import { CopyRefused, writeCommunityCopy } from "../../deploy/linux/community-copy.ts";
+import { serveCommunityCopy } from "../../deploy/linux/web2-community-copy-cli.ts";
+import { CopyRefused } from "../../deploy/linux/community-copy.ts";
 
 const [folder, site, key, free] = process.argv.slice(2) as [string, string, string, string?];
 const at = (path: string) => join(folder, path);
@@ -18,12 +18,12 @@ async function wizardSite() {
   return { policy: policyFiles(policy), about: { installationId: policy.installationId, origin: policy.origin, wizardPolicy: wizard.policy } };
 }
 try {
-  const done = await writeCommunityCopy({ site, publicKey: readPublicKey(key), out: process.stdout,
+  const done = await serveCommunityCopy(key, { site, out: process.stdout,
     ...copyRelease, state: at("state"), keys: at("keys"), setup: at("setup"), steps: Buffer.from("{\"choices\":1}"),
     policy: { keys: [at("keys/custom/signing.key")], tokens: [at("state/inputs/drawing.hex")] },
     ...(process.argv[6] === "wizard" ? await wizardSite() : {}),
     ...(free ? { readSpace: async () => ({ device: 1, free: Number(free) }) } : {}) });
-  process.stderr.write(JSON.stringify({ status: "copied", ...done }) + "\n");
+  process.stderr.write(JSON.stringify(done) + "\n");
 } catch (error) {
   process.stderr.write(JSON.stringify({ error: (error as Error).message, ...(error instanceof CopyRefused ? error.detail : {}) }) + "\n");
   process.exitCode = 1;

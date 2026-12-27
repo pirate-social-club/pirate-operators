@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /** The server's half of a community copy. `harness/community-copy.ts` starts it over
  * SSH as the service account, under the lock that host setup and an upgrade take.
- * Standard output is the encrypted copy. The result, or the refusal, is one line
- * of JSON on standard error. Standard input is setup's `steps.json`, which only
- * root can read. */
+ * Standard output is the encrypted copy, or empty for a receipt. The result
+ * or refusal is one JSON line on standard error. Standard input is setup's
+ * `steps.json`, which only root can read. */
 import assert from "node:assert/strict";
 import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
@@ -11,6 +11,7 @@ import { dirname, join } from "node:path";
 import { buffer } from "node:stream/consumers";
 import { pathToFileURL } from "node:url";
 import { CopyRefused, copyWork, removeCopyWork, writeCommunityCopy } from "./community-copy.ts";
+import { confirmCopyReceipt, offerCopyReceipt } from "./community-copy-status.ts";
 import { policyFiles } from "./community-copy-files.ts";
 import { readPublicKey, SITE } from "./community-copy-format.ts";
 import { hash } from "./backend-state.ts";
@@ -46,8 +47,20 @@ async function installedPlan(release: Web2BootstrapRelease, policy: Web2RuntimeB
   } finally { await file.close(); }
 }
 
-async function main([site = "", service = "", keys = "", setup = "", publicKey = ""]: string[]) {
-  if (!SITE.test(site) || ![service, keys, setup].every(path => path.startsWith("/")) || !publicKey) throw new CopyRefused("copy_arguments_invalid");
+/** The first command still takes a public key. Only an updated pulling tool
+ * sends a second command, with the digest in place of the key. */
+export async function serveCommunityCopy(argument: string, input: Omit<Parameters<typeof writeCommunityCopy>[0], "publicKey">) {
+  const { state, site } = input;
+  if (argument.startsWith("saved-")) return confirmCopyReceipt(state, site, argument.slice(6));
+  const done = await writeCommunityCopy({ ...input, publicKey: readPublicKey(argument) });
+  if (done.notComplete.length) return { status: "copied", ...done };
+  // Preserve the usable file even when the site cannot store its pending receipt.
+  const receipt = await offerCopyReceipt(state, site, done).then(() => "sha256", () => "unavailable");
+  return { status: "copied", ...done, receipt };
+}
+
+async function main([site = "", service = "", keys = "", setup = "", argument = ""]: string[]) {
+  if (!SITE.test(site) || ![service, keys, setup].every(path => path.startsWith("/")) || !argument) throw new CopyRefused("copy_arguments_invalid");
   const { trust, release } = await readPrivateJSON<{ trust: TrustAnchor; release: SignedRecord<Web2BootstrapRelease> }>(service, MAX);
   const { bindingPolicy, wizard, managedInputsFile, managedInputsTrust, ensMirrorAdmissionFile } = await readPrivateJSON<{ bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
     wizard?: { policy?: unknown }; managedInputsFile?: string; managedInputsTrust?: TrustAnchor; ensMirrorAdmissionFile?: string }>(
@@ -63,7 +76,7 @@ async function main([site = "", service = "", keys = "", setup = "", publicKey =
   for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const) process.on(signal, () => {
     void removeCopyWork(join(state, copyWork())).finally(() => process.exit(1));
   });
-  return writeCommunityCopy({ site, publicKey: readPublicKey(publicKey), out: process.stdout, state, keys, setup, steps,
+  return serveCommunityCopy(argument, { site, out: process.stdout, state, keys, setup, steps,
     migrationPlan: () => installedPlan(verifyRecord(release, trust), policy),
     policy: policyFiles(policy), about: { installationId: policy.installationId, origin: policy.origin, runtimePolicyDigest: canonicalDigest(policy),
       wizardPolicy: wizard?.policy,
@@ -73,7 +86,7 @@ async function main([site = "", service = "", keys = "", setup = "", publicKey =
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    process.stderr.write(JSON.stringify({ status: "copied", ...await main(process.argv.slice(2)) }) + "\n");
+    process.stderr.write(JSON.stringify(await main(process.argv.slice(2))) + "\n");
   } catch (error) {
     // Only codes of this program are printed. Another message can quote a value.
     const text = error instanceof Error ? error.message : "";

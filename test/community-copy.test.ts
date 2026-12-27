@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createWriteStream, existsSync, rmSync } from "node:fs";
 import { chmod, chown, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, truncate, utimes, writeFile } from "node:fs/promises";
@@ -13,11 +13,15 @@ import { DatabaseSync } from "node:sqlite";
 import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Miniflare } from "miniflare";
-import { copyWriter, readPublicKey } from "../deploy/linux/community-copy-format.ts";
+import { serveCommunityCopy } from "../deploy/linux/web2-community-copy-cli.ts";
+import { copyWriter, publicKeyArgument, readPublicKey } from "../deploy/linux/community-copy-format.ts";
 import { clearCopyWork, writeCommunityCopy } from "../deploy/linux/community-copy.ts";
-import { LAST_COMPLETE_COPY, readBackupCopy } from "../deploy/linux/community-copy-status.ts";
+import { LAST_COMPLETE_COPY, readBackupCopy, recordCompleteCopy } from "../deploy/linux/community-copy-status.ts";
 import { damagedTogether, type CopiedSite } from "../deploy/linux/community-copy-checks.ts";
 import { copiedNames, returnedRedirect } from "../deploy/linux/community-return-names.ts";
+import { returnedHost } from "../deploy/linux/community-return-files.ts";
+import { firstImport, refusedApproval, verifyAttendedRole } from "../deploy/linux/web2-attended-import.ts";
+import { renewalFixture } from "./fixtures/web2-publishing-renewal.ts";
 import { placeHostReturn } from "../deploy/linux/web2-host-return.ts";
 import { requireCanonicalTrust } from "../deploy/linux/shared-ingress.ts";
 import { policyFiles } from "../deploy/linux/community-copy-files.ts";
@@ -39,12 +43,15 @@ import { linuxWeb2DraftFrom } from "../packages/community-setup/linux-web2-profi
 import { UNREGISTERED_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
 import { directoryInstanceId } from "../packages/community/shared-identity.ts";
 import { removeSongArtwork, saveSongArtwork } from "../packages/community/song-artwork.ts";
-import { artworkKey } from "../packages/community/song-artwork-version.ts";
-import { saveProfile } from "../packages/community-profile/media.ts";
+import { artworkKey, postArtwork } from "../packages/community/song-artwork-version.ts";
+import { encodeProfilePng } from "../packages/community-profile/png.ts";
+import { readProfileImage, saveProfile } from "../packages/community-profile/media.ts";
 import { CommunityProfileStore } from "../packages/community-profile/store.ts";
 import { profileMutation } from "../packages/community-profile/validation.ts";
 import { accountSession } from "../packages/community/accounts.ts";
-import { LIVE_VERSION } from "../packages/community/live.ts";
+import { Bee, Bytes } from "@ethersphere/bee-js";
+import { bindPrivateWriter } from "../services/live-private-writer.ts";
+import { LIVE_BROADCAST_VERSION, LIVE_VERSION, type LiveBroadcastView } from "../packages/community/live.ts";
 import { RELEASE_POLICY } from "../packages/community/manifest-core.ts";
 import { ownedSubmission, reserveSubmission, sealSubmission } from "../packages/community/submissions.ts";
 import { communityLiveApi } from "../services/community-live.ts";
@@ -207,9 +214,9 @@ const site = (state: string) => new Miniflare({
         await env.DB.batch([...${JSON.stringify(INSTALLATION.sql)},
           "CREATE TABLE credits(id INTEGER PRIMARY KEY AUTOINCREMENT, filler BLOB)",
           "CREATE TABLE media(key TEXT PRIMARY KEY, sha TEXT, etag TEXT)",
-          "CREATE TABLE media_submissions(object_key TEXT, upload_state TEXT, audio_bytes INTEGER, object_etag TEXT)",
-          "CREATE TABLE media_stems(object_key TEXT, state TEXT)",
-          "CREATE TRIGGER song_in AFTER INSERT ON media BEGIN INSERT INTO media_submissions VALUES(new.key,'sealed',20000,new.etag); END",
+          "CREATE TABLE media_submissions(object_key TEXT, upload_state TEXT, audio_bytes INTEGER, object_etag TEXT, audio_sha256 TEXT)",
+          "CREATE TABLE media_stems(object_key TEXT,state TEXT,byte_length INTEGER,object_etag TEXT,sha256 TEXT,duration_ms INTEGER)",
+          "CREATE TRIGGER song_in AFTER INSERT ON media BEGIN INSERT INTO media_submissions VALUES(new.key,'sealed',20000,new.etag,'0x'||new.sha); END",
           "CREATE TRIGGER song_out AFTER DELETE ON media BEGIN DELETE FROM media_submissions WHERE object_key=old.key; END",
           "CREATE TABLE debits(id INTEGER PRIMARY KEY AUTOINCREMENT, credit INTEGER)"].map(sql => env.DB.prepare(sql)));
         for (let i = 0; i < 16; i++) await env.DB.batch([
@@ -222,7 +229,8 @@ const site = (state: string) => new Miniflare({
         if (url.searchParams.has("empty")) return new Response("done");
         const upload = await env.MEDIA.createMultipartUpload("large"), part = new Uint8Array(5 * 1024 ** 2).fill(7);
         await upload.complete([await upload.uploadPart(1, part), await upload.uploadPart(2, new Uint8Array(1000).fill(8))]);
-        await env.DB.prepare("INSERT INTO media_stems VALUES('large','sealed')").run();
+        const hash = await sha(part), stem = await env.MEDIA.put("stem", part, { customMetadata: { sha: hash, sha256: "0x" + hash } });
+        await env.DB.prepare("INSERT INTO media_stems VALUES('stem','sealed',?,?,?,1000)").bind(part.length, stem.etag, "0x" + hash).run();
       }
       if (url.pathname === "/write") await env.DB.batch([
         env.DB.prepare("INSERT INTO credits(filler) VALUES(randomblob(4096))"),
@@ -230,7 +238,7 @@ const site = (state: string) => new Miniflare({
       if (url.pathname === "/media") {
         // As the site does: a row always has its object, first written and last removed.
         const bytes = crypto.getRandomValues(new Uint8Array(20000)), hash = await sha(bytes);
-        const saved = await env.MEDIA.put("song-" + n, bytes, { customMetadata: { sha: hash } });
+        const saved = await env.MEDIA.put("song-" + n, bytes, { customMetadata: { sha: hash, sha256: "0x" + hash } });
         await env.DB.prepare("INSERT INTO media VALUES(?,?,?)").bind("song-" + n, hash, saved.etag).run();
         await env.DB.prepare("DELETE FROM media WHERE key=?").bind("song-" + (n - 20)).run();
         await env.MEDIA.delete("song-" + (n - 20));
@@ -332,6 +340,7 @@ ${line}
   assert(found.media.length > 10);
   assert.deepEqual(found.media.filter(row => kept.get(row.key) !== row.sha), []);
   assert.equal(found.objects.find(row => row.key === "large")!.size, 5 * 1024 ** 2 + 1000);
+  assert.equal(found.objects.find(row => row.key === "stem")!.size, 5 * 1024 ** 2);
 
   // Pulling removes only what a killed run for this site left on an earlier day.
   const old = new Date(Date.now() - 2 * 86_400_000), mine = `.${SITE}-12-1700000000000.partial`, today = `.${SITE}-13-1700000000000.partial`;
@@ -346,7 +355,7 @@ ${line}
   for (const name of [today, linked, inside, ...others]) await rm(join(copies, name), { recursive: true });
 
   // Nothing that failed or is cut off gets a name, and the good copy stays.
-  const names = await readdir(copies);
+  const names = await readdir(copies), prior = await readFile(join(state, LAST_COMPLETE_COPY));
   const failing: [name: string, line: string, code: string][] = [
     // The connection ends early and says nothing, or it breaks after the last byte.
     ["ssh-cut", "copy 2>/dev/null | head -c 3000000", "copy_incomplete"],
@@ -358,6 +367,7 @@ ${line}
   for (const [name, line, code] of failing) {
     await assert.rejects(run(await ssh(name, line)), (error: Error) => error.message === code, name);
     assert.deepEqual(await readdir(copies), names, name);
+    assert.deepEqual(await readFile(join(state, LAST_COMPLETE_COPY)), prior, name);
     assert.deepEqual(await leftovers(), [], name);
   }
 
@@ -416,6 +426,100 @@ async function copyAndOpen(folder: string, readSpace: () => Promise<{ device: nu
   return { opened, done };
 }
 const roomy = async () => ({ device: 1, free: 2 ** 50 });
+
+// Exercise the receipt decision and reopen even the incomplete copies. A refused
+// key, like a damaged archive, must leave the Settings reminder overdue.
+async function archiveChecks(folder: string, about?: CopiedSite) {
+  const state = join(folder, "state"), at = Date.now() - 3 * 86_400_000;
+  await recordCompleteCopy(state, new Date(at).toISOString());
+  const { privateKey, publicKey } = await createKey(join(folder, "recipient"));
+  const argument = publicKeyArgument(readPublicKey(await readFile(publicKey)));
+  return async (policy: ReturnType<typeof policyFiles> = { keys: [], tokens: [] }, readSpace = roomy) => {
+    const place = await mkdtemp(join(folder, "archive-")), copy = join(place, "site.copy"), opened = join(place, "opened");
+    const out = createWriteStream(copy);
+    try {
+      const input = { site: SITE, state, out, keys: join(folder, "keys"),
+        setup: join(folder, "setup"), steps: Buffer.from("{}"), ...copyRelease, policy, readSpace, about };
+      const result = await serveCommunityCopy(argument, input);
+      const report = await openCopy({ copy, privateKeyFile: privateKey, folder: opened });
+      assert("notComplete" in result && Array.isArray(report.notComplete));
+      assert.deepEqual(report.notComplete, result.notComplete);
+      assert.equal("receipt" in result, !report.notComplete.length);
+      if (report.notComplete.length) {
+        const digest = (await readFile(copy)).subarray(-32).toString("hex");
+        assert.equal(digest, result.sha256);
+        await assert.rejects(serveCommunityCopy("saved-" + digest, input), /copy_receipt_mismatch|ENOENT/);
+      }
+      return { opened, problems: report.notComplete.map(row => row.object).sort() };
+    } finally {
+      out.destroy();
+      assert.deepEqual(await readBackupCopy(state), { at, overdue: true });
+    }
+  };
+}
+
+test("archive checks the readback format even when the length is right", async t => {
+  const { folder } = await smallSite(t), copy = await archiveChecks(folder), path = "state/inputs/readback.key";
+  const valid = randomBytes(32).toString("hex");
+  await put(folder, { [path]: valid });
+  const good = await copy();
+  assert.deepEqual(good.problems, []);
+  assert((await readFile(join(good.opened, path), "utf8")) === valid);
+  for (const text of [valid.slice(1), "G" + valid.slice(1), "A" + valid.slice(1), Buffer.alloc(64, 0xe1)]) {
+    await put(folder, { [path]: text });
+    await assert.rejects(copy(), { message: "copy_key_damaged", detail: { path } });
+  }
+});
+
+for (const account of ["operator", "publisher", "live-feed"] as const)
+test(`archive checks the copied ${account} address after the first read`, async t => {
+  const { folder } = await smallSite(t), copy = await archiveChecks(folder);
+  assert.deepEqual((await copy()).problems, []);
+  const changed = JSON.stringify({ ...JSON.parse(IDENTITIES), addresses: { ...siteAddresses,
+    [account]: siteAddresses[account === "operator" ? "publisher" : "operator"] } });
+  let round = 0;
+  const { opened, problems } = await copy(undefined, async () => {
+    if (++round === 2) await put(folder, { [identitiesFile]: changed });
+    return roomy();
+  });
+  assert((await readFile(join(opened, identitiesFile), "utf8")) === changed);
+  assert.deepEqual(problems, [identitiesFile]);
+});
+
+test("archive checks the authority against the copied identities after the first read", async t => {
+  const { folder } = await smallSite(t), copy = await archiveChecks(folder);
+  assert.deepEqual((await copy()).problems, []);
+  const changed = JSON.stringify({ ...JSON.parse(IDENTITIES), upstreamCaSha256: hashText("other authority").slice(2) });
+  let round = 0;
+  const { opened, problems } = await copy(undefined, async () => {
+    if (++round === 2) await put(folder, { [identitiesFile]: changed });
+    return roomy();
+  });
+  assert.equal(await readFile(join(opened, identitiesFile), "utf8"), changed);
+  assert.equal(await readFile(join(opened, "state/inputs/upstream-ca.crt"), "utf8"), "certificate");
+  assert.deepEqual(problems, ["state/inputs/upstream-ca.crt"]);
+});
+
+test("archive checks the optional phone identity of a named site", async t => {
+  const { folder, policy, sign } = await primarySite(t), copy = await archiveChecks(folder);
+  const selected = policyFiles(policy);
+  assert.deepEqual((await copy(selected)).problems, []);
+  const path = "state/phone/address-ed25519.pkcs8.der";
+  const pair = generateKeyPairSync("ed25519");
+  const phone = { publicKey: pair.publicKey.export({ format: "jwk" }).x };
+  await put(folder, { [BACKEND]: sign({ ...policy, ingress: { ...policy.ingress, phone } }) });
+  // Supply the policy-selected file just as a phone-enabled installation does.
+  selected.keys.push(join(folder, path));
+  const save = async (key: typeof pair.privateKey) => {
+    const bytes = key.export({ format: "der", type: "pkcs8" });
+    await put(folder, { [path]: bytes });
+    const { opened, problems } = await copy(selected);
+    assert(bytes.equals(await readFile(join(opened, path))));
+    return problems;
+  };
+  assert.deepEqual(await save(pair.privateKey), []);
+  assert.deepEqual(await save(generateKeyPairSync("ed25519").privateKey), [path]);
+});
 
 // An unused pair must not replace the signed primary. Moving the copy must keep
 // the name and pins, even though setup cannot install a primary yet.
@@ -872,28 +976,30 @@ test("no copy without the community's own database, a key that setup made or a r
   const noIndex = { object: "state/data/objects", reason: "the index of all media is missing on the server" };
   const main = "state/data/db/main/one.sqlite", old = Date.now() - 400 * 86_400_000, later = Date.now() + 86_400_000;
   const song = "song", etag = createHash("md5").update(song).digest("hex");
-  await database(main, `CREATE TABLE media_submissions(object_key TEXT,upload_state TEXT,audio_bytes INTEGER,object_etag TEXT);
-    CREATE TABLE media_stems(object_key TEXT,state TEXT);
+  await database(main, `CREATE TABLE media_submissions(object_key TEXT,upload_state TEXT,audio_bytes INTEGER,object_etag TEXT,audio_sha256 TEXT);
+    CREATE TABLE media_stems(object_key TEXT,state TEXT,byte_length INTEGER,object_etag TEXT,sha256 TEXT,duration_ms INTEGER);
     CREATE TABLE community_media(state TEXT,purpose TEXT,expires_at INTEGER,ready_at INTEGER,body TEXT);
-    CREATE TABLE live_broadcasts(community_id TEXT,broadcast_id TEXT,admission_state TEXT,broadcast_json TEXT);
-    CREATE TABLE live_swarm_publication_events(community_id TEXT,broadcast_id TEXT,sequence INTEGER,path TEXT); ${recordSchema}`);
+    ${await readFile(join(root, "apps/community-wizard/infra/migrations/0029_live.sql"), "utf8")} ${recordSchema}`);
   const video = (state: string, ready: number, body: object, purpose = "public-feed", expires = 9e15) =>
-    `INSERT INTO community_media VALUES('${state}','${purpose}',${expires},${ready},'${JSON.stringify(body)}');`;
-  const live = (id: string, state: string, body: object) => `INSERT INTO live_broadcasts VALUES('c','${id}','${state}','${JSON.stringify(body)}');
-    INSERT INTO live_swarm_publication_events VALUES('c','${id}',1,'init.m4s'),('c','${id}',2,'live.m3u8');`;
+    `INSERT INTO community_media VALUES('${state}','${purpose}',${expires},${ready},'${JSON.stringify({ ...body,
+      sourceBytes: song.length, recordingSha256: hashText(song).slice(2), rendition: { bytes: song.length, sha256: hashText(song).slice(2) } })}');`;
+  const parts = await replayParts(folder);
+  const live = (id: string, state: string, body: object, community = "c") => `
+    INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,admission_state,broadcast_json,created_at_ms,updated_at_ms)
+    VALUES('${community}','${id}','${id}','a','${id}','${id}','${state}','${JSON.stringify(body)}',1,1);
+    ${replayJournal(id, parts, state === "ended", community).sql}`;
   // Nothing of these has to be there.
-  await database(main, `INSERT INTO media_submissions VALUES('staging/open','uploading',4,NULL); INSERT INTO media_stems VALUES(NULL,'reserved');
+  await database(main, `INSERT INTO media_submissions VALUES('staging/open','uploading',4,NULL,'${hashText(song)}'); INSERT INTO media_stems(object_key,state) VALUES(NULL,'reserved');
     ${video("expired", old, {}, "public-feed", old)} ${video("ready", old, { renditionKey: "video/old", renditionTrimmed: true })}
     ${video("ready", Date.now(), { renditionKey: "video/review-over" }, "private-review", old)}
-    ${video("publishing", 0, { sourceKey: "video/just-removed" })}
     ${live("over", "ended", { replayUntilMs: old })} ${live("lost", "ended", { replayUntilMs: later, replayLostAtMs: 1 })}
-    ${live("unseen", "preparing", { replayUntilMs: later })}`);
+    ${live("unseen", "preparing", { replayUntilMs: later }, "other")}`);
   assert.deepEqual((await attempt()).notComplete, [], "no index, and nothing that needs one");
   await put(folder, { "state/data/objects/media/blobs/0a": "song" });
   assert.deepEqual((await attempt()).notComplete, [noIndex], "files that nothing names");
   await rm(join(folder, "state/data/objects"), { recursive: true });
 
-  await database(main, `INSERT INTO media_submissions VALUES('song/a','sealed',4,'${etag}'),('song/b','sealed',4,'${etag}'); INSERT INTO media_stems VALUES('stem/a','sealed');
+  await database(main, `INSERT INTO media_submissions VALUES('song/a','sealed',4,'${etag}','${hashText(song)}'),('song/b','sealed',4,'${etag}','${hashText(song)}'); INSERT INTO media_stems VALUES('stem/a','sealed',4,'${etag}','${hashText(song)}',1000);
     ${video("queued", 0, { sourceKey: "video/queued" })} ${video("publishing", 0, { sourceKey: "video/source", renditionKey: "video/publishing" })}
     ${video("ready", Date.now(), { renditionKey: "video/new" })} ${video("ready", old, { renditionKey: "video/dance", danceIntent: "new_choreography" })}
     ${video("ready", old, { renditionKey: "video/review" }, "private-review")} ${video("ready", old, { renditionKey: "video/unconfirmed" })}
@@ -908,18 +1014,29 @@ test("no copy without the community's own database, a key that setup made or a r
   assert.deepEqual(await missing(), [...all, noIndex.object].sort(), "no index");
   // What the site writes into a new index by itself, soon after a start.
   const index = "state/data/objects/miniflare-R2BucketObject/index.sqlite";
-  await put(folder, { "state/data/objects/media/blobs/0a": song, "state/data/objects/media/blobs/0b": song });
-  const store = (key: string) => key.startsWith("song/")
-    ? `INSERT INTO _mf_objects VALUES('0${key.at(-1)}','${key}',4,'${etag}');`
+  const ids = new Map(keys.map((key, i) => [key, i.toString(16).padStart(2, "0")]));
+  await put(folder, Object.fromEntries([...ids.values()].map(id => ["state/data/objects/media/blobs/" + id, song])));
+  const store = (key: string) => ids.has(key)
+    ? `INSERT INTO _mf_objects VALUES('${ids.get(key)}','${key}',4,'${etag}','{"sha256":"${hashText(song)}"}');`
     : `INSERT INTO _mf_objects(blob_id,key,size) VALUES(NULL,'${key}',0);`;
-  await database(index, `CREATE TABLE _mf_objects(blob_id TEXT,key TEXT,size INTEGER,etag TEXT); ${store("public-checked-state/v1/c.json")} ${store("public-ipfs/one")}`);
+  await database(index, `CREATE TABLE _mf_objects(blob_id TEXT,key TEXT,size INTEGER,etag TEXT,custom_metadata TEXT); ${store("public-checked-state/v1/c.json")} ${store("public-ipfs/one")}`);
   assert.deepEqual(await missing(), all, "a new index that the site has filled");
   await database(index, store("song/b"));
   assert.deepEqual(await missing(), all.filter(key => key !== "song/b"), "a song that was uploaded since");
-  await database(index, [...keys.filter(key => key !== "song/b"), ...lives.map(folder => `${folder}/swarm-version/00000001/init.m4s`)].map(store).join(""));
+  const versions = lives.flatMap(prefix => parts.map(p => ({ ...p, key: prefix + p.suffix })));
+  const versionRows = await Promise.all(versions.map(async ({ key, bytes, digest, sequence }, i) => {
+    const id = (keys.length + i).toString(16).padStart(2, "0");
+    await put(folder, { ["state/data/objects/media/blobs/" + id]: bytes });
+    const tag = createHash("md5").update(bytes).digest("hex");
+    return { sequence, sql: `INSERT INTO _mf_objects VALUES('${id}','${key}',${bytes.length},'${tag}','{"ingestsha256":"${digest}"}');` };
+  }));
+  await database(index, keys.filter(key => key !== "song/b").map(store).join("") +
+    versionRows.filter(row => row.sequence === 1).map(row => row.sql).join(""));
   assert.deepEqual(await missing(), [...lives].sort(), "a Live without all its files");
-  await database(index, lives.map(folder => store(`${folder}/swarm-version/00000002/live.m3u8`)).join(""));
+  await database(index, versionRows.filter(row => row.sequence > 1).map(row => row.sql).join(""));
   assert.deepEqual(await missing(), [], "all of it is there");
+  await database(index, "UPDATE _mf_objects SET blob_id=NULL,size=0 WHERE key='stem/a' OR key LIKE 'live/%'");
+  assert.deepEqual((await attempt()).notComplete.map(row => row.object).sort(), [...lives, "stem/a"].sort());
   assert.deepEqual((await readdir(join(folder, "state"))).filter(name => name.startsWith("copy-work")), []);
 });
 
@@ -939,12 +1056,88 @@ async function smallSite(t: TestContext) {
     (await copyAndOpen(folder, roomy, { keys: [], tokens: [] }, await mkdtemp(join(folder, "a-")), about)).done.notComplete };
 }
 
+// Exercise both trips through the pulling tool. The transport can lose a reply,
+// alter the receipt or fail the local save after the last byte arrived.
+async function receiptPull(folder: string, publicKeyFile: string, transfer = "copy", receipt = "copy") {
+  const place = await mkdtemp(join(folder, "pull-")), ssh = join(place, "ssh");
+  await writeFile(ssh, `#!/bin/bash
+cat >/dev/null
+set -- \${@: -1}
+site=$6 key=$7
+copy() { "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${folder}" "$site" "$key"; }
+place="${place}"
+if [[ $key = saved-* ]]; then
+  test -f "$place"/*.copy || exit 1
+  ${receipt}
+else
+  ${transfer}
+fi
+`, { mode: 0o700 });
+  return { place, run: () => pull({ server: "fixture", site: SITE, publicKeyFile, folder: place, ssh }) };
+}
+
+test("a finished stream alone leaves the older backup and reminder in Settings", async t => {
+  const { folder, notComplete } = await smallSite(t), state = join(folder, "state");
+  const at = Date.now() - 3 * 86_400_000;
+  await recordCompleteCopy(state, new Date(at).toISOString());
+  assert.deepEqual(await notComplete(), []);
+  assert.deepEqual(await readBackupCopy(state), { at, overdue: true });
+});
+
+test("a failed verification or local save leaves the previous backup time intact", async t => {
+  const { folder } = await smallSite(t), state = join(folder, "state");
+  const { publicKey } = await createKey(join(folder, "recipient"));
+  const at = Date.now() - 3 * 86_400_000;
+  await recordCompleteCopy(state, new Date(at).toISOString());
+  for (const [transfer, failure] of [
+    [`copy 2> >(sed 's/"bytes":/"bytes":1/' >&2)`, /copy_not_what_the_server_sent/],
+    ['copy && unlink "$place"/.*.partial', /ENOENT/],
+  ] as const) {
+    const { run, place } = await receiptPull(folder, publicKey, transfer);
+    await assert.rejects(run(), failure);
+    assert.deepEqual(await readdir(place), ["ssh"]);
+    assert.deepEqual(await readBackupCopy(state), { at, overdue: true });
+  }
+});
+
+test("only the receipt for the verified saved file advances the backup time", { timeout: 120_000 }, async t => {
+  const { folder } = await smallSite(t), state = join(folder, "state"), marker = join(state, LAST_COMPLETE_COPY);
+  const { privateKey, publicKey } = await createKey(join(folder, "recipient"));
+  const at = Date.now() - 3 * 86_400_000;
+  await recordCompleteCopy(state, new Date(at).toISOString());
+  const prior = await readFile(marker);
+  for (const [label, receipt] of [["lost", "exit 255"], ["different", `key=saved-${"0".repeat(64)}; copy`]] as const) {
+    const { place, run } = await receiptPull(folder, publicKey, "copy", receipt);
+    await assert.rejects(run(), /copy_receipt_unconfirmed/, label);
+    assert.deepEqual(await readFile(marker), prior, label);
+    assert.deepEqual(await readBackupCopy(state), { at, overdue: true });
+    const names = await readdir(place);
+    const copies = names.filter(name => name.endsWith(".copy"));
+    assert.equal(copies.length, 1);
+    const opened = await openCopy({ copy: join(place, copies[0]!), privateKeyFile: privateKey, folder: join(place, "opened") });
+    assert.deepEqual(opened.notComplete, []);
+  }
+  const { run } = await receiptPull(folder, publicKey);
+  const saved = await run();
+  assert.deepEqual(saved.notComplete, []);
+  assert.deepEqual(await readBackupCopy(state), { at: Date.parse(String(saved.createdAt)), overdue: false });
+});
+
+test("a pull from an older site needs no second command", async t => {
+  const { folder } = await smallSite(t);
+  const { privateKey, publicKey } = await createKey(join(folder, "recipient"));
+  const { run, place } = await receiptPull(folder, publicKey, `copy 2> >(sed 's/,"receipt":"sha256"//g' >&2)`, "exit 1");
+  const saved = await run();
+  const opened = await openCopy({ copy: String(saved.copy), privateKeyFile: privateKey, folder: join(place, "opened") });
+  assert.deepEqual(opened.notComplete, []);
+});
+
 // Way to fail: the site wrote into its new index by itself, so the index is not empty
 // and the copy says that nothing is missing. This is its own test, because an older
 // program already fails the one above at another place.
 test("an index that the site has made anew and filled does not hide the songs that are gone", async t => {
   const { folder, database, notComplete } = await smallSite(t);
-  await database("state/data/db/one.sqlite", `CREATE TABLE media_submissions(object_key TEXT,upload_state TEXT,audio_bytes INTEGER,object_etag TEXT); INSERT INTO media_submissions VALUES('song/a','sealed',4,NULL); ${recordSchema}`);
+  await database("state/data/db/one.sqlite", `CREATE TABLE media_submissions(object_key TEXT,upload_state TEXT,audio_bytes INTEGER,object_etag TEXT,audio_sha256 TEXT); INSERT INTO media_submissions VALUES('song/a','sealed',4,NULL,'${hashText("song")}'); ${recordSchema}`);
   await database("state/data/objects/miniflare-R2BucketObject/index.sqlite",
     "CREATE TABLE _mf_objects(blob_id TEXT,key TEXT,size INTEGER,etag TEXT); INSERT INTO _mf_objects(blob_id,key,size) VALUES('0b','public-checked-state/v1/c.json',2)");
   await put(folder, { "state/data/objects/media/blobs/0b": "{}" });
@@ -1193,6 +1386,107 @@ async function withStore(folder: string, use: (media: R2Bucket) => Promise<unkno
   finally { await running.dispose(); }
 }
 
+// The store and its index agree with each other after every replacement.
+// Only the application snapshot still knows what the member supplied.
+for (const state of ["queued", "processing", "ready"])
+test("archive checks the accepted video bytes while " + state, async t => {
+  const { folder, database } = await smallSite(t), copy = await archiveChecks(folder);
+  const key = "video/" + state, bytes = "original", digest = hashText(bytes).slice(2);
+  const body = state === "ready" ? { renditionKey: key, rendition: { bytes: bytes.length, sha256: digest } }
+    : { sourceKey: key, sourceBytes: bytes.length, recordingSha256: digest };
+  await database(app, `CREATE TABLE community_media(state TEXT,purpose TEXT,expires_at INTEGER,ready_at INTEGER,body TEXT);
+    INSERT INTO community_media VALUES('${state}','private-review',9e15,1,'${JSON.stringify(body)}'); ${recordSchema}`);
+  await withStore(folder, async media => {
+    await media.put(key, bytes);
+    assert.deepEqual((await copy()).problems, []);
+    await media.delete(key);
+    assert.deepEqual((await copy()).problems, [key]);
+    await media.put(key, "replaced");
+    const changed = await copy();
+    await withStore(changed.opened, async returned => assert.equal(await (await returned.get(key))?.text(), "replaced"));
+    assert.deepEqual(changed.problems, [key]);
+  });
+});
+
+for (const state of ["publishing", "ready"])
+test("archive needs a rendition key after the source is removed while " + state, async t => {
+  const { folder, database } = await smallSite(t), copy = await archiveChecks(folder);
+  const key = "video/rendered", bytes = "rendered";
+  const body = { sourceKey: "video/just-removed", renditionKey: key,
+    rendition: { bytes: bytes.length, sha256: hashText(bytes).slice(2) } };
+  await database(app, `CREATE TABLE community_media(state TEXT,purpose TEXT,expires_at INTEGER,ready_at INTEGER,body TEXT);
+    INSERT INTO community_media VALUES('${state}','public-feed',9e15,${Date.now()},'${JSON.stringify(body)}'); ${recordSchema}`);
+  await withStore(folder, async media => {
+    await media.put(body.sourceKey, "source");
+    await media.put(key, bytes);
+    await media.delete(body.sourceKey);
+    const good = await copy();
+    assert.deepEqual(good.problems, []);
+    await withStore(good.opened, async returned => assert.equal(await (await returned.get(key))?.text(), bytes));
+    await database(app, "UPDATE community_media SET body=json_remove(body,'$.renditionKey')");
+    assert.deepEqual((await copy()).problems, ["rendered video"]);
+  });
+});
+
+for (const state of ["uploaded", "sealed"])
+test("archive checks the " + state + " master against its metadata and measured bytes", async t => {
+  const { folder, database } = await smallSite(t), copy = await archiveChecks(folder);
+  const key = "staging/master/audio", bytes = "original", sha256 = hashText(bytes);
+  await withStore(folder, async media => {
+    const { etag } = (await media.put(key, bytes, { customMetadata: { sha256 } }))!;
+    await database(app, `CREATE TABLE media_submissions(object_key TEXT,upload_state TEXT,audio_bytes INTEGER,object_etag TEXT,audio_sha256 TEXT);
+      INSERT INTO media_submissions VALUES('${key}','${state}',${bytes.length},'${etag}','${sha256}'); ${recordSchema}`);
+    const good = await copy();
+    assert.deepEqual(good.problems, []);
+    await withStore(good.opened, async returned => {
+      const track = (await returned.get(key))!;
+      assert.deepEqual([track.etag, track.customMetadata?.sha256, await track.text()], [etag, sha256, bytes]);
+    });
+    assert.equal((await media.put(key, bytes))!.etag, etag);
+    const missing = await copy();
+    assert.equal((await media.put(key, bytes, { customMetadata: { sha256: hashText("other") } }))!.etag, etag);
+    const altered = await copy();
+    // Even the recorded ETag agrees with this replacement. Only the measured digest differs.
+    const replaced = (await media.put(key, "replaced", { customMetadata: { sha256 } }))!;
+    await database(app, `UPDATE media_submissions SET object_etag='${replaced.etag}'`);
+    const changed = await copy();
+    await media.put(key, bytes);
+    await database(app, `UPDATE media_submissions SET object_etag='${etag}',audio_sha256=NULL`);
+    const absent = await copy();
+    assert.deepEqual([missing.problems, altered.problems, changed.problems, absent.problems], Array(4).fill([key]));
+  });
+});
+
+for (const slot of ["instrumental", "vocals"])
+test("archive checks the sealed Karaoke " + slot + " and its playback metadata", async t => {
+  const { folder, database } = await smallSite(t), copy = await archiveChecks(folder);
+  const key = "stem/" + slot, bytes = "original-" + slot, sha256 = hashText(bytes);
+  await withStore(folder, async media => {
+    const save = (value: string, digest: string) => media.put(key, value, { customMetadata: { sha256: digest } });
+    const { etag } = (await save(bytes, sha256))!;
+    await database(app, `CREATE TABLE media_stems(object_key TEXT,slot TEXT,state TEXT,byte_length INTEGER,object_etag TEXT,sha256 TEXT,duration_ms INTEGER);
+      INSERT INTO media_stems VALUES('${key}','${slot}','sealed',${bytes.length},'${etag}','${sha256}',1000); ${recordSchema}`);
+    const good = await copy();
+    assert.deepEqual(good.problems, []);
+    await withStore(good.opened, async returned => {
+      const track = (await returned.get(key))!;
+      assert.deepEqual([track.size, track.etag, track.customMetadata?.sha256, await track.text()], [bytes.length, etag, sha256, bytes]);
+    });
+    await media.delete(key);
+    assert.deepEqual((await copy()).problems, [key]);
+    for (const damaged of ["", bytes.slice(1)]) {
+      await save(damaged, sha256);
+      assert.deepEqual((await copy()).problems, [key]);
+    }
+    await save(bytes, hashText("other"));
+    const metadata = await copy();
+    await save("replaced-" + slot, sha256);
+    const changed = await copy();
+    await withStore(changed.opened, async returned => assert.equal(await (await returned.get(key))?.text(), "replaced-" + slot));
+    assert.deepEqual([metadata.problems, changed.problems], [[key], [key]]);
+  });
+});
+
 const hostAccount = "host", hostWallet = a("1"), paidOwner = a("2");
 const context = { communityId: INSTALLATION.communityId, origin: INSTALLATION.origin };
 const token = "ba".repeat(32), csrf = "cd".repeat(32);
@@ -1306,6 +1600,250 @@ test(`${scheduled ? "scheduled" : "manual"} copies need accepted audio until pos
     }],
     ["missing index row", changeIndex("DELETE FROM _mf_objects WHERE key=?")],
   ], /index/);
+});
+
+// Retain the ingest bytes. The feed payload replaces local paths with published references.
+async function replayParts(folder: string) {
+  const cwd = await mkdtemp(join(folder, "capture-"));
+  execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=size=64x64:rate=8", "-t", "2",
+    "-c:v", "libx264", "-threads", "1", "-g", "8", "-f", "hls", "-hls_time", "1", "-hls_segment_type", "fmp4",
+    "-hls_fmp4_init_filename", "init.m4s", "-start_number", "1", "-hls_segment_filename", "segment-%d.m4s", "live.m3u8"], { cwd });
+  return Promise.all(["init.m4s", "segment-1.m4s", "segment-2.m4s", "live.m3u8"].map(async (path, i) => {
+    const bytes = await readFile(join(cwd, path)), sequence = i + 1;
+    return { path, sequence, bytes, digest: createHash("sha256").update(bytes).digest("hex"),
+      kind: path === "live.m3u8" ? "playlist" : "media", suffix: "/swarm-version/0000000" + sequence + "/" + path };
+  }));
+}
+
+const replayNode = "https://writer.invalid", gatewayUrl = "https://playback.invalid";
+const feedOwner = siteAddresses["live-feed"].slice(2);
+type ReplayPart = Awaited<ReturnType<typeof replayParts>>[number];
+
+function replayJournal(id: string, parts: ReplayPart[], closed: boolean, community = "c", gateway = gatewayUrl) {
+  const topic = hashText(`pirate-live/${community}/${id}`).slice(2);
+  const playlists = parts.filter(p => p.kind === "playlist").map((p, i) => {
+    const media = parts.filter(part => part.kind === "media" && part.sequence < p.sequence).reverse();
+    const text = media.reduce((body, part) => body.replace(part.path, gateway + "/bzz/" + part.digest + "/"), p.bytes.toString());
+    const reference = Buffer.byteLength(text) > 3800 ? hashText(text).slice(2) : undefined;
+    const payload = reference ? JSON.stringify({ schema: "pirate.live-playlist-reference/1", reference }) : text;
+    return { ...p, text, payload, reference, index: i.toString(16).padStart(16, "0"), hash: hashText(payload).slice(2) };
+  });
+  const final = playlists.at(-1)!;
+  const publication = `INSERT INTO live_swarm_publications
+    (community_id,broadcast_id,feed_owner,feed_topic,gateway_url,next_sequence,final_sequence,final_feed_index,final_payload_sha256,final_confirmed_at_ms,created_at_ms,updated_at_ms)
+    VALUES('${community}','${id}','${feedOwner}','${topic}','${gateway}',${final.sequence + 1},
+      ${closed ? `${final.sequence},'${final.index}','${final.hash}',2` : "NULL,NULL,NULL,NULL"},1,2);`;
+  const sql = publication + parts.map(part => {
+    const version = playlists.find(p => p.sequence === part.sequence);
+    const reference = version ? version.reference : part.digest;
+    return `INSERT INTO live_swarm_publication_events
+      (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,attempts,ingest_sha256,reference,feed_index,payload_sha256,confirmed_at_ms)
+      VALUES('${community}','${id}',${part.sequence},'${part.path}','${part.kind}','confirmed',${part.bytes.length},1,1,'${part.digest}',
+        ${reference ? `'${reference}'` : "NULL"},${version ? `'${version.index}','${version.hash}'` : "NULL,NULL"},2);`;
+  }).join("\n");
+  return { sql, topic, final, gateway };
+}
+
+// Simulate only the feed wire and its signed envelope. The viewer must select the
+// exact slot and verify the returned playlist against the reopened journal and bucket.
+async function viewReplay(opened: string, media: R2Bucket, { topic, final, gateway }: ReturnType<typeof replayJournal>, savedGateway = gateway) {
+  const feedPrivateKey = (await readFile(join(opened, "state/inputs/live-feed.hex"), "utf8")).slice(2);
+  const db = openSqliteD1(join(opened, app)) as unknown as D1Database & { close(): void };
+  const site = { installationId: SITE, generation: "1", origin: "https://site.invalid", communityId: "c" };
+  const writer = { nodeUrl: replayNode, paidOwner: a("2"), hostWallet: a("3"), feedOwner };
+  const identifier = keccak256(`0x${topic}${final.index}`).slice(2);
+  const chunk = keccak256(`0x${identifier}${feedOwner}`).slice(2);
+  const binding = { ...site, ...writer, async fetch(request: Request) {
+    assert.equal(request.method, "GET");
+    if (request.url === replayNode + "/chunks/" + chunk) return new Response(final.payload);
+    if (final.reference && request.url === replayNode + "/bzz/" + final.reference + "/") return new Response(final.text);
+    throw new Error("unexpected replay request");
+  } };
+  const privateWriter = bindPrivateWriter({ ...site, current: () => binding }, writer);
+  const viewer = createSwarmLiveTransport(db, media, { ...writer, privateWriter, gatewayUrl: gateway, feedPrivateKey }, { recoverOnStart: false });
+  try {
+    const saved = await db.prepare("SELECT gateway_url FROM live_swarm_publications WHERE broadcast_id='replay'").first<{ gateway_url: string }>();
+    assert.equal(saved?.gateway_url, savedGateway);
+    const row = await db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id='replay'").first<{ broadcast_json: string }>();
+    const bytes = await viewer.readPlaylist(JSON.parse(row!.broadcast_json));
+    assert.equal(new TextDecoder().decode(bytes!), final.text);
+  } finally { viewer.close(); db.close(); }
+}
+
+test("a retained replay needs the published playlist, initialization and every referenced segment", async t => {
+  const { folder, database } = await smallSite(t), copy = await archiveChecks(folder);
+  const parts = await replayParts(folder), broadcast = "live/c/broadcast/replay";
+  const view: LiveBroadcastView = { schema: LIVE_BROADCAST_VERSION, id: "replay", communityId: "c", setupId: "s",
+    accountId: "a", postId: "p", slug: "slug", postPath: "/posts/slug/", title: "Replay", state: "ended",
+    startedAtMs: 1, endedAtMs: 2, createdAtMs: 1, updatedAtMs: 2, replayUntilMs: Date.now() + 86_400_000,
+    playlistPath: "live.m3u8", mediaTransport: "swarm" };
+  const direct = replayJournal(view.id, parts, true);
+  await database(app, `${await readFile(join(root, "apps/community-wizard/infra/migrations/0029_live.sql"), "utf8")}
+    INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,admission_state,broadcast_json,created_at_ms,updated_at_ms)
+    VALUES('c','replay','s','a','p','slug','ended','${JSON.stringify(view)}',1,1);
+    ${direct.sql} ${recordSchema}`);
+  t.mock.method(Bee.prototype, "unmarshalSingleOwnerChunk", (bytes: Uint8Array) =>
+    ({ payload: new Bytes(bytes), span: { toBigInt: () => BigInt(bytes.length) } }));
+  await withStore(folder, async media => {
+    const save = (part: typeof parts[number], bytes = part.bytes, digest = part.digest) =>
+      media.put(broadcast + part.suffix, new Uint8Array(bytes), { customMetadata: { ingestsha256: digest } });
+    for (const part of parts) await save(part);
+    // An inline slot carries the whole playlist, even without the local segment reference.
+    await database(app, "UPDATE live_swarm_publication_events SET reference=NULL WHERE sequence=3");
+    const good = await copy();
+    assert.deepEqual(good.problems, []);
+    await withStore(good.opened, async returned => {
+      await viewReplay(good.opened, returned, direct);
+      const cwd = await mkdtemp(join(folder, "play-"));
+      for (const part of parts) {
+        const file = (await returned.get(broadcast + part.suffix))!;
+        assert.equal(file.customMetadata?.ingestsha256, part.digest);
+        const bytes = Buffer.from(await file.arrayBuffer());
+        assert.deepEqual(bytes, part.bytes);
+        await writeFile(join(cwd, part.path), bytes);
+      }
+      execFileSync("ffmpeg", ["-v", "error", "-xerror", "-protocol_whitelist", "file", "-allowed_extensions", "ALL",
+        "-i", "live.m3u8", "-f", "null", "-"], { cwd });
+    });
+    const missed: string[] = [];
+    const check = async (label: string) => {
+      const { opened, problems } = await copy();
+      if (problems.length !== 1 || problems[0] !== broadcast) missed.push(label);
+      return opened;
+    };
+    // Keep a complete older slot and every object while damaging only the final evidence.
+    const bytes = Buffer.from(direct.final.bytes.toString().replace("#EXTM3U", "#EXTM3U\n#" + "x".repeat(3900)));
+    const last = { ...direct.final, sequence: 5, suffix: "/swarm-version/00000005/live.m3u8",
+      bytes, digest: createHash("sha256").update(bytes).digest("hex") };
+    const pointed = replayJournal(view.id, [...parts, last], true);
+    assert(pointed.final.reference);
+    await save(last);
+    const reset = (sql: string) => database(app, "DELETE FROM live_swarm_publications; DELETE FROM live_swarm_publication_events;" + sql);
+    for (const [label, damage] of [
+      ["publication missing", "DELETE FROM live_swarm_publications"],
+      ["final sequence missing", "UPDATE live_swarm_publications SET final_sequence=NULL"],
+      ["final slot missing", "UPDATE live_swarm_publications SET final_feed_index=NULL"],
+      ["final digest missing", "UPDATE live_swarm_publications SET final_payload_sha256=NULL"],
+      ["only older playlist confirmed", "UPDATE live_swarm_publication_events SET status='pending' WHERE sequence=5"],
+      ["only older playlist recorded", "DELETE FROM live_swarm_publication_events WHERE sequence=5"],
+      ["wrong slot", "UPDATE live_swarm_publication_events SET feed_index='0000000000000000' WHERE sequence=5"],
+      ["wrong payload", `UPDATE live_swarm_publication_events SET payload_sha256='${direct.final.hash}' WHERE sequence=5`],
+      ["missing initialization reference", "UPDATE live_swarm_publication_events SET reference=NULL WHERE sequence=1"],
+      ["missing segment reference", "UPDATE live_swarm_publication_events SET reference=NULL WHERE sequence=3"],
+      ["recovered pointer without segment reference", "UPDATE live_swarm_publication_events SET reference=NULL WHERE sequence IN (3,5)"],
+    ] as const) {
+      await reset(pointed.sql + damage);
+      const opened = await check(label);
+      if (label === "missing segment reference") await withStore(opened, async returned => {
+        for (const part of [...parts, last]) {
+          const file = await returned.get(broadcast + part.suffix);
+          assert.deepEqual(Buffer.from(await file!.arrayBuffer()), part.bytes);
+        }
+        await assert.rejects(viewReplay(opened, returned, pointed), /live_playlist_unavailable/);
+      });
+    }
+    await reset(pointed.sql);
+    const repaired = await copy();
+    assert.deepEqual(repaired.problems, []);
+    await withStore(repaired.opened, returned => viewReplay(repaired.opened, returned, pointed));
+
+    for (const journal of [direct, pointed]) {
+      const kind = journal.final.reference ? "pointer" : "inline";
+      await reset(journal.sql + `UPDATE live_swarm_publications SET feed_owner='${siteAddresses.operator.slice(2)}'`);
+      const wrongOwner = await check(kind + " different feed owner");
+      await withStore(wrongOwner, returned => assert.rejects(viewReplay(wrongOwner, returned, journal), /live_playlist_unavailable/));
+
+      const withPath = replayJournal(view.id, journal === direct ? parts : [...parts, last], true, "c", gatewayUrl + ":8443/Media/%2F");
+      await reset(withPath.sql);
+      const accepted = await copy();
+      assert.deepEqual(accepted.problems, []);
+      await withStore(accepted.opened, returned => viewReplay(accepted.opened, returned, withPath));
+
+      // The viewer compares the saved string exactly. Even an empty query or fragment is disallowed.
+      for (const [label, stored] of [
+        ["trailing slash", gatewayUrl + "/"], ["leading space", " " + gatewayUrl], ["trailing space", gatewayUrl + " "],
+        ["query", gatewayUrl + "?mode=live"], ["fragment", gatewayUrl + "#live"],
+        ["empty query", gatewayUrl + "?"], ["empty fragment", gatewayUrl + "#"],
+        ["relative path", "/media"], ["insecure remote", "http://playback.invalid"],
+      ] as const) {
+        await reset(journal.sql + "UPDATE live_swarm_publications SET gateway_url=" + sqlString(stored));
+        const opened = await check(kind + " gateway with " + label);
+        await withStore(opened, returned => assert.rejects(viewReplay(opened, returned, journal, stored), /live_playlist_unavailable/));
+      }
+    }
+
+    // Replace the last segment with a distinct valid fragment (an empty MP4 free box).
+    // The older feed slot still names the first version. The final pointer names the second.
+    const prior = parts[2]!;
+    const nextBytes = Buffer.concat([prior.bytes, Buffer.from([0, 0, 0, 8]), Buffer.from("free")]);
+    const next = { ...prior, sequence: 5, suffix: "/swarm-version/00000005/" + prior.path,
+      bytes: nextBytes, digest: createHash("sha256").update(nextBytes).digest("hex") };
+    const closing = { ...last, sequence: 6, suffix: "/swarm-version/00000006/live.m3u8" };
+    const replaced = replayJournal(view.id, [...parts, next, closing], true);
+    assert(replaced.final.reference);
+    assert(replaced.final.text.includes(gatewayUrl + "/bzz/" + next.digest + "/"));
+    assert(!replaced.final.text.includes(prior.digest));
+    await save(next);
+    await save(closing);
+    await reset(replaced.sql + "UPDATE live_swarm_publication_events SET reference=NULL WHERE sequence=5");
+    const broken = await check("missing replacement reference");
+    await withStore(broken, async returned => {
+      for (const part of [prior, next]) {
+        const file = await returned.get(broadcast + part.suffix);
+        assert.deepEqual(Buffer.from(await file!.arrayBuffer()), part.bytes);
+      }
+      await assert.rejects(viewReplay(broken, returned, replaced), /live_playlist_unavailable/);
+    });
+    await database(app, `UPDATE live_swarm_publication_events SET reference='${next.digest}' WHERE sequence=5`);
+    const restored = await copy();
+    assert.deepEqual(restored.problems, []);
+    await withStore(restored.opened, returned => viewReplay(restored.opened, returned, replaced));
+    await media.delete(broadcast + next.suffix);
+    await media.delete(broadcast + closing.suffix);
+    await reset("");
+    await database(app, "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.mediaTransport','local-service')");
+    assert.deepEqual((await copy()).problems, []);
+    await database(app, `UPDATE live_broadcasts SET broadcast_json=json_set('${JSON.stringify(view)}','$.replayPending',1)`);
+    await reset(replayJournal(view.id, parts, false).sql);
+    assert.deepEqual((await copy()).problems, []);
+    await database(app, `UPDATE live_broadcasts SET broadcast_json='${JSON.stringify(view)}'`);
+    await reset(direct.sql);
+    await media.delete(broadcast + last.suffix);
+    for (const part of parts) {
+      await media.delete(broadcast + part.suffix);
+      await check(part.path + " missing");
+      await media.put(broadcast + part.suffix, new Uint8Array(part.bytes));
+      await check(part.path + " missing ingest metadata");
+      await save(part, Buffer.alloc(0));
+      await check(part.path + " empty");
+      await save(part, part.bytes.subarray(0, -1));
+      await check(part.path + " truncated");
+      const other = Buffer.from(part.bytes);
+      other[0] = other[0]! ^ 1;
+      await save(part, other, createHash("sha256").update(other).digest("hex"));
+      await check(part.path + " replaced");
+      await save(part);
+    }
+    const playlist = parts.at(-1)!;
+    const invalid = Buffer.from("#EXTM3U\n#EXT-X-ENDLIST\n"), digest = createHash("sha256").update(invalid).digest("hex");
+    await save(playlist, invalid, digest);
+    await database(app, `UPDATE live_swarm_publication_events SET byte_length=${invalid.length},ingest_sha256='${digest}' WHERE kind='playlist'`);
+    await check("playlist with no playable media");
+    await save(playlist);
+    await database(app, `UPDATE live_swarm_publication_events SET byte_length=${playlist.bytes.length},ingest_sha256='${playlist.digest}' WHERE kind='playlist'`);
+    // The object is intact but the publication evidence for the last segment is gone.
+    await database(app, "DELETE FROM live_swarm_publication_events WHERE path='segment-2.m4s'");
+    await check("unrecorded segment");
+    await database(app, "DELETE FROM live_swarm_publication_events WHERE kind='playlist'");
+    await check("unrecorded playlist");
+    await database(app, "DELETE FROM live_swarm_publication_events");
+    await check("empty journal");
+    await database(app, "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.replayLostAtMs',1)");
+    assert.deepEqual((await copy()).problems, []);
+    await database(app, `UPDATE live_broadcasts SET broadcast_json='{"replayUntilMs":1}'`);
+    assert.deepEqual((await copy()).problems, []);
+    assert.deepEqual(missed, []);
+  });
 });
 
 async function paidLiveSite(t: TestContext, id: string) {
@@ -1466,7 +2004,7 @@ test("a paid Live that has not begun needs its setup in the copy", async t => {
 test("a copy names a missing song cover or profile picture, and ignores replaced or removed ones", { timeout: 120_000 }, async t => {
   const { folder, database, notComplete } = await smallSite(t);
   const one = "state/data/db/one.sqlite";
-  const index = "state/data/objects/miniflare-R2BucketObject/index.sqlite";
+  const copy = await archiveChecks(folder);
   const migration = (name: string) => readFile(join(root, "apps/community-wizard/infra/migrations", name), "utf8");
   const { communityId, origin, identity } = INSTALLATION;
   const ownerWallet = `0x${"22".repeat(20)}` as const;
@@ -1484,35 +2022,13 @@ test("a copy names a missing song cover or profile picture, and ignores replaced
     `INSERT INTO credential_bindings(binding_id,account_id,namespace,network,subject,created_at) VALUES('bind-owner','acct-owner','moss',6343,'${ownerWallet}',1),('bind-member','acct-member','moss',6343,'${memberWallet}',1);`,
     `INSERT INTO community_sessions(session_hash,community_id,community_origin,account_id,binding_id,csrf_token,expires_at) VALUES('${hashText(sessionToken)}','${communityId}','${origin}','acct-owner','bind-owner','${csrf}',9999999999999),('${hashText("cc".repeat(32))}','${communityId}','${origin}','acct-member','bind-member','${"dd".repeat(32)}',9999999999999);`,
   ].join("\n"));
-  await database(index, "CREATE TABLE _mf_objects(blob_id TEXT,key TEXT PRIMARY KEY,size INTEGER,etag TEXT)");
 
   const sqliteD1 = openSqliteD1(join(folder, one));
   const d1 = sqliteD1 as unknown as D1Database;
-  const indexDb = new DatabaseSync(join(folder, index));
-  t.after(() => { sqliteD1.close(); indexDb.close(); });
-  const objects = new Map<string, { bytes: Uint8Array; customMetadata?: Record<string, string> }>();
-  const media = {
-    async put(key: string, value: Uint8Array | ArrayBuffer, options?: { customMetadata?: Record<string, string> }) {
-      const bytes = value instanceof Uint8Array ? new Uint8Array(value) : new Uint8Array(value);
-      objects.set(key, { bytes, customMetadata: options?.customMetadata });
-      indexDb.prepare("INSERT OR REPLACE INTO _mf_objects(blob_id,key,size,etag) VALUES(NULL,?,?,NULL)").run(key, bytes.byteLength);
-      return { key, size: bytes.byteLength };
-    },
-    async get(key: string) {
-      const entry = objects.get(key);
-      if (!entry) return null;
-      return {
-        key,
-        size: entry.bytes.byteLength,
-        customMetadata: entry.customMetadata,
-        arrayBuffer: async () => entry.bytes.slice().buffer,
-      };
-    },
-    async delete(key: string) {
-      objects.delete(key);
-      indexDb.prepare("DELETE FROM _mf_objects WHERE key=?").run(key);
-    },
-  } as unknown as R2Bucket;
+  const running = site(join(folder, "state"));
+  t.after(async () => { sqliteD1.close(); await running.dispose(); });
+  const media = await running.getR2Bucket("MEDIA") as unknown as R2Bucket;
+  const png = (red: number) => encodeProfilePng({ width: 1, height: 1, pixels: Buffer.from([red, 20, 30, 255]) });
 
   // Song covers: replaced before seal, removed before seal, and an unsealed draft cover.
   const picture = (sig: number[], fill: number) => {
@@ -1521,14 +2037,12 @@ test("a copy names a missing song cover or profile picture, and ignores replaced
     return new Request(`${origin}/artwork`, { method: "PUT", body: bytes });
   };
   const insertSubmission = async (id: string, postId: string, objectKey: string) => {
-    const bytes = Buffer.alloc(128), etag = createHash("md5").update(bytes).digest("hex");
-    const blob = randomUUID().replaceAll("-", "");
-    await put(folder, { ["state/data/objects/media/blobs/" + blob]: bytes });
-    indexDb.prepare("INSERT INTO _mf_objects VALUES(?,?,?,?)").run(blob, objectKey, bytes.length, etag);
+    const audio = new Uint8Array(128), sha256 = "0x" + createHash("sha256").update(audio).digest("hex");
+    const { etag } = (await media.put(objectKey, audio, { customMetadata: { sha256 } }))!;
     await d1.prepare(
       `INSERT INTO media_submissions(submission_id,account_id,author_id,post_id,idempotency_key,request_hash,metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,object_key,object_etag,upload_state,created_at)
-       VALUES(?,'acct-owner',?,?,?,?,'${JSON.stringify({ acceptedPolicy: UNREGISTERED_OWNER_POLICY_VERSION })}','${ownerWallet}','null','0x${"00".repeat(32)}',128,?,?,'uploaded',1)`,
-    ).bind(id, ownerAuthor, postId, id, hashText(id), objectKey, etag).run();
+       VALUES(?,'acct-owner',?,?,?,?,'${JSON.stringify({ acceptedPolicy: UNREGISTERED_OWNER_POLICY_VERSION })}','${ownerWallet}','null',?,128,?,?,'uploaded',1)`,
+    ).bind(id, ownerAuthor, postId, id, hashText(id), sha256, objectKey, etag).run();
   };
   const sealWithCurrentDraft = async (id: string, jobId: string) => {
     const row = await d1.prepare("SELECT metadata_json FROM media_submissions WHERE submission_id=?").bind(id).first<{ metadata_json: string }>();
@@ -1545,7 +2059,7 @@ test("a copy names a missing song cover or profile picture, and ignores replaced
   const draftPost = `0x${"88".repeat(32)}` as const;
   await insertSubmission("sub-kept", keptPost, "staging/sub-kept/audio");
   await saveSongArtwork(d1, media, communityId, "acct-owner", "sub-kept", picture([0xff, 0xd8, 0xff, 0xe0], 1));
-  await saveSongArtwork(d1, media, communityId, "acct-owner", "sub-kept", picture([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 2));
+  await saveSongArtwork(d1, media, communityId, "acct-owner", "sub-kept", new Request(origin, { method: "PUT", body: new Uint8Array(png(2)) }));
   const sealedArtwork = await sealWithCurrentDraft("sub-kept", "job-kept");
   assert(sealedArtwork);
   const sealedCoverKey = artworkKey(communityId, keptPost, sealedArtwork);
@@ -1638,18 +2152,61 @@ test("a copy names a missing song cover or profile picture, and ignores replaced
   // Healthy site after all replacements and removals: zero false warnings.
   assert.deepEqual(await notComplete(), []);
 
-  // Missing song cover.
-  indexDb.prepare("DELETE FROM _mf_objects WHERE key=?").run(sealedCoverKey);
+  const keys = [sealedCoverKey, ownerAvatarKey, memberCoverKey];
+  const saved = await Promise.all(keys.map(async key => {
+    const object = (await media.get(key))!;
+    return { key, bytes: await object.arrayBuffer(), customMetadata: object.customMetadata };
+  }));
+  const restore = async () => {
+    for (const { key, bytes, customMetadata } of saved) await media.put(key, bytes, { customMetadata });
+  };
+  await media.delete(sealedCoverKey);
   assert.deepEqual(await notComplete(), [{ object: sealedCoverKey, reason: "the site's index of media does not name it" }]);
-  indexDb.prepare("INSERT INTO _mf_objects(blob_id,key,size,etag) VALUES(NULL,?,0,NULL)").run(sealedCoverKey);
-  assert.deepEqual(await notComplete(), []);
-
-  // Missing profile avatar and missing profile cover.
-  indexDb.prepare("DELETE FROM _mf_objects WHERE key IN (?,?)").run(ownerAvatarKey, memberCoverKey);
+  await restore();
+  await media.delete([ownerAvatarKey, memberCoverKey]);
   assert.deepEqual((await notComplete()).map(row => row.object).sort(), [ownerAvatarKey, memberCoverKey].sort());
-  for (const key of [ownerAvatarKey, memberCoverKey])
-    indexDb.prepare("INSERT INTO _mf_objects(blob_id,key,size,etag) VALUES(NULL,?,0,NULL)").run(key);
-  assert.deepEqual(await notComplete(), []);
+  const damage = [];
+  for (const body of [new Uint8Array(), new Uint8Array(80), new Uint8Array(png(90))]) {
+    for (const { key, customMetadata } of saved) await media.put(key, body, { customMetadata });
+    damage.push((await copy()).problems);
+  }
+  await restore();
+  const good = await copy();
+  assert.deepEqual(good.problems, []);
+  await withStore(good.opened, async returned => {
+    assert(png(2).equals(Buffer.from(await (await returned.get(sealedCoverKey))!.arrayBuffer())));
+    const reopened = openSqliteD1(join(good.opened, one));
+    try {
+      const db = reopened as unknown as D1Database;
+      const cover = await postArtwork(db, returned, communityId, keptPost);
+      assert(cover && png(2).equals(cover.bytes));
+      assert.equal(await postArtwork(db, returned, communityId, removedPost), undefined);
+    } finally { reopened.close(); }
+    for (const [ref, red] of [[second.profile.avatarRef, 30], [memberSaved.profile.coverRef, 50]] as const) {
+      assert(ref);
+      const image = await readProfileImage(returned, communityId, ref);
+      assert(image && png(red).equals(Buffer.from(image)));
+    }
+  });
+  const locators = [];
+  for (const path of ["$.artwork.version", "$.communityId"]) {
+    await d1.prepare("UPDATE publication_jobs SET authority_json=json_remove(authority_json,?) WHERE job_id='job-kept'").bind(path).run();
+    locators.push((await copy()).problems);
+    await d1.prepare("UPDATE publication_jobs SET authority_json=? WHERE job_id='job-kept'")
+      .bind(canonical({ communityId, artwork: sealedArtwork })).run();
+  }
+  assert.deepEqual(locators, [["song cover"], ["song cover"]]);
+  // The keys can even survive in the index without a backing file.
+  const objects = join(folder, "state/data/objects");
+  const file = (await readdir(objects, { recursive: true })).find(path => path.endsWith(".sqlite"));
+  assert(file);
+  const index = new DatabaseSync(join(objects, file));
+  try {
+    const clear = index.prepare("UPDATE _mf_objects SET blob_id=NULL,size=0 WHERE key=?");
+    for (const key of keys) assert.equal(clear.run(key).changes, 1);
+    damage.push((await copy()).problems);
+    assert.deepEqual(damage, Array(4).fill(keys.sort()));
+  } finally { index.close(); }
 
   // Site with only a profile picture (no songs yet) and the entire media index missing.
   const onlyProfile = await smallSite(t);
@@ -1677,6 +2234,115 @@ test("a copy of a site whose publishing permission was renewed says that it cann
     assert.deepEqual(await notComplete(), told, path);
     await rm(join(folder, path));
   }
+});
+
+// The installed backend still requires approval after the optional agent file disappears.
+test("attended posting and every carried host survive a reopened copy", async t => {
+  const { folder } = await smallSite(t);
+  const record = "state/service/service-secrets/managed-inputs.json", credential = "keys/roles/service-auth.txt";
+  const request = record + ".attended-request", proof = record + ".attended-proof";
+  const first = "setup/public/host-0123456789abcdef/", agent = first + "agent.json";
+  const second = "setup/public/host-fedcba9876543210/", provision = second + "provision.json";
+  const token = "c".repeat(43);
+  const fixture = await renewalFixture(token, { publisher: siteAddresses.publisher as `0x${string}`, attendedInstallationId: SITE });
+  const installed = fixture.installed(fixture.config("offline-admission", fixture.clock.now - 30, fixture.clock.now + 3600));
+  const gate = { managedInputsFile: join(folder, record), inputsTrust: fixture.host.trust };
+  const packet = { commitment: hashText("install"), initialized: hashText("initialized"), record: installed };
+  const receiver = { ...gate, schema: "pirate.attended-managed-import/1", installationId: SITE, planDigest: "a".repeat(64),
+    credential: installed.body.registration.body.credential, registrationHash: fixture.transactionHash, sealDigest: hashJson(packet) };
+  const approval = hashJson(receiver);
+  const hint = JSON.stringify({ keys: [{ ref: "service-auth", attended: gate }] });
+  await put(folder, { [credential]: token, [agent]: hint, [request]: canonical({ packet, receiver, approval }),
+    [BACKEND]: JSON.stringify({ ...JSON.parse(String(KEPT[BACKEND])), managedInputsFile: gate.managedInputsFile, managedInputsTrust: gate.inputsTrust }) });
+  const copy = await archiveChecks(folder, { ...RUNTIME, approval: gate });
+  assert.deepEqual((await copy()).problems, [], "staged but not approved");
+  const proposal = await firstImport(gate, SITE);
+  assert(proposal);
+  const mac = await verifyAttendedRole(gate, SITE, Buffer.from(token), approval);
+  await put(folder, { [record]: canonical(installed), [proof]: canonical({ receipt: proposal.receipt, mac }) });
+  await verifyAttendedRole(gate, SITE, Buffer.from(token));
+  const files = { credential, request, proof, record };
+  const read = async (base: string) => ({ credential: await readFile(join(base, credential)), request: await readFile(join(base, request)),
+    proof: await readFile(join(base, proof)), record: await readFile(join(base, record)) });
+  const whole = await read(folder), good = await copy();
+  assert.deepEqual(good.problems, []);
+  const opened = await read(good.opened);
+  assert.deepEqual(opened, whole);
+  assert.deepEqual(refusedApproval(gate, SITE, opened), []);
+  const missed: string[] = [];
+  const check = async (label: string, expected: string[]) => {
+    const result = await copy();
+    if (JSON.stringify(result.problems) !== JSON.stringify(expected.sort())) missed.push(label);
+    return result.opened;
+  };
+  const remove = (path: string) => rm(join(folder, path), { force: true });
+  for (const [label, absent, broken] of [
+    ["missing agent and proof", [proof], undefined], ["malformed agent and missing proof", [proof], "{"],
+    ["missing proof", [proof], hint], ["missing credential", [credential], hint], ["missing request", [request], hint],
+    ["missing all posting files", Object.values(files), undefined],
+  ] as const) {
+    if (broken === undefined) await remove(agent);
+    else await put(folder, { [agent]: broken });
+    for (const path of absent) await remove(path);
+    const saved = await check(label, [...absent]);
+    for (const [part, path] of Object.entries(files)) {
+      if (absent.some(name => name === path)) await assert.rejects(readFile(join(saved, path)), { code: "ENOENT" });
+      else assert.deepEqual(await readFile(join(saved, path)), whole[part as keyof typeof files]);
+      await put(folder, { [path]: whole[part as keyof typeof files] });
+    }
+  }
+  await put(folder, { [agent]: hint });
+  for (const part of ["record", "proof"] as const) {
+    const path = files[part];
+    await put(folder, { [path]: "{}" });
+    const saved = await check("damaged " + part, [path]);
+    assert.deepEqual(refusedApproval(gate, SITE, await read(saved)), [part]);
+    await put(folder, { [path]: whole[part] });
+  }
+
+  // Whitespace changes the byte count without changing the receipt or MAC.
+  for (const size of [2 ** 20, 2 ** 20 + 1]) {
+    const padded = Buffer.concat([whole.proof, Buffer.alloc(size - whole.proof.length, 32)]);
+    await put(folder, { [proof]: padded });
+    const verify = verifyAttendedRole(gate, SITE, whole.credential);
+    if (size === 2 ** 20) await verify;
+    else await assert.rejects(verify, /backend_file_changed/);
+    const saved = await check("proof bytes " + size, size === 2 ** 20 ? [] : [proof]);
+    assert.deepEqual(await read(saved), { ...whole, proof: padded });
+  }
+  await put(folder, { [proof]: whole.proof });
+
+  // A manual delivery has the same managed configuration but only these two files.
+  const role = { ref: "service-auth", generation: 1, bytes: 43, path: join(folder, credential) };
+  await remove(request);
+  await remove(proof);
+  for (const keys of [[], [{ ...role, attended: null }], [{ ...role, path: role.path + ".other" }]]) {
+    await put(folder, { [agent]: JSON.stringify({ keys }) });
+    await check("damaged manual role", [request, proof]);
+  }
+  await put(folder, { [agent]: JSON.stringify({ keys: [role] }) });
+  const manual = await check("manual delivery with managed inputs", []);
+  assert.deepEqual(await readFile(join(manual, credential)), whole.credential);
+  assert.deepEqual(await readFile(join(manual, record)), whole.record);
+  for (const file of [request, proof]) await assert.rejects(readFile(join(manual, file)), { code: "ENOENT" });
+  await put(folder, { [agent]: hint, [request]: whole.request, [proof]: whole.proof });
+
+  const retained = second + "receipt.json";
+  await put(folder, { [retained]: "{}" });
+  const partial = await check("second host missing provision", [provision]);
+  assert.equal(await readFile(join(partial, retained), "utf8"), "{}");
+  await assert.rejects(readFile(join(partial, provision)), { code: "ENOENT" });
+  await put(folder, { [provision]: JSON.stringify({ ...JSON.parse(PROVISION), rpcTransportUrl: "invalid" }) });
+  const malformed = await check("second host malformed provision", [provision]);
+  const raw = await readFile(join(malformed, provision), "utf8");
+  assert.throws(() => returnedHost(raw));
+  await put(folder, { [provision]: PROVISION });
+  const repaired = await copy();
+  assert.deepEqual(repaired.problems, []);
+  for (const host of [first, second])
+    assert.deepEqual(returnedHost(await readFile(join(repaired.opened, host, "provision.json"), "utf8")), JSON.parse(PROVISION));
+  assert.deepEqual(refusedApproval(gate, SITE, await read(repaired.opened)), []);
+  assert.deepEqual(missed, []);
 });
 
 // Ways to fail: the copy of a site that cannot post is called whole; it is refused, so the
@@ -2236,14 +2902,18 @@ test("a copy without the record of the installation is not called complete and n
     assert.equal(existsSync(join(folder, "state", LAST_COMPLETE_COPY)), false, label);
   }
 
-  // A valid upgraded site is called complete and notes when the complete copy left.
+  // A valid upgraded site is called complete and notes the time after the pull.
   const { folder, notComplete } = await smallSite(t);
   const db = new DatabaseSync(join(folder, one));
   addUpgrade(db);
   db.exec(recordSchema);
   db.close();
   assert.deepEqual(await notComplete(), []);
+  const { publicKey } = await createKey(join(folder, "recipient"));
+  const saved = await (await receiptPull(folder, publicKey)).run();
+  assert.deepEqual(saved.notComplete, []);
   const status = await readBackupCopy(join(folder, "state"));
+  assert.equal(status.at, Date.parse(String(saved.createdAt)));
   assert.equal(status.overdue, false);
   assert.equal(typeof status.at, "number");
 });

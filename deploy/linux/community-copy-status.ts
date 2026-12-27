@@ -1,10 +1,10 @@
-/** When the last complete backup copy left this server. No new service: a complete copy
+/** When the pulling computer last confirmed a complete backup. The service account
  * writes a private file under `state/control`, and both the site's host socket and Settings read it. */
 import { randomBytes } from "node:crypto";
 import { lstat, mkdir, open, realpath, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { BackupCopy } from "../../packages/community-media/room.ts";
-import { privateDirectory, syncDirectory } from "./backend-state.ts";
+import { createJSON, privateDirectory, rawDigest, syncDirectory } from "./backend-state.ts";
 import { readPrivateJSON } from "./installed-records.ts";
 
 export const LAST_COMPLETE_COPY = "control/last-complete-copy.json";
@@ -34,7 +34,33 @@ const isRecord = (value: unknown): value is CopyRecord => {
   }
 };
 
-/** Atomically notes that a complete copy left this server. */
+const PENDING = "pending-copy";
+
+/** Both commands run under the setup lock. Only one offer needs space, even
+ * when an old tool never replies. The digest covers the header and all frames. */
+export async function offerCopyReceipt(state: string, site: string, copy: { createdAt: string; sha256: string }) {
+  const folder = join(await realpath(state), "control");
+  await mkdir(folder, { recursive: true, mode: 0o700 });
+  await privateDirectory(folder);
+  await rm(join(folder, PENDING + ".json"), { force: true });
+  await createJSON(folder, PENDING, { site, createdAt: copy.createdAt, sha256: copy.sha256 });
+}
+
+export async function confirmCopyReceipt(state: string, site: string, sha256: string) {
+  const folder = join(await realpath(state), "control");
+  await privateDirectory(folder);
+  const path = join(folder, PENDING + ".json");
+  const pending = await readPrivateJSON<{ site: string; createdAt: string; sha256: string }>(path, MAX_RECORD_BYTES);
+  if (!rawDigest(sha256) || pending.site !== site || pending.sha256 !== sha256 ||
+      typeof pending.createdAt !== "string" || !(Date.parse(pending.createdAt) > 0) ||
+      new Date(pending.createdAt).toISOString() !== pending.createdAt)
+    throw new Error("copy_receipt_mismatch");
+  await rm(path);
+  await recordCompleteCopy(state, pending.createdAt);
+  return { status: "confirmed", sha256 };
+}
+
+/** Atomically records the start time of the confirmed copy. */
 export async function recordCompleteCopy(state: string, createdAt: string, now = Date.now()) {
   const parsed = Date.parse(createdAt);
   const at = Number.isSafeInteger(parsed) && parsed > 0 ? parsed : now;
@@ -106,7 +132,7 @@ export async function readBackupCopy(state: string, now = Date.now()): Promise<B
   return { overdue: now - installedAt >= COPY_OVERDUE_MS };
 }
 
-/** Whether the last complete copy is older than two days, none left two days after setup,
+/** Whether the last complete copy is older than two days, none confirmed two days after setup,
  * or the record cannot be read. */
 export async function backupCopyOverdue(state: string, now = Date.now()) {
   return (await readBackupCopy(state, now)).overdue;

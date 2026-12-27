@@ -41,12 +41,19 @@ export const NEEDED_RECORDS: [record: string, pattern: RegExp][] = [
 export const APPROVED_INPUTS = "state/service/service-secrets/managed-inputs.json";
 export const NEEDED_TO_POST = ["keys/roles/service-auth.txt", APPROVED_INPUTS + ".attended-request", APPROVED_INPUTS + ".attended-proof"];
 export const AGENT = /^setup\/public\/host-[a-f0-9]{16}\/agent\.json$/;
-/** Not on a site that was installed by hand, which has no such approval. */
-export function asksForApproval(agent: Buffer) {
+/** A missing or damaged role cannot establish manual delivery. */
+export function postingRole(agent: Buffer, credential: string) {
   try {
-    const { keys } = JSON.parse(agent.toString()) as { keys?: { ref?: string; attended?: unknown }[] };
-    return Array.isArray(keys) && keys.some(key => key.ref === "service-auth" && !!key.attended);
-  } catch { return false; }
+    const { keys } = JSON.parse(agent.toString()) as {
+      keys?: { ref?: string; attended?: unknown; generation?: number; bytes?: number; path?: string }[];
+    };
+    if (!Array.isArray(keys)) return;
+    const roles = keys.filter(key => key?.ref === "service-auth");
+    if (roles.some(role => role.attended)) return "attended";
+    const [role] = roles;
+    if (roles.length === 1 && role.generation === 1 && role.bytes === 43 && role.path === credential &&
+        !Object.hasOwn(role, "attended") && Object.keys(role).length === 4) return "manual";
+  } catch { /* No evidence of a manual installation. */ }
 }
 
 /** A publishing renewal changed the keys and records of these sites in ways that

@@ -59,6 +59,7 @@ export async function renewalFixture(
   credential = "unused",
   actors?: {
     publisher: Hex;
+    attendedInstallationId?: string;
     moderationSigner?: Hex;
     postsHash?: Hex;
     recognition?: { signer: string; providerBindingSha256: string };
@@ -93,7 +94,7 @@ export async function renewalFixture(
   } = f.config;
   const origin = app.origin,
     serviceOrigin = recognition.origin,
-    hostInstallationId = "offline-host",
+    hostInstallationId = actors?.attendedInstallationId ?? "offline-host",
     ownerWallet = a("8");
   const plan = prepareWeb2Registration(
     f.profile,
@@ -238,7 +239,7 @@ export async function renewalFixture(
       },
       custody: { ...binding, custodyBindingDigest },
       credential: {
-        keyReference: "unused",
+        keyReference: actors?.attendedInstallationId ? "service-auth" : "unused",
         generation: 1,
         sha256: hashText(credential),
       },
@@ -259,6 +260,7 @@ export async function renewalFixture(
       schema: "pirate.linux-web2-managed-service-inputs/1",
       installationId: hostInstallationId,
       serviceTrust: service.trust,
+      ...(actors?.attendedInstallationId ? { managedProfileGeneration: 1, managedProfileHash: hashText("offline profile") } : {}),
       registration: structuredClone(config.registrations[0]),
       publisherPolicy: {
         schema: "pirate.hosted-enrollment-policy/1",

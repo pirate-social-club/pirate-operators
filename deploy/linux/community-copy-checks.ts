@@ -2,7 +2,7 @@
  * start after it or posting would stop at them. Each is read by the function that
  * reads it there. Nothing here refuses a copy. */
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -21,6 +21,7 @@ import { copiedEnsAdmission, type EnsAdmission } from "./community-return-names.
 import { canonicalDigest, canonicalPublicKeyIdentity, verifyRecord, type SignedRecord } from "./installed-records.ts";
 import type { Web2HostIssuerPublic } from "./web2-host-issuer.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+import { authenticateInstalledWeb2ManagedServiceInputs } from "./web2-managed-service-inputs.ts";
 import { refusedApproval, type AttendedGate } from "./web2-attended-import.ts";
 import { certificateFits, requireHostIdentities, requireServerCertificate, requireServiceCredential, type HostIdentities } from "./web2-host-keys.ts";
 
@@ -40,13 +41,15 @@ export interface CopiedSite {
 const WIZARD = "state/wizard/", ORIGINAL = "web2-wizard-original.json", INITIALIZED = "web2-wizard-initialized.json",
   ACTIVATION = "web2-activation-sidecar.json", SELECTION = "web2-signing-selection.json";
 const SIGNING = ["web2-signing-initialized.json", "web2-signing-accepted.json", "web2-signing-sidecar.json"];
-const AUTHORITY = "state/inputs/upstream-ca.crt", CERTIFICATE = "state/inputs/server.crt", KEY = "state/inputs/server.key";
+export const AUTHORITY = "state/inputs/upstream-ca.crt";
+const CERTIFICATE = "state/inputs/server.crt", KEY = "state/inputs/server.key";
 const CREDENTIAL = NEEDED_TO_POST[0]!;
 export const IDENTITIES = "setup/public/identities.json", ISSUER_PUBLIC = "keys/issuer/issuer-public.json";
+const PHONE_KEY = "state/phone/address-ed25519.pkcs8.der";
 export const BACKEND = "state/service/service-secrets/backend.json";
 /** The files that are read together. */
 export const TOGETHER = new Set([...[ORIGINAL, INITIALIZED, ACTIVATION, SELECTION, ...SIGNING].map(name => WIZARD + name),
-  AUTHORITY, CERTIFICATE, KEY, IDENTITIES, APPROVED_INPUTS, ...NEEDED_TO_POST]);
+  AUTHORITY, CERTIFICATE, KEY, IDENTITIES, PHONE_KEY, APPROVED_INPUTS, ...NEEDED_TO_POST]);
 
 /** The signed file of the .eth name. It holds no key. */
 export const ENS_ADMISSION = /^(state\/wizard\/web2-ens-mirror-admission|keys\/ens\/([^/]+\/)?admission)\.json$/;
@@ -89,6 +92,17 @@ export function installationProblems(db: DatabaseSync, original: Web2NativeOrigi
     return problems;
   }
 
+  // Compare only the copied bytes with the public identity in the verified policy.
+  const ingress = policy.ingress;
+  if (ingress?.tls?.kind === "hns-primary" && "phone" in ingress && !reads(() => {
+    const body = files.get(PHONE_KEY);
+    assert(body && body.length <= 128);
+    const key = createPrivateKey({ key: body, format: "der", type: "pkcs8" });
+    assert(key.asymmetricKeyType === "ed25519");
+    const phone = ingress.phone as { publicKey: string };
+    assert(createPublicKey(key).export({ format: "jwk" }).x === phone.publicKey);
+  })) problems.push({ object: PHONE_KEY, reason: "the copied phone key is missing or differs from the configured phone identity" });
+
   const rewards = (policy.privatePractice ?? policy.privatePracticeTemplate)?.rewards;
   if (rewards === undefined) return problems;
   let programId: string;
@@ -106,17 +120,16 @@ export function installationProblems(db: DatabaseSync, original: Web2NativeOrigi
   return problems;
 }
 
-const authorityWhole = (body: Buffer, { upstreamCaSha256 }: HostIdentities) => createHash("sha256").update(body).digest("hex") === upstreamCaSha256;
+export const authorityWhole = (body: Buffer, { upstreamCaSha256 }: HostIdentities) => createHash("sha256").update(body).digest("hex") === upstreamCaSha256;
 
 /** Each by itself, and how a return, setup or the first start reads it. */
-export const READ_ALONE: [name: RegExp, read: (body: Buffer, identities: HostIdentities) => unknown][] = [
+export const READ_ALONE: [name: RegExp, read: (body: Buffer) => unknown][] = [
   [/^state\/wizard\/web2-signing-sidecar\.json$/, body => returnedPublishing(body.toString("utf8"))],
   [/^state\/wizard\/web2-activation-sidecar\.json$/, body => returnedActivation(body.toString("utf8"))],
   [/^state\/wizard\/ens-mirror\/web2-ens-mirror-original\.json$/, body => savedEnsMirror(json(body))],
   [/^state\/wizard\/telegram-bot\/state\.json$/, body => savedTelegramState(body.toString("utf8"))],
   [/^setup\/public\/host-[a-f0-9]{16}\/provision\.json$/, body => returnedHost(body.toString("utf8"))],
   [/^keys\/roles\/service-auth\.txt$/, body => requireServiceCredential(body)],
-  [/^state\/inputs\/upstream-ca\.crt$/, (body, identities) => assert(authorityWhole(body, identities))],
 ];
 
 /** Lays files in a private folder and lets the site's own reader open it there. A full disk or a
@@ -149,15 +162,15 @@ async function opens<T>(work: string, files: [name: string, body: string | Buffe
  * checked. `files` holds their bytes as they went into the copy. `work` is a private folder of this copy: the
  * Wizard's own readers take a folder, so its records are laid there. No key is. */
 export async function damagedTogether(files: ReadonlyMap<string | undefined, Buffer>, work: string,
-  identities: HostIdentities, site: CopiedSite | undefined, renewed: boolean, primaryChoice?: PrimaryChoice) {
+  identities: HostIdentities | undefined, site: CopiedSite | undefined, renewed: boolean, primaryChoice?: PrimaryChoice) {
   const damaged = new Set<string>(), unchecked = new Set<string>();
   /** The signed file of the .eth name, if a return would not find it whole. */
   let nameless: string | undefined;
   const certificate = files.get(CERTIFICATE), key = files.get(KEY), authority = files.get(AUTHORITY);
   // A damaged authority is named above, and says nothing about the certificate.
-  if (certificate && authority && authorityWhole(authority, identities) && !reads(() => requireServerCertificate(certificate, authority, identities.hostname))) damaged.add(CERTIFICATE);
+  if (certificate && authority && identities && authorityWhole(authority, identities) && !reads(() => requireServerCertificate(certificate, authority, identities.hostname))) damaged.add(CERTIFICATE);
   else if (certificate && key && !certificateFits(key, certificate)) damaged.add(KEY);
-  if (site && !reads(() => requireHostIdentities(identities, new URL(site.origin).hostname))) damaged.add(IDENTITIES);
+  if (site && (!identities || !reads(() => requireHostIdentities(identities, new URL(site.origin).hostname)))) damaged.add(IDENTITIES);
 
   /** As the first start finds them: the return has changed some. */
   async function starts(names: string[], open: (directory: string) => Promise<unknown>) {
@@ -202,7 +215,15 @@ export async function damagedTogether(files: ReadonlyMap<string | undefined, Buf
   const [credential, request, proof] = NEEDED_TO_POST.map(name => files.get(name)), record = files.get(APPROVED_INPUTS);
   if (site?.approval && !renewed && credential && request && proof && record) {
     const names = { credential: CREDENTIAL, request: NEEDED_TO_POST[1]!, proof: NEEDED_TO_POST[2]!, record: APPROVED_INPUTS };
+    // verifyAttendedRole reads the proof with readPrivateJSON's default bound.
+    if (proof.length > 2 ** 20) damaged.add(names.proof);
     for (const part of refusedApproval(site.approval, site.installationId, { credential, request, proof, record })) damaged.add(names[part]);
+  } else if (site?.approval && !renewed && credential && record && !request && !proof) {
+    // Manual delivery binds its credential directly to the installed registration.
+    try {
+      const { r } = authenticateInstalledWeb2ManagedServiceInputs(JSON.parse(record.toString()), site.approval.inputsTrust, site.installationId);
+      if (r.credential.sha256 !== "0x" + createHash("sha256").update(credential).digest("hex")) damaged.add(CREDENTIAL);
+    } catch { damaged.add(APPROVED_INPUTS); }
   }
 
   // The .eth name itself is in another file, but the label of its key is only in the signed one.
