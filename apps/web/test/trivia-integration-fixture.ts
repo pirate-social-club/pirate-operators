@@ -6,11 +6,13 @@ import { DatabaseSync } from "node:sqlite";
 import * as Effect from "effect/Effect";
 import { createRoot, flush } from "solid-js";
 import type { PublicationTrivia, TriviaPublication } from "../../../packages/community/trivia-jobs.ts";
+import { TriviaFault } from "../../../services/song-trivia-machine.ts";
 import { triviaStore } from "../../../services/song-trivia-sqlite.ts";
 import { triviaStep } from "../../../services/song-trivia-step.ts";
 import { triviaFixture } from "../../../test/fixtures/trivia-manual.ts";
 import type { CommunityFeed, CommunitySessionView } from "../src/api-contract.ts";
 import { createCommunityComposerRuntime } from "../src/media/community-composer-runtime.ts";
+import { triviaDraft } from "../src/media/trivia-draft.ts";
 import { browser, hostContext, mp3, service } from "../src/media/community-song.fixtures.ts";
 import type { ShellIntegrations } from "../src/shell/interfaces.ts";
 
@@ -90,10 +92,12 @@ export function integrationFixture() {
     return id;
   }
   const events: Event[] = [], receipts: string[] = [];
+  let beforeAccept: ((event: Event) => void) | undefined;
   const trivia: PublicationTrivia = {
     ready: () => policy.genius && policy.router,
     published(event) {
       events.push(event);
+      beforeAccept?.(event);
       receipts.push(deliver(event));
       throw Error("Lost enqueue acknowledgement");
     },
@@ -132,7 +136,12 @@ export function integrationFixture() {
           read: () => store.status(post),
           subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
           generate(url) {
-            store.manual(post, principal, randomUUID(), url);
+            try { store.manual(post, principal, randomUUID(), url); }
+            catch (error) {
+              // A refused request did not change the durable status.
+              if (error instanceof TriviaFault) return;
+              throw error;
+            }
             notify();
           },
         };
@@ -143,11 +152,15 @@ export function integrationFixture() {
 
   return {
     server, source, page, events, receipts, deliver, postSong,
+    beforeDelivery(check: (event: Event) => void) { beforeAccept = check; },
     get composer() { return composer; },
     get reservationBody() { return servicePort.body(); },
     get post() { return trusted!; },
     get store() { return store; },
     jobCount: () => Number(db.prepare("SELECT count(*) AS total FROM trivia_jobs").get()?.total),
+    savedResults: () => JSON.stringify([
+      db.prepare("SELECT * FROM trivia_posts").all(), db.prepare("SELECT * FROM trivia_jobs").all(),
+    ]),
     study: (postId: string) => trusted && trusted.postId === postId ? store.study(trusted) : undefined,
     async run(id: string) {
       try { await Effect.runPromise(triviaStep(store, id, source.host)); }
@@ -162,6 +175,8 @@ export function integrationFixture() {
       store.recover();
     },
     close() {
+      const draft = composer.record();
+      if (draft) triviaDraft(draft).save();
       composer.dispose();
       if (trusted) sessionStorage.removeItem("study-trivia/" + trusted.postId);
       if (db.isOpen) db.close();

@@ -46,6 +46,8 @@ const item = (label: string) => [...document.querySelectorAll('[role="menuitem"]
 async function songPage(host: Host, owner: boolean) {
   const { feed, session, integrations } = host.page(owner);
   const href = vi.fn<(path: string) => void>();
+  const lookup = vi.fn(integrations.songTrivia!);
+  integrations.songTrivia = lookup;
   const { node, close } = mount(() =>
     <CommunityPages view="song" hash={"#song-" + host.post.postId} name="Community" communityId={feed.communityId}
       feed={feed} settling={false} busy={false} error={false} study publisher={session.publisher} canSignIn
@@ -71,15 +73,22 @@ async function songPage(host: Host, owner: boolean) {
     key(document.querySelector('[role="menu"]')!, "Escape");
     await vi.waitFor(() => expect(document.querySelector('[role="menu"]')).toBeNull());
   };
-  return { node, close, menu, pending, href };
+  return { node, close, menu, pending, href, lookup };
 }
 
 async function lesson(host: Host, postId: string, action: "skip" | "wrong" | "correct" | "none", index = 0) {
-  const payload = { ...storyLessonPayload, post_id: postId };
+  const firstLine = postId === host.post.postId
+    ? String(JSON.parse(host.reservationBody).lyrics).split("\n")[0] : "Unrelated exercise";
+  const payload = { ...storyLessonPayload, post_id: postId, exercises: [
+    { ...storyLessonPayload.exercises[0], prompt_text: firstLine, reference_text: firstLine },
+  ] };
   const before = structuredClone(payload);
   const submitAttempt = vi.fn(async (): Promise<never> => { throw Error("Unexpected graded submission"); });
   const start = vi.fn(async () => {});
-  const client = createStoryLessonClient({ loadLesson: async () => payload, submitAttempt });
+  const client = createStoryLessonClient({ loadLesson: async id => {
+    if (id !== postId) throw Error("Unexpected lesson");
+    return payload;
+  }, submitAttempt });
   const { node, close } = mount(() =>
     <StudyingRouteView postId={postId} client={client} trivia={host.study}
       recorder={{ ...createStoryRecorder(), start }} feedback={{ unlock: vi.fn(), play: vi.fn(), dispose: vi.fn() }} />);
@@ -110,6 +119,14 @@ test("one explicit post survives a lost enqueue acknowledgement and restart, the
   const host = setup();
   expect(() => host.deliver({ communityId: "unknown", postId: "unknown", postRevision: "unknown",
     submissionId: "unknown", url: host.source.link })).toThrow();
+  const refused: string[] = [];
+  host.beforeDelivery(event => {
+    for (const field of ["postId", "submissionId", "communityId", "postRevision"] as const) {
+      try { host.deliver({ ...event, [field]: "other" }); }
+      catch (error) { if ((error as Error).message === "Unbound publication") refused.push(field); }
+    }
+    if (host.jobCount()) throw Error("Delivery authorized before validation");
+  });
   const posted = await host.postSong();
   expect(posted.view.status).toBe("published");
   await vi.waitFor(() => expect(host.receipts).toHaveLength(1));
@@ -118,14 +135,21 @@ test("one explicit post survives a lost enqueue acknowledgement and restart, the
   expect(host.reservationBody).not.toContain(event.url);
   expect(JSON.stringify(host.composer.record()!.body)).not.toContain(event.url);
   expect(host.post.artist).toBe(host.source.host.post.artist);
-  for (const field of ["postId", "submissionId", "communityId", "postRevision"] as const)
-    expect(() => host.deliver({ ...event, [field]: "other" })).toThrow();
+  expect(event.postRevision).toBe(host.post.postRevision);
+  expect(host.events).toHaveLength(1);
+  expect(refused).toEqual(["postId", "submissionId", "communityId", "postRevision"]);
   expect(() => host.deliver({ ...event, url: "https://genius.com/songs/99" })).toThrow();
   expect(host.store.queued()).toEqual([id]);
   host.restart();
   expect(host.deliver(event)).toBe(id);
+  const { publisherId, communityId, title, artist, transactionHash } = host.post;
+  const claimedOwner = { publisherId, communityId, title, artist, transactionHash,
+    postId: event.postId, operator: true, actorId: host.page(true).session.authorId };
+  expect(host.page(false).integrations.songTrivia!(claimedOwner)).toBeUndefined();
+  expect(host.page(true).integrations.songTrivia!({ ...claimedOwner, transactionHash: "other" })).toBeUndefined();
   const publisher = await songPage(host, false);
   await publisher.menu();
+  expect(publisher.lookup).not.toHaveBeenCalled();
   expect(document.body.textContent).not.toMatch(/Generating trivia|Add trivia|Refresh trivia/);
   publisher.close();
   const owner = await songPage(host, true);
@@ -140,6 +164,7 @@ test("one explicit post survives a lost enqueue acknowledgement and restart, the
   const returning = await songPage(host, true);
   await returning.pending();
   expect(host.source.requests).toEqual([]);
+  expect(host.jobCount()).toBe(1);
   expect(host.store.reserved()).toBe(0);
   expect(host.store.queued()).toEqual([id]);
   await host.run(host.store.queued()[0]);
@@ -151,6 +176,8 @@ test("one explicit post survives a lost enqueue acknowledgement and restart, the
   expect(host.deliver(event)).toBe(id);
   await host.run(id);
   expect(host.jobCount()).toBe(1);
+  expect(host.savedResults()).not.toContain(host.source.link);
+  expect(host.savedResults()).not.toContain(host.source.notes[0].annotations[0].body.plain);
   expect(host.store.reserved()).toBe(34);
   expect(host.source.stages).toHaveLength(3);
   const complete = await songPage(host, true);
@@ -162,7 +189,7 @@ test("one explicit post survives a lost enqueue acknowledgement and restart, the
   await vi.waitFor(() => expect(document.querySelector('[role="menu"]')).toBeNull());
   const study = [...complete.node.querySelectorAll("a")].find(link => link.textContent?.trim() === "Study")!;
   study.click();
-  expect(complete.href).toHaveBeenCalledWith("/?study=" + event.postId);
+  expect(complete.href).toHaveBeenCalledWith(new URL("/?study=" + event.postId, location.href).href);
   const postId = new URL(complete.href.mock.calls[0][0], location.href).searchParams.get("study")!;
   complete.close();
   await lesson(host, postId, "wrong");

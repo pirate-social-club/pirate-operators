@@ -11,12 +11,14 @@ interface Simulation {
 
 async function bounded(ports: Simulation, request: Parameters<Completion>[0], model: string, signal: AbortSignal) {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const interrupted = Promise.withResolvers<never>();
-  const abort = () => interrupted.reject(new TriviaFault("denied"));
+  let abort!: () => void;
+  const interrupted = new Promise<never>((_, reject) => {
+    abort = () => reject(new TriviaFault("denied"));
+  });
   signal.addEventListener("abort", abort, { once: true });
   try {
     return await Promise.race([
-      interrupted.promise,
+      interrupted,
       ports.complete({ ...request, model }),
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new TriviaFault("provider")), 15_000);
