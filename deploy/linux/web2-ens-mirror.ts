@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstat, mkdir, readFile } from "node:fs/promises";
+import { lstat, mkdir, opendir, readFile } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import { dirname, isAbsolute, join } from "node:path";
 import {
@@ -158,6 +158,29 @@ export async function readSignedWeb2EnsMirrorAdmission(input: {
     installationId: input.installationId,
     canonicalOrigin: input.canonicalOrigin,
   });
+}
+
+/** A cancelled proposal can replace the signed reference to the last
+ * switch's source. Locate its original bytes under setup's private ENS
+ * directory. Only the journal pin identifies them, never a matching CID. */
+export async function findRetainedEnsAdmission(installedFile: string, matchesPin: (sha256: string) => boolean) {
+  const root = dirname(dirname(installedFile));
+  insist(isAbsolute(root) && /\/ens\/[0-9a-f]{16}\/admission\.json$/.test(installedFile),
+    "ens_mirror_verify_published_admission", 409);
+  await privateDirectory(root);
+  for await (const entry of await opendir(root)) {
+    if (!entry.isDirectory() || !/^[0-9a-f]{16}$/.test(entry.name)) continue;
+    const directory = join(root, entry.name);
+    const file = join(directory, "admission.json");
+    await privateDirectory(directory);
+    const bytes = await readPrivateBytes(file, MAX_ADMISSION_BYTES).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (!bytes) continue;
+    const sha256 = hash(bytes);
+    if (matchesPin(sha256)) return { file, sha256 };
+  }
+  throw new CommunityError("ens_mirror_verify_published_admission", 409);
 }
 
 /** Reviewed release-binding consumer for COMMUNITY_MIRRORS_JSON. Preserves all

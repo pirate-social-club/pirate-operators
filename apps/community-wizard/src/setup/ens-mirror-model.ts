@@ -88,6 +88,7 @@ export function ensRenewalAlert(view: Web2EnsMirrorView): string | undefined {
   if (!view.published) return undefined;
   if (view.targetIssue) {
     const issue = {
+      "retry-published": "Publish the current page again to resume renewal. The update will still wait.",
       "prior-update": view.canConfirmCurrent
         ? "The name points to the published page again. Confirm it to resume renewal." +
           (view.checkedListener?.rootCid === view.published.rootCid ? "" : " The update will still wait.")
@@ -124,6 +125,7 @@ export interface EnsPublishInput {
   expectedRootCid: string;
   expectedCarSha256: string;
   expectedWaitingRootCid?: string;
+  retryWhileWaitingFor?: string;
 }
 
 export interface EnsPageState {
@@ -142,7 +144,8 @@ export interface EnsPageState {
 /** Null without a name: it is chosen in host setup and never entered here. */
 export function ensPageState(view: Web2EnsMirrorView | null | undefined): EnsPageState | null {
   if (!view?.ens) return null;
-  const waiting = view.canConfirmCurrent ? view.checkedListener : null;
+  const republish = view.targetIssue === "retry-published";
+  const waiting = view.canConfirmCurrent || republish ? view.checkedListener : null;
   const page = waiting ? view.published : view.checkedListener;
   const outcome = view.check?.outcome;
   // Keep the retry for a previously published page during an outage.
@@ -180,7 +183,9 @@ export function ensPageState(view: Web2EnsMirrorView | null | undefined): EnsPag
             expectedEns: view.ens,
             expectedRootCid: page.rootCid,
             expectedCarSha256: page.carSha256,
-            ...(waiting && { expectedWaitingRootCid: waiting.rootCid }),
+            ...(waiting && (republish
+              ? { retryWhileWaitingFor: waiting.rootCid }
+              : { expectedWaitingRootCid: waiting.rootCid })),
           },
         }
       : {}),
