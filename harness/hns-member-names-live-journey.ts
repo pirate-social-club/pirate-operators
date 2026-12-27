@@ -550,6 +550,7 @@ async function main(): Promise<void> {
       ) as PrepareNewTldZoneResult;
       assert.equal(dryOut.dryRun, true);
       assert.equal(dryOut.action, "planned");
+      assert.equal(dryOut.hnsRecords, null, `prepare dry-run must omit hnsRecords until --execute creates DS`);
       assert.equal((await pdns.client.getZone(`${tld}.`)).status, 404, `prepare dry-run must not write ${tld}. to PowerDNS`);
 
       const execOut = JSON.parse(
@@ -559,6 +560,7 @@ async function main(): Promise<void> {
       ) as PrepareNewTldZoneResult;
       assert.equal(execOut.dryRun, false);
       assert.equal(execOut.action, "created");
+      assert.ok(execOut.hnsRecords, `prepare --execute must return complete hnsRecords including DS`);
       const sha256Ds = execOut.dsRecords.filter((d) => d.digestType === 2);
       assert.equal(sha256Ds.length, 1);
       const ds = sha256Ds[0]!;

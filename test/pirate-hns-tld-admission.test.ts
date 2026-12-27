@@ -829,7 +829,42 @@ test("Safe live TLD move copies all records + club.<tld>, blocks cutover on mism
     assert.deepEqual(readyMove.rollbackSnapshot.oldHnsResource, oldHnsResource);
     assert.equal(readyMove.rollbackSnapshot.copiedZoneRecords.length, 2);
 
-    // Review-3 Item 4: `prepareNewTldZone` defaults to dryRun (0 DNS writes) and creates/signs a brand-new names-only TLD with `--execute`!
+    // Review-3 Item 4 & Review-4 Items 1–2: `prepareNewTldZone` defaults to dryRun (0 DNS writes, omits incomplete hnsRecords
+    // until `--execute` produces DS), refuses in-bailiwick NS without glue and foreign-TLD glue, and creates/signs with `--execute`.
+    await assert.rejects(
+      () =>
+        prepareNewTldZone({
+          tld: "newsecondtld",
+          pdns,
+          nameservers: ["ns1.newsecondtld."],
+          glue: [],
+        }),
+      /in_bailiwick_nameserver_requires_glue/,
+    );
+    await assert.rejects(
+      () =>
+        prepareNewTldZone({
+          tld: "newsecondtld",
+          pdns,
+          nameservers: ["ns1.newsecondtld."],
+          glue: [{ name: "ns1.othertld.", type: "A", address: "203.0.113.10" }],
+        }),
+      /glue_outside_zone/,
+    );
+    await assert.rejects(
+      () =>
+        prepareNewTldZone({
+          tld: "newsecondtld",
+          pdns,
+          nameservers: ["ns1.newsecondtld."],
+          glue: [
+            { name: "ns1.newsecondtld.", type: "A", address: "203.0.113.10" },
+            { name: "ns2.newsecondtld.", type: "A", address: "203.0.113.11" },
+          ],
+        }),
+      /glue_not_in_nameservers/,
+    );
+
     const prepDry = await prepareNewTldZone({
       tld: "newsecondtld",
       pdns,
@@ -840,8 +875,9 @@ test("Safe live TLD move copies all records + club.<tld>, blocks cutover on mism
     assert.equal(prepDry.dryRun, true);
     assert.equal(prepDry.action, "planned");
     assert.equal(pdnsServer.zones.has("newsecondtld."), false, "prepareNewTldZone dry-run must not write to PowerDNS");
-    assert.ok(prepDry.hnsRecords.some((r) => r.type === "GLUE4" && r.ns === "ns1.newsecondtld." && r.address === "203.0.113.10"));
-    assert.ok(prepDry.hnsRecords.some((r) => r.type === "NS" && r.ns === "ns2.external.example."));
+    assert.equal(prepDry.hnsRecords, null, "dry-run must omit hnsRecords until --execute produces DS");
+    assert.match(prepDry.note ?? "", /--execute/);
+    assert.match(prepDry.note ?? "", /DS/);
 
     const prepExec = await prepareNewTldZone({
       dryRun: false,
@@ -854,6 +890,9 @@ test("Safe live TLD move copies all records + club.<tld>, blocks cutover on mism
     assert.equal(prepExec.dryRun, false);
     assert.equal(prepExec.action, "created");
     assert.equal(pdnsServer.zones.has("newsecondtld."), true);
+    assert.ok(prepExec.hnsRecords, "execute run must emit complete Handshake records including DS");
+    assert.ok(prepExec.hnsRecords.some((r) => r.type === "GLUE4" && r.ns === "ns1.newsecondtld." && r.address === "203.0.113.10"));
+    assert.ok(prepExec.hnsRecords.some((r) => r.type === "NS" && r.ns === "ns2.external.example."));
     assert.ok(prepExec.hnsRecords.some((r) => r.type === "DS" && r.digestType === 2));
   } finally {
     await pdnsServer.close();

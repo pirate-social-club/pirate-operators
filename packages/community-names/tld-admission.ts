@@ -1567,8 +1567,10 @@ export interface PrepareNewTldZoneResult {
   readonly zonePolicy: StaticZonePolicy;
   readonly plannedRrsets: ZoneRrset[];
   readonly dsRecords: DsRecord[];
-  /** Handshake resource records (NS, GLUE4/GLUE6, and SHA-256 DS once executed) to enter on Handshake. */
-  readonly hnsRecords: HnsUpdateRecord[];
+  /** Complete Handshake resource records (NS, GLUE4/GLUE6, and SHA-256 DS).
+   * Always `null` during dry-run because the DNSSEC DS record does not exist until `--execute`. */
+  readonly hnsRecords: HnsUpdateRecord[] | null;
+  readonly note?: string;
 }
 
 /** Create and DNSSEC-sign the first authoritative DNS zone for a new TLD (names-only or with entrance)
@@ -1589,6 +1591,25 @@ export async function prepareNewTldZone(input: PrepareNewTldZoneInput): Promise<
     type: g.type,
     address: g.type === "A" ? decodeA(encodeA(g.address.trim())) : decodeAAAA(encodeAAAA(g.address.trim())),
   }));
+
+  const isUnderZone = (fqdn: string): boolean => fqdn === zone || fqdn.endsWith(`.${zone}`);
+  const nsSet = new Set(normalizedNs);
+  for (const g of normalizedGlue) {
+    if (!isUnderZone(g.name)) {
+      throw new Error(`glue_outside_zone: glue record ${g.name} is outside zone ${zone}`);
+    }
+    if (!nsSet.has(g.name)) {
+      throw new Error(`glue_not_in_nameservers: glue record ${g.name} is not listed in nameservers`);
+    }
+  }
+  const glueNames = new Set(normalizedGlue.map((g) => g.name));
+  for (const ns of normalizedNs) {
+    if (isUnderZone(ns) && !glueNames.has(ns)) {
+      throw new Error(
+        `in_bailiwick_nameserver_requires_glue: nameserver ${ns} is under ${zone} and requires an A or AAAA glue record`,
+      );
+    }
+  }
 
   const zonePolicy: StaticZonePolicy = {
     zone,
@@ -1616,7 +1637,6 @@ export async function prepareNewTldZone(input: PrepareNewTldZoneInput): Promise<
 
   // Build Handshake delegation records: in-bailiwick nameservers with glue use GLUE4/GLUE6;
   // out-of-bailiwick nameservers without glue use NS.
-  const glueNames = new Set(normalizedGlue.map((g) => g.name));
   const baseHnsRecords: HnsUpdateRecord[] = [
     ...normalizedNs.filter((ns) => !glueNames.has(ns)).map((ns) => ({ type: "NS" as const, ns })),
     ...normalizedGlue.map((g) =>
@@ -1636,13 +1656,17 @@ export async function prepareNewTldZone(input: PrepareNewTldZoneInput): Promise<
       zonePolicy,
       plannedRrsets: compiled.rrsets,
       dsRecords: [],
-      hnsRecords: baseHnsRecords,
+      hnsRecords: null,
+      note: "Dry run only: the DNSSEC zone has not been created yet, so the DS record is missing. Re-run with --execute to create/sign the zone and print the complete Handshake records including DS.",
     };
   }
 
   const receipt = await publishSignedZone(input.pdns, zonePolicy, [], { deletionPolicy: "managed-only" });
   const sha256Ds = receipt.dsRecords.filter((d) => d.digestType === 2);
   const dsForHns = sha256Ds.length > 0 ? sha256Ds : receipt.dsRecords;
+  if (dsForHns.length === 0) {
+    throw new Error(`missing_dnssec_ds_record: PowerDNS returned no active DS record for ${zone}`);
+  }
   const hnsRecords: HnsUpdateRecord[] = [
     ...baseHnsRecords,
     ...dsForHns.map((ds) => ({
