@@ -10,7 +10,7 @@ import { allocateBuildOutDir, listenerVersion } from "./build-listener.ts";
 import { checkSource, refuseInheritedSource } from "./lib/clean-source.ts";
 import { PACKING } from "./lib/car.ts";
 import { digestAssets } from "./lib/listener-site.ts";
-import { readAssets, memberBudget, MEMBER_HOME_JS_BUDGET_BYTES, type MemberInventory } from "./lib/member-bundle.ts";
+import { readAssets, memberBudget, type MemberInventory } from "./lib/member-bundle.ts";
 import { sha256Hex, staticGraph, type ViteManifest } from "./lib/release.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -87,6 +87,7 @@ export async function buildMemberBundle(input: { sourceCommit: string; outDir: s
     return { sourceCommit, version, homeGzipBytes, inventorySha256: sha256Hex(json),
       packerSha256: sha256Hex(await readFile(join(outDir, "pack-member.mjs"))),
       initialJsGzipBytes: budget.totalGzipBytes, withinBudget: budget.withinBudget,
+      withCheckerJsLimitGzipBytes: budget.withChecker.limitGzipBytes,
       withCheckerJsGzipBytes: budget.withChecker.totalGzipBytes, withinBudgetWithChecker: budget.withChecker.withinBudget };
   } catch (error) {
     await rm(outDir, { recursive: true, force: true });
@@ -107,5 +108,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   checkSource(sourceCommit);
   console.log(JSON.stringify(built));
   if (!built.withinBudgetWithChecker)
-    throw new Error(`build_refused:member_home_with_checker_js_budget_exceeded:${built.withCheckerJsGzipBytes}>${MEMBER_HOME_JS_BUDGET_BYTES}`);
+    throw new Error(`build_refused:member_home_with_checker_js_budget_exceeded:${built.withCheckerJsGzipBytes}>${built.withCheckerJsLimitGzipBytes}`);
 }

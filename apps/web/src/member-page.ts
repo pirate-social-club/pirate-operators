@@ -2,6 +2,7 @@
 // early reads wait for the first address check. Preloaded modules are inert.
 import "./abort-signal-any.ts";
 import { addressBinary, addressPath, checkAddressAnswer } from "../../../packages/community/phone-address.ts";
+import { identity } from "../../../packages/community/member-reads.ts";
 import { namedHost } from "../../../packages/community/named-host.ts";
 
 const html = { ...document.documentElement.dataset };
@@ -169,13 +170,22 @@ function changed() {
 const guarded: NonNullable<Window["pirateAddressGuard"]> = async (send, input, options) => {
   const request = new URL(String(input));
   if (request.origin !== origin) throw new Error("unexpected_member_service");
-  const signal = active.signal;
-  await confirmAddress(request.pathname.startsWith("/api/named/"));
+  const signal = options?.signal ? AbortSignal.any([active.signal, options.signal]) : active.signal;
   signal.throwIfAborted();
-  options?.signal?.throwIfAborted();
+  const check = confirmAddress(request.pathname.startsWith("/api/named/"));
+  // A caller can leave the queue without cancelling confirmation for the rest.
+  if (checking && options?.signal) {
+    let cancel!: () => void;
+    const cancelled = new Promise<never>((_, reject) => {
+      cancel = () => reject(signal.reason);
+      signal.addEventListener("abort", cancel, { once: true });
+    });
+    try { await Promise.race([check, cancelled]); }
+    finally { signal.removeEventListener("abort", cancel); }
+  } else await check;
+  signal.throwIfAborted();
   try {
-    const response = await send(input, { ...options, signal: options?.signal
-      ? AbortSignal.any([signal, options.signal]) : signal });
+    const response = await send(input, { ...options, signal });
     signal.throwIfAborted();
     if (response.ok && ["/.well-known/pirate-client.json", "/api/public/community", "/api/feed"].includes(request.pathname)) {
       const boot = await response.clone().json();
@@ -189,10 +199,42 @@ const guarded: NonNullable<Window["pirateAddressGuard"]> = async (send, input, o
     signal.throwIfAborted();
     return response;
   } catch (error) {
-    if (!signal.aborted && !options?.signal?.aborted) void confirmAddress(true).catch(stop);
+    if (!signal.aborted) void confirmAddress(true).catch(stop);
     throw error;
   }
 };
+
+// Only an untouched opening failure may reload the tab. A manual retry
+// cancels even a probe still waiting for an address check.
+const untouched = new AbortController();
+for (const event of ["pointerdown", "click", "keydown", "input", "change", "submit", "play", "hashchange", "popstate", "pagehide"])
+  addEventListener(event, () => untouched.abort(), { capture: true, signal: untouched.signal });
+addEventListener("pirate-opening-failed", event => {
+  const shown = (event as CustomEvent<() => boolean>).detail;
+  const current = () => !stopped && !untouched.signal.aborted && shown();
+  let delay = 4000;
+  async function check() {
+    if (!current()) return;
+    try {
+      // Only the app serves this description. Its opening reads never ask for it.
+      const response = await guarded(fetch, origin + identity, {
+        credentials: "omit", cache: "no-store", redirect: "error", referrerPolicy: "no-referrer",
+        signal: AbortSignal.any([untouched.signal, AbortSignal.timeout(10_000)]),
+      });
+      if (response.status >= 400 && response.status < 500 && ![408, 429].includes(response.status)) return;
+      const community = response.ok && await response.json();
+      if (community?.schema === "pirate.community-config/4" && community.communityId === communityId &&
+          current() && !document.hidden) {
+        history.replaceState({ ...history.state, pirateReload: Date.now() }, "");
+        location.reload();
+        return;
+      }
+    } catch { /* A lost probe leaves the member's retry button alone. */ }
+    if (current()) setTimeout(check, delay = Math.min(delay * 2, 30_000));
+  }
+  const remaining = Number(history.state?.pirateReload ?? 0) + 60_000 - Date.now();
+  setTimeout(check, Math.max(delay, remaining));
+}, { once: true, signal: untouched.signal });
 
 function start() {
   if (stopped) return;
@@ -201,6 +243,7 @@ function start() {
   status.querySelector<HTMLElement>("[data-feed-skeleton]")!.hidden = false;
   message.parentElement!.hidden = true;
   window.pirateAddressGuard = guarded;
+  window.pirateAddressRetry = () => wake?.();
   window.pirateMediaWait = tap => {
     if (!stopped && !checking && performance.now() < expires) return;
     // Give the element its user gesture now, without asking the service
@@ -218,8 +261,9 @@ function start() {
     script.type = "module";
     script.src = src;
     if (required) {
-      script.onerror = () => { if (!stopped) showFailure("This page could not be loaded."); };
-      script.onload = () => { if (!stopped) status.remove(); };
+      const deadline = setTimeout(() => !stopped && showFailure("This page is taking longer than usual."), 15_000);
+      script.onerror = () => { clearTimeout(deadline); if (!stopped) showFailure("This page could not be loaded."); };
+      script.onload = () => { clearTimeout(deadline); if (!stopped) status.remove(); };
     }
     document.head.append(script);
   };

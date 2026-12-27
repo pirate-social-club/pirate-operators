@@ -49,7 +49,8 @@ try {
           return web2Owner.signMessage({ message });
         },
       });
-      process.stdout.write(JSON.stringify({ rootCid: site.rootCid, ...result }));
+      assert.deepEqual(application.uploads, { audio: 1, seals: 1, video: 1 });
+      process.stdout.write(JSON.stringify({ rootCid: site.rootCid, uploads: application.uploads, ...result }));
     } finally { await site.close(); }
   } finally { await app.close(); }
 } finally {

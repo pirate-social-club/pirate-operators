@@ -80,6 +80,26 @@ test("the static destination stays fixed across answers, paths, storage and late
   expect(() => publicPlaybackAccess(audio, "0x" + "b".repeat(64))).toThrow();
 });
 
+// Returning a generic status at headers would lose the distinction between
+// a missing song and a gateway 404, or a policy conflict and a missing clip.
+test("a packed public refusal keeps its structured code when the body arrives", async () => {
+  document.documentElement.setAttribute("data-community-origin", "https://community.eth");
+  try {
+    const { get } = await load(service);
+    const { mediaClient } = await import("../src/media/client.ts");
+    send.mockResolvedValueOnce(Response.json({ error: "public_song_not_found" }, { status: 404 }));
+    await expect(get("/api/public/posts/" + postId)).rejects.toMatchObject({
+      status: 404, code: "public_song_not_found",
+    });
+    send.mockResolvedValueOnce(Response.json({ error: "dance_private_configuration_changed" }, { status: 409 }));
+    await expect(mediaClient(() => "").linked("00000000-0000-4000-8000-000000000001")).rejects.toMatchObject({
+      status: 409, code: "dance_private_configuration_changed",
+    });
+  } finally {
+    document.documentElement.removeAttribute("data-community-origin");
+  }
+});
+
 test("an alternate gets no private reads, writes, disguised paths or private headers", async () => {
   const { get, post, putAudio } = await load(service);
   const { mediaClient } = await import("../src/media/client.ts");

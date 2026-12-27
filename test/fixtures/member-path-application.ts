@@ -48,6 +48,7 @@ export async function mountMemberApp(f: Awaited<ReturnType<typeof ingressFixture
     },
   };
   const interruption = Promise.withResolvers<number>();
+  const uploads = { audio: 0, seals: 0, video: 0 };
   let interrupted = false;
   f.setApplicationHandler(async (req, res) => {
     try {
@@ -55,6 +56,10 @@ export async function mountMemberApp(f: Awaited<ReturnType<typeof ingressFixture
       const path = req.url!, method = req.method!;
       const headers = new Headers();
       for (let i = 0; i < req.rawHeaders.length; i += 2) headers.append(req.rawHeaders[i], req.rawHeaders[i + 1]);
+      // Count requests reaching the application, independently of browser retries.
+      if (method === "PUT" && path.endsWith("/audio")) uploads.audio++;
+      if (method === "POST" && path.endsWith("/seal")) uploads.seals++;
+      if (method === "PUT" && path.endsWith("/upload")) uploads.video++;
       if (!interrupted && method === "PUT" && path.endsWith("/audio")) {
         req.once("data", () => {
           // Drop access at Caddy between pieces. Leave the application's
@@ -82,6 +87,7 @@ export async function mountMemberApp(f: Awaited<ReturnType<typeof ingressFixture
     }
   });
   return {
+    uploads,
     outage: interruption.promise,
     async publishSong(jobId: string, submissionId: string) {
       assert(jobs.some(m => "jobId" in m && m.jobId === jobId));
