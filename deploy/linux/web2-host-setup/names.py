@@ -4,7 +4,7 @@ import os
 import stat
 
 from web2_host_setup_base import Stop, require
-from web2_host_setup_choices import closed, ens_name, hns_name
+from web2_host_setup_choices import closed, ens_name, hns_name, pinned
 from web2_host_setup_record import Record
 
 LATER = "The names are fixed now. A name can be added only together with a new release."
@@ -23,31 +23,69 @@ class NamesSteps(Record):
 
     def ask_names(self):
         self.names_open()
+        # When the primary and ENS name are known, ens() opens their separate
+        # review after check_names(). Do not offer to overwrite a pending choice.
+        if self.ens_choice() and "hostnameMode" in self.c and "returning" not in self.c:
+            return
         offer = self.offered()
         require(offer, "names_already_in_copy" if "returning" in self.c else "names_already_in_choices")
+        self.names_page(offer)
+        chosen = self.chosen_names(self.keys / "names/names.json", offer)
+        if chosen["hns"]:
+            chosen["redirect"] = self.node("web2-host-compose-cli.ts", "--action", "redirect", "--request", self.request("redirect", {
+                "redirects": str(self.keys / "redirects"), "hnsHostname": chosen["hns"], "serverIpv4": self.c["serverIpv4"]}), installed=True)
+        self.save("names", chosen)
+        print(json.dumps({"status": "names_saved", "hns": chosen["hns"], "ens": chosen["ens"]}), flush=True)
+
+    def names_page(self, offer, **review):
         folder, redirects = self.directory(self.keys / "names"), self.directory(self.keys / "redirects")
         access = folder / "owner-access.txt"
         access.unlink(missing_ok=True)  # A killed page leaves its link, which is dead.
         request = self.request("names", {
             "schema": "pirate.web2-host-names/1", "installationId": self.id, "hostname": self.c["hostname"], "serverIpv4": self.c["serverIpv4"],
-            "offer": offer, "portsClosed": self.h.low_ports_restricted(), "directory": str(folder), "redirects": str(redirects),
+            **review, "offer": offer, "portsClosed": self.h.low_ports_restricted(), "directory": str(folder), "redirects": str(redirects),
             "dist": str(self.release / "wizard"), "frontPort": self.c["ports"]["front"], "innerPort": self.c["ports"]["inner"]})
         print(json.dumps({"status": "names_page_opening", "readThisFile": str(access),
                           "next": "The file holds the link for the owner and exists once the page is open. This command waits until the owner has finished."}), flush=True)
         waiting = Stop("awaiting_names", 3, next="Run the same command again to open the page again.")
         try:
             with self.h.updates.on(self.h.hold_updates):
-                status, _ = self.node("web2-host-names-cli.ts", "--action", "serve", "--request", request, installed=True, allow=(0, 2), seconds=SECONDS)
+                status, response = self.node("web2-host-names-cli.ts", "--action", "serve", "--request", request, installed=True, allow=(0, 2), seconds=SECONDS)
         except KeyboardInterrupt:
             raise waiting from None
         if status == 2:  # Closed before the owner finished.
             raise waiting
-        chosen = self.chosen_names(folder / "names.json", offer)
-        if chosen["hns"]:
-            chosen["redirect"] = self.node("web2-host-compose-cli.ts", "--action", "redirect", "--request", self.request("redirect", {
-                "redirects": str(redirects), "hnsHostname": chosen["hns"], "serverIpv4": self.c["serverIpv4"]}), installed=True)
-        self.save("names", chosen)
-        print(json.dumps({"status": "names_saved", "hns": chosen["hns"], "ens": chosen["ens"]}), flush=True)
+        return response
+
+    def member_review(self, request):
+        """An unanswered review can reopen with the same phone. An interrupted
+        issuance can only continue from its checked, signed record."""
+        selection = request["selection"]
+        held = self.done.get("member_input")
+        if held is not None and "approved" in held:
+            selection["digest"] = pinned(held["approved"])
+            return
+        if not self.asking:
+            require(held is None, "host_setup_ens_member_required",
+                    next="Run setup with --names to resume the same review. A lost identity cannot be replaced.")
+            return
+        require("ens" not in self.done and not any((self.keys / "ens").iterdir()), "host_setup_ens_member_changed")
+        if held is None:
+            require(not os.path.lexists(self.state / "phone"), "host_setup_ens_phone_changed")
+            self.save("member_input", {})  # Reserve exactly one creation, even if the reply is lost.
+        else:
+            require("proposal" in held, "host_setup_ens_phone_changed")
+            selection["proposal"] = pinned(held["proposal"])
+        proposal = self.node("web2-host-compose-cli.ts", "--action", "member-proposal",
+                             "--request", self.request("ens", request), installed=True)
+        selection["proposal"] = pinned(proposal["pin"])
+        self.save("member_input", {"proposal": selection["proposal"]})
+        review = closed(json.loads(self.names_page([], member=proposal["member"])), ("status", "digest", "origins"))
+        require(review["status"] == "done", "host_setup_ens_member_required")
+        selection["digest"] = pinned(review["digest"])
+        self.save("member_input", {"approved": selection["digest"]})
+        self.node("web2-host-compose-cli.ts", "--action", "issue-member",
+                  "--request", self.request("ens", {**request, "selection": {**selection, "origins": review["origins"]}}), installed=True)
 
     def chosen_names(self, path, offer):
         """The service account wrote this file, so check each name again."""

@@ -18,6 +18,16 @@ export interface HostNamesView {
   portsClosed: boolean;
   /** The site already runs, and an upgrade adds the names. */
   upgrade?: true;
+  /** Only a fresh primary with an ENS name can open this separate review. */
+  member?: {
+    native: string;
+    gateway: string;
+    origins: string[];
+    digest?: string;
+    ipv4: string;
+    version: string;
+    communityId: string;
+  };
 }
 
 const label = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?";

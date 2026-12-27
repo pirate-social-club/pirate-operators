@@ -17,7 +17,7 @@ export interface HostNamesFailure {
   kind?: "hns" | "ens";
   text: string;
 }
-type Names = Pick<HostNamesView, "hns" | "ens">;
+type Names = Pick<HostNamesView, "hns" | "ens"> | { origins: string[] } | { digest: string };
 
 const MESSAGES: Record<string, HostNamesFailure> = {
   host_names_hns_invalid: { kind: "hns", text: "Enter a full name like club.example-name." },
@@ -172,6 +172,58 @@ export function SavedNamesPage(props: {
   );
 }
 
+function MemberAddresses(props: {
+  view: HostNamesView;
+  member: NonNullable<HostNamesView["member"]>;
+  failure?: HostNamesFailure;
+  busy: boolean;
+  editing: boolean;
+  onChange: () => void;
+  send: (path: "save" | "finish", names: Names) => void;
+}) {
+  const [native, setNative] = createSignal(props.member.origins.includes(props.member.native));
+  const [gateway, setGateway] = createSignal(props.member.origins.includes(props.member.gateway));
+  const choose = () => props.editing || props.view.state === "choose";
+  return (
+    <SetupShell>
+      <SetupHeading title={choose() ? "Choose member addresses" : "Member addresses"}
+        line="These pages will be able to connect to your community from a phone." />
+      <RecordRow label="Site" wrap value={"https://" + props.view.hostname} />
+      <RecordRow label="Server" value={props.member.ipv4} />
+      <Show when={props.failure}>{(error) => <SetupAlert>{error().text}</SetupAlert>}</Show>
+      <Show when={choose()} fallback={
+        <>
+          <For each={props.member.origins}>{(origin) => <p class="break-all">{origin}</p>}</For>
+          <RecordRow label="Release" wrap value={props.member.version} />
+          <RecordRow label="Site ID" wrap value={props.member.communityId} />
+          <RecordRow label="Digest" wrap value={props.member.digest!} />
+          <Show when={props.view.state !== "done"} fallback={<p role="status">You can close this page.</p>}>
+            <div class="flex flex-wrap justify-end gap-3">
+              <Button disabled={props.busy} onClick={props.onChange} variant="outline">Change</Button>
+              <Button loading={props.busy} onClick={() => props.send("finish", { digest: props.member.digest! })}>
+                Approve addresses
+              </Button>
+            </div>
+          </Show>
+        </>
+      }>
+        <label class="flex gap-2 break-all">
+          <input type="checkbox" checked={native()} disabled={props.busy} onChange={e => setNative(e.currentTarget.checked)} />
+          {props.member.native}
+        </label>
+        <p>Allow this gateway too only if you trust it to serve the member page.</p>
+        <label class="flex gap-2 break-all">
+          <input type="checkbox" checked={gateway()} disabled={props.busy} onChange={e => setGateway(e.currentTarget.checked)} />
+          {props.member.gateway}
+        </label>
+        <Button disabled={!native()} loading={props.busy} onClick={() => {
+          props.send("save", { origins: [props.member.native, ...(gateway() ? [props.member.gateway] : [])] });
+        }}>Review addresses</Button>
+      </Show>
+    </SetupShell>
+  );
+}
+
 export function HostNames() {
   const [snapshot, setSnapshot] = createSignal<Snapshot>();
   const [hns, setHns] = createSignal("");
@@ -214,31 +266,36 @@ export function HostNames() {
       }
     >
       {(current) => (
-        <Show
-          when={current().view.state === "choose" || editing()}
-          fallback={
-            <SavedNamesPage
+        <Show when={current().view.member} fallback={
+          <Show
+            when={current().view.state === "choose" || editing()}
+            fallback={
+              <SavedNamesPage
+                busy={busy()}
+                failure={shown()}
+                onChange={() => {
+                  setShown(undefined);
+                  setEditing(true);
+                }}
+                onFinish={() => send("finish", { hns: current().view.hns, ens: current().view.ens })}
+                view={current().view}
+              />
+            }
+          >
+            <ChooseNamesPage
               busy={busy()}
+              ens={ens()}
               failure={shown()}
-              onChange={() => {
-                setShown(undefined);
-                setEditing(true);
-              }}
-              onFinish={() => send("finish", { hns: current().view.hns, ens: current().view.ens })}
+              hns={hns()}
+              onEns={setEns}
+              onHns={setHns}
+              onSave={() => send("save", { hns: hns().trim() || null, ens: ens().trim() || null })}
               view={current().view}
             />
-          }
-        >
-          <ChooseNamesPage
-            busy={busy()}
-            ens={ens()}
-            failure={shown()}
-            hns={hns()}
-            onEns={setEns}
-            onHns={setHns}
-            onSave={() => send("save", { hns: hns().trim() || null, ens: ens().trim() || null })}
-            view={current().view}
-          />
+          </Show>
+        }>
+          {(member) => <MemberAddresses view={current().view} member={member()} busy={busy()} failure={shown()}
+            editing={editing()} onChange={() => { setShown(undefined); setEditing(true); }} send={send} />}
         </Show>
       )}
     </Show>

@@ -17,7 +17,8 @@ async function run(argv: string[]): Promise<number> {
   // Let the browser receive the reply that says it is finished.
   if (outcome === "done") await new Promise((resolve) => setTimeout(resolve, 2_000));
   await page.close();
-  process.stdout.write(JSON.stringify({ status: outcome }) + "\n");
+  const member = outcome === "done" && page.snapshot().member;
+  process.stdout.write(JSON.stringify({ status: outcome, ...(member && { digest: member.digest, origins: member.origins }) }) + "\n");
   return outcome === "done" ? 0 : 2;
 }
 
