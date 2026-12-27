@@ -81,19 +81,29 @@ export async function saveSongArtwork(
   accountId: string,
   submissionId: string,
   request: Request,
+  expected: string | null = null,
 ) {
   const row = await openSubmission(db, accountId, submissionId);
   const bytes = await boundedArtwork(request);
   const contentType = artworkType(bytes);
   insist(contentType, "artwork_type_unsupported", 415);
   const artwork = { sha256: sha256(bytes), version: crypto.randomUUID() };
+  if (expected !== null) {
+    const { draftArtwork, draftChoices } = JSON.parse(row.metadata_json);
+    insist((draftChoices?.revision ?? "initial") === expected, "song_choices_changed", 409);
+    // A receipt may have been lost after the picture arrived. A matching
+    // retry must not rotate the object or delete the version already chosen.
+    if (draftArtwork?.sha256 === artwork.sha256 &&
+        await media.head(artworkKey(communityId, row.post_id, draftArtwork)))
+      return { revision: expected, artwork: { sha256: artwork.sha256, byteLength: bytes.length } };
+  }
   const key = artworkKey(communityId, row.post_id, artwork);
   const saved = await media.put(key, bytes, { httpMetadata: { contentType } });
   insist(saved, "artwork_not_stored", 503);
-  const choice = await chooseArtwork(db, accountId, submissionId, artwork);
+  const choice = await chooseArtwork(db, accountId, submissionId, artwork, expected);
   await forget(media, communityId, row.post_id, choice.accepted ? choice.replaced : artwork);
-  insist(choice.accepted, "artwork_already_final", 409);
-  return { artwork: { sha256: artwork.sha256, byteLength: bytes.length } };
+  insist(choice.accepted, expected === null ? "artwork_already_final" : "song_choices_changed", 409);
+  return { ...(expected !== null ? { revision: choice.revision } : {}), artwork: { sha256: artwork.sha256, byteLength: bytes.length } };
 }
 
 export async function removeSongArtwork(
@@ -102,12 +112,13 @@ export async function removeSongArtwork(
   communityId: Hex,
   accountId: string,
   submissionId: string,
+  expected: string | null = null,
 ) {
   const row = await openSubmission(db, accountId, submissionId);
-  const choice = await chooseArtwork(db, accountId, submissionId, null);
-  insist(choice.accepted, "artwork_already_final", 409);
+  const choice = await chooseArtwork(db, accountId, submissionId, null, expected);
+  insist(choice.accepted, expected === null ? "artwork_already_final" : "song_choices_changed", 409);
   await forget(media, communityId, row.post_id, choice.replaced);
-  return { artwork: null };
+  return { ...(expected !== null ? { revision: choice.revision } : {}), artwork: null };
 }
 
 export const songArtworkUrl = (postId: string) =>

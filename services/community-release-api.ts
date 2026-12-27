@@ -1,5 +1,6 @@
 import { postingColumns, songPosting, type PostingColumns } from "./posting-steps.ts";
 import { ALIGNMENT_RETRY_MS } from "./karaoke-auto-alignment.ts";
+import { artworkKey } from "../packages/community/song-artwork-version.ts";
 import { saveUploadArtist } from "./song-changes.ts";
 import { CATALOG_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
 import { catalogObligation } from "../packages/community/catalog-outbox.ts";
@@ -97,18 +98,35 @@ export async function communityReleaseApi(
     session = read
       ? await accountSession(request, env.DB, context)
       : await authenticatedWrite(request, env.DB, context);
+  const expected = request.headers.get("x-pirate-song-revision");
   if (item) {
     insist(read,"method_not_allowed",405);
-    const row=await env.DB.withSession("first-primary").prepare(
-      "SELECT * FROM media_submissions WHERE submission_id=? AND account_id=?",
-    ).bind(item[1]!,session.account_id).first<Submission>();
+    // Read the display override and draft together on the primary.
+    const row = await env.DB.withSession("first-primary").prepare(
+      `SELECT s.*,json_extract(k.value,'$.artist') AS artist
+       FROM media_submissions s LEFT JOIN karaoke_state k ON k.key=?||s.post_id
+       WHERE s.submission_id=? AND s.account_id=?`,
+    ).bind(`publicSong:${context.communityId}:`, item[1]!, session.account_id)
+      .first<Submission & { artist: string | null }>();
     insist(row,"submission_not_found",404);
     if(row.upload_state==="uploaded"||row.upload_state==="sealed"){
       const head=await env.MEDIA.head(row.object_key);
       insist(head && head.etag===row.object_etag && head.size===row.audio_bytes &&
         head.customMetadata?.sha256===row.audio_sha256,"sealed_media_missing_or_changed",409);
     }
+    const { draftArtwork, draftChoices } = JSON.parse(row.metadata_json);
+    const choices = {
+      artist: row.artist,
+      artwork: draftArtwork?.sha256 ?? null,
+      // The database and the media store may have been restored separately.
+      artworkMissing: !!draftArtwork &&
+        !(await env.MEDIA.head(artworkKey(context.communityId, row.post_id, draftArtwork))),
+      revision: draftChoices?.revision ?? "initial",
+      artistRemoved: draftChoices?.artistRemoved === 1,
+      artworkRemoved: draftChoices?.artworkRemoved === 1,
+    };
     return reply({submissionId:row.submission_id,postId:row.post_id,state:row.upload_state,
+      ...(row.upload_state === "sealed" ? {} : { choices }),
       audioSha256:row.audio_sha256,audioBytes:row.audio_bytes,objectEtag:row.object_etag});
   }
   if (stem) {
@@ -293,6 +311,7 @@ export async function communityReleaseApi(
             session.account_id,
             upload[1]!,
             request,
+            expected,
           )
         : await removeSongArtwork(
             env.DB,
@@ -300,13 +319,14 @@ export async function communityReleaseApi(
             context.communityId,
             session.account_id,
             upload[1]!,
+            expected,
           ),
     );
   }
   if (upload?.[2] === "artist") {
     insist(request.method === "PUT", "method_not_allowed", 405);
     return reply(
-      await saveUploadArtist(env.DB, context.communityId, session.account_id, upload[1]!, await jsonBody(request, 4096)),
+      await saveUploadArtist(env.DB, context.communityId, session.account_id, upload[1]!, await jsonBody(request, 4096), expected),
     );
   }
   insist(request.method === "POST", "method_not_allowed", 405);
@@ -381,6 +401,7 @@ export async function communityReleaseApi(
     upload[1]!,
     Date.now(),
     ownerAuthorization,
+    expected,
   );
   await env.JOBS.send({ jobId: sealed.jobId });
   return reply(sealed, 202);

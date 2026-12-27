@@ -44,7 +44,7 @@ export type SavedSong =
   /** Never sent for publishing: it can be posted, or edited. */
   | { readonly kind: "unposted"; /** The last try to post it failed. */ readonly failed: boolean; readonly startAgain: () => void }
   /** The publish request may have arrived and no job is known: the same request is sent again. */
-  | { readonly kind: "unconfirmed" }
+  | { readonly kind: "unconfirmed"; readonly another?: () => void }
   /** On the chain and not listed yet: it is not posted again. */
   | { readonly kind: "saved"; readonly startAgain: () => void }
   /** The job ended and its own screen is not showing. `reason` is the sentence
@@ -181,14 +181,17 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
         title: SONG_UNCONFIRMED_HEADING,
         detail: props.release.issue() || props.submit?.error || SONG_REPLY_LOST_TEXT,
         action: (
-          <Button
-            class="w-full"
-            disabled={!props.release.authorized() || props.submit?.disabled === true}
-            onClick={() => props.submit?.onSubmit?.()}
-            size="lg"
-          >
-            Try again
-          </Button>
+          <div class="flex flex-col gap-2">
+            <Button
+              class="w-full"
+              disabled={!props.release.authorized() || props.submit?.disabled === true}
+              onClick={() => props.submit?.onSubmit?.()}
+              size="lg"
+            >
+              Try again
+            </Button>
+            {saved.another && again("Post another song", saved.another)}
+          </div>
         ),
       };
     }

@@ -180,9 +180,16 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
       // A full page load, as the pending card's link does: the post page is
       // server-rendered for its canonical address.
       return (
-        <a class={cn(buttonVariants({ size: "lg" }), "w-full")} href={current.postHref} rel="external">
-          {words.view}
-        </a>
+        <>
+          <a class={cn(buttonVariants({ size: "lg" }), "w-full")} href={current.postHref} rel="external">
+            {words.view}
+          </a>
+          <Show when={current.status === "published" && props.onStartAgain}>
+            <Button class="mt-2 w-full" onClick={() => props.onStartAgain?.()} size="lg" type="button" variant="outline">
+              Post another song
+            </Button>
+          </Show>
+        </>
       );
     if (!props.onStartAgain || (current.status === "processing" && !songSaved(current))) return null;
     // Only a listed reason proves this song can be posted again. Any other

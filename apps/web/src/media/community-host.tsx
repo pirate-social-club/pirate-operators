@@ -368,7 +368,7 @@ function CommunityHostView(
     if (onChain()) return { kind: "saved", startAgain };
     // The server has it: the song's own screen says where it is.
     if (draft.jobId) return undefined;
-    if (draft.pending === "seal") return { kind: "unconfirmed" };
+    if (draft.pending === "seal") return { kind: "unconfirmed", another: r.another };
     return { kind: "unposted", failed: r.postFailed(), startAgain };
   };
   const port: SongComposerPort = {
@@ -434,10 +434,18 @@ function CommunityHostView(
     },
     unresolved: () => r.busy(), // The close callback pauses; it never discards this obligation.
     publish: () => r.post(input()),
-    startAgain: (submissionId) =>
-      (finished() || onChain()) && r.record()?.submissionId === submissionId
-        ? startAgain
-        : undefined,
+    startAgain: (submissionId) => {
+      if (r.record()?.submissionId !== submissionId) return;
+      const view = r.items().find(item => item.submissionId === submissionId)?.view;
+      if (view?.status === "published") {
+        // Feed proof can give a link without a final job receipt.
+        const job = r.record()?.job;
+        return job?.posted || job?.phase === "published" ? undefined : r.another;
+      }
+      if (view?.status === "processing_failed" && view.reasonCode === "publication_job_not_found")
+        return r.another;
+      if (finished() || onChain()) return startAgain;
+    },
     render: (events) => (
       <CommunitySongComposer
         {...composer}

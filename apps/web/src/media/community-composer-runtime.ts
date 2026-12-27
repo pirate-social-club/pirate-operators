@@ -354,6 +354,8 @@ export function createCommunityComposerRuntime(
         ].includes(code)
       )
         return STILL_FINISHING;
+      if (code === "song_choices_changed")
+        return "The artist or cover changed on the site. Your choices are still here.";
       if (code === "release_processing_unavailable")
         return "Posting is unavailable right now. Your song is saved. Try again.";
       if (code === "media_capacity_full")
@@ -415,7 +417,15 @@ export function createCommunityComposerRuntime(
                 return;
               view = unread(latest?.requestId === draft.requestId ? latest! : draft);
             }
-            if (view) adopt(draft, view);
+            if (view) {
+              // An existing observer ignores another handover. On reopening,
+              // let a definitive missing-job answer or its recovery replace it.
+              const prior = items().find(item => item.submissionId === draft.submissionId)?.view;
+              const missing = (value?: SongSubmissionView) =>
+                value?.status === "processing_failed" && value.reasonCode === "publication_job_not_found";
+              if (prior && missing(prior) !== missing(view)) observer.dismiss(draft.submissionId!);
+              adopt(draft, view);
+            }
           }
         },
         // A song not sent for publishing yet is simply "not posted".
@@ -599,6 +609,23 @@ export function createCommunityComposerRuntime(
           owner.assert();
           return adopt(c.current!, view);
         }),
+      another: () => {
+        if (main || !latest) return;
+        requireController().another();
+        // Dismiss only this view. The receipt and recording stay in storage.
+        if (latest.submissionId) {
+          observer.dismiss(latest.submissionId);
+          jobs.delete(latest.submissionId);
+        }
+        latest = null;
+        setRecord(null);
+        setSelectedId(undefined);
+        setSong({});
+        setLyrics("");
+        setError(null);
+        setPostFailed(false);
+        setDraftVersion(value => value + 1);
+      },
       /** Edit song, or post another. What was filled in stays, also through a
        * reload, for a song that was never sent and for one whose reason code
        * proves it can be posted again. Otherwise the saved copy goes and the

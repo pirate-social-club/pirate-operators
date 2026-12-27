@@ -119,16 +119,17 @@ export async function storeCover(
   submissionId: string,
   cover: SavedCover,
   signal?: AbortSignal,
-): Promise<{ artwork: { sha256: string } | null }> {
+  headers?: Record<string, string>,
+): Promise<{ revision: string; artwork: { sha256: string } | null }> {
   return http(
     `/api/uploads/${submissionId}/artwork`,
     cover.file
       ? {
           method: "PUT",
-          headers: { "content-type": cover.file.type },
+          headers: { ...headers, "content-type": cover.file.type },
           body: cover.file,
         }
-      : { method: "DELETE" },
+      : { method: "DELETE", headers },
     signal,
   );
 }

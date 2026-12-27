@@ -39,10 +39,23 @@ export function bindCommunitySongJob(options: {
       throw new Error("The accepted job no longer owns this saved release.");
     return value;
   };
+  // A late receipt may belong to a song set aside under a newer one. Load
+  // and replace just that job under the same browser lock and revision.
+  let newer: CommunitySongDraft[] = [];
   const storage: ScopedStorage<CommunitySongDraft> = {
     exclusive: (work) => options.storage.exclusive(work),
-    load: async () => assert(await options.storage.load()),
-    save: (value) => options.storage.save(assert(value)),
+    load: async () => {
+      newer = [];
+      let current = await options.storage.load();
+      while (current && current.requestId !== binding.requestId) {
+        newer.push(current);
+        current = current.previous ?? null;
+      }
+      return assert(current);
+    },
+    save: (value) => options.storage.save(newer.reduceRight<CommunitySongDraft>(
+      (previous, song) => ({ ...song, previous }), assert(value),
+    )),
     remove: async () => {
       throw new Error("Observation cannot erase a saved release.");
     },

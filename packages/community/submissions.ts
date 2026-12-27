@@ -335,15 +335,30 @@ export async function sealSubmission(
   id: string,
   time = Date.now(),
   ownerAuthorization?: OwnerAuthorization,
+  expected: string | null = null,
 ) {
   for (let tries = 1; ; tries++) {
     const row = await ownedSubmission(db, id, session.account_id);
+    if (expected !== null) {
+      if (row.upload_state === "sealed") {
+        // A replay can wake a surviving job, never recreate a missing one.
+        const job = await db.withSession("first-primary").prepare(
+          "SELECT job_id FROM publication_jobs WHERE submission_id=?",
+        ).bind(id).first<{ job_id: string }>();
+        insist(job?.job_id === `publication:${id}`, "publication_job_not_found", 409);
+      } else {
+        const revision = JSON.parse(row.metadata_json).draftChoices?.revision ?? "initial";
+        insist(revision === expected, "song_choices_changed", 409);
+      }
+    }
     try {
       return await sealRow(db, media, session, profile, row, time, ownerAuthorization);
     } catch (error) {
-      // Its cover may have been changed since it was read. If so, seal that.
+      // Only an unguarded caller accepts a newer choice on retry. The
+      // UPDATE below compares the entire row of draft metadata atomically.
       const current = await ownedSubmission(db, id, session.account_id);
       if (tries === 4 || current.metadata_json === row.metadata_json) throw error;
+      insist(expected === null, "song_choices_changed", 409);
     }
   }
 }
@@ -374,10 +389,10 @@ async function sealRow(
   );
   // Reopening after a configuration change cannot silently move an upload to a
   // different publisher/policy. Its initial request already captured the profile.
-  const { draftArtwork, ...metadata } = JSON.parse(row.metadata_json) as (
+  const { draftArtwork, draftChoices, ...metadata } = JSON.parse(row.metadata_json) as (
     | SongMetadata
     | OwnerSongMetadata
-  ) & { draftArtwork?: StoredArtwork };
+  ) & { draftArtwork?: StoredArtwork; draftChoices?: unknown };
   const catalog = metadata.acceptedPolicy === CATALOG_OWNER_POLICY_VERSION;
   const owner = catalog || metadata.acceptedPolicy === UNREGISTERED_OWNER_POLICY_VERSION;
   insist(owner === !!ownerAuthorization, "submission_policy_mismatch", 409);
