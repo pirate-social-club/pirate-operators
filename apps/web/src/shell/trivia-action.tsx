@@ -21,6 +21,7 @@ export function watchTrivia(source: () => OwnerTrivia | undefined) {
       if (!live || source() !== owner) return;
       const status = owner.read();
       setSnapshot({ owner, status });
+      if (status.state === "idle") setMessage(undefined);
       if (status.state === "running") setDialog(undefined);
       if (status.state === "running" || (!first && status.state !== "idle")) setMessage(status);
     };
@@ -59,7 +60,7 @@ export function watchTrivia(source: () => OwnerTrivia | undefined) {
 function words(info: TriviaStatus) {
   if (info.state === "running") return "Generating trivia";
   if (info.state === "failed") return "Couldn’t generate trivia. Try again.";
-  if (info.state === "added") return info.count === 1 ? "1 question added" : info.count + " questions added";
+  if (info.state === "added") return !info.count ? "Trivia added" : info.count === 1 ? "1 question added" : info.count + " questions added";
   return "No new annotations";
 }
 
@@ -69,6 +70,8 @@ export function TriviaAction(props: { binding: ReturnType<typeof watchTrivia> })
     <Show when={ui.dialog()} keyed>
       {owner => {
         const [value, setValue] = createSignal("");
+        const [touched, setTouched] = createSignal(false);
+        const invalid = () => touched() && !!value().trim() && !geniusURL(value());
         function submit(event: SubmitEvent) {
           event.preventDefault();
           const url = geniusURL(value());
@@ -82,7 +85,9 @@ export function TriviaAction(props: { binding: ReturnType<typeof watchTrivia> })
               <ModalHeader><ModalTitle>Add trivia</ModalTitle></ModalHeader>
               <TextField value={value()} onChange={setValue}>
                 <TextFieldLabel>Genius.com URL</TextFieldLabel>
-                <TextFieldInput inputmode="url" autocomplete="off" />
+                <TextFieldInput inputmode="url" autocomplete="off" maxlength={1024}
+                  onBlur={() => setTouched(true)} aria-invalid={invalid() ? "true" : undefined} />
+                <Show when={invalid()}><p role="alert">Use the URL of one song on Genius.com.</p></Show>
               </TextField>
               <ModalFooter><Button type="submit" disabled={!geniusURL(value())}>Generate</Button></ModalFooter>
             </form>
@@ -90,16 +95,16 @@ export function TriviaAction(props: { binding: ReturnType<typeof watchTrivia> })
         </Modal>;
       }}
     </Show>
-    <Show when={ui.message()} keyed>
+    <Show when={ui.message()}>
       {info => (
         <div class="fixed inset-x-4 bottom-4 z-40 mx-auto flex max-w-md items-center gap-3 rounded-xl border border-border-soft bg-card p-4 shadow-lg">
-          <Show when={info.state === "running"} fallback={
-            <span aria-hidden="true" class={"size-2 rounded-full " + (info.state === "failed" ? "bg-destructive" : "bg-success")} />
+          <Show when={info().state === "running"} fallback={
+            <span aria-hidden="true" class={"size-2 rounded-full " + (info().state === "failed" ? "bg-destructive" : info().state === "added" ? "bg-success" : "bg-muted-foreground")} />
           }>
             <Spinner decorative class="size-5 shrink-0 text-muted-foreground" />
           </Show>
-          <span class="min-w-0 flex-1 break-words font-semibold" role="status">{words(info)}</span>
-          <button type="button" class="-m-2 grid size-10 place-items-center rounded-full text-muted-foreground hover:bg-muted"
+          <span class="min-w-0 flex-1 break-words font-semibold" role="status">{words(info())}</span>
+          <button type="button" class="-m-2 grid size-10 place-items-center rounded-full text-muted-foreground hover:bg-muted focus-visible:ring-2"
             aria-label="Dismiss trivia message" onClick={ui.dismiss}><IconX class="size-4" /></button>
         </div>
       )}

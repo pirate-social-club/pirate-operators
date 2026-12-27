@@ -636,19 +636,24 @@ function LoadedStudyingLesson(
     if (Number.isSafeInteger(saved) && saved >= 0) cursor = saved;
   } catch { /* Storage is optional. Never store answers. */ }
   const asked = new Set<string>();
+  // Pin one verified snapshot for this lesson. A provider change during
+  // a Skip or Next click cannot turn the same click into a microphone action.
+  const quiz = (() => {
+    if (!props.trivia || props.payload.post_id !== props.postId) return;
+    try {
+      const version = props.trivia(props.postId);
+      if (version?.language === "en" && validTrivia(version)) return structuredClone(version);
+    } catch { /* Optional fixture. */ }
+  })();
   const question = createMemo(() => {
     const spoken = lesson().surface, step = lessonProgressOf(lesson()).resolvedCount;
     if (spoken.kind !== "say_it_back" || spoken.phase !== "idle" || step <= through() ||
-        !props.trivia || props.payload.post_id !== props.postId) return;
-    try {
-      const quiz = props.trivia(props.postId);
-      if (!quiz || quiz.language !== "en" || !validTrivia(quiz)) return;
+        !quiz) return;
       for (let i = 0; i < quiz.questions.length; i++) {
         const at = (cursor % quiz.questions.length + i) % quiz.questions.length;
         const q = quiz.questions[at];
         if (!asked.has(q.id)) return { q, next: (at + 1) % quiz.questions.length };
       }
-    } catch { return; }
   });
   const privateCard = createMemo((): MultipleChoiceSurfaceState | undefined => {
       const q = question()?.q;

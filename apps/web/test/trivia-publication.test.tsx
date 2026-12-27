@@ -68,3 +68,29 @@ test("a lost seal reply leaves the draft link recoverable but restore never trig
     expect(published).not.toHaveBeenCalled();
   } finally { second.dispose(); }
 });
+
+test("an interrupted upload and Edit song each retain the optional field without authorizing delivery", async () => {
+  const { server, open, published, input, f } = fixture();
+  const first = open();
+  try {
+    first.setGeniusLink(f.link);
+    flush();
+    server.fail("audio", 503);
+    await expect(first.post(input)).rejects.toThrow();
+  } finally { first.dispose(); }
+  const second = open();
+  try {
+    await second.reconcile();
+    flush();
+    expect(second.geniusLink()).toBe(f.link);
+    await second.closeSaved();
+  } finally { second.dispose(); }
+  const third = open();
+  try {
+    await third.reconcile();
+    flush();
+    expect(third.geniusLink()).toBe(f.link);
+    expect(server.publishes()).toBe(0);
+    expect(published).not.toHaveBeenCalled();
+  } finally { third.dispose(); }
+});

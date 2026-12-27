@@ -55,6 +55,11 @@ const supportPaths = [
   "src/telegram/guest-trial-contract.ts",
   "src/telegram/guest-trial-route.tsx",
   // Management is drawn but not mounted, apart from its review queue and winners.
+  // Offline source controls and independent Management previews.
+  "src/shell/song-trivia.tsx",
+  "src/shell/management/trivia-settings.tsx",
+  "src/shell/trivia-model-picker.tsx",
+  "../../packages/community/trivia-settings.ts",
   "src/shell/management/account-pages.tsx",
   "src/shell/management/community-management.fixtures.ts",
   "src/shell/management/community-management.tsx",

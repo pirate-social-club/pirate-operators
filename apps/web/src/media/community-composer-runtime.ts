@@ -170,13 +170,9 @@ export function createCommunityComposerRuntime(
         setLyrics("");
         setError(new SavedCopyGone().message);
       }
-      if (options.trivia && next && !removing) {
-        const sidecar = triviaDraft(next);
-        if (submitting !== undefined && !next.jobId && !next.editing && next.pending === "seal")
-          sidecar.save(submitting);
-        else if (submitting === undefined && latest?.requestId !== next.requestId)
-          setGeniusLink(sidecar.read() ?? "");
-      }
+      if (options.trivia && next && !removing && submitting === undefined &&
+          latest?.requestId !== next.requestId && !(next.editing && drafting()))
+        setGeniusLink(triviaDraft(next).read() ?? "");
       copied = next?.editing === true;
       latest = copied ? null : next;
       setEditing(copied);
@@ -204,7 +200,17 @@ export function createCommunityComposerRuntime(
       );
       controller = new CommunitySongController({
         owner,
-        store: storage,
+        store: options.trivia ? {
+          ...storage,
+          async save(draft) {
+            await storage!.save(draft);
+            // Mirror only committed drafts, under the same browser lock.
+            // Edit song assigns a new local identity before the next upload.
+            if (draft.editing) triviaDraft(draft).save(geniusURL(geniusLink()));
+            else if (submitting !== undefined && !draft.jobId)
+              triviaDraft(draft).save(submitting);
+          },
+        } : storage,
         http,
         onChange: receive,
         onProgress: (percent) => {
@@ -458,6 +464,7 @@ export function createCommunityComposerRuntime(
       if (options.trivia && latest) triviaDraft(latest).save();
       observer.dismiss(id);
       jobs.delete(id);
+      links.delete(id);
       setSelectedId(undefined);
       setSong({}); setGeniusLink("");
       setLyrics("");
@@ -547,7 +554,11 @@ export function createCommunityComposerRuntime(
     return {
       owner,
       authority,
-      triviaReady, geniusLink, setGeniusLink,
+      triviaReady, geniusLink,
+      setGeniusLink(value: string) {
+        owner.assert();
+        if (!latest && !posting) setGeniusLink(value);
+      },
       active,
       fault,
       record,
@@ -663,6 +674,7 @@ export function createCommunityComposerRuntime(
               if (id) {
                 observer.dismiss(id);
                 jobs.delete(id);
+                links.delete(id);
               }
               setSelectedId(undefined);
               setSong({}); setGeniusLink("");
@@ -679,6 +691,7 @@ export function createCommunityComposerRuntime(
           if (id) {
             observer.dismiss(id);
             jobs.delete(id);
+            links.delete(id);
           }
           setSelectedId(undefined);
           if (!keep) {

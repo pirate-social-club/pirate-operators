@@ -480,11 +480,11 @@ function TriviaSong(props: { quiz?: VersionedTrivia; empty?: boolean; publisher?
 export const TriviaChangedBeforeConfirmation: Story = {
   render: () => {
     const [open, setOpen] = createSignal(true);
-    return <ManagedSongTrivia managing={open()} onDone={() => setOpen(false)} actions={{
+    return <main><h1>Manual source preview</h1><ManagedSongTrivia managing={open()} onDone={() => setOpen(false)} actions={{
       view: () => ({ allowed: true, owner: true, linked: false, hidden: false }),
       check: async reference => reference === "41" ? exampleQuote : "needs-id",
       confirm: async () => "stale", hide: async () => {}, cancel: () => {},
-    }} />;
+    }} /></main>;
   },
   play: async ({ canvasElement }) => {
     const page = within(canvasElement);

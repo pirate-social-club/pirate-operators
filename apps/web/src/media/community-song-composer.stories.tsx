@@ -392,7 +392,7 @@ export const GeniusLink: Story = {
     await userEvent.paste(sourceURL);
     await expect(publishedLink).not.toHaveBeenCalled();
     await userEvent.click(canvas.getByRole("button", { name: "Post" }));
-    await expect(await canvas.findByRole("link", { name: "View song" })).toBeVisible();
+    await waitFor(() => expect(canvas.getByRole("link", { name: "View song" })).toBeVisible());
     await waitFor(() => expect(publishedLink).toHaveBeenCalledWith(sourceURL));
     await expect(publishedLink).toHaveBeenCalledTimes(1);
   },
@@ -407,7 +407,7 @@ export const InvalidGeniusLink: Story = {
     await userEvent.tab();
     await expect(await canvas.findByText("Use the URL of one song on Genius.com.")).toBeVisible();
     await userEvent.click(canvas.getByRole("button", { name: "Post" }));
-    await expect(await canvas.findByRole("link", { name: "View song" })).toBeVisible();
+    await waitFor(() => expect(canvas.getByRole("link", { name: "View song" })).toBeVisible());
     await expect(publishedLink).not.toHaveBeenCalled();
   },
 };
