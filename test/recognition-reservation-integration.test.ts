@@ -11,6 +11,46 @@ import type { CommunityFeed } from "../packages/community/application-api.ts";
 import { reservationFixture, otherOwner } from "./recognition-reservation-fixture.ts";
 import { submit,drive,rows } from "./recognition-reservation-helpers.ts";
 
+function assertCatalogOperations(operations: Record<string, unknown>[], jobId: string, owner: string) {
+  const steps = operations.map(row => row.step);
+  assert.deepEqual(steps.slice(0, 2), ['catalog_reserve', 'pin_audio']);
+  // Audio is already planned when its two companions race to insert their rows.
+  assert.deepEqual(steps.slice(2, 4).sort(), ['pin_lyrics', 'pin_manifest']);
+  assert.deepEqual(steps.slice(4), ['publication', 'catalog_confirm']);
+  for (const row of operations) {
+    assert.equal(row.job_id, jobId);
+    assert.equal(row.status, 'confirmed', String(row.step));
+    const { context } = JSON.parse(String(row.request_json));
+    assert.equal(context.jobId, jobId);
+    assert.equal(context.recipient.toLowerCase(), owner.toLowerCase());
+  }
+}
+
+test('catalog operation order allows only the two companion pins to trade places', () => {
+  const jobId = 'job', owner = 'owner';
+  const operation = (step: string) => ({
+    step, job_id: jobId, status: 'confirmed',
+    request_json: JSON.stringify({ context: { jobId, recipient: owner } }),
+  });
+  const check = (history: ReturnType<typeof operation>[]) => assertCatalogOperations(history, jobId, owner);
+  const recorded = ['catalog_reserve', 'pin_audio', 'pin_manifest', 'pin_lyrics', 'publication', 'catalog_confirm'].map(operation);
+  const [reserve, audio, manifest, lyrics, publish, confirm] = recorded;
+  check(recorded);
+  check([reserve, audio, lyrics, manifest, publish, confirm]);
+  for (const invalid of [
+    [reserve, audio, lyrics, lyrics, publish, confirm],
+    [reserve, audio, manifest, publish, confirm],
+    [reserve, audio, manifest, lyrics, confirm, publish],
+    [reserve, audio, manifest, publish, lyrics, confirm],
+    [reserve, manifest, audio, lyrics, publish, confirm],
+    [audio, reserve, manifest, lyrics, publish, confirm],
+    [...recorded, confirm],
+    recorded.with(2, { ...manifest, status: 'uncertain' }),
+    recorded.with(3, { ...lyrics, job_id: 'other' }),
+    recorded.with(1, { ...audio, request_json: JSON.stringify({ context: { jobId, recipient: 'other' } }) }),
+  ]) assert.throws(() => check(invalid), assert.AssertionError);
+});
+
 test('two actual community applications publish restrictive songs into one shared catalog with one upload',async()=>{
   const f=await reservationFixture({secondCommunity:true});try {
     const a=await submit(f),published=await drive(f,a.jobId);
@@ -25,7 +65,7 @@ test('two actual community applications publish restrictive songs into one share
       const o=await catalogObligation(f.apps[i]!.f.community.db,song.jobId);
       assert.equal(o.state,'complete');assert.ok(o.posting_json&&o.chain_receipt_json&&o.promotion_receipt_json);
       const operations=await rows(f.apps[i]!.f.community.db,'external_operations');
-      assert.deepEqual(operations.map(r=>r.step),['catalog_reserve','pin_audio','pin_lyrics','pin_manifest','publication','catalog_confirm']);
+      assertCatalogOperations(operations,song.jobId,song.app.f.grant.ownerWallet);
       const feed=await f.apps[i]!.call('/api/feed');
       assert.equal(feed.status,200,await feed.clone().text());
       const body:CommunityFeed=await feed.json();
