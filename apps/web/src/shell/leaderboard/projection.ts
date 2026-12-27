@@ -1,3 +1,4 @@
+import { zeroHash } from "viem";
 import { resultPeriod } from "../../../../../packages/protocol/learning-results.ts";
 import { RECORDS_EPOCH_START } from "../../../../../packages/protocol/records.ts";
 import {
@@ -48,28 +49,34 @@ export function projectLeaderboard(input: BoardSnapshot): Leaderboard {
       evaluatedAt < launchAt) return unavailable;
 
   const today = resultPeriod(evaluatedAt);
-  const results = input.results.filter(({ result: { song, completedAt } }) =>
+  const scoped = input.results.filter(({ result: { song, completedAt } }) =>
     completedAt >= launchAt && completedAt <= evaluatedAt &&
     song.chainId === scope.chainId &&
     song.posts.toLowerCase() === scope.posts.toLowerCase() &&
     song.communityId.toLowerCase() === scope.communityId.toLowerCase() &&
     (scope.postId === undefined || song.postId.toLowerCase() === scope.postId.toLowerCase()),
   );
-  const excluded = new Set<string>();
-  for (const { verified, result, period } of results) {
-    const learner = result.learner.toLowerCase();
-    if (input.handles.get(learner) === null) {
-      excluded.add(learner);
+  const results: PublicResult[] = [];
+  for (const evidence of scoped) {
+    const { verified, result, period, problems } = evidence;
+    if (input.handles.get(result.learner.toLowerCase()) === null) continue;
+    const prePolicy = result.qualificationPolicy === zeroHash;
+    if (problems.length || period !== resultPeriod(result.completedAt) ||
+        (!prePolicy && !policies.has(result.qualificationPolicy))) return unavailable;
+
+    // The public reader retains an invalidation as the current, unverified revision.
+    if (result.status === 5) {
+      if (verified || result.revision < 2 || result.supersedes === zeroHash) return unavailable;
       continue;
     }
-    if (!verified || period !== resultPeriod(result.completedAt) ||
-        !policies.has(result.qualificationPolicy)) return unavailable;
+    if (!verified) return unavailable;
+    if (!prePolicy) results.push(evidence);
   }
 
   const rows: Standing[] = [];
   const viewerId = input.viewer.toLowerCase();
   let viewer: PersonalStanding | undefined;
-  for (const { learner, rank, current, best, days } of learningBoard(results, today, policies, excluded)) {
+  for (const { learner, rank, current, best, days } of learningBoard(results, today, policies)) {
     if (rank === null) continue;
     const handle = safeAccountHandle(input.handles.get(learner));
     if (!handle) return unavailable;

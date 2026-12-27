@@ -531,7 +531,29 @@ export function YourSongsPage(props: YourSongsPageProps) {
                     when={streak() !== undefined || hasBoard()}
                   >
                     <div class="flex h-11 shrink-0 items-center justify-between">
-                      <Show when={streak() !== undefined} fallback={<span />}>
+                      <Show
+                        when={streak() !== undefined}
+                        fallback={
+                          <Show when={!activities().length && song().songPath} fallback={<span />}>
+                            {(href) => (
+                              <a
+                                href={href()}
+                                class="inline-flex h-11 items-center rounded text-sm font-semibold text-primary-text hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                                onClick={(event) => {
+                                  if (event.button !== 0 || event.metaKey || event.ctrlKey ||
+                                      event.shiftKey || event.altKey) return;
+                                  event.preventDefault();
+                                  const path = href();
+                                  setSelectedId(undefined);
+                                  props.navigate(path);
+                                }}
+                              >
+                                Open song
+                              </a>
+                            )}
+                          </Show>
+                        }
+                      >
                         <span class="text-sm leading-5 text-muted-foreground">
                           Song streak
                         </span>
