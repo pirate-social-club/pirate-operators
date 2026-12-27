@@ -132,6 +132,12 @@ export function createPublicPageLook(
   };
 }
 
+// File cleanup can replace the ordinary error with media_source_missing.
+// A returned recording must still require consent even after its files go.
+type StoredMedia = MediaRecord & { returnError?: string };
+const retryAvailable = (record: StoredMedia) =>
+  record.state === "failed" && !record.returnError && !!record.sourceKey && mayRetry(record);
+
 export class CommunityMedia {
   readonly ports: CommunityMediaPorts;
   /** Set for one public request that is answered from proofs already made. */
@@ -502,13 +508,7 @@ export class CommunityMedia {
         403,
       );
     }
-    requireMedia(
-      record.state === "failed" &&
-        mayRetry(record) &&
-        record.sourceKey,
-      "media_retry_unavailable",
-      409,
-    );
+    requireMedia(retryAvailable(record), "media_retry_unavailable", 409);
     const quota = await this.quota();
     const now = this.ports.now();
     const queued = await this.ports.repository.takePlace(record, {
@@ -587,7 +587,7 @@ export class CommunityMedia {
   recover(after = "") {
     return recoverCommunityMedia(this, after);
   }
-  statusOf(record: MediaRecord): MediaStatus {
+  statusOf(record: StoredMedia): MediaStatus {
     const expired =
       outOfTime(record, this.ports.now()) ||
       (["uploading", "receiving"].includes(record.state) &&
@@ -601,13 +601,8 @@ export class CommunityMedia {
           ? "processing"
           : record.state,
       purpose: record.purpose,
-      error: record.error,
-      canRetry:
-        record.state === "failed" &&
-        mayRetry(record) &&
-        // A dance that a review released has no upload of its own.
-        !!record.sourceKey &&
-        this.ports.now() < record.expiresAt,
+      error: record.returnError ?? record.error,
+      canRetry: retryAvailable(record) && this.ports.now() < record.expiresAt,
       expiresAt: record.expiresAt,
       ...((expired || record.state === "expired") &&
       ((record.sealedAt === undefined && !record.attempts) ||

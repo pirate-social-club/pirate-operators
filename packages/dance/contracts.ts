@@ -323,6 +323,8 @@ export interface DanceCanonicalEvidence {
   evidenceHash: string;
 }
 export interface DancePublicationChoiceStatus {
+  /** For a deliberate new approval of this restored clip only. */
+  renewalToken?: string;
   showPubliclyIfPassed: boolean;
   revision: number;
   closed: boolean;

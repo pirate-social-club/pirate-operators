@@ -1,4 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
+import { VIDEO_CONSENT } from "../../packages/community-media/contracts.ts";
+import { NEW_CHOREOGRAPHY_CLIP_POLICY, PUBLIC_RETENTION_MS } from "../../packages/community-media/validation.ts";
 import { LOST_LIVE, REVIEW_LIVE } from "../../services/return-hold-file.ts";
 
 /** What the lost server had begun and nobody can finish. It runs on the databases
@@ -22,13 +24,129 @@ function change<T>(file: string, work: (db: DatabaseSync) => T) {
 }
 const count = (value: { changes: number | bigint }) => Number(value.changes);
 
+/** The member may have withdrawn a waiting clip after this copy. Keep the
+ * recording and consent as evidence, but retire its storage turn before any
+ * worker can wake it. Journaled purchases and transactions still need readback. */
+function holdWaitingVideos(db: DatabaseSync, now: number) {
+  if (!has(db, "community_media")) return;
+  const released = has(db, "dance_private_video_releases")
+    ? `AND NOT EXISTS (SELECT 1 FROM dance_private_video_releases r
+        WHERE r.community_id=m.community_id AND r.released_media_id=m.id)` : "";
+  db.prepare(`UPDATE community_media AS m SET state='failed', revision=revision+1,
+      expires_at=:expires, body=json_set(body, '$.state','failed', '$.revision',revision+1,
+        '$.expiresAt',CAST(:expires AS INTEGER), '$.error',:reason, '$.returnError',:reason)
+    WHERE state='publishing' AND purpose='public-feed'
+      AND json_extract(body,'$.publicConsent')=1 AND json_extract(body,'$.publicationConsent')=:consent
+      AND json_extract(body,'$.waitingSince') IS NOT NULL AND json_extract(body,'$.videoPost') IS NULL
+      AND COALESCE(json_extract(body,'$.danceIntent'),'none')='none'
+      AND json_extract(body,'$.mediaPolicyVersion') IS NOT :choreography
+      AND json_type(body,'$.performance') IS NULL AND request_id NOT LIKE 'dance-release:%'
+      ${released}`).run({
+    expires: now + PUBLIC_RETENTION_MS, reason: "media_public_consent_required",
+    consent: VIDEO_CONSENT, choreography: NEW_CHOREOGRAPHY_CLIP_POLICY.version,
+  });
+}
+
 /** The paid Live that this site is signed for now, the copy it came from, and the
  * orders that the lost server had closed as too short. */
 export interface PaidLiveNow { paidOwner: string; hostWallet: string; copySha256: string; closed?: string[] }
 
+/** A copied choice is historical. Leave receipts, intents and any winning
+ * rendition intact. An unfinished publication needs this return's consent. */
+function holdDance(db: DatabaseSync, returnId?: string) {
+  if (!has(db, "dance_reviews")) return;
+  if (!has(db, "dance_private_video_releases")) {
+    if (db.prepare("SELECT 1 FROM dance_captures WHERE json_extract(capture_json,'$.version')='pirate.dance/2' LIMIT 1").get())
+      throw Error("community_return_dance_changed");
+    return;
+  }
+  // An interrupted public copy must still identify the exact winning release.
+  if (db.prepare(`SELECT 1 FROM community_media m LEFT JOIN dance_private_video_releases p
+      ON p.released_media_id=m.id AND p.release_state='released'
+    LEFT JOIN dance_reviews r ON r.review_id=p.review_id
+    WHERE m.state='publishing' AND m.request_id LIKE 'dance-release:%'
+      AND (r.review_id IS NULL OR r.community_id<>m.community_id OR r.account_id<>m.account_id) LIMIT 1`).get())
+    throw Error("community_return_dance_changed");
+  // A withdrawn or revoked winner can still have an unresolved create.
+  // Do not carry a grant for that operation across another return.
+  const pending = db.prepare(`SELECT r.review_id, r.community_id, r.account_id, r.media_id,
+      r.recording_digest, r.receipt_json, r.media_json, c.capture_json, p.released_media_id,
+      COALESCE(json_extract(i.preimage_json,'$.publicationChoiceSnapshot.choiceRevision'),v.choice_revision,1) AS choice_revision,
+      (c.community_id=r.community_id AND c.account_id=r.account_id
+       AND (v.review_id IS NULL OR (v.community_id=r.community_id AND v.account_id=r.account_id))
+       AND (p.review_id IS NULL OR (p.community_id=r.community_id AND p.account_id=r.account_id
+         AND p.verdict_command_id=i.command_id
+         AND p.choice_revision=COALESCE(json_extract(i.preimage_json,'$.publicationChoiceSnapshot.choiceRevision'),1)
+         AND (p.release_state='released')=(p.released_media_id IS NOT NULL)))
+       AND (p.released_media_id IS NULL OR (m.community_id=r.community_id AND m.account_id=r.account_id
+         AND m.request_id='dance-release:'||r.review_id||':'||i.command_id
+         AND m.purpose='public-feed' AND json_extract(m.body,'$.id')=m.id
+         AND json_extract(m.body,'$.requestId')=m.request_id AND json_extract(m.body,'$.state')=m.state
+         AND json_extract(m.body,'$.recordingSha256')=substr(r.recording_digest,3)))) AS bound
+    FROM dance_reviews r LEFT JOIN dance_captures c ON c.capture_id=r.review_id
+    LEFT JOIN dance_private_visibility v ON v.review_id=r.review_id
+    LEFT JOIN dance_decision_intents i ON i.review_id=r.review_id
+    LEFT JOIN dance_private_video_releases p ON p.review_id=r.review_id
+    LEFT JOIN community_media m ON m.id=p.released_media_id
+    WHERE (json_extract(c.capture_json,'$.version')='pirate.dance/2' OR c.capture_id IS NULL)
+      AND (p.review_id IS NULL OR p.release_state IN ('pending','failed')
+        OR (p.release_state='released' AND (m.state='publishing' OR m.id IS NULL
+          OR (m.state IN ('withdrawn','revoked','expired')
+            AND json_type(m.body,'$.videoPost.operation.prepared_json')='text'
+            AND json_extract(m.body,'$.videoPost.transactionHash') IS NULL
+            AND json_extract(m.body,'$.videoPost.operation.revertedHash') IS NULL))))`).all();
+  // Submit may still be in a member's journal. Mark the capture before
+  // reopening the site, even if its upload has not finished yet.
+  const unsubmitted = db.prepare(`SELECT capture_id, community_id, account_id, capture_json
+    FROM dance_captures c WHERE json_extract(capture_json,'$.version')='pirate.dance/2'
+      AND json_extract(capture_json,'$.publication.kind')='private'
+      AND NOT EXISTS(SELECT 1 FROM dance_reviews r WHERE r.review_id=c.capture_id)`).all();
+  if (!pending.length && !unsubmitted.length) return;
+  if (!returnId || !/^[a-f0-9]{64}$/.test(returnId)) throw Error("community_return_hold_changed");
+  const store = db.prepare(`INSERT INTO karaoke_state(key,value) VALUES(?,?)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    WHERE json_extract(karaoke_state.value,'$.returnId') IS NOT json_extract(excluded.value,'$.returnId')`);
+  for (const row of unsubmitted) {
+    const capture = JSON.parse(String(row.capture_json));
+    if (capture.captureId !== row.capture_id || capture.communityId !== row.community_id ||
+        capture.learner.accountId !== row.account_id) throw Error("community_return_dance_changed");
+    store.run(`communityReturn:dance:${row.community_id}:${row.capture_id}`, JSON.stringify({
+      returnId, accountId: row.account_id, wallet: capture.learner.wallet,
+      choiceRevision: 1, releaseId: null, granted: false,
+    }));
+  }
+  // A held winner is still waiting, but must not occupy a due storage turn.
+  // Keep its original position across interrupted and repeated returns.
+  const park = db.prepare(`UPDATE community_media SET body=json_set(body,
+      '$.danceWaitingSince',json_extract(body,'$.waitingSince'),'$.waitingSince',CAST(? AS INTEGER))
+    WHERE id=? AND state='publishing' AND json_extract(body,'$.waitingSince') IS NOT NULL
+      AND json_extract(body,'$.danceWaitingSince') IS NULL`);
+  const disarm = db.prepare(`UPDATE dance_private_video_releases SET staged_media_id=NULL,staged_rendition_key=NULL,
+      release_state='pending' WHERE review_id=? AND release_state IN ('pending','failed')`);
+  for (const row of pending) {
+    const capture = JSON.parse(String(row.capture_json)), receipt = JSON.parse(String(row.receipt_json));
+    const media = JSON.parse(String(row.media_json));
+    if (!row.bound || capture.publication.kind !== "private" || capture.captureId !== row.review_id ||
+        capture.communityId !== row.community_id || capture.learner.accountId !== row.account_id ||
+        receipt.submissionId !== row.review_id || receipt.communityId !== row.community_id ||
+        receipt.accountId !== row.account_id || receipt.mediaId !== row.media_id ||
+        media.recordingSha256 !== row.recording_digest || media.accountId !== row.account_id ||
+        media.communityId !== row.community_id) throw Error("community_return_dance_changed");
+    store.run(`communityReturn:dance:${row.community_id}:${row.review_id}`, JSON.stringify({
+      returnId, accountId: row.account_id, wallet: capture.learner.wallet,
+      mediaId: row.media_id, mediaRevision: receipt.mediaRevision, digest: row.recording_digest,
+      choiceRevision: row.choice_revision, releaseId: row.released_media_id, granted: false,
+    }));
+    if (row.released_media_id) park.run(Number.MAX_SAFE_INTEGER, row.released_media_id);
+    disarm.run(row.review_id);
+  }
+}
+
 /** The community's own database. */
-export function settleCommunity(file: string, now = Date.now(), live?: PaidLiveNow) {
+export function settleCommunity(file: string, now = Date.now(), live?: PaidLiveNow, returnId?: string) {
   return change(file, (db) => {
+    holdDance(db, returnId);
+    holdWaitingVideos(db, now);
     // A copy holds no sign-in. This does not rely on what wrote it.
     for (const table of ["community_sessions", "login_challenges"]) if (has(db, table)) db.exec(`DELETE FROM ${table}`);
     let broadcasts: string[] = [], paidWithoutBroadcast: string[] = [], payouts: string[] = [];

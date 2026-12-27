@@ -67,6 +67,34 @@ import { StageTimes } from "./post-timing.ts";
 import { executePostingAndLook } from "./posting-receipt.ts";
 import { unpaid } from "./posting-steps.ts";
 
+interface DanceHold {
+  returnId: string;
+  accountId: string;
+  wallet: string;
+  mediaId: string;
+  mediaRevision: number;
+  digest: string;
+  choiceRevision: number;
+  releaseId: string | null;
+  granted: boolean;
+}
+
+/** Only the member's visibility command can change this marker. Keep its exact
+ * bytes for the compare-and-set, including the case of a never-restored clip. */
+export async function danceHold(db: D1Database, communityId: string, reviewId: string) {
+  const key = `communityReturn:dance:${communityId}:${reviewId}`;
+  const row = await db.withSession("first-primary").prepare("SELECT value FROM karaoke_state WHERE key=?")
+    .bind(key).first<{ value: string }>();
+  const fence = row
+    ? { sql: "EXISTS(SELECT 1 FROM karaoke_state WHERE key=? AND value=?)", values: [key, row.value] }
+    : { sql: "NOT EXISTS(SELECT 1 FROM karaoke_state WHERE key=?)", values: [key] };
+  if (!row) return { key, fence, hold: null };
+  const hold = JSON.parse(row.value) as DanceHold;
+  insist(hold && /^[0-9a-f]{64}$/.test(hold.returnId) && typeof hold.granted === "boolean" &&
+    Number.isSafeInteger(hold.choiceRevision) && hold.choiceRevision > 0, "community_return_unread", 503);
+  return { key, fence, hold };
+}
+
 const encode = (value: unknown) => new TextEncoder().encode(canonical(value));
 
 /** Its post may be on its way or public. Missing means an older journal. */
@@ -382,9 +410,26 @@ async function publishInTurn(
     "media_publication_unavailable",
     503,
   );
+  let journal = record.videoPost;
+  // Media recovery runs before Dance reconciliation. A copied winner can
+  // already have an operation, but permission to send it was not copied.
+  if (record.requestId.startsWith("dance-release:")) {
+    const reviewId = bytes32(record.requestId.split(":")[1]);
+    const { hold } = await danceHold(repository.db, record.communityId, reviewId);
+    if (hold) {
+      insist(hold.accountId === record.accountId && hold.digest === "0x" + record.recordingSha256 &&
+        (hold.releaseId === null || hold.releaseId === record.id), "community_return_dance_changed", 503);
+      if (!hold.granted && !journal?.transactionHash) {
+        const sent: DispatchOperation | undefined = journal?.operation;
+        if (!journal || !sent || sent.retryAt === null) return;
+        const observed = await reconcilePosting(operation(sent), videoPosting(service, () => record, 1));
+        if (observed.kind !== "confirmed") return;
+        journal = { ...journal, transactionHash: bytes32(observed.providerId) };
+      }
+    }
+  }
   const posting = videoPosting(service, () => record, 1),
     config = posting.config;
-  let journal = record.videoPost;
   if (
     journal &&
     !journal.transactionHash &&
@@ -416,7 +461,7 @@ async function publishInTurn(
     return;
   }
   const { ended } = await current(service, record);
-  if (!journal?.operation) {
+  if (!journal?.operation && !journal?.transactionHash) {
     const object = await bucket.get(record.renditionKey);
     requireMedia(
       object && object.size === record.rendition.bytes,
