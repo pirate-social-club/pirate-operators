@@ -1,7 +1,7 @@
 import { Match, Show, Switch } from "solid-js";
 import type { PublicLivePostView } from "../api-contract.ts";
 import { buttonVariants, cn, IconBroadcast, Spinner } from "../design-system.ts";
-import { LiveBadge, liveMinutes, livePosterClass } from "../shell/live-post-card.tsx";
+import { LiveBadge, liveMinutes, livePosterClass } from "./post-labels.tsx";
 import { publicService } from "../live/member-service.ts";
 import { liveUnavailable } from "../live/unavailable.tsx";
 import { frameClass } from "./feed-skeleton.tsx";

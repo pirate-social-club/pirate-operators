@@ -25,10 +25,9 @@ import { createPlaybackAccessCache } from "../player/access-cache.ts";
 import {
   createTrackSession,
   playbackMessage,
-  useSongPlayback,
   type PersistentPlaybackTrack,
-  type SongPlaybackContextValue,
-} from "../player/playback-context.tsx";
+} from "../player/track-session.ts";
+import { useSongPlayback, type SongPlaybackContextValue } from "../player/playback-context.tsx";
 import type { SongPlaybackGrant } from "../playback-access.ts";
 
 /**
@@ -322,7 +321,7 @@ function SongPlayerInstance(
       now: props.now,
       crossOrigin,
       host: slot,
-    });
+    }, createTrackSession);
     attached = started;
   };
 
