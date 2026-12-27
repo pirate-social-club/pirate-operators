@@ -1100,7 +1100,6 @@ export async function communityLiveApi(
     const payment = await storedPaymentLink(env, context.communityId, host, owner, handle).catch(() => null);
     insist(payment, "live_payment_not_found", 404);
     const { link, setup } = payment;
-    await requireCurrentSetup(env, setup);
     const current = async () => {
       const reservation = await currentReservedSetup(env, context.communityId, link.accountId, host, owner, now);
       return reservation?.setupId === link.setupId && reservation.order === link.order && reservation.unpurchased;
@@ -1108,6 +1107,13 @@ export async function communityLiveApi(
     // Only a matching payer reaches this check. A late payment can supersede
     // the link before the provider reads or while they are in progress.
     const funding = await payerLiveReview(env.DB, link, session.wallet.toLowerCase(), now, async (binding, order) => {
+      if (!await currentPaidSetup(env, setup)) {
+        // A mined payment outranks the general hold. Never refresh the price
+        // of a copied order, even when the payer has not seen a receipt.
+        if (await heldAfterReturn(env, "broadcasts") && !await paidStart?.paymentSeen?.(order))
+          throw new CommunityError("community_return_broadcasts_held", 409);
+        return false;
+      }
       if (!await current()) return false;
       const { ports } = await authority();
       const available = () => livePaidWriterMatches(ports.liveTransport, env, owner);
