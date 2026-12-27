@@ -388,6 +388,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   let sessionRead = 0;
   let bootGeneration = 0;
   let earlyVideos: { answer: Promise<Response>; at: number; stop: AbortController } | undefined;
+  function discardEarlyVideos() {
+    earlyVideos?.stop.abort();
+    earlyVideos = undefined;
+  }
+  onCleanup(discardEarlyVideos);
   /** The settings and the community, asked for while the page was built. */
   let earlyPublic: ReturnType<typeof readPublic> | undefined;
   /** The first list may be on its way already. It is used once, soon, and
@@ -397,7 +402,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       const early = earlyVideos;
       earlyVideos = undefined;
       const signal = init?.signal;
-      if (early && bootGeneration === 1 && performance.now() - early.at < 30_000 && !signal?.aborted) {
+      if (early && performance.now() - early.at < 30_000 && !signal?.aborted) {
         signal?.addEventListener("abort", () => early.stop.abort(signal.reason), { once: true });
         return early.answer;
       }
@@ -1786,6 +1791,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   async function refresh() {
     const gen = ++bootGeneration;
+    // Cancel the unused first list before a retry can release both reads
+    // from the same address check.
+    if (gen > 1) discardEarlyVideos();
     stagedCapabilities = { gen, caps: null, ready: false };
     setBootPending(true);
     setPublicRefreshing(true);
@@ -2130,8 +2138,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (signInSheet() !== "failed") pendingVerification = undefined;
     sessionRead++;
     forgetEarlyReads();
-    earlyVideos?.stop.abort();
-    earlyVideos = undefined;
+    discardEarlyVideos();
     invalidateDance();
     composerRuntime.invalidate();
     toast.clear();
