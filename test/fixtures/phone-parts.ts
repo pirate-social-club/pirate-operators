@@ -168,13 +168,22 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
     auth = 200;
     assert.equal(await piece("cd"), 409);
     counts(2, 2);
-    // No further traffic while both an incomplete upload and a receipt expire.
     const completed = randomUUID();
     transfer = completed;
     offset = 0;
+    const beforeReplay = puts;
+    // Discard the first acknowledgement. The phone is still at zero and
+    // resends the same piece across the 1600 ms idle deadline.
     assert.equal(await piece("abc"), 204);
+    const repeated = await send(Buffer.from("abc"), "PUT", {}, undefined, "slow");
+    assert.equal(repeated.status, 204, "lost acknowledgement of a nonfinal part");
+    assert.equal(await piece("abd"), 409);
     offset = 3;
-    assert.equal(await piece("def"), 200);
+    const final = await send(Buffer.from("def"));
+    assert.equal(final.status, 200);
+    assert.equal(final.body, '{"uploaded":true}');
+    assert.equal(last.toString(), "abcdef");
+    assert.equal(puts, beforeReplay + 1);
     // A matching final piece starts before expiry and keeps progressing
     // for longer than the 1600 ms receipt lifetime.
     const completedPuts = puts;
@@ -183,6 +192,7 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
     assert.equal(slow.body, '{"uploaded":true}');
     assert.equal(await piece("deg"), 409);
     assert.equal(puts, completedPuts);
+    // No further traffic while both an incomplete upload and a receipt expire.
     const beforeIdle = abandoned;
     transfer = randomUUID();
     offset = 0;
