@@ -2,7 +2,6 @@ import { verifyMessage, type Hex } from "viem";
 import {
   bytes32,
   canonical,
-  CommunityError,
   hashJson,
   insist,
   object,
@@ -36,6 +35,7 @@ import {
   requireOwnerGrantTime,
   type OwnerBudgetGrant,
 } from "../../packages/release/owner-grant.ts";
+import { reconcileVideoPurchase } from "./reconcile-video-purchase.ts";
 import { pinRefusalStatus } from "./pin-refusal.ts";
 import type {
   CommunityPinExecutorInputs,
@@ -63,6 +63,10 @@ export const returnedFilesSchema = `CREATE TABLE IF NOT EXISTS pin_returned_file
   PRIMARY KEY(operation_id,uri)
 );
 CREATE INDEX IF NOT EXISTS returned_uri ON pin_returned_files(uri);
+CREATE TABLE IF NOT EXISTS pin_returned_readbacks(
+  operation_id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, generation INTEGER NOT NULL,
+  bucket TEXT NOT NULL, sent_at INTEGER NOT NULL, provider_receipt_json TEXT
+);
 CREATE TABLE IF NOT EXISTS pin_removals_impossible(operation_id TEXT PRIMARY KEY);
 CREATE VIEW IF NOT EXISTS kept_storage AS
   SELECT uri,source,role,withdrawn,operation_id FROM pin_returned_files
@@ -70,15 +74,15 @@ CREATE VIEW IF NOT EXISTS kept_storage AS
   ORDER BY withdrawn DESC,uri,source;
 CREATE VIEW IF NOT EXISTS kept_storage_count AS SELECT CASE
   WHEN EXISTS(SELECT 1 FROM pin_returned_files WHERE operation_id='*') THEN 'unknown'
-  ELSE count(DISTINCT uri) END AS files FROM kept_storage;`;
-
-export const videoPinSchema = `${returnedFilesSchema}
+  ELSE count(DISTINCT uri) END AS files FROM kept_storage;
 CREATE TABLE IF NOT EXISTS video_pin_removals(
   operation_id TEXT PRIMARY KEY, completed INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS video_pin_removal_attempts(
   operation_id TEXT PRIMARY KEY
-);
+);`;
+
+export const videoPinSchema = `${returnedFilesSchema}
 CREATE TABLE IF NOT EXISTS pin_removals_unanswered(
   operation_id TEXT PRIMARY KEY, sent_at INTEGER NOT NULL
 );
@@ -405,6 +409,7 @@ export function videoPins(
     config: CommunityConfig,
     grant: OwnerBudgetGrant,
     beforePurchase: () => Promise<void>,
+    readbackOnly: boolean,
   ) {
     await input.lease.assertHeld();
     const { message, scope, intent, role, bytes } = parsed;
@@ -514,6 +519,15 @@ export function videoPins(
       "video_pin_changed",
       409,
     );
+    if (readbackOnly) {
+      // Keep this inside the serialization tail. This path has no upload
+      // payload, reservation creation or reset, even after another return.
+      const result = await reconcileVideoPurchase(db, videoPinScope(config, bytes32(scope.postId), role),
+        ownerBudgetKey(grant, "pin_adds").scope, input.vault, input.lease, send, canonical(expected));
+      if (result.state === "pending") return Response.json({ state: "uncertain" }, { status: 202 });
+      insist(result.state === "confirmed", "video_pin_outcome_unknown", 503);
+      return Response.json({ retained: expected });
+    }
     if (later) await db.prepare(`INSERT OR IGNORE INTO pin_returned_files(operation_id,uri,source,role)
       SELECT ?,?,source,role FROM pin_returned_files WHERE operation_id=?`).bind(id, expected.uri, first).run();
     const reservation = hashJson({ scope, intent });
@@ -776,6 +790,7 @@ export function videoPins(
     const saved = parsed.role !== "hidden" && await db.prepare(
       "SELECT intent,lost FROM pin_returned_files WHERE operation_id=? AND intent IS NOT NULL",
     ).bind(id).first<{ intent: string; lost: number }>();
+    const readbackOnly = !!(saved && saved.lost);
     if (parsed.message.action === "remove") {
       insist(
         !parsed.bytes.length && parsed.role !== "hidden",
@@ -799,19 +814,14 @@ export function videoPins(
         )
         .bind(id)
         .run();
-    } else if (parsed.message.action === "pin") {
-      if (saved && saved.lost) {
-        const pending = await db.prepare("SELECT 1 FROM video_pin_removals WHERE operation_id=?").bind(id).first();
-        insist(!pending, "video_pin_withdrawn", 409);
-        throw new CommunityError("video_pin_outcome_unknown", 503);
-      }
+    } else if (parsed.message.action === "pin" && !readbackOnly) {
       // Probe an "unavailable" observation outside the serialization tail so a
       // slow Filebase outage check never stalls removals or other video requests.
       await beforePin?.(
         parsed.role === "hidden" ? undefined : id,
       );
     }
-    const work = tail.then(() => run(parsed, config, grant, beforePurchase));
+    const work = tail.then(() => run(parsed, config, grant, beforePurchase, readbackOnly));
     tail = work.then(
       () => {},
       () => {},

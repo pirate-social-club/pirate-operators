@@ -23,6 +23,8 @@ interface Purchase {
   address?: string;
   active: boolean;
   withdrawn?: boolean;
+  kept?: boolean;
+  publishing?: boolean;
 }
 
 // Include records before their first purchase. Operation IDs are stable across
@@ -65,6 +67,8 @@ function* purchases(db: DatabaseSync, config: VideoPinSite): Generator<Purchase>
       const scope = videoPinScope(config, source, role);
       yield { id: hashJson(scope), grant: hashJson({ ...scope, role: "video-post" }), role, source,
         intent: role === "hidden" ? undefined : post?.[role], withdrawn: row.state === "withdrawn",
+        kept: role !== "hidden" && post?.kept === "community_return" && !post.removed,
+        publishing: row.state === "publishing" && !post?.operation && !post?.transactionHash,
         active: !["withdrawn", "revoked", "expired"].includes(String(row.state)) };
     }
   }
@@ -94,6 +98,23 @@ function confirmedPurchases(pins: DatabaseSync, installationId: string) {
   };
 }
 
+// A row without an application reference can still identify a file. Keep
+// each readable address even when the other half of the row is damaged.
+function scanPurchases(pins: DatabaseSync, save?: (id: string, uri: string) => void) {
+  const damaged = new Set<string>();
+  if (!has(pins, "funded_pins")) return damaged;
+  for (const row of pins.prepare("SELECT * FROM funded_pins").iterate()) {
+    const id = String(row.operation_id);
+    for (const json of [row.intent_json, ...(row.result_json == null ? [] : [row.result_json])]) {
+      let uri: string;
+      try { uri = ipfsUri(JSON.parse(String(json)).uri); }
+      catch { damaged.add(id); continue; }
+      save?.(id, uri);
+    }
+  }
+  return damaged;
+}
+
 /** Both paths are private SQLite snapshots. Never start the executor here:
  * it would initialize a missing journal or fill in its installation ID. */
 export function publishedPinReport(application: string, journal: string | undefined, installationId: string, config: VideoPinSite, limit: number) {
@@ -116,11 +137,12 @@ export function publishedPinReport(application: string, journal: string | undefi
     }
     // One warning per journal, one name per lost operation. The archive
     // keeps all the names even if the short answer has to truncate them.
+    const damage = pins && scanPurchases(pins).size ? "Storage inventory includes unreadable purchases" : undefined;
     const losses = [...missing].map(([id, role]) => `${role} purchase ${id}`);
     const prefix = `Community media lacks storage records (new losses: ${losses.length}) for `;
     return {
       carried: carried.size - songs.size, carriedSongs: songs.size,
-      problem: losses.length ? prefix + losses.join(", ") : undefined,
+      problem: losses.length ? prefix + losses.join(", ") + (damage ? ". " + damage : "") : damage,
       short: losses.length > limit ? prefix + losses.slice(0, limit).join(", ") + " (full list in the copy)" : undefined,
     };
   } catch {
@@ -136,6 +158,7 @@ export async function saveReturnedPins(state: string, names: string[]) {
   await (await open(file, "a", 0o600)).close();
   const pins = new DatabaseSync(file);
   try {
+    const missingKept = has(pins, "pin_returned_files") && !has(pins, "pin_removals_impossible");
     pins.exec(`PRAGMA synchronous=FULL; BEGIN IMMEDIATE;
       CREATE TABLE IF NOT EXISTS pin_returned_doubt(operation_id TEXT PRIMARY KEY);
       ${returnedFilesSchema}`);
@@ -145,8 +168,20 @@ export async function saveReturnedPins(state: string, names: string[]) {
       lost=max(lost,excluded.lost), withdrawn=max(withdrawn,excluded.withdrawn)`);
     const doubt = pins.prepare("INSERT OR IGNORE INTO pin_returned_doubt VALUES(?)");
     const incomplete = () => save.run("*", "", "", "", null, 0, 0);
-    if (names.includes("returned/placed.json") &&
-      !pins.prepare("SELECT 1 FROM pin_returned_files WHERE operation_id='!'").get()) incomplete();
+    if (missingKept || (names.includes("returned/placed.json") &&
+      !pins.prepare("SELECT 1 FROM pin_returned_files WHERE operation_id='!'").get())) incomplete();
+    const kept = pins.prepare("INSERT OR IGNORE INTO pin_removals_impossible VALUES(?)");
+    const closed = pins.prepare("INSERT OR IGNORE INTO video_pin_removals(operation_id,completed) VALUES(?,1)");
+    // A later row cannot turn an earlier missing purchase into a dispatch.
+    const capture = ["pin_installation", "funded_pins", "pin_credentials", "pin_storage_buckets", "pin_adds_sent", "video_pin_removals"]
+      .every(table => has(pins, table)) && pins.prepare(`INSERT OR IGNORE INTO pin_returned_readbacks
+      SELECT operation_id,request_hash,generation,bucket,sent_at,provider_receipt_json FROM funded_pins
+      JOIN pin_credentials USING(operation_id) JOIN pin_storage_buckets USING(operation_id) JOIN pin_adds_sent USING(operation_id)
+      WHERE operation_id=? AND grant_hash=? AND intent_json=? AND state IN ('running','uncertain')
+        AND result_json IS NULL AND generation>0 AND bucket IS NOT NULL AND sent_at>0
+        AND EXISTS(SELECT 1 FROM pin_installation WHERE id=1 AND installation_id=?)
+        AND NOT EXISTS(SELECT 1 FROM video_pin_removals WHERE operation_id=funded_pins.operation_id)
+        AND NOT EXISTS(SELECT 1 FROM pin_returned_files WHERE operation_id=funded_pins.operation_id AND lost=1)`);
     save.run("!", "", "", "", null, 0, 0);
     for (const name of names) {
       if (!name.startsWith("data/db/") || !name.endsWith(".sqlite") || (await lstat(join(state, name))).size < 512) continue;
@@ -159,6 +194,12 @@ export async function saveReturnedPins(state: string, names: string[]) {
         for (const item of purchases(db, record.body.draft.configuration)) {
           const { id, source, role, intent } = item;
           const lost = item.active && !!intent && !confirmed(item);
+          if (lost && item.publishing && capture) capture.run(id, item.grant, canonical(intent), record.body.installationId);
+          if (item.kept) {
+            if (!names.includes(PIN_JOURNAL)) incomplete();
+            kept.run(id);
+            closed.run(id);
+          }
           save.run(id, intent ? ipfsUri(intent.uri) : item.address ?? "", source, role, intent ? canonical(intent) : null,
             Number(lost), Number(!!item.withdrawn));
           if (lost) {
@@ -170,24 +211,16 @@ export async function saveReturnedPins(state: string, names: string[]) {
     }
     // Keep even orphan purchases, stale rows and interrupted uploads. No
     // storage reply or later placement can narrow the set of addresses.
-    if (has(pins, "funded_pins")) {
-      const add = pins.prepare(`INSERT OR IGNORE INTO pin_returned_files(operation_id,uri,source,role)
-        VALUES(?,?,?, 'purchase')`);
-      for (const row of pins.prepare("SELECT * FROM funded_pins").iterate()) {
-        if (!row.intent_json) incomplete();
-        for (const json of [row.intent_json, row.result_json]) {
-          if (json == null) continue;
-          try { add.run(row.operation_id!, ipfsUri(JSON.parse(String(json)).uri), row.operation_id!); }
-          catch { incomplete(); }
-        }
-      }
-    }
-    if (has(pins, "video_pin_removals")) pins.exec(`
+    const add = pins.prepare(`INSERT OR IGNORE INTO pin_returned_files(operation_id,uri,source,role)
+      VALUES(?,?,?, 'purchase')`);
+    const damaged = scanPurchases(pins, (id, uri) => add.run(id, uri, id));
+    if (damaged.size) incomplete();
+    pins.exec(`
       INSERT OR IGNORE INTO pin_removals_impossible SELECT r.operation_id FROM video_pin_removals r
         JOIN pin_returned_files f USING(operation_id) WHERE r.completed=0 OR f.lost=1;
       UPDATE video_pin_removals SET completed=1 WHERE operation_id IN (SELECT operation_id FROM pin_removals_impossible)`);
     const unknown = pins.prepare("SELECT 1 FROM pin_returned_files WHERE operation_id='*'").get();
     pins.exec("COMMIT");
-    return { file, ...(unknown ? { storageWarning: "Storage inventory incomplete. File count unknown. Storage deletion disabled." } : {}) };
+    return { file, damaged, ...(unknown ? { storageWarning: "Storage inventory incomplete. File count unknown. Storage deletion disabled." } : {}) };
   } finally { pins.close(); }
 }

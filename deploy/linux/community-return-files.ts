@@ -89,7 +89,7 @@ const RETURN_ROOT_SAMPLE_LIMIT = 12;
  * find. Samples setup's files plus the oldest and newest confirmed media
  * across kinds (excluding completed/attempted removals and given-up buckets),
  * so removing the newest videos since the copy never causes a false refusal. */
-function storedRoots(state: string, names: string[]) {
+function storedRoots(state: string, names: string[], damaged: Set<string>) {
   const setupPinsPath = "wizard/web2-configuration-pins/configuration-pins.sqlite";
   const cid = (uri: unknown) =>
     typeof uri === "string" && uri.startsWith("ipfs://") ? uri.slice("ipfs://".length) : "";
@@ -111,6 +111,8 @@ function storedRoots(state: string, names: string[]) {
   if (names.includes(PIN_JOURNAL)) {
     const db = new DatabaseSync(join(state, PIN_JOURNAL), { readOnly: true });
     try {
+      // An unreadable purchase proves neither the bucket nor a sample root.
+      db.function("readable_purchase", id => Number(!damaged.has(String(id))));
       if (hasTable(db, "pin_buckets_gone")) {
         gone = Number(
           db.prepare("SELECT COALESCE(max(through), 0) AS gone FROM pin_buckets_gone").get()!.gone ?? 0,
@@ -119,7 +121,7 @@ function storedRoots(state: string, names: string[]) {
       if (hasTable(db, "pin_storage_buckets") && hasTable(db, "pin_credentials")) {
         const row = db.prepare(`SELECT b.bucket FROM pin_storage_buckets b
           JOIN pin_credentials c USING(operation_id)
-          WHERE c.generation>? AND b.bucket IS NOT NULL ORDER BY c.generation DESC LIMIT 1`).get(gone);
+          WHERE c.generation>? AND b.bucket IS NOT NULL AND readable_purchase(b.operation_id) ORDER BY c.generation DESC LIMIT 1`).get(gone);
         if (row) bucket = String(row.bucket);
       }
       if (hasTable(db, "funded_pins")) {
@@ -134,21 +136,25 @@ function storedRoots(state: string, names: string[]) {
           : "";
         const held = " AND NOT EXISTS (SELECT 1 FROM pin_returned_files d WHERE d.operation_id=funded_pins.operation_id AND lost=1)";
         const baseParams = filterGone ? [gone] : [];
-        const pick = (extra: string, order: "ASC" | "DESC", limit: number, extraParams: (string | number)[] = []) =>
+        const intent = "CASE WHEN json_valid(intent_json) THEN intent_json END";
+        const pick = (type: string, order: "ASC" | "DESC", limit: number) =>
           (db
             .prepare(
-              `SELECT json_extract(intent_json,'$.uri') AS uri FROM funded_pins WHERE state='confirmed'${kept}${liveBucket}${held}${extra} ORDER BY created_at ${order}, rowid ${order} LIMIT ?`,
+              `SELECT json_extract(${intent},'$.uri') AS uri FROM funded_pins
+               WHERE state='confirmed' AND readable_purchase(operation_id)${kept}${liveBucket}${held}
+               ${type ? `AND json_extract(${intent},'$.mediaType')=?` : ""}
+               ORDER BY created_at ${order}, rowid ${order} LIMIT ?`,
             )
-            .all(...baseParams, ...extraParams, limit) as Array<{ uri: unknown }>)
+            .all(...baseParams, ...(type ? [type] : []), limit) as Array<{ uri: unknown }>)
             .map((row) => cid(row.uri))
             .filter(Boolean);
 
-        audioOldest.push(...pick(" AND json_extract(intent_json,'$.mediaType')=?", "ASC", 3, ["audio/mpeg"]));
-        audioNewest.push(...pick(" AND json_extract(intent_json,'$.mediaType')=?", "DESC", 3, ["audio/mpeg"]));
-        manifestOldest.push(...pick(" AND json_extract(intent_json,'$.mediaType')=?", "ASC", 3, ["application/json"]));
-        manifestNewest.push(...pick(" AND json_extract(intent_json,'$.mediaType')=?", "DESC", 3, ["application/json"]));
-        videoOldest.push(...pick(" AND json_extract(intent_json,'$.mediaType')=?", "ASC", 3, ["video/mp4"]));
-        videoNewest.push(...pick(" AND json_extract(intent_json,'$.mediaType')=?", "DESC", 3, ["video/mp4"]));
+        audioOldest.push(...pick("audio/mpeg", "ASC", 3));
+        audioNewest.push(...pick("audio/mpeg", "DESC", 3));
+        manifestOldest.push(...pick("application/json", "ASC", 3));
+        manifestNewest.push(...pick("application/json", "DESC", 3));
+        videoOldest.push(...pick("video/mp4", "ASC", 3));
+        videoNewest.push(...pick("video/mp4", "DESC", 3));
         mediaOldest.push(...pick("", "ASC", 6));
         mediaNewest.push(...pick("", "DESC", 6));
       }
@@ -368,7 +374,7 @@ export async function placeCommunityReturn(input: {
     written[root].push(target);
     count++;
   }
-  const { file, ...warning } = await saveReturnedPins(input.state, names.state);
+  const { file, damaged, ...warning } = await saveReturnedPins(input.state, names.state);
   const inventory = await open(file, "r");
   try { await inventory.sync(); } finally { await inventory.close(); }
   written.state.push(file);
@@ -376,7 +382,7 @@ export async function placeCommunityReturn(input: {
   const highest = lastToken(join(opened, "state"), names.state), last = highest > 1 ? highest : 0;
   // Keep the generation high-water mark, but never sample a disputed
   // purchase as evidence that the first new token names the same bucket.
-  const { roots, bucket } = storedRoots(input.state, names.state);
+  const { roots, bucket } = storedRoots(input.state, names.state, damaged);
   if (highest || roots.length || bucket) {
     const target = join(input.state, "wizard/community-media-vault", RETURNED_TOKENS);
     await write(target, { text: JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last, roots, bucket } satisfies ReturnedTokens) });

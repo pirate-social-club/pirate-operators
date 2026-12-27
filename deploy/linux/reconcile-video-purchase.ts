@@ -4,6 +4,7 @@ import {
   canonical,
   exact,
   hashJson,
+  insist,
   integer,
   object,
 } from "../../packages/community/common.ts";
@@ -18,7 +19,7 @@ import { ipfsUri } from "../../packages/community/manifest-core.ts";
 import type { videoPinScope } from "../../packages/community-media/video-pin.ts";
 import { fundedPin } from "../../packages/release/pin-operations.ts";
 import type { OperationLease } from "./backend-state.ts";
-import type { CommunityMediaStorage } from "./community-media-storage.ts";
+import { bucketOf, type CommunityMediaStorage } from "./community-media-storage.ts";
 import { pinRefusalStatus } from "./pin-refusal.ts";
 
 interface Hold {
@@ -76,6 +77,7 @@ export async function reconcileVideoPurchase(
   vault: CommunityMediaStorage,
   lease: OperationLease,
   send: IpfsTransport,
+  returnedIntent?: string,
 ) {
   const id = hashJson(scope);
   if (
@@ -102,6 +104,24 @@ export async function reconcileVideoPurchase(
       provider_receipt_json: string | null;
     }>();
   if (!row) return { state: "absent" } as const;
+  // The operator and the publishing worker can resolve only the dispatch
+  // captured at placement. An older journal may predate returned files.
+  let bucket: string | undefined;
+  if (returnedIntent || (
+    await db.prepare("SELECT 1 FROM sqlite_schema WHERE name='pin_returned_files'").first() &&
+    await db.prepare("SELECT 1 FROM pin_returned_files WHERE operation_id=? AND lost=1").bind(id).first()
+  )) {
+    const saved = await db.prepare(`SELECT r.bucket FROM pin_returned_readbacks r
+      JOIN pin_returned_files a USING(operation_id) JOIN pin_returned_doubt USING(operation_id)
+      JOIN pin_credentials c USING(operation_id) JOIN pin_storage_buckets b USING(operation_id)
+      JOIN pin_adds_sent s USING(operation_id)
+      WHERE r.operation_id=? AND a.lost=1 AND a.intent=? AND r.request_hash=?
+        AND c.generation=r.generation AND b.bucket=r.bucket AND s.sent_at=r.sent_at
+        AND r.provider_receipt_json IS ? AND c.generation>COALESCE((SELECT max(through) FROM pin_buckets_gone),0)`)
+      .bind(id, row.intent_json, row.request_hash, row.provider_receipt_json).first<{ bucket: string }>();
+    insist(saved && (!returnedIntent || returnedIntent === row.intent_json), "video_pin_outcome_unknown", 503);
+    bucket = saved.bucket;
+  }
   assert((row.state === "confirmed") === (row.result_json !== null));
   if (row.state === "prepared") {
     assert(row.provider_receipt_json === null);
@@ -191,7 +211,7 @@ export async function reconcileVideoPurchase(
       "pin_hold_changed",
     );
   }
-  if (row.state === "confirmed" && saved.every((r) => r.status === "settled"))
+  if (!returnedIntent && row.state === "confirmed" && saved.every((r) => r.status === "settled"))
     return { state: "already_confirmed" } as const;
   // Matching bytes can belong to a different purchase outside this journal.
   if (
@@ -213,8 +233,9 @@ export async function reconcileVideoPurchase(
   // Reconcile mode reads the journal and fetches the content independently.
   // No upload payload is available to this command.
   const result = await vault.useToken(
-    (token) =>
-      fundedPin(
+    (token) => {
+      if (bucket !== undefined) insist(bucketOf(token) === bucket, "video_pin_outcome_unknown", 503);
+      return fundedPin(
         db,
         id,
         grant,
@@ -223,7 +244,8 @@ export async function reconcileVideoPurchase(
         token,
         readback(cid, lease, send),
         "reconcile",
-      ),
+      );
+    },
     generation,
   );
   if (result.state !== "confirmed") return { state: "pending" } as const;
