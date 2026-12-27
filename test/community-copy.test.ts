@@ -1156,10 +1156,42 @@ const published = {
 const videoId = (role: "video" | "manifest", postId = published.postId) =>
   hashJson(videoPinScope(INSTALLATION.config, postId, role));
 
-function videoRows(db: DatabaseSync, state: string, videoPost: object) {
+// A direct archive write does not tell the site that a recipient saved it.
+async function savedStorageCopy(folder: string) {
+  const place = await mkdtemp(join(folder, "copy-")), copy = join(place, "a.copy"), opened = join(place, "opened");
+  const { privateKey, publicKey } = await createKey(join(place, "copy-key"));
+  const out = createWriteStream(copy);
+  try {
+    const input = { site: SITE, state: join(folder, "state"), out, keys: join(folder, "keys"),
+      setup: join(folder, "setup"), steps: Buffer.from("{}"), ...copyRelease, policy: { keys: [], tokens: [] }, readSpace: roomy };
+    const done = await serveCommunityCopy(publicKeyArgument(readPublicKey(await readFile(publicKey))), input);
+    assert("notComplete" in done);
+    const report = await openCopy({ copy, privateKeyFile: privateKey, folder: opened });
+    assert.deepEqual(report.notComplete, done.notComplete);
+    assert.deepEqual(report.leftOut, done.leftOut);
+    if (done.notComplete.length) assert(!("receipt" in done));
+    else {
+      assert("receipt" in done && done.receipt === "sha256");
+      const sha256 = (await readFile(copy)).subarray(-32).toString("hex");
+      assert.equal(sha256, done.sha256);
+      assert.deepEqual(await serveCommunityCopy("saved-" + sha256, input), { status: "confirmed", sha256 });
+    }
+    return { opened, done };
+  } finally { out.destroy(); }
+}
+
+// Keep the actual rendered bytes in the site store when only the purchase journal is in doubt.
+async function publishingRendition(folder: string, bytes: Uint8Array, video: { sha256: string }, renditionKey = "video/rendered") {
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  assert.equal("0x" + sha256, video.sha256);
+  await withStore(folder, media => media.put(renditionKey, Uint8Array.from(bytes)));
+  return { renditionKey, rendition: { bytes: bytes.byteLength, sha256 } };
+}
+
+function videoRows(db: DatabaseSync, state: string, videoPost: object, local?: Awaited<ReturnType<typeof publishingRendition>>) {
   db.exec(`CREATE TABLE community_media(state TEXT,purpose TEXT,expires_at INTEGER,ready_at INTEGER,body TEXT); ${recordSchema}`);
   db.prepare("INSERT INTO community_media VALUES(?,'public-feed',9000000000000,1,?)")
-    .run(state, JSON.stringify({ publicationConsent: "pirate.public-video/1", videoPost, renditionTrimmed: true }));
+    .run(state, JSON.stringify({ publicationConsent: "pirate.public-video/1", videoPost, ...(local ?? { renditionTrimmed: true }) }));
 }
 
 async function storedVideo(folder: string, fault: string, role: "video" | "manifest" = "video") {
@@ -1428,7 +1460,7 @@ function changeDb(file: string, change: (db: DatabaseSync) => void) {
 for (const completed of [0, 1]) {
   test(`published video still visible with removal completed=${completed} remains an owner`, async t => {
     const { folder } = await smallSite(t);
-    const copy = async () => copyAndOpen(folder, roomy, { keys: [], tokens: [] }, await mkdtemp(join(folder, "copy-")));
+    const copy = () => savedStorageCopy(folder);
     await copy();
     const marker = join(folder, "state", LAST_COMPLETE_COPY), before = await readFile(marker);
     changeDb(join(folder, mediaDb), db => {
@@ -1553,7 +1585,8 @@ for (const phase of ["catalog_reserve", "publication"])
 for (const signed of [true, false])
   test(`publishing video needs its purchases before confirmation, signed=${signed}`, async t => {
     await checkCopies(t, false, [["empty", ""], ["publishing", async (folder, db) => {
-      videoRows(db, "publishing", { ...published, operation: signed ? published.operation : undefined, transactionHash: undefined });
+      videoRows(db, "publishing", { ...published, operation: signed ? published.operation : undefined, transactionHash: undefined },
+        await publishingRendition(folder, Buffer.from("fixture video"), published.video));
       await storedVideo(folder, signed ? "complete" : "missing video");
       if (signed) changeDb(join(folder, videoJournal), pins =>
         pins.prepare("INSERT INTO video_pin_removals VALUES(?,0)").run(videoId("video")));
@@ -1563,7 +1596,7 @@ for (const signed of [true, false])
 
 async function disputedPost(t: TestContext, fault: string, song = false) {
   const { folder } = await smallSite(t);
-  const copy = async () => copyAndOpen(folder, roomy, { keys: [], tokens: [] }, await mkdtemp(join(folder, "copy-")));
+  const copy = () => savedStorageCopy(folder);
   await copy();
   const marker = join(folder, "state", LAST_COMPLETE_COPY), before = await readFile(marker);
   changeDb(join(folder, mediaDb), db => videoRows(db, "ready", published));
@@ -1876,6 +1909,8 @@ for (const path of [
     assert.notEqual(post.postId, prior.postId);
     assert.deepEqual(uploads, [cid, cid]);
     const { folder } = await smallSite(t);
+    assert(item.renditionKey);
+    await publishingRendition(folder, media.source, post.video, item.renditionKey);
     changeDb(join(folder, mediaDb), db => {
       videoRows(db, reason, prior);
       db.prepare("INSERT INTO community_media VALUES('publishing','public-feed',9000000000000,1,?)").run(JSON.stringify(item));
@@ -1959,7 +1994,8 @@ test(`same video bytes bought after the copy cannot settle an earlier interrupte
   await original.close();
   // A second post can be in transit at copy time, or created entirely afterwards.
   const { folder } = await smallSite(t);
-  changeDb(join(folder, mediaDb), db => videoRows(db, "publishing", post));
+  const rendition = await publishingRendition(folder, media.source, post.video, item.renditionKey);
+  changeDb(join(folder, mediaDb), db => videoRows(db, "publishing", post, rendition));
   await put(folder, { [videoJournal]: await readFile(journal) });
   const snapshot = path === "saved intent" ? undefined : await copyAndOpen(folder, roomy);
   const pending: Request[] = [];
@@ -1969,9 +2005,13 @@ test(`same video bytes bought after the copy cannot settle an earlier interrupte
   assert.deepEqual(other.videoPost!.video, post.video);
   assert.notEqual(other.videoPost!.manifest.uri, post.manifest.uri);
   assert.equal(objects.size, 0);
-  if (!snapshot) changeDb(join(folder, mediaDb), db => {
-    db.prepare("INSERT INTO community_media VALUES('publishing','public-feed',9000000000000,1,?)").run(JSON.stringify(other));
-  });
+  if (!snapshot) {
+    assert(other.renditionKey);
+    await publishingRendition(folder, media.source, other.videoPost!.video, other.renditionKey);
+    changeDb(join(folder, mediaDb), db => {
+      db.prepare("INSERT INTO community_media VALUES('publishing','public-feed',9000000000000,1,?)").run(JSON.stringify(other));
+    });
+  }
   const { opened } = snapshot ?? await copyAndOpen(folder, roomy);
   const later = await open();
   try {
@@ -2072,7 +2112,8 @@ for (const reply of ["lost", operator ? "newline" : "ack"] as const)
     const expected = [post.video.uri.slice(7), post.manifest.uri.slice(7)];
     assert.deepEqual(uploads, expected);
     const { folder } = await smallSite(t);
-    changeDb(join(folder, mediaDb), db => videoRows(db, "publishing", post));
+    const rendition = await publishingRendition(folder, media.source, post.video, item.renditionKey);
+    changeDb(join(folder, mediaDb), db => videoRows(db, "publishing", post, rendition));
     const copy = async (file: string) => {
       await put(folder, { [videoJournal]: await readFile(file) });
       return copyAndOpen(folder, roomy, undefined, await mkdtemp(join(folder, "copy-")));
