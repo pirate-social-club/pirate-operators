@@ -19,7 +19,35 @@ export interface Selected {
   primary: boolean | null;
 }
 
-export async function ledger(io: LedgerPorts, selected: Selected) {
+// Only the private diagnostic needs this projection. Count global holds once,
+// including reservations made before nonce allocation. Never return another
+// enrollment's identifier or payload. One extra row detects truncation.
+const holdLimit = 64;
+const holdProjection = `(SELECT json_group_array(json_object('amount', amount, 'unmatched', missing))
+    FROM (SELECT h.amount, m.id IS NULL AS missing
+      FROM spending_reservations h LEFT JOIN hosted_operations m ON m.id=h.reservation_id
+      WHERE h.scope=b.scope AND h.period=b.period AND h.asset=b.asset
+        AND h.status='reserved' AND h.reservation_id GLOB ?
+      ORDER BY h.reservation_id LIMIT ${holdLimit + 1})) AS holds,`;
+
+function pendingHolds(row: Record<string, unknown>) {
+  const rows: unknown[] = JSON.parse(String(row.holds));
+  const known = rows.slice(0, holdLimit);
+  let reserved = 0n, unmatched = 0, unmatchedWei = 0n;
+  for (const entry of known) {
+    const hold = object(entry), amount = wei(hold.amount);
+    reserved += amount;
+    if (hold.unmatched === 1) {
+      unmatched++;
+      unmatchedWei += amount;
+    }
+  }
+  const complete = rows.length <= holdLimit && row.reserved !== null && reserved === wei(row.reserved);
+  return { count: known.length, reservedWei: String(reserved), selected: row.status === "reserved",
+    unmatched, unmatchedWei: String(unmatchedWei), coverage: complete ? "global-registration-only" : "incomplete" };
+}
+
+export async function ledger(io: LedgerPorts, selected: Selected, diagnose = false) {
   const { policy: p } = io, { enrollmentId: id, plan, primary } = selected;
   // Disarm can reach observation after removal even when selection failed.
   insist(typeof primary === "boolean", "host_selection_changed");
@@ -29,6 +57,7 @@ export async function ledger(io: LedgerPorts, selected: Selected) {
     o.id, o.state, o.kind, o.sender, o.chain_id, o.payload, o.nonce, o.attempts,
     o.request_hash, o.reservation, o.raw, o.tx_hash, o.receipt,
     b.ceiling, b.reserved, b.spent, r.amount, r.status, r.request_hash AS reservation_hash,
+    ${diagnose ? holdProjection : ""}
     (SELECT count(*) FROM hosted_operations WHERE sender=? AND chain_id=?
       AND enrollment_id<>? AND state NOT IN ('consumed','reverted')) AS competing,
     (SELECT max(nonce) FROM hosted_operations WHERE sender=? AND chain_id=? AND enrollment_id<>?) AS previous,
@@ -37,7 +66,8 @@ export async function ledger(io: LedgerPorts, selected: Selected) {
     LEFT JOIN hosted_enrollments e ON e.id=? LEFT JOIN hosted_operations o ON o.enrollment_id=?
     LEFT JOIN spending_budgets b ON b.scope=? AND b.period='lifetime' AND b.asset=?
     LEFT JOIN spending_reservations r ON r.reservation_id=? AND r.scope=b.scope AND r.period=b.period AND r.asset=b.asset`,
-    [p.registrar, String(plan.profile.chainId), id, p.registrar, String(plan.profile.chainId), id, id,
+    [...(diagnose ? [`*:registration:${plan.profile.directory}`] : []),
+      p.registrar, String(plan.profile.chainId), id, p.registrar, String(plan.profile.chainId), id, id,
       plan.profile.communityId, plan.profile.installationId, id, id, id, `hosted:${p.pilotId}:global`,
       `native:${plan.profile.chainId}`, `${id}:registration:${plan.profile.directory}`]);
   insist(rows.length === 1, "ambiguous_registration");
@@ -67,6 +97,7 @@ export async function ledger(io: LedgerPorts, selected: Selected) {
     (row.status === "reserved" || row.status === "settled" && ["consumed", "reverted"].includes(String(row.state))),
     "registration_reservation_changed");
   const common = { prepared, bound, previous: row.previous, competing: row.competing,
+    holds: diagnose ? pendingHolds(row) : null, attempts: row.attempts ?? 0,
     covered: row.amount !== null || available >= bound };
   if (row.id === null) return { ...common, state: prepared ? "prepared" : "unprepared", pending: null, original: null, receipt: null };
   insist(row.community_id !== null && row.kind === "registration" && row.id === `${id}:registration:${plan.profile.directory}` &&

@@ -139,7 +139,7 @@ for (const outcome of ["before transport", "late receipt", "replaced inclusion",
     const recovery = await runOrigin(await journal(), a, io, "plan");
     assert.equal(recovery.phase, "observe-only");
     assert.equal(recovery.originalHash, hash);
-    async function diagnose(observation: "unconfirmed" | "safe" | "unavailable", receiptRecorded: boolean) {
+    async function diagnose(observation: "unconfirmed" | "safe" | "unavailable", receiptRecorded: boolean, witnessed = false) {
       const files = await readdir(dir);
       let reads = 0;
       const report = await runOrigin(dir, selected, { ...io, query(sql, params) {
@@ -155,7 +155,7 @@ for (const outcome of ["before transport", "late receipt", "replaced inclusion",
       assert.deepEqual("diagnostic" in report && report.diagnostic, {
         state: safe ? "consumed" : other ? "prepared" : "dispatched",
         remainingAttempts: other ? 1 : 0, authorizationExpiresAt: (other ? q : p).e.expiresAt,
-        observation, receiptRecorded, otherPending: other ? 1 : 0,
+        observation, receiptRecorded, priorEvidence: witnessed ? "inclusion.json" : null, otherPending: other ? 1 : 0,
         holds: { count, reservedWei: String(bound * BigInt(count)), selected: !safe,
           unmatched: accepted ? 0 : 1, unmatchedWei: accepted ? "0" : String(bound),
           coverage: "global-registration-only" },
@@ -191,7 +191,7 @@ for (const outcome of ["before transport", "late receipt", "replaced inclusion",
       assert.equal((await run("observe-inclusion")).phase, "included");
       assert.equal((await run("observe")).phase, "dispatched");
       await budget(1);
-      await diagnose("unconfirmed", true);
+      await diagnose("unconfirmed", true, true);
       await assert.rejects(next(), /other_registration_pending/);
       if (outcome === "replaced inclusion") {
         // Replace the provisional block with an empty chain at the same heights.
@@ -202,7 +202,7 @@ for (const outcome of ["before transport", "late receipt", "replaced inclusion",
     }
     state.heldSafe = undefined;
     const result = await status();
-    await diagnose(outcome === "late receipt" ? "safe" : "unconfirmed", outcome === "late receipt");
+    await diagnose(outcome === "late receipt" ? "safe" : "unconfirmed", outcome === "late receipt", accepted);
     const final = await run("observe");
     if (outcome === "late receipt") {
       assert.equal(result.state, "consumed");
