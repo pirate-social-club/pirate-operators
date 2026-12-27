@@ -234,7 +234,7 @@ async function setup(t: TestContext, content = bytes, token = "offline-fixture")
 }
 
 /** The site of `f` comes back from its copy on a new server, without its tokens. */
-async function comeBack(t: TestContext, f: Awaited<ReturnType<typeof setup>>, replaced: boolean) {
+async function comeBack(t: TestContext, f: Awaited<ReturnType<typeof setup>>, replaced: boolean, sharedOnly = false) {
   const root = dirname(dirname(dirname(f.journalPath))), at = (...path: string[]) => join(root, "return", ...path);
   for (const path of ["opened/state/wizard/community-pin-journal", "opened/state/wizard/web2-configuration-pins", "opened/keys", "opened/setup/public",
     "state/maintenance", "state/data", "state/plans", "state/wizard", "state/service", "keys", "setup/public"])
@@ -248,9 +248,17 @@ async function comeBack(t: TestContext, f: Awaited<ReturnType<typeof setup>>, re
   const copied = new DatabaseSync(journal);
   copied.exec("PRAGMA journal_mode=DELETE"); // As the copy does.
   const stored = (id: string, pin: typeof kept) => copied.prepare("INSERT OR IGNORE INTO funded_pins VALUES(?,'r','g',?,'confirmed',NULL,NULL,1)").run(id, JSON.stringify(pin));
-  stored("gone", gone);
-  copied.exec("INSERT OR IGNORE INTO video_pin_removals VALUES('gone',1)");
-  if (!replaced) stored("kept", kept);
+  if (sharedOnly) {
+    // Offline inspection validates all purchase results. Include one live
+    // reference and no unrelated completed withdrawals in these cases.
+    copied.prepare("INSERT INTO funded_pins VALUES(?,'r','g',?,'confirmed',NULL,?,1)")
+      .run("shared", canonical(kept), canonical({ ...kept, retained: true, verifiedAt: 1, gateway: config.app.origin }));
+    copied.prepare("INSERT INTO pin_credentials VALUES('shared',1)").run();
+  } else {
+    stored("gone", gone);
+    copied.exec("INSERT OR IGNORE INTO video_pin_removals VALUES('gone',1)");
+    if (!replaced) stored("kept", kept);
+  }
   copied.close();
   if (replaced) {
     const setupPins = new DatabaseSync(at("opened/state/wizard/web2-configuration-pins/configuration-pins.sqlite"));
@@ -286,7 +294,7 @@ for (const giveUp of [false, true])
     const replacement = returnedKey("replacement", "other-files");
     const f = await setup(t, bytes, original);
     assert.equal((await f.run()).status, 200);
-    const site = await comeBack(t, f, false);
+    const site = await comeBack(t, f, false, true);
     f.provider.accepted = replacement;
     f.provider.retained = false; // Only the other file in provider.kept is present here.
     const rejected = await save(site.vault, replacement, null);
@@ -315,7 +323,7 @@ for (const giveUp of [false, true])
 test("returned storage without the old bucket name leaves withdrawal open across restart despite a shared file", async t => {
   const f = await setup(t);
   assert.equal((await f.run()).status, 200);
-  const site = await comeBack(t, f, false);
+  const site = await comeBack(t, f, false, true);
   f.provider.retained = false;
   f.provider.accepted = returnedKey("replacement", "other-files");
   assert.equal((await save(site.vault, f.provider.accepted, null)).state, "saved");
