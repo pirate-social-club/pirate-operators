@@ -336,7 +336,9 @@ export function LiveWatchPage(props: {
   // What the page last saw move, the playlist and the picture apart. Both are
   // kept while the player has nothing to say.
   let playlistSeen: { readonly edge: number; readonly movedAtMs: number } | undefined;
-  let pictureSeen: { readonly at?: number; readonly lateBy: number; readonly movedAtMs: number } | undefined;
+  // Keep the exact position between samples too, so even a short rewind is visible.
+  let lastShown: number | undefined;
+  let pictureSample: { readonly at?: number; readonly lateBy: number; readonly sampledAtMs: number } | undefined;
   /** While the picture is late: what has moved since. Only both let the chat back. */
   let recovery: { readonly playlist: boolean; readonly picture: boolean } | undefined;
   let delayPostId = "";
@@ -345,7 +347,8 @@ export function LiveWatchPage(props: {
     const same = delayPostId === postId;
     delayPostId = postId;
     playlistSeen = undefined;
-    pictureSeen = same && pictureSeen ? { lateBy: pictureSeen.lateBy, movedAtMs: pictureSeen.movedAtMs } : undefined;
+    lastShown = undefined;
+    pictureSample = same && pictureSample ? { ...pictureSample, at: undefined } : undefined;
     recovery = same && recovery ? { playlist: false, picture: false } : undefined;
     setLate(!!recovery);
   };
@@ -354,7 +357,7 @@ export function LiveWatchPage(props: {
     if (!video || video.ended) return;
     // A place that was only asked for is not on the screen yet.
     const onScreen = !video.seeking && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
-    if (!pictureSeen && !onScreen) return;
+    if (!pictureSample && !onScreen) return;
     const nowMs = performance.now();
     const secondsSince = (ms: number) => (nowMs - ms) / 1_000;
     const edge = hls ? hls.latestLevelDetails?.edge
@@ -365,22 +368,25 @@ export function LiveWatchPage(props: {
     // playlist can come once more. Neither is news.
     const playlistMoved = edge !== undefined && !!playlistSeen && edge > playlistSeen.edge + 0.5;
     if (edge !== undefined && (!playlistSeen || playlistMoved)) playlistSeen = { edge, movedAtMs: nowMs };
-    const at = onScreen ? video.currentTime : pictureSeen?.at;
+    const at = onScreen ? video.currentTime : lastShown;
+    const rewound = at !== undefined && lastShown !== undefined && at < lastShown;
+    lastShown = at;
     // The live goes on while its playlist stands still, so the playlist's age counts.
     const byPlaylist = playlistSeen && at !== undefined ? playlistSeen.edge - at + secondsSince(playlistSeen.movedAtMs) : 0;
-    let played = at !== undefined && pictureSeen?.at !== undefined ? at - pictureSeen.at : 0;
+    const played = at !== undefined && pictureSample?.at !== undefined ? at - pictureSample.at : 0;
     // hls.js nudges a stuck picture by up to 0.6 seconds in all. That is not playing on.
-    const elsewhere = Math.abs(played) >= 0.75;
-    const pictureMoved = elsewhere && played > 0;
-    if (!pictureSeen || elsewhere || (at !== undefined && pictureSeen.at === undefined)) {
-      pictureSeen = { at, lateBy: byPlaylist, movedAtMs: nowMs };
-      played = 0;
-    }
+    const pictureMoved = played >= 0.75;
     // While the picture stands, it falls behind by the time that passes, whatever
     // the playlist does. That time is in both, so the larger one counts.
-    const lateBy = Math.max(byPlaylist, pictureSeen.lateBy + secondsSince(pictureSeen.movedAtMs) - played);
+    const byPicture = pictureSample && !pictureMoved
+      ? pictureSample.lateBy + secondsSince(pictureSample.sampledAtMs) - played : byPlaylist;
+    const lateBy = Math.max(byPlaylist, byPicture);
+    // Start counting forward play at the actual stall or rewind, carrying the
+    // delay with it. A fraction played before that point cannot help a nudge.
+    if (pictureSample?.at === undefined || pictureMoved || rewound || (!recovery && lateBy >= 20))
+      pictureSample = { at, lateBy, sampledAtMs: nowMs };
     if (recovery) {
-      recovery = { playlist: recovery.playlist || playlistMoved, picture: recovery.picture || pictureMoved };
+      recovery = { playlist: recovery.playlist || playlistMoved, picture: !rewound && (recovery.picture || pictureMoved) };
       if (onScreen && edge !== undefined && recovery.playlist && recovery.picture && lateBy < 20) recovery = undefined;
     } else if (lateBy >= 20) recovery = { playlist: playlistMoved, picture: false };
     setLate(!!recovery);
