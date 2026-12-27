@@ -203,7 +203,7 @@ export async function visitMember(visit: Visit) {
     await page.reload();
     await owner;
     await button("Post options").tap();
-    await page.getByRole("menuitem", { name: "Use this song" }).tap();
+    await page.getByRole("menuitem", { name: "Make a video", exact: true }).tap();
     await page.getByRole("dialog", { name: "Start", exact: true }).getByRole("button", { name: "Next", exact: true }).tap();
     const chooser = page.waitForEvent("filechooser");
     await button("Upload a video").tap();

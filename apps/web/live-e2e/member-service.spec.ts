@@ -11,6 +11,10 @@ const videoId = "00000000-0000-4000-8000-000000000001";
 const playback = `/api/media/${videoId}/playback`;
 const detail = "/api/public/posts/" + catalogPostId;
 const artwork = detail + "/artwork";
+const proof = detail + "/proof";
+const transactionHash = "0x" + "5".repeat(64);
+// Raw CIDv1 of the WAV served for this song.
+const audioCid = "bafkreibhedcqztb3z2ya2n5j3womqe2hafqbudgucl7vbeosaxtmtdgsnq";
 const communityAvatar = "/api/public/community/avatar.jpg";
 const communityCover = "/api/public/community/cover.jpg";
 function profile(authorId: string, displayName: string) {
@@ -310,7 +314,7 @@ function memberCase(separate: boolean, first: "early" | "entry") {
         await releaseSong.promise;
         return json({
           manifest: { schema: "pirate.community-post/3", postId: catalogPostId, authorId: catalogAuthorId, title: "Tone", language: "en", rating: "general" },
-          artworkUrl: artwork, audioUrl: catalogAudioPath, postUrl: "/#song-" + catalogPostId, transactionHash: "0x" + "5".repeat(64),
+          artworkUrl: artwork, audioUrl: catalogAudioPath, postUrl: "/#song-" + catalogPostId, transactionHash,
         });
       }
       if (path === artwork)
@@ -318,7 +322,19 @@ function memberCase(separate: boolean, first: "early" | "entry") {
           contentType: "image/svg+xml",
           body: '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24"/></svg>',
         };
-      if (path === detail + "/proof") return json({ postId: catalogPostId });
+      if (path === proof) {
+        expect(url.href).toBe(service + proof);
+        return json({
+          schema: "pirate.community-publication-proof/1", transactionHash,
+          post: {
+            schema: "pirate.community-post/3", communityId, postId: catalogPostId, authorId: catalogAuthorId,
+            revision: 1, media: [
+              { role: "artwork", uri: "ipfs://bafkreica3tnn4pbz4g4vrw6ymg2s5r2ecdm66szkluwtrhbvceme4a5qd4" },
+              { role: "audio", uri: "ipfs://" + audioCid },
+            ],
+          },
+        });
+      }
       if (path === catalogAudioPath || path === playback) {
         const bytes = path === playback ? clip : tone;
         const range = headers.range ?? "";
@@ -446,6 +462,7 @@ function memberCase(separate: boolean, first: "early" | "entry") {
     await expect(page.getByRole("button", { name: /Retry comments|Retry change|Join to comment/ })).toHaveCount(0);
     if (separate)
       await expect.poll(() => requests.filter(path => path.includes("/engagement"))).toEqual([detail + "/engagement"]);
+    const copyCid = page.getByRole("menuitem", { name: "Copy IPFS CID", exact: true });
     const cover = page.locator("[data-song-player] img");
     if (service === site) {
       await expect(cover).toHaveAttribute("src", artwork);
@@ -455,29 +472,51 @@ function memberCase(separate: boolean, first: "early" | "entry") {
       expect(requests).not.toContain(artwork);
       expect(staticReads).toEqual([]);
       await expect(audio).toHaveAttribute("crossorigin", "anonymous");
-      await page.getByRole("button", { name: "Post options" }).click();
-      const download = page.waitForEvent("download");
-      await page.getByRole("menuitem", { name: "Public record" }).click();
-      const receipt = await download;
-      expect(receipt.suggestedFilename()).toMatch(/\.json$/);
-      expect(await receipt.failure()).toBeNull();
+      await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: site });
+      const options = page.getByRole("button", { name: "Post options" });
+      const copied = page.getByText("CID copied", { exact: true });
+      const clipboard = () => page.evaluate(() => navigator.clipboard.readText());
+      // Refuse the first write after the browser receives the promised audio text.
+      const refused = await page.evaluateHandle(async () => {
+        await navigator.clipboard.writeText("before copy");
+        const attempts: string[] = [];
+        const write = navigator.clipboard.write;
+        navigator.clipboard.write = async ([item]) => {
+          navigator.clipboard.write = write;
+          attempts.push(await (await item.getType("text/plain")).text());
+          throw new DOMException("Permission denied", "NotAllowedError");
+        };
+        return attempts;
+      });
+      expect(requests).not.toContain(proof);
+      await options.click();
+      await copyCid.click();
+      await expect(page.getByText("Couldn’t copy the CID.", { exact: true })).toBeVisible();
+      expect(await refused.jsonValue()).toEqual([audioCid]);
+      expect(await clipboard()).toBe("before copy");
+      await expect(copied).toHaveCount(0);
       await expect(page.getByRole("menu")).toHaveCount(0);
-      expect(requests).toContain(detail + "/proof");
+      expect(requests.filter(path => path === proof)).toEqual([proof]);
+
+      await options.click();
+      await copyCid.click();
+      await expect(copied).toBeVisible();
+      expect(await clipboard()).toBe(audioCid);
+      await expect(page.getByRole("menu")).toHaveCount(0);
+      expect(requests.filter(path => path === proof)).toEqual([proof, proof]);
     }
     expect(page.context().pages().map((tab) => tab.url())).toEqual([site + "/#song-" + catalogPostId]);
 
     if (service !== site) {
-      // Finish the one-second song and its download interaction before
+      // Finish the one-second song and the clipboard interaction before
       // opening the author in a background tab with a real middle click.
       await expect.poll(() => audio.evaluate((el: HTMLAudioElement) => el.ended)).toBe(true);
       await expect(page.getByRole("button", { name: "Play Tone", exact: true })).toBeVisible();
-      // The download can take browser focus. Confirm the author link is
-      // still the target before pressing and releasing the middle button.
+      // Confirm both window focus and the pointer target before the middle click.
       await page.bringToFront();
       await authorLink.hover();
       await authorLink.focus();
       await expect(authorLink).toBeFocused();
-      // DOM focus alone can survive a download taking the window or pointer.
       await expect.poll(() => authorLink.evaluate(link =>
         document.hasFocus() && link.matches(":focus:hover"))).toBe(true);
       await expect(authorLink).toHaveAttribute("href", "/#profile-" + catalogAuthorId);
@@ -497,7 +536,7 @@ function memberCase(separate: boolean, first: "early" | "entry") {
       await unavailable(page, liveUnavailable);
       await expect(page.locator("[data-song-player]")).toHaveCount(0);
       await expect(page.getByRole("button", { name: "Post options" })).toHaveCount(0);
-      await expect(page.getByRole("menuitem", { name: "Public record" })).toHaveCount(0);
+      await expect(copyCid).toHaveCount(0);
       await expect(page.getByRole("button", { name: "Try again", exact: true })).toHaveCount(0);
     }
 
