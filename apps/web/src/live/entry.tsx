@@ -1595,6 +1595,22 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     });
   }, CHAIN_WAIT_MS);
   onCleanup(() => clearInterval(chainTimer));
+  // Only packed-page opening GETs. Each attempt gets its own deadline, so
+  // even an outage longer than the first read budget can recover in place.
+  async function openingGet<T>(path: string, gen: number, parent?: AbortSignal): Promise<T> {
+    for (let delay = 500; ; delay = Math.min(30_000, delay * 2)) {
+      try {
+        return await limitedRequest(signal => get<T>(path, { signal }), readBudgetMs, parent);
+      } catch (error) {
+        if (parent?.aborted || gen !== bootGeneration || waitsForChain(error) ||
+            (error instanceof CommunityRequestError && (error.code === NOT_OPEN ||
+              (error.status < 500 && error.status !== 408 && error.status !== 429)))) throw error;
+        await new Promise(resolve => setTimeout(resolve, delay));
+        if (parent?.aborted || gen !== bootGeneration ||
+            (path === "/api/capabilities/opening" && capabilitiesReady())) throw error;
+      }
+    }
+  }
   async function refreshCapabilities(gen: number) {
     capabilitiesRead?.abort();
     const request = new AbortController();
@@ -1602,11 +1618,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const practice = opening() ? firstRead?.signal : undefined;
     let resolved: CommunityCapabilities | null = null;
     try {
-      const caps = await limitedRequest(
-        (signal) => get<CommunityCapabilities>("/api/capabilities", { signal }),
-        readBudgetMs,
-        practice ? AbortSignal.any([practice, request.signal]) : request.signal,
-      );
+      const caps = window.pirateAddressGuard && !capabilities()
+        ? await openingGet<CommunityCapabilities>("/api/capabilities", gen, request.signal)
+        : await limitedRequest(
+            (signal) => get<CommunityCapabilities>("/api/capabilities", { signal }),
+            readBudgetMs,
+            practice ? AbortSignal.any([practice, request.signal]) : request.signal,
+          );
       if (request !== capabilitiesRead || gen !== bootGeneration) return;
       resolved =
         caps &&
@@ -1643,21 +1661,24 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   /** Asked for only until the first full answer. A failure changes nothing. */
   async function readOpeningCapabilities(gen: number) {
-    const caps = await get<CommunityCapabilities>(
-      "/api/capabilities/opening", opening() ? firstRead : undefined,
+    const caps = await (window.pirateAddressGuard
+      ? openingGet<CommunityCapabilities>("/api/capabilities/opening", gen)
+      : get<CommunityCapabilities>("/api/capabilities/opening", opening() ? firstRead : undefined)
     ).catch(() => null);
     if (gen === bootGeneration && !capabilitiesReady() && caps?.schema === "pirate.community-capabilities/1")
       setOpeningCapabilities(caps);
   }
   function readPublic() {
-    // Give Home one budget for both public answers and any fallback feed.
+    if (window.pirateAddressGuard && !boot()) return readCommunity(undefined, bootGeneration || 1);
+    // Share one startup budget across both public answers and any fallback feed.
     // Only the winning result can reach the state updates below.
-    return homeStartup && !boot() && !opening() && !settling()
+    return timedStartup && !boot() && !opening() && !settling()
       ? limitedRequest(readCommunity, readBudgetMs)
       : readCommunity();
   }
-  async function readCommunity(signal?: AbortSignal) {
+  async function readCommunity(signal?: AbortSignal, openingGen?: number) {
     function publicRead<T>(path: string) {
+      if (openingGen !== undefined) return openingGet<T>(path, openingGen);
       if (signal) {
         signal.throwIfAborted();
         return get<T>(path, { signal });
@@ -2288,11 +2309,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   // Owner-only publishing has no creator connection step. Preserved creator
   // connection routes stay on the server for the deferred integration.
 
+  // Home and these sign-in prompts wait for the community to be verified.
+  const timedStartup = !walletPage && !opening() && initialDance.kind === "none" &&
+    location.pathname === "/" && (view() === "home" || view() === "publish" || view() === "notifications");
   // Home's list and its code are asked for beside the settings, not after
   // them. Nothing of the list is shown until the settings say it may be.
-  const homeStartup = !walletPage && !opening() && initialDance.kind === "none" &&
-    location.pathname === "/" && view() === "home";
-  if (homeStartup) {
+  if (timedStartup && view() === "home") {
     void import("../media/home-feed.tsx").catch(() => undefined);
     const stop = new AbortController();
     const answer = earlyRead("/api/media/feed", stop.signal) ??

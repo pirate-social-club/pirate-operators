@@ -40,11 +40,16 @@ export async function buildMemberBundle(input: { sourceCommit: string; outDir: s
       build: {
         outDir, emptyOutDir: false, target: "es2022", assetsDir: "app/assets",
         manifest: true, modulePreload: false,
-        rolldownOptions: { input: join(root, "src/member-page.ts") },
+        rolldownOptions: {
+          input: [join(root, "src/member-page.ts"), join(root, "src/member-verify.ts")],
+          preserveEntrySignatures: "strict",
+        },
       },
     });
     const loader: ViteManifest = JSON.parse(await readFile(join(outDir, ".vite/manifest.json"), "utf8"));
     const start = staticGraph(loader, "src/member-page.ts");
+    const checker = staticGraph(loader, "src/member-verify.ts");
+    if (checker.length !== 1) throw new Error("member_checker_must_be_standalone");
     await rm(join(outDir, ".vite"), { recursive: true });
     const files = await readAssets(outDir);
     // The live build supplies the same Home graph and early module to both
@@ -54,9 +59,9 @@ export async function buildMemberBundle(input: { sourceCommit: string; outDir: s
     const inventory: MemberInventory = {
       schema: "pirate.member-bundle/1", sourceCommit, version, sourceTreeDirty: false,
       protocolVersions: [PROTOCOL_VERSION], packing: PACKING,
-      loader: "/" + start[0].file, early: early[1], entry: "/" + graph[0].file, hints,
+      loader: "/" + start[0].file, checker: "/" + checker[0].file, early: early[1], entry: "/" + graph[0].file, hints,
       styles: [...new Set(graph.flatMap(chunk => chunk.css ?? []))].map(file => "/" + file),
-      initial: [...new Set([...ordinaryHome, ...start.map(chunk => "/" + chunk.file)])],
+      initial: [...new Set([...start.map(chunk => "/" + chunk.file), ...ordinaryHome])],
       assets: digestAssets(files),
     };
     const budget = memberBudget(inventory, files);

@@ -91,8 +91,10 @@ import { ownerOnly } from "../../../packages/community/owner-policy.ts";
 import type { OwnerBudgetGrant } from "../../../packages/release/owner-grant.ts";
 import {
   createWeb2Journal,
+  requireSavedWeb2Selection,
   selectionClearable,
   web2Wire as wire,
+  type PrimaryChoice,
   type SelectionInput,
   type Phase,
 } from "./web2-journal.ts";
@@ -296,7 +298,7 @@ export interface Web2WizardView {
    * module is configured. */
   dns: DnsView | null;
   /** The host's selection only. It supplies no proof of control. */
-  primaryChoice?: { hostnameMode: "hns-primary"; hostname: string };
+  primaryChoice?: PrimaryChoice;
   /** Optional additive ENS listener mirror state for verified ordinary Web2
    * communities. Null when no signed ENS mirror admission is configured. */
   ensMirror: Web2EnsMirrorView | null;
@@ -501,10 +503,7 @@ export async function createWeb2Setup(
       ports,
     );
   const { journal, save, checkInstallationPlan, checkObservation, enrollmentDraft } = store;
-  // No saved request carries a primary mode, even at the same URL. Refuse
-  // before recovery can update the journal or contact the host.
-  if (primaryChoice)
-    insist(!journal.request && !journal.hostedOrigin, "web2_original_selection_changed", 409);
+  requireSavedWeb2Selection(journal, primaryChoice);
   const hosted = hostedOriginSetup(
     journal,
     save,
@@ -1476,7 +1475,9 @@ export async function createWeb2Setup(
         const binding = journal.hostedOrigin?.binding;
         const request = binding
           ? { ...selected, originOperationId: hashJson(binding) }
-          : selected;
+          : primaryChoice
+            ? { ...selected, ...primaryChoice, hostInstallationId: input.hostInstallationId! }
+            : selected;
         if (journal.request) {
           insist(
             canonical(request) === canonical(journal.request),

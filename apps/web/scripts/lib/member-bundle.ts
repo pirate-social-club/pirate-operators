@@ -22,6 +22,7 @@ export interface MemberInventory {
   protocolVersions: number[];
   packing: typeof PACKING;
   loader: string;
+  checker: string;
   early: string;
   entry: string;
   hints: Record<string, string[]>;
@@ -48,7 +49,7 @@ export async function readAssets(root: string) {
 
 export function memberBudget(inventory: MemberInventory, files: Map<string, Buffer>) {
   const { loader, early, entry, hints, styles, initial } = inventory;
-  for (const path of [loader, early, entry, ...styles, ...Object.values(hints).flat().map(file => "/" + file)]) {
+  for (const path of [loader, inventory.checker, early, entry, ...styles, ...Object.values(hints).flat().map(file => "/" + file)]) {
     if (!files.has(path)) throw new Error("member_asset_missing");
   }
   const budget = initialBudget(initial.map(path => {
@@ -80,6 +81,21 @@ async function readBundle(bundle: string, pins: BundlePins) {
   return { inventory, files, budget: memberBudget(inventory, files) };
 }
 
+// Static version of HomeWaiting and FeedSkeleton. No client code or external
+// stylesheet has to run before the first frame.
+const waiting = `<style>
+#member-status{position:fixed;inset:0;background:#0a0a0a;color:white;display:grid;place-items:center;font:1rem system-ui;text-align:center}
+#member-status [data-feed-skeleton]{box-sizing:border-box;width:100%;height:100%;display:flex;align-items:end;justify-content:space-between;padding:1rem 1rem calc(5rem + env(safe-area-inset-bottom,0px))}
+#member-status [data-feed-skeleton]>div{display:grid;gap:1rem}
+#member-status [data-feed-skeleton]>div:first-child{width:15rem;max-width:65%;gap:.75rem}
+#member-status [hidden]{display:none}
+#member-status i{background:#222;height:.75rem;border-radius:8px}
+#member-status [data-feed-skeleton]>div:last-child i{width:2.75rem;height:2.75rem;border-radius:50%}
+@media(min-width:768px){#member-status [data-feed-skeleton]{height:min(90vh,800px);width:min(50.625vh,450px)}}
+@media(prefers-reduced-motion:no-preference){#member-status i{animation:member-pulse 2s ease-in-out infinite}}
+@keyframes member-pulse{50%{opacity:.5}}
+</style>`;
+
 function documentHtml(page: MemberPage, inventory: MemberInventory) {
   const { communityId, canonicalOrigin, service, publicKey, generation } = page;
   const name = new URL(canonicalOrigin);
@@ -106,11 +122,21 @@ function documentHtml(page: MemberPage, inventory: MemberInventory) {
 <meta name="theme-color" content="#0a0a0a">
 <link rel="icon" href="data:,">
 <title>${name.host}</title>
-<script id="member-loader" type="module" src="${inventory.loader}" data-entry="${inventory.entry}"
- data-early="${inventory.early}" data-styles="${inventory.styles.join(" ")}" ${hints}></script>
+${waiting}
+<link rel="preconnect" href="${service}" crossorigin="anonymous">
+${inventory.initial.map(path => `<link rel="modulepreload" href="${path}" crossorigin="anonymous">`).join("\n")}
+${inventory.styles.map(path => `<link rel="preload" href="${path}" as="style">`).join("\n")}
+<script id="member-loader" type="module" fetchpriority="high" src="${inventory.loader}" data-entry="${inventory.entry}"
+ data-checker="${inventory.checker}" data-early="${inventory.early}" data-styles="${inventory.styles.join(" ")}" ${hints}></script>
 </head>
 <body data-document-version="2">
-<main id="member-status"><p>Checking ${name.host}…</p><button type="button">Reload page</button></main>
+<main id="member-status" data-video-feed="loading" aria-busy="true">
+<div role="status" aria-label="Loading" data-feed-skeleton>
+<div aria-hidden="true"><i style="width:45%"></i><i style="width:90%"></i><i style="width:70%"></i></div>
+<div aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+</div>
+<div hidden role="alert"><p></p><button type="button">Reload page</button></div>
+</main>
 <div id="app"></div>
 </body>
 </html>

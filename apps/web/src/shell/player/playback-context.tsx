@@ -210,7 +210,19 @@ export function createTrackSession(
       Math.max(1, (current.renew_after - now()) * 1000),
     );
   };
+  function waitToPlay(resume: () => void, fromGesture = false) {
+    const wait = globalThis.window?.pirateMediaWait?.(fromGesture ? audio : undefined);
+    if (!wait) return false;
+    const attempt = ++playAttempt;
+    shouldResume = true;
+    setWaiting(true);
+    void wait.then(() => {
+      if (!disposed && attempt === playAttempt && shouldResume) resume();
+    }, () => {});
+    return true;
+  }
   const startAudio = () => {
+    if (waitToPlay(startAudio)) return;
     const attempt = ++playAttempt;
     shouldResume = false;
     setWaiting(true);
@@ -283,6 +295,9 @@ export function createTrackSession(
             next.expires_at! <= next.renew_after!))
       )
         throw new Error("Invalid playback grant");
+      // The network can change while the reader obtains a grant.
+      const wait = globalThis.window?.pirateMediaWait?.();
+      if (wait) await wait;
       if (options.cacheAccess !== false)
         access.publish(options.reader, options.postId, next);
       if (disposed) return;
@@ -380,17 +395,18 @@ export function createTrackSession(
     (next) => {
       if (!disposed && options.cacheAccess !== false) {
         setGrant(next);
-        if (audio.src !== next.playback_url) loadSource(next);
+        // A packed player attaches the cached source only through play().
+        if (!globalThis.window?.pirateMediaWait && audio.src !== next.playback_url) loadSource(next);
       }
     },
   );
 
   // The cache can outlive an audio element, including A → B → A.
   const initial = untrack(grant);
-  if (initial) loadSource(initial);
+  if (initial && !globalThis.window?.pirateMediaWait) loadSource(initial);
 
   const play = () => {
-    if (disposed) return;
+    if (disposed || waitToPlay(play, true)) return;
     if (busy()) {
       shouldResume = true;
       setWaiting(true);

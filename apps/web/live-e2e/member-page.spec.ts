@@ -5,10 +5,12 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { appendFile, mkdtemp, readFile, rm } from "node:fs/promises";
+import { gzipSync } from "node:zlib";
+import { setTimeout as pause } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MEDIA_VERSION } from "../../../packages/community-media/contracts.ts";
-import { catalogAuthorId, catalogPostId, catalogAudioPath, policy } from "./community-fixture.ts";
+import { catalogAuthorId, catalogPostId, catalogAudioPath, policy, wav } from "./community-fixture.ts";
 
 const { answer, publicKey } = JSON.parse(readFileSync("../../test/fixtures/phone-address.json", "utf8"));
 const { origin, communityId } = answer;
@@ -73,7 +75,22 @@ test.beforeAll(async ({}, info) => {
 });
 test.afterAll(async () => { if (root) await rm(root, { recursive: true, force: true }); });
 
-async function phone(page: Page, host: string, missing?: RegExp, fallback = false) {
+type Trial = {
+  withoutHints?: boolean;
+  holdProof?: Promise<void>;
+  slow?: boolean;
+};
+async function phone(page: Page, host: string, missing?: RegExp, fallback = false, trial: Trial = {}) {
+  // Playwright fulfils routes in memory. Model latency and a shared downlink
+  // here so even intercepted files incur the delay and byte cost.
+  let freeAt = 0;
+  const transfer = async (body: string | Buffer) => {
+    if (!trial.slow) return;
+    const bytes = gzipSync(body, { level: 9 }).length;
+    const now = performance.now();
+    freeAt = Math.max(freeAt, now + 180) + bytes * 1000 / 250_000;
+    await pause(freeAt - now);
+  };
   const reads: string[] = [], assets: string[] = [], refused: string[] = [];
   let reply = answer, redirect = false;
   const rules = await readFile(join(site, "_redirects"), "utf8");
@@ -99,18 +116,27 @@ async function phone(page: Page, host: string, missing?: RegExp, fallback = fals
         return to === "/index.html" && status === "200" && (pattern === path ||
           (pattern.endsWith("*") && path.startsWith(pattern.slice(0, -1))));
       })) return deny();
-      return route.fulfill({ path: join(site, "index.html") });
+      let body = await readFile(join(site, "index.html"), "utf8");
+      if (trial.withoutHints)
+        body = body.replace(/<link rel="(?:modulepreload|preload|preconnect)"[^>]*>/g, "");
+      await transfer(body);
+      return route.fulfill({ contentType: "text/html", body });
     }
     if (destination === host && path.startsWith("/app/")) {
       assets.push(path);
       if (missing?.test(path)) return route.fulfill({ status: 404, body: "Missing" });
+      if (trial.slow) await transfer(await readFile(join(site, path)));
       return route.fulfill({ path: join(site, path) });
     }
     if (destination !== origin || headers.origin !== host || headers.referer) return deny();
     reads.push(path);
     const cors = { "access-control-allow-origin": host, "cache-control": "no-store" };
-    const json = (json: object) => route.fulfill({ headers: cors, json });
+    const json = async (json: object) => {
+      await transfer(JSON.stringify(json));
+      return route.fulfill({ headers: cors, json });
+    };
     if (path === proof) {
+      await trial.holdProof;
       if (search !== "?nonce=" + answer.nonce) return deny();
       if (reply === 502) return route.fulfill({ status: 502, headers: cors, body: "Restarting" });
       if (redirect) return route.fulfill({ status: 302, headers: { ...cors, location: origin + "/another" } });
@@ -161,10 +187,14 @@ test("wrong, malformed, replayed and redirected answers stop before either app s
     { communityId: "0x" + "0".repeat(64) }, { revision: 1 }, { revision: "7" },
     { extra: true }, { schema: undefined }, { signature: "A".repeat(86) }, null]) {
     visitor.setReply(change && { ...answer, ...change });
+    await page.coverage.startJSCoverage();
     await page.goto(host);
     await expect(page.getByText(failure, { exact: true })).toBeVisible();
     expect(visitor.reads.splice(0)).toEqual([proof]);
-    expect(visitor.assets.some(path => early.test(path) || entry.test(path))).toBe(false);
+    // Public modules may be fetched now. Neither may execute on a bad proof.
+    const executed = await page.coverage.stopJSCoverage();
+    expect(executed.filter(script => (early.test(script.url) || entry.test(script.url)) &&
+      script.functions.some(fn => fn.ranges.some(range => range.count > 0)))).toEqual([]);
   }
   expect(visitor.refused).toEqual([]);
 });
@@ -247,6 +277,26 @@ test("a restart pauses new sends and preserves drafts, session and an in-flight 
   expect(await page.evaluate(() => sessionStorage.getItem("pirate.named-member.token"))).toBe("fixture");
   visitor.setReply(answer);
   await expect.poll(() => sent, { timeout: 12_000 }).toEqual(["/fixture/upload", "/fixture/next"]);
+  expect(visitor.refused).toEqual([]);
+});
+
+test("a slow first proof keeps the loading view until the answer arrives", async ({ page }) => {
+  let release!: () => void;
+  const holdProof = new Promise<void>(resolve => { release = resolve; });
+  const visitor = await phone(page, host, undefined, false, { holdProof });
+  try {
+    await page.goto(host, { waitUntil: "domcontentloaded" });
+    await expect.poll(() => visitor.reads).toEqual([proof]);
+    await pause(5000);
+    await expect(page.getByText(failure, { exact: true })).toBeHidden();
+    await expect(page.getByRole("button", { name: "Reload page" })).toBeHidden();
+    await expect(page.locator('[data-video-feed="loading"] [data-feed-skeleton]')).toBeVisible();
+    expect(visitor.reads).toEqual([proof]);
+  } finally {
+    release();
+  }
+  await expect(page).toHaveTitle(name);
+  await expect(page.locator('[data-video-feed="ready"]')).toBeVisible();
   expect(visitor.refused).toEqual([]);
 });
 
@@ -398,4 +448,209 @@ test("packed phone chooses a video for a song and sees it on the public feed", a
 test.afterEach(async ({ page }, info) => {
   if (info.status !== info.expectedStatus && info.title.startsWith("packed phone"))
     console.log("Posting screen", (await page.locator("body").innerText({ timeout: 1000 })).slice(0, 600));
+});
+
+test("Home fetches public files once while the address check alone runs", async ({ page }) => {
+  const inventory = JSON.parse(await readFile(join(root, "bundle/inventory.json"), "utf8"));
+  const files: string[] = [...inventory.initial, ...inventory.styles];
+  let allow!: () => void;
+  const holdProof = new Promise<void>(resolve => { allow = resolve; });
+  const visitor = await phone(page, host, undefined, false, { holdProof });
+  await page.coverage.startJSCoverage();
+  try {
+    await page.goto(host, { waitUntil: "domcontentloaded" });
+    await expect(page.locator('[data-video-feed="loading"] [data-feed-skeleton]')).toBeVisible();
+    await expect(page.getByText(/Checking /)).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Reload page" })).toBeHidden();
+    await expect.poll(() => visitor.assets).toEqual(expect.arrayContaining(files));
+    expect(visitor.reads).toEqual([proof]);
+    const executed = await page.coverage.stopJSCoverage();
+    expect(executed.filter(script => script.url.startsWith(host + "/app/") &&
+      script.url !== host + inventory.loader &&
+      script.functions.some(fn => fn.ranges.some(range => range.count > 0)))).toEqual([]);
+  } finally {
+    allow();
+  }
+  await expect(page.locator('[data-video-feed="ready"]')).toBeVisible();
+  for (const file of files) expect(visitor.assets.filter(path => path === file), file).toHaveLength(1);
+  expect(visitor.refused).toEqual([]);
+});
+
+test("cold phone Home with and without document hints on the same packed release", async ({ browser }) => {
+  const withHints: number[] = [], withoutHints: number[] = [];
+  for (const omit of [true, false, false, true, true, false]) {
+    const page = await browser.newPage({
+      viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: "block",
+    });
+    try {
+      const visitor = await phone(page, host, undefined, false, { slow: true, withoutHints: omit });
+      await page.goto(host, { waitUntil: "domcontentloaded" });
+      const milliseconds = await page.evaluate(() => new Promise<number>(resolve => {
+        const ready = () => {
+          if (!document.querySelector('[data-video-feed="ready"]')) return;
+          observer.disconnect();
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve(Math.round(performance.now()))));
+        };
+        const observer = new MutationObserver(ready);
+        observer.observe(document, { subtree: true, attributes: true, childList: true });
+        ready();
+      }));
+      await expect(page.getByText("Nothing here yet")).toBeVisible();
+      expect(visitor.reads[0]).toBe(proof);
+      expect(visitor.refused).toEqual([]);
+      (omit ? withoutHints : withHints).push(milliseconds);
+    } finally {
+      await page.close();
+    }
+  }
+  const median = (times: number[]) => [...times].sort((a, b) => a - b)[1];
+  console.log("Cold Home ms", JSON.stringify({ withoutHints, withHints,
+    medianWithout: median(withoutHints), medianWith: median(withHints) }));
+});
+
+for (const path of ["/", "/wallet"]) {
+  test("opening reads recover after proof and a restart on " + path, async ({ page }) => {
+    const visitor = await phone(page, host);
+    const attempts: Record<string, number> = {};
+    for (const read of ["/api/public/community", "/api/feed", "/api/capabilities", "/api/media/feed"]) {
+      await page.route(origin + read, route => {
+        attempts[read] = (attempts[read] ?? 0) + 1;
+        if (attempts[read] > 1) return route.fallback();
+        expect(visitor.reads).toContain(proof);
+        return route.fulfill({ status: 502, headers: { "access-control-allow-origin": host } });
+      });
+    }
+    await page.goto(host + path);
+    await expect(page).toHaveTitle(name, { timeout: 12_000 });
+    expect(attempts["/api/public/community"]).toBeGreaterThan(1);
+    expect(attempts["/api/feed"]).toBeGreaterThan(1);
+    await expect.poll(() => attempts["/api/capabilities"]).toBeGreaterThan(1);
+    if (path === "/") {
+      await expect(page.locator('[data-video-feed="ready"]')).toBeVisible();
+      expect(attempts["/api/media/feed"]).toBeGreaterThan(1);
+    }
+    expect(visitor.refused).toEqual([]);
+  });
+}
+
+test("a failed checker import keeps the document and retries under a fresh URL", async ({ page }) => {
+  const visitor = await phone(page, host);
+  await page.goto(host);
+  await expect(page).toHaveTitle(name);
+  const attempts: string[] = [];
+  let unavailable = true;
+  await page.route(/\/member-verify-[^/]+\.js(\?.*)?$/, route => {
+    attempts.push(route.request().url());
+    return unavailable ? route.abort() : route.fallback();
+  });
+  let sent = 0;
+  await page.route(origin + "/fixture/checker", route => {
+    sent++;
+    return route.fulfill({ headers: { "access-control-allow-origin": host }, body: "ok" });
+  });
+  await page.evaluate(address => {
+    Object.defineProperty(crypto.subtle, "importKey", { value: async () => {
+      throw new DOMException("unsupported", "NotSupportedError");
+    } });
+    const draft = document.createElement("textarea");
+    draft.id = "waiting";
+    draft.value = "still here";
+    document.body.append(draft);
+    sessionStorage.setItem("pirate.named-member.token", "fixture");
+    dispatchEvent(new Event("online"));
+    void window.pirateAddressGuard!(fetch, address + "/fixture/checker", { credentials: "omit" });
+  }, origin);
+  await expect.poll(() => attempts.length).toBeGreaterThan(1);
+  expect(new Set(attempts).size).toBe(attempts.length);
+  expect(sent).toBe(0);
+  await expect(page.locator("#waiting")).toHaveValue("still here");
+  expect(await page.evaluate(() => sessionStorage.getItem("pirate.named-member.token"))).toBe("fixture");
+  unavailable = false;
+  await expect.poll(() => sent).toBe(1);
+  await expect(page.locator("#waiting")).toHaveValue("still here");
+  expect(visitor.refused).toEqual([]);
+});
+
+async function whileUnconfirmed(page: Page, visitor: Awaited<ReturnType<typeof phone>>,
+  media: string[], event: string, act?: () => Promise<void>) {
+  const count = () => visitor.reads.filter(path => path === proof).length;
+  const before = count(), sent = [...media];
+  visitor.setReply(502);
+  await page.evaluate(type => dispatchEvent(new Event(type)), event);
+  await act?.();
+  await expect.poll(count).toBeGreaterThan(before + 1);
+  expect(media).toEqual(sent);
+  visitor.setReply(answer);
+  await page.evaluate(() => dispatchEvent(new Event("online")));
+  await expect.poll(() => media.length).toBeGreaterThan(sent.length);
+}
+
+test("new songs and a playback retry wait for the current proof", async ({ page }) => {
+  const visitor = await phone(page, host);
+  const headers = { "access-control-allow-origin": host };
+  const media: string[] = [];
+  const posts = [catalogPostId, "0x" + "4".repeat(64)].map((postId, index) => ({
+    manifest: { schema: "pirate.community-post/3", postId, authorId: catalogAuthorId,
+      title: "Track " + index, language: "en", rating: "general" },
+    audioUrl: "/api/public/posts/" + postId + "/audio", postUrl: "/#song-" + postId,
+    transactionHash: "0x" + String(index + 5).repeat(64),
+  }));
+  await page.route(origin + "/api/public/authors?*", route => route.fulfill({
+    headers, json: { schema: "pirate.community-profile-list/1", communityId, profiles: [] },
+  }));
+  await page.route(origin + "/api/feed", route => route.fulfill({
+    headers, json: { schema: "pirate.community-feed/1", communityId, posts },
+  }));
+  for (const { audioUrl } of posts) {
+    await page.route(origin + audioUrl, route => {
+      media.push(audioUrl);
+      return media.length === 1 ? route.fulfill({ status: 502, headers })
+        : route.fulfill({ headers, contentType: "audio/wav", body: wav() });
+    });
+  }
+  await page.goto(host + "/#/community");
+  await expect(page.locator("[data-community-page]")).toBeVisible();
+  await page.evaluate(() => {
+    const play = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function (this: HTMLMediaElement) {
+      if (this instanceof HTMLAudioElement && !this.src && navigator.userActivation.isActive)
+        this.dataset.tapped = "yes";
+      return play.call(this);
+    };
+  });
+  const tap = (name: string) => () => page.getByRole("button", { name, exact: true }).tap();
+  await whileUnconfirmed(page, visitor, media, "online", tap("Play Track 0"));
+  await expect(page.getByRole("button", { name: "Retry playback", exact: true })).toBeVisible();
+  await whileUnconfirmed(page, visitor, media, "online", tap("Retry playback"));
+  await expect.poll(() => page.locator('audio[data-tapped="yes"]').evaluateAll(elements =>
+    elements.some(el => (el as HTMLAudioElement).currentTime > 0))).toBe(true);
+  await whileUnconfirmed(page, visitor, media, "online", tap("Play Track 1"));
+  expect(media.at(-1)).toBe(posts[1].audioUrl);
+  expect(visitor.refused).toEqual([]);
+});
+
+test("automatic and manual video retries wait for proof", async ({ page }) => {
+  const visitor = await phone(page, host);
+  const id = "00000000-0000-4000-8000-000000000001", playbackUrl = "/api/media/" + id + "/playback";
+  const headers = { "access-control-allow-origin": host };
+  const media: string[] = [];
+  await page.route(origin + "/api/public/authors?*", route => route.fulfill({
+    headers, json: { schema: "pirate.community-profile-list/1", communityId, profiles: [] },
+  }));
+  await page.route(origin + "/api/media/feed", route => route.fulfill({
+    headers, json: { version: MEDIA_VERSION, cursor: null, items: [{ id, authorId: catalogAuthorId,
+      songPostId: catalogPostId, songKey: catalogPostId, songRevision: 1,
+      title: "Clip", readyAt: 1, durationMs: 4000, playbackUrl }] },
+  }));
+  await page.route(origin + playbackUrl, route => {
+    media.push(playbackUrl);
+    return route.fulfill({ status: 502, headers });
+  });
+  await page.goto(host);
+  const retry = page.getByRole("button", { name: "Tap to try again" });
+  await expect(retry).toBeVisible();
+  await whileUnconfirmed(page, visitor, media, "online");
+  await expect(retry).toBeVisible();
+  await whileUnconfirmed(page, visitor, media, "offline", () => retry.tap());
+  expect(visitor.refused).toEqual([]);
 });

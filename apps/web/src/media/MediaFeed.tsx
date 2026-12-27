@@ -398,7 +398,7 @@ export function MediaFeed(props: {
   // Reserve the first read for refreshing the page that owns the cursor.
   let busy = kept !== undefined,
     gone = false,
-    retried = false,
+    retryDelay = RETRY_MS,
     generation = 0,
     /** A stale page can repeat this video until the next fresh lookup. */
     missingLink: string | undefined,
@@ -526,11 +526,11 @@ export function MediaFeed(props: {
     }
     if (end === "failed" && !linked) {
       if (gone || readGen !== generation) return;
-      // The first list is tried once more by itself. A broadcast is on show
-      // without it, and does not wait for that.
-      if (first && !retried && !props.live) {
-        retried = true;
-        await new Promise((done) => setTimeout(done, RETRY_MS));
+      // Retry the first list once, or until it arrives on a packed page.
+      if (first && (retryDelay === RETRY_MS || window.pirateAddressGuard) && !props.live) {
+        const delay = retryDelay;
+        retryDelay = Math.min(delay * 2, 30_000);
+        await new Promise((done) => setTimeout(done, delay));
         if (gone || readGen !== generation) return;
         busy = false;
         return read(reset);

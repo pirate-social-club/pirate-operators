@@ -14,6 +14,7 @@ export function PostedVideo(props: { readonly item: Pick<MediaFeedItem, "id" | "
   let video: HTMLVideoElement | undefined;
   let backdrop: HTMLCanvasElement | undefined;
   let drawn = false;
+  let source = 0;
   const [played, setPlayed] = createSignal(false);
   const [hasBackdrop, setHasBackdrop] = createSignal(false);
   const drawBackdrop = () => {
@@ -31,6 +32,14 @@ export function PostedVideo(props: { readonly item: Pick<MediaFeedItem, "id" | "
   createEffect(
     () => props.item.playbackUrl,
     (_url, previous) => {
+      if (window.pirateMediaWait) {
+        const current = ++source;
+        const url = publicVideoSource(props.item);
+        const assign = () => { if (video && current === source) video.src = url; };
+        const wait = window.pirateMediaWait();
+        if (wait) void wait.then(assign, () => {});
+        else assign();
+      }
       if (previous === undefined) return;
       drawn = false;
       setHasBackdrop(false);
@@ -39,6 +48,7 @@ export function PostedVideo(props: { readonly item: Pick<MediaFeedItem, "id" | "
   );
   // Out of the page alone, it would go on downloading.
   onCleanup(() => {
+    source++;
     video?.removeAttribute("src");
     video?.load();
   });
@@ -68,7 +78,7 @@ export function PostedVideo(props: { readonly item: Pick<MediaFeedItem, "id" | "
           playsinline
           preload="metadata"
           crossorigin={publicService ? "anonymous" : undefined}
-          src={publicVideoSource(props.item)}
+          src={window.pirateMediaWait ? undefined : publicVideoSource(props.item)}
         />
         <Show when={!played()}>
           <button
@@ -79,7 +89,11 @@ export function PostedVideo(props: { readonly item: Pick<MediaFeedItem, "id" | "
               // A refusal leaves the browser's own controls to press.
               setPlayed(true);
               video?.focus();
-              void video?.play().catch(() => {});
+              const current = source;
+              const play = () => { if (current === source) void video?.play().catch(() => {}); };
+              const wait = window.pirateMediaWait?.(video);
+              if (wait) void wait.then(play, () => {});
+              else play();
             }}
           >
             <span aria-hidden="true" class="grid size-14 place-items-center rounded-full bg-black/60 text-white">

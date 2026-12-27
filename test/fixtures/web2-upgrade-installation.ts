@@ -1839,7 +1839,7 @@ export async function seedDisposableSong(input: {
   const submissionId = input.further ? randomUUID() : "11111111-1111-4111-8111-111111111111";
   const jobId = input.further ? randomUUID() : "22222222-2222-4222-8222-222222222222";
   const own = input.further ? song.postId : "1";
-  await media.put(`submissions/${submissionId}/audio.mp3`, song.audioBytes, {
+  const saved = await media.put(`submissions/${submissionId}/audio.mp3`, song.audioBytes, {
     httpMetadata: { contentType: "audio/mpeg" },
   });
   await db.batch([
@@ -1870,7 +1870,7 @@ export async function seedDisposableSong(input: {
         song.audioBytes.byteLength,
         `submissions/${submissionId}/audio.mp3`,
         "sealed",
-        "etag-upgrade-fixture-1",
+        saved!.etag,
         now,
         now,
       ),
