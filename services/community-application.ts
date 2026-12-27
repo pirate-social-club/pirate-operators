@@ -226,7 +226,10 @@ import {
 } from "./community-public.ts";
 import { authenticatedRegistrationBlock } from "./community-registration-block.ts";
 import { attended, type PublicResultStore } from "./public-result-store.ts";
-import { watchChain } from "./public-chain-watch.ts";
+import { ChainUnreachable, watchChain } from "./public-chain-watch.ts";
+import { collectorClient, collectorDatabase, collectorFetch, guarded } from "./collector-operations.ts";
+import { batchedReadClient } from "../packages/community/chain-batch-limits.ts";
+import type { CollectorCheck } from "../packages/recognition/canonical-intent.ts";
 import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
 import { keptSongProofs, type KeptSongProofs } from "./kept-song-proof.ts";
 import { publicSongAudio, type ProvedSongAudio } from "./public-song-audio.ts";
@@ -421,7 +424,7 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv, UpgradeHold
 export interface CommunityDependencies {
   deployment?: CommunityDeploymentProfile;
   /** Fresh canonical read for asynchronous publication fences; no request memo. */
-  freshConfiguration?():Promise<CommunityConfig>;
+  freshConfiguration?(check?: CollectorCheck):Promise<CommunityConfig>;
   /** The chain's answer now, also where this request reads on a kept one. */
   liveConfiguration?(): Promise<CommunityConfig>;
   /** Whether a configuration this request has read stands on a chain that is
@@ -1075,6 +1078,24 @@ function dependencies(
   const content=communityIpfsTransport(deployment);
   const transport = (request: Request) =>
     timing.measure("ipfs", () => content(request));
+  const ordinary = { env, client, transport, configurationBytes, setupConfigurationBytes, directoryCheckpoints };
+  function collected(check: CollectorCheck) {
+    // Neither retained Directory events nor member results should be retired
+    // on cancellation. A real Directory refusal still follows the usual path.
+    const guard = Object.assign(() => {
+      try { check(); } catch (cause) { throw new ChainUnreachable("collector_interrupted", { cause }); }
+    }, { signal: check.signal });
+    const send = collectorFetch(guard);
+    return {
+      guard,
+      env: { ...env, DB: collectorDatabase(env.DB, guard) },
+      client: collectorClient(batchedReadClient(timing.chainCall, deployment.rpcUrl, send), guard),
+      transport: communityIpfsTransport(deployment, send),
+      configurationBytes: guarded(configurationBytes, guard),
+      setupConfigurationBytes: guarded(setupConfigurationBytes, guard),
+      directoryCheckpoints: guarded(directoryCheckpoints, guard),
+    };
+  }
   // Each deployment version selects its own closed authenticated reader.
   interface HistoryRead {
     history: CommunityConfig[];
@@ -1096,7 +1117,8 @@ function dependencies(
         blockReads.prove(`${proof}:${deployment.rpcUrl}`, client, prove)
     : undefined;
   /** `asked` when everything has to come from the chain now. */
-  const readSettledSnapshot = async (asked = false): Promise<HistoryRead> => {
+  const readSettledSnapshot = async (asked = false, source = ordinary): Promise<HistoryRead> => {
+    const { env, client, transport, configurationBytes, directoryCheckpoints } = source;
     if (isWeb2Deployment(deployment)) {
       const profile = parseWeb2ProfileDocument(deployment.directoryProfile),
         policy = {
@@ -1116,7 +1138,7 @@ function dependencies(
         origin: deployment.origin,
         slowAllowed,
       });
-      const read = await (sameBlock && !asked ? sameBlock("directory", directory) : directory(client));
+      const read = await (sameBlock && !asked && source === ordinary ? sameBlock("directory", directory) : directory(client));
       if (read.eligibility.status !== "available") {
         insist(await slowAllowed(), "community_authority_unavailable", 503);
         await requireOnlySlow(client, profile, read, policy);
@@ -1146,11 +1168,12 @@ function dependencies(
       ),
     };
   };
-  const readHistorySnapshot = async (asked = false): Promise<HistoryRead> => {
+  const readHistorySnapshot = async (asked = false, source = ordinary): Promise<HistoryRead> => {
+    const { env, client, transport, setupConfigurationBytes } = source;
     let settled: HistoryRead | undefined, refusal: unknown;
     const startedAt = env.PUBLIC_RESULTS?.now();
     try {
-      settled = await readSettledSnapshot(asked);
+      settled = await readSettledSnapshot(asked, source);
     } catch (error) {
       refusal = error;
       // Whichever request finds it, it ends the kept answers of all of them.
@@ -1188,10 +1211,19 @@ function dependencies(
     if (!settled) throw refusal;
     return web2 && behind ? { ...settled, once: true } : settled;
   };
-  const readOrReuse = () =>
-    isWeb2Deployment(deployment) && env.PUBLIC_RESULTS
-      ? reusedAuthority(env.PUBLIC_RESULTS, deployment.directoryProfile.communityId, kept, () => readHistorySnapshot())
-      : readHistorySnapshot();
+  const readOrReuse = (check?: CollectorCheck) => {
+    const read = async () => {
+      if (!check) return readHistorySnapshot();
+      const source = collected(check);
+      // The installation fallback can translate a failed read into a refusal.
+      // Keep a cancelled result out of member authority in either case.
+      try { return await readHistorySnapshot(false, source); }
+      finally { source.guard(); }
+    };
+    return isWeb2Deployment(deployment) && env.PUBLIC_RESULTS
+      ? reusedAuthority(env.PUBLIC_RESULTS, deployment.directoryProfile.communityId, check ? "untouched" : kept, read)
+      : read();
+  };
   const readHistory = async (): Promise<CommunityConfig[]> =>
     (await readOrReuse()).history;
   let historySnapshot: Promise<HistoryRead> | undefined;
@@ -1259,7 +1291,10 @@ function dependencies(
     keptSongs = songProofs({ ...env, DB: danceDb });
   return {
     deployment,
-    freshConfiguration:async()=> (await readHistory()).at(-1)!,
+    async freshConfiguration(check) {
+      try { return (await readOrReuse(check)).history.at(-1)!; }
+      finally { check?.(); } // Restore the claim error outside the authority cache.
+    },
     liveConfiguration: async () => (await readHistorySnapshot(true)).history.at(-1)!,
     ...(sameBlock && blockReads === sameBlockReads ? { shownPermission: <T>(prove: (client: PublicReadPorts["client"]) => Promise<T>) =>
       timing.measure("owner_permission", () => sameBlock("permission", prove)) } : {}),
@@ -1549,8 +1584,8 @@ function checkSiteConfiguration(config: CommunityConfig, deployment: CommunityDe
 export function canonicalCatalog(env: CommunityEnv, config: CommunityConfig,
   timing = new RequestTiming(), ports = dependencies(env, timing, "included"), deployment = deploymentProfile(env)) {
   const runtime = ports.releaseRuntime?.(config) ??
-    firstSongRuntime(env, config, async () =>
-      checkSiteConfiguration(await freshAuthority(ports, deployment)(), deployment), deployment, timing.chainCall);
+    firstSongRuntime(env, config, async check =>
+      checkSiteConfiguration(await freshAuthority(ports, deployment)(check), deployment), deployment, timing.chainCall);
   insist(runtime.catalog, "canonical_community_unconfigured", 503);
   return runtime.catalog;
 }

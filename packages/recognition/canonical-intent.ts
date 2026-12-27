@@ -13,11 +13,14 @@ import type { ExternalOperation } from "../community/publication-store.ts";
 import { acceptedIntent, type AcceptedIntent, type PostingBinding } from "./intent.ts";
 import { verifiedPublication } from "./model.ts";
 
+/** Request-local cancellation at an operation boundary, including delayed attempts. */
+export type CollectorCheck = (() => void) & { readonly signal?: AbortSignal };
+
 /** The service selects these private ports from its pinned community registry.
  * A signed publisher request cannot select a database, object, RPC or owner. */
 export interface CanonicalIntentPorts {
   db:D1Database; media:R2Bucket;
-  currentConfiguration():Promise<CommunityConfig>;
+  currentConfiguration(check?:CollectorCheck):Promise<CommunityConfig>;
   ownerAuthorization():Promise<unknown>;
   ownerVerification?:OwnerVerification;
   posting:PostingPorts;
@@ -25,7 +28,7 @@ export interface CanonicalIntentPorts {
   currentAccount(accountId:string,wallet:string,authorId:string):Promise<void>;
   /** Existing owner recognition allowance; same operation never replenishes it.
    * Returns the owner's effective spending window, checked again at the send. */
-  authorizeRecognition(operationId:string,requestHash:string,check?:()=>void):Promise<RecognitionWindow>;
+  authorizeRecognition(operationId:string,requestHash:string,check?:CollectorCheck):Promise<RecognitionWindow>;
   /** Present only on the view sharedIntentAuthority() makes for one request. */
   sharedAuthority?:{proved?:IntentAuthority};
 }

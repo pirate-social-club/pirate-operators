@@ -4,7 +4,7 @@ import type { CatalogPublicationPorts } from "../packages/community/catalog-publ
 import { authorizeCanonicalRequest, canonicalPath, readCanonicalBytes } from "../packages/recognition/canonical-protocol.ts";
 import { checkCollector, collectorPost, receiptHeader, type CollectorSelection, type CollectorSend } from "../packages/recognition/collector-channel.ts";
 import { collectorFrames, collectorRelay } from "../packages/recognition/collector-stream.ts";
-import { collectorOperations } from "./collector-operations.ts";
+import { collectorOperations, collectorResponse } from "./collector-operations.ts";
 import { communityCanonicalFetch } from "./community-canonical.ts";
 
 function delay(ms: number, signal: AbortSignal) {
@@ -67,10 +67,13 @@ export async function runRecognitionCollector(ports: CatalogPublicationPorts, se
   send: CollectorSend, stop: AbortSignal) {
   const group = new AbortController();
   const signal = AbortSignal.any([stop, group.signal]);
-  const current = async (beforeDispatch = false) => {
+  const shutdown = Object.assign(() => signal.throwIfAborted(), { signal });
+  const current = async (beforeDispatch = false, check = shutdown) => {
     let config;
     try {
-      config = await interruptible(signal, () => ports.currentConfiguration());
+      check();
+      config = await interruptible(check.signal, () => ports.currentConfiguration(check));
+      check();
     } catch (error) {
       if (beforeDispatch && !signal.aborted && temporaryConfigurationRead(error)) return;
       throw error;
@@ -128,39 +131,52 @@ export async function runRecognitionCollector(ports: CatalogPublicationPorts, se
       const generation = integer(claim.generation, 1, Number.MAX_SAFE_INTEGER);
       const leaseUntil = integer(claim.leaseUntil, 1, Number.MAX_SAFE_INTEGER);
       if (leaseUntil <= Date.now()) continue;
-      const config = await current(true);
-      if (!config || leaseUntil <= Date.now()) continue;
-      const wire = await authorizeCanonicalRequest(claim.wire, config);
-      signal.throwIfAborted();
-      insist(wire.payload.signer === selection.signer, "collector_wrong_role", 403);
-      // Obtain the handler's opening read before crossing the dispatch
-      // boundary. Only here can a temporary failure safely abandon the claim.
-      const expiry = wire.payload.expiresAt * 1000;
-      if (Date.now() >= Math.min(leaseUntil, expiry)) continue;
-      const opening = await current(true);
-      if (!opening) continue;
-      const id = hashJson(wire), now = Date.now();
-      for (const [key, until] of dispatched) if (until <= now) dispatched.delete(key);
-      if (dispatched.has(id) || now >= Math.min(leaseUntil, expiry)) continue;
-      backoff = 0;
-      dispatched.set(id, expiry);
-      const deadline = AbortSignal.any([signal, AbortSignal.timeout(Math.min(30_000, expiry - now))]);
-      // The owner verifier preserves CommunityError across its RPC boundary.
+      // Start the short clock before the first claimed Directory read. The
+      // timer interrupts stalled work. The absolute check covers a continuation
+      // that runs before the timer can fire, including a nonfinal body chunk.
       const lost = new CommunityError("collector_lease_elapsed", 409);
-      const check = () => {
-        deadline.throwIfAborted();
-        if (Date.now() >= Math.min(leaseUntil, expiry)) throw lost;
-      };
-      const local = collectorOperations(ports, check);
+      const lease = new AbortController();
+      const claimed = AbortSignal.any([signal, lease.signal]);
+      let until = leaseUntil;
+      const expire = () => lease.abort(lost);
+      let timer = setTimeout(expire, Math.min(2_147_483_647, until - Date.now()));
+      const check = Object.assign((): void => {
+        if (Date.now() >= until) expire();
+        check.signal.throwIfAborted();
+      }, { signal: claimed });
       let reply: Response | undefined;
       let body: ReadableStream<Uint8Array> | undefined;
       try {
+        const config = await current(true, check);
+        if (!config) continue;
+        check();
+        const wire = await authorizeCanonicalRequest(claim.wire, config);
+        check();
+        insist(wire.payload.signer === selection.signer, "collector_wrong_role", 403);
+        const expiry = wire.payload.expiresAt * 1000;
+        if (expiry < until) {
+          until = expiry;
+          clearTimeout(timer);
+          timer = setTimeout(expire, until - Date.now());
+        }
+        // Only a temporary failure before dispatch may abandon the claim.
+        const opening = await current(true, check);
+        if (!opening) continue;
+        check();
+        const id = hashJson(wire), now = Date.now();
+        for (const [key, signedUntil] of dispatched) if (signedUntil <= now) dispatched.delete(key);
+        if (dispatched.has(id) || now >= until) continue;
+        backoff = 0;
+        dispatched.set(id, expiry);
+        const deadline = AbortSignal.any([claimed, AbortSignal.timeout(Math.min(30_000, expiry - now))]);
+        check.signal = deadline;
+        const local = collectorOperations(ports, check);
         check();
         reply = await interruptible(deadline, () => communityCanonicalFetch(new Request(config.app.origin + canonicalPath, {
           method: "POST", headers: { "content-type": "application/json" }, body: canonical(wire), signal: deadline,
         }), local, "managed", opening));
         check();
-        await current();
+        await current(false, check);
         check();
         const audio = wire.payload.action === "audio" && reply.ok;
         const path = "/" + (audio ? "upload" : "answer") + "/" + id + "/" + generation;
@@ -172,18 +188,20 @@ export async function runRecognitionCollector(ports: CatalogPublicationPorts, se
         };
         const result = await interruptible(deadline, () => collectorPost(selection, local.publisher, async request => {
           check();
-          const response = await send(request);
-          // Do not open a late challenge body to sign the answer.
-          try { check(); } catch (error) { discard(response); throw error; }
-          return response;
+          if (!request.body) return collectorResponse(await send(request), check);
+          // The challenge and its proof are complete. The mailbox now checks
+          // admission and renews on progress. Keep shutdown and signed expiry.
+          clearTimeout(timer);
+          return send(request);
         }, path, upload));
         discard(result);
         // A waiter can leave or another generation can win while we answer.
         insist(result.status === 409 || result.status === (audio ? 200 : 204), "collector_answer_failed", 503);
       } catch (error) {
         if (error !== lost) throw error;
-        backoff = 200;
+        backoff ||= 200;
       } finally {
+        clearTimeout(timer);
         if (body) void body.cancel().catch(() => {});
         else if (reply) discard(reply);
       }
