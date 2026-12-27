@@ -46,6 +46,17 @@ async function recording(t: TestContext, loseReserve = false, postingSteps = fal
     attempts.processing.push(id);
     await site.service.process(id);
   };
+  const publish = async (id: string) => {
+    await processVideo(id);
+    const item = (await site.service.feed()).items.find(video => video.id === id);
+    assert.ok(item);
+    const key = postId(id);
+    attempts.publications.push(key);
+    if (!posts.has(key)) {
+      posts.set(key, { ...item, postId: key, authorId });
+      charges.push(key);
+    }
+  };
   let pauseQueue = false;
   let nextPut: "interrupt" | "other account" | "session_required" | "csrf_required" | "unreadable" | undefined;
   let afterHeld: typeof initial | undefined;
@@ -126,6 +137,7 @@ async function recording(t: TestContext, loseReserve = false, postingSteps = fal
     } else if (method === "POST" && path === "/api/media/" + id + "/retry") {
       assert.equal(row.state, "queued");
       attempts.retries.push(id);
+      queued = row;
     } else {
       assert.equal(method, "PUT");
       assert.equal(path, "/api/media/" + id + "/upload");
@@ -135,15 +147,7 @@ async function recording(t: TestContext, loseReserve = false, postingSteps = fal
       queued ??= row;
       uploads.add(id);
       if (pauseQueue) return response;
-      await processVideo(id);
-      const item = (await site.service.feed()).items.find(video => video.id === id);
-      assert.ok(item);
-      const key = postId(id);
-      attempts.publications.push(key);
-      if (!posts.has(key)) {
-        posts.set(key, { ...item, postId: key, authorId });
-        charges.push(key);
-      }
+      await publish(id);
       if (loseReply) {
         loseReply = false;
         throw new TypeError("lost upload reply after publication");
@@ -190,6 +194,30 @@ async function recording(t: TestContext, loseReserve = false, postingSteps = fal
   return {
     initial, first, input, tab, id, request, client, value, counts, checkCopy, calls, lose, posts,
     storage, attempts,
+    async retryWithLostReply() {
+      const slow = mediaClient(() => "fixture", async (path: string, init: RequestInit) => {
+        const response = await wire(path, init);
+        if (!path.endsWith("/retry")) return response;
+        // The handler has committed. Let the real client time out and read back.
+        const signal = init.signal!;
+        if (signal.aborted) throw signal.reason;
+        return new Promise<Response>((_, reject) =>
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+      }, { timeoutMs: 250 });
+      const sender = new MediaAttemptController({
+        storage, client: slow, communityId, currentAuthor: ports.currentAuthor, ...actor,
+      });
+      assert.equal((await sender.openNew()).status.state, "failed");
+      calls.length = 0;
+      assert.equal((await sender.submit()).state, "queued");
+      assert.deepEqual(calls, [
+        "GET /api/media/" + id + " 200", "POST /api/media/" + id + "/retry 200",
+        "GET /api/media/" + id + " 200",
+      ]);
+      assert.deepEqual(attempts.retries, [id]);
+      sender.dispose();
+      await publish(id);
+    },
     onPut(outcome: typeof nextPut) { nextPut = outcome; },
     async failAfterAcknowledgement() {
       pauseQueue = true;
@@ -891,6 +919,98 @@ for (const action of ["retry", "stale Start over"])
     assert.deepEqual(f.counts(), once);
   });
 
+for (const path of ["retry timeout", "first read at expiry"])
+  for (const first of ["retry", "stale Start over"])
+    test(`queued video after ${path}, ${first} first`, async (t) => {
+      const retry = path === "retry timeout";
+      const f = await recording(t, !retry, true);
+      const stale = f.first;
+      if (retry) {
+        await f.failAfterAcknowledgement();
+        assert.equal((await stale.refresh()).state, "failed");
+        await f.retryWithLostReply();
+      } else {
+        const sender = f.tab();
+        await sender.openNew();
+        await assert.rejects(sender.submit(), /lost upload reply after publication/);
+        sender.dispose();
+      }
+      const dispatched = f.value();
+      const ready = await f.initial.repository.get(f.id);
+      assert.equal(ready.state, "ready");
+      const now = f.initial.now();
+      const page = f.tab();
+      await f.rollBackQueue(true, async () => {
+        assert.equal((await page.openNew()).status.state, "queued");
+        await f.checkCopy();
+      });
+      assert.equal(stale.current.status?.state, retry ? "failed" : undefined);
+      const queued = f.value();
+      if (!retry) {
+        f.initial.setNow((await f.initial.repository.get(f.id)).expiresAt);
+        const expired = await f.initial.service.status(f.id, actor);
+        assert.equal(expired.state, "expired");
+        assert.equal(expired.error, "media_public_posting_not_permitted");
+        assert.equal(expired.posted, undefined);
+      }
+      const before = structuredClone(f.attempts);
+      const sends = retry ? 2 : 1;
+      assert.deepEqual(before.writes, [
+        "POST /api/media", ...(!retry ? ["POST /api/media"] : []),
+        "PUT /api/media/" + f.id + "/upload", ...(retry ? ["POST /api/media/" + f.id + "/retry"] : []),
+      ]);
+      assert.deepEqual(before.retries, retry ? [f.id] : []);
+      assert.deepEqual(before.withdrawals, []);
+      assert.equal(before.processing.length, sends + 1);
+      assert.equal(before.publications.length, 1);
+      assert.equal(f.initial.sends(), sends);
+      assert.deepEqual(f.counts(), once);
+      f.calls.length = 0;
+      // At expiry even the stale press can be the first read since queuing.
+      if (retry) {
+        await page.refresh();
+        assert.deepEqual(f.calls, ["GET /api/media/" + f.id + " 200"]);
+      }
+      const action = first === "retry" ? page.submit() : stale.startOver();
+      const result = await action.then(() => "accepted", String);
+      t.diagnostic(JSON.stringify({ path, first, result, queued: queued.pending,
+        retained: !!f.value(), calls: f.calls, attempts: f.attempts, sends: f.initial.sends(), counts: f.counts() }));
+      const check = async () => {
+        assert.deepEqual(f.attempts, before);
+        assert.equal(f.initial.sends(), sends);
+        assert.deepEqual(f.counts(), once);
+        assert.ok(f.calls.every(call => call.startsWith("GET ")));
+        assert.ok(f.value(), "Keep the unanswered recording");
+        await f.checkCopy();
+        assert.equal(f.value().pending, retry ? "retry" : "upload");
+        assert.equal(f.value().commandDispatched, true);
+      };
+      await check();
+      assert.notEqual(result, "accepted");
+      assert.equal(dispatched.pending, retry ? "retry" : "upload");
+      assert.equal(dispatched.commandDispatched, true);
+      assert.equal(queued.pending, retry ? "retry" : "upload");
+      assert.equal(queued.commandDispatched, true);
+      page.dispose();
+      const reload = f.tab();
+      await reload.openNew();
+      await check();
+      await assert.rejects(first === "retry" ? stale.startOver() : reload.submit());
+      await assert.rejects(reload.discard());
+      await check();
+      // Return the fixture clock and the matching receipt together.
+      f.initial.setNow(now);
+      await f.initial.repository.save(await f.initial.repository.get(f.id), { ...ready, error: undefined });
+      assert.equal((await reload.refresh()).ready.id, f.id);
+      assert.equal(f.value().pending, null);
+      assert.equal(f.value().commandDispatched, false);
+      assert.equal(await f.tab().openNew(), null);
+      assert.equal(f.value(), null);
+      assert.deepEqual(f.attempts, before);
+      assert.equal(f.initial.sends(), sends);
+      assert.deepEqual(f.counts(), once);
+    });
+
 test("an acknowledged queue failure without earlier uncertainty can be retried once", async (t) => {
   const f = await recording(t, false, true);
   await f.failAfterAcknowledgement();
@@ -900,6 +1020,8 @@ test("an acknowledged queue failure without earlier uncertainty can be retried o
   assert.deepEqual(f.attempts.retries, []);
   assert.equal((await page.submit()).state, "queued");
   assert.deepEqual(f.attempts.retries, [f.id]);
+  assert.equal(f.value().pending, null);
+  assert.equal(f.value().commandDispatched, false);
   assert.deepEqual(f.attempts.withdrawals, []);
   assert.equal(f.initial.sends(), 2);
   await f.checkCopy();
