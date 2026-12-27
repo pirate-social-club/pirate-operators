@@ -162,7 +162,12 @@ export async function packedLive(page: Page, browser: Browser, pack: (target: Pa
     } else await tab.reload();
     expect(sends()).toEqual([]);
     await button(tab, "Pay").click();
+    const warning = tab.getByText("If the storage server is lost, a backup can’t recover this payment.");
+    await expect(tab.getByText("1 of 2")).toBeVisible();
+    await expect(warning).toBeInViewport({ ratio: 1 });
     await button(tab, "Approve 6.08 xBZZ").click();
+    await expect(tab.getByText("2 of 2")).toBeVisible({ timeout: 15000 });
+    await expect(warning).toBeInViewport({ ratio: 1 });
     await button(tab, "Pay 6.08 xBZZ").click();
     await expect.poll(() => lost, { timeout: 15000 }).toBe(true);
     await tab.reload();

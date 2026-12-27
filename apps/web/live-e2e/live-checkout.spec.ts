@@ -11,6 +11,7 @@ const price = "6.08 xBZZ";
 const readPayer = (role: string) => role + " GET /api/live/payer/live-payment/" + handle;
 const checking = "Checking your payment";
 const couldNotCheck = "Couldn’t check your wallet";
+const storageWarning = "If the storage server is lost, a backup can’t recover this payment.";
 const purchaseUrl = "https://gnosisscan.io/tx/" + purchase;
 const details = (page: Page) => card(page).getByRole("link", { name: "View transaction" });
 async function expectNothingToPay(page: Page) {
@@ -26,6 +27,7 @@ async function expectPaymentLink(page: Page) {
   // Beside the link the host sees what it costs and until when.
   await expect(card(page).getByText(price, { exact: true })).toBeVisible();
   await expect(card(page).getByText("Price held until")).toBeVisible();
+  await expect(card(page).getByText(storageWarning)).toBeInViewport({ ratio: 1 });
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(payment);
 }
 async function expectInvitation(page: Page) {
@@ -306,6 +308,7 @@ test("a payer can see the fee and approve on a phone without a covered button", 
   await expect(page.getByText(/0\.0001 xDAI/)).toBeVisible();
   await page.evaluate(() => document.fonts.ready);
   await expect(card(page).getByText(price, { exact: true })).toBeInViewport({ ratio: 1 });
+  await expect(card(page).getByText(storageWarning)).toBeInViewport({ ratio: 1 });
   const approve = button(page, "Approve " + price);
   await expect(approve).toBeVisible();
   expect(await approve.evaluate(el => {
