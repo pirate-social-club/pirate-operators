@@ -326,3 +326,38 @@ jobs:
             .local/owner-wallet-verification-cancel-repair-20261111/browser-results
           include-hidden-files: true
           if-no-files-found: ignore
+      - name: Capture synthetic dialog states from both built catalogs
+        id: dialogs
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/test/design-built-captures-20261227' &&
+          inputs.lane == 'design-built-captures-20261227' &&
+          steps.named.outputs.stories == 'true' && steps.named.outputs.setup_stories == 'true'
+        continue-on-error: true
+        timeout-minutes: 4
+        run: node apps/web/scripts/storybook/capture-design-dialogs.mjs
+      - name: Keep only the complete dialog comparison
+        if: steps.dialogs.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: design-dialogs-${{ github.sha }}
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/design-dialogs/manifest.json
+            ${{ runner.temp }}/design-dialogs/request-320.png
+            ${{ runner.temp }}/design-dialogs/request-390.png
+            ${{ runner.temp }}/design-dialogs/request-1280.png
+            ${{ runner.temp }}/design-dialogs/result-320.png
+            ${{ runner.temp }}/design-dialogs/result-390.png
+            ${{ runner.temp }}/design-dialogs/result-1280.png
+            ${{ runner.temp }}/design-dialogs/usage-320.png
+            ${{ runner.temp }}/design-dialogs/usage-390.png
+            ${{ runner.temp }}/design-dialogs/usage-1280.png
+            ${{ runner.temp }}/design-dialogs/management-disconnect-320.png
+            ${{ runner.temp }}/design-dialogs/management-disconnect-390.png
+            ${{ runner.temp }}/design-dialogs/management-disconnect-1280.png
+            ${{ runner.temp }}/design-dialogs/wizard-disconnect-320.png
+            ${{ runner.temp }}/design-dialogs/wizard-disconnect-390.png
+            ${{ runner.temp }}/design-dialogs/wizard-disconnect-1280.png
