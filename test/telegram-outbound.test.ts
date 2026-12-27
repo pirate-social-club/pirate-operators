@@ -10,6 +10,7 @@ import { createWeb2TelegramSetup } from "../apps/community-wizard/server/web2-te
 import { communityTelegramService } from "../deploy/linux/community-telegram-service.ts";
 import { telegramValue } from "../apps/community-wizard/src/setup/settings-values.ts";
 import { botFixture } from "./telegram-bot-fixture.ts";
+import { actorKey } from "../packages/telegram/contracts.ts";
 import { actor } from "./telegram-fixture.ts";
 
 const origin = "https://community.example";
@@ -18,7 +19,9 @@ const connect = { baseGeneration: 0, requestId: "a".repeat(32), botToken };
 const ok = (result: unknown) => Response.json({ ok: true, result });
 type Poll = { offset: number; limit: number; timeout: number; allowed_updates: string[] };
 type Setup = Awaited<ReturnType<typeof createWeb2TelegramSetup>>;
+type Wait = (ms: number, signal: AbortSignal) => Promise<void>;
 type Start = (ports: {
+  wait?: Wait;
   assertHeld(): Promise<void>;
   deliver(request: Request): Promise<Response>;
 }) => Promise<() => Promise<void>>;
@@ -42,7 +45,7 @@ async function fixture(t: TestContext, primary = true) {
     await rm(directory, { recursive: true, force: true });
   });
   const api = {
-    hook: "", loseDelete: false, loseDelivery: false, held: true, aborted: 0,
+    hook: "", loseDelete: false, loseDelivery: false, held: true, aborted: 0, leaseReadError: false,
     next: async (_poll: Poll): Promise<Response | undefined> => undefined,
   };
   const transport: typeof fetch = async (url, init) => {
@@ -72,11 +75,15 @@ async function fixture(t: TestContext, primary = true) {
     ...(primary ? { primary: { hostnameMode: "hns-primary" as const, origin } } : {}) };
   const open = () => createWeb2TelegramSetup(options);
   const setup = await open();
-  async function start(owner: Setup = setup) {
+  async function start(owner: Setup = setup, wait?: Wait) {
     const verify = communityTelegramService({ setup: owner, transport });
     assert("startPolling" in owner && typeof owner.startPolling === "function");
     const stop = await (owner.startPolling as Start)({
-      async assertHeld() { assert(api.held); },
+      wait,
+      async assertHeld() {
+        assert(api.held, "web2_service_control_changed");
+        if (api.leaseReadError) throw Object.assign(new Error("read failed"), { code: "EIO" });
+      },
       async deliver(request) {
         assert.equal(request.url, origin + "/api/telegram/webhook");
         assert.equal(request.method, "POST");
@@ -114,6 +121,8 @@ test("only a Handshake primary removes a webhook, preserving ownership and pendi
   f.api.loseDelete = false;
   assert.equal((await (await f.open()).act("telegram-check", {}, { origin })).state, "connected");
   assert.equal(f.calls.includes("setWebhook"), false);
+  await f.start();
+  await until(() => f.polls.length === 1);
   assert.match(telegramValue(await f.setup.read()).text, /Connected/);
 });
 
@@ -212,15 +221,42 @@ test("one lease holder long polls, backs off on a fast empty answer and aborts p
   assert.equal(f.polls.length, 2);
 });
 
-test("a revoked bot stops fetching and setup reports the refusal", async t => {
+// Hold each delay until released. A busy retry, a premature acknowledgement,
+// or a wait that ignores disconnect must be visible without sleeping for minutes.
+function retryClock() {
+  const waits: { ms: number; signal: AbortSignal; finish(): void }[] = [];
+  const wait: Wait = (ms, signal) => new Promise<void>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.throwIfAborted();
+    signal.addEventListener("abort", abort, { once: true });
+    waits.push({ ms, signal, finish() {
+      signal.removeEventListener("abort", abort);
+      resolve();
+    } });
+  });
+  return { waits, wait };
+}
+
+test("a revoked bot retries every fifteen minutes and setup reports the refusal", async t => {
   const f = await fixture(t);
   await f.connect();
+  const { waits, wait } = retryClock();
   f.api.next = async () => Response.json({ ok: false, error_code: 401 }, { status: 401 });
-  await f.start();
+  await f.start(f.setup, wait);
   await until(async () => telegramValue(await f.setup.read()).warning === true);
+  for (let i = 0; i < 4; i++) {
+    await until(() => waits.length === i + 1);
+    assert.equal(waits[i]!.ms, 900_000);
+    assert.equal(f.polls.length, i + 1);
+    if (i < 3) waits[i]!.finish();
+  }
   assert.equal((await f.setup.act("telegram-check", {}, { origin })).state, "declined");
-  assert.equal(f.polls.length, 1);
+  await until(() => waits.length === 5);
+  assert.deepEqual(f.polls.map(p => p.offset), [0, 0, 0, 0]);
   assert.doesNotMatch(telegramValue(await f.setup.read()).text, /Connected/);
+  assert.equal((await f.setup.act("telegram-disconnect", { baseGeneration: 1 }, { origin })).state, "disconnected");
+  assert(waits[4]!.signal.aborted);
+  assert.equal(f.polls.length, 4);
 });
 
 test("resumed service waits for connection and drains on disconnect", async t => {
@@ -235,12 +271,175 @@ test("resumed service waits for connection and drains on disconnect", async t =>
   assert.equal(f.polls.length, 1);
 });
 
-test("a competing provider consumer stops the loop without acknowledging anything", async t => {
+test("a competing provider consumer slows the loop without acknowledging anything", async t => {
   const f = await fixture(t);
   await f.connect();
+  const { waits, wait } = retryClock();
   f.api.next = async () => Response.json({ ok: false, error_code: 409 }, { status: 409 });
-  await f.start();
+  await f.start(f.setup, wait);
   await until(async () => telegramValue(await f.setup.read()).warning === true);
-  assert.equal(f.polls.length, 1);
+  for (const [i, ms] of [60_000, 300_000, 300_000].entries()) {
+    await until(() => waits.length === i + 1);
+    assert.equal(waits[i]!.ms, ms);
+    assert.equal(f.polls.length, i + 1);
+    if (i < 2) waits[i]!.finish();
+  }
+  assert.deepEqual(f.polls.map(p => p.offset), [0, 0, 0]);
   assert.deepEqual(f.delivered, []);
+});
+
+test("one conflict clears automatically on the first good reply and delivery resumes", async t => {
+  const f = await fixture(t);
+  await f.connect();
+  const { waits, wait } = retryClock();
+  f.api.next = async () => {
+    if (f.polls.length === 1) return new Response(null, { status: 409 });
+    if (f.polls.length === 2) return ok([f.bot.message("/help", 34)]);
+  };
+  await f.start(f.setup, wait);
+  await until(() => waits.length === 1);
+  assert.equal(telegramValue(await f.setup.read()).warning, true);
+  assert.equal(waits[0]!.ms, 60_000);
+  waits[0]!.finish();
+  await until(() => f.polls.length === 3);
+  assert.deepEqual(f.polls.map(p => p.offset), [0, 0, 35]);
+  assert.deepEqual(f.delivered, [34]);
+  assert.match(telegramValue(await f.setup.read()).text, /Connected/);
+});
+
+test("a restart during a token warning retries at the saved offset and an empty reply clears it", async t => {
+  const f = await fixture(t);
+  await f.connect();
+  const { waits, wait } = retryClock();
+  f.api.next = async () => f.polls.length === 1 ? ok([f.bot.message("/help", 4)])
+    : new Response(null, { status: 404 });
+  const stop = await f.start(f.setup, wait);
+  await until(() => waits.length === 1);
+  assert.equal(waits[0]!.ms, 900_000);
+  await stop();
+  assert(waits[0]!.signal.aborted);
+  const reopened = await f.open();
+  assert.equal(telegramValue(await reopened.read()).warning, true);
+  f.api.next = async () => ok([]);
+  await f.start(reopened, wait);
+  await until(async () => telegramValue(await reopened.read()).text === "Connected");
+  assert.deepEqual(f.polls.map(p => p.offset), [0, 5, 5]);
+  assert.deepEqual(f.delivered, [4]);
+});
+
+test("an earlier webhook at the same host never exposes its path, token or query", async t => {
+  for (const primary of [true, false]) {
+    const f = await fixture(t, primary);
+    f.api.hook = origin + "/private/" + botToken + "?old=1";
+    const result = await f.setup.act("telegram-connect", connect, { origin });
+    assert(result.action === "telegram-connect" && result.state === "in-use");
+    assert.equal(result.otherWebhook, "community.example");
+    assert(!JSON.stringify(result).includes(botToken));
+    assert.deepEqual(f.calls, ["getMe", "getWebhookInfo"]);
+  }
+});
+
+test("a rolled-back receipt returns 503 on the webhook and retries the same update when polling", async t => {
+  const f = await fixture(t);
+  await f.connect();
+  const update = f.bot.message("/help", 18);
+  f.bot.database.exec(`CREATE TEMP TRIGGER refuse_ready BEFORE INSERT ON telegram_journal
+    WHEN NEW.key LIKE 'update-ready:%' BEGIN SELECT RAISE(ABORT,'no space'); END;`);
+  const webhook = await f.bot.webhook(update);
+  assert.equal(webhook.status, 503);
+  assert(!(await webhook.text()).includes("no space"));
+  const { waits, wait } = retryClock();
+  f.api.next = async ({ offset }) => offset === 0 ? ok([update]) : undefined;
+  await f.start(f.setup, wait);
+  await until(() => waits.length === 1);
+  assert.deepEqual(f.polls.map(p => p.offset), [0]);
+  assert.equal(f.bot.store.get("update:" + actor.communityId + ":" + actor.botId + ":18"), undefined);
+  assert.equal(JSON.parse(await readFile(f.setup.statePath, "utf8")).lastRefusal, undefined);
+  f.bot.database.exec("DROP TRIGGER refuse_ready");
+  waits[0]!.finish();
+  await until(() => f.polls.length === 3);
+  assert.deepEqual(f.polls.map(p => p.offset), [0, 0, 19]);
+  await f.bot.bot.tick();
+  assert.equal(f.bot.sent.length, 1);
+});
+
+test("chat ordering survives a restart but an old high number cannot silence a new sequence", async t => {
+  const f = await fixture(t);
+  await f.bot.webhook(f.bot.message("/songs", 900000));
+  await f.bot.bot.tick();
+  const snapshot = f.bot.database.prepare("SELECT key,value FROM telegram_journal").all() as
+    { key: string; value: string }[];
+  const restarted = await botFixture({ guestsOnly: true, snapshot });
+  t.after(restarted.dispose);
+  restarted.advance(86_400_000 - 1);
+  await restarted.webhook(restarted.message("/start", 100));
+  await restarted.bot.tick();
+  assert.equal(restarted.sent.length, 0);
+  restarted.advance(2);
+  await restarted.webhook(restarted.message("/start", 101));
+  await restarted.bot.tick();
+  assert(restarted.sent.some(row => row.message.kind === "text" && row.message.home));
+});
+
+test("a lower /stop works after a quiet week and fences an earlier song choice", async t => {
+  const f = await fixture(t);
+  await f.bot.choose();
+  const lesson = f.bot.study.session(actor).view.id;
+  await f.bot.webhook(f.bot.message("/songs", 900000));
+  await f.bot.bot.tick();
+  f.bot.advance(7 * 86_400_000 + 1);
+  await f.bot.webhook(f.bot.message("/stop", 100));
+  await f.bot.bot.tick();
+  assert.equal(f.bot.trial.get(actor, lesson).status, "abandoned");
+  const sent = f.bot.sent.length;
+  await f.bot.webhook(f.bot.message("/songs", 99));
+  await f.bot.bot.tick();
+  assert.equal(f.bot.sent.length, sent);
+});
+
+test("a legacy chat number without a time cannot silence a new command", async t => {
+  const f = await fixture(t);
+  f.bot.store.set("control:" + actorKey(actor), 900000);
+  await f.bot.command("/start");
+  assert(f.bot.sent.some(row => row.message.kind === "text" && row.message.home));
+});
+
+test("an unreadable lease pauses fetching, a proven loss stops it and Settings follows the reader", async t => {
+  const f = await fixture(t);
+  await f.connect();
+  const { waits, wait } = retryClock();
+  f.api.leaseReadError = true;
+  await f.start(f.setup, wait);
+  await until(() => waits.length === 1);
+  assert.equal(waits[0]!.ms, 1000);
+  assert.equal(f.polls.length, 0);
+  assert.doesNotMatch(telegramValue(await f.setup.read()).text, /Connected/);
+  f.api.leaseReadError = false;
+  f.api.next = async () => ok([]);
+  waits[0]!.finish();
+  await until(() => waits.length === 2);
+  assert.equal(f.polls.length, 1);
+  assert.match(telegramValue(await f.setup.read()).text, /Connected/);
+  f.api.leaseReadError = true;
+  waits[1]!.finish();
+  await until(() => waits.length === 3);
+  assert.equal(f.polls.length, 1);
+  assert.doesNotMatch(telegramValue(await f.setup.read()).text, /Connected/);
+  f.api.held = false;
+  waits[2]!.finish();
+  await delay(100);
+  assert.equal(waits.length, 3);
+  assert.equal(f.polls.length, 1);
+  assert.doesNotMatch(telegramValue(await f.setup.read()).text, /Connected/);
+});
+
+test("a stopped polling service never appears connected in Settings", async t => {
+  const f = await fixture(t);
+  await f.connect();
+  assert.doesNotMatch(telegramValue(await f.setup.read()).text, /Connected/);
+  const stop = await f.start();
+  await until(() => f.polls.length === 1);
+  assert.match(telegramValue(await f.setup.read()).text, /Connected/);
+  await stop();
+  assert.doesNotMatch(telegramValue(await f.setup.read()).text, /Connected/);
 });
