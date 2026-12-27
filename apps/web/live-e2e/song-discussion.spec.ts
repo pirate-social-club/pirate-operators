@@ -43,6 +43,21 @@ const thread = {
 const member = { ...thread, viewer: { authorId: ownerAuthorId, access: "verified" } };
 const votes = (page: Page, label: string) => page.getByRole("group", { name: "Votes on " + label, exact: true });
 
+async function checkLayout(page: Page) {
+  const actions = page.getByRole("group", { name: "Post actions", exact: true });
+  const row = await actions.boundingBox();
+  expect(row!.height).toBeLessThanOrEqual(52);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  const last = page.getByText("Second verse");
+  await last.scrollIntoViewIfNeeded();
+  const reply = await last.boundingBox();
+  expect(reply!.width).toBeGreaterThan(0);
+  expect(await last.evaluate(element => {
+    const rect = element.getBoundingClientRect();
+    return element.contains(document.elementFromPoint(rect.left + 5, rect.top + rect.height / 2));
+  })).toBe(true);
+}
+
 test("visitor reads replies, signs in from a vote and waits for verified readback", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await serveAccounts(page);
@@ -63,6 +78,7 @@ test("visitor reads replies, signs in from a vote and waits for verified readbac
   await page.goto(accountsOrigin + "/#song-" + catalogPostId);
   await expect(page.getByText("Second verse")).toBeVisible();
   await expect(page.getByRole("button", { name: "Join to comment" })).toBeEnabled();
+  await checkLayout(page);
   await page.screenshot({ path: test.info().outputPath("visitor-thread.png") });
   const up = votes(page, "Fixture song").getByRole("button", { name: "Upvote" });
   const read = page.waitForRequest(accountsOrigin + post);
@@ -134,6 +150,7 @@ test("paged replies, Back, refusal and an uncertain send keep the right draft an
   await page.goto(songUrl);
   await page.getByRole("button", { name: "More comments" }).click();
   await expect(page.getByText("Second verse")).toBeVisible();
+  await checkLayout(page);
   const draft = page.getByRole("textbox", { name: "Add a comment" });
   await draft.fill("Keep this");
   await page.evaluate(() => { location.hash = "/songs"; });
@@ -176,6 +193,8 @@ test("only permitted moderation is shown and deletion waits for the server", asy
     return route.fulfill({ json: { requestId: command.requestId, targetId } });
   });
   await page.goto(songUrl);
+  await expect(page.getByText("Second verse")).toBeVisible();
+  await checkLayout(page);
   for (const [label, commentId] of [["Remove", second.id], ["Delete", first.id]]) {
     await page.getByRole("button", { name: "Comment options" }).last().click();
     await expect(page.getByRole("menuitem")).toHaveText([label]);
@@ -185,4 +204,63 @@ test("only permitted moderation is shown and deletion waits for the server", asy
     expect(writes.at(-1)).toMatchObject({ kind: label.toLowerCase(), commentId });
   }
   await expect(page.getByRole("button", { name: "Comments, 0" })).toBeVisible();
+});
+
+test("a foreign thread cannot enable posting and a stale vote refreshes without replay", async ({ page }) => {
+  await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+  const writes: unknown[] = [];
+  let view: unknown = { ...member, communityId: "0x" + "9".repeat(64) };
+  await page.route(origin + post, route => {
+    const request = route.request();
+    if (request.method() === "GET") return route.fulfill({ json: view });
+    const command = request.postDataJSON();
+    writes.push(command);
+    if (writes.length === 1) {
+      view = { ...member, viewerVote: "down", voteVersion: 7, score: 6 };
+      return route.fulfill({ status: 409, json: { error: "stale" } });
+    }
+    view = { ...member, viewerVote: "down", voteVersion: 7, score: 6, commentCount: 3,
+      comments: [{ ...first, id: "new", body: "Opening line" }, first, second] };
+    return route.fulfill({ json: { requestId: command.requestId, targetId: "new" } });
+  });
+  await page.goto(songUrl);
+  const retry = page.getByRole("button", { name: "Retry comments" });
+  await expect(retry).toBeEnabled();
+  await expect(page.getByText("First verse")).toHaveCount(0);
+  await expect(page.getByRole("textbox", { name: "Add a comment" })).toHaveCount(0);
+  view = member;
+  await retry.click();
+  const group = votes(page, "Published fixture song");
+  await group.getByRole("button", { name: "Upvote" }).click();
+  await expect(group.getByRole("button", { name: "Downvote" })).toHaveAttribute("aria-pressed", "true");
+  await expect(group).toHaveText("6");
+  await expect(page.getByText("Couldn’t save this change.")).toBeVisible();
+  expect(writes).toHaveLength(1);
+  const input = page.getByRole("textbox", { name: "Add a comment" });
+  await input.fill("  Opening line  ");
+  await page.getByRole("button", { name: "Send comment" }).click();
+  await expect(input).toHaveValue("");
+  await expect(page.getByText("Opening line")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Comments, 3" })).toBeVisible();
+  expect(writes).toHaveLength(2);
+  expect(writes[1]).toEqual({ communityId, authorId: ownerAuthorId, requestId: expect.any(String),
+    kind: "comment", parentId: null, body: "Opening line" });
+});
+
+test("an unverified member can read but no claim or write starts without a verifier", async ({ page }) => {
+  await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+  const writes: string[] = [];
+  page.on("request", request => {
+    if (request.method() !== "GET") writes.push(new URL(request.url()).pathname);
+  });
+  await page.route(origin + post, route => route.fulfill({
+    json: { ...member, viewer: { authorId: ownerAuthorId, access: "verify" } },
+  }));
+  await page.goto(songUrl);
+  await expect(page.getByText(/Human verification is unavailable/)).toBeVisible();
+  await expect(page.getByText("Second verse")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Reply", exact: true })).toBeDisabled();
+  await expect(votes(page, "Published fixture song").getByRole("button", { name: "Upvote" })).toBeDisabled();
+  await expect(page.getByRole("textbox", { name: "Add a comment" })).toHaveCount(0);
+  expect(writes).toEqual([]);
 });

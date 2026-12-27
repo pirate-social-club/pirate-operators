@@ -21,11 +21,13 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-test.each(["cancel", "logout", "different viewer", "different community", "gone", "unverified", "verified"])(
+const invalidated = ["logout", "different viewer", "new session", "different community", "different post", "gone"];
+test.each(["cancel", ...invalidated, "unverified", "verified"])(
   "a pending vote after verification: %s", async outcome => {
     const [viewer, setViewer] = createSignal<CommunitySessionView | null>({ authorId, csrf: "fixture" } as CommunitySessionView);
     const [community, changeCommunity] = createSignal(communityId);
     const [visible, show] = createSignal(true);
+    const [selected, select] = createSignal(postId);
     let release!: (verified: boolean) => void;
     const held = new Promise<boolean>(resolve => { release = resolve; });
     const verify = vi.fn((_scope: { signal: AbortSignal }) => held);
@@ -44,8 +46,8 @@ test.each(["cancel", "logout", "different viewer", "different community", "gone"
     const host = document.createElement("div");
     document.body.append(host);
     dispose = render(() => (
-      <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={community()}
-        feed={{ posts: visible() ? [song] : [] } as never} settling={false} busy={false} error={false}
+      <CommunityPages view="song" hash={"#song-" + selected()} name="Community" communityId={community()}
+        feed={{ posts: visible() ? [{ ...song, manifest: { ...song.manifest, postId: selected() } }] : [] } as never} settling={false} busy={false} error={false}
         study karaoke publisher={false} canSignIn rewards={false} offers={null} session={viewer()}
         integrations={{ version: 1, verifySongEngagement: verify }}
         context={() => { throw new Error("unexpected feature"); }}
@@ -59,9 +61,11 @@ test.each(["cancel", "logout", "different viewer", "different community", "gone"
     if (outcome === "logout") setViewer(null);
     if (outcome === "different viewer") setViewer({ authorId: "0x" + "4".repeat(64), csrf: "changed" } as CommunitySessionView);
     if (outcome === "different community") changeCommunity("0x" + "5".repeat(64));
+    if (outcome === "new session") setViewer({ authorId, csrf: "changed" } as CommunitySessionView);
+    if (outcome === "different post") select("0x" + "6".repeat(64));
     if (outcome === "gone") show(false);
     flush();
-    if (["logout", "different viewer", "different community", "gone"].includes(outcome))
+    if (invalidated.includes(outcome))
       expect(verify.mock.calls[0]![0].signal.aborted).toBe(true);
     access = outcome === "unverified" ? "verify" : "verified";
     release(outcome !== "cancel");

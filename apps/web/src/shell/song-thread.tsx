@@ -79,41 +79,39 @@ export function SongThread(props: { discussion: Discussion; handle?: string | nu
     <section aria-label="Comments" class="flex min-w-0 flex-col gap-5 pt-5">
       <Show when={discussion.thread()}>
         {thread => (
-          <>
-            <div class="fixed inset-x-0 bottom-0 z-30 border-t border-border-soft bg-background px-5 pt-3 pb-[calc(1rem+env(safe-area-inset-bottom))] md:static md:border-0 md:p-0">
-              <Show when={discussion.verified()} fallback={
-                <Show when={discussion.canJoin()} fallback={
-                  <p class="text-sm text-muted-foreground">
-                    {thread().viewer?.access === "blocked" ? "You can’t vote or comment here." : "Voting and commenting are unavailable."}
-                  </p>
-                }>
-                  <Button class="w-full" disabled={discussion.locked()} onClick={() => void discussion.compose()}>Join to comment</Button>
-                </Show>
+          <div class="fixed inset-x-0 bottom-0 z-30 border-t border-border-soft bg-background px-5 pt-3 pb-[calc(1rem+env(safe-area-inset-bottom))] md:static md:border-0 md:p-0">
+            <Show when={discussion.verified()} fallback={
+              <Show when={discussion.canJoin()} fallback={
+                <p class="text-sm text-muted-foreground">
+                  {thread().viewer?.access === "blocked" ? "You can’t vote or comment here." : "Human verification is unavailable. You can still read and listen."}
+                </p>
               }>
-                <Show when={discussion.target()}>
-                  {parent => (
-                    <div class="flex h-11 items-center justify-between gap-2">
-                      <span role="status" class="truncate text-sm text-muted-foreground">Replying to {parent().handle || "Community member"}</span>
-                      <Button variant="ghost" disabled={discussion.locked()} onClick={() => void discussion.compose()}>Cancel</Button>
-                    </div>
-                  )}
-                </Show>
-                <form aria-label="Comment on this song" class="flex w-full items-center gap-2"
-                  onSubmit={event => { event.preventDefault(); void discussion.submit(); }}>
-                  <CommunityAvatar communityId={thread().viewer!.authorId} avatarSrc={props.avatar ?? undefined}
-                    displayName={props.handle || "Community member"} size="sm" />
-                  <Input ref={discussion.bind} aria-label={label()} placeholder={label()} class="h-11 min-w-0 flex-1"
-                    readOnly={discussion.locked()} value={discussion.text()}
-                    onInput={event => discussion.edit(event.currentTarget.value)} />
-                  <Button type="submit" aria-label={discussion.target() ? "Send reply" : "Send comment"}
-                    class="size-11 shrink-0 px-0" disabled={discussion.locked() || !discussion.text().trim() || discussion.tooLong()}>
-                    <IconArrowUp class="size-5" />
-                  </Button>
-                </form>
-                <Show when={discussion.tooLong()}><p role="alert">Use at most 1,000 characters.</p></Show>
+                <Button class="w-full" disabled={discussion.locked()} onClick={() => void discussion.compose()}>Join to comment</Button>
               </Show>
-            </div>
-          </>
+            }>
+              <Show when={discussion.target()}>
+                {parent => (
+                  <div class="flex h-11 items-center justify-between gap-2">
+                    <span role="status" class="truncate text-sm text-muted-foreground">Replying to {parent().handle || "Community member"}</span>
+                    <Button variant="ghost" disabled={discussion.locked()} onClick={() => void discussion.compose()}>Cancel</Button>
+                  </div>
+                )}
+              </Show>
+              <form aria-label="Comment on this song" class="flex w-full items-center gap-2"
+                onSubmit={event => { event.preventDefault(); void discussion.submit(); }}>
+                <CommunityAvatar communityId={thread().viewer!.authorId} avatarSrc={props.avatar ?? undefined}
+                  displayName={props.handle || "Community member"} size="sm" />
+                <Input ref={discussion.bind} aria-label={label()} placeholder={label()} class="h-11 min-w-0 flex-1"
+                  readonly={discussion.locked()} value={discussion.text()}
+                  onInput={event => discussion.edit(event.currentTarget.value)} />
+                <Button type="submit" aria-label={discussion.target() ? "Send reply" : "Send comment"}
+                  class="size-11 shrink-0 px-0" disabled={discussion.locked() || !discussion.text().trim() || discussion.tooLong()}>
+                  <IconArrowUp class="size-5" />
+                </Button>
+              </form>
+              <Show when={discussion.tooLong()}><p role="alert">Use at most 1,000 characters.</p></Show>
+            </Show>
+          </div>
         )}
       </Show>
       <Show when={discussion.notice()}>

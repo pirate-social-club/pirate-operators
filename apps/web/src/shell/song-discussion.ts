@@ -1,4 +1,4 @@
-import { createEffect, createSignal, onCleanup } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import type { CommunityPagesProps } from "./community-pages.tsx";
 import { readThread, sendCommand, type Action, type Command, type Thread, type Vote } from "./song-discussion-client.ts";
 
@@ -6,6 +6,7 @@ interface Drafts {
   target: string | null;
   text: Map<string | null, string>;
   uncertain?: Command;
+  pages?: number;
 }
 // Survives route changes only in this tab. No session credentials go into drafts.
 const drafts = new Map<string, Drafts>();
@@ -19,13 +20,16 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   const [draft, setDraft] = createSignal<Drafts>({ target: null, text: new Map() });
   let input: HTMLInputElement | undefined;
   const song = () => JSON.stringify([props.communityId, post()]);
-  const identity = () => JSON.stringify([song(), props.session?.authorId, props.session?.csrf,
-    props.session?.blocked, props.settling, props.sessionPending]);
+  const identity = createMemo(() => JSON.stringify([song(), props.session?.authorId, props.session?.csrf,
+    props.session?.communityId, props.session?.blocked, props.settling, props.sessionPending]));
   const draftKey = () => JSON.stringify([song(), props.session?.authorId]);
-  const viewer = () => props.session?.authorId;
-  const thread = () => data() && current?.key === identity() ? data() : undefined;
+  const thread = () => {
+    const response = data();
+    return current?.key === identity() ? response : undefined;
+  };
   const access = () => thread()?.viewer?.access;
-  const verified = () => access() === "verified" && !props.session?.blocked;
+  const verified = () => access() === "verified" && !!props.session?.csrf && !props.session.blocked &&
+    (!props.session.communityId || props.session.communityId === props.communityId);
   const canJoin = () => props.session
     ? access() === "verify" && !!props.integrations?.verifySongEngagement
     : props.canSignIn && !!props.signInForSong;
@@ -36,6 +40,8 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   const body = () => text().trim();
   const tooLong = () => Array.from(body()).length > 1000;
   const save = (value: Drafts) => {
+    // Reopen enough pages to restore a reply on Back, including its parent.
+    value.pages = value.target ? current?.pages : undefined;
     if (value.text.size || value.uncertain || value.target) drafts.set(draftKey(), value);
     else drafts.delete(draftKey());
     setDraft(value);
@@ -47,11 +53,16 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     else next.delete(draft().target);
     save({ ...draft(), text: next });
   };
-  const focus = () => requestAnimationFrame(() => input?.focus());
+  const focus = () => {
+    const scope = current;
+    requestAnimationFrame(() => { if (scope && active(scope)) input?.focus(); });
+  };
 
-  type Scope = { key: string; stop: AbortController; pages: number; ready?: Promise<Thread | undefined> };
+  type Scope = { key: string; stop: AbortController; pages: number };
   let current: Scope | undefined;
-  let joining: { song: string; author?: string } | undefined;
+  type Join = { song: string; author?: string; intent: Intent };
+  let joining: Join | undefined;
+  const [confirmed, setConfirmed] = createSignal<string>();
   const active = (scope: Scope) => scope === current && scope.key === identity() && !scope.stop.signal.aborted;
   const read = async (scope: Scope, more = false) => {
     const author = props.session?.authorId;
@@ -72,7 +83,8 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       if (more) scope.pages++;
       setData(result);
       setNotice("");
-      if (draft().target && !result?.comments.some(row => row.id === draft().target))
+      const parent = draft().target;
+      if (parent && !result?.comments.some(row => row.id === parent))
         save({ ...draft(), target: null });
       return result;
     } catch {
@@ -84,7 +96,8 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   };
 
   createEffect(identity, key => {
-    const scope: Scope = { key, stop: new AbortController(), pages: 1 };
+    const stored = drafts.get(draftKey());
+    const scope: Scope = { key, stop: new AbortController(), pages: stored?.pages ?? 1 };
     current = scope;
     const author = props.session?.authorId;
     if (joining) {
@@ -93,10 +106,10 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     }
     setData(undefined);
     setNotice("");
-    setDraft(drafts.get(draftKey()) ?? { target: null, text: new Map() });
+    setDraft(stored ?? { target: null, text: new Map() });
     setBusy(true);
     if (!props.settling && /^0x[0-9a-f]{64}$/.test(post() ?? "")) {
-      scope.ready = read(scope).finally(() => { if (active(scope) && !joining) setBusy(false); });
+      void read(scope).finally(() => { if (active(scope)) setBusy(false); });
     }
     return () => scope.stop.abort();
   });
@@ -123,7 +136,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       return;
     }
     if (!active(scope)) return;
-    const saved = { ...draft(), uncertain: undefined };
+    const saved = { ...draft(), text: new Map(draft().text), uncertain: undefined };
     if (accepted && command.kind === "comment") {
       saved.text.delete(command.parentId);
       saved.target = null;
@@ -137,27 +150,45 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     ...action, communityId: props.communityId, authorId: props.session!.authorId, requestId: crypto.randomUUID(),
   });
 
+  // Session settlement and the viewer GET may finish in either order. Wait
+  // for both on the same visible song before consuming this particular tap.
+  createEffect(
+    () => [confirmed(), thread(), busy(), notice()] as const,
+    ([author, page, loading, failure]) => {
+      if (!author || !joining || loading || (!page && !failure)) return;
+      const attempt = joining;
+      joining = undefined;
+      setConfirmed(undefined);
+      if (page?.viewer?.authorId === author && attempt.song === song()) void request(attempt.intent);
+    },
+  );
+
   async function request(intent: Intent) {
     if (!thread() || locked() || joining) return;
-    let scope = current!;
+    if (!props.session) {
+      const attempt: Join = { song: song(), intent };
+      joining = attempt;
+      setConfirmed(undefined);
+      const author = await props.signInForSong!().catch(() => undefined);
+      if (joining !== attempt) return;
+      if (author && attempt.song === song()) setConfirmed(author);
+      else joining = undefined;
+      return;
+    }
+    const scope = current!;
     setBusy(true);
     try {
-      if (!props.session) {
-        const attempt = { song: song() };
-        joining = attempt;
-        const author = await props.signInForSong!();
-        if (joining !== attempt) return;
-        joining = undefined;
-        scope = current!;
-        if (!author || !active(scope) || viewer() !== author || song() !== attempt.song) return;
-        if (!await scope.ready || !active(scope)) return;
-      }
       if (access() === "verify" && props.integrations?.verifySongEngagement) {
         const checked = await props.integrations.verifySongEngagement({
           communityId: props.communityId, postId: post()!, authorId: props.session!.authorId, signal: scope.stop.signal,
         });
         if (!checked || !active(scope)) return;
-        if (!await read(scope) || !active(scope)) return;
+        const fresh = await read(scope);
+        if (!fresh || !active(scope)) return;
+        if (fresh.viewer?.access !== "verified") {
+          setNotice("Couldn’t verify your account.");
+          return;
+        }
       }
       if (!verified() || draft().uncertain) return;
       const id = intent.kind === "vote" ? intent.commentId : intent.parentId;
@@ -170,7 +201,6 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         await send(scope, command({ ...intent, version: row.voteVersion }));
       }
     } catch {
-      joining = undefined;
       if (active(scope)) setNotice("Couldn’t verify your account.");
     } finally {
       if (active(scope)) setBusy(false);
