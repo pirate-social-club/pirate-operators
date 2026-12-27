@@ -517,15 +517,23 @@ test("the first signed policy renews an existing IPNS key from day one with no E
   assert.equal((await first.mirror.renewIfDue()).outcome, "renewed");
   assert.deepEqual([...new Set(first.calls)].sort(), ["key/list", "name/publish", "name/resolve", "pin/ls"]);
 
-  // The same host without its root in the policy publishes once and then never renews.
+  // Without the root the same host must refuse before contacting storage.
+  // A published page that later loses admission must still stop renewing.
   await rename(at("state/wizard/ens-mirror"), at("state/first"));
   await mkdir(at("state/wizard/ens-mirror"), { mode: 0o700 });
   await writeFile(at("state/wizard/ens-mirror/filebase-ipns.token"), token, { mode: 0o600 });
   const without = await open([older]);
   await without.mirror.act("ens-select", { ens }, without.selection);
-  await without.mirror.act("ens-publish", confirm, without.selection);
-  without.later(day);
-  assert.deepEqual(await without.mirror.renewIfDue(), { outcome: "skipped", reason: "mirror_pending" });
+  await assert.rejects(without.mirror.act("ens-publish", confirm, without.selection), /ens_mirror_admission_required/);
+  assert.deepEqual(without.calls, []);
+  assert.equal(without.target(), "/ipfs/" + older);
+  const admitted = await open([older, rootCid]);
+  assert.equal((await admitted.mirror.act("ens-publish", confirm, admitted.selection)).state, "published");
+  const lost = await open([older]);
+  assert.equal((await lost.mirror.read(lost.selection)).mirrorAdmission, "pending");
+  lost.later(day);
+  assert.deepEqual(await lost.mirror.renewIfDue(), { outcome: "skipped", reason: "mirror_pending" });
+  assert.deepEqual(lost.calls, []);
 });
 
 test("an archive of another commit, or a lost, unsafe or changed one, is refused until the policy is signed and never after", async t => {

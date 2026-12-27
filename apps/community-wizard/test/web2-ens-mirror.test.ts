@@ -198,6 +198,8 @@ test("publishes via real Filebase/ENS providers, checks read-only, verifies admi
   let publishedPath = "";
   let ensContenthash: Hex = "0x";
   let failEnsRpc = false;
+  let admissionUnavailable = false;
+  let providerCalls = 0;
   let nowSec = 1_765_000_000;
 
   const expectedContenthash = encodeIpnsContenthash(fx.ipnsKey);
@@ -231,7 +233,11 @@ test("publishes via real Filebase/ENS providers, checks read-only, verifies admi
       }
       if (url.pathname === "/api/v0/name/publish") {
         assert.equal(url.searchParams.get("key"), "community-listener");
+        // The pointer changes while admitted. The site drops the root
+        // before the Wizard can report the post-write admission.
+        assert(activeMirrors.includes(fx.rootCid));
         publishedPath = url.searchParams.get("arg") ?? "";
+        activeMirrors = [fx.activeMirrorCid];
         return Response.json({ Name: fx.ipnsKey, Value: publishedPath });
       }
       if (url.pathname === "/api/v0/name/resolve") {
@@ -280,6 +286,7 @@ test("publishes via real Filebase/ENS providers, checks read-only, verifies admi
   const mirrorAdmission = createOriginMirrorAdmissionVerifier({
     transport: async (req) => {
       assert.equal(new URL(req.url).pathname, "/.well-known/pirate-client.json");
+      if (admissionUnavailable) return new Response(null, { status: 503 });
       return Response.json({
         schema: "pirate.community-client-config/1",
         canonicalOrigin: CANONICAL_ORIGIN,
@@ -304,7 +311,10 @@ test("publishes via real Filebase/ENS providers, checks read-only, verifies admi
         allowCreate: true,
       },
       mirrorAdmission,
-      fetcher: fakeFetcher,
+      fetcher: async (input, init) => {
+        providerCalls++;
+        return fakeFetcher(input, init);
+      },
       clock: () => nowSec,
     });
 
@@ -334,6 +344,18 @@ test("publishes via real Filebase/ENS providers, checks read-only, verifies admi
     (err: unknown) => err instanceof CommunityError && err.code === "ens_mirror_not_published",
   );
 
+  for (const offline of [false, true]) {
+    admissionUnavailable = offline;
+    await assert.rejects(setup.act("ens-publish", {
+      confirmPublish: true, expectedEns: "harbor.eth", expectedRootCid: fx.rootCid, expectedCarSha256: fx.carSha256,
+    }, fx.selection), /ens_mirror_admission_required/);
+    assert.equal(storage.useCount, 0);
+    assert.equal(providerCalls, 0);
+    assert.equal(publishedPath, "");
+  }
+  admissionUnavailable = false;
+  activeMirrors = [fx.activeMirrorCid, fx.rootCid];
+  assert.equal((await setup.read(fx.selection)).mirrorAdmission, "admitted");
   // Explicit publish confirmation bound to saved ENS name + checked CAR hashes.
   const published = await setup.act(
     "ens-publish",
@@ -532,6 +554,7 @@ test("enforces provider validators, busy serialization, 502 malformed provider r
     ipnsCredential: storage,
     checkedListener: { receipt: fx.receipt, loadCar: async () => fx.car },
     ensConfig: { rpcUrl: RPC_URL, keyLabel: "listener", allowCreate: true },
+    mirrorAdmission: { checkAdmission: async () => ({ state: "admitted" }) },
     provider,
   });
 
@@ -1019,6 +1042,10 @@ test("UI helpers require check=found, publishedCid=checkedCid, and mirrorAdmissi
   assert.equal(ensMirrorIsConnected(pendingMirror), false);
   assert.equal(ensPageState(pendingMirror)?.check, undefined);
   assert.equal(ensPageState(pendingMirror)?.blocked, "update-pending");
+  const unavailable = ensPageState({ ...baseView, published: null, mirrorAdmission: "unavailable" });
+  assert.equal(unavailable?.blocked, "update-pending");
+  assert.equal(unavailable?.publishInput, undefined);
+  assert.equal(ensRefusal("ens_mirror_admission_required"), "update-pending");
 
   // Published CID mismatch with newer checked CID must NOT show Connected.
   const outdatedPublish = {
@@ -1103,6 +1130,7 @@ test("unattended renewal requires prior explicit publish, refreshes at 24h under
   let pinnedRoot = false;
   let publishedPath = "";
   let loadCarCalls = 0;
+  let providerCalls = 0;
   let checkEnsCalls = 0;
   let publishMode: "ok" | "drop" | "key_missing" | "key_mismatch" | "pin_missing" | "target_changed" = "ok";
   let leaseHeld = true;
@@ -1189,7 +1217,10 @@ test("unattended renewal requires prior explicit publish, refreshes at 24h under
       verifyAdmission: async () => {
         if (!admissionValid) throw new CommunityError("web2_ens_mirror_admission_pin_mismatch", 409);
       },
-      fetcher: fakeFetcher,
+      fetcher: async (input, init) => {
+        providerCalls++;
+        return fakeFetcher(input, init);
+      },
       clock: () => nowSec,
     });
 
@@ -1200,8 +1231,17 @@ test("unattended renewal requires prior explicit publish, refreshes at 24h under
   assert.equal(beforePublish.outcome, "skipped");
   assert.equal(storage.useCount, 0);
 
-  // Explicit operator consent & publish in Wizard.
   await setup.act("ens-select", { ens: "harbor.eth" }, fx.selection);
+  await assert.rejects(setup.act("ens-publish", {
+    confirmPublish: true, expectedEns: "harbor.eth", expectedRootCid: fx.rootCid, expectedCarSha256: fx.carSha256,
+  }, fx.selection), /ens_mirror_admission_required/);
+  assert.equal(storage.useCount, 0);
+  assert.equal(providerCalls, 0);
+  assert.equal(loadCarCalls, 0);
+
+  // Admit the first write. Losing admission later must still block renewal.
+  activeMirrors = [fx.activeMirrorCid, fx.rootCid];
+  assert.equal((await setup.read(fx.selection)).mirrorAdmission, "admitted");
   const pub = await setup.act(
     "ens-publish",
     {
@@ -1222,7 +1262,8 @@ test("unattended renewal requires prior explicit publish, refreshes at 24h under
   assert.equal(notDue.outcome, "not_due");
   assert.equal(storage.useCount, 1);
 
-  // 3. At 24h, mirrorAdmission is still pending (activeMirrors lacks rootCid) -> refuses renewal without using token.
+  // 3. At 24h the root has left the running list. No token use.
+  activeMirrors = [fx.activeMirrorCid];
   nowSec += 10;
   const pendingSkip = await setup.renewIfDue();
   assert.equal(pendingSkip.outcome, "skipped");
@@ -1948,6 +1989,7 @@ test("persists createdIpns on key/gen so retries after dag/import or name/publis
   let occupiedGenCalls = 0;
   const setupOccupied = await createWeb2EnsMirrorSetup({
     directory: dirOccupied,
+    mirrorAdmission: { checkAdmission: async () => ({ state: "admitted" }) },
     ipnsCredential: makeIpnsCredential(SECRET_TOKEN),
     checkedListener: { receipt: fx.receipt, loadCar: async () => fx.car },
     ensConfig: { rpcUrl: RPC_URL, keyLabel: "community-listener", allowCreate: true },
@@ -2737,6 +2779,14 @@ for (const create of [false, true]) {
     assert.equal((await (await open(first)).read(fx.selection)).published?.ipns, fx.ipnsKey);
   });
 }
+
+test("losing first-page admission during provider preflight leaves the existing target alone", async t => {
+  const { b, first, open, remote, publish, writes } = await waitingPage(t, false, "unpublished");
+  remote.onPinCheck = () => { remote.listed = [b]; };
+  await assert.rejects(publish(await open(first), first), /ens_mirror_admission_required/);
+  assert.deepEqual(writes, []);
+  assert.equal(remote.target, b);
+});
 
 async function firstTimeout(t: test.TestContext, applied = false) {
   const fixture = await waitingPage(t, false, "unpublished");

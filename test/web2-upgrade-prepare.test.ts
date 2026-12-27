@@ -483,6 +483,7 @@ interface SyntheticFixtureOptions {
   retainedEns?: boolean;
   pages?: {
     issuer: ReturnType<typeof makeEd25519Anchor>;
+    listed: string[];
     current: Awaited<ReturnType<Awaited<ReturnType<typeof builtPages>>["build"]>>;
     shipped: Awaited<ReturnType<Awaited<ReturnType<typeof builtPages>>["build"]>>;
     prior?: Web2RuntimeBindingPolicy;
@@ -777,7 +778,7 @@ async function createSyntheticFixture(
   if (opts.pages) {
     const { current, prior } = opts.pages;
     priorPolicyBody.ensMirrorAdmissionSha256 = current.sha256;
-    const mirrors = prior ? extractConfiguredMirrors(prior.graph) : [current.rootCid];
+    const mirrors = prior ? extractConfiguredMirrors(prior.graph) : opts.pages.listed;
     priorGraph.applicationBindings.push({ name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify(mirrors) });
     if (prior) Object.assign(priorTarget, { ensPageChange: Reflect.get(prior.target, "ensPageChange") });
   }
@@ -3432,9 +3433,12 @@ describe("Web2 owner upgrade approval", () => {
     const { act, provider } = pair.session(a.rootCid);
     const { writes } = provider;
     const journal = () => readFile(pair.journal, "utf8");
-    const site = async (current: typeof a, prior?: Web2RuntimeBindingPolicy) => {
+    const selections = Array.from({ length: 15 }, (_, i) =>
+      CID.createV1(0x70, createDigest(0x12, Buffer.from(sha256("selection-" + i), "hex"))).toString());
+    const almostFull = [a.rootCid, ...selections.slice(0, 14)], full = [...almostFull, b.rootCid];
+    const site = async (current: typeof a, prior?: Web2RuntimeBindingPolicy, listed = almostFull) => {
       const fx = await createSyntheticFixture({ publicPorts: true, priorGeneration: prior?.generation ?? 2,
-        listener: { prior: true, candidate: "listed" }, pages: { issuer, current, shipped: b, prior } });
+        listener: { prior: true, candidate: "listed" }, pages: { issuer, current, shipped: b, prior, listed } });
       t.after(() => fx.cleanup());
       const { approval: _approval, primaryBuild, pairedBuild: _paired, signingAdmissionsFile: _admissions, ...rest } = fx.config;
       const shipped = await shipRelease(join(fx.root, "shipment"), {
@@ -3512,6 +3516,18 @@ describe("Web2 owner upgrade approval", () => {
       await s.refuse({ ensPageChange: { ...replacement, sha256: sha256(other) } });
       await writeFile(b.file, saved);
     }
+    // A seventeenth distinct root would displace a selection. Refuse before
+    // review, then reopen and renew the original selection unchanged.
+    const capacity = await site(a, undefined, [a.rootCid, ...selections]);
+    await capacity.sync();
+    const snapshot = await journal();
+    await assert.rejects(capacity.command("--update-ens-page"), { stderr: /web2_upgrade_ens_mirrors_full/ });
+    await capacity.refuse(proposal, /web2_upgrade_ens_mirrors_full/);
+    assert.equal(await journal(), snapshot);
+    assert.equal(await readFile(capacity.path, "utf8"), snapshot);
+    assert.equal(await act(capacity.fx.priorPolicyBody, a, "renew"), "renewed");
+    assert.deepEqual(extractConfiguredMirrors(capacity.fx.priorPolicyBody.graph), [a.rootCid, ...selections]);
+    await s.sync();
     const chosen = await s.command("--update-ens-page");
     assert.deepEqual(chosen, proposal);
     const next = await s.approve(chosen);
@@ -3523,17 +3539,17 @@ describe("Web2 owner upgrade approval", () => {
       assert(next.view.details.some(row => row.text === value), value);
     const active = next.request.successorPolicyBody;
     assert.equal(active.ensMirrorAdmissionSha256, b.sha256);
-    assert.deepEqual(extractConfiguredMirrors(active.graph), [a.rootCid, b.rootCid]);
+    assert.deepEqual(extractConfiguredMirrors(active.graph), full);
     assert.equal(await act(active, b, "renew"), "renewed");
     await assert.rejects(act(active, b, "refuse"), /confirmation_required/);
     await assert.rejects(act(active, b, "publish", [b.rootCid]), /list_both_pages/);
-    assert.deepEqual(writes, Array(4).fill("/ipfs/" + a.rootCid));
+    assert.deepEqual(writes, Array(5).fill("/ipfs/" + a.rootCid));
     provider.dropReply();
     await assert.rejects(act(active, b, "publish"), /ens_mirror_write_unconfirmed_check_provider/);
     assert.equal(JSON.parse(await journal()).transition.pending, true);
     assert.equal(provider.target(), "/ipfs/" + b.rootCid);
     assert.equal(await act(active, b, "renew"), "skipped");
-    assert.equal(writes.length, 5);
+    assert.equal(writes.length, 6);
     assert.equal(await act(active, b, "publish"), "published");
     assert.equal(await act(active, b, "renew"), "renewed");
     const back = await site(b, active);
@@ -3546,7 +3562,7 @@ describe("Web2 owner upgrade approval", () => {
     const returned = reverse.request.successorPolicyBody;
     assert.equal(reverse.op.ensMirrorAdmissionFile, a.file);
     assert.equal(returned.ensMirrorAdmissionSha256, a.sha256);
-    assert.deepEqual(extractConfiguredMirrors(returned.graph), [a.rootCid, b.rootCid]);
+    assert.deepEqual(extractConfiguredMirrors(returned.graph), full);
     assert.equal(await act(returned, a, "renew"), "renewed");
     assert.equal(provider.target(), "/ipfs/" + b.rootCid);
     assert.equal(await act(returned, a, "publish"), "published");

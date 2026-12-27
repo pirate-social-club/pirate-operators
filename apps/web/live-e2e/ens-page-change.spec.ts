@@ -53,7 +53,7 @@ test("an unopened player recovers across both ENS switches and a change of addre
       const json = path === "/.well-known/pirate-client.json"
         ? { schema: "pirate.community-client-config/1", communityId, canonicalOrigin: origin, apiBase: "/api",
           protocolVersions: [1], defaultLanguage: "en", supportedLanguages: ["en"], mirrors: [] }
-        : path === "/api/public/community" ? { communityId, name: "Community", description: "", lang: "en", dir: "ltr", revision: 1, posts: [] }
+        : path === "/api/public/community" ? { communityId, name: "Community at " + address, description: "", lang: "en", dir: "ltr", revision: 1, posts: [] }
         : path === "/api/feed" ? { schema: "pirate.community-feed/1", communityId, posts: [] }
         : path === "/api/public/posts/" + postId ? song
         : path === "/api/public/authors" ? { schema: "pirate.community-profile-list/1", communityId, profiles: [] } : undefined;
@@ -61,15 +61,19 @@ test("an unopened player recovers across both ENS switches and a change of addre
     });
     await tab.goto(name);
     await expect(tab.getByText("No posts in this community yet.")).toBeVisible();
+    await expect(tab).toHaveTitle("Community at " + address);
     expect(chunks).toEqual([]);
     expect(reads).toContain(address);
     return { tab, chunks };
   }
   let old = await open();
+  address = "moved";
+  const moved = await open();
+  expect(moved.tab.url()).toBe(name + "/");
+  await moved.tab.close();
   for (const next of ["b", "a"]) {
     const before = selected;
     selected = next;
-    address = "moved";
     const fresh = await open();
     const url = name + "/#song-" + postId;
     await old.tab.goto(url);
