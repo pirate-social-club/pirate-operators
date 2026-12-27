@@ -1125,9 +1125,14 @@ async function publicClips(f: ReturnedSite) {
   assert.equal(res.status, 200);
   return (await res.json() as { items: { id: string }[] }).items.map(item => item.id).sort();
 }
-async function tickTwice(f: ReturnedSite) {
-  await f.dance.tick();
-  await f.dance.tick();
+async function tickTwice(f: ReturnedSite, publishing = false) {
+  for (let i = 0; i < 2; i++) {
+    await f.dance.tick();
+    if (!publishing) assert.equal(f.jobs.length, 0);
+    // A sweep wakes existing publications. Deliver those jobs too, so the
+    // test observes attempted provider work, including a copied winner.
+    for (const job of f.jobs.splice(0)) await f.dance.process(job);
+  }
 }
 
 test("a copied yes cannot stage on Pass, repeated return or replay until the learner renews that clip", async t => {
@@ -1263,7 +1268,7 @@ test("copied publishing Dance winner cannot reach the publisher until renewed an
   assert.equal(site.jobs.length, 1);
   await site.close();
   const f = await site.reopen(await copy(original, "restored", "5".repeat(64)));
-  await tickTwice(f);
+  await tickTwice(f, true);
   assert.equal(f.postingAttempts(), 0, "copied publishing row must wait before provider work");
   assert.equal(f.getReleaseStagePutCalls(), 0);
   assert.equal(f.jobs.length, 0);
@@ -1272,7 +1277,7 @@ test("copied publishing Dance winner cannot reach the publisher until renewed an
   assert.equal(held.publicationChoice.showPubliclyIfPassed, false);
   assert.ok(held.publicationChoice.renewalToken);
   assert.equal((await visibility(f, id, "resume", held.revision, true, held.publicationChoice.renewalToken)).status, 200);
-  await tickTwice(f);
+  await tickTwice(f, true);
   assert.ok(f.postingAttempts() > 0);
   assert.equal(await winner(f), initial);
   assert.equal(f.getReleaseStagePutCalls(), 0);
