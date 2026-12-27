@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { installationEntryPoints } from "../harness/linux-full-target/build-local-installation.ts";
+import { installationEntryPoints, isShippedSource } from "../harness/linux-full-target/build-local-installation.ts";
 
 const run = promisify(execFile);
 
@@ -15,11 +15,15 @@ test("Web2 release entrypoints import without invoking the CLIs under the Wizard
   t.after(() => rm(release, { recursive: true, force: true }));
   // Exercise installed paths using checkout dependencies without building an image.
   await mkdir(join(release, "source/deploy/linux"), { recursive: true });
+  await mkdir(join(release, "source/deploy/bee-writer"));
+  for (const file of ["private-live-peer.ts", "private-live-service.ts"])
+    assert(isShippedSource("deploy/bee-writer/" + file), file);
   const loader = "toolchain/loader.mjs";
   await symlink(join(root, "apps/community-wizard/node_modules/tsx/dist"), join(release, "toolchain"));
 
   const entries = installationEntryPoints("web2-first-song/1");
   assert.deepEqual(entries.map(e => e.source).sort(), [
+    "deploy/bee-writer/private-live-service.ts",
     "deploy/linux/docker-image-identity.ts",
     "deploy/linux/web2-community-copy-cli.ts",
     "deploy/linux/web2-host-agent-cli.ts",
