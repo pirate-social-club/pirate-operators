@@ -47,7 +47,10 @@ export async function phonePractice(f: Awaited<ReturnType<typeof ingressFixture>
         socket.destroy();
         resolve(101);
       });
-      socket.write(Buffer.from([129, 128, 1, 2, 3, 4]));
+      socket.once("error", reject);
+      socket.once("close", () => reject(Error("Scoring connection ended before the answer")));
+      // Wait longer than this listener's 150 ms HTTP write deadline.
+      setTimeout(() => socket.write(Buffer.from([129, 128, 1, 2, 3, 4])), 350);
     });
     client.end();
   });

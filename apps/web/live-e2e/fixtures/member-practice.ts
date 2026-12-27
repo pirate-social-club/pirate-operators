@@ -16,6 +16,7 @@ const line = { lineId: hex("4"), ordinal: 1, text: "Across the water", startMs: 
 
 export async function practice(page: Page, host: string, origin: string, canonicalOrigin: string,
   communityId: string, activity: "study" | "sing" | "missing" | "dance") {
+  page.setDefaultTimeout(12000);
   const movie = activity === "dance" ? await clip(page, host) : null;
   const audio = fixtureInstrumentalWav(12000);
   const scope = JSON.stringify([host, communityId, canonicalOrigin, 2, authority]);
@@ -52,6 +53,19 @@ export async function practice(page: Page, host: string, origin: string, canonic
   const consent = { version: "fixture-consent-v5", termsHash: snapshot.termsHash, publicityPolicyHash,
     text: "Perform the selected dance.", admission: "admitted" };
   let capture: object | undefined;
+  const id = randomUUID(), received: Buffer[] = [];
+  let recordingSha256 = "", uploaded = false;
+  const status = () => ({
+    id, purpose: "private-review", expiresAt: snapshot.expiresAtMs, canRetry: false,
+    state: uploaded ? "ready" : "uploading",
+    ...(uploaded && { ready: {
+      id, version: "pirate.community-media/1", revision: 1, purpose: "private-review", accountId, communityId,
+      recordingSha256, audioSha256: target.audioSha256.slice(2), songKey: target.songKey, songRevision: target.songRevision,
+      startSample: snapshot.startSample, durationSamples: snapshot.durationSamples, mediaPolicyVersion: snapshot.mediaPolicyVersion,
+      readyAt: Date.now(), expiresAt: snapshot.expiresAtMs, rendition: { durationMs: 6000, width: 360, height: 640,
+        videoCodec: "h264", audioCodec: "aac", bytes: movie!.length, sha256: createHash("sha256").update(movie!).digest("hex") },
+    }, playbackUrl: "/api/media/" + id + "/playback" }),
+  });
   const audioPath = "/api/public/posts/" + postId + "/audio", playback = "/api/media/" + referenceId + "/playback";
   await page.routeWebSocket(/\/attempt\?/, socket => {
     counts.sockets++;
@@ -101,6 +115,7 @@ export async function practice(page: Page, host: string, origin: string, canonic
       publisher: false, publicResults: "unavailable", creator: null, pendingConnection: null });
     const action = path.replace(/^\/api\/named\/actions\//, "");
     if (action === "profile/owner") return json(fixtureOwner(communityId, accountId, authorId));
+    console.log("practice request", req.method(), action);
     if (action.startsWith("study/")) expect(h["x-study-account"]).toBe(address);
     if (action === "study/song") return json(song);
     if (action === "study/lessons" && req.method() === "POST") {
@@ -136,6 +151,26 @@ export async function practice(page: Page, host: string, origin: string, canonic
       return json(counts.tickets ? { ...ticket, state: "open", elapsedMs: null } : { state: "none" });
     }
     if (action.startsWith("dance/")) expect(h["x-dance-account"]).toBe(accountId);
+    if (action === "media" && req.method() === "POST") {
+      expect(h["x-dance-account"]).toBe(accountId);
+      expect(h["x-dance-capture-id"]).toBe(snapshot.captureId);
+      expect(h["x-dance-capture-hash"]).toBe(captureHash);
+      expect(req.postDataJSON()).toMatchObject({ purpose: "private-review", publicConsent: false });
+      recordingSha256 = req.postDataJSON().recordingSha256;
+      return json(status(), 201);
+    }
+    if (action === "media/" + id + "/upload") {
+      expect(h["x-dance-account"]).toBe(accountId);
+      const [, offset, total] = h["x-pirate-upload"]!.split(" ");
+      expect(Number(offset)).toBe(Buffer.concat(received).length);
+      received.push(req.postDataBuffer()!);
+      const file = Buffer.concat(received);
+      if (file.length < Number(total)) return route.fulfill({ status: 204, headers });
+      expect(createHash("sha256").update(file).digest("hex")).toBe(recordingSha256);
+      uploaded = true;
+      return json(status());
+    }
+    if (action === "media/" + id) return json(status());
     if (action === "dance/catalogue") return json({ version: "pirate.dance-catalogue/1", communityId, accountId, consent,
       owner: false, cursor: null, choices: [{ ...target, durationMs: 6000, title: "Dance 1", playback: "ready", recordingAllowed: true }] });
     if (action === "dance/latest") return json(null);
@@ -159,16 +194,24 @@ export async function practice(page: Page, host: string, origin: string, canonic
   });
   const button = (name: string) => page.getByRole("button", { name, exact: true });
   page.on("pageerror", error => console.error(error.message));
+  page.on("console", message => {
+    if (message.type() === "error") console.error("practice browser", message.text().slice(0, 250));
+  });
   try {
     if (activity === "dance") {
       await page.goto(host + "/dance/" + communityId + "/songs/" + target.songKey);
       await page.locator('[data-dance-song="ready"] button[aria-label^="Open Dance"]').first().click();
       await expect(page.locator("video[src^='blob:']").first()).toBeVisible();
       await expect.poll(() => page.locator("video[src^='blob:']").first().evaluate((v: HTMLVideoElement) => v.readyState)).toBeGreaterThan(1);
+      await button("Play video").click();
+      await expect.poll(() => page.locator("video[src^='blob:']").first().evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThan(0.1);
       await button("Do this dance").click();
       await button("Accept and continue").click();
       await page.locator('button[aria-label="Record"]').click({ timeout: 20000 });
       await expect(page.locator('[data-dance-recorder="review"]')).toBeVisible({ timeout: 35000 });
+      await button("Play recording").click();
+      await expect.poll(() => page.locator('video[aria-label="Your private recording"]').evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThan(0.1);
+      expect(uploaded).toBe(true);
       expect(counts.captures).toBe(1);
       expect(counts.guides).toBeGreaterThan(0);
       expect(counts.clips).toBeGreaterThan(0);
@@ -193,6 +236,6 @@ export async function practice(page: Page, host: string, origin: string, canonic
       }
     }
   } finally {
-    console.log("packed practice", activity, counts, (await page.locator("body").innerText()).slice(-450));
+    console.log("packed practice", activity, counts, (await page.locator("body").innerText({ timeout: 1000 }).catch(() => "closed")).slice(-450));
   }
 }

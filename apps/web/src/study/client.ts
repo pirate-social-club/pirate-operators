@@ -1,3 +1,4 @@
+import { memberFetch } from "../live/member-service.ts";
 import { STUDY_SPEECH_BUSY_MESSAGE } from "./studying-recording-policy.ts";
 import { practiceReadSignal } from "../live/practice-read.ts";
 import { chainWaitCode, chainWaitWords } from "../live/chain-wait.ts";
@@ -138,7 +139,7 @@ export function createStudyClient(
     // Opening Study may take only so long, a new lesson too: its repeat is the
     // same request, for which the server has one lesson.
     const opens = !path || (init.method ?? "GET") === "GET";
-    const response = await fetch("/api/study/lessons" + path, {
+    const response = await memberFetch("/api/study/lessons" + path, {
       ...init,
       signal: opens ? practiceReadSignal(init.signal) : init.signal,
       credentials: "same-origin",
@@ -207,7 +208,7 @@ export function createStudyClient(
     return lesson;
   }
   let firstPrivateOpen = !!selectedPublication && !!account && !initialLessonId;
-  const askSession = () => fetch("/api/session", {
+  const askSession = () => memberFetch("/api/session", {
     credentials: "same-origin",
     cache: "no-store",
     signal: practiceReadSignal(),

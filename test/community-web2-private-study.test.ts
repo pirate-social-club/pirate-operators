@@ -210,7 +210,23 @@ for (const named of [false, true]) test(
       assert.equal((await ok<StudyLesson>(resumed)).lessonId, id);
       assert.equal(resumed.headers.get("x-study-lesson"), "open");
       assert.equal((await ok<StudyLesson>(await tab("study/lessons/" + id))).lessonId, id);
-      assert.equal((await tab("study/lessons/" + id + "/attempts", { presentationNumber: 1, takeNumber: 1 })).status, 200);
+      while (lesson.current) {
+        const path = "study/lessons/" + id + "/attempts";
+        const opened = await ok<{ attempt: StudyAttempt }>(await tab(path, {
+          presentationNumber: lesson.current.presentationNumber, takeNumber: lesson.current.takeNumber,
+        }));
+        heard = opened.attempt.line.text;
+        const audio = new Uint8Array(40000);
+        audio.set([0x1a, 0x45, 0xdf, 0xa3]);
+        const result = await ok<StudyLessonSubmission>(await tab(path + "/" + opened.attempt.attemptId + "/audio", audio));
+        assert.equal(result.attempt.state, "assessed");
+        lesson = result.lesson;
+      }
+      assert.equal(lesson.status, "completed");
+      const history = await ok<{ attempts: StudyAttempt[] }>(await tab("study/lessons/" + id + "/history", {}));
+      assert.equal(history.attempts.length, lesson.progress.total);
+      assert.equal(speechCalls, lesson.progress.total);
+      assert.equal(budget.store.entries("studyPublication:").length, 0);
       return;
     }
     // Ways this can fail: the song is proved again although the feed just did; a

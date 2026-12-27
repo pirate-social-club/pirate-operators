@@ -125,7 +125,8 @@ const CONTROL_TIMEOUT_MS = 15_000;
 export function mediaClient(
   csrf: () => string,
   transport: typeof fetch = fetch,
-  options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+  options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number;
+    readonly prepareHeaders?: (path: string, method: string, headers: Headers) => void },
 ): MediaClient & {
   videos(accountId: string, cursor?: string, signal?: AbortSignal): Promise<OwnerVideoPage>;
   revoke(id: string, signal?: AbortSignal): Promise<void>;
@@ -142,6 +143,7 @@ export function mediaClient(
     const headers = new Headers(init.headers);
     if (init.method && !["GET", "HEAD"].includes(init.method))
       headers.set("x-csrf-token", csrf());
+    options?.prepareHeaders?.(path, init.method ?? "GET", headers);
     const response = await memberFetch(path, {
       ...init,
       headers,

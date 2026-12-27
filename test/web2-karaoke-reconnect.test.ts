@@ -164,12 +164,20 @@ async function mounted(t: import("node:test").TestContext, scenario?: keyof type
       assert.equal(issued.status, 200, await issued.clone().text());
       const { ticket, proof } = await issued.json() as { ticket: Signed<Ticket>; proof: string };
       assert.match(proof, /^[a-f0-9]{64}$/);
-      const open = (origin: string) => app.fetch("/attempt?ticketId=" + ticket.body.ticketId + "&proof=" + proof,
+      const open = (origin: string, opening = proof) => app.fetch("/attempt?ticketId=" + ticket.body.ticketId + "&proof=" + opening,
         { headers: { origin, upgrade: "websocket" } });
       await refused(await open("https://different.eth"));
       assert.equal(sockets, 0);
       assert.equal(await (await open(practicePage)).text(), "simulated scoring peer");
       await refused(await open(practicePage));
+      assert.equal(sockets, 1);
+      const renewed = await tab("karaoke/attempt?postId=" + postId);
+      assert.equal(renewed.status, 200, await renewed.clone().text());
+      const next = await renewed.json() as { proof: string; ticket: Signed<Ticket> };
+      assert.equal(next.ticket.body.ticketId, ticket.body.ticketId);
+      assert.notEqual(next.proof, proof);
+      await db.prepare("DELETE FROM community_sessions WHERE community_origin LIKE 'named-member:%'").run();
+      await refused(await open(practicePage, next.proof));
       assert.equal(sockets, 1);
       return;
     }

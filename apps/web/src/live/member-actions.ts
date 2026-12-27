@@ -11,7 +11,7 @@ export async function postFromPage(service: string, path: string, init: RequestI
   const method = init.method ?? "GET";
   const headers = new Headers(init.headers);
   if (init.credentials === "include" || headers.has("authorization") ||
-      (method !== "GET" && headers.get("x-csrf-token") !== tab.marker))
+      ((method !== "GET" || headers.has("x-csrf-token")) && headers.get("x-csrf-token") !== tab.marker))
     throw new Error("Sign in again to continue.");
   headers.delete("x-csrf-token");
   headers.set("authorization", "Bearer " + tab.token);

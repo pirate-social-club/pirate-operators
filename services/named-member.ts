@@ -1,3 +1,4 @@
+import { consumeOpening, namedTake } from "./named-karaoke.ts";
 import { actionPrefix, memberAction } from "../packages/community/member-actions.ts";
 import { getAddress, isAddress } from "viem";
 import {
@@ -27,6 +28,17 @@ function namedAuthority(request: Request, planId: string, settled: () => Promise
   return { page, authority };
 }
 
+export async function namedSocket(request: Request, db: D1Database, planId: string,
+  settled: () => Promise<CommunityConfig>, now: () => number) {
+  const url = new URL(request.url);
+  const match = /^\?ticketId=(0x[a-f0-9]{64})&proof=([a-f0-9]{64})$/.exec(url.search);
+  insist(match && !request.headers.has("authorization"), "invalid_karaoke_socket_request", 400);
+  const context = await namedAuthority(request, planId, settled).authority();
+  const proof = await consumeOpening(db, context, match[1], match[2], now());
+  return new Request("http://operator/attempt?ticketId=" + match[1] + "&proof=" + proof,
+    { headers: { upgrade: "websocket" } });
+}
+
 export async function namedAction(
   request: Request, db: D1Database, planId: string, security: Headers,
   settled: () => Promise<CommunityConfig>, now: () => number, dispatch: (request: Request) => Promise<Response>,
@@ -52,8 +64,10 @@ export async function namedAction(
   const inner = new Request(context.service + "/api/" + path.slice(actionPrefix.length), {
     method: request.method, headers, body: request.body, signal: request.signal, duplex: "half",
   } as RequestInit);
-  bindMemberAction(inner, { communityId: context.communityId, origin: context.service }, session);
-  const response = await dispatch(inner);
+  bindMemberAction(inner, { communityId: context.communityId, origin: context.service }, session, context.origin);
+  let response = await dispatch(inner);
+  if (response.ok && (url.pathname === actionPrefix + "karaoke/tickets" || url.pathname === actionPrefix + "karaoke/attempt"))
+    response = await namedTake(response, db, context, session, now);
   insist(response.status < 300 || response.status >= 400, "invalid_member_response", 502);
   for (const key of ["content-type", ...route.answer.fields]) {
     const value = response.headers.get(key);

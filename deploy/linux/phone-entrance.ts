@@ -1,3 +1,4 @@
+import { karaokeUpgrades } from "./phone-karaoke.ts";
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Agent, request } from "node:https";
@@ -36,7 +37,10 @@ export function phoneSite({ ipv4 }: PhoneAddress) {
     path ${uploadPaths().join(" ")}
   }
   @proxyAuth header Proxy-Authorization *
-  @upgrade header Upgrade *
+  @upgrade {
+    header Upgrade *
+    not path /attempt
+  }
   @wrongTarget expression \`!{http.request.orig_uri}.startsWith("/") || {http.request.orig_uri} != {http.request.uri}\`
   route {
     respond @wrong 421
@@ -540,6 +544,7 @@ export async function openPhoneEntrance(p: PublicIngress, fd: number, lease: Ope
       else res.destroy();
     });
   }));
+  karaokeUpgrades(servers[0], p, pools);
   async function close() {
     pools.close();
     actions.close();

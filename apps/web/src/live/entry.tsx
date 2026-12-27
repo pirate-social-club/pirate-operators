@@ -458,6 +458,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   if (!initialNav) {
     stampNavState(0, false);
   }
+  const [namedReady, setNamedReady] = createSignal(false);
   const danceAuthority = createDanceSessionOwner();
   const [danceRevision, setDanceRevision] = createSignal(0);
   const danceSession = {
@@ -472,11 +473,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   // inputs instead of reading an earlier session/boot immediately after a write.
   // invalidateDance still masks the old owner before any account transition.
   createEffect(
-    () => ({ current: session(), config: boot(), pending: settling() }),
-    ({ current, config, pending }) => {
+    () => ({ current: session(), config: boot(), pending: settling(), approved: !publicService || namedReady() }),
+    ({ current, config, pending, approved }) => {
       setAccountRestricted(!pending && current?.blocked === true);
-      // Named sessions have no cookie CSRF secret and cannot own Dance.
-      if (danceAuthority.update(!publicService && !pending && current && config ? {
+      // A proved tab uses its local session marker for the same owner lifetime.
+      if (danceAuthority.update(approved && !pending && current && config ? {
         communityId: config.communityId, authorId: current.authorId, csrf: current.csrf,
       } : null)) setDanceRevision(value => value + 1);
     },
@@ -569,7 +570,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   // starting sign-in would discard that answer. Capabilities may still load.
   // Only the community's own no takes the button away: a failed read of what it
   // offers is no answer, and without a button there is no way on.
-  const [namedReady, setNamedReady] = createSignal(false);
   const signInPossible = () => sessionReady() && (publicService ? namedReady() : capabilities()?.signIn !== false);
   const signInAvailable = () => Boolean(boot()) && signInPossible();
   const [danceSwitchPending, setDanceSwitchPending] = createSignal<

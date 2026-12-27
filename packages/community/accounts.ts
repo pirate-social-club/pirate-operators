@@ -389,10 +389,23 @@ export interface BlockedAccess {
 }
 // Only the exact, internally dispatched request carries this authority.
 // Clones and outgoing requests cannot inherit it through headers.
-const actions = /* @__PURE__ */ new WeakMap<Request, { context: AuthContext; session: AccountSession }>();
+const actions = /* @__PURE__ */ new WeakMap<Request, { context: AuthContext; session: AccountSession; scope: string }>();
 export const isMemberAction = (request: Request) => actions.has(request);
-export function bindMemberAction(request: Request, context: AuthContext, session: AccountSession) {
-  actions.set(request, { context, session });
+export function bindMemberAction(request: Request, context: AuthContext, session: AccountSession, scope = context.origin) {
+  actions.set(request, { context, session, scope });
+}
+export const sessionOrigin = (request: Request, context: AuthContext) => actions.get(request)?.scope ?? context.origin;
+
+// Only the service can transfer verified authority to its normalized lesson
+// request. A browser header or an ordinary Request.clone() cannot carry it.
+export function lessonRequest(source: Request, normalized: Request) {
+  const action = actions.get(source);
+  if (action) {
+    insist(normalized.url.split("?")[0] === action.context.origin + "/api/study/lessons" &&
+      source.url === normalized.url.split("?")[0] && source.method === "POST", "wrong_origin", 403);
+    actions.set(normalized, action);
+  }
+  return normalized;
 }
 
 export async function accountSession(
@@ -407,6 +420,12 @@ export async function accountSession(
   if (action) {
     insist(context.communityId === action.context.communityId && context.origin === action.context.origin &&
       action.session.expires_at > time, "session_required", 401);
+    if (action.scope !== context.origin && new URL(request.url).pathname.startsWith("/api/karaoke/")) {
+      const current = await readSessionHash(db, { ...context, origin: action.scope }, action.session.session_hash, time, false);
+      insist(current.csrf_token === action.session.csrf_token && current.binding_id === action.session.binding_id &&
+        current.account_id === action.session.account_id && current.wallet === action.session.wallet, "session_required", 401);
+      return current;
+    }
     return action.session;
   }
   const value = request.headers
@@ -450,6 +469,12 @@ export async function namedAccountSession(
 async function readSession(
   db: D1Database, context: AuthContext, value: string, time: number, evenBlocked: boolean,
 ): Promise<AccountSession> {
+  return readSessionHash(db, context, hashText(value), time, evenBlocked);
+}
+
+async function readSessionHash(
+  db: D1Database, context: AuthContext, sessionHash: string, time: number, evenBlocked: boolean,
+): Promise<AccountSession> {
   const s = await db
     .prepare(
       `SELECT s.session_hash,s.account_id,s.binding_id,s.csrf_token,s.expires_at,
@@ -459,7 +484,7 @@ async function readSession(
       JOIN credential_bindings c ON c.binding_id=s.binding_id AND c.account_id=s.account_id
       WHERE s.session_hash=? AND s.expires_at>? AND s.community_id=? AND s.community_origin=?`,
     )
-    .bind(hashText(value), time, context.communityId, context.origin)
+    .bind(sessionHash, time, context.communityId, context.origin)
     .first<Omit<AccountSession, "blocked"> & { blocked: number }>();
   insist(s, "session_required", 401);
   const { blocked, ...session } = s;

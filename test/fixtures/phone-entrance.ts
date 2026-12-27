@@ -342,8 +342,11 @@ async function exercise() {
       release();
       assert(members);
       await phoneActions(f, ca.ca, members, read);
-      await phonePractice(f, ca.ca, read);
     }));
+    await part("phone practice", () => start(async release => {
+      release();
+      await phonePractice(f, ca.ca, read);
+    }, true));
     await part("phone pool recovery", () => start(async (release, _pid, members) => {
       release();
       assert(members);

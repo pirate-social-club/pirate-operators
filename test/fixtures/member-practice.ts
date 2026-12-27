@@ -14,7 +14,9 @@ export async function practiceTab(app: Awaited<ReturnType<typeof web2FirstSongFi
       "until:" + until + ":" + wallet, until, hashText(actor.cookie.split("=")[1])).run();
   return (path: string, body?: object) => app.fetch("/api/named/actions/" + path, {
     headers: { origin: practicePage, authorization: "Bearer " + token, "x-study-account": wallet,
-      ...(body && { "content-type": "application/json" }) },
-    ...(body && { method: "POST", body: JSON.stringify(body) }),
+      ...(body instanceof Uint8Array ? { "content-type": "audio/webm", "x-study-duration-ms": "1000" }
+        : body && { "content-type": "application/json" }) },
+    ...(body instanceof Uint8Array ? { method: "PUT", body: new Uint8Array(body) }
+      : body && { method: "POST", body: JSON.stringify(body) }),
   });
 }
