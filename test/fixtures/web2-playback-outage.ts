@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { get } from "node:http";
 import { createServer, type Socket } from "node:net";
 import { dirname, join } from "node:path";
@@ -14,7 +14,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { startPrivateLivePeer } from "../../deploy/bee-writer/private-live-peer.ts";
 import { hash } from "../../deploy/linux/backend-state.ts";
 import type { SignedRecord } from "../../deploy/linux/installed-records.ts";
-import type { Web2LaunchConfiguration } from "../../deploy/linux/web2-launch.ts";
+import { runWeb2Native, type Web2LaunchConfiguration } from "../../deploy/linux/web2-launch.ts";
 import { applyWeb2LiveToGraph } from "../../deploy/linux/web2-live-release.ts";
 import { nativeDigest } from "../../packages/community/native-business-binding.ts";
 import { web2ApplicationReleaseBody } from "../../packages/community/web2-native-business-binding.ts";
@@ -68,23 +68,21 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
     };
     return { child, done, boot, failure: () => log.split("\n").find(line => line.includes("web2-launch-failed")) };
   }
-  async function refused(phase: string) {
-    const attempt = await launch();
-    assert.equal(await attempt.done, 1);
-    const failure = attempt.failure();
-    assert(failure, "missing launcher diagnostic");
-    const event = JSON.parse(failure);
-    assert.equal(event.phase, phase, failure);
-    const boot = await attempt.boot();
-    assert(boot);
-    const files = await readdir(boot);
+  // Public diagnostics intentionally redact these failures. Check the
+  // rejection from the same launcher and the actual phase readbacks.
+  async function refused(reason: RegExp) {
+    const seen = new Set(await readdir(runtime));
+    await assert.rejects(runWeb2Native(path), reason);
+    const added = (await readdir(runtime)).filter(name => name.startsWith("boot-") && !seen.has(name));
+    assert.equal(added.length, 1);
+    const files = await readdir(join(runtime, added[0]!));
     assert(files.includes("initialize-readback.json") && !files.includes("serve-readback.json"));
-    return event;
   }
   await writeFile(nodeAuthTokenFile, "e".repeat(64));
-  await refused("serve");
+  await refused(/private_live_custody_changed/);
   await writeFile(nodeAuthTokenFile, writer);
-  assert.equal((await refused("serve")).error, "ENOENT");
+  await assert.rejects(lstat(join(runtime, "private-live.sock")), { code: "ENOENT" });
+  await refused(/private_live_peer_lost/);
   t.diagnostic("Changed writer custody and missing reader both prevented serve.");
 
   let mode: "stall" | "wrong" | "healthy" = "stall";
@@ -124,7 +122,7 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
   try {
     for (mode of ["stall", "wrong"] as const) {
       await reset();
-      await refused("serve");
+      await refused(mode === "stall" ? /private_live_probe_refused/ : /private_live_probe_changed/);
       assert.deepEqual(reads, boots);
       t.diagnostic(mode + " on the whole-piece GET prevented serve.");
     }
