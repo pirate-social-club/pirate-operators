@@ -47,16 +47,27 @@ export async function buildMemberBundle(input: { sourceCommit: string; outDir: s
     const start = staticGraph(loader, "src/member-page.ts");
     await rm(join(outDir, ".vite"), { recursive: true });
     const files = await readAssets(outDir);
+    // The live build supplies the same Home graph and early module to both
+    // packages. Count each file once, charging only added files to the check.
+    const ordinaryHome = new Set([...graph.map(chunk => "/" + chunk.file),
+      ...hints.home.map(file => "/" + file), early[1]]);
     const inventory: MemberInventory = {
       schema: "pirate.member-bundle/1", sourceCommit, version, sourceTreeDirty: false,
       protocolVersions: [PROTOCOL_VERSION], packing: PACKING,
       loader: "/" + start[0].file, early: early[1], entry: "/" + graph[0].file, hints,
       styles: [...new Set(graph.flatMap(chunk => chunk.css ?? []))].map(file => "/" + file),
-      initial: [...new Set([...graph, ...start].map(chunk => "/" + chunk.file)
-        .concat(early[1], hints.home.map(file => "/" + file)))],
+      initial: [...new Set([...ordinaryHome, ...start.map(chunk => "/" + chunk.file)])],
       assets: digestAssets(files),
     };
     const budget = memberBudget(inventory, files);
+    const homeGzipBytes = { address: 0, early: 0, app: 0, ordinary: 0 };
+    for (const { path, gzipBytes } of budget.lines) {
+      if (ordinaryHome.has(path)) {
+        homeGzipBytes.ordinary += gzipBytes;
+        if (path === inventory.early) homeGzipBytes.early += gzipBytes;
+        else homeGzipBytes.app += gzipBytes;
+      } else homeGzipBytes.address += gzipBytes;
+    }
     const json = JSON.stringify(inventory, null, 2) + "\n";
     await writeFile(join(outDir, "inventory.json"), json);
     await build({
@@ -68,7 +79,7 @@ export async function buildMemberBundle(input: { sourceCommit: string; outDir: s
     });
     for (const path of [outDir, join(outDir, "app")]) await chmod(path, 0o755);
     await chmod(join(outDir, "inventory.json"), 0o644);
-    return { sourceCommit, version, inventorySha256: sha256Hex(json),
+    return { sourceCommit, version, homeGzipBytes, inventorySha256: sha256Hex(json),
       packerSha256: sha256Hex(await readFile(join(outDir, "pack-member.mjs"))),
       initialJsGzipBytes: budget.totalGzipBytes, withinBudget: budget.withinBudget };
   } catch (error) {

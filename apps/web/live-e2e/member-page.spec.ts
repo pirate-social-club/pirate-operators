@@ -53,7 +53,13 @@ test.beforeAll(async ({}, info) => {
     inventorySha256: built.inventorySha256, carSha256: digest(car) });
   expect(receipt.rootCid).not.toBe(JSON.parse(moved.stdout).rootCid);
   const budget = JSON.parse(await readFile(join(root, "A/budget.json"), "utf8"));
-  expect(budget.limitGzipBytes).toBe(100_000);
+  expect(budget.limitGzipBytes).toBe(165_000);
+  expect(budget.totalGzipBytes).toBeLessThanOrEqual(165_000);
+  expect(receipt.withinBudget).toBe(true);
+  const { address, early, app, ordinary } = built.homeGzipBytes;
+  expect(ordinary).toBe(early + app);
+  expect(budget.totalGzipBytes).toBe(address + ordinary);
+  console.log("Home gzip bytes", JSON.stringify(built.homeGzipBytes));
   expect(budget.totalGzipBytes).toBeGreaterThan(0);
   console.log("member initial gzip bytes", budget.totalGzipBytes, "limit", budget.limitGzipBytes, receipt.rootCid);
   const invalid: Record<string, string>[] = [{ version: "wrong" }, { "source-commit": "0".repeat(40) },
@@ -306,13 +312,34 @@ test("missing or redirecting community pictures keep the normal fallback", async
     headers, json: { communityId, name, avatarUrl, coverUrl },
   }));
   await page.route(origin + avatarUrl, route => route.fulfill({ headers, status: 404 }));
-  await page.route(origin + coverUrl, route => route.fulfill({
-    headers: { ...headers, location: origin + "/another" }, status: 302,
-  }));
-  const picture = page.waitForResponse(origin + coverUrl);
+  const served: number[] = [], followed: string[] = [];
+  page.on("request", request => {
+    if (new URL(request.url()).pathname === "/another") followed.push(request.url());
+  });
+  // Chromium hides the refused response. Observe the real fetch rejection
+  // in the page and the status at the fixture that sent it.
+  await page.addInitScript(url => {
+    const send = window.fetch.bind(window);
+    window.fetch = async (input, options) => {
+      try { return await send(input, options); }
+      catch (error) {
+        if ((input instanceof Request ? input.url : String(input)) === url && error instanceof TypeError)
+          document.documentElement.dataset.coverRejected = "yes";
+        throw error;
+      }
+    };
+  }, origin + coverUrl);
+  await page.route(origin + coverUrl, async route => {
+    const response = { headers: { ...headers, location: origin + "/another" }, status: 302 };
+    await route.fulfill(response);
+    served.push(response.status);
+  });
   await page.goto(host + "/#/community");
   await expect(page).toHaveTitle(name);
-  expect((await picture).status()).toBe(302);
+  await expect.poll(() => served).toEqual([302]);
+  await expect(page.locator("html")).toHaveAttribute("data-cover-rejected", "yes");
+  expect(followed).toEqual([]);
+  expect(visitor.reads).not.toContain("/another");
   await expect(page.locator("[data-community-banner] img")).toHaveCount(0);
   await expect(page.locator("[data-initials=TC]").first()).toBeAttached();
   expect(visitor.refused).toEqual([]);

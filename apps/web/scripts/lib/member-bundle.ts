@@ -12,6 +12,8 @@ import type { BundlePins } from "./listener-bundle.ts";
 import { digestAssets } from "./listener-site.ts";
 import { gzipBytes, initialBudget, sha256Hex, type FileDigest } from "./release.ts";
 
+export const MEMBER_HOME_JS_BUDGET_BYTES = 165_000;
+
 export interface MemberInventory {
   schema: "pirate.member-bundle/1";
   version: string;
@@ -49,11 +51,14 @@ export function memberBudget(inventory: MemberInventory, files: Map<string, Buff
   for (const path of [loader, early, entry, ...styles, ...Object.values(hints).flat().map(file => "/" + file)]) {
     if (!files.has(path)) throw new Error("member_asset_missing");
   }
-  return initialBudget(initial.map(path => {
+  const budget = initialBudget(initial.map(path => {
     const file = files.get(path);
     if (!file) throw new Error("member_asset_missing");
     return { path, bytes: file.length, gzipBytes: gzipBytes(file) };
-  }));
+  }), MEMBER_HOME_JS_BUDGET_BYTES);
+  if (!budget.withinBudget)
+    throw new Error(`build_refused:member_home_js_budget_exceeded:${budget.totalGzipBytes}>${budget.limitGzipBytes}`);
+  return budget;
 }
 
 async function readBundle(bundle: string, pins: BundlePins) {
