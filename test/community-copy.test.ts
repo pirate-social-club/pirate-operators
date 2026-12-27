@@ -40,6 +40,7 @@ import { communityStorageHost } from "./fixtures/community-storage-host.ts";
 import { publisher } from "./fixtures/release-admission.ts";
 import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
 import { renderFullNativeConfig } from "../deploy/linux/full-native-config.ts";
+import { archiveSongs } from "./fixtures/community-copy-stems.ts";
 import { copyPlan, copyRelease, manifest, copyChecks, recordSchema } from "./fixtures/community-copy-plan.ts";
 import { canonicalDigest, signRecord } from "../deploy/linux/installed-records.ts";
 import { hostEnsName } from "../deploy/linux/web2-host-ens-name.ts";
@@ -2691,6 +2692,29 @@ async function withStore(folder: string, use: (media: R2Bucket) => Promise<unkno
 
 // The store and its index agree with each other after every replacement.
 // Only the application snapshot still knows what the member supplied.
+for (const purpose of ["private-review", "public-feed"])
+test("archive verifies the accepted retryable recording for " + purpose, async t => {
+  const { folder, database } = await smallSite(t), copy = await archiveChecks(folder);
+  const key = "video/retry", bytes = "original", expiresAt = Date.now() + 86_400_000;
+  const failed = { state: "failed", purpose, error: "media_processor_busy", attempts: purpose === "public-feed" ? 3 : 2,
+    sourceKey: key, sourceBytes: bytes.length, recordingSha256: hashText(bytes).slice(2), expiresAt };
+  await database(app, `CREATE TABLE community_media(state TEXT,purpose TEXT,expires_at INTEGER,ready_at INTEGER,body TEXT);
+    INSERT INTO community_media VALUES('failed','${purpose}',${expiresAt},NULL,'${JSON.stringify(failed)}'); ${recordSchema}`);
+  await withStore(folder, async media => {
+    await media.put(key, bytes);
+    assert.deepEqual((await copy()).problems, []);
+    await media.put(key, "replaced");
+    const changed = await copy();
+    await withStore(changed.opened, async saved => assert.equal(await (await saved.get(key))?.text(), "replaced"));
+    await media.put(key, bytes);
+    await database(app, "UPDATE community_media SET body=json_set(body,'$.sourceBytes',9)");
+    const length = await copy();
+    await database(app, "UPDATE community_media SET expires_at=1,body=json_set(body,'$.expiresAt',1)");
+    assert.deepEqual((await copy()).problems, [], "expired");
+    assert.deepEqual([changed.problems, length.problems], [[key], [key]]);
+  });
+});
+
 for (const state of ["queued", "processing", "ready"])
 test("archive checks the accepted video bytes while " + state, async t => {
   const { folder, database } = await smallSite(t), copy = await archiveChecks(folder);
@@ -2807,6 +2831,29 @@ async function mediaSite(t: TestContext, migrations: string[], extra: string) {
     extra, recordSchema].join("\n"));
   return folder;
 }
+
+for (const slot of ["instrumental", "vocals", "both"])
+test("archive detects missing sealed Karaoke rows for " + slot, async t => {
+  const folder = await mediaSite(t, ["0006_song_stems.sql"], ""), copy = await archiveChecks(folder);
+  const id = slot === "both" ? "catalog" : "current";
+  await withStore(folder, async media => {
+    const db = new DatabaseSync(join(folder, app));
+    try { await archiveSongs(db, media); } finally { db.close(); }
+    assert.deepEqual((await copy()).problems, [], "intact seals, draft and historical attachment");
+    changeDb(join(folder, app), saved => {
+      const removed = saved.prepare("DELETE FROM media_stems WHERE submission_id=? AND (slot=? OR ?='both')").run(id, slot, slot);
+      assert.equal(removed.changes, slot === "both" ? 2 : 1);
+    });
+    const partial = await copy(), slots = slot === "both" ? ["instrumental", "vocals"] : [slot];
+    await withStore(partial.opened, async saved => {
+      for (const name of slots) {
+        const key = "stems/" + id + "/" + name + "/upload";
+        assert.equal(await (await saved.get(key))?.text(), key);
+      }
+    });
+    assert.deepEqual(partial.problems, slots.map(name => "stems/" + id + "/" + name));
+  });
+});
 
 // An acknowledged PUT must survive a return before the first seal. A reservation
 // and a sweep interrupted after taking back a row must not claim missing files.
@@ -3648,6 +3695,23 @@ test("attended posting and every carried host survive a reopened copy", async t 
   assert.deepEqual(missed, []);
 });
 
+test("archive distinguishes a pending request from lost approval after publishing activation", async t => {
+  const { folder } = await smallSite(t), copy = await archiveChecks(folder);
+  const record = "state/service/service-secrets/managed-inputs.json", request = record + ".attended-request";
+  const applied = "state/plans/web2-publishing-activation-applied.json", credential = "keys/roles/service-auth.txt";
+  const agent = "setup/public/host-0123456789abcdef/agent.json";
+  await put(folder, { [agent]: JSON.stringify({ keys: [{ ref: "service-auth", attended: { managedInputsFile: record } }] }),
+    [request]: "{}", [credential]: "c".repeat(43), "state/plans/web2-private-practice-activation-applied.json": "{}" });
+  assert.deepEqual((await copy()).problems, [], "still waiting for publishing approval");
+  const receipt = JSON.stringify({ schema: "pirate.web2-publishing-activation-applied/1", planId: SITE,
+    planDigest: "a".repeat(64), activationDigest: "b".repeat(64), containers: [] });
+  await put(folder, { [applied]: receipt });
+  const partial = await copy();
+  for (const path of [request, credential, applied])
+    assert.deepEqual(await readFile(join(partial.opened, path)), await readFile(join(folder, path)));
+  assert.deepEqual(partial.problems, [record, record + ".attended-proof"]);
+});
+
 // Ways to fail: the copy of a site that cannot post is called whole; it is refused, so the
 // owner has no new copy at all; a site that was not approved yet, or was installed by
 // hand, is told that something is missing.
@@ -4023,7 +4087,8 @@ for (const scheduled of [false, true]) {
       const recording = (loss?: "file" | "index"): CopyFixture => async (folder, db) => {
         db.exec(`CREATE TABLE community_media(state TEXT,purpose TEXT,expires_at INTEGER,ready_at INTEGER,body TEXT); ${recordSchema}`);
         const failed = (key: string, extra: object = {}) => {
-          const record = { state: "failed", purpose, sourceKey: key, error: "media_processor_busy", expiresAt: later,
+          const record = { state: "failed", purpose, sourceKey: key, sourceBytes: 5, recordingSha256: hashText("video").slice(2),
+            error: "media_processor_busy", expiresAt: later,
             attempts: purpose === "public-feed" ? 3 : 2, ...extra };
           db.prepare("INSERT INTO community_media VALUES(?,?,?,NULL,?)").run(record.state, purpose, record.expiresAt, JSON.stringify(record));
         };
@@ -4046,7 +4111,8 @@ for (const scheduled of [false, true]) {
           else if (loss === "index") store.prepare("DELETE FROM _mf_objects WHERE key=?").run(sourceKey);
           else {
             store.exec("CREATE TABLE _mf_objects(blob_id TEXT,key TEXT,size INTEGER,etag TEXT)");
-            store.prepare("INSERT INTO _mf_objects VALUES('0a',?,5,NULL),('0b','other',2,NULL)").run(sourceKey);
+            store.prepare("INSERT INTO _mf_objects VALUES('0a',?,5,?),('0b','other',2,NULL)")
+              .run(sourceKey, createHash("md5").update("video").digest("hex"));
           }
         } finally { store.close(); }
         return loss ? sourceKey : undefined;

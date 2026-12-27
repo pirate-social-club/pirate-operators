@@ -13,7 +13,7 @@ import { backup, DatabaseSync } from "node:sqlite";
 import type { D1Database } from "@cloudflare/workers-types";
 import { primaryFolder, type policyFiles, AGENT, APPROVED_INPUTS, postingRole, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { AUTHORITY, authorityWhole, BACKEND, damagedTogether, ENS_ADMISSION, IDENTITIES, installationProblems, ISSUER_PUBLIC, READ_ALONE, reads, TOGETHER, type CopiedInstallation, type CopiedSite } from "./community-copy-checks.ts";
-import { agrees, measureBlob, playable, replayEvent, type AcceptedMedia, type CopiedBlob, type IndexedBlob, type Replay } from "./community-copy-media.ts";
+import { agrees, measureBlob, missingStemRows, playable, replayEvent, type AcceptedMedia, type CopiedBlob, type IndexedBlob, type Replay } from "./community-copy-media.ts";
 import { PIN_JOURNAL, publishedPinReport } from "./community-copy-video.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { sqliteD1 } from "./d1-sqlite.ts";
@@ -218,11 +218,20 @@ function requiredMedia(application: string, index: Set<string>, now: number) {
     const has = (table: string) => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) !== undefined;
     const publication = has("live_swarm_publications") && db.prepare(`SELECT final_sequence, final_feed_index,
       final_payload_sha256, gateway_url, feed_owner, feed_topic FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?`);
+    const missingStems = has("media_submissions") && has("media_stems") && has("publication_jobs") ? missingStemRows(db) : [];
+    function requireObject(row: AcceptedMedia) {
+      const key = String(row.key);
+      if (!row.key || !index.has(key)) gone.add(String(row.object || row.kind));
+      else {
+        const expected = accepted.get(key) ?? [];
+        expected.push(row);
+        accepted.set(key, expected);
+      }
+    }
     for (const [tables, query] of STORED) {
       if (!tables.every(has)) continue;
       const values: Record<string, number> = query.includes(":now") ? { now } : {};
       for (const row of db.prepare(query).iterate(values)) {
-        const key = String(row.key);
         if (row.kind === "Live") {
           // Newest first. A later upload cannot supply a missing part of an earlier playlist.
           const folder = String(row.object);
@@ -234,12 +243,7 @@ function requiredMedia(application: string, index: Set<string>, now: number) {
           }
           replayEvent(replay, row);
         }
-        if (!row.key || !index.has(key)) gone.add(String(row.object || row.kind));
-        else if (row.kind) {
-          const expected = accepted.get(key) ?? [];
-          expected.push(row);
-          accepted.set(key, expected);
-        }
+        requireObject(row);
       }
     }
     if (has("live_paid_orders") && has("live_broadcasts")) {
@@ -257,11 +261,12 @@ function requiredMedia(application: string, index: Set<string>, now: number) {
     if (has("community_media")) {
       for (const row of db.prepare("SELECT body FROM community_media WHERE state='failed' AND expires_at>? AND json_valid(body)").iterate(now)) {
         const record = JSON.parse(String(row.body)) as MediaRecord;
-        if (record?.sourceKey && mayRetry(record) && !index.has(record.sourceKey)) gone.add(record.sourceKey);
+        if (record?.sourceKey && mayRetry(record)) requireObject({ key: record.sourceKey, object: record.sourceKey,
+          kind: "video source", bytes: record.sourceBytes, sha256: record.recordingSha256 });
       }
     }
+    return { unnamed: [...gone], accepted, orders, replays, missingStems };
   } finally { db.close(); }
-  return { unnamed: [...gone], accepted, orders, replays };
 }
 
 type InstalledPlan = () => Promise<ReturnMigrationPlan>;
@@ -577,7 +582,7 @@ export async function writeCommunityCopy(input: {
       const appCopy = join(work, String(application[0]![0]));
       // Without the disk of the media the store makes a new index at the first request, and
       // the site soon fills it again. Only the community's own rows say what was in the old one.
-      const { unnamed, accepted, orders, replays } = requiredMedia(appCopy, stored, Date.now());
+      const { unnamed, accepted, orders, replays, missingStems } = requiredMedia(appCopy, stored, Date.now());
       const indexGone = !databases.some(row => row.name.startsWith(`state/${OBJECTS}/`)) && (blobFolders.length > 0 || unnamed.length > 0);
 
       await writer.file(STEPS, input.steps.length, [input.steps]); count++;
@@ -643,6 +648,7 @@ export async function writeCommunityCopy(input: {
       }
       for (const object of orders.keys()) if (!notComplete.some(row => row.object === object))
         notComplete.push({ object, reason: "the Live setup is unreadable or does not match its paid order" });
+      for (const problem of missingStems) notComplete.push(problem);
       const media = notComplete.length;
       if (pins?.problem) notComplete.push({ object: "state/" + PIN_JOURNAL, reason: pins.problem });
       const renewed = files.some(row => row.name.startsWith("state/") && RENEWED.test(row.name.slice("state/".length)));
@@ -666,7 +672,12 @@ export async function writeCommunityCopy(input: {
       // Both delivery modes supply managed inputs. Only an explicit manual role
       // with no attended evidence can use the two delivered files alone.
       const manualDelivery = manual && !attended && !carried.has(request) && !carried.has(proof) && carried.has(credential);
-      const approved = carried.has(proof) || (attended || configured && !manualDelivery) && carried.has(APPROVED_INPUTS);
+      // A publishing receipt outlives the approved inputs and proof. A staged
+      // request by itself, or a private practice receipt, proves no approval.
+      const activated = !renewed && carried.has("state/plans/web2-publishing-activation-applied.json");
+      const attendedDelivery = attended || configured && !manualDelivery;
+      const approved = carried.has(proof) || attendedDelivery && carried.has(APPROVED_INPUTS)
+        || activated && (attendedDelivery || carried.has(request));
       if (approved || configured && !carried.has(credential)) {
         for (const object of [APPROVED_INPUTS, ...NEEDED_TO_POST]) if (!carried.has(object))
           notComplete.push({ object, reason: "it is missing on the server, and nobody can post without it" });
