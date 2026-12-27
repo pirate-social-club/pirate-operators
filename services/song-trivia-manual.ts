@@ -29,16 +29,15 @@ interface Pending {
 
 /** Single-process simulation only. No route, persistent storage or payment.
  * Never turn this into spend authority by supplying a live completion. */
-export function manualTrivia(host: Simulation): ManualTrivia {
+export function manualTrivia(host: Simulation, budget = { reserved: 0 }): ManualTrivia {
   const { title, artist, postRevision } = host.post;
   // Model one day conservatively. An uncertain dispatch retains its entire
   // reservation. Only a separate durable host could account for real spend.
-  let reserved = 0;
   function price(offer: Pending["offer"]) {
     try {
       const cents = englishMaxCents(host.inputNanoUsd, host.outputNanoUsd, offer);
       if (Number.isSafeInteger(host.dailyCents) && host.dailyCents >= 0)
-        return cents <= host.dailyCents - reserved ? cents : "daily-limit" as const;
+        return cents <= host.dailyCents - budget.reserved ? cents : "daily-limit" as const;
     } catch { /* invalid rate */ }
     return undefined;
   }
@@ -117,7 +116,7 @@ export function manualTrivia(host: Simulation): ManualTrivia {
       if (!current() || remaining < 1) throw Error("stale");
       if (remaining === held.offer.maxCalls) {
         if (price(held.offer) !== held.maxCents) throw Error("stale");
-        reserved += held.maxCents;
+        budget.reserved += held.maxCents;
       }
       remaining--;
       let timer: ReturnType<typeof setTimeout> | undefined;

@@ -1,0 +1,99 @@
+// Publication receipts, duplicate delivery and competing songs must not spend
+// twice, block posting or leak results across versions or communities.
+import assert from "node:assert/strict";
+import test from "node:test";
+import { simulatedTriviaDay } from "../services/song-trivia-jobs.ts";
+import { triviaFixture } from "./fixtures/trivia-manual.ts";
+
+function setup(limit = 100) {
+  const access = { owner: true, genius: true, router: true, dailyCents: limit };
+  const jobs = simulatedTriviaDay("community", () => access);
+  function song(id: string) {
+    const f = triviaFixture();
+    const post = { communityId: "community", postId: id, submissionId: "submission-" + id };
+    const host = { ...f.host, post: { ...f.host.post, postRevision: "revision-" + id } };
+    const record = jobs.register(post, host);
+    const event = { ...post, url: f.link };
+    return { f, host, record, event };
+  }
+  return { jobs, song, access };
+}
+
+test("successful publication starts once, survives listener dismissal and can be refreshed by the owner", async () => {
+  const { jobs, song, access } = setup();
+  const { record, event, f, host } = song("one");
+  const menu = record.owner;
+  for (const url of ["", "41", "https://other.invalid/a-lyrics"]) jobs.published({ ...event, url });
+  jobs.published({ ...event, submissionId: "wrong" });
+  jobs.published({ ...event, communityId: "other" });
+  for (const key of ["genius", "router"] as const) {
+    access[key] = false;
+    assert.equal(jobs.ready(), false);
+    jobs.published(event);
+    access[key] = true;
+  }
+  assert.deepEqual(f.requests, []);
+  const history: string[] = [];
+  const close = menu.subscribe(() => history.push(menu.read().state));
+  jobs.published(event);
+  jobs.published(event);
+  assert.deepEqual(history, ["running"]);
+  close();
+  assert.equal(jobs.register(event, host).owner.read().state, "running");
+  menu.generate();
+  await record.settled();
+  assert.deepEqual(history, ["running"]);
+  assert.deepEqual(menu.read(), { state: "added", count: 2, linked: true });
+  assert.equal(record.study()?.questions.length, 2);
+  assert.equal(jobs.reserved(), 34);
+  jobs.published(event);
+  assert.deepEqual(f.stages, ["write", "verify", "verify"]);
+  access.router = false;
+  assert.equal(record.study()?.questions.length, 2);
+  access.router = true;
+  const reads = f.requests.length;
+  access.owner = false;
+  menu.generate();
+  assert.equal(f.requests.length, reads);
+  access.owner = true;
+  menu.generate();
+  await record.settled();
+  assert.equal(menu.read().state, "unchanged");
+  assert.equal(jobs.reserved(), 34);
+});
+
+test("concurrent songs share a single daily ceiling even with a lost completion reply", async () => {
+  const { jobs, song } = setup(34);
+  const first = song("first"), second = song("second");
+  let attempts = 0;
+  for (const item of [first, second]) {
+    item.host.complete = async () => { attempts++; throw Error("reply lost"); };
+    jobs.published(item.event);
+  }
+  await Promise.all([first.record.settled(), second.record.settled()]);
+  assert.equal(jobs.reserved(), 34);
+  assert.equal(attempts, 1);
+  assert.equal(first.record.owner.read().state, "failed");
+  assert.equal(second.record.owner.read().state, "failed");
+  assert.equal(first.record.study(), undefined);
+  for (const item of [first, second]) jobs.published(item.event);
+  assert.equal(jobs.reserved(), 34);
+});
+
+test("manual add requires an owner and a valid link, and revocation during generation stops verification", async () => {
+  const { song, access } = setup();
+  const { f, record, host } = song("third");
+  access.owner = false;
+  record.owner.generate(f.link);
+  access.owner = true;
+  record.owner.generate("https://other.invalid/a-lyrics");
+  assert.deepEqual(f.requests, []);
+  host.complete = async request => {
+    access.owner = false;
+    return f.host.complete(request);
+  };
+  record.owner.generate(f.link);
+  await record.settled();
+  assert.deepEqual(f.stages, ["write"]);
+  assert.equal(record.study(), undefined);
+});
