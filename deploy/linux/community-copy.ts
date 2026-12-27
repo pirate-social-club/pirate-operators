@@ -13,7 +13,7 @@ import { backup, DatabaseSync } from "node:sqlite";
 import type { D1Database } from "@cloudflare/workers-types";
 import { primaryFolder, type policyFiles, AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { BACKEND, damagedTogether, ENS_ADMISSION, IDENTITIES, installationProblems, ISSUER_PUBLIC, READ_ALONE, reads, TOGETHER, type CopiedInstallation, type CopiedSite } from "./community-copy-checks.ts";
-import { PIN_JOURNAL, videoPinProblem } from "./community-copy-video.ts";
+import { PIN_JOURNAL, videoPinReport } from "./community-copy-video.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { recordCompleteCopy } from "./community-copy-status.ts";
 import { sqliteD1 } from "./d1-sqlite.ts";
@@ -511,7 +511,7 @@ export async function writeCommunityCopy(input: {
       const installation = await installationRecord(appCopy, { database: application[0]![1].name, files: bytes,
         issuer, currentDigest: input.about?.runtimePolicyDigest }, input.migrationPlan);
       const journal = databases.findIndex(row => row.name === "state/" + PIN_JOURNAL);
-      const missingPins = typeof installation !== "string" && videoPinProblem(appCopy,
+      const pins = typeof installation === "string" ? undefined : videoPinReport(appCopy,
         journal < 0 ? undefined : join(work, String(journal)), installation.installationId, installation.config);
       if (primary) {
         // These bytes can change after the first check. Never finish a copy with a different pair.
@@ -535,7 +535,7 @@ export async function writeCommunityCopy(input: {
       if (indexGone) notComplete.push({ object: `state/${OBJECTS}`, reason: "the index of all media is missing on the server" });
       for (const object of unnamed) notComplete.push({ object, reason: "the site's index of media does not name it" });
       const media = notComplete.length;
-      if (missingPins) notComplete.push({ object: "state/" + PIN_JOURNAL, reason: missingPins });
+      for (const reason of pins?.losses ?? []) notComplete.push({ object: "state/" + PIN_JOURNAL, reason });
       const renewed = files.some(row => row.name.startsWith("state/") && RENEWED.test(row.name.slice("state/".length)));
       if (renewed)
         notComplete.push({ object: "publishing permission", reason: "it was renewed, and a return cannot bring such a site back yet" });
@@ -565,13 +565,14 @@ export async function writeCommunityCopy(input: {
           notComplete.push({ object: named(handshake.key), reason: `the key of the Handshake name ${handshake.name} does not fit its certificate` });
       }
       // Also in the copy itself, because nobody may have read the answer of this run.
-      const report = { notComplete, leftOut: [...leftOut, ...removed] }, text = Buffer.from(JSON.stringify(report));
+      const holds = pins?.carried ? { carriedVideoHolds: pins.carried } : {};
+      const report = { notComplete, leftOut: [...leftOut, ...removed] }, text = Buffer.from(JSON.stringify({ ...report, ...holds }));
       await writer.file(REPORT, text.length, [text]); count++;
       // The machine that pulls reads a short answer, in which no list of media hides a file
       // that the site needs. The copy has the whole lists.
       const first = notComplete.length > ANSWERED ? [...notComplete.slice(media), ...notComplete.slice(0, media)] : notComplete;
       const more = Object.fromEntries(Object.entries(report).filter(([, rows]) => rows.length > ANSWERED).map(([list, rows]) => [list, rows.length]));
-      const finished = await writer.finish({ files: count, databases: databases.length, objects: copied.size,
+      const finished = await writer.finish({ ...holds, files: count, databases: databases.length, objects: copied.size,
         notComplete: first.slice(0, ANSWERED), leftOut: report.leftOut.slice(0, ANSWERED), ...(Object.keys(more).length ? { all: more } : {}) });
       if (!notComplete.length) await recordCompleteCopy(state, finished.createdAt).catch(() => {});
       return finished;

@@ -54,13 +54,13 @@ function confirmedPurchases(pins: DatabaseSync, installationId: string) {
 
 /** Both paths are private SQLite snapshots. Never start the executor here:
  * it would initialize a missing journal or fill in its installation ID. */
-export function videoPinProblem(application: string, journal: string | undefined, installationId: string, config: VideoPinSite) {
+export function videoPinReport(application: string, journal: string | undefined, installationId: string, config: VideoPinSite) {
   const db = new DatabaseSync(application, { readOnly: true });
   let pins: DatabaseSync | undefined;
+  const carried = new Set<string>(), missing = new Map<string, string>();
   try {
     pins = journal ? new DatabaseSync(journal, { readOnly: true }) : undefined;
     const confirmed = pins && confirmedPurchases(pins, installationId);
-    const carried = new Set<string>(), missing = new Set<string>();
     // A hold remains a responsibility even when a later application snapshot
     // no longer lists the post. Only the purchase key names an operation.
     if (pins && has(pins, "pin_returned_doubt")) {
@@ -68,11 +68,14 @@ export function videoPinProblem(application: string, journal: string | undefined
         carried.add(String(row.operation_id).slice(videoHold.purchase.length));
     }
     for (const { id, scope, intent } of purchases(db, config)) {
-      if (!carried.has(id) && !confirmed?.(id, scope, intent)) missing.add(id);
+      if (!carried.has(id) && !confirmed?.(id, scope, intent)) missing.set(id, scope.role);
     }
-    if (carried.size || missing.size)
-      return `Published video storage records needed for withdrawal (carried holds: ${carried.size}, new losses: ${missing.size})`;
-  } catch { return "Published video storage records could not be checked"; }
+    // A copied hold is outstanding work, but the copy has preserved it.
+    // Report each newly missing operation once, even on repeated media rows.
+    const losses = [...missing].map(([id, role]) =>
+      `Published video lacks storage records for ${role} purchase ${id} (new losses: ${missing.size})`);
+    return { carried: carried.size, losses };
+  } catch { return { carried: carried.size, losses: ["Published video storage records could not be checked"] }; }
   finally { pins?.close(); db.close(); }
 }
 
