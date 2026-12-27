@@ -95,7 +95,8 @@ async function prepare(path: string) {
 }
 
 for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["primary", "base"], ["closed", "live"],
-  ["member", "live"], ["member-pause", "live"], ["member-key", "live"],
+  ["member", "live"], ["member-fresh", "live"], ["member-unconfirmed", "live"], ["member-conflict", "live"],
+  ["member-approved", "live"], ["member-pause", "live"], ["member-key", "live"],
   ["member-visible", "live"], ["member-empty", "live"],
   ...["first", "retry"].flatMap(stage => ["self", "dot", "dots", "ipns", "rpc"].map(field =>
     [`member-${stage}-${field}`, "live"])),
@@ -122,7 +123,30 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
     let hasKey = false;
     let lookups = 0;
     for await (const line of lines) {
-      const { request, root, hostname, provision, evidence, interruptPlan, validate, ens, action, observedKey } = JSON.parse(line);
+      const { request, root, hostname, provision, evidence, interruptPlan, validate, ens, action, observedKey,
+        review, decision } = JSON.parse(line);
+      if (review) {
+        const { createHostNames, readNamesConfiguration } = await import("../deploy/linux/web2-host-names.ts");
+        const page = await createHostNames(await readNamesConfiguration(review));
+        const native = "https://site.eth", gateway = native + ".limo";
+        await assert.rejects(page.save({ origins: [] }));
+        await assert.rejects(page.save({ origins: [gateway] }));
+        await assert.rejects(page.save({ origins: [native, "https://other.eth"] }));
+        const first = await page.save({ origins: [native] });
+        const prior = JSON.parse(JSON.stringify(first)).member;
+        const origins = mode === "member-approved" ? [native, gateway] : [native];
+        const current = JSON.parse(JSON.stringify(await page.save({ origins }))).member;
+        assert.deepEqual(current.origins, origins);
+        await assert.rejects(page.finish({ digest: origins.length === 2 ? prior.digest : "0".repeat(64) }));
+        if (decision === "cancel") {
+          child.stdin.write(JSON.stringify({ status: "closed" }) + "\n");
+          continue;
+        }
+        assert.equal((await page.finish({ digest: current.digest })).state, "done");
+        await page.done;
+        child.stdin.write(JSON.stringify({ status: "done", origins, digest: current.digest }) + "\n");
+        continue;
+      }
       hasKey = observedKey === true;
       lookups = 0;
       if (interruptPlan) {
@@ -177,7 +201,9 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
         : evidence ? await runHostCompose("playback-attempt", evidence).catch(error => ({ error: hostComposeError(error) }))
         : provision ? await prepare(provision) : root ? await layout(root, hostname)
         : await compose(request, !["ordinary", "primary"].includes(mode)).catch(error => ({ error: hostComposeError(error) }));
-      if (ens && action === "validate-member") assert.equal(lookups, 0);
+      if (ens && action !== "ens") assert.equal(lookups, 0);
+      if (mode === "member-fresh" && action === "validate-member" && reply && typeof reply === "object" && "error" in reply)
+        t.diagnostic(JSON.stringify({ action, error: reply.error, lookups }));
       child.stdin.write(JSON.stringify(reply) + "\n");
     }
     assert.deepEqual(await closed, [0, null], errors);

@@ -20,6 +20,10 @@ class Host:
         self.setup = self.keys = self.library = self.runtime = self.system = self.writer_etc = root
         self.docker = self.socket = str(root / "unused")
 
+    @property
+    def updates(self): return self
+    def on(self, hold): return contextlib.nullcontext()
+    def hold_updates(self): pass
     def account(self, *args): pass
     def own(self, path): pass
     def identity(self): return {}
@@ -39,15 +43,23 @@ class Order(setup.Setup):
             "swarmNodeUrl": "https://writer.example", "swarmGatewayUrl": "https://gateway.example",
             "paidOwner": "0x" + "7" * 40}}
 
-    def node(self, script, flag, action, request_flag, request, installed=False):
+    def node(self, script, flag, action, request_flag, request, installed=False, **options):
+        if script == "web2-host-names-cli.ts":
+            assert installed and action == "serve" and options["allow"] == (0, 2)
+            self.trace.append("review")
+            print(json.dumps(dict(review=request, decision=self.interrupt)), file=sys.__stdout__, flush=True)
+            answer = json.loads(input())
+            return (2 if answer["status"] == "closed" else 0), json.dumps(answer)
         assert script == "web2-host-compose-cli.ts" and (flag, request_flag) == ("--action", "--request")
-        if action in ("ens", "validate-member"):
+        if action in ("ens", "validate-member", "member-proposal", "issue-member"):
             assert installed
             self.trace.append(action)
             print(json.dumps(dict(ens=request, action=action, observedKey=self.observed_key)), file=sys.__stdout__, flush=True)
             reply = json.loads(input())
             if "error" in reply:
                 raise setup.Stop(reply["error"])
+            if (action, self.interrupt) in (("member-proposal", "unconfirmed"), ("issue-member", "issued")):
+                raise setup.Stop("fixture_interrupted")
             if action == "ens" and self.interrupt == "archive":
                 raise setup.Stop("fixture_after_archive")
             return reply
@@ -200,17 +212,18 @@ def witness(root, primary, live, mode):
         initial.done["identities"]["redirect"]["records"] = layout["records"]
         shutil.copytree(member["issuer"], initial.keys / "issuer")
         initial.done["issuer"] = json.loads((initial.keys / "issuer/issuer-public.json").read_bytes())
-        (state / "phone").mkdir(mode=0o700)
-        (root / "phone-fixture").rename(state / "phone/address-ed25519.pkcs8.der")
+        if mode not in ("member-fresh", "member-unconfirmed", "member-conflict", "member-approved"):
+            (state / "phone").mkdir(mode=0o700)
+            (root / "phone-fixture").rename(state / "phone/address-ed25519.pkcs8.der")
     initial.done["install"] = True
     # Use the actual fixed choices and persisted selection on each subsequent invocation.
     initial.save("choices", initial.fixed)
     journal = initial.root / "steps.json"
     request = initial.root / "requests/compose.json"
 
-    def run(expected, trace, approve=None, interrupt=False, observed_key=False, **changes):
+    def run(expected, trace, approve=None, interrupt=False, observed_key=False, asking=False, **changes):
         current = Order(host, {**setup.load_choices(path), **changes}, approve)
-        current.trace, current.interrupt = [], interrupt
+        current.trace, current.interrupt, current.asking = [], interrupt, asking
         current.observed_key = observed_key
         result = "returned"
         try:
@@ -231,6 +244,77 @@ def witness(root, primary, live, mode):
 
     if mode.startswith("member"):
         selection = initial.keys / "ens/member.json"
+        if mode in ("member-fresh", "member-unconfirmed", "member-conflict", "member-approved"):
+            # Neither paired names nor delivery of services authorizes phone access.
+            key = state / "phone/address-ed25519.pkcs8.der"
+            before = journal.read_bytes()
+            for supplied in (True, False):
+                path.write_text(json.dumps({k: v for k, v in choices.items() if supplied or k != "services"}))
+                absent = run("host_setup_ens_member_required", ["validate-member"])
+                assert journal.read_bytes() == before and not list(selection.parent.iterdir())
+                assert not key.parent.exists() and not (state / "provision").exists()
+            if mode == "member-fresh":
+                assert "--names" in absent.report.get("next", ""), str(absent.report.get("error"))
+            if mode == "member-conflict":
+                key.parent.mkdir(mode=0o700)
+                (root / "phone-fixture").rename(key)
+                original = setup.sha256(key)
+                run("host_setup_ens_phone_changed", [], asking=True)
+                assert setup.sha256(key) == original and not selection.exists() and journal.read_bytes() == before
+                return
+            if mode == "member-unconfirmed":
+                run("fixture_interrupted", ["member-proposal"], asking=True, interrupt="unconfirmed")
+                original = setup.sha256(key)
+                run("host_setup_ens_phone_changed", [], asking=True)
+                assert setup.sha256(key) == original and not selection.exists()
+                key.unlink()
+                run("host_setup_ens_phone_changed", [], asking=True)
+                assert not key.exists()
+                return
+
+            review = ["member-proposal", "review"]
+            run("awaiting_names", review, asking=True, interrupt="cancel")
+            saved = journal.read_bytes()
+            assert not selection.exists() and not list(selection.parent.iterdir())
+            original = setup.sha256(key)
+            run("choices_changed", [], asking=True, serverIpv4="192.0.2.2")
+            key.rename(root / "original")
+            (root / "phone-fixture").rename(key)
+            run("host_setup_ens_phone_changed", ["member-proposal"], asking=True)
+            assert not selection.exists() and journal.read_bytes() == saved
+            (root / "original").replace(key)
+            run("host_setup_ens_phone_changed", ["member-proposal"], asking=True, ensName="other.eth")
+            assert journal.read_bytes() == saved
+            if mode == "member-approved":
+                run("fixture_interrupted", [*review, "issue-member"], asking=True, interrupt="issued")
+                saved = journal.read_bytes()
+                selection.rename(root / "held")
+                run("host_setup_ens_member_required", ["validate-member"])
+                assert journal.read_bytes() == saved and not selection.exists()
+                initial.write(selection, json.dumps(member["selected"]))
+                run("host_setup_ens_member_changed", ["validate-member"])
+                (root / "held").replace(selection)
+                trace = []
+            else:
+                trace = [*review, "issue-member"]
+            paused = run("awaiting_services", [*trace, "validate-member", "ens"], asking=bool(trace))
+            approved = json.loads(selection.read_bytes())["body"]
+            origins = ["https://site.eth"] + (["https://site.eth.limo"] if mode == "member-approved" else [])
+            assert approved["phone"]["origins"] == origins and setup.sha256(key) == original
+            assert approved["phone"]["publicKey"].encode() not in journal.read_bytes()
+            admission = Path(paused.done["ens"]["admissionFile"])
+            assert json.loads(admission.read_bytes())["body"]["receipt"]["member"] == approved
+            def unchanged():
+                return [(f.stat().st_ino, f.stat().st_ctime_ns, setup.sha256(f)) for f in (selection, key, admission)]
+            snapshot = unchanged()
+            assert run("awaiting_services", ["ens"]).done == paused.done and unchanged() == snapshot
+            path.write_text(json.dumps(choices))
+            first = run("awaiting_recognition_check", ["ens", "compose"])
+            assert json.loads((first.host / "provision.json").read_bytes())["bindingPolicyBody"]["ingress"]["phone"] == approved["phone"]
+            first.save("recognition", {"checkedSha256": first.saved["files"]["provision.json"]})
+            prepared = run("awaiting_review", ["ens", "compose", "check", "preflight", "setup-1"])
+            assert prepared.done["attempts"] == 1 and unchanged() == snapshot
+            return
         if mode != "member":
             initial.directory(selection.parent)
             initial.write(selection, json.dumps(member["selected"]))

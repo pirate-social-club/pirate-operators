@@ -83,3 +83,42 @@ test("the owner opens one link, enters both names and sees what to set", async (
     await rm(base, { recursive: true, force: true });
   }
 });
+
+test("the paired owner selects the native member address and reviews the optional gateway", async ({ page }) => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), "member-page-")));
+  for (const name of ["names", "redirects"]) await mkdir(join(base, name), { mode: 0o700 });
+  const [frontPort, innerPort] = await availablePorts(2);
+  const hostname = "club.example", installationId = "club-example", serverIpv4 = "192.0.2.1";
+  const cfg = {
+    schema: "pirate.web2-host-names/1" as const, installationId, hostname, serverIpv4,
+    offer: [], portsClosed: false, directory: join(base, "names"), redirects: join(base, "redirects"),
+    dist: fileURLToPath(new URL("../dist/", import.meta.url)), frontPort: frontPort!, innerPort: innerPort!,
+    member: { schema: "pirate.member-install/1" as const, installationId, canonicalOrigin: "https://" + hostname,
+      expectedCommunityId: "0x" + "c".repeat(64), ens: "site.eth", generation: 2 as const, sourceCommit: "a".repeat(40),
+      version: "1.0.0+aaaaaaaa", inventorySha256: "b".repeat(64), packerSha256: "d".repeat(64),
+      phone: { ipv4: serverIpv4, revision: 2, publicKey: Buffer.alloc(32, 7).toString("base64url") } },
+  };
+  const served = await serveHostNames(cfg);
+  try {
+    await page.goto(/^Then open (\S+)$/m.exec(await readFile(served.accessFile, "utf8"))![1]!);
+    const review = page.getByRole("button", { name: "Review addresses" });
+    await expect(review).toBeDisabled();
+    const gateway = page.getByLabel("https://site.eth.limo", { exact: true });
+    await expect(gateway).not.toBeChecked();
+    await page.getByLabel("https://site.eth", { exact: true }).check();
+    await review.click();
+    await expect(page.getByText("https://site.eth", { exact: true })).toBeVisible();
+    await expect(page.getByText("https://site.eth.limo", { exact: true })).toHaveCount(0);
+    await page.getByRole("button", { name: "Change" }).click();
+    await gateway.check();
+    await review.click();
+    for (const text of ["https://club.example", "https://site.eth", "https://site.eth.limo"])
+      await expect(page.getByText(text, { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Approve addresses" }).click();
+    await expect(page.getByText("You can close this page.")).toBeVisible();
+    await served.done;
+  } finally {
+    await served.close();
+    await rm(base, { recursive: true, force: true });
+  }
+});
