@@ -128,9 +128,17 @@ export const renditionKeyForClaim = (service: CommunityMedia, id: string, claim:
 const writing = new Set<string>();
 export const writingRendition = (claim: string) => writing.has(claim);
 
-export async function intactRendition(service: CommunityMedia, record: MediaRecord) {
-  if (!record.renditionKey || !record.rendition) return false;
-  const copy = await service.ports.bucket.get(record.renditionKey);
+// A public replacement has facts but no confirmed key while its one
+// conditional PUT is outstanding. Withdrawal preserves the same claim.
+export function reservedRenditionKey(service: CommunityMedia, record: MediaRecord) {
+  if (record.publicationConsent && record.claim && record.rendition && !record.renditionKey &&
+      (record.state === "processing" || record.erasePending))
+    return renditionKeyForClaim(service, record.id, record.claim);
+}
+
+export async function intactRendition(service: CommunityMedia, record: MediaRecord, key = record.renditionKey) {
+  if (!key || !record.rendition) return false;
+  const copy = await service.ports.bucket.get(key);
   const bytes = copy?.size === record.rendition.bytes
     ? new Uint8Array(await copy.arrayBuffer()) : undefined;
   return bytes?.byteLength === record.rendition.bytes && await sha256(bytes) === record.rendition.sha256;
@@ -256,36 +264,38 @@ export async function processCommunityMedia(
         422,
       );
     }
-    if (record.publicationConsent && record.renditionKey) {
+    const replacing = record.publicationConsent && (record.renditionKey !== undefined || record.readyAt !== undefined);
+    if (replacing) {
       requireMedia(service.ports.now() < record.leaseUntil!, "media_processing_lease_expired", 409);
-      await service.ports.bucket.delete(record.renditionKey);
-      // Recovery may have fenced and cleaned this claim during the delete.
-      const current = await service.ports.repository.get(id);
-      requireMedia(current.revision === record.revision, "media_processing_lease_expired", 409);
+      if (record.renditionKey) await service.ports.bucket.delete(record.renditionKey);
+      // The revision check also disarms a worker fenced during the old delete.
+      record = await service.ports.repository.save(record, {
+        renditionKey: undefined,
+        rendition: output.facts,
+      });
     }
     if (record.publicationConsent) {
       requireMedia(service.ports.now() < record.leaseUntil!, "media_processing_lease_expired", 409);
       writing.add(claim);
     }
-    let stored;
     try {
-      stored = await service.ports.bucket.put(outputKey, output.bytes, {
+      const stored = await service.ports.bucket.put(outputKey, output.bytes, {
         sha256: output.facts.sha256,
         onlyIf: { etagDoesNotMatch: "*" },
         httpMetadata: { contentType: "video/mp4" },
       });
+      if (replacing && !stored) return;
+    } catch (error) {
+      if (!replacing) throw error;
+      // A lost reply may hide a committed write. No second PUT. An absent
+      // or unreadable result leaves the claim reserved for recovery.
+      if (!(await intactRendition(service, record, outputKey).catch(() => false))) return;
     } finally {
       writing.delete(claim);
     }
-    // A recovered conversion can have a ready time but no surviving key.
-    // Charge the actual replacement even if we stop before the failure
-    // commit and the first interrupted-claim removal is refused.
-    if (stored && record.publicationConsent && (record.renditionKey || record.readyAt !== undefined)) {
+    if (replacing) {
       replacement = output.facts;
-      record = await service.ports.repository.save(record, {
-        renditionKey: outputKey,
-        rendition: replacement,
-      });
+      record = await service.ports.repository.save(record, { renditionKey: outputKey });
     }
     await service.usable(record);
     if (record.purpose === "public-feed") {

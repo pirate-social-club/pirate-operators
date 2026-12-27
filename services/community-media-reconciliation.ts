@@ -31,8 +31,11 @@ export async function reconcileMediaArtifact(
   if (!replacement && referenced() && !terminal(current)) return current;
   const expectedState = kind === "source" ? "receiving" : "processing";
   if (current.state === expectedState && current.claim === lease.claim) {
-    const missing = kind === "rendition" && current.publicationConsent &&
-      !replacement && current.renditionKey && !(await service.ports.bucket.head(current.renditionKey));
+    // Unknown replacement PUTs stay with their claim in the worker. A
+    // reservation reaching this path without a copy failed before dispatch
+    // (for example the reservation save itself lost its response).
+    const missing = kind === "rendition" && current.publicationConsent && !replacement &&
+      (current.renditionKey ? !(await service.ports.bucket.head(current.renditionKey)) : current.rendition);
     const code =
       error instanceof Error && /^media_[a-z_]+$/.test(error.message)
         ? error.message

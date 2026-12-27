@@ -72,15 +72,20 @@ const turns = (now: number, communityId: string, quota?: Partial<MediaQuota>) =>
   };
   return { members: row(false), owner: row(true) };
 };
-/** Bytes on this server's disk: the upload, from its arrival until it is
- * deleted, and the converted copy, until recoverCommunityMedia has deleted it. */
-const stored = `CASE WHEN json_extract(body,'$.sourceKey') IS NOT NULL
+/** The claim owns one replacement of known size until its PUT settles.
+ * This reserves admission capacity without asserting the file exists. */
+const reservedCopy = `(json_extract(body,'$.publicationConsent') IS NOT NULL
+  AND json_extract(body,'$.claim') IS NOT NULL AND json_extract(body,'$.rendition') IS NOT NULL
+  AND json_extract(body,'$.renditionKey') IS NULL AND (state='processing' OR ${erasing}))`;
+/** Count the retained upload and either the confirmed copy or its reservation.
+ * Withdrawal may erase the upload while the replacement is still pending. */
+const charged = `CASE WHEN json_extract(body,'$.sourceKey') IS NOT NULL
     OR state='receiving'
-    OR (json_extract(body,'$.renditionKey') IS NULL AND ${erasing})
+    OR (json_extract(body,'$.renditionKey') IS NULL AND ${erasing} AND NOT ${reservedCopy})
   THEN json_extract(body,'$.sourceBytes') ELSE 0 END
-  + CASE WHEN json_extract(body,'$.renditionKey') IS NULL
-    OR json_extract(body,'$.renditionTrimmed') IS NOT NULL
-  THEN 0 ELSE coalesce(json_extract(body,'$.rendition.bytes'),0) END`;
+  + CASE WHEN ${reservedCopy} OR (json_extract(body,'$.renditionKey') IS NOT NULL
+    AND json_extract(body,'$.renditionTrimmed') IS NULL)
+  THEN coalesce(json_extract(body,'$.rendition.bytes'),0) ELSE 0 END`;
 
 /** Each upload that is not converted yet can still get a copy of this size. */
 const unconverted = "state IN ('receiving','queued','processing')";
@@ -104,7 +109,7 @@ function spaceLimit(
       }
     : {
         code,
-        sql: `(SELECT coalesce(sum(${stored}),0) FROM community_media
+        sql: `(SELECT coalesce(sum(${charged}),0) FROM community_media
           WHERE community_id=? AND ${active}) + ? <= ?`,
         values: [
           communityId,
