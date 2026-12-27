@@ -2,7 +2,12 @@
 // conditional public video release recovery via CommunityPrivateDance.tick()
 // and DancePrivateReviewService.reconcilePendingDecisions().
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { cp, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { Miniflare } from "miniflare";
+import { settleCommunity } from "../deploy/linux/community-return-settle.ts";
+import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
 import test from "node:test";
 import {
   ContractFunctionRevertedError,
@@ -291,13 +296,19 @@ function singleSongChainFixture(config: Web2CommunityConfig) {
   };
 }
 
+function persistedSite(root: string) {
+  return new Miniflare({
+    modules: true, compatibilityDate: "2026-08-06",
+    script: "export default {fetch(){return new Response('fixture')}}",
+    d1Databases: ["DB"], d1Persist: join(root, "db"),
+    r2Buckets: ["MEDIA"], r2Persist: join(root, "objects"),
+  });
+}
+
 async function setupScheduledRecoveryFixture(t: {
   after(fn: () => Promise<void> | void): void;
-}) {
-  const runtime = await communityRuntime();
-  t.after(async () => {
-    await runtime.dispose();
-  });
+}, persisted?: { root: string; video?: boolean }) {
+  const runtime = await communityRuntime(persisted ? { runtime: persistedSite(persisted.root) } : {});
   const origin = "https://dance-recovery.invalid";
 
   const profilesMigration = await readFile(
@@ -720,6 +731,16 @@ async function setupScheduledRecoveryFixture(t: {
     },
   };
 
+  let seq = 0;
+  // Reopen the saved stores with the same simulated chain and no seed writes.
+  async function openSite(runtime: Pick<Awaited<ReturnType<typeof communityRuntime>>, "db" | "media" | "dispose">) {
+  let closed = false;
+  async function close() {
+    if (!closed) await runtime.dispose();
+    closed = true;
+  }
+  t.after(close);
+  let postingAttempts = 0;
   let failReleaseStagePut = false;
   let releaseStagePutCalls = 0;
   const wrappedBucket: R2Bucket = new Proxy(runtime.media, {
@@ -778,6 +799,18 @@ async function setupScheduledRecoveryFixture(t: {
   dance = createPrivatePracticeDance({
     db: runtime.db,
     bucket: wrappedBucket,
+    ...(persisted?.video && {
+      song: async () => ({
+        communityId, songKey, songRevision: 1, audioSha256: audioPin.sha256.slice(2),
+        durationSamples: 7 * 48_000, title: post.title,
+        publication: { postId, manifestSha256: manifestPin.sha256 },
+      }),
+      video: {
+        currentConfiguration: async () => activeConfig, reads,
+        posting: () => { postingAttempts++; throw Error("simulated publisher offline"); },
+        pin: async () => { postingAttempts++; throw Error("simulated pin offline"); },
+      },
+    }),
     config: activeConfig,
     reads,
     policy,
@@ -878,7 +911,6 @@ async function setupScheduledRecoveryFixture(t: {
   const learnerC = await signIn(learnerCAcct);
   const learnerD = await signIn(learnerDAcct);
 
-  let seq = 0;
   async function recordAndSubmit(
     user: Awaited<ReturnType<typeof signIn>>,
     opts: { showPubliclyIfPassed: boolean },
@@ -976,6 +1008,7 @@ async function setupScheduledRecoveryFixture(t: {
         mediaId: takeMedia.id,
         recordingSha256: `0x${takeSha}`,
         showPubliclyIfPassed: opts.showPubliclyIfPassed,
+        ...(persisted && { publicationConsent: VIDEO_CONSENT }),
       }),
     });
     assert.equal(
@@ -1031,11 +1064,220 @@ async function setupScheduledRecoveryFixture(t: {
       failReleaseStagePut = value;
     },
     getReleaseStagePutCalls: () => releaseStagePutCalls,
+    close, jobs, postingAttempts: () => postingAttempts,
     apiCall,
     recordAndSubmit,
     postVerdict,
   };
+  }
+  async function reopen(root: string) {
+    const site = persistedSite(root);
+    return openSite({
+      db: await site.getD1Database("DB"),
+      media: await site.getR2Bucket("MEDIA") as unknown as R2Bucket,
+      dispose: () => site.dispose(),
+    });
+  }
+  return { ...await openSite(runtime), reopen };
 }
+
+async function returnFixture(t: test.TestContext, video = false) {
+  const root = await mkdtemp(join(tmpdir(), "dance-return-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const original = join(root, "original");
+  const site = await setupScheduledRecoveryFixture(t, { root: original, video });
+  async function copy(from: string, name: string, returnId?: string) {
+    const folder = join(root, name);
+    await cp(from, folder, { recursive: true });
+    if (returnId) {
+      const files = (await readdir(join(folder, "db"), { recursive: true })).filter(f => f.endsWith(".sqlite"));
+      assert.equal(files.length, 1);
+      const file = join(folder, "db", files[0]!);
+      // A retry of the guarded return has the same identity.
+      for (let i = 0; i < 2; i++) {
+        const settle: (path: string, now: number, live: undefined, id: string) => void = settleCommunity;
+        settle(file, site.nowMs(), undefined, returnId);
+      }
+    }
+    return folder;
+  }
+  return { site, original, copy };
+}
+
+type ReturnedSite = Awaited<ReturnType<Awaited<ReturnType<typeof setupScheduledRecoveryFixture>>["reopen"]>>;
+async function memberReview(f: ReturnedSite, id: string, user = f.learnerA) {
+  const response = await f.apiCall(`/api/dance/reviews/${id}`, { user });
+  assert.equal(response.status, 200, await response.clone().text());
+  return await response.json() as DanceReview<PrivateCaptureV2> & {
+    publicationChoice: { renewalToken?: string };
+  };
+}
+function visibility(f: ReturnedSite, id: string, commandId: string, revision: number,
+  showPubliclyIfPassed: boolean, renewalToken?: string, user = f.learnerA, consent = true) {
+  return f.apiCall(`/api/dance/reviews/${id}/visibility`, {
+    user, method: "POST", contentType: "application/json",
+    body: JSON.stringify({ commandId, revision, showPubliclyIfPassed, renewalToken,
+      publicationConsent: consent ? VIDEO_CONSENT : undefined }),
+  });
+}
+async function publicClips(f: ReturnedSite) {
+  const res = await f.apiCall("/api/media/feed", { user: null });
+  assert.equal(res.status, 200);
+  return (await res.json() as { items: { id: string }[] }).items.map(item => item.id).sort();
+}
+async function tickTwice(f: ReturnedSite) {
+  await f.dance.tick();
+  await f.dance.tick();
+}
+
+test("a copied yes cannot stage on Pass, repeated return or replay until the learner renews that clip", async t => {
+  const { site, original, copy } = await returnFixture(t);
+  const take = await site.recordAndSubmit(site.learnerA, { showPubliclyIfPassed: true });
+  const id = take.reviewId;
+  const kept = await site.recordAndSubmit(site.learnerB, { showPubliclyIfPassed: false });
+  const ready = await site.recordAndSubmit(site.learnerC, { showPubliclyIfPassed: true });
+  assert.equal((await site.postVerdict(ready.reviewId, "ready-before-copy", "pass")).status, 200);
+  const visible = await publicClips(site);
+  assert.equal(visible.length, 1);
+  await site.close();
+  const a = await copy(original, "copy-a");
+  const continuing = await site.reopen(original);
+  assert.equal((await visibility(continuing, id, "switch-off", 1, false)).status, 200);
+  const off = await memberReview(continuing, id);
+  assert.equal(off.revision, 2);
+  assert.equal(off.publicationChoice.showPubliclyIfPassed, false);
+  await continuing.close();
+
+  const first = await copy(a, "first", "1".repeat(64));
+  const f = await site.reopen(first);
+  const before = await memberReview(f, id);
+  const playback = await f.apiCall(`/api/media/${take.mediaId}/playback`, { user: f.learnerA });
+  assert.equal(playback.status, 200);
+  assert.equal((await playback.arrayBuffer()).byteLength, 1536);
+  for (let i = 0; i < 2; i++) assert.equal((await f.postVerdict(id, "pass-restored", "pass")).status, 200);
+  assert.equal((await f.postVerdict(kept.reviewId, "pass-private", "pass")).status, 200);
+  await tickTwice(f);
+  assert.equal(f.getReleaseStagePutCalls(), 0, "copied choice must not stage a rendition");
+  assert.equal(before.publicationChoice.showPubliclyIfPassed, false);
+  assert.equal(before.receipt.showPubliclyIfPassed, true);
+  assert.equal(f.jobs.length, 0);
+  assert.deepEqual(await publicClips(f), visible);
+  assert.equal(await f.db.prepare("SELECT count(*) n FROM community_media WHERE purpose='public-feed'").first("n"), 1);
+  assert.equal(await f.db.prepare("SELECT count(*) n FROM dance_private_video_releases WHERE staged_media_id IS NOT NULL OR staged_rendition_key IS NOT NULL").first("n"), 0);
+  const passed = await memberReview(f, id);
+  assert.equal(passed.canonical?.verdict, "pass");
+  assert.equal(passed.publicationChoice.showPubliclyIfPassed, false);
+  const token = passed.publicationChoice.renewalToken;
+  assert.ok(token);
+  const privateReview = await memberReview(f, kept.reviewId, f.learnerB);
+  assert.equal(privateReview.publicationChoice.releaseState, "private_kept");
+  assert.equal(privateReview.publicationChoice.renewalToken, undefined);
+  assert.equal((await visibility(f, id, "other-account", passed.revision, true, token, f.learnerB)).status, 403);
+  assert.equal((await visibility(f, id, "missing-consent", passed.revision, true, token, f.learnerA, false)).status, 400);
+  assert.equal((await visibility(f, id, "stale", 1, true, token)).status, 409);
+  assert.equal((await visibility(f, id, "old-client", passed.revision, true)).status, 409);
+  assert.equal((await visibility(f, id, "approve-first", passed.revision, true, token)).status, 200);
+  assert.equal(f.getReleaseStagePutCalls(), 0);
+  await f.close();
+
+  const repeated = await site.reopen(await copy(a, "repeat-a", "2".repeat(64)));
+  const again = await memberReview(repeated, id);
+  assert.ok(again.publicationChoice.renewalToken);
+  assert.notEqual(again.publicationChoice.renewalToken, before.publicationChoice.renewalToken);
+  assert.equal((await visibility(repeated, id, "old-unsent", 1, true, before.publicationChoice.renewalToken)).status, 409);
+  await repeated.close();
+
+  const b = await site.reopen(await copy(first, "second", "3".repeat(64)));
+  assert.equal((await visibility(b, id, "approve-first", passed.revision, true, token)).status, 200);
+  assert.equal((await visibility(b, id, "never-sent", passed.revision, true, token)).status, 409);
+  assert.equal((await b.postVerdict(id, "pass-restored", "pass")).status, 200);
+  await tickTwice(b);
+  assert.equal(b.getReleaseStagePutCalls(), 0);
+  assert.deepEqual(await publicClips(b), visible);
+  const after = await memberReview(b, id);
+  const fresh = after.publicationChoice.renewalToken;
+  assert.ok(fresh && fresh !== token);
+  for (let i = 0; i < 2; i++)
+    assert.equal((await visibility(b, id, "approve-second", after.revision, true, fresh)).status, 200);
+  await tickTwice(b);
+  const winner = (await memberReview(b, id)).publicationChoice.releasedMediaId;
+  assert.ok(winner);
+  assert.deepEqual(await publicClips(b), [...visible, winner].sort());
+  assert.equal(b.getReleaseStagePutCalls(), 1);
+  assert.equal((await b.bucket.list({ prefix: b.dance.media.prefix(winner) })).objects.length, 1);
+  assert.equal(await b.db.prepare("SELECT count(*) n FROM dance_chain_observations WHERE review_id=?").bind(id).first("n"), 1);
+  assert.equal(b.publishCallsFor(id), 1);
+  t.diagnostic(JSON.stringify({ id, winner, visible, puts: b.getReleaseStagePutCalls(), verdicts: b.publishCallsFor(id) }));
+});
+
+test("copied frozen decisions and interrupted stages wait, and turning renewed permission off wins", async t => {
+  const { site, original, copy } = await returnFixture(t);
+  const pending = await site.recordAndSubmit(site.learnerA, { showPubliclyIfPassed: true });
+  const frozen = await site.recordAndSubmit(site.learnerB, { showPubliclyIfPassed: true });
+  const staged = await site.recordAndSubmit(site.learnerC, { showPubliclyIfPassed: true });
+  site.failingPublishReviewIds.add(frozen.reviewId);
+  assert.equal((await site.postVerdict(frozen.reviewId, "frozen-pass", "pass")).status, 503);
+  site.failingPublishReviewIds.clear();
+  site.setFailReleaseStagePut(true);
+  assert.equal((await site.postVerdict(staged.reviewId, "staged-pass", "pass")).status, 503);
+  assert.equal(site.getReleaseStagePutCalls(), 1);
+  await site.db.prepare("DELETE FROM dance_private_visibility WHERE review_id=?").bind(frozen.reviewId).run();
+  await site.close();
+  const f = await site.reopen(await copy(original, "restored", "4".repeat(64)));
+  await tickTwice(f);
+  assert.equal(f.getReleaseStagePutCalls(), 0, "a frozen intent or failed stage must not restart publication");
+  const recovered = await memberReview(f, frozen.reviewId, f.learnerB);
+  assert.equal(recovered.canonical?.verdict, "pass");
+  const id = pending.reviewId;
+  const token = (await memberReview(f, id)).publicationChoice.renewalToken;
+  assert.ok(token);
+  assert.equal((await visibility(f, id, "other-clip", 1, true, recovered.publicationChoice.renewalToken)).status, 409);
+  assert.equal((await visibility(f, id, "renew", 1, true, token)).status, 200);
+  assert.equal((await visibility(f, id, "revoke", 2, false)).status, 200);
+  assert.equal((await visibility(f, id, "renew", 1, true, token)).status, 200);
+  assert.equal((await f.postVerdict(id, "revoked-pass", "pass", 3)).status, 200);
+  await tickTwice(f);
+  assert.equal((await memberReview(f, id)).publicationChoice.releaseState, "private_kept");
+  assert.deepEqual(await publicClips(f), []);
+  assert.equal(f.getReleaseStagePutCalls(), 0);
+  const fresh = await f.recordAndSubmit(f.learnerD, { showPubliclyIfPassed: true });
+  assert.equal((await f.postVerdict(fresh.reviewId, "new-pass", "pass")).status, 200);
+  assert.equal((await publicClips(f)).length, 1);
+  const stage = await memberReview(f, staged.reviewId, f.learnerC);
+  assert.ok(stage.publicationChoice.renewalToken);
+  await f.db.prepare("UPDATE community_media SET expires_at=1 WHERE id=?").bind(staged.mediaId).run();
+  assert.ok(!(await visibility(f, staged.reviewId, "expired", stage.revision, true, stage.publicationChoice.renewalToken, f.learnerC)).ok);
+  await f.db.prepare("UPDATE dance_reviews SET local_denied=1 WHERE review_id=?").bind(frozen.reviewId).run();
+  assert.ok(!(await visibility(f, frozen.reviewId, "denied", recovered.revision, true, recovered.publicationChoice.renewalToken, f.learnerB)).ok);
+});
+
+test("copied publishing Dance winner cannot reach the publisher until renewed and keeps its ID", async t => {
+  const { site, original, copy } = await returnFixture(t, true);
+  const take = await site.recordAndSubmit(site.learnerA, { showPubliclyIfPassed: true });
+  const id = take.reviewId;
+  const winner = (f: ReturnedSite) => f.db.prepare(
+    "SELECT id FROM community_media WHERE purpose='public-feed' AND state='publishing'").first<string>("id");
+  assert.equal((await site.postVerdict(id, "publishing-pass", "pass")).status, 200);
+  const initial = await winner(site);
+  assert.ok(initial);
+  assert.equal(site.jobs.length, 1);
+  await site.close();
+  const f = await site.reopen(await copy(original, "restored", "5".repeat(64)));
+  await tickTwice(f);
+  assert.equal(f.postingAttempts(), 0, "copied publishing row must wait before provider work");
+  assert.equal(f.getReleaseStagePutCalls(), 0);
+  assert.equal(f.jobs.length, 0);
+  assert.equal(await winner(f), initial);
+  const held = await memberReview(f, id);
+  assert.equal(held.publicationChoice.showPubliclyIfPassed, false);
+  assert.ok(held.publicationChoice.renewalToken);
+  assert.equal((await visibility(f, id, "resume", held.revision, true, held.publicationChoice.renewalToken)).status, 200);
+  await tickTwice(f);
+  assert.ok(f.postingAttempts() > 0);
+  assert.equal(await winner(f), initial);
+  assert.equal(f.getReleaseStagePutCalls(), 0);
+  t.diagnostic(JSON.stringify({ id, initial, publisherAttempts: f.postingAttempts() }));
+});
 
 test("scheduled tick recovers canonical verdict after interruption before publication with zero duplicate publish or observations on replay", async (t) => {
   const f = await setupScheduledRecoveryFixture(t);
