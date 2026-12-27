@@ -75,6 +75,7 @@ import {
 } from "../packages/dance/production.ts";
 import { DANCE_DB_NOW, DanceStore } from "../packages/dance/store.ts";
 import { danceId, validateFence } from "../packages/dance/validation.ts";
+import { danceHold } from "./community-video-publication.ts";
 import type { CommunityMedia } from "./community-media.ts";
 import type { createDancePrivateCatalogue } from "./dance-private-catalogue.ts";
 import {
@@ -295,8 +296,7 @@ async function loadPrivateReview(
          WHERE review_id=? AND community_id=?`,
       )
       .bind(reviewId, communityId)
-      .first<{ show_publicly_if_passed: number; choice_revision: number }>()
-      .catch(() => null),
+      .first<{ show_publicly_if_passed: number; choice_revision: number }>(),
     db
       .prepare(
         `SELECT show_publicly_if_passed,choice_revision,release_state,released_media_id,reason
@@ -310,8 +310,7 @@ async function loadPrivateReview(
         release_state: DancePublicationChoiceStatus["releaseState"];
         released_media_id: string | null;
         reason: string | null;
-      }>()
-      .catch(() => null),
+      }>(),
   ]);
   const closed =
     raw.state !== "awaiting_review" ||
@@ -354,6 +353,27 @@ async function loadPrivateReview(
     canonical: raw.canonical ?? null,
     publicationChoice,
   };
+}
+
+async function reviewHold(db: D1Database, review: DancePrivateReview) {
+  const { communityId, learner } = review.capture;
+  const marker = await danceHold(db, communityId, review.reviewId);
+  const { hold } = marker;
+  if (!hold) return { ...marker, token: undefined };
+  insist(hold.accountId === learner.accountId && hold.wallet === learner.wallet &&
+    hold.mediaId === review.receipt.mediaId && hold.mediaRevision === review.receipt.mediaRevision &&
+    hold.digest === review.media.recordingSha256 && hold.choiceRevision === review.publicationChoice?.revision,
+    "community_return_dance_changed", 503);
+  const token = hashJson({ key: marker.key, hold, revision: review.revision });
+  return { ...marker, token };
+}
+
+function canRenewPass(review: DancePrivateReview) {
+  const choice = review.publicationChoice;
+  return !review.localDenied && review.canonical?.canonical && review.canonical.finality === "safe" &&
+    review.canonical.verdict === "pass" && !review.canonical.removed &&
+    choice?.releaseState === "pending" && choice.showPubliclyIfPassed &&
+    (review.decision?.preimage.publicationChoiceSnapshot?.showPubliclyIfPassed ?? review.receipt.showPubliclyIfPassed);
 }
 
 class DanceDecisionReconciler {
@@ -929,6 +949,9 @@ class DanceDecisionReconciler {
       return;
     }
 
+    const { hold, fence: consentFence } = await reviewHold(this.db, review);
+    if (hold && !hold.granted) return;
+
     const evaluateReleaseEligibility = async () => {
       const freshReview = await loadPrivateReview(
         this.store,
@@ -1066,6 +1089,7 @@ class DanceDecisionReconciler {
       if (!inspectedRelease) {
         await this.store.atomic(
           [
+            consentFence,
             {
               sql: `NOT EXISTS(SELECT 1 FROM community_media
                 WHERE community_id=? AND account_id=? AND request_id=?)`,
@@ -1102,6 +1126,7 @@ class DanceDecisionReconciler {
       } else {
         await this.store.atomic(
           [
+            consentFence,
             {
               sql: `NOT EXISTS(SELECT 1 FROM community_media
                 WHERE community_id=? AND account_id=? AND request_id=?)`,
@@ -1284,6 +1309,7 @@ class DanceDecisionReconciler {
     const nowSql = this.now ? "?" : DANCE_DB_NOW;
     const nowValues = this.now ? [commitNow] : [];
     const commitFences: DanceFence[] = [
+      consentFence,
       ...postcheck.fences,
       ...(this.media.ports.video ? [mediaCapacity(releasedRecord,await this.media.quota())] : []),
       {
@@ -1915,6 +1941,17 @@ export class DancePrivateReviewService {
     const expired =
       review.state === "awaiting_review" &&
       now >= review.receipt.reviewDeadlineMs;
+    const choice = review.publicationChoice;
+    if (choice?.releaseState === "pending") {
+      const { hold, token } = await this.observed(reviewHold(this.db, review));
+      if (hold && !hold.granted) {
+        if (!review.localDenied && now < review.receipt.reviewDeadlineMs &&
+            (!choice.closed || canRenewPass(review)) &&
+            (!this.media.ports.video || review.receipt.publicationConsent === VIDEO_CONSENT))
+          choice.renewalToken = token;
+        choice.showPubliclyIfPassed = false;
+      }
+    }
     await this.observed(
       this.store.assert([...this.session.fences, ...authFences]),
     );
@@ -2226,6 +2263,7 @@ export class DancePrivateReviewService {
     reviewId: string,
     revision: number,
     showPubliclyIfPassed: boolean,
+    renewalToken?: string,
   ): Promise<DanceReceipt> {
     danceId(commandId);
     bytes32(reviewId);
@@ -2252,6 +2290,7 @@ export class DancePrivateReviewService {
       reviewId,
       revision,
       showPubliclyIfPassed,
+      ...(renewalToken && { renewalToken }),
     });
     const prior = await this.observed(
       this.store.receipt(this.communityId, actor.accountId, commandId, requestHash),
@@ -2262,14 +2301,13 @@ export class DancePrivateReviewService {
     }
     if (showPubliclyIfPassed)
       insist(this.media.publishingAvailable(), "media_publishing_unavailable", 503);
-    insist(
-      review.state === "awaiting_review" &&
-        !review.localDenied &&
-        !review.decision &&
-        !review.canonical,
-      "publication_choice_closed",
-      409,
-    );
+    const { hold, token, key, fence } = await this.observed(reviewHold(this.db, review));
+    if (hold && showPubliclyIfPassed)
+      insist(!hold.granted && renewalToken === token, "publication_choice_closed", 409);
+    else insist(!renewalToken, "publication_choice_closed", 409);
+    const renewPass = !!hold && showPubliclyIfPassed && canRenewPass(review);
+    insist(renewPass || (review.state === "awaiting_review" && !review.localDenied &&
+      !review.decision && !review.canonical), "publication_choice_closed", 409);
     const now = await this.observed(this.clockNow());
     insist(
       now < review.receipt.reviewDeadlineMs,
@@ -2285,7 +2323,20 @@ export class DancePrivateReviewService {
       ...this.session.fences,
       ...(await this.observed(this.catalogue.context())),
       await this.observed(this.catalogue.account(actor)),
-      {
+      fence,
+      renewPass ? {
+        sql: `EXISTS(SELECT 1 FROM dance_reviews r
+          JOIN dance_decision_intents i ON i.review_id=r.review_id
+          JOIN dance_chain_observations o ON o.review_id=r.review_id
+          WHERE r.review_id=? AND r.community_id=? AND r.account_id=? AND r.revision=?
+            AND r.local_denied=0 AND r.state='decision_pending'
+            AND json_extract(r.receipt_json,'$.reviewDeadlineMs')>${nowSql}
+            AND i.command_id=? AND o.command_id=i.command_id
+            AND o.rowid=(SELECT MAX(rowid) FROM dance_chain_observations WHERE review_id=r.review_id)
+            AND json_extract(o.evidence_json,'$.canonical')=1 AND json_extract(o.evidence_json,'$.verdict')='pass'
+            AND json_extract(o.evidence_json,'$.finality')='safe' AND COALESCE(json_extract(o.evidence_json,'$.removed'),0)=0)`,
+        values: [reviewId, this.communityId, actor.accountId, revision, ...nowValues, review.decision!.commandId],
+      } : {
         sql: `EXISTS(SELECT 1 FROM dance_reviews
           WHERE review_id=? AND community_id=? AND account_id=? AND revision=?
             AND state='awaiting_review' AND local_denied=0
@@ -2301,7 +2352,23 @@ export class DancePrivateReviewService {
         ],
       },
     ];
-    const statements = [
+    if (hold && showPubliclyIfPassed) {
+      fences.push({
+        sql: `EXISTS(SELECT 1 FROM community_media WHERE id=? AND community_id=? AND account_id=?
+          AND revision=? AND purpose='private-review' AND state='ready' AND expires_at>${nowSql}
+          AND json_extract(body,'$.expiresAt')>${nowSql} AND COALESCE(json_extract(body,'$.erasePending'),0)=0
+          AND json_extract(body,'$.submissionId')=? AND json_extract(body,'$.recordingSha256')=?)`,
+        values: [hold.mediaId, this.communityId, actor.accountId, hold.mediaRevision,
+          ...nowValues, ...nowValues, reviewId, hold.digest.slice(2)],
+      });
+      if (hold.releaseId) fences.push({
+        sql: "EXISTS(SELECT 1 FROM community_media WHERE id=? AND account_id=? AND community_id=? AND state='publishing')",
+        values: [hold.releaseId, actor.accountId, this.communityId],
+      });
+    }
+    // A canonical verdict and its snapshot stay frozen. Only awaiting choices
+    // can change the review revision or be switched back off.
+    const statements = renewPass ? [] : [
       this.store.stmt(
         `UPDATE dance_reviews SET revision=revision+1
          WHERE review_id=? AND community_id=? AND account_id=? AND revision=?
@@ -2329,6 +2396,15 @@ export class DancePrivateReviewService {
         now,
       ),
       this.store.changed(),
+    ];
+    if (hold) statements.push(
+      this.store.stmt("UPDATE karaoke_state SET value=? WHERE key=?", JSON.stringify({
+        ...hold, granted: showPubliclyIfPassed,
+        choiceRevision: renewPass ? hold.choiceRevision : nextRevision,
+      }), key),
+      this.store.changed(),
+    );
+    statements.push(
       this.store.saveReceipt(
         this.communityId,
         actor.accountId,
@@ -2337,7 +2413,7 @@ export class DancePrivateReviewService {
         reviewId,
       ),
       this.store.changed(),
-    ];
+    );
     try {
       await this.observed(this.store.atomic(fences, statements));
     } catch (error) {
