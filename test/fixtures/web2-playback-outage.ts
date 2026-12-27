@@ -241,7 +241,7 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
             { status: 404, body: "", id: lifetime, reader: next.expected });
         } else if (scenario === "custody" || scenario === "during") {
           waiting = scenario === "during";
-          const held = waiting ? read("GET", media) : undefined;
+          const held: Promise<{ status: number }> | undefined = waiting ? read("GET", media) : undefined;
           if (held) await until(() => pending === 1, "media did not start");
           assert(control && !control.destroyed);
           await writeFile(nodeAuthTokenFile, "e".repeat(64));
