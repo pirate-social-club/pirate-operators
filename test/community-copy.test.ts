@@ -46,7 +46,9 @@ import { readProfileImage, saveProfile } from "../packages/community-profile/med
 import { CommunityProfileStore } from "../packages/community-profile/store.ts";
 import { profileMutation } from "../packages/community-profile/validation.ts";
 import { accountSession } from "../packages/community/accounts.ts";
-import { LIVE_VERSION } from "../packages/community/live.ts";
+import { Bee, Bytes, PrivateKey } from "@ethersphere/bee-js";
+import { bindPrivateWriter } from "../services/live-private-writer.ts";
+import { LIVE_BROADCAST_VERSION, LIVE_VERSION, type LiveBroadcastView } from "../packages/community/live.ts";
 import { RELEASE_POLICY } from "../packages/community/manifest-core.ts";
 import { ownedSubmission, reserveSubmission, sealSubmission } from "../packages/community/submissions.ts";
 import { communityLiveApi } from "../services/community-live.ts";
@@ -934,14 +936,15 @@ test("no copy without the community's own database, a key that setup made or a r
   await database(main, `CREATE TABLE media_submissions(object_key TEXT,upload_state TEXT,audio_bytes INTEGER,object_etag TEXT,audio_sha256 TEXT);
     CREATE TABLE media_stems(object_key TEXT,state TEXT,byte_length INTEGER,object_etag TEXT,sha256 TEXT,duration_ms INTEGER);
     CREATE TABLE community_media(state TEXT,purpose TEXT,expires_at INTEGER,ready_at INTEGER,body TEXT);
-    CREATE TABLE live_broadcasts(community_id TEXT,broadcast_id TEXT,admission_state TEXT,broadcast_json TEXT);
-    CREATE TABLE live_swarm_publication_events(community_id TEXT,broadcast_id TEXT,sequence INTEGER,path TEXT,kind TEXT,status TEXT,byte_length INTEGER,ingest_sha256 TEXT); ${recordSchema}`);
+    ${await readFile(join(root, "apps/community-wizard/infra/migrations/0029_live.sql"), "utf8")} ${recordSchema}`);
   const video = (state: string, ready: number, body: object, purpose = "public-feed", expires = 9e15) =>
     `INSERT INTO community_media VALUES('${state}','${purpose}',${expires},${ready},'${JSON.stringify({ ...body,
       sourceBytes: song.length, recordingSha256: hashText(song).slice(2), rendition: { bytes: song.length, sha256: hashText(song).slice(2) } })}');`;
   const parts = await replayParts(folder);
-  const live = (id: string, state: string, body: object) => `INSERT INTO live_broadcasts VALUES('c','${id}','${state}','${JSON.stringify(body)}');
-    ${parts.map(p => `INSERT INTO live_swarm_publication_events VALUES('c','${id}',${p.sequence},'${p.path}','${p.kind}','confirmed',${p.bytes.length},'${p.digest}');`).join("")}`;
+  const live = (id: string, state: string, body: object) => `
+    INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,admission_state,broadcast_json,created_at_ms,updated_at_ms)
+    VALUES('c','${id}','${id}','a','${id}','${id}','${state}','${JSON.stringify(body)}',1,1);
+    ${replayJournal(id, parts, state === "ended").sql}`;
   // Nothing of these has to be there.
   await database(main, `INSERT INTO media_submissions VALUES('staging/open','uploading',4,NULL,'${hashText(song)}'); INSERT INTO media_stems(object_key,state) VALUES(NULL,'reserved');
     ${video("expired", old, {}, "public-feed", old)} ${video("ready", old, { renditionKey: "video/old", renditionTrimmed: true })}
@@ -1569,24 +1572,83 @@ async function replayParts(folder: string) {
   }));
 }
 
+const replayNode = "https://writer.invalid", gatewayUrl = "https://playback.invalid";
+const feedPrivateKey = hashText("public replay fixture only").slice(2);
+const feedOwner = new PrivateKey(feedPrivateKey).publicKey().address().toHex();
+type ReplayPart = Awaited<ReturnType<typeof replayParts>>[number];
+
+function replayJournal(id: string, parts: ReplayPart[], closed: boolean) {
+  const topic = hashText("pirate-live/c/" + id).slice(2);
+  const media = parts.filter(p => p.kind === "media");
+  const playlists = parts.filter(p => p.kind === "playlist").map((p, i) => {
+    const text = media.reduce((body, part) => body.replace(part.path, gatewayUrl + "/bzz/" + part.digest + "/"), p.bytes.toString());
+    const reference = Buffer.byteLength(text) > 3800 ? hashText(text).slice(2) : undefined;
+    const payload = reference ? JSON.stringify({ schema: "pirate.live-playlist-reference/1", reference }) : text;
+    return { ...p, text, payload, reference, index: i.toString(16).padStart(16, "0"), hash: hashText(payload).slice(2) };
+  });
+  const final = playlists.at(-1)!;
+  const publication = `INSERT INTO live_swarm_publications
+    (community_id,broadcast_id,feed_owner,feed_topic,gateway_url,next_sequence,final_sequence,final_feed_index,final_payload_sha256,final_confirmed_at_ms,created_at_ms,updated_at_ms)
+    VALUES('c','${id}','${feedOwner}','${topic}','${gatewayUrl}',${final.sequence + 1},
+      ${closed ? `${final.sequence},'${final.index}','${final.hash}',2` : "NULL,NULL,NULL,NULL"},1,2);`;
+  const sql = publication + parts.map(part => {
+    const version = playlists.find(p => p.sequence === part.sequence);
+    const reference = version ? version.reference : part.digest;
+    return `INSERT INTO live_swarm_publication_events
+      (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,attempts,ingest_sha256,reference,feed_index,payload_sha256,confirmed_at_ms)
+      VALUES('c','${id}',${part.sequence},'${part.path}','${part.kind}','confirmed',${part.bytes.length},1,1,'${part.digest}',
+        ${reference ? `'${reference}'` : "NULL"},${version ? `'${version.index}','${version.hash}'` : "NULL,NULL"},2);`;
+  }).join("\n");
+  return { sql, topic, final };
+}
+
+// Simulate only the feed wire and its signed envelope. The viewer must select the
+// exact slot and verify the returned playlist against the reopened journal and bucket.
+async function viewReplay(opened: string, media: R2Bucket, { topic, final }: ReturnType<typeof replayJournal>) {
+  const db = openSqliteD1(join(opened, app)) as unknown as D1Database & { close(): void };
+  const site = { installationId: "copy", generation: "1", origin: "https://site.invalid", communityId: "c" };
+  const writer = { nodeUrl: replayNode, paidOwner: a("2"), hostWallet: a("3"), feedOwner };
+  const identifier = keccak256(`0x${topic}${final.index}`).slice(2);
+  const chunk = keccak256(`0x${identifier}${feedOwner}`).slice(2);
+  const binding = { ...site, ...writer, async fetch(request: Request) {
+    assert.equal(request.method, "GET");
+    if (request.url === replayNode + "/chunks/" + chunk) return new Response(final.payload);
+    if (final.reference && request.url === replayNode + "/bzz/" + final.reference + "/") return new Response(final.text);
+    throw new Error("unexpected replay request");
+  } };
+  const privateWriter = bindPrivateWriter({ ...site, current: () => binding }, writer);
+  const viewer = createSwarmLiveTransport(db, media, { ...writer, privateWriter, gatewayUrl, feedPrivateKey }, { recoverOnStart: false });
+  try {
+    const row = await db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id='replay'").first<{ broadcast_json: string }>();
+    const bytes = await viewer.readPlaylist(JSON.parse(row!.broadcast_json));
+    assert.equal(new TextDecoder().decode(bytes!), final.text);
+  } finally { viewer.close(); db.close(); }
+}
+
 test("a retained replay needs the published playlist, initialization and every referenced segment", async t => {
   const { folder, database } = await smallSite(t), copy = await archiveChecks(folder);
   const parts = await replayParts(folder), broadcast = "live/c/broadcast/replay";
-  const until = Date.now() + 86_400_000;
+  const view: LiveBroadcastView = { schema: LIVE_BROADCAST_VERSION, id: "replay", communityId: "c", setupId: "s",
+    accountId: "a", postId: "p", slug: "slug", postPath: "/posts/slug/", title: "Replay", state: "ended",
+    startedAtMs: 1, endedAtMs: 2, createdAtMs: 1, updatedAtMs: 2, replayUntilMs: Date.now() + 86_400_000,
+    playlistPath: "live.m3u8", mediaTransport: "swarm" };
+  const direct = replayJournal(view.id, parts, true);
   await database(app, `${await readFile(join(root, "apps/community-wizard/infra/migrations/0029_live.sql"), "utf8")}
     INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,admission_state,broadcast_json,created_at_ms,updated_at_ms)
-    VALUES('c','replay','s','a','p','slug','ended','{"replayUntilMs":${until}}',1,1);
-    ${parts.map(part => `INSERT INTO live_swarm_publication_events
-      (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,attempts,ingest_sha256)
-      VALUES('c','replay',${part.sequence},'${part.path}','${part.kind}','confirmed',${part.bytes.length},1,1,'${part.digest}');`).join("\n")}
-    ${recordSchema}`);
+    VALUES('c','replay','s','a','p','slug','ended','${JSON.stringify(view)}',1,1);
+    ${direct.sql} ${recordSchema}`);
+  t.mock.method(Bee.prototype, "unmarshalSingleOwnerChunk", (bytes: Uint8Array) =>
+    ({ payload: new Bytes(bytes), span: { toBigInt: () => BigInt(bytes.length) } }));
   await withStore(folder, async media => {
     const save = (part: typeof parts[number], bytes = part.bytes, digest = part.digest) =>
       media.put(broadcast + part.suffix, new Uint8Array(bytes), { customMetadata: { ingestsha256: digest } });
     for (const part of parts) await save(part);
+    // An inline slot carries the whole playlist, even without the local segment reference.
+    await database(app, "UPDATE live_swarm_publication_events SET reference=NULL WHERE sequence=3");
     const good = await copy();
     assert.deepEqual(good.problems, []);
     await withStore(good.opened, async returned => {
+      await viewReplay(good.opened, returned, direct);
       const cwd = await mkdtemp(join(folder, "play-"));
       for (const part of parts) {
         const file = (await returned.get(broadcast + part.suffix))!;
@@ -1603,6 +1665,48 @@ test("a retained replay needs the published playlist, initialization and every r
       const { problems } = await copy();
       if (problems.length !== 1 || problems[0] !== broadcast) missed.push(label);
     };
+    // Keep a complete older slot and every object while damaging only the final evidence.
+    const bytes = Buffer.from(direct.final.bytes.toString().replace("#EXTM3U", "#EXTM3U\n#" + "x".repeat(3900)));
+    const last = { ...direct.final, sequence: 5, suffix: "/swarm-version/00000005/live.m3u8",
+      bytes, digest: createHash("sha256").update(bytes).digest("hex") };
+    const pointed = replayJournal(view.id, [...parts, last], true);
+    assert(pointed.final.reference);
+    await save(last);
+    const reset = (sql: string) => database(app, "DELETE FROM live_swarm_publications; DELETE FROM live_swarm_publication_events;" + sql);
+    for (const [label, damage] of [
+      ["publication missing", "DELETE FROM live_swarm_publications"],
+      ["final sequence missing", "UPDATE live_swarm_publications SET final_sequence=NULL"],
+      ["final slot missing", "UPDATE live_swarm_publications SET final_feed_index=NULL"],
+      ["final digest missing", "UPDATE live_swarm_publications SET final_payload_sha256=NULL"],
+      ["only older playlist confirmed", "UPDATE live_swarm_publication_events SET status='pending' WHERE sequence=5"],
+      ["only older playlist recorded", "DELETE FROM live_swarm_publication_events WHERE sequence=5"],
+      ["wrong slot", "UPDATE live_swarm_publication_events SET feed_index='0000000000000000' WHERE sequence=5"],
+      ["wrong payload", `UPDATE live_swarm_publication_events SET payload_sha256='${direct.final.hash}' WHERE sequence=5`],
+      ["missing initialization reference", "UPDATE live_swarm_publication_events SET reference=NULL WHERE sequence=1"],
+      ["missing segment reference", "UPDATE live_swarm_publication_events SET reference=NULL WHERE sequence=3"],
+      ["recovered pointer without segment reference", "UPDATE live_swarm_publication_events SET reference=NULL WHERE sequence IN (3,5)"],
+    ] as const) {
+      await reset(pointed.sql + damage);
+      const { opened, problems } = await copy();
+      if (problems.length !== 1 || problems[0] !== broadcast) missed.push(label);
+      if (label === "missing segment reference") await withStore(opened, async returned => {
+        for (const part of [...parts, last]) assert.deepEqual(Buffer.from((await (await returned.get(broadcast + part.suffix))!.arrayBuffer())), part.bytes);
+        await assert.rejects(viewReplay(opened, returned, pointed), /live_playlist_unavailable/);
+      });
+    }
+    await reset(pointed.sql);
+    const repaired = await copy();
+    assert.deepEqual(repaired.problems, []);
+    await withStore(repaired.opened, returned => viewReplay(repaired.opened, returned, pointed));
+    await reset("");
+    await database(app, "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.mediaTransport','local-service')");
+    assert.deepEqual((await copy()).problems, []);
+    await database(app, `UPDATE live_broadcasts SET broadcast_json=json_set('${JSON.stringify(view)}','$.replayPending',1)`);
+    await reset(replayJournal(view.id, parts, false).sql);
+    assert.deepEqual((await copy()).problems, []);
+    await database(app, `UPDATE live_broadcasts SET broadcast_json='${JSON.stringify(view)}'`);
+    await reset(direct.sql);
+    await media.delete(broadcast + last.suffix);
     for (const part of parts) {
       await media.delete(broadcast + part.suffix);
       await check(part.path + " missing");
