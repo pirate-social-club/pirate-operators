@@ -1560,3 +1560,73 @@ test(`persistent foreign ${field} after 429${interrupt ? " and a stop after conf
   await checkSends(s, charges, 2);
   assert.deepEqual([prompt, (await recording(s)).state, notices(s), await savedNotices(s)], ["deleted", "deleted", [], []]);
 });
+
+// A complete ownership marker survives a contradictory page in either order.
+// Neither page alone supplies fresh authority to remove 72.
+for (const field of ["acr_id", "state"]) for (const foreignFirst of [false, true])
+test(`current sibling without ${field}, foreign listing ${foreignFirst ? "first" : "last"} after 429`, { timeout: 180_000 }, async t => {
+  const s = await stallFixture({ windowSeconds: DAYS });
+  t.after(() => s.f.dispose());
+  s.upload.push(lands(s, [() => {}, () => {}], lost), html(429));
+  const song = await s.enrolled(), id = String((await recording(s)).recording_id);
+  const charges = await s.read("quota_charges"), [first, sibling] = s.f.files.values();
+  assert.ok(first && sibling);
+  s.lookup.push(page());
+  s.clock.offset += minutes(11);
+  await s.f.runRecording(id);
+  const partial: Row = { ...sibling };
+  delete partial[field];
+  const foreign = { ...sibling, user_defined: { ...sibling.user_defined as Row, namespace: `0x${"f".repeat(64)}` } };
+  s.lookup.push(page(first, foreignFirst ? foreign : partial), page(foreignFirst ? partial : foreign));
+  await cancel(s, song);
+  assert.deepEqual([s.lookup.length, remaining(s), await removals(s)], [0, [72], [["71", 204]]]);
+  s.clock.offset += minutes(9);
+  s.f.restart();
+  s.lookup.push(page());
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, s.lookup.length, s.sent.deletes, notices(s)], ["deleting", 0, 1, []]);
+  const returns = field === "acr_id";
+  if (returns) await s.f.runRecording(id);
+  assert.equal((await recording(s)).state, returns ? "deleted" : "deleting");
+  s.clock.offset += minutes(1);
+  await finishCleanup(s, id, returns ? [] : [song.id]);
+  assert.deepEqual([remaining(s), await removals(s), s.sent.deletes], returns
+    ? [[], [["71", 204], ["72", 204]], 2] : [[72], [["71", 204]], 1]);
+  await checkSends(s, charges, 2);
+});
+
+for (const confirmation of ["complete", "paginated", "missing"])
+test(`first restart at expiry after 204 with ${confirmation} confirmation`, { timeout: 180_000 }, async t => {
+  let armed = false, fault: ReturnType<typeof journalFault> | undefined;
+  const s = await stallFixture({ windowSeconds: DAYS, serviceDatabase(db) {
+    fault ??= journalFault(db, (_, values) => armed && values.includes(confirmation === "missing" ? "receipt:delete" : "receipt:lookup"));
+    return fault.database;
+  } });
+  t.after(() => s.f.dispose());
+  s.upload.push(lands(s, [() => {}], lost), html(429));
+  const song = await s.enrolled(), id = String((await recording(s)).recording_id);
+  const charges = await s.read("quota_charges"), [first] = s.f.files.values();
+  assert.ok(first);
+  s.lookup.push(page());
+  s.clock.offset += minutes(11);
+  await s.f.runRecording(id);
+  const foreign = { ...first, id: 72, acr_id: "custom-72",
+    user_defined: { ...first.user_defined as Row, audio_sha256: `0x${"f".repeat(64)}` } };
+  s.f.files.set("foreign", foreign);
+  const mixed = page(first, { ...foreign, user_defined: undefined });
+  const last = Response.json({ data: [foreign], next_page_url: confirmation === "paginated" ? "page-2" : null });
+  const body = await (confirmation === "missing" ? mixed : last).clone().text();
+  s.lookup.push(mixed);
+  if (confirmation !== "missing") s.lookup.push(last);
+  s.removal.answer = () => { armed = true; return undefined; };
+  await cancel(s, song);
+  assert.ok(fault?.fired());
+  const pages = (await s.read("events")).filter(e => e.kind === "receipt:lookup");
+  assert.deepEqual([(await recording(s)).state, s.lookup.length, JSON.parse(String(pages.at(-1)!.evidence_json)).receipt.body],
+    ["deleting", 0, body]);
+  s.clock.offset += minutes(10);
+  s.lookup.push(page());
+  await finishCleanup(s, id, confirmation === "complete" ? [] : [song.id]);
+  assert.deepEqual([s.lookup.length, remaining(s), await removals(s), s.sent.deletes], [1, [72], [["71", 204]], 1]);
+  await checkSends(s, charges, 2);
+});
