@@ -21,16 +21,26 @@ class NamesSteps(Record):
     def names_open(self):
         require("prepare" not in self.done, "names_fixed_after_prepare", next=LATER)
 
+    def fresh_primary(self):
+        return self.c.get("hostnameMode") == "hns-primary" and "returning" not in self.c
+
     def ask_names(self):
         self.names_open()
         # When the primary and ENS name are known, ens() opens their separate
         # review after check_names(). Do not offer to overwrite a pending choice.
-        if self.ens_choice() and "hostnameMode" in self.c and "returning" not in self.c:
+        primary = self.fresh_primary()
+        if primary and self.ens_choice():
             return
         offer = self.offered()
         require(offer, "names_already_in_copy" if "returning" in self.c else "names_already_in_choices")
-        self.names_page(offer)
+        self.names_page(offer, freshPrimary=primary)
         chosen = self.chosen_names(self.keys / "names/names.json", offer)
+        if primary and {"member_input", "member"} & self.done.keys():
+            # A preset name was omitted on retry. Let ens() check this answer
+            # against the held proposal or approval without replacing the journal.
+            if chosen["ens"]:
+                self.c = {**self.c, "ensName": chosen["ens"]}
+            return
         if chosen["hns"]:
             chosen["redirect"] = self.node("web2-host-compose-cli.ts", "--action", "redirect", "--request", self.request("redirect", {
                 "redirects": str(self.keys / "redirects"), "hnsHostname": chosen["hns"], "serverIpv4": self.c["serverIpv4"]}), installed=True)
@@ -118,8 +128,12 @@ class NamesSteps(Record):
 
     def check_names(self):
         names = self.done.get("names", {})
-        require(not (names.get("hns") and {"hnsHostname", "hostnameMode"} & self.c.keys())
-                and not (names.get("ens") and {"ensName", "ensMirrorAdmissionFile"} & self.c.keys()), "names_chosen_twice")
+        # A pointer can appear after the page closes. Only the verified member's
+        # exact name may be repeated to supply its key. ens() checks the pointer.
+        if names.get("ens") and {"ensName", "ensMirrorAdmissionFile"} & self.c.keys():
+            require(self.fresh_primary() and "member" in self.done and "ensKey" in self.c
+                    and self.c.get("ensName") == names["ens"] and "ensMirrorAdmissionFile" not in self.c, "names_chosen_twice")
+        require(not (names.get("hns") and {"hnsHostname", "hostnameMode"} & self.c.keys()), "names_chosen_twice")
         # As for a name in the choices file: the release gives Caddy no capability.
         # A return can get a name in the choices file after `clear` looked at the ports.
         named = "hostnameMode" in self.c or names.get("hns") or self.brought("hns") or "returning" in self.c and "hnsHostname" in self.c

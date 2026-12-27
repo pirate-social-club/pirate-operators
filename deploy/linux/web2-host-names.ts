@@ -28,6 +28,8 @@ export interface HostNamesConfiguration {
   hostname: string;
   serverIpv4: string;
   offer: HostNameKind[];
+  /** A fresh primary checks ENS only after the separate member review. */
+  freshPrimary?: boolean;
   member?: MemberProposal;
   portsClosed: boolean;
   /** The page belongs to an upgrade of a running site. */
@@ -131,7 +133,7 @@ export async function createHostNames(cfg: HostNamesConfiguration, readEns: type
       }
       exact(body, ["hns", "ens"]);
       const next: Choice = { hns: spelled("hns", body.hns), ens: spelled("ens", body.ens) };
-      if (next.ens) await requireFreeEns(next.ens);
+      if (next.ens && (cfg.freshPrimary !== true || cfg.upgrade)) await requireFreeEns(next.ens);
       const made = await recordsFor(next.hns);
       await replacePrivateFile(cfg.directory, NAMES_FILE, JSON.stringify({ schema: SAVED, hostname: cfg.hostname, ...next }) + "\n");
       choice = next;
