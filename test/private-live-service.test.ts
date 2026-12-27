@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,12 +11,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { hash } from "../deploy/linux/backend-state.ts";
 import { renderFullNativeConfig } from "../deploy/linux/full-native-config.ts";
+import { WRITER_PORT } from "../deploy/linux/writer-ingress.ts";
 import { applyWeb2LiveToGraph } from "../deploy/linux/web2-live-release.ts";
 import { hashJson } from "../packages/community/common.ts";
 import { nativeDigest } from "../packages/community/native-business-binding.ts";
 import { preparePrivateLiveService } from "../deploy/linux/private-live-service.ts";
 
-const token = "a".repeat(64), owner = "b".repeat(40), reference = "c".repeat(64);
+const writerToken = "d".repeat(64), token = "a".repeat(64), owner = "b".repeat(40), reference = "c".repeat(64);
 const media = "/bzz/" + reference + "/", chunk = "/chunks/" + reference, feed = "/feeds/" + owner + "/" + reference;
 const writerHost = "writer.invalid", gatewayHost = "viewer.invalid", site = "site.invalid";
 const origin = "https://" + site, serviceIP = "192.0.2.9";
@@ -32,7 +33,8 @@ function installation(runtime: string, uid: number) {
   const rpc = ["https://rpc-a.invalid", "https://rpc-b.invalid"] as const;
   const live = { schema: "pirate.web2-live-policy/1" as const, enabled: true as const, gnosisRpcUrls: rpc,
     hostWallet: "0x" + "3".repeat(40), paidOwner: "0x" + "4".repeat(40), swarmNodeUrl: "https://" + writerHost,
-    swarmGatewayUrl: "https://" + gatewayHost, feedKeyFile: "/fixture/feed", nodeAuthTokenFile: join(runtime, "auth") };
+    swarmGatewayUrl: "https://" + gatewayHost, feedKeyFile: join(runtime, "inputs/feed"),
+    nodeAuthTokenFile: join(runtime, "inputs/auth") };
   const base = {
     installationId, durableScope, releaseRoot: "/fixture/release", schemaPath: "/fixture/release/workerd.capnp",
     stateRoots: { database: "/fixture/db", objects: "/fixture/objects", jobs: "/fixture/jobs",
@@ -47,11 +49,12 @@ function installation(runtime: string, uid: number) {
   const policy = { installationId, generation: 1, origin, live, graph: base, nativeRuntimeDirectory: runtime,
     target: { containers: [{ key: "application", user: uid + ":" + uid }] },
     ingress: { origin, writer, upstream: "https://localhost:8443", upstreamServerName: "upstream.invalid" } };
-  const identities = { hostname: site, durableScope, communityId, swarmTokenSha256: hash(token),
+  const identities = { hostname: site, durableScope, communityId, swarmTokenSha256: hash(writerToken),
     addresses: { "live-feed": "0x" + owner } };
   return { graph: applyWeb2LiveToGraph(base, live).graph, policy, original, activePlan: structuredClone(activePlan),
     originalDigest: nativeDigest(original), identities,
-    admission: { site, origin, serviceIP, feedOwner: "0x" + owner, serviceHash: hash(token) } };
+    playbackTokenFile: join(runtime, "playback"),
+    admission: { site, origin, serviceIP, feedOwner: "0x" + owner, serviceHash: hash(writerToken), playbackHash: hash(token) } };
 }
 function prepare(input: ReturnType<typeof installation>) {
   return preparePrivateLiveService(input as unknown as Parameters<typeof preparePrivateLiveService>[0]);
@@ -63,12 +66,17 @@ test("only matching installed authority yields an uninstalled peer unit for the 
   const args = { node: "/fixture/node", program: "/fixture/" + program, configPath: "/fixture/service.json" };
   const unit = plan.unit(args).split("\n");
   for (const line of ["User=1000", "RuntimeDirectory=fixture/private-live", "RuntimeDirectoryMode=0700",
-    "RuntimeDirectoryPreserve=no", "Restart=on-failure", "RestartSec=5",
+    "RuntimeDirectoryPreserve=no", "Restart=no", "InaccessiblePaths=/run/fixture/inputs", "PrivatePIDs=yes",
     "ExecStart=" + [args.node, args.program, args.configPath, plan.digest].join(" ")]) assert(unit.includes(line), line);
   assert(!unit.includes("[Install]") && !unit.join("").includes(token) && !plan.config.includes(token));
+  assert(!unit.join("").includes(writerToken) && !plan.config.includes(writerToken));
   assert.throws(() => plan.unit({ ...args, configPath: "/fixture/a\nUser=root" }));
   assert.throws(() => prepare(installation("/run/" + "x".repeat(80), 1000)));
   const changes: Array<(input: ReturnType<typeof fixture>) => void> = [
+    x => { x.admission.playbackHash = x.admission.serviceHash; }, x => { x.admission.playbackHash = ""; },
+    x => { x.playbackTokenFile = x.policy.live.nodeAuthTokenFile; },
+    x => { x.playbackTokenFile = x.policy.live.feedKeyFile; },
+    x => { x.playbackTokenFile = "/run/fixture/../inputs/auth"; },
     x => { x.policy.installationId = "other"; }, x => { x.graph.socket = "/run/else/control.sock"; },
     x => { x.activePlan.generation++; }, x => { x.originalDigest = "0".repeat(64); },
     x => { x.identities.durableScope = "0".repeat(64); }, x => { x.admission.feedOwner = "0x" + "5".repeat(40); },
@@ -89,15 +97,35 @@ test("the program binds one fresh reader to the local writer and frees all stall
   const root = mkdtempSync(join(tmpdir(), "live-")), directory = join(root, "private-live");
   const config = join(root, "service.json"), ready = join(directory, "reader.json");
   const input = installation(root, process.geteuid!()), plan = prepare(input);
-  const auth = input.policy.live.nodeAuthTokenFile;
+  const auth = input.playbackTokenFile, writerAuth = input.policy.live.nodeAuthTokenFile;
+  const playlist = "/bzz/" + "1".repeat(64) + "/", segment = "/bzz/" + "2".repeat(64) + "/";
+  const manifest = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n" + segment + "\n#EXT-X-ENDLIST\n";
+  const bytes = Buffer.from([0, 0, 0, 10, 109, 100, 97, 116, 255, 128]);
   const calls: string[] = [];
   let waiting = 0;
   const bee = createServer((req, res) => {
     assert(!req.headers.authorization && !req.headers["x-real-ip"]);
     calls.push(req.method + " " + req.url);
+    if (req.url === playlist) {
+      res.writeHead(200, { "content-type": "application/vnd.apple.mpegurl", "content-length": manifest.length });
+      res.write(manifest.slice(0, 8));
+      res.end(manifest.slice(8));
+      return;
+    }
+    if (req.url === segment) {
+      res.writeHead(200, { "content-type": "video/mp4" });
+      res.write(bytes.subarray(0, 8));
+      res.end(bytes.subarray(8));
+      return;
+    }
     if (req.url === media) {
       waiting++;
       res.once("close", () => { waiting--; });
+      return;
+    }
+    if (req.url === "/stamps/" + reference) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ batchID: reference, exists: true, usable: true }));
       return;
     }
     if (req.url === feed) res.writeHead(200, indices);
@@ -111,6 +139,7 @@ test("the program binds one fresh reader to the local writer and frees all stall
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
+    if (existsSync(join(root, "inputs"))) chmodSync(join(root, "inputs"), 0o700);
     rmSync(root, { force: true, recursive: true });
   });
   await once(bee.listen(0, "127.0.0.1"), "listening");
@@ -118,11 +147,42 @@ test("the program binds one fresh reader to the local writer and frees all stall
   assert(address && typeof address !== "string");
   const proxyModule = "../deploy/bee-writer/bee-proxy.mjs";
   const { startProxy } = await import(proxyModule);
-  const proxy: Server = startProxy({ writerHost, gatewayHost, deniedBatches: [], batchBindingsFile: join(root, "bindings"),
-    sites: [{ id: "fixture", serviceIP, serviceHash: hash(token), feedOwner: owner, allowedOrigins: [origin] }] },
-    { beePort: address.port });
+  const pins = { writerHost, gatewayHost, deniedBatches: [], batchBindingsFile: join(root, "bindings") };
+  writeFileSync(pins.batchBindingsFile, '{"schema":"pirate.bee-proxy-batch-bindings/1","bindings":{}}', { mode: 0o600 });
+  const current = { id: "fixture", serviceIP, serviceHash: hash(writerToken), playbackHash: hash(token),
+    feedOwner: owner, allowedOrigins: [origin] };
+  const older = { id: "older", serviceIP, serviceHash: hash("x".repeat(64)), feedOwner: "9".repeat(40),
+    allowedOrigins: ["https://older.invalid"] };
+  for (const playbackHash of [current.serviceHash, older.serviceHash, "0".repeat(64), "bad"])
+    assert.throws(() => startProxy({ ...pins, sites: [{ ...current, playbackHash }, older] }), /invalid_public_pins/);
+  assert.throws(() => startProxy({ ...pins, sites: [current, { ...older, playbackHash: current.playbackHash }] }),
+    /invalid_public_pins/);
+  const proxy: Server = startProxy({ ...pins, sites: [current, older] }, { beePort: address.port });
   servers.push(proxy);
   await once(proxy, "listening");
+  function direct(path: string, bearer = token, method = "GET", headers: Record<string, string> = {}) {
+    return new Promise<number>((resolve, reject) => {
+      request({ host: "127.0.0.1", port: WRITER_PORT, path, method, agent: false,
+        headers: { host: writerHost, "x-real-ip": serviceIP, authorization: "Bearer " + bearer, ...headers } }, res => {
+        res.resume().on("end", () => resolve(res.statusCode!));
+      }).on("error", reject).end(method === "POST" && path.startsWith("/bzz") ? "sample" : undefined);
+    });
+  }
+  for (const path of ["/health", "/addresses", "/stamps/" + reference, feed.replace(owner, older.feedOwner), chunk + "?x"])
+    assert.equal(await direct(path), 403);
+  assert.equal(await direct(chunk, token, "HEAD"), 403);
+  assert.equal(await direct(chunk, token, "GET", { "x-real-ip": "192.0.2.10" }), 403);
+  assert.equal(await direct(segment, token, "GET", { host: gatewayHost }), 403);
+  assert.equal(await direct("/pirate-writer/bindings-check", token, "POST"), 403);
+  const upload = (bearer: string) => direct("/bzz?name=segment-1.m4s", bearer, "POST",
+    { "swarm-postage-batch-id": reference, "content-type": "video/mp4" });
+  assert.equal(await upload(token), 403);
+  assert.deepEqual(calls, []);
+  assert.equal(await direct("/health", "x".repeat(64)), 200);
+  assert.equal(await direct("/pirate-writer/bindings-check", writerToken, "POST"), 200);
+  assert.equal(await upload(writerToken), 200);
+  assert.deepEqual(calls.splice(0), ["GET /health", "GET /stamps/" + reference, "POST /bzz?name=segment-1.m4s"]);
+  assert.equal(JSON.parse(readFileSync(pins.batchBindingsFile, "utf8")).bindings[reference].site, current.id);
   mkdirSync(directory, { mode: 0o700 });
   writeFileSync(config, plan.config, { mode: 0o600 });
   writeFileSync(auth, token, { mode: 0o600 });
@@ -130,18 +190,32 @@ test("the program binds one fresh reader to the local writer and frees all stall
     for (let i = 0; i < 500 && !condition(); i++) await delay(10);
     assert(condition());
   }
-  function start() {
-    const child = spawn(process.execPath, [program, config, plan.digest], { env: { ...process.env, RUNTIME_DIRECTORY: directory } });
+  const inputs = join(root, "inputs");
+  function start(isolate = true) {
+    const actual = readFileSync(auth, "utf8");
+    const env = { ...process.env, RUNTIME_DIRECTORY: directory };
+    const args = [program, config, plan.digest];
+    // Model the unit's inaccessible inputs directory. The hosted root runner needs a private mount.
+    const child = isolate && process.geteuid!() === 0
+      ? spawn("unshare", ["--mount", "sh", "-ec", 'mount -t tmpfs -o mode=000 none "$1" && shift && exec "$@"',
+        "sh", inputs, process.execPath, ...args], { env })
+      : spawn(process.execPath, args, { env });
     children.add(child);
     let log = "";
     for (const pipe of [child.stdout, child.stderr]) pipe.on("data", bytes => { log += bytes; });
     const done = once(child, "close").then(([code]) => {
       children.delete(child);
-      assert(!log.includes(token));
+      assert(!log.includes(token) && !log.includes(actual) && !log.includes(writerToken));
       return code;
     });
     return { child, done };
   }
+  // Refuse a missing isolation boundary even with the correct playback credential.
+  mkdirSync(inputs, { mode: 0o700 });
+  writeFileSync(writerAuth, writerToken, { mode: 0o600 });
+  assert.equal(await start(false).done, 1);
+  assert(!existsSync(ready));
+  if (process.geteuid!() !== 0) chmodSync(inputs, 0);
   writeFileSync(config, plan.config.replace(owner, "e".repeat(40)));
   assert.equal(await start().done, 1);
   writeFileSync(config, plan.config);
@@ -157,6 +231,7 @@ test("the program binds one fresh reader to the local writer and frees all stall
     return new Promise<{ status: number; body: string; headers: import("node:http").IncomingHttpHeaders }>((resolve, reject) => {
       request({ socketPath: join(directory, "community-live-writer.sock"), path, method, signal, agent: false,
         headers: { host: writerHost } }, res => {
+        res.setEncoding("latin1");
         let body = "";
         res.on("data", bytes => { body += bytes; }).on("error", reject);
         res.on("end", () => resolve({ status: res.statusCode!, body, headers: res.headers }));
@@ -170,7 +245,7 @@ test("the program binds one fresh reader to the local writer and frees all stall
     const { graph, bootId, privateLive } = plan.reader(raw);
     const native = renderFullNativeConfig(graph, "serve", bootId, "/fixture/original", graph.socket,
       false, false, false, false, undefined, undefined, privateLive);
-    assert(!native.includes("LIVE_SWARM_NODE_AUTH_TOKEN") && !native.includes(auth));
+    assert(!native.includes("LIVE_SWARM_NODE_AUTH_TOKEN") && !native.includes(auth) && !native.includes(writerAuth) && !raw.includes(token));
     const value = /name="NATIVE_LIVE_WRITER_JSON",text=("(?:\\.|[^"\\])*")/.exec(native);
     assert(value);
     const identity = JSON.parse(JSON.parse(value[1]!));
@@ -189,11 +264,21 @@ test("the program binds one fresh reader to the local writer and frees all stall
   for (const path of ["/stamps/" + reference, "/wallet", feed.replace(owner, "e".repeat(40))])
     assert.equal((await get(path)).status, 403);
   assert.deepEqual(calls, ["GET " + chunk, "GET " + feed]);
-  for (const cancel of [true, false]) {
+  const list = await get(playlist);
+  assert.equal(list.status, 200);
+  assert.equal(list.body, manifest);
+  const part = await get(list.body.split("\n")[3]!);
+  assert.equal(part.status, 200);
+  assert.deepEqual(Buffer.from(part.body, "latin1"), bytes);
+  assert.deepEqual(calls.slice(2), ["GET " + playlist, "GET " + segment]);
+  // Refill the entire pool after both cancellation and expiry.
+  for (const cancel of [true, false, true]) {
     const controller = new AbortController();
     const pending = Promise.allSettled(Array.from({ length: 16 }, () => get(media, "GET", controller.signal)));
     await until(() => waiting === 16);
     assert.equal((await get(chunk)).status, 429);
+    assert.equal(await direct(chunk), 429);
+    assert.equal(await direct("/stamps/" + reference, writerToken), 200);
     if (cancel) controller.abort();
     for (const result of await pending) {
       if (cancel) assert.equal(result.status, "rejected");
@@ -208,6 +293,7 @@ test("the program binds one fresh reader to the local writer and frees all stall
   mkdirSync(directory, { mode: 0o700 });
   const next = await boot();
   assert.notEqual(next.bootId, first.bootId);
+  assert.equal((await get(playlist)).body, manifest);
   next.child.kill("SIGTERM");
   assert.equal(await next.done, 0);
 });
