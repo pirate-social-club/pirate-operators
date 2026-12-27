@@ -208,11 +208,12 @@ def witness(root, primary, live, mode):
         initial.done.update(verify=dict(plans=str(state / "plans"), release=str(root / "release")),
                             issuer=dict(issuerDigest="4" * 64, trust=dict(keyId="host", spki="fixture")),
                             identities=dict(identities=ids, redirect=dict(tls=layout["tls"])))
+    fresh = mode in ("member-fresh", "member-unconfirmed", "member-conflict", "member-approved", "member-local")
     if mode.startswith("member"):
         initial.done["identities"]["redirect"]["records"] = layout["records"]
         shutil.copytree(member["issuer"], initial.keys / "issuer")
         initial.done["issuer"] = json.loads((initial.keys / "issuer/issuer-public.json").read_bytes())
-        if mode not in ("member-fresh", "member-unconfirmed", "member-conflict", "member-approved"):
+        if not fresh:
             (state / "phone").mkdir(mode=0o700)
             (root / "phone-fixture").rename(state / "phone/address-ed25519.pkcs8.der")
     initial.done["install"] = True
@@ -244,7 +245,7 @@ def witness(root, primary, live, mode):
 
     if mode.startswith("member"):
         selection = initial.keys / "ens/member.json"
-        if mode in ("member-fresh", "member-unconfirmed", "member-conflict", "member-approved"):
+        if fresh:
             # Neither paired names nor delivery of services authorizes phone access.
             key = state / "phone/address-ed25519.pkcs8.der"
             before = journal.read_bytes()
@@ -255,6 +256,17 @@ def witness(root, primary, live, mode):
                 assert not key.parent.exists() and not (state / "provision").exists()
             if mode == "member-fresh":
                 assert "--names" in absent.report.get("next", ""), str(absent.report.get("error"))
+            if mode == "member-local":
+                # Local ENS validation precedes creation. A definite refusal must
+                # still allow a corrected choice on this same installation.
+                invalid = {**member["ensKey"], "label": "self"}
+                run("ens_mirror_config_invalid", ["member-proposal"], asking=True, ensKey=invalid)
+                assert not key.parent.exists() and not selection.exists()
+                run("awaiting_names", ["member-proposal", "review"], asking=True, interrupt="cancel")
+                assert key.is_file() and not selection.exists()
+                run("host_setup_ens_member_required", [])
+                assert not list(selection.parent.iterdir())
+                return
             if mode == "member-conflict":
                 key.parent.mkdir(mode=0o700)
                 (root / "phone-fixture").rename(key)

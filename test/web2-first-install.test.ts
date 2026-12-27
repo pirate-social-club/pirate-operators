@@ -96,7 +96,7 @@ async function prepare(path: string) {
 
 for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["primary", "base"], ["closed", "live"],
   ["member", "live"], ["member-fresh", "live"], ["member-unconfirmed", "live"], ["member-conflict", "live"],
-  ["member-approved", "live"], ["member-pause", "live"], ["member-key", "live"],
+  ["member-approved", "live"], ["member-local", "live"], ["member-pause", "live"], ["member-key", "live"],
   ["member-visible", "live"], ["member-empty", "live"],
   ...["first", "retry"].flatMap(stage => ["self", "dot", "dots", "ipns", "rpc"].map(field =>
     [`member-${stage}-${field}`, "live"])),
