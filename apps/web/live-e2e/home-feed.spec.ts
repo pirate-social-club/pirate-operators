@@ -926,15 +926,20 @@ for (const [screen, viewport] of Object.entries(screens)) {
         hold: { path, until },
         pages: [VIDEOS.slice(0, 1), [], VIDEOS.slice(1, 2)],
       });
-      await page.goto(site.origin);
-      await plays(page, 1).toBe(true);
-      await expect.poll(() => site.requests.includes(path)).toBe(true);
-      await page.evaluate(() => location.assign("/#/community"));
-      await expect(videos(page)).toHaveCount(0);
-      const answered = page.waitForResponse((res) => res.url().endsWith(path));
-      answer();
-      await (await answered).finished();
+      try {
+        await page.goto(site.origin);
+        await plays(page, 1).toBe(true);
+        await expect.poll(() => site.requests.includes(path)).toBe(true);
+        // Leaving aborts the held read before the server can answer it.
+        const cancelled = page.waitForEvent("requestfailed", req => req.url() === site.origin + path);
+        await page.evaluate(() => location.assign("/#/community"));
+        await expect(videos(page)).toHaveCount(0);
+        expect((await cancelled).failure()?.errorText).toBe("net::ERR_ABORTED");
+      } finally {
+        answer();
+      }
       await page.waitForTimeout(500);
+      expect(site.requests.filter(request => request === path)).toHaveLength(1);
       expect(site.requests).not.toContain("/api/media/feed?cursor=2");
     });
 
