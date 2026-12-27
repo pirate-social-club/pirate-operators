@@ -36,6 +36,7 @@ import {
   requireOwnerGrantTime,
   type OwnerBudgetGrant,
 } from "../../packages/release/owner-grant.ts";
+import { bucketOf } from "./community-media-storage.ts";
 import { pinRefusalStatus } from "./pin-refusal.ts";
 import type {
   CommunityPinExecutorInputs,
@@ -77,6 +78,8 @@ CREATE TABLE IF NOT EXISTS pin_removals_impossible(
 CREATE TABLE IF NOT EXISTS video_pin_removals_unconfirmed(
   operation_id TEXT PRIMARY KEY, since INTEGER NOT NULL
 );`;
+
+export const unverifiedBucket = "unverified-bucket:";
 
 /** Bare operation IDs in pin_returned_doubt also cover unpublished work.
  * These separate keys are written only from the posted application record.
@@ -178,6 +181,11 @@ export async function freeRefusedPin(
   return updated!.meta.changes === 1;
 }
 
+async function unknownBucket(db: D1Database, id: string): Promise<never> {
+  await db.prepare("INSERT OR IGNORE INTO pin_returned_doubt VALUES(?)").bind(unverifiedBucket + id).run();
+  throw new CommunityError("community_storage_bucket_unverified", 503);
+}
+
 /** A held purchase owns the address from the application, never the one
  * from its disputed row. An unbound root still forbids deletion, but cannot
  * take over responsibility for the last real reference. */
@@ -190,12 +198,21 @@ export async function sharedRoot(db: D1Database, id: string, uri: string) {
     return true;
   }
   const { results } = await db.prepare(
-    `SELECT f.provider_receipt_json,f.result_json FROM funded_pins f
+    `SELECT f.provider_receipt_json,f.result_json,other.bucket,
+       (SELECT bucket FROM pin_storage_buckets WHERE operation_id=?) AS own
+     FROM funded_pins f LEFT JOIN pin_storage_buckets other ON other.operation_id=f.operation_id
      WHERE f.operation_id<>? AND f.state<>'prepared' AND json_extract(f.intent_json,'$.uri')=?
        AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=f.operation_id)
        AND NOT EXISTS(SELECT 1 FROM pin_returned_doubt d WHERE d.operation_id=? || f.operation_id)`,
-  ).bind(id, uri, videoHold.purchase).all<{ provider_receipt_json: string | null; result_json: string | null }>();
-  return results.some(row => row.result_json !== null || pinRefusalStatus(row.provider_receipt_json) === null);
+  ).bind(id, id, uri, videoHold.purchase).all<{
+    provider_receipt_json: string | null; result_json: string | null; own: string | null; bucket: string | null;
+  }>();
+  const owners = results.filter(row => row.result_json !== null || pinRefusalStatus(row.provider_receipt_json) === null);
+  if (owners.some(row => row.bucket === row.own)) return true;
+  // A legacy purchase could be in this bucket too. Neither delete its file
+  // nor transfer responsibility to it across an unknown boundary.
+  if (owners.some(row => !row.bucket || !row.own)) return unknownBucket(db, id);
+  return false;
 }
 
 /** Also removes the files of songs, under the same records. */
@@ -206,11 +223,16 @@ export async function removeRoot(
   confirmed: boolean,
   token: string,
   send: IpfsTransport,
-  now: () => number = Date.now,
+  input: Pick<CommunityPinExecutorInputs, "vault" | "now">,
 ) {
+  const now = input.now ?? Date.now;
   // Song withdrawals also reach this function. Never delete a root that
   // a posted video still owns, even if its funded row was lost.
   insist(!await hasDoubt(db, videoHold.root("ipfs://" + cid)), "video_unpin_pending", 503);
+  if (input.vault.isReturning()) {
+    const bucket = await db.prepare("SELECT bucket FROM pin_storage_buckets WHERE operation_id=?").bind(id).first<string>("bucket");
+    if (!bucket || bucket !== bucketOf(token)) return unknownBucket(db, id);
+  }
   const ask = (verb: "ls" | "rm") =>
     send(
       new Request(
@@ -479,7 +501,7 @@ export function videoPins(
                 settled,
                 token,
                 send,
-                input.now,
+                input,
               ),
             await input.vault.removalGeneration(row.generation),
           );

@@ -135,7 +135,7 @@ export async function removeSongPin(
         settled = since !== null && since < now - LATE_ADD_MS;
       }
       if (row.generation <= (await bucketsGone(db, input)).through) await removalImpossible(db, id);
-      else await input.vault.useToken((token) => removeRoot(db, id, uri.slice(7), settled, token, send, input.now),
+      else await input.vault.useToken((token) => removeRoot(db, id, uri.slice(7), settled, token, send, input),
         await input.vault.removalGeneration(row.generation));
     }
   }

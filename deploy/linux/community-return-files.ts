@@ -97,7 +97,7 @@ function storedRoots(state: string, names: string[]) {
   const hasTable = (db: DatabaseSync, name: string) =>
     !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
 
-  let gone = 0;
+  let gone = 0, bucket: string | undefined;
   const setupNewest: string[] = [];
   const setupOldest: string[] = [];
   const audioOldest: string[] = [];
@@ -116,6 +116,12 @@ function storedRoots(state: string, names: string[]) {
         gone = Number(
           db.prepare("SELECT COALESCE(max(through), 0) AS gone FROM pin_buckets_gone").get()!.gone ?? 0,
         );
+      }
+      if (hasTable(db, "pin_storage_buckets") && hasTable(db, "pin_credentials")) {
+        const row = db.prepare(`SELECT b.bucket FROM pin_storage_buckets b
+          JOIN pin_credentials c USING(operation_id)
+          WHERE c.generation>? AND b.bucket IS NOT NULL ORDER BY c.generation DESC LIMIT 1`).get(gone);
+        if (row) bucket = String(row.bucket);
       }
       if (hasTable(db, "funded_pins")) {
         const kept = hasTable(db, "video_pin_removals")
@@ -210,7 +216,7 @@ function storedRoots(state: string, names: string[]) {
       if (roots.size >= RETURN_ROOT_SAMPLE_LIMIT) break;
     }
   }
-  return [...roots];
+  return { roots: [...roots], bucket };
 }
 /** The highest token number in the copy. The tokens are not in it, and a new
  * server counts from 1 again, so an old number would name nothing or another token. */
@@ -371,10 +377,10 @@ export async function placeCommunityReturn(input: {
   const highest = lastToken(join(opened, "state"), names.state), last = highest > 1 ? highest : 0;
   // Keep the generation high-water mark, but never sample a disputed
   // purchase as evidence that the first new token names the same bucket.
-  const roots = storedRoots(input.state, names.state);
-  if (last || roots.length) {
+  const { roots, bucket } = storedRoots(input.state, names.state);
+  if (highest || roots.length || bucket) {
     const target = join(input.state, "wizard/community-media-vault", RETURNED_TOKENS);
-    await write(target, { text: JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last, roots } satisfies ReturnedTokens) });
+    await write(target, { text: JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last, roots, bucket } satisfies ReturnedTokens) });
     written.state.push(target);
   }
   // The old token is revoked and is not in the copy. The storage node gets a new one.

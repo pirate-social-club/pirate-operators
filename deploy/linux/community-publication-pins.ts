@@ -27,7 +27,7 @@ import {
 } from "../../packages/community/ipfs.ts";
 import { holdsPin } from "../../packages/community/pin-missing.ts";
 import { ipfsUri } from "../../packages/community/manifest-core.ts";
-import type { CommunityMediaStorage } from "./community-media-storage.ts";
+import { bucketOf, type CommunityMediaStorage } from "./community-media-storage.ts";
 import {
   ownerReleaseFetch,
   type OwnerReleaseService,
@@ -69,6 +69,9 @@ export interface CommunityPinExecutorInputs {
 
 const SCHEMA = `
 ${videoPinSchema}
+CREATE TABLE IF NOT EXISTS pin_storage_buckets (
+  operation_id TEXT PRIMARY KEY, bucket TEXT
+);
 CREATE TABLE IF NOT EXISTS pin_credentials (
   operation_id TEXT PRIMARY KEY, generation INTEGER NOT NULL CHECK(generation>0)
 );
@@ -747,6 +750,7 @@ export async function openCommunityPinExecutor(
               // Commit bucket selection, send time and exclusive add ownership in one transaction.
               const claimable =
                 "EXISTS(SELECT 1 FROM funded_pins WHERE operation_id=? AND state='prepared' AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=funded_pins.operation_id) AND NOT EXISTS(SELECT 1 FROM pin_returned_doubt d WHERE d.operation_id=funded_pins.operation_id))";
+              const bucket = bucketOf(token);
               const rows = await db.batch([
                 db
                   .prepare(
@@ -762,6 +766,12 @@ export async function openCommunityPinExecutor(
                 ON CONFLICT(operation_id) DO UPDATE SET sent_at=excluded.sent_at`,
                   )
                   .bind(operationId, nowMs(), operationId),
+                // Bind only a new dispatch. A later reconciliation cannot supply
+                // a missing name on behalf of the storage that received it.
+                db.prepare(`INSERT INTO pin_storage_buckets(operation_id,bucket)
+                  SELECT ?,? WHERE ${claimable}
+                  ON CONFLICT(operation_id) DO UPDATE SET bucket=excluded.bucket`)
+                  .bind(operationId, bucket ?? null, operationId),
                 db
                   .prepare(
                     `UPDATE funded_pins SET state='running',provider_receipt_json=NULL
@@ -772,7 +782,7 @@ export async function openCommunityPinExecutor(
                   )
                   .bind(operationId),
               ]);
-              if (rows[2]!.results.length !== 1) return false;
+              if (rows[3]!.results.length !== 1) return false;
               insist(
                 (await generationForOperation()) === generation,
                 "community_pin_generation_changed",

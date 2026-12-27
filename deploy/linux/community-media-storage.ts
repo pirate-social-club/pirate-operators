@@ -89,7 +89,7 @@ const counted = (check: { pinCount?: number; responseSha256?: string }) =>
     : { pinCount: check.pinCount, responseSha256: check.responseSha256 };
 /** The bucket that a Filebase token names. A token is the account's key pair and the
  * bucket, joined by colons, in base64. Nothing if this one does not look so. */
-function bucketOf(token: string) {
+export function bucketOf(token: string) {
   const text = Buffer.from(token, "base64").toString("latin1");
   if (Buffer.from(text, "latin1").toString("base64").replace(/=+$/, "") !== token.replace(/=+$/, "")) return undefined;
   return /^[!-9;-~]+:[!-9;-~]+:([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])$/.exec(text)?.[1];
@@ -122,12 +122,14 @@ const fileName = (generation: number) =>
 /** Written by a return. The pin journals came back with token numbers up to
  * `last`, and the tokens themselves did not. `last` is 0 if the only number was
  * 1, which the first token here gets again. `roots` are files that the lost
- * site had stored: the first token must see one of them. */
+ * site had stored. They can help select a key for an older copy but cannot
+ * establish which bucket received a purchase. */
 export const RETURNED_TOKENS = "returned-tokens.json";
 export interface ReturnedTokens {
   schema: "pirate.community-media-returned-tokens/1";
   last: number;
   roots?: string[];
+  bucket?: string;
 }
 const observationName = (sequence: number) =>
   evidenceId(CREDENTIAL_ID) + "-observation-" + sequence + ".json";
@@ -169,6 +171,7 @@ export async function createCommunityMediaStorage(
       (returned.schema === "pirate.community-media-returned-tokens/1" &&
         Number.isSafeInteger(returned.last) &&
         returned.last >= 0 &&
+        (returned.bucket === undefined || (typeof returned.bucket === "string" && /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(returned.bucket))) &&
         (returned.roots === undefined ||
           (Array.isArray(returned.roots) &&
             returned.roots.every((root) => typeof root === "string" && /^[A-Za-z0-9]+$/.test(root))))),
@@ -399,10 +402,17 @@ export async function createCommunityMediaStorage(
           if (bucketOf(token) !== currentBucket) return { state: "other-bucket", bucket: currentBucket };
         }
       }
-      // The first token after a return stands in for the lost ones for good. One
-      // of another bucket would never find their files, and could not be corrected.
+      // The first key after a return stands in for the lost ones. A legacy
+      // sample allows setup to proceed, but cannot authorize a removal.
       let oldBucketGone: CipherRecord["oldBucketGone"];
-      if (!list.length && lostRoots.length) {
+      if (!list.length && returned?.bucket) {
+        // A different bucket may also have a copy of any sampled file.
+        const candidate = bucketOf(token);
+        if (candidate !== returned.bucket) {
+          if (!oldStorageGone) return candidate ? { state: "other-bucket", bucket: returned.bucket } : { state: "other-bucket" };
+          oldBucketGone = { notRemoved: input.openRemovals?.() ?? [] };
+        }
+      } else if (!list.length && lostRoots.length) {
         let seen = false;
         for (let at = 0; at < lostRoots.length; at += RETURN_CHECK_BATCH_SIZE) {
           const results = await Promise.all(

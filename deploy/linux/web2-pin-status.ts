@@ -3,7 +3,7 @@ import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
-import { videoHold } from "./community-video-pins.ts";
+import { unverifiedBucket, videoHold } from "./community-video-pins.ts";
 import { privateDirectory } from "./backend-state.ts";
 import type { TrustAnchor } from "./installed-records.ts";
 import { readInstalledWeb2Runtime } from "./web2-installed-runtime.ts";
@@ -23,6 +23,7 @@ export type PinJournalStatus = { providerPresenceChecked: false } & (
       uncertain: number;
       confirmed: number;
       protectedRemovals?: number;
+      unverifiedBucketRemovals?: number;
       pendingRemovals: number;
       completedRemovals: number;
       reservedHolds: number;
@@ -56,17 +57,19 @@ async function hasSidecars(file: string) {
 export function removalCounts(db: DatabaseSync, hasRemovals: boolean) {
   if (!hasRemovals) return { pendingRemovals: 0, completedRemovals: 0 };
   const doubt = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pin_returned_doubt'").get();
-  const held = doubt ? "EXISTS (SELECT 1 FROM pin_returned_doubt d WHERE d.operation_id=? || r.operation_id)" : "0";
+  const marked = doubt ? "EXISTS (SELECT 1 FROM pin_returned_doubt d WHERE d.operation_id=? || r.operation_id)" : "0";
   const row = db.prepare(`
-    WITH withdrawals AS (SELECT completed, ${held} AS held FROM video_pin_removals r)
+    WITH withdrawals AS (SELECT completed, ${marked} AS held, ${marked} AS unverified FROM video_pin_removals r)
     SELECT count(*) FILTER (WHERE held) protected,
            count(*) FILTER (WHERE NOT held AND completed=0) pending,
+           count(*) FILTER (WHERE NOT held AND completed=0 AND unverified) missingBucket,
            count(*) FILTER (WHERE NOT held AND completed=1) completed,
            count(*) FILTER (WHERE completed NOT IN (0,1)) invalid
-    FROM withdrawals`).get(...(doubt ? [videoHold.purchase] : []))!;
+    FROM withdrawals`).get(...(doubt ? [videoHold.purchase, unverifiedBucket] : []))!;
   assert(row.invalid === 0);
   return {
     pendingRemovals: Number(row.pending), completedRemovals: Number(row.completed),
+    ...(row.missingBucket ? { unverifiedBucketRemovals: Number(row.missingBucket) } : {}),
     ...(row.protected ? { protectedRemovals: Number(row.protected) } : {}),
   };
 }
