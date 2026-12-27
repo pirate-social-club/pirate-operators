@@ -112,7 +112,7 @@ export function CommunityPostCard(props: {
         {(live) => (
           <>
             <Type class="break-words text-xl leading-7" variant="h3">
-              <Show when={(!publicService || memberGeneration) && props.titleHref} fallback={live().title}>
+              <Show when={(!publicService || !!memberGeneration) && props.titleHref} fallback={live().title}>
                 {(href) => (
                   <a
                     href={href()}
