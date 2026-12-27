@@ -5,6 +5,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
 import { extname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { memberInstall, pageOrigin, ipv4 } from "./member-install.ts";
 import { createPhoneKey } from "../../deploy/linux/phone-address.ts";
 import { openPhoneEntrance, primaryStartupGate, publicIngressFrom, renderPublicIngress } from "../../deploy/linux/public-ingress.ts";
 import { openSharedIngressFiles, withoutCapabilities } from "../../deploy/linux/shared-ingress.ts";
@@ -12,34 +13,19 @@ import type { ingressFixture } from "./linux-web2-installation.ts";
 import { phoneIssuer } from "./phone-issuer.ts";
 import { sharedLeaf } from "./shared-ingress.ts";
 
-export const host = "site.eth.limo", pageOrigin = "https://" + host;
-const ipv4 = "192.0.2.1";
+export { pageOrigin };
+export const host = new URL(pageOrigin).hostname;
 export const service = "https://" + ipv4;
-
-async function pack(root: string, communityId: string, canonical: string, publicKey: string) {
-  const sourceCommit = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-  const bundle = join(root, "bundle"), out = join(root, "packed");
-  const built = execFileSync(process.execPath, ["--input-type=module", "-e", `
-    import { buildMemberBundle } from "./scripts/build-member-bundle.ts";
-    console.log(JSON.stringify(await buildMemberBundle({ sourceCommit: process.argv[1], outDir: process.argv[2] })));
-  `, sourceCommit, bundle], { cwd: "apps/web", encoding: "utf8" });
-  const { version, inventorySha256 } = JSON.parse(built.trim().split("\n").at(-1)!);
-  const receipt = JSON.parse(execFileSync(process.execPath, [join(bundle, "pack-member.mjs"),
-    "--bundle", bundle, "--out-dir", out, "--inventory-sha256", inventorySha256,
-    "--source-commit", sourceCommit, "--version", version, "--canonical-origin", canonical,
-    "--community-id", communityId, "--service", service, "--generation", "2", "--revision", "2",
-    "--public-key", publicKey], { cwd: root, env: { PATH: "" }, encoding: "utf8" }));
-  assert.equal(receipt.service, service);
-  assert.equal(receipt.communityId, communityId);
-  return { site: join(out, "site"), rootCid: receipt.rootCid as string };
-}
 
 // Serve the unmodified pack on an isolated HTTPS subdomain. Chrome maps the
 // subdomain to this socket. All requests to the service go to Caddy.
 export async function memberSite(f: Awaited<ReturnType<typeof ingressFixture>>, communityId: string, origin: string) {
   const name = new URL(origin).hostname;
   const publicKey = await createPhoneKey(f.ingress.dataDirectory);
-  const { site, rootCid } = await pack(f.root, communityId, origin, publicKey);
+  const cleanup: (() => Promise<void>)[] = [];
+  const installer = await memberInstall({ after(fn) { cleanup.push(fn); } }, communityId, publicKey);
+  const { site, rootCid, admission } = await installer.install();
+  assert.equal(admission.canonicalOrigin, origin);
   const leaf = await sharedLeaf(f.root, "DNS:" + host, host);
   const types: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css",
     ".woff2": "font/woff2", ".svg": "image/svg+xml", ".png": "image/png", ".json": "application/json" };
@@ -79,6 +65,7 @@ export async function memberSite(f: Awaited<ReturnType<typeof ingressFixture>>, 
     if (child.exitCode === null) child.kill("SIGTERM");
     await exited;
     issuer.close();
+    for (const remove of cleanup) await remove();
     await phone.close();
     gate.dispose();
     await Promise.all(files.map(file => file.close()));
