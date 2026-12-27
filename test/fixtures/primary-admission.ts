@@ -7,7 +7,7 @@ import { canonicalProfile, profileDigest } from "../../deploy/linux/profile-cano
 import { chmod, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { once } from "node:events";
 import { request } from "node:https";
-import { execFile } from "node:child_process";
+import { execFile, fork } from "node:child_process";
 import { promisify } from "node:util";
 import { registerHooks } from "node:module";
 import { join } from "node:path";
@@ -50,8 +50,11 @@ try {
   const setup = await hostedOriginFixture({ after(fn) { cleanup.push(fn); } });
   const primaryChoice = { hostnameMode: "hns-primary" as const, hostname };
   const mode = process.argv[2];
+  const returned = ["return", "current", "blocked"].includes(mode ?? "");
+  const interrupted = mode === "slow" || mode === "sent";
+  const recovery = returned || interrupted || ["first", "covered", "advanced"].includes(mode ?? "");
   const restored = ["matching", "newer", "changed", "interrupted", "delayed"].includes(mode ?? "");
-  const replacement = restored || ["move", "outdated", "lost"].includes(mode ?? "");
+  const replacement = recovery || restored || ["move", "outdated", "lost"].includes(mode ?? "");
   const registration = mode === "funded" || mode === "unfunded";
   const publisher = privateKeyToAccount(generatePrivateKey());
   const address = publisher.address.toLowerCase() as Hex;
@@ -61,6 +64,7 @@ try {
   const statusTimes: number[] = [];
   let status: object | undefined, delivery: unknown;
   let offline = false;
+  let pauseStatus: (() => Promise<void>) | undefined;
   const transport: typeof fetch = async (url, init) => {
     const path = new URL(String(url)).pathname;
     if (path === "/prepare") return setup.inputs.transport!(url, init);
@@ -74,6 +78,7 @@ try {
     }
     assert.equal(path, "/status");
     statusTimes.push(performance.now());
+    await pauseStatus?.();
     if (offline) throw Error("status unavailable");
     return Response.json({ ...status, primaryApproval: delivery });
   };
@@ -88,7 +93,9 @@ try {
   const journal = await setup.read();
   assert.equal(journal.request.origin, origin);
   assert.deepEqual([setup.attempts.length, setup.pins.length, setup.preparations.length], [0, 1, 1]);
-  assert.equal((await setup.open(inputs)).snapshot().primaryApproval, "hns_primary_approval_missing");
+  const reopened = await setup.open(inputs);
+  assert.equal(reopened.snapshot().primaryApproval, "hns_primary_approval_missing");
+  await reopened.settled();
   results.push("prepared");
 
   const { communityId, installationId } = journal.plan.config;
@@ -106,7 +113,13 @@ try {
     }).once("error", reject).end();
   });
   let holdListener = false, failedReads = 0;
+  let members: "closed" | "wrong" | "open" = "open";
   f.setApplicationHandler((req, res) => {
+    if (req.url === "/api/public/community" && members !== "open") {
+      if (members === "closed") res.writeHead(503).end();
+      else res.end(JSON.stringify({ communityId: "0x" + "f".repeat(64) }));
+      return;
+    }
     if (holdListener && req.url === "/.well-known/pirate-client.json") {
       failedReads++;
       res.writeHead(503).end();
@@ -147,16 +160,109 @@ try {
     assert(!Object.hasOwn(initial, "primaryRecheck"));
     await page.settled();
     const prior = { ipv4: "192.0.2.14", hostFingerprint: "2".repeat(64) };
-    delivery = first.sign({ ...body, ...prior });
-    await acceptPrimaryApproval(site(prior), ids, delivery);
+    const original = first.sign({ ...body, ...prior });
+    const newer = next.sign({ ...body, ...prior, sequence: 7 });
+    const current = next.sign({ ...body, sequence: 7 });
+    const queuePath = join(wizard, "primary-recheck.json");
+    let installationApprovals = 0, replacementApprovals = 0;
+    const prompts = new Set<string>();
+    const planId = "web2-" + ids.enrollmentId.slice(2);
+    const install = async (web2: typeof page) => {
+      const plan = await web2.send("installation-prepare", { revision: web2.snapshot().revision });
+      assert(plan.installationChallenge && !plan.installationApproved);
+      const installed = await web2.send("install", { revision: plan.revision, planId,
+        planDigest: plan.installPlan!.planDigest, approved: true, installationSignature: "0x02" });
+      assert.equal(installed.observation?.state, "running");
+    };
+    const installPort: typeof setup.inputs.installation = {
+      ...setup.inputs.installation!,
+      async prepare() {
+        const c = journal.plan.config;
+        return { planId, installationId: "test-host", planDigest: "d".repeat(64),
+          binding: { generation: 1, planId, durableScope: "1".repeat(64), hostFingerprint: placement.hostFingerprint,
+            releaseArtifactDigest: ("0x" + "2".repeat(64)) as Hex, releaseSourceDigest: ("0x" + "3".repeat(64)) as Hex,
+            targetDigest: "4".repeat(64) },
+          summary: { communityId, origin, name: c.app.label, controller: c.controller, publisher: c.publisher,
+            registrationTransaction: tx as Hex, verifiedListing: false, namesEnabled: false, learningEnabled: false, danceEnabled: false } };
+      },
+      async checkRegisteredApproval(_, commitment) {
+        assert.equal(commitment.controllerSignature, "0x02");
+        installationApprovals++;
+      },
+      async apply(selection) {
+        assert((await setup.read()).installationCommitment);
+        return { ...selection, installationId: "test-host", state: "running" };
+      },
+    };
+    const options = { ...inputs, returned, installation: installPort };
+    if (mode !== "first") await acceptPrimaryApproval(site(prior), ids, original);
+    delivery = mode === "first" ? undefined : original;
+    if (returned) {
+      const { returnedJournal } = await import("../../deploy/linux/community-return-files.ts");
+      const restoredJournal = returnedJournal(await readFile(setup.journal, "utf8"));
+      await writeFile(setup.journal, JSON.stringify(restoredJournal) + "\n");
+      if (mode === "blocked") await chmod(wizard, 0o500);
+      for (const value of [mode === "current" ? current : mode === "blocked" ? original : newer,
+        other.sign({ ...body, ...prior, sequence: 10 }), first.sign({ ...body, ...prior, sequence: 11,
+          installationId: "0x" + "a".repeat(64) }), { ...body, ...prior, sequence: 12 }]) {
+        delivery = value;
+        const before = statusTimes.length;
+        const pre = await setup.open(options);
+        assert(pre.snapshot().returned && !pre.snapshot().observation);
+        for (let i = 0; i < 100 && statusTimes.length === before && mode !== "current"; i++) await delay(10);
+        if (mode === "current") {
+          for (let i = 0; i < 100 && await primaryAdmission(p, ids); i++) await delay(10);
+          assert.equal(await primaryAdmission(p, ids), null);
+        } else assert(statusTimes.length > before);
+        await pre.settled();
+        assert.equal(pre.snapshot().primaryRecheck, undefined, "installation must come first");
+        if (mode !== "return") break;
+      }
+      delivery = original;
+    }
+    if (mode === "first" || returned) {
+      const startup = await setup.open(options);
+      await install(startup);
+      await startup.settled();
+      assert.equal(installationApprovals, 1);
+      if (mode === "first") delivery = first.sign({ ...body, sequence: 1 });
+      if (mode === "first" || mode === "current") members = "closed";
+    }
     const listener = await launch();
     holdListener = mode === "delayed";
-    const newer = next.sign({ ...body, ...prior, sequence: 7 });
-    if (mode === "matching") delivery = next.sign({ ...body, sequence: 7 });
+    if (mode === "matching") delivery = current;
     if (mode === "newer" || mode === "interrupted") delivery = newer;
-    const prompts = new Set<string>();
+    let interruptedRequest: object | undefined;
+    if (interrupted) {
+      const child = fork(join(import.meta.dirname, "primary-interrupt.ts"));
+      const { policy, deployment, configuration, hostInstallationId, notice } = setup.inputs;
+      try {
+        const messages: any[] = [];
+        child.on("message", value => messages.push(value));
+        child.send({ mode, trust: [first.trust, next.trust], directory: setup.directory,
+          status: { ...status, primaryApproval: original }, now: setup.state.now,
+          settings: { policy, deployment, configuration, hostInstallationId, notice, primaryChoice, primaryIngress: p } });
+        for (let i = 0; i < 300 && messages.length < 2 && child.exitCode === null; i++) await delay(25);
+        assert.equal(messages.length, 2);
+        const [{ prompt }, event] = messages;
+        assert.equal(prompt.previousSequence, "4");
+        prompts.add(prompt.nonce);
+        replacementApprovals++;
+        interruptedRequest = { schema: "pirate.hns-primary-recheck/1", message: prompt, controllerSignature: "0x1234" };
+        assert.equal(event.path, mode === "slow" ? "/status" : "/primary-recheck");
+        if (mode === "slow") await delay(30100);
+        else posts.push({ at: Date.now(), bytes: event.bytes });
+        assert.equal(messages.length, 2);
+      } finally {
+        if (child.exitCode === null) { child.kill("SIGKILL"); await once(child, "exit"); }
+      }
+      assert.deepEqual(JSON.parse(await readFile(queuePath, "utf8")).request, interruptedRequest);
+      delivery = mode === "sent" ? newer : original;
+      reply = () => Response.json({ schema: "pirate.hns-primary-recheck-result/1",
+        enrollmentId: ids.enrollmentId, primaryApproval: next.sign({ ...body, sequence: 5 }) });
+    }
     const mount = async () => {
-      const web2 = await setup.open(inputs);
+      const web2 = await setup.open(options);
       const server = createWizardServer(undefined, "", { infisical: false, cloudflare: false },
         { web2, authorizeWeb2: async req => { assert.equal(req.headers.cookie, "fixture=paired"); } });
       server.listen(0, "127.0.0.1");
@@ -188,8 +294,9 @@ try {
       assert.fail("missing replacement state " + state);
     };
     try {
-      assert.equal(await read("/"), 503);
-      if (!restored) {
+      if (members === "closed") assert.equal(await read("/api/public/community"), 503);
+      else if (!interrupted) assert.equal(await read("/"), 503);
+      if (!restored && !recovery) {
         assert.equal((await ui.state()).view.primaryRecheck?.state, "required");
         await ui.close();
         ui = await mount();
@@ -214,6 +321,7 @@ try {
         const signed = { nonce, controllerSignature: "0x1234" };
         assert(!(await ui.submit(snapshot, { ...signed, ipv4: prior.ipv4 })).ok);
         assert(!(await ui.submit(snapshot, { ...signed, nonce: "0x" + "a".repeat(64) })).ok);
+        replacementApprovals++;
         const response = await ui.submit(snapshot, signed);
         assert.equal(response.status, 200);
         assert(!(await response.text()).includes(signed.controllerSignature));
@@ -224,7 +332,69 @@ try {
         { status, headers: { "Retry-After": "2" } });
       const success = (sequence: number) => Response.json({ schema: "pirate.hns-primary-recheck-result/1",
         enrollmentId: ids.enrollmentId, primaryApproval: next.sign({ ...body, sequence }) });
-      if (mode === "matching") {
+      if (mode === "return") {
+        for (const problem of ["stale", "missing", "offline"]) {
+          offline = problem === "offline";
+          delivery = problem === "stale" ? original : undefined;
+          const state = (await ui.state()).view.primaryRecheck;
+          assert.equal(state?.state, "checking", problem);
+          assert.equal(state.challenge, null);
+          await ui.close();
+          if (problem !== "offline") ui = await mount();
+        }
+        offline = false;
+        delivery = newer;
+        ui = await mount();
+        reply = () => success(8);
+        await request("required", 7);
+      } else if (mode === "first" || mode === "current" || mode === "blocked") {
+        if (mode !== "blocked") {
+          for (let i = 0; i < 200 && await primaryAdmission(p, ids); i++) await delay(25);
+          assert.equal(await primaryAdmission(p, ids), null);
+        }
+        for (let i = 0; i < 2; i++) {
+          assert.equal(await read("/api/public/community"), 503);
+          const view = (await ui.state()).view;
+          assert.equal(view.observation.state, "running");
+          assert.equal(view.primaryReady, false);
+          assert(!view.primaryRecheck?.challenge);
+          if (mode === "blocked") assert.equal(view.primaryApproval, "hns_primary_approval_unreadable");
+          await assert.rejects(readFile(queuePath), { code: "ENOENT" });
+          if (!i) { await ui.close(); ui = await mount(); }
+        }
+        if (mode === "blocked") {
+          await chmod(wizard, 0o700);
+          reply = () => success(5);
+          await request("required", 4);
+        } else {
+          members = "wrong";
+          await opened();
+          assert.equal((await ui.state()).view.primaryReady, false);
+          members = "open";
+        }
+      } else if (mode === "covered" || mode === "advanced") {
+        const stale = await waitFor("required");
+        const gate = Promise.withResolvers<void>(), started = Promise.withResolvers<void>();
+        pauseStatus = () => { started.resolve(); return gate.promise; };
+        replacementApprovals++;
+        const pending = ui.submit(stale, { nonce: stale.view.primaryRecheck.challenge.message.nonce, controllerSignature: "0x1234" });
+        await started.promise;
+        delivery = mode === "covered" ? current : newer;
+        pauseStatus = undefined;
+        gate.resolve();
+        const answer = await pending;
+        assert.equal(answer.status, mode === "covered" ? 200 : 409);
+        assert.equal(posts.length, 0);
+        if (mode === "advanced") {
+          reply = () => success(8);
+          await request("required", 7);
+        }
+      } else if (interrupted) {
+        await opened();
+        assert.equal(posts.length, mode === "sent" ? 2 : 1);
+        assert.deepEqual(JSON.parse(posts[0]!.bytes), interruptedRequest);
+        assert.equal(new Set(posts.map(post => post.bytes)).size, 1);
+      } else if (mode === "matching") {
         for (let i = 0; i < 200; i++) {
           const view = (await ui.state()).view;
           assert.equal(prompts.size, 0, "no prompt for a matching signed status");
@@ -316,7 +486,17 @@ try {
       results.push("requested");
       await opened();
       assert.equal((await ui.state()).view.primaryRecheck, undefined);
-      if (restored) {
+      if (recovery) {
+        const quiet = mode === "first" || mode === "current";
+        const count = quiet ? 0 : mode === "advanced" ? 2 : 1;
+        assert.equal(prompts.size, count);
+        assert.equal(replacementApprovals, count);
+        assert.equal(posts.length, quiet || mode === "covered" ? 0 : mode === "sent" ? 2 : 1);
+        const sequence = mode === "first" ? 1 : mode === "current" || mode === "covered" ? 7 :
+          mode === "return" || mode === "advanced" ? 8 : 5;
+        assert.equal(JSON.parse(await readFile(join(wizard, "primary-approval.json"), "utf8")).body.sequence, sequence);
+        assert.equal((await ui.state()).view.primaryReady, true);
+      } else if (restored) {
         assert.equal(prompts.size, mode === "matching" ? 0 : mode === "changed" ? 2 : 1);
         assert.equal(posts.length, mode === "matching" || mode === "interrupted" ? 0 : 1);
         const revision = mode === "matching" ? 7 : mode === "delayed" ? 5 : 8;
@@ -336,7 +516,7 @@ try {
       assert.equal((await ui.state()).view.primaryRecheck, undefined);
       assert.deepEqual([statusTimes.length, posts.length], before);
       results.push("local restart");
-    } finally { await ui.close(); await listener.stop(); }
+    } finally { await chmod(wizard, 0o700); await ui.close(); await listener.stop(); }
   } else if (registration) {
     const binding = { generation: 1, planId: "installation", durableScope: "1".repeat(64),
       releaseArtifactDigest: ("0x" + "2".repeat(64)) as Hex, releaseSourceDigest: ("0x" + "3".repeat(64)) as Hex,

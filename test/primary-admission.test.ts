@@ -47,3 +47,12 @@ for (const mode of ["move", "outdated", "lost"]) {
       ["prepared", "closed", "requested", "opened", "local restart"]);
   });
 }
+
+for (const mode of ["return", "current", "blocked", "first", "slow", "sent", "covered", "advanced"]) {
+  test("paired primary recovery across installation and interrupted delivery: " + mode, { timeout: 60000 }, async t => {
+    const run = await lowPortNamespace(t, 50000);
+    if (!run) return t.skip("this host does not allow a private network namespace");
+    assert.deepEqual(await run(80, join(import.meta.dirname, "fixtures/primary-admission.ts"), mode),
+      ["prepared", "closed", "requested", "opened", "local restart"]);
+  });
+}

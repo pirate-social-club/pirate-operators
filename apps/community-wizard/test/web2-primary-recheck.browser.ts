@@ -1,6 +1,8 @@
 import { expect, test } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { createWizardServer } from "../server/http.ts";
+import { liveView } from "./web2-live.ts";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 
 // The namespace test drives the paired API through to the TLS listener. Here
@@ -92,4 +94,41 @@ test("a moved site shows its destination, signs once and keeps waiting after rel
     await f.close();
     process.chdir(previous);
   }
+});
+
+test("a completed installation keeps Settings but waits for verified member access without a queue", async ({ page }) => {
+  let ready = false, failed = false;
+  const finished = liveView();
+  const snapshot = () => ({ ...finished, primaryReady: ready,
+    primaryChoice: { hostnameMode: "hns-primary", hostname: "upstream.test" },
+    selection: { ...finished.selection, origin: "https://upstream.test" },
+    ...(failed ? { returned: true, primaryApproval: "hns_primary_approval_unreadable" } : {}) });
+  const server = createWizardServer(undefined, fileURLToPath(new URL("../dist", import.meta.url)),
+    { infisical: false, cloudflare: false }, { web2: { snapshot } as never, authorizeWeb2: async () => {} });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const address = server.address();
+    if (!address || typeof address === "string") throw Error("missing fixture port");
+    await page.goto("http://127.0.0.1:" + address.port + "/?setup=linux-web2");
+    const settings = page.getByRole("button", { name: "Settings", exact: true });
+    const live = page.getByRole("heading", { name: "Your community is live" });
+    const link = page.getByRole("link", { name: "Open community" });
+    for (const failure of [false, true]) {
+      failed = failure;
+      await page.reload();
+      await expect(settings).toBeVisible();
+      await expect(live).toHaveCount(0);
+      await expect(link).toHaveCount(0);
+      await expect(page.getByText(failed ? /Could not read the approval/ : /Opening your community/)).toBeVisible();
+      await settings.click();
+      await expect(page.getByRole("heading", { name: "Settings" })).toBeVisible();
+      await expect(link).toHaveCount(0);
+    }
+    await page.reload();
+    await expect(settings).toBeVisible();
+    failed = false;
+    ready = true;
+    await expect(live).toBeVisible({ timeout: 10000 });
+    await expect(link).toHaveAttribute("href", "https://upstream.test");
+  } finally { server.close(); }
 });
