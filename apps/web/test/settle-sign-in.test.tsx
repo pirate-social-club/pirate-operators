@@ -375,6 +375,36 @@ const until = <T,>(check: () => T) =>
     { timeout: 30_000, interval: 25 },
   );
 
+let transition = "";
+const observed = [CONFIG, "/api/public/community", "/api/session", "/api/capabilities", "/api/auth/challenge",
+  "/api/auth/verify", "/api/profile/owner", "/api/learning/public-results/on", "/api/logout"];
+function snapshot(label: string, target?: HTMLButtonElement) {
+  const requests = asked.filter(path => observed.includes(path));
+  const buttons = Array.from(document.querySelectorAll("button"))
+    .filter(node => ["Sign in", "Sign out"].includes(node.textContent!.trim()))
+    .map(node => {
+      let visible = node.isConnected && !node.closest("[hidden],[inert],[aria-hidden=true]");
+      for (let el: HTMLElement | null = node; el; el = el.parentElement) {
+        const style = getComputedStyle(el);
+        if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") visible = false;
+      }
+      return { label: node.textContent!.trim(), selected: node === target, visible, enabled: !node.matches(":disabled"),
+        ariaDisabled: node.getAttribute("aria-disabled"), settings: node.parentElement?.parentElement?.textContent?.includes("Sign in to change your settings"),
+        shell: !!node.closest("header,nav,aside") };
+    });
+  console.log("Settings observation", JSON.stringify({ label, transition, buttons, requests,
+    counts: observed.map(times), walletStarts: wallet.initialiseCalls, mismatch: bodyText().includes("Another account is signed in."),
+    otherAccount: bodyText().includes("Account B"), signedIn: bodyText().includes("Signed in") }));
+}
+function observeClick(target: HTMLButtonElement, next: string) {
+  snapshot("before", target);
+  let dispatched = false;
+  target.addEventListener("click", () => { dispatched = true; }, { capture: true, once: true });
+  transition = next;
+  target.click();
+  snapshot(dispatched ? "dispatched" : "no event", target);
+}
+
 beforeEach(() => {
   vi.stubGlobal("fetch", answer);
   const platform = browser().platform();
@@ -386,6 +416,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  if (transition) snapshot("end");
+  transition = "";
   vi.useRealTimers();
   dispose?.();
   dispose = undefined;
@@ -490,7 +522,7 @@ test("missing communityId falls back to full refresh", async () => {
 // the signing address, without calling public-results/on for the other account,
 // and without showing "Signed in", leaving the real signed-in account visible
 // alongside a short notice.
-test("mismatched session address stops without Signed in, remembering, or extra refresh", async () => {
+test.each(["first", "ready"])("mismatched session address stops without Signed in, remembering, or extra refresh (%s)", async mode => {
   await open(
     {
       profiles: { [AUTHOR]: "Account A", [AUTHOR_B]: "Account B" },
@@ -514,7 +546,12 @@ test("mismatched session address stops without Signed in, remembering, or extra 
     },
     "/#/settings",
   );
-  (await until(() => button("Sign in"))).click();
+  transition = mode + " sign-in button";
+  const signIn = await until(() => {
+    const target = button("Sign in");
+    return mode === "first" || !target?.matches(":disabled") ? target : undefined;
+  });
+  observeClick(signIn, mode + " notice, account and sign-out");
   await until(
     () =>
       bodyText().includes("Another account is signed in.") &&
@@ -531,7 +568,7 @@ test("mismatched session address stops without Signed in, remembering, or extra 
   expect(times("/api/public/community")).toBe(1);
   expect(times("/api/session")).toBe(2);
 
-  button("Sign out")!.click();
+  observeClick(button("Sign out")!, "logout request");
   await until(() => server.logoutCsrf.length === 1);
   expect(server.logoutCsrf).toEqual(["csrf-b"]);
 });
@@ -699,7 +736,7 @@ test("second tab replacing the session on Study deep-link sign-in closes the les
   expect(asked.some((path) => path.startsWith("/api/study/"))).toBe(false);
 });
 
-test("V4 second verify stops on mismatched session address without running a third refresh", async () => {
+test.each(["first", "ready"])("V4 second verify stops on mismatched session address without running a third refresh (%s)", async mode => {
   await open(
     {
       profiles: { [AUTHOR]: "Account A", [AUTHOR_B]: "Account B" },
@@ -718,7 +755,12 @@ test("V4 second verify stops on mismatched session address without running a thi
     },
     "/#/settings",
   );
-  (await until(() => button("Sign in"))).click();
+  transition = mode + " sign-in button";
+  const signIn = await until(() => {
+    const target = button("Sign in");
+    return mode === "first" || !target?.matches(":disabled") ? target : undefined;
+  });
+  observeClick(signIn, mode + " notice, account and sign-out");
   await until(
     () =>
       bodyText().includes("Another account is signed in.") &&
@@ -734,7 +776,7 @@ test("V4 second verify stops on mismatched session address without running a thi
   expect(times(CONFIG)).toBe(1);
   expect(times("/api/session")).toBe(3);
 
-  button("Sign out")!.click();
+  observeClick(button("Sign out")!, "logout request");
   await until(() => server.logoutCsrf.length === 1);
   expect(server.logoutCsrf).toEqual(["csrf-b"]);
 });
@@ -813,7 +855,7 @@ test("V4 failed second verify keeps refresh and retains session 1 without cookie
   expect(times(CONFIG)).toBe(2);
 });
 
-test("V4 second verify recovers session 2 CSRF on final refresh after one 500", async () => {
+test.each(["first", "ready"])("V4 second verify recovers session 2 CSRF on final refresh after one 500 (%s)", async mode => {
   await open(
     {
       sessionQueue: [
@@ -826,12 +868,17 @@ test("V4 second verify recovers session 2 CSRF on final refresh after one 500", 
     },
     "/#/settings",
   );
-  (await until(() => button("Sign in"))).click();
+  transition = mode + " sign-in button";
+  const signIn = await until(() => {
+    const target = button("Sign in");
+    return mode === "first" || !target?.matches(":disabled") ? target : undefined;
+  });
+  observeClick(signIn, mode + " success and sign-out");
   await until(() => bodyText().includes("Signed in") && Boolean(button("Sign out")));
   expect(times("/api/auth/verify")).toBe(2);
   expect(times(CONFIG)).toBe(2);
 
-  button("Sign out")!.click();
+  observeClick(button("Sign out")!, "logout request");
   await until(() => server.logoutCsrf.length === 1);
   expect(server.logoutCsrf).toEqual(["csrf-2"]);
 });
@@ -1052,23 +1099,24 @@ test("sign-out of account A then fast-path sign-in of account B skips redundant 
     },
     "/#/settings",
   );
+  transition = "control";
   const firstSignIn = await until(() => button("Sign in"));
   await until(() => times("/api/capabilities") === 1);
   await new Promise((resolve) => setTimeout(resolve, 50));
 
-  firstSignIn.click();
+  observeClick(firstSignIn, "control sign-in");
   await until(() => bodyText().includes("Signed in") && Boolean(button("Sign out")));
   expect(times(CONFIG)).toBe(1);
   expect(times("/api/public/community")).toBe(1);
   expect(times("/api/capabilities")).toBe(1);
   expect(times("/api/session")).toBe(2);
 
-  button("Sign out")!.click();
+  observeClick(button("Sign out")!, "logout request");
   await until(() => server.logoutCsrf.length === 1 && Boolean(button("Sign in")));
   expect(server.logoutCsrf).toEqual(["csrf-a"]);
 
   wallet.connectAddress = WALLET_B;
-  button("Sign in")!.click();
+  observeClick(button("Sign in")!, "control switch");
   (await until(() => button("Use another account"))).click();
   await until(() => bodyText().includes("Signed in") && Boolean(button("Sign out")));
   await new Promise((resolve) => setTimeout(resolve, 100));
@@ -1079,7 +1127,7 @@ test("sign-out of account A then fast-path sign-in of account B skips redundant 
   expect(times("/api/capabilities")).toBe(1);
   expect(times("/api/session")).toBe(3);
 
-  button("Sign out")!.click();
+  observeClick(button("Sign out")!, "logout request");
   await until(() => server.logoutCsrf.length === 2);
   expect(server.logoutCsrf).toEqual(["csrf-a", "csrf-b"]);
 });
