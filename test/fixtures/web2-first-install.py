@@ -692,7 +692,24 @@ def witness(root, primary, live, mode):
         assert policy["ingress"]["tls"]["placement"] == dict(ipv4=ip, ipv6=None, hostFingerprint=policy["hostFingerprint"])
         assert policy["live"]["privateWriter"]["playbackHash"] == "3" * 64
         assert json.loads((output / "private-live.json").read_bytes())["policy"] == policy
-        for name in ("private-live.json", "private-live-units.json", "provision.json"):
+        assert "nodeAuthTokenFile" not in policy["live"]
+        author = json.loads((output / "private-author.json").read_bytes())
+        assert author["role"] == "author" and author["uid"] not in (0, 1000)
+        assert author["policy"] == policy and author["identities"] == ids
+        assert author["bootstrap"]["files"] == inventory["files"] | {
+            "source/deploy/bee-writer/viewer-pieces.mjs": layout["bootstrap"]["files"]["source/deploy/bee-writer/viewer-pieces.mjs"]}
+        units = json.loads((output / "private-author-units.json").read_bytes())
+        control = "/run/pirate-live-author/" + initial.id
+        assert {"source": control, "target": control, "readOnly": True} in policy["target"]["containers"][0]["mounts"]
+        assert "ListenStream=" + control + "/author.sock" in units["socket"].splitlines()
+        assert set(["Accept=yes", "SocketMode=0600", "SocketUser=1000", "MaxConnections=1", "RemoveOnStop=yes"]) <= set(units["socket"].splitlines())
+        assert set(["User=" + str(author["uid"]), "Restart=no", "PrivatePIDs=yes", "StandardInput=socket",
+                    "BindsTo=pirate-writer-proxy.service", "NoNewPrivileges=yes"]) <= set(units["service"].splitlines())
+        runtime = "/opt/pirate-live-author/" + initial.id
+        assert ("ExecStart=" + runtime + "/toolchain/node " + runtime + "/source/deploy/bee-writer/private-live-author.ts "
+                + "/etc/pirate-live-author/" + initial.id + "/private-author.json " + files["private-author.json"]
+                + " --installed") in units["service"].splitlines()
+        for name in ("private-author.json", "private-author-units.json", "private-live.json", "private-live-units.json", "provision.json"):
             assert setup.sha256(output / name) == files[name]
         assert not list(wizard.iterdir())
         first.save("recognition", {"checkedSha256": files["provision.json"]})
@@ -717,6 +734,17 @@ def witness(root, primary, live, mode):
         missing.unlink()
         run("private_live_preparation_changed", ["compose"])
         initial.write(missing, units)
+        for name, key in (("private-author.json", "authorSha256"), ("private-author-units.json", "authorUnitsSha256")):
+            config = output / name
+            content = config.read_bytes()
+            assert first.saved["review"][key] == setup.sha256(config)
+            initial.write(config, content + b" ")
+            altered = json.loads(saved)
+            altered["files"][name] = altered["review"][key] = setup.sha256(config)
+            initial.write(receipt, json.dumps(altered))
+            run("private_live_preparation_changed", ["compose"])
+            initial.write(config, content)
+            initial.write(receipt, saved)
         config = output / "private-live.json"
         content = config.read_bytes()
         initial.write(config, content + b" ")

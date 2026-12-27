@@ -35,7 +35,8 @@ async function layout(root: string, hostname: string) {
   const plan = JSON.stringify({ schema: "pirate.linux-migration-plan/1", migrations });
   await writeFile(join(root, "migration-plan.json"), plan);
   const files = Object.fromEntries([...migrations.map(m => ["sql/" + m.name, m.sha256]),
-    ["migration-plan.json", hash(plan)], ...["application.mjs", "source/services/community-application.ts",
+    ["migration-plan.json", hash(plan)], ...["application.mjs", "source/services/community-application.ts", "toolchain/node",
+      "source/deploy/bee-writer/private-live-author.ts",
       ...["bee-proxy.mjs", "viewer-pieces.mjs", "install-writer.py", "one_server.py", "writer_binding.py"]
         .map(name => "source/deploy/bee-writer/" + name)].map(name => [name, hash(name)])]);
   return { tls, services: { ...services, live: { hostWallet: "0x" + "9".repeat(40),

@@ -74,6 +74,18 @@ test("the supervised reader selector and private boot address change together", 
     assert(value && address);
     return { address: address[1], binding: JSON.parse(JSON.parse(value[1]!)) };
   }
+  for (const name of ["community-live-writer", "community-live-author"]) {
+    const service = name === "community-live-author" ? "COMMUNITY_LIVE_AUTHOR_SERVICE" : "COMMUNITY_LIVE_WRITER_SERVICE";
+    for (const binding of [{ name: service, text: "alias" }, { name: "ALIAS", service: name },
+      { name: "ALIAS", durable: { service: name, className: "Alias" } }]) {
+      const changed = structuredClone(graph);
+      changed.applicationBindings.push(binding);
+      assert.throws(() => renderFullNativeConfig(changed, "initialize"), /reserved_private_live_binding/);
+    }
+    const changed = structuredClone(graph);
+    changed.secretBindings.push({ name: service, path: "/fixture/secret" });
+    assert.throws(() => renderFullNativeConfig(changed, "initialize"), /reserved_private_live_binding/);
+  }
   assert.deepEqual(render({}), { address: "/run/fixture/private-live/community-live-writer.sock", binding: identity });
   assert.deepEqual(render({ bootLocal: true }), { address: "/run/fixture/boot-123456/live.sock",
     binding: { ...identity, bootLocal: true } });
@@ -449,4 +461,32 @@ test("the program binds one fresh reader to the local writer and frees all stall
   await recovered.close();
   await until(() => !active);
   assert(!existsSync(join(directory, "community-live-writer.sock")));
+});
+
+test("the writer right must stay the same private regular file even with identical bytes", async t => {
+  const folder = mkdtempSync(join(tmpdir(), "author-"));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const source = "../deploy/bee-writer/private-live-author.ts";
+  const { writerRight } = await import(source);
+  const { linkSync, symlinkSync } = await import("node:fs");
+  const file = join(folder, "right"), other = join(folder, "other");
+  const right = (uid = process.getuid!()) => writerRight(file, uid, hash(writerToken));
+  await assert.rejects(right()());
+  writeFileSync(file, token, { mode: 0o600 });
+  await assert.rejects(right()());
+  writeFileSync(file, writerToken);
+  await assert.rejects(right(process.getuid!() + 1)());
+  linkSync(file, other);
+  await assert.rejects(right()());
+  rmSync(other);
+  const check = right();
+  await check();
+  renameSync(file, other);
+  symlinkSync(other, file);
+  await assert.rejects(right()());
+  rmSync(file);
+  writeFileSync(file, writerToken, { mode: 0o600 });
+  await assert.rejects(check());
+  chmodSync(file, 0o644);
+  await assert.rejects(right()());
 });

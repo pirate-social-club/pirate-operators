@@ -2,6 +2,8 @@
 // and loopback chain. Model socket activation and Bee, not the launcher.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { simulatedAuthor, simulatedRight } from "./linux-native-live-author.ts";
+import { registerHooks } from "node:module";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { lstat, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -14,7 +16,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { startPrivateLivePeer } from "../../deploy/bee-writer/private-live-peer.ts";
 import { hash } from "../../deploy/linux/backend-state.ts";
 import type { SignedRecord } from "../../deploy/linux/installed-records.ts";
-import { runWeb2Native, type Web2LaunchConfiguration } from "../../deploy/linux/web2-launch.ts";
+import { type Web2LaunchConfiguration } from "../../deploy/linux/web2-launch.ts";
 import { applyWeb2LiveToGraph } from "../../deploy/linux/web2-live-release.ts";
 import { hashJson } from "../../packages/community/common.ts";
 import { nativeDigest } from "../../packages/community/native-business-binding.ts";
@@ -24,10 +26,10 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
   sign: <T>(body: T) => SignedRecord<T>, scenario: "playback" | "replacement" | "custody" | "during" | 56 | 67 | 68) {
   const runtime = config.privateRuntimeDirectory, folder = join(runtime, "private-live");
   const release = config.release.body, state = dirname(path);
-  const feedKeyFile = join(state, "feed"), nodeAuthTokenFile = join(state, "writer");
-  const feed = ("0x" + "51".repeat(32)) as `0x${string}`, writer = "d".repeat(64);
+  const feedKeyFile = join(state, "feed"), authorFile = join(state, "writer");
+  const feed = ("0x" + "51".repeat(32)) as `0x${string}`, writer = simulatedRight;
   await writeFile(feedKeyFile, feed, { mode: 0o600 });
-  await writeFile(nodeAuthTokenFile, writer, { mode: 0o600 });
+  await writeFile(authorFile, writer, { mode: 0o600 });
   const piece = "whole disposable piece", probeReference = "c".repeat(64);
   const feedOwner = privateKeyToAccount(feed).address.toLowerCase();
   const nodeUrl = "https://writer.invalid", gatewayUrl = "https://gateway.invalid";
@@ -35,7 +37,7 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
   const gnosisRpcUrls = ["https://rpc-a.invalid", "https://rpc-b.invalid"] as const;
   const { graph } = applyWeb2LiveToGraph({ ...release.graph, socket: join(runtime, "control.sock"),
     allowedOrigins: [nodeUrl, ...gnosisRpcUrls] }, {
-    schema: "pirate.web2-live-policy/1", enabled: true, nodeAuthTokenFile, feedKeyFile, paidOwner,
+    schema: "pirate.web2-live-policy/1", enabled: true, feedKeyFile, paidOwner,
     hostWallet, swarmNodeUrl: nodeUrl, swarmGatewayUrl: gatewayUrl, gnosisRpcUrls,
     privateWriter: { serviceIP: "192.0.2.9", serviceHash: hash(writer), playbackHash: hash("a".repeat(64)),
       feedOwner, probeReference, probeSha256: hash(piece) },
@@ -47,14 +49,22 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
   const record = JSON.parse(await readFile(original, "utf8"));
   const originalDigest = nativeDigest({ schema: "pirate.web2-native-application-original/1", record,
     release: applicationRelease, trust: config.trust, durableScope: graph.durableScope });
-  const retained = async () => Promise.all([path, original, config.currentAdmissionFile, feedKeyFile, nodeAuthTokenFile]
+  const retained = async () => Promise.all([path, original, config.currentAdmissionFile, feedKeyFile, authorFile]
     .map(async file => hash(await readFile(file))));
   const before = await retained();
 
+  const identity = { generation: 1, originalDigest, feedOwner: feedOwner.slice(2),
+    hostInstallationId: graph.installationId, durableScope: graph.durableScope, nodeUrl, gatewayUrl, paidOwner, hostWallet };
+  const endpoint = join(runtime, "activation.sock");
+  const activation = await simulatedAuthor(endpoint, authorFile, identity, async () => { throw Error("unexpected operation"); });
+  t.after(activation.close);
+  // Replace only the systemd socket location in the disposable process.
+  const preload = "data:text/javascript," + encodeURIComponent(
+    "import { fixtureActivation } from " + JSON.stringify(import.meta.url) + ";fixtureActivation(" + JSON.stringify(endpoint) + ")");
   // A distinct process lets the launcher's exit status and cleanup speak for themselves.
   async function launch() {
     const seen = new Set(await readdir(runtime));
-    const child = spawn(process.execPath, ["deploy/linux/web2-launch.ts", path], { timeout: 45000 });
+    const child = spawn(process.execPath, ["--import", preload, "deploy/linux/web2-launch.ts", path], { timeout: 45000 });
     let log = "";
     child.stderr.on("data", data => { log += data; });
     const done = once(child, "close").then(([code, signal]) => {
@@ -73,7 +83,12 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
   // rejection from the same launcher and the actual phase readbacks.
   async function refused(reason: RegExp) {
     const seen = new Set(await readdir(runtime));
-    await assert.rejects(runWeb2Native(path), reason);
+    const hooks = fixtureActivation(endpoint);
+    try {
+      const source = "../../deploy/linux/web2-launch.ts?fixture=" + randomBytes(8).toString("hex");
+      const { runWeb2Native } = await import(source);
+      await assert.rejects(runWeb2Native(path), reason);
+    } finally { hooks.deregister(); }
     const added = (await readdir(runtime)).filter(name => name.startsWith("boot-") && !seen.has(name));
     assert.equal(added.length, 1);
     const files = await readdir(join(runtime, added[0]!));
@@ -81,15 +96,13 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
   }
   if (scenario === 68) return refused(/private_live_runtime_path/);
   if (scenario === "playback") {
-    await writeFile(nodeAuthTokenFile, "e".repeat(64));
+    await writeFile(authorFile, "e".repeat(64));
     await refused(/private_live_custody_changed/);
-    await writeFile(nodeAuthTokenFile, writer);
+    await writeFile(authorFile, writer);
     await assert.rejects(lstat(join(runtime, "private-live.sock")), { code: "ENOENT" });
     t.diagnostic("Changed writer custody prevented serve.");
   }
 
-  const identity = { generation: 1, originalDigest, feedOwner: feedOwner.slice(2),
-    hostInstallationId: graph.installationId, durableScope: graph.durableScope, nodeUrl, gatewayUrl, paidOwner, hostWallet };
   const media = "/bzz/" + "a".repeat(64) + "/", check = "/pirate-writer/identity";
   const pointer = "/feeds/" + identity.feedOwner + "/" + "b".repeat(64);
   const finish = Promise.withResolvers<void>();
@@ -219,6 +232,14 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
         }
         let blocked: Promise<number> | undefined;
         const first = await recover();
+        const author = () => new Promise<{ status: number; proof?: string }>((resolve, reject) => {
+          request({ socketPath: join(dirname(socket), "author.sock"), method: "HEAD", path: check,
+            headers: { host: new URL(nodeUrl).host }, agent: false, signal: AbortSignal.timeout(2000) }, res => {
+            res.resume();
+            resolve({ status: res.statusCode!, proof: res.headers["x-pirate-writer-lifetime"] as string });
+          }).once("error", reject).end();
+        });
+        assert.deepEqual(await author(), { status: 204, proof: hashJson({ ...identity, bootId: app.bootId, role: "author" }) });
         if (scenario === "replacement") {
           // Simulate the application holding the completed bytes at its release
           // check. The next HEAD and referenced GET must reveal replacement.
@@ -228,6 +249,7 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
           control!.destroy();
           await until(async () => (await read()).status === 503, "reader not retired");
           const next = await recover();
+          assert.deepEqual(await author(), { status: 503, proof: undefined });
           const final = await read(), referenced = await read("GET", feedReply.body);
           assert.equal(final.status, 204);
           assert.equal(referenced.status, 200);
@@ -244,14 +266,14 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
           const held: Promise<{ status: number }> | undefined = waiting ? read("GET", media) : undefined;
           if (held) await until(() => pending === 1, "media did not start");
           assert(control && !control.destroyed);
-          await writeFile(nodeAuthTokenFile, "e".repeat(64));
+          await writeFile(authorFile, "e".repeat(64));
           try {
             finish.resolve();
             if (held) assert.equal((await held).status, 503, "changed custody released media");
             await closed();
             await until(() => !control, "changed custody retained control");
           } finally {
-            await writeFile(nodeAuthTokenFile, writer);
+            await writeFile(authorFile, writer);
           }
         } else if (scenario === "playback") {
           assert.equal((await read("POST", media)).status, 405);
@@ -299,4 +321,17 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
     await peer?.close();
     if (supervisor.listening) supervisor.close();
   }
+}
+
+export function fixtureActivation(endpoint: string) {
+  return registerHooks({ resolve(specifier, context, next) {
+    if (specifier === "./private-live-author-launcher.ts" && context.parentURL?.includes("/web2-launch.ts")) {
+      const actual = next(specifier, context).url;
+      const code = 'import { connect } from "node:net"; export * from ' + JSON.stringify(actual) +
+        '; export async function connectAuthor() { return { socket: connect(' + JSON.stringify(endpoint) +
+        '), check: async () => {} }; }';
+      return { shortCircuit: true, url: "data:text/javascript," + encodeURIComponent(code) };
+    }
+    return next(specifier, context);
+  } });
 }

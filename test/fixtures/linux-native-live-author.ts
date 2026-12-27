@@ -6,7 +6,7 @@ import { once } from "node:events";
 import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { get } from "node:http";
 import { createRequire } from "node:module";
-import { createServer } from "node:net";
+import { createServer, connect, type Socket } from "node:net";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -41,11 +41,18 @@ const observer = `
       token: "LIVE_SWARM_NODE_AUTH_TOKEN" in env
     });
     const { nodeUrl } = JSON.parse(env.NATIVE_LIVE_WRITER_JSON);
-    const service = path === "/author" ? author : reader;
-    const method = path === "/piece" ? "GET" : path === "/write" ? "POST" : "HEAD";
-    const resource = method === "GET" ? "/bzz/${probeReference}/" :
+    const service = path.startsWith("/author") ? author : reader;
+    const headers = path === "/author-header" ? { "x-pirate-writer-lifetime": "forged" } : {};
+    const method = path === "/piece" ? "GET" : ["/write", "/author-write", "/author-lost", "/author-refusal"].includes(path) ? "POST" : "HEAD";
+    if (path === "/author-refusal" || path === "/author-lost") {
+      const target = "/soc/" + "5".repeat(40) + "/" + "b".repeat(64) + "?sig=" + "c".repeat(130);
+      const reply = await service.fetch(nodeUrl + target, { method, redirect: "manual", body: new Uint8Array(16),
+        headers: { "content-type": "application/octet-stream", "swarm-postage-batch-id": "b".repeat(64) } });
+      return Response.json({ status: reply.status, lifetime: reply.headers.get("x-pirate-writer-lifetime") });
+    }
+    const resource = path === "/author-bad" ? "/health?extra" : method === "GET" ? "/bzz/${probeReference}/" :
       method === "POST" ? "/pirate-writer/bindings-check" : "/pirate-writer/identity";
-    const reply = await service.fetch(nodeUrl + resource, { method, redirect: "manual" });
+    const reply = await service.fetch(nodeUrl + resource, { method, headers, redirect: "manual" });
     return Response.json({ status: reply.status, body: await reply.text(),
       lifetime: reply.headers.get("x-pirate-writer-lifetime"), reader: reply.headers.get("x-pirate-reader-lifetime") });
   } };
@@ -77,13 +84,13 @@ export async function nativeServe(t: TestContext, primary: boolean) {
   const activePlan = { installationId, durableScope, draft, generation: 1 };
   const original = { record: { body: activePlan }, durableScope };
   await writeFile(at("original"), JSON.stringify(original));
-  const rights = { serviceIP, serviceHash: hash("simulated author"), playbackHash: hash("simulated reader"),
+  const rights = { serviceIP, serviceHash: hash(simulatedRight), playbackHash: hash("simulated reader"),
     feedOwner: "0x" + "5".repeat(40), probeReference, probeSha256: hash(piece) };
   const live = { schema: "pirate.web2-live-policy/1" as const, enabled: true as const,
     hostWallet: "0x" + "6".repeat(40), paidOwner: "0x" + "7".repeat(40),
     swarmNodeUrl: "https://writer.invalid", swarmGatewayUrl: "https://gateway.invalid",
     gnosisRpcUrls: ["https://rpc-a.invalid", "https://rpc-b.invalid"] as const,
-    feedKeyFile: at("feed"), nodeAuthTokenFile: at("auth"), ...(primary && { privateWriter: rights }) };
+    feedKeyFile: at("feed"), ...(primary ? { privateWriter: rights } : { nodeAuthTokenFile: at("auth") }) };
   const base: NativeGraph = {
     installationId, durableScope, releaseRoot: root, schemaPath: at("workerd.capnp"), stateRoots,
     socket: at("control.sock"), applicationBindings: [], secretBindings: [], actors: [], requiredRoles: ["application"],
@@ -98,6 +105,9 @@ export async function nativeServe(t: TestContext, primary: boolean) {
     paidOwner: live.paidOwner, hostWallet: live.hostWallet };
   const reads: string[] = [];
   let selected;
+  const writes: string[] = [];
+  let lost = false;
+  let authorReady = false;
   if (graph.privatePlayback) {
     const input = { graph, original, originalDigest: identity.originalDigest, activePlan,
       policy: { installationId, generation: 1, origin, live, graph: base, nativeRuntimeDirectory: root,
@@ -125,11 +135,28 @@ export async function nativeServe(t: TestContext, primary: boolean) {
     cleanup.push(async () => { control.close(); });
     const playback = await startPrivatePlayback(boot, root, bootId, identity, rights, async () => {});
     cleanup.push(() => playback.close());
+    const file = at("simulated-right");
+    await writeFile(file, simulatedRight, { mode: 0o600 });
+    const endpoint = at("activation.sock");
+    const activated = await simulatedAuthor(endpoint, file, identity, async path => {
+      writes.push(path.startsWith("/soc/") ? "soc" : path);
+      if (lost) throw Error("reply_lost");
+      if (path.startsWith("/soc/")) return new Response(null, { status: 503 });
+      return Response.json({ schema: "pirate.bee-proxy-bindings-check/1", writable: true });
+    });
+    cleanup.push(activated.close);
+    const modulePath = "../../deploy/linux/private-live-author-launcher.ts";
+    const { openAuthor } = await import(modulePath);
+    const author = await openAuthor({ socket: connect(endpoint), check: async () => {} },
+      { ...identity, bootId }, { simulated: true }, async () => {});
+    cleanup.push(() => author.close());
+    await author.listen(boot, playback);
+    authorReady = true;
     playback.start(t.signal);
   }
   const rendered = renderFullNativeConfig(selected?.graph ?? graph, "serve", bootId, at("original"),
     join(boot, "serve.sock"), true, false, false, false, undefined, stateRoots.configuration,
-    selected && { ...selected.privateLive, bootLocal: true });
+    selected && { ...selected.privateLive, bootLocal: true, ...(authorReady && { author: true as const }) });
   // Replace only the public ingress and startup listeners with local observation
   // sockets. Leave the entire rendered service graph and its Unix targets intact.
   const sockets = ["application", "queue", "scheduler"].map(name =>
@@ -160,5 +187,33 @@ export async function nativeServe(t: TestContext, primary: boolean) {
       await delay(50);
     }
   }
-  return { ask, reads, identity: { ...identity, bootId }, reader: { ...identity, bootId: peerId } };
+  assert(!config.includes(simulatedRight) && !log.includes(simulatedRight));
+  return { ask, reads, writes, lose: () => { lost = true; }, identity: { ...identity, bootId }, reader: { ...identity, bootId: peerId } };
+}
+
+export const simulatedRight = "simulated-only-".repeat(4);
+export async function simulatedAuthor(endpoint: string, file: string, identity: object,
+  proxy: (path: string) => Promise<Response>) {
+  const source = "../../deploy/bee-writer/private-live-author.ts";
+  const { serveAuthor, writerRight } = await import(source);
+  const peers = new Set<Socket>();
+  const control = createServer(socket => {
+    peers.add(socket);
+    socket.once("close", () => peers.delete(socket));
+    serveAuthor(socket, async () => {
+      const right = writerRight(file, process.getuid!(), hash(simulatedRight));
+      return {
+        identity, custody: async () => { await right(); },
+        forward: async ({ path }: { path: string }) => {
+          await right();
+          return path === "/health" ? Response.json({ status: "ok" }) : proxy(path);
+        },
+      };
+    });
+  });
+  await once(control.listen(endpoint), "listening");
+  return { close: async () => {
+    for (const peer of peers) peer.destroy();
+    control.close();
+  } };
 }
