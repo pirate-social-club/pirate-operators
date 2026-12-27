@@ -39,6 +39,8 @@ const supportPaths = [
   "test/profile-composition-inputs.tsx",
   "test/shell-composition-inputs.tsx",
   "test/song-engagement.tsx",
+  // A live chat that never leaves the page.
+  "test/live-chat-fixture.ts",
   // Puts ?lang=ar in the address for a story.
   "test/story-language.ts",
   // Generated tone, picture and guide clock for the video post stories.

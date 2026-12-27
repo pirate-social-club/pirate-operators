@@ -19,6 +19,10 @@ import { createProfileClient } from "../shell/profiles/client.ts";
 import { shareCommunityLink } from "../shell/reference/community-more-menu.tsx";
 import { ErrorState } from "../ui/error-state.tsx";
 import type { PublicLiveBroadcastView } from "../../../../packages/community/live.ts";
+import {
+  createKeyboardCover, createLiveChatView, LiveChatField, LiveChatMessages, LiveChatPanel, LiveChatToggle, type LiveChat,
+} from "./live-chat.tsx";
+import { liveChatWords } from "./live-chat-locale.ts";
 import { readPublicLiveBroadcast, readPublicLivePostBySlug } from "./live-client.ts";
 import { clock } from "./live-clock.ts";
 import { remainingFrom } from "./live-site-time.ts";
@@ -62,6 +66,8 @@ export function LiveWatchPage(props: {
   readonly onNavigate?: (href: string) => void;
   /** Opened inside the app: on a computer its sidebar stays beside the page. */
   readonly besideSidebar?: boolean;
+  /** Shown while the live plays as it happens. A replay has none. */
+  readonly chat?: LiveChat;
   readonly locale?: LocaleCode;
 }) {
   const locale = props.locale ?? liveStatusLocale();
@@ -105,6 +111,11 @@ export function LiveWatchPage(props: {
   const [full, setFull] = createSignal(false);
   // A phone held sideways is as wide as a small computer, so this also asks for height.
   const wide = createMediaQuery("(min-width: 768px) and (min-height: 500px)");
+  // Beside the picture the chat needs room for both. Without it, it lies on the picture.
+  const roomy = createMediaQuery(props.besideSidebar ? "(min-width: 1080px)" : "(min-width: 840px)");
+  const chatWords = liveChatWords(locale);
+  const chatView = createLiveChatView();
+  const keyboard = createKeyboardCover();
   let frame: HTMLDivElement | undefined;
   let bufferingTimer: ReturnType<typeof setTimeout> | undefined;
   let pointedTimer: ReturnType<typeof setTimeout> | undefined;
@@ -580,6 +591,16 @@ export function LiveWatchPage(props: {
   createEffect(line, (shownLine) => { if (!shownLine) setHeld(false); });
   /** Nothing moves until the viewer presses Play. */
   const stopped = () => paused() || refused();
+  /** Whoever is behind the live would read what is still to come. Nobody loses
+   * the field while they write in it. */
+  const chatting = () => !!props.chat && !full() && state() === "ready" && broadcast()?.state === "live" &&
+    (chatView.writing() || !(behindLive() || stopped()));
+  const chat = () => chatting() && chatView.open() ? props.chat : undefined;
+  const chatBeside = () => wide() && roomy() ? chat() : undefined;
+  const chatOver = () => chatBeside() ? undefined : chat();
+  /** On a phone the host is then one line at the top, and the title gives way. */
+  const chatOnPhone = () => !!chatOver() && !wide();
+  const writing = () => chatOnPhone() && chatView.writing();
   // While a finger moves the line only the picture, the line and the time show.
   const bare = () => held() && !wide();
   const controls = () => wide() && (pointed() || stopped() || held());
@@ -653,6 +674,36 @@ export function LiveWatchPage(props: {
       {t("reconnecting")}
     </div>
   );
+  const micOffMark = (current: () => PublicLiveBroadcastView) => (
+    <Show when={state() === "ready" && !reconnecting() && current().micOff}>
+      <p role="status" {...words} class="flex h-[26px] items-center gap-[5px] rounded-full bg-black/55 px-2.5 text-[13px] font-semibold leading-4">
+        <span aria-hidden="true" class="relative grid size-3.5 place-items-center">
+          <IconMicrophone class="size-3.5" />
+          <span class="absolute h-4 w-px -rotate-45 bg-current" />
+        </span>
+        {t("micOff")}
+      </p>
+    </Show>
+  );
+  const hostName = (size: string) => (
+    <Show when={host()}>
+      {(shownHost) => (
+        <p class={cn("max-w-full truncate font-semibold", size)} data-live-host>
+          <Show when={shownHost().profile} fallback={shownHost().name}>
+            {(href) => (
+              <a
+                class="pointer-events-auto hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                href={href()}
+                onClick={(event) => openProfile(event, href())}
+              >
+                {shownHost().name}
+              </a>
+            )}
+          </Show>
+        </p>
+      )}
+    </Show>
+  );
   const heading = (key: LiveWatchStatusKey) => (
     <Type as="h2" class="text-xl font-semibold leading-7 text-white" variant="h2">{t(key)}</Type>
   );
@@ -708,7 +759,7 @@ export function LiveWatchPage(props: {
       <Match when={buffering() && !held()}>
         <span class="size-10 animate-spin rounded-full border-4 border-white/20 border-t-white" aria-hidden="true" />
       </Match>
-      <Match when={muted() && !soundChosen() && !held()}>
+      <Match when={muted() && !soundChosen() && !held() && !writing()}>
         <Button class={cn(pill, "h-12 px-[18px] hover:bg-black/80")} {...words} onClick={() => setSound(false)} type="button" variant="ghost">
           <Drawn d={SOUND_OFF} class="size-5" />
           {t("tapForSound")}
@@ -761,7 +812,9 @@ export function LiveWatchPage(props: {
               wide() ? "shrink-0" : "size-full", wide() && !full() && "rounded-lg",
             )}
             style={wide() ? {
-              width: `min(calc(100% - 4.25rem), 860px, calc(83dvh * ${ratio()}))`, "aspect-ratio": String(ratio()),
+              // The actions, and the chat with its gap: 300px beside a wide picture, else 340px.
+              width: `min(calc(100% - ${chatBeside() ? ratio() > 1 ? 24.25 : 26.75 : 4.25}rem), 860px, calc(83dvh * ${ratio()}))`,
+              "aspect-ratio": String(ratio()),
             } : {}}
             onPointerMove={point}
             onPointerDown={point}
@@ -934,8 +987,8 @@ export function LiveWatchPage(props: {
             </Show>
             {/* What is written over a picture stays readable on a bright one. */}
             <div aria-hidden="true" class={cn("pointer-events-none absolute inset-x-0 top-0 z-10 h-24 bg-gradient-to-b from-black/50 to-transparent", wide() && "hidden")} />
-            <div aria-hidden="true" class="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-56 bg-gradient-to-t from-black/60 to-transparent" />
-            <Show when={broadcast()}>
+            <div aria-hidden="true" class={cn("pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-black/60 to-transparent", writing() ? "h-[90%]" : chatOver() ? "h-[60%]" : "h-56")} />
+            <Show when={!chatOver() && broadcast()}>
               {(current) => (
                 <div
                   class={cn(
@@ -944,34 +997,43 @@ export function LiveWatchPage(props: {
                     wide() && (line() ? "right-36" : "right-6"), bare() && "invisible",
                   )}
                 >
-                  <Show when={state() === "ready" && !reconnecting() && current().micOff}>
-                    <p role="status" {...words} class="flex h-[26px] items-center gap-[5px] rounded-full bg-black/55 px-2.5 text-[13px] font-semibold leading-4">
-                      <span aria-hidden="true" class="relative grid size-3.5 place-items-center">
-                        <IconMicrophone class="size-3.5" />
-                        <span class="absolute h-4 w-px -rotate-45 bg-current" />
-                      </span>
-                      {t("micOff")}
-                    </p>
-                  </Show>
-                  <Show when={host()}>
-                    {(shownHost) => (
-                      <p class="max-w-full truncate text-lg font-semibold leading-7" data-live-host>
-                        <Show when={shownHost().profile} fallback={shownHost().name}>
-                          {(href) => (
-                            <a
-                              class="pointer-events-auto hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                              href={href()}
-                              onClick={(event) => openProfile(event, href())}
-                            >
-                              {shownHost().name}
-                            </a>
-                          )}
-                        </Show>
-                      </p>
-                    )}
-                  </Show>
+                  {micOffMark(current)}
+                  {hostName("text-lg leading-7")}
                   <h1 dir="auto" class="line-clamp-2 max-w-full break-words text-base leading-5 text-white/90">{current().title}</h1>
                 </div>
+              )}
+            </Show>
+            <Show when={chatOver() && broadcast()}>
+              {(current) => (
+                <>
+                  <h1 class="sr-only">{current().title}</h1>
+                  <Show when={chatOnPhone() && host()}>
+                    {(shownHost) => (
+                      <div class="absolute left-14 right-16 top-[calc(env(safe-area-inset-top,0px)+14px)] z-20 flex items-center gap-2">
+                        <span aria-hidden="true"><Avatar class="size-8 text-sm" fallback={shownHost().name} src={shownHost().avatar} size="sm" /></span>
+                        {hostName("text-base leading-6")}
+                      </div>
+                    )}
+                  </Show>
+                  <div
+                    {...words}
+                    class={cn("absolute left-4 z-20 flex flex-col items-start gap-4", chatOnPhone() && !writing() ? "right-20" : "right-4")}
+                    data-live-chat
+                    style={{ bottom: writing() && keyboard() ? `${keyboard() + 12}px` : "calc(env(safe-area-inset-bottom, 0px) + 20px)" }}
+                  >
+                    {micOffMark(current)}
+                    <Show when={wide()}>{hostName("text-lg leading-7")}</Show>
+                    <LiveChatMessages
+                      chat={props.chat!}
+                      class="max-h-[min(16.5rem,35dvh)] w-full pt-6 [mask-image:linear-gradient(transparent,black_1.5rem)]"
+                      hostId={current().authorId}
+                      picture
+                      view={chatView}
+                      words={chatWords}
+                    />
+                    <LiveChatField chat={props.chat!} picture view={chatView} words={chatWords} />
+                  </div>
+                </>
               )}
             </Show>
             <Show when={!full() && !bare() && menuRows().length > 0}>
@@ -983,10 +1045,10 @@ export function LiveWatchPage(props: {
               <div
                 class={cn(
                   "z-20 flex shrink-0 flex-col items-center",
-                  wide() ? "gap-6" : "absolute bottom-[calc(env(safe-area-inset-bottom,0px)+16px)] right-4 gap-2", bare() && "invisible",
+                  wide() ? "gap-6" : "absolute bottom-[calc(env(safe-area-inset-bottom,0px)+16px)] right-4 gap-2", (bare() || writing()) && "invisible",
                 )}
               >
-                <Show when={host()}>
+                <Show when={!chatOnPhone() && host()}>
                   {(shownHost) => {
                     const avatar = () => <Avatar fallback={shownHost().name} src={shownHost().avatar} size="md" />;
                     // The name beside it is the same link, so only that one is read out.
@@ -1001,6 +1063,16 @@ export function LiveWatchPage(props: {
                     );
                   }}
                 </Show>
+                <Show when={chatting()}>
+                  <LiveChatToggle
+                    class={cn("rounded-full text-white hover:bg-white/10", wide() ? "size-[52px] bg-black/30" : "size-14")}
+                    iconClass={wide() ? "size-7" : "size-8"}
+                    strokeClass={wide() ? "h-8" : "h-9"}
+                    variant="ghost"
+                    view={chatView}
+                    words={chatWords}
+                  />
+                </Show>
                 <Button
                   aria-label={t("share")}
                   class={cn("rounded-full p-0 text-white hover:bg-white/10", wide() ? "size-[52px] bg-black/30" : "size-14")}
@@ -1011,6 +1083,19 @@ export function LiveWatchPage(props: {
                 >
                   <IconShareNetwork class={wide() ? "size-7" : "size-8"} />
                 </Button>
+              </div>
+            )}
+          </Show>
+          <Show when={chatBeside()}>
+            {(shownChat) => (
+              <div class="contents" {...words}>
+                <LiveChatPanel
+                  chat={shownChat()}
+                  class={cn("h-[83dvh]", ratio() > 1 ? "w-[300px]" : "w-[340px]")}
+                  hostId={broadcast()?.authorId}
+                  view={chatView}
+                  words={chatWords}
+                />
               </div>
             )}
           </Show>

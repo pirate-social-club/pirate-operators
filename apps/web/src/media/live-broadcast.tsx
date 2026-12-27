@@ -15,6 +15,10 @@ import {
 } from "../design-system.ts";
 import { createPhoneLayout } from "./reference/src/features/shell/composing-surface.tsx";
 import {
+  createKeyboardCover, createLiveChatView, LiveChatField, LiveChatMessages, LiveChatPanel, LiveChatToggle, type LiveChat,
+} from "./live-chat.tsx";
+import { liveChatWords } from "./live-chat-locale.ts";
+import {
   LIVE_MIN_SESSION_MS,
   type ActiveLiveHost,
   type LiveBroadcastView,
@@ -146,6 +150,8 @@ export interface LiveBroadcastFlowProps {
   readonly setupNotice?: string;
   /** The title typed so far, which outlives a look at another kind of post. */
   readonly typedTitle?: { readonly read: () => string; readonly keep: (title: string) => void };
+  /** The chat of this live, shown from its start until its end. */
+  readonly chat?: LiveChat;
 }
 
 function requestId() {
@@ -1041,6 +1047,23 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       <IconArrowsClockwise class="size-8" />
     </Button>
   );
+  const chatWords = liveChatWords(locale);
+  const chatView = createLiveChatView();
+  const keyboard = createKeyboardCover();
+  const chatting = () => phase() === "broadcasting" ? props.chat : undefined;
+  const chat = () => chatView.open() ? chatting() : undefined;
+  const chatButton = (mobile: boolean) => (
+    <Show when={chatting()}>
+      <LiveChatToggle
+        class={mobile ? "size-14 rounded-full text-white hover:bg-white/10" : "size-12 shrink-0"}
+        iconClass={mobile ? "size-8" : "size-6"}
+        strokeClass={mobile ? "h-9" : "h-7"}
+        variant={mobile ? "ghost" : "outline"}
+        view={chatView}
+        words={chatWords}
+      />
+    </Show>
+  );
   const actionClass = (mobile: boolean) => mobile ? "h-12 w-full rounded-xl" : "min-w-[120px]";
   const goLiveAction = (mobile: boolean) => (
     <Button
@@ -1126,6 +1149,9 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       <div class="absolute inset-0 bg-neutral-900" aria-hidden="true" />
       <video autoplay class="absolute inset-0 h-full w-full object-cover" muted playsinline ref={setVideoElement} />
       <div class="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/70 via-black/10 to-black/20" aria-hidden="true" />
+      <Show when={chat()}>
+        <div class={`pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/65 to-transparent ${chatView.writing() ? "h-[90%]" : "h-[66%]"}`} aria-hidden="true" />
+      </Show>
       <header class="absolute inset-x-0 top-0 z-20 flex items-start justify-between pe-1 ps-4 pt-[calc(env(safe-area-inset-top)+0.5rem)]">
         <Show when={broadcast()} fallback={
           <Button aria-label={words.closeSetup} class="mt-1.5 size-11 rounded-full p-0 text-white hover:bg-white/10"
@@ -1138,11 +1164,12 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         <div class="flex flex-col items-center gap-2">
           {flipButton()}
           {micButton(true)}
+          {chatButton(true)}
         </div>
       </header>
       {reconnectingMark()}
       <Show when={error() || setupAdvisory()}>
-        <div class="absolute inset-x-4 top-[calc(env(safe-area-inset-top)+8.5rem)] z-20 grid gap-2 rounded-xl bg-background px-4 py-3">
+        <div class={`absolute inset-x-4 z-20 ${chatting() ? "top-[calc(env(safe-area-inset-top)+12.5rem)]" : "top-[calc(env(safe-area-inset-top)+8.5rem)]"} grid gap-2 rounded-xl bg-background px-4 py-3`}>
           <Show when={setupAdvisory()}>{(message) => warning(message(), "status")}</Show>
           <Show when={error()}>{(message) => warning(message())}</Show>
         </div>
@@ -1150,6 +1177,17 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       {liveStatus()}
       <div class="absolute inset-x-0 bottom-0 z-20 grid gap-4 px-4 pb-[calc(env(safe-area-inset-bottom)+2rem)]">
         {switchLine()}
+        <Show when={chat()}>
+          {(shown) => (
+            // End live keeps its place, so a phone's keyboard covers it. The field stays above both.
+            <div class="grid min-w-0 gap-4" data-live-chat
+              style={{ "margin-bottom": `max(0px, calc(${keyboard()}px - 5.25rem - env(safe-area-inset-bottom, 0px)))` }}>
+              <LiveChatMessages chat={shown()} picture view={chatView} words={chatWords}
+                class="max-h-[min(16.5rem,35dvh)] pe-16 pt-6 [mask-image:linear-gradient(transparent,black_1.5rem)]" />
+              <LiveChatField chat={shown()} picture view={chatView} words={chatWords} />
+            </div>
+          )}
+        </Show>
         <Show when={broadcast()} fallback={
           <div class="grid gap-4">
             <div class="grid gap-1">
@@ -1168,45 +1206,61 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   /** Everything but the picture keeps its height. In a low window the picture
    * gives way, at its own shape, so that the buttons stay on screen. */
   const desktopSurface = () => (
-    <section
-      {...liveStatusLocaleAttrs(locale)}
-      aria-label={words.surface}
-      class="live-broadcast-surface mx-auto flex max-h-[calc(100dvh-4rem)] w-full max-w-[760px] flex-col gap-8"
-      data-live-broadcast
-      data-live-stage
-      data-live-phase={phase()}
-    >
-      <div class="grid shrink-0 gap-1">
-        <h1 class="break-words text-3xl font-semibold leading-9 tracking-[-0.025em]">{name()}</h1>
-        {standing()}
-      </div>
-      <Show when={error() || setupAdvisory()}>
-        <div class="grid shrink-0 gap-2">
-          <Show when={setupAdvisory()}>{(message) => warning(message(), "status")}</Show>
-          <Show when={error()}>{(message) => warning(message())}</Show>
-        </div>
-      </Show>
-      {liveStatus()}
-      <div class="grid aspect-video min-h-32 w-full shrink place-items-center [container-type:size]">
-        <div class="relative aspect-video w-[min(100cqw,calc(100cqh*16/9))] overflow-hidden rounded-xl bg-neutral-900">
-          <video autoplay class="absolute inset-0 h-full w-full object-cover" muted playsinline ref={setVideoElement} />
-          <div class="absolute start-4 top-4">{runningTime()}</div>
-          {reconnectingMark()}
-          <div class="absolute inset-x-4 bottom-4 z-20">{switchLine()}</div>
-        </div>
-      </div>
-      <div class="flex shrink-0 items-center justify-between gap-3 border-t border-border-soft pt-5">
-        {micButton(false)}
-        <Show when={broadcast()} fallback={
-          <div class="flex gap-3">
-            <Button disabled={busy()} onClick={(event) => close(event.currentTarget)} size="lg" type="button" variant="outline">{words.cancel}</Button>
-            {goLiveAction(false)}
+    // The camera's video stays the same element when the chat comes or goes.
+    <div class={chat() ? "@container w-full" : "contents"}>
+      <div class={chat() ? "mx-auto flex max-w-[982px] flex-col items-center gap-6 @3xl:flex-row @3xl:items-start" : "contents"}>
+        <section
+          {...liveStatusLocaleAttrs(locale)}
+          aria-label={words.surface}
+          class={`live-broadcast-surface mx-auto flex max-h-[calc(100dvh-4rem)] w-full flex-col gap-8 ${chat() ? "max-w-[640px] @3xl:min-w-0 @3xl:flex-1" : "max-w-[760px]"}`}
+          data-live-broadcast
+          data-live-stage
+          data-live-phase={phase()}
+        >
+          <div class="grid shrink-0 gap-1">
+            <h1 class="break-words text-3xl font-semibold leading-9 tracking-[-0.025em]">{name()}</h1>
+            {standing()}
           </div>
-        }>
-          {endLiveAction(false)}
+          <Show when={error() || setupAdvisory()}>
+            <div class="grid shrink-0 gap-2">
+              <Show when={setupAdvisory()}>{(message) => warning(message(), "status")}</Show>
+              <Show when={error()}>{(message) => warning(message())}</Show>
+            </div>
+          </Show>
+          {liveStatus()}
+          <div class="grid aspect-video min-h-32 w-full shrink place-items-center [container-type:size]">
+            <div class="relative aspect-video w-[min(100cqw,calc(100cqh*16/9))] overflow-hidden rounded-xl bg-neutral-900">
+              <video autoplay class="absolute inset-0 h-full w-full object-cover" muted playsinline ref={setVideoElement} />
+              <div class="absolute start-4 top-4">{runningTime()}</div>
+              {reconnectingMark()}
+              <div class="absolute inset-x-4 bottom-4 z-20">{switchLine()}</div>
+            </div>
+          </div>
+          <div class="flex shrink-0 items-center justify-between gap-3 border-t border-border-soft pt-5">
+            <div class="flex gap-3">
+              {micButton(false)}
+              {chatButton(false)}
+            </div>
+            <Show when={broadcast()} fallback={
+              <div class="flex gap-3">
+                <Button disabled={busy()} onClick={(event) => close(event.currentTarget)} size="lg" type="button" variant="outline">{words.cancel}</Button>
+                {goLiveAction(false)}
+              </div>
+            }>
+              {endLiveAction(false)}
+            </Show>
+          </div>
+        </section>
+        <Show when={chat()}>
+          {(shown) => (
+            <div class="contents" {...liveStatusLocaleAttrs(locale)}>
+              <LiveChatPanel chat={shown()} view={chatView} words={chatWords}
+                class="h-[420px] w-full max-w-[640px] @3xl:h-[calc(100dvh-4rem)] @3xl:w-[318px]" />
+            </div>
+          )}
         </Show>
       </div>
-    </section>
+    </div>
   );
 
   const ended = () => {
