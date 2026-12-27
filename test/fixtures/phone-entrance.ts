@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
+import { createPublicKey, verify } from "node:crypto";
 import { once } from "node:events";
-import { readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { get, type IncomingHttpHeaders } from "node:http";
 import { request } from "node:https";
 import { join } from "node:path";
@@ -13,6 +14,8 @@ import { inspectOptionalNames, isNameRecordPhase, type BootNameRecords } from ".
 import type { Web2RuntimeBindingPolicy } from "../../deploy/linux/web2-runtime-binding.ts";
 import { ingressFixture } from "./linux-web2-installation.ts";
 import { sharedLeaf } from "./shared-ingress.ts";
+import { FILES, policyFiles } from "../../deploy/linux/community-copy-files.ts";
+import { placeCommunityReturn } from "../../deploy/linux/community-return-files.ts";
 import { phoneIssuer } from "./phone-issuer.ts";
 
 const ip = "192.0.2.1", page = "https://page.example", name = "upstream.test";
@@ -27,8 +30,24 @@ try {
   const entrance = await sharedLeaf(f.root, "DNS:" + name, name);
   const primary = { ...f.ingress, origin: "https://" + name, httpPort: 80, httpsPort: 443,
     tls: { kind: "hns-primary", entrance } };
-  const phone = { ipv4: ip, origins: [page, "https://other.example"] };
+  const vector = JSON.parse(await readFile(join(import.meta.dirname, "phone-address.json"), "utf8"));
+  const phone = { ipv4: ip, origins: [page, "https://other.example"], revision: 7, publicKey: vector.publicKey };
+  const key = "phone/address-ed25519.pkcs8.der", file = join(f.root, key);
+  const bytes = Buffer.from("302e020100300506032b657004220420" + vector.testSeedHex, "hex");
+  assert(FILES.state.some(pattern => pattern.test(key)));
+  const opened = join(f.root, "opened"), keys = join(f.root, "keys"), setup = join(f.root, "setup");
+  for (const dir of ["state/phone", "state/wizard", "setup/public", "keys"])
+    await mkdir(join(opened, dir), { recursive: true, mode: 0o700 });
+  for (const dir of [keys, join(setup, "public")]) await mkdir(dir, { recursive: true, mode: 0o700 });
+  await writeFile(join(opened, "state", key), bytes, { mode: 0o600 });
+  await writeFile(join(opened, "setup/public/identities.json"), "{}");
+  await writeFile(join(opened, "state/wizard/web2-wizard-original.json"), JSON.stringify({
+    schema: "pirate.web2-wizard-original/1", revision: 1, enrollment: { operations: [{ kind: "registration", state: "consumed" }] },
+  }));
+  await placeCommunityReturn({ state: f.root, keys, setup, opened, copySha256: "f".repeat(64) });
+  assert.deepEqual(await readFile(file), bytes);
   const p = ingress.publicIngressFrom({ ...primary, phone });
+  assert(policyFiles({ origin: p.origin, ingress: p, graph: {} } as unknown as Web2RuntimeBindingPolicy).keys.includes(file));
   for (const invalid of [undefined, {}, { ...phone, ipv4: "127.0.0.1" }, { ...phone, ipv4: "::1" },
     { ...phone, ipv4: "10.0.0.1" }, { ...phone, origins: [] }, { ...phone, origins: ["*"] },
     { ...phone, origins: ["http://page.example"] }, { ...phone, origins: [page + "/"] },
@@ -84,7 +103,7 @@ try {
     const { files } = await openSharedIngressFiles(p, config);
     const gate = ingress.primaryStartupGate(f.lease.directory);
     assert("openPhoneEntrance" in ingress && typeof ingress.openPhoneEntrance === "function");
-    const reads = await ingress.openPhoneEntrance(p, gate.fd, f.lease);
+    const reads = await ingress.openPhoneEntrance(p, gate.fd, f.lease, post);
     const [command, ...args] = withoutCapabilities("/proc/self/fd/7", ["run", "--config", "-"]);
     const child = spawn(command, args, {
       cwd: p.dataDirectory, env: { HOME: f.root, XDG_CONFIG_HOME: f.root, XDG_DATA_HOME: f.root },
@@ -179,7 +198,29 @@ try {
         assert.equal(clear.headers.location, undefined);
         clear.resume();
       }
+      const proof = "/.well-known/pirate-address.json?nonce=";
       const before = f.requests();
+      const result = await read(proof + vector.answer.nonce, { ...headers, "X-Forwarded-Host": "192.0.2.2" });
+      assert.equal(result.status, 200);
+      assert.equal(result.headers["content-type"], "application/json");
+      assert.equal(result.headers["cache-control"], "no-store");
+      assert.equal(result.headers["access-control-allow-origin"], page);
+      const answer = JSON.parse(result.body);
+      assert.deepEqual(answer, vector.answer);
+      const publicKey = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: vector.publicKey }, format: "jwk" });
+      const accepts = (origin: string, nonce: string) => verify(null,
+        Buffer.from(["pirate.address/1", post, "7", origin, nonce].join("\n")), publicKey, Buffer.from(answer.signature, "base64url"));
+      assert(accepts("https://" + ip, answer.nonce));
+      assert(!accepts("https://192.0.2.2", answer.nonce));
+      assert(!accepts("https://" + ip, "00".repeat(32)));
+      assert.equal((await read(proof + answer.nonce, headers, "GET", "192.0.2.2")).status, 421);
+      for (const bad of ["", "a", answer.nonce + "&origin=other", answer.nonce.toUpperCase()])
+        assert.equal((await read(proof + bad)).status, 400);
+      assert.equal((await read(proof + answer.nonce, { ...headers, Cookie: "fixture=1" })).status, 400);
+      assert.equal((await read(proof + answer.nonce, { ...headers, Origin: "https://foreign.example" })).status, 403);
+      await rename(file, file + ".held");
+      assert.equal((await read(proof + answer.nonce)).status, 503);
+      await rename(file + ".held", file);
       for (const extra of [{ Origin: "https://foreign.example" }, { Origin: [page, page] }, { Cookie: "a=b" },
         { Authorization: "Bearer fixture" }, { "Proxy-Authorization": "fixture" }, { "Sec-Fetch-Mode": "navigate" },
         { "Sec-Fetch-Dest": "document" }]) {
