@@ -606,7 +606,7 @@ test("named profile change keeps the account and canonical identity through rece
   assert.deepEqual(await (await send("/api/public/authors/" + before.profile.authorId)).json(), after.profile);
   const notifications = await send(prefix + "notifications", { headers });
   assert.deepEqual(await notifications.json(), { schema: "pirate.community-notifications/1",
-    communityId: current.communityId, items: [] });
+    communityId: current.communityId, viewerAuthorId: before.profile.authorId, items: [] });
   assert.equal((await named("logout", {}, token)).status, 200);
   assert.equal((await put()).status, 401);
 });

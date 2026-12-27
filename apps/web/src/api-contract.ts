@@ -48,6 +48,7 @@ export type CommunityNotification = Readonly<{ id: string; at: number }> &
 export interface CommunityNotifications {
   readonly schema: "pirate.community-notifications/1";
   readonly communityId: string;
+  readonly viewerAuthorId: string;
   readonly items: readonly CommunityNotification[];
 }
 export interface CreatorConnectionView {

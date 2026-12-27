@@ -435,7 +435,7 @@ export async function serveCommunity(
     if (path === "/api/rewards/offers") return json({ offers: [] });
     if (path === "/api/notifications")
       return authenticated
-        ? json({ schema: "pirate.community-notifications/1", communityId, items: options.notifications ?? [] })
+        ? json({ schema: "pirate.community-notifications/1", communityId, viewerAuthorId: ownerAuthorId, items: options.notifications ?? [] })
         : json({ error: "session_required" }, 401);
     // Membership is independent of the Study/publication behavior under test.
     // Only its authenticated read is simulated; no join or name write is accepted.

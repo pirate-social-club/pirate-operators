@@ -38,7 +38,7 @@ const items = () => [
 ];
 
 test("first-week owner bell notices render clearly in English with rewards link and no raw codes", async () => {
-  vi.stubGlobal("fetch", async () => Response.json({ items: items() }));
+  vi.stubGlobal("fetch", async () => Response.json({ communityId, viewerAuthorId: authorId, items: items() }));
   const host = document.body.appendChild(document.createElement("div"));
   dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
   await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(5));
@@ -59,7 +59,7 @@ test("first-week owner bell notices render clearly in English with rewards link 
 });
 
 test("first-week owner bell notices render cleanly in Arabic RTL", async () => {
-  vi.stubGlobal("fetch", async () => Response.json({ items: items() }));
+  vi.stubGlobal("fetch", async () => Response.json({ communityId, viewerAuthorId: authorId, items: items() }));
   history.replaceState(null, "", "/?lang=ar");
   const host = document.body.appendChild(document.createElement("div"));
   dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);

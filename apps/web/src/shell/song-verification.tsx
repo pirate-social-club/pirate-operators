@@ -8,14 +8,18 @@ type Sheet = typeof import("../verification/verify-sheet.tsx").VerifySheet;
 type Verify = NonNullable<ShellIntegrations["verifySongEngagement"]>;
 
 export interface SongVerificationFixture {
-  device: VerifyDevice;
+  device?: VerifyDevice;
   transport: typeof fetch;
+  simulateOpenApp?: (url: string) => void;
 }
 
 // Only the simulated engagement endpoint supplies a result. Never follow
 // launch URLs, accept browser callbacks or keep a local membership flag.
-export function createSongVerification({ device, transport }: SongVerificationFixture) {
-  const [waiting, setWaiting] = createSignal<{ cancel: () => void; VerifySheet: Sheet }>();
+export function createSongVerification({ device, transport, simulateOpenApp }: SongVerificationFixture) {
+  type Scan = Awaited<ReturnType<typeof import("./song-scan.ts").songScan>>;
+  const [waiting, setWaiting] = createSignal<{
+    cancel: () => void; VerifySheet: Sheet; scan?: Scan; signal: AbortSignal;
+  }>();
   let stop: (() => void) | undefined;
   onCleanup(() => stop?.());
 
@@ -80,9 +84,14 @@ export function createSongVerification({ device, transport }: SongVerificationFi
       }
       if (result.state !== "pending") throw new Error("Invalid verification response");
       if (action === "open") {
-        const { VerifySheet } = await import("../verification/verify-sheet.tsx");
+        const [{ VerifySheet }, presentation] = await Promise.all([
+          import("../verification/verify-sheet.tsx"),
+          simulateOpenApp && import("./song-scan.ts"),
+        ]);
         if (controller.signal.aborted) return;
-        setWaiting({ cancel, VerifySheet });
+        const scan = await presentation?.songScan(result.launchUrl, device);
+        if (controller.signal.aborted) return;
+        setWaiting({ cancel, VerifySheet, scan, signal: controller.signal });
         await step("poll");
       } else {
         poll = setTimeout(() => void step("poll").catch(failedStep), 1500);
@@ -94,11 +103,23 @@ export function createSongVerification({ device, transport }: SongVerificationFi
 
   const Sheet = () => (
     <Show when={waiting()} keyed>
-      {({ VerifySheet, cancel }) => (
-        <VerifySheet device={device} state={{ step: "waiting", method: "palm" }}
-          onClose={cancel} onCancel={cancel} onBack={cancel}
-          onChoose={cancel} onRetry={cancel} onOpenApp={cancel} />
-      )}
+      {({ VerifySheet, cancel, scan, signal }) => {
+        const [opened, setOpened] = createSignal(false);
+        let launch = simulateOpenApp;
+        const openApp = () => {
+          if (!scan || scan.device === "desktop" || !launch || signal.aborted) return;
+          const send = launch;
+          launch = undefined;
+          setOpened(true);
+          try { send(scan.url); } catch { cancel(); }
+        };
+        return (
+          <VerifySheet device={scan?.device ?? device ?? "desktop"} qrSrc={scan?.qrSrc}
+            state={{ step: scan && !opened() ? "scan" : "waiting", method: "palm" }}
+            onClose={cancel} onCancel={cancel} onBack={cancel}
+            onChoose={cancel} onRetry={cancel} onOpenApp={openApp} />
+        );
+      }}
     </Show>
   );
   return { verify, Sheet };

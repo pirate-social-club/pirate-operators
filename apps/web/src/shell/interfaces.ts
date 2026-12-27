@@ -1,3 +1,4 @@
+import type { Leaderboard } from "./leaderboard/projection.ts";
 import type { Command } from "./song-discussion-client.ts";
 import type { ContentAction } from "./reference/content-overflow-menu.tsx";
 import type { JSX } from "@solidjs/web";
@@ -44,6 +45,15 @@ export interface SongLeaderboardScope {
   readonly viewerId: string;
 }
 
+/** A reactive grant from the trusted song reader. Withdraw or replace it on
+ * access, coverage, consent, attribution or generation changes. No host data. */
+export type SongLeaderboardSource = (scope: SongLeaderboardScope) => {
+  readonly scope: SongLeaderboardScope;
+  readonly verified: true;
+  readonly expiresAt: number; // Unix milliseconds
+  read(signal: AbortSignal): Promise<Leaderboard>;
+} | undefined;
+
 export interface ShellSongLeaderboard {
   /** Reactive snapshot. Return undefined when off. Invalidate on session changes,
    * refresh and expiry. Only complete, verified public standings qualify. */
@@ -51,10 +61,7 @@ export interface ShellSongLeaderboard {
     scope: SongLeaderboardScope;
     verified: boolean;
     fresh: boolean;
-    board: { kind: "loading" | "unavailable" | "signed-out" } | {
-      kind: "ready";
-      rows: readonly { rank: number; handle: string; current: number }[];
-    };
+    board: Leaderboard;
   } | undefined;
   open(page: { scope: SongLeaderboardScope; title: string; onBack: () => void }): void;
 }

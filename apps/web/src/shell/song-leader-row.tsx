@@ -10,35 +10,44 @@ export interface SongLeader {
   onOpen: () => void;
 }
 
-function sameScope(a: SongLeaderboardScope, b: SongLeaderboardScope) {
+export function sameSongLeaderboardScope(a: SongLeaderboardScope, b: SongLeaderboardScope) {
   return a.chainId === b.chainId && a.posts === b.posts && a.communityId === b.communityId &&
     a.postId === b.postId && a.transactionHash === b.transactionHash && a.viewerId === b.viewerId;
+}
+
+export function songLeaderboardScope(
+  props: Pick<CommunityPagesProps, "session" | "communityId" | "feed">,
+  song: PublicSongView,
+): SongLeaderboardScope | undefined {
+  const viewer = props.session;
+  if (!song.practice?.postsContract || !song.transactionHash || !viewer?.authorId ||
+      !viewer.csrf || viewer.blocked || !props.communityId || !song.manifest.postId || !song.practice.chainId ||
+      props.feed?.communityId !== props.communityId ||
+      (viewer.communityId && viewer.communityId !== props.communityId)) return;
+  return {
+    chainId: song.practice.chainId, posts: song.practice.postsContract,
+    communityId: props.communityId, postId: song.manifest.postId,
+    transactionHash: song.transactionHash, viewerId: viewer.authorId,
+  };
 }
 
 export function songLeader(props: CommunityPagesProps, post: () => PublicSongView | undefined): SongLeader | undefined {
   const read = () => {
     const navigation = props.integrations?.songLeaderboard;
     if (!navigation) return;
-    const song = post(), viewer = props.session;
-    if (!song?.practice?.postsContract || !song.transactionHash || !viewer?.authorId ||
-        !props.communityId || !song.manifest.postId || !song.practice.chainId ||
-        props.settling || props.sessionPending || props.linkedSong || props.error ||
-        props.feed?.communityId !== props.communityId ||
-        (viewer.communityId && viewer.communityId !== props.communityId)) return;
-    const scope = {
-      chainId: song.practice.chainId, posts: song.practice.postsContract,
-      communityId: props.communityId, postId: song.manifest.postId,
-      transactionHash: song.transactionHash, viewerId: viewer.authorId,
-    };
+    const song = post();
+    if (!song || props.settling || props.sessionPending || props.linkedSong || props.error) return;
+    const scope = songLeaderboardScope(props, song);
+    if (!scope) return;
     const result = navigation.read(scope);
     if (result?.verified !== true || result.fresh !== true || !result.scope ||
-        !sameScope(scope, result.scope) || result.board.kind !== "ready") return;
+        !sameSongLeaderboardScope(scope, result.scope) || result.board.kind !== "ready") return;
     // The public board already ranks ties. Never promote a runner-up or the viewer.
     const first = result.board.rows.find(row => row.rank === 1);
     if (!first || typeof first.handle !== "string" || !Number.isSafeInteger(first.current) || first.current < 0) return;
     const handle = safeAccountHandle(first.handle);
     if (!handle) return;
-    return { navigation, scope, title: song.manifest.title, handle, current: first.current };
+    return { navigation, scope, result, title: song.manifest.title, handle, current: first.current };
   };
   const leader = read();
   if (!leader) return;
@@ -47,7 +56,7 @@ export function songLeader(props: CommunityPagesProps, post: () => PublicSongVie
     current: leader.current,
     onOpen() {
       const latest = read();
-      if (!latest || !sameScope(leader.scope, latest.scope)) return;
+      if (!latest || latest.result !== leader.result || !sameSongLeaderboardScope(leader.scope, latest.scope)) return;
       const { scope, title } = latest;
       const navigate = props.onNavigate;
       latest.navigation.open({ scope, title, onBack: () => navigate(`/#song-${scope.postId}`) });

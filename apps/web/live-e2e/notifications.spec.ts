@@ -12,7 +12,7 @@
 //  9. Dances already shown count as new because a newer one was judged.
 import { expect, test } from "@playwright/test";
 import { origin as accountOrigin, serveAccounts } from "./account-fixture.ts";
-import { communityId, origin, serveCommunity as serve } from "./community-fixture.ts";
+import { communityId, origin, ownerAuthorId, serveCommunity as serve } from "./community-fixture.ts";
 
 const passed = "0x" + "a".repeat(64);
 const hour = 3_600_000;
@@ -183,7 +183,7 @@ test("the bell of a page that stays open gets its dot by itself", async ({ page 
   const dot = page.getByRole("link", { name: "Notifications" }).locator(".bg-primary");
   await expect(dot).toHaveCount(0);
   await page.route(`${origin}/api/notifications`, (route) => route.fulfill({
-    json: { schema: "pirate.community-notifications/1", communityId, items: items() },
+    json: { schema: "pirate.community-notifications/1", communityId, viewerAuthorId: ownerAuthorId, items: items() },
   }));
   await page.clock.fastForward(5 * 60_000);
   await expect(dot).toBeVisible();
@@ -197,7 +197,7 @@ test("an open Notifications page reads again after five minutes and shows a new 
   await (await firstRead).finished();
   await expect(page.getByText("Nothing yet", { exact: true })).toBeVisible();
   await page.route(`${origin}/api/notifications`, (route) => route.fulfill({
-    json: { schema: "pirate.community-notifications/1", communityId, items: [items()[0]!] },
+    json: { schema: "pirate.community-notifications/1", communityId, viewerAuthorId: ownerAuthorId, items: [items()[0]!] },
   }));
   const secondRead = page.waitForResponse(`${origin}/api/notifications`);
   await page.clock.fastForward(5 * 60_000);
@@ -212,7 +212,7 @@ test("dances that were already shown give no dot once the newest is judged", asy
   let told = 5, count = 2;
   await serve(page, true, false, true, "strict-origin", options());
   await page.route(`${origin}/api/notifications`, (route) => route.fulfill({
-    json: { schema: "pirate.community-notifications/1", communityId, items: [
+    json: { schema: "pirate.community-notifications/1", communityId, viewerAuthorId: ownerAuthorId, items: [
       { kind: "dances_waiting", id: String(told), at: Date.now() - hour, count, firstEndsAt: Date.now() + 118 * hour },
     ] },
   }));
@@ -278,7 +278,7 @@ test("an unknown kind of notice shows nothing instead of Your dance didn't pass"
   await page.route(`${origin}/api/notifications`, (route) => route.fulfill({
     json: {
       schema: "pirate.community-notifications/1",
-      communityId,
+      communityId, viewerAuthorId: ownerAuthorId,
       items: [{ kind: "unknown_future_notice", id: "future-1", at: Date.now() - hour }],
     },
   }));
@@ -317,7 +317,7 @@ test("notifications after sign-in ended asks to sign in again instead of Couldn'
       ? route.fulfill({
           json: {
             schema: "pirate.community-notifications/1",
-            communityId,
+            communityId, viewerAuthorId: app.currentAuthorId(),
             items: [items()[0]!],
           },
         })
@@ -349,7 +349,7 @@ test("leaving Notifications after a failed load or unacknowledged quiet refresh 
     return route.fulfill({
       json: {
         schema: "pirate.community-notifications/1",
-        communityId,
+        communityId, viewerAuthorId: ownerAuthorId,
         items: mode === "empty" ? [] : [items()[0]!],
       },
     });
