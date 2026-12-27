@@ -420,7 +420,7 @@ async function forward(p: PublicIngress, pool: Pool, req: IncomingMessage, res: 
     assert(!h.location && !h["content-encoding"] && (status === 200 || status >= 400 || status === 206 && range));
     assert(type && (kind === "json" || status >= 400 ? type === "application/json" :
       kind === "playlist" ? type === "application/vnd.apple.mpegurl" :
-      kind === "image" ? (type === "image/jpeg" || path.endsWith("/artwork") && ["image/png", "image/webp"].includes(type)) :
+      kind === "image" ? (path.endsWith(".png") ? type === "image/png" : type === "image/jpeg" || path.endsWith("/artwork") && ["image/png", "image/webp"].includes(type)) :
       kind === "audio" ? /^audio\/[a-z0-9.+-]+$/.test(type) : type === "video/mp4"));
     if (req.method === "HEAD" && (!binary || status >= 400)) {
       if (Number(h["content-length"]) > 0) res.setHeader("Content-Length", h["content-length"]!);

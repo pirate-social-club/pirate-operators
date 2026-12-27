@@ -13,6 +13,9 @@ const author = "/api/public/authors/" + authorId;
 
 async function member(page: Page, { host, origin, communityId, canonicalOrigin }: Site, signedIn = true) {
   const owner = fixtureOwner(communityId, accountId, authorId);
+  const avatarRef = author + "/media/avatar/" + "a".repeat(64) + ".png";
+  Object.assign(owner.profile, { avatarRef });
+  owner.capabilities.publicMedia = true;
   const scope = JSON.stringify([host, communityId, canonicalOrigin, 2, authority]);
   const calls: string[] = [];
   let verified = false, accepted = 0;
@@ -52,6 +55,8 @@ async function member(page: Page, { host, origin, communityId, canonicalOrigin }
       }] });
       if (path === "/api/public/authors") return json({ schema: "pirate.community-profile-list/1",
         communityId, profiles: [owner.profile] });
+      if (path === avatarRef) return route.fulfill({ headers: { "access-control-allow-origin": host },
+        contentType: "image/png", body: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64") });
       if (path === author) return json(owner.profile);
       if (path === author + "/activity") return json({ schema: "pirate.community-profile-activity/1",
         communityId, authorId, profile: owner.profile, items: [], window: "current-public-catalogue", nextCursor: null });
@@ -69,11 +74,14 @@ async function member(page: Page, { host, origin, communityId, canonicalOrigin }
     }
     const action = path.slice("/api/named/actions/".length);
     calls.push(request.method() + " " + action);
+    if (action.startsWith("profile/owner/mutations/"))
+      return json({ schema: "pirate.community-profile-receipt-read/1", receipt: null });
     if (action === "profile/owner") {
       if (request.method() === "GET") return json(owner);
       expect(request.method()).toBe("PUT");
       const body = request.postDataJSON();
-      expect(body).toMatchObject({ expectedRevision: 1, displayName: "Updated member" });
+      expect(body).toMatchObject({ expectedRevision: 1, displayName: "Updated member", avatarRef });
+      expect(headers["x-pirate-upload"]).toBeTruthy();
       Object.assign(owner.profile, { displayName: body.displayName, revision: 2 });
       return json({ schema: "pirate.community-profile-mutation/1", mutationId: body.mutationId, profile: owner.profile });
     }
@@ -112,6 +120,7 @@ export async function profileJourney(page: Page, site: Site) {
   await page.reload();
   const layout = page.locator("[data-profile-layout]");
   await expect(layout).toContainText("Updated member");
+  await expect(layout.locator("img").first()).toHaveAttribute("src", /^blob:/);
   await page.locator('[data-profile-more="sheet"]').click();
   await page.locator('[data-profile-more-action="share"]').click();
   const link = site.host + "/#profile-" + authorId;
@@ -162,12 +171,15 @@ export async function botJourney(page: Page, site: Site) {
   for (const url of urls) {
     expect(url).toBe(site.host + "/#song-" + postId);
     await page.goto(url);
-    await expect(page.locator("[data-song-player]")).toContainText("Night crossing");
+    await expect(page.getByRole("heading", { name: "Night crossing", level: 1 })).toBeVisible();
     await page.goto(site.host + "/#/community");
     await page.locator("[data-community-page]").waitFor();
+    await page.locator("[data-community-post]").getByRole("button", { name: "Post options" }).click();
+    await page.getByRole("menuitem", { name: "Share", exact: true }).click();
+    await expect(page.locator("html")).toHaveAttribute("data-shared", url);
     await page.goBack();
     await page.reload();
     await expect(page).toHaveURL(url);
-    await expect(page.locator("[data-song-player]")).toContainText("Night crossing");
+    await expect(page.getByRole("heading", { name: "Night crossing", level: 1 })).toBeVisible();
   }
 }

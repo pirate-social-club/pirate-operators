@@ -2373,7 +2373,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   else if (opening()) early(learningPages);
   else if (location.pathname === "/") {
     if (
-      (!publicService && publicProfileAuthor(fragment())) ||
+      ((!publicService || memberGeneration) && publicProfileAuthor(fragment())) ||
       view() === "account" ||
       view() === "settings"
     )
@@ -3219,7 +3219,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     return undefined;
   };
-  const accountAvatarSrc = () => {
+  const accountAvatarSrc = createMemberPicture(() => {
     const current = session();
     if (!current || settling()) return undefined;
     const profileState = profileIntegration.state().view;
@@ -3231,7 +3231,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       return profileState.owner.profile.avatarRef ?? undefined;
     }
     return undefined;
-  };
+  });
   const videoHome = () => boot()?.publicVideo === true;
   // Only the first answer is waited for here: a community that could not be
   // read shows its own page, which says so and can try again. The page is built
@@ -4079,11 +4079,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       </SongPlaybackProvider>
     </CommunityAppShell>
   );
-  // Only the batched author labels support anonymous cross-origin reads.
+  // Older anonymous pages only support batched author labels.
   // Resolve unsupported links before mounting their pages, even during boot.
   const unavailable = () => {
     const route = gateRoute();
-    if (route === "author") return "Profiles are unavailable on this site";
+    if (route === "author" && !memberGeneration) return "Profiles are unavailable on this site";
     if (route === "order") return liveUnavailable;
     const postId = unlistedPostId();
     if (postId && listedBroadcast(postId)) return liveUnavailable;
