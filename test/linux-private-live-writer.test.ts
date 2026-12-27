@@ -26,6 +26,7 @@ const feedOwner = new PrivateKey(feed).publicKey().address().toHex();
 const reference = h("b").slice(2), object = "/bzz/" + reference + "/";
 const service = "community-live-writer";
 const header = "x-pirate-writer-lifetime";
+const readerHeader = "x-pirate-reader-lifetime";
 const probe = "/pirate-writer/identity";
 
 async function installation() {
@@ -93,7 +94,7 @@ test("private Live native configuration reserves the socket for the application 
 // publisher ports. Keep the D1 original check, Linux entry, installed Live
 // composition, HTTP handlers, publication journal and service fetch real.
 test("private Live installed media read, restart, replacement and retirement through body completion",
-  { timeout: 90_000 }, async t => {
+  { timeout: 120_000 }, async t => {
   const { render, selected, config, origin, communityId, original } = await installation();
   const upgrade = { originalDigest: selected.originalDigest, record: { body: { generation: 2 } },
     releaseSha256: "e".repeat(64) };
@@ -105,6 +106,14 @@ test("private Live installed media read, restart, replacement and retirement thr
       export default { fetch(request, env) {
         if (request.headers.get("x-fixture-overlap") === "replacement") {
           env = { ...env, replaceUpgrade() { env.NATIVE_APPLICATION_UPGRADE_JSON = ${JSON.stringify(canonical(replacement))}; } };
+        }
+        if (request.headers.get("x-fixture-change") === "raw") {
+          const service = env.COMMUNITY_LIVE_WRITER_SERVICE;
+          env = { ...env, COMMUNITY_LIVE_WRITER_SERVICE: { async fetch(read) {
+            const reply = await service.fetch(read);
+            if (read.method === "GET") env.NATIVE_LIVE_WRITER_JSON += " ";
+            return reply;
+          } } };
         }
         return linux.fetch(request, env);
       } };
@@ -188,21 +197,37 @@ test("private Live installed media read, restart, replacement and retirement thr
   let arrived = Promise.withResolvers<void>(), hold = Promise.withResolvers<void>();
   let versionRead = Promise.withResolvers<void>(), releaseVersion = Promise.withResolvers<void>();
   let finalProbe: (() => void) | undefined;
+  let applicationIdentity: Record<string, unknown> = {}, readerProof: string | undefined;
+  let evidence: (() => string | undefined) | undefined;
+  const playlistReference = h("c").slice(2), playlistObject = "/bzz/" + playlistReference + "/";
+  let pointer = "", pointerReads = 0, authorProbes = 0;
+  async function authorPeer(request: LocalRequest) {
+    if (request.method === "HEAD" && new URL(request.url).pathname === probe) {
+      authorProbes++;
+      return new LocalResponse(null, { status: 204,
+        headers: { [header]: hashJson({ ...applicationIdentity, role: "author" }) } });
+    }
+    denied.push("unexpected author operation");
+    return new LocalResponse(null, { status: 403 });
+  }
   async function peer(request: LocalRequest) {
     const path = new URL(request.url).pathname;
-    if (["authorization", "cookie", "origin", header].some(key => request.headers.has(key)) ||
-        !(request.method === "HEAD" && path === probe || request.method === "GET" && (path === object || path === feedPath))) {
+    if (["authorization", "cookie", "origin", header, readerHeader].some(key => request.headers.has(key)) ||
+        !(request.method === "HEAD" && path === probe || request.method === "GET" && (path === object || path === feedPath || path === playlistObject))) {
       denied.push(request.method + " " + path);
       return new LocalResponse(null, { status: 403 });
     }
     const headers: Record<string, string> = { [header]: active };
+    const proof = evidence ? evidence() : readerProof;
+    if (proof !== undefined) headers[readerHeader] = proof;
     if (path === probe) { probes++; finalProbe?.(); return new LocalResponse(null, { status: 204, headers }); }
-    const body = path === feedPath ? rewritten : "piece";
+    const body = path === feedPath ? pointer || rewritten : path === playlistObject ? rewritten : "piece";
     if (path === feedPath) {
       feedReads++;
       headers["swarm-feed-index"] = "0000000000000000";
       headers["swarm-feed-index-next"] = "0000000000000001";
-    } else reads.push(path);
+    } else if (path === playlistObject) pointerReads++;
+    else reads.push(path);
     if (delay === "headers") { arrived.resolve(); await hold.promise; }
     if (delay === "body") {
       const stream = new ReadableStream<Uint8Array>({ async start(controller) {
@@ -215,7 +240,8 @@ test("private Live installed media read, restart, replacement and retirement thr
     }
     return new LocalResponse(body, { headers, status });
   }
-  async function boot(id: string, mode: "private" | "missing" | "public" = "private", override = {}, option = selected, upgradeFile?: string) {
+  async function boot(id: string, mode: "private" | "missing" | "public" = "private", override = {}, option = selected,
+      upgradeFile?: string, bootLocal?: unknown) {
     await worker?.dispose();
     const rendered = render(id.repeat(64), mode === "public" ? undefined : option, undefined, upgradeFile);
     const application = rendered.split('(name="application",worker=(')[1]!.split("globalOutbound=")[0]!;
@@ -228,12 +254,19 @@ test("private Live installed media read, restart, replacement and retirement thr
     const serviceBound = application.includes('(name="COMMUNITY_LIVE_WRITER_SERVICE",service="community-live-writer")');
     publicRead = mode === "public";
     current = bindings.NATIVE_LIVE_WRITER_JSON ? hashJson(JSON.parse(bindings.NATIVE_LIVE_WRITER_JSON)) : "";
+    // Model the launcher-owned selector on the frozen renderer. Both peer
+    // proofs are computed from the original identity without the selector.
+    if (bootLocal !== undefined) {
+      applicationIdentity = JSON.parse(bindings.NATIVE_LIVE_WRITER_JSON!);
+      bindings.NATIVE_LIVE_WRITER_JSON = JSON.stringify({ ...applicationIdentity, bootLocal });
+    }
     worker = new Miniflare({
       cf: false, modules: true, script: app.outputFiles[0]!.text, compatibilityDate: "2026-08-06",
       compatibilityFlags: ["nodejs_compat"], d1Databases: { DB: "site" }, d1Persist: root, r2Buckets: ["MEDIA"],
       bindings: { ...bindings, ...override },
       serviceBindings: {
         ...(serviceBound && mode !== "missing" ? { COMMUNITY_LIVE_WRITER_SERVICE: peer } : {}),
+        ...(bootLocal !== undefined ? { COMMUNITY_LIVE_AUTHOR_SERVICE: authorPeer } : {}),
         VERSION_GATE: async () => {
           versionRead.resolve();
           await releaseVersion.promise;
@@ -275,12 +308,13 @@ test("private Live installed media read, restart, replacement and retirement thr
     VALUES (?,?,1,'segment-1.m4s','media','confirmed',5,?,?)`).bind(communityId, broadcast.id, now, reference).run();
   const path = "/api/public/live/" + postId + "/segment-1.m4s";
   async function read(expected: number, body = "piece", route = path, method = "GET") {
-    const response = await worker!.dispatchFetch(origin + route, { method, headers: { [header]: current, cookie: "test=1" } });
+    const response = await worker!.dispatchFetch(origin + route, { method, headers: { [header]: current, [readerHeader]: h("7"), cookie: "test=1" } });
     const text = await response.text();
     assert.equal(response.status, expected, text);
     if (expected === 200) assert.equal(text, body);
     else assert(!text.includes("piece") && !text.includes("#EXTM3U"));
     assert(!response.headers.has(header));
+    assert(!response.headers.has(readerHeader));
   }
   active = current;
   await read(200);
@@ -361,10 +395,10 @@ test("private Live installed media read, restart, replacement and retirement thr
   }
   // Keep the first body open until the slow-feed retry passes its own EOF
   // checks. Hold the retry's R2 read across the first body's final checks.
-  async function overlap(method: string, lifetime: "current" | "retired" | "unchanged" | "changed" | "replacement") {
+  async function overlap(method: string, lifetime: "current" | "retired" | "unchanged" | "changed" | "replacement" | "reader") {
     const releaseChange = lifetime === "changed" || lifetime === "replacement";
-    const refused = lifetime === "retired" || releaseChange;
-    const subject = lifetime === "current" || lifetime === "retired" ? "writer " : "release ";
+    const refused = lifetime === "retired" || lifetime === "reader" || releaseChange;
+    const subject = lifetime === "reader" ? "replacement " : lifetime === "current" || lifetime === "retired" ? "writer " : "release ";
     await t.test(method + " overlapping playlist reads with " + subject + lifetime, async () => {
       const before = feedReads, initialProbes = probes;
       arrived = Promise.withResolvers<void>(); hold = Promise.withResolvers<void>();
@@ -379,6 +413,7 @@ test("private Live installed media read, restart, replacement and retirement thr
         assert.equal(feedReads - before, 2);
         assert.equal(probes - initialProbes, 3);
         if (lifetime === "retired") active = "retired";
+        if (lifetime === "reader") readerProof = nextReader;
         if (lifetime === "changed") await installed.prepare("UPDATE _pirate_web2_active_release SET generation=3").run();
         if (lifetime === "replacement") await install(replacement);
         if (releaseChange) releaseVersion.resolve();
@@ -398,6 +433,7 @@ test("private Live installed media read, restart, replacement and retirement thr
         hold.resolve(); releaseVersion.resolve();
         finalProbe = undefined; delay = undefined;
         active = current;
+        if (lifetime === "reader") readerProof = firstReader;
         if (releaseChange) await install(upgrade);
       }
     });
@@ -529,6 +565,105 @@ test("private Live installed media read, restart, replacement and retirement thr
   active = current;
   await read(503);
   assert.equal(reads.length, 6);
+  assert.deepEqual(denied, []);
+  assert.deepEqual(outside, ["GET " + nodeUrl + object]);
+
+  // The supervised socket keeps its application boot across reader restarts.
+  // Its independent reader proof must not change within a single selection.
+  await boot("e", "private", {}, upgraded, upgradeFile, true);
+  active = current;
+  const supervised = await worker!.getD1Database("DB");
+  await (await worker!.getR2Bucket("MEDIA")).put(versionKey, playlist);
+  const firstReader = hashJson({ ...applicationIdentity, bootId: "4".repeat(64) });
+  const nextReader = hashJson({ ...applicationIdentity, bootId: "5".repeat(64) });
+  readerProof = firstReader;
+  await t.test("supervised reader and author use unchanged application identity", async () => {
+    await read(200);
+    assert.deepEqual(await viewer(), document);
+    const payment = await worker!.dispatchFetch(origin + "/api/public/live-payment/" + reference);
+    assert.equal(payment.status, 404);
+    assert.deepEqual(await payment.json(), { error: "live_payment_not_found" });
+    assert(authorProbes > 0);
+  });
+  await t.test("a selector hashed into the application proof cannot replace reader evidence", async () => {
+    active = hashJson({ ...applicationIdentity, bootLocal: true });
+    readerProof = undefined;
+    try { await read(503); } finally { active = current; readerProof = firstReader; }
+  });
+  for (const [step, label] of ["opening HEAD", "media GET", "final HEAD"].entries()) {
+    await t.test("supervised reader proof on " + label, async () => {
+      for (const fault of [undefined, "bad", "0x" + "A".repeat(64), firstReader + ", " + firstReader,
+          ...(step ? [nextReader] : [])]) {
+        let turn = 0;
+        evidence = () => turn++ === step ? fault : firstReader;
+        try {
+          await read(503);
+          assert.equal(turn, step + 1);
+        } finally { evidence = undefined; }
+      }
+    });
+  }
+  await t.test("reader evidence does not override a conflicting application lifetime", async () => {
+    active = firstReader;
+    try { await read(503); } finally { active = current; }
+  });
+  await t.test("a new request may bind the replacement reader", async () => {
+    readerProof = nextReader;
+    await read(200);
+    readerProof = firstReader;
+    await read(200);
+  });
+  await t.test("raw selection change during a media reply retires the reader", async () => {
+    const before = reads.length;
+    const changed = await worker!.dispatchFetch(origin + path, { headers: { "x-fixture-change": "raw" } });
+    assert.equal(changed.status, 503, await changed.text());
+    assert.equal(reads.length, before + 1);
+  });
+  await t.test("a refused feed GET without reader evidence cannot retry as another reader", async () => {
+    const before = feedReads;
+    let step = 0;
+    evidence = () => {
+      if (++step === 2) { status = 503; return undefined; }
+      status = 200;
+      return step > 2 ? nextReader : firstReader;
+    };
+    try {
+      await read(503, "", manifest);
+      assert.equal(feedReads, before + 1);
+    } finally { status = 200; evidence = undefined; }
+  });
+  // Final HEAD runs after the asynchronous release check. A second
+  // response may have already passed its own checks and be waiting on R2.
+  await overlap("GET", "reader");
+  await overlap("HEAD", "reader");
+  await t.test("a playlist pointer and its referenced bytes require one reader", async () => {
+    pointer = JSON.stringify({ schema: "pirate.live-playlist-reference/1", reference: playlistReference });
+    await supervised.prepare("UPDATE live_swarm_publication_events SET payload_sha256=? WHERE sequence=2")
+      .bind(digest(pointer)).run();
+    await read(200, rewritten, manifest);
+    const before = pointerReads;
+    let step = 0;
+    evidence = () => ++step <= 3 ? firstReader : nextReader;
+    try {
+      await read(503, "", manifest);
+      assert.equal(step, 4);
+      assert.equal(pointerReads, before);
+    } finally { evidence = undefined; }
+    readerProof = nextReader;
+    await read(200, rewritten, manifest);
+    assert.equal(pointerReads, before + 1);
+  });
+  for (const selector of [false, null, "true", 1]) {
+    await t.test("refuse explicit bootLocal " + JSON.stringify(selector), async () => {
+      await boot("f", "private", {}, upgraded, upgradeFile, selector);
+      active = current;
+      const before = [probes, authorProbes];
+      await read(503);
+      await read(503, "", "/api/live/setup", "POST");
+      assert.deepEqual([probes, authorProbes], before);
+      assert.equal((await viewer("/")).exposed, false);
+    });
+  }
   assert.deepEqual(denied, []);
   assert.deepEqual(outside, ["GET " + nodeUrl + object]);
 });
