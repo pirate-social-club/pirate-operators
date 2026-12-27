@@ -12,6 +12,7 @@ import {
   type CommunityAddress,
   type NameKind,
 } from "./setup/community-address.tsx";
+import { PrimaryRecheckPage } from "./setup/primary-recheck.tsx";
 import { Spinner } from "./design-system.ts";
 import { createWeb2SigningWindow } from "./web2-signing-window.ts";
 import {
@@ -620,6 +621,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
   createEffect(
     () => {
       const f = failure();
+      if (view()?.primaryRecheck) return !busy() && f?.kind !== "session-ended" && f?.kind !== "connection-lost";
       return shouldPollWeb2State({
         viewBusy: Boolean(view()?.busy),
         localBusy: busy(),
@@ -892,7 +894,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
   };
   createEffect(
     () => ({
-      screen: activeScreen(),
+      screen: view()?.primaryRecheck?.challenge ? "wallet" : activeScreen(),
       publisher: Boolean(view()?.serverPublisher),
       signingOrigin: view()?.signingOrigin ?? null,
     }),
@@ -903,7 +905,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
         setSigningPreflight("idle");
         return;
       }
-      if (!publisher) return;
+      if (!publisher && !view()?.primaryRecheck?.challenge) return;
       if (!signingOrigin) {
         signingPreflightAttempt++;
         setSigningPreflightOrigin(null);
@@ -2315,7 +2317,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
   // attempt so the stage can run again.
   createEffect(
     () => {
-      if (!snapshot() || !continuation() || storageDetour() || speechDetour() || speechNeedsRepair() || busy() || failure()) return undefined;
+      if (view()?.primaryRecheck || !snapshot() || !continuation() || storageDetour() || speechDetour() || speechNeedsRepair() || busy() || failure()) return undefined;
       const s = stage();
       return s.page === "wait" ? s.auto : undefined;
     },
@@ -2493,6 +2495,33 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     });
   }
 
+  const [recheckError, setRecheckError] = createSignal<string>();
+  function approveServer() {
+    const current = view(), challenge = current?.primaryRecheck?.challenge;
+    if (!challenge || !current?.selection || busy() || current.busy) return;
+    if (signingPreflight() !== "ready" || signingPreflightOrigin() !== current.signingOrigin) {
+      void checkSigningPreflight();
+      return;
+    }
+    setRecheckError(undefined);
+    void perform(async () => {
+      const message = challenge.message;
+      if (current.selection!.origin !== message.origin || current.selection!.communityId !== message.communityId ||
+          current.selection!.installationId !== message.installationId ||
+          message.origin !== "https://" + current.primaryChoice?.hostname) throw Error("web2_revision_changed");
+      const controllerSignature = await sign(challenge);
+      return send("primary-recheck", { nonce: message.nonce, controllerSignature });
+    }, {
+      // A dropped POST may already be on disk. Read before offering any retry.
+      transient: (error) => {
+        setRecheckError(error instanceof WalletError && error.kind === "wrong-wallet"
+          ? "Use the wallet that controls this community."
+          : "Approval didn’t finish. Try again.");
+        return true;
+      },
+    });
+  }
+
   const approvalRows = (kind: "register" | "install" | "publish" | "activate") => {
     const v = view()!;
     if (kind === "publish") {
@@ -2520,7 +2549,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
   return (
     <SessionFrame ended={failure()?.kind === "session-ended"} remainingSeconds={sessionRemaining()}>
       <SetupNav value={nav}>
-        <Show when={view()?.primaryApproval}>{reason => (
+        <Show when={!view()?.primaryRecheck && view()?.primaryApproval}>{reason => (
           <p role="status" class="mx-auto max-w-lg p-4 text-center">
             {reason() !== "hns_primary_approval_unreadable" && "The site is closed. "}{{
               hns_primary_approval_missing: "Waiting for the registrar to approve this Handshake address.",
@@ -2543,6 +2572,20 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
           </Match>
           <Match when={!snapshot()}>
             <WaitPage kind="resuming" />
+          </Match>
+          <Match when={view()?.primaryRecheck}>
+            {request => (
+              <PrimaryRecheckPage
+                hostname={view()!.primaryChoice!.hostname}
+                ipv4={request().ipv4}
+                state={request().state}
+                disabled={busy() || view()?.busy || signingPreflight() === "idle" ||
+                  signingPreflight() === "checking" || signingPreflight() === "missing"}
+                error={request().challenge ? signingPreflight() === "unavailable" || signingPreflight() === "missing"
+                  ? "Signing is unavailable. Check the signing window and try again." : recheckError() : undefined}
+                onApprove={request().challenge ? approveServer : undefined}
+              />
+            )}
           </Match>
           <Match when={media() === null && (!continuation() || storageDetour())}>
             <StatusPage kind="cant-continue" />

@@ -5,6 +5,7 @@ import type { Hex } from "viem";
 import { installationReadbackMessage, installationReadbackTypedData } from "../../packages/community/web2-installation-readback.ts";
 import { canonicalProfile, profileDigest } from "../../deploy/linux/profile-canonical.ts";
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { once } from "node:events";
 import { request } from "node:https";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -128,7 +129,6 @@ try {
   };
   if (replacement) {
     const { createWizardServer } = await import("../../apps/community-wizard/server/http.ts");
-    const { once } = await import("node:events");
     const tx = "0x" + "5".repeat(64);
     status = { schema: "pirate.hosted-enrollment-status/1", ...ids, profile: journal.plan.profile,
       configurationUri: journal.plan.uri, operations: [{ kind: "registration", state: "consumed", transactionHash: tx,

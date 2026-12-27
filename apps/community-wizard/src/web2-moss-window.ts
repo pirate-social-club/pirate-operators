@@ -45,6 +45,26 @@ export function mossSigningPurpose(data:unknown,expected:Address):Exclude<Signin
   const domain=object(d.domain),types=object(d.types),message=object(d.message);
   exact(domain,["name","version","chainId","verifyingContract"]);
   insist(domain.chainId===6343&&account(domain.verifyingContract),"web2_wallet_request_invalid");
+  // The installation window also handles a new observation of the same
+  // installation. Its typed data has a separate domain and exact field order.
+  if (d.primaryType === "PrimaryRecheck") {
+    const fields = ["origin:string", "communityId:bytes32", "installationId:bytes32", "enrollmentId:bytes32",
+      "hostFingerprint:bytes32", "previousSequence:uint64", "nonce:bytes32", "validUntil:uint64"]
+      .map(field => { const [name, type] = field.split(":"); return { name, type }; });
+    exact(types, ["PrimaryRecheck"]);
+    exact(message, fields.map(field => field.name!));
+    const positive = (v: unknown) => typeof v === "string" && /^[1-9][0-9]{0,15}$/.test(v) && Number.isSafeInteger(Number(v));
+    const labels = typeof message.origin === "string" && message.origin.startsWith("https://")
+      ? message.origin.slice(8).split(".") : [];
+    insist(domain.name === "Pirate Handshake Primary" && domain.version === "1" &&
+      canonical(types.PrimaryRecheck) === canonical(fields) &&
+      labels.length === 2 && labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) &&
+      labels[1] !== "localhost" && /[a-z]/.test(labels[1]!) &&
+      typeof message.origin === "string" && new URL(message.origin).origin === message.origin &&
+      [message.communityId, message.installationId, message.enrollmentId, message.hostFingerprint, message.nonce].every(nonZeroHex32) &&
+      positive(message.previousSequence) && positive(message.validUntil), "web2_wallet_request_invalid");
+    return "installation-plan";
+  }
   const enrollment=d.primaryType==="HostedEnrollment",installation=d.primaryType==="InstallationPlan",owner=d.primaryType==="OwnerPublishingAuthorization";
   insist((enrollment&&domain.name==="Pirate Hosted Enrollment"&&domain.version==="1") ||
     (installation&&domain.name==="Pirate Web2 Installation Plan"&&domain.version==="1") ||

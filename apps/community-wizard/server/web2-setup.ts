@@ -1,3 +1,4 @@
+import { openPrimaryRecheck, type PrimaryRecheckView } from "./web2-primary-recheck.ts";
 import { acceptPrimaryApproval, primaryAdmission, requireCanonicalTrust, type PrimaryRefusal } from "../../../deploy/linux/primary-admission.ts";
 import type { PublicIngress } from "../../../deploy/linux/public-ingress.ts";
 import { requireRedirectName } from "../../../deploy/linux/shared-ingress.ts";
@@ -301,6 +302,7 @@ export interface Web2WizardView {
   /** The host's selection only. It supplies no proof of control. */
   primaryChoice?: PrimaryChoice;
   primaryApproval?: PrimaryRefusal;
+  primaryRecheck?: PrimaryRecheckView;
   primaryDeliveryFailed?: boolean;
   /** Optional additive ENS listener mirror state for verified ordinary Web2
    * communities. Null when no signed ENS mirror admission is configured. */
@@ -539,14 +541,53 @@ export async function createWeb2Setup(
   if (ingress) insist(primaryChoice && ingress.tls.kind === "hns-primary" &&
     ingress.origin === "https://" + primaryChoice.hostname, "web2_original_selection_changed", 409);
   let primaryApproval: PrimaryRefusal | undefined, deliveryFault: PrimaryRefusal | undefined;
-  async function refreshPrimary() {
-    primaryApproval = ingress && journal.plan && journal.prepared
-      ? await primaryAdmission(ingress, { ...journal.plan.config, enrollmentId: journal.prepared.enrollmentId }) ?? undefined
-      : undefined;
+  let recheck: Awaited<ReturnType<typeof openPrimaryRecheck>> | undefined;
+  let refreshing = Promise.resolve();
+  function refreshPrimary() {
+    const next = refreshing.then(async () => {
+      if (!ingress || !journal.plan || !journal.prepared) {
+        primaryApproval = undefined;
+        recheck = undefined;
+        return;
+      }
+      const { communityId, installationId } = journal.plan.config;
+      const ids = { communityId, installationId, enrollmentId: journal.prepared.enrollmentId };
+      let floor = 0;
+      primaryApproval = await primaryAdmission(ingress, ids, false, sequence => { floor = sequence; }) ?? undefined;
+      if (!primaryApproval) {
+        if (recheck) {
+          deliveryFault = undefined;
+          await recheck.clear();
+          recheck = undefined;
+        }
+      } else if (floor && recheck?.floor !== floor && enrollmentStep(journal) === "registered" &&
+          input.serviceHomeMatched !== false && (!requiredController || requiredController === journal.request?.controller) &&
+          (!input.returned || journal.observation?.state === "running")) {
+        try {
+          recheck = await openPrimaryRecheck(ingress, journal, ids, floor, clock, input.settlementReadMs);
+        } catch {
+          // A failed private read must not stop the service or prompt the
+          // owner for a second signature. Keep reading local state and status.
+          primaryApproval = "hns_primary_approval_unreadable";
+          recheck = undefined;
+        }
+      }
+    });
+    refreshing = next.catch(() => {});
+    return next;
   }
+  const replacement = () => primaryApproval === "hns_primary_approval_mismatch" &&
+    enrollmentStep(journal) === "registered" ? recheck : undefined;
   await refreshPrimary();
   const registrar = createHostedEnrollmentClient(policy, input.transport, clock, ingress && (async (status, approval) => {
-    await acceptPrimaryApproval(ingress, status, approval);
+    const queue = replacement();
+    const sequence = queue?.checkStatus(approval);
+    try { await acceptPrimaryApproval(ingress, status, approval); }
+    catch (error) {
+      if (sequence && error instanceof Error && error.message === "hns_primary_approval_mismatch")
+        queue?.mismatch(sequence);
+      throw error;
+    }
     deliveryFault = undefined;
     await refreshPrimary();
   }), error => {
@@ -595,10 +636,18 @@ export async function createWeb2Setup(
   async function checkPrimaryStatus() {
     await refreshPrimary();
     if (primaryApproval && journal.prepared && journal.controllerSignature) {
+      const queue = replacement();
+      const status = () => registrar.status(journal.prepared!, journal.controllerSignature!);
       try {
-        await registrar.status(journal.prepared, journal.controllerSignature);
+        if (queue?.pending()) {
+          await queue.deliver(registrar, status);
+          await refreshPrimary();
+          attempts = 0;
+        } else await status();
       } finally {
-        if (primaryApproval) primaryWatch.backOff(++attempts);
+        const pending = replacement();
+        if (pending?.pending()) primaryWatch.schedule(pending.delay());
+        else if (primaryApproval) primaryWatch.backOff(++attempts);
       }
       if (primaryApproval) return;
     }
@@ -606,7 +655,7 @@ export async function createWeb2Setup(
     primaryWatch.schedule();
   }
   const primaryWatch = createBackgroundRead(() => {
-    reading = checkPrimaryStatus();
+    reading ??= checkPrimaryStatus().finally(() => { reading = undefined; });
     return reading;
   }, input.settlementReadMs);
   const publishing = await createWeb2PublishingSetup(directoryInput, {
@@ -1119,6 +1168,7 @@ export async function createWeb2Setup(
     const block = enrollmentStep(journal) === "approve" ? approvalBlock() : undefined;
     const renewal = block ? undefined : approvalRenewal();
     const publishingView = publishing.snapshot(nowSeconds);
+    const primaryRecheck = replacement()?.view();
     const view: Web2WizardView = structuredClone({
       schema: "pirate.web2-wizard-view/1",
       revision: journal.revision,
@@ -1144,7 +1194,9 @@ export async function createWeb2Setup(
       ...(publishingView?.live && backupCopy ? { backupCopy } : {}),
       dns: input.dns?.snapshot() ?? null,
       ...(primaryChoice ? { primaryChoice } : {}),
-      ...(primaryApproval ? { primaryApproval: deliveryFault ?? primaryApproval } : {}),
+      ...(primaryApproval ? { primaryApproval: primaryApproval === "hns_primary_approval_unreadable"
+        ? primaryApproval : deliveryFault ?? primaryApproval } : {}),
+      ...(primaryRecheck ? { primaryRecheck } : {}),
       ...(deliveryFault && !primaryApproval ? { primaryDeliveryFailed: true } : {}),
       ensMirror:
         input.ensMirror && ensMirrorCache
@@ -1293,6 +1345,18 @@ export async function createWeb2Setup(
       409,
     );
     delete body.revision;
+    if (action === "primary-recheck") {
+      busy = true;
+      try {
+        await refreshPrimary();
+        const queue = replacement();
+        insist(queue && enrollmentStep(journal) === "registered", "web2_revision_changed", 409);
+        await queue.submit(body);
+        attempts = 0;
+        primaryWatch.schedule(0);
+      } finally { busy = false; }
+      return snapshot();
+    }
     if (action === "selection-clear") return clearSelection(body);
     requireSelectedController(action, body);
     // Check intent before any preflight or the error path that saves the journal.
@@ -2407,7 +2471,10 @@ export async function createWeb2Setup(
     active = task.catch(() => {});
     return task;
   };
-  if (ingress) primaryWatch.schedule();
+  if (ingress) {
+    const pending = replacement();
+    primaryWatch.schedule(pending?.pending() ? pending.delay() : undefined);
+  }
   return {
     snapshot,
     refreshPublishingDelivery,
