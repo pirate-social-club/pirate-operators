@@ -1,4 +1,5 @@
 import { LIVE_VERSION, type LiveSetupView } from "../packages/community/live.ts";
+import { replayHours } from "./community-live-receipt.ts";
 
 export type StoredLiveSetup = LiveSetupView & { paidOwner?: string };
 type SetupScope = { setupId: string; communityId: string; accountId: string };
@@ -16,6 +17,8 @@ export function validSetup(value: StoredLiveSetup | null, expected?: SetupScope)
     typeof value.communityId !== "string" ||
     typeof value.accountId !== "string" ||
     typeof value.title !== "string" ||
+    // Older setups omit the duration. The host view supplies the fixed replay window.
+    (value.replayHours !== undefined && value.replayHours !== replayHours) ||
     typeof value.createdAtMs !== "number"
   )
     return null;

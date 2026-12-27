@@ -1518,7 +1518,7 @@ export async function communityLiveApi(
       state: "live",
       startedAtMs: nowMs,
       hostCapture: { id: captureId, lastAtMs: nowMs },
-      replayUntilMs: nowMs + stored.replayHours * 60 * 60 * 1000,
+      replayUntilMs: nowMs + current.replayHours * 60 * 60 * 1000,
       playlistPath: "live.m3u8",
       mediaTransport: configuredTransport
         ? "swarm"
