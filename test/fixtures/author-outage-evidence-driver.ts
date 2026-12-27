@@ -169,6 +169,7 @@ async function compare() {
 }
 
 beforeEach(t => {
+  assert("after" in t, "Expected a TestContext for the outage case");
   t.after(async () => {
     // Preserve cleanup on failure. The outer test requires the complete record.
     try { await compare(); } catch {
