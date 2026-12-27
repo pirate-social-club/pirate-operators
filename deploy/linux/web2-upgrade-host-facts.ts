@@ -5,7 +5,7 @@
  * of the units, because it never installs text from here. */
 import assert from "node:assert/strict";
 import { constants, readFileSync } from "node:fs";
-import { open } from "node:fs/promises";
+import { open, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { privateKeyToAccount } from "viem/accounts";
 import { parseInstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
@@ -149,8 +149,11 @@ const actions = {
       // Root checks the full digests and startup stamp. The peer must also
       // be able to reopen each dependency under the service account.
       const library = "/opt/pirate-writer/";
-      for (const path of [...Object.keys(input.writerFiles).map(name => library + name), library + "node",
-        "/etc/pirate-writer/public.json", "/etc/pirate-writer/sites.json", "/etc/systemd/system/pirate-writer-proxy.service"]) {
+      // Match the installed reader even when a parent directory is a link.
+      const canonicalPaths = [...Object.keys(input.writerFiles).map(name => library + name), library + "node",
+        "/etc/systemd/system/pirate-writer-proxy.service"];
+      for (const path of canonicalPaths) assert.equal(await realpath(path), path);
+      for (const path of [...canonicalPaths, "/etc/pirate-writer/public.json", "/etc/pirate-writer/sites.json"]) {
         const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
         try { await file.read(Buffer.alloc(1)); } finally { await file.close(); }
       }
