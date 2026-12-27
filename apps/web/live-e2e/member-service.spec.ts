@@ -471,8 +471,12 @@ function memberCase(separate: boolean, first: "early" | "entry") {
       // The download can take browser focus. Confirm the author link is
       // still the target before pressing and releasing the middle button.
       await page.bringToFront();
+      await authorLink.hover();
       await authorLink.focus();
       await expect(authorLink).toBeFocused();
+      // DOM focus alone can survive a download taking the window or pointer.
+      await expect.poll(() => authorLink.evaluate(link =>
+        document.hasFocus() && link.matches(":focus:hover"))).toBe(true);
       await expect(authorLink).toHaveAttribute("href", "/#profile-" + catalogAuthorId);
       await direct("/#profile-" + catalogAuthorId, profileUnavailable, authorLink);
       await authorLink.click();
