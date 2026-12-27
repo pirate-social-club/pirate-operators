@@ -264,7 +264,7 @@ Setup waits until the service has written its pairing code. It then prints `atte
 sudo cat "$OUTPUT"
 ```
 
-The file has the forwarding command, the address and the code. A code lasts 24 hours. If nobody has used it by then, a service that renews codes adds a new one, so use the last line. A release without that feature leaves the old code there. In that case, stop the session as in step 9 and run setup again. After a first pairing, no new code is written.
+Run the forwarding command from the file on the owner’s computer. Leave it running and paste the entire `http://localhost:PORT/` link into a new tab. OpenSSH listens on the available IPv4 and IPv6 loopback addresses on that computer and forwards to the server’s IPv4 loopback listener. A code lasts 24 hours. If nobody has used it by then, a service that renews codes adds a new one, so use the last line. A release without that feature leaves the old code there. In that case, stop the session as in step 9 and run setup again. After a first pairing, no new code is written.
 
 If setup stops at `attended_wizard_starting`, or your connection closes, run the same command again. It finds the running service and does not start a second one. Errors of the service are in `journalctl -u pirate-web2-attended.service`. Continue with [the operator launch](wizard-operator-launch.md).
 

@@ -5,6 +5,7 @@ import {randomBytes,timingSafeEqual} from "node:crypto";
 import type {createLocalTargetImplementation,LocalTargetInputs,LocalTargetCreateInputs,LocalTargetFullInputs} from "./local-target-services.ts";
 import type {startManagedKeyAgent} from "./managed-key-channel.ts";
 import {releaseClearedOperation,type readWholeClearance} from "./independent-clearance.ts";
+import {operatorRequestOrigin} from "./operator-forwarding.ts";
 import {createJSON} from "./backend-state.ts";
 import {
   createPairedOperatorSession,
@@ -157,7 +158,7 @@ export async function startPairedOperator(value:PairedOperatorInputs){
   const transient:Buffer[]=[input.pairingSecret];
   try {
   await input.assertHeld();
-  const internal=randomBytes(32),origin="http://127.0.0.1:"+input.frontPort;
+  const internal=randomBytes(32),pageOrigin="http://localhost:"+input.frontPort;
   transient.push(internal);
   const runtime=await input.createRuntime({async authorize(req:IncomingMessage){
       await input.assertHeld();
@@ -172,11 +173,13 @@ export async function startPairedOperator(value:PairedOperatorInputs){
     await input.assertHeld();
   }
   await runtime.listen(input.innerPort);
-  const proxy=createServer((req,res)=>{let hostChecked=false,wrongCode=false;void(async()=>{
+  const proxy=createServer((req,res)=>{
+    const origin=operatorRequestOrigin(req,input.frontPort);
+    let hostChecked=false,wrongCode=false;void(async()=>{
     await input.assertHeld();
     assert(!sessionState.isClosed() && (req.socket.remoteAddress==="127.0.0.1" || req.socket.remoteAddress==="::ffff:127.0.0.1"));
-    assert(req.headers.host==="127.0.0.1:"+input.frontPort && (!req.headers.origin || req.headers.origin===origin));
-    if(req.headers["sec-fetch-site"]==="cross-site"){
+    assert(origin);
+    if(req.headers["sec-fetch-site"]==="cross-site" || req.headers["sec-fetch-site"]==="same-site"){
       assert(req.method==="GET" && isBrowserDocumentPairingDenial(req,origin,true));
       res.writeHead(403,{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","Referrer-Policy":"same-origin"}).end(FOREIGN_LINK_HTML);return;
     }
@@ -194,7 +197,7 @@ export async function startPairedOperator(value:PairedOperatorInputs){
         await input.assertHeld();
         // Nothing may wait between reading the request and taking it.
         const codeSha256=input.ownerLink();
-        answer={codeSha256,...sessionState.acceptOwnerLink(codeSha256)};
+        answer={codeSha256,localhost:true,...sessionState.acceptOwnerLink(codeSha256)};
       }catch{}
       res.writeHead(answer?200:409,{"Content-Type":"application/json"}).end(JSON.stringify(answer??{error:"owner_link_refused"}));return;
     }
@@ -243,13 +246,13 @@ export async function startPairedOperator(value:PairedOperatorInputs){
   })().catch(()=>{
     // A code can also have expired, or been the last allowed one, just now.
     const refused=sessionState.pairingRefusal() ?? (wrongCode && sessionState.canServePairingForm() ? "wrong" : null);
-    writeOperatorDenied(req,res,origin,hostChecked,refused && refusedPages[refused]);
+    writeOperatorDenied(req,res,origin??pageOrigin,hostChecked,refused && refusedPages[refused]);
   });});
   activeProxy=proxy;await new Promise<void>((resolve,reject)=>{proxy.once("error",reject);proxy.listen(input.frontPort,"127.0.0.1",resolve);});
   sessionState.activateInitialPairing();
   let closeWork:Promise<void>|undefined,closeRequested=false,proxyClosed=false,runtimeClosed=false,beforeClosed=false;
   let beforeClose:(()=>Promise<void>)|undefined;
-  return {origin,
+  return {origin:pageOrigin,
     async reissuePairing(){
       await input.assertHeld();
       return sessionState.reissuePairing();

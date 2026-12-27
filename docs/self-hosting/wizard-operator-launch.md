@@ -57,7 +57,7 @@ The bundle and the three song files are checked before a window opens. A missing
 Use the operator checkout named in the launch order. The browser tool loads the provisioning evaluator from that checkout. It must match the installed release. Open the SSH forward on a fixed local port and start the attended boot. Then run the command with that port.
 
 ```bash
-node harness/wizard-operator-launch.ts --origin http://127.0.0.1:PORT \
+node harness/wizard-operator-launch.ts --origin http://localhost:PORT \
   --plan /abs/private/launch-plan.json --approval PLAN_SHA256
 ```
 
