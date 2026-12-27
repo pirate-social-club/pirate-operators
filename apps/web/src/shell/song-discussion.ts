@@ -18,7 +18,7 @@ const unavailable = "Couldn’t load comments. Please try again.";
 
 export function createSongDiscussion(props: CommunityPagesProps, post: () => string | undefined) {
   const [data, setData] = createSignal<Thread>();
-  const [busy, setBusy] = createSignal(false);
+  const [loading, setLoading] = createSignal(false);
   const [notice, setNotice] = createSignal("");
   const [draft, setDraft] = createSignal<Drafts>({ target: null, text: new Map() });
   let input: HTMLInputElement | undefined;
@@ -81,12 +81,20 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     requestAnimationFrame(() => { if (scope && active(scope)) input?.focus(); });
   };
 
-  type Scope = { key: string; stop: AbortController; pages: number; approved?: Command };
+  type Scope = { key: string; stop: AbortController; pages: number; pending?: boolean; approved?: Command };
   let current: Scope | undefined;
   type Join = { song: string; author?: string; csrf?: string; intent: Intent; pages: number; interrupted?: boolean };
   let joining: Join | undefined;
   const [confirmed, setConfirmed] = createSignal<string>();
   const active = (scope: Scope) => scope === current && scope.key === identity() && !scope.stop.signal.aborted;
+  // Solid batches signal writes. A second submit in the same turn must see
+  // the lock before it can allocate a command or enter the owner's finally.
+  const busy = () => loading() || !!current?.pending;
+  const setBusy = (scope: Scope, value: boolean) => {
+    if (!active(scope)) return;
+    scope.pending = value;
+    setLoading(value);
+  };
   // A missing optional route is quiet until a writer needs readback. Never
   // include draft text or offer a write on the strength of an old viewer.
   const readFailure = (optional = false) => {
@@ -184,9 +192,9 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     setData(undefined);
     setNotice("");
     setDraft(stored ?? { target: null, text: new Map() });
-    setBusy(true);
+    setBusy(scope, true);
     if (!props.settling && /^0x[0-9a-f]{64}$/.test(post() ?? "")) {
-      void read(scope, "initial").finally(() => { if (active(scope)) setBusy(false); });
+      void read(scope, "initial").finally(() => setBusy(scope, false));
     }
     return () => scope.stop.abort();
   });
@@ -195,10 +203,10 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   const load = async (more = false) => {
     const scope = current;
     if (!scope || !active(scope) || busy()) return;
-    setBusy(true);
+    setBusy(scope, true);
     if (joining) joining.interrupted = true;
     await read(scope, more ? "more" : "retry");
-    if (active(scope)) setBusy(false);
+    setBusy(scope, false);
   };
 
   async function send(scope: Scope, command: Command) {
@@ -303,7 +311,8 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   );
 
   async function request(intent?: Intent) {
-    if (!thread() || busy()) return;
+    const scope = current;
+    if (!scope || !active(scope) || !thread() || busy()) return;
     // A fresh tap may arrive before the interrupted sign-in callback.
     if (joining?.interrupted && props.session) joining = undefined;
     if (joining) return;
@@ -311,7 +320,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     if (intent ? locked() : !pendingComment() || missingParent() || !canJoin()) return;
     if (!props.session) {
       if (!intent) return;
-      const attempt: Join = { song: song(), intent, pages: current!.pages };
+      const attempt: Join = { song: song(), intent, pages: scope.pages };
       joining = attempt;
       setConfirmed(undefined);
       const author = await props.signInForSong!().catch(() => undefined);
@@ -320,9 +329,8 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       else joining = undefined;
       return;
     }
-    const scope = current!;
     scope.approved = undefined;
-    setBusy(true);
+    setBusy(scope, true);
     try {
       if (!intent) {
         const pending = pendingComment();
@@ -352,7 +360,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         else if (fresh.viewerVote !== next.vote) await send(scope, next);
       }
     } finally {
-      if (active(scope)) setBusy(false);
+      setBusy(scope, false);
     }
   }
   async function change(action: Action) {
@@ -362,7 +370,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     const next = command(action);
     if (!permitted(next)) return;
     const retrying = draft().uncertain?.includes(next);
-    setBusy(true);
+    setBusy(scope, true);
     try {
       // A separate Verify tap unlocks only this exact retry. It never sends.
       const approved = scope.approved === next;
@@ -375,7 +383,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       if (!active(scope) || (retrying && !draft().uncertain?.includes(next))) return;
       await send(scope, next);
     } finally {
-      if (active(scope)) setBusy(false);
+      setBusy(scope, false);
     }
   }
   return {

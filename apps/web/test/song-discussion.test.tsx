@@ -557,3 +557,119 @@ test.each(["root", "reply", "cancel", "cancel 401", "removed", "revoked", "expir
     }
   },
 );
+
+// Dispatch the form itself so a disabled button cannot hide a second submit.
+// Hold each response independently, including a poll that ignores dismissal.
+test.each(["active member", "dismiss then edit"])("one comment across concurrent submits: %s", async scenario => {
+  const authorId = "0x" + crypto.randomUUID().replaceAll("-", "").repeat(2);
+  const session = { authorId, csrf: "fixture" } as CommunitySessionView;
+  function hold() {
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    return { pending, release };
+  }
+  const poll = hold(), open = hold(), readback = hold(), write = hold(), refresh = hold();
+  let member = scenario === "active member";
+  const steps: string[] = [];
+  const requests: Record<string, unknown>[] = [];
+  const comments: object[] = [];
+  const transport: typeof fetch = async (_path, options) => {
+    if (options?.method === "POST") {
+      const command = JSON.parse(String(options.body));
+      requests.push(command);
+      steps.push(command.verification ?? "send");
+      if (command.verification === "open") {
+        if (!member) return Response.json({ state: "pending" });
+        await open.pending;
+        return Response.json({ state: "complete" });
+      }
+      if (command.verification === "poll") {
+        await poll.pending;
+        return Response.json({ state: "complete" });
+      }
+      if (command.verification === "cancel") return Response.json({ state: "cancelled" });
+      await write.pending;
+      const id = String(comments.length + 1);
+      comments.push({ id, parentId: null, authorId, handle: null, createdAt: 1800000000000,
+        body: command.body, score: 0, viewerVote: null, voteVersion: 0, moderation: null });
+      return Response.json({ requestId: command.requestId, targetId: id });
+    }
+    if (requests.length) {
+      steps.push(comments.length ? "refresh" : "readback");
+      await (comments.length ? refresh : readback).pending;
+    }
+    return Response.json({ communityId, postId, viewer: { authorId, access: member ? "verified" : "verify" },
+      score: 0, viewerVote: null, voteVersion: 0, comments, commentCount: comments.length, nextCursor: null });
+  };
+  vi.stubGlobal("fetch", transport);
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => {
+    const verification = createSongVerification({ device: "desktop", transport });
+    return <>
+      <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+        feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+        study karaoke publisher={false} canSignIn rewards={false} offers={null} session={session}
+        integrations={{ version: 1, verifySongEngagement: verification.verify }}
+        context={() => { throw new Error("unexpected feature"); }}
+        onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+      <verification.Sheet />
+    </>;
+  }, host);
+  const input = () => host.querySelector<HTMLInputElement>('input[aria-label="Add a comment"]')!;
+  const submit = () => input().form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  const fill = (value: string) => {
+    input().value = value;
+    input().dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+  };
+  const locked = () => {
+    flush();
+    expect(input().readOnly).toBe(true);
+    expect(input().form!.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true);
+  };
+  await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
+  if (!member) {
+    fill("Unsent draft");
+    submit();
+    submit();
+    await vi.waitFor(() => expect(steps).toEqual(["open", "poll"]));
+    locked();
+    const close = () => document.querySelector<HTMLButtonElement>('[role="dialog"] button[aria-label="Close"]');
+    await vi.waitFor(() => expect(close()).not.toBeNull());
+    close()!.click();
+    await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
+    expect(steps).toEqual(["open", "poll", "cancel"]);
+    expect(input().value).toBe("Unsent draft");
+    member = true;
+  }
+  const previous = requests.length;
+  fill("Only this comment");
+  submit();
+  submit();
+  await vi.waitFor(() => expect(steps.slice(previous)).toEqual(["open"]));
+  locked();
+  open.release();
+  await vi.waitFor(() => expect(steps.at(-1)).toBe("readback"));
+  poll.release();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  locked();
+  submit();
+  readback.release();
+  await vi.waitFor(() => expect(steps.at(-1)).toBe("send"));
+  locked();
+  submit();
+  write.release();
+  await vi.waitFor(() => expect(steps.at(-1)).toBe("refresh"));
+  locked();
+  refresh.release();
+  await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
+  expect(input().value).toBe("");
+  expect(steps.slice(previous)).toEqual(["open", "readback", "send", "refresh"]);
+  const command = { kind: "comment", body: "Only this comment", parentId: null,
+    authorId, communityId, requestId: requests[previous]!.requestId };
+  expect(command.requestId).toEqual(expect.any(String));
+  if (previous) expect(command.requestId).not.toBe(requests[0]!.requestId);
+  expect(requests.slice(previous)).toEqual([{ ...command, verification: "open" }, command]);
+  expect(comments).toHaveLength(1);
+  expect(host.textContent).toContain("Only this comment");
+});
