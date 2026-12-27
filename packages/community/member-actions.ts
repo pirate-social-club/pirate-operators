@@ -104,7 +104,7 @@ const routes = [
   rule("POST", "payer/live/payment-progress/" + handle + "/(opened|sent)"),
   rule("POST", "(challenge|verify)", { ...write, login: "public" }),
   rule("POST", "(session|logout)", { ...write, login: "session" }),
-  rule("GET", "posts/" + post + "/engagement", { query: "(?:\\?cursor=[0-9a-f]{64})?", evenBlocked: true }),
+  rule("GET", "posts/" + post + "/engagement", { query: "(?:\\?(?:cursor=[0-9a-f]{64}|view=vote))?", evenBlocked: true }),
   rule("POST", "posts/" + post + "/engagement", { request: json, limit: 16384 }),
   rule("GET", "profile/owner"),
   rule("GET", "profile/owner/mutations/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"),

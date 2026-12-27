@@ -14,7 +14,7 @@ export function publicAuthor(path: string) {
 }
 
 export function publicEngagement(path: string) {
-  return /^\/api\/public\/posts\/0x[0-9a-f]{64}\/engagement(?:\?cursor=[0-9a-f]{64})?$/.test(path);
+  return /^\/api\/public\/posts\/0x[0-9a-f]{64}\/engagement(?:\?(?:cursor=[0-9a-f]{64}|view=vote))?$/.test(path);
 }
 
 export function publicRead(path: string) {

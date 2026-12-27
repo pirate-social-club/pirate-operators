@@ -5,7 +5,7 @@ import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { songShownFence } from "./song-changes.ts";
 import { songMembership } from "./song-membership.ts";
 import { membershipStore } from "./song-verification.ts";
-import { readThread } from "./song-thread.ts";
+import { discussionOpen, readSongVotes, readThread, requireDiscussion } from "./song-thread.ts";
 
 type Action =
   | { kind: "vote"; commentId: string | null; choice: number; version: number }
@@ -97,7 +97,8 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const { db, context, postId, now, verify } = thread, { communityId } = context;
   const { search } = new URL(request.url), write = request.method === "POST";
   insist(request.method === "GET" || (write && !anonymous), "method_not_allowed", 405);
-  insist(!search || (!write && /^\?cursor=[0-9a-f]{64}$/.test(search)), "invalid_cursor");
+  const voteRead = !write && search === "?view=vote";
+  insist(!search || voteRead || (!write && /^\?cursor=[0-9a-f]{64}$/.test(search)), "invalid_cursor");
   const session: SongSession | undefined = anonymous ? undefined : write ? await authenticatedWrite(request, db, context)
     : await accountSession(request, db, context, now(), { evenBlocked: true });
   const body = write ? await jsonBody(request, 16384) : undefined;
@@ -118,9 +119,15 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const { controller, transaction, pageApproved } = await thread.published();
   const owner = session?.wallet.toLowerCase() === controller.toLowerCase();
   if (action?.kind === "remove") insist(owner, "song_operator_required", 403);
-  const installed = await db.prepare(`SELECT EXISTS (SELECT 1 FROM sqlite_master
-    WHERE type='table' AND name='song_memberships') AS memberships
-    FROM sqlite_master WHERE type='table' AND name='song_commands'`).first();
+  // Check before participation or verification, including commands that look
+  // up a parent directly and replays that could return a copied receipt.
+  const discussion = voteRead || (action?.kind === "vote" && action.commentId === null)
+    ? { sql: "1", values: [] } : { sql: discussionOpen, values: [communityId, postId] };
+  const schema = await db.prepare(`SELECT ${discussion.sql} AS discussionOpen,
+    EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='song_memberships') AS memberships,
+    EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='song_commands') AS installed`).bind(...discussion.values).first();
+  requireDiscussion(schema?.discussionOpen);
+  const installed = schema?.installed ? schema : null;
   const store = verify && membershipStore(verify);
   const admitted = !store || (installed?.memberships && store.database === db);
   const ready = installed && admitted && verify && available(verify, communityId);
@@ -159,10 +166,12 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
       await authority();
       const live = liveSession(context, session, now());
       const guard = member?.guard ?? { sql: "1", values: [] };
-      const state = await db.prepare(`SELECT (${visible.sql}) AS visible, (${live.sql}) AS live, (${guard.sql}) AS valid`)
-        .bind(...visible.values, ...live.values, ...guard.values).first();
+      const state = await db.prepare(`SELECT (${visible.sql}) AS visible, (${live.sql}) AS live,
+        ${discussion.sql} AS discussionOpen, (${guard.sql}) AS valid`)
+        .bind(...visible.values, ...live.values, ...discussion.values, ...guard.values).first();
       insist(state?.visible, "public_song_not_found", 404);
       insist(state.live, "session_required", 401);
+      requireDiscussion(state.discussionOpen);
       insist(state.valid, "engagement_conflict", 409);
     };
     if (member?.valid) {
@@ -184,9 +193,10 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const viewer = session ? { authorId: session.author_id, access: grant.access } : null;
   if (!installed) {
     insist(!write, "verification_unavailable", 503);
+    const empty = { communityId, postId, viewer, voteVersion: 0, viewerVote: null, score: 0 };
+    if (voteRead) return empty;
     insist(!search, "invalid_cursor");
-    return { communityId, postId, viewer, voteVersion: 0, viewerVote: null, score: 0,
-      commentCount: 0, comments: [], nextCursor: null };
+    return { ...empty, commentCount: 0, comments: [], nextCursor: null };
   }
   const live = session ? liveSession(context, session, at) : { sql: "1", values: [] };
   const unique = {
@@ -202,19 +212,23 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const receiptGuard = requestId && grant.subject && member?.receiptGuard
     ? member.receiptGuard(grant.subject, requestId) : membership;
   const state = db.prepare(`SELECT (${visible.sql}) AS visible, (${live.sql}) AS live,
-    NOT (${unique.sql} AND ${receiptGuard.sql}) AS conflict`)
-    .bind(...visible.values, ...live.values, ...unique.values, ...receiptGuard.values);
+    ${discussion.sql} AS discussionOpen, NOT (${unique.sql} AND ${receiptGuard.sql}) AS conflict`)
+    .bind(...visible.values, ...live.values, ...discussion.values, ...unique.values, ...receiptGuard.values);
   insist(!request.signal.aborted, "request_cancelled", 409);
   if (!action || !requestId || !session) {
-    const page = await readThread(db, communityId, postId, session?.account_id, search.slice(8), state);
+    const page = voteRead
+      ? await readSongVotes(db, communityId, postId, session?.account_id, state)
+      : await readThread(db, communityId, postId, session?.account_id, search.slice(8), state);
     if (viewer && page.conflict) viewer.access = "blocked";
     else if (viewer && grant.subject && grant.readBack) {
       insist(!request.signal.aborted, "request_cancelled", 409);
       if (grant.expiresAt <= now() || !grant.current?.()) viewer.access = "unavailable";
       else grant.readBack();
     }
-    return { communityId, postId, viewer, ...(anonymous && pageApproved && ready ? { participation: true } : {}),
-      ...page.summary, comments: page.rows.map(({ authorId, ...row }) => ({
+    const summary = { communityId, postId, viewer, ...(anonymous && pageApproved && ready ? { participation: true } : {}),
+      ...page.summary };
+    if (!page.rows) return summary;
+    return { ...summary, comments: page.rows.map(({ authorId, ...row }) => ({
       ...row, authorId, moderation: viewer?.access !== "verified" ? null : authorId === session?.author_id ? "delete" : owner ? "remove" : null,
     })), nextCursor: page.nextCursor };
   }
@@ -225,7 +239,7 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const payload = scope!.command!;
   const attempt = token(), target = action.kind === "comment" ? token() : action.commentId ?? postId;
   const referenced = action.kind === "comment" ? action.parentId : action.commentId;
-  const guards = [visible, live, unique, membership];
+  const guards = [visible, live, discussion, unique, membership];
   if (referenced) guards.push({
     sql: `EXISTS (SELECT 1 FROM song_comments WHERE community_id=? AND post_id=? AND id=? AND body IS NOT NULL
       AND NOT ${isBlocked("song_comments.account_id")}${action.kind === "delete" ? " AND account_id=?" : ""})`,
@@ -261,6 +275,7 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const status = results[0], receipt = results.at(-1)!;
   insist(status.results[0].visible, "public_song_not_found", 404);
   insist(status.results[0].live, "session_required", 401);
+  requireDiscussion(status.results[0].discussionOpen);
   const saved = receipt.results[0];
   insist(!status.results[0].conflict, "engagement_conflict", 409);
   if (!saved && action.kind === "delete") insist(false, "comment_author_required", 403);
