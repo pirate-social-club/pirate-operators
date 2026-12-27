@@ -949,3 +949,226 @@ test("typing while the opening page is down cancels automatic reload", async ({ 
   await expect(page.locator("textarea")).toHaveValue("draft");
   expect(visitor.reads).not.toContain(probe);
 });
+
+// Opening across service interruptions, deferred code and route changes.
+const openingHeaders = { "access-control-allow-origin": host };
+const clientRead = "/.well-known/pirate-client.json";
+const listRead = "/api/media/feed";
+const sharedVideo = "00000000-0000-4000-8000-000000000001";
+const again = (page: Page) => page.getByRole("button", { name: "Try again", exact: true });
+
+test("manual retry wakes the longest address pause before the opening budget expires", async ({ page }) => {
+  await page.clock.install();
+  const visitor = await phone(page, host);
+  let attempts = 0;
+  const checks = () => visitor.reads.filter(path => path === proof).length;
+  await page.route(origin + communityRead, route => {
+    if (++attempts > 1) return route.fallback();
+    visitor.setReply(502);
+    return route.fulfill({ status: 502, headers: openingHeaders });
+  });
+  await page.goto(host);
+  await expect(again(page)).toBeVisible();
+  await expect.poll(checks).toBeGreaterThan(1);
+  // Six more unsuccessful answers take even the half-second pause to 30s.
+  for (let n = 0; n < 6; n++) {
+    await pause(100);
+    const before = checks();
+    await page.clock.fastForward(30_000);
+    await expect.poll(checks).toBeGreaterThan(before);
+  }
+  await pause(100);
+  const before = checks();
+  visitor.setReply(answer);
+  await again(page).click();
+  await expect.poll(checks).toBeGreaterThan(before);
+  await expect(page).toHaveTitle(name);
+  await page.clock.fastForward(25_000);
+  await expect(again(page)).toHaveCount(0);
+  expect(attempts).toBe(2);
+  expect(visitor.reads).not.toContain(probe);
+});
+
+function packedSong(postId: string) {
+  return {
+    manifest: { schema: "pirate.community-post/3", postId, authorId: catalogAuthorId,
+      title: "Opening song", language: "en", rating: "general" },
+    audioUrl: "/api/public/posts/" + postId + "/audio", postUrl: "/#song-" + postId,
+    transactionHash: "0x" + "5".repeat(64),
+  };
+}
+
+async function practicePhone(page: Page, down = false) {
+  const visitor = await phone(page, host);
+  const headers = openingHeaders;
+  await page.route(origin + clientRead, route => route.fulfill({
+    headers, json: { schema: "pirate.community-client-config/1", communityId, canonicalOrigin,
+      memberAccess: { origins: [host], generation: 2, authority: "0x" + "8".repeat(64) } },
+  }));
+  await page.route(origin + "/api/public/authors?*", route => route.fulfill({
+    headers, json: { schema: "pirate.community-profile-list/1", communityId, profiles: [] },
+  }));
+  await page.route(origin + "/api/feed", route => route.fulfill({
+    headers, json: { schema: "pirate.community-feed/1", communityId, posts: [packedSong(catalogPostId)] },
+  }));
+  for (const path of ["/api/capabilities/opening", "/api/capabilities"])
+    await page.route(origin + path, route => down ? route.fulfill({ headers, status: 502 })
+      : route.fulfill({ headers, json: {
+        schema: "pirate.community-capabilities/1", policyVersion: policy, study: true, signIn: false,
+      } }));
+  return { ...visitor, restore() { down = false; } };
+}
+
+const olderId = "0x" + "4".repeat(64);
+test("an older song can time out while proof is pending and retry once", async ({ page }) => {
+  test.setTimeout(40_000);
+  const visitor = await practicePhone(page);
+  let songs = 0;
+  await page.route(origin + "/api/public/posts/" + olderId, route => {
+    songs++;
+    return route.fulfill({ headers: openingHeaders, json: packedSong(olderId) });
+  });
+  await page.goto(host + "/#/community");
+  await expect(page.locator("[data-community-page]")).toBeVisible();
+  visitor.setReply(502);
+  await page.evaluate(id => {
+    dispatchEvent(new Event("offline"));
+    location.hash = "song-" + id;
+  }, olderId);
+  await expect(again(page)).toBeVisible({ timeout: 23_000 });
+  expect(songs).toBe(0);
+  visitor.setReply(answer);
+  await again(page).click();
+  await expect(page.locator("[data-song-player]")).toBeVisible();
+  expect(songs).toBe(1);
+});
+
+for (const reload of [false, true]) {
+  test("Home module stalls after entry, recover by " + (reload ? "reload" : "late arrival"), async ({ page }) => {
+    await page.clock.install();
+    await phone(page, host);
+    const url = host + "/?return=1#video-" + sharedVideo;
+    const inventory = JSON.parse(await readFile(join(root, "bundle/inventory.json"), "utf8"));
+    const chunk = inventory.initial.find((file: string) => /\/home-feed-[^/]+\.js$/.test(file));
+    expect(chunk).toBeTruthy();
+    expect(chunk).not.toBe(inventory.entry);
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    await page.route(host + chunk, async route => { await held; await route.fallback(); }, { times: 1 });
+    const button = page.getByRole("button", { name: "Reload page" });
+    try {
+      await page.goto(url, { waitUntil: "commit" });
+      await expect(page).toHaveTitle(name);
+      await expect(page.locator("#member-status")).toHaveCount(0);
+      await expect(page.locator('[data-video-feed="loading"]')).toBeVisible();
+      await expect(button).toBeHidden();
+      await page.clock.fastForward(15_000);
+      await expect(page.getByText("This page is taking longer than usual.", { exact: true })).toBeVisible();
+      await expect(button).toBeVisible();
+      if (reload) await button.click();
+    } finally { release(); }
+    await expect(page.getByText("Nothing here yet")).toBeVisible();
+    await expect(button).toBeHidden();
+    await expect(page).toHaveURL(url);
+  });
+}
+
+test("a hidden song cannot reload Karaoke and can be retried after exit", async ({ page }) => {
+  const visitor = await practicePhone(page);
+  let requests = 0;
+  await page.route(origin + "/api/public/posts/" + olderId, route => ++requests === 1
+    ? route.fulfill({ headers: openingHeaders, status: 502 })
+    : route.fulfill({ headers: openingHeaders, json: packedSong(olderId) }));
+  const url = host + "/?sing=" + catalogPostId + "#song-" + olderId;
+  await page.goto(url);
+  const activity = page.getByText("Sign in to sing", { exact: true });
+  await expect(activity).toBeVisible();
+  await expect(page).toHaveURL(url);
+  await pause(4500);
+  await expect(activity).toBeVisible();
+  expect.soft(visitor.reads).not.toContain(probe);
+  expect(requests).toBe(0);
+  await page.getByRole("button", { name: "Exit karaoke" }).click();
+  await expect(again(page)).toBeVisible();
+  await again(page).click();
+  await expect(page.locator("[data-song-player]")).toBeVisible();
+  expect(requests).toBe(2);
+});
+
+for (const activity of ["study", "sing"]) {
+  test(activity + " recovers when both capability answers return after 502", async ({ page }) => {
+    const visitor = await practicePhone(page, true);
+    const url = host + "/?" + activity + "=" + catalogPostId;
+    await page.goto(url);
+    await expect(page).toHaveTitle(name);
+    await expect(page.getByText("Couldn’t load this song", { exact: true })).toBeVisible();
+    visitor.restore();
+    await expect(page.getByText("Sign in to " + activity, { exact: true })).toBeVisible({ timeout: 10_000 });
+    await expect(page).toHaveURL(url);
+    expect(visitor.reads.filter(path => path === probe)).toHaveLength(1);
+  });
+}
+
+test("chain waiting cannot retry a permanent community refusal", async ({ page }) => {
+  await page.clock.install();
+  const visitor = await phone(page, host);
+  const headers = openingHeaders;
+  let requests = 0, refused = true;
+  await page.route(origin + "/api/capabilities", route => route.fulfill({ headers, json: {
+    schema: "pirate.community-capabilities/1", policyVersion: policy, waiting: refused,
+  } }));
+  await page.route(origin + communityRead, route => {
+    requests++;
+    return refused ? route.fulfill({ status: 403, headers }) : route.fallback();
+  });
+  await page.goto(host);
+  await expect(again(page)).toBeVisible();
+  await pause(150);
+  await page.clock.fastForward(16_000);
+  await pause(250);
+  expect(requests).toBe(1);
+  expect(visitor.reads).not.toContain(probe);
+  refused = false;
+  await again(page).click();
+  await expect(page).toHaveTitle(name);
+  expect(requests).toBe(2);
+});
+
+for (const path of [clientRead, listRead]) {
+  test("superseded public request stops before its replacement " + path, async ({ page }) => {
+    const visitor = await phone(page, host);
+    const url = origin + path;
+    let started = 0, active = 0, peak = 0, cancelled = 0;
+    page.on("request", request => {
+      if (request.url() !== url) return;
+      started++;
+      peak = Math.max(peak, ++active);
+    });
+    page.on("requestfinished", request => { if (request.url() === url) active--; });
+    page.on("requestfailed", request => { if (request.url() === url) { active--; cancelled++; } });
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    await page.route(url, async route => { await held; await route.fallback(); }, { times: 1 });
+    try {
+      if (path === clientRead) {
+        await page.route(origin + communityRead, route =>
+          route.fulfill({ status: 502, headers: openingHeaders }), { times: 1 });
+        await page.goto(host);
+        await expect(again(page)).toBeVisible();
+        expect(started).toBe(1);
+        await again(page).click();
+      } else {
+        await page.goto(host + "/#video-" + sharedVideo);
+        await expect(page).toHaveTitle(name);
+        await expect.poll(() => started).toBe(1);
+        // The linked read, unlike the list preload, starts only once Home mounts.
+        await expect.poll(() => visitor.reads).toContain(listRead);
+        await page.evaluate(() => { location.hash = "video-00000000-0000-4000-8000-000000000002"; });
+      }
+      await expect(page.getByText("Nothing here yet")).toBeVisible();
+      expect(started).toBe(2);
+      expect.soft(peak).toBe(1);
+      expect(cancelled).toBe(1);
+    } finally { release(); }
+  });
+}
