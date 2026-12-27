@@ -35,7 +35,7 @@ import {
   requireOwnerGrantTime,
   type OwnerBudgetGrant,
 } from "../../packages/release/owner-grant.ts";
-import { reconcileVideoPurchase } from "./reconcile-video-purchase.ts";
+import { competingVideoPurchase, reconcileVideoPurchase } from "./reconcile-video-purchase.ts";
 import { pinRefusalStatus } from "./pin-refusal.ts";
 import type {
   CommunityPinExecutorInputs,
@@ -77,6 +77,9 @@ CREATE VIEW IF NOT EXISTS kept_storage_count AS SELECT CASE
   ELSE count(DISTINCT uri) END AS files FROM kept_storage;
 CREATE TABLE IF NOT EXISTS video_pin_removals(
   operation_id TEXT PRIMARY KEY, completed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS video_pin_removed(
+  operation_id TEXT PRIMARY KEY, intent TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS video_pin_removal_attempts(
   operation_id TEXT PRIMARY KEY
@@ -493,12 +496,14 @@ export function videoPins(
           );
         }
       }
-      await db
-        .prepare(
-          "UPDATE video_pin_removals SET completed=1 WHERE operation_id=?",
-        )
-        .bind(id)
-        .run();
+      // Both kept and removed operations are completed. Record a positive
+      // removal outcome atomically so losing a kept marker cannot imply one.
+      await db.batch([
+        db.prepare("UPDATE video_pin_removals SET completed=1 WHERE operation_id=?").bind(id),
+        db.prepare(`INSERT INTO video_pin_removed(operation_id,intent)
+          SELECT ?,? WHERE NOT EXISTS(SELECT 1 FROM pin_removals_impossible WHERE operation_id=?)`)
+          .bind(id, canonical(intent), id),
+      ]);
       return Response.json({ removed: true });
     }
     insist(
@@ -729,6 +734,9 @@ export function videoPins(
           return Response.json({ state: "refused" }, { status: 503 });
       }
     }
+    if (reconcile && row.result_json === null && pinRefusalStatus(row.provider_receipt_json) === null &&
+      await competingVideoPurchase(db, id, expected.uri))
+      return Response.json({ state: "uncertain" }, { status: 202 });
     if (!reconcile) await prepareExecute();
     const nowSec = Math.floor(Date.now() / 1000);
     const liveWindow = nowSec >= grant.validFrom && nowSec < grant.expiresAt;
@@ -805,7 +813,14 @@ export function videoPins(
         "video_remove_changed",
         409,
       );
-      const kept = await keepReturned(db, id, ipfsUri(parsed.intent.uri), String(parsed.scope.postId), parsed.role);
+      const uri = ipfsUri(parsed.intent.uri);
+      // A pending hide can retry after placement has inventoried both files.
+      // An explicit hold or a disputed purchase still takes precedence.
+      if (!readbackOnly && await db.prepare(`SELECT 1 FROM video_pin_removed d
+          JOIN video_pin_removals r USING(operation_id) LEFT JOIN pin_removals_impossible k USING(operation_id)
+          WHERE d.operation_id=? AND d.intent=? AND r.completed=1 AND k.operation_id IS NULL`)
+        .bind(id, canonical(parsed.intent)).first()) return Response.json({ removed: true });
+      const kept = await keepReturned(db, id, uri, String(parsed.scope.postId), parsed.role);
       if (kept) return kept;
       // Record removal intent durably before waiting behind an in-flight lookup.
       await db

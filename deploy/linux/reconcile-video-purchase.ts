@@ -68,6 +68,20 @@ function readback(
   };
 }
 
+// A copy can contain the other post's intent before its purchase exists.
+// A later copy can retain the address even after losing the purchase row.
+export async function competingVideoPurchase(db: D1Database, id: string, uri: string, hasInventory = true) {
+  if (hasInventory && await db.prepare("SELECT 1 FROM pin_returned_files WHERE operation_id<>? AND uri=?")
+    .bind(id, uri).first()) return true;
+  return !!await db.prepare(
+    `SELECT 1 FROM funded_pins WHERE operation_id<>? AND state<>'prepared'
+      AND ? IN (
+        json_extract(CASE WHEN json_valid(intent_json) THEN intent_json END,'$.uri'),
+        json_extract(CASE WHEN json_valid(result_json) THEN result_json END,'$.uri')
+      )`,
+  ).bind(id, uri).first();
+}
+
 /** The stopped host holds the exclusive service lease. This operation never
  * creates a row, claims a prepared add, or adopts the current vault generation. */
 export async function reconcileVideoPurchase(
@@ -107,8 +121,8 @@ export async function reconcileVideoPurchase(
   // The operator and the publishing worker can resolve only the dispatch
   // captured at placement. An older journal may predate returned files.
   let bucket: string | undefined;
-  if (returnedIntent || (
-    await db.prepare("SELECT 1 FROM sqlite_schema WHERE name='pin_returned_files'").first() &&
+  const hasInventory = !!await db.prepare("SELECT 1 FROM sqlite_schema WHERE name='pin_returned_files'").first();
+  if (returnedIntent || (hasInventory &&
     await db.prepare("SELECT 1 FROM pin_returned_files WHERE operation_id=? AND lost=1").bind(id).first()
   )) {
     const saved = await db.prepare(`SELECT r.bucket FROM pin_returned_readbacks r
@@ -219,19 +233,7 @@ export async function reconcileVideoPurchase(
     pinRefusalStatus(row.provider_receipt_json) !== null
   )
     return { state: "refused" } as const;
-  // Visibility cannot attribute a shared root to this specific add.
-  if (
-    await db
-      .prepare(
-        `SELECT 1 FROM funded_pins WHERE operation_id<>? AND state<>'prepared'
-          AND ? IN (
-            json_extract(CASE WHEN json_valid(intent_json) THEN intent_json END,'$.uri'),
-            json_extract(CASE WHEN json_valid(result_json) THEN result_json END,'$.uri')
-          )`,
-      )
-      .bind(id, intent.uri)
-      .first()
-  )
+  if (await competingVideoPurchase(db, id, intent.uri, hasInventory))
     return { state: "shared_root" } as const;
   // Reconcile mode reads the journal and fetches the content independently.
   // No upload payload is available to this command.

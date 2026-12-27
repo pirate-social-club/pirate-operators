@@ -1518,7 +1518,7 @@ async function publishingSite(t: TestContext, cut: "video" | "manifest" | "hide"
       if (cut === "manifest" && uploads.length === 2) throw Error("lost manifest reply");
       return Response.json({ Hash: cid });
     }
-    if (url.pathname === "/api/v0/pin/rm") {
+    if (cut === "hide" && url.pathname === "/api/v0/pin/rm") {
       const cid = url.searchParams.get("arg")!;
       removed.push(cid);
       objects.delete(cid);
