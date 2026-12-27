@@ -428,18 +428,20 @@ export class RecognitionStore {
   async cleanupFiles(r: Recording, catalog: RecognitionCatalog, enrollment: number) {
     const { results } = await this.database.withSession("first-primary")
       .prepare(`WITH ${RecognitionStore.own} SELECT event_id,kind,evidence_json FROM own
-        WHERE kind IN ('processing','failed','deleting','receipt:delete','receipt:lookup') ORDER BY event_id`)
+        WHERE kind IN ('processing','failed','deleting','receipt:delete','receipt:lookup','receipt:upload') ORDER BY event_id`)
       .bind(r.recording_id).all<{ event_id: number; kind: string; evidence_json: string }>();
     const missing = new Set<string>(), removed = new Set<string>();
     const lastTried = new Map<string, number>(), dispatch = new Map<string, number | null>();
     for (const row of results) {
-      const { copies, fileId, receipt, trying } = JSON.parse(row.evidence_json);
-      if (row.kind === "receipt:lookup") {
-        // A stop after the receipt but before the next transition must not
-        // lose an observed copy. Conflicting markers cannot cover two sends.
-        for (const copy of catalog.listedCopies?.(r, receipt, enrollment) ?? []) {
+      const { attempt, copies, fileId, receipt, trying } = JSON.parse(row.evidence_json);
+      if (row.kind === "receipt:lookup" || row.kind === "receipt:upload") {
+        // The answer can survive a stop before selection. Its file is still
+        // owed even if the marker disagrees with the send or another answer.
+        for (const copy of catalog.receiptCopies?.(row.kind, r, receipt, enrollment) ?? []) {
           const prior = dispatch.get(copy.fileId);
-          dispatch.set(copy.fileId, prior === undefined || prior === copy.uploadAttempt ? copy.uploadAttempt : null);
+          const consistent = (row.kind === "receipt:lookup" || attempt === copy.uploadAttempt) &&
+            (prior === undefined || prior === copy.uploadAttempt);
+          dispatch.set(copy.fileId, consistent ? copy.uploadAttempt : null);
           if (!removed.has(copy.fileId)) missing.add(copy.fileId);
         }
         continue;

@@ -1,7 +1,7 @@
 import type { AcceptedIntent } from "./intent.ts";
 import { sha256 } from "viem";
 import { canonical, insist } from "../community/common.ts";
-import { atStage, atStageSync } from "../moderation/failure-stage.ts";
+import { atStage, atStageSync, failedStage } from "../moderation/failure-stage.ts";
 import type { CanonicalAttemptObserver } from "./canonical-community.ts";
 import {
   recognitionEnrollmentTimingEvent,
@@ -16,6 +16,7 @@ import {
   type Recording,
   type VerifiedPublication,
 } from "./model.ts";
+import { definitelyRefused } from "./operator-recovery.ts";
 import { isOfCommunity, markCommunity, ofCommunity, uploadOutcome, type FileFault } from "./provider-answers.ts";
 import { CHECK_REPEATED, RecognitionStore, SERVICE_FAILING, UPLOAD_REPEATED } from "./store.ts";
 import {
@@ -327,7 +328,17 @@ export async function advanceEnrollment(
       // Look past the selected ID. Save every newly marked copy before
       // removing any of them, even on the confirmation page.
       const list = async () => {
-        const found = await deps.catalog.find({ ...r!, provider_file_id: null }, signal, beforeSend("lookup"), enrollment);
+        let dispatched = false;
+        const found = await deps.catalog.find({ ...r!, provider_file_id: null }, signal, async () => {
+          await beforeSend("lookup")();
+          dispatched = true;
+        }, enrollment).catch(async error => {
+          // A failed provider read must not starve a previously tried primary.
+          // Keep the lookup failure and recheck authority inside remove.
+          if (dispatched && failedStage(error) !== "receipt_persistence" && primary && !signal.aborted && !expired())
+            await remove(primary);
+          throw error;
+        });
         const files = found.outcome === "exact" ? [found.file] : found.outcome === "ambiguous" ? found.files : [];
         const copies = files.map(file => file.fileId).filter(key => !missing.has(key) && !removed.has(key));
         if (copies.length) {
@@ -351,16 +362,18 @@ export async function advanceEnrollment(
       }
       const rest = eligible.length ? (await list()).found : found;
       if (rest.outcome !== "none" || missing.size) return "waiting";
-      // A conflict or an hour of unproven answers already ended the song.
-      // For a fresh cancellation give an unanswered upload its full window.
-      if (!primary && ended.reason === "catalog_unclear") return await leave();
-      // One send can produce several IDs. With multiple possible sends,
-      // require an acknowledged file attributed to each by its own marker.
-      const { possibleUploads } = await store.uploadHistory(r);
-      if (possibleUploads.length > 1) {
+      const { last, possibleUploads } = await store.uploadHistory(r);
+      const unclear = !primary && ended.reason === "catalog_unclear";
+      // A definite rejection settles only its own send. Earlier unanswered
+      // sends still get the removal window, even if one left several IDs.
+      const rejectedRetry = unclear && possibleUploads.length > 0 && last?.receipt &&
+        uploadOutcome(last.receipt) === "rejected" && definitelyRefused(last.receipt);
+      if (possibleUploads.length > 1 || rejectedRetry) {
         const { accounted } = await history();
         if (possibleUploads.some(attempt => !accounted.has(attempt))) return "waiting";
       }
+      // A conflict remains uncertain even after all visible files are gone.
+      if (unclear && !rejectedRetry) return await leave();
       if (rest.unproven || removed.size < possibleUploads.length)
         return ended.reason === "withdrawn" || removed.size ? "waiting" : await leave();
       r = await store.transition(r, "deleted", { fileId: primary });

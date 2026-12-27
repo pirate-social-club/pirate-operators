@@ -157,8 +157,9 @@ export interface CatalogEnrollment {
   earlier: ReadonlySet<number>;
 }
 export interface RecognitionCatalog {
-  /** A saved listing can prove an obligation, never permission to delete. */
-  listedCopies?(
+  /** A saved answer can prove an obligation, never permission to delete. */
+  receiptCopies?(
+    kind: "receipt:lookup" | "receipt:upload",
     recording: Recording,
     receipt: import("../moderation/provider-http.ts").ProviderResponse,
     enrollment: number,

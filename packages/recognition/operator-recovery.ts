@@ -106,7 +106,7 @@ export function originalCall(r: Reservation, call: OriginalCall | null) {
 
 /** The answer says that no file was stored. A conflict, timeout or unlisted
  * status may follow a stored file. */
-function definitelyRefused(value: unknown) {
+export function definitelyRefused(value: unknown) {
   const receipt = object(value) as unknown as ProviderResponse;
   return !providerAnswer("upload", receipt).stored && typeof receipt.body === "string" && hashText(receipt.body) === receipt.bodySha256;
 }

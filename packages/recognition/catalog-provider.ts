@@ -125,11 +125,13 @@ export function acrCatalog(
     }
   });
   return {
-    listedCopies(r, receipt, enrollment) {
-      let listed: unknown;
-      try { listed = providerJson(receipt).data; } catch { return []; }
-      if (!Array.isArray(listed)) return [];
-      return markedFiles(r, listed).filter(m => m.enrollment === enrollment)
+    receiptCopies(kind, r, receipt, enrollment) {
+      // Only a successful, intact response can supply provider file rows.
+      let data: unknown;
+      try { data = providerJson(receipt).data; } catch { return []; }
+      const rows = kind === "receipt:upload" ? [data] : data;
+      if (!Array.isArray(rows)) return [];
+      return markedFiles(r, rows).filter(m => m.enrollment === enrollment)
         .map(m => ({ fileId: m.file.fileId, uploadAttempt: m.uploadAttempt }));
     },
     async find(r, signal, beforeSend, { current, earlier }): Promise<CatalogLookup> {
