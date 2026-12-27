@@ -13,7 +13,7 @@ import { backup, DatabaseSync } from "node:sqlite";
 import type { D1Database } from "@cloudflare/workers-types";
 import { primaryFolder, type policyFiles, AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { AUTHORITY, authorityWhole, BACKEND, damagedTogether, ENS_ADMISSION, IDENTITIES, installationProblems, ISSUER_PUBLIC, READ_ALONE, reads, TOGETHER, type CopiedInstallation, type CopiedSite } from "./community-copy-checks.ts";
-import { agrees, measureBlob, type AcceptedMedia, type CopiedBlob, type IndexedBlob } from "./community-copy-media.ts";
+import { agrees, measureBlob, playable, type AcceptedMedia, type CopiedBlob, type IndexedBlob, type Replay } from "./community-copy-media.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { sqliteD1 } from "./d1-sqlite.ts";
 import { madeByRelease, readReturnedPlan, type ReturnMigrationPlan } from "./community-return-plan.ts";
@@ -153,11 +153,15 @@ const STORED: [tables: string[], query: string][] = [
       (purpose='private-review' OR ready_at>:now-${PUBLIC_RETENTION_MS} OR json_extract(body,'$.danceIntent')='new_choreography' OR
         json_extract(body,'$.renditionTrimmed') IS NULL))`],
   // One broadcast has thousands of files, so the answer names it once.
-  [["live_broadcasts", "live_swarm_publication_events"], `SELECT folder||'/swarm-version/'||printf('%08d',sequence)||'/'||path AS key, folder AS object FROM (
-    SELECT 'live/'||community_id||'/broadcast/'||broadcast_id AS folder, sequence, path
-    FROM live_swarm_publication_events JOIN live_broadcasts USING(community_id,broadcast_id)
+  [["live_broadcasts", "live_swarm_publication_events"], `SELECT folder||'/swarm-version/'||printf('%08d',sequence)||'/'||path AS key,
+    folder AS object, 'Live' AS kind, path, part, status, byte_length, ingest_sha256 AS sha256, closed FROM (
+    SELECT 'live/'||community_id||'/broadcast/'||broadcast_id AS folder, sequence, path, kind AS part, status, byte_length, ingest_sha256,
+      admission_state='ended' AND NOT coalesce(json_extract(broadcast_json,'$.replayPending'),0) AS closed
+    FROM live_broadcasts LEFT JOIN live_swarm_publication_events USING(community_id,broadcast_id)
     WHERE admission_state IN ('live','ended') AND json_extract(broadcast_json,'$.replayUntilMs')>:now AND
-      json_extract(broadcast_json,'$.replayLostAtMs') IS NULL)`],
+      json_extract(broadcast_json,'$.replayLostAtMs') IS NULL AND
+      (sequence IS NOT NULL OR json_extract(broadcast_json,'$.mediaTransport') IS NOT 'local-service'))
+    ORDER BY folder, sequence DESC`],
 ];
 
 type Account = keyof HostIdentities["addresses"];
@@ -205,7 +209,7 @@ const registrationReads = (record: Buffer | undefined) => reads(() => returnedJo
 /** Missing objects and the paid orders that still need their captured setup. */
 function requiredMedia(application: string, index: Set<string>, now: number) {
   const db = new DatabaseSync(application, { readOnly: true }), gone = new Set<string>();
-  const accepted = new Map<string, AcceptedMedia[]>();
+  const accepted = new Map<string, AcceptedMedia[]>(), replays = new Map<string, Replay>();
   const orders = new Map<string, PaidSetupScope>();
   try {
     const has = (table: string) => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) !== undefined;
@@ -214,6 +218,19 @@ function requiredMedia(application: string, index: Set<string>, now: number) {
       const values: Record<string, number> = query.includes(":now") ? { now } : {};
       for (const row of db.prepare(query).iterate(values)) {
         const key = String(row.key);
+        if (row.kind === "Live") {
+          // Newest first. A later upload cannot supply a missing part of an earlier playlist.
+          const folder = String(row.object);
+          let replay = replays.get(folder);
+          if (!replay) {
+            replay = { closed: !!row.closed, media: new Set() };
+            replays.set(folder, replay);
+          }
+          if (row.status === "confirmed") {
+            if (row.part === "playlist" && row.path === "live.m3u8") replay.playlist ??= key;
+            else if (replay.playlist && row.part === "media") replay.media.add(String(row.path));
+          }
+        }
         if (!row.key || !index.has(key)) gone.add(String(row.object || row.kind));
         else if (row.kind) {
           const expected = accepted.get(key) ?? [];
@@ -241,7 +258,7 @@ function requiredMedia(application: string, index: Set<string>, now: number) {
       }
     }
   } finally { db.close(); }
-  return { unnamed: [...gone], accepted, orders };
+  return { unnamed: [...gone], accepted, orders, replays };
 }
 
 type InstalledPlan = () => Promise<ReturnMigrationPlan>;
@@ -330,7 +347,8 @@ function blobs(db: DatabaseSync, setupKeys: Map<string, string>) {
   const metadata = db.prepare("PRAGMA table_info(_mf_objects)").all().some(row => row.name === "custom_metadata")
     ? "CASE WHEN json_valid(custom_metadata) THEN custom_metadata END" : "NULL";
   const whole = has("_mf_objects") ? db.prepare(`SELECT blob_id AS id, key, size, etag AS md5,
-    json_extract(${metadata},'$.nonce') AS nonce, json_extract(${metadata},'$.sha256') AS sha256
+    json_extract(${metadata},'$.nonce') AS nonce, json_extract(${metadata},'$.sha256') AS sha256,
+    json_extract(${metadata},'$.ingestsha256') AS ingestSha256
     FROM _mf_objects WHERE blob_id IS NOT NULL`).all() : [];
   const rows = [
     ...whole,
@@ -340,6 +358,7 @@ function blobs(db: DatabaseSync, setupKeys: Map<string, string>) {
     // Setups are single writes. A part of an unfinished upload cannot replace one.
     if (i < whole.length && /^live\/[^/]+\/setup\//.test(object)) setupKeys.set(id, object);
     return [id, { object, size: Number(row.size), md5: String(row.md5), whole: i < whole.length,
+      ingestSha256: typeof row.ingestSha256 === "string" ? row.ingestSha256 : undefined,
       nonce: typeof row.nonce === "string" ? row.nonce : undefined, sha256: typeof row.sha256 === "string" ? row.sha256 : undefined }] as const;
   });
   assert(rows.every(([id]) => /^[0-9a-f]{1,128}$/.test(id)), "copy_object_index_invalid");
@@ -541,7 +560,7 @@ export async function writeCommunityCopy(input: {
       const appCopy = join(work, String(application[0]![0]));
       // Without the disk of the media the store makes a new index at the first request, and
       // the site soon fills it again. Only the community's own rows say what was in the old one.
-      const { unnamed, accepted, orders } = requiredMedia(appCopy, stored, Date.now());
+      const { unnamed, accepted, orders, replays } = requiredMedia(appCopy, stored, Date.now());
       const indexGone = !databases.some(row => row.name.startsWith(`state/${OBJECTS}/`)) && (blobFolders.length > 0 || unnamed.length > 0);
 
       await writer.file(STEPS, input.steps.length, [input.steps]); count++;
@@ -577,18 +596,24 @@ export async function writeCommunityCopy(input: {
       const damagedMedia = new Map<string, string>();
       for (const [id, index] of named) {
         const { object, size, md5, whole } = index, sent = digests.get(id);
-        if (lost(id)) damagedMedia.set(object, "its file is missing on the server");
-        else if (sent?.size !== size) damagedMedia.set(object, "its file has another length than the index says");
+        const expected = accepted.get(object), name = String(expected?.[0]?.object ?? object);
+        if (lost(id)) damagedMedia.set(name, "its file is missing on the server");
+        else if (sent?.size !== size) damagedMedia.set(name, "its file has another length than the index says");
         else if (/^[0-9a-f]{32}$/.test(md5) && sent?.md5 !== md5)
-          damagedMedia.set(object, "its file has other content than the index says");
-        const expected = accepted.get(object);
+          damagedMedia.set(name, "its file has other content than the index says");
+        const replay = replays.get(name);
+        if (replay?.playlist === object && playable(replay, sent?.playlist)) replays.delete(name);
         if (whole && sent && expected?.every(row => agrees(row, index, sent))) accepted.delete(object);
       }
-      for (const [object, rows] of accepted) if (!damagedMedia.has(object)) {
-        const kind = rows[0]!.kind;
+      for (const folder of replays.keys()) if (!damagedMedia.has(folder))
+        damagedMedia.set(folder, "the retained Live playlist or its published media is incomplete");
+      for (const rows of accepted.values()) {
+        const object = String(rows[0]!.object), kind = rows[0]!.kind;
+        if (damagedMedia.has(object)) continue;
         damagedMedia.set(object, kind === "audio" ? "the indexed audio is missing or differs from the accepted recording"
           : `the indexed ${kind} is missing or does not match the accepted data`);
       }
+      for (const object of unnamed) damagedMedia.delete(object);
       const notComplete = [...damagedMedia].map(([object, reason]) => ({ object, reason }));
       if (indexGone) notComplete.push({ object: `state/${OBJECTS}`, reason: "the index of all media is missing on the server" });
       for (const object of unnamed) notComplete.push({ object, reason: "the site's index of media does not name it" });
