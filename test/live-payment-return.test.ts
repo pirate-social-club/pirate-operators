@@ -21,7 +21,7 @@ import { heldAfter, recordPaymentStep } from "../services/live-payment-hold.ts";
 import { LOST_LIVE } from "../services/return-hold-file.ts";
 import { snapshot } from "./fixtures/live-paid-checkout.ts";
 
-const hex = (digit: string, size = 32) => "0x" + digit.repeat(2 * size);
+const hex = (digit: string, size = 32) => `0x${digit.repeat(2 * size)}` as const;
 const communityId = hex("1"), hostWallet = hex("2", 20), owner = hex("3", 20), payer = hex("4", 20);
 const accountId = "host", setupId = "10000000-0000-4000-8000-000000000001";
 const binding = { communityId, setupId, accountId, hostWallet };
@@ -107,7 +107,7 @@ async function reserved(back: Restored, now: () => number) {
   return result!.json();
 }
 
-for (const publication of ["none", "confirmed", "uploading", "changed writer", "expired"] as const)
+for (const publication of ["no playlist", "confirmed playlist", "uncertain playlist", "changed writer", "expired storage"] as const)
 test("return with a paid preparing broadcast and " + publication, async t => {
   const s = await site(t);
   s.finalize();
@@ -116,13 +116,15 @@ test("return with a paid preparing broadcast and " + publication, async t => {
     admission_state,broadcast_json,created_at_ms,updated_at_ms) VALUES(?,'broadcast',?,?,'post','live','preparing',?,?,?)`)
     .run(communityId, setupId, accountId, JSON.stringify({ id: "broadcast", communityId, setupId, accountId,
       state: "live", mediaTransport: "swarm", paidAdmission }), s.now(), s.now());
-  if (publication === "confirmed" || publication === "uploading")
+  if (publication === "confirmed playlist" || publication === "uncertain playlist")
     s.source.prepare(`INSERT INTO live_swarm_publication_events(community_id,broadcast_id,sequence,path,kind,
-      status,byte_length,received_at_ms,attempts,feed_index,payload_sha256,confirmed_at_ms)
-      VALUES(?,'broadcast',3,'live.m3u8','playlist',?,100,?,1,'0000000000000000',?,?)`)
-      .run(communityId, publication, s.now(), "b".repeat(64), publication === "confirmed" ? s.now() : null);
+      status,byte_length,received_at_ms,attempts,feed_index,payload_sha256,confirmed_at_ms,error)
+      VALUES(?,'broadcast',3,'live.m3u8','playlist',?,100,?,1,'0000000000000000',?,?,?)`)
+      .run(communityId, publication === "confirmed playlist" ? "confirmed" : "uploading", s.now(), "b".repeat(64),
+        publication === "confirmed playlist" ? s.now() : null,
+        publication === "uncertain playlist" ? "swarm_paid_soc_outstanding@" + s.now() : null);
 
-  if (publication === "expired") s.expire();
+  if (publication === "expired storage") s.expire();
   const changedWriter = publication === "changed writer";
   const back = s.restore(changedWriter ? changed : same);
   assert.deepEqual(back.first.broadcasts, ["broadcast"]);
@@ -133,16 +135,16 @@ test("return with a paid preparing broadcast and " + publication, async t => {
   assert.equal(row.admission_state, "ended");
   assert.equal(row.revision, 1);
   assert.deepEqual(JSON.parse(String(row.broadcast_json)).paidAdmission, paidAdmission);
-  if (publication === "confirmed" || publication === "uploading") {
+  if (publication === "confirmed playlist" || publication === "uncertain playlist") {
     const event = back.sql.prepare("SELECT status,feed_index,payload_sha256 FROM live_swarm_publication_events").get()!;
-    assert.equal(event.status, publication === "confirmed" ? "confirmed" : "skipped");
+    assert.equal(event.status, publication === "confirmed playlist" ? "confirmed" : "skipped");
     assert.equal(event.feed_index, "0000000000000000");
     assert.equal(event.payload_sha256, "b".repeat(64));
   }
   assert.deepEqual(await reserved(back, s.now), { setupId: null });
   const confirmation = await back.confirm();
   if (changedWriter) assert.equal(confirmation, null);
-  else if (publication === "expired") {
+  else if (publication === "expired storage") {
     assert.ok(confirmation && "short" in confirmation);
     assert.equal(confirmation.short?.remainingSeconds, 0);
     assert.equal(await back.orders.admission.read(binding), null);
