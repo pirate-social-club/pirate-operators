@@ -36,7 +36,7 @@ async function installation() {
   const scope = "a".repeat(64), host = "fixture-host";
   const original = { record: { body: { generation: 1, installationId: host, durableScope: scope,
     draft: { deployment, origin, enrollment: { communityId, installationId } } } } };
-  const { graph } = applyWeb2LiveToGraph({
+  const base = {
     installationId: host, durableScope: scope, releaseRoot: "/fixture/release", schemaPath: "/fixture/release/workerd.capnp",
     stateRoots: { database: "/fixture/db", objects: "/fixture/objects", jobs: "/fixture/jobs",
       scheduler: "/fixture/scheduler", readiness: "/fixture/readback" },
@@ -45,19 +45,25 @@ async function installation() {
     directoryRuntimeBinding: JSON.stringify(deployment), allowedOrigins: [nodeUrl, ...rpc],
     listenAddress: "localhost:8443", tls: { keyFile: "/fixture/tls", certificateFile: "/fixture/cert" },
     migrationPlanFile: "/fixture/plan.json", probePlanFile: "/fixture/probes.json", readbackKeyFile: "/fixture/readback",
-  }, { schema: "pirate.web2-live-policy/1", enabled: true, paidOwner: a("2"), hostWallet: a("1"),
+  };
+  const policy = { schema: "pirate.web2-live-policy/1", enabled: true, paidOwner: a("2"), hostWallet: a("1"),
     swarmNodeUrl: nodeUrl, swarmGatewayUrl: gateway, feedKeyFile: "/fixture/feed", gnosisRpcUrls: rpc,
-    nodeAuthTokenFile: "/fixture/auth", privateWriter: {
+    privateWriter: {
       // Reserved TEST-NET-1 placement, never contacted.
       serviceIP: "192.0.2.1", feedOwner: "0x" + feedOwner, serviceHash: digest("service"), playbackHash: digest("reader"),
       probeReference: digest("probe"), probeSha256: digest("content"),
-    } });
-  // As in serve mode, only the peer keeps the node credential.
+    } } as const;
+  const token = { name: "LIVE_SWARM_NODE_AUTH_TOKEN", path: "/fixture/auth" };
+  assert.throws(() => applyWeb2LiveToGraph(base, { ...policy, nodeAuthTokenFile: token.path }),
+    { message: "private_live_direct_token" });
+  const { graph } = applyWeb2LiveToGraph(base, policy);
   assert.ok(graph.privatePlayback);
-  graph.secretBindings = graph.secretBindings.filter(b => b.name !== "LIVE_SWARM_NODE_AUTH_TOKEN");
-  const rendered = renderFullNativeConfig(graph, "serve", digest("boot"), "/fixture/original",
+  const serve = ["serve", digest("boot"), "/fixture/original",
     "/run/fixture/boot/serve.sock", true, false, false, false, undefined, undefined,
-    { generation: 1, originalDigest: nativeDigest(original), feedOwner: graph.privatePlayback.feedOwner.slice(2) });
+    { generation: 1, originalDigest: nativeDigest(original), feedOwner: graph.privatePlayback.feedOwner.slice(2) }] as const;
+  assert.throws(() => renderFullNativeConfig({ ...graph, secretBindings: [...graph.secretBindings, token] }, ...serve),
+    { message: "private_live_direct_token" });
+  const rendered = renderFullNativeConfig(graph, ...serve);
   const app = rendered.split('(name="application",worker=(')[1]!.split("globalOutbound=")[0]!;
   const bindings: Record<string, string> = { NATIVE_APPLICATION_ORIGINAL_JSON: canonical(original),
     LIVE_SWARM_FEED_PRIVATE_KEY: feedKey };
