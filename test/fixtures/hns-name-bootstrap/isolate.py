@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 HELD = "776b66fb728768e3f69cbcfcfc4a5dcde686cd7ae0fd043f938e280bc0f42320"
 DIGEST = "5025d07f32e4925d4cf01ff8257523d80e3e1a551ee079a436c295fa906714d1"
+OFFLINE = ("warm", "cold", "coldWallet", "warmRestart", "retryRestart")
 TIP = "f" * 64
 DATA = Path("var/lib/hns-chain")
 STATE = Path("var/lib/hns-bootstrap")
@@ -89,26 +90,41 @@ case "$tool $*" in
       echo "wrong true 0"
     else echo "$image true 0"; fi ;;
   "docker inspect -f service={{.State.Status}} restarts={{.RestartCount}} policy={{.HostConfig.RestartPolicy.Name}} $id")
-    echo "service=running restarts=0 policy=$(cat /policy)" ;;
+    stage=first
+    if [[ -e /ready ]]; then stage=retry; fi
+    if [[ -e /quiet ]]; then stage=quiet; fi
+    if [[ -e /armed ]]; then stage=armed; fi
+    service=running
+    case "$CASE:$stage" in
+      restartFirst:first|warmRestart:first|retryRestart:retry|restartQuiet:quiet|restartArmed:armed|cleanup:armed)
+        echo 1 > /restarts ;;
+      earlyFirst:first|earlyQuiet:quiet) echo unless-stopped > /policy ;;
+      lostPolicy:armed) echo no > /policy ;;
+      restarting:first) service=restarting ;;
+    esac
+    line="service=$service restarts=$(cat /restarts) policy=$(cat /policy)"
+    echo "$stage $line" >> /observations
+    echo "$line" ;;
   "docker exec -i $id node --input-type=module -")
     if [[ $CASE == bare75 ]]; then exit 75; fi
     if [[ $CASE == startup || $CASE == stop ]]; then exit 1; fi
     if [[ $CASE == persistence && $(cat /policy) == unless-stopped ]]; then exit 1; fi
     exec /bin/node --input-type=module - ;;
-  "docker update --restart=unless-stopped $id") echo unless-stopped > /policy ;;
+  "docker update --restart=unless-stopped $id") echo yes > /armed; echo unless-stopped > /policy ;;
   "docker inspect -f {{.HostConfig.RestartPolicy.Name}} $id") cat /policy ;;
-  "docker update --restart=no $id") echo no > /policy ;;
-  "docker stop -t 180 $id") [[ $CASE != stop ]] ;;
+  "docker update --restart=no $id") [[ $CASE != cleanup ]] || exit 1; echo no > /policy ;;
+  "docker stop -t 180 $id") [[ $CASE != stop && $CASE != cleanup ]] ;;
   "sleep 5")
     if [[ -e /sample ]]; then
-      if [[ $CASE == walletOnce || $CASE == warm ]]; then cat /good > /proc/net/tcp; fi
-      if [[ $CASE == warm && ! -e /ready ]]; then
+      if [[ $CASE == walletOnce ]]; then cat /good > /proc/net/tcp; fi
+      if [[ $CASE =~ ^(warm|warmRestart|retryRestart)$ && ! -e /ready ]]; then
+        cat /good > /proc/net/tcp
         echo up > /activate
         until [[ -e /ready ]]; do /bin/pause 0.01; done
       fi
     fi
     echo next > /sample ;;
-  "sleep 12") : ;;
+  "sleep 12") echo yes > /quiet ;;
   *) echo "$tool" >> /unexpected; exit 97 ;;
 esac
 """
@@ -140,6 +156,7 @@ def populate(root, node, case):
             entry.size = 2
             tar.addfile(entry, io.BytesIO(b"{}"))
     (root / "dev/null").touch()
+    (root / "restarts").write_text("0\n")
     (root / "policy").write_text("no\n")
     (root / "proc/1/comm").write_text("systemd\n")
     version = "22.04" if case == "release" else "24.04"
@@ -157,7 +174,7 @@ def populate(root, node, case):
             ip = "00000000" if case == "exposure" else "0100007F"
             rows.append(f"0: {ip}:{12037:04X} 00000000:0000 0A")
             (root / "good").write_text("\n".join(rows) + "\n")
-            if case in ("warm", "cold", "coldWallet"):
+            if case in OFFLINE:
                 rows.pop()
             if case in ("wallet", "walletOnce", "coldWallet"):
                 rows.append(f"1: 0100007F:{12039:04X} 00000000:0000 0A")
@@ -223,10 +240,11 @@ def read(root, path):
 
 def attempt(root, case, command=("/bin/bash", "/user-data.sh")):
     (root / "calls").write_text("")
+    (root / "observations").write_text("")
     reads = []
     with serve(case, reads) as server:
         stopped = threading.Event()
-        offline = case in ("warm", "cold", "coldWallet")
+        offline = case in OFFLINE
         if not offline:
             server.server_activate()
 
@@ -259,6 +277,7 @@ def attempt(root, case, command=("/bin/bash", "/user-data.sh")):
         raise RuntimeError("unexpected command or request")
     recipe = root / STATE / "context/Dockerfile"
     return dict(code=process.returncode, output=output, errors=errors, reads=reads,
+                observations=read(root, "observations").splitlines(),
                 calls=read(root, "calls").splitlines(), policy=read(root, "policy"),
                 marker=read(root, DATA / "marker"), sources=read(root, STATE / "frozen.list"),
                 image=read(root, STATE / "image.id"), container=read(root, STATE / "container.id"),
@@ -288,7 +307,37 @@ def recovery(root):
         if eligible and read(root, "policy") == "unless-stopped":
             start = attempt(root, condition, ("/bin/docker", "start", cid))
         yield dict(blocked=blocked, pre=pre, start=start, marker=read(root, DATA / "marker"))
+    (root / "restarts").write_text("2\n")
     yield attempt(root, "healthy", ("/usr/local/sbin/hns-status",))
+
+
+def original(v2):
+    # The offline checkout has depth two. Both commits under comparison
+    # have the pinned v2 blob in their parent. Undo its edits by line range
+    # and require the exact original digest before any use.
+    if hashlib.sha256(v2).hexdigest() != "5025d07f32e4925d4cf01ff8257523d80e3e1a551ee079a436c295fa906714d1":
+        raise RuntimeError("missing v2 baseline")
+    lines = v2.decode().splitlines(keepends=True)
+
+    def span(first, last):
+        return "".join(lines[first - 1:last])
+
+    rules = span(97, 98)
+    result = "".join([
+        span(1, 34), lines[34].split(" \\")[0] + "; do\n", span(37, 91), span(110, 111),
+        "  " + rules.replace("\n", "\n  ").rstrip() + "\n", span(113, 113), span(115, 167),
+        lines[167].replace(" --iidfile image.id", ""),
+        "  image=$(docker image inspect --format '{{.Id}}' hns-local:bootstrap)\n",
+        '  echo "$image" > image.id\n', span(170, 170), span(172, 178),
+        "systemctl is-active --quiet docker.service hns-ingress.service\n", rules,
+        span(181, 189), "const " + lines[204].lstrip(),
+        "".join(line[2:] for line in lines[212:224]), span(190, 202),
+        "".join(line[2:] for line in lines[224:234]), span(236, 252), span(254, 257),
+        "    if /usr/local/sbin/hns-status >/dev/null 2>&1; then break; fi\n", span(268, 278),
+    ]).encode()
+    if len(result) != 11172 or hashlib.sha256(result).hexdigest() != HELD:
+        raise RuntimeError("original fixture mismatch")
+    return result
 
 
 def main():
@@ -297,7 +346,7 @@ def main():
         raise RuntimeError("requires the offline root namespace")
     source = Path(__file__).with_name("user-data.sh")
     previous = sys.stdin.buffer.read()
-    raw = previous or source.read_bytes()
+    raw = original(previous) if previous else source.read_bytes()
     if hashlib.sha256(raw).hexdigest() != (HELD if previous else DIGEST) or source.stat().st_mode & 0o111:
         raise RuntimeError("unapproved fixture")
     with tempfile.TemporaryDirectory() as directory:

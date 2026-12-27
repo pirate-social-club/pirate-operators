@@ -10,7 +10,7 @@ import { test } from "node:test";
 const directory = join(import.meta.dirname, "fixtures/hns-name-bootstrap");
 const payload = join(directory, "user-data.sh");
 const digest = "5025d07f32e4925d4cf01ff8257523d80e3e1a551ee079a436c295fa906714d1";
-const held = "7ee7f42ff9567100c0785369e0a20530abca0447";
+const v2Blob = "0b32819283d1e4cac7cc2c217a0bc5ef7d336316";
 const oldDigest = "776b66fb728768e3f69cbcfcfc4a5dcde686cd7ae0fd043f938e280bc0f42320";
 const image = "sha256:" + "1".repeat(64);
 const id = "2".repeat(64);
@@ -22,7 +22,7 @@ const selected = process.env.RUN === "lane-tests.mjs run root" && !!process.env.
 const options = { skip: !selected && "requires the offline named runner", timeout: 90_000 };
 
 type Result = {
-  code: number; output: string; errors: string; reads: string[]; calls: string[];
+  observations: string[]; code: number; output: string; errors: string; reads: string[]; calls: string[];
   policy: string; marker: string; sources: string; image: string; container: string; recipe: string;
 };
 
@@ -40,11 +40,11 @@ function simulate(scenario: string, previous = false): Result[] | Recovery {
   const raw = readFileSync(payload);
   assert.equal(raw.length, 12343);
   const input = previous ? execFileSync("git", [
-    "cat-file", "blob", held + ":test/fixtures/hns-name-bootstrap/user-data.sh",
+    "cat-file", "blob", v2Blob,
   ], { env: { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" } }) : Buffer.alloc(0);
   if (previous) {
-    assert.equal(input.length, 11172);
-    assert.equal(createHash("sha256").update(input).digest("hex"), oldDigest);
+    assert.equal(input.length, 12343);
+    assert.equal(createHash("sha256").update(input).digest("hex"), "5025d07f32e4925d4cf01ff8257523d80e3e1a551ee079a436c295fa906714d1");
   }
   assert.equal(statSync(payload).mode & 0o111, 0);
   assert.equal(createHash("sha256").update(raw).digest("hex"), digest);
@@ -231,6 +231,7 @@ test("separate service health and simulated restoration after filter failure", o
       } else assert.equal(boot.start, null);
     }
     assert.equal(status.code, 0);
+    assert.match(status.output, /^service=running restarts=2 policy=unless-stopped$/m);
     assert.equal(status.marker, "preserved");
     assert.equal(status.container, id);
     assert.equal(status.image, image);
@@ -238,3 +239,38 @@ test("separate service health and simulated restoration after filter failure", o
   }
   t.diagnostic("Simulated unit dependencies and actual generated guards. Held " + oldDigest + ", corrected " + digest);
 });
+
+for (const [scenario, observation, goodReads] of [
+  ["restartFirst", "first service=running restarts=1 policy=no", 0],
+  ["earlyFirst", "first service=running restarts=0 policy=unless-stopped", 0],
+  ["restarting", "first service=restarting restarts=0 policy=no", 0],
+  ["warmRestart", "first service=running restarts=1 policy=no", 0],
+  ["retryRestart", "retry service=running restarts=1 policy=no", 0],
+  ["restartQuiet", "quiet service=running restarts=1 policy=no", 1],
+  ["earlyQuiet", "quiet service=running restarts=0 policy=unless-stopped", 1],
+  ["restartArmed", "armed service=running restarts=1 policy=unless-stopped", 2],
+  ["lostPolicy", "armed service=running restarts=0 policy=no", 2],
+  ["cleanup", "armed service=running restarts=1 policy=unless-stopped", 2],
+] as const) {
+  test("initial qualification rejects " + scenario, options, (t) => {
+    const [r] = simulate(scenario);
+    const armed = goodReads === 2;
+    const retry = scenario === "retryRestart";
+    const failedCleanup = scenario === "cleanup";
+    assert.ok(r.observations.includes(observation), r.observations.join(", "));
+    t.diagnostic(scenario + " " + JSON.stringify({ observed: r.observations, reads: r.reads,
+      exit: r.code, policy: r.policy, stop: r.calls.includes(stop), marker: r.marker }));
+    refused(r, armed ? "persistence" : "health", failedCleanup ? "unless-stopped" : "no");
+    assert.equal(r.observations.at(-1), observation);
+    assert.equal(r.calls.filter(c => c === "sleep 5").length, retry ? 2 : 1);
+    assert.equal(r.calls.filter(c => c === probe).length, goodReads + Number(retry));
+    assert.deepEqual(r.reads, Array(goodReads).fill(["info", "block"]).flat());
+    assert.equal(r.errors.includes("RPC not listening at sample 1."), retry);
+    assert.deepEqual(r.calls.filter(c => c.startsWith("docker update ")), armed ? [restart, disarm] : [disarm]);
+    assert.deepEqual(r.calls.slice(-2), [disarm, stop]);
+    assert.equal(r.errors.includes("Check restart policy manually."), failedCleanup);
+    assert.equal(r.errors.includes("Stop unconfirmed. Isolate VM."), failedCleanup);
+    assert.equal(r.marker, "sentinel");
+    assert.equal(r.container, id);
+  });
+}
