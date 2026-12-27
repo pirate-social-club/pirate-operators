@@ -1,6 +1,7 @@
 import { render } from "@solidjs/web";
 import { createSignal, flush } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
+import { zeroHash } from "viem";
 import type { PublicResult } from "../../../packages/records/results-v2.ts";
 import { LeaderboardPage } from "../src/shell/leaderboard/leaderboard.tsx";
 import { projectLeaderboard } from "../src/shell/leaderboard/projection.ts";
@@ -79,6 +80,55 @@ test("one launch day across songs, best breaks ties, equal pairs leave gaps and 
   expect(before).toMatchObject({ viewer: { days: 2, current: 1 } });
 });
 
+function invalidated(day: number): PublicResult {
+  const prior = take(4, day);
+  return {
+    ...prior, verified: false, commitment: id(38),
+    result: { ...prior.result, status: 5, revision: 2, supersedes: prior.commitment },
+  };
+}
+
+test("a verified pre-policy result leaves later qualifying days visible without earning a day", () => {
+  const early = take(4, 10);
+  early.result.qualificationPolicy = zeroHash;
+  expect(projectLeaderboard({ ...source, results: [early, take(4, 11), take(3, 12)] })).toMatchObject({
+    kind: "ready",
+    rows: [
+      { rank: 1, handle: "gull.pirate", current: 1 },
+      { rank: 1, handle: "north.pier", current: 1 },
+    ],
+    viewer: { best: 1, days: 1, week: [false, false, false, true, false, false, false] },
+  });
+});
+
+test("a canonical invalidation removes only its session, preserving another same-day pass and other learners", () => {
+  const retry = take(4, 12);
+  retry.result.sessionId = id(99);
+  const results = [invalidated(11), invalidated(12), retry, take(3, 11), take(3, 12)];
+  expect(projectLeaderboard({ ...source, results })).toMatchObject({
+    kind: "ready",
+    rows: [
+      { rank: 1, handle: "gull.pirate", current: 2 },
+      { rank: 2, handle: "north.pier", current: 1 },
+    ],
+    viewer: { best: 1, days: 1, week: [false, false, false, false, true, false, false] },
+  });
+});
+
+test("unresolved policy, period or revision evidence still blocks a mixed board", () => {
+  const early = take(4, 10);
+  early.result.qualificationPolicy = zeroHash;
+  const unknown = take(4, 11);
+  unknown.result.qualificationPolicy = id(39);
+  for (const evidence of [
+    unknown, { ...early, verified: false }, { ...early, period: 9n },
+    { ...invalidated(11), problems: ["revision_mismatch"] },
+    { ...invalidated(11), period: 10n },
+  ]) {
+    expect(projectLeaderboard({ ...source, results: [evidence, take(3, 12)] }).kind).toBe("unavailable");
+  }
+});
+
 test("missing coverage, unverified evidence, missing policy and unsafe attribution cannot give a zero", () => {
   for (const change of [
     { complete: false }, { policies: new Map() }, { handles: new Map() },
@@ -155,6 +205,34 @@ test("Your songs opens only the selected board on demand without assuming a stre
   button("Leaderboard")!.click();
   expect(open).toHaveBeenCalledWith("post-2");
   expect(navigate).not.toHaveBeenCalled();
+});
+
+test.each(["song", "leaderboard"])("a song without activities or a streak still opens its %s", async (action) => {
+  vi.stubGlobal("matchMedia", () => ({
+    matches: true, addEventListener() {}, removeEventListener() {},
+  }));
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  const open = vi.fn(), navigate = vi.fn();
+  const songPath = "/#song-post-3";
+  dispose = render(() => <YourSongsPage songs={[]} state="not-yet-available"
+    trending={[{ id: "post-3", title: "High tide", songPath }]}
+    onLeaderboard={open} navigate={navigate} />, document.body);
+  flush();
+  document.querySelector<HTMLButtonElement>("ul button")!.click();
+  await vi.waitFor(() => expect(button("Leaderboard")).toBeTruthy());
+  expect(navigate).not.toHaveBeenCalled();
+  expect(open).not.toHaveBeenCalled();
+  if (action === "song") {
+    const link = document.querySelector<HTMLAnchorElement>(`a[href="${songPath}"]`);
+    expect(link?.textContent?.trim()).toBe("Open song");
+    link!.click();
+    expect(navigate).toHaveBeenCalledWith(songPath);
+    expect(open).not.toHaveBeenCalled();
+  } else {
+    button("Leaderboard")!.click();
+    expect(open).toHaveBeenCalledWith("post-3");
+    expect(navigate).not.toHaveBeenCalled();
+  }
 });
 
 test("the profile entry opens on demand only on your own profile", async () => {
