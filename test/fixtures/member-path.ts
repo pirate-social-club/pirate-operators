@@ -13,7 +13,8 @@ import { mountMemberApp } from "./member-path-application.ts";
 import { web2FirstSongFixture } from "./web2-first-song.ts";
 import { web2Owner } from "./web2-first-song-chain.ts";
 
-console.log = console.error;
+// Keep provider diagnostics separate from the one JSON result.
+console.log = console.info = console.error;
 const interfaces = (await readFile("/proc/net/dev", "utf8")).trim().split("\n").slice(2);
 assert.deepEqual(interfaces.map(line => line.split(":")[0].trim()), ["lo"]);
 const f = await ingressFixture();

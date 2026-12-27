@@ -129,8 +129,15 @@ export async function visitMember(visit: Visit) {
     expect(jobId).toBeTruthy();
     const outageMs = await visit.outage;
     await visit.publishSong(jobId, submissionId);
-    await page.goto(pageOrigin + "/#/community");
+    // Reconcile the stored job against the public feed and leave the
+    // finished song screen before opening the composer for a video.
     await page.reload();
+    const published = page.locator('[data-posted-song-status="published"]');
+    await expect(published.getByRole("link", { name: "View song" })).toHaveAttribute(
+      "href", "/#song-" + postId, { timeout: 30000 });
+    await published.locator("[data-posted-song-close]").tap();
+    await published.waitFor({ state: "detached" });
+    await page.goto(pageOrigin + "/#/community");
     await button("Play " + title).tap();
     const played = await playAndSeek(page, "audio", 10);
     const owner = page.waitForResponse(r => r.url() === service + "/api/named/actions/profile/owner" &&
