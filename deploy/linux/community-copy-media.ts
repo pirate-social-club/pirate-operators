@@ -1,7 +1,8 @@
 /** A replacement can have a perfectly consistent storage index. Compare the
  * bytes that entered the stream with what the application accepted. */
 import { createHash } from "node:crypto";
-import type { SQLOutputValue } from "node:sqlite";
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
+import { CATALOG_OWNER_POLICY_VERSION, UNREGISTERED_OWNER_POLICY_VERSION } from "../../packages/community/owner-policy.ts";
 import { validLiveEndpointUrl } from "../../services/community-live-swarm.ts";
 import { artworkType, MAX_ARTWORK_BYTES } from "../../packages/community/artwork-image.ts";
 import { limits, mediaPath, type Slot } from "../../packages/community-profile/validation.ts";
@@ -81,6 +82,25 @@ export function measureBlob({ whole, object, nonce }: IndexedBlob) {
 
 export type CopiedBlob = ReturnType<ReturnType<typeof measureBlob>["finish"]>;
 export type AcceptedMedia = Record<string, SQLOutputValue>;
+
+// Owner submissions require both stems from the start. An older master may
+// acquire attachments later. For the original policy look for a stem that
+// was already sealed when the master was sealed.
+export function missingStemRows(db: DatabaseSync) {
+  const missing = db.prepare(`WITH slots(slot) AS (VALUES ('instrumental'), ('vocals'))
+    SELECT s.submission_id, slots.slot FROM media_submissions s
+    LEFT JOIN publication_jobs j USING(submission_id) CROSS JOIN slots
+    WHERE s.upload_state='sealed' AND (
+      json_extract(j.authority_json,'$.policy.version') IN (:owner,:catalog) OR
+      CASE WHEN json_valid(s.metadata_json) THEN json_extract(s.metadata_json,'$.acceptedPolicy') IN (:owner,:catalog) END OR
+      EXISTS (
+        SELECT 1 FROM media_stems m WHERE m.submission_id=s.submission_id AND m.sealed_at<=s.sealed_at))
+    AND NOT EXISTS (SELECT 1 FROM media_stems m WHERE m.submission_id=s.submission_id
+      AND m.slot=slots.slot AND m.state='sealed')`);
+  return missing.all({ owner: UNREGISTERED_OWNER_POLICY_VERSION, catalog: CATALOG_OWNER_POLICY_VERSION }).map(row => ({
+    object: `stems/${row.submission_id}/${row.slot}`, reason: "the sealed song is missing its Karaoke stem record",
+  }));
+}
 
 export interface Replay {
   playlist?: string;
