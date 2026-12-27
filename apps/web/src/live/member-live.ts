@@ -67,7 +67,7 @@ async function payerRequest(path: string, init: RequestInit, guard: NonNullable<
   return Response.json(body, { headers: response.headers });
 }
 
-export async function liveFetch(path: string, init: RequestInit = {}) {
+export async function liveFetch(path: string, init: RequestInit = {}, beforeSend?: () => void) {
   if (!publicService) return fetch(path, init);
   const guard = window.pirateAddressGuard;
   if (!guard || !memberGeneration) throw Error("Live unavailable");
@@ -77,7 +77,12 @@ export async function liveFetch(path: string, init: RequestInit = {}) {
   if (path.startsWith("/api/live/payer/") || new Headers(init.headers).has("x-live-payer"))
     return payerRequest(path, init, guard);
   if (init.body instanceof ArrayBuffer) init = { ...init, body: new Blob([init.body]) };
-  const response = await memberFetch(path, init);
+  // The address guard can release a queued start before its timeout
+  // callback runs after sleep. Check at the actual dispatch boundary.
+  const response = await memberFetch(path, init, beforeSend && ((url, options) => {
+    beforeSend();
+    return fetch(url, options);
+  }));
   // Update the tab and its renewal timer after the server extends this lease.
   if (response.ok && (path === "/api/live/setup" || path.endsWith("/go-live"))) void refreshSession();
   return response;

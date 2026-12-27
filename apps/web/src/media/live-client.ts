@@ -78,19 +78,19 @@ async function parse<T>(response: Response): Promise<T> {
 /** Same-origin authenticated live setup and host publication transport. */
 export function liveClient(
   csrf: () => string,
-  transport: typeof fetch = fetch,
+  transport: (path: string, init: RequestInit, beforeSend?: () => void) => Promise<Response> = fetch,
   clock?: ServerClock,
 ) {
   let captureId = crypto.randomUUID();
   const time = siteTime();
-  const call = async <T>(path: string, init: RequestInit = {}) => {
+  const call = async <T>(path: string, init: RequestInit = {}, beforeSend?: () => void) => {
     const headers = new Headers(init.headers);
     if (init.method && !["GET", "HEAD"].includes(init.method)) {
       headers.set("x-csrf-token", csrf());
       if (path !== "/api/live/setup") headers.set("x-live-capture", captureId);
     }
     const sentAt = performance.now();
-    const response = await transport(path, { ...init, headers, credentials: "same-origin" });
+    const response = await transport(path, { ...init, headers, credentials: "same-origin" }, beforeSend);
     const receivedAt = performance.now();
     const date = response.headers?.get("date") ?? null;
     time.heard(date, sentAt);
@@ -156,17 +156,19 @@ export function liveClient(
       const start = async () => {
         const at = elapsed();
         const until = Math.min(at + START_TIMEOUT_MS, 2 * START_TIMEOUT_MS);
-        if (at >= until) throw timeout;
+        const checkDeadline = () => { if (elapsed() >= until) throw timeout; };
+        checkDeadline();
         const controller = new AbortController();
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           const answer = await Promise.race([
-            call<LiveGoLiveResponse>(`/api/live/setup/${id}/go-live`, { method: "POST", signal: controller.signal }),
+            call<LiveGoLiveResponse>(`/api/live/setup/${id}/go-live`,
+              { method: "POST", signal: controller.signal }, checkDeadline),
             new Promise<never>((_, reject) => {
               timer = setTimeout(() => { reject(timeout); controller.abort(timeout); }, until - at);
             }),
           ]);
-          if (elapsed() >= until) throw timeout;
+          checkDeadline();
           return answer;
         } finally { clearTimeout(timer); }
       };

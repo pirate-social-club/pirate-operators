@@ -24,7 +24,7 @@ export function browserLivePorts(csrf: () => string, clock?: ServerClock): LiveB
         }
         throw failure;
       }),
-    ...liveClient(csrf, (path, init) => liveFetch(String(path), init), clock),
+    ...liveClient(csrf, liveFetch, clock),
     checkCapture: async (stream) => {
       // Browsers may cache a rejected module import for this document.
       const { checkLiveCapture } = await import("./live-capture.ts").catch(() => {

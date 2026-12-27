@@ -66,6 +66,7 @@ export async function get<T>(
     onRefusal?: (status: number) => void;
   } = {},
 ): Promise<T> {
+  const sessionStart = path === "/api/session" ? { mono: performance.now(), wall: Date.now() } : undefined;
   const early = options.headers || options.timeoutMs ? undefined : earlyRead(path, options.signal);
   const response = await (early ?? memberFetch(path, {
     credentials: "same-origin",
@@ -105,10 +106,14 @@ export async function get<T>(
   }
   const receivedAt = performance.now();
   const body = (await response.json()) as T;
-  if (path === "/api/session" && body && typeof body === "object") {
+  if (sessionStart && body && typeof body === "object") {
     const view = body as unknown as Partial<CommunitySessionView>;
     const remaining = remainingDurationMs(view.expiresInMs, view.expiresAt, parseHttpDate(response.headers?.get("date") ?? null));
-    if (remaining !== undefined) rememberDeadline(body, receivedAt + remaining);
+    // Named Live reports a fixed sign-in end. The address check and the
+    // entire response body can precede receivedAt, including device sleep.
+    const anchor = view.liveRemainingMs === undefined ? receivedAt
+      : Math.min(sessionStart.mono, performance.now() - (Date.now() - sessionStart.wall));
+    if (remaining !== undefined) rememberDeadline(body, anchor + remaining);
   }
   return body;
 }
