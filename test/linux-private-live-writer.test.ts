@@ -105,15 +105,30 @@ test("private Live installed media read, restart, replacement and retirement thr
       import linux from "./services/linux-community.ts";
       export default { fetch(request, env) {
         if (request.headers.get("x-fixture-visibility") === "last") {
-          // Wait for the wire EOF inside the worker before returning the
-          // last row. Closing the peer alone does not order the two replies.
+          // A clone draining to EOF can stall the ready byte on the other
+          // branch. Forward one read per pull and signal only after closing
+          // the stream that the application is actually reading.
           const service = env.COMMUNITY_LIVE_WRITER_SERVICE, observation = {};
           env = { ...env, observation, COMMUNITY_LIVE_WRITER_SERVICE: { async fetch(read) {
             const reply = await service.fetch(read);
-            if (new URL(read.url).pathname === "/pirate-writer/lifetime")
-              observation.closed = reply.clone().arrayBuffer();
-            return reply;
+            if (new URL(read.url).pathname !== "/pirate-writer/lifetime" || !reply.body) return reply;
+            const source = reply.body.getReader(), closed = Promise.withResolvers();
+            observation.closed = closed.promise;
+            observation.signal = read.signal;
+            return new Response(new ReadableStream({
+              async pull(controller) {
+                const chunk = await source.read();
+                if (!chunk.done) return controller.enqueue(chunk.value);
+                controller.close();
+                closed.resolve();
+              },
+              cancel(reason) { return source.cancel(reason); },
+            }, { highWaterMark: 0 }), reply);
           } } };
+          return linux.fetch(request, env).then(answer => {
+            if (observation.refreshed) answer.headers.set("x-fixture-lookup", "after-eof");
+            return answer;
+          });
         }
         const overlap = request.headers.get("x-fixture-overlap");
         if (overlap === "late" || overlap === "cancel") {
@@ -212,8 +227,11 @@ test("private Live installed media read, restart, replacement and retirement thr
                   const bound = statement.bind(...args);
                   return { async first() {
                     await env.VERSION_GATE.fetch("https://fixture.invalid/visibility");
-                    await env.observation?.closed;
-                    return bound.first();
+                    if (!env.observation) return bound.first();
+                    await env.observation.closed;
+                    const row = await bound.first();
+                    env.observation.refreshed = !env.observation.signal.aborted;
+                    return row;
                   } };
                 } };
               };
@@ -850,6 +868,7 @@ test("private Live installed media read, restart, replacement and retirement thr
         releaseVersion.resolve();
         const response = await pending, body = await response.text();
         assert.equal(response.status, 503, body);
+        assert.equal(response.headers.get("x-fixture-lookup"), "after-eof");
         assert(!body.includes("piece") && !body.includes("#EXTM3U") && !body.includes(reference));
         if (method === "HEAD") assert.equal(body, "");
         assert.equal(feedReads + reads.length - attempts, 1);
