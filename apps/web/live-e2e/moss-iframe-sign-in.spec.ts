@@ -1,4 +1,6 @@
 import http from "node:http";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { ordinarySignInMessage } from "../../../packages/community/ordinary-sign-in.ts";
 import { readFile } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -320,7 +322,7 @@ function interactiveMossIframeHtml(remembered?: string) {
                 cleanup();
                 hideButtons();
                 await app.hide();
-                resolve({ status: 'success', signature: '0x' + 'a'.repeat(130) });
+                resolve({ status: 'success', signature: window.fixtureSign ? await window.fixtureSign() : '0x' + 'a'.repeat(130) });
               };
               const onCancel = async () => {
                 cleanup();
@@ -1238,3 +1240,111 @@ test("Back cancels when our opening sheet is on screen, and lets sign-in continu
     await srv.close();
   }
 });
+
+// Mount the built named page and the simulated connected wallet. Only the
+// fixture sees the key. The root integration test exercises service expiry.
+async function namedPage(page: Page, skew: number, lost = false) {
+  const site = "https://page.invalid", service = "https://service.invalid";
+  const wallet = privateKeyToAccount(generatePrivateKey());
+  const now = Date.now(), token = "a".repeat(64);
+  const state = { communityId: COMMUNITY_ID, reads: 0, challenges: 0, logouts: 0 };
+  let message = "", signature = "";
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.clock.setFixedTime(now + skew);
+  await page.exposeFunction("fixtureSign", async () => {
+    signature = await wallet.signMessage({ message });
+    return signature;
+  });
+  const html = await readFile(join(DIST_LIVE, "index.html"), "utf8");
+  await page.route("**/*", async route => {
+    const request = route.request();
+    const { origin, pathname } = new URL(request.url());
+    const { communityId } = state;
+    if (origin === site && pathname === "/") return route.fulfill({
+      contentType: "text/html", headers: { "referrer-policy": "strict-origin" },
+      body: html.replace("<html ", `<html data-community-service="${service}" data-community-origin="${service}" data-community-id="${communityId}" data-member-generation="2" `),
+    });
+    if (origin === site && pathname.startsWith("/app/assets/"))
+      return route.fulfill({ path: join(DIST_LIVE, pathname) });
+    if (origin !== service) return route.abort();
+    const headers = { "access-control-allow-origin": site, "access-control-allow-methods": "POST",
+      "access-control-allow-headers": "authorization,content-type" };
+    if (request.method() === "OPTIONS") return route.fulfill({ status: 204, headers });
+    const reply = (json: unknown) => route.fulfill({ headers, json });
+    switch (pathname) {
+      case "/.well-known/pirate-client.json":
+        return reply({ schema: "pirate.community-client-config/1", canonicalOrigin: service, communityId,
+          memberAccess: { origins: [site], authority: AUTHOR_ID, generation: 2 } });
+      case "/api/public/community":
+        return reply({ communityId, name: "Community", posts: [] });
+      case "/api/capabilities/opening":
+      case "/api/capabilities":
+        return reply({ schema: "pirate.community-capabilities/1", signIn: true, membership: false });
+      case "/api/named/challenge":
+        state.challenges++;
+        message = ordinarySignInMessage(site, wallet.address, "b".repeat(64), now, { communityId, service, generation: 2 });
+        return reply({ id: "c".repeat(64), message });
+      case "/api/named/verify":
+        expect(signature).toBeTruthy();
+        expect(request.postDataJSON().signature).toBe(signature);
+        return reply({ token, expiresInMs: 43_200_000 });
+      case "/api/named/session":
+        state.reads++;
+        return reply({ authenticated: true, communityId, generation: 2, authorId: AUTHOR_ID,
+          mossAddress: wallet.address.toLowerCase(), expiresInMs: 43_200_000, expiresAt: now + 43_200_000,
+          csrf: "", publisher: false, creator: null, pendingConnection: null, publicResults: "unavailable" });
+      case "/api/named/logout":
+        state.logouts++;
+        return lost ? route.abort() : reply({ signedOut: true });
+      default:
+        return route.fulfill({ headers, status: 404, json: {} });
+    }
+  });
+  await routeInteractiveMoss(page, wallet.address);
+  await page.goto(site + "/#/", { waitUntil: "domcontentloaded" });
+  const signIn = page.getByRole("button", { name: "Sign in", exact: true }).first();
+  await signIn.click();
+  await clickMossButton(page, "#moss-sign");
+  await expect(page.getByRole("status").filter({ hasText: "Signed in" })).toBeVisible();
+  expect(state.challenges).toBe(1);
+  return { state, signIn, token };
+}
+
+for (const skew of [-2_000, -600_000, 600_000])
+  test(`named phone signs in with clock offset ${skew} ms`, async ({ page }) => {
+    await namedPage(page, skew);
+  });
+
+for (const lost of [false, true])
+  test(`named sign-out asks which account even across reload, lost reply ${lost}`, async ({ page }) => {
+    const { state, signIn, token } = await namedPage(page, 0, lost);
+    const before = state.reads;
+    await page.reload();
+    await expect.poll(() => state.reads).toBeGreaterThan(before);
+    await page.goto(new URL("/#/settings", page.url()).href);
+    await page.getByRole("button", { name: "Sign out", exact: true }).click();
+    await expect.poll(() => state.logouts).toBe(1);
+    expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain(token);
+    await page.reload();
+    await signIn.click();
+    const sheet = page.getByRole("dialog", { name: "Sign in" });
+    await expect(sheet.getByRole("button", { name: "Use another account" })).toBeVisible();
+    expect(state.challenges).toBe(1);
+    if (lost) {
+      // A separate community on this origin has no sign-out history.
+      state.communityId = "0x" + "5".repeat(64);
+      await page.reload();
+      await signIn.click();
+    } else {
+      await sheet.getByRole("button", { name: "Continue", exact: true }).click();
+    }
+    await clickMossButton(page, "#moss-sign");
+    await expect(page.getByRole("status").filter({ hasText: "Signed in" })).toBeVisible();
+    expect(state.challenges).toBe(2);
+    // A subsequent visit with no saved session needs no account choice.
+    await page.evaluate(() => sessionStorage.clear());
+    await page.reload();
+    await signIn.click();
+    await clickMossButton(page, "#moss-sign");
+    await expect.poll(() => state.challenges).toBe(3);
+  });

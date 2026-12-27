@@ -249,7 +249,7 @@ test("setup, approved pages and signed challenges allow final digits but never n
 });
 
 test("the installed page restores only this tab's matching grant and clears before offline logout", async t => {
-  const { current, send, origin } = await fixture(t, [page]);
+  const { current, send, origin, state } = await fixture(t, [page]);
   // The fixture routes requests to the mounted application. Actual ingress
   // under the numeric destination is a separate deployment requirement.
   const destination = "https://192.0.2.44";
@@ -305,8 +305,28 @@ test("the installed page restores only this tab's matching grant and clears befo
       : { method: "POST", headers: json, body: JSON.stringify(body) }, transport);
   };
   const ask = await load(1);
-  const { message, id } = await (await ask("/api/auth/challenge", { address })).json() as { message: string; id: string };
   const { checkNamedChallenge } = await import(new URL("../apps/web/src/live/named-challenge.ts", import.meta.url).href);
+  const issue = async () => await (await ask("/api/auth/challenge", { address })).json() as { message: string; id: string };
+  for (const skew of [-2_000, -600_000, 600_000, -90_000_000, 90_000_000]) {
+    state.time = Date.now() - skew;
+    const issued = await issue();
+    if (Math.abs(skew) > 86_400_000) {
+      assert.throws(() => checkNamedChallenge(issued, address));
+      continue;
+    }
+    checkNamedChallenge(issued, address);
+    const expires = new Date(state.time + 300_000).toISOString();
+    assert.throws(() => checkNamedChallenge({
+      ...issued, message: issued.message.replace(expires, new Date(state.time + 301_000).toISOString()),
+    }, address));
+    // The phone still accepts this exact text. The service has reached expiry.
+    state.time += 300_000;
+    checkNamedChallenge(issued, address);
+    const signature = await wallet.signMessage({ message: issued.message });
+    assert.equal((await ask("/api/auth/verify", { id: issued.id, signature })).status, 401);
+  }
+  state.time = Date.now();
+  const { message, id } = await issue();
   assert.ok(message.includes(origin) && !message.includes(destination));
   checkNamedChallenge({ id, message }, address);
   assert.throws(() => checkNamedChallenge({ id, message: message.replace(origin, destination) }, address));
