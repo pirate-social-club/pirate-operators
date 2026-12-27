@@ -1,6 +1,14 @@
 import { isBlocked } from "../packages/community/blocks.ts";
 import { insist } from "../packages/community/common.ts";
 
+// Only independent deletion history can clear this hold. Ordinary return
+// approvals and a fresh publication check say nothing about comment bodies.
+export const DISCUSSION_HOLD = "communityReturn:songComments";
+export const discussionOpen = `NOT EXISTS (SELECT 1 FROM karaoke_state WHERE key='${DISCUSSION_HOLD}')`;
+export function requireDiscussion(open: unknown) {
+  insist(open === 1, "song_discussion_temporarily_unavailable", 503);
+}
+
 interface Votes { score: number; viewerVote: string | null; voteVersion: number }
 interface Row extends Votes {
   id: string; parentId: string | null; authorId: string; handle: string;
@@ -42,6 +50,7 @@ export async function readThread(db: D1Database, community: string, post: string
   ]);
   insist(status.results[0].visible, "public_song_not_found", 404);
   insist(status.results[0].live, "session_required", 401);
+  requireDiscussion(status.results[0].discussionOpen);
   const { valid, score, viewerVote, voteVersion, commentCount } = totals.results[0];
   insist(valid, "invalid_cursor");
   const rows = comments.results.slice(0, 25) as unknown as Row[];

@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { LOST_LIVE, REVIEW_LIVE } from "../../services/return-hold-file.ts";
+import { DISCUSSION_HOLD } from "../../services/song-thread.ts";
 
 /** What the lost server had begun and nobody can finish. It runs on the databases
  * of a copy while no site has them open. Each part is one transaction and changes
@@ -87,6 +88,11 @@ export function settleCommunity(file: string, now = Date.now(), live?: PaidLiveN
       payouts = (db.prepare("SELECT payment_id AS id FROM reward_payments WHERE state='review_required' ORDER BY payment_id")
         .all() as { id: string }[]).map((row) => row.id);
     }
+    // The old writer could have acknowledged a removal after the snapshot.
+    // Keep the original rows and reply positions for independent reconciliation.
+    if (has(db, "song_comments")) db.prepare(`INSERT INTO karaoke_state(key,value)
+      SELECT ?, '1' WHERE EXISTS (SELECT 1 FROM song_comments)
+      ON CONFLICT(key) DO NOTHING`).run(DISCUSSION_HOLD);
     return { broadcasts, paidWithoutBroadcast, payouts };
   });
 }

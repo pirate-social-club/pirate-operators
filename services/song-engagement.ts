@@ -5,7 +5,7 @@ import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { songShownFence } from "./song-changes.ts";
 import { songMembership } from "./song-membership.ts";
 import { membershipStore } from "./song-verification.ts";
-import { readThread } from "./song-thread.ts";
+import { discussionOpen, readThread, requireDiscussion } from "./song-thread.ts";
 
 type Action =
   | { kind: "vote"; commentId: string | null; choice: number; version: number }
@@ -118,9 +118,13 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const { controller, transaction, pageApproved } = await thread.published();
   const owner = session?.wallet.toLowerCase() === controller.toLowerCase();
   if (action?.kind === "remove") insist(owner, "song_operator_required", 403);
-  const installed = await db.prepare(`SELECT EXISTS (SELECT 1 FROM sqlite_master
-    WHERE type='table' AND name='song_memberships') AS memberships
-    FROM sqlite_master WHERE type='table' AND name='song_commands'`).first();
+  // Check before participation or verification, including commands that look
+  // up a parent directly and replays that could return a copied receipt.
+  const schema = await db.prepare(`SELECT ${discussionOpen} AS discussionOpen,
+    EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='song_memberships') AS memberships,
+    EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='song_commands') AS installed`).first();
+  requireDiscussion(schema?.discussionOpen);
+  const installed = schema?.installed ? schema : null;
   const store = verify && membershipStore(verify);
   const admitted = !store || (installed?.memberships && store.database === db);
   const ready = installed && admitted && verify && available(verify, communityId);
@@ -159,10 +163,12 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
       await authority();
       const live = liveSession(context, session, now());
       const guard = member?.guard ?? { sql: "1", values: [] };
-      const state = await db.prepare(`SELECT (${visible.sql}) AS visible, (${live.sql}) AS live, (${guard.sql}) AS valid`)
+      const state = await db.prepare(`SELECT (${visible.sql}) AS visible, (${live.sql}) AS live,
+        ${discussionOpen} AS discussionOpen, (${guard.sql}) AS valid`)
         .bind(...visible.values, ...live.values, ...guard.values).first();
       insist(state?.visible, "public_song_not_found", 404);
       insist(state.live, "session_required", 401);
+      requireDiscussion(state.discussionOpen);
       insist(state.valid, "engagement_conflict", 409);
     };
     if (member?.valid) {
@@ -202,7 +208,7 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const receiptGuard = requestId && grant.subject && member?.receiptGuard
     ? member.receiptGuard(grant.subject, requestId) : membership;
   const state = db.prepare(`SELECT (${visible.sql}) AS visible, (${live.sql}) AS live,
-    NOT (${unique.sql} AND ${receiptGuard.sql}) AS conflict`)
+    ${discussionOpen} AS discussionOpen, NOT (${unique.sql} AND ${receiptGuard.sql}) AS conflict`)
     .bind(...visible.values, ...live.values, ...unique.values, ...receiptGuard.values);
   insist(!request.signal.aborted, "request_cancelled", 409);
   if (!action || !requestId || !session) {
@@ -225,7 +231,7 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const payload = scope!.command!;
   const attempt = token(), target = action.kind === "comment" ? token() : action.commentId ?? postId;
   const referenced = action.kind === "comment" ? action.parentId : action.commentId;
-  const guards = [visible, live, unique, membership];
+  const guards = [visible, live, { sql: discussionOpen, values: [] }, unique, membership];
   if (referenced) guards.push({
     sql: `EXISTS (SELECT 1 FROM song_comments WHERE community_id=? AND post_id=? AND id=? AND body IS NOT NULL
       AND NOT ${isBlocked("song_comments.account_id")}${action.kind === "delete" ? " AND account_id=?" : ""})`,
@@ -261,6 +267,7 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const status = results[0], receipt = results.at(-1)!;
   insist(status.results[0].visible, "public_song_not_found", 404);
   insist(status.results[0].live, "session_required", 401);
+  requireDiscussion(status.results[0].discussionOpen);
   const saved = receipt.results[0];
   insist(!status.results[0].conflict, "engagement_conflict", 409);
   if (!saved && action.kind === "delete") insist(false, "comment_author_required", 403);
