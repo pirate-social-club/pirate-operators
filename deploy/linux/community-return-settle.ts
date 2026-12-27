@@ -64,11 +64,32 @@ function holdDance(db: DatabaseSync, returnId?: string) {
     WHERE (json_extract(c.capture_json,'$.version')='pirate.dance/2' OR c.capture_id IS NULL)
       AND (p.review_id IS NULL OR p.release_state IN ('pending','failed')
         OR (p.release_state='released' AND (m.state='publishing' OR m.id IS NULL)))`).all();
-  if (!pending.length) return;
+  // Submit may still be in a member's journal. Mark the capture before
+  // reopening the site, even if its upload has not finished yet.
+  const unsubmitted = db.prepare(`SELECT capture_id, community_id, account_id, capture_json
+    FROM dance_captures c WHERE json_extract(capture_json,'$.version')='pirate.dance/2'
+      AND json_extract(capture_json,'$.publication.kind')='private'
+      AND NOT EXISTS(SELECT 1 FROM dance_reviews r WHERE r.review_id=c.capture_id)`).all();
+  if (!pending.length && !unsubmitted.length) return;
   if (!returnId || !/^[a-f0-9]{64}$/.test(returnId)) throw Error("community_return_hold_changed");
   const store = db.prepare(`INSERT INTO karaoke_state(key,value) VALUES(?,?)
     ON CONFLICT(key) DO UPDATE SET value=excluded.value
     WHERE json_extract(karaoke_state.value,'$.returnId') IS NOT json_extract(excluded.value,'$.returnId')`);
+  for (const row of unsubmitted) {
+    const capture = JSON.parse(String(row.capture_json));
+    if (capture.captureId !== row.capture_id || capture.communityId !== row.community_id ||
+        capture.learner.accountId !== row.account_id) throw Error("community_return_dance_changed");
+    store.run(`communityReturn:dance:${row.community_id}:${row.capture_id}`, JSON.stringify({
+      returnId, accountId: row.account_id, wallet: capture.learner.wallet,
+      choiceRevision: 1, releaseId: null, granted: false,
+    }));
+  }
+  // A held winner is still waiting, but must not occupy a due storage turn.
+  // Keep its original position across interrupted and repeated returns.
+  const park = db.prepare(`UPDATE community_media SET body=json_set(body,
+      '$.danceWaitingSince',json_extract(body,'$.waitingSince'),'$.waitingSince',CAST(? AS INTEGER))
+    WHERE id=? AND state='publishing' AND json_extract(body,'$.waitingSince') IS NOT NULL
+      AND json_extract(body,'$.danceWaitingSince') IS NULL`);
   const disarm = db.prepare(`UPDATE dance_private_video_releases SET staged_media_id=NULL,staged_rendition_key=NULL,
       release_state='pending' WHERE review_id=? AND release_state IN ('pending','failed')`);
   for (const row of pending) {
@@ -85,6 +106,7 @@ function holdDance(db: DatabaseSync, returnId?: string) {
       mediaId: row.media_id, mediaRevision: receipt.mediaRevision, digest: row.recording_digest,
       choiceRevision: row.choice_revision, releaseId: row.released_media_id, granted: false,
     }));
+    if (row.released_media_id) park.run(Number.MAX_SAFE_INTEGER, row.released_media_id);
     disarm.run(row.review_id);
   }
 }

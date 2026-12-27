@@ -1818,6 +1818,13 @@ export class DancePrivateReviewService {
     ];
 
     const statements = [
+      // Bind a copied capture's existing hold to the accepted rendition in
+      // the same transaction. A new capture has no marker to update.
+      this.store.stmt(
+        `UPDATE karaoke_state SET value=json_set(value,'$.mediaId',?,'$.mediaRevision',?,'$.digest',?)
+         WHERE key=?`,
+        mediaId, nextMediaRevision, recordingSha256, `communityReturn:dance:${this.communityId}:${captureId}`,
+      ),
       this.store.stmt(
         `UPDATE community_media SET
           revision=revision+1,
@@ -2397,6 +2404,15 @@ export class DancePrivateReviewService {
       ),
       this.store.changed(),
     ];
+    if (renewPass && hold?.releaseId) statements.push(
+      this.store.stmt(
+        `UPDATE community_media SET body=json_remove(json_set(body,
+           '$.waitingSince',json_extract(body,'$.danceWaitingSince')),'$.danceWaitingSince')
+         WHERE id=? AND community_id=? AND account_id=? AND state='publishing'
+           AND json_extract(body,'$.waitingSince')=? AND json_extract(body,'$.danceWaitingSince') IS NOT NULL`,
+        hold.releaseId, this.communityId, actor.accountId, NO_LIMIT,
+      ),
+    );
     if (hold) statements.push(
       this.store.stmt("UPDATE karaoke_state SET value=? WHERE key=?", JSON.stringify({
         ...hold, granted: showPubliclyIfPassed,

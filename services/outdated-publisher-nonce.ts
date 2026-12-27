@@ -47,6 +47,7 @@ import {
 import { danceVerdictsAbi } from "../packages/dance-chain/v2/abi.ts";
 import { danceCommand } from "../packages/dance-chain/v2/wire.ts";
 import { dancePayloads } from "../packages/dance-chain/v2/wire-shapes.ts";
+import { danceHold } from "./community-video-publication.ts";
 import type { PostingPorts } from "../packages/community/publication-posting.ts";
 
 /** Ends a song that was signed for an earlier configuration and never posted. */
@@ -541,6 +542,19 @@ export async function resendStored(
       baseFee: baseFeePerGas.toString(),
     }));
     return;
+  }
+  // A claim can precede the first actual send. This also covers bytes that
+  // would be refused under newer settings. Receipt reads and hides stay open.
+  if (post.kind === "video_create") {
+    const media = await new MediaRepository(db, ports.config.communityId).get(post.id);
+    if (media.requestId.startsWith("dance-release:")) {
+      const { hold } = await danceHold(db, ports.config.communityId, bytes32(media.requestId.split(":")[1]));
+      if (hold) {
+        insist(hold.accountId === media.accountId && hold.digest === "0x" + media.recordingSha256 &&
+          (hold.releaseId === null || hold.releaseId === post.id), "community_return_dance_changed", 503);
+        if (!hold.granted) return;
+      }
+    }
   }
   // Written before the send, so neither a restart nor a second worker
   // sends it again in the same interval.
