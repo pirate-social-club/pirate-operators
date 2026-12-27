@@ -121,6 +121,7 @@ export async function communityMediaApi(
             postId!,
             body.interval,
             body.dance_intent,
+            request.headers.get("x-pirate-song-revision"),
           ),
           { headers },
         );

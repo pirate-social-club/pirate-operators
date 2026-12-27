@@ -319,7 +319,7 @@ ${options}${p.tls.kind === "local-fixture-ca" ? "  default_bind 127.0.0.1\n" : "
 ${issuer}
 }
 ${q(p.origin)} {
-${siteTls}${guard}  @private path /_operator /_operator/*
+${siteTls}${guard}  @private path /_operator /_operator/*${p.phone ? " /api/named/actions/*" : ""}
   handle @private {
     respond 404
   }

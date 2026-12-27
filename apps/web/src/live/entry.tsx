@@ -2929,7 +2929,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   // answers for this account, so nothing changes before that route exists.
   const handleOwner = () => {
     const config = boot(), current = settling() ? null : session();
-    return !walletPage && config && current
+    return !publicService && !walletPage && config && current
       ? JSON.stringify([config.communityId, current.authorId]) : null;
   };
   const [handleState, setHandleState] = createSignal<HandleStepState>(

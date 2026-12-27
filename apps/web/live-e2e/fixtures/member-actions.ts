@@ -96,6 +96,7 @@ export async function posting(page: Page, host: string, origin: string, canonica
     expect(path).toMatch(/^\/api\/named\/actions\//);
     const action = path.slice("/api/named/actions/".length);
     calls.push(method + " " + action);
+    console.log("Member action", method, action);
     if (action === "profile/owner") return json(owner);
     if (action === "uploads" && method === "GET") return json({ uploads: [] });
     if (action === "uploads") {

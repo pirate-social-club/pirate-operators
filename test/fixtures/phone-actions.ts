@@ -84,6 +84,18 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
   for (let i = 0; i < 9; i++) { long.client.write("x"); await delay(200); }
   long.client.end();
   assert.equal(await long.result, 200);
+  const before = uploads;
+  const part = (token: string, offset: number) => {
+    const { client, result } = start(token, path, { "X-Pirate-Upload": id + " " + offset + " 3" });
+    client.end("x");
+    return result;
+  };
+  assert.equal(await part("a", 0), 204);
+  assert.equal(await part("d", 1), 409);
+  assert.equal(await part("a", 2), 409);
+  assert.equal(await part("a", 1), 204);
+  assert.equal(await part("a", 2), 200);
+  assert.equal(uploads, before + 1);
   const paused = start("a"), trickle = start("a");
   paused.client.write("x");
   const interval = setInterval(() => trickle.client.write("x"), 200);

@@ -1,4 +1,5 @@
-import { memberAccess, namedMember } from "./named-member.ts";
+import { actionPrefix } from "../packages/community/member-actions.ts";
+import { memberAccess, namedAction, namedMember } from "./named-member.ts";
 import { supportsOrdinarySignIn } from "../packages/community/ordinary-sign-in.ts";
 import { freeOutdatedNonce } from "./outdated-publisher-nonce.ts";
 import { earlierQuicknetPublisher, requireQuicknetAuthority } from "./quicknet-offchain-authority.ts";
@@ -1718,6 +1719,15 @@ async function communityFetchBusiness(
       checkedConfiguration(
         await (web2 && fresh ? freshAuthority(ports, deployment)() : ports.configuration()),
       );
+    const settledMember = async () => {
+      insist(ports.settledConfiguration, "community_authority_unavailable", 503);
+      const current = checkedConfiguration(await ports.settledConfiguration());
+      insist(!ports.onlySlow?.(), "community_authority_unavailable", 503);
+      return current;
+    };
+    if (web2 && url.pathname.startsWith(actionPrefix))
+      return await namedAction(request, env.DB, deployment.planId, security, settledMember, ports.now ?? Date.now,
+        inner => answerRequest(inner, env, providedPorts, timing, undefined));
     // The bot keeps the message first and works on it later, so taking it does
     // not wait for the chain.
     if (url.pathname === "/api/telegram/webhook" && !url.search) {
@@ -3152,12 +3162,7 @@ async function communityFetchBusiness(
         config.configurationRevision > 2) insist(false, "named_member_revision_unsupported", 409);
     if (named && memberAccess(config)) {
       return await namedMember(request, named[1], env.DB, deployment.planId, security, reply,
-        async () => {
-          insist(ports.settledConfiguration, "community_authority_unavailable", 503);
-          const current = checkedConfiguration(await ports.settledConfiguration());
-          insist(!ports.onlySlow?.(), "community_authority_unavailable", 503);
-          return current;
-        }, ports.verifyLogin, ports.now ?? Date.now);
+        settledMember, ports.verifyLogin, ports.now ?? Date.now, sessionPublisher);
     }
     /** The Dance runtime this release installed, or null when its inputs do
      * not verify. */

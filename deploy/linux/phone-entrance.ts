@@ -5,6 +5,7 @@ import { once } from "node:events";
 import { openRegularNoSymlinkFile } from "./hns-redirect-entrance.ts";
 import { pipeline } from "node:stream/promises";
 import { createInterface } from "node:readline";
+import { phoneActions, type ActionTimes } from "./phone-actions.ts";
 import { phoneRead } from "../../packages/community/member-reads.ts";
 import { hash, type OperationLease } from "./backend-state.ts";
 import { addressAnswer, type PhoneAddress } from "./phone-address.ts";
@@ -24,6 +25,10 @@ export function phoneSite({ ipv4 }: PhoneAddress) {
   }
   @wrong expression \`{http.request.tls.server_name} != "" || !({http.request.hostport} in ["${ipv4}", "${ipv4}:443"])\`
   @waiting expression \`!file({'root': '/proc/self/fd/8', 'try_files': ['ready']})\`
+  @upload {
+    method PUT
+    path /api/named/actions/uploads/*/audio /api/named/actions/uploads/*/artwork /api/named/actions/uploads/*/stems/* /api/named/actions/media/*/upload
+  }
   @proxyAuth header Proxy-Authorization *
   @upgrade header Upgrade *
   @wrongTarget expression \`!{http.request.orig_uri}.startsWith("/") || {http.request.orig_uri} != {http.request.uri}\`
@@ -33,6 +38,14 @@ export function phoneSite({ ipv4 }: PhoneAddress) {
     respond @proxyAuth 403
     respond @upgrade 403
     respond @wrongTarget 403
+    header @upload >Connection close
+    reverse_proxy @upload unix//proc/self/fd/8/upload.sock {
+      header_up Host ${ipv4}
+      header_up X-Phone-Peer {http.request.remote.host}
+      transport http {
+        compression off
+      }
+    }
     reverse_proxy unix//proc/self/fd/8/phone.sock {
       header_up Host ${ipv4}
       header_up X-Phone-Peer {http.request.remote.host}
@@ -265,29 +278,39 @@ async function serve(p: PublicIngress, ca: Buffer, communityId: string, limits: 
 
 /** The supervisor already holds this launch's private directory. Only the
  * child inherits it as fd 8. No additional network port or persistent socket. */
-export async function openPhoneEntrance(p: PublicIngress, fd: number, lease: OperationLease, communityId: string) {
+export async function openPhoneEntrance(p: PublicIngress, fd: number, lease: OperationLease, communityId: string, times?: ActionTimes) {
   assert(p.tls.kind === "hns-primary" && p.phone);
   const file = await openRegularNoSymlinkFile(p.upstreamCaFile, 2 ** 20, "ingress_upstream_trust_changed");
   const ca = await file.readFile().finally(() => file.close());
   assert.equal(hash(ca), p.upstreamCaSha256);
   const watch = certificateWatch(p.phone.ipv4, lease);
   const limits = readLimits();
-  const server = createServer({ maxHeaderSize: 8192, headersTimeout: 5000, requestTimeout: 10000 }, (req, res) => {
+  const actions = phoneActions(p, ca, communityId, times);
+  const listen = (upload: boolean) => createServer({
+    maxHeaderSize: 8192, headersTimeout: 5000, requestTimeout: upload ? 0 : 10000,
+  }, (req, res) => {
     watch.served();
     res.setTimeout(25000, () => res.destroy());
-    void serve(p, ca, communityId, limits, req, res).catch(() => {
+    const named = upload || req.url?.startsWith("/api/named/");
+    if (named && !limits.public(String(req.headers["x-phone-peer"]), res)) return;
+    void (named ? actions.serve(req, res, upload) : serve(p, ca, communityId, limits, req, res)).catch(() => {
       if (!res.headersSent) refuse(res, 502);
       else res.destroy();
     });
   });
-  await once(server.listen("/proc/self/fd/" + fd + "/phone.sock"), "listening");
+  const servers = [listen(false), listen(true)];
+  await Promise.all(servers.map((server, i) => once(server.listen(
+    "/proc/self/fd/" + fd + (i ? "/upload.sock" : "/phone.sock")), "listening")));
   return {
     observe: watch.observe,
     async close() {
-      const closed = once(server, "close");
-      server.close();
-      server.closeAllConnections();
-      await closed;
+      actions.close();
+      await Promise.all(servers.map(async server => {
+        const closed = once(server, "close");
+        server.close();
+        server.closeAllConnections();
+        await closed;
+      }));
       await watch.flush();
     },
   };
