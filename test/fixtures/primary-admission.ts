@@ -50,7 +50,8 @@ try {
   const setup = await hostedOriginFixture({ after(fn) { cleanup.push(fn); } });
   const primaryChoice = { hostnameMode: "hns-primary" as const, hostname };
   const mode = process.argv[2];
-  const returned = ["return", "current", "blocked"].includes(mode ?? "");
+  const failedWrite = mode === "return-write" || mode === "unsent-write";
+  const returned = failedWrite || ["return", "current", "blocked"].includes(mode ?? "");
   const interrupted = mode === "slow" || mode === "sent";
   const recovery = returned || interrupted || ["first", "covered", "advanced"].includes(mode ?? "");
   const restored = ["matching", "newer", "changed", "interrupted", "delayed"].includes(mode ?? "");
@@ -202,7 +203,7 @@ try {
       const restoredJournal = returnedJournal(await readFile(setup.journal, "utf8"));
       await writeFile(setup.journal, JSON.stringify(restoredJournal) + "\n");
       if (mode === "blocked") await chmod(wizard, 0o500);
-      for (const value of [mode === "current" ? current : mode === "blocked" ? original : newer,
+      for (const value of [mode === "current" ? current : mode === "blocked" || failedWrite ? original : newer,
         next.sign({ ...body, ...prior, ipv4: "invalid", sequence: 9 }),
         other.sign({ ...body, ...prior, sequence: 10 }), first.sign({ ...body, ...prior, sequence: 11,
           installationId: "0x" + "a".repeat(64) }), { ...body, ...prior, sequence: 12 }]) {
@@ -221,7 +222,7 @@ try {
       }
       delivery = original;
     }
-    if (mode === "first" || returned) {
+    if (mode === "first" || (returned && mode !== "return-write")) {
       const startup = await setup.open(options);
       await install(startup);
       await startup.settled();
@@ -281,7 +282,7 @@ try {
         method: "POST", headers: { ...headers, "x-wizard-token": snapshot.csrf },
         body: JSON.stringify({ revision: snapshot.view.revision, ...fields }),
       });
-      return { state, submit, async close() {
+      return { web2, state, submit, async close() {
         await new Promise<void>(resolve => server.close(() => resolve()));
         await web2.settled();
       } };
@@ -334,7 +335,67 @@ try {
         { status, headers: { "Retry-After": "2" } });
       const success = (sequence: number) => Response.json({ schema: "pirate.hns-primary-recheck-result/1",
         enrollmentId: ids.enrollmentId, primaryApproval: next.sign({ ...body, sequence }) });
-      if (mode === "return") {
+      if (failedWrite) {
+        const queue = async () => JSON.parse(await readFile(queuePath, "utf8"));
+        const running = mode === "unsent-write";
+        assert.equal(ui.web2.snapshot().observation?.state, running ? "running" : undefined);
+        assert.equal((await queue()).sequence, 4);
+        assert.equal((await queue()).request, null);
+        if (running) {
+          const initial = await waitFor("required");
+          const { nonce, previousSequence } = initial.view.primaryRecheck.challenge.message;
+          assert.equal(previousSequence, "4");
+          pauseStatus = async () => {
+            if ((await queue()).state !== "unsent") return;
+            await chmod(wizard, 0o500);
+            delivery = newer;
+          };
+          replacementApprovals++;
+          await ui.submit(initial, { nonce, controllerSignature: "0x1234" });
+        } else {
+          await chmod(wizard, 0o500);
+          delivery = newer;
+        }
+        for (let i = 0; i < 200 && ui.web2.snapshot().primaryApproval !== "hns_primary_approval_damaged"; i++) await delay(20);
+        assert.equal(ui.web2.snapshot().primaryApproval, "hns_primary_approval_damaged");
+        const unchanged = await queue();
+        assert.equal(unchanged.sequence, 4);
+        assert.equal(unchanged.state, running ? "unsent" : "required");
+        assert.equal(unchanged.request?.message.previousSequence, running ? "4" : undefined);
+        assert.equal(posts.length, 0);
+        assert.equal(prompts.size, running ? 1 : 0);
+        if (!running) assert.equal(ui.web2.snapshot().primaryRecheck, undefined);
+
+        // Restore writes in the same process. Only stale 4 is available
+        // until the Wizard has persisted 7 and restarted on that file.
+        pauseStatus = undefined;
+        delivery = original;
+        await chmod(wizard, 0o700);
+        const before = statusTimes.length;
+        if (!running) await install(ui.web2);
+        assert.equal(installationApprovals, 1);
+        reply = () => refuse("hns_primary_check_unavailable", 503);
+        for (let i = 0; i < 200; i++) {
+          const view = (await ui.state()).view;
+          if (posts.length || view.primaryRecheck?.challenge || view.primaryApproval === "hns_primary_approval_older") break;
+          await delay(20);
+        }
+        assert(statusTimes.length > before);
+        assert.equal(prompts.size, running ? 1 : 0, "no new prompt for stale 4");
+        assert.equal(posts.length, 0, "no first POST for stale 4");
+        const recovered = await queue();
+        assert.equal(recovered.sequence, 7);
+        assert.equal(recovered.request, null);
+        await ui.close();
+        ui = await mount();
+        assert.equal((await ui.state()).view.primaryRecheck.state, "checking");
+        assert.equal(prompts.size, running ? 1 : 0);
+        assert.equal(posts.length, 0);
+        delivery = newer;
+        reply = () => success(8);
+        await request("required", 7);
+        assert.equal(JSON.parse(posts[0]!.bytes).message.previousSequence, "7");
+      } else if (mode === "return") {
         for (const problem of ["stale", "missing", "offline"]) {
           offline = problem === "offline";
           delivery = problem === "stale" ? original : undefined;
@@ -490,12 +551,12 @@ try {
       assert.equal((await ui.state()).view.primaryRecheck, undefined);
       if (recovery) {
         const quiet = mode === "first" || mode === "current";
-        const count = quiet ? 0 : mode === "advanced" ? 2 : 1;
+        const count = quiet ? 0 : mode === "advanced" || mode === "unsent-write" ? 2 : 1;
         assert.equal(prompts.size, count);
         assert.equal(replacementApprovals, count);
         assert.equal(posts.length, quiet || mode === "covered" ? 0 : mode === "sent" ? 2 : 1);
         const sequence = mode === "first" ? 1 : mode === "current" || mode === "covered" ? 7 :
-          mode === "return" || mode === "advanced" ? 8 : 5;
+          failedWrite || mode === "return" || mode === "advanced" ? 8 : 5;
         assert.equal(JSON.parse(await readFile(join(wizard, "primary-approval.json"), "utf8")).body.sequence, sequence);
         assert.equal((await ui.state()).view.primaryReady, true);
       } else if (restored) {
