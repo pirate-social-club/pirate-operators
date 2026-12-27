@@ -2,7 +2,7 @@
  * start after it or posting would stop at them. Each is read by the function that
  * reads it there. Nothing here refuses a copy. */
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -43,10 +43,11 @@ const SIGNING = ["web2-signing-initialized.json", "web2-signing-accepted.json", 
 const AUTHORITY = "state/inputs/upstream-ca.crt", CERTIFICATE = "state/inputs/server.crt", KEY = "state/inputs/server.key";
 const CREDENTIAL = NEEDED_TO_POST[0]!;
 export const IDENTITIES = "setup/public/identities.json", ISSUER_PUBLIC = "keys/issuer/issuer-public.json";
+const PHONE_KEY = "state/phone/address-ed25519.pkcs8.der";
 export const BACKEND = "state/service/service-secrets/backend.json";
 /** The files that are read together. */
 export const TOGETHER = new Set([...[ORIGINAL, INITIALIZED, ACTIVATION, SELECTION, ...SIGNING].map(name => WIZARD + name),
-  AUTHORITY, CERTIFICATE, KEY, IDENTITIES, APPROVED_INPUTS, ...NEEDED_TO_POST]);
+  AUTHORITY, CERTIFICATE, KEY, IDENTITIES, PHONE_KEY, APPROVED_INPUTS, ...NEEDED_TO_POST]);
 
 /** The signed file of the .eth name. It holds no key. */
 export const ENS_ADMISSION = /^(state\/wizard\/web2-ens-mirror-admission|keys\/ens\/([^/]+\/)?admission)\.json$/;
@@ -88,6 +89,17 @@ export function installationProblems(db: DatabaseSync, original: Web2NativeOrigi
     problems.push({ object: BACKEND, reason: "the current runtime policy is missing or cannot be verified with the copied issuer" });
     return problems;
   }
+
+  // Compare only the copied bytes with the public identity in the verified policy.
+  const ingress = policy.ingress;
+  if (ingress?.tls?.kind === "hns-primary" && "phone" in ingress && !reads(() => {
+    const body = files.get(PHONE_KEY);
+    assert(body && body.length <= 128);
+    const key = createPrivateKey({ key: body, format: "der", type: "pkcs8" });
+    assert(key.asymmetricKeyType === "ed25519");
+    const phone = ingress.phone as { publicKey: string };
+    assert(createPublicKey(key).export({ format: "jwk" }).x === phone.publicKey);
+  })) problems.push({ object: PHONE_KEY, reason: "the copied phone key is missing or differs from the configured phone identity" });
 
   const rewards = (policy.privatePractice ?? policy.privatePracticeTemplate)?.rewards;
   if (rewards === undefined) return problems;

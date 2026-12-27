@@ -1800,6 +1800,7 @@ test("a copy names a missing song cover or profile picture, and ignores replaced
   await withStore(good.opened, async returned => {
     assert(png(2).equals(Buffer.from(await (await returned.get(sealedCoverKey))!.arrayBuffer())));
     for (const [ref, red] of [[second.profile.avatarRef, 30], [memberSaved.profile.coverRef, 50]] as const) {
+      assert(ref);
       const image = await readProfileImage(returned, communityId, ref);
       assert(image && png(red).equals(Buffer.from(image)));
     }
@@ -1813,7 +1814,7 @@ test("a copy names a missing song cover or profile picture, and ignores replaced
     const clear = index.prepare("UPDATE _mf_objects SET blob_id=NULL,size=0 WHERE key=?");
     for (const key of keys) assert.equal(clear.run(key).changes, 1);
     damage.push((await copy()).problems);
-    assert.deepEqual(damage, Array(4).fill(keys.sort()), index.prepare("PRAGMA table_info(_mf_objects)").all().map(row => row.name).join(","));
+    assert.deepEqual(damage, Array(4).fill(keys.sort()));
   } finally { index.close(); }
 
   // Site with only a profile picture (no songs yet) and the entire media index missing.
