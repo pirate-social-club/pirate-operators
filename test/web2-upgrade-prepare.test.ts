@@ -85,6 +85,9 @@ import {
 import { startHostedAnvil } from "./fixtures/hosted-anvil.ts";
 import { availablePorts } from "./fixtures/linux-web2-installation.ts";
 import { pairBrowser } from "./fixtures/wizard-pairing.ts";
+import { builtPages } from "./fixtures/ens-page-change.ts";
+import { ipns } from "./fixtures/web2-ens-provider.ts";
+import { extractConfiguredMirrors } from "../deploy/linux/web2-state-preserving-upgrade.ts";
 import { firstPublish, installEnsPage } from "./fixtures/web2-upgrade-ens.ts";
 import { shipRelease } from "./fixtures/web2-synthetic-shipment.ts";
 import {
@@ -478,6 +481,12 @@ interface SyntheticFixtureOptions {
   appendMigration?: boolean | "live";
   includeSpeechInBackend?: boolean;
   retainedEns?: boolean;
+  pages?: {
+    issuer: ReturnType<typeof makeEd25519Anchor>;
+    current: Awaited<ReturnType<Awaited<ReturnType<typeof builtPages>>["build"]>>;
+    shipped: Awaited<ReturnType<Awaited<ReturnType<typeof builtPages>>["build"]>>;
+    prior?: Web2RuntimeBindingPolicy;
+  };
   ensMirrorAdmissionFile?: unknown;
   gzipArchive?: boolean;
   candidateLegacy17Key?: boolean;
@@ -499,7 +508,7 @@ async function createSyntheticFixture(
   const includeSpeech = opts.includeSpeechInBackend ?? true;
   const gzipArchive = opts.gzipArchive ?? true;
 
-  const hostIssuer = makeEd25519Anchor("host-issuer-1");
+  const hostIssuer = opts.pages?.issuer ?? makeEd25519Anchor("host-issuer-1");
   const approvalAuthority = makeEd25519Anchor("release-approver-1");
   const managedInputsIssuer = makeEd25519Anchor("managed-inputs-1");
 
@@ -534,7 +543,8 @@ async function createSyntheticFixture(
   });
   if (opts.notes?.prior !== undefined)
     priorEntries.set(RELEASE_NOTE, { content: Buffer.from(opts.notes.prior), mode: 0o444 });
-  if (opts.listener?.prior) addListenerPage(priorEntries);
+  if (opts.pages) for (const [path, entry] of opts.pages.current.entries) priorEntries.set(path, entry);
+  else if (opts.listener?.prior) addListenerPage(priorEntries);
   const priorSummary = summarizeReleaseEntries(priorEntries);
 
   const candidateEntries = createReleaseEntries({
@@ -549,7 +559,8 @@ async function createSyntheticFixture(
   }
   if (opts.notes?.candidate !== undefined)
     candidateEntries.set(RELEASE_NOTE, { content: Buffer.from(opts.notes.candidate), mode: 0o444 });
-  if (opts.listener?.candidate && opts.listener.candidate !== "empty") addListenerPage(candidateEntries);
+  if (opts.pages) for (const [path, entry] of opts.pages.shipped.entries) candidateEntries.set(path, entry);
+  else if (opts.listener?.candidate && opts.listener.candidate !== "empty") addListenerPage(candidateEntries);
   const candidateSummary = summarizeReleaseEntries(candidateEntries);
 
   if (opts.candidateLegacy17Key) {
@@ -763,7 +774,14 @@ async function createSyntheticFixture(
       checkPeerSha256: "a".repeat(64), identityManifestSha256: "b".repeat(64),
     };
   }
-  const ensMirrorAdmissionFile = opts.retainedEns
+  if (opts.pages) {
+    const { current, prior } = opts.pages;
+    priorPolicyBody.ensMirrorAdmissionSha256 = current.sha256;
+    const mirrors = prior ? extractConfiguredMirrors(prior.graph) : [current.rootCid];
+    priorGraph.applicationBindings.push({ name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify(mirrors) });
+    if (prior) Object.assign(priorTarget, { ensPageChange: Reflect.get(prior.target, "ensPageChange") });
+  }
+  const ensMirrorAdmissionFile = opts.pages ? opts.pages.current.file : opts.retainedEns
     ? await installEnsPage(root, priorPolicyBody, hostIssuer.trust, hostIssuer.privateKey,
         COMMUNITY_ID, GEN1_SOURCE_HEAD, QUALIFIED_MIRROR_CID)
     : opts.ensMirrorAdmissionFile;
@@ -1137,7 +1155,7 @@ async function createSyntheticFixture(
     wizardDirectory: wizardDir,
     media: { keyRef: "media-key-1", keyGeneration: 1 },
     ...(includeSpeech ? { speech: { keyRef: "speech-key-1", keyGeneration: 1 } } : {}),
-    ...(opts.retainedEns || Object.hasOwn(opts, "ensMirrorAdmissionFile") ? { ensMirrorAdmissionFile } : {}),
+    ...(opts.pages || opts.retainedEns || Object.hasOwn(opts, "ensMirrorAdmissionFile") ? { ensMirrorAdmissionFile } : {}),
     dns: { serverIpv4: "1.1.1.1" },
     canonicalIngress: { port: opts.publicPorts ? 443 : 19443, caFile: upstreamCaFile },
     wizard: {
@@ -3402,6 +3420,139 @@ describe("Web2 owner upgrade approval", () => {
     assert.equal(view.approveBeforeMs, restartDeadlineAt);
     await assert.rejects(loadUpgradeReview({ ...cfg, shipmentSha256: "0".repeat(64) }, () => BASE_TIME), /web2_upgrade_approval_release_digest_mismatch/);
     await assert.rejects(loadUpgradeReview(cfg, () => restartDeadlineAt), /web2_upgrade_approval_expired/);
+  });
+
+  // A page proposal is neither an addition nor permission to publish. A stale
+  // journal, changed bytes, an ordinary approval or a replay must not move it.
+  it("reviews an installed ENS page replacement and a separate return through the shipped update", async t => {
+    const issuer = makeEd25519Anchor("host-issuer-1");
+    const pair = await builtPages(t, issuer, INSTALLATION_ID, ORIGIN, COMMUNITY_ID);
+    const a = await pair.build(GEN1_SOURCE_HEAD), b = await pair.build(GEN2_SOURCE_HEAD);
+    assert.notEqual(a.rootCid, b.rootCid);
+    const { act, provider } = pair.session(a.rootCid);
+    const { writes } = provider;
+    const journal = () => readFile(pair.journal, "utf8");
+    const site = async (current: typeof a, prior?: Web2RuntimeBindingPolicy) => {
+      const fx = await createSyntheticFixture({ publicPorts: true, priorGeneration: prior?.generation ?? 2,
+        listener: { prior: true, candidate: "listed" }, pages: { issuer, current, shipped: b, prior } });
+      t.after(() => fx.cleanup());
+      const { approval: _approval, primaryBuild, pairedBuild: _paired, signingAdmissionsFile: _admissions, ...rest } = fx.config;
+      const shipped = await shipRelease(join(fx.root, "shipment"), {
+        ...primaryBuild, sourceHead: GEN2_SOURCE_HEAD, sourceTree: CANDIDATE_TREE, imageId: CANDIDATE_IMAGE_ID,
+        root: fx.candidateReleaseRoot, fileModesDigest: fx.approvalBody.fileModesDigest, lockfiles: fx.approvalBody.lockfiles,
+      });
+      const path = join(fx.root, "wizard-data/ens-mirror/web2-ens-mirror-original.json");
+      const sync = async () => writePrivateFile(path, await journal());
+      let n = 0;
+      const config = (change: object) => ({ ...rest, candidate: { ...rest.candidate, ...change },
+        outputs: { outputDirectory: join(fx.root, "out-" + ++n) }, release: { ...shipped, restartDeadlineAt: BASE_TIME + 600_000 } });
+      const refuse = async (change: object, reason = /web2_.*ens/) => {
+        const row = config(change);
+        await writePrivateFile(fx.configFile, JSON.stringify(row));
+        await assert.rejects(prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME }), reason);
+        await assert.rejects(lstat(row.outputs.outputDirectory), { code: "ENOENT" });
+      };
+      const command = async (option: string) => {
+        const { stdout } = await execFileAsync("/usr/bin/python3", ["-I", "-B", "test/fixtures/ens-page-command.py",
+          process.execPath, JSON.stringify({ current: rest.serviceConfigurationFile, installationId: INSTALLATION_ID,
+            communityId: COMMUNITY_ID, origin: ORIGIN, release: fx.candidateReleaseRoot, file: b.file }), option]);
+        return JSON.parse(stdout);
+      };
+      const approve = async (change: object) => {
+        await writePrivateFile(fx.configFile, JSON.stringify(config(change)));
+        const { cfg: { expectedTrustPublicKeySha256: _pin, ...page }, outcome, request } = await open(fx);
+        const { view } = await loadUpgradeReview({ ...page, shipmentSha256: shipped.shipmentSha256 }, () => BASE_TIME);
+        const op = await readPrivateJSON<Web2UpgradeOperationConfiguration>(outcome.outputPaths.operationConfigFile);
+        const diff = await readPrivateJSON<Web2UpgradeReviewDiff>(outcome.outputPaths.reviewDiffFile);
+        assert.equal(diff.addedNames, undefined);
+        return { view, request, op };
+      };
+      return { fx, path, sync, refuse, command, approve, config };
+    };
+    const s = await site(a), prior = s.fx.priorPolicyBody;
+    assert.equal(await act({ ...prior, generation: 1 }, a, "publish"), "published");
+    assert.equal(await act(prior, a, "renew"), "renewed");
+    const admission = { file: b.file, sha256: b.sha256 };
+    const replacement = { action: "replace", ...admission };
+    const proposal = { ensPageChange: replacement };
+    // Even with two valid built pages, a normal addition is still refused.
+    await s.sync();
+    await writePrivateFile(s.fx.configFile, JSON.stringify(s.config({ ensMirrorAdmission: admission })));
+    await assert.rejects(execFileAsync(process.execPath, [PREPARE_CLI_SCRIPT, "--config", s.fx.configFile]),
+      { stderr: /web2_prepare_ens_name_installed/ });
+    const ordinary = s.config({});
+    await writePrivateFile(s.fx.configFile, JSON.stringify(ordinary));
+    const plain = await prepareWeb2UpgradeCandidate(s.fx.configFile, { now: () => BASE_TIME });
+    const unchanged = await readPrivateJSON<Web2UpgradeSigningRequest>(plain.outputPaths.signingRequestFile);
+    assert.equal(unchanged.successorPolicyBody.ensMirrorAdmissionSha256, a.sha256);
+    assert.equal(await act(unchanged.successorPolicyBody, a, "renew"), "renewed");
+    await s.sync();
+    const published = JSON.parse(await journal());
+    for (const changed of [{ publicationPin: "0".repeat(64) }, { targetConflict: true },
+      { published: { ...published.published, rootCid: b.rootCid } }, { ens: "different.eth" }]) {
+      await writePrivateFile(s.path, JSON.stringify({ ...published, ...changed }));
+      await s.refuse(proposal);
+    }
+    await rm(s.path);
+    await s.refuse(proposal);
+    await s.sync();
+    for (const change of [{ action: "previous" }, { sha256: "0".repeat(64) }, { file: a.file, sha256: a.sha256 }])
+      await s.refuse({ ensPageChange: { ...replacement, ...change } });
+    for (const path of [a.file, b.file, a.body.carFile, b.body.carFile]) {
+      const saved = await readFile(path);
+      await writeFile(path, Buffer.concat([saved, Buffer.from(" ")]));
+      await s.refuse(proposal);
+      await writeFile(path, saved);
+    }
+    for (const change of [{ installationId: "other" }, { ensConfig: { ...b.body.ensConfig, keyLabel: "another" } },
+      { receipt: { ...b.body.receipt, expectedCommunityId: "0x" + "9".repeat(64) } }]) {
+      const saved = await readFile(b.file);
+      const other = JSON.stringify(signRecord({ ...b.body, ...change }, issuer.trust, issuer.privateKey));
+      await writeFile(b.file, other);
+      await s.refuse({ ensPageChange: { ...replacement, sha256: sha256(other) } });
+      await writeFile(b.file, saved);
+    }
+    const chosen = await s.command("--update-ens-page");
+    assert.deepEqual(chosen, proposal);
+    const next = await s.approve(chosen);
+    assert.notEqual(next.request.targetDigest, unchanged.targetDigest);
+    assert.notDeepEqual(next.request.controllerCommitmentTypedData, unchanged.controllerCommitmentTypedData);
+    assert.equal(next.op.ensMirrorAdmissionFile, b.file);
+    assert.match(next.view.changes.find(row => row.label === "ENS page")!.text, /community-test\.eth.*Publish/);
+    for (const value of [a.sha256, b.sha256, a.rootCid, b.rootCid, ipns])
+      assert(next.view.details.some(row => row.text === value), value);
+    const active = next.request.successorPolicyBody;
+    assert.equal(active.ensMirrorAdmissionSha256, b.sha256);
+    assert.deepEqual(extractConfiguredMirrors(active.graph), [a.rootCid, b.rootCid]);
+    assert.equal(await act(active, b, "renew"), "renewed");
+    await assert.rejects(act(active, b, "refuse"), /confirmation_required/);
+    await assert.rejects(act(active, b, "publish", [b.rootCid]), /list_both_pages/);
+    assert.deepEqual(writes, Array(4).fill("/ipfs/" + a.rootCid));
+    provider.dropReply();
+    assert.equal(await act(active, b, "publish"), "unavailable");
+    assert.equal(provider.target(), "/ipfs/" + b.rootCid);
+    assert.equal(await act(active, b, "renew"), "skipped");
+    assert.equal(writes.length, 5);
+    assert.equal(await act(active, b, "publish"), "published");
+    assert.equal(await act(active, b, "renew"), "renewed");
+    const back = await site(b, active);
+    await back.sync();
+    await back.refuse(proposal);
+    const previous = await back.command("--previous-ens-page");
+    assert.deepEqual(previous, { ensPageChange: { action: "previous", file: a.file, sha256: a.sha256 } });
+    const reverse = await back.approve(previous);
+    assert.match(reverse.view.changes.find(row => row.label === "ENS page")!.text, /previous/);
+    const returned = reverse.request.successorPolicyBody;
+    assert.equal(reverse.op.ensMirrorAdmissionFile, a.file);
+    assert.equal(returned.ensMirrorAdmissionSha256, a.sha256);
+    assert.deepEqual(extractConfiguredMirrors(returned.graph), [a.rootCid, b.rootCid]);
+    assert.equal(await act(returned, a, "renew"), "renewed");
+    assert.equal(provider.target(), "/ipfs/" + b.rootCid);
+    assert.equal(await act(returned, a, "publish"), "published");
+    assert.equal(await act(returned, a, "renew"), "renewed");
+    assert.equal(provider.target(), "/ipfs/" + a.rootCid);
+    assert.equal(JSON.parse(await journal()).published.ipns, ipns);
+    assert(!provider.calls.includes("key/gen"));
   });
 
   // How adding a name could go wrong:
