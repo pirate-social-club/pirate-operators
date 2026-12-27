@@ -34,7 +34,7 @@ export async function closedCopy(t: TestContext) {
   const opened = join(root, "opened"), target = join(root, "new");
   const put = async (path: string, value: unknown) => {
     await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-    await writeFile(path, typeof value === "string" || Buffer.isBuffer(value) ? value : JSON.stringify(value), { mode: 0o600 });
+    await writeFile(path, typeof value === "string" || value instanceof Uint8Array ? value : JSON.stringify(value), { mode: 0o600 });
   };
   for (const path of ["setup/public", "keys/roles", "keys/redirect", "state/inputs", "state/wizard", "state/data/db"])
     await mkdir(join(opened, path), { recursive: true, mode: 0o700 });
