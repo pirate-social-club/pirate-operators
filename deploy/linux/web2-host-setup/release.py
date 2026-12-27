@@ -88,30 +88,31 @@ def remove_stage(path):
 class ReleaseSteps(SpaceSteps):
     def shipment(self):
         ship, incoming = self.c["shipment"], self.root / "incoming"
-        moved = os.path.lexists(self.inbox)
-        require(not (moved and os.path.lexists(incoming)), "shipment_conflict")
-        folder = self.inbox if moved else incoming
-        if not os.path.lexists(folder):
+        partial = self.root / "incoming.partial"
+        found = [path for path in (partial, incoming, self.inbox) if os.path.lexists(path)]
+        require(len(found) <= 1, "shipment_conflict")
+        folder = found[0] if found else partial
+        if not found:
             folder.mkdir(mode=0o700)
+        collecting, moved = folder == partial, folder == self.inbox
         root, who = os.geteuid(), self.h.identity()
         service = (who.get("user", root), who.get("group", os.getegid()))
         info = folder.lstat()
         handed = moved or info.st_uid != root
         require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700
-                and (not handed or (info.st_uid, info.st_gid) == service),
+                and (not handed or (not collecting and (info.st_uid, info.st_gid) == service)),
                 "directory_unsafe", path=str(folder))
 
-        # The files change hands first. Once even one belongs to the service,
-        # the shipment must be complete. Never repair it from a second source.
+        # Only the private download directory can be incomplete. The first
+        # transferred file might be gone, leaving no trace of its owner.
         expected = FILES | {"shipment.json"}
         present = {p.name: p.lstat() for p in folder.iterdir()}
-        complete = handed or any(row.st_uid != root for row in present.values())
         parts = {name + ".part" for name in expected - present.keys()} if "url" in ship else set()
-        require(present.keys() == expected if complete else present.keys() <= expected | parts, "shipment_files_changed")
+        require(present.keys() <= expected | parts if collecting else present.keys() == expected, "shipment_files_changed")
         for name, row in present.items():
             owned = (row.st_uid, row.st_gid) == service and stat.S_IMODE(row.st_mode) == 0o600
             require(stat.S_ISREG(row.st_mode) and row.st_nlink == 1
-                    and (owned or (not handed and row.st_uid == root)), "shipment_file_unsafe", file=name)
+                    and ((not collecting and owned) or (not handed and row.st_uid == root)), "shipment_file_unsafe", file=name)
 
         def checked(f, name, pin, size):
             if size is None:
@@ -150,7 +151,16 @@ class ReleaseSteps(SpaceSteps):
         index = shipment_index(take("shipment.json", ship["sha256"]))
         for name, row in index["files"].items():
             take(name, row["sha256"], row["size"])
+        if collecting:
+            # Publish the complete inventory atomically before changing any owner.
+            os.rename(partial, incoming)
+            folder = incoming
         if not handed:
+            parent = os.open(self.root, os.O_DIRECTORY | os.O_RDONLY)
+            try:
+                os.fsync(parent)
+            finally:
+                os.close(parent)
             for name in (*FILES, "shipment.json"):
                 if name in present and present[name].st_uid != root:
                     continue
