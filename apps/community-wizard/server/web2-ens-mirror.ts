@@ -915,7 +915,9 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
 
   function blocked(rootCid: string): boolean {
     if (state.targetConflict && rootCid !== state.published?.rootCid) return true;
-    if (state.transition?.pending) return rootCid !== state.transition.to;
+    // A third target is an unresolved provider change. Require a fresh
+    // observation before considering either page for an owner retry.
+    if (state.transition?.pending) return targetIssue === "other" || rootCid !== state.transition.to;
     const pending = state.pendingWrite;
     if (!pending) return false;
     return (pending.rootCid !== rootCid && !pending.refreshed) ||
