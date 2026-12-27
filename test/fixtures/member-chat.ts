@@ -51,7 +51,7 @@ try {
           if (!body) return send({}, 404);
           if (broadcast.state === "ended" && file.endsWith(".m4s")) replay = true;
           res.writeHead(200, { "Content-Type": file.endsWith(".m3u8") ? "application/vnd.apple.mpegurl" : "video/mp4" });
-          return res.end(body);
+          return void res.end(body);
         }
         if (path.endsWith("/pirate-community.json")) return send({ schema: "pirate.community-config/4", communityId });
         if (path.endsWith("/pirate-client.json")) return send({ schema: "pirate.community-client-config/1",
@@ -73,6 +73,8 @@ try {
       const chunks: Buffer[] = [];
       for await (const bytes of req) chunks.push(bytes);
       const body = Buffer.concat(chunks);
+      if (path === "/api/named/actions/profile/owner")
+        return send({ communityId, accountId: hosting ? setup.accountId : "member" });
       if (path === "/api/named/session") return send({ authenticated: true, csrf: "", communityId, generation: 2,
         expiresAt: Date.now() + 43200000, expiresInMs: 43200000, liveRemainingMs: 2592000000,
         mossAddress: "0x" + (hosting ? "9" : "8").repeat(40), authorId, publisher: false, liveHost: hosting,
@@ -87,7 +89,7 @@ try {
           Parameters<typeof appendChat>[2], { displayName: hosting ? "host" : "member", avatarRef: null }, input, Date.now());
         ids.add(message.id);
         // Drop the first member response after the append. Never retry here.
-        if (posts.length === 2) return res.destroy();
+        if (posts.length === 2) return void res.destroy();
         return send({ message, chat: read() });
       }
       assert.equal(cursor, undefined);

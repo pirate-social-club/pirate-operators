@@ -58,23 +58,32 @@ export async function visitChat(v: Visit) {
     const position = () => page.locator("[data-live-watch] video").evaluate((el: HTMLVideoElement) => el.currentTime);
     await expect.poll(position, { timeout: 20000 }).toBeGreaterThan(0.5);
   };
+  const windowAt = async (page: Page, path: string, cursor = "start") => {
+    const response = await page.request.get(service + path, {
+      headers: { origin: pageOrigin, connection: "close", "x-live-chat": cursor },
+    });
+    expect(response.status()).toBe(200);
+    return (await response.json()).chat as { cursor: string; reset: boolean;
+      messages: { id: string; text: string; isHost: boolean }[] };
+  };
   try {
     const host = await open(v.host), guest = await open(), member = await open(v.member);
     await host.goto(pageOrigin + "/#/publish");
     await host.getByLabel("Live title").fill("Evening session");
     await button(host, "Continue").click();
     await button(host, "Go live").click();
+    const preflight = async (path: string, origin = pageOrigin) => host.request.fetch(service + path, {
+      method: "OPTIONS", headers: { origin, "access-control-request-method": "GET", "access-control-request-headers": "x-live-chat" },
+    });
+    const statuses = await Promise.all([metadata, shared].map(async path => (await preflight(path)).status()));
+    console.log("Named chat preflights", statuses);
     await expect.poll(v.ready, { timeout: 30000 }).toBe(true);
     await Promise.all([guest, member].map(async page => {
       await page.goto(pageOrigin + room);
       await playing(page);
       expect(privateReads.includes(page)).toBe(false);
     }));
-    const preflight = async (path: string, origin = pageOrigin) => host.request.fetch(service + path, {
-      method: "OPTIONS", headers: { origin, "access-control-request-method": "GET", "access-control-request-headers": "x-live-chat" },
-    });
-    const statuses = await Promise.all([metadata, shared].map(async path => (await preflight(path)).status()));
-    console.log("Named chat preflights", statuses, "host, guest, member cursors", [...received.values()]);
+    console.log("Playing, host, guest, member cursors", [...received.values()]);
     expect(statuses).toEqual([204, 204]);
     for (const path of [metadata + "/live.m3u8", "/api/feed", metadata + "?other=1"]) {
       expect((await preflight(path)).ok()).toBe(false);
@@ -96,6 +105,8 @@ export async function visitChat(v: Visit) {
     await expect(input(host)).toHaveValue("");
     const rows = (page: Page) => page.getByRole("log", { name: "Chat" }).locator("[data-live-chat-message]");
     for (const page of [guest, member]) await expect(rows(page)).toHaveText([/Opening/], { timeout: 15000 });
+    const opening = await windowAt(guest, shared);
+    expect(opening.messages).toMatchObject([{ text: "Opening", isHost: true }]);
     await input(member).fill("  Here  ");
     await button(member, "Send").click();
     await expect(input(member)).toHaveAttribute("aria-invalid", "true", { timeout: 12000 });
@@ -106,6 +117,13 @@ export async function visitChat(v: Visit) {
     expect(writes).toHaveLength(3);
     expect(JSON.parse(writes[1]!).text).toBe("Here");
     expect(writes[2]).toBe(writes[1]);
+    const delta = await windowAt(host, metadata, opening.cursor);
+    expect(delta.reset).toBe(false);
+    expect(delta.messages).toMatchObject([{ text: "Here", isHost: false }]);
+    expect(delta.cursor).not.toBe(opening.cursor);
+    const full = await windowAt(guest, shared);
+    expect(full.messages).toEqual([...opening.messages, ...delta.messages]);
+    expect(await windowAt(member, metadata, full.cursor)).toEqual({ cursor: delta.cursor, messages: [], reset: false });
     for (const page of [host, guest, member]) {
       await expect(rows(page)).toHaveText([/Opening/, /Here/], { timeout: 15000 });
       await expect.poll(() => received.get(page)!.some(value => value.includes("."))).toBe(true);
@@ -116,6 +134,7 @@ export async function visitChat(v: Visit) {
     await expect(input(member)).toHaveCount(0, { timeout: 15000 });
     await guest.reload();
     await playing(guest);
+    expect(await windowAt(guest, shared)).toBeUndefined();
     expect(privateReads.includes(guest)).toBe(false);
     expect(wrong).toEqual([]);
   } catch (error) {
