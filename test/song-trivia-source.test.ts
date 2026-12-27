@@ -49,3 +49,18 @@ test("verified IDs never cross recordings, editions, primary artists or provider
     identify: async () => null, song: async () => assert.fail("No search fallback"),
   }), { kind: "needs_id" });
 });
+
+test("missing proof is unavailable and typography never drops edition words or folds link case", async () => {
+  const expected = { title: "Don't Stop - Live", artist: "Harbor Lights" };
+  const source = { ...metadata, title: "Don’t Stop – Live", primary_artist: { name: "Harbor\u200b Lights" } };
+  for (const reference of ["41", link]) {
+    const check = (data: unknown) => checkRecording(reference, expected, { identify: async () => 41, song: async () => data });
+    assert.equal((await check(source)).kind, "matched");
+    assert.equal((await check({ ...source, title: "Don't Stop" })).kind, "mismatch");
+    for (const broken of [null, {}, { ...source, id: "41" }, { ...source, title: " " }, { ...source, primary_artist: {} }])
+      assert.equal((await check(broken)).kind, "unavailable");
+  }
+  assert.equal((await checkRecording(link, expected, {
+    identify: async () => 41, song: async () => ({ ...source, url: link.toLowerCase() }),
+  })).kind, "mismatch");
+});

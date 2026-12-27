@@ -16,3 +16,9 @@ export function songReference(input: unknown): string | undefined {
     // Reject truncated escapes and malformed UTF-8.
   }
 }
+
+/** Match typography without discarding edition or featured-artist words. */
+export const recordingLabel = (value: unknown) => typeof value === "string"
+  ? value.replace(/[\u200B-\u200D\uFEFF]/gu, "").normalize("NFC").trim().replace(/\s+/gu, " ")
+      .replace(/[‘’]/gu, "'").replace(/[“”]/gu, '"').replace(/[‐‑‒–—]/gu, "-").toLowerCase()
+  : "";

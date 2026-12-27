@@ -1,5 +1,6 @@
 // Private draft fixture for checking the transport. Only existing annotations
 // for a supplied Genius song ID can yield questions.
+import { recordingLabel } from "../../packages/community/genius-reference.ts";
 import { randomInt } from "node:crypto";
 import { readBoundedStream } from "../../packages/community/ipfs.ts";
 import type { SongTrivia, TriviaQuestion } from "../../packages/community/song-trivia.ts";
@@ -52,9 +53,9 @@ const normalized = (s: unknown) => typeof s === "string"
   : "";
 // Keep live, remix, acoustic and translated editions distinct.
 function matches(song: RecordData, title: string, artist: string) {
-  if (!id(song.id) || typeof song.title !== "string" || !normalized(title) || !normalized(artist)) return false;
-  if (normalized(song.title) !== normalized(title)) return false;
-  return [record(song.primary_artist).name, song.artist_names].some(name => normalized(name) === normalized(artist));
+  return id(song.id) && !!recordingLabel(title) && !!recordingLabel(artist) &&
+    recordingLabel(song.title) === recordingLabel(title) &&
+    recordingLabel(record(song.primary_artist).name) === recordingLabel(artist);
 }
 
 function flatten(node: unknown, depth = 0): string {
