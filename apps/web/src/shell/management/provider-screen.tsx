@@ -134,7 +134,7 @@ export function ProviderPage(props: {
     <Match when={typing() || connected() || ui.page() === "models"}>
       {heading(ui.saved() ? name : "Connect " + name, typing() ? line : undefined)}
       <KeyField label={label} state={typing() ? ui.saved() ? "replacing" : "empty" : connected() ? "saved" : "checked"}
-        busy={ui.busy()} value={ui.secret()} ending={ui.ending()} onInput={ui.enter} onReplace={ui.replace}
+        busy={ui.busy()} focusOrigin={ui.focusOrigin} value={ui.secret()} ending={ui.ending()} onInput={ui.enter} onReplace={ui.replace}
         onKeep={ui.saved() ? ui.keep : undefined} error={typing() && ui.refused() ? ui.message() : undefined} />
       <Show when={(!typing() || !ui.refused()) && ui.message()}>{message => <p class={alert} role="alert">{message()}</p>}</Show>
       <Show when={settings()} keyed>{saved => <>

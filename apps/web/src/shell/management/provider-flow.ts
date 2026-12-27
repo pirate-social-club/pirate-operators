@@ -43,6 +43,7 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
   const [busy, setBusy] = createSignal(false);
   const [secret, setSecret] = createSignal("");
   let live = true, pending = false;
+  let origin: Element | null = null;
   let session: ProviderSession | undefined;
   let mutation: Mutation | undefined;
   const saved = () => view()?.saved;
@@ -89,6 +90,8 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
   async function run(work: () => Promise<void>) {
     if (!live || pending) return;
     pending = true;
+    // Capture before disabling the initiating control can move focus to the body.
+    origin = document.activeElement;
     setRefused(false);
     setBusy(true);
     say("");
@@ -201,6 +204,7 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
   queueMicrotask(() => { if (live) void reload(); });
   return {
     page, saved, quote, message, refused, busy, secret, reload, check, save,
+    focusOrigin: () => origin,
     ending: () => view()?.ending,
     enter(value: string) { if (!pending) { setSecret(value); setRefused(false); say(""); } },
     refresh: () => page() === "connected" ? run(async () => { await refreshSaved(); }) : discard("refresh"),

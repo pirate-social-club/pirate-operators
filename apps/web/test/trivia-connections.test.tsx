@@ -326,6 +326,7 @@ test("an offline check shows a recoverable error without keeping the entered sec
   await enter("fixture-token");
   await click("Save");
   await see("Couldn’t check");
+  await wait(() => expect(document.activeElement).toBe(content().querySelector("input")));
   expect(content().querySelector("input")?.getAttribute("aria-invalid")).not.toBe("true");
   expect(content().querySelector<HTMLInputElement>("input")!.value).toBe("");
   host.state.offline = false;
@@ -469,8 +470,19 @@ test("inline preferences review a higher price before saving and preserve the co
   expect(button("Save")?.disabled).toBe(true);
   await enter("1.50", "input[inputmode=decimal]");
   host.state.question = 32;
-  await click("Save");
+  const save = button("Save")!;
+  const calls = host.calls.length;
+  save.focus();
+  host.state.pause = true;
+  try {
+    await click("Save");
+    await wait(() => expect(host.calls.length).toBeGreaterThan(calls));
+    expect(save.disabled).toBe(true);
+    // A browser may move focus to the body while the control is disabled.
+    save.blur();
+  } finally { host.state.pause = false; host.resume(); }
   await see("Review");
+  await wait(() => expect(document.activeElement).toBe(save));
   await see("About $0.32 per question");
   expect(await host.read()).toEqual(before);
   await click("Save");

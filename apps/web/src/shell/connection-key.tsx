@@ -10,6 +10,7 @@ export function KeyField(props: {
   ending?: string;
   value: string;
   busy?: boolean;
+  focusOrigin?(): Element | null;
   error?: string;
   onInput(value: string): void;
   onReplace(): void;
@@ -20,14 +21,20 @@ export function KeyField(props: {
   const typing = () => props.state === "empty" || props.state === "replacing";
   let input: HTMLInputElement | undefined, replace: HTMLButtonElement | undefined;
   let previous = untrack(() => props.state);
-  let submitted = false;
+  let ready = false, submitted = false;
   createEffect(() => [props.state, props.busy] as const, ([state, busy]) => {
-    if (busy) { submitted = true; return; }
+    if (busy) { submitted = ready; return; }
+    ready = true;
     if (previous === state && !submitted) return;
+    const origin = submitted && previous === state ? props.focusOrigin?.() : null;
     submitted = false;
     previous = state;
     queueMicrotask(() => {
-      if (document.activeElement === document.body) (typing() ? input : replace)?.focus();
+      const active = document.activeElement;
+      if (active !== document.body && !active?.matches(":disabled")) return;
+      if (origin instanceof HTMLElement && origin !== document.body && origin.isConnected && !origin.matches(":disabled"))
+        origin.focus();
+      else (typing() ? input : replace)?.focus();
     });
   });
   const ending = () => props.state === "saved" && typeof props.ending === "string" &&
