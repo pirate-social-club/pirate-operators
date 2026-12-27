@@ -80,6 +80,7 @@ function snapshot(db: DatabaseSync, tip: AcceptedTip): PublicationEvidence {
     LEFT JOIN karaoke_state k ON k.key=?
     WHERE s.submission_id=? AND s.post_id=? AND s.upload_state='sealed' AND s.sealed_at IS NOT NULL
       AND j.phase='published' AND o.status='confirmed' AND o.provider_id=?
+      AND NOT EXISTS(SELECT 1 FROM publication_amendments WHERE job_id=j.job_id)
       AND p.community_id=? AND p.transaction_hash=o.provider_id AND p.block_hash=? AND p.block_number=?
       AND p.quarantined=0 AND p.revision=1 AND NOT EXISTS
        (SELECT 1 FROM public_post_revisions n WHERE n.community_id IN (p.community_id,?) AND n.post_id=p.post_id
@@ -99,10 +100,11 @@ function snapshot(db: DatabaseSync, tip: AcceptedTip): PublicationEvidence {
   if (manifest.recognition) {
     requireJob(db.prepare(`SELECT 1 FROM publication_catalog_obligations WHERE job_id=? AND reservation_id=?
       AND intent_sha256=? AND json_extract(intent_json,'$.communityId')=? AND state='complete' AND promotion_receipt_json IS NOT NULL
+      AND json_extract(intent_json,'$.inputHash')=? AND chain_receipt_json=?
       AND json_extract(posting_json,'$.operationId')=? AND json_extract(posting_json,'$.transactionHash')=?
       AND json_extract(posting_json,'$.requestHash')=?`)
       .get(row.job_id, manifest.recognition.reservationId, manifest.recognition.intentSha256, community,
-        row.operation_id, transaction, row.operation_hash), "denied");
+        row.input_hash, row.result_json, row.operation_id, transaction, row.operation_hash), "denied");
   }
 
   // Reconstruct the two distinct server digests exactly as the seal did.

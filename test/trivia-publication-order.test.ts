@@ -81,6 +81,28 @@ test("accepted edits, even identical or reverted within a tick, fence earlier ow
     await f.db.prepare("INSERT INTO transaction_guards(guard_id,valid) VALUES(?,1)").bind(f.lost).run();
     assert.equal(f.read(), undefined);
     await f.db.prepare("DELETE FROM transaction_guards WHERE guard_id=?").bind(f.lost).run();
+    // A later unusable revision must not uncover the previous indexed song.
+    for (const namespace of [f.community, "unresolved:" + f.community]) {
+      await f.db.prepare(`INSERT INTO public_post_revisions
+        (community_id,post_id,revision,author_id,configuration_revision,manifest_uri,manifest_sha256,manifest_json,
+         block_number,block_hash,transaction_hash,log_index,quarantined)
+        SELECT ?,post_id,2,author_id,configuration_revision,manifest_uri,manifest_sha256,'null',
+               block_number,block_hash,transaction_hash,log_index,1 FROM public_post_revisions WHERE revision=1`)
+        .bind(namespace).run();
+      assert.equal(f.read(), undefined);
+      await f.db.prepare("DELETE FROM public_post_revisions WHERE revision=2").run();
+    }
+    await f.db.prepare(`INSERT INTO publication_amendments
+      (job_id,amendment_sha256,signed_json,predecessor_operation_id,successor_operation_id,created_at)
+      SELECT job_id,'amended','{}',operation_id,'replacement',1 FROM external_operations WHERE step='publication'`).run();
+    assert.equal(f.read(), undefined);
+    await f.db.prepare("DELETE FROM publication_amendments").run();
+    assert.deepEqual(bind(), restored);
+    await f.db.prepare("CREATE TABLE retained_catalog AS SELECT * FROM publication_catalog_obligations").run();
+    await f.db.prepare("DELETE FROM publication_catalog_obligations").run();
+    assert.equal(f.read(), undefined);
+    await f.db.prepare("INSERT INTO publication_catalog_obligations SELECT * FROM retained_catalog").run();
+    assert.deepEqual(bind(), restored);
     await f.db.prepare("UPDATE public_post_revisions SET quarantined=1").run();
     assert.equal(f.read(), undefined);
     await f.db.prepare("UPDATE public_post_revisions SET quarantined=0").run();

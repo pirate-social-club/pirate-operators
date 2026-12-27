@@ -380,6 +380,9 @@ test("a lost completion holds the post across a rename, a reversion and owner tr
   let quotes = 0;
   const quote = x.installation.quote;
   x.installation.quote = pair => { quotes++; return quote(pair); };
+  x.state.now += 86_400_000;
+  x.state.expires += 86_400_000;
+  await x.save("openrouter", 500);
   for (const next of ["Edited song", title]) {
     x.state.title = next;
     x.state.ordinal++;

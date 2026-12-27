@@ -485,3 +485,29 @@ test("a before-dispatch supersession is definitive and retires the stale claim",
   assert.equal(store.study(updated)?.questions.length, 2);
   assert.equal(store.study(post), undefined);
 });
+
+test("reopening an older queue cannot run a second job beside an earlier uncertain dispatch", async t => {
+  const { f, db, store, open, post, run } = setup(t);
+  const first = store.published(post, f.link);
+  f.host.complete = async () => { throw Error("missing acknowledgement"); };
+  await assert.rejects(run(first));
+  const reads = f.requests.length;
+  assert.equal(store.phase(first), "uncertain");
+  const later = { ...post, order: 2, postRevision: "after-loss" };
+  store.register(later);
+  // A pre-change file could contain both rows. Preserve that state on disk
+  // and exercise recovery rather than asking the new admission code to allow it.
+  db.prepare(`INSERT INTO trivia_jobs(id,binding,community,digest,reference,phase,model,input,output)
+      SELECT 'old-queue',p.binding,p.community,j.digest,?,'queued',j.model,j.input,j.output
+      FROM trivia_posts p JOIN trivia_jobs j ON p.community=j.community WHERE p.active=1 AND j.id=?`).run(f.link, first);
+  db.close();
+  const next = open();
+  next.store.recover();
+  assert.deepEqual(next.store.queued(), ["old-queue"]);
+  await assert.rejects(next.run("old-queue"), /trivia_busy/);
+  assert.equal(next.store.phase("old-queue"), "failed");
+  assert.equal(next.store.phase(first), "uncertain");
+  assert.equal(next.store.reserved(), 34);
+  assert.equal(next.store.study(later), undefined);
+  assert.equal(f.requests.length, reads);
+});

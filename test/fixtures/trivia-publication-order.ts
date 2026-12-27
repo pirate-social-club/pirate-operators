@@ -24,7 +24,9 @@ export async function orderFixture(t: TestContext, mode: "artist" | "empty" | "l
     try { await close?.(); }
     finally { await runtime.dispose(); rmSync(root, { recursive: true, force: true }); }
   });
-  const app = await web2FirstSongFixture({ runtime, http: true, authorizationVersion: 2 });
+  const app = await web2FirstSongFixture({
+    runtime, http: true, authorizationVersion: 2, evidenceDirectory: join(root, "evidence"),
+  });
   close = app.close;
   const { db, deployment, configuration } = app.application;
   const issued = configuration(), community = issued.communityId, origin = deployment.origin;
@@ -51,11 +53,18 @@ export async function orderFixture(t: TestContext, mode: "artist" | "empty" | "l
 
   // Only this fixture's newly created file is opened. The live application's
   // D1 storage is not accessible through the private host.
-  const files = readdirSync(d1Persist, { recursive: true }).filter(name => name.endsWith(".sqlite"));
+  const files = readdirSync(d1Persist, { recursive: true, encoding: "utf8" })
+    .filter((name): name is string => typeof name === "string" && name.endsWith(".sqlite"))
+    .filter(name => {
+      const probe = new DatabaseSync(join(d1Persist, name), { readOnly: true });
+      try { return !!probe.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_submissions'").get(); }
+      finally { probe.close(); }
+    });
   assert.equal(files.length, 1);
   function reopen() {
     reader?.close();
     reader = new DatabaseSync(join(d1Persist, files[0]!), { readOnly: true });
+    reader.exec("PRAGMA busy_timeout=500");
   }
   reopen();
 
