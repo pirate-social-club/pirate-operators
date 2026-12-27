@@ -17,7 +17,8 @@ export function savedReadiness(host: ScreenHost) {
   let file: DatabaseSync | undefined;
   const [version, invalidate] = createSignal(0);
   const uncertain = new Map<Provider, number>();
-  const reads = new Set<Promise<void>>();
+  const pending = new Set<Promise<unknown>>();
+  let reading: Promise<void> | undefined;
 
   function publish(snapshot?: Snapshot) {
     current = undefined;
@@ -28,9 +29,7 @@ export function savedReadiness(host: ScreenHost) {
     invalidate(n => n + 1);
   }
 
-  async function check(explicit = false) {
-    if (writers) return;
-    const turn = ++revision;
+  async function read(turn: number, explicit: boolean) {
     const gate = nextRead;
     nextRead = undefined;
     let candidate: Snapshot | undefined;
@@ -57,13 +56,26 @@ export function savedReadiness(host: ScreenHost) {
     } catch { /* A failed read closes readiness. */ }
     if (turn === revision && !writers) publish(candidate);
   }
-  function track(task: Promise<void>) {
-    reads.add(task);
-    task.then(() => reads.delete(task), () => reads.delete(task));
+  function track<T>(task: Promise<T>) {
+    pending.add(task);
+    const done = () => pending.delete(task);
+    task.then(done, done);
     return task;
   }
   async function drain() {
-    while (reads.size) await Promise.allSettled([...reads]);
+    while (pending.size) await Promise.allSettled([...pending]);
+  }
+  // Observers of the same settings must wait for the same fresh answer.
+  // Only a mutation can retire that read, closing the policy first.
+  function check(explicit = false) {
+    if (writers) return Promise.resolve();
+    if (!reading) {
+      const turn = revision;
+      reading = track(read(turn, explicit).finally(() => {
+        if (turn === revision) reading = undefined;
+      }));
+    }
+    return reading;
   }
   function handover(accept: () => void) {
     const atPost = current;
@@ -71,9 +83,13 @@ export function savedReadiness(host: ScreenHost) {
       if (current && atPost && current.token === atPost.token && current.router === atPost.router) accept();
     }));
   }
-  async function change<T>(action: () => Promise<T>) {
+  function change<T>(action: () => Promise<T>) {
+    return track(write(action));
+  }
+  async function write<T>(action: () => Promise<T>) {
     ++writers;
     ++revision;
+    reading = undefined;
     publish();
     try { return await action(); }
     finally {
@@ -92,8 +108,9 @@ export function savedReadiness(host: ScreenHost) {
             catch (error) {
               // A missing acknowledgement may hide a committed write.
               const code = (error as { code?: string })?.code;
-              if (code !== "trivia_generation_changed" && code !== "trivia_check_expired" && code !== "trivia_request_invalid")
-                uncertain.set(name, action.generation);
+              if (code !== "denied" && code !== "trivia_connections_disposed" &&
+                  code !== "trivia_generation_changed" && code !== "trivia_check_expired" && code !== "trivia_request_invalid")
+                uncertain.set(name, Math.max(uncertain.get(name) ?? -1, action.generation));
               throw error;
             }
           });
@@ -126,8 +143,23 @@ export function savedReadiness(host: ScreenHost) {
   }
   return {
     ports, attach, policy, handover, drain,
-    sync: () => track(check(true)),
-    beforeWake: () => track(check()),
+    // An explicit review following an ambiguous write needs its own read
+    // if an ordinary readiness probe is already in flight.
+    sync() {
+      if (!reading || !uncertain.size) return check(true);
+      const turn = revision;
+      return track(reading.then(() => turn === revision ? check(true) : undefined));
+    },
+    beforeWake: () => check(),
+    ownerAccess(authorized: boolean) { host.state.authorized = authorized; },
+    pauseVerification() {
+      const prior = host.calls.length;
+      host.state.pause = true;
+      return {
+        started: () => host.calls.length > prior,
+        release() { host.state.pause = false; host.resume(); },
+      };
+    },
     ready() { version(); return !!current; },
     holdNextRead(gate: Promise<void>) { nextRead = gate; },
     async reopen() { await drain(); await change(() => host.reopen()); },

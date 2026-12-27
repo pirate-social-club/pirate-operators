@@ -328,3 +328,104 @@ test("disconnect while reading rejects before the first simulated completion", a
   expect(song.store.reserved()).toBe(0);
   expect(song.source.stages).toEqual([]);
 });
+
+test("a disconnect before the post reply suppresses handover without losing publication", async () => {
+  const { song, disconnect, restart } = await configured();
+  const release = song.server.hold("seal");
+  const posted = song.postSong();
+  try {
+    await wait(() => expect(song.server.publishes()).toBe(1));
+    await disconnect("genius");
+  } finally { release(); }
+  expect((await posted).view.status).toBe("published");
+  await restart();
+  expect(song.events).toEqual([]);
+  expect(song.jobCount()).toBe(0);
+  expect(song.source.requests).toEqual([]);
+});
+
+test("a queued job stays retired after disconnect and reconnect with the same token", async () => {
+  const { song, publish, disconnect, manage, restart } = await configured();
+  const id = await publish();
+  await disconnect("genius");
+  const close = manage("genius");
+  await genius();
+  close();
+  await restart();
+  expect(song.composer.triviaReady()).toBe(true);
+  await expect(song.run(id)).rejects.toThrow();
+  expect(song.store.phase(id)).toBe("failed");
+  expect(song.store.reserved()).toBe(0);
+  expect(song.source.requests).toEqual([]);
+});
+
+test("overlapping publication and wake checks share a read and cannot use the old snapshot", async () => {
+  const { song, settings } = await configured();
+  const gateRead = gate();
+  const receive = vi.fn();
+  settings.holdNextRead(gateRead.promise);
+  const wake = settings.beforeWake();
+  const handover = settings.handover(receive);
+  try {
+    expect(settings.beforeWake()).toBe(wake);
+    expect(settings.sync()).toBe(wake);
+    await settings.change({ custody: false });
+    expect(receive).not.toHaveBeenCalled();
+    expect(song.composer.triviaReady()).toBe(false);
+  } finally { gateRead.release(); }
+  await Promise.all([wake, handover]);
+  expect(receive).not.toHaveBeenCalled();
+  expect(song.composer.triviaReady()).toBe(false);
+});
+
+test("an owner denial before a write and a disposed pricing check keep the saved policy", async () => {
+  const { song, settings, manage } = await configured();
+  const handle = await settings.ports.genius!.open();
+  const { generation } = await handle.read();
+  settings.ownerAccess(false);
+  try {
+    await expect(handle.act({ op: "disconnect", generation, requestId: "1".repeat(32) })).rejects.toThrow("Owner access required");
+    expect(song.composer.triviaReady()).toBe(true);
+  } finally { settings.ownerAccess(true); await handle.dispose(); }
+
+  const close = manage("openrouter");
+  await click("Edit model and limit");
+  await enter("1.50", "input[inputmode=decimal]");
+  const paused = settings.pauseVerification();
+  let drained = false;
+  let draining: Promise<void>;
+  try {
+    await click("Save");
+    await wait(() => expect(paused.started()).toBe(true));
+    close();
+    draining = settings.drain().then(() => { drained = true; });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(drained).toBe(false);
+    expect(song.composer.triviaReady()).toBe(false);
+  } finally { paused.release(); }
+  await draining;
+  expect(drained).toBe(true);
+  expect(song.composer.triviaReady()).toBe(true);
+  expect(settings.policy().dailyCents).toBe(72);
+});
+
+test("an older dropped request cannot lower an unresolved generation", async () => {
+  const { song, settings, manage } = await configured();
+  const handle = await settings.ports.genius!.open();
+  const { generation } = await handle.read();
+  const close = manage("genius");
+  await click("Replace token");
+  await genius("fixture-new-token");
+  close();
+  try {
+    for (const version of [generation + 1, generation]) {
+      await settings.change({ drop: true });
+      await expect(handle.act({ op: "disconnect", generation: version, requestId: "2".repeat(32) }))
+        .rejects.toThrow("Lost before commit");
+      await settings.beforeWake();
+      expect(song.composer.triviaReady()).toBe(false);
+    }
+    await settings.sync();
+    expect(song.composer.triviaReady()).toBe(true);
+  } finally { await handle.dispose(); }
+});
