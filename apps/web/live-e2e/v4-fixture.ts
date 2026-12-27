@@ -237,6 +237,11 @@ export async function serveV4(
       });
     if (path === "/api/media/feed")
       return json({ error: "not_found" }, 404);
+    // This fixture has no discussion service. Writes remain unexpected.
+    if (route.request().method() === "GET" &&
+        (path === `/api/public/posts/${song.postId}/engagement` ||
+         path === `/api/posts/${song.postId}/engagement`))
+      return route.fulfill({ status: 404, body: "not_found" });
     if (path === "/api/feed")
       return json({
         schema: "pirate.community-feed/1",

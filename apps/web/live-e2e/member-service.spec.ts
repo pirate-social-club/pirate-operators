@@ -253,6 +253,8 @@ function memberCase(separate: boolean, first: "early" | "entry") {
       if (!path.startsWith("/api/") && !path.startsWith("/.well-known/")) return { status: 404 };
       if (path === "/.well-known/pirate-client.json") configRead.resolve();
       requests.push(path);
+      if (separate && path.includes("/engagement"))
+        expect(url.href).toBe(service + detail + "/engagement");
       expect(request.method).toBe("GET");
       expect(request.headers["sec-fetch-mode"]).not.toBe("navigate");
       if (service !== site && origin === site) {
@@ -337,7 +339,7 @@ function memberCase(separate: boolean, first: "early" | "entry") {
       waiting = latch();
       configRead = latch();
       const tab = link ? await Promise.all([
-        context.waitForEvent("page"), link.click({ button: "middle" }),
+        context.waitForEvent("page"), link.click({ button: "middle", delay: 50 }),
       ]).then(([opened]) => opened) : await context.newPage();
       try {
         if (!link) await tab.goto(site + path, { waitUntil: "commit" });
@@ -441,6 +443,9 @@ function memberCase(separate: boolean, first: "early" | "entry") {
     const audio = page.getByLabel("Audio for Tone", { exact: true });
     await expect.poll(() => audio.evaluate((el: HTMLAudioElement) => el.currentTime)).toBeGreaterThan(0);
     expect(ranges).toContain(catalogAudioPath);
+    await expect(page.getByRole("button", { name: /Retry comments|Retry change|Join to comment/ })).toHaveCount(0);
+    if (separate)
+      await expect.poll(() => requests.filter(path => path.includes("/engagement"))).toEqual([detail + "/engagement"]);
     const cover = page.locator("[data-song-player] img");
     if (service === site) {
       await expect(cover).toHaveAttribute("src", artwork);
@@ -452,7 +457,7 @@ function memberCase(separate: boolean, first: "early" | "entry") {
       await expect(audio).toHaveAttribute("crossorigin", "anonymous");
       await page.getByRole("button", { name: "Post options" }).click();
       const download = page.waitForEvent("download");
-      await page.getByRole("menuitem", { name: "Publication receipt" }).click();
+      await page.getByRole("menuitem", { name: "Public record" }).click();
       const receipt = await download;
       expect(receipt.suggestedFilename()).toMatch(/\.json$/);
       expect(await receipt.failure()).toBeNull();
@@ -466,6 +471,16 @@ function memberCase(separate: boolean, first: "early" | "entry") {
       // opening the author in a background tab with a real middle click.
       await expect.poll(() => audio.evaluate((el: HTMLAudioElement) => el.ended)).toBe(true);
       await expect(page.getByRole("button", { name: "Play Tone", exact: true })).toBeVisible();
+      // The download can take browser focus. Confirm the author link is
+      // still the target before pressing and releasing the middle button.
+      await page.bringToFront();
+      await authorLink.hover();
+      await authorLink.focus();
+      await expect(authorLink).toBeFocused();
+      // DOM focus alone can survive a download taking the window or pointer.
+      await expect.poll(() => authorLink.evaluate(link =>
+        document.hasFocus() && link.matches(":focus:hover"))).toBe(true);
+      await expect(authorLink).toHaveAttribute("href", "/#profile-" + catalogAuthorId);
       await direct("/#profile-" + catalogAuthorId, profileUnavailable, authorLink);
       await authorLink.click();
       await expect(page).toHaveURL(site + "/#profile-" + catalogAuthorId);
@@ -482,7 +497,7 @@ function memberCase(separate: boolean, first: "early" | "entry") {
       await unavailable(page, liveUnavailable);
       await expect(page.locator("[data-song-player]")).toHaveCount(0);
       await expect(page.getByRole("button", { name: "Post options" })).toHaveCount(0);
-      await expect(page.getByRole("menuitem", { name: "Publication receipt" })).toHaveCount(0);
+      await expect(page.getByRole("menuitem", { name: "Public record" })).toHaveCount(0);
       await expect(page.getByRole("button", { name: "Try again", exact: true })).toHaveCount(0);
     }
 

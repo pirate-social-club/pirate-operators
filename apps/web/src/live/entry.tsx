@@ -384,7 +384,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
   const [knownAccount, setKnownAccount] = createSignal("");
   let useKnownAccount: ((known: boolean) => void) | undefined;
   const signInGuard = createSignInAttemptGuard();
+  let songRetry: ((retry: boolean) => void) | undefined;
   function abortSignIn() {
+    songRetry?.(false);
     pendingVerification = undefined;
     pendingSignInLearning = undefined;
     signInGuard.cancel();
@@ -2085,11 +2087,19 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
   };
   let pendingVerification: Verification | undefined;
   class SessionTimeout extends Error {}
+  type SongSignIn = { address?: string; switched?: boolean; author?: string };
+  function bindSongAccount(song: SongSignIn | undefined, address: string) {
+    if (!song) return;
+    const selected = address.toLowerCase();
+    song.address ??= selected;
+    if (song.address !== selected) song.switched = true;
+  }
   async function signInOnce(
     mega: Awaited<ReturnType<typeof moss>>,
     attempt: number,
     known?: `0x${string}`,
     second = false,
+    song?: SongSignIn,
   ) {
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     const account = await walletPrompt(attempt, () =>
@@ -2100,6 +2110,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
     const connectedAddress = account.address;
     if (publicService && (second || (known && connectedAddress.toLowerCase() !== known.toLowerCase())))
       throw new SignInAccountChangedError();
+    bindSongAccount(song, connectedAddress);
     let waitedForChain = false;
     const onWait = () => { waitedForChain = true; };
     // Plain SIWE, or the V4 sign-in: one SIWE text that is both the sign-in
@@ -2183,7 +2194,22 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
       await signIn();
     });
   }
-  async function signIn() {
+  async function signInForSong() {
+    const song: SongSignIn = {};
+    if (busy()) return;
+    clearPendingLearning();
+    // Keep this tap through the sheet's own retry only. Release the busy
+    // state between attempts so dismissal and other routes still work.
+    do {
+      songRetry = undefined;
+      await run(() => signIn(song));
+      flush();
+      if (song.author || !["failed", "busy", "open-failed"].includes(signInSheet() ?? "")) break;
+    } while (await new Promise<boolean>(resolve => { songRetry = resolve; }));
+    songRetry = undefined;
+    return song.author;
+  }
+  async function signIn(song?: SongSignIn) {
     if (
       document.activeElement instanceof HTMLElement &&
       document.activeElement !== document.body
@@ -2207,7 +2233,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
     setSettling(true);
     membership.sync();
     try {
-      await settleSignIn(attempt);
+      await settleSignIn(attempt, song);
       pendingVerification = undefined;
     } catch (failure) {
       if (failure instanceof SignInCancelledByUser || !signInGuard.isActive(attempt)) {
@@ -2243,13 +2269,16 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
         membership.sync();
       }
     }
+    const settled = session();
+    if (song && !song.switched && signInGuard.isActive(attempt) && settled &&
+        song.address === settled.mossAddress.toLowerCase()) song.author = settled.authorId;
     if (signInGuard.isActive(attempt) && pendingSignInLearning) {
       // Navigation reads the committed settling state.
       flush();
       openPendingSignInLearning();
     }
   }
-  async function startOrResume(attempt: number) {
+  async function startOrResume(attempt: number, song?: SongSignIn) {
     if (signInSheet() !== "failed" && (pendingVerification || sessionStatus() === "unavailable"))
       setSignInSheet("working");
     if (pendingVerification) {
@@ -2270,10 +2299,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
     }
     const { mega, status } = await reachWallet(attempt);
     const known = await accountForSignIn(mega, status, attempt);
-    return holdWallet("shared", () => signInOnce(mega, attempt, known));
+    // Continue accepts this address even if opening the wallet then fails.
+    if (known) bindSongAccount(song, known);
+    return holdWallet("shared", () => signInOnce(mega, attempt, known, false, song));
   }
-  async function settleSignIn(attempt: number) {
-    const firstAttempt = await startOrResume(attempt);
+  async function settleSignIn(attempt: number, song?: SongSignIn) {
+    const firstAttempt = await startOrResume(attempt, song);
     if (!firstAttempt) return;
     setSignInSheet("working");
     // Results are always public. A session still reads "off" when an old
@@ -2300,7 +2331,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
         setSignInSheet(null);
         try {
           await holdWallet("shared", () =>
-            signInOnce(firstAttempt.mega, attempt, firstAttempt.known, true),
+            signInOnce(firstAttempt.mega, attempt, firstAttempt.known, true, song),
           );
         } catch (error) {
           if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
@@ -3908,6 +3939,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
               onHome={videoHome() ? () => navigateInApp("/#/") : undefined}
               onNavigate={navigateInApp}
               onLearningLink={navigateLearning}
+              signInForSong={signInForSong}
               onSignIn={() => void startFreshSignIn()}
               onSignOut={() =>
                 void run(async () => {
@@ -4119,7 +4151,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
               signInReturnFocus?.isConnected ? signInReturnFocus : undefined
             }
             onAccount={(known) => useKnownAccount?.(known)}
-            onRetry={() => void run(needsChatSetup() ? checkChatSession : signIn)}
+            onRetry={() => songRetry ? songRetry(true) : void run(needsChatSetup() ? checkChatSession : signIn)}
             onClose={cancelSignIn}
           />
         </DeferredFeatureBoundary>
