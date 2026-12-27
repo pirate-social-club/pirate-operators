@@ -6,6 +6,7 @@ import { catalogObligation } from "../packages/community/catalog-outbox.ts";
 import { canonical, hashJson } from "../packages/community/common.ts";
 import { isSharedConfiguration } from "../packages/community/config-manifest.ts";
 import { publicationStep } from "../packages/community/publication.ts";
+import { loadJob, resumeUncertainJob } from "../packages/community/publication-store.ts";
 import { canonicalPath, signCanonicalRequest } from "../packages/recognition/canonical-protocol.ts";
 import { communityCanonicalFetch } from "../services/community-canonical.ts";
 import { runRecognitionCollector } from "../services/community-recognition-collector.ts";
@@ -30,9 +31,15 @@ for (const publication of [false, true]) {
         await service.recoverShared();
         for (let n = 0; n < 6 && service.wakes.length; n++) await service.deliverShared();
         host.posts.mine();
-        await Effect.runPromise(publicationStep(ports.db, jobId, firstSongDriver(host.ports)));
+        // A pending catalog decision or unmined receipt parks the job.
+        // Resume the same operation through the normal account check.
+        const phase = await Effect.runPromise(publicationStep(ports.db, jobId, firstSongDriver(host.ports)));
+        if (phase === "uncertain") await resumeUncertainJob(ports.db, jobId, host.session.account_id);
         if ((await catalogObligation(ports.db, jobId)).chain_receipt_json) break;
       }
+      const job = await loadJob(ports.db, jobId);
+      const { executeErrorCode, reconcileErrorCode } = JSON.parse(job.progress_json);
+      t.diagnostic(JSON.stringify({ phase: job.phase, executeErrorCode, reconcileErrorCode }));
       assert.ok((await catalogObligation(ports.db, jobId)).chain_receipt_json);
     }
     const before = await rows(ports.db, "spending_reservations");
