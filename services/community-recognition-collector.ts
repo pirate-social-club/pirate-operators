@@ -144,7 +144,8 @@ export async function runRecognitionCollector(ports: CatalogPublicationPorts, se
       backoff = 0;
       dispatched.set(id, expiry);
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(Math.min(30_000, expiry - now))]);
-      const lost = new Error("collector_lease_elapsed");
+      // The owner verifier preserves CommunityError across its RPC boundary.
+      const lost = new CommunityError("collector_lease_elapsed", 409);
       const check = () => {
         deadline.throwIfAborted();
         if (Date.now() >= Math.min(leaseUntil, expiry)) throw lost;
@@ -157,9 +158,12 @@ export async function runRecognitionCollector(ports: CatalogPublicationPorts, se
       };
       const authorizeRecognition: CatalogPublicationPorts["authorizeRecognition"] = (operation, hash) => {
         check();
-        return ports.authorizeRecognition(operation, hash);
+        return ports.authorizeRecognition(operation, hash, check);
       };
       const local = Object.create(ports, {
+        // Each source lookup takes the database here, including the fresh
+        // lookup after a reservation. An in-flight write keeps its own handle.
+        db: { get() { check(); return ports.db; } },
         authorizeRecognition: { value: authorizeRecognition },
         currentConfiguration: { value: currentConfiguration },
       });

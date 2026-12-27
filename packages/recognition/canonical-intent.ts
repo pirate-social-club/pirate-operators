@@ -25,7 +25,7 @@ export interface CanonicalIntentPorts {
   currentAccount(accountId:string,wallet:string,authorId:string):Promise<void>;
   /** Existing owner recognition allowance; same operation never replenishes it.
    * Returns the owner's effective spending window, checked again at the send. */
-  authorizeRecognition(operationId:string,requestHash:string):Promise<RecognitionWindow>;
+  authorizeRecognition(operationId:string,requestHash:string,check?:()=>void):Promise<RecognitionWindow>;
   /** Present only on the view sharedIntentAuthority() makes for one request. */
   sharedAuthority?:{proved?:IntentAuthority};
 }
