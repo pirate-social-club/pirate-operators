@@ -14,6 +14,8 @@ const authority = "0x" + "a".repeat(64), host = "c".repeat(64), member = "d".rep
 const postId = "0x" + "5".repeat(64), slug = "evening-session";
 const metadata = "/api/public/live/" + postId, shared = "/api/public/live-post/" + slug;
 const action = "/api/named/actions/live-chat/" + postId;
+const avatar = "/api/public/authors/0x" + "1".repeat(64) + "/media/avatar/" + "a".repeat(64) + ".png";
+const pixel = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
 const setup = { schema: "pirate.community-live/1", id: crypto.randomUUID(), communityId, accountId: crypto.randomUUID(),
   title: "Evening session", replayHours: 72, createdAtMs: Date.now(), updatedAtMs: Date.now() };
 const broadcast = { ...setup, schema: "pirate.community-live-broadcast/1", id: crypto.randomUUID(), setupId: setup.id,
@@ -46,6 +48,10 @@ try {
           return send({ broadcast, chat });
         }
         assert.equal(cursor, undefined);
+        if (path === avatar) {
+          res.writeHead(200, { "Content-Type": "image/png" });
+          return void res.end(pixel);
+        }
         if (path.startsWith(metadata + "/")) {
           const file = path.split("/").pop()!, body = files.get(file);
           if (!body) return send({}, 404);
@@ -86,7 +92,7 @@ try {
         assert.deepEqual(Object.keys(input).sort(), ["requestId", "text"]);
         posts.push(hosting ? "host" : "member");
         const message = appendChat(db, live, { account_id: hosting ? setup.accountId : "member", author_id: authorId } as
-          Parameters<typeof appendChat>[2], { displayName: hosting ? "host" : "member", avatarRef: null }, input, Date.now());
+          Parameters<typeof appendChat>[2], { displayName: hosting ? "host" : "member", avatarRef: hosting ? avatar : null }, input, Date.now());
         ids.add(message.id);
         // Drop the first member response after the append. Never retry here.
         if (posts.length === 2) return void res.destroy();
@@ -111,10 +117,10 @@ try {
       return send({}, 404);
     });
     const { visitChat } = await import(new URL("../../apps/web/live-e2e/fixtures/member-chat.ts", import.meta.url).href);
-    await visitChat({ port: site.port, pageOrigin, service, host, member, communityId, canonicalOrigin,
-      authority, metadata, shared, action, room: broadcast.postPath, ready: () => files.has("segment-2.m4s") });
+    const restored = await visitChat({ port: site.port, pageOrigin, service, host, member, communityId, canonicalOrigin,
+      authority, metadata, shared, action, avatar, room: broadcast.postPath, ready: () => files.has("segment-2.m4s") });
     assert.deepEqual(cursors, new Set([metadata, shared]));
-    process.stdout.write(JSON.stringify({ posts, ids: ids.size, deltas, ended: broadcast.state === "ended", replay }));
+    process.stdout.write(JSON.stringify({ posts, ids: ids.size, deltas, restored, ended: broadcast.state === "ended", replay }));
   } finally { await site.close(); }
 } finally {
   await f.close();

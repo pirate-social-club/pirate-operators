@@ -12,6 +12,7 @@ interface Visit {
   metadata: string;
   shared: string;
   action: string;
+  avatar: string;
   room: string;
   ready(): boolean;
 }
@@ -24,6 +25,7 @@ export async function visitChat(v: Visit) {
   ] });
   const scope = JSON.stringify([pageOrigin, v.communityId, v.canonicalOrigin, 2, v.authority]);
   const privateReads: Page[] = [], wrong: string[] = [], writes: string[] = [];
+  const pictures = new Set<Page>();
   const received = new Map<Page, string[]>();
   let index: Buffer;
   const open = async (token?: string) => {
@@ -43,6 +45,7 @@ export async function visitChat(v: Visit) {
       const { origin, pathname } = new URL(request.url());
       if (origin === pageOrigin && pathname.startsWith("/api/")) wrong.push(pathname);
       if (origin !== service) return;
+      if (pathname === v.avatar) pictures.add(page);
       if (pathname.startsWith("/api/named/")) privateReads.push(page);
       if (pathname === action && request.method() === "POST") writes.push(request.postData()!);
       if (pathname === shared || pathname === metadata)
@@ -113,13 +116,37 @@ export async function visitChat(v: Visit) {
     await button(member, "Send").click();
     await expect(input(member)).toHaveAttribute("aria-invalid", "true", { timeout: 12000 });
     await expect(rows(guest)).toHaveText([/Opening/, /Here/], { timeout: 15000 });
+    const accepted = await windowAt(guest, shared, opening.cursor);
+    expect(accepted.messages).toMatchObject([{ text: "Here", isHost: false }]);
+    // Simulate a persisted Back transition on the same document. A fresh
+    // session response must have been applied before the user presses Send.
+    const stored = () => member.evaluate(() => sessionStorage.getItem("pirate.named-member.scope"));
+    const prior = await stored();
+    expect(prior).toBeTruthy();
+    const confirmation = member.waitForResponse(service + "/api/named/session");
+    await member.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+    expect((await confirmation).status()).toBe(200);
+    await expect.poll(stored).not.toBe(prior);
+    expect(await stored()).toBeTruthy();
+    await expect(input(member)).toHaveValue("  Here  ");
+    // Wait through the next player poll, beyond the author's rate limit.
+    const reads = received.get(guest)!.length;
+    await expect.poll(() => received.get(guest)!.length).toBeGreaterThan(reads);
     expect(writes).toHaveLength(2);
     await button(member, "Send").click();
     await expect(input(member)).toHaveValue("");
     expect(writes).toHaveLength(3);
     expect(JSON.parse(writes[1]!).text).toBe("Here");
-    expect(writes[2]).toBe(writes[1]);
     const delta = await windowAt(host, metadata, opening.cursor);
+    const restored = {
+      sameRequest: writes[2] === writes[1],
+      storedMessages: delta.messages.length,
+      sameMessage: delta.messages[0]?.id === accepted.messages[0]!.id,
+      servicePictures: pictures.size,
+      staticPicture: wrong.includes(v.avatar),
+    };
+    console.log("Manual retry after confirmed Back and host avatar", restored);
+    expect(restored).toEqual({ sameRequest: true, storedMessages: 1, sameMessage: true, servicePictures: 3, staticPicture: false });
     expect(delta.reset).toBe(false);
     expect(delta.messages).toMatchObject([{ text: "Here", isHost: false }]);
     expect(delta.cursor).not.toBe(opening.cursor);
@@ -128,6 +155,9 @@ export async function visitChat(v: Visit) {
     expect(await windowAt(member, metadata, full.cursor)).toEqual({ cursor: delta.cursor, messages: [], reset: false });
     for (const page of [host, guest, member]) {
       await expect(rows(page)).toHaveText([/Opening/, /Here/], { timeout: 15000 });
+      const picture = rows(page).first().locator("img");
+      await expect(picture).toHaveAttribute("src", /^blob:/);
+      await expect.poll(() => picture.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(1);
       await expect.poll(() => received.get(page)!.some(value => value.includes("."))).toBe(true);
     }
     // Simulate the browser's opaque refusal after a successful poll. Bare
@@ -154,6 +184,7 @@ export async function visitChat(v: Visit) {
     expect(await windowAt(guest, shared)).toBeUndefined();
     expect(privateReads.includes(guest)).toBe(false);
     expect(wrong).toEqual([]);
+    return restored;
   } catch (error) {
     for (const page of received.keys()) console.error((await page.locator("body").innerText().catch(() => "")).slice(-400));
     throw error;
