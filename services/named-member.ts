@@ -44,7 +44,7 @@ export async function namedAction(
     security.set("access-control-allow-headers", route.fields.join(", "));
     return new Response(null, { status: 204, headers: security });
   }
-  const session = await namedAccountSession(request, db, context, now(), false, false);
+  const session = await namedAccountSession(request, db, context, now(), "action", route);
   const headers = new Headers({ origin: context.service, accept: route.answer.type });
   for (const field of route.fields)
     if (field !== "authorization") headers.set(field, request.headers.get(field)!);
@@ -118,7 +118,7 @@ export async function namedMember(
   }
   exact(body, fields);
   insist(needsToken, "not_found", 404);
-  const session = await namedAccountSession(request, db, context, now(), action === "logout");
+  const session = await namedAccountSession(request, db, context, now(), action);
   if (action === "logout") {
     await db.prepare("DELETE FROM community_sessions WHERE session_hash=?").bind(session.session_hash).run();
     return reply({ signedOut: true });
@@ -128,6 +128,7 @@ export async function namedMember(
     authorId: session.author_id,
     mossAddress: session.wallet, expiresAt: session.expires_at, expiresInMs: session.expires_at - now(),
     csrf: "", creator: null, pendingConnection: null, publicResults: "unavailable",
-    publisher: await publisher(session.account_id, session.wallet),
+    ...(session.blocked && { blocked: true }),
+    publisher: !session.blocked && await publisher(session.account_id, session.wallet),
   });
 }
