@@ -10,6 +10,7 @@ import { catalogPostId as postId, ownerAuthorId as authorId, policy } from "../c
 import { openingAnswer } from "../capabilities-fixture.ts";
 import { danceCaptureV2Fixture } from "../../../../test/fixtures/dance-capture-v2.ts";
 import { hashJson } from "../../../../packages/community/common.ts";
+import type { DanceCataloguePage } from "../../../../packages/dance/production.ts";
 import { clip } from "./member-actions.ts";
 
 const hex = (digit: string, n = 64) => "0x" + digit.repeat(n);
@@ -81,8 +82,16 @@ export async function practice(page: Page, host: string, origin: string, canonic
   const { privateCapture, publicityPolicyHash } = danceCaptureV2Fixture();
   const { captureHash: _, consent: ignored, ...base } = privateCapture;
   const now = Date.now(), referenceId = randomUUID();
+  const audioSha256 = "0x" + createHash("sha256").update(audio).digest("hex");
+  const pages: { songKey: string; first: DanceCataloguePage; second: DanceCataloguePage } | null =
+    activity === "dance" ? JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", `
+      import { memberDancePages } from "../../test/fixtures/member-dance-pages.ts";
+      console.log(JSON.stringify(await memberDancePages(process.argv[1], process.argv[2])));
+    `, communityId, audioSha256], { encoding: "utf8" })) : null;
+  const catalogueQueries: string[] = [];
   const snapshot = { ...base, communityId, learner: { accountId, wallet: address }, offer: null,
-    audioSha256: "0x" + createHash("sha256").update(audio).digest("hex"), reservedAtMs: now, expiresAtMs: now + 300000 };
+    songKey: pages?.songKey ?? base.songKey, termsHash: pages?.first.consent.termsHash ?? base.termsHash,
+    audioSha256, reservedAtMs: now, expiresAtMs: now + 300000 };
   const captureHash = hashJson({ schema: "pirate.dance-private-capture/2", capture: snapshot });
   const target = { communityId, songKey: snapshot.songKey, songRevision: snapshot.songRevision, audioSha256: snapshot.audioSha256,
     reference: { id: base.reference.id, revision: base.reference.revision }, offerId: null };
@@ -212,10 +221,18 @@ export async function practice(page: Page, host: string, origin: string, canonic
       return json(status());
     }
     if (action === "media/" + id) return json(status());
-    if (action === "dance/catalogue") return json({ version: "pirate.dance-catalogue/1", communityId, accountId, consent,
-      owner: false, cursor: null, choices: [{ ...target, durationMs: 6000, title: "Dance 1", playback: "ready", recordingAllowed: true }] });
+    if (action === "dance/catalogue" && pages) {
+      catalogueQueries.push(search);
+      const first = "?songKey=" + target.songKey;
+      if (search === first) return json(pages.first);
+      expect(search).toBe(first + "&cursor=" + encodeURIComponent(pages.first.cursor!));
+      return json(pages.second);
+    }
     if (action === "dance/latest") return json(null);
-    if (action === "dance/reference") return json({ target, url: canonicalOrigin + playback, expiresAt: now + 90000, renewAt: now + 60000 });
+    if (action === "dance/reference") {
+      expect(JSON.parse(new URLSearchParams(search).get("target")!)).toEqual(target);
+      return json({ target, url: canonicalOrigin + playback, expiresAt: now + 90000, renewAt: now + 60000 });
+    }
     if (action === playback.slice(5) && movie) {
       counts.clips++;
       return route.fulfill({ body: movie, contentType: "video/mp4", headers });
@@ -243,7 +260,17 @@ export async function practice(page: Page, host: string, origin: string, canonic
   try {
     if (activity === "dance") {
       await page.goto(host + "/dance/" + communityId + "/songs/" + target.songKey);
-      await page.locator('[data-dance-song="ready"] button[aria-label^="Open Dance"]').first().click();
+      const choices = page.locator('[data-dance-song="ready"] button[aria-label^="Open Dance"]');
+      const labels = () => choices.evaluateAll(nodes => nodes.map(node => node.getAttribute("aria-label")));
+      await expect(choices).toHaveCount(20);
+      const first = await labels();
+      await button("More dances").click();
+      await expect(choices).toHaveCount(21);
+      expect(await labels()).toEqual([...first, "Open Dance 21 · 6 s"]);
+      await expect(button("More dances")).toHaveCount(0);
+      expect(catalogueQueries).toHaveLength(2);
+      console.log("Dance catalogue", pages!.first.cursor!.length, "cursor characters, 20 + 1 choices");
+      await button("Open Dance 21 · 6 s").click();
       await expect(page.locator("video[src^='blob:']").first()).toBeVisible();
       await expect.poll(() => page.locator("video[src^='blob:']").first().evaluate((v: HTMLVideoElement) => v.readyState)).toBeGreaterThan(1);
       await button("Play video").click();
