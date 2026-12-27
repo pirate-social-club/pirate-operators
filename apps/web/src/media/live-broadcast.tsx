@@ -1061,7 +1061,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const chatWords = liveChatWords(locale);
   const keyboard = createKeyboardCover();
   const chatting = () => phase() === "broadcasting" ? props.chat : undefined;
-  const chat = () => chatView().open() ? chatting() : undefined;
+  // Each mounted field captures one view for the lifetime of its sends.
+  const chat = createMemo(() => {
+    const client = chatting(), view = chatView();
+    return client && view.open() ? { client, view } : undefined;
+  });
   const chatButton = (mobile: boolean) => (
     <Show when={chatting()}>
       <LiveChatToggle
@@ -1200,12 +1204,12 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         style={chat() ? { "padding-bottom": keyboard() ? `${keyboard() + 12}px` : "calc(env(safe-area-inset-bottom, 0px) + 1.25rem)" } : {}}
       >
         {switchLine()}
-        <Show when={chat()}>
-          {(shown) => (
+        <Show when={chat()} keyed>
+          {({ client, view }) => (
             <div class="flex min-h-0 min-w-0 flex-col justify-end gap-4" data-live-chat>
-              <LiveChatMessages chat={shown()} picture view={chatView()} words={chatWords}
+              <LiveChatMessages chat={client} picture view={view} words={chatWords}
                 class="me-16 max-h-[min(16.5rem,35dvh)] *:pt-6 [mask-image:linear-gradient(transparent,black_1.5rem)] [@media(max-height:500px)]:me-0" />
-              <LiveChatField chat={shown()} picture view={chatView()} words={chatWords} />
+              <LiveChatField chat={client} picture view={view} words={chatWords} />
             </div>
           )}
         </Show>
@@ -1270,10 +1274,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
             </Show>
           </div>
         </section>
-        <Show when={chat()}>
-          {(shown) => (
+        <Show when={chat()} keyed>
+          {({ client, view }) => (
             <div class="contents" {...liveStatusLocaleAttrs(locale)}>
-              <LiveChatPanel chat={shown()} view={chatView()} words={chatWords}
+              <LiveChatPanel chat={client} view={view} words={chatWords}
                 class="h-[420px] w-full max-w-[640px] @3xl:h-[calc(100dvh-4rem)] @3xl:w-[318px]" />
             </div>
           )}
