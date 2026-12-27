@@ -4,6 +4,7 @@ import type { CatalogPublicationPorts } from "../packages/community/catalog-publ
 import { authorizeCanonicalRequest, canonicalPath, readCanonicalBytes } from "../packages/recognition/canonical-protocol.ts";
 import { checkCollector, collectorPost, receiptHeader, type CollectorSelection, type CollectorSend } from "../packages/recognition/collector-channel.ts";
 import { collectorFrames, collectorRelay } from "../packages/recognition/collector-stream.ts";
+import { collectorOperations } from "./collector-operations.ts";
 import { communityCanonicalFetch } from "./community-canonical.ts";
 
 function delay(ms: number, signal: AbortSignal) {
@@ -150,23 +151,7 @@ export async function runRecognitionCollector(ports: CatalogPublicationPorts, se
         deadline.throwIfAborted();
         if (Date.now() >= Math.min(leaseUntil, expiry)) throw lost;
       };
-      // A detached handler may finish a local read after stop or lease
-      // turnover. Fence its closing authority read and any reservation.
-      const currentConfiguration = () => {
-        check();
-        return ports.currentConfiguration();
-      };
-      const authorizeRecognition: CatalogPublicationPorts["authorizeRecognition"] = (operation, hash) => {
-        check();
-        return ports.authorizeRecognition(operation, hash, check);
-      };
-      const local = Object.create(ports, {
-        // Each source lookup takes the database here, including the fresh
-        // lookup after a reservation. An in-flight write keeps its own handle.
-        db: { get() { check(); return ports.db; } },
-        authorizeRecognition: { value: authorizeRecognition },
-        currentConfiguration: { value: currentConfiguration },
-      });
+      const local = collectorOperations(ports, check);
       let reply: Response | undefined;
       let body: ReadableStream<Uint8Array> | undefined;
       try {
@@ -185,9 +170,12 @@ export async function runRecognitionCollector(ports: CatalogPublicationPorts, se
           headers: { [receiptHeader]: reply.headers.get(receiptHeader)!, "content-type": reply.headers.get("content-type")!,
             "x-answer-status": String(reply.status) },
         };
-        const result = await interruptible(deadline, () => collectorPost(selection, ports.publisher, request => {
+        const result = await interruptible(deadline, () => collectorPost(selection, local.publisher, async request => {
           check();
-          return send(request);
+          const response = await send(request);
+          // Do not open a late challenge body to sign the answer.
+          try { check(); } catch (error) { discard(response); throw error; }
+          return response;
         }, path, upload));
         discard(result);
         // A waiter can leave or another generation can win while we answer.

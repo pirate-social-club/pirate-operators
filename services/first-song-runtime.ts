@@ -8,6 +8,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { insist, jsonBody } from "../packages/community/common.ts";
 import { address } from "../packages/community/manifest-core.ts";
 import { megaethReadClient } from "../packages/community/chain.ts";
+import { collectorClient } from "./collector-operations.ts";
 import { batchedReadClient } from "../packages/community/chain-batch-limits.ts";
 import { storyReadClient } from "../packages/community/registration-chain.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
@@ -239,7 +240,12 @@ export function ownerSongRuntime(
       "recognition_deployment_profile_changed",503);
     const pin=recognitionProfile(JSON.parse(env.RECOGNITION_PROFILE_JSON));
     insist(canonical(pin)===canonical(configuration.policies.recognition) && pin.signer!==grant!.ownerWallet,"recognition_pin_changed",503);
-    runtime.catalog={db:env.DB,media:env.MEDIA,currentConfiguration,ownerAuthorization:async()=>ownerAuthorization,ownerVerification:runtime.ownerVerification,
+    // Only the collector gets a separate batch queue. Check at the actual
+    // fetch, including delayed retries and fallback from a refused batch.
+    const claimClient = (client: typeof managedChainClient, check: () => void) =>
+      collectorClient(client === managedChainClient ? batchedReadClient(observe, deployment.rpcUrl,
+        (input, init) => { check(); return fetch(input, init); }) : client, check);
+    runtime.catalog={collectorClient:claimClient,db:env.DB,media:env.MEDIA,currentConfiguration,ownerAuthorization:async()=>ownerAuthorization,ownerVerification:runtime.ownerVerification,
       posting:runtime.posting,publisher,transport:env.CATALOG_TRANSPORT,now:env.CLOCK_NOW,
       beforeCatalogDispatch:async(operation,finalFence)=>{
         const now=Math.floor((env.CLOCK_NOW ?? Date.now)()/1000);
@@ -270,6 +276,7 @@ export function ownerSongRuntime(
         // its check local to this proof, never on the shared runtime.
         const proof = check && verification ? {
           ...verification,
+          client: claimClient(verification.client, check),
           currentConfiguration() { check(); return verification.currentConfiguration(); },
         } : verification;
         const owner=await requireAuthorizedOwner(ownerAuthorization,configuration,grant!.ownerWallet,undefined,proof);
