@@ -743,6 +743,7 @@ crons:resource.Props.crons??[],assets:resource.Props.assets??null,migrations:res
     };
     const permissionless = async (
       opts: {
+        origin?: string;
         controller?: Address;
         publisher?: Address;
       } = {},
