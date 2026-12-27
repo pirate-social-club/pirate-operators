@@ -462,6 +462,12 @@ export async function validateWeb2SuccessorFeatures(
 ) {
   if (prior.ingress?.tls?.kind === "hns-primary")
     assert(successor.ingress?.tls?.kind === "hns-primary", "hns_primary_downgrade_refused");
+  // The target commits the complete entrance, including both paths and
+  // the ordered rollover pins. An update may neither add nor replace it.
+  if (successor.ingress?.tls?.kind === "hns-primary")
+    assert(prior.ingress?.tls?.kind === "hns-primary" && prior.origin === successor.origin &&
+      prior.installationId === successor.installationId && canonical(prior.ingress) === canonical(successor.ingress),
+      "hns_primary_binding_changed");
   const redirect = successor.ingress?.hnsRedirect;
   const kept = redirect !== undefined && prior.ingress?.hnsRedirect !== undefined &&
     canonical(redirect) === canonical(prior.ingress.hnsRedirect);

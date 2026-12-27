@@ -251,6 +251,12 @@ class Copy:
     def first(self):
         row = self.pass_config(1)
         policy = json.loads(self.h.get(Path(row["review"]) / "signing-request.json", row["requestSha256"]))["successorPolicyBody"]
+        facts = self.h.facts
+        if "primaryPlacement" in facts:
+            require(policy.get("installationId") == self.h.id and policy.get("origin") == facts["origin"]
+                    and same(policy.get("generation"), facts["nextGeneration"])
+                    and canonical_digest(policy.get("ingress")) == facts["primaryPlacement"]["ingressSha256"],
+                    "installed_site_changed")
         target = policy["target"]
         require("dockerBinaryTransition" not in target and target["dockerSha256"] == self.h.facts["dockerSha256"],
                 "docker_client_change_needs_its_own_operation")

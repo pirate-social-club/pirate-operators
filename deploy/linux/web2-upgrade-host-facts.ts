@@ -7,6 +7,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseInstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
+import { checkSavedWeb2Selection } from "../../apps/community-wizard/server/web2-journal.ts";
+import { redirectRecords } from "./web2-host-keys.ts";
 import { policyPrimary, verifiedPrimaryIdentity } from "./shared-ingress.ts";
 import { hash } from "./backend-state.ts";
 import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
@@ -55,6 +57,9 @@ const actions = {
     const original = verifyRecord(await readPrivateJSON<SignedRecord<Web2InstallPlan>>(
       join(policy.bindingDirectory, "web2-original.json"), MAX), boot.trust);
     const primary = policyPrimary(policy);
+    await checkSavedWeb2Selection(backend.wizardDirectory, primary && {
+      hostnameMode: "hns-primary", hostname: primary.hnsHostname,
+    }, policy.installationId);
     const { frontPort, innerPort } = await readPrivateJSON<{ frontPort: number; innerPort: number }>(boot.runtimeProfileFile, MAX);
     return {
       service: input.current, installationId: policy.installationId, origin: policy.origin, generation: policy.generation,
@@ -67,7 +72,13 @@ const actions = {
       ports: [frontPort, innerPort], controlDirectory: backend.controlDirectory, telegram: web2TelegramPolicyIsWizardManaged(policy.telegram) ? await installedTelegram(backend.wizardDirectory) : null,
       communityId: original.draft.enrollment.communityId, serverIpv4: backend.dns.serverIpv4,
       // A missing identity must not turn a primary into an optional redirect.
-      ...(primary && { hostnameMode: "hns-primary" }),
+      ...(primary && {
+        hostnameMode: "hns-primary",
+        primaryPlacement: {
+          ingressSha256: canonicalDigest(policy.ingress),
+          records: redirectRecords(primary, backend.dns.serverIpv4),
+        },
+      }),
       names: {
         hns: primary !== undefined || policy.ingress.hnsRedirect !== undefined,
         ...(primary && { primary: { name: primary.hnsHostname, ...await verifiedPrimaryIdentity(primary) } }),
