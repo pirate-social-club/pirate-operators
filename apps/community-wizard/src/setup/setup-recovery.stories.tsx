@@ -1,4 +1,5 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
+import { expect, within } from "storybook/test";
 import {
   AddDomainPage,
   ApprovalPage,
@@ -61,6 +62,11 @@ export const ConnectDomainPointsElsewhere: Story = {
 export const KeyRejected: Story = {
   name: "key-rejected",
   render: () => <StoragePage error="rejected" onBack={back} value="FBK3X9M2QW7RT5LP" />,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByLabelText(/Filebase key/)).toHaveAccessibleDescription("That key didn’t work. Copy it again.");
+    await expect(canvas.queryByText(/Create a bucket in/)).not.toBeInTheDocument();
+  },
 };
 export const StorageOtherBucket: Story = {
   name: "storage-other-bucket",

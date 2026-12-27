@@ -33,7 +33,7 @@ const CODE_ERRORS = {
 export function CodePage(props: FieldPageProps & { error?: keyof typeof CODE_ERRORS }) {
   return (
     <SetupShell>
-      <SetupHeading line="It’s shown on your server." title="Enter your setup code" />
+      <SetupHeading line={props.error ? undefined : "It’s shown on your server."} title="Enter your setup code" />
       <SetupField
         autocomplete="one-time-code"
         error={props.error && CODE_ERRORS[props.error]}
@@ -623,7 +623,7 @@ export const APPROVALS = {
   activate: {
     title: "Turn on Study, Karaoke and Dance",
     index: 4,
-    effect: "Your site is open, but nobody can post yet. This turns on posting, and lets this server save Study, Karaoke and Dance results.",
+    effect: "Turns on posting, and saves Study, Karaoke and Dance results.",
   },
 } as const;
 
