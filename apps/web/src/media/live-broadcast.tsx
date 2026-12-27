@@ -1078,12 +1078,12 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     </Button>
   );
   /** It takes the place of Go live, and the focus that went with it. */
-  const endLiveAction = (mobile: boolean) => (
+  const endLiveAction = (shape: string) => (
     <Button
       ref={(button: HTMLElement) => queueMicrotask(() => {
         if (button.isConnected && document.activeElement === document.body) button.focus({ preventScroll: true });
       })}
-      class={actionClass(mobile)}
+      class={shape}
       onClick={(event) => askToEnd(event.currentTarget)}
       size="lg"
       type="button"
@@ -1152,14 +1152,21 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       <Show when={chat()}>
         <div class={`pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/65 to-transparent ${chatView.writing() ? "h-[90%]" : "h-[66%]"}`} aria-hidden="true" />
       </Show>
-      <header class="absolute inset-x-0 top-0 z-20 flex items-start justify-between pe-1 ps-4 pt-[calc(env(safe-area-inset-top)+0.5rem)]">
+      {/* Over the chat, and only its buttons take a touch. */}
+      <header class={`absolute inset-x-0 top-0 ${chat() ? "pointer-events-none z-30 *:pointer-events-auto" : "z-20"} flex items-start justify-between pe-1 ps-4 pt-[calc(env(safe-area-inset-top)+0.5rem)]`}>
         <Show when={broadcast()} fallback={
           <Button aria-label={words.closeSetup} class="mt-1.5 size-11 rounded-full p-0 text-white hover:bg-white/10"
             disabled={busy()} onClick={(event) => close(event.currentTarget)} type="button" variant="ghost">
             <IconX class="size-[22px]" />
           </Button>
         }>
-          <div class="pt-3">{runningTime()}</div>
+          {/* With a chat the bottom is for writing, so End live stands up here. */}
+          <Show when={props.chat} fallback={<div class="pt-3">{runningTime()}</div>}>
+            <div class="flex items-center gap-3 pt-1.5">
+              {runningTime()}
+              {endLiveAction("h-11 rounded-full px-4")}
+            </div>
+          </Show>
         </Show>
         <div class="flex flex-col items-center gap-2">
           {flipButton()}
@@ -1175,15 +1182,20 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         </div>
       </Show>
       {liveStatus()}
-      <div class="absolute inset-x-0 bottom-0 z-20 grid gap-4 px-4 pb-[calc(env(safe-area-inset-bottom)+2rem)]">
+      {/* The messages give way to the row at the top and leave the buttons their
+          side. In a low window the field, over a keyboard, does so too. */}
+      <div
+        class={`absolute inset-x-0 bottom-0 z-20 gap-4 px-4 ${chat()
+          ? "flex max-h-[calc(100%-env(safe-area-inset-top,0px)-4rem)] flex-col justify-end [@media(max-height:500px)]:me-16"
+          : "grid pb-[calc(env(safe-area-inset-bottom)+2rem)]"}`}
+        style={chat() ? { "padding-bottom": keyboard() ? `${keyboard() + 12}px` : "calc(env(safe-area-inset-bottom, 0px) + 1.25rem)" } : {}}
+      >
         {switchLine()}
         <Show when={chat()}>
           {(shown) => (
-            // End live keeps its place, so a phone's keyboard covers it. The field stays above both.
-            <div class="grid min-w-0 gap-4" data-live-chat
-              style={{ "margin-bottom": `max(0px, calc(${keyboard()}px - 5.25rem - env(safe-area-inset-bottom, 0px)))` }}>
+            <div class="flex min-h-0 min-w-0 flex-col justify-end gap-4" data-live-chat>
               <LiveChatMessages chat={shown()} picture view={chatView} words={chatWords}
-                class="max-h-[min(16.5rem,35dvh)] pe-16 pt-6 [mask-image:linear-gradient(transparent,black_1.5rem)]" />
+                class="me-16 max-h-[min(16.5rem,35dvh)] pt-6 [mask-image:linear-gradient(transparent,black_1.5rem)] [@media(max-height:500px)]:me-0" />
               <LiveChatField chat={shown()} picture view={chatView} words={chatWords} />
             </div>
           )}
@@ -1197,7 +1209,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
             {goLiveAction(true)}
           </div>
         }>
-          {endLiveAction(true)}
+          <Show when={!props.chat}>{endLiveAction(actionClass(true))}</Show>
         </Show>
       </div>
     </section>
@@ -1247,7 +1259,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
                 {goLiveAction(false)}
               </div>
             }>
-              {endLiveAction(false)}
+              {endLiveAction(actionClass(false))}
             </Show>
           </div>
         </section>

@@ -92,6 +92,8 @@ export function LiveWatchPage(props: {
       (playerLost() && !current.interrupted && measurements().firstPictureMs !== undefined));
   };
   const [farBack, setFarBack] = createSignal(false);
+  /** The picture runs late, in either player. Only the chat asks. */
+  const [late, setLate] = createSignal(false);
   // Only a live can be behind live: a replay stands wherever its viewer left it.
   const behindLive = () => farBack() && broadcast()?.state === "live";
   // What the page draws in place of the browser's own controls.
@@ -196,7 +198,6 @@ export function LiveWatchPage(props: {
         focusRetryOnUnavailable = false;
       }
       setState(nextState);
-      noteBehindLive();
     } catch (error) {
       if (disposed) return;
       // Reads go on: a live that is still being set up answers this as well.
@@ -207,6 +208,8 @@ export function LiveWatchPage(props: {
       }
     } finally {
       reading = false;
+      // Also after a read that failed: the chat may still be coming in.
+      if (!disposed) noteBehindLive();
       if (retryRequested && !disposed) {
         retryRequested = false;
         void readBroadcast(true);
@@ -328,11 +331,22 @@ export function LiveWatchPage(props: {
     const target = Math.max(seekable.start(last), seekable.end(last) - 12);
     if (Number.isFinite(target) && target > media.currentTime) media.currentTime = target;
   };
-  // hls.js returns to the live edge by itself. The phone's own player stays
-  // where the viewer paused or went back to, so there the page offers the way.
-  const noteBehindLive = () => setFarBack(
-    !hls && !!video && video.seekable?.length > 0 && !video.ended &&
-    measurements().firstPictureMs !== undefined && farBehind(video));
+  let stoodAt = -1;
+  let stoodSinceMs = 0;
+  const noteBehindLive = () => {
+    const watching = !!video && !video.ended && measurements().firstPictureMs !== undefined;
+    const far = watching && (!!hls || video!.seekable?.length > 0) && farBehind(video!);
+    // hls.js returns to the live edge by itself. The phone's own player stays
+    // where the viewer paused or went back to, so there the page offers the way.
+    setFarBack(!hls && far);
+    if (video && (video.paused || video.currentTime !== stoodAt)) {
+      stoodAt = video.currentTime;
+      stoodSinceMs = performance.now();
+    }
+    // Twelve seconds behind at best, a picture that stands still for eight is as
+    // late as one twenty behind, also while the playlist itself does not grow.
+    setLate(far || (watching && performance.now() - stoodSinceMs >= 8_000));
+  };
   const backToLive = () => {
     if (!video) return;
     viewerPaused = false;
@@ -366,6 +380,7 @@ export function LiveWatchPage(props: {
       return;
     }
     if (!video.paused && !farBehind(video)) return;
+    setLate(farBehind(video));
     // Resume where the viewer is at once, and move only after a fresh read.
     void play();
     void rejoinLive(video, hls);
@@ -591,16 +606,28 @@ export function LiveWatchPage(props: {
   createEffect(line, (shownLine) => { if (!shownLine) setHeld(false); });
   /** Nothing moves until the viewer presses Play. */
   const stopped = () => paused() || refused();
-  /** Whoever is behind the live would read what is still to come. Nobody loses
-   * the field while they write in it. */
+  /** Whoever is behind the live would read what is still to come, also while
+   * they write. What they wrote waits in chatView until the chat is back. */
   const chatting = () => !!props.chat && !full() && state() === "ready" && broadcast()?.state === "live" &&
-    (chatView.writing() || !(behindLive() || stopped()));
+    !(late() || stopped());
   const chat = () => chatting() && chatView.open() ? props.chat : undefined;
   const chatBeside = () => wide() && roomy() ? chat() : undefined;
   const chatOver = () => chatBeside() ? undefined : chat();
   /** On a phone the host is then one line at the top, and the title gives way. */
   const chatOnPhone = () => !!chatOver() && !wide();
   const writing = () => chatOnPhone() && chatView.writing();
+  const offersSound = () => muted() && !soundChosen() && !held() && !writing();
+  const chatFoot = () => writing() && keyboard() ? `${keyboard() + 12}px` : "calc(env(safe-area-inset-bottom, 0px) + 20px)";
+  // What stands in the middle of the picture moves up when the chat reaches it.
+  let chatBox: HTMLDivElement | undefined;
+  const [chatHeight, setChatHeight] = createSignal(0);
+  createEffect(() => !!chatOver() && !!broadcast(), (shownChat) => {
+    if (!shownChat || !chatBox) return;
+    const box = chatBox;
+    const sized = new ResizeObserver(() => setChatHeight(box.offsetHeight));
+    sized.observe(box);
+    return () => sized.disconnect();
+  });
   // While a finger moves the line only the picture, the line and the time show.
   const bare = () => held() && !wide();
   const controls = () => wide() && (pointed() || stopped() || held());
@@ -676,7 +703,7 @@ export function LiveWatchPage(props: {
   );
   const micOffMark = (current: () => PublicLiveBroadcastView) => (
     <Show when={state() === "ready" && !reconnecting() && current().micOff}>
-      <p role="status" {...words} class="flex h-[26px] items-center gap-[5px] rounded-full bg-black/55 px-2.5 text-[13px] font-semibold leading-4">
+      <p role="status" {...words} class="flex h-[26px] shrink-0 items-center gap-[5px] rounded-full bg-black/55 px-2.5 text-[13px] font-semibold leading-4">
         <span aria-hidden="true" class="relative grid size-3.5 place-items-center">
           <IconMicrophone class="size-3.5" />
           <span class="absolute h-4 w-px -rotate-45 bg-current" />
@@ -759,7 +786,7 @@ export function LiveWatchPage(props: {
       <Match when={buffering() && !held()}>
         <span class="size-10 animate-spin rounded-full border-4 border-white/20 border-t-white" aria-hidden="true" />
       </Match>
-      <Match when={muted() && !soundChosen() && !held() && !writing()}>
+      <Match when={offersSound()}>
         <Button class={cn(pill, "h-12 px-[18px] hover:bg-black/80")} {...words} onClick={() => setSound(false)} type="button" variant="ghost">
           <Drawn d={SOUND_OFF} class="size-5" />
           {t("tapForSound")}
@@ -928,7 +955,8 @@ export function LiveWatchPage(props: {
                         });
                     }}
                   />
-                  <div class={cn("pointer-events-none absolute inset-0 z-20 grid place-items-center px-6 text-center", liveEnded() && "bg-black/65")}>
+                  <div class={cn("pointer-events-none absolute inset-0 z-20 grid place-items-center px-6 text-center", liveEnded() && "bg-black/65")}
+                    style={chatOver() ? { bottom: `max(0px, calc(2 * (${chatFoot()} + ${chatHeight() + 32}px) - 100%))` } : {}}>
                     {middle(current)}
                   </div>
                   <Show when={current().state === "live" && !current().interrupted && !reconnecting() && picture()}>
@@ -1017,12 +1045,17 @@ export function LiveWatchPage(props: {
                   </Show>
                   <div
                     {...words}
-                    class={cn("absolute left-4 z-20 flex flex-col items-start gap-4", chatOnPhone() && !writing() ? "right-20" : "right-4")}
+                    ref={(element) => { chatBox = element; }}
+                    class={cn("absolute left-4 z-20 flex flex-col items-start justify-end gap-4", chatOnPhone() && !writing() ? "right-20" : "right-4")}
                     data-live-chat
-                    style={{ bottom: writing() && keyboard() ? `${keyboard() + 12}px` : "calc(env(safe-area-inset-bottom, 0px) + 20px)" }}
+                    style={{
+                      bottom: chatFoot(),
+                      // In a low window the messages give way to the row at the top and to the sound button.
+                      "max-height": `calc(100% - ${chatFoot()} - ${wide() ? "4.5rem" : "env(safe-area-inset-top, 0px) - 3.5rem"} - ${offersSound() ? 4 : 0}rem)`,
+                    }}
                   >
                     {micOffMark(current)}
-                    <Show when={wide()}>{hostName("text-lg leading-7")}</Show>
+                    <Show when={wide()}>{hostName("shrink-0 text-lg leading-7")}</Show>
                     <LiveChatMessages
                       chat={props.chat!}
                       class="max-h-[min(16.5rem,35dvh)] w-full pt-6 [mask-image:linear-gradient(transparent,black_1.5rem)]"

@@ -105,6 +105,15 @@ const checks = [
   ["live-flows-broadcast--desktop-preview", 1280],
   ["live-flows-broadcast--desktop-live", 1280],
   ["live-flows-broadcast--desktop-ended", 1280],
+  ["live-screens-watch--chat", 390],
+  ["live-screens-watch--chat-writing", 390],
+  ["live-screens-watch--chat-signed-out", 390],
+  ["live-screens-watch--chat-arabic", 390],
+  ["live-screens-watch--chat-sideways", 568],
+  ["live-screens-watch--computer-chat", 1280],
+  ["live-flows-broadcast--mobile-chat-writing", 390],
+  ["live-flows-broadcast--sideways-chat", 568],
+  ["live-flows-broadcast--desktop-chat", 1280],
   ["live-flows-storage-payment--host-shares-link", 390],
   ["live-flows-storage-payment--submitted-after-reload", 390],
   ["live-flows-storage-payment--mined-receipt", 390],
@@ -282,6 +291,18 @@ async function verifySeeking(page) {
   await expect(thumb).toHaveAttribute("aria-valuenow", "0");
 }
 
+// A press fails here when anything else lies over the middle of the button.
+async function verifySidewaysLive(page, presses) {
+  const log = page.getByRole("log", { name: "Chat" });
+  await expect(log.locator("[data-live-chat-message]")).toHaveCount(50);
+  const press = (name) => page.getByRole("button", { name, exact: true }).click({ timeout: 5000 });
+  await presses(press);
+  await press("Hide chat");
+  await expect(log).toHaveCount(0);
+  await press("Show chat");
+  await expect(log).toBeVisible();
+}
+
 const server = await preview({
   configFile: false,
   build: { outDir: root },
@@ -293,7 +314,7 @@ try {
   const origin = "http://127.0.0.1:" + server.httpServer.address().port;
   browser = await chromium.launch();
   for (const [id, width, trigger, avatar, lang] of checks) {
-    const page = await browser.newPage({ viewport: { width, height: width === 390 ? 844 : 900 } });
+    const page = await browser.newPage({ viewport: { width, height: { 390: 844, 568: 320 }[width] ?? 900 } });
     const label = avatar ? id + " " + avatar.theme : lang ? id + " " + lang : id;
     page.on("pageerror", (error) => failures.push(label + ": " + error.message));
     await page.addInitScript(installAuditChannel);
@@ -334,6 +355,18 @@ try {
       if (id === "shell-parts-playback-controls--paused") await verifySeeking(page);
       if (id === "shell-flows-nowplayingbar-planned--browsing") await verifySongFocus(page);
       if (id === "shell-flows-nowplayingbar-planned--playback-failure") await verifyPlayerRecovery(page);
+      if (id === "live-screens-watch--chat-sideways") await verifySidewaysLive(page, async (press) => {
+        await press("Tap for sound");
+        await expect(page.locator("video")).toHaveJSProperty("muted", false);
+      });
+      if (id === "live-flows-broadcast--sideways-chat") {
+        await verifySidewaysLive(page, async (press) => {
+          await press("Turn microphone off");
+          await press("Turn microphone on");
+        });
+        await page.getByRole("button", { name: "End live", exact: true }).click({ timeout: 5000 });
+        await expect(page.getByRole("dialog")).toBeVisible();
+      }
       if (id.endsWith("-arabic")) {
         const overflow = await page.evaluate(
           () => document.documentElement.scrollWidth > document.documentElement.clientWidth,

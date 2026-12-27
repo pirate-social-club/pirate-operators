@@ -200,6 +200,7 @@ const meta = {
     viewport: {
       options: {
         watchPhone: { name: "Watch phone", styles: { width: "390px", height: "844px" } },
+        watchSideways: { name: "Watch phone held sideways", styles: { width: "568px", height: "320px" } },
         watchDesktop: { name: "Watch desktop", styles: { width: "1280px", height: "900px" } },
       },
     },
@@ -479,7 +480,7 @@ function WatchWithChat(props: {
     </>
   );
 }
-const withChat = (viewport: "watchPhone" | "watchDesktop", options?: Parameters<typeof localChat>[0], state: Parameters<typeof replay>[0] = "playing"): Story => ({
+const withChat = (viewport: "watchPhone" | "watchSideways" | "watchDesktop", options?: Parameters<typeof localChat>[0], state: Parameters<typeof replay>[0] = "playing"): Story => ({
   globals: { viewport: { value: viewport } },
   beforeEach: replay(state),
   render: () => <WatchWithChat options={options} />,
@@ -589,6 +590,17 @@ export const ChatNotInReplay: Story = {
     await canvas.findByRole("slider", { name: "Position" }, { timeout: 5_000 });
     await expect(canvas.queryByRole("log")).toBeNull();
     await expect(canvas.queryByRole("button", { name: /chat/ })).toBeNull();
+  },
+};
+
+/** A small phone held sideways, with the longest chat: sound can still be turned on. */
+export const ChatSideways: Story = {
+  ...withChat("watchSideways", { full: true }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await field(canvas);
+    await expect(canvas.getByRole("log", { name: "Chat" }).querySelectorAll("[data-live-chat-message]")).toHaveLength(50);
+    await expect(canvas.getByRole("button", { name: "Tap for sound" })).toBeVisible();
   },
 };
 

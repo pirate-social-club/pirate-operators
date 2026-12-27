@@ -17,6 +17,8 @@ export function localChat(options: {
   /** Names the host by account only, as before the server marks them. */
   readonly hostId?: string;
   readonly empty?: boolean;
+  /** The most that is ever shown: 50. */
+  readonly full?: boolean;
   readonly signedOut?: boolean;
   readonly answer?: "too-fast" | "failed";
 } = {}) {
@@ -29,7 +31,7 @@ export function localChat(options: {
     text,
   });
   const [messages, setMessages] = createSignal<readonly LiveChatMessage[]>(
-    options.empty ? [] : said.map(([name, text]) => message(name, text)));
+    options.empty ? [] : Array.from({ length: options.full ? 10 : 1 }, () => said).flat().map(([name, text]) => message(name, text)));
   const [access, setAccess] = createSignal<ReturnType<LiveChat["access"]>>(options.signedOut ? "signed-out" : "ready");
   const sent: string[] = [];
   const say = (name: string, text: string) => setMessages((before) => [...before, message(name, text)].slice(-50));

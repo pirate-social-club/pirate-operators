@@ -1,0 +1,209 @@
+// What is said now would give away what comes next to somebody whose picture
+// stands still or runs late. Typing does not change that, and nothing that was
+// typed may be lost or sent by itself.
+import { render } from "@solidjs/web";
+import { createSignal, flush } from "solid-js";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import type { LiveChat, LiveChatMessage } from "../src/media/live-chat.tsx";
+import { LiveWatchPage } from "../src/media/live-watch.tsx";
+
+const { FakeHls, players } = vi.hoisted(() => {
+  type Listener = (event: string, data: unknown) => void;
+  const players: FakeHls[] = [];
+  class FakeHls {
+    static readonly Events = {
+      ERROR: "hlsError", LEVEL_UPDATED: "hlsLevelUpdated", DESTROYING: "hlsDestroying", FRAG_BUFFERED: "hlsFragBuffered",
+    };
+    static isSupported() { return true; }
+    readonly config = { maxBufferHole: 0.1 };
+    readonly playingDate = null;
+    readonly maxLatency = 20;
+    readonly listeners = new Map<string, Listener[]>();
+    latestLevelDetails: { live: boolean; edge: number; fragments: never[] } | null = null;
+    liveSyncPosition: number | null = null;
+    constructor() { players.push(this); }
+    on(event: string, listener: Listener) { this.listeners.set(event, [...(this.listeners.get(event) ?? []), listener]); }
+    emit(event: string, data?: unknown) { for (const listener of this.listeners.get(event) ?? []) listener(event, data); }
+    loadSource() {}
+    startLoad() {}
+    attachMedia() {}
+    destroy() { this.emit(FakeHls.Events.DESTROYING); this.listeners.clear(); }
+  }
+  return { FakeHls, players };
+});
+vi.mock("hls.js", () => ({ default: FakeHls }));
+
+const postId = "0x" + "a".repeat(64);
+let dispose: (() => void) | undefined;
+beforeEach(() => vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} }));
+afterEach(() => {
+  dispose?.();
+  dispose = undefined;
+  players.length = 0;
+  document.body.replaceChildren();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+/** A viewer 12 seconds behind the edge, as both players hold them, with a chat. */
+async function watch(kind: "hls" | "native") {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
+  if (kind === "native") {
+    vi.spyOn(FakeHls, "isSupported").mockReturnValue(false);
+    vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockReturnValue("maybe");
+    vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  }
+  vi.stubGlobal("fetch", vi.fn(async () => ({
+    ok: true,
+    json: async () => ({ broadcast: { title: "Watch", playlistPath: "live.m3u8", postId, state: "live", replayUntilMs: Number.MAX_SAFE_INTEGER } }),
+  })));
+  const at = { time: 88, edge: 100, paused: false };
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async function (this: HTMLMediaElement) {
+    if (!at.paused) return;
+    at.paused = false;
+    this.dispatchEvent(new Event("playing"));
+  });
+  const [messages, setMessages] = createSignal<readonly LiveChatMessage[]>([{ id: "1", authorId: "kite", name: "kite.pirate", text: "Hello" }]);
+  let answer: ((result: "sent" | "failed") => void) | undefined;
+  const send = vi.fn(() => new Promise<"sent" | "failed">((resolve) => { answer = resolve; }));
+  const chat: LiveChat = { messages, access: () => "ready", send, signIn: () => {} };
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveWatchPage chat={chat} postId={postId} />, host);
+  const settle = async (ms = 0) => { await vi.advanceTimersByTimeAsync(ms); flush(); };
+  await settle();
+  const video = host.querySelector("video")!;
+  Object.defineProperties(video, {
+    currentTime: { configurable: true, get: () => at.time, set: (next: number) => { at.time = next; } },
+    seekable: { configurable: true, get: () => ({ length: 1, start: () => 0, end: () => at.edge }) },
+    buffered: { configurable: true, get: () => ({ length: 0 }) },
+    readyState: { configurable: true, get: () => 4 },
+    paused: { configurable: true, get: () => at.paused },
+  });
+  const edge = (next: number) => {
+    at.edge = next;
+    if (kind !== "hls") return;
+    players[0]!.latestLevelDetails = { live: true, edge: next, fragments: [] };
+    players[0]!.liveSyncPosition = next - 12;
+    players[0]!.emit(FakeHls.Events.LEVEL_UPDATED);
+  };
+  const tell = (...events: string[]) => { for (const event of events) video.dispatchEvent(new Event(event)); flush(); };
+  edge(100);
+  tell("loadeddata", "playing", "timeupdate");
+  const field = () => host.querySelector<HTMLInputElement>("input[name=live-chat]");
+  const button = (name: string) => [...host.querySelectorAll("button")].find((node) => (node.getAttribute("aria-label") ?? node.textContent?.trim()) === name);
+  return {
+    at, send, settle, edge, tell, field, button,
+    answer: async (result: "sent" | "failed") => { answer!(result); await settle(); },
+    log: () => host.querySelector("[role=log]")?.textContent ?? null,
+    say: (text: string) => { setMessages((before) => [...before, { id: text, authorId: "tide", name: "tide.pirate", text }]); flush(); },
+    write: (text: string) => {
+      field()!.focus();
+      field()!.value = text;
+      field()!.dispatchEvent(new Event("input", { bubbles: true }));
+      flush();
+      expect(document.activeElement).toBe(field());
+    },
+  };
+}
+
+test.each(["hls", "native"] as const)("a pause hides the chat from somebody who is typing, and Play brings the text back (%s)", async (kind) => {
+  const ui = await watch(kind);
+  ui.write("Is the album out too?");
+  ui.at.paused = true;
+  ui.tell("pause");
+  ui.say("They play Harbor Lights now");
+  expect(ui.log()).toBeNull();
+  expect(ui.field()).toBeNull();
+  expect(ui.button("Send")).toBeUndefined();
+  ui.button("Play")!.click();
+  await ui.settle();
+  expect(ui.log()).toContain("They play Harbor Lights now");
+  expect(ui.field()!.value).toBe("Is the album out too?");
+  expect(ui.send).not.toHaveBeenCalled();
+});
+
+test("a follower that stands still while the live goes on loses the chat until it has caught up", async () => {
+  const ui = await watch("hls");
+  ui.write("Is the album out too?");
+  // Without data the player reports nothing more: only the page's own reads go on.
+  ui.edge(130);
+  await ui.settle(2_000);
+  ui.say("They play Harbor Lights now");
+  expect(ui.log()).toBeNull();
+  // hls.js finds its own way back, so the page offers none.
+  expect(ui.button("Back to live")).toBeUndefined();
+  ui.at.time = 118;
+  ui.tell("seeked");
+  expect(ui.log()).toContain("They play Harbor Lights now");
+  expect(ui.field()!.value).toBe("Is the album out too?");
+  expect(ui.send).not.toHaveBeenCalled();
+});
+
+test.each(["hls", "native"] as const)("a picture that stands still hides the chat, even while the playlist does not grow either (%s)", async (kind) => {
+  const ui = await watch(kind);
+  ui.write("Is the album out too?");
+  // A short wait is no reason to close somebody's keyboard.
+  await ui.settle(6_000);
+  expect(document.activeElement).toBe(ui.field());
+  await ui.settle(4_000);
+  ui.say("They play Harbor Lights now");
+  expect(ui.log()).toBeNull();
+  expect(ui.button("Back to live")).toBeUndefined();
+  ui.at.time += 1;
+  ui.tell("timeupdate");
+  expect(ui.log()).toContain("They play Harbor Lights now");
+  expect(ui.field()!.value).toBe("Is the album out too?");
+  expect(ui.send).not.toHaveBeenCalled();
+});
+
+test("the picture is still watched while the page's own reads fail", async () => {
+  const ui = await watch("hls");
+  ui.write("Is the album out too?");
+  vi.stubGlobal("fetch", vi.fn(async () => { throw new TypeError("Failed to fetch"); }));
+  await ui.settle(10_000);
+  expect(ui.log()).toBeNull();
+  expect(ui.send).not.toHaveBeenCalled();
+});
+
+test("a jump that hls.js makes with the new edge leaves the field alone", async () => {
+  const ui = await watch("hls");
+  ui.write("Is the album out too?");
+  const field = ui.field();
+  ui.edge(112);
+  ui.at.time = 100;
+  ui.tell("seeking", "timeupdate", "seeked");
+  await ui.settle(2_000);
+  expect(ui.field()).toBe(field);
+  expect(document.activeElement).toBe(field);
+});
+
+test("on the phone's own player the chat goes when it falls behind, and comes back with Back to live", async () => {
+  const ui = await watch("native");
+  ui.write("Is the album out too?");
+  ui.edge(130);
+  ui.tell("timeupdate");
+  expect(ui.log()).toBeNull();
+  ui.button("Back to live")!.click();
+  await ui.settle();
+  expect(ui.at.time).toBe(118);
+  expect(ui.field()!.value).toBe("Is the album out too?");
+  expect(ui.send).not.toHaveBeenCalled();
+});
+
+test.each([["failed", "Is the album out too?"], ["sent", ""]] as const)("an answer that comes while the chat is hidden counts (%s)", async (result, left) => {
+  const ui = await watch("native");
+  ui.write("Is the album out too?");
+  ui.button("Send")!.click();
+  await ui.settle();
+  expect(ui.send).toHaveBeenCalledTimes(1);
+  ui.at.paused = true;
+  ui.tell("pause");
+  expect(ui.field()).toBeNull();
+  await ui.answer(result);
+  ui.button("Play")!.click();
+  await ui.settle();
+  expect(ui.field()!.value).toBe(left);
+  expect(ui.button("Send") !== undefined).toBe(left !== "");
+  expect(ui.send).toHaveBeenCalledTimes(1);
+});

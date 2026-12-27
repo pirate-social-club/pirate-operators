@@ -1,4 +1,5 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
+import { untrack } from "solid-js";
 import { expect, userEvent, waitFor, within } from "storybook/test";
 import { localChat } from "../../test/live-chat-fixture.ts";
 import { inArabic } from "../../test/story-language.ts";
@@ -84,8 +85,8 @@ function ports(): LiveBroadcastPorts {
 type Failure = "no-camera" | "camera-busy" | "switch" | "upload" | "reconnecting" | "encoder" | "no-replay" | "takeover" | "expired" | "ended" | "camera" | "start" | "resume" | "resume-encoder";
 /** The page before was closed or reloaded, and the server still holds its live. */
 const resumable: ActiveLiveHost = { id: broadcast.id, title: broadcast.title, revision: 1, interrupted: true };
-function LiveBroadcastFixture(props: { failure?: Failure; paid?: boolean; chat?: boolean }) {
-  const local = localChat({ as: "harbor.pirate" });
+function LiveBroadcastFixture(props: { failure?: Failure; paid?: boolean; chat?: boolean | "full" }) {
+  const local = localChat({ as: "harbor.pirate", full: untrack(() => props.chat === "full") });
   return (
     <main class="min-h-dvh w-full bg-background text-foreground md:grid md:place-items-center md:p-8">
       <h1 class="sr-only">Broadcast studio</h1>
@@ -167,6 +168,7 @@ const meta = {
     viewport: {
       options: {
         livePhone: { name: "Live phone", styles: { width: "390px", height: "844px" } },
+        liveSideways: { name: "Live phone held sideways", styles: { width: "568px", height: "320px" } },
         liveLow: { name: "Live low window", styles: { width: "1280px", height: "480px" } },
         liveDesktop: { name: "Live desktop", styles: { width: "1280px", height: "900px" } },
       },
@@ -496,7 +498,10 @@ export const MobileChat: Story = {
   play: async ({ canvasElement }) => {
     const canvas = await goLive(canvasElement);
     await expect(within(canvas.getByRole("log", { name: "Chat" })).getByText("Host")).toBeVisible();
-    await expect(labels(canvas)).toEqual(["Flip camera", "Turn microphone off", "Hide chat", "End live"]);
+    // The bottom is for writing: End live stands beside the running time.
+    await expect(labels(canvas)).toEqual(["End live", "Flip camera", "Turn microphone off", "Hide chat"]);
+    const end = canvas.getByRole("button", { name: "End live" }).getBoundingClientRect();
+    await expect(end.bottom).toBeLessThan(80);
   },
 };
 export const MobileChatWriting: Story = {
@@ -522,6 +527,14 @@ export const MobileChatHidden: Story = {
     await expect(canvas.queryByRole("log")).toBeNull();
     await expect(canvasElement.querySelector("video")).toBe(video);
     await expect(end.getBoundingClientRect().top).toBe(top);
+  },
+};
+/** A small phone held sideways, with the longest chat: every control can still be pressed. */
+export const SidewaysChat: Story = {
+  name: "Sideways chat", globals: { viewport: { value: "liveSideways" } }, args: { chat: "full" },
+  play: async ({ canvasElement }) => {
+    const canvas = await goLive(canvasElement);
+    await expect(canvas.getByRole("log", { name: "Chat" }).querySelectorAll("[data-live-chat-message]")).toHaveLength(50);
   },
 };
 export const DesktopChat: Story = {
