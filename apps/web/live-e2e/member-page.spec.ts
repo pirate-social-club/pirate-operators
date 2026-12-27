@@ -1200,34 +1200,117 @@ for (const activity of ["study", "sing"]) {
   });
 }
 
-test("a stalled capabilities 404 survives the practice deadline until a tap", async ({ page }) => {
-  test.setTimeout(45_000);
-  const visitor = await practicePhone(page, true);
+const fullCaps = origin + "/api/capabilities";
+const quickCaps = fullCaps + "/opening";
+
+function practiceCounts(page: Page) {
   const loads = documents(page);
-  const url = host + "/?study=" + catalogPostId;
-  const full = origin + "/api/capabilities";
-  let requests = 0;
-  await page.route(full, route => ++requests === 1 ? route.fulfill({
-    status: 404, headers: openingHeaders, contentType: "application/json", body: '{"error":',
-  }) : route.fallback());
-  await stallRefusal(page, full, 404);
-  const quick = page.waitForResponse(full + "/opening");
-  await page.goto(url);
-  expect((await quick).status()).toBe(502);
-  await expect(page.locator("html")).toHaveAttribute("data-refused", /application\/json/);
-  // Let the native practice timeout fire before the later request timer.
-  await Promise.all([expect(again(page)).toBeVisible({ timeout: 30_000 }), pause(26_000)]);
+  const full = observeReads(page, fullCaps), quick = observeReads(page, quickCaps);
+  const probes = observeReads(page, origin + probe);
+  return () => ({ full: full.started, quick: quick.started, documents: loads(), probes: probes.started });
+}
+
+for (const activity of ["study", "sing"]) {
+  for (const fault of ["deadline", "quick", "community", "older song", "chain"] as const) {
+    test(activity + " keeps a capabilities 404 until a tap, " + fault, async ({ page }) => {
+      test.setTimeout(50_000);
+      const native = fault === "deadline" || fault === "chain";
+      if (!native) await page.clock.install();
+      const visitor = await practicePhone(page, fault !== "older song");
+      const counts = practiceCounts(page);
+      const url = host + "/?" + activity + "=" + (fault === "older song" ? olderId : catalogPostId);
+      const headers = openingHeaders;
+      const quick = page.waitForResponse(quickCaps);
+      const refused = page.waitForResponse(response => response.status() === 404 &&
+        response.url() === (fault === "quick" ? quickCaps : fullCaps));
+      if (fault === "deadline") await stallRefusal(page, fullCaps, 404);
+      if (fault === "community") await page.route(origin + communityRead, async route => {
+        await Promise.all([quick, refused]);
+        await route.fulfill({ headers, status: 502 });
+      }, { times: 1 });
+      // A quick success starts the older lookup before the full refusal arrives.
+      const older = origin + "/api/public/posts/" + olderId;
+      const lookup = fault === "older song" ? page.waitForRequest(older) : undefined;
+      if (lookup) await page.route(older, async route => {
+        if (counts().documents > 1) return route.fulfill({ headers, json: packedSong(olderId) });
+        await refused;
+        await route.fulfill({ headers, status: 502 });
+      });
+      await page.route(fault === "quick" ? quickCaps : fullCaps, async route => {
+        await lookup;
+        await route.fulfill({ status: 404, headers, contentType: "application/json",
+          body: fault === "deadline" ? '{"error":' : '{"error":"unavailable"}' });
+      }, { times: 1 });
+      if (fault === "chain") await page.route(fullCaps, route => route.fulfill({
+        headers, status: 503, json: { error: "community_authority_unavailable" },
+      }), { times: 1 });
+
+      await page.goto(url);
+      expect((await quick).status()).toBe(fault === "quick" ? 404 : lookup ? 200 : 502);
+      await refused;
+      if (fault === "deadline")
+        await expect(page.locator("html")).toHaveAttribute("data-refused", /application\/json/);
+      // The native practice signal expires before the later request timer.
+      // After a chain wait the refusal arrives at 15s and the next tick is at 30s.
+      await Promise.all([expect(again(page)).toBeVisible({ timeout: 30_000 }),
+        pause(fault === "deadline" ? 26_000 : fault === "chain" ? 16_000 : 0)]);
+      visitor.restore();
+      if (native) await pause(5000);
+      else {
+        await page.clock.fastForward(26_000);
+        await page.clock.fastForward(5000);
+        await pause(300);
+      }
+      const full = fault === "chain" ? 2 : 1;
+      console.log("practice 404", activity, fault, counts());
+      expect(counts()).toEqual({ full, quick: 1, documents: 1, probes: 0 });
+      await again(page).tap();
+      await expect(page.getByText("Sign in to " + activity, { exact: true })).toBeVisible();
+      await expect(page).toHaveURL(url);
+      await expect.poll(counts).toEqual({ full: full + 1, quick: 2, documents: 2, probes: 0 });
+      expect(visitor.reads).not.toContain(probe);
+    });
+  }
+
+  test(activity + " opens on full success despite a quick refusal", async ({ page }) => {
+    await practicePhone(page);
+    const counts = practiceCounts(page);
+    await page.route(quickCaps, route => route.fulfill({ headers: openingHeaders, status: 404 }));
+    const quick = page.waitForResponse(quickCaps);
+    await page.route(fullCaps, async route => { await quick; await route.fallback(); });
+    await page.goto(host + "/?" + activity + "=" + catalogPostId);
+    await expect(page.getByText("Sign in to " + activity, { exact: true })).toBeVisible();
+    expect(counts()).toEqual({ full: 1, quick: 1, documents: 1, probes: 0 });
+  });
+}
+
+test("a quick refusal during a recovery probe prevents a practice reload", async ({ page }) => {
+  await page.clock.install();
+  const visitor = await practicePhone(page, true);
+  const counts = practiceCounts(page);
+  const checking = page.waitForRequest(origin + probe);
+  await stallRefusal(page, quickCaps, 404);
+  await page.route(quickCaps, async route => {
+    await checking;
+    await route.fulfill({ headers: openingHeaders, status: 404, contentType: "application/json", body: '{"error":' });
+  }, { times: 1 });
+  await page.route(origin + probe, async route => {
+    await expect(page.locator("html")).toHaveAttribute("data-refused", /application\/json/);
+    await route.fallback();
+  });
+  await page.goto(host + "/?study=" + catalogPostId);
+  await expect(again(page)).toBeVisible();
   visitor.restore();
-  await pause(5000);
-  const probes = visitor.reads.filter(path => path === probe).length;
-  console.log("stalled practice 404", requests, loads(), probes);
-  expect({ requests, documents: loads(), probes }).toEqual({ requests: 1, documents: 1, probes: 0 });
+  const checked = page.waitForResponse(origin + probe);
+  await page.clock.fastForward(5000);
+  await checked;
+  await page.clock.fastForward(26_000);
+  await pause(300);
+  console.log("practice 404 during probe", counts());
+  expect(counts()).toEqual({ full: 1, quick: 1, documents: 1, probes: 1 });
   await again(page).tap();
   await expect(page.getByText("Sign in to study", { exact: true })).toBeVisible();
-  await expect(page).toHaveURL(url);
-  expect(requests).toBe(2);
-  expect(loads()).toBe(2);
-  expect(visitor.reads).not.toContain(probe);
+  await expect.poll(counts).toEqual({ full: 2, quick: 2, documents: 2, probes: 1 });
 });
 
 test("chain waiting cannot retry a permanent community refusal", async ({ page }) => {
