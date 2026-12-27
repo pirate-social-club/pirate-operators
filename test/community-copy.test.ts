@@ -19,6 +19,9 @@ import { clearCopyWork, writeCommunityCopy } from "../deploy/linux/community-cop
 import { LAST_COMPLETE_COPY, readBackupCopy, recordCompleteCopy } from "../deploy/linux/community-copy-status.ts";
 import { damagedTogether, type CopiedSite } from "../deploy/linux/community-copy-checks.ts";
 import { copiedNames, returnedRedirect } from "../deploy/linux/community-return-names.ts";
+import { returnedHost } from "../deploy/linux/community-return-files.ts";
+import { firstImport, refusedApproval, verifyAttendedRole } from "../deploy/linux/web2-attended-import.ts";
+import { renewalFixture } from "./fixtures/web2-publishing-renewal.ts";
 import { placeHostReturn } from "../deploy/linux/web2-host-return.ts";
 import { requireCanonicalTrust } from "../deploy/linux/shared-ingress.ts";
 import { policyFiles } from "../deploy/linux/community-copy-files.ts";
@@ -426,7 +429,7 @@ const roomy = async () => ({ device: 1, free: 2 ** 50 });
 
 // Exercise the receipt decision and reopen even the incomplete copies. A refused
 // key, like a damaged archive, must leave the Settings reminder overdue.
-async function archiveChecks(folder: string) {
+async function archiveChecks(folder: string, about?: CopiedSite) {
   const state = join(folder, "state"), at = Date.now() - 3 * 86_400_000;
   await recordCompleteCopy(state, new Date(at).toISOString());
   const { privateKey, publicKey } = await createKey(join(folder, "recipient"));
@@ -436,7 +439,7 @@ async function archiveChecks(folder: string) {
     const out = createWriteStream(copy);
     try {
       const input = { site: SITE, state, out, keys: join(folder, "keys"),
-        setup: join(folder, "setup"), steps: Buffer.from("{}"), ...copyRelease, policy, readSpace };
+        setup: join(folder, "setup"), steps: Buffer.from("{}"), ...copyRelease, policy, readSpace, about };
       const result = await serveCommunityCopy(argument, input);
       const report = await openCopy({ copy, privateKeyFile: privateKey, folder: opened });
       assert("notComplete" in result && Array.isArray(report.notComplete));
@@ -2135,6 +2138,88 @@ test("a copy of a site whose publishing permission was renewed says that it cann
     assert.deepEqual(await notComplete(), told, path);
     await rm(join(folder, path));
   }
+});
+
+// The installed backend still requires approval after the optional agent file disappears.
+test("attended posting and every carried host survive a reopened copy", async t => {
+  const { folder } = await smallSite(t);
+  const record = "state/service/service-secrets/managed-inputs.json", credential = "keys/roles/service-auth.txt";
+  const request = record + ".attended-request", proof = record + ".attended-proof";
+  const first = "setup/public/host-0123456789abcdef/", agent = first + "agent.json";
+  const second = "setup/public/host-fedcba9876543210/", provision = second + "provision.json";
+  const token = "c".repeat(43);
+  const fixture = await renewalFixture(token, { publisher: siteAddresses.publisher as `0x${string}`, attendedInstallationId: SITE });
+  const installed = fixture.installed(fixture.config("offline-admission", fixture.clock.now - 30, fixture.clock.now + 3600));
+  const gate = { managedInputsFile: join(folder, record), inputsTrust: fixture.host.trust };
+  const packet = { commitment: hashText("install"), initialized: hashText("initialized"), record: installed };
+  const receiver = { ...gate, schema: "pirate.attended-managed-import/1", installationId: SITE, planDigest: "a".repeat(64),
+    credential: installed.body.registration.body.credential, registrationHash: fixture.transactionHash, sealDigest: hashJson(packet) };
+  const approval = hashJson(receiver);
+  const hint = JSON.stringify({ keys: [{ ref: "service-auth", attended: gate }] });
+  await put(folder, { [credential]: token, [agent]: hint, [request]: canonical({ packet, receiver, approval }),
+    [BACKEND]: JSON.stringify({ ...JSON.parse(String(KEPT[BACKEND])), managedInputsFile: gate.managedInputsFile, managedInputsTrust: gate.inputsTrust }) });
+  const copy = await archiveChecks(folder, { ...RUNTIME, approval: gate });
+  assert.deepEqual((await copy()).problems, [], "staged but not approved");
+  const proposal = await firstImport(gate, SITE);
+  assert(proposal);
+  const mac = await verifyAttendedRole(gate, SITE, Buffer.from(token), approval);
+  await put(folder, { [record]: canonical(installed), [proof]: canonical({ receipt: proposal.receipt, mac }) });
+  await verifyAttendedRole(gate, SITE, Buffer.from(token));
+  const files = { credential, request, proof, record };
+  const read = async (base: string) => ({ credential: await readFile(join(base, credential)), request: await readFile(join(base, request)),
+    proof: await readFile(join(base, proof)), record: await readFile(join(base, record)) });
+  const whole = await read(folder), good = await copy();
+  assert.deepEqual(good.problems, []);
+  const opened = await read(good.opened);
+  assert.deepEqual(opened, whole);
+  assert.deepEqual(refusedApproval(gate, SITE, opened), []);
+  const missed: string[] = [];
+  const check = async (label: string, expected: string[]) => {
+    const result = await copy();
+    if (JSON.stringify(result.problems) !== JSON.stringify(expected.sort())) missed.push(label);
+    return result.opened;
+  };
+  const remove = (path: string) => rm(join(folder, path), { force: true });
+  for (const [label, absent, broken] of [
+    ["missing agent and proof", [proof], undefined], ["malformed agent and missing proof", [proof], "{"],
+    ["missing proof", [proof], hint], ["missing credential", [credential], hint], ["missing request", [request], hint],
+    ["missing all posting files", Object.values(files), undefined],
+  ] as const) {
+    if (broken === undefined) await remove(agent);
+    else await put(folder, { [agent]: broken });
+    for (const path of absent) await remove(path);
+    const saved = await check(label, [...absent]);
+    for (const [part, path] of Object.entries(files)) {
+      if (absent.some(name => name === path)) await assert.rejects(readFile(join(saved, path)), { code: "ENOENT" });
+      else assert.deepEqual(await readFile(join(saved, path)), whole[part as keyof typeof files]);
+      await put(folder, { [path]: whole[part as keyof typeof files] });
+    }
+  }
+  await put(folder, { [agent]: hint });
+  for (const part of ["record", "proof"] as const) {
+    const path = files[part];
+    await put(folder, { [path]: "{}" });
+    const saved = await check("damaged " + part, [path]);
+    assert.deepEqual(refusedApproval(gate, SITE, await read(saved)), [part]);
+    await put(folder, { [path]: whole[part] });
+  }
+
+  const retained = second + "receipt.json";
+  await put(folder, { [retained]: "{}" });
+  const partial = await check("second host missing provision", [provision]);
+  assert.equal(await readFile(join(partial, retained), "utf8"), "{}");
+  await assert.rejects(readFile(join(partial, provision)), { code: "ENOENT" });
+  await put(folder, { [provision]: JSON.stringify({ ...JSON.parse(PROVISION), rpcTransportUrl: "invalid" }) });
+  const malformed = await check("second host malformed provision", [provision]);
+  const raw = await readFile(join(malformed, provision), "utf8");
+  assert.throws(() => returnedHost(raw));
+  await put(folder, { [provision]: PROVISION });
+  const repaired = await copy();
+  assert.deepEqual(repaired.problems, []);
+  for (const host of [first, second])
+    assert.deepEqual(returnedHost(await readFile(join(repaired.opened, host, "provision.json"), "utf8")), JSON.parse(PROVISION));
+  assert.deepEqual(refusedApproval(gate, SITE, await read(repaired.opened)), []);
+  assert.deepEqual(missed, []);
 });
 
 // Ways to fail: the copy of a site that cannot post is called whole; it is refused, so the
