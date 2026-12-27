@@ -158,7 +158,9 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
     services.push(disk("telegram-storage", g.stateRoots.telegram!));
   }
   if (privateLive) {
-    const socket = join(dirname(g.readbackKeyFile), "community-live-writer.sock");
+    // The container mounts the preserved native runtime parent. The peer
+    // unit replaces only its own child directory, independently of boot.
+    const socket = join(dirname(g.socket), "private-live", "community-live-writer.sock");
     services.push('(name="community-live-writer",external=(address='+q("unix:"+socket)+',http=()))');
   }
   if (communityPins) services.push('(name="community-pinner",external=(address='+q("unix:"+communityPinSocket(g.readbackKeyFile))+',http=()))');

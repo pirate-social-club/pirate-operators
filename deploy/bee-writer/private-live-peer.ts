@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import {
-  chmodSync, closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync,
+  chmodSync, closeSync, constants, fstatSync, linkSync, lstatSync, mkdtempSync,
   openSync, realpathSync, rmdirSync, unlinkSync, type BigIntStats,
 } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -140,6 +140,8 @@ function listener(identity: ReturnType<typeof snapshot>, read: Playback, owned: 
 // Node unlinks its listen path unconditionally on close. Listen under a
 // disposable directory, then publish a hard link without replacing anything.
 // Keep both directory descriptors pinned until libuv has closed the listener.
+// One service owns a fresh, unpreserved RuntimeDirectory per start. Only the
+// manager removes crash residue, after the previous process is gone.
 export async function startPrivateLivePeer(directory: string, raw: string, read: Playback) {
   const identity = snapshot(raw);
   assert(process.platform === "linux" && typeof read === "function" && realpathSync(directory) === directory);
@@ -149,36 +151,35 @@ export async function startPrivateLivePeer(directory: string, raw: string, read:
   const root = openSync(directory, flags);
   const base = "/proc/self/fd/" + root;
   const socket = join(base, name);
-  // Serialize publication with the inode check and unlink in cooperating
-  // processes. Refuse a busy or abandoned claim instead of taking it over.
-  function claim(action: () => void) {
-    const guard = socket + ".claim";
-    mkdirSync(guard, { mode: 0o700 });
-    try { action(); } finally { rmdirSync(guard); }
-  }
   let bound: BigIntStats | undefined;
-  function owned() {
-    const current = lstatSync(socket, { bigint: true, throwIfNoEntry: false });
+  function owned(path = socket) {
+    const current = lstatSync(path, { bigint: true, throwIfNoEntry: false });
     return !!bound && !!current && current.dev === bound.dev && current.ino === bound.ino;
   }
   const server = listener(identity, read, owned);
   let staging: string | undefined, fd: number | undefined;
   let published = false, closing: Promise<void> | undefined;
+  async function stop() {
+    if (server.listening) {
+      const stopped = once(server, "close");
+      server.close();
+      server.closeAllConnections();
+      await stopped;
+    }
+    if (fd !== undefined) closeSync(fd);
+    try { if (staging) rmdirSync(staging); } finally { closeSync(root); }
+  }
   function close() {
-    return closing ??= (async () => {
-      try {
-        if (published) claim(() => { if (owned()) unlinkSync(socket); });
-      } finally {
-        if (server.listening) {
-          const stopped = once(server, "close");
-          server.close();
-          server.closeAllConnections();
-          await stopped;
-        }
-        if (fd !== undefined) closeSync(fd);
-        try { if (staging) rmdirSync(staging); } finally { closeSync(root); }
-      }
-    })();
+    if (closing) return closing;
+    // Starters can only add a missing link. Until its owner removes it,
+    // no cooperating starter can replace it between the check and unlink.
+    try {
+      if (published && owned()) unlinkSync(socket);
+    } catch (error) {
+      // Keep serving and allow another close attempt.
+      return Promise.reject(error);
+    }
+    return closing = stop();
   }
   try {
     const info = fstatSync(root);
@@ -190,10 +191,9 @@ export async function startPrivateLivePeer(directory: string, raw: string, read:
     chmodSync(path, 0o600);
     bound = lstatSync(path, { bigint: true });
     assert(bound.isSocket() && bound.uid === BigInt(info.uid) && (bound.mode & 0o777n) === 0o600n);
-    claim(() => {
-      linkSync(path, socket);
-      published = true;
-    });
+    linkSync(path, socket);
+    published = true;
+    assert(owned(path));
     unlinkSync(path);
     rmdirSync(staging);
     staging = undefined;
