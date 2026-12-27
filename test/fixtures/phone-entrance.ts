@@ -76,7 +76,7 @@ try {
   issuer.ca = ca.directory;
   automation.renew_interval = "2s";
   const namedCa = await readFile(entrance.tlsCertFile);
-  function read(path = api, fields: Record<string, string | string[]> = headers, method = "GET", host = ip, sni = "") {
+  function read(path = api, fields: Record<string, string | string[] | undefined> = headers, method = "GET", host = ip, sni = "") {
     return new Promise<{ status: number; body: string; headers: IncomingHttpHeaders; serial: string }>((resolve, reject) => {
       request({ hostname: "127.0.0.1", servername: sni, port: 443, path, method, agent: false,
         ca: sni ? namedCa : ca.ca, checkServerIdentity: (_, peer) => checkServerIdentity(sni || ip, peer),
@@ -224,7 +224,7 @@ try {
       for (const extra of [{ Origin: "https://foreign.example" }, { Origin: [page, page] }, { Cookie: "a=b" },
         { Authorization: "Bearer fixture" }, { "Proxy-Authorization": "fixture" }, { "Sec-Fetch-Mode": "navigate" },
         { "Sec-Fetch-Dest": "document" }]) {
-        const denied = await read(api, { ...headers, ...extra } as Record<string, string | string[]>);
+        const denied = await read(api, { ...headers, ...extra });
         assert.equal(denied.status, 403);
         assert.equal(denied.headers["access-control-allow-origin"], undefined);
       }
