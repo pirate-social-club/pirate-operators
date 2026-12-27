@@ -8,7 +8,7 @@ import { appendFile, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MEDIA_VERSION } from "../../../packages/community-media/contracts.ts";
-import { policy } from "./community-fixture.ts";
+import { catalogAuthorId, catalogPostId, catalogAudioPath, policy } from "./community-fixture.ts";
 
 const { answer, publicKey } = JSON.parse(readFileSync("../../test/fixtures/phone-address.json", "utf8"));
 const { origin, communityId } = answer;
@@ -106,6 +106,7 @@ async function phone(page: Page, host: string, missing?: RegExp, fallback = fals
     const json = (json: object) => route.fulfill({ headers: cors, json });
     if (path === proof) {
       if (search !== "?nonce=" + answer.nonce) return deny();
+      if (reply === 502) return route.fulfill({ status: 502, headers: cors, body: "Restarting" });
       if (redirect) return route.fulfill({ status: 302, headers: { ...cors, location: origin + "/another" } });
       return json(reply);
     }
@@ -197,4 +198,122 @@ test("an old tab with a removed cold chunk can reload on the selected version", 
   await page.getByRole("button", { name: "Reload page" }).click();
   await expect(page.locator("[data-community-page]")).toBeVisible();
   expect([...visitor.refused, ...fresh.refused]).toEqual([]);
+});
+
+// The entrance does not admit posts yet. Exercise the packed transport with a
+// synthetic in-flight body and a draft, without granting a private route.
+test("a restart pauses new sends and preserves drafts, session and an in-flight upload", async ({ page }) => {
+  const visitor = await phone(page, host);
+  await page.goto(host + "/#/community");
+  await expect(page).toHaveTitle(name);
+  let resume!: () => void;
+  const release = new Promise<void>(resolve => { resume = resolve; });
+  const sent: string[] = [];
+  await page.route(origin + "/fixture/*", async route => {
+    const path = new URL(route.request().url()).pathname;
+    sent.push(path);
+    if (path === "/fixture/upload") await release;
+    return route.fulfill({ headers: { "access-control-allow-origin": host }, body: "ok" });
+  });
+  await page.evaluate(address => {
+    const draft = document.createElement("textarea");
+    draft.id = "unfinished";
+    document.body.append(draft);
+    draft.value = "half written";
+    sessionStorage.setItem("pirate.named-member.token", "fixture");
+    void window.pirateAddressGuard!(fetch, address + "/fixture/upload", {
+      method: "POST", body: "synthetic bytes", credentials: "omit",
+    }).then(r => r.text()).then(result => draft.dataset.upload = result).catch(() => draft.dataset.upload = "lost");
+  }, origin);
+  await expect.poll(() => sent).toEqual(["/fixture/upload"]);
+  visitor.setReply(502);
+  const before = visitor.reads.filter(path => path === proof).length;
+  await page.evaluate(address => {
+    dispatchEvent(new Event("offline"));
+    dispatchEvent(new Event("online"));
+    document.dispatchEvent(new Event("visibilitychange"));
+    void window.pirateAddressGuard!(fetch, address + "/fixture/next", { credentials: "omit" });
+  }, origin);
+  resume();
+  await expect(page.locator("#unfinished")).toHaveAttribute("data-upload", "ok");
+  await expect.poll(() => visitor.reads.filter(path => path === proof).length).toBeGreaterThan(before + 1);
+  expect(sent).toEqual(["/fixture/upload"]);
+  await expect(page.locator("#unfinished")).toHaveValue("half written");
+  expect(await page.evaluate(() => sessionStorage.getItem("pirate.named-member.token"))).toBe("fixture");
+  visitor.setReply(answer);
+  await expect.poll(() => sent, { timeout: 12_000 }).toEqual(["/fixture/upload", "/fixture/next"]);
+  expect(visitor.refused).toEqual([]);
+});
+
+test("a first 502 recovers with blocked storage and no premature app reads", async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(window, "localStorage", {
+    get() { throw new DOMException("blocked", "SecurityError"); },
+  }));
+  const visitor = await phone(page, host);
+  visitor.setReply(502);
+  await page.goto(host + "/#/community");
+  await expect(page.getByText(failure, { exact: true })).toBeVisible();
+  expect(visitor.reads.every(path => path === proof)).toBe(true);
+  visitor.setReply(answer);
+  await expect(page).toHaveTitle(name, { timeout: 12_000 });
+  await expect(page.locator("[data-community-page]")).toBeVisible();
+  expect(visitor.refused).toEqual([]);
+});
+
+test("anonymous artwork and community pictures stay behind the approved service", async ({ page }) => {
+  const visitor = await phone(page, host);
+  const avatarUrl = "/api/public/community/avatar.jpg", coverUrl = "/api/public/community/cover.jpg";
+  const artworkUrl = "/api/public/posts/" + catalogPostId + "/artwork";
+  const requested: string[] = [];
+  const cors = { "access-control-allow-origin": host };
+  const image = Buffer.from(await page.evaluate(() => document.createElement("canvas").toDataURL().split(",")[1]), "base64");
+  await page.route(origin + "/api/public/community", route => route.fulfill({
+    headers: cors, json: { communityId, name, avatarUrl, coverUrl },
+  }));
+  await page.route(origin + "/api/public/authors?*", route => route.fulfill({
+    headers: cors, json: { schema: "pirate.community-profile-list/1", communityId, profiles: [] },
+  }));
+  await page.route(origin + "/api/feed", route => route.fulfill({
+    headers: cors, json: { schema: "pirate.community-feed/1", communityId, posts: [{
+      manifest: { schema: "pirate.community-post/3", postId: catalogPostId, authorId: catalogAuthorId,
+        title: "Cover test", language: "en", rating: "general" },
+      audioUrl: catalogAudioPath, artworkUrl, postUrl: "/#song-" + catalogPostId, transactionHash: "0x" + "5".repeat(64),
+    }] },
+  }));
+  for (const path of [avatarUrl, coverUrl, artworkUrl]) {
+    await page.route(origin + path, async route => {
+      const headers = await route.request().allHeaders();
+      expect(headers.origin).toBe(host);
+      expect(headers.cookie).toBeUndefined();
+      expect(headers.authorization).toBeUndefined();
+      requested.push(path);
+      return route.fulfill({ headers: cors, contentType: "image/png", body: image });
+    });
+  }
+  await page.goto(host + "/#/community");
+  await expect(page.locator("[data-community-banner] img")).toHaveAttribute("crossorigin", "anonymous");
+  await expect(page.locator("[data-community-post] img[crossorigin=anonymous]").first()).toBeVisible();
+  await expect.poll(() => requested).toEqual(expect.arrayContaining([avatarUrl, coverUrl, artworkUrl]));
+  await expect(page.locator("body")).not.toContainText(new URL(origin).hostname);
+  expect(visitor.refused).toEqual([]);
+});
+
+test("missing or redirecting community pictures keep the normal fallback", async ({ page }) => {
+  const visitor = await phone(page, host);
+  const avatarUrl = "/api/public/community/avatar.jpg", coverUrl = "/api/public/community/cover.jpg";
+  const headers = { "access-control-allow-origin": host };
+  await page.route(origin + "/api/public/community", route => route.fulfill({
+    headers, json: { communityId, name, avatarUrl, coverUrl },
+  }));
+  await page.route(origin + avatarUrl, route => route.fulfill({ headers, status: 404 }));
+  await page.route(origin + coverUrl, route => route.fulfill({
+    headers: { ...headers, location: origin + "/another" }, status: 302,
+  }));
+  const picture = page.waitForResponse(origin + coverUrl);
+  await page.goto(host + "/#/community");
+  await expect(page).toHaveTitle(name);
+  expect((await picture).status()).toBe(302);
+  await expect(page.locator("[data-community-banner] img")).toHaveCount(0);
+  await expect(page.locator("[data-initials=TC]").first()).toBeAttached();
+  expect(visitor.refused).toEqual([]);
 });
