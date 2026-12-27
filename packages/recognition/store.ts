@@ -18,6 +18,7 @@ import {
   type CatalogEnrollment,
   type CatalogFile,
   type CatalogStatusSnapshot,
+  type RecognitionCatalog,
   type Recording,
   type RecordingState,
   type VerifiedPublication,
@@ -408,10 +409,10 @@ export class RecognitionStore {
       .prepare(`WITH ${RecognitionStore.own} SELECT kind,created_at,evidence_json FROM own
         WHERE kind IN ('upload_unknown','upload_released','receipt:upload') ORDER BY event_id`)
       .bind(r.recording_id).all<{ kind: string; created_at: number; evidence_json: string }>();
-    const sends = new Map<number, { sentAt: number; receipt: ProviderResponse | null }>();
+    const sends = new Map<number, { attempt: number; sentAt: number; receipt: ProviderResponse | null }>();
     for (const row of results) {
       const { attempt, receipt } = JSON.parse(row.evidence_json);
-      if (row.kind === "upload_unknown") sends.set(attempt, { sentAt: row.created_at, receipt: null });
+      if (row.kind === "upload_unknown") sends.set(attempt, { attempt, sentAt: row.created_at, receipt: null });
       else if (row.kind === "upload_released") sends.delete(attempt);
       else {
         const send = sends.get(attempt);
@@ -420,27 +421,41 @@ export class RecognitionStore {
     }
     const attempts = [...sends.values()];
     const possible = attempts.filter(send => !send.receipt || providerAnswer("upload", send.receipt).stored);
-    return { last: attempts.at(-1), outstanding: possible.at(-1), possibleUploads: possible.length };
+    return { last: attempts.at(-1), outstanding: possible.at(-1), possibleUploads: possible.map(send => send.attempt) };
   }
   /** Remember confirmed copies across selection and acknowledged removals
    * across restarts. An ID in this history alone never authorizes a new removal. */
-  async cleanupFiles(r: Recording) {
+  async cleanupFiles(r: Recording, catalog: RecognitionCatalog, enrollment: number) {
     const { results } = await this.database.withSession("first-primary")
-      .prepare(`WITH ${RecognitionStore.own} SELECT evidence_json FROM own
-        WHERE kind IN ('processing','failed','deleting','receipt:delete') ORDER BY event_id`)
-      .bind(r.recording_id).all<{ evidence_json: string }>();
+      .prepare(`WITH ${RecognitionStore.own} SELECT event_id,kind,evidence_json FROM own
+        WHERE kind IN ('processing','failed','deleting','receipt:delete','receipt:lookup') ORDER BY event_id`)
+      .bind(r.recording_id).all<{ event_id: number; kind: string; evidence_json: string }>();
     const missing = new Set<string>(), removed = new Set<string>();
+    const lastTried = new Map<string, number>(), dispatch = new Map<string, number | null>();
     for (const row of results) {
-      const { copies, fileId, receipt } = JSON.parse(row.evidence_json);
+      const { copies, fileId, receipt, trying } = JSON.parse(row.evidence_json);
+      if (row.kind === "receipt:lookup") {
+        // A stop after the receipt but before the next transition must not
+        // lose an observed copy. Conflicting markers cannot cover two sends.
+        for (const copy of catalog.listedCopies?.(r, receipt, enrollment) ?? []) {
+          const prior = dispatch.get(copy.fileId);
+          dispatch.set(copy.fileId, prior === undefined || prior === copy.uploadAttempt ? copy.uploadAttempt : null);
+          if (!removed.has(copy.fileId)) missing.add(copy.fileId);
+        }
+        continue;
+      }
       for (const id of copies ?? []) if (!removed.has(id)) missing.add(id);
+      if (trying) lastTried.set(trying, row.event_id);
       // Older attempts may have only a failed receipt identifying the copy.
       if (!fileId || !receipt || removed.has(fileId)) continue;
+      lastTried.set(fileId, row.event_id);
       if (receipt.status === 404 || (receipt.status >= 200 && receipt.status < 300)) {
         removed.add(fileId);
         missing.delete(fileId);
       } else missing.add(fileId);
     }
-    return { missing, removed };
+    const accounted = new Set([...removed].map(fileId => dispatch.get(fileId)));
+    return { missing, removed, lastTried, accounted };
   }
   uploadOver(sentAt: number) {
     return this.now() - sentAt >= LONGEST_PAUSE_MS;

@@ -157,6 +157,12 @@ export interface CatalogEnrollment {
   earlier: ReadonlySet<number>;
 }
 export interface RecognitionCatalog {
+  /** A saved listing can prove an obligation, never permission to delete. */
+  listedCopies?(
+    recording: Recording,
+    receipt: import("../moderation/provider-http.ts").ProviderResponse,
+    enrollment: number,
+  ): { fileId: string; uploadAttempt: number | null }[];
   /** Only files of this `enrollment` are found, unless one is known by its
    * identity. A file that an earlier song of the recording left is no match. */
   find(

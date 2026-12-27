@@ -300,7 +300,8 @@ export async function advanceEnrollment(
       const expired = () => store.now() - ended.at >= REMOVAL_GIVEN_UP_AFTER_MS;
       if (expired()) return await leave();
 
-      const { missing, removed } = await store.cleanupFiles(r);
+      const history = () => store.cleanupFiles(r!, deps.catalog, enrollment.current);
+      const { missing, removed, lastTried } = await history();
       // A failed response leaves just this ID open. Each additional file
       // still needs its own current marker, authorization and live claim.
       const primary = r.provider_file_id, attempted = new Set<string>();
@@ -308,12 +309,21 @@ export async function advanceEnrollment(
         if (removed.has(fileId) || attempted.has(fileId)) return;
         attempted.add(fileId);
         missing.add(fileId);
-        if (await deps.catalog.remove({ ...r!, provider_file_id: fileId }, signal, beforeSend("delete")) === "deleted") {
+        const beforeDelete = async () => {
+          await beforeSend("delete")();
+          // Keep a turn even when the transport never returns a receipt.
+          // This journal entry grants no authority and settles no obligation.
+          r = await store.transition(r!, "deleting", { trying: fileId });
+          await store.requireClaim(r);
+          insist(!expired(), "recognition_removal_expired", 409);
+          signal.throwIfAborted();
+        };
+        if (await deps.catalog.remove({ ...r!, provider_file_id: fileId }, signal, beforeDelete) === "deleted") {
           removed.add(fileId);
           missing.delete(fileId);
         }
       };
-      if (primary) await remove(primary);
+      if (primary && !lastTried.has(primary)) await remove(primary);
       // Look past the selected ID. Save every newly marked copy before
       // removing any of them, even on the confirmation page.
       const list = async () => {
@@ -327,20 +337,31 @@ export async function advanceEnrollment(
         return { found, files };
       };
       const { found, files } = await list();
-      for (const file of files) {
+      // Only the selected ID can be retried without a fresh marker. Start
+      // with untouched files, then retry the oldest attempt first.
+      const eligible = files.map(file => file.fileId);
+      if (primary && !removed.has(primary) && !attempted.has(primary) && !eligible.includes(primary)) eligible.push(primary);
+      eligible.sort((a, b) => (lastTried.get(a) ?? 0) - (lastTried.get(b) ?? 0));
+      for (const fileId of eligible) {
         if (expired()) {
           await store.requireClaim(r);
           return await leave();
         }
-        await remove(file.fileId);
+        await remove(fileId);
       }
-      const rest = files.length ? (await list()).found : found;
+      const rest = eligible.length ? (await list()).found : found;
       if (rest.outcome !== "none" || missing.size) return "waiting";
       // A conflict or an hour of unproven answers already ended the song.
       // For a fresh cancellation give an unanswered upload its full window.
       if (!primary && ended.reason === "catalog_unclear") return await leave();
-      // Distinct acknowledged IDs each cover at most one possible upload.
-      if (rest.unproven || removed.size < (await store.uploadHistory(r)).possibleUploads)
+      // One send can produce several IDs. With multiple possible sends,
+      // require an acknowledged file attributed to each by its own marker.
+      const { possibleUploads } = await store.uploadHistory(r);
+      if (possibleUploads.length > 1) {
+        const { accounted } = await history();
+        if (possibleUploads.some(attempt => !accounted.has(attempt))) return "waiting";
+      }
+      if (rest.unproven || removed.size < possibleUploads.length)
         return ended.reason === "withdrawn" || removed.size ? "waiting" : await leave();
       r = await store.transition(r, "deleted", { fileId: primary });
       return "deleted";

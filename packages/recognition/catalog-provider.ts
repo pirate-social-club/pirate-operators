@@ -116,7 +116,22 @@ export function acrCatalog(
       state: v.state === 1 ? "ready" : v.state === 0 ? "processing" : "error",
     };
   };
+  const markedFiles = (r: Recording, listed: unknown[]) => listed.flatMap(row => {
+    try {
+      const file = decode(r, row), meta = object(object(row).user_defined);
+      return [{ row, file, enrollment: listedEnrollment(meta.enrollment), uploadAttempt: listedEnrollment(meta.upload_attempt) }];
+    } catch {
+      return [];
+    }
+  });
   return {
+    listedCopies(r, receipt, enrollment) {
+      let listed: unknown;
+      try { listed = providerJson(receipt).data; } catch { return []; }
+      if (!Array.isArray(listed)) return [];
+      return markedFiles(r, listed).filter(m => m.enrollment === enrollment)
+        .map(m => ({ fileId: m.file.fileId, uploadAttempt: m.uploadAttempt }));
+    },
     async find(r, signal, beforeSend, { current, earlier }): Promise<CatalogLookup> {
       const url = new URL(base);
       url.search = new URLSearchParams({
@@ -142,13 +157,7 @@ export function acrCatalog(
       const meta = data.meta === undefined ? null : object(data.meta),
         links = data.links === undefined ? null : object(data.links),
         // Other rows can share the title. Only the full marker proves a file ours.
-        marked = listed.flatMap((row) => {
-          try {
-            return [{ row, file: decode(r, row), enrollment: listedEnrollment(object(row.user_defined).enrollment) }];
-          } catch {
-            return [];
-          }
-        }),
+        marked = markedFiles(r, listed),
         known = marked.find(({ file }) => file.fileId === r.provider_file_id);
       if (known) return { outcome: "exact", file: known.file };
       // Event IDs are global. Only an earlier enrollment of this recording
@@ -189,6 +198,8 @@ export function acrCatalog(
           recording_id: r.recording_id,
           audio_sha256: r.audio_sha256,
           enrollment,
+          // Optional for old files. This distinguishes sends, never ownership.
+          upload_attempt: r.attempt,
         }),
       );
       body.set(
