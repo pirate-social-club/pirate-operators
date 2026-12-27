@@ -30,7 +30,7 @@ afterEach(() => {
   history.replaceState(null, "", "/");
 });
 
-async function mount(mode: "desktop" | "phone" | "disabled" | "unsafe") {
+async function mount(mode: "desktop" | "board" | "phone" | "disabled" | "unsafe") {
   vi.resetModules();
   const root = document.body.appendChild(document.createElement("div"));
   root.id = "app";
@@ -101,8 +101,8 @@ async function mount(mode: "desktop" | "phone" | "disabled" | "unsafe") {
     const { songSimulations } = await import("../src/live/song-entry.ts");
     if (mode === "phone") vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Android");
     songSimulations.set(root, {
-      songVerification: { transport, simulateOpenApp: openApp },
-      songLeaderboardSource: mode === "desktop" ? source : undefined,
+      songVerification: mode === "board" ? undefined : { transport, simulateOpenApp: openApp },
+      songLeaderboardSource: mode === "desktop" || mode === "board" ? source : undefined,
     });
   }
   dispose = (await import("../src/live/entry.tsx")).disposeApplication;
@@ -198,4 +198,38 @@ test("a normal visit without simulation has no board or verification controls", 
   expect(input()).toBeNull();
   expect(row()).toBeNull();
   expect(page.requests).toEqual([]);
+});
+
+test("a board alone opens and returns focus without granting comment access", async () => {
+  const page = await mount("board");
+  await soon(() => expect(row()?.textContent).toContain("crew.pirate"));
+  await soon(() => expect(page.root.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]')?.disabled).toBe(true));
+  expect(input()).toBeNull();
+  const opener = row()!;
+  opener.focus();
+  opener.click();
+  await soon(() => expect(dialog()?.textContent).toContain("High tide"));
+  action("Back").click();
+  await soon(() => expect(dialog()).toBeNull());
+  await soon(() => expect(document.activeElement).toBe(opener));
+  expect(location.href).toBe(page.original);
+  expect(input()).toBeNull();
+  expect(page.requests).toEqual([]);
+});
+
+test("a failed song actions download offers reload before any discussion or board opens", async () => {
+  vi.doMock("../src/live/song-actions.tsx", async () => { throw new Error("Chunk unavailable"); });
+  try {
+    const page = await mount("desktop");
+    await soon(() => expect(page.root.textContent).toContain("Song actions could not be loaded"));
+    expect(page.root.querySelector<HTMLButtonElement>("main button")?.textContent.trim()).toBe("Reload page");
+    expect(location.href).toBe(page.original);
+    expect(input()).toBeNull();
+    expect(row()).toBeNull();
+    expect(dialog()).toBeNull();
+    expect(page.source).not.toHaveBeenCalled();
+    expect(page.requests).toEqual([]);
+  } finally {
+    vi.doUnmock("../src/live/song-actions.tsx");
+  }
 });

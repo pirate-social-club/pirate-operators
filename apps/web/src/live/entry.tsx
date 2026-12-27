@@ -9,8 +9,8 @@ import { FeedWithLivestream } from "../shell/your-livestream.tsx";
 import { createSavedStudyHistory } from "../study/saved-history.ts";
 import { createSavedKaraokeHistory } from "../karaoke/saved-history.ts";
 import { songSimulations } from "./song-entry.ts";
-import { createSongLeaderboard } from "./song-leaderboard.tsx";
-import { createSongVerification, type SongVerificationFixture } from "../shell/song-verification.tsx";
+import type { CreateSongBoard } from "./song-actions.tsx";
+import type { SongVerificationFixture } from "../shell/song-verification.tsx";
 import { createCommunityProfileIntegration } from "../shell/profiles/integration.ts";
 import {
   loadProfilePages,
@@ -177,6 +177,9 @@ const loadSignInSheet = loadOnce(() => import("./sign-in-sheet.tsx"));
 const LazySignInSheet = lazy(loadSignInSheet, {
   export: "SignInSheet",
 });
+const LazySongActions = lazy(() => import("./song-actions.tsx"), {
+  export: "SongActions",
+});
 const LazyHomeFeed = lazy(() => import("../media/home-feed.tsx"), {
   export: "HomeFeed",
 });
@@ -282,16 +285,21 @@ export function App(props: CommunityIntegrations & { songVerification?: SongVeri
       </Show>
     </>;
   }
-  if (!props.songVerification) return <CommunityPage integrations={props.integrations} songLeaderboardSource={props.songLeaderboardSource} />;
-  const verification = createSongVerification(props.songVerification);
-  return <>
-    <CommunityPage songLeaderboardSource={props.songLeaderboardSource}
-      integrations={{ ...props.integrations, version: 1, verifySongEngagement: verification.verify }} />
-    <verification.Sheet />
-  </>;
+  const songVerification = props.songVerification;
+  if (!songVerification && !props.songLeaderboardSource) return <CommunityPage integrations={props.integrations} />;
+  return (
+    <DeferredFeatureBoundary feature="Song actions" asMain>
+      <LazySongActions Page={CommunityPage} integrations={props.integrations}
+        songVerification={songVerification} songLeaderboardSource={props.songLeaderboardSource} />
+    </DeferredFeatureBoundary>
+  );
 }
 
-function CommunityPage(props: CommunityIntegrations & { onChatAuth?: (auth: ChatAuth) => void }) {
+function CommunityPage(props: {
+  integrations?: ShellIntegrations;
+  createBoard?: CreateSongBoard;
+  onChatAuth?: (auth: ChatAuth) => void;
+}) {
   const walletPage = isWalletPage(location.pathname);
   const initialPractice = activityRoute(new URL(location.href));
   const initialDance = danceRoute(new URL(location.href));
@@ -1105,7 +1113,7 @@ function CommunityPage(props: CommunityIntegrations & { onChatAuth?: (auth: Chat
   }
   /** Where Back went while a broadcast held this page. */
   let heldAt: string | undefined;
-  let songBoard: ReturnType<typeof createSongLeaderboard> | undefined;
+  let songBoard: ReturnType<CreateSongBoard> | undefined;
   const syncLocation = () => {
     songBoard?.syncLocation();
     clearPendingLearning();
@@ -3566,8 +3574,8 @@ function CommunityPage(props: CommunityIntegrations & { onChatAuth?: (auth: Chat
     shown: () => !walletPage && !practiceOpen() &&
       (view() === "community" || (view() === "home" && !fullScreenHome())),
   });
-  if (props.songLeaderboardSource) {
-    songBoard = createSongLeaderboard(scope => props.songLeaderboardSource?.(scope), () => {
+  if (props.createBoard) {
+    songBoard = props.createBoard(() => {
       if (view() !== "song" || walletPage || practiceOpen() || paymentPage() || !showsPage() ||
           routeNotice() || liveWatchPostId() || !boot() || notOpen()) return;
       return {
