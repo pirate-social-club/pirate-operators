@@ -941,16 +941,16 @@ test("no copy without the community's own database, a key that setup made or a r
     `INSERT INTO community_media VALUES('${state}','${purpose}',${expires},${ready},'${JSON.stringify({ ...body,
       sourceBytes: song.length, recordingSha256: hashText(song).slice(2), rendition: { bytes: song.length, sha256: hashText(song).slice(2) } })}');`;
   const parts = await replayParts(folder);
-  const live = (id: string, state: string, body: object) => `
+  const live = (id: string, state: string, body: object, community = "c") => `
     INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,admission_state,broadcast_json,created_at_ms,updated_at_ms)
-    VALUES('c','${id}','${id}','${id}','${id}','${id}','${state}','${JSON.stringify(body)}',1,1);
-    ${replayJournal(id, parts, state === "ended").sql}`;
+    VALUES('${community}','${id}','${id}','a','${id}','${id}','${state}','${JSON.stringify(body)}',1,1);
+    ${replayJournal(id, parts, state === "ended", community).sql}`;
   // Nothing of these has to be there.
   await database(main, `INSERT INTO media_submissions VALUES('staging/open','uploading',4,NULL,'${hashText(song)}'); INSERT INTO media_stems(object_key,state) VALUES(NULL,'reserved');
     ${video("expired", old, {}, "public-feed", old)} ${video("ready", old, { renditionKey: "video/old", renditionTrimmed: true })}
     ${video("ready", Date.now(), { renditionKey: "video/review-over" }, "private-review", old)}
     ${live("over", "ended", { replayUntilMs: old })} ${live("lost", "ended", { replayUntilMs: later, replayLostAtMs: 1 })}
-    ${live("unseen", "preparing", { replayUntilMs: later })}`);
+    ${live("unseen", "preparing", { replayUntilMs: later }, "other")}`);
   assert.deepEqual((await attempt()).notComplete, [], "no index, and nothing that needs one");
   await put(folder, { "state/data/objects/media/blobs/0a": "song" });
   assert.deepEqual((await attempt()).notComplete, [noIndex], "files that nothing names");
@@ -1577,8 +1577,8 @@ const feedPrivateKey = hashText("public replay fixture only").slice(2);
 const feedOwner = new PrivateKey(feedPrivateKey).publicKey().address().toHex();
 type ReplayPart = Awaited<ReturnType<typeof replayParts>>[number];
 
-function replayJournal(id: string, parts: ReplayPart[], closed: boolean) {
-  const topic = hashText("pirate-live/c/" + id).slice(2);
+function replayJournal(id: string, parts: ReplayPart[], closed: boolean, community = "c") {
+  const topic = hashText(`pirate-live/${community}/${id}`).slice(2);
   const media = parts.filter(p => p.kind === "media");
   const playlists = parts.filter(p => p.kind === "playlist").map((p, i) => {
     const text = media.reduce((body, part) => body.replace(part.path, gatewayUrl + "/bzz/" + part.digest + "/"), p.bytes.toString());
@@ -1589,14 +1589,14 @@ function replayJournal(id: string, parts: ReplayPart[], closed: boolean) {
   const final = playlists.at(-1)!;
   const publication = `INSERT INTO live_swarm_publications
     (community_id,broadcast_id,feed_owner,feed_topic,gateway_url,next_sequence,final_sequence,final_feed_index,final_payload_sha256,final_confirmed_at_ms,created_at_ms,updated_at_ms)
-    VALUES('c','${id}','${feedOwner}','${topic}','${gatewayUrl}',${final.sequence + 1},
+    VALUES('${community}','${id}','${feedOwner}','${topic}','${gatewayUrl}',${final.sequence + 1},
       ${closed ? `${final.sequence},'${final.index}','${final.hash}',2` : "NULL,NULL,NULL,NULL"},1,2);`;
   const sql = publication + parts.map(part => {
     const version = playlists.find(p => p.sequence === part.sequence);
     const reference = version ? version.reference : part.digest;
     return `INSERT INTO live_swarm_publication_events
       (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,attempts,ingest_sha256,reference,feed_index,payload_sha256,confirmed_at_ms)
-      VALUES('c','${id}',${part.sequence},'${part.path}','${part.kind}','confirmed',${part.bytes.length},1,1,'${part.digest}',
+      VALUES('${community}','${id}',${part.sequence},'${part.path}','${part.kind}','confirmed',${part.bytes.length},1,1,'${part.digest}',
         ${reference ? `'${reference}'` : "NULL"},${version ? `'${version.index}','${version.hash}'` : "NULL,NULL"},2);`;
   }).join("\n");
   return { sql, topic, final };
