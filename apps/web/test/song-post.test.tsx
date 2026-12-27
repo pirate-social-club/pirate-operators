@@ -1968,6 +1968,36 @@ describe("an accepted song after the community was restored", () => {
     });
   }
 
+  test("a warning and a later close cannot hide an earlier post from a stale form", async () => {
+    const { open, server, store } = setup();
+    const first = open(), stale = open();
+    await stale.fill();
+    server.state.phase = "published";
+    for (const recording of ["master", "other recording"]) {
+      await first.fill("First tab", recording);
+      await first.tap("Post");
+      await until(() => first.host.querySelector('a[href^="/#song-"]'));
+      await first.reopen();
+      await until(() => !store.saved() && first.title() === "");
+      await stale.tap("Post");
+      await until(() => stale.alert() || stale.posted());
+      expect(stale.alert()).toContain("another tab");
+    }
+    const writes = server.writes();
+    await stale.tap("Post");
+    await until(() => stale.alert() || stale.posted());
+    expect(stale.alert()).toMatch(/already.*posted/i);
+    expect(server.writes()).toBe(writes);
+    expect([server.uploads.length, server.publishes(), server.jobs()]).toEqual([2, 2, 2]);
+    // A form opened after both closes can deliberately reuse the recording.
+    const fresh = open();
+    await fresh.fill("Fresh post");
+    await fresh.tap("Post");
+    await until(() => fresh.posted() || fresh.alert());
+    expect(fresh.alert()).toBe("");
+    expect([server.uploads.length, server.publishes(), server.jobs()]).toEqual([3, 3, 3]);
+  });
+
   test("an interrupted upload stays reachable while a different recording waits for its job", async () => {
     const { server, state, store, open, shut } = restored();
     state.missing = true;
