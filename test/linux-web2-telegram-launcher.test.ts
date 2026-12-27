@@ -983,6 +983,7 @@ test(
       "apps/community-wizard/infra/migrations",
     );
     const migrationSelection = {
+      studyGraderV5: true,
       rewards: true,
       ownerPublishing: true,
       v4: true,

@@ -199,6 +199,7 @@ export async function loadMigrationAndSchemaPlan(
     studyGraderV5?: boolean;
     liveAfterStudy?: boolean;
     livePaid?: boolean;
+    pre0033?: boolean;
   } = {},
 ) {
   const migrationDir = join(
@@ -210,7 +211,11 @@ export async function loadMigrationAndSchemaPlan(
         await readFile(join(options.frozenSchema, "migrations.json"), "utf8"),
       ) as string[])
     : (await readdir(migrationDir))
-        .filter((name) => name.endsWith(".sql"))
+        // The closed copy starts with a fresh install. Both paid Live upgrade generations predate 0033.
+        .filter((name) =>
+          (name.endsWith(".sql") && name < "0033") ||
+          (options.livePaid === true && !options.pre0033 && name === "0033_song_engagement.sql")
+        )
         .sort();
   const files = communityMigrations(allFiles, {
     rewards: true,
@@ -2006,7 +2011,7 @@ export async function createDisposableInstallationFixture(
 
   // The first Live opt-in on hop two needs an installed Study ledger on hop one.
   const baseline = options.paidLive
-    ? { privateDance: true, studyGraderV5: true, liveAfterStudy: true, livePaid: true }
+    ? { privateDance: true, studyGraderV5: true, liveAfterStudy: true, livePaid: true, pre0033: true }
     : options.studyBaseline ? { privateDance: true, studyGraderV5: true } : {};
   const paidLive = options.paidLive ? {
     schema: "pirate.web2-live-policy/1", enabled: true,

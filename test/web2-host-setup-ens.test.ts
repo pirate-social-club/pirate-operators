@@ -33,6 +33,7 @@ import type { Web2HostProvisionConfig } from "../deploy/linux/web2-host-provisio
 import { validateProductionWeb2BootstrapConfiguration } from "../deploy/linux/web2-production-bootstrap.ts";
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { extractConfiguredMirrors } from "../deploy/linux/web2-state-preserving-upgrade.ts";
+import { writeSongPlan } from "./fixtures/web2-song-migrations.ts";
 import { h, hostServicesFixture } from "./fixtures/web2-host-setup.ts";
 
 const run = promisify(execFile), program = join(import.meta.dirname, "../deploy/linux/web2-host-setup-cli.py");
@@ -60,8 +61,9 @@ async function site(t: TestContext) {
     await writeFile(at(path), text, { mode: 0o600 });
     return hash(text);
   };
+  const inventory = await writeSongPlan(at("tools"));
   const bootstrap = { schema: "pirate.linux-web2-bootstrap-release/1", root: at("release"), sourceHead: "a".repeat(40),
-    sourceTree: "b".repeat(40), files: Object.fromEntries(["application.mjs", "source/services/community-application.ts"].map(n => [n, hash(n)])),
+    sourceTree: "b".repeat(40), files: { ...inventory, ...Object.fromEntries(["application.mjs", "source/services/community-application.ts"].map(n => [n, hash(n)])) },
     artifactDigest: h("1"), sourceDigest: h("2"), imageId: "sha256:" + "3".repeat(64) };
   await put("bootstrap.json", bootstrap);
   const facts = {

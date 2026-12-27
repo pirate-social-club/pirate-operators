@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { decrypt, encrypt } from "../packages/rewards/very-transport.ts";
+import { rewardVeryProvider } from "../packages/rewards/very-provider.ts";
 import { rewardProgramScope } from "../packages/rewards/validation.ts";
 import { rewardTestProfile } from "./manual-rewards-fixture.ts";
 import { proofFixture } from "./very-fixture.ts";
@@ -680,6 +681,125 @@ test("the engagement bridge binds each song command across ordinary and named ac
   assert.deepEqual(await env.DB.prepare(`SELECT (SELECT count(*) FROM song_commands) AS receipts,
     (SELECT count(*) FROM song_participants) AS participants`).first(), { receipts: 2, participants: 1 });
   assert.deepEqual([opens, verifies], [7, 6]);
+});
+
+test("the offline verifier rejects both cross-purpose replays even with the right challenge and expiry", async () => {
+  const song = songEngagementScope(hashText("offline-community"));
+  const prize = rewardProgramScope(rewardTestProfile.programId).externalNullifier;
+  assert.notEqual(song, prize);
+  for (const [from, to] of [[song, prize], [prize, song]] as const) {
+    const key = Buffer.alloc(32), expiry = 2_000_000_000_000;
+    const proof = JSON.parse(proofFixture(from, "17"));
+    proof.publicSignals[5] = String(expiry / 1000);
+    let verifies = 0;
+    const provider = rewardVeryProvider(async url => {
+      if (String(url).endsWith("/verify")) {
+        verifies++;
+        return Response.json({ status: "valid" });
+      }
+      return Response.json({ status: "completed", response: encrypt(JSON.stringify(proof), key) });
+    });
+    await assert.rejects(provider.subject("offline", key, to, "17", expiry), /proof_binding_mismatch/);
+    assert.equal(verifies, 0);
+    assert.equal(await provider.subject("offline", key, from, "17", expiry), "12345");
+    assert.equal(verifies, 1);
+  }
+});
+
+test("only the admitted bridge enrolls, reuses a receipt and retires on uncertain custody", { timeout: 180_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "song-admission-"));
+  let runtime = persistence(dir);
+  t.after(async () => {
+    await runtime.dispose();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const f = await web2FirstSongFixture({ runtime, http: true, authorizationVersion: 2 });
+  t.after(f.close);
+  const { env, db, configuration, fetch: call } = f.application;
+  const { communityId } = configuration();
+  const poster = await f.login();
+  await f.publish(poster);
+  const { posts } = await (await call("/api/feed")).json() as { posts: { manifest: { postId: string } }[] };
+  const path = "/api/posts/" + posts[0].manifest.postId + "/engagement";
+  const sql = await readFile("apps/community-wizard/infra/migrations/0033_song_engagement.sql", "utf8");
+  await db.batch(sql.split(";").map(part => part.trim()).filter(Boolean).map(part => db.prepare(part)));
+  const read = () => success(call(path, { headers: { cookie: poster.cookie } }));
+  const send = (body: object) => poster.write(path, "POST", JSON.stringify(body), { "content-type": "application/json" });
+  const comment = { communityId, authorId: (await read()).viewer!.authorId,
+    requestId: crypto.randomUUID(), kind: "comment", parentId: null, body: "first" };
+  const open = { ...comment, verification: "open" };
+  const scope = songEngagementScope(communityId);
+  let current = true, envelope: unknown, response: unknown, calls = 0;
+  const fetcher: typeof fetch = async (url, init) => {
+    calls++;
+    if (String(url).endsWith("/sessions")) {
+      envelope = JSON.parse(String(init?.body));
+      return Response.json({ sessionId: "offline" });
+    }
+    if (String(url).endsWith("/session/offline")) return Response.json({ status: "completed", response });
+    assert(String(url).endsWith("/verify"));
+    return Response.json({ status: "valid" });
+  };
+  const binding = { communityId, purpose: "song-engagement", appId: "offline-song", scope, fetcher,
+    enabled: () => true, membership: { database: db, current: () => current } };
+  env.SONG_ENGAGEMENT_VERY = binding;
+  const installed: typeof env & { SONG_ENGAGEMENT_PROFILE_JSON?: string } = env;
+  for (const profile of ["", "invalid", ...[true, false].map(enabled => JSON.stringify({
+    schema: "pirate.song-engagement/1", enabled, communityId, purpose: binding.purpose, appId: binding.appId, scope,
+  }))]) {
+    installed.SONG_ENGAGEMENT_PROFILE_JSON = profile;
+    assert.equal((await read()).viewer?.access, "unavailable");
+    assert.equal((await send(open)).status, 503);
+  }
+  delete installed.SONG_ENGAGEMENT_PROFILE_JSON;
+  env.SONG_ENGAGEMENT_VERY = { ...binding, membership: { database: db, current: () => { throw Error("uncertain"); } } };
+  assert.equal((await send(open)).status, 503);
+  assert.equal((await send(comment)).status, 503);
+  env.REWARDS_PROFILE_JSON = JSON.stringify(rewardTestProfile);
+  env.SONG_ENGAGEMENT_VERY = { ...binding, appId: rewardTestProfile.veryAppId };
+  assert.equal((await send(open)).status, 503);
+  assert.equal(calls, 0);
+
+  env.SONG_ENGAGEMENT_VERY = binding;
+  const launch = await success<{ launchUrl: string }>(send(open));
+  const key = Buffer.from(new URL(launch.launchUrl).searchParams.get("key")!, "base64");
+  const { options } = JSON.parse(JSON.parse(decrypt(envelope, key)).idpQuery);
+  const proof = JSON.parse(proofFixture(scope, options.pseudonym));
+  proof.publicSignals[5] = options.expiredAtLowerBound;
+  response = encrypt(JSON.stringify(proof), key);
+  await success(send({ ...comment, verification: "poll" }));
+  assert.equal((await send(comment)).status, 403);
+  assert.equal((await read()).viewer?.access, "verified");
+  assert.equal(await db.prepare("SELECT count(*) AS n FROM song_memberships").first("n"), 0);
+  const receipt = await success(send(comment));
+  assert.equal(await db.prepare("SELECT active FROM song_memberships WHERE request_id=?").bind(comment.requestId).first("active"), 1);
+  // A changed attestation cannot revive a cached verifier, even on the same handle.
+  const admitted = binding.membership.current;
+  binding.membership.current = () => true;
+  assert.equal((await send(comment)).status, 503);
+  binding.membership.current = admitted;
+  assert.equal((await send(comment)).status, 503);
+  env.SONG_ENGAGEMENT_VERY = { ...binding };
+  assert.deepEqual(await success(send(comment)), receipt);
+  const next = { ...comment, requestId: crypto.randomUUID(), body: "second" };
+  await success(send(next));
+  current = false;
+  assert.equal((await send(next)).status, 503);
+  current = true;
+  assert.equal((await send(open)).status, 503);
+  assert.equal(calls, 3);
+
+  await runtime.dispose();
+  runtime = persistence(dir);
+  env.DB = await runtime.getD1Database("DB");
+  env.MEDIA = await runtime.getR2Bucket("MEDIA") as unknown as R2Bucket;
+  const reopened = await read();
+  assert.equal(reopened.commentCount, 2);
+  assert.equal(reopened.viewer?.access, "unavailable");
+  assert.equal((await send(open)).status, 503);
+  assert.equal((await send({ ...next, requestId: crypto.randomUUID() })).status, 503);
+  assert.equal(await env.DB.prepare("SELECT count(*) AS n FROM song_commands").first("n"), 2);
+  assert.equal(calls, 3);
 });
 
 // A service-only opt-in. The verifier and the independent store admission are

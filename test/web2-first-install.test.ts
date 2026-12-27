@@ -30,7 +30,8 @@ async function layout(root: string, hostname: string) {
   const services = await hostServicesFixture(h("c"), ["live"]);
   const tls = await sharedLeaf(root, "DNS:" + hostname, hostname);
   const { stdout } = await promisify(execFile)("/usr/bin/python3", ["-B", "deploy/linux/split-migrations.py",
-    "apps/community-wizard/infra/migrations", JSON.stringify(["0028_study_grader_v5.sql", "0029_live.sql", "0031_live_paid_orders.sql"])]);
+    "apps/community-wizard/infra/migrations", JSON.stringify(["0002_first_song.sql", "0028_study_grader_v5.sql",
+      "0029_live.sql", "0031_live_paid_orders.sql", "0033_song_engagement.sql"])]);
   const migrations = JSON.parse(stdout) as { name: string; sha256: string }[];
   const plan = JSON.stringify({ schema: "pirate.linux-migration-plan/1", migrations });
   await writeFile(join(root, "migration-plan.json"), plan);

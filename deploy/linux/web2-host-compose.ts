@@ -12,8 +12,9 @@ import { DANCE_PRIVATE_MEDIA_POLICY } from "../../packages/dance/contracts.ts";
 import { publicReport } from "../../packages/community/public-report.ts";
 import { recognitionProfile } from "../../packages/recognition/intent.ts";
 import { quicknetOffchainSource } from "../../packages/rewards/quicknet-authority.ts";
-import { quicknetRelayOrigins, quicknetRuntimePin, web2RewardProfile } from "../../packages/rewards/validation.ts";
+import { quicknetRelayOrigins, quicknetRuntimePin, rewardProgramScope, web2RewardProfile } from "../../packages/rewards/validation.ts";
 import { parseCanonicalDanceSourceV2 } from "../../services/dance-canonical-verdict-publisher.ts";
+import { songEngagementScope } from "../../services/song-verification.ts";
 import { parseSpeechAdmissionPolicy } from "../../services/study-speech-admission.ts";
 import { hash } from "./backend-state.ts";
 import { returnedEnsSource, type CopiedLearning } from "./community-return-names.ts";
@@ -24,6 +25,7 @@ import { publicIngressFrom, type PublicIngress } from "./public-ingress.ts";
 import { primaryAdmission, requireRegistrarPins, type PrimaryIdentity } from "./primary-admission.ts";
 import { requirePrivateWriter, type PrivateWriter } from "./web2-live-release.ts";
 import { requireCanonicalTrust } from "./shared-ingress.ts";
+import { SONG_ENGAGEMENT_MIGRATION } from "./web2-append-only-migrations.ts";
 import type { Web2HostAgentConfig } from "./web2-host-agent.ts";
 import { hostEnsMirror, hostMirrors, type HostEnsMirror } from "./web2-host-ens-mirror.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
@@ -141,10 +143,11 @@ export function refusePlaceholders(value: unknown, path: readonly string[] = [])
 }
 
 /** Closed shape. A field that the host decides cannot be supplied here. */
-export function hostServices(input: unknown, features: readonly Feature[]) {
+export function hostServices(input: unknown, features: readonly Feature[],
+  setup?: { returning?: true; rewardsProgramId: string }) {
   const row = fields(input, ["schema", "chainRpcUrl", "signing", "managedInputsTrust", "enrollment", "deployment",
     "signingKeyId", "moderationSigner", "recognition", "controller", "publishingWindow", "communityId", "funding"],
-    ["learning", "dance", "live", "rewards", "mirrors"]);
+    ["learning", "dance", "live", "rewards", "mirrors", "songEngagement"]);
   insist(row.schema === "pirate.web2-host-services/1", "host_setup_services_schema_invalid");
   const has = (name: Feature) => features.includes(name);
   insist(new Set(features).size === features.length && features.every(name => HOST_FEATURES.includes(name)),
@@ -153,6 +156,29 @@ export function hostServices(input: unknown, features: readonly Feature[]) {
   for (const [section, selected] of [["learning", has("study") || has("karaoke")], ["dance", has("dance")],
     ["live", has("live")], ["rewards", has("rewards")]] as const)
     insist(Object.hasOwn(row, section) === selected, `host_setup_${section}_selection_mismatch`);
+  let songEngagement;
+  if (Object.hasOwn(row, "songEngagement")) {
+    const choice = object(row.songEngagement);
+    const requested = Object.hasOwn(choice, "requested");
+    const { veryAppId } = fields(choice, [requested ? "requested" : "enabled", "veryAppId"]);
+    const communityId = bytes32(row.communityId), scope = songEngagementScope(communityId);
+    const code = "host_setup_song_engagement_invalid";
+    const rewardsAppId = has("rewards") ? object(row.rewards).veryAppId : null;
+    insist(typeof veryAppId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(veryAppId) && scope !== "0", code);
+    const schema = "pirate.song-engagement/1", purpose = "song-engagement";
+    const identity = { communityId, scope, appId: veryAppId };
+    if (requested) {
+      // Record a request only. The host supplies no transport or store authority.
+      insist(choice.requested === true && setup && setup.returning === undefined, code);
+      const rewardsScope = has("rewards") ? rewardProgramScope(setup.rewardsProgramId).externalNullifier : null;
+      insist(rewardsScope !== scope && (!has("rewards") ||
+        (typeof rewardsAppId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(rewardsAppId))), code);
+      songEngagement = { schema, requested: true, purpose, ...identity, rewardsAppId, rewardsScope };
+    } else {
+      insist(choice.enabled === false && rewardsAppId !== veryAppId, code);
+      songEngagement = { schema, enabled: false, purpose, ...identity };
+    }
+  }
   const signing = fields(row.signing, ["origin", "closureSha256"]);
   let closure: string;
   try { closure = bytes32(signing.closureSha256); }
@@ -172,7 +198,7 @@ export function hostServices(input: unknown, features: readonly Feature[]) {
     return value;
   };
   return {
-    row, policy, notice, deployment, window, publisherMinimumWei: least(funding.publisherMinimumWei),
+    row, policy, notice, deployment, window, ...(songEngagement && { songEngagement }), publisherMinimumWei: least(funding.publisherMinimumWei),
     drawingMinimumWei: funding.drawingMinimumWei === undefined ? undefined : least(funding.drawingMinimumWei),
     rpcUrl: (endpoint(row.chainRpcUrl), row.chainRpcUrl as string),
     signing: { origin: endpoint(signing.origin).origin, closure },
@@ -286,7 +312,8 @@ export function composeHostIngress(facts: HostIngressFacts, identities: IngressI
 }
 
 async function describeIngress(facts: HostIngressFacts, identities: IngressIdentity,
-  verified: VerifiedHost | undefined, firstSetup: boolean, phone?: PublicIngress["phone"]) {
+  verified: VerifiedHost | undefined, firstSetup: boolean, phone?: PublicIngress["phone"],
+  prepareReturn?: (ingress: PublicIngress) => Promise<void>) {
   const { paths, hostname } = facts;
   insist(facts.schema === "pirate.web2-host-facts/1" && identities.hostname === hostname, "host_setup_facts_invalid");
   const tls = selectHostTls(facts);
@@ -315,7 +342,8 @@ async function describeIngress(facts: HostIngressFacts, identities: IngressIdent
     const approval = await readPrivateJSON<{ body: PrimaryIdentity }>(at("wizard", "primary-approval.json"), 8192)
       .catch(() => { throw Error("hns_primary_approval_missing"); });
     const refusal = await primaryAdmission(ingress, { ...approval.body, communityId: verified!.identities.communityId }, true);
-    if (refusal) throw Error(refusal);
+    if (refusal === "hns_primary_approval_mismatch" && prepareReturn) await prepareReturn(ingress);
+    else if (refusal) throw Error(refusal);
   }
   return ingress;
 }
@@ -335,11 +363,45 @@ export async function composeHost(input: {
   const { paths, ports, installationId, hostname } = facts;
   insist(facts.schema === "pirate.web2-host-facts/1" && identities.hostname === hostname, "host_setup_facts_invalid");
   refusePlaceholders(input.services);
-  const services = hostServices(input.services, facts.features);
+  const services = hostServices(input.services, facts.features,
+    { returning: facts.returning, rewardsProgramId: identities.rewardsProgramId });
   const { reportUrl } = publicReport(facts.reportUrl);
   insist(facts.reportUrl === undefined || reportUrl, "host_setup_report_url_invalid");
-  const { row, policy, deployment } = services;
+  const { row, policy, deployment, songEngagement } = services;
   insist(row.communityId === identities.communityId, "host_setup_services_community_mismatch");
+  {
+    const { name, sha256, statements, needs: [first] } = SONG_ENGAGEMENT_MIGRATION;
+    const plan = await readFile(join(paths.tools, "migration-plan.json"));
+    const code = "host_setup_song_engagement_migration_required";
+    insist(hash(plan) === bootstrap.files["migration-plan.json"], code);
+    const parsed = JSON.parse(plan.toString("utf8"));
+    insist(parsed?.schema === "pirate.linux-migration-plan/1" && Array.isArray(parsed.migrations), code);
+    const inventory = Object.keys(bootstrap.files).filter(path => /^sql\/\d{4}_/.test(path)).map(path => path.slice(4));
+    const source = "apps/community-wizard/infra/migrations/";
+    // Return checks the original ledger separately. Never apply its exception to a fresh installation.
+    const historical = facts.returning === true && !songEngagement && parsed.web2Schema?.schema === "pirate.linux-web2-schema/1" &&
+      parsed.migrations.some((entry: Json) => entry?.name === first) &&
+      parsed.migrations.every((entry: Json) => typeof entry?.name === "string" && entry.name < "0033") &&
+      inventory.every(file => file < "0033") && !Object.hasOwn(bootstrap.files, "source/" + source + name);
+    if (!historical) {
+      const required = parsed.migrations.filter((entry: Json) => typeof entry?.name === "string" && /^(0002|0033)_/.test(entry.name));
+      insist(required.length === 2 && required[0].name === first && required[1].name === name &&
+        required[1].statements?.length === statements, code);
+      for (const entry of required) {
+        const pin = entry.name === name ? sha256 : "d88276395d3bf52dfbaaa3eee87c5c37b189f71b1cc111ab8de7558fb3ee30f4";
+        const original = source + entry.name;
+        insist(inventory.filter(file => file.slice(0, 4) === entry.name.slice(0, 4)).length === 1 &&
+          (!Object.hasOwn(bootstrap.files, "source/" + original) || bootstrap.files["source/" + original] === pin) &&
+          (!bootstrap.sourceHashes || !Object.hasOwn(bootstrap.sourceHashes, original) || bootstrap.sourceHashes[original] === pin) &&
+          bootstrap.files["sql/" + entry.name] === pin && entry.sha256 === pin &&
+          typeof entry.sql === "string" && hash(entry.sql) === pin, code);
+        // Only these pinned files have this simple split. The final newline belongs to the last statement.
+        const parts = entry.sql.split(/(?<=;)(?=\s*\S)/);
+        insist(Array.isArray(entry.statements) && entry.statements.length === parts.length &&
+          parts.every((part: string, i: number) => entry.statements[i] === part), code);
+      }
+    }
+  }
   const has = (name: Feature) => facts.features.includes(name);
   const origin = "https://" + hostname, inputs = join(paths.state, "inputs"), release = bootstrap.root;
   const at = (...parts: string[]) => join(paths.state, ...parts), input_ = (name: string) => join(inputs, name);
@@ -455,8 +517,14 @@ export async function composeHost(input: {
       source: applicationSource, sourceSha256: bootstrap.files["source/" + applicationSource] },
   };
   const hostFingerprint = await measuredHostFingerprint(facts);
+  let checkReturnGuard: (() => Promise<void>) | undefined;
   const ingress = await describeIngress(facts, identities, { identities, hostFingerprint },
-    input.firstSetup === true && !facts.returning, facts.returning ? undefined : member?.phone);
+    input.firstSetup === true && !facts.returning, facts.returning ? undefined : member?.phone,
+    facts.returning === true ? async ingress => {
+      const { assertClosedNameReturn } = await import("./closed-name-return.ts");
+      checkReturnGuard = await assertClosedNameReturn({ state: paths.state, keys: paths.keys, installationId,
+        trust: issuer.trust, identities, ingress, controller: services.controller, drawingWallet: drawing?.drawingWallet });
+    } : undefined);
   if (ingress.tls.kind === "hns-primary")
     ingress.tls.placement = { ipv4: facts.serverIpv4, ipv6: null, hostFingerprint };
   requireCanonicalTrust(ingress);
@@ -478,6 +546,7 @@ export async function composeHost(input: {
         { name: "APPLICATION_PROFILE_HASH", text: hashJson(applicationProfile) },
         { name: "RECOGNITION_PROFILE_JSON", text: JSON.stringify(services.recognition) },
         ...(ensMirror ? [{ name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify(ensMirror.mirrors) }] : []),
+        ...(songEngagement ? [{ name: "SONG_ENGAGEMENT_PROFILE_JSON", text: JSON.stringify(songEngagement) }] : []),
         ...(reportUrl ? [{ name: "PUBLIC_REPORT_URL", text: reportUrl }] : []),
       ],
       allowedOrigins: [...new Set(origins.map(value => endpoint(value).origin))],
@@ -564,6 +633,7 @@ export async function composeHost(input: {
   const lifetimes: Json = { hostProvisionConfig: provision, hostAdmission: { issuedAt, expiresAt },
     ownerPublishingGrant: services.window, ...(danceWindow ? { danceOwnerWindow: danceWindow } : {}) };
   assert(socket.length < 104 && temporary.length < 104, "host_setup_socket_path_too_long");
+  if (checkReturnGuard) await checkReturnGuard();
   return {
     provision, applicationProfile, lifetimes, ...(ensMirror ? { ensMirror } : {}),
     funding: { rpcUrl: services.rpcUrl, accounts: [

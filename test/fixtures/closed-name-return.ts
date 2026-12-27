@@ -1,0 +1,160 @@
+// A simulated opened copy. Only the registrar, chain replies and release inputs
+// are fixtures. Setup creates the identity and checks the leaf. A disposable issuer signs the policy.
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import type { TestContext } from "node:test";
+import { createServer as tlsServer } from "node:tls";
+import { hash } from "../../deploy/linux/backend-state.ts";
+import { signRecord } from "../../deploy/linux/installed-records.ts";
+import type { Web2BootstrapRelease } from "../../deploy/linux/installed-release.ts";
+import { acceptPrimaryApproval, primaryAdmission } from "../../deploy/linux/primary-admission.ts";
+import { composeHost, type HostFacts } from "../../deploy/linux/web2-host-compose.ts";
+import { readWeb2HostIssuerPublic } from "../../deploy/linux/web2-host-issuer.ts";
+import { createHostIdentities, createRedirectLeaf, type HostIdentities } from "../../deploy/linux/web2-host-keys.ts";
+import { nativeCanonical, nativeDigest } from "../../packages/community/native-business-binding.ts";
+import { web2ProfileDocument } from "../../packages/community/web2-directory.ts";
+import { linuxWeb2DraftFrom } from "../../packages/community-setup/linux-web2-profile.ts";
+import { issue } from "./primary-service-key.ts";
+import { recordRelease } from "./returned-community.ts";
+import { siteIssuer } from "./site-keys.ts";
+import { a, h, web2DirectoryFixture } from "./web2-directory.ts";
+import { hostServicesFixture } from "./web2-host-setup.ts";
+import { loadMigrationAndSchemaPlan } from "./web2-upgrade-installation.ts";
+
+const installationId = "community-example", oldServer = "127.0.0.2", serverIpv4 = "192.0.2.11";
+
+export async function closedCopy(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), "closed-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const opened = join(root, "opened"), target = join(root, "new");
+  const put = async (path: string, value: unknown) => {
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    await writeFile(path, typeof value === "string" || value instanceof Uint8Array ? value : JSON.stringify(value), { mode: 0o600 });
+  };
+  for (const path of ["setup/public", "keys/roles", "keys/redirect", "state/inputs", "state/wizard", "state/data/db"])
+    await mkdir(join(opened, path), { recursive: true, mode: 0o700 });
+  for (const path of ["setup/public", "keys", "state/maintenance", "state/data", "state/wizard", "state/plans", "state/service"])
+    await mkdir(join(target, path), { recursive: true, mode: 0o700 });
+  const keys = siteIssuer();
+  for (const [path, value] of Object.entries(keys)) await put(join(opened, path), value);
+  const issuer = await readWeb2HostIssuerPublic(join(opened, "keys/issuer"));
+  const sign = (body: object) => signRecord(body, issuer.trust, keys["keys/issuer/issuer-ed25519.pkcs8.der"]);
+  const hostname = "community.example";
+  const readIdentity = (base: string) => createHostIdentities({ hostname, communityKey: h("d"),
+    record: join(base, "setup/public"), inputs: join(base, "state/inputs"), roles: join(base, "keys/roles") });
+  const original = await readIdentity(opened);
+  const leaf = await createRedirectLeaf(join(opened, "keys/redirect"), hostname);
+  const plan = await loadMigrationAndSchemaPlan("f".repeat(64),
+    { privateDance: true, studyGraderV5: true, liveAfterStudy: true, livePaid: true });
+  const migrationPlan = join(root, "migration-plan.json");
+  await put(migrationPlan, plan);
+  for (const tool of ["docker", "caddy", "ca"]) await put(join(root, tool), tool);
+  const sourceHead = "a".repeat(40);
+  const files = Object.fromEntries([...plan.migrations.map(m => ["sql/" + m.name, m.sha256]),
+    ["migration-plan.json", hash(JSON.stringify(plan))], ...["application.mjs", "source/services/community-application.ts"]
+      .map(name => [name, hash(name)])]);
+  const bootstrap = { root: join(root, "release"), sourceHead, sourceTree: "b".repeat(40), files,
+    artifactDigest: h("1"), sourceDigest: h("2"), imageId: "sha256:" + "3".repeat(64) } as unknown as Web2BootstrapRelease;
+  const services = { ...await hostServicesFixture(original.communityId, ["live"]),
+    live: { hostWallet: a("9"), gnosisRpcUrls: ["https://one-rpc.example", "https://two-rpc.example"] } };
+  const factsFor = (base: string, identities: HostIdentities, primary: typeof leaf, ip: string): HostFacts => ({
+    schema: "pirate.web2-host-facts/1", installationId, hostname, serverIpv4: ip, primary,
+    serviceUser: "pirate", features: ["live"], ...(base === target && { returning: true as const }),
+    paths: { state: join(base, "state"), plans: join(base, "state/plans"), keys: join(base, "keys"),
+      runtime: join(base, "runtime"), issuer: join(base, "keys/issuer"), signed: join(base, "keys/signed"),
+      systemd: join(base, "units"), canonicalCa: join(root, "ca"), caddy: join(root, "caddy"),
+      docker: join(root, "docker"), dockerSocket: join(base, "docker.sock"), tools: root },
+    ports: { front: 8789, inner: 8790, upstream: 31443 }, units: { web: "web.service", agent: "agent.service" },
+    containerName: "community", network: "a".repeat(64), daemonId: "ENGINE", containerConfig: { User: "1000:1000" },
+    playback: { writerHost: "writer.example", gatewayHost: "gateway.example", paidOwner: a("7"),
+      privateWriter: { serviceIP: ip, serviceHash: identities.swarmTokenSha256, feedOwner: identities.addresses["live-feed"],
+        playbackHash: "3".repeat(64), probeReference: "5".repeat(64), probeSha256: "6".repeat(64) } },
+  });
+  const inputs = { services, issuer, bootstrap, now: Date.now(), firstSetup: true };
+  const { provision } = await composeHost({ ...inputs, facts: factsFor(opened, original, leaf, oldServer), identities: original });
+  const policy = provision.bindingPolicyBody;
+  await put(join(opened, "state/service/service-secrets/backend.json"), { bindingPolicy: sign(policy) });
+  await put(join(opened, "state/service/web2-local-installation.json"), { release: { body: { sourceHead } } });
+
+  // As in community-copy, keep the signed native original so the final
+  // transaction check runs against the same community as placement.
+  const { config, profile, records } = await web2DirectoryFixture(1, "", undefined,
+    { chainId: 6343, controller: a("8"), publisher: original.addresses.publisher as `0x${string}` });
+  const directoryProfile = web2ProfileDocument(profile), origin = config.app.origin, name = config.app.label;
+  const ids = { communityId: directoryProfile.communityId, installationId: directoryProfile.installationId, enrollmentId: h("9") };
+  assert.equal(ids.communityId, original.communityId);
+  assert.equal(origin, policy.origin);
+  const approval = { schema: "pirate.hns-primary-approval/1", origin, ...ids, ipv4: oldServer, ipv6: null,
+    hostFingerprint: policy.hostFingerprint, spkiSha256: leaf.allowedSpkiSha256[0], issuedAt: 1700000000, sequence: 4 };
+  await acceptPrimaryApproval(policy.ingress, ids, issue(approval));
+  assert.equal(await primaryAdmission(policy.ingress, ids, true), null);
+  const transactionHash = h("8");
+  const draft = linuxWeb2DraftFrom({ schema: "pirate.linux-web2-draft/1", name, origin, configuration: config,
+    deployment: { schema: "pirate.community-deployment/2", name, origin, directoryProfile,
+      planId: "b".repeat(64), postingPeriod: "60", rpcUrl: "https://rpc.example", ipfsGateways: ["https://ipfs.example"],
+      managedOrigin: "https://hosted.example", posts: { address: config.postsContract, runtimeCodeHash: h("4"), deploymentBlock: "1" },
+      freshness: { maxSafeBlockAgeSeconds: "600" } },
+    enrollment: { schema: "pirate.hosted-enrollment-status/1", ...ids, profile: directoryProfile,
+      configurationUri: records[0]!.pin.uri, operations: [{ kind: "registration", state: "consumed", transactionHash, receipt: null }] } });
+  await put(join(opened, "state/wizard/web2-wizard-original.json"),
+    { schema: "pirate.web2-wizard-original/1", revision: 1, enrollment: draft.enrollment });
+  const durableScope = original.durableScope;
+  const native = (hostFingerprint: string) => ({
+    schema: "pirate.web2-native-application-original/1", durableScope, trust: issuer.trust,
+    record: sign({ schema: "pirate.linux-web2-install-plan/1", planId: "web2-" + ids.enrollmentId.slice(2),
+      installationId, durableScope, generation: 1, draft, hostFingerprint, targetDigest: "3".repeat(64),
+      releaseArtifactDigest: h("1"), releaseSourceDigest: h("2"),
+      enrollment: { schema: "pirate.linux-web2-enrollment-evidence/1", transactionHash, registrationBlock: "51",
+        registrationBlockHash: h("7"), configurationRevision: 1, configurationSha256: "4".repeat(64) },
+      registrationAuthority: { registrar: a("1"), registrarRevision: "3", maxSafeBlockAgeSeconds: "600" } }),
+    release: sign({ schema: "pirate.complete-linux-web2-release/1", artifactDigest: h("1"), sourceDigest: h("2"),
+      graph: { installationId, durableScope, directoryRuntimeBinding: nativeCanonical(draft.deployment) } }),
+  });
+  const saved = native(policy.hostFingerprint), originalDigest = nativeDigest(saved);
+  const db = new DatabaseSync(join(opened, "state/data/db/community.sqlite"));
+  try {
+    db.exec("CREATE TABLE application_identity(id INTEGER); CREATE TABLE native_application_original(singleton INTEGER,original_digest TEXT,original_json TEXT)");
+    db.prepare("INSERT INTO native_application_original VALUES(1,?,?)").run(originalDigest, nativeCanonical(saved));
+    await recordRelease(db, plan);
+  } finally { db.close(); }
+
+  const reads: string[] = [];
+  const rpc = createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    const { id, method, params } = JSON.parse(raw);
+    if (method === "eth_getTransactionCount") reads.push(params[0]);
+    else assert.equal(method, "eth_chainId");
+    response.setHeader("content-type", "application/json");
+    response.end(JSON.stringify({ id, jsonrpc: "2.0", result: method === "eth_chainId" ? "0x" + (6343).toString(16) : "0x5" }));
+  });
+  rpc.listen(0, "127.0.0.1");
+  await once(rpc, "listening");
+  t.after(() => { rpc.close(); rpc.closeAllConnections(); });
+  const address = rpc.address();
+  assert(address && typeof address !== "string");
+  await put(join(opened, "setup/public/host-0123456789abcdef/provision.json"),
+    { dns: { serverIpv4: oldServer }, rpcTransportUrl: "http://127.0.0.1:" + address.port });
+  const copySha256 = hash("simulated copy " + originalDigest);
+  await put(join(opened, "copy-sha256"), copySha256);
+  const prior = tlsServer({ key: await readFile(leaf.tlsKeyFile), cert: await readFile(leaf.tlsCertFile) });
+  prior.listen(0, oldServer);
+  await once(prior, "listening");
+  t.after(() => { if (prior.listening) prior.close(); });
+  const listener = prior.address();
+  assert(listener && typeof listener !== "string");
+  const look = { port: listener.port, addresses: async () => assert.fail("no public lookup for a primary") };
+  const request = { opened, hostname, oldServer, serverIpv4, copySha256, migrationPlan, sourceHead,
+    keys: join(target, "keys"), setup: join(target, "setup"), state: join(target, "state") };
+  return { request, look, prior, reads, leaf, approval, ids, original, policy, plan, originalDigest, put,
+    nativePlan: (fingerprint: string) => nativeCanonical(native(fingerprint)),
+    async moved(primary: typeof leaf) {
+      const identities = await readIdentity(target);
+      return { ...inputs, identities, facts: factsFor(target, identities, primary, serverIpv4) };
+    } };
+}

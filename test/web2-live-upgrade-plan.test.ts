@@ -36,7 +36,8 @@ function sha256Hex(text: string): string {
 }
 
 function loadRealMigrations(liveSwarm: boolean, quicknet = false): MigrationPlanEntry[] {
-  const allNames = readdirSync(MIGRATIONS_DIR).sort();
+  // These release pairs end at Study, Live or Quicknet.
+  const allNames = readdirSync(MIGRATIONS_DIR).filter(name => name < "0031").sort();
   const selectedNames = communityMigrations(allNames, {
     rewards: true,
     ownerPublishing: true,

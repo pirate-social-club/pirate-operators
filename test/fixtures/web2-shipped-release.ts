@@ -3,6 +3,7 @@ import { chmod, copyFile, mkdir, readFile, readdir, realpath, writeFile } from "
 import { dirname, join, relative } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { songMigrations } from "./web2-song-migrations.ts";
 import { hash } from "../../deploy/linux/backend-state.ts";
 import { canonicalDigest } from "../../deploy/linux/installed-records.ts";
 import { PINNED_WEB2_IMAGE_BASE, renderWeb2ImageRecipe } from "../../deploy/linux/web2-release-build.ts";
@@ -72,7 +73,9 @@ async function shippedFiles(outdir: string) {
     "full-gateway.worker.mjs", "full-startup.worker.mjs", "selected-handler-observer.worker.mjs", "maintenance.bootstrap.mjs",
     "cold-reconcile.worker.mjs"];
   for (const path of inert) files.set(path, { text: "// " + path + "\n" });
-  files.set("migration-plan.json", { text: '{"schema":"pirate.linux-migration-plan/1","migrations":[]}\n' });
+  const migrations = songMigrations();
+  for (const row of migrations) files.set("sql/" + row.name, { text: row.sql });
+  files.set("migration-plan.json", { text: JSON.stringify({ schema: "pirate.linux-migration-plan/1", migrations }) });
   return files;
 }
 
