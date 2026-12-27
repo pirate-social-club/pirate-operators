@@ -117,20 +117,19 @@ export async function openTriviaConnections(input: VaultInput & {
       const fields = (...keys: string[]) => exact(body, ["op", "generation", ...keys]);
       const { op, generation, checkId } = body;
       insist(Number.isSafeInteger(generation) && typeof generation === "number" && generation >= 0, stale, 409);
+      const turn = sequence;
+      const slot = (await load())[kind];
+      insist(slot.view.generation === generation, stale, 409);
       if (op === "skip") {
         fields();
-        // Invalidate pending work immediately. A replacement already past
-        // its last guard must finish before we can report a successful skip.
-        insist(!pending || pending.generation === generation, stale, 409);
+        // Only a current page can invalidate an unfinished check. A write
+        // past its last guard must finish before skip can report success.
         clear();
         return update(input.lease, async (): Promise<Outcome> => {
           insist((await load())[kind].view.generation === generation, stale, 409);
           return { state: "ok" };
         });
       }
-      const turn = sequence;
-      const slot = (await load())[kind];
-      insist(slot.view.generation === generation, stale, 409);
       insist(turn === sequence, expired, 409);
       if (op === "check" || op === "refresh") {
         if (op === "check") fields("secret");

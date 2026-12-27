@@ -279,3 +279,30 @@ test("skip cannot claim success after a save has begun its atomic replacement", 
   await skipping;
   assert.equal((await g.read()).requestId, save.requestId);
 });
+
+test("a stale skip cannot invalidate a current replacement check", async t => {
+  const f = await fixture(t);
+  const { genius: g } = await f.open();
+  const offer = await g.act(genius);
+  await g.act({ ...save, checkId: offer.checkId });
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const next = await openTriviaConnections({
+    ...f.input,
+    async verifyToken(value) {
+      started.resolve();
+      await finish.promise;
+      return f.input.verifyToken(value);
+    },
+  });
+  t.after(() => next.dispose());
+  const replacement = next.genius.act({ ...genius, generation: 1 });
+  await started.promise;
+  try {
+    await assert.rejects(next.genius.act({ op: "skip", generation: 0 }), /trivia_generation_changed/);
+  } finally {
+    finish.resolve();
+  }
+  assert.equal((await replacement).state, "ok");
+  assert.equal((await g.read()).requestId, save.requestId);
+});
