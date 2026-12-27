@@ -3,7 +3,7 @@
  * separate from stopping this service. No detach, systemd mutation or adoption. */
 import assert from "node:assert/strict";
 import { CommunityError, insist } from "../../packages/community/common.ts";
-import { clearCopyWork } from "./community-copy.ts";
+import { clearCopyWork } from "./community-copy-files.ts";
 import { pathToFileURL } from "node:url";
 import { fstatSync, writeFileSync } from "node:fs";
 import { realpath } from "node:fs/promises";

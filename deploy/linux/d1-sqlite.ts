@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 
 /** Minimal D1Database surface over node:sqlite for host-side journals. The
  * packaged host service has no workerd D1, but the shared publication journal
@@ -9,6 +9,9 @@ import { DatabaseSync } from "node:sqlite";
  * pinned Node runtime. It is not a general D1 emulator: anything outside that
  * surface throws rather than approximating. */
 type BindValue = string | number | null | bigint | Uint8Array;
+const WRITE_SQL = /^\s*(insert|update|delete|replace)\b/i;
+const READ_ONLY_SQL = /^\s*(select|with)\b/i;
+const STATEMENT_CACHE_LIMIT = 256;
 
 function bindable(value: unknown): BindValue {
   assert(
@@ -24,10 +27,10 @@ function bindable(value: unknown): BindValue {
 
 class SqliteStatement {
   private values: BindValue[] = [];
-  private readonly db: DatabaseSync;
-  private readonly sql: string;
-  constructor(db: DatabaseSync, sql: string) {
-    this.db = db;
+  private readonly getStatement: () => StatementSync;
+  readonly sql: string;
+  constructor(getStatement: () => StatementSync, sql: string) {
+    this.getStatement = getStatement;
     this.sql = sql;
   }
   bind(...values: unknown[]): this {
@@ -35,7 +38,7 @@ class SqliteStatement {
     return this;
   }
   private statement() {
-    return this.db.prepare(this.sql);
+    return this.getStatement();
   }
   async run() {
     const stmt = this.statement();
@@ -65,7 +68,7 @@ class SqliteStatement {
     const stmt = this.statement();
     // D1 batch consumers read meta.changes after writes. node:sqlite exposes
     // write counts only through run(); reads keep result rows with zero changes.
-    const write = /^\s*(insert|update|delete|replace)\b/i.test(this.sql);
+    const write = WRITE_SQL.test(this.sql);
     if (write && !/\breturning\b/i.test(this.sql)) {
       const ran = stmt.run(...this.values) as { changes: number | bigint; lastInsertRowid: number | bigint };
       return { results: [] as T[], success: true, meta: { changes: Number(ran.changes), last_row_id: ran.lastInsertRowid } };
@@ -89,21 +92,41 @@ export interface SqliteD1 {
 }
 
 /** Open (creating if needed) a SQLite database file as a D1-shaped client.
- * Batch executes inside one IMMEDIATE transaction so concurrent-process
+ * Write batches execute inside one IMMEDIATE transaction so concurrent-process
  * interleavings cannot split a reservation pair, matching D1's atomic batch. */
 export function openSqliteD1(file: string): SqliteD1 {
   const db = new DatabaseSync(file);
   db.exec("PRAGMA journal_mode=WAL");
   db.exec("PRAGMA foreign_keys=ON");
   db.exec("PRAGMA busy_timeout=5000");
+  const statementsCache = new Map<string, StatementSync>();
+  const prepared = (sql: string): StatementSync => {
+    let stmt = statementsCache.get(sql);
+    if (stmt) return stmt;
+    stmt = db.prepare(sql);
+    if (statementsCache.size >= STATEMENT_CACHE_LIMIT) {
+      const oldest = statementsCache.keys().next().value;
+      if (oldest !== undefined) statementsCache.delete(oldest);
+    }
+    statementsCache.set(sql, stmt);
+    return stmt;
+  };
   const client: SqliteD1 = {
     withSession(constraint) {
       assert.equal(constraint, "first-primary");
       return client;
     },
-    prepare: (sql) => new SqliteStatement(db, sql),
+    prepare: (sql) => new SqliteStatement(() => prepared(sql), sql),
     async batch<T>(statements: SqliteStatement[]) {
-      db.exec("BEGIN IMMEDIATE");
+      const readOnly =
+        statements.length > 0 &&
+        statements.every(
+          (statement) =>
+            READ_ONLY_SQL.test(statement.sql) &&
+            !WRITE_SQL.test(statement.sql) &&
+            !/\b(insert|update|delete|replace|create|drop|alter|pragma)\b/i.test(statement.sql),
+        );
+      db.exec(readOnly ? "BEGIN DEFERRED" : "BEGIN IMMEDIATE");
       try {
         const out: { results: T[]; success: true; meta: { changes: number; last_row_id: number | bigint } }[] = [];
         // Keep the entire SQLite transaction in a single synchronous turn.
@@ -120,9 +143,11 @@ export function openSqliteD1(file: string): SqliteD1 {
       }
     },
     async exec(sql) {
+      statementsCache.clear();
       db.exec(sql);
     },
     close() {
+      statementsCache.clear();
       db.close();
     },
   };
