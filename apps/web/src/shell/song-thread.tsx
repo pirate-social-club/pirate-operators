@@ -86,7 +86,7 @@ export function SongThread(props: { discussion: Discussion; handle?: string | nu
                   {thread().viewer?.access === "blocked" ? "You can’t vote or comment here." : "Human verification is unavailable. You can still read and listen."}
                 </p>
               }>
-                <Show when={discussion.uncertain()} fallback={
+                <Show when={discussion.retryable()} fallback={
                   <Button class="w-full" disabled={discussion.locked()} onClick={() => void discussion.compose()}>Join to comment</Button>
                 }>
                   <p role="status">Verify to check your unconfirmed change.</p>
@@ -108,7 +108,7 @@ export function SongThread(props: { discussion: Discussion; handle?: string | nu
                 <CommunityAvatar communityId={thread().viewer!.authorId} avatarSrc={props.avatar ?? undefined}
                   displayName={props.handle || "Community member"} size="sm" />
                 <Input ref={discussion.bind} aria-label={label()} placeholder={label()} class="h-11 min-w-0 flex-1"
-                  readonly={discussion.locked()} value={discussion.text()}
+                  readonly={discussion.inputLocked()} value={discussion.text()}
                   onInput={event => discussion.edit(event.currentTarget.value)} />
                 <Button type="submit" aria-label={discussion.replying() ? "Send reply" : "Send comment"}
                   class="size-11 shrink-0 px-0" disabled={discussion.locked() || discussion.missingParent() || !discussion.text().trim() || discussion.tooLong()}>
@@ -131,10 +131,15 @@ export function SongThread(props: { discussion: Discussion; handle?: string | nu
           </Show>
         </div>
       </Show>
-      <Show when={discussion.uncertain() && !discussion.busy() && discussion.verified()}>
+      <Show when={discussion.thread() && discussion.uncertain() && !discussion.busy() &&
+        (discussion.verified() || !discussion.retryable())}>
         <div role="alert" class="flex flex-wrap items-center gap-2 text-sm">
           Couldn’t confirm your change.
-          <Button variant="secondary" onClick={() => void discussion.retry()}>Retry change</Button>
+          <Show when={discussion.retryable()} fallback={
+            <Button variant="secondary" onClick={() => void discussion.load()}>Retry comments</Button>
+          }>
+            <Button variant="secondary" onClick={() => void discussion.retry()}>Retry change</Button>
+          </Show>
         </div>
       </Show>
       <For each={discussion.thread()?.comments} keyed={row => row.id}>
