@@ -16,6 +16,7 @@ registerHooks({ resolve(name, context, resolve) {
   return resolve(name, context);
 } });
 const { directoryInstanceId } = await import("../../packages/community/shared-identity.ts");
+const { signRecord } = await import("../../deploy/linux/installed-records.ts");
 const { hash } = await import("../../deploy/linux/backend-state.ts");
 const { openProductionWeb2EnsMirror } = await import("../../deploy/linux/web2-ens-mirror.ts");
 const { publicIngressFrom } = await import("../../deploy/linux/public-ingress.ts");
@@ -60,17 +61,25 @@ try {
     ensMirrorAdmissionSha256: hash(await readFile(admissionFile)),
     graph: { applicationBindings: [{ name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify([rootCid]) }] },
   } as Web2RuntimeBindingPolicy;
-  const ensMirror = await openProductionWeb2EnsMirror({ admissionFile, trust: installer.trust, installationId,
-    wizardDirectory: join(f.root, "config"), lease: f.lease, bindingPolicy,
+  // Use the same signed-policy input as the installed host. A valid signature
+  // alone cannot authorize an archive missing from the listed mirrors.
+  const issuer = await readFile(join(installer.selected.issuerDir, "issuer-ed25519.pkcs8.der"));
+  const openMirror = (policy: Web2RuntimeBindingPolicy) => openProductionWeb2EnsMirror({
+    admissionFile, trust: installer.trust, installationId, signedPolicy: signRecord(policy, installer.trust, issuer),
+    wizardDirectory: join(f.root, "config"), lease: f.lease,
     canonicalIngress: { port: 443, caFile: entrance.tlsCertFile },
     clientBootstrapTransport: async () => new Response(null, { status: 503 }) });
+  await assert.rejects(openMirror({ ...bindingPolicy, graph: { ...bindingPolicy.graph, applicationBindings: [] } }),
+    /web2_ens_mirror_admission_pin_mismatch/);
+  const ensMirror = await openMirror(bindingPolicy);
   assert(ensMirror);
   const selected = { ...inputs, ensMirror };
   for (const change of [{ publicKey: Buffer.alloc(32).toString("base64url") }, { ipv4: "192.0.2.2" },
     { revision: 3 }, { origins: ["https://other.eth"] }])
-    await assert.rejects(setup.open({ ...selected, primaryIngress: { ...primaryIngress, phone: { ...phone, ...change } } }));
-  await assert.rejects(setup.open({ ...selected, preassignedCommunityKey: undefined }));
-  await assert.rejects(setup.open({ ...selected, memberOrigins: ["https://other.eth"] }));
+    await assert.rejects(setup.open({ ...selected, primaryIngress: { ...primaryIngress, phone: { ...phone, ...change } } }),
+      /named_member_page_required/);
+  await assert.rejects(setup.open({ ...selected, preassignedCommunityKey: undefined }), /named_member_page_required/);
+  await assert.rejects(setup.open({ ...selected, memberOrigins: ["https://other.eth"] }), /named_member_page_required/);
   assert.deepEqual([setup.attempts, setup.pins, setup.preparations], [[], [], []]);
   // A previously good read cannot authorize a different archive at pin time.
   const interrupted = await hostedOriginFixture(t);
