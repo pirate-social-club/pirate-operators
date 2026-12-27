@@ -1780,6 +1780,161 @@ describe("an accepted song after the community was restored", () => {
       expect(server.publishes()).toBe(1);
     });
 
+  for (const beforeClose of [true, false]) {
+    test("two forms opened from the same missing job, second Post " +
+      (beforeClose ? "before and after close" : "only after close"), async () => {
+      const { server, state, store, open, shut } = restored();
+      state.missing = true;
+      const original = open();
+      await original.fill("Unresolved");
+      await original.tap("Post");
+      await until(() => original.alert());
+      const saved = store.saved() as CommunitySongDraft;
+      shut(original);
+      const first = open(), second = open();
+      for (const page of [first, second]) {
+        await page.tap("Post another song");
+        await page.fill();
+        page.press("Remove audio");
+        page.choose("Upload audio", mp3("different master"));
+        await until(() => page.text().includes("different master.mp3"));
+        page.type("song-track-title", "Second recording");
+      }
+      state.missing = false;
+      server.state.phase = "published";
+      await first.tap("Post");
+      await until(() => first.host.querySelector('a[href^="/#song-"]'));
+      const writes = server.writes();
+      const stale = async () => {
+        await second.tap("Post");
+        await until(() => second.posted() || (second.alert() && second.button("Post")?.disabled === false));
+        expect(second.alert()).toContain("This song changed in another tab. Reload to continue.");
+        expect(second.title()).toBe("Second recording");
+        expect(server.writes()).toBe(writes);
+        expect(server.jobs()).toBe(2);
+      };
+      if (beforeClose) await stale();
+      first.press("Close song status");
+      await until(() => (store.saved() as CommunitySongDraft)?.requestId === saved.requestId);
+      await stale();
+      expect(store.saved()).toEqual(saved);
+    });
+  }
+
+  for (const scenario of ["failed", "held", "unknown", "uncertain", "restored catalog"] as const) {
+    test("after reload, a minute without progress keeps the first song and allows another: " + scenario, async () => {
+      const { server, state, store, open, shut } = restored();
+      const transport = server.transport;
+      // Shared recognition survives a community rollback. Its reservation
+      // keeps the whole first intent, including the time the seal was accepted.
+      const reservations = new Map<string, number>();
+      const conflicts: string[] = [];
+      function reserve(jobId: string, acceptedAt: number) {
+        const first = reservations.get(jobId);
+        if (first !== undefined && first !== acceptedAt) {
+          conflicts.push(jobId);
+          throw new Error("recognition_reservation_conflict");
+        }
+        reservations.set(jobId, acceptedAt);
+      }
+      if (scenario === "restored catalog") {
+        server.transport = async (url, init) => {
+          const reply = await transport(url, init);
+          if (String(url).endsWith("/seal") && reply.ok) {
+            const { jobId } = await reply.clone().json() as { jobId: string };
+            try {
+              reserve(jobId, Date.now());
+            } catch (error) {
+              if (!(error instanceof Error && error.message === "recognition_reservation_conflict")) throw error;
+              server.state.phase = "uncertain";
+              server.state.errorCode = "catalog_pending";
+              return reply;
+            }
+            throw new TypeError("Lost seal reply");
+          }
+          return reply;
+        };
+      } else if (scenario === "unknown") server.fail("job", 503, 503, 503, 503);
+      else {
+        server.state.phase = scenario;
+        server.state.errorCode = scenario === "failed" ? "publication_nonce_taken" : null;
+      }
+      const first = open();
+      await first.fill("Unfinished");
+      await first.tap("Post");
+      if (scenario === "restored catalog") {
+        await until(() => first.button("Try again")?.disabled === false);
+        const row = server.uploads[0]!;
+        const job = row.jobId!;
+        row.jobId = null; // Restore just the community to immediately before seal.
+        await first.tap("Try again");
+        await until(() => first.posted());
+        expect(conflicts).toEqual([job]);
+        expect(reservations.size).toBe(1);
+        expect(row.jobId).toBe(job);
+      }
+      await until(() => first.posted());
+      const saved = store.saved() as CommunitySongDraft;
+      const writes = server.writes();
+      shut(first);
+      state.missing = scenario === "failed" || scenario === "held";
+      const reads = () => server.requests.filter(r => r.startsWith("GET /api/jobs/")).length;
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const page = open();
+        await until(() => page.posted(), "the reloaded job");
+        await vi.advanceTimersByTimeAsync(30_000);
+        const prior = reads();
+        window.dispatchEvent(new Event("online"));
+        await until(() => reads() > prior, "another check of the same job");
+        await vi.advanceTimersByTimeAsync(29_000);
+        expect(page.button("Post another song")).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1_000);
+        await until(() => page.button("Post another song"), "the way out");
+        expect(page.text()).not.toContain("It doesn’t show here yet.");
+        expect(page.button("Edit song")).toBeUndefined();
+        await page.tap("Post another song");
+        await page.fill("Retitled");
+        await page.tap("Post");
+        await until(() => page.alert() || page.posted());
+        expect(page.alert()).toContain("may already be posted");
+        const before = reads();
+        window.dispatchEvent(new Event("online"));
+        await until(() => reads() > before, "continued observation of the saved song");
+        expect(server.writes()).toBe(writes);
+        expect(server.jobs()).toBe(1);
+        expect(store.saved()).toMatchObject({ requestId: saved.requestId, jobId: saved.jobId, hashes: saved.hashes });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  }
+
+  test("a change of phase starts a fresh minute, repeated checks do not", async () => {
+    const { server, store, open } = setup();
+    const page = open();
+    await page.fill();
+    server.state.phase = "uncertain";
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await page.tap("Post");
+      await until(() => page.posted());
+      await vi.advanceTimersByTimeAsync(40_000);
+      for (const phase of ["catalog_reserve", "uncertain"]) {
+        server.state.phase = phase;
+        window.dispatchEvent(new Event("online"));
+        await until(() => (store.saved() as CommunitySongDraft).job?.phase === phase);
+      }
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(page.button("Post another song")).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(30_000);
+      await until(() => page.button("Post another song"));
+      expect(server.publishes()).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test("a late receipt follows only the first song while another tab posts a different recording", async () => {
     const { server, state, store, open, shut } = restored();
     state.missing = true;
