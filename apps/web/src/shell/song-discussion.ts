@@ -144,6 +144,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     const session = props.session;
     if (!active(scope) || !session?.csrf || session.authorId !== command.authorId ||
         props.communityId !== command.communityId || !verified()) return;
+    const retrying = !!draft().uncertain;
     save({ ...draft(), uncertain: command });
     let accepted: boolean;
     try {
@@ -153,6 +154,11 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       return;
     }
     if (!active(scope)) return;
+    // A retry can be refused before the service looks up the first receipt.
+    if (!accepted && retrying) {
+      await read(scope);
+      return;
+    }
     const saved = { ...draft(), text: new Map(draft().text), uncertain: undefined };
     if (accepted && command.kind === "comment") {
       saved.text.delete(command.parentId);
@@ -209,6 +215,8 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
           setNotice("Couldn’t verify your account.");
           return;
         }
+        // Join must not replace the only way to reach a removed parent's draft.
+        if (intent?.kind === "compose" && missingParent() && text()) return;
       }
       if (!intent || !verified() || draft().uncertain) return;
       const id = intent.kind === "vote" ? intent.commentId : intent.parentId;

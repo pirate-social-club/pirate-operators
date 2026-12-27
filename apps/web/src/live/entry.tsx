@@ -1990,11 +1990,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   };
   let pendingVerification: Verification | undefined;
   class SessionTimeout extends Error {}
+  type SongSignIn = { address?: string; switched?: boolean; author?: string };
   async function signInOnce(
     mega: Awaited<ReturnType<typeof moss>>,
     attempt: number,
     known?: `0x${string}`,
     second = false,
+    song?: SongSignIn,
   ) {
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     const account = await walletPrompt(attempt, () =>
@@ -2002,6 +2004,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     );
     if (account?.status === "cancelled") throw new SignInCancelledByUser();
     if (!account?.address) throw new WalletOpenError();
+    // The challenge can fail before a session exists. Bind this tap at selection.
+    if (song) {
+      const address = account.address.toLowerCase();
+      song.address ??= address;
+      if (song.address !== address) song.switched = true;
+    }
     let waitedForChain = false;
     const onWait = () => { waitedForChain = true; };
     // Plain SIWE, or the V4 sign-in: one SIWE text that is both the sign-in
@@ -2076,21 +2084,21 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     });
   }
   async function signInForSong() {
-    let author: string | undefined;
+    const song: SongSignIn = {};
     if (busy()) return;
     clearPendingLearning();
     // Keep this tap through the sheet's own retry only. Release the busy
     // state between attempts so dismissal and other routes still work.
     do {
       songRetry = undefined;
-      await run(() => signIn(id => { author = id; }));
+      await run(() => signIn(song));
       flush();
-      if (author || !["failed", "busy", "open-failed"].includes(signInSheet() ?? "")) break;
+      if (song.author || !["failed", "busy", "open-failed"].includes(signInSheet() ?? "")) break;
     } while (await new Promise<boolean>(resolve => { songRetry = resolve; }));
     songRetry = undefined;
-    return author;
+    return song.author;
   }
-  async function signIn(confirmed?: (authorId: string) => void) {
+  async function signIn(song?: SongSignIn) {
     if (
       document.activeElement instanceof HTMLElement &&
       document.activeElement !== document.body
@@ -2116,7 +2124,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setSettling(true);
     membership.sync();
     try {
-      await settleSignIn(attempt);
+      await settleSignIn(attempt, song);
       pendingVerification = undefined;
     } catch (failure) {
       if (failure instanceof SignInCancelledByUser || !signInGuard.isActive(attempt)) {
@@ -2152,14 +2160,16 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         membership.sync();
       }
     }
-    if (signInGuard.isActive(attempt) && session()) confirmed?.(session()!.authorId);
+    const settled = session();
+    if (song && !song.switched && signInGuard.isActive(attempt) && settled &&
+        song.address === settled.mossAddress.toLowerCase()) song.author = settled.authorId;
     if (signInGuard.isActive(attempt) && pendingSignInLearning) {
       // Navigation reads the committed settling state.
       flush();
       openPendingSignInLearning();
     }
   }
-  async function startOrResume(attempt: number) {
+  async function startOrResume(attempt: number, song?: SongSignIn) {
     if (signInSheet() !== "failed" && (pendingVerification || sessionStatus() === "unavailable"))
       setSignInSheet("working");
     if (pendingVerification) {
@@ -2180,10 +2190,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     const { mega, status } = await reachWallet(attempt);
     const known = await accountForSignIn(mega, status, attempt);
-    return holdWallet("shared", () => signInOnce(mega, attempt, known));
+    return holdWallet("shared", () => signInOnce(mega, attempt, known, false, song));
   }
-  async function settleSignIn(attempt: number) {
-    const firstAttempt = await startOrResume(attempt);
+  async function settleSignIn(attempt: number, song?: SongSignIn) {
+    const firstAttempt = await startOrResume(attempt, song);
     if (!firstAttempt) return;
     setSignInSheet("working");
     // Results are always public. A session still reads "off" when an old
@@ -2210,7 +2220,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         setSignInSheet(null);
         try {
           await holdWallet("shared", () =>
-            signInOnce(firstAttempt.mega, attempt, firstAttempt.known, true),
+            signInOnce(firstAttempt.mega, attempt, firstAttempt.known, true, song),
           );
         } catch (error) {
           if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
