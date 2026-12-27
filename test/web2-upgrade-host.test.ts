@@ -655,11 +655,14 @@ test("primary Handshake paid Live verifies its local writer before outage and on
     configurationFile: "/config/Caddyfile", dataDirectory: "/state/caddy", httpPort: 80, httpsPort: 443,
     tls: { kind: "hns-primary", entrance, placement: { ipv4: serviceIP, ipv6: null, hostFingerprint: "3".repeat(64) } },
   };
-  const privateWriter = { serviceIP, serviceHash: "1".repeat(64), playbackHash: sha256("fixture-".repeat(5)),
-    feedOwner: "0x" + "3".repeat(40), probeReference: "4".repeat(64), probeSha256: sha256("whole piece") };
+  const nodeAuthTokenFile = join(base, "swarm-auth.txt"), feedKeyFile = join(base, "live-feed.hex");
+  await writeFile(nodeAuthTokenFile, "d".repeat(64), { mode: 0o600 });
+  await writeFile(feedKeyFile, "0x" + "1".padStart(64, "0"), { mode: 0o600 });
+  const privateWriter = { serviceIP, serviceHash: sha256("d".repeat(64)), playbackHash: sha256("fixture-".repeat(5)),
+    feedOwner: "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf", probeReference: "4".repeat(64), probeSha256: sha256("whole piece") };
   const paid = { schema: "pirate.web2-live-policy/1", enabled: true, hostWallet: "0x" + "11".repeat(20),
-    swarmNodeUrl: "https://writer.example", swarmGatewayUrl: "https://gateway.example", nodeAuthTokenFile: "/run/live/auth",
-    feedKeyFile: "/run/live/feed", paidOwner: "0x" + "22".repeat(20), gnosisRpcUrls: ["https://a.example", "https://b.example"] };
+    swarmNodeUrl: "https://writer.example", swarmGatewayUrl: "https://gateway.example", nodeAuthTokenFile,
+    feedKeyFile, paidOwner: "0x" + "22".repeat(20), gnosisRpcUrls: ["https://a.example", "https://b.example"] };
   const live = { ...paid, privateWriter };
   const files: Record<string, string> = {};
   for (const file of ["bee-proxy.mjs", "viewer-pieces.mjs", "install-writer.py", "one_server.py", "writer_binding.py"])

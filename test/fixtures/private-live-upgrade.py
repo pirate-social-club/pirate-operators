@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 import runpy
 import sys
+from unittest.mock import patch
 
 model = runpy.run_path(str(Path(__file__).with_name("web2-upgrade-host-model.py")))
 base, host, command = (model[k] for k in ("base", "host", "command"))
@@ -69,6 +70,7 @@ class Installed(model["Server"]):
     id = prior["installationId"]
 
     piece = "whole piece"
+    fault = (None, None)
 
     def completed_generation(self, binding=None):
         generation = self.facts["generation"] + self.boot - 1
@@ -81,7 +83,8 @@ class Installed(model["Server"]):
             result = subprocess.run([sys.argv[3], "--import", transport, cli, action],
                                     input=json.dumps(kwargs), text=True, capture_output=True, check=True,
                                     env=dict(os.environ, FIXTURE_READER=str(reader), FIXTURE_PIECE=self.piece,
-                                             FIXTURE_LIFETIME=self.lifetime))
+                                             FIXTURE_LIFETIME=self.lifetime, FIXTURE_ROOT=str(root),
+                                             FIXTURE_FAULT=json.dumps(self.fault)))
             assert "fixture-" not in result.stdout + result.stderr
             return json.loads(result.stdout)
         if action == "facts":
@@ -165,5 +168,38 @@ for current in (prior, successor):
             failures.append((current["generation"], fault, code, s.trace[:5], s.said[-200:]))
         s = server(current=current)
     source.write_bytes(original)
+
+
+def prepare(owner, ask, units):
+    s = owner.h
+    s.work = root
+    s.done["release"].update(root=str(root / "candidate"), planDirectory=s.facts["bindingDirectory"])
+    copy = model["prepare"].Copy(s, root)
+    copy.service_file = lambda: s.facts["service"]
+    copy.look()
+
+
+# With no publications, settlement reports no conflict even for a different
+# valid feed. Change only what the next process can open or read.
+faults = [(error, policy["live"][field]) for field in ("nodeAuthTokenFile", "feedKeyFile")
+          for error in ("ENOENT", "EACCES", "changed")]
+faults += [("EACCES", str(path)) for path in (
+    *(lib / name for name in host.WRITER_FILES), etc / "public.json", etc / "sites.json",
+    host.SYSTEM / host.WRITER_UNIT, lib / "node")]
+for current in (prior, successor):
+    for checkpoint in ("prepare", "switch"):
+        for fault in faults:
+            s = server(current=current)
+            with patch.object(model["Owner"], "all", prepare):
+                if checkpoint == "prepare":
+                    s.fault = fault
+                code = command(s, "--check")
+            if checkpoint == "switch":
+                assert code == 0 and not s.trace, s.said
+                s.fault = fault
+                code = command(s)
+            if not (code == 1 and "private_live_playback_unavailable" in s.said and not s.trace
+                    and s.boot == 1 and s.running == model["WHOLE"][0] and s.site_answers()):
+                failures.append((current["generation"], checkpoint, fault[0], Path(fault[1]).name, code, s.trace[:5]))
 assert not failures, failures
 print("writer checked before stop, upgrade, restart, rollback and identity change")
