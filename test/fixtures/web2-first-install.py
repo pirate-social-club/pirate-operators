@@ -50,7 +50,7 @@ class Order(setup.Setup):
             return reply
         assert action == "compose"
         self.trace.append(action)
-        print(json.dumps({"request": request}), file=sys.__stdout__, flush=True)
+        print(json.dumps({"request": request, "interruptPlan": self.interrupt == "plan"}), file=sys.__stdout__, flush=True)
         reply = json.loads(input())
         if "error" in reply:
             raise setup.Stop(reply["error"])
@@ -80,7 +80,10 @@ class Order(setup.Setup):
     def save(self, name, result):
         if name == "prepare" and self.interrupt == "after-prepare":
             raise setup.Stop("fixture_after_prepare")
-        return super().save(name, result)
+        saved = super().save(name, result)
+        if name == "playback_intent" and self.interrupt == "intent":
+            raise setup.Stop("fixture_after_intent")
+        return saved
 
     def step(self, name, action):
         # Simulate external effects as journal markers. Never call a signer or an agent.
@@ -186,6 +189,93 @@ def witness(root, primary, live, mode):
                 assert not {"credential", "agent_unit", "units", "ready"} & current.done.keys()
         assert (result, current.trace) == (expected, trace), (result, current.trace)
         return current
+
+    if mode in ("services", "funding"):
+        # A selection the composer rejects must still be correctable.
+        before = journal.read_bytes()
+        original = services.read_bytes()
+        if mode == "services":
+            invalid = {"schema": "pirate.web2-host-services/2"}
+            error = "host_setup_services_schema_invalid"
+        else:
+            invalid = {"funding": {**layout["services"]["funding"], "publisherMinimumWei": "0"}}
+            error = "host_setup_funding_invalid"
+        services.write_text(json.dumps({**layout["services"], **invalid}))
+        run(error, ["compose"], services=dict(file=str(services), sha256=setup.sha256(services)))
+        rejected = journal.read_bytes()
+        assert not list((initial.root / "public").glob("host-*")) and not list(wizard.iterdir())
+        services.write_bytes(original)
+        if mode == "funding":
+            copy = initial.root / "public/identities.json"
+            initial.write(copy, json.dumps({**ids, "durableScope": "another"}))
+            run("private_live_identities_changed", ["compose"])
+            assert journal.read_bytes() == before and not (inputs / "probe-plan.json").exists()
+            initial.write(copy, json.dumps(ids))
+        corrected = run("awaiting_recognition_check", ["compose"])
+        assert rejected == before and corrected.done["playback_intent"]["servicesSha256"] == setup.sha256(services)
+        assert (corrected.host / "receipt.json").is_file() and "attempts" not in corrected.done
+        return
+
+    if mode == "publisher":
+        # The public copy can change while the setup journal still names the original publisher.
+        copy = initial.root / "public/identities.json"
+        original = copy.read_bytes()
+        changed = {**ids, "addresses": {**ids["addresses"], "publisher": "0x" + "8" * 40}}
+        stopped = run("fixture_after_intent", [], interrupt="intent")
+        output = Path(stopped.done["playback_intent"]["host"])
+        pending = journal.read_bytes()
+        assert not output.exists()
+        initial.write(copy, json.dumps(changed))
+        run("private_live_identities_changed", ["compose"])
+        assert journal.read_bytes() == pending and not list(output.parent.glob("host-*")) and not list(wizard.iterdir())
+        initial.write(copy, original)
+        run("fixture_after_receipt", ["compose"], interrupt="receipt")
+        published = {f.name: f.read_bytes() for f in output.iterdir()}
+        initial.write(copy, json.dumps(changed))
+        run("private_live_identities_changed", ["compose"])
+        assert journal.read_bytes() == pending and {f.name: f.read_bytes() for f in output.iterdir()} == published
+        initial.write(copy, original)
+        resumed = run("awaiting_recognition_check", ["compose"])
+        assert resumed.saved["review"]["addresses"] == ids["addresses"]
+        assert json.loads(published["private-live.json"])["identities"] == ids
+        assert json.loads(published["funding.json"])["accounts"][0]["address"] == ids["addresses"]["publisher"]
+        assert "attempts" not in resumed.done and not list(wizard.iterdir())
+        pinned = journal.read_bytes()
+        initial.write(copy, json.dumps(changed))
+        run("private_live_identities_changed", ["compose"])
+        assert journal.read_bytes() == pinned
+        initial.write(copy, original)
+        assert run("awaiting_recognition_check", ["compose"]).done == resumed.done
+        return
+
+    if mode == "plan":
+        plan = inputs / "probe-plan.json"
+        run("fixture_plan_write", ["compose"], interrupt="plan")
+        pending = journal.read_bytes()
+        output = Path(json.loads(pending)["playback_intent"]["host"])
+        assert not output.exists() and not list(wizard.iterdir())
+        assert not plan.exists(), ("partial plan published", plan.read_bytes())
+        # Never replace or repair an unexplained existing plan.
+        for data in (b"", b"[", b"[1]"):
+            initial.write(plan, data)
+            inode = plan.stat().st_ino
+            run("private_live_probe_plan_invalid", ["compose"])
+            assert plan.read_bytes() == data and plan.stat().st_ino == inode
+            assert not output.exists() and journal.read_bytes() == pending
+            plan.unlink()
+        first = run("awaiting_recognition_check", ["compose"])
+        assert json.loads(plan.read_bytes()) == [] and "attempts" not in first.done
+        # Reconstruct the published receipt with a valid preexisting empty plan.
+        initial.write(journal, pending)
+        initial.write(plan, b"[ ]")
+        inode = plan.stat().st_ino
+        recovered = run("awaiting_recognition_check", ["compose"])
+        assert recovered.done == first.done and plan.stat().st_ino == inode and plan.read_bytes() == b"[ ]"
+        recovered.save("recognition", {"checkedSha256": first.saved["files"]["provision.json"]})
+        paused = run("awaiting_review", ["compose", "check", "preflight", "setup-1"])
+        assert run("awaiting_review", ["compose"]).done == paused.done
+        assert paused.done["attempts"] == 1 and "review" not in paused.done and not list(wizard.iterdir())
+        return
 
     if mode == "receipt":
         run("fixture_after_receipt", ["compose"], interrupt=mode)

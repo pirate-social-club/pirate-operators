@@ -8,7 +8,7 @@ import type { ComposeRequest } from "../deploy/linux/web2-host-compose-cli.ts";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
@@ -94,6 +94,7 @@ async function prepare(path: string) {
 }
 
 for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["primary", "base"], ["closed", "live"],
+  ["services", "live"], ["funding", "live"], ["publisher", "live"], ["plan", "live"],
   ["receipt", "live"], ["before-prepare", "live"], ["after-prepare", "live"], ["saved-commitment", "live"]]) {
   test(`first install order and recovery with ${mode} ${feature}`, { timeout: 30_000 }, async t => {
     const child = spawn("/usr/bin/python3", ["-I", "-B", "test/fixtures/web2-first-install.py", mode, feature]);
@@ -103,7 +104,23 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
     child.stderr.on("data", chunk => { errors += chunk; });
     const lines = createInterface({ input: child.stdout });
     for await (const line of lines) {
-      const { request, root, hostname, provision, evidence } = JSON.parse(line);
+      const { request, root, hostname, provision, evidence, interruptPlan } = JSON.parse(line);
+      if (interruptPlan) {
+        // Fail the first file write after open. Leave the real filesystem in
+        // exactly the state the installer must handle on its next invocation.
+        const handle = await open(request, "r");
+        await handle.close();
+        const fault = t.mock.method(Object.getPrototypeOf(handle), "writeFile", async () => {
+          throw Error("fixture_plan_write");
+        }, { times: 1 });
+        try {
+          await assert.rejects(runHostCompose("compose", request), /fixture_plan_write/);
+        } finally {
+          fault.mock.restore();
+        }
+        child.stdin.write(JSON.stringify({ error: "fixture_plan_write" }) + "\n");
+        continue;
+      }
       const reply = evidence ? await runHostCompose("playback-attempt", evidence).catch(error => ({ error: hostComposeError(error) }))
         : provision ? await prepare(provision) : root ? await layout(root, hostname)
         : await compose(request, !["ordinary", "primary"].includes(mode)).catch(error => ({ error: hostComposeError(error) }));
