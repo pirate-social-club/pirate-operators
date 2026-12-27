@@ -248,11 +248,12 @@ export function LiveWatchPage(props: {
     return () => read.abort();
   });
   void readBroadcast(true);
+  const sampleIntervalMs = 2_000;
   const metadataTimer = setInterval(() => {
     // Not after the read, which can hang or fail while the chat still comes in.
     noteBehindLive();
     void readBroadcast();
-  }, 2_000);
+  }, sampleIntervalMs);
 
   const publishMeasurements = (next: { firstPictureMs?: number; cameraDelayMs?: number; stalls?: number; playbackError?: string }) => {
     const merged = { ...measurements(), ...next };
@@ -336,9 +337,13 @@ export function LiveWatchPage(props: {
   // What the page last saw move, the playlist and the picture apart. Both are
   // kept while the player has nothing to say.
   let playlistSeen: { readonly edge: number; readonly movedAtMs: number } | undefined;
-  // Keep the exact position between samples too, so even a short rewind is visible.
-  let lastShown: number | undefined;
-  let pictureSample: { readonly at?: number; readonly lateBy: number; readonly sampledAtMs: number } | undefined;
+  // The last displayed position and the start of its current forward run.
+  let pictureSample: {
+    readonly at?: number;
+    readonly from?: number;
+    readonly lateBy: number;
+    readonly sampledAtMs: number;
+  } | undefined;
   /** While the picture is late: what has moved since. Only both let the chat back. */
   let recovery: { readonly playlist: boolean; readonly picture: boolean } | undefined;
   let delayPostId = "";
@@ -347,8 +352,8 @@ export function LiveWatchPage(props: {
     const same = delayPostId === postId;
     delayPostId = postId;
     playlistSeen = undefined;
-    lastShown = undefined;
-    pictureSample = same && pictureSample ? { ...pictureSample, at: undefined } : undefined;
+    pictureSample = same && pictureSample
+      ? { lateBy: pictureSample.lateBy, sampledAtMs: pictureSample.sampledAtMs } : undefined;
     recovery = same && recovery ? { playlist: false, picture: false } : undefined;
     setLate(!!recovery);
   };
@@ -368,27 +373,36 @@ export function LiveWatchPage(props: {
     // playlist can come once more. Neither is news.
     const playlistMoved = edge !== undefined && !!playlistSeen && edge > playlistSeen.edge + 0.5;
     if (edge !== undefined && (!playlistSeen || playlistMoved)) playlistSeen = { edge, movedAtMs: nowMs };
-    const at = onScreen ? video.currentTime : lastShown;
-    const rewound = at !== undefined && lastShown !== undefined && at < lastShown;
-    lastShown = at;
+    const previous = pictureSample?.at;
+    const at = onScreen ? video.currentTime : previous;
+    const step = at !== undefined && previous !== undefined ? at - previous : 0;
     // The live goes on while its playlist stands still, so the playlist's age counts.
     const byPlaylist = playlistSeen && at !== undefined ? playlistSeen.edge - at + secondsSince(playlistSeen.movedAtMs) : 0;
-    const played = at !== undefined && pictureSample?.at !== undefined ? at - pictureSample.at : 0;
-    // hls.js nudges a stuck picture by up to 0.6 seconds in all. That is not playing on.
-    const pictureMoved = played >= 0.75;
+    // After a full interval standing still, even during recovery, measure
+    // forward motion from the last frame. A timer need not have fired.
+    const stalled = pictureSample !== undefined && nowMs - pictureSample.sampledAtMs >= sampleIntervalMs;
+    const from = stalled ? previous : pictureSample?.from;
+    // hls.js nudges a stuck picture by up to 0.6 seconds in all.
+    const pictureMoved = at !== undefined && from !== undefined && at - from >= 0.75;
     // While the picture stands, it falls behind by the time that passes, whatever
     // the playlist does. That time is in both, so the larger one counts.
     const byPicture = pictureSample && !pictureMoved
-      ? pictureSample.lateBy + secondsSince(pictureSample.sampledAtMs) - played : byPlaylist;
+      ? pictureSample.lateBy + secondsSince(pictureSample.sampledAtMs) - step : byPlaylist;
     const lateBy = Math.max(byPlaylist, byPicture);
-    // Start counting forward play at the actual stall or rewind, carrying the
-    // delay with it. A fraction played before that point cannot help a nudge.
-    if (pictureSample?.at === undefined || pictureMoved || rewound || (!recovery && lateBy >= 20))
-      pictureSample = { at, lateBy, sampledAtMs: nowMs };
+    const fallingBehind = !recovery && lateBy >= 20;
+    // Duplicate callbacks cannot keep old motion alive. Small consecutive
+    // steps count together until a rewind, a stall or the start of recovery.
+    if (at !== undefined && (previous === undefined || step !== 0 || fallingBehind)) {
+      const restart = step < 0 || pictureMoved || fallingBehind;
+      pictureSample = { at, from: restart ? at : from ?? at, lateBy, sampledAtMs: nowMs };
+    }
     if (recovery) {
-      recovery = { playlist: recovery.playlist || playlistMoved, picture: !rewound && (recovery.picture || pictureMoved) };
+      recovery = {
+        playlist: recovery.playlist || playlistMoved,
+        picture: pictureMoved || (recovery.picture && !stalled && step >= 0),
+      };
       if (onScreen && edge !== undefined && recovery.playlist && recovery.picture && lateBy < 20) recovery = undefined;
-    } else if (lateBy >= 20) recovery = { playlist: playlistMoved, picture: false };
+    } else if (fallingBehind) recovery = { playlist: playlistMoved, picture: false };
     setLate(!!recovery);
   };
   const noteBehindLive = () => {
@@ -425,12 +439,13 @@ export function LiveWatchPage(props: {
       return;
     }
     if (state() !== "ready") return;
+    // A viewer pause survives a background interval, but the delay ages.
+    noteDelay();
     if (broadcast()?.state !== "live" || viewerPaused || video.ended) {
       // Nothing starts it again by itself, so a player the phone stopped offers Play.
       setPaused(video.paused);
       return;
     }
-    noteDelay();
     if (!video.paused && !farBehind(video)) return;
     // Resume where the viewer is at once, and move only after a fresh read.
     void play();
@@ -686,7 +701,7 @@ export function LiveWatchPage(props: {
   const togglePlay = () => {
     if (!video) return;
     if (video.paused) {
-      setRefused(false);
+      // Leave the pause and autoplay refusal in place until playback starts.
       void play();
     } else video.pause();
   };
@@ -979,6 +994,8 @@ export function LiveWatchPage(props: {
                       });
                       for (const event of ["play", "playing"])
                         element.addEventListener(event, () => {
+                          // Both events can arrive before the next time update.
+                          noteDelay();
                           setPaused(false);
                           setRefused(false);
                           setFinished(false);
