@@ -1250,7 +1250,7 @@ async function namedPage(page: Page, skew: number, lost = false) {
   const state = { communityId: COMMUNITY_ID, reads: 0, challenges: 0, logouts: 0 };
   let message = "", signature = "";
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.clock.setFixedTime(now + skew);
+  if (skew) await page.clock.setFixedTime(now + skew);
   await page.exposeFunction("fixtureSign", async () => {
     signature = await wallet.signMessage({ message });
     return signature;
@@ -1301,7 +1301,9 @@ async function namedPage(page: Page, skew: number, lost = false) {
     }
   });
   await routeInteractiveMoss(page, wallet.address);
-  await page.goto(site + "/#/", { waitUntil: "domcontentloaded" });
+  // Reload Settings itself for the sign-out cases. A session request starts
+  // before Home finishes loading and cannot signal readiness to navigate.
+  await page.goto(site + (skew ? "/#/" : "/#/settings"), { waitUntil: "domcontentloaded" });
   const signIn = page.getByRole("button", { name: "Sign in", exact: true }).first();
   await signIn.click();
   await clickMossButton(page, "#moss-sign");
@@ -1321,7 +1323,6 @@ for (const lost of [false, true])
     const before = state.reads;
     await page.reload();
     await expect.poll(() => state.reads).toBeGreaterThan(before);
-    await page.goto(new URL("/#/settings", page.url()).href);
     await page.getByRole("button", { name: "Sign out", exact: true }).click();
     await expect.poll(() => state.logouts).toBe(1);
     expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain(token);
