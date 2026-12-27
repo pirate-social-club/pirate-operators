@@ -1138,9 +1138,9 @@ test("no copy with a drawing key that does not open or belongs to another wallet
 
 // The store is the same on both sides of the copy. Close it between uses so that
 // even the damaged cases have a consistent index and no live writer.
-async function withStore<T>(folder: string, use: (media: R2Bucket) => Promise<T>) {
+async function withStore(folder: string, use: (media: R2Bucket) => Promise<unknown>) {
   const running = site(join(folder, "state"));
-  try { return await use(await running.getR2Bucket("MEDIA") as unknown as R2Bucket); }
+  try { await use(await running.getR2Bucket("MEDIA") as unknown as R2Bucket); }
   finally { await running.dispose(); }
 }
 
