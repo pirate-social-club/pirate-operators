@@ -223,7 +223,9 @@ export async function practice(page: Page, host: string, origin: string, canonic
     if (action === "dance/captures") {
       counts.captures++;
       const body = req.postDataJSON();
-      expect(body).toMatchObject({ target, publication: { kind: "private" } });
+      expect(body).toMatchObject({ target, publication: { kind: "private" }, consent: {
+        accepted: true, version: consent.version, termsHash: consent.termsHash, publicityPolicyHash,
+      } });
       capture = { ...snapshot, captureHash, consent: { ...consent, text: undefined, admission: undefined, accepted: true,
         receiptId: body.commandId, accountId, captureId: snapshot.captureId, captureHash, acceptedAtMs: now + 1 } };
       return json(capture);
@@ -247,7 +249,11 @@ export async function practice(page: Page, host: string, origin: string, canonic
       await button("Play video").click();
       await expect.poll(() => page.locator("video[src^='blob:']").first().evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThan(0.1);
       await button("Do this dance").click();
-      await button("Accept and continue").click();
+      // An admitted private dance reserves directly on this tap.
+      await expect(page.locator('[data-dance-recorder="camera"]')).toBeVisible({ timeout: 20000 });
+      expect(counts.captures).toBe(1);
+      await expect.poll(() => page.locator('video[aria-label="Camera preview"]').evaluate((v: HTMLVideoElement) =>
+        !!v.srcObject && v.videoWidth > 0 && v.readyState >= 2), { timeout: 15000 }).toBe(true);
       await page.locator('button[aria-label="Record"]').click({ timeout: 20000 });
       await expect(page.locator('[data-dance-recorder="review"]')).toBeVisible({ timeout: 35000 });
       await button("Play recording").click();
