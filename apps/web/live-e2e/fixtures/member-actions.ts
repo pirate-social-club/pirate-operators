@@ -75,6 +75,7 @@ export async function posting(page: Page, host: string, origin: string, canonica
   audio.writeUInt32LE(audio.length - 8, 4);
   audio.writeUInt32LE(audio.length - 44, 40);
   let artist = "", published = video, expectedAudio = "", uploaded = false, attempt = 0;
+  const engagement = "posts/" + postId + "/engagement";
   const playbackUrl = "/api/media/" + id + "/playback";
   await page.route("**/*", async route => {
     const req = route.request(), method = req.method(), url = new URL(req.url()), path = url.pathname;
@@ -82,9 +83,20 @@ export async function posting(page: Page, host: string, origin: string, canonica
     if (url.origin !== origin) return route.fallback();
     const headers = { "access-control-allow-origin": host, "cache-control": "no-store" };
     const json = (json: object, status = 200) => route.fulfill({ headers, json, status });
+    // This posting fixture has no discussion service.
+    const noDiscussion = () => {
+      expect(method).toBe("GET");
+      expect(req.url()).toBe(origin + path);
+      expect(req.postDataBuffer()).toBeNull();
+      expect(h.origin).toBe(host);
+      expect(h["x-csrf-token"]).toBeUndefined();
+      expect(h["x-media-account"]).toBeUndefined();
+      return json({}, 404);
+    };
     expect(h.cookie || h.referer).toBeFalsy();
     if (!path.startsWith("/api/named/")) {
       expect(h.authorization).toBeUndefined();
+      if (path === "/api/public/" + engagement) return noDiscussion();
       if (path === "/.well-known/pirate-client.json") return json({ schema: "pirate.community-client-config/1",
         communityId, canonicalOrigin, defaultLanguage: "en", publicVideo: video,
         memberAccess: { authority, generation: 2, origins: [host] } });
@@ -117,6 +129,7 @@ export async function posting(page: Page, host: string, origin: string, canonica
     const action = path.slice("/api/named/actions/".length);
     calls.push(method + " " + action);
     console.log("Member action", method, action);
+    if (action === engagement) return noDiscussion();
     if (action === "profile/owner") return json(owner);
     if (action === "notifications") {
       expect(method).toBe("GET");
