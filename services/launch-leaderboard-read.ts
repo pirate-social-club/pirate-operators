@@ -34,8 +34,8 @@ export async function readSongLeaderboard(song: SongKey, host?: SongLeaderboardH
     const view = await host.snapshot(postId);
     if (!view || !matches(host.config, view.song) || view.song.postId !== postId) return unavailable;
 
-    const { complete, evaluatedAt, handles, viewer } = view;
-    const board = await service.read({ postId, complete, evaluatedAt, handles, viewer });
+    const { complete, evaluatedAt, handles, viewer, replay } = view;
+    const board = await service.read({ postId, complete, evaluatedAt, handles, viewer, replay });
     return await view.stillCurrent() === true ? board : unavailable;
   } catch {
     return unavailable;
