@@ -1,4 +1,4 @@
-"""Exercise Setup.steps and its journal. Only the test parent computes ingress.
+"""Exercise Setup.steps and its journal. The parent runs ingress or full composition.
 The host has no command runner, services, credentials or network.
 """
 import contextlib
@@ -60,7 +60,7 @@ class Order(setup.Setup):
         # Simulate external effects as journal markers. Never call a signer or an agent.
         if name in ("signed", "temporary_agent", "provisioned", "credential", "agent_unit", "units", "ready"):
             def marker():
-                if "hostnameMode" in self.c and "live" in self.c["features"]:
+                if self.c["hostname"] == "site.example" and "hostnameMode" in self.c and "live" in self.c["features"]:
                     assert name == "signed"
                     raise setup.Stop("fixture_before_signing")
                 self.trace.append(name)
@@ -72,12 +72,16 @@ class Order(setup.Setup):
         self.trace.append("attend")
 
 
-def witness(root, primary, live):
-    hostname = "site.example"
+def witness(root, primary, live, full):
+    hostname = "club.77c" if full else "site.example"
     ip = "192.0.2.1"
     host = Host(root)
     services = root / "services"
     services.write_text(json.dumps({"live": {} if primary else {"swarmNodeUrl": "https://writer.example"}} if live else {}))
+    if full:
+        print(json.dumps(dict(root=str(root), hostname=hostname)), file=sys.__stdout__, flush=True)
+        layout = json.loads(input())
+        services.write_text(json.dumps(layout["services"]))
     choices = dict(schema="pirate.web2-host-setup/1", hostname=hostname, serverIpv4=ip, serviceUser="operator",
                    shipment=dict(directory=str(root), sha256="1" * 64), features=["live"] if live else [],
                    services=dict(file=str(services), sha256=setup.sha256(services)))
@@ -112,6 +116,26 @@ def witness(root, primary, live):
                         verify=dict(plans=str(root / "plans"), release=str(root)), clear=True,
                         tools=str(root), image=True, folders=True, issuer={}, measure=dict(network="fixture", config={}),
                         identities=dict(identities=ids, redirect=dict(tls=tls)))
+    if full:
+        state = root / "state"
+        state.mkdir(mode=0o700)
+        wizard.rename(state / "wizard")
+        wizard = state / "wizard"
+        inputs = state / "inputs"
+        inputs.mkdir(mode=0o700)
+        initial.write(inputs / "upstream-ca.crt", "fixture")
+        initial.write(inputs / "ingress-ca.pem", "fixture")
+        initial.write(Path(host.docker), "fixture")
+        ids.update(schema="pirate.web2-host-identities/1", communityKey="0x" + "a" * 64,
+                   durableScope="fixture", upstreamCaSha256=setup.sha256(inputs / "upstream-ca.crt"))
+        ids["addresses"]["publisher"] = "0x" + "1" * 40
+        initial.inbox.mkdir(mode=0o700)
+        (initial.root / "public").mkdir(mode=0o700)
+        initial.write(initial.inbox / "bootstrap-body.json", json.dumps(layout["bootstrap"]))
+        initial.write(initial.root / "public/identities.json", json.dumps(ids))
+        initial.done.update(verify=dict(plans=str(state / "plans"), release=str(root / "release")),
+                            issuer=dict(issuerDigest="4" * 64, trust=dict(keyId="host", spki="fixture")),
+                            identities=dict(identities=ids, redirect=dict(tls=layout["tls"])))
     initial.done["install"] = True
     # Use the actual fixed choices and persisted selection on each subsequent invocation.
     initial.save("choices", initial.fixed)
@@ -129,6 +153,61 @@ def witness(root, primary, live):
             result = str(stop)
         assert (result, current.trace) == (expected, trace), (result, current.trace)
         return current
+
+    if full:
+        first = run("awaiting_recognition_check", ["compose"])
+        output = first.host
+        receipt = output / "receipt.json"
+        saved = receipt.read_bytes()
+        files = first.saved["files"]
+        policy = json.loads((output / "provision.json").read_bytes())["bindingPolicyBody"]
+        assert policy["ingress"]["tls"]["kind"] == "hns-primary" and "writer" not in policy["ingress"]
+        assert policy["ingress"]["tls"]["placement"] == dict(ipv4=ip, ipv6=None, hostFingerprint=policy["hostFingerprint"])
+        assert policy["live"]["privateWriter"]["playbackHash"] == "3" * 64
+        assert json.loads((output / "private-live.json").read_bytes())["policy"] == policy
+        for name in ("private-live.json", "private-live-units.json", "provision.json"):
+            assert setup.sha256(output / name) == files[name]
+        assert not list(wizard.iterdir())
+        first.save("recognition", {"checkedSha256": files["provision.json"]})
+        paused = run("awaiting_review", ["compose", "check", "preflight", "setup-1"])
+        prepared = paused.done["prepare"]
+        run("awaiting_review", ["compose"])
+        run("approved_commitment_mismatch", ["compose"], "b" * 64)
+        run("choices_changed", [], features=[])
+        run("choices_changed", [], serverIpv4="192.0.2.2")
+        # A copied receipt, changed approval, or partial file must never permit attendance.
+        original = services.read_bytes()
+        services.write_bytes(original + b" ")
+        run("services_digest_mismatch", [])
+        run("inputs_changed_after_prepare", [], services=dict(file=str(services), sha256=setup.sha256(services)))
+        services.write_bytes(original)
+        missing = output / "private-live-units.json"
+        units = missing.read_bytes()
+        missing.unlink()
+        run("private_live_preparation_changed", ["compose"])
+        initial.write(missing, units)
+        config = output / "private-live.json"
+        content = config.read_bytes()
+        initial.write(config, content + b" ")
+        altered = json.loads(saved)
+        altered["files"][config.name] = setup.sha256(config)
+        initial.write(receipt, json.dumps(altered))
+        run("private_live_preparation_changed", ["compose"])
+        initial.write(config, content)
+        initial.write(receipt, saved)
+        stopped = run("private_live_installation_required", ["compose", "signed", "temporary_agent", "provisioned"],
+                      prepared["commitment"])
+        assert stopped.done["review"] == prepared["commitment"] and stopped.done["prepare"] == prepared
+        assert stopped.done["attempts"] == 1 and not {"credential", "agent_unit", "units", "ready"} & stopped.done.keys()
+        reviewed = journal.read_bytes()
+        decision = wizard / "primary-approval.json"
+        initial.write(decision, json.dumps({"body": {"sequence": 1}}))
+        run("private_live_installation_required", ["compose"])
+        assert json.loads(decision.read_bytes()) == {"body": {"sequence": 1}}
+        decision.unlink()
+        run("private_live_installation_required", ["compose"])
+        assert journal.read_bytes() == reviewed and receipt.read_bytes() == saved and not list(wizard.iterdir())
+        return
 
     before = journal.read_bytes()
     if primary and live:
@@ -188,4 +267,4 @@ def witness(root, primary, live):
 
 
 with tempfile.TemporaryDirectory(dir="/tmp") as folder, contextlib.redirect_stdout(io.StringIO()):
-    witness(Path(folder), sys.argv[1] == "primary", sys.argv[2] == "live")
+    witness(Path(folder), sys.argv[1] != "ordinary", sys.argv[2] == "live", sys.argv[1] == "closed")

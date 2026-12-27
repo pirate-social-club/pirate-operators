@@ -2,18 +2,44 @@
 // lose the selection, repeat preparation, accept a partial decision or
 // reuse changed files. Exercise the real installer journal and ingress gate.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import "./fixtures/primary-service-key.ts"; // Disposable registrar pin only. No decision is issued.
+import { sharedLeaf } from "./fixtures/shared-ingress.ts";
+import { h, hostServicesFixture } from "./fixtures/web2-host-setup.ts";
+import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
+import { promisify } from "node:util";
+import { hash } from "../deploy/linux/backend-state.ts";
 import { composeHostIngress } from "../deploy/linux/web2-host-compose.ts";
 import { hostComposeError, runHostCompose, type ComposeRequest } from "../deploy/linux/web2-host-compose-cli.ts";
 import type { HostIdentities } from "../deploy/linux/web2-host-keys.ts";
 
-async function compose(path: string) {
+// Supply only disposable release inputs. The installer and composer own the
+// request, receipt, policy, playback configuration and paired unit descriptions.
+async function layout(root: string, hostname: string) {
+  const services = await hostServicesFixture(h("c"), ["live"]);
+  const tls = await sharedLeaf(root, "DNS:" + hostname, hostname);
+  const { stdout } = await promisify(execFile)("/usr/bin/python3", ["-B", "deploy/linux/split-migrations.py",
+    "apps/community-wizard/infra/migrations", JSON.stringify(["0028_study_grader_v5.sql", "0029_live.sql", "0031_live_paid_orders.sql"])]);
+  const migrations = JSON.parse(stdout) as { name: string; sha256: string }[];
+  const plan = JSON.stringify({ schema: "pirate.linux-migration-plan/1", migrations });
+  await writeFile(join(root, "migration-plan.json"), plan);
+  const files = Object.fromEntries([...migrations.map(m => ["sql/" + m.name, m.sha256]),
+    ["migration-plan.json", hash(plan)], ...["application.mjs", "source/services/community-application.ts",
+      ...["bee-proxy.mjs", "viewer-pieces.mjs", "install-writer.py", "one_server.py", "writer_binding.py"]
+        .map(name => "source/deploy/bee-writer/" + name)].map(name => [name, hash(name)])]);
+  return { tls, services: { ...services, live: { hostWallet: "0x" + "9".repeat(40),
+    gnosisRpcUrls: ["https://gnosis-a.example", "https://gnosis-b.example"] } },
+    bootstrap: { root: join(root, "release"), sourceHead: "a".repeat(40), sourceTree: "b".repeat(40), files,
+      artifactDigest: h("1"), sourceDigest: h("2"), imageId: "sha256:" + "3".repeat(64) } };
+}
+
+async function compose(path: string, full: boolean) {
+  if (full) return runHostCompose("compose", path);
   const { facts, output }: ComposeRequest = JSON.parse(await readFile(path, "utf8"));
   if (existsSync(join(output, "receipt.json"))) return runHostCompose("compose", path);
 
@@ -26,7 +52,7 @@ async function compose(path: string) {
   return { files: { "provision.json": "f".repeat(64) }, review: {} };
 }
 
-for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["primary", "base"]]) {
+for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["primary", "base"], ["closed", "live"]]) {
   test(`first install order and recovery with ${mode} ${feature}`, { timeout: 30_000 }, async t => {
     const child = spawn("/usr/bin/python3", ["-I", "-B", "test/fixtures/web2-first-install.py", mode, feature]);
     t.after(() => { child.kill(); });
@@ -35,8 +61,8 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
     child.stderr.on("data", chunk => { errors += chunk; });
     const lines = createInterface({ input: child.stdout });
     for await (const line of lines) {
-      const { request } = JSON.parse(line);
-      const reply = await compose(request).catch(error => ({ error: hostComposeError(error) }));
+      const { request, root, hostname } = JSON.parse(line);
+      const reply = root ? await layout(root, hostname) : await compose(request, mode === "closed").catch(error => ({ error: hostComposeError(error) }));
       child.stdin.write(JSON.stringify(reply) + "\n");
     }
     assert.deepEqual(await closed, [0, null], errors);
