@@ -60,6 +60,7 @@ export async function readNamesConfiguration(path: string) {
 
 export async function createHostNames(cfg: HostNamesConfiguration, readEns: typeof hostEnsName = hostEnsName) {
   const member = cfg.member;
+  const freshPrimary = cfg.freshPrimary === true && !cfg.upgrade;
   if (member) assert(!cfg.upgrade && !cfg.offer.length && member.installationId === cfg.installationId &&
     member.canonicalOrigin === "https://" + cfg.hostname && member.phone.ipv4 === cfg.serverIpv4, "host_names_configuration_invalid");
   let selected: ReturnType<typeof selectMember> | undefined;
@@ -99,7 +100,7 @@ export async function createHostNames(cfg: HostNamesConfiguration, readEns: type
       return name;
     }
     const name = normalizePlainEnsName(value);
-    insist(name, code, 400);
+    insist(name && (!freshPrimary || name !== cfg.hostname), code, 400);
     try { insist(canonicalEnsName(name) === name, code, 400); }
     catch { throw new CommunityError(code, 400); }
     return name;
@@ -133,7 +134,7 @@ export async function createHostNames(cfg: HostNamesConfiguration, readEns: type
       }
       exact(body, ["hns", "ens"]);
       const next: Choice = { hns: spelled("hns", body.hns), ens: spelled("ens", body.ens) };
-      if (next.ens && (cfg.freshPrimary !== true || cfg.upgrade)) await requireFreeEns(next.ens);
+      if (next.ens && !freshPrimary) await requireFreeEns(next.ens);
       const made = await recordsFor(next.hns);
       await replacePrivateFile(cfg.directory, NAMES_FILE, JSON.stringify({ schema: SAVED, hostname: cfg.hostname, ...next }) + "\n");
       choice = next;

@@ -124,14 +124,15 @@ class NamesSteps(Record):
                 and all(row[kind] is None or kind in offer for kind in ("hns", "ens")), "names_file_invalid")
         require(row["hns"] is None or hns_name(row["hns"], self.c["hostname"]), "names_file_invalid")
         require(row["ens"] is None or ens_name(row["ens"]), "names_file_invalid")
+        require(not self.fresh_primary() or row["ens"] != self.c["hostname"], "names_file_invalid")
         return {"hns": row["hns"], "ens": row["ens"]}
 
     def check_names(self):
         names = self.done.get("names", {})
-        # A pointer can appear after the page closes. Only the verified member's
-        # exact name may be repeated to supply its key. ens() checks the pointer.
+        # A lookup can fail or find a pointer after approval. Allow a resolver
+        # or key for that exact name. ens() checks the member and any admission.
         if names.get("ens") and {"ensName", "ensMirrorAdmissionFile"} & self.c.keys():
-            require(self.fresh_primary() and "member" in self.done and "ensKey" in self.c
+            require(self.fresh_primary() and "member" in self.done and {"ensKey", "ensRpcUrl"} & self.c.keys()
                     and self.c.get("ensName") == names["ens"] and "ensMirrorAdmissionFile" not in self.c, "names_chosen_twice")
         require(not (names.get("hns") and {"hnsHostname", "hostnameMode"} & self.c.keys()), "names_chosen_twice")
         # As for a name in the choices file: the release gives Caddy no capability.
