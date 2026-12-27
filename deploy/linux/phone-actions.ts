@@ -52,6 +52,10 @@ export function phoneActions(p: PublicIngress, ca: Buffer, communityId: string,
   const receipts = new Map<string, {
     owner: string; total: number; offset: number; hash: string; reply: Reply; until: number;
   }>();
+  // The 25 MiB fixture added 64 MiB RSS. Budget 256 MiB per slot
+  // including the larger video handler and allocator headroom. Eight
+  // simultaneous uploads can use two of the site's eight GiB.
+  const siteLimit = 8;
   let active = 0;
   async function serve(req: IncomingMessage, res: ServerResponse, fileSocket: boolean) {
     const path = req.url!, method = req.method!, headers = new Headers();
@@ -143,8 +147,15 @@ export function phoneActions(p: PublicIngress, ca: Buffer, communityId: string,
     assert(account.communityId === communityId && typeof account.accountId === "string" && account.accountId);
     const key: string = account.accountId;
     for (const [id, entry] of receipts) if (entry.until <= Date.now()) receipts.delete(id);
-    const receipt = part && receipts.get(identity);
     let flow = part && transfers.get(identity);
+    // A retry can overtake the original final response. Wait until it has
+    // been recorded, then compare the retry just like any other replay.
+    if (flow && flow.owner === key && flow.received === flow.total) {
+      await flow.done;
+      if (!receipts.has(identity)) return refuse(409);
+      flow = undefined;
+    }
+    const receipt = part && receipts.get(identity);
     if ((receipt && receipt.owner !== key) || (flow && flow.owner !== key)) {
       flow?.release();
       receipts.delete(identity);
@@ -156,7 +167,7 @@ export function phoneActions(p: PublicIngress, ca: Buffer, communityId: string,
     if (flow?.partPending) return refuse(503);
     if (!flow && !receipt) {
       const count = accounts.get(key) ?? 0;
-      if (count >= 2 || active >= 8) {
+      if (count >= 2 || active >= siteLimit) {
         res.setHeader("Retry-After", "2");
         return refuse(429, "member_upload_busy");
       }
