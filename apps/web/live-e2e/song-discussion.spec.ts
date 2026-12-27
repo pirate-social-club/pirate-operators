@@ -1,5 +1,6 @@
-import { expect, test } from "@playwright/test";
-import { catalogAudioPath, catalogPostId, origin, serveCommunity } from "./community-fixture.ts";
+import { expect, test, type Page } from "@playwright/test";
+import { origin as accountsOrigin, serveAccounts } from "./account-fixture.ts";
+import { catalogAudioPath, catalogPostId, communityId, origin, ownerAuthorId, serveCommunity } from "./community-fixture.ts";
 
 const songUrl = origin + "/#song-" + catalogPostId;
 
@@ -25,4 +26,163 @@ test("a cold song link plays on the first tap and opens activities with zero rew
   await expect(sheet.getByRole("link", { name: "Karaoke" })).toHaveAttribute("href", "/?sing=" + catalogPostId);
   await expect(sheet.getByRole("button", { name: "Lottery terms" })).toHaveCount(0);
   await page.screenshot({ path: test.info().outputPath("visitor-activities.png") });
+});
+
+// Explicit HTTP examples for the built page. No storage, verifier or provider is exercised.
+const post = "/api/posts/" + catalogPostId + "/engagement";
+const anonymous = "/api/public/posts/" + catalogPostId + "/engagement";
+const first = {
+  id: "root", parentId: null, authorId: ownerAuthorId, handle: "member", body: "First verse",
+  createdAt: 1800000000000, score: 4, viewerVote: null, voteVersion: 0, moderation: null,
+};
+const second = { ...first, id: "reply", parentId: first.id, body: "Second verse" };
+const thread = {
+  communityId, postId: catalogPostId, viewer: null, score: 8, viewerVote: null,
+  voteVersion: 0, commentCount: 2, comments: [first, second], nextCursor: null,
+};
+const member = { ...thread, viewer: { authorId: ownerAuthorId, access: "verified" } };
+const votes = (page: Page, label: string) => page.getByRole("group", { name: "Votes on " + label, exact: true });
+
+test("visitor reads replies, signs in from a vote and waits for verified readback", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await serveAccounts(page);
+  const viewer = { authorId: "0x" + "c".repeat(64), access: "verified" };
+  const writes: unknown[] = [];
+  let allow!: () => void;
+  const held = new Promise<void>(resolve => { allow = resolve; });
+  await page.route(accountsOrigin + anonymous, route => route.fulfill({ json: thread }));
+  await page.route(accountsOrigin + post, async route => {
+    if (route.request().method() === "GET") {
+      await held;
+      return route.fulfill({ json: writes.length ? { ...thread, viewer, score: 9, viewerVote: "up", voteVersion: 1 } : { ...thread, viewer } });
+    }
+    const command = route.request().postDataJSON();
+    writes.push(command);
+    return route.fulfill({ json: { requestId: command.requestId, targetId: catalogPostId } });
+  });
+  await page.goto(accountsOrigin + "/#song-" + catalogPostId);
+  await expect(page.getByText("Second verse")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Join to comment" })).toBeEnabled();
+  await page.screenshot({ path: test.info().outputPath("visitor-thread.png") });
+  const up = votes(page, "Fixture song").getByRole("button", { name: "Upvote" });
+  const read = page.waitForRequest(accountsOrigin + post);
+  await up.click();
+  expect((await read).method()).toBe("GET");
+  expect(writes).toEqual([]);
+  allow();
+  await expect(up).toHaveAttribute("aria-pressed", "true");
+  expect(writes).toEqual([{ communityId, authorId: viewer.authorId, kind: "vote", commentId: null,
+    vote: "up", version: 0, requestId: expect.any(String) }]);
+});
+
+test("member switches and clears post and comment votes from authoritative scores", async ({ page }) => {
+  await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+  const steps = [
+    { vote: "up", button: "Upvote", delta: 1 },
+    { vote: "down", button: "Downvote", delta: -1 },
+    { vote: null, button: "Downvote", delta: 0 },
+  ];
+  let response: unknown = member;
+  const writes: unknown[] = [];
+  await page.route(origin + post, route => {
+    const request = route.request();
+    if (request.method() === "GET") return route.fulfill({ json: response });
+    const command = request.postDataJSON();
+    expect(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
+    writes.push(command);
+    return route.fulfill({ json: { requestId: command.requestId, targetId: command.commentId ?? catalogPostId } });
+  });
+  await page.goto(songUrl);
+  for (const comment of [false, true]) {
+    const group = votes(page, comment ? "comment by member" : "Published fixture song");
+    const base = comment ? 4 : 8;
+    for (const [version, step] of steps.entries()) {
+      await expect(group.getByRole("button", { name: step.button })).toBeEnabled();
+      const state = { score: base + step.delta, voteVersion: version + 1, viewerVote: step.vote };
+      response = comment
+        ? { ...member, voteVersion: 3, comments: [{ ...first, ...state }, second] }
+        : { ...member, ...state };
+      await group.getByRole("button", { name: step.button }).click();
+      await expect(group).toHaveText(String(base + step.delta));
+      await expect(group.getByRole("button", { name: step.button })).toHaveAttribute("aria-pressed", String(step.vote !== null));
+      expect(writes.at(-1)).toEqual({ requestId: expect.any(String), authorId: ownerAuthorId, communityId,
+        kind: "vote", commentId: comment ? first.id : null, vote: step.vote, version });
+    }
+  }
+  expect(writes).toHaveLength(6);
+});
+
+test("paged replies, Back, refusal and an uncertain send keep the right draft and request", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+  const writes: Record<string, unknown>[] = [];
+  await page.route(origin + post + "**", route => {
+    const request = route.request();
+    if (request.method() === "GET") {
+      if (writes.length >= 3) return route.fulfill({ json: { ...member, commentCount: 3,
+        comments: [first, second, { ...second, id: "new", body: "Last verse" }] } });
+      if (new URL(request.url()).searchParams.get("cursor") === "next")
+        return route.fulfill({ json: { ...member, comments: [second] } });
+      return route.fulfill({ json: { ...member, comments: [first], nextCursor: "next" } });
+    }
+    const command = request.postDataJSON();
+    writes.push(command);
+    if (writes.length === 1) return route.fulfill({ status: 403, json: { error: "refused" } });
+    if (writes.length === 2) return route.abort("failed");
+    return route.fulfill({ json: { requestId: command.requestId, targetId: "new" } });
+  });
+  await page.goto(songUrl);
+  await page.getByRole("button", { name: "More comments" }).click();
+  await expect(page.getByText("Second verse")).toBeVisible();
+  const draft = page.getByRole("textbox", { name: "Add a comment" });
+  await draft.fill("Keep this");
+  await page.evaluate(() => { location.hash = "/songs"; });
+  await expect(page.getByRole("heading", { name: "Your songs" })).toBeVisible();
+  await page.goBack();
+  await expect(draft).toHaveValue("Keep this");
+  await page.getByRole("button", { name: "Reply", exact: true }).click();
+  const reply = page.getByRole("textbox", { name: "Add a reply" });
+  await reply.fill("🌊".repeat(1001));
+  const send = page.getByRole("button", { name: "Send reply" });
+  await expect(send).toBeDisabled();
+  await reply.fill("  Last verse ");
+  await page.screenshot({ path: test.info().outputPath("member-reply.png") });
+  await send.click();
+  await expect(page.getByText("Couldn’t save this change.")).toBeVisible();
+  await expect(reply).toHaveValue("  Last verse ");
+  await send.click();
+  await page.getByRole("button", { name: "Retry change" }).click();
+  await expect(page.getByText("Last verse", { exact: true })).toBeVisible();
+  await expect(draft).toHaveValue("Keep this");
+  expect(writes).toHaveLength(3);
+  expect(writes[1]).toEqual({ requestId: expect.any(String), authorId: ownerAuthorId, communityId,
+    kind: "comment", body: "Last verse", parentId: first.id });
+  expect(writes[2]).toEqual(writes[1]);
+});
+
+test("only permitted moderation is shown and deletion waits for the server", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await serveCommunity(page, true, false, false, "strict-origin", { songs: true, operator: true });
+  const rows = [{ ...first, moderation: "delete" },
+    { ...second, authorId: "0x" + "b".repeat(64), handle: "visitor", moderation: "remove" }];
+  const writes: unknown[] = [];
+  await page.route(origin + post, route => {
+    const request = route.request();
+    if (request.method() === "GET")
+      return route.fulfill({ json: { ...member, commentCount: rows.length, comments: rows } });
+    const command = request.postDataJSON();
+    writes.push(command);
+    const targetId = rows.pop()!.id;
+    return route.fulfill({ json: { requestId: command.requestId, targetId } });
+  });
+  await page.goto(songUrl);
+  for (const [label, commentId] of [["Remove", second.id], ["Delete", first.id]]) {
+    await page.getByRole("button", { name: "Comment options" }).last().click();
+    await expect(page.getByRole("menuitem")).toHaveText([label]);
+    await page.screenshot({ path: test.info().outputPath(label + ".png") });
+    await page.getByRole("menuitem", { name: label }).click();
+    await expect(page.getByText(commentId === first.id ? first.body : second.body)).toHaveCount(0);
+    expect(writes.at(-1)).toMatchObject({ kind: label.toLowerCase(), commentId });
+  }
+  await expect(page.getByRole("button", { name: "Comments, 0" })).toBeVisible();
 });

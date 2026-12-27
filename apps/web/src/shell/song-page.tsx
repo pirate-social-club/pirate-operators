@@ -7,7 +7,7 @@ import type { CommunityPagesProps } from "./community-pages.tsx";
 import { songOffersStudy } from "./decentralized-adapter.ts";
 import { createOpenDraws, LOTTERY } from "./open-draws.ts";
 import type { CommunityPost } from "./reference/community-model.ts";
-import { reportContent } from "./reference/community-more-menu.tsx";
+import { reportContent, shareCommunityLink } from "./reference/community-more-menu.tsx";
 import type { ContentAction } from "./reference/content-overflow-menu.tsx";
 import {
   SongDetailScreen,
@@ -18,6 +18,8 @@ import {
   SongOperatorDialog,
   type SongOperatorAction,
 } from "./song-operator-dialog.tsx";
+import { createSongDiscussion } from "./song-discussion.ts";
+import { SongActions, SongThread } from "./song-thread.tsx";
 import { songPageText } from "./song-page-locale.ts";
 
 /** "1 in 2", in lowest terms. Nothing from 99 in 100: "999999 in 1000000" helps nobody. */
@@ -93,7 +95,7 @@ async function showReceipt(postId: string) {
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 30_000);
   } catch {
-    toast.error("Couldn’t load the publication receipt.");
+    toast.error("Couldn’t load the public record.");
   }
 }
 
@@ -121,6 +123,7 @@ export function SongPage(
   };
   const cardPost = () =>
     props.posts().find((post) => post.kind === "song" && post.id === props.hash.slice(6));
+  const discussion = createSongDiscussion(props, () => cardPost()?.id);
   const [songEdit, setSongEdit] = createSignal<{
     action: SongOperatorAction;
     postId: string;
@@ -220,20 +223,12 @@ export function SongPage(
           ),
         },
       }));
-  // Offers need a session, so a visitor sees only the activity links. Only
-  // Karaoke can earn, and only in an open draw: the gift lists nothing else.
+  // List each available activity. Only an open draw adds a reward.
   const songEarn = (): SongEarnActivity[] =>
-    props.session && props.rewards
-      ? songActivities()
-          .filter(({ id }) => id === "karaoke" && drawRewards().length > 0)
-          .map(({ id, label, href, onClick }) => ({
-            kind: id,
-            label,
-            href,
-            onClick,
-            rewards: drawRewards(),
-          }))
-      : [];
+    songActivities().map(({ id, label, href, onClick }) => ({
+      kind: id, label, href, onClick,
+      rewards: id === "karaoke" ? drawRewards() : [],
+    }));
   // These offers name no activity, so no pill can carry their terms.
   const ticketTerms = () => (
     <For each={songOffers().filter((offer) => offer.mode !== "quicknet-6343")}>
@@ -279,6 +274,9 @@ export function SongPage(
       error={props.linkedSong?.state === "failed" || (!props.feed && props.error)}
       activities={songActivities()}
       earnActivities={songEarn()}
+      mainClass={discussion.target() ? "pb-44 md:pb-12" : "pb-32 md:pb-12"}
+      cardActions={<SongActions discussion={discussion} title={cardPost()?.mediaTitle ?? cardPost()?.title ?? "song"} />}
+      discussion={<SongThread discussion={discussion} handle={props.accountHandle} avatar={props.accountAvatarSrc} />}
       menuActions={
         cardPost()
           ? [
@@ -291,7 +289,13 @@ export function SongPage(
                   ]
                 : []),
               {
-                label: "Publication receipt",
+                label: songPageText("share"),
+                run: () => void shareCommunityLink(
+                  `${location.origin}/#song-${cardPost()!.id}`, cardPost()!.title,
+                ),
+              },
+              {
+                label: "Public record",
                 run: () => void showReceipt(cardPost()!.id),
               },
               ...report(cardPost()!.id),

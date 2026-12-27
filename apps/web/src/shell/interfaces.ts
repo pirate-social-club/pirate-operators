@@ -68,6 +68,10 @@ export interface ShellPublicVideo {
 export interface ShellIntegrations {
   version: 1;
   communityMembership?: ShellCommunityMembership;
+  /** Opens the engagement human check. A fresh viewer read must still authorize the action. */
+  verifySongEngagement?: (scope: {
+    communityId: string; postId: string; authorId: string; signal: AbortSignal;
+  }) => Promise<boolean>;
   /** Normal song action, not a declaration of recording readiness. */
   danceNavigation?: ShellDanceNavigation;
   /** Controller-only switch for POST /api/dance/songs/:postId/switch. */

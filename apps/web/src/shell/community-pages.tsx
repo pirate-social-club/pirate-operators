@@ -98,6 +98,8 @@ export interface CommunityPagesProps {
   /** Set where the community's page is not Home itself. */
   onHome?: () => void;
   onSignIn: () => void;
+  /** Only the attempt opened by this tap can return a viewer. */
+  signInForSong?: () => Promise<string | undefined>;
   onSignOut: () => void;
   onRefresh: () => void;
   onNavigate: (href: string) => void;

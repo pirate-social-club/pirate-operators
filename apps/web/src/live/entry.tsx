@@ -2073,7 +2073,16 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       await signIn();
     });
   }
-  async function signIn() {
+  async function signInForSong() {
+    let author: string | undefined;
+    await run(async () => {
+      clearPendingLearning();
+      await signIn(id => { author = id; });
+    });
+    flush();
+    return author;
+  }
+  async function signIn(confirmed?: (authorId: string) => void) {
     if (
       document.activeElement instanceof HTMLElement &&
       document.activeElement !== document.body
@@ -2135,6 +2144,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         membership.sync();
       }
     }
+    if (signInGuard.isActive(attempt) && session()) confirmed?.(session()!.authorId);
     if (signInGuard.isActive(attempt) && pendingSignInLearning) {
       // Navigation reads the committed settling state.
       flush();
@@ -3736,6 +3746,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               onHome={videoHome() ? () => navigateInApp("/#/") : undefined}
               onNavigate={navigateInApp}
               onLearningLink={navigateLearning}
+              signInForSong={signInForSong}
               onSignIn={() => void startFreshSignIn()}
               onSignOut={() =>
                 void run(async () => {

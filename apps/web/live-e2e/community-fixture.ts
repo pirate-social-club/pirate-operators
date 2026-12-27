@@ -417,6 +417,11 @@ export async function serveCommunity(
       });
     if (path === "/api/media/feed")
       return json({ error: "not_found" }, 404);
+    // This fixture has no discussion service. Writes remain unexpected.
+    if (route.request().method() === "GET" &&
+        (path === `/api/public/posts/${catalogPostId}/engagement` ||
+         path === `/api/posts/${catalogPostId}/engagement`))
+      return route.fulfill({ status: 404, body: "not_found" });
     if (path === "/api/feed")
       return feedDown
         ? json({ error: "fixture_feed_unavailable" }, 503)

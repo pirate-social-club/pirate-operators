@@ -311,7 +311,7 @@ for (const phase of ["open", "closed"]) test("Quicknet song shows automatic entr
   await page.route(origin + "/api/karaoke/posts/" + postId + "/instrumental", (route) =>
     route.fulfill({ contentType: "audio/wav", body: silentBacking() }));
   await page.goto(origin + "/#song-" + postId);
-  // The links are for everyone. The gift counts and lists only what earns, and
+  // The links are for everyone. The gift lists every activity but counts only what earns, and
   // the draw terms open from the Lottery pill.
   const rewards = page.getByRole("article")
     .getByRole("group", { name: "Post actions" })
@@ -328,8 +328,8 @@ for (const phase of ["open", "closed"]) test("Quicknet song shows automatic entr
   await rewards.click();
   const sheet = page.getByRole("dialog", { name: "Rewards" });
   await expect(sheet).toBeVisible();
-  // Only Karaoke enters this draw, so nothing else is listed.
-  await expect(activities.getByRole("link")).toHaveCount(1);
+  await expect(activities.getByRole("link")).toHaveCount(2);
+  await expect(activities.getByRole("link", { name: "Study" })).toHaveAttribute("href", "/?study=" + postId);
   const pill = activities.getByRole("button", { name: "Lottery terms", exact: true });
   await expect(activities.getByRole("button")).toHaveCount(1);
   await expect(pill).toHaveText("Lottery");
@@ -363,8 +363,12 @@ for (const phase of ["open", "closed"]) test("Quicknet song shows automatic entr
   await terms.getByRole("button", { name: "Back to rewards", exact: true }).click();
   await expect(draw).toHaveCount(0);
   if (phase === "closed") {
-    // Nothing earns any more, so there is no list to go back to.
+    await expect(sheet).toBeVisible();
+    await expect(pill).toHaveCount(0);
+    await expect(activities.getByRole("link")).toHaveCount(2);
+    await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Rewards, 0 activities" })).toBeVisible();
     await expect(rewards).toHaveCount(0);
     await links.getByRole("link", { name: "Karaoke", exact: true }).click();
   } else {
@@ -392,7 +396,7 @@ for (const phase of ["open", "closed"]) test("Quicknet song shows automatic entr
     const offersRead = page.waitForResponse(origin + "/api/rewards/offers");
     await page.goto(origin + "/#song-" + postId);
     await offersRead;
-    // Without an open draw nothing earns, so there is no gift.
+    // Without an open draw nothing earns.
     await expect(links.getByRole("link", { name: "Karaoke", exact: true })).toBeVisible();
     await expect(rewards).toHaveCount(0);
     await expect(draw).toHaveCount(0);
@@ -484,7 +488,7 @@ test("an unanswered session read holds back no link, and a tap asks again", asyn
   // The server accepts the first read and never answers it.
   await page.route(origin + "/api/session", () => undefined, { times: 1 });
   await page.goto(origin + "/#song-" + postId);
-  const rewards = page.getByRole("button", { name: /^Rewards, / });
+  const rewards = page.getByRole("button", { name: "Rewards, 0 activities" });
   const study = page.getByRole("navigation", { name: "Song activities" })
     .getByRole("link", { name: "Study", exact: true });
   await expect(study).toBeVisible();
@@ -492,7 +496,7 @@ test("an unanswered session read holds back no link, and a tap asks again", asyn
   // Nothing asks again or swaps the row back by itself.
   await page.clock.fastForward(60000);
   await expect(study).toBeVisible();
-  await expect(rewards).toHaveCount(0);
+  await expect(rewards).toHaveText("0");
   expect(sessionReads).toBe(1);
 
   // The member was never signed out: one tap reads the same session and opens.
