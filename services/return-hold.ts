@@ -96,14 +96,17 @@ async function lostLives(env: Held, communityId: string, hold: ReturnHold) {
       notice = { payer: row.payer, paid: true };
     } else notice = JSON.parse(row.value);
     const { payer, paid, spent } = notice;
-    // Only a recorded purchase has a public transaction. Keep a reservation's
-    // reference independent of later payment signals and the return that found it.
+    const tx = typeof row.tx === "string" && /^0x(?!0{64}$)[0-9a-f]{64}$/.test(row.tx) && row.tx !== row.nonce
+      ? row.tx : null;
     if (!paid) {
-      lives.push({ payer, paid, orderRef: hashText(`live-return:${row.nonce}`).slice(2) });
+      // A later receipt supplements the original reservation. It says nothing
+      // about whether the broadcast used the storage.
+      lives.push({ payer, paid, orderRef: hashText(`live-return:${row.nonce}`).slice(2),
+        ...(tx && payer === row.payer && { lateTx: tx }) });
       continue;
     }
-    insist(row.tx && /^0x(?!0{64}$)[0-9a-f]{64}$/.test(row.tx) && row.tx !== row.nonce, "community_return_unread", 503);
-    lives.push({ payer, paid, orderRef: row.tx, ...(spent && { spent }) });
+    insist(tx, "community_return_unread", 503);
+    lives.push({ payer, paid, orderRef: tx, ...(spent && { spent }) });
   }
   return lives;
 }

@@ -23,7 +23,7 @@ interface Returned {
   /** The copy had Rewards, and this server has not switched it on yet. */
   rewardsOff?: true;
   /** Interrupted orders from this or an earlier return. */
-  lostLives?: { payer: string; paid: boolean; orderRef: string; spent?: true }[];
+  lostLives?: { payer: string; paid: boolean; orderRef: string; lateTx?: string; spent?: true }[];
 }
 const path = "/api/operator/return";
 const words: Record<Work, { name: string; start: string; before: string }> = {
@@ -171,16 +171,22 @@ export function ReturnRelease(props: { csrf: string }) {
                   {live.paid ? purchase : reservation}{" "}
                   <bdi dir="ltr" class="break-all">{live.orderRef}</bdi>
                 </span>
+                <Show when={live.lateTx}>
+                  <span class="block">
+                    {ar ? "دُفعة سُجّلت لاحقًا" : "Payment recorded later"}{" "}
+                    <bdi dir="ltr" class="break-all">{live.lateTx}</bdi>
+                  </span>
+                </Show>
                 {ar
                   ? live.paid ? "لم يعد بالإمكان بدء البث الذي دفع تكلفته " : "لم يعد بالإمكان بدء البث الذي حجزه "
                   : "A Live that "}
                 <bdi dir="ltr" class="break-all">{live.payer}</bdi>
                 {ar
-                  ? live.paid
+                  ? live.paid || live.lateTx
                     ? ". لا يمكن لهذا الموقع رد المبلغ. لن تطلب الروابط القديمة الدفع مرة أخرى."
                     : ". لا تؤكد النسخة ما إذا تم الدفع. لن تطلب الروابط القديمة أي دفع."
-                  : live.paid
-                    ? " paid for can’t start any more. This site can’t give the payment back. Its old links ask nobody to pay again."
+                  : live.paid || live.lateTx
+                    ? ` ${live.paid ? "paid for" : "reserved"} can’t start any more. This site can’t give the payment back. Its old links ask nobody to pay again.`
                     : " reserved can’t start any more. The copy doesn’t confirm whether they paid. Its old links ask nobody to pay."}
                 {" "}
                 {ar

@@ -55,7 +55,7 @@ import { communityFetch, type CommunityDependencies, type CommunityEnv } from ".
 import { liveOrders } from "../services/community-live-evidence.ts";
 import { createSwarmLiveTransport, publicationConfiguration } from "../services/community-live-swarm.ts";
 import { firstSong } from "../services/first-song-profile.ts";
-import { LOST_LIVE } from "../services/return-hold-file.ts";
+import { LOST_LIVE, REVIEW_LIVE } from "../services/return-hold-file.ts";
 import { returnReleaseApi } from "../services/return-hold.ts";
 import { communityRuntime } from "./community-runtime.ts";
 import { configuration, publisher } from "./fixtures/release-admission.ts";
@@ -1083,7 +1083,12 @@ test("return review and reopening after release: " + history, async t => {
     for (const step of ["opened", "sent"])
       assert.equal((await back.post("/api/live/payment-progress/" + handle + "/" + step, paying)).status, 409);
   }
+  const savedNotice = (connection: typeof db) => connection.prepare("SELECT value FROM karaoke_state WHERE key GLOB ?")
+    .bind(REVIEW_LIVE + "*").first<string>("value");
+  const originalNotice = history === "late receipt" ? await savedNotice(db) : null;
   if (history === "late receipt") {
+    assert.ok(originalNotice);
+    assert.equal(JSON.parse(originalNotice).paid, false);
     const pinned = await back.read(await back.post(confirm, paying));
     assert.equal(pinned.tx, "0x" + "6".repeat(64));
     assert.notEqual(pinned.phase, "ready");
@@ -1099,7 +1104,49 @@ test("return review and reopening after release: " + history, async t => {
   const expected = [{ payer, paid: claimed, orderRef, ...(history === "confirmed" && { spent: true }) }];
   assert.deepEqual(before.lostLives, expected);
   assert.deepEqual(released.lostLives, expected);
-  assert.deepEqual((await view()).lostLives, expected);
+  const lateTx = "0x" + "6".repeat(64);
+  const withReceipt = [{ payer, paid: false, orderRef, lateTx }];
+  assert.deepEqual((await view()).lostLives, history === "late receipt" ? withReceipt : expected);
+
+  if (history === "late receipt") {
+    // The receipt arrived after release. Reopening must neither promote the
+    // reservation to a confirmed start nor make another order available.
+    const reopened = openSqliteD1(file);
+    t.after(() => reopened.close());
+    const again = await mount(reopened, true, now + 1);
+    const seen = await again.read(await again.call(path, again.owner));
+    assert.deepEqual(seen, { ...released, lostLives: withReceipt });
+    for (const auth of [again.broadcaster, await again.session(payment), {}]) {
+      const denied = await again.call(path, auth);
+      assert.ok([401, 403].includes(denied.status));
+      assert.doesNotMatch(await denied.text(), new RegExp(orderRef + "|" + lateTx));
+    }
+    await again.read(await again.post(path + "/release", { ...again.broadcaster, body: { work: "payouts" } }), 403);
+    const fresh = await again.invitation(again.broadcaster, "return-invite-005");
+    assert.deepEqual(await again.read(await again.post(fresh.path, await again.session(fresh.link)), 409),
+      { error: "live_reservation_unavailable" });
+    assert.deepEqual({ quotes, sends }, { quotes: 1, sends: 1 });
+
+    const copy = join(dir, "next.sqlite");
+    await reopened.prepare("VACUUM INTO ?").bind(copy).run();
+    settleCommunity(copy, now + 2, live);
+    const second = openSqliteD1(copy);
+    t.after(() => second.close());
+    const returned = await mount(second, true, now + 3);
+    returned.hold.returnId = "c".repeat(64);
+    assert.deepEqual(await returned.read(await returned.call(path, returned.owner)), { ...before, lostLives: withReceipt });
+    const result = await returned.read(await returned.post(path + "/release", { ...returned.owner, body: { work: "broadcasts" } }));
+    assert.deepEqual(result, seen);
+    assert.equal(await savedNotice(second), originalNotice);
+    assert.equal((await returned.start(invited.id)).status, 409);
+    assert.deepEqual({ quotes, sends }, { quotes: 1, sends: 1 });
+
+    // A damaged copy must never present arbitrary text or the order nonce as a receipt.
+    for (const invalid of ["bad", "0x" + "0".repeat(64), "0x" + "1".padStart(64, "5")]) {
+      await second.prepare("UPDATE live_paid_orders SET tx=?").bind(invalid).run();
+      assert.deepEqual((await returned.read(await returned.call(path, returned.owner))).lostLives, expected);
+    }
+  }
 
   if (history === "unpaid") {
     // The old quote expires with no receipt. Its payment is observed only
@@ -1128,7 +1175,7 @@ test("return review and reopening after release: " + history, async t => {
     assert.notEqual(original.phase, "ready");
     assert.equal((await paid()).second, undefined);
     assert.equal((await later.read(await later.call("/api/live/reserved-setup", later.broadcaster))).setupId, fresh.id);
-    assert.deepEqual((await view()).lostLives, expected);
+    assert.deepEqual((await view()).lostLives, withReceipt);
     await later.read(await later.start(fresh.id), 201);
   }
 });
