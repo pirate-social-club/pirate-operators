@@ -172,7 +172,6 @@ for current in (prior, successor):
 
 def prepare(owner, ask, units):
     s = owner.h
-    s.work = root
     s.done["release"].update(root=str(root / "candidate"), planDirectory=s.facts["bindingDirectory"])
     copy = model["prepare"].Copy(s, root)
     copy.service_file = lambda: s.facts["service"]
