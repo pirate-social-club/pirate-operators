@@ -6,18 +6,25 @@ import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 
-// Only this process loses access. The host sees the same bytes and startup stamp.
-const { open } = fs;
+// Only this process sees the fault. The host sees the same bytes and startup stamp.
+const { open, realpath } = fs;
 const root = process.env.FIXTURE_ROOT;
 const [fault, target] = JSON.parse(process.env.FIXTURE_FAULT);
+const localPath = path => path.replace(/^\/opt\/pirate-writer\//, root + "/lib/")
+  .replace(/^\/etc\/pirate-writer\//, root + "/etc/")
+  .replace(/^\/etc\/systemd\/system\//, root + "/system/");
+// A link in a parent directory changes resolution but leaves opens and reads intact.
+fs.realpath = async (path, ...args) => {
+  const local = localPath(path);
+  if (local === path) return realpath(path, ...args);
+  return local === target && fault === "relocated" ? local : path;
+};
 fs.open = async (path, ...args) => {
-  const local = path.replace(/^\/opt\/pirate-writer\//, root + "/lib/")
-    .replace(/^\/etc\/pirate-writer\//, root + "/etc/")
-    .replace(/^\/etc\/systemd\/system\//, root + "/system/");
-  if (local === target && fault !== "changed")
+  const local = localPath(path);
+  if (local === target && (fault === "ENOENT" || fault === "EACCES"))
     throw Object.assign(new Error(fault), { code: fault });
   const file = await open(local, ...args);
-  if (local === target)
+  if (local === target && fault === "changed")
     file.readFile = async () => Buffer.from(local.endsWith(".hex") ? "0x" + "2".padStart(64, "0") : "e".repeat(64));
   return file;
 };

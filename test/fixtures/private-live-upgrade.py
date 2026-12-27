@@ -182,9 +182,9 @@ def prepare(owner, ask, units):
 # valid feed. Change only what the next process can open or read.
 faults = [(error, policy["live"][field]) for field in ("nodeAuthTokenFile", "feedKeyFile")
           for error in ("ENOENT", "EACCES", "changed")]
-faults += [("EACCES", str(path)) for path in (
-    *(lib / name for name in host.WRITER_FILES), etc / "public.json", etc / "sites.json",
-    host.SYSTEM / host.WRITER_UNIT, lib / "node")]
+canonical = [*(lib / name for name in host.WRITER_FILES), host.SYSTEM / host.WRITER_UNIT, lib / "node"]
+faults += [("EACCES", str(path)) for path in [*canonical, etc / "public.json", etc / "sites.json"]]
+faults += [("relocated", str(path)) for path in canonical]
 for current in (prior, successor):
     for checkpoint in ("prepare", "switch"):
         for fault in faults:
