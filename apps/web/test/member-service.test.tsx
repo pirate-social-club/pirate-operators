@@ -142,3 +142,30 @@ test("an open page retries a missed renewal within its lease and stops when clos
     vi.useRealTimers();
   }
 });
+
+test("a refused application stream restarts its pieces, a lost final body repeats just the last one", async () => {
+  const { postFromPage } = await import("../src/live/member-actions.ts");
+  const tab = { token: "a".repeat(64), marker: "fixture", until: Date.now() + 60_000 };
+  const file = new Blob([new Uint8Array(2097153)], { type: "audio/mpeg" });
+  const parts: string[] = [];
+  const transport: typeof fetch = async (_, init) => {
+    parts.push(new Headers(init?.headers).get("x-pirate-upload")!);
+    if (parts.length === 1 || parts.length === 3) return new Response(null, { status: 204 });
+    if (parts.length === 2) return Response.json({ error: "temporary" }, {
+      status: 503, headers: { "x-pirate-upload-restart": "1" },
+    });
+    if (parts.length === 4) return new Response(new ReadableStream({
+      start(stream) { stream.error(new TypeError("truncated")); },
+    }));
+    return Response.json({ uploaded: true });
+  };
+  window.pirateAddressGuard = (send, url, init) => send(url, init);
+  try {
+    const reply = await postFromPage(service, "/api/uploads/11111111-1111-4111-8111-111111111111/audio", {
+      method: "PUT", body: file, headers: { "x-csrf-token": tab.marker },
+    }, transport, tab, () => tab);
+    expect(await reply.json()).toEqual({ uploaded: true });
+    const id = parts[0]!.split(" ")[0];
+    expect(parts).toEqual([0, 2097152, 0, 2097152, 2097152].map(offset => [id, offset, file.size].join(" ")));
+  } finally { delete window.pirateAddressGuard; }
+});
