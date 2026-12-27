@@ -87,7 +87,9 @@ class Order(setup.Setup):
             # Stand in for the provisioner's independent recomputation on a real host.
             attempt = self.state / "provision/attempts/setup-1"
             starts = [json.loads((attempt / f"start-{kind}.json").read_bytes()) for kind in ("bootstrap", "binding-policy")]
-            return dict(installationId=self.id, issuerDigest="4" * 64, commitmentDigest="a" * 64,
+            public = self.keys / "issuer/issuer-public.json"
+            issuer_digest = json.loads(public.read_bytes())["issuerDigest"] if public.exists() else "4" * 64
+            return dict(installationId=self.id, issuerDigest=issuer_digest, commitmentDigest="a" * 64,
                         incompleteStarts=starts, reusableSignatures=[], signingPairs=[])
         assert (action, flag) == ("prepare", "--attempt")
         if self.interrupt == "before-prepare":
