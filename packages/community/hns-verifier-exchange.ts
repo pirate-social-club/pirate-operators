@@ -20,6 +20,16 @@ export function remaining(issuedAt: number) {
   return lifetimeMs - elapsed;
 }
 
+// Only the verifier compares different clocks. The issuing Worker still
+// enforces remaining() against its own clock, including the return trip.
+export function verifierWindow(issuedAt: number, receivedAt: number) {
+  const skewMs = 1000;
+  requireValid(Number.isSafeInteger(issuedAt) && issuedAt <= receivedAt + skewMs);
+  const rememberUntil = issuedAt + lifetimeMs + skewMs;
+  // A repeated request could arrive after this read's local deadline.
+  return { deadline: Math.min(receivedAt + lifetimeMs, rememberUntil), rememberUntil };
+}
+
 function unhex(value: unknown) {
   requireValid(typeof value === "string" && /^[a-f0-9]{64}$/.test(value));
   return new Uint8Array(value.match(/../g)!.map(pair => parseInt(pair, 16)));

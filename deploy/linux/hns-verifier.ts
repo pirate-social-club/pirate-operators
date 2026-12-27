@@ -3,7 +3,7 @@
 import { createServer } from "node:https";
 import { connect } from "node:tls";
 import {
-  authenticate, checkChallenge, lifetimeMs, remaining, requireValid, verifierKeys,
+  authenticate, checkChallenge, lifetimeMs, requireValid, verifierKeys, verifierWindow,
   verifyTag, type VerifierKeys,
 } from "../../packages/community/hns-verifier-exchange.ts";
 import { createRegistrarHnsReader } from "./hns-installation-reader.ts";
@@ -21,6 +21,8 @@ export function createHnsVerifier(options: Options) {
   const read = createRegistrarHnsReader({ connectTls: connect, ...options.site });
   // Retain only short-lived refusals of duplicate requests, never answers.
   const seen = new Map<string, number>();
+  const authTimeoutMs = 2000;
+  let authenticating = 0;
   let active = 0;
 
   const server = createServer({
@@ -35,19 +37,21 @@ export function createHnsVerifier(options: Options) {
       res.writeHead(400).end();
       return;
     }
-    if (active >= 2) {
+    if (authenticating >= 4) {
       res.writeHead(503).end();
       return;
     }
-    active++;
+    const receivedAt = Date.now();
+    authenticating++;
+    let checking = false;
     const stop = new AbortController();
     const cancel = () => { stop.abort(); res.destroy(); };
     res.once("close", () => stop.abort());
-    let timer = setTimeout(cancel, lifetimeMs);
+    let timer = setTimeout(cancel, authTimeoutMs);
     let status = 403;
     try {
       const tag = req.headers["x-pirate-request"];
-      requireValid(typeof tag === "string");
+      requireValid(typeof tag === "string" && /^[0-9a-f]{64}$/.test(tag));
       const chunks: Buffer[] = [];
       let size = 0;
       for await (const chunk of req) {
@@ -61,16 +65,22 @@ export function createHnsVerifier(options: Options) {
       checkChallenge(url, origin);
       requireValid(typeof id === "string" && /^[0-9a-f]{64}$/.test(id) &&
         body.equals(Buffer.from(JSON.stringify({ url, issuedAt, id }))));
-      // The Worker started the clock. Network and authentication time count.
-      const budget = remaining(issuedAt);
-      clearTimeout(timer);
-      timer = setTimeout(cancel, budget);
+      stop.signal.throwIfAborted();
       const now = Date.now();
+      requireValid(now - receivedAt < authTimeoutMs);
+      const { deadline, rememberUntil } = verifierWindow(issuedAt, receivedAt);
+      requireValid(now >= receivedAt && now < deadline);
       for (const [key, until] of seen) if (until <= now) seen.delete(key);
       requireValid(!seen.has(id));
       status = 503;
-      requireValid(seen.size < 1024);
-      seen.set(id, issuedAt + lifetimeMs);
+      requireValid(active < 2 && seen.size < 1024);
+      // Transfer the slot only after all checks, without yielding.
+      authenticating--;
+      checking = true;
+      active++;
+      seen.set(id, rememberUntil);
+      clearTimeout(timer);
+      timer = setTimeout(cancel, deadline - now);
       const reply = await read(url, {
         method: "GET", cache: "no-store", redirect: "manual", signal: stop.signal,
         headers: { accept: "application/json" },
@@ -78,13 +88,15 @@ export function createHnsVerifier(options: Options) {
       const bytes = new Uint8Array(await reply.arrayBuffer());
       const answer = await authenticate(keys.answer, bytes, tag);
       stop.signal.throwIfAborted();
-      remaining(issuedAt);
+      const finishedAt = Date.now();
+      requireValid(finishedAt >= now && finishedAt < deadline);
       res.writeHead(200, { "content-type": "application/json", "x-pirate-answer": answer }).end(bytes);
     } catch {
       if (!res.destroyed && !res.headersSent) res.writeHead(status).end();
     } finally {
       clearTimeout(timer);
-      active--;
+      if (checking) active--;
+      else authenticating--;
     }
   });
   server.maxConnections = 16;
