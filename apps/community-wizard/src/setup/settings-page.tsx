@@ -5,7 +5,7 @@
 // app (`SectionList`). It scrolls when the rows do not fit.
 import { Show, type ParentProps } from "solid-js";
 import { cn, IconCaretRight } from "../design-system.ts";
-import type { RowValue } from "./settings-values.ts";
+import type { RowValue } from "./settings-row-value.ts";
 import { SetupHeading, SetupShell } from "./setup-shell.tsx";
 
 export function SettingsPage(props: ParentProps<{ onBack?: () => void }>) {

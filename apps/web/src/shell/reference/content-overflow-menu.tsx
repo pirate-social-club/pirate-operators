@@ -7,11 +7,13 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
   IconDotsThree,
+  Spinner,
 } from "../../design-system.ts";
 
 export interface ContentAction {
   readonly label: string;
   readonly disabled?: boolean;
+  readonly busy?: boolean;
   readonly run: () => void;
 }
 
@@ -67,11 +69,12 @@ export function ContentOverflowMenu(props: {
             {(action) => (
               <DropdownMenuItem
                 as="button"
-                disabled={action.disabled}
+                disabled={action.disabled || action.busy}
                 onSelect={() => {
-                  if (!action.disabled) action.run();
+                  if (!action.disabled && !action.busy) action.run();
                 }}
               >
+                <Show when={action.busy}><Spinner decorative class="me-2 size-4 shrink-0" /></Show>
                 {action.label}
               </DropdownMenuItem>
             )}
