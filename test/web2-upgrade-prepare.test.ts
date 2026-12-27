@@ -3648,17 +3648,17 @@ describe("Web2 owner upgrade approval", () => {
     assert.equal(await act(returned, a, "renew"), "renewed");
     assert.equal(provider.target(), "/ipfs/" + b.rootCid);
     const settings = async (installation: Awaited<ReturnType<typeof site>>, policy: Web2RuntimeBindingPolicy,
-      page: typeof a, transport = provider) => {
+      page: typeof a, transport = provider, published = b) => {
       const folder = dirname(installation.path);
       await writePrivateFile(join(folder, "filebase-ipns.token"), "invented-token");
-      const { act: openPage } = pair.session(b.rootCid, dirname(folder), transport);
+      const { act: openPage } = pair.session(published.rootCid, dirname(folder), transport);
       const saved = () => readFile(installation.path, "utf8").then(raw => JSON.parse(raw));
       const point = (root: string) => { transport.importPage(root); transport.restore(); };
       const click = () => openPage(policy, page, async setup => {
         const model = ensPageState(await setup.read(selection));
         assert.equal(model?.blocked, undefined);
-        assert.equal(model?.publishInput?.expectedRootCid, b.rootCid);
-        assert.equal(model?.publishInput?.expectedCarSha256, b.body.receipt.carSha256);
+        assert.equal(model?.publishInput?.expectedRootCid, published.rootCid);
+        assert.equal(model?.publishInput?.expectedCarSha256, published.body.receipt.carSha256);
         return JSON.stringify(model?.publishInput);
       });
       const submit = (input: string, listed = extractConfiguredMirrors(policy.graph)) => openPage(policy, page,
@@ -3670,7 +3670,7 @@ describe("Web2 owner upgrade approval", () => {
         const before = await saved(), count = transport.writes.length;
         point(selections[0]!);
         assert.equal(await renew(), "skipped");
-        point(b.rootCid);
+        point(published.rootCid);
         const confirm = await click();
         assert.equal(await submit(confirm), "confirmed");
         assert.deepEqual((await saved()).published, before.published);
@@ -3749,7 +3749,7 @@ describe("Web2 owner upgrade approval", () => {
     const c = await pair.build("37".repeat(20));
     const flat = join(dirname(dirname(a.file)), "admission.json");
     const custom = join(dirname(dirname(flat)), "first-page.json");
-    const retryAfterCancellation = async (a: typeof b, layout: string) => {
+    const publishPair = async (a: typeof b) => {
       assert.equal(a.body.ensConfig.ens, "community-test.eth");
       const start = await site(a, undefined, [a.rootCid]);
       const folder = dirname(start.path);
@@ -3758,16 +3758,24 @@ describe("Web2 owner upgrade approval", () => {
       assert.equal(await history.act(start.fx.priorPolicyBody, a, "publish"), "published");
       const live = (await start.approve(await start.command("--update-ens-page"))).request.successorPolicyBody;
       assert.equal(await history.act(live, b, "publish"), "published");
-      const propose = await site(b, live, [], c);
-      const publishedB = await readFile(start.path, "utf8");
-      await writePrivateFile(propose.path, publishedB);
+      return { start, folder, history, live };
+    };
+    const cancelC = async (page: typeof b, live: Web2RuntimeBindingPolicy, journal: string) => {
+      const propose = await site(page, live, [], c);
+      await writePrivateFile(propose.path, journal);
       const proposed = (await propose.approve(await propose.command("--update-ens-page"))).request.successorPolicyBody;
       const cancel = await site(c, proposed);
-      await writePrivateFile(cancel.path, publishedB);
+      await writePrivateFile(cancel.path, journal);
       const kept = (await cancel.approve(await cancel.command("--previous-ens-page"))).request.successorPolicyBody;
       assert.equal(kept.target.ensPageChange?.keepPublished, true);
       assert.equal(kept.target.ensPageChange?.from.rootCid, c.rootCid);
+      assert.equal(kept.target.ensPageChange?.to.file, page.file);
       assert.deepEqual(extractConfiguredMirrors(kept.graph), [a.rootCid, b.rootCid, c.rootCid]);
+      return kept;
+    };
+    const retryAfterCancellation = async (a: typeof b, layout: string) => {
+      const { start, folder, history, live } = await publishPair(a);
+      const kept = await cancelC(b, live, await readFile(start.path, "utf8"));
       const current = await site(b, kept);
       // The installed Settings directory survives both approvals.
       await cp(folder, dirname(current.path), { recursive: true });
@@ -3849,6 +3857,81 @@ describe("Web2 owner upgrade approval", () => {
         if (file !== a.file) await rename(a.file, file);
         try { await retryAfterCancellation({ ...a, file }, layout); }
         finally { if (file !== a.file) await rename(file, a.file); }
+      });
+    }
+    for (const [layout, file] of [["flat", flat], ["custom", custom]] as const) {
+      await t.test("retry returned A after cancelling C with an older B journal, " + layout, async cases => {
+        await rename(a.file, file);
+        try {
+          const manual = { ...a, file };
+          const { start, folder, history, live } = await publishPair(manual);
+          const back = await site(b, live);
+          const publishedB = await readFile(start.path, "utf8");
+          await writePrivateFile(back.path, publishedB);
+          const previous = await back.command("--previous-ens-page");
+          assert.deepEqual(previous, { ensPageChange: { action: "previous", file, sha256: a.sha256 } });
+          const returned = (await back.approve(previous)).request.successorPolicyBody;
+          assert.equal(await history.act(returned, manual, "publish"), "published");
+          const journal = await readFile(start.path, "utf8"), before = JSON.parse(journal);
+          assert.equal(before.transition.from, b.rootCid);
+          assert.equal(before.transition.fromPin, JSON.parse(publishedB).publicationPin);
+          assert.equal(before.published.rootCid, a.rootCid);
+          const kept = await cancelC(manual, returned, journal);
+          const transport = history.provider;
+          const exercise = async (legacy: boolean) => {
+            const current = await site(manual, kept);
+            // Keep the exact settled journal. Older switches saved no source path.
+            await writePrivateFile(current.path, journal);
+            const name = "web2-ens-source-" + before.transition.fromPin + ".json";
+            const reference = join(dirname(current.path), name);
+            if (!legacy) await cp(join(folder, name), reference);
+            const { saved, click, submit, renew, refuse } = await settings(current, kept, manual, transport, manual);
+            const count = transport.writes.length;
+            pair.advanceDays(2);
+            transport.dropReply();
+            await assert.rejects(submit(await click()), /unconfirmed/);
+            const held = await saved();
+            assert.equal(held.transition.pending, true);
+            assert.equal(transport.target(), "/ipfs/" + a.rootCid);
+            const retry = await click();
+            assert.equal(await renew(), "skipped");
+            await refuse();
+            if (legacy) {
+              await assert.rejects(lstat(reference), { code: "ENOENT" });
+              await chmod(dirname(c.file), 0o755);
+              try { await assert.rejects(submit(retry)); }
+              finally { await chmod(dirname(c.file), 0o700); }
+            } else {
+              const savedPath = await readFile(reference);
+              await writeFile(reference, JSON.stringify(c.file));
+              try { await assert.rejects(submit(retry)); }
+              finally { await writeFile(reference, savedPath); }
+            }
+            const original = await readFile(b.file);
+            await rm(b.file);
+            try {
+              await assert.rejects(submit(retry));
+              await writePrivateFile(b.file, Buffer.concat([original, Buffer.from(" ")]));
+              await assert.rejects(submit(retry));
+            } finally { await writePrivateFile(b.file, original); }
+            const archive = await readFile(b.body.carFile);
+            await writeFile(b.body.carFile, "changed");
+            try { await assert.rejects(submit(retry)); }
+            finally { await writeFile(b.body.carFile, archive); }
+            assert.deepEqual(await saved(), held);
+            assert.deepEqual(transport.writes.slice(count), ["/ipfs/" + a.rootCid]);
+            assert.equal(await submit(retry), "published");
+            const recovered = await saved();
+            assert.deepEqual(recovered.transition, before.transition);
+            assert.equal(recovered.publicationPin, before.publicationPin);
+            assert(recovered.published.publishedAt > before.published.publishedAt);
+            assert.equal(await renew(), "renewed");
+            assert((await saved()).renewal.lastSuccessAt > recovered.published.publishedAt);
+            assert.deepEqual(transport.writes.slice(count), Array(3).fill("/ipfs/" + a.rootCid));
+          };
+          if (layout === "flat") await cases.test("saved B reference takes precedence", () => exercise(false));
+          await exercise(true);
+        } finally { await rename(file, a.file); }
       });
     }
     await t.test("confirm and renew B after cancelling the reviewed return to A", async cases => {
