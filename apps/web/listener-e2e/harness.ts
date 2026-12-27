@@ -202,7 +202,7 @@ async function startListenerKubo(
 export async function startListenerQualificationHarness() {
   const tempDir = await mkdtemp(join(tmpdir(), "pirate-ens-listener-e2e-"));
   const runtime = await communityRuntime({ profiles: true });
-  const requests: ObservedRequest[] = [];
+  let requests: ObservedRequest[] = [];
   let server: https.Server | undefined;
   let kuboContainer: string | undefined;
 
@@ -319,6 +319,9 @@ export async function startListenerQualificationHarness() {
     };
 
     server = https.createServer({ key: tlsKey, cert: tlsCert }, (req, res) => {
+      // A handler can finish after the next browser phase has begun.
+      // Keep its response with the phase that received the request.
+      const phaseRequests = requests;
       void (async () => {
         const chunks: Buffer[] = [];
         for await (const chunk of req) chunks.push(Buffer.from(chunk));
@@ -337,7 +340,7 @@ export async function startListenerQualificationHarness() {
             req.method === "GET" || req.method === "HEAD" ? undefined : body,
         });
         const response = await withPictures(fullUrl, await communityFetch(fetchReq, envRef, portsRef));
-        requests.push({
+        phaseRequests.push({
           method: req.method ?? "GET",
           pathname: fullUrl.pathname,
           search: fullUrl.search,
@@ -675,7 +678,9 @@ export async function startListenerQualificationHarness() {
       postId,
       songTitle,
       sessionCookie: { name: cookieName, value: cookieValue },
-      requests,
+      get requests() {
+        return requests;
+      },
       setFeedOutage(down: boolean) {
         feedOutage = down;
       },
@@ -684,7 +689,7 @@ export async function startListenerQualificationHarness() {
       },
       publishFixtureSong,
       clearRequests() {
-        requests.length = 0;
+        requests = [];
       },
       async dispose() {
         stopListenerKubo(kuboContainer);
