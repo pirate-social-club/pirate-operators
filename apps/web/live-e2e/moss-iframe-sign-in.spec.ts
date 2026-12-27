@@ -1349,3 +1349,104 @@ for (const lost of [false, true])
     await clickMossButton(page, "#moss-sign");
     await expect.poll(() => state.challenges).toBe(3);
   });
+
+// Diagnostic trace excludes bodies, headers, storage and query strings.
+const traces = new WeakMap<Page, () => string>();
+test.beforeEach(async ({ page }, info) => {
+  if (!info.title.includes("sign-out asks which account even across reload")) return;
+  const start = Date.now(), events: string[] = [];
+  const clean = (s: string) => s.replace(/https?:\/\/[^/ ]+/g, "origin")
+    .replace(/\?[^ )\n]+/g, "").replace(/(?:0x)?[a-f0-9]{32,}/gi, "[redacted]");
+  const log = (s: string) => events.push((Date.now() - start) + " " + clean(s));
+  const active = new Map<import("@playwright/test").Request, string>();
+  const code = new Map<string, string>();
+  const errors: string[] = [];
+  const path = (url: string) => /^https?:/.test(url) ? new URL(url).pathname : "other";
+  let id = 0;
+  page.on("request", r => {
+    const label = ++id + " " + r.method() + " " + path(r.url());
+    log("start " + label);
+    active.set(r, label);
+  });
+  page.on("response", async r => {
+    log(r.status() + " " + active.get(r.request()));
+    const name = path(r.url());
+    if (name.startsWith("/app/assets/") && name.endsWith(".js"))
+      code.set(name, await r.text().catch(() => ""));
+  });
+  page.on("requestfinished", r => { log("done " + active.get(r)); active.delete(r); });
+  page.on("requestfailed", r => {
+    log("failed " + active.get(r) + " " + r.failure()?.errorText);
+    active.delete(r);
+  });
+  page.on("pageerror", e => {
+    errors.push(e.stack || e.message);
+    log("pageerror " + (e.stack || e.message).slice(0, 1500));
+  });
+  page.on("console", m => {
+    if (m.text().startsWith("settings-trace ") || m.type() === "error" || m.type() === "warning")
+      log(m.type() + " " + m.text().slice(0, 350));
+  });
+  page.on("domcontentloaded", () => log("DOMContentLoaded"));
+  page.on("load", () => log("load"));
+  page.on("crash", () => log("crash"));
+  page.on("framenavigated", f => log("navigation " + path(f.url()) + (f === page.mainFrame() ? " main" : " frame")));
+  await page.addInitScript(() => {
+    if (window !== window.top) return;
+    const report = (s: string) => console.log("settings-trace " + s);
+    window.addEventListener("vite:preloadError", () => report("preload failure"));
+    window.addEventListener("error", e => {
+      if (e.target instanceof HTMLElement) report("resource error " + e.target.tagName);
+    }, true);
+    let last = "";
+    new MutationObserver(() => {
+      const text = document.body?.textContent || "";
+      const current = ["Loading settings", "Sign in", "Sign out", "Couldn’t load", "Use another account",
+        "Signed in", "Checking your account"].filter(t => text.includes(t)).join(",");
+      if (last !== current) report("view " + (last = current));
+    }).observe(document, { childList: true, subtree: true, characterData: true });
+  });
+  traces.set(page, () => {
+    for (const name of active.values()) log("unfinished " + name);
+    for (const e of errors.slice(0, 5)) {
+      for (const match of [...e.matchAll(/(\/app\/assets\/[^ :()]+\.js):(\d+):(\d+)/g)].slice(0, 6)) {
+        const line = code.get(match[1])?.split("\n")[Number(match[2]) - 1];
+        if (line) log("source " + match[0] + " " + line.slice(Math.max(0, Number(match[3]) - 90), Number(match[3]) + 90));
+      }
+    }
+    return events.join("\n");
+  });
+});
+test.afterEach(async ({ page }, info) => {
+  const record = traces.get(page);
+  if (!record) return;
+  const body = record();
+  await info.attach("settings-events", { body, contentType: "text/plain" });
+  console.log("settings-events " + info.title + "\n" + body + "\nend-settings-events");
+});
+
+for (const lost of [false, true])
+  test("ordinary sign-out asks which account even across reload, lost reply " + lost, async ({ page }) => {
+    const state: FixtureState = { signedIn: false, challengeIds: [], verifiedChallengeIds: [], publicResultsOnCalls: 0 };
+    const srv = await startLiveFixture(state);
+    try {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await routeInteractiveMoss(page, WALLET_ADDRESS);
+      await page.route(srv.origin + "/api/logout", route => {
+        state.signedIn = false;
+        return lost ? route.abort() : route.fulfill({ json: { signedOut: true } });
+      });
+      await page.goto(srv.origin + "/#/settings", { waitUntil: "domcontentloaded" });
+      const signIn = page.getByRole("button", { name: "Sign in", exact: true }).first();
+      await signIn.click();
+      await clickMossButton(page, "#moss-sign");
+      await expect(page.getByRole("status").filter({ hasText: "Signed in" })).toBeVisible();
+      await page.reload();
+      await page.getByRole("button", { name: "Sign out", exact: true }).click();
+      await expect.poll(() => state.signedIn).toBe(false);
+      await page.reload();
+      await signIn.click();
+      const sheet = page.getByRole("dialog", { name: "Sign in" });
+      await expect(sheet.getByRole("button", { name: "Use another account" })).toBeVisible();
+    } finally { await srv.close(); }
+  });
