@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request, type Server } from "node:http";
+import { createServer as listen, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -53,7 +54,7 @@ function installation(runtime: string, uid: number) {
     addresses: { "live-feed": "0x" + owner } };
   return { graph: applyWeb2LiveToGraph(base, live).graph, policy, original, activePlan: structuredClone(activePlan),
     originalDigest: nativeDigest(original), identities,
-    playbackTokenFile: join(runtime, "playback"),
+    playbackTokenFile: join(runtime, "../playback"),
     admission: { site, origin, serviceIP, feedOwner: "0x" + owner, serviceHash: hash(writerToken), playbackHash: hash(token) } };
 }
 function prepare(input: ReturnType<typeof installation>) {
@@ -74,6 +75,7 @@ test("only matching installed authority yields an uninstalled peer unit for the 
   assert.throws(() => prepare(installation("/run/" + "x".repeat(80), 1000)));
   const changes: Array<(input: ReturnType<typeof fixture>) => void> = [
     x => { x.admission.playbackHash = x.admission.serviceHash; }, x => { x.admission.playbackHash = ""; },
+    x => { x.playbackTokenFile = "/run/fixture/playback"; },
     x => { x.playbackTokenFile = x.policy.live.nodeAuthTokenFile; },
     x => { x.playbackTokenFile = x.policy.live.feedKeyFile; },
     x => { x.playbackTokenFile = "/run/fixture/../inputs/auth"; },
@@ -94,8 +96,9 @@ test("only matching installed authority yields an uninstalled peer unit for the 
 
 test("the program binds one fresh reader to the local writer and frees all stalled reads on cancel and expiry",
   { timeout: 45_000 }, async t => {
-  const root = mkdtempSync(join(tmpdir(), "live-")), directory = join(root, "private-live");
-  const config = join(root, "service.json"), ready = join(directory, "reader.json");
+  const parent = mkdtempSync(join(tmpdir(), "live-")), root = join(parent, "runtime"), directory = join(root, "private-live");
+  mkdirSync(root, { mode: 0o700 });
+  const config = join(parent, "service.json"), ready = join(directory, "reader.json");
   const input = installation(root, process.geteuid!()), plan = prepare(input);
   const auth = input.playbackTokenFile, writerAuth = input.policy.live.nodeAuthTokenFile;
   const playlist = "/bzz/" + "1".repeat(64) + "/", segment = "/bzz/" + "2".repeat(64) + "/";
@@ -123,12 +126,12 @@ test("the program binds one fresh reader to the local writer and frees all stall
       res.once("close", () => { waiting--; });
       return;
     }
-    if (req.url === "/stamps/" + reference) {
+    if (req.url?.startsWith("/stamps/")) {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ batchID: reference, exists: true, usable: true }));
+      res.end(JSON.stringify({ batchID: req.url.slice(8), exists: true, usable: true }));
       return;
     }
-    if (req.url === feed) res.writeHead(200, indices);
+    if (req.url?.startsWith("/feeds/")) res.writeHead(200, indices);
     res.end("piece");
   });
   const servers = [bee];
@@ -140,7 +143,7 @@ test("the program binds one fresh reader to the local writer and frees all stall
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
     if (existsSync(join(root, "inputs"))) chmodSync(join(root, "inputs"), 0o700);
-    rmSync(root, { force: true, recursive: true });
+    rmSync(parent, { force: true, recursive: true });
   });
   await once(bee.listen(0, "127.0.0.1"), "listening");
   const address = bee.address();
@@ -157,15 +160,17 @@ test("the program binds one fresh reader to the local writer and frees all stall
     assert.throws(() => startProxy({ ...pins, sites: [{ ...current, playbackHash }, older] }), /invalid_public_pins/);
   assert.throws(() => startProxy({ ...pins, sites: [current, { ...older, playbackHash: current.playbackHash }] }),
     /invalid_public_pins/);
-  const proxy: Server = startProxy({ ...pins, sites: [current, older] }, { beePort: address.port });
+  const second = { ...current, id: "second", feedOwner: "8".repeat(40), serviceHash: hash("y".repeat(64)),
+    playbackHash: hash("z".repeat(64)), allowedOrigins: ["https://second.invalid"] };
+  const proxy: Server = startProxy({ ...pins, sites: [current, older, second] }, { beePort: address.port });
   servers.push(proxy);
   await once(proxy, "listening");
-  function direct(path: string, bearer = token, method = "GET", headers: Record<string, string> = {}) {
+  function direct(path: string, bearer = token, method = "GET", headers: Record<string, string | string[]> = {}) {
     return new Promise<number>((resolve, reject) => {
       request({ host: "127.0.0.1", port: WRITER_PORT, path, method, agent: false,
         headers: { host: writerHost, "x-real-ip": serviceIP, authorization: "Bearer " + bearer, ...headers } }, res => {
         res.resume().on("end", () => resolve(res.statusCode!));
-      }).on("error", reject).end(method === "POST" && path.startsWith("/bzz") ? "sample" : undefined);
+      }).on("error", reject).end(method === "POST" && !path.includes("bindings-check") ? "sample" : undefined);
     });
   }
   for (const path of ["/health", "/addresses", "/stamps/" + reference, feed.replace(owner, older.feedOwner), chunk + "?x"])
@@ -177,12 +182,41 @@ test("the program binds one fresh reader to the local writer and frees all stall
   const upload = (bearer: string) => direct("/bzz?name=segment-1.m4s", bearer, "POST",
     { "swarm-postage-batch-id": reference, "content-type": "video/mp4" });
   assert.equal(await upload(token), 403);
+  const statuses = ["/health", "/readiness", "/addresses", "/chainstate", "/peers"];
+  const uploads = (feedOwner: string) => [
+    ...["segment-1", "init", "init-r2"].map(name => ["/bzz?name=" + name + ".m4s", "video/mp4"] as const),
+    ["/bzz?name=playlist-7.m3u8", "application/vnd.apple.mpegurl"],
+    ["/soc/" + feedOwner + "/" + reference + "?sig=" + "1".repeat(130), "application/octet-stream"],
+  ] as const;
+  const post = (bearer: string, path: string, type: string, batch = reference) =>
+    direct(path, bearer, "POST", { "swarm-postage-batch-id": batch, "content-type": type });
+  const untouched = readFileSync(pins.batchBindingsFile);
+  for (const path of [...statuses, "/wallet"]) assert.equal(await direct(path), 403);
+  for (const [path, type] of uploads(owner)) assert.equal(await post(token, path, type), 403);
+  for (const bearer of [writerToken, token]) {
+    assert.equal(await direct(chunk, bearer, "HEAD"), 403);
+    assert.equal(await direct(chunk.replace("c", "%63"), bearer), 400);
+    assert.equal(await direct(chunk, bearer, "GET", { "x-real-ip": [serviceIP, serviceIP] }), 400);
+    for (const headers of [{ range: "bytes=0-1" }, { origin }, { "swarm-pin": "true" }])
+      assert.equal(await direct(chunk, bearer, "GET", headers), 403);
+  }
+  assert.deepEqual(readFileSync(pins.batchBindingsFile), untouched);
   assert.deepEqual(calls, []);
   assert.equal(await direct("/health", "x".repeat(64)), 200);
   assert.equal(await direct("/pirate-writer/bindings-check", writerToken, "POST"), 200);
   assert.equal(await upload(writerToken), 200);
   assert.deepEqual(calls.splice(0), ["GET /health", "GET /stamps/" + reference, "POST /bzz?name=segment-1.m4s"]);
   assert.equal(JSON.parse(readFileSync(pins.batchBindingsFile, "utf8")).bindings[reference].site, current.id);
+  for (const [bearer, entry, batch] of [[writerToken, current, reference], ["x".repeat(64), older, "7".repeat(64)]] as const) {
+    for (const path of [segment, chunk, feed.replace(owner, entry.feedOwner), ...statuses])
+      assert.equal(await direct(path, bearer), 200, path);
+    for (const [path, type] of uploads(entry.feedOwner)) {
+      assert.equal(await post(bearer, path, type, batch), 200);
+      assert.deepEqual(calls.slice(-2), ["GET /stamps/" + batch, "POST " + path]);
+    }
+    assert.equal(JSON.parse(readFileSync(pins.batchBindingsFile, "utf8")).bindings[batch].site, entry.id);
+  }
+  calls.length = 0;
   mkdirSync(directory, { mode: 0o700 });
   writeFileSync(config, plan.config, { mode: 0o600 });
   writeFileSync(auth, token, { mode: 0o600 });
@@ -191,24 +225,31 @@ test("the program binds one fresh reader to the local writer and frees all stall
     assert(condition());
   }
   const inputs = join(root, "inputs");
-  function start(isolate = true) {
+  function start(isolate = true, privatePids = true, control?: Socket) {
     const actual = readFileSync(auth, "utf8");
     const env = { ...process.env, RUNTIME_DIRECTORY: directory };
-    const args = [program, config, plan.digest];
+    const args = [program, config, plan.digest, ...(control ? ["--paired"] : [])];
+    const stdio: (Socket | "pipe")[] = [control ?? "pipe", "pipe", "pipe"];
     // Model the unit's inaccessible inputs directory. The hosted root runner needs a private mount.
     const child = isolate && process.geteuid!() === 0
-      ? spawn("unshare", ["--mount", "sh", "-ec", 'mount -t tmpfs -o mode=000 none "$1" && shift && exec "$@"',
-        "sh", inputs, process.execPath, ...args], { env })
+      ? spawn("unshare", ["--mount", ...(privatePids ? ["--pid", "--fork", "--kill-child", "--mount-proc"] : []), "sh", "-ec", 'mount -t tmpfs -o mode=000 none "$1" && shift && exec "$@"',
+        "sh", inputs, process.execPath, ...args], { env, stdio })
       : spawn(process.execPath, args, { env });
     children.add(child);
     let log = "";
-    for (const pipe of [child.stdout, child.stderr]) pipe.on("data", bytes => { log += bytes; });
+    for (const pipe of [child.stdout, child.stderr]) pipe!.on("data", bytes => { log += bytes; });
     const done = once(child, "close").then(([code]) => {
       children.delete(child);
       assert(!log.includes(token) && !log.includes(actual) && !log.includes(writerToken));
       return code;
     });
-    return { child, done };
+    function signal(name: NodeJS.Signals) {
+      if (process.geteuid!() !== 0) return child.kill(name);
+      const pid = Number(readFileSync("/proc/" + child.pid + "/task/" + child.pid + "/children", "utf8").trim());
+      assert(pid > 1);
+      return process.kill(pid, name);
+    }
+    return { child, done, signal };
   }
   // Refuse a missing isolation boundary even with the correct playback credential.
   mkdirSync(inputs, { mode: 0o700 });
@@ -216,6 +257,12 @@ test("the program binds one fresh reader to the local writer and frees all stall
   assert.equal(await start(false).done, 1);
   assert(!existsSync(ready));
   if (process.geteuid!() !== 0) chmodSync(inputs, 0);
+  if (process.geteuid!() === 0) {
+    const bare = start(true, false);
+    await until(() => existsSync(ready) || bare.child.exitCode !== null);
+    assert(!existsSync(ready), "a masked directory alone cannot authorize a peer");
+    assert.equal(await bare.done, 1);
+  }
   writeFileSync(config, plan.config.replace(owner, "e".repeat(40)));
   assert.equal(await start().done, 1);
   writeFileSync(config, plan.config);
@@ -279,7 +326,22 @@ test("the program binds one fresh reader to the local writer and frees all stall
     assert.equal((await get(chunk)).status, 429);
     assert.equal(await direct(chunk), 429);
     assert.equal(await direct("/stamps/" + reference, writerToken), 200);
-    if (cancel) controller.abort();
+    if (cancel) {
+      assert.equal(await direct(feed.replace(owner, second.feedOwner), "z".repeat(64)), 200);
+      assert.equal(await direct(feed, "z".repeat(64)), 403);
+      assert.equal(await direct("/pirate-writer/bindings-check", writerToken, "POST"), 200);
+      assert.equal(await upload(writerToken), 200);
+      for (const [method, range, status] of [["GET", false, 200], ["HEAD", false, 200], ["GET", true, 206]] as const) {
+        const seen = await new Promise<number>((resolve, reject) => {
+          request({ host: "127.0.0.1", port: WRITER_PORT, path: segment, method, agent: false,
+            headers: { host: gatewayHost, "x-real-ip": serviceIP, origin, ...(range && { range: "bytes=0-1" }) } },
+          res => res.resume().on("end", () => resolve(res.statusCode!))).on("error", reject).end();
+        });
+        assert.equal(seen, status);
+      }
+      assert.equal(await direct(chunk), 429);
+      controller.abort();
+    }
     for (const result of await pending) {
       if (cancel) assert.equal(result.status, "rejected");
       else { assert(result.status === "fulfilled"); assert.equal(result.value.status, 504); }
@@ -287,13 +349,48 @@ test("the program binds one fresh reader to the local writer and frees all stall
     await until(() => waiting === 0);
     assert.equal((await get(chunk)).body, "piece");
   }
-  first.child.kill("SIGTERM");
+  first.signal("SIGTERM");
   assert.equal(await first.done, 0);
   rmSync(directory, { recursive: true });
   mkdirSync(directory, { mode: 0o700 });
   const next = await boot();
   assert.notEqual(next.bootId, first.bootId);
   assert.equal((await get(playlist)).body, manifest);
-  next.child.kill("SIGTERM");
+  next.signal("SIGTERM");
   assert.equal(await next.done, 0);
+
+  // Model only systemd Accept=yes and cleanup after exit. The launcher,
+  // isolated peer, lifetime, known whole read and cancellation are real.
+  const modulePath = "../deploy/linux/private-live-launcher.ts";
+  const { openPrivatePlayback } = await import(modulePath);
+  let active: ReturnType<typeof start> | undefined;
+  const supervisor = listen(socket => {
+    assert(!active);
+    rmSync(directory, { recursive: true, force: true });
+    mkdirSync(directory, { mode: 0o700 });
+    const peer = active = start(true, true, socket);
+    socket.destroy();
+    void peer.done.then(() => { active = undefined; });
+  });
+  await once(supervisor.listen(join(root, "private-live.sock")), "listening");
+  t.after(() => { supervisor.close(); });
+  const expected = JSON.parse(plan.config).identity;
+  const open = (digest = hash(bytes), identity = expected) =>
+    openPrivatePlayback(root, identity, { probeReference: "2".repeat(64), probeSha256: digest });
+  await assert.rejects(open(hash("wrong")));
+  await until(() => !active);
+  await assert.rejects(open(hash(bytes), { ...expected, generation: 2 }));
+  await until(() => !active);
+  const session = await open();
+  assert.equal(session.bootId, plan.reader(readFileSync(ready, "utf8")).bootId);
+  await session.check();
+  active!.signal("SIGKILL");
+  await session.lost;
+  await assert.rejects(session.check());
+  await until(() => !active);
+  const recovered = await open();
+  assert.notEqual(recovered.bootId, session.bootId);
+  await recovered.close();
+  await until(() => !active);
+  assert(!existsSync(join(directory, "community-live-writer.sock")));
 });

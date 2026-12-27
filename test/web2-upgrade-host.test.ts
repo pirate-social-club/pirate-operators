@@ -641,6 +641,37 @@ print("checked both directions")
   assert.equal(stdout.trim(), "checked both directions");
 });
 
+test("primary Handshake paid Live verifies its local writer before outage and on either return", async t => {
+  const { base, askFacts } = await installedSite(t);
+  const name = "site.hns-test", origin = "https://" + name, serviceIP = "203.0.113.10";
+  const entrance = await createRedirectLeaf(base, name);
+  const ingress = {
+    schema: "pirate.linux-public-ingress/1", origin, upstreamServerName: name, upstream: "https://127.0.0.1:43443",
+    upstreamCaFile: "/config/root", upstreamCaSha256: "0".repeat(64), executable: "/tools/caddy", executableSha256: "1".repeat(64),
+    configurationFile: "/config/Caddyfile", dataDirectory: "/state/caddy", httpPort: 80, httpsPort: 443,
+    tls: { kind: "hns-primary", entrance, placement: { ipv4: serviceIP, ipv6: null, hostFingerprint: "3".repeat(64) } },
+  };
+  const privateWriter = { serviceIP, serviceHash: "1".repeat(64), playbackHash: "2".repeat(64),
+    feedOwner: "0x" + "3".repeat(40), probeReference: "4".repeat(64), probeSha256: "5".repeat(64) };
+  const paid = { schema: "pirate.web2-live-policy/1", enabled: true, hostWallet: "0x" + "11".repeat(20),
+    swarmNodeUrl: "https://writer.example", swarmGatewayUrl: "https://gateway.example", nodeAuthTokenFile: "/run/live/auth",
+    feedKeyFile: "/run/live/feed", paidOwner: "0x" + "22".repeat(20), gnosisRpcUrls: ["https://a.example", "https://b.example"] };
+  const live = { ...paid, privateWriter };
+  const prior = await askFacts(live, false, ingress, origin);
+  assert.equal(prior.writer, "here");
+  const next = await askFacts(live, false, ingress, origin, 2);
+  assert.equal(next.writer, "here");
+  const changed = await askFacts({ ...paid, privateWriter: { ...privateWriter, playbackHash: "6".repeat(64) } }, false, ingress, origin, 2);
+  await assert.rejects(askFacts(paid, false, ingress, origin), /hns_primary_live_refused/);
+  await assert.rejects(askFacts(live, false, { ...ingress, writer: {} }, origin), /hns_primary_selection_invalid/);
+  await assert.rejects(askFacts({ ...paid, privateWriter: { ...privateWriter, serviceIP: "192.0.2.4" } }, false, ingress, origin));
+  const site = { id: "site-hns-test", serviceIP, serviceHash: privateWriter.serviceHash, playbackHash: privateWriter.playbackHash,
+    feedOwner: privateWriter.feedOwner.slice(2), allowedOrigins: [origin] };
+  const { stdout } = await run(python, ["-I", "-B", join(import.meta.dirname, "fixtures/private-live-upgrade.py"),
+    base, JSON.stringify([prior, next, changed, site])]);
+  assert.equal(stdout.trim(), "writer checked before stop, upgrade, restart, rollback and identity change");
+});
+
 test("facts reports paid Live writer placement and Copy.release captures writer digests", async t => {
   const { base, askFacts } = await installedSite(t);
   const paid = {
