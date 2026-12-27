@@ -9,6 +9,7 @@ import test from "node:test";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import type { EnsMirrorRenewalTickResult } from "../apps/community-wizard/server/web2-ens-mirror.ts";
+import { ensPageState } from "../apps/community-wizard/src/setup/ens-mirror-model.ts";
 import { acquireOperation, hash, processIdentity } from "../deploy/linux/backend-state.ts";
 import { DATABASES, FILES } from "../deploy/linux/community-copy-files.ts";
 import { placeCommunityReturn } from "../deploy/linux/community-return-files.ts";
@@ -204,7 +205,10 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
       const changed = (body: Web2RuntimeBindingPolicy) => Buffer.from(JSON.stringify({
         bindingPolicy: sign(body), ensMirrorAdmissionFile: f.ensMirrorAdmissionFile }));
       const priorBody = f.successorPolicy.body;
+      const mismatched = JSON.parse(before.toString());
+      mismatched.published.sourceCommit = GEN2_SOURCE_HEAD;
       const failures: [string, Buffer | null][] = [
+        [saved, Buffer.from(JSON.stringify(mismatched))],
         [join(old, "page/car/site.car"), null], [join(old, "admission.json"), null], [prior, null],
         [prior, changed({ ...priorBody, publisherCustody: { ...priorBody.publisherCustody!, generation: 3 } })],
         [prior, changed({ ...priorBody, graph: { ...priorBody.graph, durableScope: "0".repeat(64) } })],
@@ -291,6 +295,79 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
     assert.equal((await retry.publish(b)).state, "published");
     await retry.close();
     assert.equal(writes.length, 6);
+  });
+  await t.test("the owner can retry a lost confirmation reply after a settled switch", async () => {
+    const count = writes.length;
+    provider.changeTarget();
+    const held = await reopen();
+    assert.equal((await held.read()).targetIssue, "other");
+    await held.close();
+    provider.restore();
+    const attempt = await reopen();
+    await attempt.refresh();
+    assert.equal((await attempt.read()).targetIssue, "destination");
+    provider.dropReply();
+    await assert.rejects(attempt.publish(b), /write_unconfirmed/);
+    await attempt.close();
+    assert.deepEqual(writes.slice(count), ["/ipfs/" + b]);
+    const pending = await readFile(saved);
+    const file = at("state/returned/state/returned/keys/ens/1234567890abcdef/page/car/site.car");
+    const car = await readFile(file);
+    await rm(file);
+    const missing = await reopen();
+    await assert.rejects(missing.publish(b), /verify_published_admission/);
+    await missing.close();
+    assert.deepEqual(await readFile(saved), pending);
+    await put(file, car);
+    const retry = await reopen();
+    await retry.refresh();
+    assert.equal((await retry.read()).targetIssue, "destination");
+    assert.equal((await retry.setup.renewIfDue()).outcome, "skipped");
+    assert.equal((await retry.publish(b)).state, "published");
+    await retry.close();
+    assert.deepEqual(writes.slice(count), [b, b].map(root => "/ipfs/" + root));
+    const confirmed = JSON.parse(await readFile(saved, "utf8"));
+    assert.deepEqual(confirmed.transition, JSON.parse(settled.toString()).transition);
+    assert.equal(confirmed.published.ipns, ipns);
+    assert(!calls.includes("key/gen"));
+  });
+  await t.test("confirm the restored source before renewal and the first switch", async () => {
+    await writeFile(saved, waiting);
+    const count = writes.length, source = JSON.parse(waiting.toString());
+    provider.changeTarget();
+    const held = await reopen();
+    assert.equal((await held.setup.renewIfDue()).outcome, "failed");
+    await assert.rejects(held.publish(b), /write_unconfirmed/);
+    await held.close();
+    provider.importPage(a);
+    provider.restore();
+    provider.importPage(b);
+    const retry = await reopen();
+    await retry.refresh();
+    const view = await retry.read();
+    assert.equal(view.targetIssue, "prior-update");
+    const input = ensPageState(view)?.publishInput;
+    assert(input && input.expectedRootCid === a && input.expectedWaitingRootCid === b);
+    const confirm = () => retry.setup.act("ens-publish", { ...input }, { communityId, origin });
+    assert.equal((await retry.setup.renewIfDue()).outcome, "skipped");
+    provider.changeTarget();
+    await assert.rejects(confirm(), /write_unconfirmed/);
+    provider.importPage(a);
+    provider.restore();
+    provider.importPage(b);
+    assert.equal((await confirm()).state, "confirmed");
+    const confirmed = JSON.parse(await readFile(saved, "utf8"));
+    assert.deepEqual(confirmed.published, source.published);
+    assert.equal(confirmed.publicationPin, source.publicationPin);
+    assert.equal(writes.length, count);
+    await retry.close();
+    now += 86400;
+    const due = await reopen();
+    assert.equal((await due.setup.renewIfDue()).outcome, "renewed");
+    assert.equal((await due.publish(b)).state, "published");
+    await due.close();
+    assert.deepEqual(writes.slice(count), [a, b].map(root => "/ipfs/" + root));
+    assert(!calls.includes("key/gen"));
   });
   for (const mode of ["renewal", "dispatch", "unapplied", "applied", "save"] as const) {
     await t.test("installed retry after " + mode, async () => {
