@@ -34,7 +34,7 @@ function answersAs(hostname: string, address: string, port: number, timeoutMs: n
     const timer = setTimeout(() => end(false), timeoutMs);
     socket.once("error", () => end(false));
     socket.once("secureConnect", () => {
-      const peer = socket.getPeerX509Certificate();
+      const peer = pins ? socket.getPeerX509Certificate() : undefined;
       end(checkServerIdentity(hostname, socket.getPeerCertificate()) === undefined &&
         (!pins || !!peer && pins.includes(spkiSha256OfCertificate(peer))));
     });
