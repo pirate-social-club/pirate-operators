@@ -47,11 +47,6 @@ const supportPaths = [
   // Generated tone, picture and guide clock for the video post stories.
   "test/media-reference/story-doubles.ts",
   "test/media-reference/story-fixtures-media.ts",
-  // Planned display components the app does not import yet. Listed so their
-  // stories are allowed; the check fails once production imports one, which
-  // is when its line goes.
-  "src/verification/verify-sheet.tsx",
-  "src/verification/verify-sheet-locale.ts",
   // The Telegram guest trial is a drawing with made-up answers. No site has it.
   "src/telegram/account-settings.tsx",
   "src/telegram/guest-trial-boundary.ts",

@@ -1,18 +1,21 @@
+import type { JSX } from "@solidjs/web";
 import { createSignal, Show } from "solid-js";
-import type { OwnerProviders, Provider } from "../../../web/src/shell/management/provider-access.ts";
-import { onProviderRevoked, providerLabel } from "../../../web/src/shell/management/provider-flow.ts";
-import { ProviderPage, type ProviderLayout } from "../../../web/src/shell/management/provider-screen.tsx";
+import type { Provider } from "../../../web/src/shell/management/provider-access.ts";
+import type { ProviderLayout, ProviderSetupProps } from "../../../web/src/shell/management/provider-presentation.ts";
+import { providerControls } from "./provider-controls.mjs";
 import { SettingsGroup, SettingsPage, SettingsRow } from "./settings-page.tsx";
 import { SetupHeading, SetupShell } from "./setup-shell.tsx";
 
+const { onProviderRevoked, providerLabel, ProviderPage } = providerControls;
+
 // Isolated setup entry. No installed Wizard route supplies these capabilities.
-export function ProviderSetup(props: { providers: OwnerProviders; onBack(): void }) {
+export function ProviderSetup(props: ProviderSetupProps): JSX.Element {
   const [section, select] = createSignal<Provider>();
   const [genius, setGenius] = providerLabel(() => section() ? undefined : props.providers.genius, () => section() === "genius");
   const [router, setRouter] = providerLabel(() => section() ? undefined : props.providers.openrouter, () => section() === "openrouter");
   const back = () => select(undefined);
   onProviderRevoked(section, () => props.providers, back);
-  const layout: ProviderLayout = {
+  const layout: ProviderLayout<JSX.Element> = {
     heading: (title, line, cancel) => <SetupHeading title={title} line={line} onBack={cancel ?? back} />,
   };
   return <Show when={section() && props.providers[section()!]} keyed fallback={

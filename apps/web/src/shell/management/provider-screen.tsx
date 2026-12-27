@@ -7,7 +7,8 @@ import { Button, Modal, ModalContent, ModalFooter, ModalHeader, ModalTitle } fro
 import { KeyField } from "../connection-key.tsx";
 import { ModelPicker } from "../trivia-model-picker.tsx";
 import type { Provider, ProviderPort } from "./provider-access.ts";
-import { providerFlow } from "./provider-flow.ts";
+import { onProviderRevoked, providerFlow, providerLabel } from "./provider-flow.ts";
+import type { LinkLine, ProviderControls, ProviderLayout as Layout } from "./provider-presentation.ts";
 
 const field = "min-h-11 w-full rounded-xl border border-border bg-background px-3 text-base";
 const alert = "text-sm text-destructive-text";
@@ -83,14 +84,7 @@ export function RouterEditor(props: {
   </>;
 }
 
-interface LinkLine {
-  before: string;
-  link: { label: string; href: string };
-  after: string;
-}
-export interface ProviderLayout {
-  heading(title: string, line?: LinkLine, back?: () => void): JSX.Element;
-}
+export type ProviderLayout = Layout<JSX.Element>;
 export interface DisconnectQuestion {
   title?: string;
   cancel(): void;
@@ -198,3 +192,9 @@ export function ProviderPage(props: {
     </Match>
   </Switch>;
 }
+
+export const providerControls: ProviderControls<JSX.Element> = {
+  onProviderRevoked,
+  providerLabel,
+  ProviderPage,
+};

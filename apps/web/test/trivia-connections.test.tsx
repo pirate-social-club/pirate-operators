@@ -1,6 +1,6 @@
 import { createSignal, flush } from "solid-js";
 import { expect, test, vi } from "vitest";
-import { ProviderSetup } from "../../community-wizard/src/setup/provider-setup.tsx";
+import { ProviderSetup } from "./trivia-setup.mjs";
 import { Management } from "../src/shell/management/provider-management-fixture.tsx";
 import type { OwnerProviders } from "../src/shell/management/provider-access.ts";
 
