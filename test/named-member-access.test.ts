@@ -1,0 +1,257 @@
+import assert from "node:assert/strict";
+import test, { type TestContext } from "node:test";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { parseSiweMessage } from "viem/siwe";
+import { verifyLoginOffline } from "../harness/login-verifier.ts";
+import { parseWeb2Configuration } from "../packages/community/web2-config-manifest.ts";
+import { web2ProfileDocument } from "../packages/community/web2-directory.ts";
+import { communityFetch, type CommunityEnv } from "../services/community-application.ts";
+import { communityRuntime } from "./community-runtime.ts";
+import { a, h, web2DirectoryFixture } from "./fixtures/web2-directory.ts";
+
+const page = "https://site.eth.limo", other = "https://site.eth";
+const client = "/.well-known/pirate-client.json";
+const wallet = privateKeyToAccount(generatePrivateKey());
+const address = wallet.address;
+const json = { "content-type": "application/json" };
+
+async function fixture(t: TestContext, origins?: string[]) {
+  const { db, media, dispose } = await communityRuntime({ installed: true });
+  t.after(dispose);
+  const { config, profile } = await web2DirectoryFixture(1, "", undefined, { chainId: 6343, controller: a("4") });
+  const origin = config.app.origin;
+  const current = {
+    ...config, configurationRevision: 2,
+    app: { ...config.app, ...(origins && { memberOrigins: origins }) },
+  };
+  const deployment = {
+    schema: "pirate.community-deployment/2", name: config.app.label, origin,
+    planId: "a".repeat(64), postingPeriod: "2026-12", rpcUrl: "https://rpc.example",
+    ipfsGateways: ["https://ipfs.example"], managedOrigin: "https://managed.example",
+    directoryProfile: web2ProfileDocument(profile),
+    posts: { address: config.postsContract, runtimeCodeHash: h("b"), deploymentBlock: "1" },
+    freshness: { maxSafeBlockAgeSeconds: "300" },
+  };
+  const state = { time: Date.now(), slow: false, afterProof: () => {} };
+  const send = (path: string, init?: RequestInit) => communityFetch(
+    new Request(origin + path, init), {
+      DB: db, MEDIA: media, COMMUNITY_NAME: config.app.label, APPLICATION_PROFILE_HASH: h("a"),
+      COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(deployment),
+    } as CommunityEnv, {
+      now: () => state.time, configuration: async () => current, freshConfiguration: async () => current,
+      settledConfiguration: async () => current, onlySlow: () => state.slow,
+      verifyLogin: async (...args) => {
+        const valid = await verifyLoginOffline(...args);
+        state.afterProof();
+        return valid;
+      },
+      creatorHealth: async () => assert.fail("no creator service expected"),
+    },
+  );
+  const named = (action: string, body = {}, token?: string, from = page) =>
+    send("/api/named/" + action, {
+      method: "POST", headers: { origin: from, ...json, "sec-fetch-site": "cross-site",
+        ...(token && { authorization: "Bearer " + token }) },
+      body: JSON.stringify({ generation: current.configurationRevision, communityId: current.communityId, ...body }),
+    });
+  const challenge = async () => {
+    const response = await named("challenge", { address });
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.equal(response.headers.get("access-control-allow-origin"), page);
+    assert.equal(response.headers.get("access-control-allow-credentials"), null);
+    assert.equal(response.headers.get("set-cookie"), null);
+    const { id, message } = await response.json() as { id: string; message: string };
+    const proof = parseSiweMessage(message);
+    assert.equal(proof.domain, "site.eth.limo");
+    assert.equal(proof.uri, page);
+    assert.equal(proof.chainId, 6343);
+    assert.equal(proof.address?.toLowerCase(), address.toLowerCase());
+    assert.equal(proof.expirationTime!.getTime() - proof.issuedAt!.getTime(), 300_000);
+    assert.ok(message.includes(current.communityId) && message.includes(origin));
+    assert.match(message, /generation 2/i);
+    return { id, signature: await wallet.signMessage({ message }) };
+  };
+  const login = async () => {
+    const proof = await challenge();
+    const response = await named("verify", proof);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("set-cookie"), null);
+    assert.equal(response.headers.get("access-control-allow-origin"), page);
+    const { token } = await response.json() as { token: string };
+    assert.ok(/^[0-9a-f]{64}$/.test(token));
+    return { token, proof };
+  };
+  return { db, current, origin, send, named, state, deployment, challenge, login };
+}
+
+test("without approval the anonymous bootstrap and existing refusal and cookie boundaries remain intact", async t => {
+  const { send, current, origin } = await fixture(t);
+  const boot = await send(client, { headers: { origin: page } });
+  assert.deepEqual(await boot.json(), {
+    schema: "pirate.community-client-config/1", communityId: current.communityId, canonicalOrigin: origin,
+    apiBase: "/api", protocolVersions: [1], defaultLanguage: "en", supportedLanguages: ["en"], mirrors: [],
+  });
+  assert.equal(boot.headers.get("access-control-allow-origin"), "*");
+  assert.equal(boot.headers.get("set-cookie"), null);
+  const snapshot = async (action: string, method: string) => {
+    const response = await send("/api/" + action, { method, headers: { origin: page, ...json },
+      ...(method === "POST" && { body: JSON.stringify({ address }) }) });
+    const headers = new Headers(response.headers);
+    headers.delete("server-timing");
+    return [response.status, Object.fromEntries(headers), await response.text()];
+  };
+  for (const method of ["POST", "OPTIONS"]) {
+    const original = await snapshot("auth/challenge", method);
+    assert.equal(original[0], method === "POST" ? 403 : 405);
+    for (const action of ["challenge", "verify", "session", "logout"])
+      assert.deepEqual(await snapshot("named/" + action, method), original);
+  }
+  const post = (path: string, body: object, headers = {}) => send("/api/" + path, {
+    method: "POST", body: JSON.stringify(body), headers: { ...json, origin, ...headers },
+  });
+  const challenge = await (await post("auth/challenge", { address })).json() as { id: string; message: string };
+  const verified = await post("auth/verify", { id: challenge.id, signature: await wallet.signMessage(challenge) });
+  const cookie = verified.headers.get("set-cookie")!.split(";")[0];
+  assert.match(cookie, /^__Host-community_session=/);
+  const { csrf } = await verified.json() as { csrf: string };
+  assert.equal((await post("logout", {}, { cookie })).status, 403);
+  assert.equal((await post("logout", {}, { cookie, "x-csrf-token": csrf })).status, 200);
+});
+
+test("only controller revisions can list exact named HTTPS pages and preflight just the private calls", async t => {
+  const { send, current, named } = await fixture(t, [page, other]);
+  assert.deepEqual(parseWeb2Configuration(current), current);
+  assert.throws(() => parseWeb2Configuration({ ...current, configurationRevision: 1 }));
+  for (const invalid of ["null", "*", "https://*.eth", "http://site.eth", "https://192.0.2.1",
+    "https://[::1]", "https://2130706433", "https://a@site.eth", page + "/", page + "?a", page + "#a"])
+    assert.throws(() => parseWeb2Configuration({ ...current, app: { ...current.app, memberOrigins: [invalid] } }));
+  const preflight = (origin: string, headers = "content-type", path = "/api/named/challenge") => send(path, {
+    method: "OPTIONS", headers: { origin, "access-control-request-method": "POST", "access-control-request-headers": headers },
+  });
+  for (const from of ["null", "https://elsewhere.invalid", page + ".invalid", "https://192.0.2.1", "http://site.eth"]) {
+    for (const response of [await preflight(from), await named("challenge", { address }, undefined, from)]) {
+      assert.ok(!response.ok);
+      assert.equal(response.headers.get("access-control-allow-origin"), null);
+    }
+  }
+  const ok = await preflight(page);
+  assert.equal(ok.status, 204);
+  assert.equal(ok.headers.get("access-control-allow-origin"), page);
+  assert.equal(ok.headers.get("access-control-allow-methods"), "POST");
+  assert.equal(ok.headers.get("access-control-allow-credentials"), null);
+  for (const path of ["/api/auth/challenge", "/api/logout", "/api/operator/rewards", "/api/named/challenge"])
+    assert.equal((await preflight(page, "authorization,content-type", path)).headers.get("access-control-allow-origin"), null);
+  assert.ok(!(await named("challenge", { address, communityId: h("f") })).ok);
+  assert.ok(!(await named("challenge", { address, generation: 1 })).ok);
+});
+
+test("one ordinary proof opens only its named session, never a privileged cookie", async t => {
+  const { send, named, login, origin, current, state } = await fixture(t, [page, other]);
+  const { token, proof } = await login();
+  assert.equal((await named("verify", proof)).status, 401);
+  const session = await named("session", {}, token);
+  assert.equal(session.status, 200);
+  const view = await session.json() as Record<string, unknown>;
+  assert.equal(view.mossAddress, address.toLowerCase());
+  assert.equal(view.communityId, current.communityId);
+  assert.equal(view.publisher, false);
+  assert.ok(!view.operator && !view.rewardsOperator && !view.liveHost && !JSON.stringify(view).includes(token));
+  for (const from of [other, origin]) assert.ok(!(await named("session", {}, token, from)).ok);
+  assert.ok(!(await named("session", { communityId: h("f") }, token)).ok);
+  const headers = { cookie: "__Host-community_session=" + token, authorization: "Bearer " + token };
+  assert.equal((await send("/api/session", { headers })).status, 401);
+  state.slow = true;
+  assert.ok(!(await named("session", {}, token)).ok);
+  state.slow = false;
+  const logout = await named("logout", {}, token);
+  assert.equal(logout.status, 200);
+  assert.equal(logout.headers.get("set-cookie"), null);
+  assert.equal((await named("session", {}, token)).status, 401);
+  const again = await login();
+  state.time += 601_000;
+  assert.equal((await named("session", {}, again.token)).status, 401);
+});
+
+test("late, concurrent and changed-authority answers cannot create a second session", async t => {
+  const { challenge, named, state, current } = await fixture(t, [page, other]);
+  const late = await challenge();
+  state.time += 300_000;
+  assert.equal((await named("verify", late)).status, 401);
+  const proof = await challenge();
+  assert.ok(!(await named("verify", proof, undefined, other)).ok);
+  const answers = await Promise.all([named("verify", proof), named("verify", proof)]);
+  assert.deepEqual(answers.map(r => r.status).sort(), [200, 401]);
+  const pending = await challenge();
+  state.afterProof = () => { current.configurationRevision++; };
+  assert.ok(!(await named("verify", pending)).ok);
+});
+
+for (const change of ["removal", "generation", "move", "community"]) {
+  test(change + " invalidates both open sessions and unused challenges", async t => {
+    const { login, challenge, named, current, deployment } = await fixture(t, [page, other]);
+    const { token } = await login();
+    const proof = await challenge();
+    if (change === "removal") current.app.memberOrigins = [other];
+    if (change === "generation") current.configurationRevision++;
+    if (change === "move") deployment.planId = "b".repeat(64);
+    if (change === "community") {
+      const { directoryInstanceId } = await import("../packages/community/shared-identity.ts");
+      current.communityKey = deployment.directoryProfile.communityKey = h("c");
+      current.communityId = deployment.directoryProfile.communityId = directoryInstanceId(6343, h("c"));
+    }
+    assert.ok(!(await named("verify", proof)).ok);
+    assert.ok(!(await named("session", {}, token)).ok);
+    if (change === "removal") assert.ok(!(await named("challenge", { address })).ok);
+  });
+}
+
+test("the installed page transport signs in, keeps public reads anonymous and forgets on reload and lost logout", async t => {
+  const { current, send, origin } = await fixture(t, [page]);
+  const attributes = new Map([
+    ["data-community-service", origin], ["data-community-id", current.communityId], ["data-member-generation", "2"],
+  ]);
+  Object.assign(globalThis, { location: new URL(page), document: {
+    documentElement: { getAttribute: (name: string) => attributes.get(name) ?? null },
+  } });
+  t.after(() => { Reflect.deleteProperty(globalThis, "document"); Reflect.deleteProperty(globalThis, "location"); });
+  const boot = await (await send(client)).json() as Record<string, unknown>;
+  assert.deepEqual(boot.memberAccess, { origins: [page], generation: 2 });
+  let calls = 0, loseLogout = false;
+  const transport = async (url: string, init: RequestInit) => {
+    calls++;
+    assert.equal(new URL(url).origin, origin);
+    assert.equal(new URL(url).search, "");
+    assert.equal(init.credentials, "omit");
+    assert.equal(init.redirect, "error");
+    assert.equal(init.referrerPolicy, "no-referrer");
+    const headers = new Headers(init.headers);
+    assert.ok(!headers.has("cookie") && !headers.has("x-csrf-token"));
+    const path = new URL(url).pathname;
+    assert.equal(headers.has("authorization"), ["/api/named/session", "/api/named/logout"].includes(path));
+    if (path === "/api/named/logout" && loseLogout) throw new Error("offline");
+    headers.set("origin", page);
+    return send(path, { ...init, headers });
+  };
+  const load = async (visit: number) => {
+    const module = await import(new URL("../apps/web/src/live/member-service.ts?visit=" + visit, import.meta.url).href);
+    assert.ok(module.configureNamedMember(boot));
+    return (path: string, body?: object): Promise<Response> => module.memberFetch(path, body === undefined
+      ? { headers: { accept: "application/json" } }
+      : { method: "POST", headers: json, body: JSON.stringify(body) }, transport);
+  };
+  const ask = await load(1);
+  const { message, id } = await (await ask("/api/auth/challenge", { address })).json() as { message: string; id: string };
+  const answer = await ask("/api/auth/verify", { id, signature: await wallet.signMessage({ message }) });
+  assert.deepEqual(await answer.json(), { authenticated: true });
+  assert.equal((await ask("/api/session")).status, 200);
+  assert.equal((await ask(client)).status, 200);
+  const before = calls;
+  await assert.rejects(ask("/api/operator/rewards", {}));
+  await assert.rejects(ask("/api/uploads", {}));
+  assert.equal((await (await load(2))("/api/session")).status, 401);
+  assert.equal(calls, before);
+  loseLogout = true;
+  await assert.rejects(ask("/api/logout", {}));
+  assert.equal((await ask("/api/session")).status, 401);
+  assert.equal(calls, before + 1);
+});

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { hashText } from "../packages/community/common.ts";
 import { preparedDeliveryModule } from "../harness/managed-configuration-delivery.ts";
 import {
   buildManagedWeb2DeliveryModules,
@@ -11,7 +12,7 @@ import {
   MANAGED_WEB2_WORKER_ENTRIES,
 } from "../harness/managed-package.ts";
 
-test("managed Web2 Worker bundles match reviewed delivery digest pins using identical package build options", async () => {
+test("managed Web2 Worker bundles match reviewed delivery digest pins using identical package build options", async (t) => {
   const publishingFixture = { schema: "pirate.managed-publishing-service/1", fixture: true };
   const recognitionFixture = { schema: "pirate.shared-recognition-service/1", fixture: true };
 
@@ -19,11 +20,17 @@ test("managed Web2 Worker bundles match reviewed delivery digest pins using iden
   // and pass its output through preparedDeliveryModule.
   const work = await mkdtemp(join(tmpdir(), "pirate-worker-pins-"));
   try {
+    const originals = new Map<string, string>();
     for (const { kind, entry } of MANAGED_WEB2_WORKER_ENTRIES) {
       const built = await buildManagedWeb2WorkerBundle(entry);
       assert.equal(built.outputFiles?.length, 1);
       const original = built.outputFiles![0]!.text;
       assert(original.length > 0, `${entry} bundle must be non-empty`);
+      originals.set(kind, original);
+      t.diagnostic(`${kind} bundle ${hashText(original)}`);
+    }
+    for (const { kind } of MANAGED_WEB2_WORKER_ENTRIES) {
+      const original = originals.get(kind)!;
 
       const delivered = preparedDeliveryModule(
         original,
