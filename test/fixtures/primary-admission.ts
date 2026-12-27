@@ -424,10 +424,8 @@ try {
         await chmod(queuePath, 0o600);
         const saved = await readFile(queuePath, "utf8");
         const recovered = (await ui.state()).view;
-        if (mode === "read-current") {
-          assert.equal(recovered.primaryReady, true);
-          assert.equal(statusTimes.length, beforeMount + 1, "recover the one current reply locally");
-        } else {
+        let accepted = recovered;
+        if (mode !== "read-current") {
           assert.equal(recovered.primaryReady, false);
           assert.equal(recovered.primaryRecheck.state, "checking");
           assert.equal(await readFile(queuePath, "utf8"), saved);
@@ -436,10 +434,17 @@ try {
           const latest = await statusRead();
           assert.equal(latest.primaryRecheck?.challenge?.message.previousSequence, "7");
           delivery = current;
-          assert.equal((await statusRead()).primaryReady, true);
+          accepted = await statusRead();
         }
-        await assert.rejects(readFile(queuePath), { code: "ENOENT" });
+        // Storage must recover immediately. The listener independently
+        // checks the saved record on its next tick before admitting members.
+        assert.equal(await primaryAdmission(p, ids, true), null);
         assert.equal(await readFile(join(wizard, "primary-approval-7.json"), "utf8"), canonicalProfile(current) + "\n");
+        if (!accepted.primaryReady) assert.equal(accepted.primaryRecheck.state, "opening");
+        await opened();
+        assert.equal((await ui.state()).view.primaryReady, true);
+        if (mode === "read-current") assert.equal(statusTimes.length, beforeMount + 1, "recover the one current reply locally");
+        await assert.rejects(readFile(queuePath), { code: "ENOENT" });
         assert.deepEqual((await readdir(wizard)).filter(name => /^primary-approval-\d+[.]/.test(name)).sort(),
           ["primary-approval-4.done", "primary-approval-4.json", "primary-approval-7.done", "primary-approval-7.json"]);
       } else if (failedWrite) {
