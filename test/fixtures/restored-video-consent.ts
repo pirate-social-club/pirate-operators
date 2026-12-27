@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { cp, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { backup, DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
 import { Miniflare } from "miniflare";
 import { PIN_JOURNAL } from "../../deploy/linux/community-copy-video.ts";
@@ -101,8 +101,24 @@ export async function videoSite(t: TestContext) {
       schema: "pirate.web2-wizard-original/1", revision: 1,
       enrollment: { operations: [{ kind: "registration", state: "consumed" }] },
     }));
+    const clipsInStore = async () => (await app.db.prepare(
+      "SELECT id FROM community_media WHERE account_id<>'quota_fixture' ORDER BY id",
+    ).all<{ id: string }>()).results.map(row => row.id);
+    const ids = await clipsInStore();
     await stop();
-    await cp(data, join(opened, "state/data"), { recursive: true });
+    // Placement takes SQLite files without their WAL. As in community-copy,
+    // use the backup API so the last committed rows travel in the database.
+    const snapshot = join(opened, "state/data");
+    await cp(data, snapshot, { recursive: true, filter: path => !/\.sqlite(?:-wal|-shm)?$/.test(path) });
+    for (const name of await readdir(data, { recursive: true })) {
+      if (!name.endsWith(".sqlite")) continue;
+      const db = new DatabaseSync(join(data, name), { readOnly: true });
+      try {
+        await backup(db, join(snapshot, name));
+      } finally {
+        db.close();
+      }
+    }
     f.pinJournal(db => db.prepare("VACUUM INTO ?").run(journal));
     await start();
 
@@ -134,6 +150,7 @@ export async function videoSite(t: TestContext) {
       });
       await f.restartLocalPinner!();
       await start();
+      assert.deepEqual(await clipsInStore(), ids, "all clips survive placement before the first sweep");
     };
   }
 
