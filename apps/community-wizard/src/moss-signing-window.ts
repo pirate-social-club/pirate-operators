@@ -1,5 +1,6 @@
 import {createWeb2Wallet} from "./web2-wallet.ts";
-import {MOSS_WINDOW_PROTOCOL,checkedMossWindowRequest,loopbackSigningOpener,mossSigningOrigin,type MossWindowRequest,type MossWindowResponse} from "./web2-moss-window.ts";
+import { checkedSigningRequest } from "./web2-primary-signing.ts";
+import {MOSS_WINDOW_PROTOCOL,loopbackSigningOpener,mossSigningOrigin,type MossWindowRequest,type MossWindowResponse} from "./web2-moss-window.ts";
 import type {Web2ActivationBatchData} from "../../../deploy/linux/web2-operator-inputs.ts";
 const status=document.querySelector<HTMLElement>("#status")!,cancel=document.querySelector<HTMLButtonElement>("#cancel")!;
 let openerOrigin:string,signingOrigin:string,opener:Window|null,request:MossWindowRequest|null=null,finished=false;
@@ -48,7 +49,7 @@ try {
   window.addEventListener("message",event=>{
     if(finished||request||event.source!==opener||event.origin!==openerOrigin)return;
     try {
-      request=checkedMossWindowRequest(event.data,openerOrigin,signingOrigin);
+      request=checkedSigningRequest(event.data,openerOrigin,signingOrigin);
       clearTimeout(requestTimer);
       status.textContent=request.purpose==="connect"?"Opening MOSS…":"Confirm in MOSS…";
       cancel.disabled=false;

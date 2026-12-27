@@ -55,6 +55,7 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
   floor: number, now: () => number, fallback = 30000) {
   const placement = requireCanonicalTrust(p);
   insist(placement && p.tls.kind === "hns-primary" && journal.plan && journal.request, "hns_primary_trust_unavailable");
+  const { ipv4 } = placement;
   const profile = journal.plan.profile;
   const fixed = { origin: p.origin, ...ids, hostFingerprint: "0x" + placement.hostFingerprint };
   const binding = hashJson({ fixed, placement, leaf: p.tls.entrance.tlsCertSha256,
@@ -97,7 +98,7 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
       challenge = typed(profile, { ...fixed, previousSequence: String(saved.sequence),
         nonce: publicId(), validUntil: String(now() + 30 * 86400) });
     }
-    return { ipv4: placement.ipv4, state: saved.state, challenge };
+    return { ipv4, state: saved.state, challenge };
   }
   async function submit(body: Record<string, unknown>) {
     exact(body, ["nonce", "controllerSignature"]);

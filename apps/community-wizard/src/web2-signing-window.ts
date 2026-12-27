@@ -1,10 +1,10 @@
+import { checkedSigningRequest, installationSigningPurpose } from "./web2-primary-signing.ts";
 import { zeroHash, type Address, type Hex, type TypedDataDefinition } from "viem";
 import { hashJson, insist } from "../../../packages/community/common.ts";
 import type { SigningPurpose } from "../../../packages/community-setup/operator-signing-preflight.ts";
 import type { Web2ActivationBatchData, Web2Wallet } from "../../../deploy/linux/web2-operator-inputs.ts";
 import {
   MOSS_WINDOW_PROTOCOL,
-  checkedMossWindowRequest,
   loopbackSigningOpener,
   mossSigningOrigin,
   mossSigningPurpose,
@@ -69,9 +69,9 @@ export function createWeb2SigningWindow(config: {
       ? "connect"
       : signing.kind === "activation-batch"
         ? "community-activation"
-        : mossSigningPurpose(signingWire(signing.data), signing.expectedController);
+        : installationSigningPurpose(signingWire(signing.data), signing.expectedController);
     const checked = (signed: PublishingRequest | typeof signing) =>
-      checkedMossWindowRequest(
+      checkedSigningRequest(
         {
           protocol: MOSS_WINDOW_PROTOCOL,
           kind: "request",
