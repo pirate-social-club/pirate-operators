@@ -140,7 +140,9 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
         const base = await layout(root, hostname);
         const { memberLayout } = await import("./fixtures/member-launcher.ts");
         const member = await memberLayout(t, root, hostname, base.services.communityId, () => hasKey);
-        child.stdin.write(JSON.stringify({ ...base, member }) + "\n");
+        const { redirectRecords } = await import("../deploy/linux/web2-host-keys.ts");
+        const records = redirectRecords(base.tls, member.phone.ipv4);
+        child.stdin.write(JSON.stringify({ ...base, member, records }) + "\n");
         continue;
       }
       if (validate && firstValidation && (mode === "closure" || mode === "freshness")) {

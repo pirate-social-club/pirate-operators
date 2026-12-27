@@ -195,6 +195,7 @@ def witness(root, primary, live, mode):
                             issuer=dict(issuerDigest="4" * 64, trust=dict(keyId="host", spki="fixture")),
                             identities=dict(identities=ids, redirect=dict(tls=layout["tls"])))
     if mode.startswith("member"):
+        initial.done["identities"]["redirect"]["records"] = layout["records"]
         shutil.copytree(member["issuer"], initial.keys / "issuer")
         initial.done["issuer"] = json.loads((initial.keys / "issuer/issuer-public.json").read_bytes())
         (state / "phone").mkdir(mode=0o700)
