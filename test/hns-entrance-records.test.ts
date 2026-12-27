@@ -12,6 +12,7 @@ import {
   type KeyObject,
 } from "node:crypto";
 import dgram from "node:dgram";
+import { once } from "node:events";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer as createHttpServer, type Server as HttpServer, type ServerResponse } from "node:http";
 import { createServer as createTcpServer, type Server as TcpServer } from "node:net";
@@ -509,7 +510,10 @@ async function startSignedWireServer(options: {
   nowSeconds: number;
   rrsets: Map<string, { name: string; type: number; ttl: number; rdatas: Uint8Array[] }>;
   faults?: WireServerFaults;
+  ipv6?: boolean;
+  aaaaDenial?: { owner: string; nsec?: Uint8Array };
 }) {
+  const host = options.ipv6 ? "::1" : "127.0.0.1";
   const faults: WireServerFaults = { ...(options.faults ?? {}) };
   const queried: Array<{ name: string; type: number }> = [];
 
@@ -528,6 +532,18 @@ async function startSignedWireServer(options: {
     header.writeUInt16BE(respFlags, 2);
     header.writeUInt16BE(1, 4);
     if (!entry) {
+      const denial = options.aaaaDenial;
+      if (q.qtype === DNS_TYPE_CODES.AAAA && denial?.owner === q.qname && denial.nsec) {
+        const sig = signRrset({
+          ownerName: q.qname, rrtype: 47, ttl: 300, rdatas: [denial.nsec], zone: options.zone,
+          keyTag: options.key.keyTag, signingKey: options.key.signingKey,
+          inception: options.nowSeconds - 7200, expiration: options.nowSeconds + 86400,
+          tamper: faults.tamperRrsigType === 47,
+        });
+        header.writeUInt16BE(2, 8);
+        return Buffer.concat([header, q.questionBytes, encodeWireRr(q.qname, 47, 300, denial.nsec),
+          encodeWireRr(q.qname, DNS_TYPE_CODES.RRSIG, 300, sig)]);
+      }
       header.writeUInt16BE(0, 6);
       return Buffer.concat([header, q.questionBytes]);
     }
@@ -579,15 +595,15 @@ async function startSignedWireServer(options: {
       });
     });
 
-    await new Promise<void>((resolve) => tcpServer.listen(0, "127.0.0.1", () => resolve()));
+    await new Promise<void>((resolve) => tcpServer.listen(0, host, () => resolve()));
     const addr = tcpServer.address();
     assert.ok(addr && typeof addr !== "string");
     port = addr.port;
 
-    udpSocket = dgram.createSocket("udp4");
+    udpSocket = dgram.createSocket(options.ipv6 ? "udp6" : "udp4");
     const bound = await new Promise<boolean>((resolve) => {
       udpSocket.once("error", () => resolve(false));
-      udpSocket.bind(port, "127.0.0.1", () => resolve(true));
+      udpSocket.bind(port, host, () => resolve(true));
     });
     if (bound) {
       udpSocket.on("message", (msg, rinfo) => {
@@ -601,7 +617,7 @@ async function startSignedWireServer(options: {
   }
 
   return {
-    host: "127.0.0.1",
+    host,
     port,
     faults,
     queried,
@@ -2389,4 +2405,242 @@ test("custody challenge PATCH timeout keeps the write-ahead journal pending so a
   };
 
   await Promise.all([recoverAfter("PATCH zone"), recoverAfter("PATCH applied")]);
+});
+
+// The parent RPC and independent observer are synthetic. Use the real DNS wire
+// servers, TLS sockets, hosted publisher proof and controller commitment.
+test("registrar Handshake readback requires fresh independent delegation and the challenged TLS peers", async (t) => {
+  const { createServer } = await import("node:https");
+  const { connect } = await import("node:tls");
+  const { readFile } = await import("node:fs/promises");
+  const { sharedLeaf } = await import("./fixtures/shared-ingress.ts");
+  const { hostedFixture } = await import("./fixtures/hosted-community-enrollment.ts");
+  const { verifyHostedInstallation } = await import("../services/hosted-community-enrollment.ts");
+  const { createHnsInstallationReader } = await import("../deploy/linux/hns-installation-reader.ts");
+
+  const f = await hostedFixture();
+  t.after(() => f.close());
+  const { e, registrationAuth } = await f.prepare(await f.invite());
+  const verify = (readInstallation: typeof fetch, commitment = registrationAuth.installationCommitment) =>
+    verifyHostedInstallation({ ...f.runtime, readInstallation }, e, commitment);
+  const site = f.runtime.readInstallation!;
+  await verify(site);
+
+  const hostname = "community.example", zone = "example.", ns = "ns1.example.";
+  const dir = mkdtempSync(join(tmpdir(), "registrar-reader-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const leaf = await sharedLeaf(dir, "DNS:" + hostname, hostname);
+  const cert = await readFile(leaf.tlsCertFile), key = await readFile(leaf.tlsKeyFile);
+  const pin = leaf.allowedSpkiSha256[0]!;
+  const ports = new Map<string, number>();
+  const requests: string[] = [];
+  let conflict = false, replay = false, saved = "", cached = false, redirect = false;
+  for (const address of ["127.0.0.1", "::1"]) {
+    const server = createServer({ cert, key }, async (req, res) => {
+      const url = new URL(req.url!, e.plan.config.app.origin);
+      assert.equal(req.method, "GET");
+      assert.equal(req.headers.host, hostname);
+      assert.equal(req.headers.accept, "application/json");
+      assert.equal(req.headers["cache-control"], "no-store");
+      assert.equal(url.pathname, "/.well-known/pirate-community.json");
+      assert.equal(url.searchParams.get("enrollmentId"), e.id);
+      assert.equal(url.searchParams.get("communityId"), e.plan.profile.communityId);
+      assert.equal(url.searchParams.get("installationId"), e.plan.profile.installationId);
+      assert.match(url.searchParams.get("nonce")!, /^0x[a-f0-9]{64}$/);
+      requests.push(url.href);
+      const response = await site(url.href);
+      const body = await response.text();
+      if (!saved) saved = body;
+      if (cached) res.setHeader("Age", "1");
+      if (redirect) res.setHeader("Location", "/other");
+      res.writeHead(redirect ? 302 : response.status, Object.fromEntries(response.headers));
+      res.end(replay ? saved : conflict && address === "::1" ? "{}" : body);
+    });
+    server.listen(0, address);
+    await once(server, "listening");
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    const bound = server.address();
+    assert.ok(bound && typeof bound === "object");
+    ports.set(address, bound.port);
+  }
+
+  const signing = makeDnssecP256Key();
+  const ds = computeDsFromDnskey(zone, signing.dnskey, 2);
+  const records: import("../packages/community-names/hns-custody-verifier.ts").HsdResource["records"] = [
+    { type: "NS", ns }, { type: "DS", ...ds },
+  ];
+  const rrsets = new Map<string, { name: string; type: number; ttl: number; rdatas: Uint8Array[] }>();
+  function put(name: string, type: number, data: Uint8Array) {
+    rrsets.set(name + "|" + type, { name, type, ttl: 300, rdatas: [data] });
+  }
+  const types = DNS_TYPE_CODES;
+  put(zone, types.DNSKEY, dnskeyRdataBytes(signing.dnskey));
+  put(zone, types.NS, encodeName(ns));
+  put(zone, types.SOA, encodeSoaRdata(ns, "hostmaster.example.", 42));
+  put(hostname + ".", types.A, encodeA("127.0.0.1"));
+  put(hostname + ".", types.AAAA, encodeAAAA("::1"));
+  const owner = "_443._tcp." + hostname + ".";
+  put(owner, types.TLSA, encodeTlsaRdata(3, 1, 1, pin));
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const aaaaDenial: { owner: string; nsec?: Uint8Array } = { owner: hostname + "." };
+  const zoneOptions = { zone, key: signing, nowSeconds, rrsets, aaaaDenial };
+  const dns = await startSignedWireServer(zoneOptions);
+  t.after(dns.close);
+  const hash = "a".repeat(64);
+  let time = nowSeconds;
+  const height = 100;
+  let tip = hash;
+  const input: Parameters<typeof createHnsInstallationReader>[0] = {
+    hostname, ipv4: "127.0.0.1", ipv6: "::1", spkiSha256: pin,
+    authorities: [{ ns, host: dns.host, port: dns.port }],
+    candidateLeafPem: cert.toString(),
+    nodeUrl: "https://node.invalid", maxHeaderAgeSeconds: 600,
+    async rpc(_url, init) {
+      const { method, params } = JSON.parse(String(init?.body));
+      if (method === "getnameinfo" || method === "getnameresource") assert.deepEqual(params, ["example", true]);
+      const results: Record<string, unknown> = {
+        getblockchaininfo: { chain: "main", blocks: height, bestblockhash: tip, verificationprogress: 1 },
+        getblockheader: { height, hash: tip, time },
+        getnameinfo: { info: { state: "CLOSED" } },
+        getnameresource: { records },
+      };
+      assert.ok(Object.hasOwn(results, method));
+      return Response.json({ result: results[method] });
+    },
+    async readIndependent(request) {
+      return {
+        request, hostname, observedAtMs: Date.now(), chainHeight: 100, bestBlockHash: hash,
+        blockTimeSeconds: time, resource: { records: structuredClone(records) },
+      };
+    },
+    connectTls(options) {
+      assert.equal(options.servername, hostname);
+      assert.equal(options.port, 443);
+      assert.ok(ports.has(options.host));
+      return connect({ ...options, port: ports.get(options.host)! });
+    },
+  };
+  const reader = createHnsInstallationReader(input);
+  const refused = (read = reader) => assert.rejects(verify(read), /installation_https_unavailable/);
+  await refused(createHnsInstallationReader({ ...input, readIndependent: async () => undefined }));
+  for (const changed of [
+    { hostname: "other.example" }, { chainHeight: 99 }, { bestBlockHash: "b".repeat(64) },
+    { observedAtMs: nowSeconds * 1000 - 1000 }, { observedAtMs: Date.now() + 60_000 },
+    { resource: { records: [] } },
+  ]) {
+    await refused(createHnsInstallationReader({ ...input, async readIndependent(request) {
+      return { ...(await input.readIndependent(request))!, ...changed };
+    } }));
+  }
+  await refused(createHnsInstallationReader({ ...input, async readIndependent(request) {
+    return input.readIndependent({ ...request });
+  } }));
+  time -= 601;
+  await refused();
+  time = nowSeconds;
+
+  records[1] = { type: "DS", ...ds, digest: "0".repeat(64) };
+  await refused();
+  records[1] = { type: "DS", ...ds };
+  dns.faults.tamperRrsigType = types.A;
+  await refused();
+  delete dns.faults.tamperRrsigType;
+  dns.faults.expireRrsigType = types.TLSA;
+  await refused();
+  delete dns.faults.expireRrsigType;
+  rrsets.delete(hostname + ".|" + types.AAAA);
+  await refused();
+  put(hostname + ".", types.AAAA, encodeAAAA("::1"));
+  put(hostname + ".", types.A, encodeA("127.0.0.2"));
+  await refused();
+  put(hostname + ".", types.A, encodeA("127.0.0.1"));
+  const wrongPin = "c".repeat(64);
+  put(owner, types.TLSA, encodeTlsaRdata(3, 1, 1, wrongPin));
+  // Even a TLS connector that accepts the peer cannot substitute a different key.
+  await refused(createHnsInstallationReader({ ...input, candidateLeafPem: undefined, spkiSha256: wrongPin,
+    connectTls(options) {
+      return input.connectTls({ ...options, ca: cert.toString() });
+    },
+  }));
+  put(owner, types.TLSA, encodeTlsaRdata(3, 1, 1, pin));
+  assert.equal(requests.length, 0);
+
+  await verify(reader);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0], requests[1]);
+  await refused(createHnsInstallationReader({ ...input, connectTls(options) {
+    tip = "b".repeat(64);
+    return input.connectTls(options);
+  } }));
+  tip = hash;
+  cached = true;
+  await refused();
+  cached = false;
+  redirect = true;
+  await refused();
+  redirect = false;
+  replay = true;
+  await assert.rejects(verify(reader), /installation_proof_invalid/);
+  replay = false;
+  conflict = true;
+  await refused();
+  conflict = false;
+  await assert.rejects(verify(reader, { ...registrationAuth.installationCommitment, generation: 2 }),
+    /installation_plan_commitment_mismatch/);
+  const controller = new AbortController();
+  const stalled = createHnsInstallationReader({ ...input, readIndependent: () => {
+    controller.abort();
+    return new Promise<never>(() => {});
+  } });
+  await refused((url, init) => stalled(url, { ...init, signal: controller.signal }));
+  // Glue describes the authority. Only the signed denial permits IPv4-only HTTPS.
+  records[0] = { type: "GLUE4", ns: "NS1.Example", address: dns.host };
+  const single = createHnsInstallationReader({ ...input, ipv6: undefined });
+  const before = requests.length;
+  await refused(single);
+  rrsets.delete(hostname + ".|" + types.AAAA);
+  await refused(single);
+  // The TLSA owner follows the host in this minimal signed zone.
+  const bitmap = Buffer.from([0, 6, 0x40, 0, 0, 0, 0, 3]);
+  const denial = Buffer.concat([encodeName(owner), bitmap]);
+  aaaaDenial.nsec = Buffer.concat([encodeName("_443._tcp.community.invalid."), bitmap]);
+  await refused(single);
+  const contradictory = Buffer.from(denial);
+  contradictory[contradictory.length - 3] = 8; // signed bitmap includes AAAA
+  aaaaDenial.nsec = contradictory;
+  await refused(single);
+  aaaaDenial.nsec = denial;
+  dns.faults.tamperRrsigType = 47;
+  await refused(single);
+  delete dns.faults.tamperRrsigType;
+  put(zone, types.NS, encodeName("other.example."));
+  await refused(single);
+  put(zone, types.NS, encodeName(ns));
+  assert.equal(requests.length, before);
+  await refused(createHnsInstallationReader({ ...input, ipv6: undefined, candidateLeafPem: undefined }));
+  assert.equal(requests.length, before);
+  await verify(single);
+  assert.equal(requests.length, before + 1);
+
+  records[0] = { type: "GLUE4", ns, address: "127.0.0.2" };
+  dns.clearQueried();
+  await refused(single);
+  assert.equal(dns.queried.length, 0);
+  records[0] = { type: "GLUE4", ns, address: dns.host };
+
+  // Both authorities must agree even though the site has only an A record.
+  const dns6 = await startSignedWireServer({ ...zoneOptions, ipv6: true });
+  t.after(dns6.close);
+  records.push({ type: "GLUE6", ns, address: "::1" });
+  await refused(single);
+  const both = createHnsInstallationReader({ ...input, ipv6: undefined,
+    authorities: [...input.authorities, { ns, host: dns6.host, port: dns6.port }],
+  });
+  await verify(both);
+  assert.equal(requests.length, before + 2);
+  dns6.faults.tamperRrsigType = types.NS;
+  await refused(both);
+  assert.equal(requests.length, before + 2);
+  assert.equal(f.state.registrarSignatures, 0);
+  assert.equal(f.state.sendCount, 0);
 });
