@@ -2,6 +2,8 @@
 // credentials. No connection action may imply a write to the other provider.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -51,6 +53,21 @@ async function fixture(t: TestContext) {
   }
   const file = join(root, "community-trivia", "connection.json");
   return { input, open, file, state, paths, bytes: () => readFile(file, "utf8") };
+}
+
+// Intercept only this test's atomic replacement, after its draft has synced.
+function beforeRename(t: TestContext, path: string, pause: () => Promise<void>) {
+  const rename = fs.promises.rename;
+  const restore = () => { fs.promises.rename = rename; syncBuiltinESMExports(); };
+  t.after(restore);
+  fs.promises.rename = async (source, target) => {
+    if (target === path) {
+      restore();
+      await pause();
+    }
+    return rename(source, target);
+  };
+  syncBuiltinESMExports();
 }
 
 function privateResult(...values: unknown[]) {
@@ -147,6 +164,10 @@ test("a legacy pair is readable without writes and the first independent change 
   await assert.rejects(split.genius.act(disconnect), /unavailable/);
   assert.equal(await f.bytes(), original);
   f.state.custody = true;
+  beforeRename(t, f.file, async () => { throw Error("interrupted migration"); });
+  await assert.rejects(split.genius.act(disconnect), /interrupted migration/);
+  assert.equal(await f.bytes(), original);
+  assert.deepEqual(await legacy.read(), prior);
   const before = f.paths.length;
   await split.genius.act(disconnect);
   split.dispose();
@@ -234,4 +255,27 @@ test("an unavailable verifier cannot leak its input or leave an older replacemen
   assert.deepEqual(await service.openrouter.act(router), { state: "offline" });
   await assert.rejects(service.genius.act({ ...save, checkId: older.checkId }), /expired/);
   await assert.rejects(f.bytes(), { code: "ENOENT" });
+});
+
+test("skip cannot claim success after a save has begun its atomic replacement", { timeout: 15_000 }, async t => {
+  const f = await fixture(t);
+  const { genius: g } = await f.open();
+  const checked = await g.act(genius);
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  beforeRename(t, f.file, async () => {
+    started.resolve();
+    await finish.promise;
+  });
+  const saving = g.act({ ...save, checkId: checked.checkId });
+  await started.promise;
+  const skipping = assert.rejects(g.act({ op: "skip", generation: 0 }), /trivia_generation_changed/);
+  try {
+    assert.deepEqual(await g.read(), empty);
+  } finally {
+    finish.resolve();
+  }
+  assert.equal((await saving).state, "connection-saved");
+  await skipping;
+  assert.equal((await g.read()).requestId, save.requestId);
 });
