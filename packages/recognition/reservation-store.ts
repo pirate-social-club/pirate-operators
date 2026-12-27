@@ -2,7 +2,7 @@ import { canonical, hashJson, hashText, insist } from "../community/common.ts";
 import { earlierCommercialMatch, identificationAnswer, originalMatches, standingHits, supersededAnswers, type SupersededAnswer } from "./original-identification.ts";
 import { gateEvent, hasGateHistory } from "./gate-watch.ts";
 import type { ProviderResponse } from "../moderation/provider-http.ts";
-import { operatorResolved } from "./operator-recovery.ts";
+import { operatorResolved, originalCall } from "./operator-recovery.ts";
 import { ORIGINAL_UNRESOLVED } from "./reservation-receipt.ts";
 import { associationId, recordingId, verifiedPublication, type VerifiedPublication } from "./model.ts";
 import { acceptedIntent, originalOperationId, reservationId, type AcceptedIntent, type PostingBinding } from "./intent.ts";
@@ -34,6 +34,20 @@ function musicEvidence(p: AcceptedIntent, call: OriginalCall, earlier: boolean) 
   const reason=hits.privateIds.length ? "recognition_original_creator_conflict" : "recognition_music_match";
   return {digest:hashJson({reason,request,receipt}),hits};
 }
+
+// The first withdrawn publication and its following deletion remain evidence
+// even if the original creator later enrolls the recording again.
+const priorCreator = `SELECT r.creator_key,p.association_id,p.publication_json,w.event_id AS withdrawal,
+    w.evidence_json AS proof,d.event_id AS deletion,d.evidence_json AS outcome
+  FROM shared_recognition_recordings r
+  JOIN shared_recognition_publications p ON p.recording_id=r.recording_id AND p.namespace=r.namespace
+  JOIN shared_recognition_events w ON w.recording_id=r.recording_id AND w.kind='withdrawal'
+    AND json_extract(w.evidence_json,'$.associationId')=p.association_id
+  JOIN shared_recognition_events d ON d.recording_id=r.recording_id AND d.kind='deleted' AND d.event_id>w.event_id
+  WHERE r.recording_id=? AND r.namespace=? AND r.audio_sha256=? AND r.audio_bytes=? AND r.creator_key<>?
+    AND p.state='withdrawn' AND json_extract(p.publication_json,'$.creatorKey')=r.creator_key
+  ORDER BY w.event_id,d.event_id LIMIT 1`;
+const priorBinds = (p: AcceptedIntent) => [recordingId(p),p.namespace,p.audioSha256,p.audioBytes,p.creatorKey];
 
 /** New songs of one community that may be looked up in 24 hours, unless the
  * service's configuration says another number. */
@@ -298,6 +312,19 @@ export class ReservationStore {
       },
     };
   }
+  // A catalog no-match does not release a published recording's creator.
+  // Bind the local refusal to the original answer, never to a provider hit.
+  private async creatorConflict(p: AcceptedIntent, call: OriginalCall) {
+    const prior=await this.database.withSession("first-primary").prepare(priorCreator).bind(...priorBinds(p)).first<Record<string,unknown>>();
+    if(!prior) return null;
+    const receipt=call.receipt_json && JSON.parse(call.receipt_json);
+    if(receipt && earlierCommercialMatch(receipt)) return null;
+    insist(call.state==="received" && receipt && identificationAnswer(receipt)==="conclusive"
+      && call.operation_id===originalOperationId(reservationId(p)) && call.request_sha256===hashJson({intent:hashJson(p),operation:call.operation_id}),
+      "recognition_original_receipt_conflict",409);
+    return {prior,digest:hashJson({reason:"recognition_published_creator_conflict",prior,request:call.request_sha256,
+      answer:hashText(call.receipt_json!),revision:call.catalog_revision,startedAt:call.started_at})};
+  }
   /** The public state of a reservation. A refusal is named only when the
    * journal still proves which refusal it was. */
   async receiptState(p: AcceptedIntent, row: ReservationSnapshot) {
@@ -305,6 +332,8 @@ export class ReservationStore {
     if(row.state!=="held" || !row.disposition_sha256 || row.recording_id!==null ||
       row.recording_state!==null || row.posting_json!==null || row.publication_json!==null) return row.state;
     const id=reservationId(p), call=await this.call(id);
+    if(call && originalCall(row,call) && row.intent_json===canonical(p) &&
+      (await this.creatorConflict(p,call))?.digest===row.disposition_sha256) return ORIGINAL_UNRESOLVED;
     // A song refused before earlier matches counted rests on its latest answer.
     const proven=(c: OriginalCall)=>(c.receipt_json!==null && earlierCommercialMatch(JSON.parse(c.receipt_json)) &&
       musicEvidence(p,c,true).digest===row.disposition_sha256) || musicEvidence(p,c,false).digest===row.disposition_sha256;
@@ -354,6 +383,28 @@ export class ReservationStore {
     insist(call.state==='received' && call.receipt_json,"recognition_original_unknown",409);
     const guard=`EXISTS(SELECT 1 FROM shared_recognition_original_gate g JOIN shared_recognition_catalog_revision c ON c.namespace=g.namespace
       WHERE g.namespace=? AND g.reservation_id=? AND c.revision=?)`;
+    const conflict=!matched && await this.creatorConflict(p,call);
+    if(conflict) {
+      const {prior,digest}=conflict;
+      await this.database.batch([
+        this.database.prepare(`UPDATE shared_recognition_reservations SET state='held',disposition_sha256=?
+          WHERE reservation_id=? AND namespace=? AND community_id=? AND job_id=? AND intent_sha256=? AND intent_json=?
+          AND state='identification_unknown' AND disposition_sha256 IS NULL AND recording_id IS NULL
+          AND posting_json IS NULL AND publication_json IS NULL AND ${guard}
+          AND EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=? AND state='received'
+            AND operation_id=? AND request_sha256=? AND receipt_json=? AND started_at=? AND catalog_revision=?)
+          AND EXISTS(SELECT 1 FROM shared_recognition_recordings WHERE recording_id=? AND state='deleted')
+          AND EXISTS(SELECT 1 FROM (${priorCreator}) WHERE creator_key=? AND association_id=? AND publication_json=?
+            AND withdrawal=? AND proof=? AND deletion=? AND outcome=?)`)
+          .bind(digest,id,this.namespace,p.communityId,p.jobId,hashJson(p),canonical(p),this.namespace,id,call.catalog_revision,
+            id,call.operation_id,call.request_sha256,call.receipt_json,call.started_at,call.catalog_revision,rid,...priorBinds(p),
+            prior.creator_key,prior.association_id,prior.publication_json,prior.withdrawal,prior.proof,prior.deletion,prior.outcome),
+        this.give(id,"EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='held' AND disposition_sha256=?)",[id,digest]),
+      ]);
+      const row=await this.snapshot(id,p.communityId);
+      insist(row?.state==="held" && row.disposition_sha256===digest,"recognition_catalog_changed_or_creator_conflict",409);
+      return row;
+    }
     await this.database.batch([
       // The same audio from another creator. It is free once every song that had
       // it has ended and none was ever public; a public one keeps its place.
