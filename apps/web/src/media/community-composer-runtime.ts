@@ -306,6 +306,7 @@ export function createCommunityComposerRuntime(
     const adopt = (
       draft: CommunitySongDraft,
       view: SongSubmissionView,
+      select = true,
     ): SongSubmissionHandover => {
       owner.assert();
       if (
@@ -324,7 +325,7 @@ export function createCommunityComposerRuntime(
           source: job.source,
         };
       observer.adopt(handover);
-      setSelectedId(draft.submissionId);
+      if (select) setSelectedId(draft.submissionId);
       return handover;
     };
     /** The server has the song and one read of it was lost. The observer keeps
@@ -404,6 +405,11 @@ export function createCommunityComposerRuntime(
         async () => {
           const draft = await controller!.restore();
           owner.assert();
+          // A reload loses the in-memory observers, not the jobs set aside.
+          for (let prior = draft?.previous; prior; prior = prior.previous) {
+            if (prior.jobId && prior.submissionId && !jobs.has(prior.submissionId))
+              adopt(prior, unread(prior), false);
+          }
           if (draft?.jobId) {
             const job = bind(draft);
             let view: SongSubmissionView | null;
@@ -612,11 +618,8 @@ export function createCommunityComposerRuntime(
       another: () => {
         if (main || !latest) return;
         requireController().another();
-        // Dismiss only this view. The receipt and recording stay in storage.
-        if (latest.submissionId) {
-          observer.dismiss(latest.submissionId);
-          jobs.delete(latest.submissionId);
-        }
+        // Leave the bound observer running. Its replies update only the
+        // original saved song, even after this form posts another one.
         latest = null;
         setRecord(null);
         setSelectedId(undefined);

@@ -77,6 +77,7 @@ export interface PostedSongProps {
   readonly onCheck: (submissionId: string) => void;
   /** Drops the saved copy of a finished song, to edit it or post another. */
   readonly onStartAgain?: () => void;
+  readonly onSetAside?: () => void;
   readonly onRetryOriginal?: (submissionId: string) => void;
   readonly onBindOriginal?: (submissionId: string, link: string) => void;
   readonly onDismiss: (submissionId: string) => void;
@@ -191,12 +192,13 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
           </Show>
         </>
       );
-    if (!props.onStartAgain || (current.status === "processing" && !songSaved(current))) return null;
+    const again = props.onSetAside ?? props.onStartAgain;
+    if (!again || (!props.onSetAside && current.status === "processing" && !songSaved(current))) return null;
     // Only a listed reason proves this song can be posted again. Any other
     // leaves this way out, which empties the form.
     const edit = songFailureMessage(current) !== null;
     return (
-      <Button class="w-full" onClick={() => props.onStartAgain?.()} size="lg" type="button" variant={edit ? "default" : "outline"}>
+      <Button class="w-full" onClick={again} size="lg" type="button" variant={edit ? "default" : "outline"}>
         {edit ? "Edit song" : "Post another song"}
       </Button>
     );

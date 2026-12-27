@@ -24,6 +24,7 @@ import {
 } from "./community-contracts.ts";
 import { readSongFile } from "./community-song-cover.ts";
 import {
+  RUNNING_PHASES,
   songFailureSentence,
   songHoldText,
   songSavedOnServer,
@@ -303,9 +304,9 @@ function CommunityHostView(
   // The job can be published before the feed shows the song. The page still says
   // it is publishing then, so another song is not offered for the first minute.
   // The feed can also have dropped the song for good; that must not block posting.
-  const reconciling = () =>
-    r.items().find((item) => item.submissionId === r.selectedId())?.view
-      .status === "reconciling";
+  const selectedItem = () => r.items().find(item => item.submissionId === r.selectedId());
+  const reconciling = () => selectedItem()?.view.status === "reconciling";
+  const waitMs = 60_000;
   const [reconcileTimedOut, setReconcileTimedOut] = createSignal(false, {
     ownedWrite: true,
   });
@@ -317,7 +318,30 @@ function CommunityHostView(
     (waiting) => {
       setReconcileTimedOut(false);
       if (!waiting) return;
-      const timer = setTimeout(() => setReconcileTimedOut(true), 60_000);
+      const timer = setTimeout(() => setReconcileTimedOut(true), waitMs);
+      return () => clearTimeout(timer);
+    },
+  );
+  // A failed or held snapshot without a current job answer is not a
+  // confirmed refusal. A stalled job can be set aside, never retired here.
+  // Ignore observation times: another identical poll is not progress.
+  const stalledAt = createMemo(() => {
+    const draft = r.record(), job = draft?.job, view = selectedItem()?.view;
+    if (!draft?.jobId || draft.submissionId !== r.selectedId() ||
+        (view?.status !== "reconciling" && view?.status !== "processing") ||
+        job?.phase === "published" || (job && songSavedOnServer(job))) return;
+    if (view.status === "processing" && !selectedItem()?.slow && job && job.phase !== "uncertain" &&
+        RUNNING_PHASES.includes(job.phase)) return;
+    return JSON.stringify([draft.jobId, job?.phase, job?.catalog?.state, job?.catalog?.stage, job?.progress?.completed,
+      job?.steps?.map(step => [step.key, step.state])]);
+  });
+  const [stalled, setStalled] = createSignal<string | undefined>(undefined, { ownedWrite: true });
+  createEffect(
+    () => stalledAt(),
+    (progress) => {
+      setStalled(undefined);
+      if (!progress) return;
+      const timer = setTimeout(() => setStalled(progress), waitMs);
       return () => clearTimeout(timer);
     },
   );
@@ -434,6 +458,9 @@ function CommunityHostView(
     },
     unresolved: () => r.busy(), // The close callback pauses; it never discards this obligation.
     publish: () => r.post(input()),
+    setAside: (submissionId) =>
+      submissionId === r.record()?.submissionId && stalled() && stalled() === stalledAt() && capability().allowed
+        ? r.another : undefined,
     startAgain: (submissionId) => {
       if (r.record()?.submissionId !== submissionId) return;
       const view = r.items().find(item => item.submissionId === submissionId)?.view;

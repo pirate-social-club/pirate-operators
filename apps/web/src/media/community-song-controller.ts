@@ -152,10 +152,12 @@ const validStoredCover = (cover: StoredSongCover | undefined) =>
     : boundedSongFile(cover.file, MAX_ARTWORK_BYTES) &&
       typeof cover.sha256 === "string");
 
+type SongStorage = ScopedStorage<CommunitySongDraft> & { revision?(): number | null };
+
 export function createBrowserSongStorage(
   owner: CommunityOwner,
   platform?: BrowserStoragePlatform,
-): ScopedStorage<CommunitySongDraft> {
+): SongStorage {
   let useBytes = false;
   const store = createScopedBrowserStorage<StoredSongDraft>({
     accountId: owner.accountId,
@@ -250,8 +252,18 @@ export function createBrowserSongStorage(
         : {}),
     };
   };
+  // The scoped store clears its revision when it releases the lock. Keep
+  // the last one seen here for a form opened between storage operations.
+  let seenRevision: number | null = null;
   return {
-    exclusive: store.exclusive,
+    exclusive: work => store.exclusive(async () => {
+      try {
+        return await work();
+      } finally {
+        seenRevision = store.revision() ?? seenRevision;
+      }
+    }),
+    revision: () => store.revision() ?? seenRevision,
     load: () =>
       store
         .load()
@@ -354,12 +366,14 @@ function waitsOnPermission(
  * provider or synthesized receipt. */
 export class CommunitySongController {
   private record: CommunitySongDraft | null = null;
-  private setAside?: string;
+  private setAside?: { requestId: string; revision: number | null | undefined };
   another() {
     const draft = this.require();
     if (this.busy || (!draft.jobId && draft.pending !== "seal")) throw new SavedCopyGone();
     // Keep the original in storage until we can save both atomically.
-    this.setAside = draft.requestId;
+    // Closing another song can restore this exact request ID. Only the
+    // original browser revision identifies what this form started from.
+    this.setAside = { requestId: draft.requestId, revision: this.store.revision?.() };
     this.record = null;
   }
   // Keep the last conflict separate from the editable copy in this.record.
@@ -370,13 +384,13 @@ export class CommunitySongController {
   private operationGeneration = 0;
   private uploadAbort: AbortController | undefined;
   private readonly owner: CommunityOwner;
-  private readonly store: ScopedStorage<CommunitySongDraft>;
+  private readonly store: SongStorage;
   private readonly http: CommunityHttp;
   private readonly changed: (record: CommunitySongDraft | null) => void;
   private readonly progress: (progress: SongUploadProgress | null) => void;
   constructor(ports: {
     owner: CommunityOwner;
-    store: ScopedStorage<CommunitySongDraft>;
+    store: SongStorage;
     http: CommunityHttp;
     onChange?: (record: CommunitySongDraft | null) => void;
     onProgress?: (progress: SongUploadProgress | null) => void;
@@ -931,7 +945,8 @@ export class CommunitySongController {
     let previous: CommunitySongDraft | undefined;
     const check = async (current: CommunitySongDraft | null) => {
       if (this.setAside) {
-        if (!current || current.requestId !== this.setAside)
+        if (!current || current.requestId !== this.setAside.requestId ||
+            this.setAside.revision == null || this.store.revision?.() !== this.setAside.revision)
           throw new SongFormError("This song changed in another tab. Reload to continue.");
         previous = current;
         return "keep editing" as const;

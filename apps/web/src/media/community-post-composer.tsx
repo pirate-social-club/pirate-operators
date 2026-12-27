@@ -47,6 +47,8 @@ export interface SongComposerPort {
   readonly publish: () => Promise<SongSubmissionHandover>;
   /** How to clear a finished song's saved copy, when that is possible. */
   readonly startAgain?: (submissionId: string) => (() => void) | undefined;
+  /** Start a different recording while still watching this job. */
+  readonly setAside?: (submissionId: string) => (() => void) | undefined;
   readonly chooseFile: (file: File) => void;
   /** A song is already begun or sent, so Song returns to it. */
   readonly hasSong?: () => boolean;
@@ -345,6 +347,7 @@ function ComposerSession(props: CommunityPostComposerProps) {
             onClose={close}
             onCheck={props.song!.owner.check}
             onStartAgain={props.song?.startAgain?.(item().submissionId)}
+            onSetAside={props.song?.setAside?.(item().submissionId)}
             onBindOriginal={props.song!.owner.bindOriginal}
             onRetryOriginal={props.song!.owner.retryOriginal}
             onDismiss={(id) => {
