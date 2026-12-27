@@ -10,7 +10,7 @@ import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import type { EnsMirrorRenewalTickResult } from "../apps/community-wizard/server/web2-ens-mirror.ts";
 import { acquireOperation, hash, processIdentity } from "../deploy/linux/backend-state.ts";
-import { FILES } from "../deploy/linux/community-copy-files.ts";
+import { DATABASES, FILES } from "../deploy/linux/community-copy-files.ts";
 import { placeCommunityReturn } from "../deploy/linux/community-return-files.ts";
 import { copiedNames } from "../deploy/linux/community-return-names.ts";
 import { canonicalPublicKeyIdentity, signRecord, type SignedRecord } from "../deploy/linux/installed-records.ts";
@@ -232,9 +232,9 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
     // A second copy takes only the files admitted by the copy inventory.
     await directory(opened);
     for (const root of ["keys", "state", "setup"] as const) {
-      await cp(at(root), copy(root), { recursive: true, filter: async (path) =>
-        lstat(path).then(st => st.isDirectory() ||
-          FILES[root].some(pattern => pattern.test(relative(at(root), path)))) });
+      const inventory = root === "state" ? [...DATABASES, ...FILES.state] : FILES[root];
+      await cp(at(root), copy(root), { recursive: true, filter: async path =>
+        (await lstat(path)).isDirectory() || inventory.some(pattern => pattern.test(relative(at(root), path))) });
       await rm(at(root), { recursive: true });
     }
     assert(!calls.includes("key/gen"));
