@@ -240,6 +240,11 @@ export async function startPrivatePlayback(scratch: string, runtime: string, boo
     assert(info.isSocket() && info.uid === process.getuid!() && (info.mode & 0o777) === 0o600);
   } catch (error) { server.close(); throw error; }
   return {
+    reader() {
+      if (!active || active.signal.aborted || shutdown.signal.aborted) return;
+      return active;
+    },
+    retire() { shutdown.abort(); },
     start(signal: AbortSignal) {
       worker = supervise(AbortSignal.any([signal, shutdown.signal]));
     },

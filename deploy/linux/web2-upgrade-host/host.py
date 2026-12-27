@@ -175,6 +175,89 @@ def writer_digest(path):
         return None
 
 
+def private_units(h, stage, pins):
+    reason = "private_live_playback_unavailable"
+    for name, pin in pins.items():
+        h.get(stage / name, pin, reason)
+
+    def trusted(path, directory=False):
+        info = path.lstat()
+        require(info.st_uid == 0 and not info.st_mode & 0o022 and path.resolve(strict=True) == path and
+                (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1), reason)
+
+    config = Path("/etc/pirate-live-author") / h.id / "private-author.json"
+    root = Path("/opt/pirate-live-author") / h.id
+    control = Path("/run/pirate-live-author") / h.id / "author.sock"
+    for directory in (*config.parents, *control.parents, *root.parents, root):
+        trusted(directory, True)
+    trusted(config)
+    require(writer_digest(config) == pins[config.name], reason)
+    files = json.loads(config.read_bytes())["bootstrap"]["files"]
+    seen = set()
+    def failed(error):
+        raise error
+    for folder, dirs, names in os.walk(root, onerror=failed):
+        for name in dirs:
+            trusted(Path(folder, name), True)
+        for name in names:
+            path = Path(folder, name)
+            trusted(path)
+            key = str(path.relative_to(root))
+            require(writer_digest(path) == files[key], reason)
+            seen.add(key)
+    require(seen == files.keys() and {"toolchain/node", "source/deploy/bee-writer/private-live-author.ts"} <= seen, reason)
+    info = control.lstat()
+    require(stat.S_ISSOCK(info.st_mode) and info.st_uid == 1000 and info.st_nlink == 1 and
+            stat.S_IMODE(info.st_mode) == 0o600 and any(row.split()[3:] and row.split()[3:6] == ["00010000", "0001", "01"]
+            and row.split()[7:] == [str(control)] for row in Path("/proc/net/unix").read_text().splitlines()), reason)
+    for stem, name in (("pirate-live", "private-live-units.json"), ("pirate-live-author", "private-author-units.json")):
+        pair = json.loads(h.get(stage / name, pins[name], reason))
+        sock = stem + ".socket"
+        require(h.show(sock, "ActiveState") == "active" and h.show(sock, "SubState") == "listening", reason)
+        instances = h.run(["/usr/bin/systemctl", "list-units", "--plain", "--no-legend", "--state=running",
+                           stem + "@*.service"]).stdout.decode().splitlines()
+        instance, = (line.split()[0] for line in instances if line.strip())
+        require(instance.startswith(stem + "@") and instance.endswith(".service"), reason)
+        for unit, fragment, key in ((sock, sock, "socket"), (instance, stem + "@.service", "service")):
+            path = SYSTEM / fragment
+            trusted(path)
+            require(path.read_bytes() == pair[key].encode() and h.show(unit, "FragmentPath") == str(path)
+                    and h.show(unit, "NeedDaemonReload") == "no" and not h.show(unit, "DropInPaths"), reason)
+
+
+def private_proofs(h, generation):
+    incompatible, unavailable = "private_live_writer_incompatible", "private_live_playback_unavailable"
+    expected = h.done.get("release", {}).get("writerFiles") or {}
+    require(set(expected) == set(WRITER_FILES), incompatible)
+    try:
+        journal = json.loads((SETUP / h.id / "steps.json").read_bytes())
+        stage, pins = journal["prepare"]["host"], journal["playback"]["files"]
+        require(stage == journal["playback"]["host"] and set(pins) == {
+            "private-live.json", "private-live-units.json", "private-author.json", "private-author-units.json"
+        } and all(HEX.fullmatch(pin) for pin in pins.values()), unavailable)
+        private_units(h, Path(stage), pins)
+        answer = h.helper("private-playback", current=h.facts["service"], stage=stage, pins=pins,
+                          originalBootstrap=str(KEYS / h.id / "signed/bootstrap.json"), generation=generation,
+                          liveSha256=h.facts["primaryPlacement"]["liveSha256"], writerFiles=expected)
+    except (Stop, OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+        raise Stop(unavailable) from None
+    require(answer != {"code": incompatible}, incompatible,
+            next="Keep the current writer. This release cannot use the same writer on upgrade and return.")
+    require(isinstance(answer, dict) and set(answer) == {"code", "application", "reader"} and answer["code"] is None
+            and all(isinstance(answer[k], str) and HEX.fullmatch(answer[k]) for k in ("application", "reader"))
+            and answer["application"] != answer["reader"], unavailable)
+    return [answer["application"], answer["reader"]]
+
+
+def check_private_boot(h, stage):
+    facts = h.facts or {}
+    if facts.get("hostnameMode") == "hns-primary" and facts.get("writer") == "here":
+        generation = facts["nextGeneration" if stage == "done" else "generation"]
+        fresh = private_proofs(h, generation)
+        require(h.done.get("privateBoot") and not set(fresh).intersection(h.done["privateBoot"]),
+                "private_live_playback_unavailable", 5)
+
+
 def local_listening(port):
     try:
         with socket.socket() as s:
@@ -330,6 +413,8 @@ class Host(Machine):
     def save_stage(self, stage):
         """Going back uses up the owner's approval, in the same write. The page
         takes an approval in its folder for done, so each attempt has its own."""
+        if stage in ("done", "rolled_back"):
+            check_private_boot(self, stage)
         if stage == "rolled_back":
             self.drop("candidate")
             self.done.pop("stopped", None)
@@ -553,23 +638,7 @@ class Host(Machine):
                   "sudo /usr/bin/python3 -I -B install-writer.py /etc/pirate-writer/choices.json .")
         expected = self.done.get("release", {}).get("writerFiles") or {}
         if self.facts.get("hostnameMode") == "hns-primary":
-            # Refuse an incompatible shipment before suggesting a writer
-            # replacement. Either boot will still use the first peer's pins.
-            incompatible = "private_live_writer_incompatible"
-            unavailable = "private_live_playback_unavailable"
-            require(set(expected) == set(WRITER_FILES), incompatible)
-            try:
-                stage = json.loads((SETUP / self.id / "steps.json").read_bytes())["prepare"]["host"]
-                answer = self.helper("private-playback", current=self.facts["service"], stage=stage,
-                                     originalBootstrap=str(KEYS / self.id / "signed/bootstrap.json"),
-                                     generation=self.facts["generation"], liveSha256=self.facts["primaryPlacement"]["liveSha256"],
-                                     writerFiles=expected)
-            except (Stop, OSError, ValueError, KeyError, TypeError):
-                raise Stop(unavailable) from None
-            require(answer != {"code": incompatible}, incompatible,
-                    next="Keep the current writer. This release cannot use the same writer on upgrade and return.")
-            require(answer == {"code": None}, unavailable,
-                    next="Check the installed playback configuration, playback right and known piece before repeating.")
+            self.done["privateBoot"] = private_proofs(self, self.facts["generation"])
         if set(expected) != set(WRITER_FILES) or any(writer_digest(WRITER_LIB / name) != expected[name] for name in WRITER_FILES):
             raise Stop("live_writer_outdated", cause="files_differ", command=update,
                        next="Update the storage writer on this server first, when no Live is running and no replay is still being prepared: "

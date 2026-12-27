@@ -259,6 +259,17 @@ class ComposeSteps(WriterSteps):
         key = {k: self.c[k] for k in ("communityKey",) if k in self.c}
         row = {"record": str(self.root / "public"), "inputs": str(self.state / "inputs"), "roles": str(self.keys / "roles"),
                "hostname": self.c["hostname"], **key}
+        if "hostnameMode" in self.c and "live" in self.c["features"]:
+            try:
+                site, = json.loads((self.h.writer_etc / "sites.json").read_bytes())
+                require(isinstance(site, dict) and site["serviceHash"] != site["playbackHash"]
+                        and site["id"] == self.id[:54].rstrip("-") and site["serviceIP"] == self.c["serverIpv4"]
+                        and site["allowedOrigins"] == ["https://" + self.c["hostname"]]
+                        and all(re.fullmatch("[0-9a-f]{64}", site[k]) and int(site[k], 16)
+                                for k in ("serviceHash", "playbackHash")), "live_writer_admission_changed")
+                row["serviceHash"] = site["serviceHash"]
+            except (OSError, KeyError, TypeError, ValueError):
+                raise Stop("hns_primary_live_refused") from None
         if self.c["drawingSender"]:
             row["drawing"] = {"directory": str(self.keys / "drawing"), "stateRoots": [str(self.state), str(self.release)]}
         if ("hnsHostname" in self.c or "hostnameMode" in self.c) and not self.brought("hns"):
@@ -460,6 +471,7 @@ class ComposeSteps(WriterSteps):
             site, = json.loads((etc / "sites.json").read_bytes())
             proxy = json.loads((etc / "public.json").read_bytes())
             probe = json.loads((etc / "playback-probe.json").read_bytes())
+            require(not os.path.lexists(self.state / "inputs/swarm-auth.txt"), "private_live_direct_token")
             writer = {"serviceIP": self.c["serverIpv4"], "serviceHash": made["swarmTokenSha256"],
                       "playbackHash": site["playbackHash"], "feedOwner": made["addresses"]["live-feed"]}
             expected = dict(writer, feedOwner=writer["feedOwner"].removeprefix("0x"), id=self.id[:54].rstrip("-"),
@@ -497,7 +509,8 @@ class ComposeSteps(WriterSteps):
         output = self.root / "public" / ("host-" + name)
         prior = self.done.get("prepare")
         require(prior is None or prior["host"] == str(output), "inputs_changed_after_prepare")
-        private = "playback" in facts and "returning" not in facts
+        private = "playback" in facts
+        require(not private or "returning" not in facts, "private_live_return_refused")
         pinned = self.done.get("playback")
         require(pinned is None or private and pinned["host"] == str(output), "inputs_changed_after_prepare")
         request = {
@@ -528,10 +541,12 @@ class ComposeSteps(WriterSteps):
             require(review.get("servicesSha256") == pin and review.get("communityId") == selected["communityId"]
                     and review.get("addresses") == selected["addresses"], reason)
             for name, field in (("provision.json", "provisionSha256"), ("private-live.json", "playbackSha256"),
-                                ("private-live-units.json", "playbackUnitsSha256")):
+                                ("private-live-units.json", "playbackUnitsSha256"),
+                                ("private-author.json", "authorSha256"), ("private-author-units.json", "authorUnitsSha256")):
                 require(files.get(name) and files[name] == review.get(field), reason)
             data = json.dumps([facts, pin, self.done["issuer"], self.done["identities"], saved], sort_keys=True)
-            expected = {"host": str(output), "digest": hashlib.sha256(data.encode()).hexdigest()}
+            expected = {"host": str(output), "digest": hashlib.sha256(data.encode()).hexdigest(),
+                        "files": {name: pin for name, pin in files.items() if name.startswith("private-")}}
             require(self.step("playback", lambda: expected) == expected, reason)
             if "attempts" in self.done or prior:
                 require(type(self.done.get("attempts")) is int and self.done["attempts"] == 1

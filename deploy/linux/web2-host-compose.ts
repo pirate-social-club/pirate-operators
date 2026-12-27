@@ -2,6 +2,7 @@
  * administrator's choices, the operator's public services file and facts that
  * setup measured on the host. The stock checks validate every part. Nothing
  * here signs, sends or contacts anything. */
+import { authorPaths } from "./private-live-service.ts";
 import assert from "node:assert/strict";
 import { readdir, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
@@ -22,7 +23,7 @@ import { canonicalDigest, readPrivateJSON } from "./installed-records.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
 import { publicIngressFrom, type PublicIngress } from "./public-ingress.ts";
 import { primaryAdmission, requireRegistrarPins, type PrimaryIdentity } from "./primary-admission.ts";
-import { requirePrivateWriter, type PrivateWriter } from "./web2-live-release.ts";
+import { refuseLegacyRight, requirePrivateWriter, type PrivateWriter } from "./web2-live-release.ts";
 import { requireCanonicalTrust } from "./shared-ingress.ts";
 import type { Web2HostAgentConfig } from "./web2-host-agent.ts";
 import { hostEnsMirror, hostMirrors, type HostEnsMirror } from "./web2-host-ens-mirror.ts";
@@ -223,7 +224,9 @@ export async function drawingRelease() {
 async function hostTarget(facts: HostFacts, bootstrap: Web2BootstrapRelease) {
   const { paths, installationId } = facts, release = bootstrap.root;
   const at = (...parts: string[]) => join(paths.state, ...parts);
-  const readOnly = [paths.plans, at("maintenance"), at("admission"), at("inputs"),
+  const privateLive = facts.primary && facts.features.includes("live");
+  if (privateLive) await refuseLegacyRight(at("inputs"));
+  const readOnly = [...(privateLive ? [authorPaths(installationId).control] : []), paths.plans, at("maintenance"), at("admission"), at("inputs"),
     ...(facts.drawing ? [join(paths.keys, "drawing")] : [])];
   const writable = [at("data"), at("native"), paths.runtime];
   return {
@@ -332,6 +335,7 @@ export async function composeHost(input: {
 }): Promise<HostFiles> {
   const { facts, identities, issuer, bootstrap } = input;
   if (Object.hasOwn(facts, "primary")) requireRegistrarPins();
+  assert(!facts.playback || !facts.returning, "private_live_return_refused");
   const { paths, ports, installationId, hostname } = facts;
   insist(facts.schema === "pirate.web2-host-facts/1" && identities.hostname === hostname, "host_setup_facts_invalid");
   refusePlaceholders(input.services);
@@ -363,8 +367,8 @@ export async function composeHost(input: {
     const selected = fields(chosen, ["hostWallet", "swarmNodeUrl", "swarmGatewayUrl",
       ...(paid ? ["paidOwner", "gnosisRpcUrls"] : ["postageBatchId"])]);
     live = { schema: "pirate.web2-live-policy/1", enabled: true, ...selected,
-      ...(facts.playback && { privateWriter: facts.playback.privateWriter }),
-      feedKeyFile: input_("live-feed.hex"), nodeAuthTokenFile: input_("swarm-auth.txt") };
+      ...(facts.playback ? { privateWriter: facts.playback.privateWriter } : { nodeAuthTokenFile: input_("swarm-auth.txt") }),
+      feedKeyFile: input_("live-feed.hex") };
     origins.push(selected.swarmNodeUrl, ...(paid ? selected.gnosisRpcUrls as string[] : []));
   }
 

@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { privateFile } from "./backend-state.ts";
 import { isIPv4 } from "node:net";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import type { Web2HostAdmission } from "./web2-profile-authority.ts";
 import type { Web2LaunchConfiguration } from "./web2-launch.ts";
@@ -268,7 +268,7 @@ export function validateWeb2LivePolicy(
     if (Object.hasOwn(raw, "privateWriter")) {
       const writer = raw.privateWriter as PrivateWriter;
       requirePrivateWriter(writer, writer?.serviceIP);
-      assert(selection.nodeAuthTokenFile);
+      assert(!Object.hasOwn(selection, "nodeAuthTokenFile"), "private_live_direct_token");
       const urls = [selection.swarmNodeUrl, selection.swarmGatewayUrl];
       assert(urls.every(url => new URL(url).origin === url && !new URL(url).port) && urls[0] !== urls[1]);
     }
@@ -350,8 +350,10 @@ export function applyWeb2LiveToGraph(
     );
   }
 
-  if (selectsPaidLive(selection) && selection.privateWriter)
+  if (selectsPaidLive(selection) && selection.privateWriter) {
     graph.privatePlayback = structuredClone(selection.privateWriter);
+    requirePrivateBindings(graph, selection.feedKeyFile);
+  }
   graph.applicationBindings = [
     ...graph.applicationBindings,
     { name: "LIVE_HOST_WALLET", text: hostWallet },
@@ -481,12 +483,41 @@ export function requireLiveContinuity(prior: Web2RuntimeBindingPolicy, next: Web
   }
 }
 
+export async function refuseLegacyRight(inputs: string) {
+  const { lstat } = await import("node:fs/promises");
+  await lstat(join(inputs, "swarm-auth.txt")).then(() => assert.fail("private_live_direct_token"),
+    (error: NodeJS.ErrnoException) => assert(error.code === "ENOENT", "private_live_direct_token"));
+}
+
+export const authorStore = "/var/lib/pirate-live-author";
+function requirePrivateBindings(graph: NativeGraph, feed: string) {
+  const legacy = join(dirname(feed), "swarm-auth.txt");
+  const safe = (path: string) => resolve(path) === path && path !== legacy &&
+    path !== authorStore && !path.startsWith(authorStore + "/");
+  const declared = [...graph.applicationBindings, ...graph.actors.flatMap(a => a.bindings)];
+  assert(safe(feed) && declared.every(b => b.name !== LIVE_NODE_AUTH_TOKEN_BINDING && (!b.file || safe(b.file))) &&
+    graph.secretBindings.every(b => b.name !== LIVE_NODE_AUTH_TOKEN_BINDING && safe(b.path)), "private_live_direct_token");
+}
+
+export function requirePrivateMounts(policy: Web2RuntimeBindingPolicy) {
+  for (const root of [policy.nativeRuntimeDirectory, policy.graph.releaseRoot,
+    ...(policy.target.stateRoot === undefined ? [] : [policy.target.stateRoot]),
+    ...policy.target.containers.flatMap(c => (c.mounts ?? []).flatMap(m => [m.source, m.target]))]) {
+    assert(root && resolve(root) === root && root !== "/" && root !== authorStore &&
+      !root.startsWith(authorStore + "/") && !authorStore.startsWith(root + "/"), "private_live_credential_mounted");
+  }
+}
+
 /** Sign only the Live bindings selected by the policy. No secret file is opened here. */
 export function requireLiveGraph(policy: Web2RuntimeBindingPolicy, graph: NativeGraph) {
   validateLiveTarget(policy);
   if (!policy.live?.enabled) {
     assertNoDirectLiveGraphBindings(graph);
     return;
+  }
+  if (selectsPaidLive(policy.live) && policy.live.privateWriter) {
+    requirePrivateBindings(graph, policy.live.feedKeyFile);
+    requirePrivateMounts(policy);
   }
   const expected = applyWeb2LiveToGraph({
     ...policy.graph, directoryRuntimeBinding: graph.directoryRuntimeBinding,
@@ -542,6 +573,12 @@ export async function verifyWeb2LiveSecretCustody(
   const secretLiveBindings = graph.secretBindings.filter((entry) =>
     entry.name.startsWith("LIVE_"),
   );
+  if (graph.privatePlayback) {
+    const feed = secretLiveBindings.find(b => b.name === LIVE_FEED_KEY_BINDING);
+    assert(feed && appLiveBindings.some(b => b.name === "LIVE_PAID_OWNER"), "private_live_paid_only");
+    requirePrivateBindings(graph, feed.path);
+    await refuseLegacyRight(dirname(feed.path));
+  }
   if (appLiveBindings.length === 0 && secretLiveBindings.length === 0) return;
 
   assert(

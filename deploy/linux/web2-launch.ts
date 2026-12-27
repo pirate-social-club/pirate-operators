@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { constants, existsSync, readFileSync } from "node:fs";
-import { open, readFile, realpath, rename } from "node:fs/promises";
+import { lstat, open, readFile, realpath, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { initializeWeb2Socket } from "./web2-initialize.ts";
@@ -57,8 +57,10 @@ import {
   web2TelegramUsesSpeechService,
 } from "./web2-telegram-release.ts";
 import { privateKeyToAccount } from "viem/accounts";
+import { connectAuthor, openAuthor } from "./private-live-author-launcher.ts";
+import { liveRecords } from "./private-live-installed.ts";
 import { startPrivatePlayback } from "./private-live-launcher.ts";
-import { verifyWeb2LiveSecretCustody } from "./web2-live-release.ts";
+import { refuseLegacyRight, verifyWeb2LiveSecretCustody } from "./web2-live-release.ts";
 import { verifyWeb2DrawingKeyCustody } from "./web2-drawing-key.ts";
 import { verifyWeb2PirateNamesSecretCustody } from "./web2-pirate-names-release.ts";
 import { assertStartAllowed } from "./maintenance-guard.ts";
@@ -849,6 +851,7 @@ async function launch(
       hash(await readFile(executable)) === release.files.workerd,
     "web2_native_binary_changed",
   );
+  let author: Awaited<ReturnType<typeof openAuthor>> | undefined;
   let playback: Awaited<ReturnType<typeof startPrivatePlayback>> | undefined;
   async function phase(mode: "initialize" | "serve") {
     progress.phase = mode;
@@ -862,19 +865,37 @@ async function launch(
     const bootId = randomBytes(32).toString("hex"), socket = join(scratch, mode + ".sock");
     if (placement && privateLive) {
       const setting = (name: string) => graph.applicationBindings.find(b => b.name === name)!.text!;
-      const secret = (name: string) => readPrivateText(graph.secretBindings.find(b => b.name === name)!.path, 4096);
+      const feedFile = graph.secretBindings.find(b => b.name === "LIVE_SWARM_FEED_PRIVATE_KEY")!.path;
+      const feedIdentity = async () => {
+        const { dev, ino, ctimeNs } = await lstat(feedFile, { bigint: true });
+        return [dev, ino, ctimeNs];
+      };
+      const pinned = await feedIdentity();
+      const reload = () => liveRecords(configPath, graph.stateRoots.configuration!, config.currentAdmissionFile);
+      const records = await reload();
+      assert.deepEqual(records.launch, config);
+      assert.deepEqual(records.record, signed);
+      if (upgradeRaw) {
+        assert.equal(nativeCanonical(JSON.parse(records.upgrade!)), upgradeRaw);
+        assert.deepEqual(JSON.parse(records.original!), original);
+      }
       const custody = async () => {
-        const feed = await secret("LIVE_SWARM_FEED_PRIVATE_KEY");
-        assert(privateKeyToAccount(feed as `0x${string}`).address.toLowerCase() === placement.feedOwner &&
-          hash(await secret("LIVE_SWARM_NODE_AUTH_TOKEN")) === placement.serviceHash, "private_live_custody_changed");
+        await refuseLegacyRight(dirname(feedFile));
+        const feed = await readPrivateText(feedFile, 4096);
+        assert(privateKeyToAccount(feed as `0x${string}`).address.toLowerCase() === placement.feedOwner, "private_live_custody_changed");
+        assert.deepEqual(await feedIdentity(), pinned);
         assert.equal((await admission()).generation, plan.generation, "private_live_generation_changed");
+        assert.deepEqual(await reload(), records);
       };
       await custody();
-      playback = await startPrivatePlayback(scratch, config.privateRuntimeDirectory, bootId, {
+      const identity = {
         ...privateLive, hostInstallationId: plan.installationId, durableScope: plan.durableScope,
         nodeUrl: setting("LIVE_SWARM_NODE_URL"), gatewayUrl: setting("LIVE_SWARM_GATEWAY_URL"),
         paidOwner: setting("LIVE_PAID_OWNER"), hostWallet: setting("LIVE_HOST_WALLET"),
-      }, placement, custody);
+      };
+      author = await openAuthor(await connectAuthor(plan.installationId), { ...identity, bootId }, records, custody);
+      playback = await startPrivatePlayback(scratch, config.privateRuntimeDirectory, bootId, identity, placement, author.custody);
+      await author.listen(scratch, playback);
     }
     const file = join(scratch, mode + ".capnp");
     const communitySpeech =
@@ -890,7 +911,7 @@ async function launch(
     await writeExclusive(
       file,
       renderFullNativeConfig(
-        privateLive ? { ...graph, secretBindings: graph.secretBindings.filter(b => b.name !== "LIVE_SWARM_NODE_AUTH_TOKEN") } : graph,
+        graph,
         mode,
         bootId,
         nativeOriginalFile,
@@ -901,7 +922,7 @@ async function launch(
         communityDanceRenderer,
         nativeUpgradeFile,
         graph.stateRoots.configuration!,
-        privateLive && { ...privateLive, bootLocal: true },
+        privateLive && { ...privateLive, bootLocal: true, author: true },
       ),
     );
     await syncDirectory(scratch);
@@ -1047,11 +1068,13 @@ async function launch(
       await current("post-ready", mode === "serve"
         ? (authenticate, wait) => waitBesideWeb2App(authenticate, terminal, wait)
         : undefined);
+      await author?.custody();
       progress.step = "readback";
       await writeExclusive(
         join(scratch, mode + "-readback.json"),
         JSON.stringify({
           installationId: plan.installationId,
+          ...(privateLive && { generation: plan.generation, originalDigest: privateLive.originalDigest }),
           planDigest: canonicalDigest(plan),
           artifactDigest: release.artifactDigest,
           ...(activePrivatePractice
@@ -1135,7 +1158,7 @@ async function launch(
     // The real idempotent initializer checks the retained ledger/original on every
     // boot before queue/scheduler ingress opens. It does not reset application data.
     await phase("initialize");
-    try { await phase("serve"); } finally { await playback?.close(); }
+    try { await phase("serve"); } finally { await Promise.all([author?.close(), playback?.close()]); }
   } catch (error) {
     if (active) {
       // Keep the actual owner reachable on uncertain cleanup. No fresh process,
