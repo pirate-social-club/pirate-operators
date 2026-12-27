@@ -223,8 +223,11 @@ export async function reconcileVideoPurchase(
   if (
     await db
       .prepare(
-        `SELECT 1 FROM funded_pins WHERE operation_id<>?
-    AND state<>'prepared' AND json_extract(intent_json,'$.uri')=?`,
+        `SELECT 1 FROM funded_pins WHERE operation_id<>? AND state<>'prepared'
+          AND ? IN (
+            json_extract(CASE WHEN json_valid(intent_json) THEN intent_json END,'$.uri'),
+            json_extract(CASE WHEN json_valid(result_json) THEN result_json END,'$.uri')
+          )`,
       )
       .bind(id, intent.uri)
       .first()

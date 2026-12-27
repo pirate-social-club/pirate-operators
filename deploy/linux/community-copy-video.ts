@@ -23,7 +23,7 @@ interface Purchase {
   address?: string;
   active: boolean;
   withdrawn?: boolean;
-  kept?: boolean;
+  postKept?: boolean;
   publishing?: boolean;
 }
 
@@ -67,7 +67,7 @@ function* purchases(db: DatabaseSync, config: VideoPinSite): Generator<Purchase>
       const scope = videoPinScope(config, source, role);
       yield { id: hashJson(scope), grant: hashJson({ ...scope, role: "video-post" }), role, source,
         intent: role === "hidden" ? undefined : post?.[role], withdrawn: row.state === "withdrawn",
-        kept: role !== "hidden" && post?.kept === "community_return" && !post.removed,
+        postKept: post?.kept === "community_return" && !post.removed,
         publishing: row.state === "publishing" && !post?.operation && !post?.transactionHash,
         active: !["withdrawn", "revoked", "expired"].includes(String(row.state)) };
     }
@@ -170,6 +170,9 @@ export async function saveReturnedPins(state: string, names: string[]) {
     const incomplete = () => save.run("*", "", "", "", null, 0, 0);
     if (missingKept || (names.includes("returned/placed.json") &&
       !pins.prepare("SELECT 1 FROM pin_returned_files WHERE operation_id='!'").get())) incomplete();
+    const outcomes = pins.prepare(`SELECT count(*) AS completed, count(k.operation_id) AS kept
+      FROM video_pin_removals r LEFT JOIN pin_removals_impossible k USING(operation_id)
+      WHERE r.operation_id IN (?,?) AND r.completed=1`);
     const kept = pins.prepare("INSERT OR IGNORE INTO pin_removals_impossible VALUES(?)");
     const closed = pins.prepare("INSERT OR IGNORE INTO video_pin_removals(operation_id,completed) VALUES(?,1)");
     // A later row cannot turn an earlier missing purchase into a dispatch.
@@ -195,10 +198,18 @@ export async function saveReturnedPins(state: string, names: string[]) {
           const { id, source, role, intent } = item;
           const lost = item.active && !!intent && !confirmed(item);
           if (lost && item.publishing && capture) capture.run(id, item.grant, canonical(intent), record.body.installationId);
-          if (item.kept) {
-            if (!names.includes(PIN_JOURNAL)) incomplete();
-            kept.run(id);
-            closed.run(id);
+          // The post says at least one file was kept. Trust the two completed
+          // outcomes when they agree with it, otherwise protect both possibilities.
+          if (item.postKept && role === "video") {
+            const manifest = hashJson(videoPinScope(record.body.draft.configuration, source, "manifest"));
+            const pair = outcomes.get(id, manifest);
+            if (pair?.completed !== 2 || !pair.kept) {
+              incomplete();
+              for (const operation of [id, manifest]) {
+                kept.run(operation);
+                closed.run(operation);
+              }
+            }
           }
           save.run(id, intent ? ipfsUri(intent.uri) : item.address ?? "", source, role, intent ? canonical(intent) : null,
             Number(lost), Number(!!item.withdrawn));
