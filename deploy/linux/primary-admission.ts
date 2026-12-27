@@ -216,6 +216,7 @@ export function acceptPrimaryApproval(p: PublicIngress, ids: PrimaryIdentity, va
       assert.equal(await readPrivateText(join(dir, committed(latest)), 64), hash(bytes), "hns_primary_approval_older");
       const prior = await readPrivateText(file, 8192).catch((error: NodeJS.ErrnoException) => {
         if (error.code !== "ENOENT") throw error;
+        return undefined;
       });
       if (prior !== bytes) {
         checkReplacement(prior, bytes, body.sequence);
