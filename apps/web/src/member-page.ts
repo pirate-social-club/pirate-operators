@@ -1,5 +1,6 @@
 // This is the only executable module in the packed document. Even the async
 // early reads and route hints wait for the first address check.
+import "./abort-signal-any.ts";
 import { addressBinary, addressPath, checkAddressAnswer } from "../../../packages/community/phone-address.ts";
 import { namedHost } from "../../../packages/community/named-host.ts";
 
@@ -13,12 +14,15 @@ let highest = revisionFloor;
 let stopped = false;
 let checking: Promise<void> | undefined;
 let expires = 0;
-let active = new AbortController();
+const active = new AbortController();
+let network = 0;
+let wake: (() => void) | undefined;
 
 function stop() {
   if (stopped) return;
   stopped = true;
   active.abort();
+  wake?.();
   window.dispatchEvent(new Event("pirate-address-lost"));
   try {
     sessionStorage.removeItem("pirate.named-member.token");
@@ -47,54 +51,89 @@ async function verify(signature: Uint8Array<ArrayBuffer>, bytes: Uint8Array<Arra
 }
 
 function floor() {
-  const seen = Number(localStorage.getItem(storageKey) ?? "0");
-  if (!Number.isSafeInteger(seen) || seen < 0) throw new Error("invalid_address_history");
-  return Math.max(highest, seen);
+  try {
+    const seen = Number(localStorage.getItem(storageKey));
+    if (Number.isSafeInteger(seen)) highest = Math.max(highest, seen);
+  } catch { /* A storage-blocked page still remembers its own highest revision. */ }
+  return highest;
 }
 
 async function prove() {
   if (location.protocol !== "https:" || !namedHost(location.hostname) || !Number.isSafeInteger(revisionFloor) || revisionFloor < 2) throw new Error("named_page_required");
   const nonce = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, "0")).join("");
-  const signal = active.signal;
-  const response = await fetch(origin + addressPath + "?nonce=" + nonce, {
-    mode: "cors", credentials: "omit", redirect: "error", cache: "no-store",
-    referrerPolicy: "no-referrer", signal: AbortSignal.timeout(10_000),
-  });
-  if (response.status !== 200 || response.redirected ||
+  let response: Response, text: string;
+  try {
+    response = await fetch(origin + addressPath + "?nonce=" + nonce, {
+      mode: "cors", credentials: "omit", redirect: "error", cache: "no-store",
+      referrerPolicy: "no-referrer", signal: AbortSignal.timeout(10_000),
+    });
+    if (response.status !== 200) return false;
+    text = await response.text();
+  } catch {
+    // A timeout, interrupted body or refused redirect says nothing about
+    // who holds the address. Keep the current document and try again.
+    return false;
+  }
+  if (response.redirected ||
       response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json" ||
       response.headers.get("cache-control") !== "no-store") throw new Error("invalid_address_response");
-  const value = await response.json();
+  // A proxy can also close a streamed body without a length to compare.
+  if (!text.trim() || (text.trimStart().startsWith("{") && !text.trimEnd().endsWith("}"))) return false;
+  const value = JSON.parse(text);
   const revision = await checkAddressAnswer(value, { origin, communityId, nonce, minimum: floor() }, verify);
-  signal.throwIfAborted();
   if (stopped || revision < floor()) throw new Error("stale_address");
   highest = revision;
-  localStorage.setItem(storageKey, String(highest));
-  expires = performance.now() + 30_000;
+  try { localStorage.setItem(storageKey, String(highest)); } catch { /* In memory only. */ }
+  return true;
+}
+
+// Every new service request waits on the same question. A network change
+// during a check requires a fresh nonce before that queue can be released.
+async function waitForAddress() {
+  let delay = 500;
+  while (!stopped) {
+    const before = network;
+    const confirmed = await prove();
+    if (before !== network) continue;
+    if (confirmed) {
+      expires = performance.now() + 30_000;
+      return;
+    }
+    if (status.isConnected) message.textContent = "This community cannot be reached.";
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, delay);
+      wake = () => { clearTimeout(timer); resolve(); };
+    });
+    wake = undefined;
+    delay = Math.min(delay * 2, 30_000);
+  }
+  throw new Error("address_unavailable");
 }
 
 function confirmAddress(force = false): Promise<void> {
   if (stopped) return Promise.reject(new Error("address_unavailable"));
   if (checking) return checking;
   if (!force && performance.now() < expires) return Promise.resolve();
-  checking = prove().catch(error => { stop(); throw error; }).finally(() => { checking = undefined; });
+  checking = waitForAddress().catch(error => { stop(); throw error; }).finally(() => { checking = undefined; });
   return checking;
 }
 
 function changed() {
   if (stopped) return;
-  active.abort();
-  active = new AbortController();
+  network++;
+  wake?.();
   void confirmAddress(true).catch(stop);
 }
 
-// Both copies of the service client use this guard. Recheck before sending
-// anything private, and discard replies that crossed a network change.
+// A recheck never cancels an upload already in flight. Only a false proof
+// or the caller's own cancellation can abort a running request.
 const guarded: NonNullable<Window["pirateAddressGuard"]> = async (send, input, options) => {
   const request = new URL(String(input));
   if (request.origin !== origin) throw new Error("unexpected_member_service");
   const signal = active.signal;
   await confirmAddress(request.pathname.startsWith("/api/named/"));
   signal.throwIfAborted();
+  options?.signal?.throwIfAborted();
   try {
     const response = await send(input, { ...options, signal: options?.signal
       ? AbortSignal.any([signal, options.signal]) : signal });
@@ -107,11 +146,11 @@ const guarded: NonNullable<Window["pirateAddressGuard"]> = async (send, input, o
         throw new Error("wrong_community");
       }
     }
-    if (!response.ok) await confirmAddress(true);
+    if (!response.ok) void confirmAddress(true).catch(stop);
     signal.throwIfAborted();
     return response;
   } catch (error) {
-    if (!signal.aborted && !options?.signal?.aborted) await confirmAddress(true);
+    if (!signal.aborted && !options?.signal?.aborted) void confirmAddress(true).catch(stop);
     throw error;
   }
 };
@@ -145,7 +184,7 @@ setInterval(() => {
   if (!document.hidden && !stopped) void confirmAddress().catch(stop);
 }, 30_000);
 addEventListener("online", changed);
-addEventListener("offline", stop);
+addEventListener("offline", changed);
 addEventListener("pageshow", event => { if (event.persisted) changed(); });
 addEventListener("storage", event => { if (event.key === storageKey && Number(event.newValue) > highest) changed(); });
 document.addEventListener("visibilitychange", () => { if (!document.hidden) changed(); });

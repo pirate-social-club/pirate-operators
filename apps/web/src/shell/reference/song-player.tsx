@@ -1,3 +1,4 @@
+import { createMemberPicture } from "../../live/member-picture.ts";
 // Independently owned source copy. src/features/posts/song-player/song-player.tsx @ c7cb87835a1858a1955c820b03d566365e6d42db
 // Adapter differences: docs/archive/lanes/v1/v1-shell-owner-correction-20261111.md.
 // Central controls/captured identity: docs/archive/lanes/v1/v1-shell-player-controls-20261111.md.
@@ -94,9 +95,10 @@ function SongTileControls(props: {
   readonly onRetry: () => void;
 }) {
   const [failedArtworkSrc, setFailedArtworkSrc] = createSignal<string>();
+  const picture = createMemberPicture(() => props.artworkSrc);
   const visibleArtworkSrc = () =>
-    props.artworkSrc && failedArtworkSrc() !== props.artworkSrc
-      ? props.artworkSrc
+    picture() && failedArtworkSrc() !== picture()
+      ? picture()
       : undefined;
   const showScrubber = () =>
     props.active &&
@@ -129,6 +131,7 @@ function SongTileControls(props: {
                 alt=""
                 aria-hidden="true"
                 class="size-full object-cover"
+                crossorigin={src().startsWith("blob:") ? "anonymous" : undefined}
                 loading={props.listed ? "lazy" : undefined}
                 src={src()}
                 onError={() => setFailedArtworkSrc(src())}

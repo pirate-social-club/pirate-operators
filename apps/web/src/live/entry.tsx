@@ -1,3 +1,4 @@
+import { createMemberPicture } from "./member-picture.ts";
 import { communityOrigin, configureNamedMember, expectedCommunityId, forgetNamedSession, keepNamedSession, memberFetch, memberGeneration, publicService, resumeNamedSession } from "./member-service.ts";
 import "../abort-signal-any.ts";
 import { askBeforeLeaving, liveHolds } from "./live-hold.ts";
@@ -265,8 +266,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const initialPractice = activityRoute(new URL(location.href));
   const initialDance = danceRoute(new URL(location.href));
   const [name, setName] = createSignal(""),
-    [communityAvatar, setCommunityAvatar] = createSignal<string>(),
-    [communityCover, setCommunityCover] = createSignal<string>(),
+    [avatarPath, setCommunityAvatar] = createSignal<string>(),
+    [coverPath, setCommunityCover] = createSignal<string>(),
     [description, setDescription] = createSignal(""),
     [reportUrl, setReportUrl] = createSignal<string>(),
     [telegramBot, setTelegramBot] = createSignal<string>(),
@@ -504,11 +505,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         ? { kind: "sing" as const, ...sing }
         : null;
   });
-  const learningArtwork = () => {
+  const communityAvatar = createMemberPicture(avatarPath);
+  const communityCover = createMemberPicture(coverPath);
+  const learningArtwork = createMemberPicture(() => {
     const postId = learningRoute()?.postId;
     const song = feed()?.posts.find((post) => post.manifest.postId === postId);
     return song && memberSongArtworkSrc(song);
-  };
+  });
   const learningAccount = createMemo(() =>
     settling() ? null : (session()?.mossAddress ?? null),
   );
@@ -1751,10 +1754,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setReportUrl(typeof community.reportUrl === "string" ? community.reportUrl : undefined);
     setTelegramBot(community.telegramBot);
     setCommunityAvatar(
-      !publicService && community.avatarUrl === "/api/public/community/avatar.jpg" ? community.avatarUrl : undefined,
+      community.avatarUrl === "/api/public/community/avatar.jpg" ? community.avatarUrl : undefined,
     );
     setCommunityCover(
-      !publicService && community.coverUrl === "/api/public/community/cover.jpg" ? community.coverUrl : undefined,
+      community.coverUrl === "/api/public/community/cover.jpg" ? community.coverUrl : undefined,
     );
     setDescription(
       typeof community.description === "string" ? community.description : "",
@@ -3354,6 +3357,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       art: undefined,
     };
   });
+  const signInArtwork = createMemberPicture(() => practiceSignIn()?.art?.src);
   /** One function for as long as the app runs: the page mounts it once, so that
    * the videos keep their place while the songs around them change. */
   const publicFeed = () => (
@@ -3553,7 +3557,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               exitLabel={screen().exitLabel}
               onExit={screen().exit}
               art={screen().art !== undefined}
-              artworkSrc={screen().art?.src}
+              artworkSrc={signInArtwork()}
               title={screen().title}
               ctaLabel={screen().button}
               busy={busy() || settling()}

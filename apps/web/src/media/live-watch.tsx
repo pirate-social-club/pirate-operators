@@ -1,3 +1,5 @@
+import { publicService } from "../live/member-service.ts";
+import { phoneRead } from "../../../../packages/community/member-reads.ts";
 import { publicReport } from "../../../../packages/community/public-report.ts";
 import Hls from "hls.js";
 import { createEffect, createMemo, createSignal, Match, onCleanup, Show, Switch } from "solid-js";
@@ -384,7 +386,9 @@ export function LiveWatchPage(props: {
     playbackAccepted = false;
     video.autoplay = !viewerPaused;
     document.addEventListener("visibilitychange", onVisibilityChange);
-    const source = `/api/public/live/${current.postId}/${current.playlistPath}`;
+    const path = `/api/public/live/${current.postId}/${current.playlistPath}`;
+    if (publicService && phoneRead(path) !== "playlist") return notePlaybackFailure();
+    const source = publicService + path;
     if (Hls.isSupported()) {
       const player = new Hls({
         enableWorker: true,
@@ -528,6 +532,7 @@ export function LiveWatchPage(props: {
         media.removeEventListener("loadeddata", onLoadedData);
         media.removeEventListener("error", onNativeError);
       };
+      if (publicService) media.crossOrigin = "anonymous";
       media.src = source;
       ensurePlayback();
       return;
