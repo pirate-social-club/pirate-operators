@@ -76,3 +76,23 @@ test("a page from before says why drawings cannot start", async () => {
   await vi.waitFor(() => expect(button("Not yet")).toBeUndefined());
   expect(button("Start drawings")).toBeUndefined();
 });
+
+test("before opening broadcasts the owner sees that the copy can omit later orders even with no notices", async () => {
+  open([{ held: ["broadcasts"], drawings: [] }]);
+  await vi.waitFor(() => expect(button("Start broadcasts")).toBeDefined());
+  expect(document.body.textContent).toContain("Live orders placed after this copy may be missing.");
+  button("Start broadcasts")!.click();
+  await vi.waitFor(() => expect(button("Not yet")).toBeDefined());
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Don’t ask anyone to pay again.");
+});
+
+test("the return review distinguishes spent storage from an uncertain start on the same writer", async () => {
+  const payer = "0x" + "ab".repeat(20);
+  open([{ held: [], drawings: [], lostLives: [
+    { payer, paid: true, orderRef: "0x" + "1".repeat(64), spent: true },
+    { payer, paid: true, orderRef: "0x" + "2".repeat(64) },
+  ] }]);
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Publication was confirmed."));
+  expect(document.body.textContent).toContain("The copy can’t show whether this storage was used.");
+  expect(document.body.textContent).not.toContain("storage belonged to the old server");
+});
