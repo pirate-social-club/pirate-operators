@@ -132,7 +132,7 @@ function finishSnapshot(name: string, target: string) {
  * unfinished uploads, old videos and old recordings, and keeps the rows of some of
  * them. It marks an old video once the owner's storage has confirmed that it has it. It removes the original of a video while it posts it, before the row says so. */
 const STORED: [tables: string[], query: string][] = [
-  [["media_submissions"], "SELECT object_key AS key, object_key AS object FROM media_submissions WHERE upload_state IN ('uploaded','sealed')"],
+  [["media_submissions"], "SELECT object_key AS key, object_key AS object, audio_bytes, object_etag FROM media_submissions WHERE upload_state IN ('uploaded','sealed')"],
   [["media_stems"], "SELECT object_key AS key, object_key AS object FROM media_stems WHERE state='sealed'"],
   [["publication_jobs", "media_submissions"], `SELECT key, key AS object FROM (
     SELECT 'song-artwork/'||json_extract(j.authority_json,'$.communityId')||'/'||s.post_id||'/'||json_extract(j.authority_json,'$.artwork.version') AS key
@@ -200,14 +200,18 @@ const registrationReads = (record: Buffer | undefined) => reads(() => returnedJo
 /** Missing objects and the paid orders that still need their captured setup. */
 function requiredMedia(application: string, index: Set<string>, now: number) {
   const db = new DatabaseSync(application, { readOnly: true }), gone = new Set<string>();
+  const masters = new Map<string, { size: number; etag: string }>();
   const orders = new Map<string, PaidSetupScope>();
   try {
     const has = (table: string) => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) !== undefined;
     for (const [tables, query] of STORED) {
       if (!tables.every(has)) continue;
       const values: Record<string, number> = query.includes(":now") ? { now } : {};
-      for (const row of db.prepare(query).iterate(values))
+      for (const row of db.prepare(query).iterate(values)) {
         if (!index.has(String(row.key))) gone.add(String(row.object));
+        else if ("audio_bytes" in row)
+          masters.set(String(row.key), { size: Number(row.audio_bytes), etag: String(row.object_etag) });
+      }
     }
     if (has("live_paid_orders") && has("live_broadcasts")) {
       const paid = db.prepare(`SELECT community_id AS communityId, setup_id AS setupId, account_id AS accountId, owner
@@ -228,7 +232,7 @@ function requiredMedia(application: string, index: Set<string>, now: number) {
       }
     }
   } finally { db.close(); }
-  return { unnamed: [...gone], orders };
+  return { unnamed: [...gone], masters, orders };
 }
 
 type InstalledPlan = () => Promise<ReturnMigrationPlan>;
@@ -322,7 +326,7 @@ function blobs(db: DatabaseSync, setupKeys: Map<string, string>) {
     const id = String(row.id), object = String(row.key);
     // Setups are single writes. A part of an unfinished upload cannot replace one.
     if (i < whole.length && /^live\/[^/]+\/setup\//.test(object)) setupKeys.set(id, object);
-    return [id, { object, size: Number(row.size), md5: String(row.md5) }] as const;
+    return [id, { object, size: Number(row.size), md5: String(row.md5), whole: i < whole.length }] as const;
   });
   assert(rows.every(([id]) => /^[0-9a-f]{1,128}$/.test(id)), "copy_object_index_invalid");
   return rows;
@@ -494,7 +498,7 @@ export async function writeCommunityCopy(input: {
       const { databases, files, blobFolders, leftOut } = await scan();
       if (round > 1) await room();
       const { held, release } = holdMoment(databases);
-      let named: Map<string, { object: string; size: number; md5: string }>, stored: Set<string>;
+      let named: Map<string, { object: string; size: number; md5: string; whole: boolean }>, stored: Set<string>;
       try {
         setupKeys.clear();
         named = new Map(held.filter(row => row.name.startsWith(`state/${OBJECTS}/`)).flatMap(row => blobs(row.db, setupKeys)));
@@ -523,7 +527,7 @@ export async function writeCommunityCopy(input: {
       const appCopy = join(work, String(application[0]![0]));
       // Without the disk of the media the store makes a new index at the first request, and
       // the site soon fills it again. Only the community's own rows say what was in the old one.
-      const { unnamed, orders } = requiredMedia(appCopy, stored, Date.now());
+      const { unnamed, masters, orders } = requiredMedia(appCopy, stored, Date.now());
       const indexGone = !databases.some(row => row.name.startsWith(`state/${OBJECTS}/`)) && (blobFolders.length > 0 || unnamed.length > 0);
 
       await writer.file(STEPS, input.steps.length, [input.steps]); count++;
@@ -546,11 +550,20 @@ export async function writeCommunityCopy(input: {
       for (let blob; (blob = late.shift());) await addBlob(blob.id, blob);
       await refuseUnfinished(state); // One can have begun without the lock of setup.
       // A damaged file is copied as it is, because it is all there is.
-      const notComplete = [...new Map([...named].flatMap(([id, { object, size: length, md5 }]): [string, string][] =>
-        lost(id) ? [[object, "its file is missing on the server"]]
-          : lengths.get(id) !== length ? [[object, "its file has another length than the index says"]]
-          : /^[0-9a-f]{32}$/.test(md5) && digests.get(id) !== md5 ? [[object, "its file has other content than the index says"]] : []))]
-        .map(([object, reason]) => ({ object, reason }));
+      const damagedMedia = new Map<string, string>();
+      for (const [id, { object, size, md5, whole }] of named) {
+        if (lost(id)) damagedMedia.set(object, "its file is missing on the server");
+        else if (lengths.get(id) !== size) damagedMedia.set(object, "its file has another length than the index says");
+        else if (/^[0-9a-f]{32}$/.test(md5) && digests.get(id) !== md5)
+          damagedMedia.set(object, "its file has other content than the index says");
+        // A master is one acknowledged PUT. A part or a replacement at its key cannot stand in for it.
+        const master = masters.get(object);
+        if (master && whole && size > 0 && size === master.size && md5 === master.etag && digests.get(id) === md5)
+          masters.delete(object);
+      }
+      for (const object of masters.keys()) if (!damagedMedia.has(object))
+        damagedMedia.set(object, "the indexed audio is missing or differs from the accepted recording");
+      const notComplete = [...damagedMedia].map(([object, reason]) => ({ object, reason }));
       if (indexGone) notComplete.push({ object: `state/${OBJECTS}`, reason: "the index of all media is missing on the server" });
       for (const object of unnamed) notComplete.push({ object, reason: "the site's index of media does not name it" });
       for (const [id, object] of setupKeys) {
