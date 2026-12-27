@@ -335,3 +335,23 @@ test("failed removal reports the error and leaves a serving owner that can retry
   await owner.close();
   assert(!existsSync(socketPath));
 });
+
+test("aborting sixteen reads releases capacity even if the source never settles", { timeout: 10_000 }, async t => {
+  const { start, wire } = fixture(t);
+  const full = Promise.withResolvers<void>(), empty = Promise.withResolvers<void>();
+  let active = 0;
+  await start(identity, async (path, signal) => {
+    if (path === chunk) return new Response("available");
+    if (++active === 16) full.resolve();
+    signal.addEventListener("abort", () => { if (--active === 0) empty.resolve(); }, { once: true });
+    return new Promise<Response>(() => {});
+  });
+  const stop = new AbortController();
+  const pending = Promise.allSettled(Array.from({ length: 16 }, () => wire(media, "GET", {}, stop.signal)));
+  await full.promise;
+  assert.equal((await wire(chunk)).status, 429);
+  stop.abort();
+  await pending;
+  await empty.promise;
+  assert.equal((await wire(chunk)).status, 200);
+});
