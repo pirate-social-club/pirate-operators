@@ -1,4 +1,4 @@
-import { openPrimaryRecheck, type PrimaryRecheckView } from "./web2-primary-recheck.ts";
+import { openPrimaryRecheck, readPrimaryRecheck, type PrimaryRecheckView } from "./web2-primary-recheck.ts";
 import {
   acceptPrimaryApproval, primaryAdmission, primaryIdentity, primaryRecheckFile, primarySequence,
   requireCanonicalTrust, type PrimaryIdentity, type PrimaryRefusal,
@@ -567,8 +567,12 @@ export async function createWeb2Setup(
       journal.plan?.config.communityId === ids.communityId && journal.plan.config.installationId === ids.installationId,
       "hosted_status_context_changed", 409);
     const sequence = primarySequence(ingress, ids, approval);
-    insist(sequence >= Math.max(retained?.sequence ?? 0, recheck?.minimum() ?? 0), "hns_primary_approval_older");
+    insist(sequence >= (retained?.sequence ?? 0), "hns_primary_approval_older");
     try {
+      // A failed open leaves no live queue. Read its bound minimum before
+      // accepting either a fresh status or a deferred reply, without creating a file.
+      const minimum = recheck?.minimum() ?? (await readPrimaryRecheck(ingress, journal, ids)).minimum;
+      insist(sequence >= minimum, "hns_primary_approval_older");
       await acceptPrimaryApproval(ingress, ids, approval);
     } catch (error) {
       const reason = error instanceof Error ? error.message : "";
@@ -603,17 +607,30 @@ export async function createWeb2Setup(
         // Retry the same signed bytes through normal intake even if the
         // next status is absent or stale. Never dispatch while unresolved.
         try { await receiveApproval(ids, retained.retry); }
-        catch { deliveryFault = "hns_primary_approval_damaged"; }
+        catch (error) {
+          if (error instanceof Error && error.message === "hns_primary_approval_older") {
+            // A recovered queue can supersede a reply held during the outage.
+            retained = undefined;
+            deliveryFault = "hns_primary_approval_older";
+          } else deliveryFault = "hns_primary_approval_damaged";
+        }
       }
       let floor = 0;
       primaryApproval = await primaryAdmission(ingress, ids, false, sequence => { floor = sequence; }) ?? undefined;
       if (primaryApproval || !installationReady()) primaryReady = false;
       if (primaryApproval) opening = undefined;
       if (!primaryApproval) {
+        let queued: boolean;
+        try {
+          queued = Boolean(recheck || opening) || (await readPrimaryRecheck(ingress, journal, ids)).present;
+        } catch {
+          primaryApproval = "hns_primary_approval_unreadable";
+          primaryReady = false;
+          return;
+        }
         retained = undefined;
         lastStatusQueue = undefined;
         const file = primaryRecheckFile(ingress);
-        const queued = recheck || opening || await file.read().catch(() => null);
         if (queued) deliveryFault = undefined;
         recheck = undefined;
         opening = undefined;

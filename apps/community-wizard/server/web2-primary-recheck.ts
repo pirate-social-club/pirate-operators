@@ -51,8 +51,7 @@ function retryTime(value: string | null, fallback: number) {
 
 /** This queue belongs to one local destination. Never resume the signature
  * on another address, leaf, enrollment, controller or directory. */
-export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids: PrimaryIdentity,
-  floor: number, now: () => number, fallback = 30000) {
+async function loadPrimaryRecheck(p: PublicIngress, journal: Journal, ids: PrimaryIdentity, floor: number) {
   const placement = requireCanonicalTrust(p);
   insist(placement && p.tls.kind === "hns-primary" && journal.plan && journal.request, "hns_primary_trust_unavailable");
   const { ipv4 } = placement;
@@ -61,7 +60,7 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
   const binding = hashJson({ fixed, placement, leaf: p.tls.entrance.tlsCertSha256,
     controller: journal.request.controller, directory: profile.directory, chainId: profile.chainId });
   const file = primaryRecheckFile(p);
-  let saved: Saved = { binding, sequence: floor, state: "required", request: null, retryAt: 0, newest: 0 };
+  let saved: Saved | undefined;
   const loaded = await file.read();
   if (loaded !== null) {
     const row = object(loaded);
@@ -87,9 +86,25 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
     }
   }
 
+  return { file, binding, fixed, ipv4, profile, saved, present: loaded !== null };
+}
+
+function minimum(saved: Saved) {
+  return Math.max(saved.sequence, saved.newest);
+}
+
+export async function readPrimaryRecheck(p: PublicIngress, journal: Journal, ids: PrimaryIdentity) {
+  const { saved, present } = await loadPrimaryRecheck(p, journal, ids, 0);
+  return { present, minimum: saved ? minimum(saved) : 0 };
+}
+
+export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids: PrimaryIdentity,
+  floor: number, now: () => number, fallback = 30000) {
+  const { file, binding, fixed, ipv4, profile, saved: loaded } = await loadPrimaryRecheck(p, journal, ids, floor);
+  let saved: Saved = loaded ?? { binding, sequence: floor, state: "required", request: null, retryAt: 0, newest: 0 };
   // A status can supply the right approval before there is a signed request.
   // Preserve its sequence while the returned installation is still starting.
-  if (saved !== loaded) await file.write(saved);
+  if (!loaded) await file.write(saved);
   let verified = false;
   let supersededNonce: string | undefined;
   let challenge: ReturnType<typeof typed> | null = null;
@@ -204,7 +219,7 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
     floor, view, submit, prepareDispatch, deliver, mismatch, flushMismatch,
     unsent: () => saved.state === "unsent",
     superseded: (nonce: unknown) => nonce === supersededNonce,
-    minimum: () => Math.max(saved.sequence, saved.newest),
+    minimum: () => minimum(saved),
     pending: () => Boolean(saved.request),
     delay: () => saved.retryAt > Date.now() ? Math.min(600000, saved.retryAt - Date.now()) : fallback,
   };
