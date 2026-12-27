@@ -441,6 +441,8 @@ function memberCase(separate: boolean, first: "early" | "entry") {
     const audio = page.getByLabel("Audio for Tone", { exact: true });
     await expect.poll(() => audio.evaluate((el: HTMLAudioElement) => el.currentTime)).toBeGreaterThan(0);
     expect(ranges).toContain(catalogAudioPath);
+    await expect(page.getByRole("button", { name: /Retry comments|Retry change|Join to comment/ })).toHaveCount(0);
+    if (separate) expect(requests.some(path => path.includes("/engagement"))).toBe(false);
     const cover = page.locator("[data-song-player] img");
     if (service === site) {
       await expect(cover).toHaveAttribute("src", artwork);

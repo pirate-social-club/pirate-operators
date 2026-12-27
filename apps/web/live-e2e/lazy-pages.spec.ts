@@ -677,9 +677,11 @@ test("playing song continues uninterrupted without disappearing or restarting ac
   });
 
   await page.goto(`${site.origin}/#/community`);
-  await expect(page.locator(`[data-community-post="${POST_ID}"]`)).toBeVisible();
+  const post = page.locator(`[data-community-post="${POST_ID}"]`);
+  await expect(post).toBeVisible();
 
-  await page.getByRole("button", { name: `Play ${SONG_TITLE}`, exact: true }).click();
+  const player = post.locator(`[data-song-player="${POST_ID}"]`);
+  await player.getByRole("button", { name: `Play ${SONG_TITLE}`, exact: true }).click();
   const audio = page.getByLabel(`Audio for ${SONG_TITLE}`, { exact: true });
   await expect
     .poll(() =>
@@ -694,13 +696,12 @@ test("playing song continues uninterrupted without disappearing or restarting ac
   const initialAudioRequests = site.audioRequests();
 
   // Navigate to lazy Song detail page.
-  await page
-    .locator(`[data-community-post="${POST_ID}"]`)
+  await post
     .getByRole("link", { name: SONG_TITLE, exact: true })
     .click();
   await expect(page.locator('[data-public-post-state="content"]')).toBeVisible();
   await expect(
-    page.getByRole("button", { name: `Pause ${SONG_TITLE}`, exact: true }),
+    player.getByRole("button", { name: `Pause ${SONG_TITLE}`, exact: true }),
   ).toBeVisible();
 
   const onSong = await audio.evaluate((el: HTMLAudioElement) => ({
@@ -745,9 +746,9 @@ test("playing song continues uninterrupted without disappearing or restarting ac
   await page.evaluate(() => {
     location.hash = "#/community";
   });
-  await expect(page.locator(`[data-community-post="${POST_ID}"]`)).toBeVisible();
+  await expect(post).toBeVisible();
   await expect(
-    page.getByRole("button", { name: `Pause ${SONG_TITLE}`, exact: true }),
+    player.getByRole("button", { name: `Pause ${SONG_TITLE}`, exact: true }),
   ).toBeVisible();
   const afterReturn = await audio.evaluate((el: HTMLAudioElement) => ({
     same:

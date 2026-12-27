@@ -24,7 +24,7 @@ afterEach(() => {
 });
 
 const invalidated = ["logout", "different viewer", "new session", "different community", "different post", "gone"];
-test.each(["cancel", ...invalidated, "unverified", "verified"])(
+test.each(["cancel", ...invalidated, "unverified", "changed version", "verified"])(
   "a pending vote after verification: %s", async outcome => {
     const [viewer, setViewer] = createSignal<CommunitySessionView | null>({ authorId, csrf: "fixture" } as CommunitySessionView);
     const [community, changeCommunity] = createSignal(communityId);
@@ -32,9 +32,9 @@ test.each(["cancel", ...invalidated, "unverified", "verified"])(
     const [selected, select] = createSignal(postId);
     let release!: (verified: boolean) => void;
     const held = new Promise<boolean>(resolve => { release = resolve; });
-    const verify = vi.fn((_scope: { signal: AbortSignal }) => held);
+    const verify = vi.fn((_scope: { signal: AbortSignal; command?: unknown }) => held);
     const writes: unknown[] = [];
-    let access = "verify", reads = 0;
+    let access = "verify", reads = 0, voteVersion = 0;
     vi.stubGlobal("fetch", async (_path: string, options: RequestInit) => {
       if (options.method === "POST") {
         const command = JSON.parse(String(options.body));
@@ -43,7 +43,7 @@ test.each(["cancel", ...invalidated, "unverified", "verified"])(
       }
       reads++;
       return Response.json({ communityId, postId, viewer: { authorId, access }, score: 0,
-        viewerVote: null, voteVersion: 0, comments: [], commentCount: 0, nextCursor: null });
+        viewerVote: null, voteVersion, comments: [], commentCount: 0, nextCursor: null });
     });
     const host = document.createElement("div");
     document.body.append(host);
@@ -70,6 +70,7 @@ test.each(["cancel", ...invalidated, "unverified", "verified"])(
     if (invalidated.includes(outcome))
       expect(verify.mock.calls[0]![0].signal.aborted).toBe(true);
     access = outcome === "unverified" ? "verify" : "verified";
+    if (outcome === "changed version") voteVersion++;
     release(outcome !== "cancel");
     await new Promise(resolve => setTimeout(resolve, 0));
     flush();
@@ -77,6 +78,14 @@ test.each(["cancel", ...invalidated, "unverified", "verified"])(
       expect(reads).toBeGreaterThanOrEqual(3);
       expect(writes).toEqual([{ kind: "vote", vote: "up", commentId: null, version: 0,
         communityId, authorId, requestId: expect.any(String) }]);
+      expect(verify.mock.calls[0]![0].command).toEqual(writes[0]);
+      // A verified viewer alone cannot carry the approval over to another action.
+      host.querySelector<HTMLButtonElement>('button[aria-label="Downvote"]')!.click();
+      await vi.waitFor(() => expect(writes).toHaveLength(2));
+      expect(verify).toHaveBeenCalledTimes(2);
+      expect(verify.mock.calls[1]![0].command).toEqual(writes[1]);
+      expect(writes[1]).toMatchObject({ vote: "down", requestId: expect.any(String) });
+      expect(writes[1]).not.toMatchObject({ requestId: (writes[0] as { requestId: string }).requestId });
     } else expect(writes).toEqual([]);
   },
 );
@@ -84,10 +93,12 @@ test.each(["cancel", ...invalidated, "unverified", "verified"])(
 // A lost response can leave a committed comment behind. Cancellation or
 // re-verification must not send anything until the user retries the same command.
 test.each([false, true])("verify after a lost comment response before retrying the original request, refused retry: %s", async refused => {
+  const authorId = "0x" + (refused ? "d" : "e").repeat(64);
   const viewer = { authorId, csrf: "fixture" } as CommunitySessionView;
   const writes: string[] = [];
   let access = "verified";
-  const verify = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
+  const verify = vi.fn(async (_scope: { command?: unknown; signal: AbortSignal }) => true)
+    .mockResolvedValueOnce(true).mockResolvedValueOnce(false);
   vi.stubGlobal("fetch", async (_path: string, options: RequestInit) => {
     if (options.method === "POST") {
       writes.push(String(options.body));
@@ -123,13 +134,13 @@ test.each([false, true])("verify after a lost comment response before retrying t
   host.querySelector<HTMLButtonElement>('button[aria-label="Send comment"]')!.click();
   await vi.waitFor(() => expect(action("Verify")?.disabled).toBe(false));
   action("Verify")!.click();
-  await vi.waitFor(() => expect(verify).toHaveBeenCalledOnce());
+  await vi.waitFor(() => expect(verify).toHaveBeenCalledTimes(2));
   await vi.waitFor(() => expect(action("Verify")?.disabled).toBe(false));
   expect(action("Retry change")).toBeUndefined();
   access = "verified";
   action("Verify")!.click();
   await vi.waitFor(() => expect(action("Retry change")?.disabled).toBe(false));
-  expect(verify).toHaveBeenCalledTimes(2);
+  expect(verify).toHaveBeenCalledTimes(3);
   expect(input()?.value).toBe("  One comment  ");
   expect(input()?.readOnly).toBe(true);
   expect(writes).toHaveLength(1);
@@ -148,6 +159,7 @@ test.each([false, true])("verify after a lost comment response before retrying t
     action("Retry change")!.click();
   }
   await vi.waitFor(() => expect(input()?.value).toBe(""));
+  for (const [scope] of verify.mock.calls) expect(scope.command).toEqual(JSON.parse(writes[0]!));
   expect(writes).toEqual(refused ? [writes[0], writes[0], writes[0]] : [writes[0], writes[0]]);
 });
 

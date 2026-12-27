@@ -649,6 +649,111 @@ test("More detects a changed account cookie and keeps an uncertain reply with it
   expect(writes).toEqual([writes[0], writes[0]]);
 });
 
+// The song can become invisible on the first installation (404), or the
+// discussion route can disappear (405). Checking either outcome must only read.
+for (const status of [404, 405]) {
+  for (const outcome of ["lost", "503", "refused", "saved"]) {
+    test(`missing discussion after ${outcome} reply, GET ${status}`, async ({ page }) => {
+      const state = await serveAccounts(page);
+      state.signedInAs("first");
+      const writes: string[] = [];
+      let missing = false, failures = 0;
+      const error = status === 404 ? "public_song_not_found" : "method_not_allowed";
+      await page.route(accountsOrigin + post + "**", route => {
+        const request = route.request();
+        if (request.method() === "GET") {
+          if (missing) {
+            failures++;
+            return route.fulfill({ status, json: { error } });
+          }
+          const viewer = { authorId: state.currentAuthorId(), access: "verified" };
+          return route.fulfill({ json: { ...thread, viewer, nextCursor: "next" } });
+        }
+        writes.push(request.postData()!);
+        missing = writes.length === 1;
+        if (outcome === "lost" && writes.length === 1) return route.abort("failed");
+        if (outcome === "503" && writes.length === 1) return route.fulfill({ status: 503, json: {} });
+        if (outcome === "refused" || (outcome === "lost" && writes.length === 2)) {
+          missing = true;
+          return route.fulfill({ status, json: { error } });
+        }
+        return route.fulfill({ json: { requestId: request.postDataJSON().requestId, targetId: "saved" } });
+      });
+      await page.goto(accountSong);
+      const root = page.getByRole("textbox", { name: "Add a comment" });
+      const reply = page.getByRole("textbox", { name: "Add a reply" });
+      const button = (name: string) => page.getByRole("button", { name, exact: true });
+      const reload = button("Retry comments");
+      const retry = button("Retry change");
+      await root.fill("Different draft");
+      await button("Reply").click();
+      await reply.fill("Private reply");
+      await button("Send reply").click();
+      const notice = outcome === "saved" ? "Change saved." : outcome === "refused"
+        ? "Couldn’t save this change." : "Couldn’t confirm your change.";
+      const unavailable = async (count: number) => {
+        await expect.poll(() => failures).toBe(count);
+        await expect(reload).toBeEnabled();
+        await expect(page.getByText(notice, { exact: false })).toBeVisible();
+        for (const control of [root, reply, retry, button("More comments"), votes(page, "Fixture song"),
+          page.getByText("First verse")]) await expect(control).toHaveCount(0);
+      };
+      await unavailable(1);
+      await reload.click();
+      await unavailable(2);
+      expect(writes).toHaveLength(1);
+      expect(JSON.parse(writes[0]!)).toEqual({ kind: "comment", parentId: first.id, body: "Private reply",
+        communityId, authorId: verified.viewer.authorId, requestId: expect.any(String) });
+      missing = false;
+      if (status === 405) state.signedInAs("second");
+      await reload.click();
+      if (status === 405) {
+        await expect(root).toHaveValue("");
+        await expect(retry).toHaveCount(0);
+        await expect(page.getByText(notice, { exact: false })).toHaveCount(0);
+        await button("Reply").click();
+        await expect(reply).toHaveValue("");
+        state.signedInAs("first");
+        await button("More comments").click();
+      }
+      if (outcome === "saved") {
+        await expect(root).toHaveValue("Different draft");
+        await expect(retry).toHaveCount(0);
+        await button("Reply").click();
+        await expect(reply).toHaveValue("");
+        await expect(button("Send reply")).toBeDisabled();
+      } else {
+        await expect(reply).toHaveValue("Private reply");
+        if (outcome === "refused") {
+          await expect(reply).toBeEditable();
+          await expect(retry).toHaveCount(0);
+          await button("Cancel").click();
+          await expect(root).toHaveValue("Different draft");
+        } else {
+          await expect(retry).toBeEnabled();
+          await expect(button("Send reply")).toBeDisabled();
+          expect(writes).toHaveLength(1);
+          if (outcome === "lost") {
+            await retry.click();
+            await unavailable(3);
+            missing = false;
+            await reload.click();
+            await expect(retry).toBeEnabled();
+            await expect(reply).toHaveValue("Private reply");
+            expect(writes).toEqual([writes[0], writes[0]]);
+          }
+          await retry.click();
+          await expect(root).toHaveValue("Different draft");
+          await expect(retry).toHaveCount(0);
+          expect(writes).toEqual(Array(outcome === "lost" ? 3 : 2).fill(writes[0]));
+          return;
+        }
+      }
+      expect(writes).toHaveLength(1);
+    });
+  }
+}
+
 test("405 refuses a command visibly but an unmounted discussion GET stays quiet", async ({ page }) => {
   const state = await serveAccounts(page);
   state.signedInAs("first");
