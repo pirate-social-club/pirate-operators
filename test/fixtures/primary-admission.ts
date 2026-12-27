@@ -150,7 +150,58 @@ try {
     }
     assert.fail("still closed after durable approval");
   };
-  if (replacement) {
+  if (mode === "retry-clock") {
+    const { openPrimaryRecheck } = await import("../../apps/community-wizard/server/web2-primary-recheck.ts");
+    const { createHostedEnrollmentClient } = await import("../../packages/community-setup/hosted-enrollment-client.ts");
+    const epoch = setup.state.now * 1000;
+    let elapsed = 0;
+    const originalNow = Date.now;
+    Date.now = () => epoch + elapsed;
+    const unexpected = async () => assert.fail("unexpected delivery callback");
+    const client = createHostedEnrollmentClient(setup.inputs.policy, transport, undefined, unexpected);
+    const open = (site = p) => openPrimaryRecheck(site, journal, ids, 4, () => setup.state.now);
+    const ready = async (site = p) => {
+      const queue = await open(site);
+      await queue.mismatch(4, true);
+      await queue.submit({ nonce: queue.view().challenge!.message.nonce, controllerSignature: "0x1234" });
+      await queue.mismatch(4, true);
+      await queue.prepareDispatch();
+      return queue;
+    };
+    const savedTime = async () => JSON.parse(await readFile(join(wizard, "primary-recheck.json"), "utf8")).retryAt;
+    try {
+      let queue = await ready();
+      const deliver = () => queue.deliver(client, unexpected, unexpected);
+      reply = () => Response.json({ error: "hns_primary_check_unavailable" },
+        { status: 503, headers: { "Retry-After": elapsed === 120000 ? "180" : "120" } });
+      await chmod(wizard, 0o500);
+      try {
+        await assert.rejects(deliver(), { code: "EACCES" });
+        results.push("unsaved " + await savedTime(), "delay " + queue.delay());
+      } finally { await chmod(wizard, 0o700); }
+
+      const second = join(config, "second");
+      await mkdir(join(second, "wizard"), { recursive: true, mode: 0o700 });
+      const independent = await ready({ ...p, configurationFile: join(second, "config.json") });
+      await independent.deliver(client, unexpected, unexpected);
+      assert.equal(posts.length, 2);
+      assert.notEqual(posts[0]!.bytes, posts[1]!.bytes);
+      assert.equal(independent.delay(), 120000);
+      results.push("independent " + (posts.length - 1));
+      for (elapsed of [30000, 119999, 120000, 299999, 300000]) {
+        await deliver();
+        const attempts = posts.filter(post => post.bytes === posts[0]!.bytes).length;
+        assert.equal(attempts, posts.length - 1);
+        results.push(elapsed + " posts " + attempts + (elapsed === 30000 ? " saved " + (await savedTime() - epoch) : ""));
+        if (elapsed === 120000) {
+          await deliver();
+          assert.equal(posts.length, attempts + 1);
+          queue = await open();
+          results.push("reopened " + queue.delay());
+        }
+      }
+    } finally { Date.now = originalNow; }
+  } else if (replacement) {
     const { createWizardServer } = await import("../../apps/community-wizard/server/http.ts");
     const tx = "0x" + "5".repeat(64);
     status = { schema: "pirate.hosted-enrollment-status/1", ...ids, profile: journal.plan.profile,
