@@ -11,7 +11,7 @@ const creditId = "credit_0001", asset = "0x" + "1".repeat(40);
 const postId = "0x" + "b".repeat(64);
 const author = "/api/public/authors/" + authorId;
 
-async function member(page: Page, { host, origin, communityId, canonicalOrigin }: Site, signedIn = true) {
+async function member(page: Page, { host, origin, communityId, canonicalOrigin }: Site, signedIn = true, blocked = false) {
   const owner = fixtureOwner(communityId, accountId, authorId);
   const avatarRef = author + "/media/avatar/" + "a".repeat(64) + ".png";
   Object.assign(owner.profile, { avatarRef });
@@ -36,7 +36,7 @@ async function member(page: Page, { host, origin, communityId, canonicalOrigin }
     const request = route.request(), url = new URL(request.url()), path = url.pathname;
     const headers = await request.allHeaders();
     expect(headers.cookie || headers.referer).toBeFalsy();
-    const json = (json: object) => route.fulfill({ json, headers: {
+    const json = (json: object, status = 200) => route.fulfill({ json, status, headers: {
       "access-control-allow-origin": host, "cache-control": "no-store",
     } });
     if (!path.startsWith("/api/named/")) {
@@ -68,12 +68,14 @@ async function member(page: Page, { host, origin, communityId, canonicalOrigin }
     expect(headers["x-csrf-token"]).toBeUndefined();
     if (path === "/api/named/session") {
       expect(request.postDataJSON()).toEqual({ communityId, generation: 2 });
-      return json({ authenticated: true, csrf: "", communityId, generation: 2, expiresInMs: 3600000,
+      return json({ authenticated: true, ...(blocked && { blocked }), csrf: "", communityId, generation: 2, expiresInMs: 3600000,
         expiresAt: Date.now() + 3600000, mossAddress: address, authorId, publisher: false,
         publicResults: "unavailable", creator: null, pendingConnection: null });
     }
     const action = path.slice("/api/named/actions/".length);
     calls.push(request.method() + " " + action);
+    if (blocked && (action === "rewards/offers" || action.startsWith("profile/owner")))
+      return json({ error: "account_blocked" }, 403);
     if (action.startsWith("profile/owner/mutations/"))
       return json({ schema: "pirate.community-profile-receipt-read/1", receipt: null });
     if (action === "profile/owner") {
@@ -131,8 +133,8 @@ export async function profileJourney(page: Page, site: Site) {
   expect(state.calls.filter(call => call === "PUT profile/owner")).toHaveLength(1);
 }
 
-export async function prizeJourney(page: Page, site: Site) {
-  const state = await member(page, site);
+export async function prizeJourney(page: Page, site: Site, blocked = false) {
+  const state = await member(page, site, true, blocked);
   await page.goto(site.host + "/#/notifications");
   const row = page.getByRole("list", { name: "Activity" }).getByRole("listitem");
   await expect(row).toContainText("New");

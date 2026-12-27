@@ -1645,3 +1645,11 @@ for (const [label, journey] of [
     await expect(page).toHaveTitle(name);
   });
 }
+
+for (const pageOrigin of [canonicalOrigin, "https://community.eth", host]) {
+  test("a restricted winner can follow a notice and return from verification on " + pageOrigin, async ({ page }) => {
+    await phone(page, pageOrigin);
+    await prizeJourney(page, { host: pageOrigin, origin, communityId, canonicalOrigin }, true);
+    await expect(page).toHaveTitle(name);
+  });
+}
