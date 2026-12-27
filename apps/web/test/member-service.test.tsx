@@ -189,3 +189,56 @@ test("a refused application stream restarts its pieces, a lost final body repeat
     expect(parts).toEqual([0, 2097152, 0, 2097152, 2097152].map(offset => [id, offset, file.size].join(" ")));
   } finally { delete window.pirateAddressGuard; }
 });
+
+test("named chat reads keep only a cursor, and a declined preflight still returns ordinary Live metadata", async () => {
+  document.documentElement.setAttribute("data-member-generation", "2");
+  document.documentElement.setAttribute("data-community-id", postId);
+  window.pirateAddressGuard = (send, url, init) => send(url, init);
+  try {
+    await load(service);
+    const { liveFetch } = await import("../src/live/member-live.ts");
+    const path = "/api/public/live/" + postId;
+    send.mockRejectedValueOnce(new TypeError("declined chat preflight"));
+    const response = await liveFetch(path, { headers: { "x-live-chat": "start", authorization: "private" } });
+    expect(response.ok).toBe(true);
+    expect(send).toHaveBeenCalledTimes(2);
+    for (const [url, init] of send.mock.calls) {
+      expect(url).toBe(service + path);
+      expect(init).toMatchObject({ credentials: "omit", mode: "cors", redirect: "error", cache: "no-store" });
+    }
+    expect(Object.fromEntries(new Headers(send.mock.calls[0]![1]?.headers))).toEqual({ "x-live-chat": "start" });
+    expect([...new Headers(send.mock.calls[1]![1]?.headers)]).toEqual([]);
+    await liveFetch(path, { headers: { "x-live-chat": "start" } });
+    expect(send).toHaveBeenCalledTimes(3);
+    expect([...new Headers(send.mock.calls[2]![1]?.headers)]).toEqual([]);
+  } finally {
+    delete window.pirateAddressGuard;
+    document.documentElement.removeAttribute("data-member-generation");
+    document.documentElement.removeAttribute("data-community-id");
+  }
+});
+
+test("a named chat Send queued at the address guard cannot leave under a replacement account or an expired lease", async () => {
+  const { postFromPage } = await import("../src/live/member-actions.ts");
+  const tab = { token: "a".repeat(64), marker: "fixture", until: Date.now() + 60_000 };
+  let current: typeof tab | undefined = tab;
+  const attempt = () => postFromPage(service, "/api/live-chat/" + postId, {
+    method: "POST", headers: { "content-type": "application/json", "x-csrf-token": tab.marker, "x-live-chat": "start" },
+    body: JSON.stringify({ requestId: crypto.randomUUID(), text: "Queued" }),
+  }, send, tab, () => current);
+  let checks = 0;
+  try {
+    for (const replace of [() => { current = { ...tab }; }, () => { current = undefined; }, () => { tab.until = 0; }]) {
+      current = tab;
+      window.pirateAddressGuard = async (transport, path, options) => {
+        checks++;
+        await Promise.resolve();
+        replace();
+        return transport(path, options);
+      };
+      await expect(attempt()).rejects.toThrow();
+    }
+    expect(checks).toBe(3);
+    expect(send).not.toHaveBeenCalled();
+  } finally { delete window.pirateAddressGuard; }
+});
