@@ -37,6 +37,7 @@ import {
 import { memberSongArtworkSrc, publicPlaybackAccess } from "../playback-access.ts";
 import { PostedVideo } from "../../media/posted-video.tsx";
 import { ProfileRequestError, type ProfileClient } from "./client.ts";
+import { LeaderboardLink } from "../leaderboard/leaderboard-link.tsx";
 import { newestFirst } from "./newest-first.ts";
 import type { CommunitySessionView } from "../../api-contract.ts";
 import { ProfileModeration } from "./moderation.tsx";
@@ -81,6 +82,7 @@ export interface CommunityAccountProps {
   > | null;
   /** Invalidate the public profile and the feed's author projections. */
   onProfileSaved?: () => void;
+  onLeaderboard?: () => void;
   services?: ProfileSettingsServices;
 }
 const publicHref = (id: string) => `/#profile-${encodeURIComponent(id)}`;
@@ -482,6 +484,9 @@ export function CommunityProfilePage(
                 </Show>
               }
             >
+              <Show when={owns() && props.onLeaderboard}>
+                {(open) => <LeaderboardLink onOpen={() => open()()} />}
+              </Show>
               <Show when={dependencies()} keyed>
                 {(source) => (
                   <ProfileActivity
