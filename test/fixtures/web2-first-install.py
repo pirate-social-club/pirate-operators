@@ -200,11 +200,18 @@ def witness(root, primary, live, mode):
         assert (result, current.trace) == (expected, trace), (result, current.trace)
         return current
 
-    if mode in ("services", "funding"):
+    if mode in ("services", "funding", "validFrom", "expiresAt", "metadata"):
         # A selection the composer rejects must still be correctable.
         before = journal.read_bytes()
         original = services.read_bytes()
-        if mode == "services":
+        if mode in ("validFrom", "expiresAt"):
+            window = layout["services"]["publishingWindow"]
+            invalid = {"publishingWindow": {**window, mode: window[mode] * 1000}}
+            error = "host_setup_publishing_window_invalid"
+        elif mode == "metadata":
+            invalid = {"managedInputsTrust": {**layout["services"]["managedInputsTrust"], "spki": "AA=="}}
+            error = "host_setup_trust_invalid"
+        elif mode == "services":
             invalid = {"schema": "pirate.web2-host-services/2"}
             error = "host_setup_services_schema_invalid"
         else:
@@ -213,6 +220,7 @@ def witness(root, primary, live, mode):
         services.write_text(json.dumps({**layout["services"], **invalid}))
         run(error, ["validate-playback"], services=dict(file=str(services), sha256=setup.sha256(services)))
         rejected = journal.read_bytes()
+        assert not (inputs / "probe-plan.json").exists() and not (state / "provision").exists()
         assert not list((initial.root / "public").glob("host-*")) and not list(wizard.iterdir())
         services.write_bytes(original)
         if mode == "funding":

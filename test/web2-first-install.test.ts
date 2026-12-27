@@ -94,6 +94,7 @@ async function prepare(path: string) {
 }
 
 for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["primary", "base"], ["closed", "live"],
+  ["validFrom", "live"], ["expiresAt", "live"], ["metadata", "live"],
   ["services", "live"], ["funding", "live"], ["publisher", "live"], ["plan", "live"],
   ["receipt", "live"], ["before-prepare", "live"], ["after-prepare", "live"], ["saved-commitment", "live"]]) {
   test(`first install order and recovery with ${mode} ${feature}`, { timeout: 30_000 }, async t => {
