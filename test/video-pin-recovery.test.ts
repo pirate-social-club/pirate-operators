@@ -323,6 +323,34 @@ for (const giveUp of [false, true])
     }
   });
 
+test("a hold left in a given-up bucket cannot settle a new purchase of the same video", async t => {
+  const f = await setup(t, bytes, returnedKey("original", "media-files"));
+  assert.equal((await f.run()).status, 200);
+  // The original manifest names the bucket. The held video lost its purchase and generation.
+  const id = hashJson(videoPinScope(config, post, "video"));
+  const db = new DatabaseSync(f.journalPath);
+  try {
+    db.prepare("DELETE FROM funded_pins WHERE operation_id=?").run(id);
+    db.prepare("DELETE FROM pin_credentials WHERE operation_id=?").run(id);
+    db.prepare("DELETE FROM pin_storage_buckets WHERE operation_id=?").run(id);
+    db.exec("INSERT INTO pin_storage_buckets VALUES('manifest','media-files'); INSERT INTO pin_credentials VALUES('manifest',1)");
+    db.prepare("INSERT INTO pin_returned_files(operation_id,uri) VALUES(?,?)").run(id, intent.uri);
+    for (const mark of [id, "published-video:" + id, "published-root:" + intent.uri])
+      db.prepare("INSERT OR IGNORE INTO pin_returned_doubt VALUES(?)").run(mark);
+    db.prepare("INSERT INTO video_pin_removals(operation_id) VALUES(?)").run(id);
+  } finally { db.close(); }
+  const site = await comeBack(t, f, false, true);
+  f.provider.accepted = returnedKey("replacement", "other-files");
+  f.provider.retained = false;
+  assert.equal((await save(site.vault, f.provider.accepted, null, true)).state, "saved");
+  assert.equal(await site.vault.goneThrough(), 1);
+  const run = async (remove: boolean) => site.pins.video(await request(second, remove), config, f.grant, async () => {});
+  assert.equal((await run(false)).status, 200);
+  assert.equal(f.provider.retained, true);
+  for (let attempt = 0; attempt < 2; attempt++) assert.deepEqual(await (await run(true)).json(), { removed: true });
+  assert.deepEqual([f.provider.removals, f.provider.retained], [1, false]);
+});
+
 test("returned storage without the old bucket name leaves withdrawal open across restart despite a shared file", async t => {
   const f = await setup(t);
   assert.equal((await f.run()).status, 200);

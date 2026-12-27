@@ -1034,13 +1034,13 @@ async function returnedVideo(t: TestContext, opened: string) {
     const request = async (postId: string, role: "video" | "manifest", bytes?: Buffer) =>
       pins.video(await videoPinRequest(config, publisher, postId, role, published[role], bytes),
         config, grant, async () => assert.fail("unexpected purchase"));
-    const removeSong = async () => {
+    const removeSong = async (role = "audio") => {
       const { communityId, configurationRevision, communityKey, installationId, directory, controller } = config;
       const origin = config.app.origin, issuedAt = Math.floor(Date.now() / 1000);
       const signed = await signServiceRequest(publisher, {
         action: "release_pin_remove", serviceOrigin: origin, communityOrigin: origin, communityId, configurationRevision,
         nonce: hashText(randomUUID()), issuedAt, expiresAt: issuedAt + 120,
-      }, { jobId: songJob, role: "audio" });
+      }, { jobId: songJob, role });
       return pins.remove(new Request(origin + OWNER_PIN_REMOVE_PATH, {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(signed),
       }), {
@@ -1146,6 +1146,8 @@ for (const fault of ["missing video", "prepared", "refused", "complete"])
         journal.prepare("INSERT OR IGNORE INTO pin_credentials VALUES(?,1)").run(videoId("video"));
       }
     } finally { journal.close(); }
+    // This control copies the second post after its withdrawal started.
+    changeDb(join(folder, mediaDb), db => db.prepare("UPDATE community_media SET state='withdrawn' WHERE json_extract(body,'$.videoPost.postId')=?").run(h("8")));
     await put(folder, { [videoJournal]: await readFile(first.file) });
     const { opened, done } = await copyAndOpen(folder, roomy, { keys: [], tokens: [] }, await mkdtemp(join(folder, "next-")));
     assert.deepEqual(done.notComplete, []);
@@ -1172,6 +1174,114 @@ function changeDb(file: string, change: (db: DatabaseSync) => void) {
   const db = new DatabaseSync(file);
   try { change(db); } finally { db.close(); }
 }
+
+// A signed withdrawal can reach the storage journal ahead of the copy
+// of the site. Only a post already being withdrawn may have that mark.
+for (const completed of [0, 1]) {
+  test(`published video still visible with removal completed=${completed} remains an owner`, async t => {
+    const { folder } = await smallSite(t);
+    const copy = async () => copyAndOpen(folder, roomy, { keys: [], tokens: [] }, await mkdtemp(join(folder, "copy-")));
+    await copy();
+    const marker = join(folder, "state", LAST_COMPLETE_COPY), before = await readFile(marker);
+    changeDb(join(folder, mediaDb), db => {
+      videoRows(db, "ready", published);
+      db.prepare("INSERT INTO community_media SELECT state,purpose,expires_at,ready_at,json_set(body,'$.videoPost.postId',?) FROM community_media")
+        .run(h("8"));
+    });
+    await storedVideo(folder, "complete");
+    changeDb(join(folder, videoJournal), db => {
+      db.exec(`CREATE TABLE pin_storage_buckets(operation_id TEXT PRIMARY KEY,bucket TEXT);
+        INSERT INTO pin_storage_buckets SELECT operation_id,'media-files' FROM funded_pins`);
+      db.prepare("INSERT INTO video_pin_removals VALUES(?,?)").run(videoId("video"), completed);
+    });
+    const { done, opened } = await copy();
+    const site = await returnedVideo(t, opened);
+    const { pins, request } = await site.start();
+    try {
+      assert.deepEqual(await (await request(h("8"), "video")).json(), { removed: true });
+      await assert.rejects(request(published.postId, "video"), /video_unpin_pending/);
+    } finally { await pins.close(); }
+    site.checkIdle();
+    assert.deepEqual(done.notComplete.map(row => row.object), [videoJournal]);
+    assert.match(done.notComplete[0].reason, new RegExp("new losses: 1.*" + videoId("video")));
+    assert.deepEqual(await readFile(marker), before);
+  });
+}
+
+test("published video half withdrawn can have a completed role", async t => {
+  await checkCopies(t, false, [["one role left", async (folder, db) => {
+    videoRows(db, "withdrawn", published);
+    await storedVideo(folder, "complete");
+    changeDb(join(folder, videoJournal), pins => pins.prepare("INSERT INTO video_pin_removals VALUES(?,1)").run(videoId("video")));
+    return undefined;
+  }]]);
+});
+
+const postedJob = "posted-song", postedKey = ownerReleaseKey(returnGrant, postedJob);
+const songFiles = {
+  audio: otherAudio,
+  lyrics: await preparePin(Buffer.from("shared lyrics"), "application/json"),
+  post_manifest: await preparePin(Buffer.from("posted manifest"), "application/json"),
+};
+function retainedSongFile(role: keyof typeof songFiles) {
+  return { ...songFiles[role], retained: true, verifiedAt: 1, gateway: publicGateways[0] };
+}
+function songPurchase(db: DatabaseSync, key: string, role: keyof typeof songFiles) {
+  const id = pinOperationId(key, role), intent = songFiles[role];
+  const request = hashJson({ grant: { sha256: key, period: "1-2", maximumAdds: 5 }, intent });
+  db.prepare("INSERT INTO funded_pins VALUES(?,?,?,?,'confirmed',NULL,?,1)")
+    .run(id, request, key, canonical(intent), canonical(retainedSongFile(role)));
+  db.prepare("INSERT INTO pin_credentials VALUES(?,1)").run(id);
+}
+async function postedSong(folder: string, db: DatabaseSync, fault: string) {
+  db.exec(`CREATE TABLE publication_jobs(job_id TEXT,phase TEXT,authority_json TEXT,progress_json TEXT);
+    CREATE TABLE external_operations(job_id TEXT,step TEXT,status TEXT); ${recordSchema}`);
+  const execution = { ownerScope: `owner:${returnGrant.communityId}:${returnGrant.ownerWallet}:${returnGrant.policy.version}`,
+    ownerWindow: "1-2", pinOrigin: returnConfig.app.origin };
+  const progress = { pin_audio: { pin: retainedSongFile("audio") }, pin_lyrics: { pin: retainedSongFile("lyrics") },
+    pin_manifest: { pin: retainedSongFile("post_manifest") } };
+  const confirming = fault === "post_manifest";
+  db.prepare("INSERT INTO publication_jobs VALUES(?,?,?,?)")
+    .run(postedJob, confirming ? "catalog_confirm" : "published", canonical({ execution }), canonical(progress));
+  if (confirming) db.prepare("INSERT INTO external_operations VALUES(?,'publication','confirmed')").run(postedJob);
+  if (fault === "no journal") return;
+  await storedVideo(folder, "empty replacement");
+  changeDb(join(folder, videoJournal), pins => {
+    for (const role of ["audio", "lyrics", "post_manifest"] as const)
+      if (role !== fault) songPurchase(pins, postedKey, role);
+    const id = pinOperationId(postedKey, "lyrics");
+    if (fault === "no generation") pins.prepare("DELETE FROM pin_credentials WHERE operation_id=?").run(id);
+    if (fault === "removed") pins.prepare("INSERT INTO video_pin_removals VALUES(?,1)").run(id);
+  });
+}
+
+for (const fault of ["complete", "audio", "lyrics", "post_manifest", "no generation", "removed", "no journal"])
+  test(`posted song copy checks every purchase with ${fault}`, async t => {
+    await checkCopies(t, false, [["empty", ""], [fault, async (folder, db) => {
+      await postedSong(folder, db, fault);
+      return fault === "complete" ? undefined : videoJournal;
+    }]], new RegExp("new losses: " + (fault === "no journal" ? 3 : 1) + ".*" +
+      pinOperationId(postedKey, fault === "audio" || fault === "post_manifest" ? fault : "lyrics")));
+  });
+
+for (const missing of [false, true])
+  test(`posted song protects shared lyrics after return with ${missing ? "no journal" : "one purchase missing"}`, async t => {
+    const { folder } = await smallSite(t);
+    const db = new DatabaseSync(join(folder, mediaDb));
+    try { await postedSong(folder, db, missing ? "no journal" : "lyrics"); }
+    finally { db.close(); }
+    if (!missing) changeDb(join(folder, videoJournal), pins => songPurchase(pins, songKey, "lyrics"));
+    const site = await returnedVideo(t, (await copyAndOpen(folder, roomy)).opened);
+    const id = pinOperationId(songKey, "lyrics");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const { pins, removeSong } = await site.start();
+      try {
+        await assert.rejects(removeSong("lyrics"), /unpin_pending/);
+      } finally { await pins.close(); }
+      site.checkIdle();
+      changeDb(site.file, db => assert.equal(db.prepare("SELECT completed FROM video_pin_removals WHERE operation_id=?").get(id)?.completed, 0));
+    }
+  });
 
 async function disputedPost(t: TestContext, fault: string, song = false) {
   const { folder } = await smallSite(t);
