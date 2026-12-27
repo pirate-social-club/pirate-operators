@@ -1,3 +1,4 @@
+import { forgetChatAuthor } from "./community-live-chat.ts";
 import {
   accountSession,
   authenticatedWrite,
@@ -117,5 +118,6 @@ export async function accountBlock(
         .bind(key, String(now()))
     : db.prepare("DELETE FROM karaoke_state WHERE key=?").bind(key)
   ).run();
+  if (blocked) forgetChatAuthor(db, context.communityId, author);
   return { blocked };
 }

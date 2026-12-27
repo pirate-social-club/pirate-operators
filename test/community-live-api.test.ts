@@ -99,6 +99,7 @@ test("live publication requires the designated host wallet and the post URL read
       ports: { ownerAuthorization, allowLocalDiskFixture: true },
     });
     let hostWallet: string | undefined = publisher.address;
+    let clockOffset = 0;
     const call = async (
       path: string,
       method = "GET",
@@ -112,6 +113,7 @@ test("live publication requires the designated host wallet and the post URL read
           context,
           (value, status = 200) => Response.json(value, { status }),
           authority,
+          () => Date.now() + clockOffset,
         );
       } catch (error) {
         if (error instanceof CommunityError)
@@ -185,6 +187,15 @@ test("live publication requires the designated host wallet and the post URL read
       );
       assert.equal(response!.status, 201);
     };
+    const chatPost = startedBody.broadcast.postId;
+    const chatPath = "/api/live-chat/" + chatPost;
+    const first = { requestId: crypto.randomUUID(), text: "One more song?" };
+    function sendChat(headers: Record<string, string>, message = first, path = chatPath) {
+      return call(path, "POST", JSON.stringify(message), jsonHeaders(headers));
+    }
+    const withChat = (cursor = "start", path = "/api/public/live/" + chatPost) =>
+      call(path, "GET", undefined, { "x-live-chat": cursor });
+    assert.equal((await sendChat(learnerHeaders))!.status, 404);
     await upload("init.m4s", "fixture-init");
     assert.equal((await call(`/api/public/live/${startedBody.broadcast.postId}`))!.status, 404);
     assert.deepEqual(await liveFeedPosts(community.db, community.media, configuration.communityId), []);
@@ -198,6 +209,36 @@ test("live publication requires the designated host wallet and the post URL read
       (await publicLive!.json() as { broadcast: { state: string } }).broadcast.state,
       "live",
     );
+    type Chat = import("../packages/community/live-chat.ts").LiveChatUpdate;
+    const liveMeta = (await (await withChat())!.json()) as { broadcast: { slug: string }; chat: Chat };
+    assert.deepEqual(liveMeta.chat.messages, []);
+    assert.equal((await sendChat({ origin: context.origin }))!.status, 401);
+    assert.equal((await sendChat({ ...learnerHeaders, "x-csrf-token": "expired" }))!.status, 403);
+    assert.equal((await sendChat({ ...learnerHeaders, origin: "https://other.invalid" }))!.status, 403);
+    assert.equal((await sendChat(learnerHeaders, { ...first, text: " ".repeat(3) }))!.status, 400);
+    assert.equal((await sendChat(learnerHeaders, { ...first, text: "x".repeat(201) }))!.status, 400);
+    assert.equal((await call(chatPath, "POST", JSON.stringify({ ...first, isHost: true }), jsonHeaders(learnerHeaders)))!.status, 400);
+    const readChat = async (after: string) => ((await (await withChat(after,
+      "/api/public/live-post/" + liveMeta.broadcast.slug))!.json()) as { chat: Chat }).chat;
+    const sends = await Promise.all([sendChat(learnerHeaders), sendChat(learnerHeaders)]);
+    for (const sent of sends) assert.equal(sent!.status, 200);
+    const visible = await readChat("start");
+    assert.equal(visible.messages.length, 1);
+    assert.equal(visible.messages[0].isHost, false);
+    assert.equal(visible.messages[0].text, first.text);
+    assert.equal((await sendChat(learnerHeaders, { ...first, text: "Changed" }))!.status, 409);
+    assert.equal((await sendChat(learnerHeaders, { ...first, requestId: crypto.randomUUID() }))!.status, 429);
+    assert.equal((await sendChat(ownerHeaders, { ...first, text: "Yes" }))!.status, 200);
+    const delta = await readChat(visible.cursor);
+    assert.equal(delta.reset, false);
+    assert.deepEqual(delta.messages.map(m => [m.text, m.isHost]), [["Yes", true]]);
+    assert.deepEqual((await readChat(delta.cursor)).messages, []);
+    const all = await readChat("lost-cursor");
+    assert.equal(all.reset, true);
+    assert.deepEqual(all.messages, [...visible.messages, ...delta.messages]);
+    assert.doesNotMatch(JSON.stringify(all), /accountId|wallet|cookie|csrf|requestId|capture/i);
+    assert.equal((await sendChat(learnerHeaders, first, "/api/live-chat/0x" + "0".repeat(64)))!.status, 404);
+    assert.equal(Object.hasOwn((await (await call("/api/public/live/" + chatPost))!.json()) as object, "chat"), false);
     const retriedStart = await call(
       `/api/live/setup/${createdBody.setup.id}/go-live`,
       "POST",
@@ -214,6 +255,10 @@ test("live publication requires the designated host wallet and the post URL read
     );
     assert.equal(publicMedia!.status, 200);
     assert.equal(await publicMedia!.text(), "fixture-cmaf-segment");
+    clockOffset = 41_000;
+    assert.equal((await sendChat(learnerHeaders))!.status, 404);
+    assert.equal(Object.hasOwn((await (await withChat())!.json()) as object, "chat"), false);
+    clockOffset = 0;
     const ended = await call(
       `/api/live/broadcast/${startedBody.broadcast.id}/end`,
       "POST",
@@ -232,6 +277,8 @@ test("live publication requires the designated host wallet and the post URL read
       "ended",
     );
 
+    assert.equal((await sendChat(ownerHeaders))!.status, 404);
+    assert.equal(Object.hasOwn((await (await withChat())!.json()) as object, "chat"), false);
     const failedCreate = await call(
       "/api/live/setup",
       "POST",
@@ -260,6 +307,7 @@ test("live publication requires the designated host wallet and the post URL read
     const artifact = {
       schema: "pirate.live-admission-integration/1",
       admittedPostId: startedBody.broadcast.postId,
+      chatOrder: all.messages.map(m => m.id),
       retriedSameBroadcast: retriedBody.broadcast.id === startedBody.broadcast.id,
       retriedSamePost: retriedBody.broadcast.postId === startedBody.broadcast.postId,
       visiblePostIds: visiblePosts.map((row) => row.postId),

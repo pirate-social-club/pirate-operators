@@ -1,3 +1,6 @@
+import { CHAT_HEADER } from "../packages/community/live-chat.ts";
+import { isBlocked } from "../packages/community/blocks.ts";
+import { appendChat, chatInput, chatOpen, chatWindow, closeLiveChat } from "./community-live-chat.ts";
 import { liveSetupKey as key, setupForOrder, validSetup, type StoredLiveSetup } from "./community-live-setup.ts";
 import { asPayer, livePayerApi, payerSession, payerWrite } from "./live-payer.ts";
 import { requireReleased } from "./return-hold.ts";
@@ -838,6 +841,13 @@ async function sharedPublicPlaylist(
 }
 
 export async function findLiveBroadcastBySlug(
+  db: D1Database, bucket: R2Bucket, communityId: string, slug: string,
+): Promise<StoredLiveBroadcast | null> {
+  const row = await storedBySlug(db, bucket, communityId, slug);
+  return row && Object.hasOwn(row, "paidAdmission") ? hostView(row) : row;
+}
+
+async function storedBySlug(
   db: D1Database,
   bucket: R2Bucket,
   communityId: string,
@@ -847,9 +857,7 @@ export async function findLiveBroadcastBySlug(
   const authority = await visibleBroadcastAuthority(db, communityId, "slug", slug);
   const legacy = authority ? null : await legacyBroadcastBySlug(bucket, communityId, slug);
   if (legacy) await adoptLegacyBroadcast(db, legacy);
-  const row = authority?.broadcast ?? legacy;
-  if (row && Object.hasOwn(row, "paidAdmission")) return hostView(row);
-  return row;
+  return authority?.broadcast ?? legacy;
 }
 
 /** List admitted broadcasts, carrying forward publicly admitted pre-authority R2 rows.
@@ -916,6 +924,30 @@ export async function communityLiveApi(
   orderQuote?: LiveOrderQuote,
 ) {
   const url = new URL(request.url);
+  const chat = /^\/api\/live-chat\/(0x[0-9a-f]{64})$/.exec(url.pathname);
+  if (chat) {
+    insist(request.method === "POST", "method_not_allowed", 405);
+    insist(!url.search && liveHostWallet(env), "live_chat_closed", 404);
+    const input = await chatInput(request);
+    const session = await authenticatedWrite(request, env.DB, context);
+    // Same public identity projection as the profile, plus the admission and
+    // session at this send. Never use host capture or media payment credentials.
+    const row = await env.DB.prepare(
+      `SELECT l.admission_state,l.broadcast_json,l.revision,p.display_name,p.avatar_ref
+       FROM live_broadcasts l JOIN community_sessions s ON s.community_id=l.community_id
+       LEFT JOIN community_profiles p ON p.community_id=l.community_id AND p.account_id=s.account_id
+       WHERE l.community_id=? AND l.post_id=? AND l.admission_state='live'
+         AND s.session_hash=? AND s.account_id=? AND NOT ${isBlocked("s.account_id")}`,
+    ).bind(context.communityId, chat[1], session.session_hash, session.account_id).first<Record<string, unknown>>();
+    const live = authorityFromRow(row)?.broadcast, at = now();
+    insist(row && live && live.communityId === context.communityId && live.postId === chat[1] &&
+      session.expires_at > at, "live_chat_closed", 404);
+    const message = appendChat(env.DB, live, session, {
+      displayName: typeof row.display_name === "string" ? row.display_name : null,
+      avatarRef: typeof row.avatar_ref === "string" ? row.avatar_ref : null,
+    }, input, at);
+    return reply({ message, chat: chatWindow(request, env.DB, live) });
+  }
   // All checkout routes use the same persisted order and server dependencies.
   // A client-provided selector cannot enable a read or reveal wallet calls.
   const checkout = typeof orderQuote === "function" && typeof paidStart?.confirm === "function" &&
@@ -1246,11 +1278,17 @@ export async function communityLiveApi(
   const livePorts = await resolveLivePorts(env, authority);
   const configuredTransport = livePorts.liveTransport;
 
+  function metadata(stored: StoredLiveBroadcast) {
+    const broadcast = publicBroadcast(stored, env.PUBLIC_REPORT_URL, nowMs);
+    if (!request.headers.has(CHAT_HEADER) || !liveHostWallet(env) ||
+        stored.communityId !== context.communityId || !chatOpen(stored, now())) return reply({ broadcast });
+    return reply({ broadcast, chat: chatWindow(request, env.DB, stored) });
+  }
   if (publicLiveSlug) {
     insist(request.method === "GET", "method_not_allowed", 405);
-    const stored = await findLiveBroadcastBySlug(env.DB, env.MEDIA, context.communityId, publicLiveSlug[1]!);
+    const stored = await storedBySlug(env.DB, env.MEDIA, context.communityId, publicLiveSlug[1]!);
     insist(stored && stored.slug === publicLiveSlug[1], "live_broadcast_not_found", 404);
-    return reply({ broadcast: publicBroadcast(stored, env.PUBLIC_REPORT_URL, nowMs) });
+    return metadata(stored);
   }
 
   if (publicLive) {
@@ -1261,7 +1299,7 @@ export async function communityLiveApi(
     if (legacyStored) await adoptLegacyBroadcast(env.DB, legacyStored);
     const stored = visibleAuthority?.broadcast ?? legacyStored;
     insist(stored && stored.postId === postId, "live_broadcast_not_found", 404);
-    if (!publicLive[2]) return reply({ broadcast: publicBroadcast(stored, env.PUBLIC_REPORT_URL, nowMs) });
+    if (!publicLive[2]) return metadata(stored);
     const path = publicLive[2]!;
     const privateRead = "LIVE_PRIVATE_WRITER" in env;
     const refusal = publicFileRefusal(stored, path, privateRead ? now() : nowMs);
@@ -1796,6 +1834,7 @@ export async function communityLiveApi(
     await writeJson(env.MEDIA, broadcastKey(context.communityId, id), ended);
   }
   const terminalWriteCompletedAtMs = Date.now();
+  closeLiveChat(env.DB, ended);
   const publication = endTransport ? await endTransport.status(ended) : localPublication();
   return reply({ broadcast: { ...hostView(ended), terminalWriteCompletedAtMs, publication } });
 }

@@ -1,3 +1,4 @@
+import { closeLiveChat } from "./community-live-chat.ts";
 // Durable asynchronous Swarm publication for browser-produced live HLS. D1 is
 // the cross-instance journal and lease; R2 stores versioned bytes. Immutable
 // media uploads use bounded parallelism while feed writes remain ordered.
@@ -1905,6 +1906,7 @@ export function createSwarmLiveTransport(
           AND (status IN ('pending','uploading') OR (kind='media' AND status='failed')) AND ${terminal}`)
         .bind(...args, ...args, revision + 1, JSON.stringify(ended)),
     ]);
+    if (result.meta.changes) closeLiveChat(db, ended);
     if (result.meta.changes && admitted) await finishExpired(ended, revision + 1);
     return true;
   }
