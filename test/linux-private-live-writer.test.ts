@@ -44,7 +44,7 @@ async function installation() {
     installationId: host, durableScope: scope, releaseRoot: "/fixture/release", schemaPath: "/fixture/release/workerd.capnp",
     stateRoots: { database: "/fixture/db", objects: "/fixture/objects", jobs: "/fixture/jobs",
       scheduler: "/fixture/scheduler", readiness: "/fixture/readback" },
-    socket: "/fixture/control.sock", applicationBindings: [], secretBindings: [], actors: [], requiredRoles: ["application"],
+    socket: "/run/fixture/control.sock", applicationBindings: [], secretBindings: [], actors: [], requiredRoles: ["application"],
     queueConfiguration: { scope }, maintenanceConfiguration: { scope, intervalSeconds: 60 },
     directoryRuntimeBinding: JSON.stringify(deployment), allowedOrigins: [nodeUrl, ...endpoints],
     listenAddress: "localhost:8443", tls: { keyFile: "/fixture/secrets/tls", certificateFile: "/fixture/secrets/cert" },
@@ -53,7 +53,7 @@ async function installation() {
     swarmNodeUrl: nodeUrl, swarmGatewayUrl: gatewayUrl, feedKeyFile: "/fixture/feed", gnosisRpcUrls: endpoints });
   const selected = { generation: 1, originalDigest: nativeDigest(original), feedOwner };
   function render(boot: string, option: typeof selected | undefined, source: NativeGraph = graph, upgradeFile?: string) {
-    return renderFullNativeConfig(source, "serve", boot, "/fixture/original", source.socket,
+    return renderFullNativeConfig(source, "serve", boot, "/fixture/original", "/run/fixture/boot-test/serve.sock",
       true, false, false, false, upgradeFile, undefined, option);
   }
   return { graph, render, selected, config, origin, communityId, original };
@@ -63,7 +63,7 @@ test("private Live native configuration reserves the socket for the application 
   const { graph, render, selected } = await installation(), boot = "1".repeat(64);
   const plain = render(boot, undefined), local = render(boot, selected);
   assert(!plain.includes(service));
-  assert(local.includes('(name="community-live-writer",external=(address="unix:/fixture/secrets/community-live-writer.sock",http=()))'));
+  assert(local.includes('(name="community-live-writer",external=(address="unix:/run/fixture/private-live/community-live-writer.sock",http=()))'));
   assert.equal(local.split('service="community-live-writer"').length, 2);
   assert.equal(local.slice(local.indexOf("sockets=[")), plain.slice(plain.indexOf("sockets=[")));
   assert(!local.includes('(name="LIVE_SWARM_NODE_URL",'));

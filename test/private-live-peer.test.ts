@@ -1,7 +1,12 @@
 // Exercise the installed reader over HTTP on a real Linux socket. Only the
 // already verified release and the local playback source are synthetic.
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, lstatSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { fork } from "node:child_process";
+import { on, once } from "node:events";
+import {
+  chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync,
+  rmSync, unlinkSync, writeFileSync,
+} from "node:fs";
 import { request } from "node:http";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
@@ -36,12 +41,20 @@ const indices = { "swarm-feed-index": "0000000000000001", "swarm-feed-index-next
 type Source = (path: string, signal: AbortSignal) => Promise<Response>;
 
 function fixture(t: TestContext) {
-  const directory = mkdtempSync(join(tmpdir(), "peer-"));
-  const socketPath = join(directory, "community-live-writer.sock");
+  const runtime = mkdtempSync(join(tmpdir(), "peer-"));
+  const directory = join(runtime, "private-live");
+  mkdirSync(directory, { mode: 0o700 });
+  // Model the reader's stable bind mount by holding the parent open.
+  const parent = openSync(runtime, "r");
+  const socketPath = join("/proc/self/fd", String(parent), "private-live", "community-live-writer.sock");
   const peers: { close(): Promise<void> }[] = [];
   t.after(async () => {
-    for (const peer of peers) await peer.close();
-    rmSync(directory, { recursive: true, force: true });
+    try {
+      for (const peer of peers) await peer.close();
+    } finally {
+      closeSync(parent);
+      rmSync(runtime, { recursive: true, force: true });
+    }
   });
   function wire(path: string, method = "GET", headers: Record<string, string> = {}, signal?: AbortSignal) {
     return new Promise<Response>((resolve, reject) => {
@@ -225,4 +238,100 @@ test("a malformed installation, shared directory or existing endpoint cannot be 
   await start(identity, read);
   await assert.rejects(start(identity, read));
   assert.equal((await wire(probe, "HEAD")).status, 204);
+});
+
+async function starter(t: TestContext, directory: string, pause = false) {
+  const gate = join(directory, "..", "publish");
+  const child = fork(new URL("./fixtures/private-live-peer-child.ts", import.meta.url),
+    [directory, JSON.stringify(identity), ...(pause ? [gate] : [])], { execArgv: [] });
+  const exited = once(child, "exit");
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await exited;
+  });
+  const events = on(child, "message", { close: ["exit"], signal: t.signal });
+  async function next() {
+    const message = await events.next();
+    assert(!message.done, "starter exited unexpectedly");
+    return message.value[0] as string;
+  }
+  assert.equal(await next(), "ready");
+  return {
+    pid: String(child.pid),
+    start() { child.send("start"); return next(); },
+    resume() { writeFileSync(gate, ""); return next(); },
+    async kill() {
+      assert(child.kill("SIGKILL"));
+      assert.deepEqual(await exited, [null, "SIGKILL"]);
+    },
+    async close() {
+      child.send("close");
+      assert.equal(await next(), "closed");
+      assert.deepEqual(await exited, [0, null]);
+    },
+  };
+}
+
+for (const during of [false, true]) {
+  test("reader recovers from SIGKILL " + (during ? "during publication" : "while serving"),
+    { timeout: 20_000 }, async t => {
+    const { directory, client, start, socketPath } = fixture(t);
+    const get = client();
+    const child = await starter(t, directory, during);
+    assert.equal(await child.start(), during ? "publishing" : "serving");
+    if (!during) assert.equal(await (await get(media)).text(), child.pid);
+    await child.kill();
+    assert(readdirSync(directory).length > 0);
+    assert.equal(existsSync(socketPath), !during);
+    const restart = () => start(identity, async () => new Response("restarted"));
+    if (!during) await assert.rejects(restart(), { code: "EEXIST" });
+    // Emulate RuntimeDirectoryPreserve=no. The container keeps the parent.
+    rmSync(directory, { recursive: true });
+    mkdirSync(directory, { mode: 0o700 });
+    await restart();
+    assert.equal(await (await get(media)).text(), "restarted");
+  });
+}
+
+test("simultaneous starters publish exactly one listener and allow a later restart", { timeout: 20_000 }, async t => {
+  const { directory, client, start } = fixture(t);
+  const children = await Promise.all([starter(t, directory), starter(t, directory)]);
+  const states = await Promise.all(children.map(child => child.start()));
+  assert.deepEqual([...states].sort(), ["occupied", "serving"]);
+  const winner = children[states.indexOf("serving")]!;
+  const get = client();
+  assert.equal(await (await get(media)).text(), winner.pid);
+  await winner.close();
+  await start(identity, async () => new Response("next"));
+  assert.equal(await (await get(media)).text(), "next");
+});
+
+test("an owner can close while a contender is publishing and neither blocks restart", { timeout: 20_000 }, async t => {
+  const { directory, start, client } = fixture(t);
+  const owner = await start(identity, async () => new Response("owner"));
+  const contender = await starter(t, directory, true);
+  assert.equal(await contender.start(), "publishing");
+  const get = client();
+  assert.equal(await (await get(media)).text(), "owner");
+  await owner.close();
+  assert.equal(await contender.resume(), "serving");
+  assert.equal(await (await get(media)).text(), contender.pid);
+  await contender.close();
+  await start(identity, async () => new Response("next"));
+  assert.equal(await (await get(media)).text(), "next");
+});
+
+test("failed removal reports the error and leaves a serving owner that can retry close",
+  { skip: process.geteuid!() === 0 && "root bypasses directory write permissions" }, async t => {
+  const { directory, start, client, socketPath } = fixture(t);
+  const owner = await start(identity, async () => new Response("owner"));
+  chmodSync(directory, 0o500);
+  try {
+    await assert.rejects(owner.close(), { code: "EACCES" });
+    assert.equal(await (await client()(media)).text(), "owner");
+  } finally {
+    chmodSync(directory, 0o700);
+  }
+  await owner.close();
+  assert(!existsSync(socketPath));
 });
