@@ -97,6 +97,13 @@ class SpaceSteps(Record):
                 "fstrimTimer": self.h.trim_timer(),
                 "remedy": "Remove only discard from the options for the listed mounts in /etc/fstab, then reboot during maintenance.",
             }), flush=True)
+        mounts = self.h.updates.boot_mounts()
+        if mounts:
+            print(json.dumps({
+                "warning": "After a power cut this server may not start far enough for a login, because it insists on these mounts.",
+                "mounts": mounts,
+                "remedy": "Add nofail,x-systemd.device-timeout=10s to their options in /etc/fstab, as the server guide describes.",
+            }), flush=True)
         short = []
         for row in found.values():
             text = f"{', '.join(row['folders'])}: {words(row['free'])} free, {words(row['required'])} required"

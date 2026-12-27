@@ -365,6 +365,23 @@ class CleanUp(unittest.TestCase):
         self.assertFalse(self.s.clean())
         self.assertIn('"warning": "old_versions_not_removed"', self.s.out.getvalue())
 
+    def test_the_warning_names_the_folder_and_why(self):
+        s, folder = self.s, self.s.top / "downloads"
+        folder.chmod(0o777)  # As one that another account made.
+        self.assertFalse(s.clean())
+        said = json.loads(s.out.getvalue().splitlines()[-1])
+        self.assertEqual((said["warning"], said["reason"], said["path"]), ("old_versions_not_removed", "download_folder_unsafe", str(folder)))
+        self.assertIn("The site is not affected. Use a folder that only you can change", said["next"])
+        self.assertTrue(any(folder.iterdir()))
+        # The same before a download, where the records of the site cannot be used.
+        for error, reason, path in ((OSError(13, "x", str(folder)), "PermissionError", str(folder)),
+                                    (base.Stop("directory_unsafe", path="/records"), "directory_unsafe", "/records")):
+            with (self.subTest(reason=reason), mock.patch.object(host.Host, "open", mock.Mock(side_effect=error)),
+                  mock.patch("sys.stdout", io.StringIO()) as out):
+                self.assertFalse(cli.make_room("site", "0" * 64, None))
+                said = json.loads(out.getvalue())
+                self.assertEqual((said["reason"], said["path"]), (reason, path))
+
 
 if __name__ == "__main__":
     unittest.main()

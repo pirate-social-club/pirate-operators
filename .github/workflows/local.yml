@@ -181,6 +181,14 @@ jobs:
           # A skipped test also exits 0, so require the pass itself.
           grep -qx '# pass 1' "$RUNNER_TEMP/fresh-setup.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/fresh-setup.tap"
+      - name: Updates of the server itself, with its own systemd and needrestart
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends needrestart
+          sudo env PIRATE_TEST_SYSTEM_UPDATES=1 "$(command -v node)" --test --test-reporter=tap test/web2-system-updates.test.ts | tee "$RUNNER_TEMP/updates.tap"
+          grep -qx '# skipped 0' "$RUNNER_TEMP/updates.tap"
 
   real-docker-upgrade:
     # The root shards have neither an ordinary account nor Docker's own network.

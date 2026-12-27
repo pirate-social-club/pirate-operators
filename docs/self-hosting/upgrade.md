@@ -93,6 +93,10 @@ Every disk that the upgrade writes to must have room. If one is too full, the co
 
 The warning `disk_mounted_with_discard` names disks that are mounted with `discard`. The upgrade deletes large files, and on a slow virtual disk that can stall the site or the server. The upgrade is not refused. `--check` shows the warning too, so you can [remove `discard`](../BARE-SERVER-GUIDE.md#check-for-discard-before-setup) before you upgrade.
 
+The warning `server_start_needs_boot_mounts` names `/boot` or `/boot/efi` if the server cannot start without them. After a power cut that can leave it without login. The upgrade goes on. [Add `nofail`](../BARE-SERVER-GUIDE.md#let-the-server-start-without-its-boot-partition) when it suits you.
+
+If the server is installing system updates, the command says `waiting_for_system_update` and waits for up to half an hour. Then it ends with 1 and `system_update_running`, and the site has not been stopped. No automatic update begins while the command works. They can run while it waits for the owner, and again as soon as it ends for whatever reason. If an earlier run has already stopped the site, the command waits only five minutes and then goes on beside the update.
+
 You need not install every release in turn. The command goes from an older version to the newest in one step. If it ends with 1 and the `code` is `web2_upgrade_unreviewed_migration_append_profile`, the release was built without a feature that the site could then never get. The site keeps running. Ask for a release that has every feature.
 
 The page shows the version and the release digest. Compare both with what you were given before you approve with the owner's wallet.
@@ -115,7 +119,7 @@ If the next release has no room, the command does the same before it downloads o
 
 It deletes nothing if anything is unclear, for example while an upgrade or a restore is unfinished, or after somebody brought an older version back by hand. It never deletes the files of the first installation, a folder that you brought yourself, or what a restore put aside in `restore-preserved`. If the server has more than one community, release folders, images and downloads stay, because another community may use them.
 
-`old_versions_not_removed` is only a warning. The upgrade itself has succeeded.
+`old_versions_not_removed` is only a warning. The upgrade itself has succeeded. `reason` says why, and `path` names the folder if there is one. With `download_folder_unsafe`, that folder must belong to root and nobody else may be able to write to it. Correct that, and the next run removes the rest.
 
 ## If it is interrupted
 

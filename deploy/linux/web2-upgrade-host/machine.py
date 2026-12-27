@@ -15,12 +15,15 @@ import time
 from base import (
     DOCKER, DOCKER_SOCKET, MAX, PYTHON, RECORDS, SETUP, UID, Stop, bounded, digest, give, plain_path, require, say, write,
 )
+from updates import Updates
 
 
 LOGS = 3  # Of each action.
 
 
 class Machine:
+    updates = Updates()
+
     def __init__(self, site, release, command=()):
         """`release` is the digest of its shipment. `command` repeats this run."""
         self.id, self.release, self.command = site, release, command
@@ -118,6 +121,7 @@ class Machine:
         kept.append(fd)
 
     def unlock(self):
+        self.updates.release()
         for kept in (self.locks, self.private):
             while kept:
                 os.close(kept.pop())

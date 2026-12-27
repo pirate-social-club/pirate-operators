@@ -683,6 +683,7 @@ class Accounts:
         return types.SimpleNamespace(pw_name=next(name for name in users if users[name] == number), pw_gid=number)
 sys.modules["web2_host_setup_host"].pwd = Accounts()
 class Machine(m.Host):
+    updates = type(m.Host.updates)(base / "system")
     setup = base / "s"
     def check(self): pass
     def own(self, path): pass

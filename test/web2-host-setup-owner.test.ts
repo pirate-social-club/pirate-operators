@@ -35,6 +35,7 @@ m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 base, hostname, fail, race = Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5] == "true"
 class Machine(m.Host):
     setup, keys, library, runtime, tmpfiles, roots = base / "s", base / "k", base / "lib", base / "run", base / "tmpfiles", ()
+    updates = type(m.Host.updates)(base / "system")
     def check(self): self.tmpfiles.mkdir(exist_ok=True)
     def account(self, name, home): pass
     def own(self, path): pass

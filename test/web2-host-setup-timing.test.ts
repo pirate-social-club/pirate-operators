@@ -22,6 +22,7 @@ spec = importlib.util.spec_from_file_location("setup", sys.argv[1])
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 base, secret, pause, fail, services = Path(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4]), sys.argv[5], sys.argv[6] == "true"
 class Machine(m.Host):
+    updates = type(m.Host.updates)(base / "system")
     setup, keys, library, runtime = base / "s", base / "k", base / "lib", base / "run"
     def check(self): pass
     def account(self, name, home): pass
