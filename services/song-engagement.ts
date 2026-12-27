@@ -101,11 +101,13 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const session: SongSession | undefined = anonymous ? undefined : write ? await authenticatedWrite(request, db, context)
     : await accountSession(request, db, context, now(), { evenBlocked: true });
   const body = write ? await jsonBody(request, 16384) : undefined;
+  let requestId: string | undefined;
   if (body) {
     insist(body.communityId === communityId, "wrong_community", 409);
     insist(body.authorId === session!.author_id, "wrong_author", 403);
     insist(typeof body.requestId === "string" &&
       /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(body.requestId), "invalid_request_id");
+    requestId = body.requestId;
   }
   const step = body?.verification;
   if (step !== undefined) {
@@ -201,7 +203,7 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
     NOT (${unique.sql} AND ${membership.sql}) AS conflict`)
     .bind(...visible.values, ...live.values, ...unique.values, ...membership.values);
   insist(!request.signal.aborted, "request_cancelled", 409);
-  if (!action || !body || !session) {
+  if (!action || !requestId || !session) {
     const page = await readThread(db, communityId, postId, session?.account_id, search.slice(8), state);
     if (viewer && page.conflict) viewer.access = "blocked";
     else if (viewer && grant.subject && grant.readBack) {
@@ -218,7 +220,7 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   insist(grant.access !== "verify", "verification_required", 403);
   insist(grant.subject, "verification_unavailable", 503);
   const account = session.account_id, subject = grant.subject;
-  const requestId = body.requestId, payload = scope!.command!;
+  const payload = scope!.command!;
   const attempt = token(), target = action.kind === "comment" ? token() : action.commentId ?? postId;
   const referenced = action.kind === "comment" ? action.parentId : action.commentId;
   const guards = [visible, live, unique, membership];
