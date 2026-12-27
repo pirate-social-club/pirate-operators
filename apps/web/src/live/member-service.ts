@@ -5,6 +5,8 @@ import type { EarlyReads } from "./early-read.ts";
 
 declare global {
   interface Window {
+    /** A manual retry wakes a sleeping check, without starting another one. */
+    pirateAddressRetry?: () => void;
     /** Undefined on the synchronous path, including during a tap. */
     pirateMediaWait?: (tap?: HTMLMediaElement) => Promise<void> | undefined;
     pirateAddressGuard?: (send: typeof fetch, input: RequestInfo | URL, options?: RequestInit) => Promise<Response>;

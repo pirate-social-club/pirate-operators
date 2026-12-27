@@ -406,6 +406,7 @@ export function MediaFeed(props: {
     unlinked = true,
     /** It was here, so its viewer is not told that it never was. */
     linkSeen = false;
+  let reads = new AbortController();
   let root: HTMLElement | undefined;
   let mounted = false;
   /** Read once: the first video on screen already counts as the one left. */
@@ -434,6 +435,7 @@ export function MediaFeed(props: {
   }
   onCleanup(() => {
     gone = true;
+    reads.abort();
     cancelChoice();
     settled();
     root?.removeEventListener("timeupdate", onMoving, true);
@@ -492,7 +494,7 @@ export function MediaFeed(props: {
     );
     try {
       for (let n = 0; n < PAGES && cursor !== null && !found.length; n++) {
-        const page = await props.client.feed(cursor);
+        const page = await props.client.feed(cursor, reads.signal);
         // Resolve a conflicting row before deciding whether this page is empty.
         if (link && page.items.some(({ id }) => id === linkId)) await link;
         if (gone || readGen !== generation) return;
@@ -566,7 +568,7 @@ export function MediaFeed(props: {
       return [];
     };
     try {
-      const { items } = await props.client.linked!(id);
+      const { items } = await props.client.linked!(id, reads.signal);
       return items.length ? items : missing();
     } catch (error) {
       if (error instanceof MediaHttpError) {
@@ -590,7 +592,7 @@ export function MediaFeed(props: {
     unread = setTimeout(reload, msLeft);
     let page;
     try {
-      page = await props.client.feed();
+      page = await props.client.feed(undefined, reads.signal);
       if (over()) return;
     } catch (error) {
       if (over()) return;
@@ -635,14 +637,20 @@ export function MediaFeed(props: {
     setReading("stopped");
   }
   function retry() {
+    window.pirateAddressRetry?.();
     if (!stale()) return void read();
     settled();
     void renew(Math.max(0, keptUntil - performance.now()));
   }
+  function restartReads() {
+    generation++;
+    reads.abort();
+    reads = new AbortController();
+  }
   /** Takes everything off the screen and out of memory. */
   function empty() {
     settled();
-    generation++;
+    restartReads();
     cursor = undefined;
     busy = false;
     setPicture(undefined);
@@ -655,7 +663,7 @@ export function MediaFeed(props: {
     else cancelChoice();
     settled();
     setPicture(undefined);
-    generation++;
+    restartReads();
     cursor = undefined;
     missingLink = undefined;
     unlinked = true;

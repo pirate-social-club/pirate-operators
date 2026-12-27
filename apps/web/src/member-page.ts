@@ -170,13 +170,22 @@ function changed() {
 const guarded: NonNullable<Window["pirateAddressGuard"]> = async (send, input, options) => {
   const request = new URL(String(input));
   if (request.origin !== origin) throw new Error("unexpected_member_service");
-  const signal = active.signal;
-  await confirmAddress(request.pathname.startsWith("/api/named/"));
+  const signal = options?.signal ? AbortSignal.any([active.signal, options.signal]) : active.signal;
   signal.throwIfAborted();
-  options?.signal?.throwIfAborted();
+  const check = confirmAddress(request.pathname.startsWith("/api/named/"));
+  // A caller can leave the queue without cancelling confirmation for the rest.
+  if (checking && options?.signal) {
+    let cancel!: () => void;
+    const cancelled = new Promise<never>((_, reject) => {
+      cancel = () => reject(signal.reason);
+      signal.addEventListener("abort", cancel, { once: true });
+    });
+    try { await Promise.race([check, cancelled]); }
+    finally { signal.removeEventListener("abort", cancel); }
+  } else await check;
+  signal.throwIfAborted();
   try {
-    const response = await send(input, { ...options, signal: options?.signal
-      ? AbortSignal.any([signal, options.signal]) : signal });
+    const response = await send(input, { ...options, signal });
     signal.throwIfAborted();
     if (response.ok && ["/.well-known/pirate-client.json", "/api/public/community", "/api/feed"].includes(request.pathname)) {
       const boot = await response.clone().json();
@@ -190,7 +199,7 @@ const guarded: NonNullable<Window["pirateAddressGuard"]> = async (send, input, o
     signal.throwIfAborted();
     return response;
   } catch (error) {
-    if (!signal.aborted && !options?.signal?.aborted) void confirmAddress(true).catch(stop);
+    if (!signal.aborted) void confirmAddress(true).catch(stop);
     throw error;
   }
 };
@@ -234,6 +243,7 @@ function start() {
   status.querySelector<HTMLElement>("[data-feed-skeleton]")!.hidden = false;
   message.parentElement!.hidden = true;
   window.pirateAddressGuard = guarded;
+  window.pirateAddressRetry = () => wake?.();
   window.pirateMediaWait = tap => {
     if (!stopped && !checking && performance.now() < expires) return;
     // Give the element its user gesture now, without asking the service

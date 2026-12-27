@@ -15,9 +15,9 @@ export type {
   ReadyMedia,
 } from "../../../../packages/community-media/contracts.ts";
 export interface MediaClient {
-  feed(cursor?: string): Promise<MediaFeedPage>;
+  feed(cursor?: string, signal?: AbortSignal): Promise<MediaFeedPage>;
   /** One public video, as its shared link names it. */
-  linked(id: string): Promise<MediaFeedPage>;
+  linked(id: string, signal?: AbortSignal): Promise<MediaFeedPage>;
   capability(
     songKey: string,
     songRevision: number,
@@ -236,15 +236,15 @@ export function mediaClient(
         `/api/media${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`,
         { cache: "no-store", signal, headers: of(accountId) },
       ),
-    feed: (cursor) =>
+    feed: (cursor, signal) =>
       call(
         `/api/media/feed${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`,
-        { cache: "no-store" },
+        { cache: "no-store", signal },
         // The feed is the public signed-out readback. Never spend or depend on
         // the author's session to decide whether media is publicly posted.
         "omit",
       ),
-    linked: (id) => call(`/api/media/feed?video=${encodeURIComponent(id)}`, { cache: "no-store" }, "omit"),
+    linked: (id, signal) => call(`/api/media/feed?video=${encodeURIComponent(id)}`, { cache: "no-store", signal }, "omit"),
     capability: (songKey, songRevision, signal) =>
       call(`/api/media/capability?songKey=${encodeURIComponent(songKey)}&songRevision=${songRevision}`, { signal }),
     reserve: (intent, account, signal) =>
