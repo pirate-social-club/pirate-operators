@@ -75,6 +75,7 @@ export interface Screen {
   detail?: string;
   /** The amount takes the place of the mark and heading. */
   amount?: boolean;
+  storageWarning?: boolean;
   rows?: readonly (readonly [string, string])[];
   button?: { label: string; press?: () => void };
 }
@@ -121,6 +122,9 @@ export function PayFrame(props: {
       </Show>
       <h2 {...wordsAttrs(screen().title)} class="text-xl font-semibold">{screen().title}</h2>
       <Show when={detail()}><p {...wordsAttrs(detail() ?? "")} class="text-muted-foreground">{detail()}</p></Show>
+    </Show>
+    <Show when={screen().storageWarning}>
+      <p class="text-sm">If the storage server is lost, a backup can’t recover this payment.</p>
     </Show>
   </div>;
   const acts = () => !!screen().button || !!screen().rows || extra.toArray().some(Boolean);
@@ -444,8 +448,8 @@ export function LiveOrder(props: {
   /** The amount, with what it costs and until when. */
   function price(value: Public, button?: Screen["button"], fee = "Paid in xDAI", step?: string, detail?: string): Screen {
     return {
-      amount: true, title: storagePrice(value.funding.amountDisplay) + " xBZZ",
-      // Only here can someone still pay, so the warning goes before the usual line.
+      amount: true, storageWarning: true, title: storagePrice(value.funding.amountDisplay) + " xBZZ",
+      // Keep these alerts independent of the storage warning.
       detail: detail || (!props.share && view()?.reported && !openedHere() ? "A payment may be on its way. Check your wallet first."
         : props.share ? props.share.warning || livePayerCatalog("en").invite : "For this live stream and its replay"),
       rows: [
@@ -475,7 +479,7 @@ export function LiveOrder(props: {
       case "offer": {
         const press = wrongClock ? undefined : () => void current.spend(step.action);
         if (step.replaces !== undefined) return {
-          mark: "recoverable", title: "Change the approved amount",
+          mark: "recoverable", title: "Change the approved amount", storageWarning: true,
           detail: clockLine ?? "Your wallet allows " + roundedUp(step.replaces, 16) + " xBZZ now.",
           button: { label: "Approve " + amount, press },
         };
