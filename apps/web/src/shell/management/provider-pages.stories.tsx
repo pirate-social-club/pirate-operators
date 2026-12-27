@@ -17,17 +17,17 @@ export const Genius: Story = {
   render: () => <Owner start="genius" />,
   play: async ({ canvasElement }) => {
     const page = within(within(canvasElement).getByRole("main"));
-    await userEvent.type(await page.findByLabelText(/Client access token/), "short");
+    await userEvent.type(await page.findByLabelText(/Client access token/, { selector: "input" }), "short");
     await userEvent.click(page.getByRole("button", { name: "Save" }));
     await expect(await page.findByLabelText("Saved key")).toBeVisible();
     await expect(page.queryByText(/hort/)).toBeNull();
     await userEvent.click(await page.findByRole("button", { name: "Replace" }));
-    await expect(await page.findByLabelText(/Client access token/)).toHaveFocus();
+    await expect(await page.findByLabelText(/Client access token/, { selector: "input" })).toHaveFocus();
     await userEvent.click(page.getByRole("button", { name: "Keep the saved key" }));
     await expect(await page.findByRole("button", { name: "Replace" })).toHaveFocus();
     await userEvent.click(await page.findByRole("button", { name: "Disconnect" }));
     await userEvent.click(page.getByRole("button", { name: "Disconnect" }));
-    await expect(await page.findByLabelText(/Client access token/)).toHaveValue("");
+    await expect(await page.findByLabelText(/Client access token/, { selector: "input" })).toHaveValue("");
     await expect(page.queryByText(/OpenRouter/)).toBeNull();
   },
 };

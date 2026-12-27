@@ -20,10 +20,15 @@ export function KeyField(props: {
   const typing = () => props.state === "empty" || props.state === "replacing";
   let input: HTMLInputElement | undefined, replace: HTMLButtonElement | undefined;
   let previous = untrack(() => props.state);
+  let submitted = false;
   createEffect(() => [props.state, props.busy] as const, ([state, busy]) => {
-    if (busy || previous === state) return;
+    if (busy) { submitted = true; return; }
+    if (previous === state && !submitted) return;
+    submitted = false;
     previous = state;
-    queueMicrotask(() => (typing() ? input : replace)?.focus());
+    queueMicrotask(() => {
+      if (document.activeElement === document.body) (typing() ? input : replace)?.focus();
+    });
   });
   const ending = () => props.state === "saved" && typeof props.ending === "string" &&
     /^[A-Za-z0-9._~+\/=-]{4}$/.test(props.ending) ? props.ending : "";
