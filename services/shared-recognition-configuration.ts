@@ -16,6 +16,9 @@ import { verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/lin
 import { RECOGNITION_QUOTA_MAXIMUM } from "../packages/recognition/effect-budget.ts";
 import { recognitionProfile, type RecognitionProfile } from "../packages/recognition/intent.ts";
 import { validateProviderBinding, type ManagedCatalogBinding } from "../packages/recognition/provider-binding.ts";
+import type { Mailbox } from "./recognition-mailbox.ts";
+import { collectorFetch, collectorSelections, type CollectorRecords } from "./shared-recognition-collector.ts";
+import { recognitionMailboxTransport } from "../packages/recognition/collector-channel.ts";
 import { canonicalCommunityClient } from "../packages/recognition/canonical-transport.ts";
 import { sharedRecognitionRuntime } from "./shared-recognition-runtime.ts";
 import type { RecognitionWake } from "../packages/recognition/wake.ts";
@@ -159,6 +162,7 @@ export interface SharedRecognitionConfiguration {
   communities: SignedRecord<ManagedPublishingRegistration>[];
 }
 export interface SharedRecognitionEnv {
+  RECOGNITION_MAILBOX?: DurableObjectNamespace<Mailbox>;
   DB: D1Database;
   ADMISSION_DB: D1Database;
   MANAGED_PUBLISHING_CONFIGURATION_JSON: string;
@@ -197,7 +201,7 @@ export async function provisionSharedRecognitionInputs(db: D1Database, record: S
     "recognition_restore_or_installation_unqualified", 503);
 }
 /** Every event captures its own registry and credentials. No shared authority Map. */
-export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose: "read" | "effect" = "effect") {
+export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose: "read" | "effect" = "effect", records: CollectorRecords = []) {
   insist(typeof env.RECOGNITION_CONFIGURATION_JSON === "string" && env.RECOGNITION_CONFIGURATION_JSON.length <= 1024 * 1024 &&
     typeof env.SERVICE_CONFIGURATION_TRUST_JSON === "string" && env.SERVICE_CONFIGURATION_TRUST_JSON.length <= 8192,
     "recognition_configuration_unavailable", 503);
@@ -215,6 +219,7 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
   const publishing: ManagedPublishingConfiguration = managedPublishingConfiguration(JSON.parse(env.MANAGED_PUBLISHING_CONFIGURATION_JSON), trust),
     admissions = new ManagedPublishingJournal(env.ADMISSION_DB, publishing), communities = new Map<string, CanonicalCommunity>(),
     grants = new Map<string, ActiveGrantWindow>();
+  const selections = collectorSelections(records, trust);
   for (const signed of c.communities) {
     requireDedicatedManagedSigner(bytes32(env.RECOGNITION_SIGNER_PRIVATE_KEY), signed.body.deployment.rpcUrl);
     const r = authenticatedManagedRegistration(signed, trust), d = r.deployment;
@@ -250,13 +255,24 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
         : {}),
     });
     const client = megaethReadClient(undefined, d.rpcUrl);
-    communities.set(r.scope.communityId, canonicalCommunityClient({ signer, currentConfiguration,
+    const selection = selections.get(r.scope.communityId);
+    const mailbox = env.RECOGNITION_MAILBOX;
+    if (selection) insist(mailbox && selection.installationId === r.scope.installationId &&
+      selection.publisher === r.scope.publisher && selection.siteOrigin === r.scope.origin &&
+      selection.serviceOrigin === c.profile.origin && selection.signer === c.profile.signer,
+      "collector_installation_changed", 503);
+    // Fetch and queue share the same installation. Never fall through to
+    // direct fetch on a missing binding, refusal or interrupted attempt.
+    const transport = selection && mailbox ? recognitionMailboxTransport(selection, signer, request =>
+      collectorFetch(request, mailbox, selections, id => runtime.collectorConfiguration(id))) : undefined;
+    communities.set(r.scope.communityId, canonicalCommunityClient({ signer, currentConfiguration, transport,
       chain: { client, ownerVerification: { client, currentConfiguration, now: () => Math.floor(Date.now() / 1000),
         maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds) },
         posts: { ...d.posts, deploymentBlock: BigInt(d.posts.deploymentBlock) }, ipfs: communityIpfsTransport(d) } }));
   }
-  return sharedRecognitionRuntime({ db: env.DB, queue: env.JOBS, profile: c.profile, signer, credentials, binding: c.binding,
+  const runtime: ReturnType<typeof sharedRecognitionRuntime> = sharedRecognitionRuntime({ db: env.DB, queue: env.JOBS, profile: c.profile, signer, credentials, binding: c.binding,
     catalogToken, communities, grants, quotas: c.quotas, dailySongs: c.dailySongs, journal: c.journal,
     async withdrawal() { throw new Error("recognition_withdrawal_not_supported"); },
   });
+  return runtime;
 }
