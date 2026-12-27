@@ -211,10 +211,10 @@ export async function saveReturnedPins(state: string, names: string[]) {
             const pair = outcomes.get(id, manifest);
             if (pair?.completed !== 2 || !pair.kept) {
               incomplete();
-              for (const operation of [id, manifest]) {
-                kept.run(operation);
-                closed.run(operation);
-              }
+              // Only a missing completion needs a synthetic keep here.
+              // Existing completions still have their own evidence below.
+              for (const operation of [id, manifest])
+                if (closed.run(operation).changes) kept.run(operation);
             }
           }
           // A completed bit alone cannot distinguish an old mixed withdrawal

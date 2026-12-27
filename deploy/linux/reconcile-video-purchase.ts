@@ -70,16 +70,58 @@ function readback(
 
 // A copy can contain the other post's intent before its purchase exists.
 // A later copy can retain the address even after losing the purchase row.
-export async function competingVideoPurchase(db: D1Database, id: string, uri: string, hasInventory = true) {
-  if (hasInventory && await db.prepare("SELECT 1 FROM pin_returned_files WHERE operation_id<>? AND uri=?")
-    .bind(id, uri).first()) return true;
-  return !!await db.prepare(
-    `SELECT 1 FROM funded_pins WHERE operation_id<>? AND state<>'prepared'
+export async function competingVideoPurchase(
+  db: D1Database, id: string, scope: Record<string, unknown>, intent: PinIntent, hasInventory = true,
+) {
+  const inventory = hasInventory
+    ? "UNION SELECT operation_id FROM pin_returned_files WHERE operation_id<>? AND uri=?"
+    : "";
+  const { results } = await db.prepare(
+    `SELECT operation_id FROM funded_pins WHERE operation_id<>? AND (state<>'prepared' OR result_json IS NOT NULL)
       AND ? IN (
         json_extract(CASE WHEN json_valid(intent_json) THEN intent_json END,'$.uri'),
         json_extract(CASE WHEN json_valid(result_json) THEN result_json END,'$.uri')
-      )`,
-  ).bind(id, uri).first();
+      ) ${inventory}`,
+  ).bind(id, intent.uri, ...(hasInventory ? [id, intent.uri] : [])).all<{ operation_id: string }>();
+  if (!results.length) return false;
+
+  // Only a closed refusal can rule out a competing upload. Keep even that
+  // address in the inventory for deletion protection. Older journals lack
+  // the independent outcome needed to distinguish a removal from a keep.
+  if (!hasInventory || !await db.prepare("SELECT 1 FROM sqlite_schema WHERE name='video_pin_removed'").first())
+    return true;
+  const proof = db.prepare(`SELECT f.provider_receipt_json, f.request_hash, f.grant_hash, h.period, a.source
+    FROM funded_pins f JOIN video_pin_removals r USING(operation_id)
+    JOIN video_pin_removed d USING(operation_id)
+    JOIN pin_credentials c USING(operation_id) JOIN pin_adds_sent s USING(operation_id)
+    LEFT JOIN pin_returned_files a USING(operation_id)
+    JOIN spending_reservations h ON h.reservation_id=f.operation_id AND h.request_hash=f.request_hash
+    WHERE f.operation_id=? AND f.state IN ('running','uncertain') AND f.result_json IS NULL
+      AND r.completed=1 AND d.intent=f.intent_json AND f.intent_json=? AND c.generation>0 AND s.sent_at>0
+      AND h.asset='ipfs_add_attempts' AND h.scope='release:pins:'||f.grant_hash
+      AND h.status='reserved' AND h.actual IS NULL
+      AND NOT EXISTS(SELECT 1 FROM pin_removals_impossible k WHERE k.operation_id=f.operation_id)
+      AND NOT EXISTS(SELECT 1 FROM pin_returned_files other WHERE other.operation_id=f.operation_id AND other.uri<>?)
+      AND (a.operation_id IS NULL OR (a.intent=f.intent_json AND a.lost=0 AND a.withdrawn=1 AND a.role=?))`);
+  const expected = canonical(intent), role = intent.mediaType === "video/mp4" ? "video" : "manifest";
+  for (const row of results) {
+    const refused = await proof.bind(row.operation_id, expected, intent.uri, role).first<{
+      provider_receipt_json: string | null;
+      request_hash: string;
+      grant_hash: string;
+      period: string;
+      source: string | null;
+    }>();
+    if (!refused || pinRefusalStatus(refused.provider_receipt_json) === null) return true;
+    if (refused.source !== null) {
+      const prior = { ...scope, postId: refused.source, role };
+      if (hashJson(prior) !== row.operation_id || hashJson({ ...prior, role: "video-post" }) !== refused.grant_hash)
+        return true;
+    }
+    const grant = { sha256: refused.grant_hash, period: refused.period, maximumAdds: 3 };
+    if (hashJson({ grant, intent }) !== refused.request_hash) return true;
+  }
+  return false;
 }
 
 /** The stopped host holds the exclusive service lease. This operation never
@@ -233,7 +275,7 @@ export async function reconcileVideoPurchase(
     pinRefusalStatus(row.provider_receipt_json) !== null
   )
     return { state: "refused" } as const;
-  if (await competingVideoPurchase(db, id, intent.uri, hasInventory))
+  if (await competingVideoPurchase(db, id, scope, intent, hasInventory))
     return { state: "shared_root" } as const;
   // Reconcile mode reads the journal and fetches the content independently.
   // No upload payload is available to this command.

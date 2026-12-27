@@ -735,7 +735,7 @@ export function videoPins(
       }
     }
     if (reconcile && row.result_json === null && pinRefusalStatus(row.provider_receipt_json) === null &&
-      await competingVideoPurchase(db, id, expected.uri))
+      await competingVideoPurchase(db, id, scope, expected))
       return Response.json({ state: "uncertain" }, { status: 202 });
     if (!reconcile) await prepareExecute();
     const nowSec = Math.floor(Date.now() / 1000);
