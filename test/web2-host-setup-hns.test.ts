@@ -136,6 +136,40 @@ for (const [label, selection] of [
   });
 }
 
+test("interrupted setup keeps the exact hostname and mode and treats old records as ordinary", async t => {
+  const base = await root(t, "site-hnstest"), file = join(base, "site-hnstest/steps.json");
+  const ordinary = { hostname: primaryChoice.hostname, serverIpv4, features: [], drawingSender: false,
+    serviceUser: "operator", ports: { front: 8789, inner: 8790, upstream: 29443 },
+    shipment: primaryChoice.shipment.sha256, communityKey: null };
+  const primary = { ...ordinary, hostnameMode: "hns-primary" };
+  const redirect = { ...ordinary, hnsHostname: "other.hnstest" };
+  // Synthetic interruptions only. Read the fixed choices without running setup or granting trust.
+  const resume = async (saved: object, selection: object) => {
+    const bytes = JSON.stringify({ choices: saved });
+    await writeFile(file, bytes);
+    const result = await python(`
+class Machine(m.Host):
+    setup = Path(sys.argv[2])
+s = m.Setup(Machine(), json.loads(sys.argv[3]))
+try:
+    s.recorded()
+    print(json.dumps(s.fixed))
+except m.Stop as stop:
+    print(json.dumps(stop.report))`, base, JSON.stringify({ ...ordinary, ...selection, shipment: primaryChoice.shipment }));
+    assert.equal(await readFile(file, "utf8"), bytes);
+    return result;
+  };
+  assert.deepEqual(await resume(ordinary, {}), ordinary);
+  assert.deepEqual(await resume(redirect, { hnsHostname: redirect.hnsHostname }), redirect);
+  assert.deepEqual(await resume(primary, { hostnameMode: "hns-primary" }), primary);
+  const changed = { error: "choices_changed" };
+  assert.deepEqual(await resume(primary, {}), changed);
+  assert.deepEqual(await resume(primary, { hostnameMode: "public-acme" }), changed);
+  assert.deepEqual(await resume(ordinary, { hostnameMode: "hns-primary" }), changed);
+  assert.deepEqual(await resume({ ...primary, hostname: "other.hnstest" }, { hostnameMode: "hns-primary" }), changed);
+  assert.deepEqual(await resume(redirect, {}), changed);
+});
+
 test("setup records, requests and shows the name only when it was chosen", async t => {
   const base = await root(t);
   const steps = async (chosen: object, low: boolean) => {
