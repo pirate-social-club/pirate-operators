@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { openRegularNoSymlinkFile } from "./hns-redirect-entrance.ts";
 import { pipeline } from "node:stream/promises";
 import { createInterface } from "node:readline";
-import { phoneRead } from "../../packages/community/member-reads.ts";
+import { phoneRead, singleSong } from "../../packages/community/member-reads.ts";
 import { hash, type OperationLease } from "./backend-state.ts";
 import { addressAnswer, type PhoneAddress } from "./phone-address.ts";
 import type { PublicIngress } from "./public-ingress.ts";
@@ -33,6 +33,10 @@ export function phoneSite({ ipv4 }: PhoneAddress) {
     respond @proxyAuth 403
     respond @upgrade 403
     respond @wrongTarget 403
+    timeouts {
+      read_timeout 5s
+      write_timeout 25s
+    }
     reverse_proxy unix//proc/self/fd/8/phone.sock {
       header_up Host ${ipv4}
       header_up X-Phone-Peer {http.request.remote.host}
@@ -77,48 +81,85 @@ function certificateWatch(ip: string, lease: OperationLease) {
 }
 
 const refuse = (response: ServerResponse, status: number) => {
+  response.removeHeader("ETag");
   response.writeHead(status, { "Content-Type": "text/plain", "Cache-Control": "no-store" });
   response.end("Unavailable");
 };
 
-// Admission is local to one listener. Only the socket peer supplied by Caddy
-// counts. The proof has its own allowance even while every reader is busy.
-function allowance(perPeer: number, total: number) {
+// Each kind of work has its own slots and queue. Select the oldest request
+// whose peer still has room so that a busy address cannot stall other peers.
+function allowance(perPeer: number, total: number, waitingPerPeer: number) {
+  type Waiter = { peer: string; admit(): void };
+  const queue = new Set<Waiter>();
   const peers = new Map<string, number>();
+  const count = (peer: string) => peers.get(peer) ?? 0;
   let active = 0;
-  return (peer: string, res: ServerResponse) => {
-    const count = peers.get(peer) ?? 0;
-    if (count >= perPeer || active >= total) {
+
+  function admit(peer: string, res: ServerResponse) {
+    active++;
+    peers.set(peer, count(peer) + 1);
+    res.once("close", () => {
+      active--;
+      const left = count(peer) - 1;
+      if (left) peers.set(peer, left);
+      else peers.delete(peer);
+      for (const next of queue) {
+        if (active >= total) break;
+        if (count(next.peer) < perPeer) next.admit();
+      }
+    });
+  }
+
+  return async (peer: string, res: ServerResponse) => {
+    if (active < total && count(peer) < perPeer) {
+      admit(peer, res);
+      return true;
+    }
+    const busy = () => {
       res.setHeader("Retry-After", "1");
       refuse(res, 503);
       return false;
-    }
-    active++;
-    peers.set(peer, count + 1);
-    res.once("close", () => {
-      active--;
-      const left = peers.get(peer)! - 1;
-      if (left) peers.set(peer, left);
-      else peers.delete(peer);
+    };
+    if (queue.size >= 2 * waitingPerPeer) return busy();
+    let waiting = 0;
+    for (const row of queue) if (row.peer === peer && ++waiting >= waitingPerPeer) return busy();
+    return new Promise<boolean>(resolve => {
+      const row = { peer, admit: () => finish(true) };
+      const cancel = () => finish(false);
+      const timer = setTimeout(cancel, 2000);
+      function finish(available: boolean) {
+        if (!queue.delete(row)) return;
+        clearTimeout(timer);
+        res.off("close", cancel);
+        if (res.destroyed || res.closed) return resolve(false);
+        if (!available) return resolve(busy());
+        admit(peer, res);
+        resolve(true);
+      }
+      queue.add(row);
+      res.once("close", cancel);
     });
-    return true;
   };
 }
 
 function readLimits() {
-  return { public: allowance(6, 50), proof: allowance(2, 10) };
+  return {
+    short: allowance(6, 50, 320),
+    playback: allowance(6, 24, 24),
+    proof: allowance(2, 10, 8),
+  };
 }
 
-async function bounded(response: IncomingMessage, limit: number) {
-  assert(Number(response.headers["content-length"] ?? 0) <= limit);
-  const parts: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of response) {
-    size += chunk.length;
-    assert(size <= limit);
-    parts.push(chunk);
+// A single song has at most 32,768 lyric code units, even if each takes
+// six JSON bytes. A feed or playlist has no such whole-response bound.
+const SONG_BYTES = 256 * 1024;
+async function* songBytes(reply: IncomingMessage) {
+  let length = 0;
+  for await (const chunk of reply) {
+    length += chunk.length;
+    assert(length <= SONG_BYTES);
+    yield chunk;
   }
-  return Buffer.concat(parts, size);
 }
 
 // The app serves complete Live objects. Forward only the selected portion,
@@ -150,14 +191,17 @@ async function forward(p: PublicIngress, ca: Buffer, req: IncomingMessage, res: 
   path: string, kind: string) {
   const binary = kind === "image" || kind === "segment" || kind === "audio" || kind === "video";
   const range = binary && kind !== "image" && req.headers.range;
+  const validator = binary && req.headers["if-none-match"];
   const controller = new AbortController();
   res.once("close", () => controller.abort());
+  const signal = binary ? controller.signal : AbortSignal.any([controller.signal, AbortSignal.timeout(60000)]);
   async function open() {
     const upstream = request(p.upstream, {
       ca, servername: p.upstreamServerName, path, method: req.method, agent: false,
-      signal: controller.signal, timeout: 20000,
+      signal, timeout: 20000,
       headers: {
         Host: new URL(p.origin).host, "X-Pirate-Setup-Peer": "external", "Accept-Encoding": "identity",
+        ...(validator && { "If-None-Match": validator }),
         ...(range && { Range: range }),
         ...(range && req.headers["if-range"] && { "If-Range": req.headers["if-range"] }),
       },
@@ -173,6 +217,15 @@ async function forward(p: PublicIngress, ca: Buffer, req: IncomingMessage, res: 
   try {
     const status = reply.statusCode!, h = reply.headers;
     const type = h["content-type"]?.split(";")[0].trim().toLowerCase();
+    if (binary && (status === 200 || status === 206 || status === 304)) {
+      if (h["cache-control"]) res.setHeader("Cache-Control", h["cache-control"]);
+      if (h.etag) res.setHeader("ETag", h.etag);
+    }
+    if (status === 304) {
+      assert(validator && !h.location);
+      res.writeHead(304);
+      return void res.end();
+    }
     if (status >= 400 && type !== "application/json") {
       if (status === 416 && h["content-range"] && /^bytes \*\/\d+$/.test(h["content-range"]))
         res.setHeader("Content-Range", h["content-range"]);
@@ -188,14 +241,16 @@ async function forward(p: PublicIngress, ca: Buffer, req: IncomingMessage, res: 
       res.writeHead(status, { "Content-Type": type });
       return void res.end();
     }
-    if (!binary || status >= 400) {
-      const body = await bounded(reply, type === "application/json" ? 1024 * 1024 : 512 * 1024);
-      res.writeHead(status, { "Content-Type": type, "Content-Length": body.length });
-      return void res.end(body);
-    }
     res.setHeader("Content-Type", type);
+    if (!binary || status >= 400) {
+      const song = status === 200 && singleSong(path);
+      if (song) assert(Number(h["content-length"] ?? 0) <= SONG_BYTES);
+      if (h["content-length"]) res.setHeader("Content-Length", h["content-length"]);
+      res.writeHead(status);
+      await pipeline(song ? songBytes(reply) : reply, res);
+      return;
+    }
     if (kind !== "image") res.setHeader("Accept-Ranges", "bytes");
-    if (h.etag) res.setHeader("ETag", h.etag);
     if (status === 206) {
       assert(h["content-range"] && /^bytes \d+-\d+\/\d+$/.test(h["content-range"]));
       res.setHeader("Content-Range", h["content-range"]);
@@ -238,7 +293,7 @@ async function serve(p: PublicIngress, ca: Buffer, communityId: string, limits: 
   const method = req.method === "OPTIONS" ? h["access-control-request-method"] : req.method;
   if (method !== "GET" && !(method === "HEAD" && kind !== "json" && !proof)) return refuse(res, proof ? 400 : 403);
   if (req.method === "OPTIONS" && h["access-control-request-headers"]?.split(",").some(
-    field => !/^(accept|range|if-range)$/i.test(field.trim()))) return refuse(res, 403);
+    field => !/^(accept|range|if-range|if-none-match)$/i.test(field.trim()))) return refuse(res, 403);
   res.setHeader("Access-Control-Allow-Origin", origin);
   res.setHeader("Vary", "Origin");
   res.setHeader("Cache-Control", "no-store");
@@ -247,7 +302,9 @@ async function serve(p: PublicIngress, ca: Buffer, communityId: string, limits: 
   res.setHeader("Access-Control-Expose-Headers", "Accept-Ranges, Content-Length, Content-Range, ETag, Retry-After");
   const peer = h["x-phone-peer"];
   if (typeof peer !== "string" || !peer) return refuse(res, 403);
-  if (!(proof ? limits.proof : limits.public)(peer, res)) return;
+  const acquire = proof ? limits.proof :
+    kind === "audio" || kind === "video" || kind === "segment" ? limits.playback : limits.short;
+  if (!await acquire(peer, res) || res.destroyed) return;
   if (proof) {
     const nonce = /^\?nonce=([0-9a-f]{64})$/.exec(path.slice(path.indexOf("?")))?.[1];
     if (!nonce || req.method !== "GET") return refuse(res, 400);
@@ -257,7 +314,7 @@ async function serve(p: PublicIngress, ca: Buffer, communityId: string, limits: 
     return void res.end(JSON.stringify(answer));
   }
   if (req.method === "OPTIONS") {
-    res.writeHead(204, { "Access-Control-Allow-Methods": method, "Access-Control-Allow-Headers": "Accept, Range, If-Range" });
+    res.writeHead(204, { "Access-Control-Allow-Methods": method, "Access-Control-Allow-Headers": "Accept, Range, If-Range, If-None-Match" });
     return void res.end();
   }
   await forward(p, ca, req, res, path, kind);
