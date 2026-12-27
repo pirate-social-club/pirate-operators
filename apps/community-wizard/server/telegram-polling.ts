@@ -17,7 +17,11 @@ export interface TelegramPollingState {
 interface PollingSession extends Required<TelegramPollingPorts> {
   held: boolean;
   lost: boolean;
-  retryAt: number;
+  observed?: {
+    generation: number;
+    polling: TelegramPollingState["polling"];
+    retryAt: number;
+  };
 }
 
 // Only temporary I/O failures allow another ownership check. A missing,
@@ -51,7 +55,7 @@ export function telegramPolling(
   }
   async function startPolling(ports: TelegramPollingPorts) {
     const session: PollingSession = {
-      held: false, lost: false, retryAt: 0,
+      held: false, lost: false,
       deliver: ports.deliver,
       wait: ports.wait ?? ((ms, signal) => delay(ms, undefined, { signal })),
       async assertHeld() {
@@ -82,7 +86,11 @@ export function telegramPolling(
     })();
   }
   const reading = () => Boolean(owner?.held && running && !controller?.signal.aborted);
-  return { startPolling, pause, resume, reading };
+  function status(state: TelegramPollingState & { generation: number }) {
+    const current = owner?.observed;
+    return current && current.generation === state.generation ? current.polling : state.polling;
+  }
+  return { startPolling, pause, resume, reading, status };
 }
 
 const timeout = 30;
@@ -102,10 +110,15 @@ export async function pollTelegram(input: {
   transport: typeof fetch;
   signal: AbortSignal;
   clock(): number;
-  state: TelegramPollingState;
+  state: TelegramPollingState & { generation: number };
   save(change: TelegramPollingState): Promise<void>;
 }) {
   const { signal, clock, state, session } = input;
+  // A full disk can leave the saved status behind. Keep the current answer
+  // through Wizard pauses, but never carry it to a replacement generation.
+  if (!session.observed || session.observed.generation !== state.generation)
+    session.observed = { generation: state.generation, polling: state.polling, retryAt: 0 };
+  const observed = session.observed;
   let next = state.nextUpdate;
   let backoff = 1000;
   let emptyDelay = 1000;
@@ -169,8 +182,8 @@ export async function pollTelegram(input: {
   // A Wizard action can interrupt a delay. Preserve the remaining pause
   // for this reader only. A fresh service start tries immediately.
   if (!session.held) await session.wait(backoff, signal);
-  const remaining = session.retryAt - performance.now();
-  if (state.polling !== "connected" && remaining > 0) await session.wait(remaining, signal);
+  const remaining = observed.retryAt - performance.now();
+  if (remaining > 0) await session.wait(remaining, signal);
   while (!signal.aborted) {
     // A bot silent for a week may restart at a random lower number. After
     // the queue retention window, ask for the oldest outstanding item.
@@ -178,6 +191,7 @@ export async function pollTelegram(input: {
     const offset = next && Number.isSafeInteger(next.at) && Number.isSafeInteger(next.offset) && next.offset > 0 &&
       age >= 0 && age < maxAgeSeconds ? next.offset : 0;
     let wait = 0;
+    let refused = false;
     try {
       await session.assertHeld();
       signal.throwIfAborted();
@@ -188,8 +202,10 @@ export async function pollTelegram(input: {
       signal.throwIfAborted();
       if (status === 401 || status === 404 || status === 409) {
         const warning = status === 409 ? "conflict" : "declined";
-        wait = warning === "declined" ? 900_000 : state.polling === "conflict" ? 300_000 : 60_000;
-        session.retryAt = performance.now() + wait;
+        refused = true;
+        wait = warning === "declined" ? 900_000 : observed.polling === "conflict" ? 300_000 : 60_000;
+        observed.polling = warning;
+        observed.retryAt = performance.now() + wait;
         if (state.polling !== warning) await input.save({ polling: warning });
         await session.wait(wait, signal);
         continue;
@@ -203,8 +219,9 @@ export async function pollTelegram(input: {
       if (reply.result.length)
         insist(Number.isSafeInteger(update?.update_id) && update.update_id >= offset &&
           update.update_id < Number.MAX_SAFE_INTEGER, "telegram_update_invalid");
+      observed.polling = "connected";
+      observed.retryAt = 0;
       if (state.polling !== "connected") await input.save({ polling: "connected" });
-      session.retryAt = 0;
       if (update) {
         const change = await handle(update);
         signal.throwIfAborted();
@@ -227,9 +244,9 @@ export async function pollTelegram(input: {
       if (signal.aborted || session.lost) return;
       wait = Math.max(wait, backoff);
       // A network error during a warning is not proof of recovery.
-      if (session.held && state.polling !== "connected") {
-        wait = Math.max(wait, state.polling === "declined" ? 900_000 : 300_000);
-        session.retryAt = performance.now() + wait;
+      if (!refused && session.held && observed.polling !== "connected") {
+        wait = Math.max(wait, observed.polling === "declined" ? 900_000 : 300_000);
+        observed.retryAt = performance.now() + wait;
       }
       backoff = Math.min(backoff * 2, 60_000);
     }

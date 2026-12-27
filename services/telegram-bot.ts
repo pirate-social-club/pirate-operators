@@ -248,6 +248,7 @@ export class TelegramBot {
   private async commands(
     update: TelegramUpdate,
     receiptKey: string,
+    createdAt: number,
   ): Promise<TelegramNativeMessage[]> {
     const actor = update.actor,
       grants = this.views.linking.grants,
@@ -420,7 +421,7 @@ export class TelegramBot {
         ];
       }
       case "stop": {
-        const ended = study.stop(actor, update.id);
+        const ended = study.stop(actor, update.id, createdAt);
         grants.setPreferences(actor, {
           reminders: false,
           rewards: false,
@@ -490,7 +491,7 @@ export class TelegramBot {
         current.retryAt > grants.now()
       )
         return false;
-      if (control && !claimTelegramControl(grants, update.actor, update.id)) {
+      if (control && !claimTelegramControl(grants, update.actor, update.id, current.createdAt)) {
         grants.store.set(key, {
           ...current,
           state: "complete",
@@ -529,7 +530,7 @@ export class TelegramBot {
         ? await this.views.resumed(
             await this.views.study.resume(update.actor, update.id, receipt.returnedAttemptId),
           )
-        : await this.commands(update, key);
+        : await this.commands(update, key, receipt.createdAt);
     } catch (error) {
       const unusableSongCode =
         error instanceof StudyError && UNUSABLE_SONG_STUDY_ERRORS.has(error.code)

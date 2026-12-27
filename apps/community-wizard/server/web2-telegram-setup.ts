@@ -896,6 +896,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
   }
 
   function toView(state: PersistedTelegramState): Web2TelegramBotView {
+    const status = polling && polling.status(state);
     const skipped = state.stepSkipped === true && state.state === "disconnected" ? { stepSkipped: true as const } : {};
     if (state.state === "disconnected" && state.pendingCandidate) {
       return {
@@ -912,8 +913,8 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
       state: state.state,
       generation: state.generation,
       ...(primaryOrigin && state.state === "connected" ? {
-        polling: state.polling === "declined" || state.polling === "conflict"
-          ? state.polling
+        polling: status === "declined" || status === "conflict"
+          ? status
           : polling && polling.reading() ? "connected" as const : "stopped" as const,
       } : {}),
       ...(state.botId ? { botId: state.botId } : {}),
@@ -964,8 +965,9 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
     let current = await loadState();
     if (primaryOrigin && (action === "telegram-connect" || action === "telegram-check"))
       insist(context.origin === primaryOrigin, "web2_telegram_origin_required", 409);
-    const failure = primaryOrigin && current.polling !== "connected"
-      ? current.polling === "declined" ? "declined" as const : "unavailable" as const
+    const status = polling && polling.status(current);
+    const failure = primaryOrigin && status !== "connected"
+      ? status === "declined" ? "declined" as const : "unavailable" as const
       : undefined;
     const originWebhook =
       typeof context.origin === "string" && context.origin.length > 0
