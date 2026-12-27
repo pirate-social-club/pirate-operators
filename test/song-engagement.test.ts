@@ -429,6 +429,78 @@ test("an isolated song challenge requires return and authenticated readback", { 
   }
   assert.deepEqual(await counts(), { receipts: 0, participants: 0, comments: 0 });
 
+  for (const [route, client, original, session] of [
+    ["ordinary", first, command, poster.cookie.split("=")[1]], ["named", member, third, bearer],
+  ] as const) {
+    const deadline = await db.prepare("SELECT expires_at FROM community_sessions WHERE session_hash=?")
+      .bind(hashText(session)).first<number>("expires_at");
+    assert.ok(deadline);
+    for (const [state, verification, change, status] of [
+      ["pending", "open", "session", 401], ["complete", "poll", "session", 401],
+      ["complete", "open", "session", 401], ["pending", "open", "authority", 503],
+      ["complete", "poll", "authority", 503], ["pending", "open", "cancel", 409],
+      ["complete", "poll", "replace", 409], ["pending", "open", "finish", 200],
+      ["pending", "open", "abort", 409], ["complete", "open", "expiry", 409],
+      ["complete", "poll", "disable", 409],
+    ] as const) {
+      await t.test(`${route} retries ${state} ${verification} during ${change}`, async t => {
+        const saved = time, abort = new AbortController();
+        t.after(() => { time = saved; enabled = true; });
+        time = change === "session" ? deadline - 1000 : Date.now();
+        const data = { ...original, requestId: crypto.randomUUID() };
+        const next = { ...data, requestId: crypto.randomUUID() };
+        answer = async () => "123456789";
+        const launch = await result(client, data, "open");
+        if (state === "complete") assert.deepEqual(await result(client, data, "poll"), { state });
+        const before = [opens.length, polls.length];
+        // A lost reply can be retrieved unchanged without another provider call.
+        assert.deepEqual(await result(client, data, verification), state === "pending" ? launch : { state });
+        assert.deepEqual([opens.length, polls.length], before);
+
+        let published = false;
+        let concurrent: Awaited<ReturnType<typeof result>> | undefined;
+        const response = await communityFetch(new Request(deployment.origin + (route === "named" ? named : path), {
+          method: "POST", signal: abort.signal, body: JSON.stringify({ ...data, verification }),
+          headers: { "content-type": "application/json", ...(route === "named" ? headers :
+            { origin: deployment.origin, cookie: poster.cookie, "x-csrf-token": poster.session.csrf }) },
+        }), env, {
+          configuration: async () => configuration(), now: () => time,
+          freshConfiguration: async () => {
+            published = true;
+            if (change === "session") time = deadline;
+            return configuration();
+          },
+          settledConfiguration: async () => {
+            // Named requests also check authority before reading the publication.
+            if (!published) return configuration();
+            if (change === "authority") throw new CommunityError("community_authority_unavailable", 503);
+            if (change === "cancel") concurrent = await result(client, data, "cancel");
+            if (change === "replace") concurrent = await result(client, next, "open");
+            if (change === "finish") concurrent = await result(client, data, "poll");
+            if (change === "abort") abort.abort();
+            if (change === "expiry") time = opens.at(-1)![4];
+            if (change === "disable") enabled = false;
+            return configuration();
+          },
+          verifyLogin: async () => assert.fail("unexpected login"),
+          creatorHealth: async () => assert.fail("unexpected creator service"),
+        });
+        assert.ok(published);
+        if (change === "session") assert.ok(time === deadline && time < opens.at(-1)![4]);
+        assert.equal(response.status, status);
+        if (change === "cancel") assert.deepEqual(concurrent, { state: "cancelled" });
+        if (change === "replace") assert.deepEqual(await result(client, next, "open"), concurrent);
+        if (change === "finish") {
+          assert.deepEqual(concurrent, { state: "complete" });
+          assert.deepEqual(await response.json(), concurrent);
+        }
+        assert.deepEqual([opens.length, polls.length],
+          [before[0] + Number(change === "replace"), before[1] + Number(change === "finish")]);
+      });
+    }
+  }
+  assert.deepEqual(await counts(), { receipts: 0, participants: 0, comments: 0 });
+
   const prepare = async (client: typeof first, data: typeof command, subject: string) => {
     await result(client, data, "open");
     answer = async () => subject;
