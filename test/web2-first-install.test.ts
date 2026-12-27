@@ -95,6 +95,7 @@ async function prepare(path: string) {
 }
 
 for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["primary", "base"], ["closed", "live"],
+  ["playback-authority", "live"],
   ["member", "live"], ["member-pause", "live"], ["member-key", "live"],
   ["member-visible", "live"], ["member-empty", "live"],
   ...["first", "retry"].flatMap(stage => ["self", "dot", "dots", "ipns", "rpc"].map(field =>
@@ -122,7 +123,21 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
     let hasKey = false;
     let lookups = 0;
     for await (const line of lines) {
-      const { request, root, hostname, provision, evidence, interruptPlan, validate, ens, action, observedKey } = JSON.parse(line);
+      const { request, root, hostname, provision, evidence, interruptPlan, validate, ens, action, observedKey, playbackConfig } = JSON.parse(line);
+      if (playbackConfig) {
+        const { installedPlayback } = await import("../deploy/linux/private-live-installed.ts");
+        const raw = await readFile(playbackConfig, "utf8");
+        const { policy } = JSON.parse(raw);
+        const folder = join(policy.target.stateRoot, "private-playback");
+        assert.equal(playbackConfig, join(folder, "private-live.json"));
+        assert.equal(hash(await readFile(join(folder, "token"))), policy.live.privateWriter.playbackHash);
+        assert(!existsSync(policy.currentAdmissionFile));
+        assert(!existsSync(join(policy.bindingDirectory, "web2-original.json")));
+        await assert.rejects(installedPlayback(raw), { code: "ENOENT", path: join(policy.bindingDirectory, "web2-launch.json") });
+        t.diagnostic("Setup stopped before attendance. The installed peer refused the missing web2-launch.json.");
+        child.stdin.write(JSON.stringify({ closed: true }) + "\n");
+        continue;
+      }
       hasKey = observedKey === true;
       lookups = 0;
       if (interruptPlan) {

@@ -2,6 +2,7 @@
 The host has no command runner, services, credentials or network.
 """
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -167,6 +168,9 @@ def witness(root, primary, live, mode):
     if primary and live:
         site = dict(serviceIP=ip, serviceHash=ids["swarmTokenSha256"], playbackHash="3" * 64,
                     feedOwner="4" * 40, id=initial.id, allowedOrigins=["https://" + hostname])
+        if mode == "playback-authority":
+            fixture_right = b"fixture-playback-" * 3
+            site["playbackHash"] = hashlib.sha256(fixture_right).hexdigest()
         for name, value in {
             "sites": [site], "public": dict(sites=[site], writerHost="writer.example", gatewayHost="gateway.example"),
             "playback-probe": dict(probeReference="5" * 64, probeSha256="6" * 64),
@@ -576,6 +580,31 @@ def witness(root, primary, live, mode):
         services.write_bytes(original)
         resumed = run("awaiting_recognition_check", ["compose"])
         assert resumed.host == output and (output / "receipt.json").read_bytes() == saved
+        return
+
+    if mode == "playback-authority":
+        first = run("awaiting_recognition_check", ["compose"])
+        first.save("recognition", {"checkedSha256": first.saved["files"]["provision.json"]})
+        paused = run("awaiting_review", ["compose", "check", "preflight", "setup-1"])
+        prepared = paused.done["prepare"]
+        stopped = run("private_live_installation_required", ["compose", "signed", "temporary_agent", "provisioned"],
+                      prepared["commitment"])
+        saved = journal.read_bytes()
+        assert stopped.done["attempts"] == 1 and stopped.done["review"] == prepared["commitment"]
+
+        # Even if the reviewed bytes and a matching right had reached their
+        # destinations, the installed peer needs independent launch authority.
+        folder = initial.directory(state / "private-playback")
+        config = folder / "private-live.json"
+        initial.write(config, (first.host / config.name).read_bytes())
+        initial.write(folder / "token", fixture_right)
+        initial.directory(state / "plans")
+        assert setup.sha256(config) == first.saved["files"][config.name]
+        print(json.dumps(dict(playbackConfig=str(config))), file=sys.__stdout__, flush=True)
+        assert json.loads(input()) == {"closed": True}
+        run("private_live_installation_required", ["compose"])
+        assert journal.read_bytes() == saved and not list(wizard.iterdir())
+        assert not list((state / "plans").iterdir()) and (folder / "token").read_bytes() == fixture_right
         return
 
     if mode == "saved-commitment":
