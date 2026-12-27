@@ -42,6 +42,8 @@ function holdDance(db: DatabaseSync, returnId?: string) {
     WHERE m.state='publishing' AND m.request_id LIKE 'dance-release:%'
       AND (r.review_id IS NULL OR r.community_id<>m.community_id OR r.account_id<>m.account_id) LIMIT 1`).get())
     throw Error("community_return_dance_changed");
+  // A withdrawn or revoked winner can still have an unresolved create.
+  // Do not carry a grant for that operation across another return.
   const pending = db.prepare(`SELECT r.review_id, r.community_id, r.account_id, r.media_id,
       r.recording_digest, r.receipt_json, r.media_json, c.capture_json, p.released_media_id,
       COALESCE(json_extract(i.preimage_json,'$.publicationChoiceSnapshot.choiceRevision'),v.choice_revision,1) AS choice_revision,
@@ -63,7 +65,11 @@ function holdDance(db: DatabaseSync, returnId?: string) {
     LEFT JOIN community_media m ON m.id=p.released_media_id
     WHERE (json_extract(c.capture_json,'$.version')='pirate.dance/2' OR c.capture_id IS NULL)
       AND (p.review_id IS NULL OR p.release_state IN ('pending','failed')
-        OR (p.release_state='released' AND (m.state='publishing' OR m.id IS NULL)))`).all();
+        OR (p.release_state='released' AND (m.state='publishing' OR m.id IS NULL
+          OR (m.state IN ('withdrawn','revoked','expired')
+            AND json_type(m.body,'$.videoPost.operation.prepared_json')='text'
+            AND json_extract(m.body,'$.videoPost.transactionHash') IS NULL
+            AND json_extract(m.body,'$.videoPost.operation.revertedHash') IS NULL))))`).all();
   // Submit may still be in a member's journal. Mark the capture before
   // reopening the site, even if its upload has not finished yet.
   const unsubmitted = db.prepare(`SELECT capture_id, community_id, account_id, capture_json
