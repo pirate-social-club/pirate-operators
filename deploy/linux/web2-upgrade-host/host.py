@@ -65,16 +65,18 @@ def valid_names(facts):
     if type(names["hns"]) is not bool or type(names["ens"]) is not bool:
         return False
     if "hostnameMode" not in facts:
-        return names.keys() == {"hns", "ens"}
+        return names.keys() == {"hns", "ens"} and "primaryPlacement" not in facts
     if (facts["hostnameMode"] != "hns-primary" or names.keys() != {"hns", "ens", "primary"}
             or not names["hns"] or facts["writer"] is not None):
         return False
     primary = names["primary"]
-    pins = primary["allowedSpkiSha256"]
+    pins, name, placement = primary["allowedSpkiSha256"], primary["name"], facts["primaryPlacement"]
     return (primary.keys() == {"name", "tlsCertSha256", "allowedSpkiSha256"}
             and hns_name(primary["name"], None) and facts["origin"] == "https://" + primary["name"]
             and HEX.fullmatch(primary["tlsCertSha256"]) and type(pins) is list and 1 <= len(pins) <= 2
-            and all(HEX.fullmatch(pin) for pin in pins) and len(set(pins)) == len(pins))
+            and all(HEX.fullmatch(pin) for pin in pins) and len(set(pins)) == len(pins)
+            and placement.keys() == {"ingressSha256", "records"} and HEX.fullmatch(placement["ingressSha256"])
+            and placement["records"] == [f"{name}. A {facts['serverIpv4']}", *(f"_443._tcp.{name}. TLSA 3 1 1 {pin}" for pin in pins)])
 
 
 def refusal(stderr):
@@ -354,12 +356,13 @@ class Host(Machine):
         except (KeyError, TypeError, AttributeError, OSError):
             good = False
         require(good, "installed_facts_unexpected")
-        # On a repeat and just before shutdown, compare even a vanished primary
-        # before preparation can replace the saved facts or reuse an approval.
+        # Keep the primary and its placement across attempts. For other changes
+        # (including ENS), Copy.look discards the approval and prepares again.
         if self.facts is not None and ("hostnameMode" in f or "hostnameMode" in self.facts or "primary" in self.facts["names"]):
-            require(same(f, self.facts), "installed_site_changed")
-        if "primary" in f["names"]:
-            raise Stop("hns_primary_trust_unavailable", checkedPrimary={**f["names"]["primary"], "origin": f["origin"]})
+            placement = ("installationId", "communityId", "origin", "hostnameMode", "serverIpv4", "primaryPlacement")
+            require(all(same(f.get(k), self.facts.get(k)) for k in placement)
+                    and all(same(f["names"].get(k), self.facts["names"].get(k)) for k in ("hns", "primary")),
+                    "installed_site_changed")
         return f
 
     def verify_owner(self):
@@ -368,6 +371,9 @@ class Host(Machine):
         # For example, the owner has connected a bot since the approval.
         require(same(self.installed_facts(self.facts["service"]), self.facts), "installed_site_changed",
                 next="The site was not stopped. A repeat prepares the upgrade again and asks the owner again.")
+        # Preparation can record the placement. It cannot authorize a stop.
+        if "primary" in self.facts["names"]:
+            raise Stop("hns_primary_trust_unavailable", checkedPrimary={**self.facts["names"]["primary"], "origin": self.facts["origin"]})
         self.operation_file()
         row = self.done["owner"]
         record = json.loads(self.page_tool("verify", row["page"], row["pageSha256"]).stdout)["commitment"]
