@@ -57,7 +57,10 @@ async function songPage(host: Host, owner: boolean) {
   const options = () => node.querySelector('[aria-label="Post options"]');
   await vi.waitFor(() => expect(options()).toBeTruthy());
   const menu = async () => {
-    Element.prototype.scrollIntoView ??= () => {};
+    if (!("scrollIntoView" in Element.prototype)) {
+      Object.defineProperty(Element.prototype, "scrollIntoView", { configurable: true, value: () => {} });
+      cleanup.push(() => { Reflect.deleteProperty(Element.prototype, "scrollIntoView"); });
+    }
     key(options()!);
     await vi.waitFor(() => expect(item("Publication receipt")).toBeTruthy());
   };
@@ -70,7 +73,16 @@ async function songPage(host: Host, owner: boolean) {
     const action = item("Generating trivia…")!;
     expect(action.matches(":disabled,[aria-disabled=true],[data-disabled]")).toBe(true);
     expect(action.querySelector(".size-4")).toBeTruthy();
-    key(document.querySelector('[role="menu"]')!, "Escape");
+    const manual = vi.spyOn(host.store, "manual");
+    (action as HTMLElement).click();
+    flush();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(manual).not.toHaveBeenCalled();
+    manual.mockRestore();
+    expect(host.jobCount()).toBe(1);
+    expect(host.source.requests).toEqual([]);
+    const openMenu = document.querySelector('[role="menu"]');
+    if (openMenu) key(openMenu, "Escape");
     await vi.waitFor(() => expect(document.querySelector('[role="menu"]')).toBeNull());
   };
   return { node, close, menu, pending, href, lookup };
@@ -96,12 +108,14 @@ async function lesson(host: Host, postId: string, action: "skip" | "wrong" | "co
   if (action !== "none") {
     const question = host.study(postId)!.questions[index];
     await vi.waitFor(() => expect(node.textContent).toContain(question.prompt));
+    expect(node.textContent).not.toMatch(/genius\.com|private-field-marker/i);
     if (action === "skip") button("Skip")!.click();
     else {
       const choice = action === "correct" ? question.answer : (question.answer + 1) % 4;
       button(question.choices[choice])!.click();
       await vi.waitFor(() => expect(node.textContent).toContain(action === "correct" ? "Correct" : "Incorrect"));
       expect(node.textContent).not.toContain(question.explanation);
+      expect(node.textContent).not.toMatch(/genius\.com|private-field-marker/i);
       expect(node.querySelector('a[href*="genius.com"]')).toBeNull();
       button("Next")!.click();
     }
@@ -122,10 +136,13 @@ test("one explicit post survives a lost enqueue acknowledgement and restart, the
   const refused: string[] = [];
   host.beforeDelivery(event => {
     for (const field of ["postId", "submissionId", "communityId", "postRevision"] as const) {
-      try { host.deliver({ ...event, [field]: "other" }); }
-      catch (error) { if ((error as Error).message === "Unbound publication") refused.push(field); }
+      expect(() => host.deliver({ ...event, [field]: "other" })).toThrow("Unbound publication");
+      expect(() => host.store.published({ ...host.post, [field]: "other" }, event.url))
+        .toThrow(field === "communityId" ? "trivia_invalid" : "trivia_denied");
+      refused.push(field);
     }
-    if (host.jobCount()) throw Error("Delivery authorized before validation");
+    expect(host.store.queued()).toEqual([]);
+    expect(host.jobCount()).toBe(0);
   });
   const posted = await host.postSong();
   expect(posted.view.status).toBe("published");
@@ -155,6 +172,7 @@ test("one explicit post survives a lost enqueue acknowledgement and restart, the
   const owner = await songPage(host, true);
   await owner.pending();
   owner.node.querySelector<HTMLButtonElement>('[aria-label="Dismiss trivia message"]')!.click();
+  await vi.waitFor(() => expect(owner.node.textContent).not.toContain("Generating trivia"));
   owner.close();
   // Drop a committed read claim without a live worker. Recovery must
   // rediscover it from the file, not from this test's delivery list.
@@ -172,6 +190,7 @@ test("one explicit post survives a lost enqueue acknowledgement and restart, the
   expect(host.store.reserved()).toBe(34);
   expect(host.source.stages).toEqual(["write", "verify", "verify"]);
   returning.close();
+  const reads = host.source.requests.length;
   host.restart();
   expect(host.deliver(event)).toBe(id);
   await host.run(id);
@@ -180,6 +199,7 @@ test("one explicit post survives a lost enqueue acknowledgement and restart, the
   expect(host.savedResults()).not.toContain(host.source.notes[0].annotations[0].body.plain);
   expect(host.store.reserved()).toBe(34);
   expect(host.source.stages).toHaveLength(3);
+  expect(host.source.requests).toHaveLength(reads);
   const complete = await songPage(host, true);
   await complete.menu();
   expect(item("Refresh trivia")).toBeTruthy();
@@ -212,6 +232,7 @@ test("a lost completion reply keeps the full allowance reserved across recovery 
   await vi.waitFor(() => expect(host.receipts).toHaveLength(1));
   const [id] = host.receipts;
   await expect(host.run(id)).rejects.toThrow();
+  const reads = host.source.requests.length;
   host.restart();
   expect(host.deliver(host.events[0])).toBe(id);
   await host.run(id);
@@ -219,10 +240,13 @@ test("a lost completion reply keeps the full allowance reserved across recovery 
   expect(host.store.phase(id)).toBe("uncertain");
   expect(host.store.reserved()).toBe(34);
   expect(host.source.stages).toEqual(["write"]);
+  expect(host.source.requests).toHaveLength(reads);
   const owner = await songPage(host, true);
   await owner.menu();
   expect(item("Add trivia")).toBeTruthy();
   expect(item("Generating trivia…")).toBeUndefined();
+  expect(item("Refresh trivia")).toBeUndefined();
+  expect(owner.node.textContent).not.toContain("Couldn’t generate trivia");
   owner.close();
   await lesson(host, host.post.postId, "none");
 });
@@ -238,6 +262,11 @@ test.each(["lost seal", "refusal", "blank", "invalid"])("no paid path for %s or 
       host.reopenComposer();
       await host.composer.reconcile();
       flush();
+      await vi.waitFor(() => {
+        expect(host.post.postId).toBeTruthy();
+        expect(host.composer.items().find(item => item.submissionId === host.post.submissionId)?.view)
+          .toMatchObject({ status: "published", postId: host.post.postId });
+      });
       expect(host.composer.geniusLink()).toBe(host.source.link);
       expect(host.server.publishes()).toBe(1);
     }
