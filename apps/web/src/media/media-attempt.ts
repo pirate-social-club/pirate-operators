@@ -149,16 +149,29 @@ export function mediaMaySendAgain(record: MediaAttempt | null): boolean {
 /** A public post can outlive its source. The publisher deletes the original
  * after verification, even if the database later returns to the queued row. */
 const missingPublicSource = (record: MediaAttempt, status = record.status) =>
-  record.intent.publicationConsent === VIDEO_CONSENT && status?.error === "media_source_missing";
+  record.intent.publicationConsent === VIDEO_CONSENT && status != null &&
+  (status.error === "media_source_missing" || ("sourceMissing" in status && status.sourceMissing === true));
+
+const expiredFailure = (status: MediaStatus | null) =>
+  status?.state === "expired" && status.posted !== false && !!status.error;
 
 const unansweredPublicSend = (record: MediaAttempt) =>
   record.intent.publicationConsent === VIDEO_CONSENT && record.commandDispatched !== false &&
   (record.pending === "upload" || record.pending === "retry");
 
+/** Old clients also saved a missing public upload as an unposted expiry.
+ * A failed read leaves that answer unconfirmed until we can check again. */
+export function mediaNeedsConfirmation(record: MediaAttempt | null): boolean {
+  return Boolean(record && (record.missing || (
+    record.intent.publicationConsent === VIDEO_CONSENT && record.status?.state === "expired" &&
+    record.status.posted === false && !record.confirmedUnposted
+  )));
+}
+
 /** Only a recording known to be unposted can go under a new reservation. */
 export function mediaMaySendAnew(record: MediaAttempt | null): boolean {
   return Boolean(
-    record && !record.missing && !missingPublicSource(record) &&
+    record && !mediaNeedsConfirmation(record) && !missingPublicSource(record) &&
       !record.pending &&
       ((record.status?.state === "expired" && record.status.posted === false) ||
         (record.status?.state === "failed" && record.status.error === "media_source_missing") ||
@@ -175,7 +188,7 @@ export function mediaHeldByHost(record: MediaAttempt | null): boolean {
 /** Presentation projection only; the copied XState chart still owns flow. */
 export function mediaNeedsStartOver(record: MediaAttempt | null): boolean {
   return Boolean(
-    record && !record.missing &&
+    record && !mediaNeedsConfirmation(record) &&
       !mediaMaySendAnew(record) &&
       (record.pending === "withdraw" ||
         terminal(record.status) ||
@@ -188,7 +201,7 @@ export function mediaNeedsStartOver(record: MediaAttempt | null): boolean {
  * never go through. */
 export function mediaMayStartOver(record: MediaAttempt | null): boolean {
   return Boolean(
-    record && !record.missing &&
+    record && !mediaNeedsConfirmation(record) &&
       !mediaNeedsStartOver(record) &&
       (record.stopped ||
         mediaMaySendAgain(record) ||
@@ -620,12 +633,12 @@ export class MediaAttemptController {
       } catch (error) {
         if (unknownToHost(error)) return this.missing(active);
         if (!(error instanceof MediaHttpError && error.code === "media_already_held")) throw error;
-        // Finished in another tab, or all bytes had arrived before the stop.
-        // That is a posted video, and starting over does not take it down.
+        // The host may have finished the upload or dropped the failed source.
+        // Read which happened before letting go of the device copy.
         this.withdrawalRequested = false;
         await this.update((current) => {
           const { rejection: _rejection, stopped: _stopped, ...kept } = current!;
-          // The hold itself confirms dispatch, even if the next read is lost.
+          // Keep the dispatch witness even if the next read is lost.
           return { ...kept, pending: null, commandDispatched: true };
         }, active);
         await this.reconcile(active);
@@ -646,7 +659,8 @@ export class MediaAttemptController {
     const record = this.require();
     const { id, purpose, expiresAt, state } = record.status!;
     // Older clients persisted a 404 as expired with posted=false.
-    if (!this.apart && terminal(record.status) && record.status?.posted !== false) return;
+    if (!this.apart && terminal(record.status) && record.status?.posted !== false &&
+      !(record.intent.publicationConsent === VIDEO_CONSENT && expiredFailure(record.status))) return;
     // A stale page can predate another tab's upload. Only the shared copy
     // can prove the bytes never left. Older pending uploads lack a fence.
     const dispatched = record.pending === "upload" || record.pending === "retry";
@@ -714,8 +728,7 @@ export class MediaAttemptController {
       if (record.missing && !(status.state === "ready" && status.ready))
         return this.hold(active);
       // Expiry can be the first observation of that same failure.
-      const failed = status.state === "failed" ||
-        (status.state === "expired" && status.posted !== false && !!status.error);
+      const failed = status.state === "failed" || expiredFailure(status);
       if (failed && (
         this.apart || record.status?.state === "ready" || unansweredPublicSend(record)
       )) return this.hold(active);
@@ -1051,7 +1064,7 @@ export class MediaAttemptController {
       await this.exclusive(async (current, stored) => {
         // Another tab let this one go: it was posted or withdrawn there.
         if (!isShown(stored)) return this.forget(current);
-        if (this.require().missing) throw new ShownError(videoPostText("unconfirmed"));
+        if (mediaNeedsConfirmation(this.require())) throw new ShownError(videoPostText("unconfirmed"));
         if (!terminal(this.record!.status))
           await this.update(
             (record) => ({ ...record!, pending: "withdraw" }),
@@ -1080,10 +1093,15 @@ export class MediaAttemptController {
       // A stale reservation may now be a dispatched upload. Keep the lock
       // from reading that copy through deciding whether to withdraw it.
       const latest = this.require();
-      if (startOver && !latest.missing && unansweredPublicSend(latest))
+      // Closing an expiry skips DELETE. Recheck both old failure answers
+      // and synthetic expiries before accepting a cached answer as final.
+      const checkStatus = latest.intent.publicationConsent === VIDEO_CONSENT && latest.pending === null &&
+        ((startOver && latest.status?.state === "failed") || expiredFailure(latest.status) ||
+          mediaNeedsConfirmation(latest));
+      if (!latest.missing && (checkStatus || (startOver && unansweredPublicSend(latest))))
         await this.reconcile(active);
       const record = this.require();
-      if (record.missing || unansweredPublicSend(record))
+      if (mediaNeedsConfirmation(record) || unansweredPublicSend(record))
         throw new ShownError(videoPostText("unconfirmed"));
       if (startOver && mediaHeldByHost(record)) {
         // Leave the post alone. Replacement checks it again.

@@ -36,7 +36,13 @@ export function rememberNotifications(
   items: readonly CommunityNotification[],
 ) {
   try {
-    localStorage.setItem(keyOf(communityId, authorId), items.map(notificationMark).join(" "));
+    const key = keyOf(communityId, authorId);
+    // A retry temporarily leaves the list. Keep its mark if the same upload
+    // fails again, bounded to one page of recent video notices.
+    const current = new Set(items.map(notificationMark));
+    const previous = (localStorage.getItem(key) ?? "").split(" ")
+      .filter((mark) => mark.startsWith("video_failed:") && !current.has(mark));
+    localStorage.setItem(key, [...current, ...previous.slice(0, 50)].join(" "));
   } catch { /* Then none of them is shown as new. */ }
 }
 

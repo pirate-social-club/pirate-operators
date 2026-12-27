@@ -107,6 +107,10 @@ export interface ShellIntegrations {
   }>) => Promise<boolean>;
   /** Normal song action, not a declaration of recording readiness. */
   danceNavigation?: ShellDanceNavigation;
+  /** Account bound to the current member's recordings. */
+  mediaAccount?: () => string | undefined;
+  /** Recheck access to a failed recording, including a previously blocked profile. */
+  refreshMediaAccount?: () => Promise<void>;
   /** Controller-only switch for POST /api/dance/songs/:postId/switch. */
   danceSongSwitch?: ShellDanceSongSwitch;
   /** Controller-only POST /api/operator/songs/:postId/title and /withdraw. */

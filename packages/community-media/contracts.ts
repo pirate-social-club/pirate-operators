@@ -160,6 +160,8 @@ export interface MediaRecord extends MediaBinding {
   performance?: { referenceId: string | null };
   /** Canonical public song locator. Kept in D1, outside intent and ready facts. */
   publicSong?: SongPublication & { durationSamples: number };
+  /** For the author's failure notice, without looking the song up again. */
+  songTitle?: string;
   sourceBytes: number;
   createdAt: number;
   uploadExpiresAt: number;
@@ -168,11 +170,15 @@ export interface MediaRecord extends MediaBinding {
   /** Tries given back because the host stopped in the middle of them. */
   interruptions?: number;
   claim?: string;
+  /** Expired worker whose uncommitted output still needs to be removed. */
+  interruptedClaim?: string;
   leaseUntil?: number;
   sourceKey?: string;
   renditionKey?: string;
   /** Once the converted copy of a posted video is deleted here. The key stays. */
   renditionTrimmed?: boolean;
+  /** The latest failure, independent of when the upload arrived. */
+  failedAt?: number;
   /** A failed one whose files are going or gone, so it cannot be tried again. */
   filesDropped?: boolean;
   rendition?: RenditionFacts;

@@ -1,10 +1,12 @@
 import { accountSession, isMemberAction, type AuthContext } from "../packages/community/accounts.ts";
 import type { CommunityNotification, CommunityNotifications, MaintenanceJob } from "../apps/web/src/api-contract.ts";
 import { insist } from "../packages/community/common.ts";
+import { failedFileUntil, mayRetry } from "../packages/community-media/validation.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
 import { dancesToReview, reviewedDances } from "../packages/dance/store.ts";
 import type { RewardsProfile } from "../packages/rewards/contracts.ts";
 import { RewardStore } from "../packages/rewards/store.ts";
+import type { StoredMedia } from "./community-media.ts";
 
 const LIMIT = 50;
 /** Taking a video out of storage and off the chain, or waiting on funds for a
@@ -152,12 +154,19 @@ export async function communityNotificationsApi(
       at: dance.reviewed_at,
       verdict: dance.verdict,
     })),
-    // When it failed is not kept. A second try keeps the id, so it is told once.
-    ...videos.map((video) => ({
+    // A second try keeps the id, so it is told once.
+    ...videos.map((video: StoredMedia) => ({
       kind: "video_failed" as const,
       id: video.id,
-      at: video.sealedAt ?? video.createdAt,
-      ...(video.error ? { reason: video.error } : {}),
+      at: video.failedAt ?? video.sealedAt ?? video.createdAt,
+      ...(!video.returnError && video.sourceKey && mayRetry(video) && video.error !== "media_source_missing" &&
+        video.error !== "song_withdrawn" && now < failedFileUntil(video)
+        ? {
+            retryUntil: failedFileUntil(video),
+            uploadedAt: video.sealedAt ?? video.createdAt,
+            songTitle: video.songTitle,
+          } : {}),
+      reason: video.returnError ?? video.error,
     })),
     ...(operator ? failing : []).map(({ job, since, code }) => ({
       kind: "site_job_failing" as const,

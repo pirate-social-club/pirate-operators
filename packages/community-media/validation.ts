@@ -54,12 +54,13 @@ export function mayBeVideo(bytes: Uint8Array) {
   const text = new TextDecoder("latin1").decode(bytes);
   return ["moov", "moof", "\u001aE\u00df\u00a3"].some((mark) => text.includes(mark));
 }
-/** The reason a failed one gives once its file is gone. The page then sends its
- * own copy anew, which is of no use for a recording or a song at fault. */
-export const droppedReason = (record: Pick<MediaRecord, "purpose" | "error" | "attempts" | "videoPost">) =>
-  mayRetry(record) && !RECORDING_FAULTS.has(record.error ?? "") && record.error !== "song_withdrawn"
-    ? "media_source_missing"
-    : record.error;
+export const FAILED_FILE_MS = 7 * 86_400_000;
+/** A notice can outlive its file. Private takes still obey their shorter
+ * consent limit. Older public rows used a 30-day deadline from failure. */
+export const failedFileUntil = (record: MediaRecord) =>
+  record.purpose === "public-feed"
+    ? Math.min(record.expiresAt, (record.failedAt ?? record.expiresAt - PUBLIC_RETENTION_MS) + FAILED_FILE_MS)
+    : record.expiresAt;
 /** A failed public video that nothing is wrong with: its author can start a new
  * round of tries. A private recording is retried by its page without a press, so
  * it keeps its bound. */
@@ -70,6 +71,13 @@ export const mayRetry = (
   record: Pick<MediaRecord, "purpose" | "error" | "attempts" | "videoPost" | "filesDropped">,
 ) =>
   !record.filesDropped && !record.videoPost?.operation && (record.attempts < MAX_ATTEMPTS || startsAfresh(record));
+/** What losing the source means for a previously retryable recording.
+ * Judge the failure before eviction, even when reading a completed sweep. */
+export const droppedReason = (record: Pick<MediaRecord, "purpose" | "error" | "attempts" | "videoPost">) =>
+  mayRetry({ ...record, filesDropped: false }) &&
+  !RECORDING_FAULTS.has(record.error ?? "") && record.error !== "song_withdrawn"
+    ? "media_source_missing"
+    : record.error;
 export function isRetryableMediaRenderError(code: string): boolean {
   return RETRYABLE_MEDIA_RENDER_ERRORS.has(code);
 }
@@ -304,8 +312,10 @@ export const NO_LIMIT = Number.MAX_SAFE_INTEGER;
 export const failedLimit = (
   record: MediaRecord,
   now: number,
-): Partial<Pick<MediaRecord, "expiresAt">> =>
-  awaitsPosting(record) ? { expiresAt: now + PUBLIC_RETENTION_MS } : {};
+): Pick<MediaRecord, "failedAt" | "expiresAt"> => ({
+  failedAt: now,
+  expiresAt: awaitsPosting(record) ? now + PUBLIC_RETENTION_MS : record.expiresAt,
+});
 /** Bounded even when Content-Length is missing or dishonest. */
 export async function readMediaBody(
   request: { body: ReadableStream<Uint8Array> | null },

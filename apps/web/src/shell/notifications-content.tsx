@@ -26,6 +26,7 @@ export interface NotificationResult {
   readonly href?: string;
   /** Opens it in place of following the link. */
   readonly onOpen?: () => void;
+  readonly action?: () => JSX.Element;
 }
 
 export type NotificationsView =
@@ -170,6 +171,7 @@ export function NotificationsContent(props: { view: NotificationsView }) {
                           class={cn(row, "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring")}>
                           <ResultIcon tone={result().tone} />
                           <span
+                            id={result().action ? result().id : undefined}
                             class={cn("min-w-0 flex-1", result().unread ? "font-semibold" : "font-medium")}
                             {...wordsAttrs(result().text)}
                           >
@@ -186,6 +188,7 @@ export function NotificationsContent(props: { view: NotificationsView }) {
                             <span class="sr-only">New</span>
                           </Show>
                         </a>
+                        {result().action?.()}
                       </li>
                     )}
                   </For>

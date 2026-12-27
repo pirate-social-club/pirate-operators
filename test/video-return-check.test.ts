@@ -12,7 +12,9 @@ import { actor, fixture } from "./community-media-fixture.ts";
 // Use the web entry points under Node without importing the browser's DOM
 // declarations into the Worker type check.
 const web = (path: string) => import(new URL("../apps/web/" + path, import.meta.url).href);
-const { MediaAttemptController, mediaNeedsStartOver } = await web("src/media/media-attempt.ts");
+const {
+  MediaAttemptController, mediaMaySendAnew, mediaMayStartOver, mediaNeedsStartOver,
+} = await web("src/media/media-attempt.ts");
 const { mediaClient } = await web("src/media/client.ts");
 const { memory, retained } = await web("test/media-source-repair2-helpers.ts");
 
@@ -58,7 +60,7 @@ async function recording(t: TestContext, loseReserve = false, postingSteps = fal
     }
   };
   let pauseQueue = false;
-  type Refusal = "interrupt" | "other account" | "session_required" | "csrf_required" | "unreadable" | "media_account_changed";
+  type Refusal = "interrupt" | "other account" | "session_required" | "csrf_required" | "unreadable" | "media_account_changed" | "media_service_unavailable";
   let nextGuard: { method: string; outcome: Refusal } | undefined;
   let afterHeld: typeof initial | undefined;
   let external: "local" | "visible" | "unavailable" = "local";
@@ -83,11 +85,13 @@ async function recording(t: TestContext, loseReserve = false, postingSteps = fal
         origin, actor: async (_, write) => {
           assert.equal(write, method !== "GET");
           if (changed) return { accountId: "other-account" };
+          if (outcome === "media_service_unavailable") throw new CommunityError(outcome, 503);
           throw new CommunityError(outcome, outcome === "session_required" ? 401 : 403);
         },
       });
       assert.ok(response);
-      assert.equal(response.status, changed ? 409 : outcome === "session_required" ? 401 : 403);
+      assert.equal(response.status, changed ? 409 : outcome === "media_service_unavailable" ? 503 :
+        outcome === "session_required" ? 401 : 403);
       assert.equal(request.bodyUsed, false);
       calls.push(method + " " + path + " " + response.status);
       return response;
@@ -116,8 +120,9 @@ async function recording(t: TestContext, loseReserve = false, postingSteps = fal
     if (method === "GET") return response;
     assert.equal(headers.get("x-media-account"), owner.accountId);
     if (method === "DELETE" && response.status === 404) return response;
-    if (method === "DELETE" && response.status === 409 && afterHeld) {
-      site = afterHeld;
+    if (method === "DELETE" && response.status === 409) {
+      assert.deepEqual(await response.clone().json(), { error: "media_already_held" });
+      if (afterHeld) site = afterHeld;
       return response;
     }
     assert.ok(response.ok, await response.clone().text());
@@ -516,7 +521,7 @@ test("the reserving tab must recheck when another tab released its copy", async 
   assert.deepEqual(f.counts(), once);
 });
 
-test("an older client's synthetic expiry cannot prove absence on a second 404", async (t) => {
+async function syntheticExpiry(t: TestContext) {
   const f = await recording(t);
   const copy = await fixture(t);
   copy.allowPublic();
@@ -530,11 +535,47 @@ test("an older client's synthetic expiry cannot prove absence on a second 404", 
     ...saved, pending: null, commandDispatched: false,
     status: { id, purpose, expiresAt, state: "expired", canRetry: false, posted: false },
   }));
+  return f;
+}
+
+test("an older client's synthetic expiry cannot prove absence on a second 404", async (t) => {
+  const f = await syntheticExpiry(t);
   const page = f.tab();
   await page.openNew();
   await assert.rejects(page.submit());
   await f.checkCopy();
   assert.ok(f.calls.every(call => call.startsWith("GET ")));
+  assert.deepEqual(f.counts(), once);
+});
+
+test("Start over rechecks a synthetic expiry after the opening GET fails", async (t) => {
+  const f = await syntheticExpiry(t);
+  const before = structuredClone(f.attempts);
+  const page = f.tab();
+  const get = "GET /api/media/" + f.id;
+  f.refuse("GET", "media_service_unavailable");
+  await assert.rejects(page.openNew(), { status: 503, code: "media_service_unavailable" });
+  assert.deepEqual(f.calls, [get + " 503"]);
+  assert.equal(page.current.status.state, "expired");
+  assert.equal(mediaMaySendAnew(page.current), false);
+  assert.equal(mediaNeedsStartOver(page.current), false);
+  assert.equal(mediaMayStartOver(page.current), false);
+  await f.checkCopy();
+
+  // A stale Start over must still check the shared copy under the lock.
+  await assert.rejects(page.startOver());
+  assert.deepEqual(f.calls, [get + " 503", get + " 404"]);
+  assert.equal(f.value().missing, true);
+  assert.equal(f.value().confirmedUnposted, undefined);
+  assert.equal(f.value().pending, null);
+  await f.checkCopy();
+  page.dispose();
+  const reopened = f.tab();
+  assert.equal((await reopened.openNew()).missing, true);
+  await assert.rejects(reopened.discard());
+  await assert.rejects(f.tab().begin(f.input));
+  await f.checkCopy();
+  assert.deepEqual(f.attempts, before);
   assert.deepEqual(f.counts(), once);
 });
 
@@ -1031,28 +1072,158 @@ test("an acknowledged queue failure without earlier uncertainty can be retried o
   await f.checkCopy();
 });
 
-test("routine source cleanup keeps the uncertain recording when a different video is chosen", async (t) => {
-  const f = await recording(t);
-  await f.failAfterAcknowledgement();
-  const { repository, service, ports } = f.initial;
-  const row = await repository.get(f.id);
-  assert.ok(row.sourceKey && await ports.bucket.get(row.sourceKey));
-  // Resume maintenance after the retention decision, independent of the policy.
-  await repository.save(row, { filesDropped: true, error: droppedReason(row) });
-  await service.dropFailedFiles();
-  assert.equal(await ports.bucket.get(row.sourceKey), null);
-  assert.equal((await service.status(f.id, actor)).error, "media_source_missing");
-  const before = structuredClone(f.attempts);
-  const page = f.tab();
-  assert.equal((await page.openNew()).missing, true);
-  await assert.rejects(page.submit());
-  await assert.rejects(page.startOver());
-  const file = new File(["unrelated video"], "another.mp4", { type: "video/mp4" });
-  await assert.rejects(f.tab().begin({ ...f.input, file }));
-  await f.checkCopy();
-  assert.deepEqual(f.attempts, before);
-  assert.equal(f.posts.size, 0);
-});
+for (const history of ["open failure", "saved expiry", "saved expiry then 404"])
+  test(`Start over keeps the last recording after first recovery at expiry, ${history}`, async (t) => {
+    const f = await recording(t);
+    await f.failAfterAcknowledgement();
+    const { ports, repository, service } = f.initial;
+    const page = f.tab();
+    const opened = await page.openNew();
+    assert.equal(opened.status.state, "failed");
+    assert.equal(opened.status.canRetry, true);
+    assert.equal(opened.pending, null);
+    const row = await repository.get(f.id);
+    assert.ok(row.sourceKey && await ports.bucket.get(row.sourceKey));
+    const before = structuredClone(f.attempts);
+    f.initial.setNow(row.expiresAt);
+    // A GET can already return expiry while the sweep is about to erase the source.
+    assert.equal((await service.status(f.id, actor)).sourceMissing, true);
+    await service.recover();
+    const expired = await repository.get(f.id);
+    assert.equal(expired.state, "expired");
+    assert.equal(expired.filesDropped, true);
+    assert.equal(expired.sourceKey, undefined);
+    assert.equal(expired.erasePending, false);
+    assert.equal(expired.attempts, row.attempts);
+    assert.equal(await ports.bucket.get(row.sourceKey), null);
+    if (history !== "open failure") {
+      // Earlier recovery left neither a drop marker nor a warning in the saved answer.
+      await repository.save(expired, { filesDropped: undefined, failedAt: undefined });
+      const status = { ...opened.status, state: "expired", canRetry: false };
+      await f.storage.exclusive(() => f.storage.save({ ...opened, status }));
+    }
+    const status = await service.status(f.id, actor);
+    assert.equal(status.state, "expired");
+    assert.equal(status.error, "media_public_posting_not_permitted");
+    assert.equal(status.sourceMissing, true);
+    assert.equal(status.canRetry, false);
+    assert.equal(status.posted, undefined);
+    const missing = history === "saved expiry then 404";
+    if (missing) f.use(await fixture(t));
+    f.calls.length = 0;
+    await assert.rejects(page.startOver());
+    assert.deepEqual(f.calls, ["GET /api/media/" + f.id + (missing ? " 404" : " 200")]);
+    assert.equal(f.value().missing, true);
+    assert.equal(f.value().pending, null);
+    await f.checkCopy();
+    const reopened = f.tab();
+    assert.equal((await reopened.openNew()).missing, true);
+    await assert.rejects(reopened.discard());
+    await assert.rejects(f.tab().begin(f.input));
+    await f.checkCopy();
+    assert.deepEqual(f.attempts, before);
+    assert.equal(f.initial.sends(), 1);
+    assert.deepEqual(f.counts(), { ...once, posts: 0, charges: 0 });
+  });
+
+for (const timing of ["before Start over", "after the status read"])
+  test(`Start over on an open failure keeps the last copy when cleanup runs ${timing}`, async (t) => {
+    const f = await recording(t);
+    await f.failAfterAcknowledgement();
+    const { ports, repository, service } = f.initial;
+    const row = await repository.get(f.id);
+    assert.ok(row.sourceKey && await ports.bucket.get(row.sourceKey));
+    const evict = async () => {
+      Object.assign(ports, { diskRoom: async () => 0 });
+      await service.dropFailedFiles();
+    };
+    let sweepAfterRead = false;
+    const page = f.tab(undefined, mediaClient(() => "fixture", async (path: string, init: RequestInit) => {
+      const response = await f.wire(path, init);
+      if (sweepAfterRead && (init.method ?? "GET") === "GET") {
+        sweepAfterRead = false;
+        await evict();
+      }
+      return response;
+    }));
+    const opened = await page.openNew();
+    assert.equal(opened.status.state, "failed");
+    assert.equal(opened.status.canRetry, true);
+    assert.equal(opened.pending, null);
+    if (timing === "before Start over") await evict();
+    else sweepAfterRead = true;
+    f.calls.length = 0;
+    await assert.rejects(page.startOver());
+    const read = "GET /api/media/" + f.id + " 200";
+    assert.deepEqual(f.calls, timing === "before Start over" ? [read] :
+      [read, "DELETE /api/media/" + f.id + " 409", read]);
+    const dropped = await repository.get(f.id);
+    assert.equal(dropped.state, "failed");
+    assert.equal(dropped.error, row.error);
+    assert.equal(dropped.attempts, row.attempts);
+    assert.equal(dropped.filesDropped, true);
+    assert.equal(dropped.sourceKey, undefined);
+    assert.equal(await ports.bucket.get(row.sourceKey), null);
+    assert.equal(f.value().pending, null);
+    assert.equal(f.value().missing, true);
+    await assert.rejects(page.discard());
+    await assert.rejects(f.tab().begin(f.input));
+    await f.checkCopy();
+    assert.deepEqual(f.attempts.withdrawals, []);
+    assert.deepEqual(f.attempts.retries, []);
+    assert.equal(f.initial.sends(), 1);
+    assert.deepEqual(f.counts(), { ...once, posts: 0, charges: 0 });
+    // The author can still explicitly remove the failed entry.
+    assert.equal((await f.client.withdraw(f.id, undefined, actor.accountId)).state, "withdrawn");
+    await f.checkCopy();
+  });
+
+for (const cleanup of ["retention", "disk pressure", "legacy deletion"])
+  test(`routine source cleanup keeps the uncertain recording when a different video is chosen, ${cleanup}`, async (t) => {
+    const f = await recording(t);
+    await f.failAfterAcknowledgement();
+    const { repository, service, ports } = f.initial;
+    const row = await repository.get(f.id);
+    assert.ok(row.sourceKey && await ports.bucket.get(row.sourceKey));
+    if (cleanup === "legacy deletion") {
+      // Resume an older sweep that already replaced the failure reason.
+      await repository.save(row, { filesDropped: true, error: droppedReason(row) });
+    } else if (cleanup === "disk pressure") {
+      Object.assign(ports, { diskRoom: async () => 0 });
+    } else {
+      f.initial.setNow(f.initial.now() + 7 * 86_400_000);
+    }
+    await service.dropFailedFiles();
+    assert.equal(await ports.bucket.get(row.sourceKey), null);
+    const dropped = await repository.get(f.id);
+    assert.equal(dropped.filesDropped, true);
+    assert.equal(dropped.sourceKey, undefined);
+    assert.equal(dropped.attempts, row.attempts);
+    const status = await service.status(f.id, actor);
+    assert.equal(status.state, "failed");
+    assert.equal(status.canRetry, false);
+    assert.equal(status.posted, undefined);
+    if (cleanup === "legacy deletion") {
+      assert.equal(status.error, "media_source_missing");
+    } else {
+      assert.equal(dropped.error, "media_public_posting_not_permitted");
+      assert.equal(status.error, dropped.error);
+      assert.equal(status.sourceMissing, true);
+    }
+    const before = structuredClone(f.attempts);
+    const page = f.tab();
+    const saved = await page.openNew();
+    assert.equal(saved.missing, true);
+    assert.equal(mediaNeedsStartOver(saved), false);
+    await assert.rejects(page.submit());
+    await assert.rejects(page.startOver());
+    await assert.rejects(page.discard());
+    const file = new File(["unrelated video"], "another.mp4", { type: "video/mp4" });
+    await assert.rejects(f.tab().begin({ ...f.input, file }));
+    await f.checkCopy();
+    assert.deepEqual(f.attempts, before);
+    assert.equal(f.posts.size, 0);
+  });
 
 for (const [status, code] of [[401, "session_required"], [403, "csrf_required"]] as const) {
   for (const expired of [false, true])

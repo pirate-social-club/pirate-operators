@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import type { CommunityNotifications } from "../apps/web/src/api-contract.ts";
 import { settleCommunity } from "../deploy/linux/community-return-settle.ts";
 import type { MediaStatus } from "../packages/community-media/contracts.ts";
 import { videoSite } from "./fixtures/restored-video-consent.ts";
@@ -45,8 +46,19 @@ test("a restored source cannot be posted by ordinary retry or stale delivery", {
     assert.equal(response.status, 200, await response.clone().text());
     return await response.json() as MediaStatus;
   }
+  async function noticesFor(mediaId: string, cookie: string) {
+    const response = await app.fetch("/api/notifications", { headers: { cookie } });
+    assert.equal(response.status, 200, await response.clone().text());
+    const list = await response.json() as CommunityNotifications;
+    assert.equal(list.communityId, clips.config.communityId);
+    assert.equal(list.viewerAuthorId, clips.row.author_id);
+    return list.items.filter(item => item.kind === "video_failed" && item.id === mediaId);
+  }
   async function checkRetry() {
     const author = await site.f.login();
+    assert.deepEqual(await noticesFor(id, author.cookie), [{
+      kind: "video_failed", id, at: waiting.sealedAt, reason: "media_public_consent_required",
+    }]);
     const status = await statusOf(id, author.cookie);
     const retry = await author.write(`/api/media/${id}/retry`, "POST", "");
     assert.equal(retry.status, 409, await retry.clone().text());
@@ -82,6 +94,11 @@ test("a restored source cannot be posted by ordinary retry or stale delivery", {
   });
   await t.test("a normal failed upload with a source still allows retry", async () => {
     const author = await site.f.login();
+    const failed = await record(control.id);
+    assert.deepEqual(await noticesFor(control.id, author.cookie), [{
+      kind: "video_failed", id: control.id, at: failed.sealedAt, reason: "media_render_timeout",
+      uploadedAt: failed.sealedAt, retryUntil: failed.expiresAt - month + 7 * 86_400_000,
+    }]);
     assert.equal((await statusOf(control.id, author.cookie)).canRetry, true);
     const retry = await author.write(`/api/media/${control.id}/retry`, "POST", "");
     assert.equal(retry.status, 200, await retry.clone().text());
@@ -89,16 +106,20 @@ test("a restored source cannot be posted by ordinary retry or stale delivery", {
     assert.equal((await author.write(`/api/media/${control.id}`, "DELETE", "")).status, 200);
   });
   await t.test("dropping old failed files does not offer another upload", async () => {
-    // Fill the twenty retained places with newer failures.
-    await app.db.prepare(`WITH RECURSIVE newer(n) AS (
-        SELECT 1 UNION ALL SELECT n+1 FROM newer WHERE n<20)
-      INSERT INTO community_media(id,community_id,account_id,request_id,revision,state,purpose,expires_at,body)
-      SELECT 'new-'||n,?,'quota_fixture','new-'||n,1,'failed','public-feed',?,
-        json_object('id','new-'||n,'state','failed','sourceKey','source-'||n,'expiresAt',?) FROM newer`)
-      .bind(clips.config.communityId, end + month + 1, end + month + 1).run();
+    // Returned rows date the failure from the 30-day expiry. Age it by one week.
+    const expiresAt = held.expiresAt - 7 * 86_400_000;
+    await app.db.prepare(`UPDATE community_media SET expires_at=?1,
+      body=json_set(body,'$.expiresAt',CAST(?1 AS INTEGER)) WHERE id=?2`)
+      .bind(expiresAt, id).run();
     await site.sweep();
     assert.equal((await record(id)).filesDropped, true);
     assert.equal(await app.env.MEDIA.head(sourceKey), null);
+    assert.equal(await app.env.MEDIA.head(waiting.renditionKey!), null);
+    assert.equal((await record(id)).expiresAt, expiresAt);
+    await checkRetry();
+    // Older cleanup could replace the ordinary error on a held recording.
+    await app.db.prepare(`UPDATE community_media SET body=json_set(body,'$.error','media_source_missing')
+      WHERE id=?`).bind(id).run();
     await checkRetry();
   });
 });

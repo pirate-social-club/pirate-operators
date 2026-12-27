@@ -34,6 +34,8 @@ import {
   VIDEO_CONSENT,
 } from "../packages/community-media/contracts.ts";
 import {
+  droppedReason,
+  failedFileUntil,
   mayRetry,
   startsAfresh,
   mediaText,
@@ -134,9 +136,24 @@ export function createPublicPageLook(
 
 // File cleanup can replace the ordinary error with media_source_missing.
 // A returned recording must still require consent even after its files go.
-type StoredMedia = MediaRecord & { returnError?: string };
+export type StoredMedia = MediaRecord & { returnError?: string };
 const retryAvailable = (record: StoredMedia) =>
   record.state === "failed" && !record.returnError && !!record.sourceKey && mayRetry(record);
+
+// Only an upload that never arrived or a confirmed refusal proves nonpublication.
+const unpostedAtExpiry = (record: MediaRecord) =>
+  (record.sealedAt === undefined && !record.attempts) || record.error === CONFIGURATION_OUTDATED;
+
+function missingPublicSource(record: StoredMedia, expired: boolean) {
+  if (record.purpose !== "public-feed" || record.returnError ||
+    (record.state !== "failed" && record.state !== "expired")) return false;
+  if (expired && unpostedAtExpiry(record)) return false;
+  if (record.error === "media_source_missing") return true;
+  // An expired failure can predate the drop marker. A read at the deadline
+  // can also race erasure, with no conditional withdrawal left to fence it.
+  const expiredFailure = expired && (record.failedAt !== undefined || !!record.error);
+  return (record.filesDropped || expiredFailure) && droppedReason(record) === "media_source_missing";
+}
 
 export class CommunityMedia {
   readonly ports: CommunityMediaPorts;
@@ -171,7 +188,10 @@ export class CommunityMedia {
     return { ...this.ports.quota, owner: await this.ports.owner?.() };
   }
   async quota() {
-    return { ...(await this.places()), room: await this.ports.room?.() };
+    const places = await this.places();
+    const readRoom = this.ports.room?.bind(this.ports);
+    const roomRevision = readRoom && await this.ports.repository.roomRevision();
+    return { ...places, roomRevision, room: await readRoom?.(), readRoom };
   }
   /** Fails while the largest video would be refused for want of space. */
   async requireSpace() {
@@ -351,6 +371,7 @@ export class CommunityMedia {
         songKey: song.songKey,
         songRevision: song.songRevision,
         audioSha256: song.audioSha256,
+        ...(intent.purpose === "public-feed" ? { songTitle: song.title } : {}),
         ...publicSongBinding(intent, song),
         ...(permanent
           ? {
@@ -511,8 +532,10 @@ export class CommunityMedia {
     requireMedia(retryAvailable(record), "media_retry_unavailable", 409);
     const quota = await this.quota();
     const now = this.ports.now();
+    requireMedia(now < failedFileUntil(record), "media_retry_unavailable", 409);
     const queued = await this.ports.repository.takePlace(record, {
       state: "queued",
+      failedAt: undefined,
       // A previously failed upload can acquire its first verified binding on retry.
       ...(!record.publicSong ? publicSongBinding(record, song) : {}),
       ...(startsAfresh(record) ? { attempts: 0 } : {}),
@@ -523,13 +546,14 @@ export class CommunityMedia {
     return this.statusOf(queued);
   }
   /** With `unsent`, a private recording that a review already has is refused.
-   * `unlessHeld`: a page that starts over lets go of an unfinished upload, and
-   * the same video may have been finished in another tab since. The save below
-   * fails if either changes after this read. */
+   * With `unlessHeld`, recheck the upload when the page starts over. Another
+   * tab may have finished it or cleanup may have left the device with the
+   * only copy. The revision check also covers a sweep after this read. */
   async withdraw(id: string, actor: MediaActor, only?: "unsent", unlessHeld = false) {
     const record = await this.owned(id, actor);
     requireMedia(
-      !unlessHeld || !["queued", "processing", "publishing", "ready"].includes(record.state),
+      !unlessHeld || (!["queued", "processing", "publishing", "ready"].includes(record.state) &&
+        !missingPublicSource(record, record.state === "expired" || outOfTime(record, this.ports.now()))),
       "media_already_held",
       409,
     );
@@ -587,11 +611,12 @@ export class CommunityMedia {
   recover(after = "") {
     return recoverCommunityMedia(this, after);
   }
-  statusOf(record: StoredMedia): MediaStatus {
+  statusOf(record: StoredMedia): MediaStatus & { sourceMissing?: true } {
     const expired =
       outOfTime(record, this.ports.now()) ||
       (["uploading", "receiving"].includes(record.state) &&
         this.ports.now() >= record.uploadExpiresAt);
+    const atExpiry = expired || record.state === "expired";
     return {
       id: record.id,
       ...(!expired && videoPostingSteps(record, this.ports.now())),
@@ -602,12 +627,12 @@ export class CommunityMedia {
           : record.state,
       purpose: record.purpose,
       error: record.returnError ?? record.error,
-      canRetry: retryAvailable(record) && this.ports.now() < record.expiresAt,
+      // Keep the notice reason. Losing the source cannot rule out a public post.
+      ...((record.filesDropped || atExpiry) && missingPublicSource(record, atExpiry)
+        ? { sourceMissing: true as const } : {}),
+      canRetry: retryAvailable(record) && this.ports.now() < failedFileUntil(record),
       expiresAt: record.expiresAt,
-      ...((expired || record.state === "expired") &&
-      ((record.sealedAt === undefined && !record.attempts) ||
-        // Set only once nothing was sent, or the contract has refused it.
-        record.error === CONFIGURATION_OUTDATED)
+      ...(atExpiry && unpostedAtExpiry(record)
         ? { posted: false as const }
         : {}),
       ...(record.state === "ready" && this.ports.now() < record.expiresAt

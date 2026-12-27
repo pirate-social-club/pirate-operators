@@ -14,6 +14,7 @@ import {
   mediaHeldByHost,
   mediaMaySendAnew,
   mediaMayStartOver,
+  mediaNeedsConfirmation,
   mediaNeedsStartOver,
   type MediaAttemptStorage,
 } from "./media-attempt.ts";
@@ -571,7 +572,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     droppingUnreadable: () => snapshot().matches("droppingUnreadable"),
     dropUnreadable: () => send({ type: "DROP_UNREADABLE" }),
     reviewVisible: () => file() !== null && !record(),
-    uploadUnconfirmed: () => Boolean(record()?.pending || record()?.missing),
+    uploadUnconfirmed: () => Boolean(record()?.pending || mediaNeedsConfirmation(record())),
     uploading,
     canPostAnother: () => snapshot().matches("retained"),
     canStartOver: () =>
@@ -591,7 +592,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     statusText: () =>
       record()?.authenticationHold
         ? videoPostText("reconnect")
-        : record()?.missing
+        : mediaNeedsConfirmation(record())
           ? videoPostText("unconfirmed")
         : record()?.pending === "withdraw"
           ? videoPostText("withdrawing")

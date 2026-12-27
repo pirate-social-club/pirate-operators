@@ -4,6 +4,7 @@
 import { createMemo, createSignal, onCleanup, Show } from "solid-js";
 import { formatUnits } from "viem";
 import type { CommunityNotification, CommunityNotifications, MaintenanceJob } from "../api-contract.ts";
+import { FailedRecording } from "./failed-recording.tsx";
 import { liveStatusLocale } from "../live-status-locale.ts";
 import type { LocaleCode, MessageCatalog } from "../locale.ts";
 import {
@@ -147,7 +148,7 @@ const videoAdvice = (reason?: string) => {
     case "song_withdrawn":
       return "This song is no longer available.";
     default:
-      return "Post it again.";
+      return "";
   }
 };
 
@@ -191,6 +192,9 @@ const ownerNotices = {
 interface NotificationsProps {
   communityId: string;
   authorId: string;
+  csrf?: () => string;
+  mediaAccount?: () => string | undefined;
+  refreshMediaAccount?: () => Promise<void>;
   /** Opens a dance page in place. Without it the row is an ordinary link. */
   openDance?: (href: string) => void;
 }
@@ -210,7 +214,9 @@ function notificationList(props: NotificationsProps, { communityId, authorId }: 
   const isCurrent = () => props.communityId === communityId && props.authorId === authorId;
   const locale = liveStatusLocale();
   const notices = ownerNotices[locale];
-  const [view, setView] = createSignal<NotificationsView>({ status: "loading" }, { ownedWrite: true });
+  const [view, setView] = createSignal<NotificationsView & { retryUntil?: number }>(
+    { status: "loading" }, { ownedWrite: true },
+  );
   let current = 0;
   let active: AbortController | undefined;
   let disposed = false;
@@ -274,15 +280,33 @@ function notificationList(props: NotificationsProps, { communityId, authorId }: 
         href: danceUrl(new URL(location.href), communityId, { kind: "queue" }).href,
       };
     }
-    if (item.kind === "video_failed")
+    if (item.kind === "video_failed") {
+      const until = item.retryUntil;
+      const message = item.reason === "media_account_inactive"
+        ? restrictedVideoFailedText()
+        : locale === "ar" ? "تعذّر نشر الفيديو." : "Your video couldn’t be posted.";
+      if (!until || until <= Date.now() || !/^[a-f0-9-]{36}$/.test(item.id)) {
+        const advice = locale === "ar" ? "هذا التسجيل غير متاح."
+          : [videoAdvice(item.reason), "This recording is unavailable."].filter(Boolean).join(" ");
+        return { ...shared, tone: "problem", text: message + " " + advice };
+      }
+      const shortDate = (date: Date) => date.toLocaleDateString(locale, { month: "short", day: "numeric" });
+      const day = shortDate(new Date(until));
+      const uploaded = item.uploadedAt && new Date(item.uploadedAt);
+      const label = locale === "ar" ? "رُفع في" : "Uploaded";
+      const recording = item.songTitle || "#" + item.id.slice(0, 8);
+      const choice = uploaded
+        ? ` ${recording} · ${label} ${shortDate(uploaded)} ${uploaded.toLocaleTimeString(locale)}.`
+        : "";
+      const offer = locale === "ar" ? ` يمكنك المحاولة مجددًا حتى ${day}.` : ` Try again until ${day}.`;
       return {
         ...shared,
         tone: "problem",
-        text: item.reason === "media_account_inactive"
-          ? restrictedVideoFailedText()
-          : `Your video couldn’t be posted. ${videoAdvice(item.reason)}`,
-        ...(item.reason === "media_account_inactive" && isAccountRestricted() ? {} : { href: "/#/publish" }),
+        get text() { return message + choice + (isAccountRestricted() ? "" : offer); },
+        action: () => <FailedRecording communityId={communityId} authorId={authorId} id={item.id} until={until} locale={locale}
+          account={props.mediaAccount} csrf={props.csrf} refreshAccount={props.refreshMediaAccount} />,
       };
+    }
     if (item.kind === "dance_reviewed") {
       const passed = item.verdict === "pass",
         href = danceUrl(new URL(location.href), communityId, { kind: "result", reviewId: item.id }).href,
@@ -328,17 +352,18 @@ function notificationList(props: NotificationsProps, { communityId, authorId }: 
         return;
       }
       const fresh = unseenNotifications(communityId, authorId, items);
+      // Acknowledging the rows clears pending, but their recording offers remain.
+      let retryUntil = 0;
+      const results = items.flatMap((item) => {
+        const built = row(item, fresh.has(mark(item)));
+        if (built?.action && item.kind === "video_failed" && item.retryUntil)
+          retryUntil = Math.max(retryUntil, item.retryUntil);
+        return built ? [built] : [];
+      });
       latestItemsJson = json;
       pending = visible || fresh.size > 0 ? items : undefined;
       if (visible) acknowledge();
-      setView({
-        status: "ready",
-        todos: [],
-        results: items.flatMap((item) => {
-          const built = row(item, fresh.has(mark(item)));
-          return built ? [built] : [];
-        }),
-      });
+      setView({ status: "ready", todos: [], results, retryUntil });
     } catch (error) {
       if (disposed || mine !== current || controller.signal.aborted || !isCurrent()) return;
       if (seen) acknowledge();
@@ -352,12 +377,20 @@ function notificationList(props: NotificationsProps, { communityId, authorId }: 
       }
     }
   };
+  // A restricted member can still read identical notices. Only the session
+  // tells us access changed, even on a short trip away from the page.
+  const refreshAccess = () => {
+    if (isCurrent() && isAccountRestricted() && (view().retryUntil ?? 0) > Date.now())
+      void props.refreshMediaAccount?.();
+  };
   const poll = () => {
     if (disposed || document.visibilityState === "hidden" || Date.now() - readAt < READ_AGAIN_AFTER_MS) return;
+    refreshAccess();
     void load(view().status === "ready", false);
   };
   const onVisible = () => {
     if (disposed || document.visibilityState !== "visible") return;
+    refreshAccess();
     if (Date.now() - readAt < READ_AGAIN_AFTER_MS) {
       acknowledge();
       return;
