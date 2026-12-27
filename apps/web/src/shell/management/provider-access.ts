@@ -6,6 +6,8 @@ export interface ProviderView<T extends true | SavedRouter = true | SavedRouter>
   generation: number;
   requestId: string | null;
   saved: T | null;
+  /** Optional display hint from a confirmed simulated save. */
+  ending?: string;
 }
 export type Mutation<P extends Provider = Provider> = { generation: number; requestId: string } & (
   | { op: "disconnect" }

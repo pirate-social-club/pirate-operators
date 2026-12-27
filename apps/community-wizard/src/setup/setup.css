@@ -6,6 +6,7 @@
 @import "../../../web/src/styles/fonts.css";
 @source "./";
 @source "../../../web/src/shell/trivia-model-picker.tsx";
+@source "../../../web/src/shell/connection-key.tsx";
 @source "../../../web/src/shell/management/provider-screen.tsx";
 /* These two pages live one folder up. */
 @source "../upgrade-approval.tsx";

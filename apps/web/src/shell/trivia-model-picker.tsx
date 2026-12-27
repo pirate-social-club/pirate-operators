@@ -8,6 +8,7 @@ export function ModelPicker(props: {
   check: RouterCheck;
   /** The legacy setup fixture carries a historical whole-song sample. */
   perQuestion?: boolean;
+  refreshLabel?: string;
   model: string;
   onModel: (value: string) => void;
   busy: boolean;
@@ -30,7 +31,7 @@ export function ModelPicker(props: {
     <div class="flex min-w-0 flex-col gap-2">
       <div class="flex items-center justify-between gap-2">
         <span class="text-sm font-medium">Model <span aria-hidden="true" class="text-destructive-text">*</span></span>
-        <button type="button" class={link} disabled={props.busy} onClick={props.onRefresh}>Refresh models</button>
+        <button type="button" class={link} disabled={props.busy} onClick={props.onRefresh}>{props.refreshLabel ?? "Refresh models"}</button>
       </div>
       <Show when={props.open} fallback={
         <>

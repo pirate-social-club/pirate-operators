@@ -3,7 +3,7 @@ import type { OwnerProviders, Provider } from "../../../web/src/shell/management
 import { onProviderRevoked, providerLabel } from "../../../web/src/shell/management/provider-flow.ts";
 import { ProviderPage, type ProviderLayout } from "../../../web/src/shell/management/provider-screen.tsx";
 import { SettingsGroup, SettingsPage, SettingsRow } from "./settings-page.tsx";
-import { SetupHeading, SetupKeyForm, SetupShell } from "./setup-shell.tsx";
+import { SetupHeading, SetupShell } from "./setup-shell.tsx";
 
 // Isolated setup entry. No installed Wizard route supplies these capabilities.
 export function ProviderSetup(props: { providers: OwnerProviders; onBack(): void }) {
@@ -13,8 +13,7 @@ export function ProviderSetup(props: { providers: OwnerProviders; onBack(): void
   const back = () => select(undefined);
   onProviderRevoked(section, () => props.providers, back);
   const layout: ProviderLayout = {
-    heading: title => <SetupHeading title={title} onBack={back} />,
-    entry: form => <SetupKeyForm {...form} onBack={back} secondaryAction={{ label: "Skip", onClick: form.onSkip }} />,
+    heading: (title, line) => <SetupHeading title={title} line={line} onBack={back} />,
   };
   return <Show when={section() && props.providers[section()!]} keyed fallback={
     <SettingsPage onBack={props.onBack}>

@@ -20,7 +20,7 @@ export const ModelAndLimit: StoryObj<typeof meta> = {
     await expect(page.queryByText(/Genius|per song/)).toBeNull();
     await expect(page.getByText("$6.20")).toBeVisible();
     await expect(page.getByText("$18.40")).toBeVisible();
-    await userEvent.click(page.getByRole("button", { name: "Refresh models" }));
+    await userEvent.click(page.getByRole("button", { name: "Refresh" }));
     const amount = page.getByRole("textbox", { name: /Daily limit/ });
     await userEvent.clear(amount);
     await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();

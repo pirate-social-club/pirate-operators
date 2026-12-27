@@ -1,40 +1,78 @@
-import type { OwnerProviders, ProviderPort, ProviderView, SavedRouter } from "./provider-access.ts";
+import type { OwnerProviders, Provider, ProviderAction, ProviderPort, ProviderResult, ProviderView, SavedRouter } from "./provider-access.ts";
 
-// Browser-only catalog responses. The component tests use the real temporary
-// service. No credential, checked or otherwise, is held in these snapshots.
+// Display-only metadata for one simulated provider. The Linux service and
+// its stored records never receive this field. An unknown receipt is masked.
+export function simulatedEnding() {
+  let confirmed: { generation: number; requestId: string; ending?: string } | undefined;
+  function project<T extends true | SavedRouter>(row: ProviderView<T>): ProviderView<T> {
+    return row.saved && confirmed && row.generation === confirmed.generation && row.requestId === confirmed.requestId
+      && confirmed.ending ? { ...row, ending: confirmed.ending } : row;
+  }
+  function session() {
+    let pending: { id: string; ending?: string } | undefined;
+    function observe(action: ProviderAction, result: ProviderResult) {
+      if ((action.op === "check" || action.op === "refresh") && result.checkId) {
+        const ending = action.op === "check"
+          ? action.secret.length > 4 ? action.secret.slice(-4) : undefined
+          : confirmed?.generation === action.generation ? confirmed.ending : undefined;
+        pending = { id: result.checkId, ending };
+      } else if (action.op === "save" && result.state === "review" && result.checkId) {
+        if (pending?.id === action.checkId) pending.id = result.checkId;
+      } else if ((action.op === "save" || action.op === "disconnect") && result.state === "connection-saved") {
+        if (!confirmed || confirmed.generation <= action.generation) {
+          confirmed = { generation: action.generation + 1, requestId: action.requestId,
+            ending: action.op === "save" && pending?.id === action.checkId ? pending.ending : undefined };
+        }
+        pending = undefined;
+      } else if (!(action.op === "save" && result.state === "offline")) pending = undefined;
+    }
+    return { observe, clear() { pending = undefined; } };
+  }
+  return { project, session };
+}
+
+// Browser-only catalog responses. No provider or storage access.
 export function previewProviders(): OwnerProviders {
-  let token: ProviderView<true> = { generation: 0, requestId: null, saved: null };
-  let router: ProviderView<SavedRouter> = { generation: 0, requestId: null, saved: null };
   const check = {
     balanceCents: 1840, allowanceCents: 620,
     models: [{ id: "studio-low", name: "Studio low", maxCents: 72, questionCents: 22, recommended: true }],
   };
-  const genius: ProviderPort<"genius"> = {
-    read: async () => token,
-    open: async () => ({
-      read: async () => token, dispose: async () => {},
-      async act(body) {
-        if (body.op === "check" || body.op === "refresh") return { state: "ok", checkId: "token-check" };
-        if (body.op === "skip") return { state: "ok" };
-        if (!("requestId" in body)) throw Error("Missing receipt");
-        token = { generation: token.generation + 1, requestId: body.requestId, saved: body.op === "save" ? true : null };
-        return { state: "connection-saved" };
-      },
-    }),
-  };
-  const openrouter: ProviderPort<"openrouter"> = {
-    read: async () => router,
-    open: async () => ({
-      read: async () => router, dispose: async () => {},
-      async act(body) {
-        if (body.op === "check" || body.op === "refresh") return { state: "ok", checkId: "model-check", check };
-        if (body.op === "skip") return { state: "ok" };
-        if (!("requestId" in body)) throw Error("Missing receipt");
-        router = { generation: router.generation + 1, requestId: body.requestId,
-          saved: body.op === "save" ? { check, model: body.model, dailyCents: body.dailyCents } : null };
-        return { state: "connection-saved" };
-      },
-    }),
-  };
-  return { genius, openrouter };
+  function port(name: "genius"): ProviderPort<"genius">;
+  function port(name: "openrouter"): ProviderPort<"openrouter">;
+  function port(name: Provider): ProviderPort {
+    const hint = simulatedEnding();
+    let view: ProviderView = { generation: 0, requestId: null, saved: null };
+    const read = async () => hint.project(view);
+    return { read, async open() {
+      const draft = hint.session();
+      let active = true, checkId = "";
+      return {
+        read,
+        async dispose() { active = false; draft.clear(); },
+        async act(body) {
+          if (!active || body.generation !== view.generation) throw Object.assign(Error(), { code: "trivia_generation_changed" });
+          let result: ProviderResult;
+          if (body.op === "check" || body.op === "refresh") {
+            checkId = crypto.randomUUID();
+            result = { state: "ok", checkId, ...(name === "openrouter" ? { check } : {}) };
+          } else if (body.op === "skip") {
+            checkId = "";
+            result = { state: "ok" };
+          } else {
+            if (!("requestId" in body)) throw Error("Missing receipt");
+            if (body.op === "save" && (!checkId || checkId !== body.checkId))
+              throw Object.assign(Error(), { code: "trivia_check_expired" });
+            view = { generation: view.generation + 1, requestId: body.requestId,
+              saved: body.op === "disconnect" ? null : body.model === undefined ? true :
+                { check, model: body.model, dailyCents: body.dailyCents! } };
+            checkId = "";
+            result = { state: "connection-saved" };
+          }
+          draft.observe(body, result);
+          return result;
+        },
+      };
+    } };
+  }
+  return { genius: port("genius"), openrouter: port("openrouter") };
 }

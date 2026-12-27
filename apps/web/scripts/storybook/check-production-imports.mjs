@@ -63,6 +63,7 @@ const supportPaths = [
   "src/shell/management/provider-management-fixture.tsx",
   "src/shell/management/provider-screen.tsx",
   "src/shell/trivia-model-picker.tsx",
+  "src/shell/connection-key.tsx",
   "../../packages/community/trivia-settings.ts",
   "src/shell/management/account-pages.tsx",
   "src/shell/management/community-management.fixtures.ts",

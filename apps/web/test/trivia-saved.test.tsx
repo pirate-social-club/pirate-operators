@@ -5,7 +5,7 @@ import { Management } from "../src/shell/management/provider-management-fixture.
 import { key, item, lesson, songPage } from "./trivia-song-actions.tsx";
 import { integrationFixture } from "./trivia-integration-fixture.ts";
 import { savedReadiness } from "./trivia-readiness.ts";
-import { setup, cleanup, mount, click, enter, row, wait, see, genius, router, choose } from "./trivia-screen-actions.ts";
+import { setup, cleanup, mount, click, enter, row, wait, see, connected, limitIs, genius, router, choose } from "./trivia-screen-actions.ts";
 
 async function configured(limit = "0.72") {
   const service = await setup();
@@ -23,7 +23,7 @@ async function configured(limit = "0.72") {
   await choose();
   await enter(limit, "input[inputmode=decimal]");
   await click("Save");
-  await see("Connected");
+  await connected();
   close();
   expect(song.composer.triviaReady()).toBe(true);
   expect(song.source.requests).toEqual([]);
@@ -38,7 +38,7 @@ async function configured(limit = "0.72") {
   async function disconnect(name: "genius" | "openrouter") {
     const leave = manage(name);
     await click("Disconnect");
-    await click(name === "genius" ? "Disconnect Genius" : "Disconnect OpenRouter");
+    await click("Disconnect");
     await see(name === "genius" ? "Client access token" : "OpenRouter key");
     leave();
     expect(song.composer.triviaReady()).toBe(false);
@@ -176,11 +176,11 @@ test("one saved daily limit covers distinct posts and a restart without double r
   expect(song.store.reserved()).toBe(68);
   const previous = next(3);
   const close = manage("openrouter");
-  await click("Edit model and limit");
+  await click("Refresh");
   await enter("0.72", "input[inputmode=decimal]");
   await click("Save");
-  await see("Connected");
-  await see("$0.72");
+  await connected();
+  await limitIs("0.72");
   close();
   await expect(song.run(previous.id)).rejects.toThrow();
   expect(song.store.phase(previous.id)).toBe("failed");
@@ -200,15 +200,15 @@ test.each(["genius", "openrouter"] as const)("queued work cannot switch to a rep
   const id = await publish();
   const close = manage(name);
   if (name === "genius") {
-    await click("Replace token");
+    await click("Replace");
     await genius("fixture-new-token");
   } else {
-    await click("Replace key");
+    await click("Replace");
     await router("fixture-new-key");
     await choose();
     await enter("0.72", "input[inputmode=decimal]");
     await click("Save");
-    await see("Connected");
+    await connected();
   }
   close();
   await restart();
@@ -234,7 +234,7 @@ test("a changed connection during the last verifier fences the result and keeps 
   try {
     await wait(() => expect(song.source.stages).toHaveLength(3));
     const close = manage("genius");
-    await click("Replace token");
+    await click("Replace");
     await genius("fixture-new-token");
     close();
     expect(song.composer.triviaReady()).toBe(true);
@@ -293,7 +293,7 @@ test("unavailable or changed policy closes readiness and an explicit wake consum
 test("readback after refusal, a lost receipt and an inconclusive edit never silently changes a pending replacement", async () => {
   const { song, settings, manage } = await configured();
   const close = manage("openrouter");
-  await click("Replace key");
+  await click("Replace");
   await router("fixture-new-key");
   await choose();
   await settings.sync();
@@ -302,17 +302,17 @@ test("readback after refusal, a lost receipt and an inconclusive edit never sile
   await click("Save");
   await see("Review");
   expect(song.composer.triviaReady()).toBe(true);
-  await click("Skip");
-  await see("Connected");
+  await click("Keep the saved key");
+  await connected();
   await settings.change({ balance: 100, loseReply: true });
-  await click("Edit model and limit");
+  await click("Refresh");
   await enter("1.50", "input[inputmode=decimal]");
   await click("Save");
-  await see("Connected");
-  await see("$1.50");
+  await connected();
+  await limitIs("1.50");
   expect(settings.policy().dailyCents).toBe(150);
   await settings.change({ drop: true });
-  await click("Edit model and limit");
+  await click("Refresh");
   await enter("2.00", "input[inputmode=decimal]");
   await click("Save");
   await see("Change unconfirmed");
@@ -329,12 +329,12 @@ test("an alternate model may be saved but never substitutes for the simulated ge
   const id = await publish();
   await settings.change({ alternative: true });
   const close = manage("openrouter");
-  await click("Edit model and limit");
+  await click("Refresh");
   await click("Model, Studio low");
   await row("Studio alternate");
   await enter("1.00", "input[inputmode=decimal]");
   await click("Save");
-  await see("Connected");
+  await connected();
   await see("Studio alternate");
   close();
   expect(song.composer.triviaReady()).toBe(false);
@@ -425,7 +425,7 @@ test("an owner denial before a write and a disposed pricing check keep the saved
   } finally { settings.ownerAccess(true); await handle.dispose(); }
 
   const close = manage("openrouter");
-  await click("Edit model and limit");
+  await click("Refresh");
   await enter("1.50", "input[inputmode=decimal]");
   const paused = settings.pauseVerification();
   let drained = false;
@@ -450,7 +450,7 @@ test("an older dropped request cannot lower an unresolved generation", async () 
   const handle = await settings.ports.genius!.open();
   const { generation } = await handle.read();
   const close = manage("genius");
-  await click("Replace token");
+  await click("Replace");
   await genius("fixture-new-token");
   close();
   try {

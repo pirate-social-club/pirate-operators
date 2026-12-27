@@ -17,13 +17,13 @@ export const Genius: Story = {
   render: () => <Owner start="genius" />,
   play: async ({ canvasElement }) => {
     const page = within(within(canvasElement).getByRole("main"));
-    await userEvent.type(await page.findByLabelText("Client access token"), "fixture-token");
+    await userEvent.type(await page.findByLabelText(/Client access token/), "fixture-token");
     await userEvent.click(page.getByRole("button", { name: "Save" }));
-    await userEvent.click(await page.findByRole("button", { name: "Replace token" }));
-    await userEvent.click(page.getByRole("button", { name: "Skip" }));
+    await userEvent.click(await page.findByRole("button", { name: "Replace" }));
+    await userEvent.click(page.getByRole("button", { name: "Keep the saved key" }));
     await userEvent.click(await page.findByRole("button", { name: "Disconnect" }));
-    await userEvent.click(page.getByRole("button", { name: "Disconnect Genius" }));
-    await expect(await page.findByLabelText("Client access token")).toHaveValue("");
+    await userEvent.click(page.getByRole("button", { name: "Disconnect" }));
+    await expect(await page.findByLabelText(/Client access token/)).toHaveValue("");
     await expect(page.queryByText(/OpenRouter/)).toBeNull();
   },
 };
@@ -31,18 +31,20 @@ export const Router: Story = {
   render: () => <Owner start="openrouter" />,
   play: async ({ canvasElement }) => {
     const page = within(within(canvasElement).getByRole("main"));
-    await userEvent.type(await page.findByLabelText("OpenRouter key"), "fixture-key");
-    await userEvent.click(page.getByRole("button", { name: "Continue" }));
+    await userEvent.type(await page.findByLabelText(/OpenRouter key/), "fixture-key");
+    await userEvent.click(page.getByRole("button", { name: "Check" }));
     await expect(await page.findByRole("button", { name: "Save" })).toBeDisabled();
     await userEvent.click(page.getByRole("button", { name: "Model, Choose a model" }));
     await userEvent.click(await page.findByRole("button", { name: /Studio low/ }));
     await userEvent.click(page.getByRole("button", { name: "Save" }));
-    await userEvent.click(await page.findByRole("button", { name: "Edit model and limit" }));
+    await expect(await page.findByLabelText("Ends in -key")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();
     const amount = await page.findByRole("textbox", { name: /Daily limit/ });
     await userEvent.clear(amount);
     await userEvent.type(amount, "1.50");
     await userEvent.click(page.getByRole("button", { name: "Save" }));
-    await expect(await page.findByText("$1.50")).toBeVisible();
+    await expect(await page.findByDisplayValue("1.50")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();
     await expect(page.queryByText(/Genius/)).toBeNull();
   },
 };

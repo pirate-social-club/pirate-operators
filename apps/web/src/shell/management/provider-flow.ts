@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import type { RouterCheck, TriviaPreferences } from "../../../../../packages/community/trivia-settings.ts";
+import { dollars, type RouterCheck, type TriviaPreferences } from "../../../../../packages/community/trivia-settings.ts";
 import type { Mutation, OwnerProviders, Provider, ProviderPort, ProviderResult, ProviderSession, ProviderView } from "./provider-access.ts";
 
 // Losing the active capability retires that page. A later grant must
@@ -94,7 +94,10 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
     catch (error) {
       if (!live) return;
       const code = (error as { code?: string })?.code;
-      if (code === "trivia_generation_changed" || code === "trivia_check_expired" || code === "trivia_request_invalid") {
+      if (code === "trivia_check_expired" && page() === "connected" && quote()) {
+        mutation = undefined;
+        invalidate("The check expired. Refresh before saving.");
+      } else if (code === "trivia_generation_changed" || code === "trivia_check_expired" || code === "trivia_request_invalid") {
         mutation = undefined;
         await read(code === "trivia_check_expired" ? "Check again. The previous check expired." : "Settings changed. Check again.");
       } else if (mutation) await read();
@@ -105,16 +108,26 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
       if (live) { setSecret(""); setBusy(false); }
     }
   }
-  function failed(result: ProviderResult) {
-    if (result.state === "rejected") reset("entry", "This value was not accepted. Try another.");
-    else if (result.state === "offline") say("Couldn’t check the connection. Try again.");
-    else return false;
+  function invalidate(message: string) {
+    const prior = quote();
+    const row = saved();
+    if (row && row !== true) setQuote({ check: prior?.check ?? row.check, checkId: "", editing: true });
+    say(message);
+  }
+  function failed(result: ProviderResult, editing = false) {
+    if (result.state === "rejected") {
+      if (editing) invalidate("The saved key was not accepted. Replace it or refresh.");
+      else reset("entry", "This value was not accepted. Try another.");
+    } else if (result.state === "offline") {
+      if (editing) invalidate("Couldn’t refresh models. Refresh again before saving.");
+      else say(page() === "entry" ? "Couldn’t check the connection. Enter the value again." : "Couldn’t check the connection. Nothing was saved.");
+    } else return false;
     return true;
   }
-  function models(result: ProviderResult, editing: boolean) {
-    if (!result.check || !result.checkId) return unavailable();
-    setQuote({ check: result.check, checkId: result.checkId, editing });
-    show("models");
+  function review(check: RouterCheck, model: string) {
+    const selected = check.models.find(item => item.id === model);
+    say("Review the updated credit and prices before saving again." +
+      (selected && Number.isSafeInteger(selected.maxCents) ? " Up to " + dollars(selected.maxCents) + " per song." : ""));
   }
   async function commit(body: Mutation) {
     mutation = body;
@@ -122,55 +135,80 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
     if (!live) return;
     if (result.state === "connection-saved") return read();
     mutation = undefined;
-    if (failed(result)) return;
-    if (result.state !== "review" || !quote()) return unavailable();
-    models(result, quote()!.editing);
-    say("Review the updated credit and prices before saving again.");
+    if (failed(result, quote()?.editing)) return;
+    const prior = quote();
+    if (body.op !== "save" || !body.model || !prior || result.state !== "review" || !result.check || !result.checkId)
+      return unavailable();
+    setQuote({ check: result.check, checkId: result.checkId, editing: prior.editing });
+    review(result.check, body.model);
   }
-  const skip = (again = false) => run(async () => {
+  const discard = (next: "leave" | "keep" | "replace" | "refresh") => run(async () => {
     await session!.act({ op: "skip", generation: generation() });
     if (!live) return;
-    if (again) reset("entry", "Enter the key again to refresh models.");
-    else if (saved()) reset("connected");
-    else leave();
+    if (next === "leave") leave();
+    else if (next === "keep") reset("connected");
+    else reset("entry", next === "refresh" ? "Enter the key again to refresh models." : "");
   });
-  const check = (editing: boolean) => run(async () => {
+  const check = () => run(async () => {
     const value = secret().trim();
     setSecret("");
-    if (!editing && !value) { say("Enter a value to continue."); return; }
-    const result = await session!.act(editing ? { op: "refresh", generation: generation() }
-      : { op: "check", generation: generation(), secret: value });
-    if (!live) return;
-    const prior = quote();
-    if (editing && prior && result.state === "offline") {
-      // The service invalidates its old offer before checking a saved key.
-      // Keep the editor and amount, but never submit that stale check ID.
-      setQuote({ ...prior, checkId: "" });
-      say("Couldn’t refresh models. Refresh again before saving.");
-      return;
-    }
-    if (failed(result)) return;
+    if (!value || page() !== "entry") return;
+    const result = await session!.act({ op: "check", generation: generation(), secret: value });
+    if (!live || failed(result)) return;
     if (result.state !== "ok" || !result.checkId) return unavailable();
     if (kind === "genius") {
       await commit({ op: "save", generation: generation(), requestId: requestId(), checkId: result.checkId });
-    } else models(result, editing);
+    } else {
+      if (!result.check) return unavailable();
+      setQuote({ check: result.check, checkId: result.checkId, editing: false });
+      show("models");
+    }
+  });
+
+  async function refreshSaved() {
+    const result = await session!.act({ op: "refresh", generation: generation() });
+    if (!live || failed(result, true)) return;
+    if (result.state !== "ok" || !result.check || !result.checkId) { unavailable(); return; }
+    const current = { check: result.check, checkId: result.checkId, editing: true };
+    setQuote(current);
+    return current;
+  }
+  const save = (selection: Selection) => run(async () => {
+    let offer = quote();
+    if (!offer) {
+      const row = saved();
+      if (page() !== "connected" || !row || row === true) return;
+      const shown = row.check.models.find(item => item.id === selection.model);
+      offer = await refreshSaved();
+      if (!live || !offer) return;
+      const fresh = offer.check.models.find(item => item.id === selection.model);
+      if (!shown || !fresh || !validPrice(shown) || !validPrice(fresh) ||
+          fresh.maxCents > shown.maxCents || fresh.questionCents > shown.questionCents) {
+        review(offer.check, selection.model);
+        return;
+      }
+      selection = { ...selection, maxCents: fresh.maxCents };
+    }
+    if (!offer.checkId || page() !== (offer.editing ? "connected" : "models")) return;
+    await commit({ op: "save", generation: generation(), requestId: requestId(), checkId: offer.checkId, ...selection });
   });
   const reload = () => run(() => read());
   queueMicrotask(() => { if (live) void reload(); });
   return {
-    page, saved, quote, message, busy, secret, reload,
+    page, saved, quote, message, busy, secret, reload, check, save,
+    ending: () => view()?.ending,
     enter(value: string) { if (!pending) { setSecret(value); say(""); } },
-    check: () => check(false), edit: () => check(true),
-    refresh: () => quote()?.editing ? check(true) : skip(true),
-    skip: () => skip(),
-    replace: () => reset("entry"),
+    refresh: () => page() === "connected" ? run(async () => { await refreshSaved(); }) : discard("refresh"),
+    skip: () => discard("leave"),
+    keep: () => discard("keep"),
+    replace: () => discard("replace"),
     confirm: () => reset("disconnect"),
     cancel: () => reset("connected"),
     disconnect: () => run(() => commit({ op: "disconnect", generation: generation(), requestId: requestId() })),
-    save(selection: Selection) {
-      const checkId = quote()?.checkId;
-      if (checkId) void run(() => commit({ op: "save", generation: generation(),
-        requestId: requestId(), checkId, ...selection }));
-    },
   };
+}
+
+function validPrice(item: RouterCheck["models"][number]): item is typeof item & { questionCents: number } {
+  return Number.isSafeInteger(item.questionCents) && (item.questionCents ?? 0) > 0 &&
+    Number.isSafeInteger(item.maxCents) && item.maxCents >= 0;
 }

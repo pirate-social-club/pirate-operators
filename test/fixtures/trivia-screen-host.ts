@@ -1,3 +1,4 @@
+import { simulatedEnding } from "../../apps/web/src/shell/management/provider-preview.ts";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -31,14 +32,14 @@ export async function openScreenHost(): Promise<ScreenHost> {
       calls.push("token");
       if (state.pause) await new Promise<void>(resolve => { resume = resolve; });
       if (state.offline) return "offline";
-      return ["fixture-token", "fixture-new-token"].includes(token) ? "ok" : "rejected";
+      return ["fixture-token", "fixture-new-token", "fixture-new-token-x7Qd"].includes(token) ? "ok" : "rejected";
     },
     async verifyKey(value) {
       calls.push("key");
       if (state.pause) await new Promise<void>(resolve => { resume = resolve; });
       if (state.offline) return "offline";
-      state.lastKey = value === "fixture-new-key" ? "replacement" : "original";
-      if (!["fixture-key", "fixture-new-key"].includes(value)) return "rejected";
+      state.lastKey = value.startsWith("fixture-new-key") ? "replacement" : "original";
+      if (!["fixture-key", "fixture-new-key", "fixture-new-key-9c1e"].includes(value)) return "rejected";
       return { balanceCents: state.balance, allowanceCents: state.allowance,
         models: [
           ...(state.models ? [{ id: "studio-low", name: "Studio low", recommended: true,
@@ -63,13 +64,16 @@ export async function openScreenHost(): Promise<ScreenHost> {
   function port(name: "genius"): ProviderPort<"genius">;
   function port(name: "openrouter"): ProviderPort<"openrouter">;
   function port(name: Provider): ProviderPort {
+    const hint = simulatedEnding();
     return {
-      async read() { await closing; available(); return reader[name].read(); },
+      async read() { await closing; available(); return hint.project(await reader[name].read()); },
       async open() {
         await closing;
         available();
         const handle = await open();
+        const draft = hint.session();
         const dispose = () => {
+          draft.clear();
           active.delete(dispose);
           closing = Promise.all([closing, track(handle.dispose())]).then(() => {});
           return closing;
@@ -77,14 +81,18 @@ export async function openScreenHost(): Promise<ScreenHost> {
         active.add(dispose);
         return {
           dispose,
-          async read() { available(); return handle[name].read(); },
+          async read() { available(); return hint.project(await handle[name].read()); },
           async act(action) {
             available();
             if (state.drop && (action.op === "save" || action.op === "disconnect")) {
               state.drop = false;
               throw Error("Lost before commit");
             }
-            const result = await track(handle[name].act({ ...action }));
+            const result = await track(handle[name].act({ ...action })).catch(error => {
+              draft.clear();
+              throw error;
+            });
+            draft.observe(action, result);
             available();
             if (state.loseReply && result.state === "connection-saved") {
               state.loseReply = false;

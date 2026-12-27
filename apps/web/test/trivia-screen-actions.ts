@@ -66,17 +66,30 @@ function privateFields() {
   for (const storage of [localStorage, sessionStorage]) expect(JSON.stringify(storage)).not.toContain("fixture-");
 }
 
+export async function connected() {
+  await wait(() => {
+    expect(button("Replace")?.disabled).toBe(false);
+    expect(button("Disconnect")?.disabled).toBe(false);
+    expect(button("Save")?.disabled).toBe(true);
+    expect(button("Skip")).toBeUndefined();
+    expect(content().textContent).not.toContain("Not saved");
+  });
+  privateFields();
+}
+export async function limitIs(value: string) {
+  await wait(() => expect(content().querySelector<HTMLInputElement>("input[inputmode=decimal]")?.value).toBe(value));
+}
 export async function genius(token = "fixture-token") {
   await enter(token);
   expect(content().textContent).not.toMatch(/OpenRouter|Daily limit|Model/);
   await click("Save");
-  await see("Connected");
-  privateFields();
+  await connected();
 }
 export async function router(key = "fixture-key") {
   await enter(key);
   expect(content().textContent).not.toContain("Genius");
-  await click("Continue");
+  await click("Check");
+  await see("Not saved");
   await see("Daily limit");
   expect(content().querySelector("input[type=password]")).toBeNull();
   privateFields();

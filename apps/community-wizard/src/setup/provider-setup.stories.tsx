@@ -20,7 +20,7 @@ export const TokenFirst: Story = {
     await userEvent.type(await page.findByLabelText(/Client access token/), "fixture-token");
     await expect(page.queryByText(/OpenRouter/)).toBeNull();
     await userEvent.click(page.getByRole("button", { name: "Save" }));
-    await expect(await page.findByText("Connected")).toBeVisible();
+    await expect(await page.findByLabelText("Ends in oken")).toBeVisible();
     await userEvent.click(page.getByRole("button", { name: "Back" }));
     await expect(await page.findByRole("button", { name: /Genius.*Connected/ })).toBeVisible();
     await expect(await page.findByRole("button", { name: /OpenRouter.*Not connected/ })).toBeVisible();
@@ -32,13 +32,13 @@ export const KeyFirst: Story = {
     const page = within(canvasElement);
     await userEvent.click(await page.findByRole("button", { name: /OpenRouter.*Not connected/ }));
     await userEvent.type(await page.findByLabelText(/OpenRouter key/), "fixture-key");
-    await userEvent.click(page.getByRole("button", { name: "Continue" }));
+    await userEvent.click(page.getByRole("button", { name: "Check" }));
     await expect(await page.findByRole("button", { name: "Save" })).toBeDisabled();
     await userEvent.click(page.getByRole("button", { name: "Model, Choose a model" }));
     await userEvent.click(await page.findByRole("button", { name: /Studio low/ }));
     await expect(page.queryByText(/Genius/)).toBeNull();
     await userEvent.click(page.getByRole("button", { name: "Save" }));
-    await expect(await page.findByText("Connected")).toBeVisible();
-    await expect(page.getByText("$1.00")).toBeVisible();
+    await expect(await page.findByLabelText("Ends in -key")).toBeVisible();
+    await expect(page.getByDisplayValue("1.00")).toBeVisible();
   },
 };

@@ -3,6 +3,7 @@ import { createSignal, Match, Show, Switch, untrack } from "solid-js";
 import {
   creditProblem, dailyLimit, dollars, preferenceError, routerCredit, type RouterCheck, type TriviaPreferences,
 } from "../../../../../packages/community/trivia-settings.ts";
+import { KeyField } from "../connection-key.tsx";
 import { ModelPicker } from "../trivia-model-picker.tsx";
 import type { Provider, ProviderPort } from "./provider-access.ts";
 import { providerFlow } from "./provider-flow.ts";
@@ -29,6 +30,8 @@ export function RouterEditor(props: {
   initial?: TriviaPreferences;
   editing: boolean;
   expired?: boolean;
+  secondary?: JSX.Element;
+  readOnly?: boolean;
   busy: boolean;
   onRefresh(): void;
   onSave(value: TriviaPreferences & { maxCents: number }): void;
@@ -48,7 +51,8 @@ export function RouterEditor(props: {
     const issue = creditProblem(props.check, required);
     if (issue) return issue.action + ". At least " + dollars(required) + " must be available.";
   };
-  const blocked = () => !!props.expired || props.busy || !!problem() || !!funding() || selected()?.questionCents === undefined;
+  const unchanged = () => props.editing && props.initial?.model === model() && props.initial?.dailyCents === limit();
+  const blocked = () => unchanged() || !!props.expired || props.busy || !!problem() || !!funding() || selected()?.questionCents === undefined;
   function save() {
     const entry = selected(), dailyCents = limit();
     if (!entry || !dailyCents || open() || blocked()) return;
@@ -57,7 +61,7 @@ export function RouterEditor(props: {
   return <>
     <Balance check={props.check} />
     <Show when={funding()}>{reason => <p role="alert" class={alert}>{reason()}</p>}</Show>
-    <ModelPicker perQuestion check={priced()} model={model()} onModel={select} open={open()} onOpen={setOpen}
+    <ModelPicker perQuestion refreshLabel={"Refresh"} check={priced()} model={model()} onModel={select} open={open()} onOpen={setOpen}
       busy={props.busy} onRefresh={props.onRefresh} />
     <Show when={!open()}>
       <label class="flex flex-col gap-2 text-sm font-medium">
@@ -66,112 +70,94 @@ export function RouterEditor(props: {
           onInput={event => setAmount(event.currentTarget.value)} />
       </label>
       <Show when={selected() && problem()}>{reason => <p role="alert" class={alert}>{reason()}</p>}</Show>
-      <button type="button" class={primary + " self-end"} disabled={blocked()} onClick={save}>Save</button>
+      <Show when={!props.readOnly}>
+        <div class="flex flex-wrap justify-end gap-3">
+          {props.secondary}
+          <button type="button" class={primary} disabled={blocked()} onClick={save}>Save</button>
+        </div>
+      </Show>
     </Show>
   </>;
 }
 
-interface Entry {
-  title: string;
-  label: string;
-  action: string;
-  line: { before: string; link: { label: string; href: string }; after: string };
-  value: string;
-  onInput(value: string): void;
-  onAction(): void;
-  onSkip(): void;
-  busy: boolean;
+interface LinkLine {
+  before: string;
+  link: { label: string; href: string };
+  after: string;
 }
 export interface ProviderLayout {
-  heading(title: string): JSX.Element;
-  entry(props: Entry): JSX.Element;
+  heading(title: string, line?: LinkLine): JSX.Element;
 }
 
-function EntryForm(props: Entry) {
-  return <>
-    <p class="text-sm text-muted-foreground">{props.line.before}
-      <a class="text-primary-text underline" href={props.line.link.href} target="_blank" rel="noreferrer">{props.line.link.label}</a>
-      {props.line.after}</p>
-    <label class="flex flex-col gap-2 text-sm font-medium">{props.label}
-      <input type="password" class={field} autocomplete="off" spellcheck={false} value={props.value}
-        disabled={props.busy} onInput={event => props.onInput(event.currentTarget.value)} />
-    </label>
-    <div class="flex justify-end gap-3">
-      <button class={secondary} disabled={props.busy} onClick={props.onSkip}>Skip</button>
-      <button class={primary} disabled={props.busy || !props.value.trim()} onClick={props.onAction}>{props.action}</button>
-    </div>
-  </>;
-}
-
-// Mount keyed by the granted page capability. A session owns only its own
-// check, so leaving cannot discard a simultaneous replacement in another tab.
+// Mount keyed by the granted page capability. A session owns only its own check.
 export function ProviderPage(props: {
   kind: Provider; port: ProviderPort; onLeave(): void; onStatus(value: string): void; layout?: ProviderLayout;
 }) {
   const ui = providerFlow(props.kind, props.port, props.onLeave, props.onStatus);
   const genius = props.kind === "genius";
   const name = providerNames[props.kind];
+  const label = genius ? "Client access token" : "OpenRouter key";
+  const line = genius
+    ? { before: "Create an API client on ", link: { label: name, href: "https://genius.com/api-clients" }, after: " and copy its token." }
+    : { before: "Create a key on ", link: { label: name, href: "https://openrouter.ai/settings/keys" }, after: " with at least $1 of credit." };
   const settings = () => {
     const saved = ui.saved();
     return saved && saved !== true ? saved : undefined;
   };
-  const heading = (title: string) => props.layout?.heading(title);
-  const entry = () => {
-    const form: Entry = {
-      title: ui.saved() ? "Replace " + name + (genius ? " token" : " key") : "Connect " + name,
-      label: genius ? "Client access token" : "OpenRouter key", action: genius ? "Save" : "Continue",
-      line: genius ? { before: "Create an API client on ", link: { label: name, href: "https://genius.com/api-clients" }, after: " and copy its token." }
-        : { before: "Create a key on ", link: { label: name, href: "https://openrouter.ai/settings/keys" }, after: " with at least $1 of credit." },
-      get busy() { return ui.busy(); },
-      get value() { return ui.secret(); },
-      onInput: ui.enter, onAction: ui.check, onSkip: ui.skip,
-    };
-    return props.layout ? props.layout.entry(form) : <EntryForm {...form} />;
-  };
-  return <>
-    <Switch>
-      <Match when={ui.page() === "entry"}>{entry()}</Match>
-      <Match when={ui.page() === "models" && ui.quote()}>
-        {quote => <>
-          {heading(quote().editing ? "Edit model and limit" : "Connect OpenRouter")}
-          <RouterEditor check={quote().check} initial={quote().editing ? settings() : undefined}
-            editing={quote().editing} expired={!quote().checkId} busy={ui.busy()} onRefresh={ui.refresh} onSave={ui.save} />
-          <button class={secondary + " self-start"} disabled={ui.busy()} onClick={ui.skip}>Skip</button>
-        </>}
-      </Match>
-      <Match when={ui.page() === "connected"}>
-        {heading(name)}
-        <p role="status" class="font-semibold">Connected</p>
-        <Show when={settings()}>{data => <>
-          <p class="text-sm text-muted-foreground">Credit at last save</p>
-          <Balance check={data().check} />
-          <dl class="flex flex-col gap-3 text-sm">
-            <div class="flex justify-between gap-3"><dt>Model</dt><dd class="break-words text-end">
-              {data().check.models.find(item => item.id === data().model)?.name ?? "Model unavailable"}
-            </dd></div>
-            <div class="flex justify-between gap-3"><dt>Daily limit</dt><dd>{dollars(data().dailyCents)}</dd></div>
-          </dl>
-          <button class={secondary} disabled={ui.busy()} onClick={ui.edit}>Edit model and limit</button>
-        </>}</Show>
-        <div class="flex flex-wrap justify-between gap-3">
-          <button class={secondary} disabled={ui.busy()} onClick={ui.replace}>{genius ? "Replace token" : "Replace key"}</button>
-          <button class="min-h-11 font-medium text-destructive-text" disabled={ui.busy()} onClick={ui.confirm}>Disconnect</button>
-        </div>
-      </Match>
-      <Match when={ui.page() === "disconnect"}>
-        {heading(name)}
-        <p>Disconnect {name} from this community?</p>
+  const connected = () => ui.page() === "connected";
+  const typing = () => ui.page() === "entry";
+  const heading = (title: string, help?: LinkLine) => props.layout ? props.layout.heading(title, help) : help &&
+    <p class="text-sm text-muted-foreground">{help.before}
+      <a class="text-primary-text underline" href={help.link.href} target="_blank" rel="noreferrer">{help.link.label}</a>
+      {help.after}</p>;
+  const other = () => <Show when={ui.saved()} fallback={
+    <button type="button" class={secondary} disabled={ui.busy()} onClick={ui.skip}>Skip</button>
+  }>
+    <button type="button" class={secondary} disabled={ui.busy() || !connected()} onClick={ui.confirm}>Disconnect</button>
+  </Show>;
+
+  return <Switch>
+    <Match when={ui.page() === "loading"}>{heading(name)}<p role="status">Checking…</p></Match>
+    <Match when={ui.page() === "disconnect"}>
+      {heading(name)}
+      <p>Disconnect {name} from this community?</p>
+      <div class="flex flex-wrap justify-end gap-3">
+        <button class={secondary} disabled={ui.busy()} onClick={ui.cancel}>Cancel</button>
+        <button class={secondary + " text-destructive-text"} disabled={ui.busy()} onClick={ui.disconnect}>Disconnect</button>
+      </div>
+    </Match>
+    <Match when={ui.page() === "unconfirmed"}>
+      {heading(name)}
+      <p class={alert} role="alert">{ui.message()}</p>
+      <button class={secondary + " self-end"} disabled={ui.busy()} onClick={ui.reload}>Check again</button>
+    </Match>
+    <Match when={typing() || connected() || ui.page() === "models"}>
+      {heading(ui.saved() ? name : "Connect " + name, typing() ? line : undefined)}
+      <KeyField label={label} state={typing() ? ui.saved() ? "replacing" : "empty" : connected() ? "saved" : "checked"}
+        busy={ui.busy()} value={ui.secret()} ending={ui.ending()} onInput={ui.enter} onReplace={ui.replace}
+        onKeep={ui.saved() ? ui.keep : undefined} error={typing() ? ui.message() : undefined} />
+      <Show when={!typing() && ui.message()}>{message => <p class={alert} role="alert">{message()}</p>}</Show>
+      <Show when={settings()} keyed>{saved => <>
+        <Show when={typing() || !ui.quote()}>
+          <p class="text-sm text-muted-foreground">{typing() ? "Saved key settings" : "Credit at last save"}</p>
+        </Show>
+        <Show when={ui.page() !== "models" && ui.page()} keyed>{mode =>
+          <RouterEditor editing initial={saved} check={ui.quote()?.check ?? saved.check}
+            readOnly={mode === "entry"} expired={ui.quote()?.checkId === ""} busy={ui.busy() || mode === "entry"}
+            onRefresh={ui.refresh} onSave={ui.save} secondary={other()} />
+        }</Show>
+      </>}</Show>
+      <Show when={ui.page() === "models" && ui.quote()}>
+        {quote => <RouterEditor check={quote().check} editing={false} busy={ui.busy()}
+          onRefresh={ui.refresh} onSave={ui.save} secondary={other()} />}
+      </Show>
+      <Show when={genius || typing()}>
         <div class="flex flex-wrap justify-end gap-3">
-          <button class={secondary} disabled={ui.busy()} onClick={ui.cancel}>Cancel</button>
-          <button class={secondary + " text-destructive-text"} disabled={ui.busy()} onClick={ui.disconnect}>Disconnect {name}</button>
+          {other()}
+          <button type="button" class={primary} disabled={ui.busy() || !typing() || !ui.secret().trim()}
+            onClick={ui.check}>{genius ? "Save" : "Check"}</button>
         </div>
-      </Match>
-      <Match when={ui.page() === "unconfirmed"}>
-        {heading(name)}
-        <button class={secondary} disabled={ui.busy()} onClick={ui.reload}>Check again</button>
-      </Match>
-      <Match when={ui.page() === "loading"}>{heading(name)}<p role="status">Checking…</p></Match>
-    </Switch>
-    <Show when={ui.message()}>{message => <p class={alert} role="alert">{message()}</p>}</Show>
-  </>;
+      </Show>
+    </Match>
+  </Switch>;
 }
