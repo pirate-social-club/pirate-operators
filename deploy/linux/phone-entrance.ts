@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Agent, request } from "node:https";
 import { watch } from "node:fs";
-import { basename, dirname } from "node:path";
-import { checkServerIdentity } from "node:tls";
+import { X509Certificate } from "node:crypto";
+import { basename, dirname, join } from "node:path";
+import { checkServerIdentity, type TLSSocket } from "node:tls";
 import { once } from "node:events";
+import { requireServerCertificate } from "./web2-host-keys.ts";
 import { openRegularNoSymlinkFile } from "./hns-redirect-entrance.ts";
 import { pipeline } from "node:stream/promises";
 import { createInterface } from "node:readline";
@@ -58,13 +60,16 @@ https://:443 {
 // Caddy logs issuance failures asynchronously, including after a good start.
 // Keep only the transition and its fixed reason in the owner's boot records.
 function certificateWatch(ip: string, lease: OperationLease) {
-  let last = "", saved = Promise.resolve();
+  let last = "", reads: string | undefined, saved = Promise.resolve();
+  function save(phase: string, reason?: string) {
+    saved = saved.then(async () => {
+      await lease.record(phase, reason ? { reason } : {});
+    }).catch(() => { console.error("phone_status_unavailable"); });
+  }
   function record(state: "failed" | "ready") {
     if (state === last) return;
     last = state;
-    saved = saved.then(async () => {
-      await lease.record("phone-certificate-" + state, state === "failed" ? { reason: "phone_certificate_failed" } : {});
-    }).catch(() => { console.error("phone_certificate_status_unavailable"); });
+    save("phone-certificate-" + state, state === "failed" ? "phone_certificate_failed" : undefined);
   }
   return {
     observe(stream: NodeJS.ReadableStream) {
@@ -79,6 +84,11 @@ function certificateWatch(ip: string, lease: OperationLease) {
     },
     // A cached leaf can serve requests after restart without another order.
     served() { if (!last) record("ready"); },
+    reads(reason = "") {
+      if (reads === reason) return;
+      reads = reason;
+      save(reason ? "phone-reads-closed" : "phone-reads-open", reason);
+    },
     flush: () => saved,
   };
 }
@@ -197,43 +207,107 @@ export type PhoneTiming = {
 };
 type Observe = (req: IncomingMessage, timing: PhoneTiming) => void;
 
-// One verified upstream per launch. No TLS sessions survive a socket, and
-// no socket survives a change to the installed authority or leaf.
-function applicationPool(p: PublicIngress, ca: Buffer, observe?: Observe) {
-  const stopped = new AbortController();
-  let leaf: string | undefined, expires = Infinity;
-  const agent = new Agent({
-    keepAlive: true, maxTotalSockets: 114, maxSockets: 114, maxFreeSockets: 64,
-    timeout: 4000, maxCachedSessions: 0, ca, servername: p.upstreamServerName,
-    checkServerIdentity(host, cert) {
-      const error = checkServerIdentity(host, cert);
-      if (error || (leaf && cert.fingerprint256 !== leaf)) {
-        close();
-        return error ?? Error("phone_certificate_changed");
-      }
-      leaf = cert.fingerprint256;
-      expires = Date.parse(cert.valid_to);
-    },
-  });
-  const inputs = watch(dirname(p.upstreamCaFile), (_, name) => {
-    if (!name || name === basename(p.upstreamCaFile) || name === "server.crt") close();
-  });
-  inputs.on("error", close);
-  function close() {
-    if (stopped.signal.aborted) return;
-    inputs.close();
-    stopped.abort();
-    agent.destroy();
+async function trustFile(path: string) {
+  const file = await openRegularNoSymlinkFile(path, 2 ** 20, "ingress_upstream_trust_changed");
+  return file.readFile().finally(() => file.close());
+}
+
+type Pool = { agent: Agent; signal: AbortSignal; invalidate(): void; observe?: Observe };
+
+// The launch pins the application identity. A pool and its watcher live only
+// until the next doubt about that identity, or until admission closes.
+async function applicationPools(p: PublicIngress, report: (reason?: string) => void, observe?: Observe) {
+  const directory = dirname(p.upstreamCaFile), leafPath = join(directory, "server.crt");
+  const inputs = () => Promise.all([trustFile(p.upstreamCaFile), trustFile(leafPath)]);
+  const [authority, original] = await inputs();
+  assert.equal(hash(authority), p.upstreamCaSha256);
+  requireServerCertificate(original, authority, p.upstreamServerName);
+  const issuer = new X509Certificate(authority), leaf = new X509Certificate(original);
+  const from = Math.max(Date.parse(issuer.validFrom), Date.parse(leaf.validFrom));
+  const until = Math.min(Date.parse(issuer.validTo), Date.parse(leaf.validTo));
+  const valid = () => from <= Date.now() && Date.now() < until;
+
+  let members = true, stopped = false, retryAt = 0, generation = 0;
+  let expiry: NodeJS.Timeout | undefined;
+  let current: AbortController | undefined, pending: Promise<Pool | undefined> | undefined;
+  function discard(reason?: string) {
+    const old = current;
+    generation++;
+    clearTimeout(expiry);
+    expiry = undefined;
+    current = undefined;
+    pending = undefined;
+    old?.abort();
+    if (reason) report(reason);
   }
+  async function build(signal: AbortSignal): Promise<Pool | undefined> {
+    function expire() {
+      if (signal.aborted) return;
+      if (!valid()) return discard("phone_upstream_unverified");
+      expiry = setTimeout(expire, Math.min(until - Date.now(), 2 ** 31 - 1)).unref();
+    }
+    function invalidate() {
+      if (signal.aborted) return;
+      retryAt = performance.now() + 1000;
+      discard("phone_upstream_unverified");
+    }
+    try {
+      // Watch before opening either file. A notice during verification also
+      // cancels this generation, even if another request has already retried.
+      watch(directory, { signal }, (_, name) => {
+        if (signal.aborted || (name && name !== basename(p.upstreamCaFile) && name !== "server.crt")) return;
+        if (expiry) discard("phone_upstream_unverified");
+        else invalidate();
+      }).on("error", invalidate);
+      const [ca, certificate] = await inputs();
+      signal.throwIfAborted();
+      assert(ca.equals(authority) && certificate.equals(original) && valid());
+      const agent = new Agent({
+        keepAlive: true, maxTotalSockets: 114, maxSockets: 114, maxFreeSockets: 64,
+        timeout: 4000, maxCachedSessions: 0, ca, servername: p.upstreamServerName,
+        checkServerIdentity(host, cert) {
+          const error = checkServerIdentity(host, cert);
+          if (error || cert.fingerprint256 !== leaf.fingerprint256 || !valid()) {
+            invalidate();
+            return error ?? Error("phone_certificate_changed");
+          }
+        },
+      });
+      signal.addEventListener("abort", () => agent.destroy(), { once: true });
+      report();
+      expire();
+      return { agent, signal, invalidate, observe };
+    } catch {
+      invalidate();
+      return undefined;
+    }
+  }
+  function get() {
+    if (!members || stopped || performance.now() < retryAt) return;
+    if (expiry && !valid()) discard("phone_upstream_unverified");
+    if (!pending) {
+      current = new AbortController();
+      const { signal } = current;
+      pending = Promise.resolve().then(() => build(signal));
+    }
+    return pending;
+  }
+  await get();
   return {
-    agent, observe, close, signal: stopped.signal,
-    check() {
-      if (!(Date.now() < expires)) close();
-      stopped.signal.throwIfAborted();
+    get, observe,
+    get generation() { return generation; },
+    closeMembers() {
+      members = false;
+      discard("phone_members_closed");
     },
+    openMembers() {
+      if (stopped || members) return;
+      members = true;
+      report("phone_upstream_unverified");
+    },
+    close() { stopped = true; discard(); },
   };
 }
-type Pool = ReturnType<typeof applicationPool>;
 
 async function forward(p: PublicIngress, pool: Pool, req: IncomingMessage, res: ServerResponse,
   path: string, kind: string, queued: number) {
@@ -244,7 +318,7 @@ async function forward(p: PublicIngress, pool: Pool, req: IncomingMessage, res: 
   res.once("close", () => controller.abort());
   const signal = AbortSignal.any([pool.signal, controller.signal, ...(binary ? [] : [AbortSignal.timeout(60000)])]);
   async function open() {
-    pool.check();
+    pool.signal.throwIfAborted();
     const admitted = pool.observe ? performance.now() : 0;
     const upstream = request(p.upstream, {
       path, method: req.method, agent: pool.agent,
@@ -263,7 +337,10 @@ async function forward(p: PublicIngress, pool: Pool, req: IncomingMessage, res: 
     });
     upstream.once("timeout", () => upstream.destroy(Error("phone_read_timeout")));
     const pending = once(upstream, "response");
-    upstream.on("error", () => {}); // A downstream disconnect can also abort after headers.
+    upstream.on("error", () => {
+      // CA verification can fail before checkServerIdentity is called.
+      if (!signal.aborted && (upstream.socket as TLSSocket | null)?.authorizationError) pool.invalidate();
+    });
     upstream.end();
     const [response] = await pending as [IncomingMessage];
     const observe = pool.observe;
@@ -340,9 +417,8 @@ async function forward(p: PublicIngress, pool: Pool, req: IncomingMessage, res: 
   } finally { reply.destroy(); }
 }
 
-async function serve(p: PublicIngress, pool: Pool, communityId: string, limits: ReturnType<typeof readLimits>,
+async function serve(p: PublicIngress, pools: Awaited<ReturnType<typeof applicationPools>>, communityId: string, limits: ReturnType<typeof readLimits>,
   req: IncomingMessage, res: ServerResponse) {
-  if (pool.signal.aborted) return refuse(res, 503);
   const phone = p.phone!, path = req.url!, kind = phoneRead(path), h = req.headers;
   const proof = kind === "proof";
   const origin = h.origin;
@@ -368,13 +444,17 @@ async function serve(p: PublicIngress, pool: Pool, communityId: string, limits: 
   if (typeof peer !== "string" || !peer) return refuse(res, 403);
   const acquire = proof ? limits.proof :
     kind === "audio" || kind === "video" || kind === "segment" ? limits.playback : limits.short;
-  const queued = pool.observe ? performance.now() : 0;
+  const queued = pools.observe ? performance.now() : 0, generation = pools.generation;
   if (!await acquire(peer, res) || res.destroyed) return;
+  if (generation !== pools.generation) return refuse(res, 503);
+  const pool = await pools.get();
+  if (res.destroyed) return;
+  if (!pool || pool.signal.aborted) return refuse(res, 503);
   if (proof) {
     const nonce = /^\?nonce=([0-9a-f]{64})$/.exec(path.slice(path.indexOf("?")))?.[1];
     if (!nonce || req.method !== "GET") return refuse(res, 400);
     const answer = await addressAnswer(p.dataDirectory, phone, communityId, nonce).catch(() => null);
-    if (!answer) return refuse(res, 503);
+    if (!answer || pool.signal.aborted) return refuse(res, 503);
     res.writeHead(200, { "Content-Type": "application/json" });
     return void res.end(JSON.stringify(answer));
   }
@@ -390,32 +470,30 @@ async function serve(p: PublicIngress, pool: Pool, communityId: string, limits: 
 export async function openPhoneEntrance(p: PublicIngress, fd: number, lease: OperationLease, communityId: string,
   observe?: Observe) {
   assert(p.tls.kind === "hns-primary" && p.phone);
-  const file = await openRegularNoSymlinkFile(p.upstreamCaFile, 2 ** 20, "ingress_upstream_trust_changed");
-  const ca = await file.readFile().finally(() => file.close());
-  assert.equal(hash(ca), p.upstreamCaSha256);
-  const watch = certificateWatch(p.phone.ipv4, lease);
+  const status = certificateWatch(p.phone.ipv4, lease);
   const limits = readLimits();
-  const pool = applicationPool(p, ca, observe);
+  const pools = await applicationPools(p, status.reads, observe);
   const server = createServer({ maxHeaderSize: 8192, headersTimeout: 5000, requestTimeout: 10000 }, (req, res) => {
-    watch.served();
+    status.served();
     res.setTimeout(25000, () => res.destroy());
-    void serve(p, pool, communityId, limits, req, res).catch(() => {
+    void serve(p, pools, communityId, limits, req, res).catch(() => {
       if (!res.headersSent) refuse(res, 502);
       else res.destroy();
     });
   });
   try { await once(server.listen("/proc/self/fd/" + fd + "/phone.sock"), "listening"); }
-  catch (error) { pool.close(); throw error; }
+  catch (error) { pools.close(); throw error; }
   return {
-    observe: watch.observe,
-    closeMembers: pool.close,
+    observe: status.observe,
+    closeMembers: pools.closeMembers,
+    openMembers: pools.openMembers,
     async close() {
-      pool.close();
+      pools.close();
       const closed = once(server, "close");
       server.close();
       server.closeAllConnections();
       await closed;
-      await watch.flush();
+      await status.flush();
     },
   };
 }
