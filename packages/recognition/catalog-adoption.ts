@@ -8,7 +8,7 @@
 // recording ready. The service must still hear the song and match that file.
 import { canonical, CommunityError, hashJson, hashText, insist, object } from "../community/common.ts";
 import { gateEvent, recordedEvent, requireGateHistory } from "./gate-watch.ts";
-import { exactCatalogFile, recordingId, type CatalogFile, type RecognitionCatalog, type Recording } from "./model.ts";
+import { exactCatalogFile, recordingId, type CatalogEnrollment, type CatalogFile, type RecognitionCatalog, type Recording } from "./model.ts";
 import { RecognitionStore } from "./store.ts";
 import { decide, observe, originalCall, UNANSWERED_AFTER_MS, type Observation } from "./operator-recovery.ts";
 
@@ -49,7 +49,7 @@ function uncertainRecording(o: Observation, now: number): Recording | null {
   } catch { return null; }
 }
 
-async function listed(catalog: Catalog, r: Recording, enrollment: number): Promise<CatalogFile | ReadbackFinding> {
+async function listed(catalog: Catalog, r: Recording, enrollment: CatalogEnrollment): Promise<CatalogFile | ReadbackFinding> {
   try {
     const found = await catalog.find(r, new AbortController().signal, async () => {}, enrollment);
     if (found.outcome === "none") return found.unproven ? "mismatched" : "absent";

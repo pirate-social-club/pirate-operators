@@ -16,7 +16,7 @@ import {
   type Recording,
   type VerifiedPublication,
 } from "./model.ts";
-import { isOfCommunity, markCommunity, ofCommunity, providerAnswer, uploadOutcome, type FileFault } from "./provider-answers.ts";
+import { isOfCommunity, markCommunity, ofCommunity, uploadOutcome, type FileFault } from "./provider-answers.ts";
 import { OPERATOR_RELEASED } from "./operator-recovery.ts";
 import { CHECK_REPEATED, RecognitionStore, SERVICE_FAILING, UPLOAD_REPEATED } from "./store.ts";
 import {
@@ -316,8 +316,8 @@ export async function advanceEnrollment(
         if (ended && found.outcome === "none") {
           // Not listed an hour after an unclear or unanswered upload: a file may
           // still turn up. After several files were removed, there is none.
-          const last = await store.lastUpload(r), maybe = !!last && (!last.receipt || providerAnswer("upload", last.receipt).stored);
-          if (found.unproven || ended.reason === "catalog_unclear" || (["catalog_unanswered", OPERATOR_RELEASED].includes(ended.reason) && maybe)) return await leave();
+          const { outstanding } = await store.uploadHistory(r);
+          if (found.unproven || ended.reason === "catalog_unclear" || (["catalog_unanswered", OPERATOR_RELEASED].includes(ended.reason) && outstanding)) return await leave();
           r = await store.transition(r, "deleted", { reason: "catalog_files_removed" });
           return "deleted";
         }
@@ -339,10 +339,13 @@ export async function advanceEnrollment(
     }
     if (r.state === "pending" && await store.uploadPaused(r)) return "waiting";
     if (r.state === "pending" || r.state === "upload_unknown") {
-      const sent = r.state === "upload_unknown" ? await store.lastUpload(r) : null,
-        answered = sent?.receipt ? uploadOutcome(sent.receipt) : "unknown";
-      // The answer was saved, and the run stopped before it could act on it.
-      if (answered === "refused" || answered === "rejected") return await notTaken(answered);
+      // A pending retry can still have an unanswered predecessor, including
+      // journals written before retries kept upload_unknown through preflight.
+      const { last, outstanding } = await store.uploadHistory(r);
+      if (r.state === "upload_unknown" && last?.receipt) {
+        const answered = uploadOutcome(last.receipt);
+        if (answered === "refused" || answered === "rejected") return await notTaken(answered);
+      }
       const lookupStarted = store.now();
       const found = await deps.catalog.find(r, signal, beforeSend("lookup"), enrollment);
       stages.lookupMs += Math.max(0, store.now() - lookupStarted);
@@ -364,11 +367,12 @@ export async function advanceEnrollment(
         return "failed";
       }
       if (found.outcome === "retryable") return "waiting";
-      if (r.state === "upload_unknown") {
+      if (outstanding || r.state === "upload_unknown") {
         // A title alone proves neither ownership nor absence. Keep looking
         // under the same limit as an accepted file missing from the listing.
-        if (found.unproven || answered === "accepted") return await notRight("not_listed");
-        if (!sent || !store.uploadOver(sent.sentAt)) return "waiting";
+        if (found.unproven || (outstanding?.receipt && uploadOutcome(outstanding.receipt) === "accepted"))
+          return await notRight("not_listed");
+        if (!outstanding || !store.uploadOver(outstanding.sentAt)) return "waiting";
       }
       // Keep any previous send unknown through audio and preflight.
       timedEffect = "upload";
@@ -393,7 +397,7 @@ export async function advanceEnrollment(
           audio,
           signal,
           dispatchFor("upload", publication, scope),
-          enrollment,
+          enrollment.current,
         );
       } finally {
         const totalUploadMs = Math.max(0, store.now() - providerStarted);

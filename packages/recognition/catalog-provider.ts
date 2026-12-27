@@ -117,7 +117,7 @@ export function acrCatalog(
     };
   };
   return {
-    async find(r, signal, beforeSend, enrollment): Promise<CatalogLookup> {
+    async find(r, signal, beforeSend, { current, earlier }): Promise<CatalogLookup> {
       const url = new URL(base);
       url.search = new URLSearchParams({
         search: title(r),
@@ -151,10 +151,11 @@ export function acrCatalog(
         }),
         known = marked.find(({ file }) => file.fileId === r.provider_file_id);
       if (known) return { outcome: "exact", file: known.file };
-      // A missing, invalid or later number leaves a matching title unproven.
-      const earlier = new Set(marked.filter((m) => m.enrollment !== null && m.enrollment < enrollment).map((m) => m.row)),
-        rows = listed.filter((row) => !earlier.has(row)),
-        own = marked.filter((m) => m.enrollment === enrollment).map((m) => m.file);
+      // Event IDs are global. Only an earlier enrollment of this recording
+      // can rule out a title that otherwise looks like the current upload.
+      const old = new Set(marked.filter((m) => m.enrollment !== null && earlier.has(m.enrollment)).map((m) => m.row)),
+        rows = listed.filter((row) => !old.has(row)),
+        own = marked.filter((m) => m.enrollment === current).map((m) => m.file);
       if (
         listed.length >= PER_PAGE ||
         data.next_page_url ||

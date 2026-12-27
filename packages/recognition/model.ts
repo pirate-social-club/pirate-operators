@@ -152,6 +152,10 @@ export type CatalogUpload =
   /** The service is at fault, and nothing was stored. */
   | { outcome: "refused" }
   | { outcome: "accepted"; file: CatalogFile };
+export interface CatalogEnrollment {
+  current: number;
+  earlier: ReadonlySet<number>;
+}
 export interface RecognitionCatalog {
   /** Only files of this `enrollment` are found, unless one is known by its
    * identity. A file that an earlier song of the recording left is no match. */
@@ -159,7 +163,7 @@ export interface RecognitionCatalog {
     recording: Recording,
     signal: AbortSignal,
     beforeSend: () => Promise<void>,
-    enrollment: number,
+    enrollment: CatalogEnrollment,
   ): Promise<CatalogLookup>;
   upload(
     recording: Recording,

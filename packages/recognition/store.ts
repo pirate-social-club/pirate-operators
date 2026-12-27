@@ -15,13 +15,14 @@ import {
   verifiedPublication,
   exactCatalogFile,
   type Association,
+  type CatalogEnrollment,
   type CatalogFile,
   type CatalogStatusSnapshot,
   type Recording,
   type RecordingState,
   type VerifiedPublication,
 } from "./model.ts";
-import { FAULT_ENDS_AFTER_MS, FAULT_LOOKS, LONGEST_PAUSE_MS, LOOKS_UNBROKEN_MS, servicePause, type FileFault } from "./provider-answers.ts";
+import { FAULT_ENDS_AFTER_MS, FAULT_LOOKS, LONGEST_PAUSE_MS, LOOKS_UNBROKEN_MS, providerAnswer, servicePause, type FileFault } from "./provider-answers.ts";
 import { verificationFromReceipt } from "./verification.ts";
 
 /** Paid verifications that may follow a first inconclusive one at the quick
@@ -380,14 +381,14 @@ export class RecognitionStore {
       .bind(token(), now + leaseMs, id, this.namespace, now, after ?? null, after ?? null)
       .first<Recording>();
   }
-  /** Which enrollment of its audio this is. A deletion ends one, so a file with
-   * this number was stored by the song that has the recording now. */
-  async enrollment(id: string): Promise<number> {
-    const row = await this.database.withSession("first-primary")
-      .prepare("SELECT COALESCE(max(event_id),0) AS n FROM shared_recognition_events WHERE recording_id=? AND kind='deleted'")
-      .bind(id).first<{ n: number }>();
-    insist(row, "recognition_enrollment_unavailable", 503);
-    return row.n;
+  /** Zero starts the first enrollment. Each deletion of this recording
+   * starts the next one. Read both current and earlier IDs in one snapshot. */
+  async enrollment(id: string): Promise<CatalogEnrollment> {
+    const { results } = await this.database.withSession("first-primary")
+      .prepare("SELECT event_id FROM shared_recognition_events WHERE recording_id=? AND kind='deleted' ORDER BY event_id")
+      .bind(id).all<{ event_id: number }>();
+    const ids = [0, ...results.map(row => row.event_id)];
+    return { current: ids.pop()!, earlier: new Set(ids) };
   }
   /** The part of the journal that belongs to the song that has the recording. */
   private static readonly own = `own AS (SELECT event_id,kind,evidence_json,created_at FROM shared_recognition_events WHERE recording_id=?1
@@ -400,16 +401,28 @@ export class RecognitionStore {
       .bind(r.recording_id).first<{ n: number; at: number | null }>();
     return !!row?.at && this.now() - row.at < servicePause(row.n);
   }
-  /** The song's last upload: when it was sent, and the answer saved for it. A
-   * stop after the answer was saved changes nothing. */
-  async lastUpload(r: Recording): Promise<{ sentAt: number; receipt: ProviderResponse | null } | null> {
-    const row = await this.database.withSession("first-primary")
-      .prepare(`WITH ${RecognitionStore.own}, sent AS (SELECT event_id,created_at FROM own u WHERE kind='upload_unknown'
-          AND NOT EXISTS(SELECT 1 FROM own x WHERE x.kind='upload_released' AND json_extract(x.evidence_json,'$.attempt')=json_extract(u.evidence_json,'$.attempt'))
-          ORDER BY event_id DESC LIMIT 1)
-        SELECT created_at AS sent,(SELECT evidence_json FROM own a WHERE a.kind='receipt:upload' AND a.event_id>sent.event_id ORDER BY a.event_id DESC LIMIT 1) AS answer FROM sent`)
-      .bind(r.recording_id).first<{ sent: number; answer: string | null }>();
-    return row && { sentAt: row.sent, receipt: row.answer === null ? null : JSON.parse(row.answer).receipt as ProviderResponse };
+  /** A refusal answers only its own dispatch. Keep both the last send (to
+   * resume an interrupted response) and the last one that may have landed. */
+  async uploadHistory(r: Recording) {
+    const { results } = await this.database.withSession("first-primary")
+      .prepare(`WITH ${RecognitionStore.own} SELECT kind,created_at,evidence_json FROM own
+        WHERE kind IN ('upload_unknown','upload_released','receipt:upload') ORDER BY event_id`)
+      .bind(r.recording_id).all<{ kind: string; created_at: number; evidence_json: string }>();
+    const sends = new Map<number, { sentAt: number; receipt: ProviderResponse | null }>();
+    for (const row of results) {
+      const { attempt, receipt } = JSON.parse(row.evidence_json);
+      if (row.kind === "upload_unknown") sends.set(attempt, { sentAt: row.created_at, receipt: null });
+      else if (row.kind === "upload_released") sends.delete(attempt);
+      else {
+        const send = sends.get(attempt);
+        if (send) send.receipt = receipt;
+      }
+    }
+    const attempts = [...sends.values()];
+    return {
+      last: attempts.at(-1),
+      outstanding: attempts.findLast(send => !send.receipt || providerAnswer("upload", send.receipt).stored),
+    };
   }
   uploadOver(sentAt: number) {
     return this.now() - sentAt >= LONGEST_PAUSE_MS;
@@ -557,7 +570,7 @@ export class RecognitionStore {
       purpose: "recognition-effect/2",
       recordingId: r.recording_id,
       effect,
-      round: integer(await this.enrollment(r.recording_id), 0, Number.MAX_SAFE_INTEGER),
+      round: integer((await this.enrollment(r.recording_id)).current, 0, Number.MAX_SAFE_INTEGER),
       sourceSha256: hashJson(source),
     });
   }
