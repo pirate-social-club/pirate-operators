@@ -6,7 +6,7 @@
 // transaction. The provider's file is removed afterwards, by the worker.
 import { canonical, hashJson, hashText, object } from "../community/common.ts";
 import { gateEvent, hasGateHistory, logGateAlert, type RecognitionGateAlertSink } from "./gate-watch.ts";
-import { ENDED_EVENT, endedDisposition, observe, OPERATOR_RELEASED, originalCall, rejectedUpload, type EndedEnrollment, type Observation } from "./operator-recovery.ts";
+import { ENDED_EVENT, endedDisposition, observe, OPERATOR_RELEASED, OTHER_SOURCES, originalCall, rejectedUpload, type EndedEnrollment, type Observation } from "./operator-recovery.ts";
 
 /** A failure that proves nothing about the stored file leaves an operator this
  * long to adopt one before the song ends. */
@@ -54,10 +54,9 @@ export async function endFailedEnrollment(db: D1Database, namespace: string, id:
       AND EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=? AND operation_id=? AND request_sha256=? AND receipt_json IS ?)
       AND EXISTS(SELECT 1 FROM shared_recognition_recordings WHERE recording_id=? AND state='failed' AND attempt=? AND lease_until<=?)
       AND (SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=? AND kind<>'receipt:lookup')=?
-      AND NOT EXISTS(SELECT 1 FROM shared_recognition_publications WHERE recording_id=?)
-      AND NOT EXISTS(SELECT 1 FROM shared_recognition_reservations o WHERE o.recording_id=? AND o.reservation_id<>? AND o.state NOT IN ('held','cancelled'))`)
+      AND ${OTHER_SOURCES}=0`)
       .bind(disposition, id, namespace, s.intent_json, r.recording_id, namespace, id, id, call.operation_id, call.request_sha256, call.receipt_json,
-        r.recording_id, r.attempt, now, r.recording_id, ended.failedEventId, r.recording_id, r.recording_id, id),
+        r.recording_id, r.attempt, now, r.recording_id, ended.failedEventId, namespace),
     gateEvent(db, { namespace, holder: id, kind: "resolved", reason: ended.reason, actorRole: ended.reason === OPERATOR_RELEASED ? "operator" : "service", evidenceSha256: disposition, at: now }, done, [id, disposition]),
     event(ENDED_EVENT, ended),
     // A refused upload stored nothing, so there is no file to remove.
@@ -95,8 +94,8 @@ export async function releaseEnrollment(db: D1Database, namespace: string, o: Ob
   const held = `recording_id=? AND namespace=? AND state=? AND attempt=? AND lease_until<=?
       AND EXISTS(SELECT 1 FROM shared_recognition_original_gate WHERE namespace=? AND reservation_id=?)
       AND EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND recording_id=? AND state='enrollment_pending' AND posting_json IS NULL AND publication_json IS NULL)
-      AND NOT EXISTS(SELECT 1 FROM shared_recognition_publications WHERE recording_id=?)`,
-    binds = [r.recording_id, namespace, r.state, r.attempt, now, namespace, s.reservation_id, s.reservation_id, r.recording_id, r.recording_id];
+      AND ${OTHER_SOURCES}=0`,
+    binds = [r.recording_id, namespace, r.state, r.attempt, now, namespace, s.reservation_id, s.reservation_id, r.recording_id, namespace];
   const results = await db.batch([
     db.prepare(`INSERT INTO shared_recognition_events(recording_id,kind,evidence_json,created_at)
       SELECT recording_id,'failed',?,? FROM shared_recognition_recordings WHERE ${held}`).bind(canonical({ reason: OPERATOR_RELEASED }), now, ...binds),

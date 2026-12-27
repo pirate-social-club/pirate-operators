@@ -46,6 +46,26 @@ export interface EndedEnrollment { reservationId: string; recordingId: string; f
   reason: "upload_rejected" | "processing_failed" | "verification_rejected" | "catalog_ambiguous" | "catalog_unclear" | "catalog_unanswered" | typeof OPERATOR_RELEASED }
 interface UploadEvidence { reservationId: string; recordingId: string; rejected: { eventId: number; evidenceSha256: string }[] }
 
+/** Count references other than the gate holder in both inspection and the
+ * conditional writes. Only a withdrawal before a deletion of this recording
+ * retires the association and its exact committed reservation. Bind namespace. */
+export const OTHER_SOURCES = `(WITH holder AS (
+    SELECT r.recording_id,r.reservation_id FROM shared_recognition_original_gate g
+    JOIN shared_recognition_reservations r ON r.reservation_id=g.reservation_id AND r.namespace=g.namespace
+    WHERE g.namespace=?
+  ), prior AS (
+    SELECT p.* FROM shared_recognition_publications p JOIN holder h ON h.recording_id=p.recording_id
+    WHERE p.state='withdrawn' AND EXISTS(SELECT 1 FROM shared_recognition_events w
+      WHERE w.recording_id=p.recording_id AND w.kind='withdrawal' AND json_extract(w.evidence_json,'$.associationId')=p.association_id
+      AND w.event_id<(SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=p.recording_id AND kind='deleted'))
+  )
+  SELECT (SELECT count(*) FROM shared_recognition_publications p JOIN holder h ON h.recording_id=p.recording_id
+          WHERE NOT EXISTS(SELECT 1 FROM prior WHERE association_id=p.association_id))
+    +(SELECT count(*) FROM shared_recognition_reservations s JOIN holder h ON h.recording_id=s.recording_id
+      WHERE s.reservation_id<>h.reservation_id AND s.state NOT IN ('held','cancelled')
+      AND NOT (s.state='committed' AND EXISTS(SELECT 1 FROM prior WHERE namespace=s.namespace
+        AND community_id=s.community_id AND publication_json=s.publication_json))))`;
+
 /** One transaction, so the facts cannot come from different moments. */
 export async function observe(db: D1Database, namespace: string): Promise<Observation> {
   const held = "(SELECT reservation_id FROM shared_recognition_original_gate WHERE namespace=?)",
@@ -60,8 +80,7 @@ export async function observe(db: D1Database, namespace: string): Promise<Observ
     all(`SELECT event_id,kind,evidence_json,created_at FROM shared_recognition_events WHERE recording_id=${recording}
       AND kind NOT IN ('receipt:lookup','receipt:delete','file_fault')
       AND event_id>COALESCE((SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=${recording} AND kind='deleted'),0) ORDER BY event_id`, 2),
-    all(`SELECT (SELECT count(*) FROM shared_recognition_publications WHERE recording_id=${recording})
-      +(SELECT count(*) FROM shared_recognition_reservations WHERE recording_id=${recording} AND reservation_id<>${held} AND state NOT IN ('held','cancelled')) AS n`, 3),
+    all(`SELECT ${OTHER_SOURCES} AS n`, 1),
     all("SELECT count(*) AS n FROM shared_recognition_recordings WHERE namespace=? AND state NOT IN ('ready','deleted')", 1),
     all("SELECT revision FROM shared_recognition_catalog_revision WHERE namespace=?", 1),
   ]);
@@ -171,6 +190,7 @@ const evidenceOf = (o: Observation) => hashJson({ purpose: "recognition-recovery
  * lookup only: the state of a waiting song changes every minute. */
 function releaseOf(o: Observation, now: number): string | null {
   const { reservation: r, call } = o;
+  if (r?.state === "enrollment_pending" && o.others !== 0) return null;
   if (!r || o.gate !== r.reservation_id || !call || now - call.started_at < UNANSWERED_AFTER_MS || r.posting_json !== null || r.publication_json !== null ||
     !(r.state === "identification_unknown" ? r.recording_id === null
       : o.recording && (r.state === "enrollment_pending" ? ENROLLING : r.state === "cancelled" ? REMOVING : []).includes(o.recording.state))) return null;
@@ -314,13 +334,11 @@ export async function resolveRecognition(db: D1Database, namespace: string,
     AND ${upload ? `state='enrollment_pending' AND recording_id=? AND EXISTS(SELECT 1 FROM shared_recognition_recordings q WHERE q.recording_id=?
       AND q.state='failed' AND q.provider_file_id IS NULL AND q.provider_match_id IS NULL AND q.attempt=? AND q.lease_until<=?)
       AND (SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=?)=?
-      AND NOT EXISTS(SELECT 1 FROM shared_recognition_publications WHERE recording_id=?)
-      AND NOT EXISTS(SELECT 1 FROM shared_recognition_reservations s WHERE s.recording_id=? AND s.reservation_id<>? AND s.state NOT IN ('held','cancelled'))`
+      AND ${OTHER_SOURCES}=0`
       : "state='identification_unknown' AND recording_id IS NULL AND disposition_sha256 IS NULL"}`)
     .bind(disposition, id, namespace, r.intent_json, namespace, id, id, call.operation_id, call.request_sha256, call.state, call.started_at,
       call.catalog_revision, ...(call.receipt_json === null ? [] : [call.receipt_json]),
-      ...(upload ? [upload.recordingId, upload.recordingId, o.recording!.attempt, now, upload.recordingId, o.events.at(-1)!.event_id,
-        upload.recordingId, upload.recordingId, id] : []));
+      ...(upload ? [upload.recordingId, upload.recordingId, o.recording!.attempt, now, upload.recordingId, o.events.at(-1)!.event_id, namespace] : []));
   const results = await db.batch([
     hold,
     gateEvent(db, { namespace, holder: id, kind: "resolved", reason: decision.reason, actorRole: "operator", evidenceSha256: reviewed.evidenceSha256, at: now },
