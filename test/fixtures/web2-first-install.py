@@ -137,7 +137,7 @@ class Order(setup.Setup):
 
 def witness(root, primary, live, mode):
     full = mode not in ("primary", "ordinary")
-    hostname = "club.77c" if full else "site.example"
+    hostname = "club.eth" if mode == "member-preset" else "club.77c" if full else "site.example"
     ip = "192.0.2.1"
     host = Host(root)
     services = root / "services"
@@ -154,7 +154,7 @@ def witness(root, primary, live, mode):
     if primary:
         choices["hostnameMode"] = "hns-primary"
     if mode.startswith("member"):
-        if mode not in ("member-visits", "member-pointer"):
+        if mode not in ("member-visits", "member-pointer", "member-resolver"):
             choices["ensName"] = "site.eth"
         member = layout["member"]
         layout["bootstrap"]["files"].update(member["files"])
@@ -209,7 +209,7 @@ def witness(root, primary, live, mode):
         initial.done.update(verify=dict(plans=str(state / "plans"), release=str(root / "release")),
                             issuer=dict(issuerDigest="4" * 64, trust=dict(keyId="host", spki="fixture")),
                             identities=dict(identities=ids, redirect=dict(tls=layout["tls"])))
-    fresh = mode in ("member-visits", "member-pointer", "member-reentry", "member-resume",
+    fresh = mode in ("member-visits", "member-pointer", "member-resolver", "member-preset", "member-reentry", "member-resume",
                      "member-fresh", "member-unconfirmed", "member-conflict", "member-approved", "member-local")
     if mode.startswith("member"):
         initial.done["identities"]["redirect"]["records"] = layout["records"]
@@ -251,7 +251,25 @@ def witness(root, primary, live, mode):
             # Neither paired names nor delivery of services authorizes phone access.
             key = state / "phone/address-ed25519.pkcs8.der"
             review = ["member-proposal", "review"]
-            if mode in ("member-visits", "member-pointer"):
+            def refuse_choices(data, error):
+                before = journal.read_bytes()
+                path.write_text(json.dumps(data))
+                try:
+                    setup.load_choices(path)
+                except setup.Stop as stop:
+                    assert str(stop) == error, str(stop)
+                else:
+                    raise AssertionError("accepted invalid choices: " + error)
+                assert journal.read_bytes() == before
+
+            if mode == "member-preset":
+                refuse_choices({**choices, "ensName": hostname}, "choices_ens_name_invalid")
+                assert not key.parent.exists() and not (initial.keys / "names/names.json").exists()
+                path.write_text(json.dumps({k: v for k, v in choices.items() if k != "services"}))
+                paused = run("awaiting_services", [*review, "issue-member", "validate-member", "ens"], asking=True)
+                assert paused.done["ens"]["chosen"]["ensName"] == "site.eth" and key.exists()
+                return
+            if mode in ("member-visits", "member-pointer", "member-resolver"):
                 empty = {k: v for k, v in choices.items() if k != "services"}
                 path.write_text(json.dumps(empty))
                 cancelled = run("awaiting_names", ["names", *review], asking=True, interrupt="cancel")
@@ -262,6 +280,27 @@ def witness(root, primary, live, mode):
                 trace = [*review, "issue-member", "validate-member", "ens"]
                 if mode == "member-visits":
                     paused = run("awaiting_services", trace, asking=True)
+                elif mode == "member-resolver":
+                    stopped = run("ens_name_unread", trace, asking=True)
+                    assert stopped.report["reason"] == "ens_rpc_unavailable"
+                    assert list(selection.parent.iterdir()) == [selection] and "ens" not in stopped.done
+                    assert stopped.done["member"] == {"digest": stopped.done["member_input"]["approved"]}
+                    signed = selection.read_bytes()
+                    retry = {**empty, "ensName": "site.eth", "ensRpcUrl": "https://rpc.example/"}
+                    refuse_choices({**retry, "ensMirrorAdmissionFile": str(root / "external")}, "hns_primary_selection_invalid")
+                    path.write_text(json.dumps({**retry, "ensName": "other.eth"}))
+                    run("names_chosen_twice", [])
+                    path.write_text(json.dumps(retry))
+                    initial.write(selection, json.dumps(member["selected"]))
+                    run("host_setup_ens_member_changed", ["validate-member"])
+                    assert list(selection.parent.iterdir()) == [selection]
+                    initial.write(selection, signed)
+                    paused = run("awaiting_services", ["validate-member", "ens"])
+                    assert paused.done["member_input"] == stopped.done["member_input"] and selection.read_bytes() == signed
+                    body = json.loads(Path(paused.done["ens"]["admissionFile"]).read_bytes())["body"]
+                    assert body["receipt"]["member"] == json.loads(signed)["body"]
+                    assert body["ensConfig"]["rpcUrl"] == retry["ensRpcUrl"] and body["ensConfig"]["allowCreate"] is True
+                    assert len(list(selection.parent.glob("*/admission.json"))) == 1
                 else:
                     pointer = member["ensKey"]
                     stopped = run("ens_key_not_named", trace, asking=True, observed_key=True)

@@ -9,6 +9,7 @@
 //
 // The page, its server and the pairing are real. Only the ENS reader is a stand-in.
 import { expect, test } from "@playwright/test";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -90,7 +91,7 @@ for (const firstVisit of [false, true]) test(firstVisit
   const base = await realpath(await mkdtemp(join(tmpdir(), "member-page-")));
   for (const name of ["names", "redirects"]) await mkdir(join(base, name), { mode: 0o700 });
   const [frontPort, innerPort] = await availablePorts(2);
-  const hostname = "club.example", installationId = "club-example", serverIpv4 = "192.0.2.1";
+  const hostname = "club.eth", installationId = "club-eth", serverIpv4 = "192.0.2.1";
   const cfg = {
     schema: "pirate.web2-host-names/1" as const, installationId, hostname, serverIpv4,
     offer: [], portsClosed: false, directory: join(base, "names"), redirects: join(base, "redirects"),
@@ -113,6 +114,11 @@ for (const firstVisit of [false, true]) test(firstVisit
       await page.goto(/^Then open (\S+)$/m.exec(await readFile(first.accessFile, "utf8"))![1]!);
       const input = page.getByLabel("ENS name");
       await expect(input).toHaveValue("");
+      await input.fill(hostname);
+      await page.getByRole("button", { name: "Save" }).click();
+      await expect(input).toHaveAttribute("aria-invalid", "true");
+      expect(existsSync(join(cfg.directory, "names.json"))).toBe(false);
+      expect(lookups).toBe(0);
       await input.fill("site.eth");
       await page.getByRole("button", { name: "Save" }).click();
       await expect(page.getByRole("button", { name: "Finish" }).or(page.getByText(/Couldn.t read this name/))).toBeVisible();
@@ -142,7 +148,7 @@ for (const firstVisit of [false, true]) test(firstVisit
     await page.getByRole("button", { name: "Change" }).click();
     await gateway.check();
     await review.click();
-    for (const text of ["https://club.example", "https://site.eth", "https://site.eth.limo"])
+    for (const text of [cfg.member.canonicalOrigin, "https://site.eth", "https://site.eth.limo"])
       await expect(page.getByText(text, { exact: true })).toBeVisible();
     expect(lookups).toBe(0);
     await page.getByRole("button", { name: "Approve addresses" }).click();

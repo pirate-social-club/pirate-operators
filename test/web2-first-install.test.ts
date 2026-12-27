@@ -98,6 +98,7 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
   ["member", "live"], ["member-fresh", "live"], ["member-unconfirmed", "live"], ["member-conflict", "live"],
   ["member-approved", "live"], ["member-local", "live"], ["member-pause", "live"], ["member-key", "live"],
   ["member-visits", "live"], ["member-pointer", "live"], ["member-reentry", "live"], ["member-resume", "live"],
+  ["member-resolver", "live"], ["member-preset", "live"],
   ["member-visible", "live"], ["member-empty", "live"],
   ...["first", "retry"].flatMap(stage => ["self", "dot", "dots", "ipns", "rpc"].map(field =>
     [`member-${stage}-${field}`, "live"])),
@@ -186,8 +187,9 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
       if (root && mode.startsWith("member")) {
         const base = await layout(root, hostname);
         const { memberLayout } = await import("./fixtures/member-launcher.ts");
-        const member = await memberLayout(t, root, hostname, base.services.communityId, () => {
+        const member = await memberLayout(t, root, hostname, base.services.communityId, url => {
           lookups++;
+          if (mode === "member-resolver" && url !== "https://rpc.example/") throw Error("fixture_offline");
           return hasKey;
         });
         const { redirectRecords } = await import("../deploy/linux/web2-host-keys.ts");
@@ -220,7 +222,7 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
         : provision ? await prepare(provision) : root ? await layout(root, hostname)
         : await compose(request, !["ordinary", "primary"].includes(mode)).catch(error => ({ error: hostComposeError(error) }));
       if (ens && action !== "ens") assert.equal(lookups, 0);
-      if (action === "ens" && ["member-visits", "member-pointer"].includes(mode)) assert(lookups > 0);
+      if (action === "ens" && ["member-visits", "member-pointer", "member-resolver"].includes(mode)) assert(lookups > 0);
       if (mode === "member-fresh" && action === "validate-member" && reply && typeof reply === "object" && "error" in reply)
         t.diagnostic(JSON.stringify({ action, error: reply.error, lookups }));
       child.stdin.write(JSON.stringify(reply) + "\n");
