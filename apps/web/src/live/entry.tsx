@@ -2318,10 +2318,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     location.pathname === "/" && (view() === "home" || view() === "publish" || view() === "notifications");
   // Home's list and its code are asked for beside the settings, not after
   // them. Nothing of the list is shown until the settings say it may be.
-  if (timedStartup && view() === "home") {
-    void import("../media/home-feed.tsx").catch(() => undefined);
-    videos.preload();
-  }
+  const openingHome = timedStartup && view() === "home";
+  if (openingHome) void import("../media/home-feed.tsx").catch(() => undefined);
+  videos.preload(openingHome);
   // Home shows nothing until the settings and the community are in, so these
   // leave now too, not once the page is built. The first refresh awaits them
   // and reports a failure; the wallet page does not wait for them.
@@ -3404,6 +3403,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       onError={() => queueMicrotask(() => setPublicVideos([]))}
     >
       <LazyPublicVideoFeedSection
+        transport={videos.community}
         refreshKey={videoFeedVersion()}
         moderation={videoModeration()}
         onRevoked={onVideoRemoved}

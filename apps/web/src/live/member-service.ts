@@ -271,6 +271,9 @@ function sendMemberRequest(path: string, init: RequestInit, transport = fetch) {
     transport = async (input, options) => {
       try {
         const response = await (guard ? guard(send, input, options) : send(input, options));
+        // The API rejects authentication failures at headers. Leave the original
+        // body for media callers that also understand structured policy errors.
+        if (response.status === 401 || response.status === 403) return response;
         // Preserve the status even when the entrance sends a plain or cut refusal.
         if ((options?.method ?? "GET") !== "GET" || response.status < 400 || response.status >= 500) return response;
         const json = response.headers.get("content-type")?.includes("application/json");

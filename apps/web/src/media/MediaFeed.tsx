@@ -521,7 +521,8 @@ export function MediaFeed(props: {
       if (linked) linkSeen = true;
     } catch (error) {
       if (signal.aborted) return;
-      failure = error;
+      // Retrying the pair would repeat a refused list, even if the link failed temporarily.
+      if (!permanentRefusal(failure)) failure = error;
       end = "failed";
       found = [];
       cursor = undefined;

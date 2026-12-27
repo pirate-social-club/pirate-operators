@@ -14,10 +14,13 @@ interface ListRead {
 export function homeVideoList() {
   let current: ListRead | undefined, early: ListRead | undefined;
 
-  function start(send: (signal: AbortSignal) => Promise<Response>, parent?: AbortSignal | null) {
+  function start(
+    send: (signal: AbortSignal) => Promise<Response>,
+    parent?: AbortSignal | null,
+    stop = new AbortController(),
+  ) {
     const previous = current;
     previous?.stop.abort();
-    const stop = new AbortController();
     const signal = parent ? AbortSignal.any([parent, stop.signal]) : stop.signal;
     let started = false;
     const answer = (async () => {
@@ -60,8 +63,17 @@ export function homeVideoList() {
   };
 
   return {
-    preload() {
-      early = start(signal => earlyRead(path, signal) ?? memberFetch(path, { credentials: "same-origin", signal }));
+    preload(home: boolean) {
+      // The fragment may already have changed since the early script ran.
+      const stop = new AbortController();
+      const pending = earlyRead(path, stop.signal);
+      if (pending || home)
+        early = start(signal => pending ?? memberFetch(path, { credentials: "same-origin", signal }), undefined, stop);
+    },
+    community(input: RequestInfo | URL, init?: RequestInit) {
+      // Only the separate service already omitted credentials on the preload.
+      if (!publicService && input === path) discard();
+      return transport(input, init);
     },
     discard,
     transport,
