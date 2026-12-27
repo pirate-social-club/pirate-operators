@@ -547,7 +547,7 @@ test("the executable has no arm, dependency override or unreviewed create mode",
   }
 });
 
-test("the installed stack binds only the reviewed private service and separate approval secret", async t => {
+function primaryFixture() {
   const pair = generateKeyPairSync("ed25519");
   const route = { origin: "https://community.example", endpoint: "https://verifier.invalid/check",
     binding: "HNS_FIXTURE", serviceId: randomUUID() };
@@ -555,7 +555,12 @@ test("the installed stack binds only the reviewed private service and separate a
     routes: { HNS_FIXTURE: { requestKey: publicId().slice(2), answerKey: publicId().slice(2) } } });
   const configuration = { keyId: "current", spki: pair.publicKey.export({ type: "spki", format: "der" }).toString("base64"),
     routes: [route] };
-  const f = await hostedFixture({}, { packaged: true, primary: { keys, configuration, async check() { throw Error("unexpected read"); } } });
+  return { keys, configuration, async check(): Promise<never> { throw Error("unexpected read"); } };
+}
+
+test("the installed stack binds only the reviewed private service and separate approval secret", async t => {
+  const primary = primaryFixture(), { keys, configuration } = primary, route = configuration.routes[0]!;
+  const f = await hostedFixture({}, { packaged: true, primary });
   t.after(() => f.close());
   const { cwd, pkg } = f.worker!;
   const { snapshot, Output } = await collect(cwd, pkg.profile, false, { HOSTED_PRIMARY_KEYS: keys });
@@ -565,4 +570,38 @@ test("the installed stack binds only the reviewed private service and separate a
   assert.deepEqual(entry?.data.bindings, [{ name: route.binding, type: "vpc_service", serviceId: route.serviceId }]);
   entry!.data.bindings[0].serviceId = randomUUID();
   assert.throws(() => requireCreatePlan(snapshot, pkg.profile, Output));
+});
+
+test("routine and interrupted removal retain the installed approval binding during custody outages and rotation", async t => {
+  const primary = primaryFixture(), prefix = "pirate-hosted-local-fixture";
+  const f = await hostedFixture({ serviceOrigin: `https://${prefix}.fixture.workers.dev` }, { packaged: true, primary });
+  t.after(() => f.close());
+  const { cwd: directory, pkg } = f.worker!;
+  const file = join(directory, "../cloud.json"), state = publicId();
+  await writeFile(file, JSON.stringify({ version: 0, bindings: [], tags: [], log: [] }));
+  const target = { accountId: "a".repeat(32), workerId: "b".repeat(32), databaseId: randomUUID(),
+    projectId: "project", registrarReference: "FIXTURE", prefix, planId: pkg.profile.identity.planId, packageDigest: pkg.profileHash };
+  const change = (action: string, replacement?: string, cut?: string) => {
+    const input = JSON.stringify({ directory, file, state, target, key: "0x" + "2".padStart(64, "0"),
+      primary: primary.keys, replacement, cut });
+    const result = spawnSync(process.execPath, ["test/fixtures/enrollment-alchemy-child.ts", action, input],
+      { encoding: "utf8" });
+    assert.equal(result.status, cut ? 9 : 0, action + " " + result.stderr.slice(-2000));
+  };
+  const cloud = async () => JSON.parse(await readFile(file, "utf8"));
+  change("create");
+  const original = (await cloud()).bindings;
+  change("arm");
+  change("disarm");
+  assert.deepEqual((await cloud()).bindings, original);
+  change("arm");
+  const rotated = primaryFixture().keys;
+  change("disarm", rotated, "before-delete");
+  assert((await cloud()).bindings.some((row: { name: string }) => row.name === "HOSTED_REGISTRAR_PRIVATE_KEY"));
+  change("disarm", rotated);
+  assert.deepEqual(JSON.parse(await readFile(file + ".states", "utf8")).map((row: { interrupted?: string }) => row.interrupted),
+    ["broken", "emptied", undefined]);
+  const closed = await cloud();
+  assert.deepEqual(closed.log.slice(-3), ["upload with worthless value", "upload", "delete"]);
+  assert.deepEqual(closed.bindings, original);
 });

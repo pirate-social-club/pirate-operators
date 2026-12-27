@@ -81,6 +81,7 @@ let artifacts:
 function compile() {
   if (artifacts) return artifacts;
   const files = [
+    "contracts/LearningResultsV5.sol",
     "contracts/community/CommunityDirectoryV3.sol",
     "contracts/community/PublicationReference.sol",
     "contracts/community/CommunityPostsV1.sol",
@@ -212,6 +213,7 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       redirectPin: false,
       installationStatus: 200,
       hostFingerprint: options.primary ? "1".repeat(64) : "fixture-installation",
+      directReads: [] as string[],
       installationMismatch: false,
       installationProofInvalid: false,
       readInstallation: undefined as typeof fetch | undefined,
@@ -474,10 +476,15 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       HOSTED_COMMUNITY_CONFIGURATION_SHA256: hashText(canonical(pkg.profile.configuration)),
       HOSTED_REGISTRAR_PRIVATE_KEY: "0x" + "2".padStart(64, "0"), HOSTED_REGISTRAR_UNTIL: "9999999999", HOSTED_FUNDER_PRIVATE_KEY: "0x" + "3".padStart(64, "0") } : undefined;
     let configurationOverride: Record<string, string> = {};
-    const restart = async (keys?: { registrar?: Hex | null; funder?: Hex | null; until?: number | null; primaryKeys?: string }) => {
+    const restart = async (keys?: { registrar?: Hex | null; funder?: Hex | null; until?: number | null; primaryKeys?: string | null; primaryConfiguration?: object }) => {
       assert(pkg && cwd && workerBindings && journal);
       const bindings: Record<string, string> = { ...workerBindings, ...configurationOverride };
-      if (options.primary) bindings.HOSTED_PRIMARY_KEYS = keys?.primaryKeys ?? options.primary.keys;
+      if (keys?.primaryConfiguration) {
+        const json = canonical({ ...pkg.profile.configuration, primary: keys.primaryConfiguration });
+        configurationOverride = { HOSTED_COMMUNITY_CONFIGURATION_JSON: json, HOSTED_COMMUNITY_CONFIGURATION_SHA256: hashText(json) };
+        Object.assign(bindings, configurationOverride);
+      }
+      if (options.primary && keys?.primaryKeys !== null) bindings.HOSTED_PRIMARY_KEYS = keys?.primaryKeys ?? options.primary.keys;
       if (keys?.registrar === null) delete bindings.HOSTED_REGISTRAR_PRIVATE_KEY;
       else if (keys?.registrar) bindings.HOSTED_REGISTRAR_PRIVATE_KEY = keys.registrar;
       if (keys?.until === null || keys?.registrar === null) delete bindings.HOSTED_REGISTRAR_UNTIL;
@@ -490,8 +497,10 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
         bindings, outboundService: async (request: import("miniflare").Request) => {
           const url = new URL(request.url), relay = async (response: Response) =>
             new MiniflareResponse(new Uint8Array(await response.arrayBuffer()), { status: response.status, headers: Object.fromEntries(response.headers) });
-          if (url.origin === "https://community.example" && url.pathname === "/.well-known/pirate-community.json" && request.method === "GET")
+          if (["https://community.example", "https://ordinary.example"].includes(url.origin) && url.pathname === "/.well-known/pirate-community.json" && request.method === "GET") {
+            state.directReads.push(url.origin);
             return relay(await readInstallation(request.url, { method: request.method, headers: Object.fromEntries(request.headers) }));
+          }
           assert.equal(url.origin, proxyUrl, "only exact disposable fixture transport");
           const response = await fetch(request.url, { method: request.method, headers: Object.fromEntries(request.headers),
             body: request.method === "GET" || request.method === "HEAD" ? undefined : new Uint8Array(await request.arrayBuffer()), redirect: "error" });
@@ -643,6 +652,7 @@ crons:resource.Props.crons??[],assets:resource.Props.assets??null,migrations:res
     };
     const registrationInput = async (
       opts: {
+        origin?: string;
         controller?: Address;
         publisher?: Address;
       } = {},
@@ -668,9 +678,9 @@ crons:resource.Props.crons??[],assets:resource.Props.assets??null,migrations:res
         publisher: lower(opts.publisher ?? publisher.address),
         operatorPayments: zero,
         learningRecords: zero,
-        app: { label: "Hosted fixture", origin: "https://community.example" },
+        app: { label: "Hosted fixture", origin: opts.origin ?? "https://community.example" },
         feed: {
-          endpoint: "https://community.example/api/feed",
+          endpoint: (opts.origin ?? "https://community.example") + "/api/feed",
           signingKeyId: "fixture",
         },
         policies: {
@@ -702,6 +712,7 @@ crons:resource.Props.crons??[],assets:resource.Props.assets??null,migrations:res
     };
     const invite = async (
       opts: {
+        origin?: string;
         controller?: Address;
         publisher?: Address;
         allowanceId?: Hex;

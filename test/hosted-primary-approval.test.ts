@@ -3,7 +3,10 @@ import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import test from "node:test";
 import { Response as WorkerResponse, type Request as WorkerRequest } from "miniflare";
 import { verifyRecord, type SignedRecord } from "../deploy/linux/installed-records.ts";
-import { hashJson, publicId } from "../packages/community/common.ts";
+import { encodeFunctionData, keccak256, type Hex } from "viem";
+import { directoryV3Abi } from "../packages/community/web2-directory.ts";
+import { preparePin } from "../packages/community/ipfs.ts";
+import { canonical, hashJson, hashText, publicId } from "../packages/community/common.ts";
 import { authenticate, verifyTag } from "../packages/community/hns-verifier-exchange.ts";
 import { hostedCommunityConfiguration } from "../services/hosted-community-runtime.ts";
 import { hostedFixture, lower } from "./fixtures/hosted-community-enrollment.ts";
@@ -60,13 +63,20 @@ test("a private registration survives lost signing, controller rechecks and over
     functionName: "initialize", args: [f.accounts.controller.address] });
   await f.local.waitForTransactionReceipt({ hash: init });
   await f.mine();
-  const { registrationAuth, auth, e } = await f.prepare(await f.invite({ controller }));
+  const site = await f.invite({ controller });
+  const { registrationAuth, auth, e } = await f.prepare(site);
   const ids = { origin: route.origin, communityId: e.plan.profile.communityId,
     installationId: e.plan.profile.installationId, enrollmentId: e.id };
   const status = () => f.post("/status", auth);
   const redeem = () => f.post("/redeem", registrationAuth);
   const body = (record: unknown) => verifyRecord(record as SignedRecord<Record<string, unknown>>, trust);
   assert.equal((await status()).body.primaryApproval, undefined);
+  await worker.restart({ primaryKeys: null });
+  const unavailable = await redeem();
+  assert.deepEqual(unavailable, { status: 503, body: { error: "hns_verifier_unavailable" } });
+  assert.deepEqual(f.state.directReads, []);
+  assert.equal(f.state.sendCount, 0);
+  await worker.restart();
   fault = "tamper";
   assert.equal((await redeem()).status, 503);
   assert.equal(f.state.sendCount, 0);
@@ -157,4 +167,79 @@ test("a private registration survives lost signing, controller rechecks and over
   assert.deepEqual(await recheck(change), second);
   assert.equal(reads, count);
   assert.equal(f.state.sendCount, 1);
+
+  // Private practice changes exactly two fields. The controller account on
+  // the disposable chain submits the same directory call as activation.
+  const learning = f.compiled.LearningResultsV5!;
+  const creation = await f.wallet.deployContract({ abi: learning.abi, bytecode: learning.bytecode,
+    args: [f.directory, e.plan.profile.directoryCodeHash, ids.communityId] });
+  const learningRecords = lower((await f.local.waitForTransactionReceipt({ hash: creation })).contractAddress!);
+  const practice = { learningRecords, learningRecordsRuntimeHash: keccak256((await f.local.getCode({ address: learningRecords }))!) };
+  const pinned = { ...configuration, routes: [{ ...route, practice }] };
+  const current = { ...e.plan.config, configurationRevision: 2, learningRecords };
+  const publish = async (config: typeof current) => {
+    const bytes = new TextEncoder().encode(canonical(config));
+    const pin = await preparePin(bytes, "application/json");
+    f.pins.set(pin.uri, bytes);
+    const data = encodeFunctionData({ abi: directoryV3Abi, functionName: "configureHostedCommunity",
+      args: [ids.communityId, BigInt(config.configurationRevision - 1), { controller, publisher: config.publisher,
+        operatorPayments: config.operatorPayments, learningRecords, sha256Digest: pin.sha256, uri: pin.uri },
+        hashText(config.app.origin)] });
+    await f.rpc("anvil_impersonateAccount", [controller]);
+    const hash = await f.rpc("eth_sendTransaction", [{ from: controller, to: f.directory, data, gas: "0x180000" }]) as Hex;
+    await f.rpc("anvil_stopImpersonatingAccount", [controller]);
+    assert.equal((await f.local.waitForTransactionReceipt({ hash })).status, "success");
+    await f.mine();
+  };
+  await f.rpc("anvil_setBalance", [controller, "0x3635c9adc5dea00000"]);
+  f.state.hostFingerprint = "3".repeat(64);
+  const next = await move(3);
+  const snapshot = await f.rpc("evm_snapshot");
+  await worker.restart({ primaryConfiguration: pinned });
+  await publish({ ...current, app: { ...current.app, label: "Unrelated edit" } });
+  await refused(next, "unauthorized");
+  assert.equal(await f.rpc("evm_revert", [snapshot]), true);
+  await publish(current);
+  await worker.restart({ primaryConfiguration: configuration });
+  await refused(next, "unauthorized");
+  assert.equal(reads, count);
+  await worker.restart({ primaryConfiguration: pinned });
+  const stale = await recheck(next);
+  assert.deepEqual(stale, { status: 503, body: { error: "hns_primary_check_refused" } });
+  Object.assign(site.config, current);
+  observed.ipv4 = "192.0.2.12";
+  observed.spkiSha256 = randomBytes(32).toString("hex");
+  const fourth = await recheck(next);
+  assert.equal(fourth.status, 200, JSON.stringify(fourth));
+  const active = body(fourth.body.primaryApproval);
+  assert.deepEqual(active, { ...signed, ...observed, issuedAt: active.issuedAt, sequence: 4, hostFingerprint: f.state.hostFingerprint });
+  const afterMove = reads;
+  for (const primaryKeys of [null, "{"]) {
+    await worker.restart({ primaryKeys });
+    assert.deepEqual(await recheck(next), fourth);
+    assert.deepEqual((await status()).body.primaryApproval, fourth.body.primaryApproval);
+    const pending = await worker.request("/primary-recheck", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify(await move(4)) });
+    assert.equal(pending.status, 503);
+    assert(Number(pending.headers.get("retry-after")) > 0);
+    assert.deepEqual(await pending.json(), { error: "hns_primary_check_unavailable" });
+  }
+  assert.equal(reads, afterMove);
+  assert.deepEqual(f.state.directReads, []);
+  await worker.restart({ primaryKeys: null });
+  const ordinary = await f.prepare(await f.invite({ origin: "https://ordinary.example" }));
+  const registered = await f.post("/redeem", ordinary.registrationAuth);
+  assert.equal(registered.status, 200, JSON.stringify(registered));
+  assert(!("primaryApproval" in registered.body));
+  await f.mine();
+  const saved = await f.post("/status", ordinary.auth);
+  assert.equal(saved.status, 200, JSON.stringify(saved));
+  assert(!("primaryApproval" in saved.body));
+  assert.deepEqual(f.state.directReads, ["https://ordinary.example"]);
+  assert.equal(reads, afterMove);
+  assert.equal(f.state.sendCount, 2);
+  await worker.restart();
+  await publish({ ...current, configurationRevision: 3 });
+  await refused(await move(4), "unauthorized");
+  assert.equal(reads, afterMove);
 });
