@@ -36,7 +36,7 @@ export async function songPage(host: Host, owner: boolean) {
       cleanup.push(() => { Reflect.deleteProperty(Element.prototype, "scrollIntoView"); });
     }
     key(options()!);
-    await vi.waitFor(() => expect(item("Publication receipt")).toBeTruthy());
+    await vi.waitFor(() => expect(item("Public record")).toBeTruthy());
   };
   const pending = async () => {
     await vi.waitFor(() => {

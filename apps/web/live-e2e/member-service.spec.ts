@@ -452,7 +452,7 @@ function memberCase(separate: boolean, first: "early" | "entry") {
       await expect(audio).toHaveAttribute("crossorigin", "anonymous");
       await page.getByRole("button", { name: "Post options" }).click();
       const download = page.waitForEvent("download");
-      await page.getByRole("menuitem", { name: "Publication receipt" }).click();
+      await page.getByRole("menuitem", { name: "Public record" }).click();
       const receipt = await download;
       expect(receipt.suggestedFilename()).toMatch(/\.json$/);
       expect(await receipt.failure()).toBeNull();
@@ -478,7 +478,7 @@ function memberCase(separate: boolean, first: "early" | "entry") {
       await unavailable(page, liveUnavailable);
       await expect(page.locator("[data-song-player]")).toHaveCount(0);
       await expect(page.getByRole("button", { name: "Post options" })).toHaveCount(0);
-      await expect(page.getByRole("menuitem", { name: "Publication receipt" })).toHaveCount(0);
+      await expect(page.getByRole("menuitem", { name: "Public record" })).toHaveCount(0);
       await expect(page.getByRole("button", { name: "Try again", exact: true })).toHaveCount(0);
     }
 

@@ -96,7 +96,7 @@ export function SongOperatorDialog(props: {
             <Show when={!error() || action === "withdraw"}>
               <ModalDescription>
                 {action === "title"
-                  ? "The publication receipt keeps the original title."
+                  ? "The public record keeps the original title."
                   : `“${original}” leaves this site.${videosNote()} Open drawings finish and prizes can still be claimed. The public record and independent copies may remain. You can’t undo this.`}
               </ModalDescription>
             </Show>

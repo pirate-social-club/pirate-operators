@@ -203,7 +203,7 @@ const meta = {
     ageLabel: "2h",
     comments: MEMBER_COMMENTS,
     member: true,
-    menuActions: [{ label: "Publication receipt", run: fn() }],
+    menuActions: [{ label: "Public record", run: fn() }],
     signedIn: true,
     onBack: fn(),
     onOpenCommunity: fn(),
@@ -287,7 +287,7 @@ export const AppRouteWithoutRewards: Story = {
     const options = page.getByRole("button", { name: "Post options" });
     await userEvent.click(options);
     const menu = within(canvasElement.ownerDocument.body);
-    await expect(await menu.findByText("Publication receipt")).toBeVisible();
+    await expect(await menu.findByText("Public record")).toBeVisible();
     await expect(menu.queryByText("Manage trivia")).toBeNull();
     await userEvent.keyboard("{Escape}");
   },
@@ -419,11 +419,11 @@ function TriviaSong(props: { quiz?: VersionedTrivia; empty?: boolean; publisher?
       onBack={fn()}
       onOpenCommunity={fn()}
       menuActions={props.publisher ? [{ label: "Manage trivia", run: () => setManage(true) }] : props.owner ? [
-        { label: "Publication receipt", run: fn() },
+        { label: "Public record", run: fn() },
         { label: "Edit song", run: fn() },
         { label: "Manage trivia", run: () => setManage(true) },
         { label: "Withdraw song", run: fn() },
-      ] : [{ label: "Publication receipt", run: fn() }]}
+      ] : [{ label: "Public record", run: fn() }]}
       activities={[
         { id: "karaoke", label: "Karaoke", href: "#karaoke", onClick: fn() },
         { id: "dance", label: "Dance", href: "#dance", onClick: fn() },

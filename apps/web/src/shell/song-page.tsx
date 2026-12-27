@@ -95,7 +95,7 @@ async function showReceipt(postId: string) {
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 30_000);
   } catch {
-    toast.error("Couldn’t load the publication receipt.");
+    toast.error("Couldn’t load the public record.");
   }
 }
 
@@ -311,7 +311,7 @@ export function SongPage(
                   ]
                 : []),
               {
-                label: "Publication receipt",
+                label: "Public record",
                 run: () => void showReceipt(cardPost()!.id),
               },
               ...report(cardPost()!.id),
