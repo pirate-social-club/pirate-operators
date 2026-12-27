@@ -491,8 +491,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
     () => ({ current: session(), config: boot(), pending: settling(), approved: !publicService || namedReady() }),
     ({ current, config, pending, approved }) => {
       setAccountRestricted(!pending && current?.blocked === true);
-      // A proved tab uses its local session marker for the same owner lifetime.
-      if (danceAuthority.update(approved && !pending && current && config ? {
+      // A named session can sign out without the local marker required for Dance.
+      if (danceAuthority.update(approved && !pending && current?.csrf && config ? {
         communityId: config.communityId, authorId: current.authorId, csrf: current.csrf,
       } : null)) setDanceRevision(value => value + 1);
     },
