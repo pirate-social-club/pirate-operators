@@ -1,6 +1,15 @@
 import { namedHost } from "../../../../packages/community/named-host.ts";
 import type { CommunityClientConfig } from "../api-contract.ts";
+import { client, identity, publicRead } from "../../../../packages/community/member-reads.ts";
 import type { EarlyReads } from "./early-read.ts";
+
+declare global {
+  interface Window {
+    /** Undefined on the synchronous path, including during a tap. */
+    pirateMediaWait?: (tap?: HTMLMediaElement) => Promise<void> | undefined;
+    pirateAddressGuard?: (send: typeof fetch, input: RequestInfo | URL, options?: RequestInit) => Promise<Response>;
+  }
+}
 
 function https(value: string) {
   let url: URL;
@@ -76,6 +85,12 @@ export function forgetNamedSession() {
   attempt++;
   clearTab();
 }
+
+if (publicService && globalThis.window?.pirateAddressGuard)
+  window.addEventListener("pirate-address-lost", () => {
+    scope = "";
+    forgetNamedSession();
+  });
 
 function save(token: string, remaining: number) {
   const until = Date.now() + remaining;
@@ -216,22 +231,6 @@ export function keepNamedSession(remaining: number, renew: () => Promise<unknown
   return close;
 }
 
-const client = "/.well-known/pirate-client.json";
-const identity = "/.well-known/pirate-community.json";
-const publicReads = new Set([
-  client, identity, "/api/public/community", "/api/capabilities/opening", "/api/capabilities",
-  "/api/feed", "/api/media/feed",
-]);
-
-function publicRead(path: string) {
-  return publicReads.has(path) ||
-    /^\/api\/public\/posts\/0x[0-9a-f]{64}(?:\/proof)?$/.test(path) ||
-    /^\/api\/public\/authors\?ids=0x[0-9a-f]{64}(?:,0x[0-9a-f]{64}){0,31}$/.test(path) ||
-    /^\/api\/public\/songs\?after=0x[0-9a-f]{64}$/.test(path) ||
-    /^\/api\/media\/feed\?author=0x[0-9a-f]{64}(?:&cursor=[^&#?]+)?$/.test(path) ||
-    /^\/api\/media\/feed\?(?:cursor|video)=[^&#?]+$/.test(path);
-}
-
 /** Only member service calls enter here. Never rewrite navigation, code,
  * provider requests or a URL supplied by a response. */
 export function memberFetch(
@@ -256,8 +255,9 @@ function sendMemberRequest(path: string, init: RequestInit, transport = fetch) {
   if (communityOrigin !== publicService) {
     // Fetch implementations may include the destination in a failure message.
     const send = transport;
+    const guard = globalThis.window?.pirateAddressGuard;
     transport = async (input, options) => {
-      try { return await send(input, options); }
+      try { return await (guard ? guard(send, input, options) : send(input, options)); }
       catch {
         options?.signal?.throwIfAborted();
         throw new TypeError("Community service unavailable");
@@ -277,6 +277,14 @@ function sendMemberRequest(path: string, init: RequestInit, transport = fetch) {
     headers, signal: init.signal, cache: "no-store",
     credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
   });
+}
+
+export const videoLink = (id: string) => `${location.origin}/#video-${id}`;
+
+// A named page serves the share link. The playback path exists only at
+// the fetching address, which must stay out of reports and the clipboard.
+export function videoReportLink(item: { id: string; playbackUrl: string }) {
+  return publicService ? videoLink(item.id) : new URL(item.playbackUrl, location.origin).href;
 }
 
 /** Keep the path in the feed for sharing. Only the player needs the service. */

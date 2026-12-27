@@ -19,7 +19,8 @@ export interface BootNameRecords {
   app: { phase: AppRecordPhase; sequence: unknown; at: unknown; facts: unknown }[];
 }
 export type RecordedProcess = "present" | "gone" | "unproven";
-const NAME_RECORD_PHASES = ["public-ingress-redirect-disabled", "ens-mirror-disabled", "ens-mirror-enabled"] as const;
+const NAME_RECORD_PHASES = ["public-ingress-redirect-disabled", "ens-mirror-disabled", "ens-mirror-enabled",
+  "phone-certificate-failed", "phone-certificate-ready"] as const;
 type NameRecordPhase = typeof NAME_RECORD_PHASES[number];
 export const isNameRecordPhase = (phase: unknown): phase is NameRecordPhase =>
   NAME_RECORD_PHASES.some(known => known === phase);
@@ -109,5 +110,15 @@ export function inspectOptionalNames(
       });
     }
   }
-  return { hnsRedirect, ensMirror };
+  if (!policy.ingress?.phone) return { hnsRedirect, ensMirror };
+  const certificate = last("phone-certificate-failed", "phone-certificate-ready");
+  const phone = !boot ? notRunning : boot.service !== "running" ? unknown("service_process_unverified")
+    : !boot.ingress.some(row => row.process === "present") ? unknown("ingress_process_unverified")
+    : certificate?.phase === "phone-certificate-failed" ? disabled(certificate)
+    : certificate ? enabled : unknown("phone_certificate_pending");
+  if (phone.status === "disabled") explanations.push({
+    stage: "names", field: "names.phone", code: "phone_certificate_failed",
+    explanation: "The address certificate could not be issued or renewed. Check port 80 and the issuer. The named site keeps its own certificate.",
+  });
+  return { hnsRedirect, ensMirror, phone };
 }

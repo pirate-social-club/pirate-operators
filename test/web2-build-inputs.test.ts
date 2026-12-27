@@ -30,3 +30,16 @@ test("the list of ENS page files must be exactly the page in the release", () =>
   // Without the page only an absent list is right. An empty one changes the digest.
   for (const listed of [null, [], [boot]]) assert.equal(listenerFilesMatch(listed, { "wizard/index.html": b }), false);
 });
+
+test("a member package has independent release pins even when paths coincide", () => {
+  const files = { ...page, "member/boot.js": b, "member/inventory.json": a };
+  const member = [{ path: "boot.js", sha256: b }, { path: "inventory.json", sha256: a }];
+  const matches = (listed: unknown, archive = files) =>
+    Reflect.apply(listenerFilesMatch, undefined, [listed, archive, "member"]);
+  assert.equal(listenerFilesMatch([inventory, boot], files), true);
+  assert.equal(matches(member), true);
+  assert.equal(matches([inventory, boot]), false);
+  assert.equal(matches(undefined), false);
+  assert.equal(matches([member[0], member[0]]), false);
+  assert.equal(matches(member, { ...files, "member/boot.js": a }), false);
+});

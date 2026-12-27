@@ -120,7 +120,7 @@ export function mediaReason(code?: string): string | undefined {
     ? words(code)
     : undefined;
 }
-const CONTROL_TIMEOUT_MS = 15_000;
+export const CONTROL_TIMEOUT_MS = 15_000;
 /** Same-origin session/CSRF transport, supplied a fresh session CSRF getter. */
 export function mediaClient(
   csrf: () => string,
@@ -147,6 +147,11 @@ export function mediaClient(
       credentials,
     }, transport);
     if (response.status === 401 && credentials === "same-origin") void recheckSessionOn401();
+    // A plain refusal from the entrance can have no JSON body, or one
+    // that never finishes. The list must not retry it as a network error.
+    if (globalThis.window?.pirateAddressGuard && path === "/api/media/feed" &&
+        response.status >= 400 && response.status < 500 && ![408, 429].includes(response.status))
+      throw new MediaHttpError(response.status, "media_service_unavailable");
     // Retain the HTTP authentication status independently of body decoding.
     // Structured policy refusals keep their original code. Intermediary HTML,
     // empty bodies and rejected/malformed JSON must still produce an auth hold.

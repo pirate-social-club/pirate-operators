@@ -1,0 +1,209 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { get, type IncomingHttpHeaders } from "node:http";
+import { connect } from "node:http2";
+import { request } from "node:https";
+import { checkServerIdentity, connect as tls } from "node:tls";
+import type { ingressFixture } from "./linux-web2-installation.ts";
+
+type Reply = { status: number; body: string; headers: IncomingHttpHeaders };
+type Fields = Record<string, string | string[] | undefined>;
+type Read = (path?: string, fields?: Fields, method?: string, host?: string, sni?: string, localAddress?: string) => Promise<Reply>;
+
+const ip = "192.0.2.1", name = "upstream.test", origin = "https://page.example";
+const post = "0x" + "ab".repeat(32), feed = "/api/feed", live = "/api/public/live/" + post;
+const playlist = live + "/live.m3u8", segment = live + "/segment-1.m4s";
+const proof = "/.well-known/pirate-address.json?nonce=" + "cd".repeat(32);
+const headers = { Origin: origin, "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty" };
+const images = ["/api/public/community/avatar.jpg", "/api/public/community/cover.jpg", "/api/public/posts/" + post + "/artwork"];
+
+// Use ordinary HTTP clients and the same isolated listener as the issuer test.
+// No refused request may reach even the application's public routes.
+async function refusals(read: Read, ca: Buffer, namedCa: Buffer) {
+  function refused(status: number, h: IncomingHttpHeaders, body: string) {
+    assert([400, 403, 413, 414, 421, 431].includes(status), String(status));
+    assert(!h.location && !h["set-cookie"]);
+    assert(!body.includes(ip) && !body.includes("named page") && !body.includes("<html"));
+  }
+  const paths = ["/api%2Ffeed", "/api//feed", "/api/./feed", "/api/posts/../feed", "/_operator", "/"];
+  for (const path of [...paths, "https://" + ip + feed]) {
+    const reply = await read(path);
+    refused(reply.status, reply.headers, reply.body);
+    const clear = await new Promise<import("node:http").IncomingMessage>((resolve, reject) =>
+      get({ host: "127.0.0.1", path, headers: { ...headers, Host: ip }, agent: false,
+        signal: AbortSignal.timeout(3000) }, resolve).once("error", reject));
+    let body = "";
+    for await (const chunk of clear) body += chunk;
+    refused(clear.statusCode!, clear.headers, body);
+  }
+  const cases: [string[], string?][] = [
+    [["Host", ip]], [["Origin", origin]], [["Connection", "Upgrade", "Upgrade", "websocket"]],
+    [["Content-Length", "1"], "x"], [["X-Fixture", "a".repeat(32768)]],
+  ];
+  for (const [extra, body] of cases) {
+    const response = await new Promise<import("node:http").IncomingMessage>((resolve, reject) =>
+      request({ host: "127.0.0.1", path: feed, ca, servername: "", agent: false,
+        checkServerIdentity: (_, peer) => checkServerIdentity(ip, peer), signal: AbortSignal.timeout(3000),
+        headers: ["Host", ip, "Origin", origin, ...extra] }, resolve).once("error", reject).end(body));
+    let text = "";
+    for await (const chunk of response) text += chunk;
+    refused(response.statusCode!, response.headers, text);
+  }
+  for (const sni of ["", name]) {
+    const client = connect("https://" + (sni || ip), { createConnection: () => tls({
+      host: "127.0.0.1", port: 443, servername: sni, ca: sni ? namedCa : ca, ALPNProtocols: ["h2"],
+      checkServerIdentity: (_, peer) => checkServerIdentity(sni || ip, peer),
+    }) });
+    try {
+      await once(client, "connect");
+      assert.equal(client.alpnProtocol, "h2");
+      const requests: [string, string, Fields?, string?][] = sni ? [[feed, ip]] : [
+        ...paths.map(path => [path, ip] as [string, string]), [feed, name], [feed, ip, { origin: [origin, origin] }],
+        [feed, ip, { "content-length": "1" }, "x"], [feed, ip, { "x-fixture": "a".repeat(12000) }],
+      ];
+      for (const [path, host, fields, body] of requests) {
+        const stream = client.request({ ":path": path, ":authority": host, origin, ...fields }, { endStream: !body });
+        if (body) stream.end(body);
+        const [response] = await once(stream, "response");
+        let content = "";
+        for await (const chunk of stream) content += chunk;
+        refused(response[":status"], response, content);
+      }
+    } finally { client.destroy(); }
+  }
+}
+
+export async function phoneReads(f: Awaited<ReturnType<typeof ingressFixture>>, read: Read, ca: Buffer, namedCa: Buffer) {
+  const errors: unknown[] = [];
+  const check = async (label: string, run: () => Promise<void>) => {
+    try { await run(); } catch (error) { errors.push(error); console.error(label, error); }
+  };
+  const named = (path: string) => read(path, {}, "GET", name, name);
+  let memberText = "a post", imageType = "image/jpeg";
+  const finish = Promise.withResolvers<void>();
+  let pending = 0;
+  const held = Promise.withResolvers<void>();
+  await check("member value", async () => {
+    const literal = await read("/api/media/feed?video=leak");
+    assert.equal(literal.status, 200);
+    assert.equal(JSON.parse(literal.body), ip);
+  });
+  await check("phone protocols", async () => {
+    assert.doesNotMatch(String((await read(feed)).headers["alt-svc"]), /h3/);
+  });
+  f.setApplicationHandler(async (req, res) => {
+    const path = req.url!;
+    if (path === "/") return void res.end("named page");
+    if (path === "/api/media/feed?video=hold") {
+      pending++;
+      await held.promise;
+    }
+    if (path === segment) {
+      res.writeHead(200, { "Content-Type": "video/mp4", "Content-Length": "8" });
+      res.write("abcd");
+      await finish.promise;
+      return void res.end("efgh");
+    }
+    if (path === playlist) return void res.writeHead(200, { "Content-Type": "application/vnd.apple.mpegurl" })
+      .end(req.method === "HEAD" ? undefined : "#EXTM3U\nsegment-1.m4s\n");
+    if (images.includes(path)) {
+      if (imageType === "redirect") return void res.writeHead(302, { Location: "/" }).end();
+      return void res.writeHead(200, { "Content-Type": imageType }).end("picture");
+    }
+    res.setHeader("Content-Type", "application/json");
+    if (path === live) return void res.writeHead(404).end('{"error":"live_broadcast_not_found"}');
+    if (path === "/api/media/feed?video=large") return void res.end(JSON.stringify("x".repeat(1024 * 1024)));
+    res.end(JSON.stringify({ posts: [{ text: memberText, link: "https://" + req.headers.host + "/song" }] }));
+  });
+  await check("same public bytes", async () => {
+    for (const path of [feed, playlist, live]) {
+      const original = await named(path), phone = await read(path);
+      assert.equal(phone.status, original.status);
+      assert.equal(phone.body, original.body);
+      assert(!phone.body.includes(ip));
+    }
+  });
+  await check("member text", async () => {
+    memberText = "I typed " + ip;
+    const phone = await read(feed);
+    assert.equal(phone.status, 200);
+    assert.equal(phone.body, (await named(feed)).body);
+    assert.equal(JSON.parse(phone.body).posts[0].text, memberText);
+  });
+  await check("playlist size", async () => {
+    const full = await read(playlist), head = await read(playlist, headers, "HEAD");
+    assert(full.body.length > 0);
+    assert.equal(head.status, 200);
+    assert.equal(head.body, "");
+    const size = head.headers["content-length"];
+    if (size !== undefined) assert.equal(Number(size), Buffer.byteLength(full.body));
+  });
+  await check("streamed range", async () => {
+    try {
+      const range = await read(segment, { ...headers, Range: "bytes=1-2" });
+      assert.equal(range.status, 206);
+      assert.equal(range.headers["content-range"], "bytes 1-2/8");
+      assert.equal(range.body, "bc");
+    } finally { finish.resolve(); }
+    assert.equal((await read(segment, { ...headers, Range: "bytes=-2" })).body, "gh");
+    assert.equal((await read(segment, { ...headers, Range: "bytes=8-" })).status, 416);
+  });
+  await check("picture reads", async () => {
+    const image = { ...headers, "Sec-Fetch-Dest": "image" };
+    for (const path of images) {
+      for (imageType of path.endsWith("/artwork") ? ["image/jpeg", "image/png", "image/webp"] : ["image/jpeg"]) {
+        const picture = await read(path, image);
+        assert.equal(picture.status, 200);
+        assert.equal(picture.headers["content-type"], imageType);
+        assert.equal(picture.body, "picture");
+      }
+      for (imageType of ["image/svg+xml", "redirect"]) {
+        const blocked = await read(path, image);
+        assert.equal(blocked.status, 502);
+        assert(!blocked.headers.location);
+      }
+      assert.equal((await read(path + "?any", image)).status, 403);
+      assert.equal((await read(path, { ...image, Origin: "https://foreign.example" })).status, 403);
+    }
+    assert.equal((await read(feed, image)).status, 403);
+  });
+  await check("request boundaries", async () => {
+    const before = f.requests();
+    await refusals(read, ca, namedCa);
+    assert.equal(f.requests(), before);
+  });
+  await check("bounded JSON", async () => {
+    assert.equal((await read("/api/media/feed?video=large")).status, 502);
+  });
+  await check("ten clients", async () => {
+    const reads: Promise<Reply>[] = [];
+    const hold = (client: number) => {
+      const readBack = read("/api/media/feed?video=hold", headers, "GET", ip, "", "127.0.0." + client);
+      void readBack.catch(() => {});
+      reads.push(readBack);
+    };
+    async function full() {
+      for (let i = 0; pending < reads.length && i < 200; i++) await new Promise(resolve => setTimeout(resolve, 10));
+      assert.equal(pending, reads.length);
+    }
+    const busy = async (client: number) => {
+      const reply = await read(feed, { ...headers, "X-Forwarded-For": "127.0.0.99" }, "GET", ip, "", "127.0.0." + client);
+      assert.equal(reply.status, 503);
+      assert.equal(reply.headers["retry-after"], "1");
+      assert.equal(reply.headers["content-type"], "text/plain");
+    };
+    try {
+      for (let i = 0; i < 6; i++) hold(2);
+      await full();
+      await busy(2);
+      for (let i = 0; i < 44; i++) hold(3 + i % 9);
+      await full();
+      await busy(12);
+      assert.equal((await named("/")).body, "named page");
+      assert.equal((await read(proof)).status, 200);
+    } finally { held.resolve(); }
+    for (const response of await Promise.all(reads)) assert.equal(response.status, 200);
+    assert.equal((await read(feed)).status, 200);
+  });
+  if (errors.length) throw new AggregateError(errors, "phone read contract");
+}

@@ -1,3 +1,4 @@
+import { createMemberPicture } from "../../live/member-picture.ts";
 // Independently owned presentation from src/features/songs/your-songs-page.tsx @ c7cb87835a1858a1955c820b03d566365e6d42db
 // Updated to match Paper Screens/Songs/YourSongs (node A27-0).
 // Exact extraction/adapter boundaries: docs/archive/lanes/v1/v1-shell-owner-correction-20261111.md.
@@ -153,9 +154,10 @@ function SongCollection(props: {
       <For each={props.songs}>
         {(song) => {
           const [failedArtwork, setFailedArtwork] = createSignal<string>();
+          const picture = createMemberPicture(() => song.artwork);
           const visibleArtwork = () =>
-            song.artwork && failedArtwork() !== song.artwork
-              ? song.artwork
+            picture() && failedArtwork() !== picture()
+              ? picture()
               : undefined;
           const subtitle = () => song.artist ?? song.community;
           const streak = () =>
@@ -181,6 +183,7 @@ function SongCollection(props: {
                         alt=""
                         aria-hidden="true"
                         class="size-full object-cover"
+                        crossorigin={src().startsWith("blob:") ? "anonymous" : undefined}
                         loading="lazy"
                         src={src()}
                         onError={() => setFailedArtwork(src())}

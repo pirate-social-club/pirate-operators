@@ -22,7 +22,7 @@ export interface LiveSetupView {
   readonly communityId: string;
   readonly accountId: string;
   readonly title: string;
-  readonly replayHours: 72;
+  readonly replayHours: number;
   readonly createdAtMs: number;
   readonly updatedAtMs: number;
 }
