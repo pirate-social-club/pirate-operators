@@ -40,7 +40,7 @@ import { linuxWeb2DraftFrom } from "../packages/community-setup/linux-web2-profi
 import { UNREGISTERED_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
 import { directoryInstanceId } from "../packages/community/shared-identity.ts";
 import { removeSongArtwork, saveSongArtwork } from "../packages/community/song-artwork.ts";
-import { artworkKey } from "../packages/community/song-artwork-version.ts";
+import { artworkKey, postArtwork } from "../packages/community/song-artwork-version.ts";
 import { encodeProfilePng } from "../packages/community-profile/png.ts";
 import { readProfileImage, saveProfile } from "../packages/community-profile/media.ts";
 import { CommunityProfileStore } from "../packages/community-profile/store.ts";
@@ -209,9 +209,9 @@ const site = (state: string) => new Miniflare({
         await env.DB.batch([...${JSON.stringify(INSTALLATION.sql)},
           "CREATE TABLE credits(id INTEGER PRIMARY KEY AUTOINCREMENT, filler BLOB)",
           "CREATE TABLE media(key TEXT PRIMARY KEY, sha TEXT, etag TEXT)",
-          "CREATE TABLE media_submissions(object_key TEXT, upload_state TEXT, audio_bytes INTEGER, object_etag TEXT)",
+          "CREATE TABLE media_submissions(object_key TEXT, upload_state TEXT, audio_bytes INTEGER, object_etag TEXT, audio_sha256 TEXT)",
           "CREATE TABLE media_stems(object_key TEXT,state TEXT,byte_length INTEGER,object_etag TEXT,sha256 TEXT,duration_ms INTEGER)",
-          "CREATE TRIGGER song_in AFTER INSERT ON media BEGIN INSERT INTO media_submissions VALUES(new.key,'sealed',20000,new.etag); END",
+          "CREATE TRIGGER song_in AFTER INSERT ON media BEGIN INSERT INTO media_submissions VALUES(new.key,'sealed',20000,new.etag,'0x'||new.sha); END",
           "CREATE TRIGGER song_out AFTER DELETE ON media BEGIN DELETE FROM media_submissions WHERE object_key=old.key; END",
           "CREATE TABLE debits(id INTEGER PRIMARY KEY AUTOINCREMENT, credit INTEGER)"].map(sql => env.DB.prepare(sql)));
         for (let i = 0; i < 16; i++) await env.DB.batch([
@@ -233,7 +233,7 @@ const site = (state: string) => new Miniflare({
       if (url.pathname === "/media") {
         // As the site does: a row always has its object, first written and last removed.
         const bytes = crypto.getRandomValues(new Uint8Array(20000)), hash = await sha(bytes);
-        const saved = await env.MEDIA.put("song-" + n, bytes, { customMetadata: { sha: hash } });
+        const saved = await env.MEDIA.put("song-" + n, bytes, { customMetadata: { sha: hash, sha256: "0x" + hash } });
         await env.DB.prepare("INSERT INTO media VALUES(?,?,?)").bind("song-" + n, hash, saved.etag).run();
         await env.DB.prepare("DELETE FROM media WHERE key=?").bind("song-" + (n - 20)).run();
         await env.MEDIA.delete("song-" + (n - 20));
@@ -433,12 +433,18 @@ async function archiveChecks(folder: string) {
     const place = await mkdtemp(join(folder, "archive-")), copy = join(place, "site.copy"), opened = join(place, "opened");
     const out = createWriteStream(copy);
     try {
-      const result = await serveCommunityCopy(argument, { site: SITE, state, out, keys: join(folder, "keys"),
-        setup: join(folder, "setup"), steps: Buffer.from("{}"), ...copyRelease, policy, readSpace });
+      const input = { site: SITE, state, out, keys: join(folder, "keys"),
+        setup: join(folder, "setup"), steps: Buffer.from("{}"), ...copyRelease, policy, readSpace };
+      const result = await serveCommunityCopy(argument, input);
       const report = await openCopy({ copy, privateKeyFile: privateKey, folder: opened });
       assert("notComplete" in result && Array.isArray(report.notComplete));
       assert.deepEqual(report.notComplete, result.notComplete);
       assert.equal("receipt" in result, !report.notComplete.length);
+      if (report.notComplete.length) {
+        const digest = (await readFile(copy)).subarray(-32).toString("hex");
+        assert.equal(digest, result.sha256);
+        await assert.rejects(serveCommunityCopy("saved-" + digest, input), /copy_receipt_mismatch|ENOENT/);
+      }
       return { opened, problems: report.notComplete.map(row => row.object).sort() };
     } finally {
       out.destroy();
@@ -473,6 +479,20 @@ test(`archive checks the copied ${account} address after the first read`, async 
   });
   assert((await readFile(join(opened, identitiesFile), "utf8")) === changed);
   assert.deepEqual(problems, [identitiesFile]);
+});
+
+test("archive checks the authority against the copied identities after the first read", async t => {
+  const { folder } = await smallSite(t), copy = await archiveChecks(folder);
+  assert.deepEqual((await copy()).problems, []);
+  const changed = JSON.stringify({ ...JSON.parse(IDENTITIES), upstreamCaSha256: hashText("other authority").slice(2) });
+  let round = 0;
+  const { opened, problems } = await copy(undefined, async () => {
+    if (++round === 2) await put(folder, { [identitiesFile]: changed });
+    return roomy();
+  });
+  assert.equal(await readFile(join(opened, identitiesFile), "utf8"), changed);
+  assert.equal(await readFile(join(opened, "state/inputs/upstream-ca.crt"), "utf8"), "certificate");
+  assert.deepEqual(problems, ["state/inputs/upstream-ca.crt"]);
 });
 
 test("archive checks the optional phone identity of a named site", async t => {
@@ -911,7 +931,7 @@ test("no copy without the community's own database, a key that setup made or a r
   const noIndex = { object: "state/data/objects", reason: "the index of all media is missing on the server" };
   const main = "state/data/db/main/one.sqlite", old = Date.now() - 400 * 86_400_000, later = Date.now() + 86_400_000;
   const song = "song", etag = createHash("md5").update(song).digest("hex");
-  await database(main, `CREATE TABLE media_submissions(object_key TEXT,upload_state TEXT,audio_bytes INTEGER,object_etag TEXT);
+  await database(main, `CREATE TABLE media_submissions(object_key TEXT,upload_state TEXT,audio_bytes INTEGER,object_etag TEXT,audio_sha256 TEXT);
     CREATE TABLE media_stems(object_key TEXT,state TEXT,byte_length INTEGER,object_etag TEXT,sha256 TEXT,duration_ms INTEGER);
     CREATE TABLE community_media(state TEXT,purpose TEXT,expires_at INTEGER,ready_at INTEGER,body TEXT);
     CREATE TABLE live_broadcasts(community_id TEXT,broadcast_id TEXT,admission_state TEXT,broadcast_json TEXT);
@@ -922,10 +942,9 @@ test("no copy without the community's own database, a key that setup made or a r
   const live = (id: string, state: string, body: object) => `INSERT INTO live_broadcasts VALUES('c','${id}','${state}','${JSON.stringify(body)}');
     INSERT INTO live_swarm_publication_events VALUES('c','${id}',1,'init.m4s'),('c','${id}',2,'live.m3u8');`;
   // Nothing of these has to be there.
-  await database(main, `INSERT INTO media_submissions VALUES('staging/open','uploading',4,NULL); INSERT INTO media_stems(object_key,state) VALUES(NULL,'reserved');
+  await database(main, `INSERT INTO media_submissions VALUES('staging/open','uploading',4,NULL,'${hashText(song)}'); INSERT INTO media_stems(object_key,state) VALUES(NULL,'reserved');
     ${video("expired", old, {}, "public-feed", old)} ${video("ready", old, { renditionKey: "video/old", renditionTrimmed: true })}
     ${video("ready", Date.now(), { renditionKey: "video/review-over" }, "private-review", old)}
-    ${video("publishing", 0, { sourceKey: "video/just-removed" })}
     ${live("over", "ended", { replayUntilMs: old })} ${live("lost", "ended", { replayUntilMs: later, replayLostAtMs: 1 })}
     ${live("unseen", "preparing", { replayUntilMs: later })}`);
   assert.deepEqual((await attempt()).notComplete, [], "no index, and nothing that needs one");
@@ -933,7 +952,7 @@ test("no copy without the community's own database, a key that setup made or a r
   assert.deepEqual((await attempt()).notComplete, [noIndex], "files that nothing names");
   await rm(join(folder, "state/data/objects"), { recursive: true });
 
-  await database(main, `INSERT INTO media_submissions VALUES('song/a','sealed',4,'${etag}'),('song/b','sealed',4,'${etag}'); INSERT INTO media_stems VALUES('stem/a','sealed',4,'${etag}','${hashText(song)}',1000);
+  await database(main, `INSERT INTO media_submissions VALUES('song/a','sealed',4,'${etag}','${hashText(song)}'),('song/b','sealed',4,'${etag}','${hashText(song)}'); INSERT INTO media_stems VALUES('stem/a','sealed',4,'${etag}','${hashText(song)}',1000);
     ${video("queued", 0, { sourceKey: "video/queued" })} ${video("publishing", 0, { sourceKey: "video/source", renditionKey: "video/publishing" })}
     ${video("ready", Date.now(), { renditionKey: "video/new" })} ${video("ready", old, { renditionKey: "video/dance", danceIntent: "new_choreography" })}
     ${video("ready", old, { renditionKey: "video/review" }, "private-review")} ${video("ready", old, { renditionKey: "video/unconfirmed" })}
@@ -1061,7 +1080,7 @@ test("a pull from an older site needs no second command", async t => {
 // program already fails the one above at another place.
 test("an index that the site has made anew and filled does not hide the songs that are gone", async t => {
   const { folder, database, notComplete } = await smallSite(t);
-  await database("state/data/db/one.sqlite", `CREATE TABLE media_submissions(object_key TEXT,upload_state TEXT,audio_bytes INTEGER,object_etag TEXT); INSERT INTO media_submissions VALUES('song/a','sealed',4,NULL); ${recordSchema}`);
+  await database("state/data/db/one.sqlite", `CREATE TABLE media_submissions(object_key TEXT,upload_state TEXT,audio_bytes INTEGER,object_etag TEXT,audio_sha256 TEXT); INSERT INTO media_submissions VALUES('song/a','sealed',4,NULL,'${hashText("song")}'); ${recordSchema}`);
   await database("state/data/objects/miniflare-R2BucketObject/index.sqlite",
     "CREATE TABLE _mf_objects(blob_id TEXT,key TEXT,size INTEGER,etag TEXT); INSERT INTO _mf_objects(blob_id,key,size) VALUES('0b','public-checked-state/v1/c.json',2)");
   await put(folder, { "state/data/objects/media/blobs/0b": "{}" });
@@ -1329,6 +1348,55 @@ test("archive checks the accepted video bytes while " + state, async t => {
     const changed = await copy();
     await withStore(changed.opened, async returned => assert.equal(await (await returned.get(key))?.text(), "replaced"));
     assert.deepEqual(changed.problems, [key]);
+  });
+});
+
+for (const state of ["publishing", "ready"])
+test("archive needs a rendition key after the source is removed while " + state, async t => {
+  const { folder, database } = await smallSite(t), copy = await archiveChecks(folder);
+  const key = "video/rendered", bytes = "rendered";
+  const body = { sourceKey: "video/just-removed", renditionKey: key,
+    rendition: { bytes: bytes.length, sha256: hashText(bytes).slice(2) } };
+  await database(app, `CREATE TABLE community_media(state TEXT,purpose TEXT,expires_at INTEGER,ready_at INTEGER,body TEXT);
+    INSERT INTO community_media VALUES('${state}','public-feed',9e15,${Date.now()},'${JSON.stringify(body)}'); ${recordSchema}`);
+  await withStore(folder, async media => {
+    await media.put(body.sourceKey, "source");
+    await media.put(key, bytes);
+    await media.delete(body.sourceKey);
+    const good = await copy();
+    assert.deepEqual(good.problems, []);
+    await withStore(good.opened, async returned => assert.equal(await (await returned.get(key))?.text(), bytes));
+    await database(app, "UPDATE community_media SET body=json_remove(body,'$.renditionKey')");
+    assert.deepEqual((await copy()).problems, ["rendered video"]);
+  });
+});
+
+for (const state of ["uploaded", "sealed"])
+test("archive checks the " + state + " master against its metadata and measured bytes", async t => {
+  const { folder, database } = await smallSite(t), copy = await archiveChecks(folder);
+  const key = "staging/master/audio", bytes = "original", sha256 = hashText(bytes);
+  await withStore(folder, async media => {
+    const { etag } = (await media.put(key, bytes, { customMetadata: { sha256 } }))!;
+    await database(app, `CREATE TABLE media_submissions(object_key TEXT,upload_state TEXT,audio_bytes INTEGER,object_etag TEXT,audio_sha256 TEXT);
+      INSERT INTO media_submissions VALUES('${key}','${state}',${bytes.length},'${etag}','${sha256}'); ${recordSchema}`);
+    const good = await copy();
+    assert.deepEqual(good.problems, []);
+    await withStore(good.opened, async returned => {
+      const track = (await returned.get(key))!;
+      assert.deepEqual([track.etag, track.customMetadata?.sha256, await track.text()], [etag, sha256, bytes]);
+    });
+    assert.equal((await media.put(key, bytes))!.etag, etag);
+    const missing = await copy();
+    assert.equal((await media.put(key, bytes, { customMetadata: { sha256: hashText("other") } }))!.etag, etag);
+    const altered = await copy();
+    // Even the recorded ETag agrees with this replacement. Only the measured digest differs.
+    const replaced = (await media.put(key, "replaced", { customMetadata: { sha256 } }))!;
+    await database(app, `UPDATE media_submissions SET object_etag='${replaced.etag}'`);
+    const changed = await copy();
+    await media.put(key, bytes);
+    await database(app, `UPDATE media_submissions SET object_etag='${etag}',audio_sha256=NULL`);
+    const absent = await copy();
+    assert.deepEqual([missing.problems, altered.problems, changed.problems, absent.problems], Array(4).fill([key]));
   });
 });
 
@@ -1662,11 +1730,12 @@ test("a copy names a missing song cover or profile picture, and ignores replaced
     return new Request(`${origin}/artwork`, { method: "PUT", body: bytes });
   };
   const insertSubmission = async (id: string, postId: string, objectKey: string) => {
-    const { etag } = (await media.put(objectKey, new Uint8Array(128)))!;
+    const audio = new Uint8Array(128), sha256 = "0x" + createHash("sha256").update(audio).digest("hex");
+    const { etag } = (await media.put(objectKey, audio, { customMetadata: { sha256 } }))!;
     await d1.prepare(
       `INSERT INTO media_submissions(submission_id,account_id,author_id,post_id,idempotency_key,request_hash,metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,object_key,object_etag,upload_state,created_at)
-       VALUES(?,'acct-owner',?,?,?,?,'${JSON.stringify({ acceptedPolicy: UNREGISTERED_OWNER_POLICY_VERSION })}','${ownerWallet}','null','0x${"00".repeat(32)}',128,?,?,'uploaded',1)`,
-    ).bind(id, ownerAuthor, postId, id, hashText(id), objectKey, etag).run();
+       VALUES(?,'acct-owner',?,?,?,?,'${JSON.stringify({ acceptedPolicy: UNREGISTERED_OWNER_POLICY_VERSION })}','${ownerWallet}','null',?,128,?,?,'uploaded',1)`,
+    ).bind(id, ownerAuthor, postId, id, hashText(id), sha256, objectKey, etag).run();
   };
   const sealWithCurrentDraft = async (id: string, jobId: string) => {
     const row = await d1.prepare("SELECT metadata_json FROM media_submissions WHERE submission_id=?").bind(id).first<{ metadata_json: string }>();
@@ -1799,12 +1868,27 @@ test("a copy names a missing song cover or profile picture, and ignores replaced
   assert.deepEqual(good.problems, []);
   await withStore(good.opened, async returned => {
     assert(png(2).equals(Buffer.from(await (await returned.get(sealedCoverKey))!.arrayBuffer())));
+    const reopened = openSqliteD1(join(good.opened, one));
+    try {
+      const db = reopened as unknown as D1Database;
+      const cover = await postArtwork(db, returned, communityId, keptPost);
+      assert(cover && png(2).equals(cover.bytes));
+      assert.equal(await postArtwork(db, returned, communityId, removedPost), undefined);
+    } finally { reopened.close(); }
     for (const [ref, red] of [[second.profile.avatarRef, 30], [memberSaved.profile.coverRef, 50]] as const) {
       assert(ref);
       const image = await readProfileImage(returned, communityId, ref);
       assert(image && png(red).equals(Buffer.from(image)));
     }
   });
+  const locators = [];
+  for (const path of ["$.artwork.version", "$.communityId"]) {
+    await d1.prepare("UPDATE publication_jobs SET authority_json=json_remove(authority_json,?) WHERE job_id='job-kept'").bind(path).run();
+    locators.push((await copy()).problems);
+    await d1.prepare("UPDATE publication_jobs SET authority_json=? WHERE job_id='job-kept'")
+      .bind(canonical({ communityId, artwork: sealedArtwork })).run();
+  }
+  assert.deepEqual(locators, [["song cover"], ["song cover"]]);
   // The keys can even survive in the index without a backing file.
   const objects = join(folder, "state/data/objects");
   const file = (await readdir(objects, { recursive: true })).find(path => path.endsWith(".sqlite"));
