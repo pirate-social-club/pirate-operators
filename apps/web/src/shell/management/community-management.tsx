@@ -114,6 +114,7 @@ export function CommunityManagement(props: CommunityManagementProps) {
   };
 
   function leavePages() {
+    question()?.cancel();
     setDanceId(null);
     rewards.leave();
     setLinkId(null);

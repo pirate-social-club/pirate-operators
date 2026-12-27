@@ -11,7 +11,7 @@ export function KeyField(props: {
   checkedEnding?: string;
   value: string;
   busy?: boolean;
-  focusOnMount?: boolean;
+  takeFocus?(): boolean;
   focusOrigin?(): Element | null;
   error?: string;
   notice?: string;
@@ -24,11 +24,13 @@ export function KeyField(props: {
   const typing = () => props.state === "empty" || props.state === "replacing";
   let input: HTMLInputElement | undefined, action: HTMLButtonElement | undefined;
   let previous = untrack(() => props.state);
-  const restore = untrack(() => props.focusOnMount);
+  const restore = untrack(() => props.takeFocus?.());
   let ready = false, submitted = false;
   createEffect(() => [props.state, props.busy] as const, ([state, busy]) => {
     if (busy) { submitted = ready; return; }
-    if (!ready && restore) queueMicrotask(() => action?.focus());
+    if (!ready && restore) queueMicrotask(() => {
+      if (action?.isConnected && document.activeElement === document.body) action.focus();
+    });
     ready = true;
     if (previous === state && !submitted) return;
     const origin = submitted && previous === state ? props.focusOrigin?.() : null;

@@ -40,6 +40,8 @@ export const KeyFirst: Story = {
     await userEvent.type(await page.findByLabelText(/OpenRouter key/), "fixture-key");
     await userEvent.click(page.getByRole("button", { name: "Check" }));
     await expect(await page.findByRole("button", { name: "Save" })).toBeDisabled();
+    await expect(page.getByLabelText("Checked key, ends in -key")).toBeVisible();
+    await expect(page.queryByRole("button", { name: "Replace" })).toBeNull();
     await userEvent.click(page.getByRole("button", { name: "Model, Choose a model" }));
     await userEvent.click(await page.findByRole("button", { name: /Studio low/ }));
     await expect(page.queryByText(/Genius/)).toBeNull();
@@ -47,5 +49,10 @@ export const KeyFirst: Story = {
     await expect(await page.findByText("Credit at last save")).toBeVisible();
     await expect(await page.findByLabelText("Ends in -key")).toBeVisible();
     await expect(page.getByDisplayValue("1.00")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Disconnect" }));
+    await expect(await page.findByRole("heading", { name: "Disconnect OpenRouter?" })).toBeVisible();
+    await expect(page.queryByRole("button", { name: "Cancel" })).toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "Back" }));
+    await expect(await page.findByText("Credit at last save")).toBeVisible();
   },
 };

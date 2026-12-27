@@ -175,7 +175,7 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
     } else {
       if (!result.check) return unavailable();
       // A checked hint belongs only to this offer. Never project it onto the saved view.
-      const remaining = 15 * 60_000 - (Date.now() - started);
+      const remaining = 15 * 60_000 - Math.max(0, Date.now() - started);
       const ending = remaining > 0 && value.length >= 10 && /^[A-Za-z0-9._~+\/=-]{4}$/.test(value.slice(-4))
         ? value.slice(-4) : undefined;
       setQuote({ check: result.check, checkId: result.checkId, editing: false, ending });

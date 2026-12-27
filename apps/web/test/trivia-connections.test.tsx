@@ -712,7 +712,16 @@ test("leaving a disconnect question clears the heading and cancels no other serv
   await click("Disconnect");
   await wait(() => expect(document.body.textContent).toContain("Disconnect Genius?"));
   const buttons = document.querySelectorAll("aside button");
-  [...buttons].find(el => el.textContent?.startsWith("OpenRouter"))!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  const select = (name: string) => {
+    [...buttons].find(el => el.textContent?.startsWith(name))!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    flush();
+  };
+  select("Genius");
+  await connected();
+  expect(document.body.textContent).not.toContain("Disconnect Genius?");
+  await click("Disconnect");
+  await wait(() => expect(document.body.textContent).toContain("Disconnect Genius?"));
+  select("OpenRouter");
   flush();
   await see("OpenRouter key");
   expect(document.body.textContent).not.toContain("Disconnect Genius?");

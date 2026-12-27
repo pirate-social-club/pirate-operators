@@ -25,7 +25,7 @@ export const Genius: Story = {
       await userEvent.click(page.getByRole("button", { name: "Save" }));
       await expect(await page.findByText(reason)).toBeVisible();
       await expect(field).toHaveValue("");
-      await expect(page.queryByLabelText("Ends in 1x3p")).toBeNull();
+      await expect(canvasElement.textContent).not.toContain("1x3p");
     }
     await userEvent.type(field, "short");
     await userEvent.click(page.getByRole("button", { name: "Save" }));
@@ -65,9 +65,16 @@ export const Router: Story = {
       await userEvent.click(page.getByRole("button", { name: "Check" }));
       await expect(await page.findByText(reason)).toBeVisible();
       await expect(field).toHaveValue("");
-      await expect(page.queryByLabelText("Ends in 1x3p")).toBeNull();
+      await expect(canvasElement.textContent).not.toContain("1x3p");
     }
-    await userEvent.type(field, "fixture-key");
+    for (const value of ["short", "sample-only-end!"]) {
+      await userEvent.type(page.getByLabelText(/OpenRouter key/, { selector: "input" }), value);
+      await userEvent.click(page.getByRole("button", { name: "Check" }));
+      await expect(await page.findByLabelText("Checked key")).toBeVisible();
+      await userEvent.click(page.getByRole("button", { name: "Clear checked key" }));
+      await expect(await page.findByLabelText(/OpenRouter key/, { selector: "input" })).toHaveValue("");
+    }
+    await userEvent.type(page.getByLabelText(/OpenRouter key/, { selector: "input" }), "fixture-key");
     await userEvent.click(page.getByRole("button", { name: "Check" }));
     await expect(await page.findByRole("button", { name: "Save" })).toBeDisabled();
     await expect(page.queryByRole("button", { name: "Replace" })).toBeNull();
@@ -87,8 +94,13 @@ export const Router: Story = {
     await expect(page.getByRole("button", { name: "Disconnect" })).toBeEnabled();
     await expect(page.queryByRole("alert")).toBeNull();
     await userEvent.click(page.getByRole("button", { name: "Replace" }));
+    await expect(await page.findByRole("button", { name: "Model, Studio low" })).toBeDisabled();
+    await expect(page.getByRole("textbox", { name: /Daily limit/ })).toBeDisabled();
+    await expect(page.getByText("Credit at last save")).toBeVisible();
     await userEvent.click(await page.findByRole("button", { name: "Keep the saved key" }));
     await expect(await page.findByDisplayValue("1.50")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Refresh" }));
+    await expect(await page.findByText("Credit at last check")).toBeVisible();
     await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();
     await expect(page.queryByText(/Genius/)).toBeNull();
   },

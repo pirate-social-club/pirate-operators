@@ -63,7 +63,7 @@ export function previewProviders(failure?: () => "offline" | "rejected" | undefi
               return { state: refused };
             }
             checkId = crypto.randomUUID();
-            result = { state: "ok", checkId, ...(name === "openrouter" ? { check } : {}) };
+            result = { state: "ok", checkId, ...(name === "openrouter" ? { check: structuredClone(check) } : {}) };
           } else if (body.op === "skip") {
             checkId = "";
             result = { state: "ok" };

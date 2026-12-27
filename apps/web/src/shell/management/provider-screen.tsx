@@ -108,7 +108,7 @@ export function ProviderPage(props: {
   const title = "Disconnect " + name + "?";
   let returning = false;
   const cancel = () => {
-    if (ui.busy()) return;
+    if (ui.busy() || ui.page() !== "disconnect") return;
     returning = true;
     ui.cancel();
   };
@@ -142,8 +142,14 @@ export function ProviderPage(props: {
     <Match when={ui.page() === "loading"}>{heading(name)}<p role="status">Checking…</p></Match>
     <Match when={ui.page() === "disconnect"}>
       {props.layout?.heading(title, undefined, cancel)}
-      <div class="flex flex-wrap justify-end gap-3" role="group" aria-label={title} tabindex={-1}
-        ref={el => queueMicrotask(() => { if (el.isConnected) el.focus(); })}>
+      <div class="flex flex-wrap justify-end gap-3 outline-none" role="group" aria-label={title} tabindex={-1}
+        ref={el => queueMicrotask(() => {
+          if (!el.isConnected) return;
+          const cancel = el.querySelector<HTMLButtonElement>("button:first-child:not(:last-child)");
+          const back = el.closest("main")?.parentElement?.querySelector<HTMLButtonElement>('button[aria-label="Back"]');
+          const target = [cancel, back].find(button => button && button.getClientRects().length);
+          (target ?? el).focus();
+        })}>
         <Show when={!props.layout}>
           <Button type="button" class="max-md:hidden" size="lg" variant="outline" disabled={ui.busy()} onClick={cancel}>Cancel</Button>
         </Show>
@@ -158,7 +164,7 @@ export function ProviderPage(props: {
     <Match when={typing() || connected() || ui.page() === "models"}>
       {heading(ui.saved() ? name : "Connect " + name, typing() ? line : undefined)}
       <KeyField label={label} state={typing() ? ui.saved() ? "replacing" : "empty" : connected() ? "saved" : "checked"}
-        focusOnMount={returning} busy={ui.busy()} focusOrigin={ui.focusOrigin} value={ui.secret()} ending={ui.ending()}
+        takeFocus={() => { const restore = returning; returning = false; return restore; }} busy={ui.busy()} focusOrigin={ui.focusOrigin} value={ui.secret()} ending={ui.ending()}
         checkedEnding={ui.quote()?.ending} onInput={ui.enter} onReplace={ui.replace}
         onKeep={ui.saved() ? ui.keep : undefined} error={typing() && ui.refused() ? ui.message() : undefined}
         notice={typing() && !ui.refused() ? ui.message() : undefined} />
