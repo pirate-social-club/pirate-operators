@@ -16,7 +16,7 @@ import { ingressFixture } from "./linux-web2-installation.ts";
 import { sharedLeaf } from "./shared-ingress.ts";
 import { FILES, policyFiles } from "../../deploy/linux/community-copy-files.ts";
 import { placeCommunityReturn } from "../../deploy/linux/community-return-files.ts";
-import { phoneReads } from "./phone-reads.ts";
+import { namedTransfer, phoneReads } from "./phone-reads.ts";
 import { phoneIssuer } from "./phone-issuer.ts";
 
 const ip = "192.0.2.1", page = "https://page.example", name = "upstream.test";
@@ -100,7 +100,7 @@ try {
     }
     assert.fail("fixture condition timed out " + JSON.stringify(ca.state));
   }
-  async function start(check: (release: () => void) => Promise<void>) {
+  async function start(check: (release: () => void) => Promise<void>, shortTimeout = false) {
     const { files } = await openSharedIngressFiles(p, config);
     const gate = ingress.primaryStartupGate(f.lease.directory);
     assert("openPhoneEntrance" in ingress && typeof ingress.openPhoneEntrance === "function");
@@ -113,7 +113,8 @@ try {
     const exited = once(child, "exit");
     child.stderr!.pipe(process.stderr, { end: false });
     reads.observe(child.stderr!);
-    child.stdin!.end(JSON.stringify(json));
+    child.stdin!.end(JSON.stringify(json, (key, value) =>
+      shortTimeout && key === "write_timeout" && value ? "150ms" : value));
     try {
       await until(async () => {
         assert.equal(child.exitCode, null);
@@ -275,14 +276,20 @@ try {
       assert.equal((await named()).body, "named page");
       await until(async () => (await status()).phone?.status === "enabled");
     });
+    let phoneFailure: unknown;
     await start(async release => {
       release();
       assert.equal((await named()).body, "named page");
       assert.equal((await read()).serial, renewed);
       assert.equal(ca.state.issued, 2);
       assert.equal(ca.state.challenges, 2);
-      await phoneReads(f, read, ca.ca, namedCa);
+      try { await phoneReads(f, read, ca.ca, namedCa); } catch (error) { phoneFailure = error; }
     });
+    await start(async release => {
+      release();
+      await namedTransfer(f, namedCa);
+    }, true);
+    if (phoneFailure) throw phoneFailure;
     process.stdout.write(JSON.stringify({ issued: ca.state.issued, challenges: ca.state.challenges, persisted: true }));
   } finally { ca.close(); }
 } finally {

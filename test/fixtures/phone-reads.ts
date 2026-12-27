@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
 import { once } from "node:events";
 import { get, type IncomingHttpHeaders } from "node:http";
 import { connect } from "node:http2";
@@ -13,6 +14,7 @@ type Read = (path?: string, fields?: Fields, method?: string, host?: string, sni
 const ip = "192.0.2.1", name = "upstream.test", origin = "https://page.example";
 const post = "0x" + "ab".repeat(32), feed = "/api/feed", live = "/api/public/live/" + post;
 const playlist = live + "/live.m3u8", segment = live + "/segment-1.m4s";
+const video = "/api/media/01234567-89ab-cdef-0123-456789abcdef/playback";
 const proof = "/.well-known/pirate-address.json?nonce=" + "cd".repeat(32);
 const headers = { Origin: origin, "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty" };
 const images = ["/api/public/community/avatar.jpg", "/api/public/community/cover.jpg", "/api/public/posts/" + post + "/artwork"];
@@ -172,9 +174,6 @@ export async function phoneReads(f: Awaited<ReturnType<typeof ingressFixture>>, 
     await refusals(read, ca, namedCa);
     assert.equal(f.requests(), before);
   });
-  await check("bounded JSON", async () => {
-    assert.equal((await read("/api/media/feed?video=large")).status, 502);
-  });
   await check("ten clients", async () => {
     const reads: Promise<Reply>[] = [];
     const hold = (client: number) => {
@@ -195,15 +194,145 @@ export async function phoneReads(f: Awaited<ReturnType<typeof ingressFixture>>, 
     try {
       for (let i = 0; i < 6; i++) hold(2);
       await full();
-      await busy(2);
+      const fromSamePeer = busy(2);
+      void fromSamePeer.catch(() => {});
       for (let i = 0; i < 44; i++) hold(3 + i % 9);
       await full();
-      await busy(12);
+      await Promise.all([fromSamePeer, busy(12)]);
       assert.equal((await named("/")).body, "named page");
       assert.equal((await read(proof)).status, 200);
     } finally { held.resolve(); }
     for (const response of await Promise.all(reads)) assert.equal(response.status, 200);
     assert.equal((await read(feed)).status, 200);
   });
+  await check("ordinary named header budget", async () => {
+    // Stripped at the proxy so this tests the listener, not Node's own limit.
+    const response = await read("/", { Forwarded: "z".repeat(32768) }, "GET", name, name);
+    assert.equal(response.body, "named page");
+  });
+  await check("large public representations", async () => {
+    const large = await read("/api/media/feed?video=large");
+    assert.equal(large.status, 200);
+    assert.equal(JSON.parse(large.body).length, 1024 * 1024);
+    const song = "/api/public/posts/" + post;
+    const longPlaylist = live + "/master.m3u8";
+    const lyrics = "\u0001".repeat(32768);
+    const bodies = new Map([
+      [song, JSON.stringify({ lyricsText: lyrics, artist: "a".repeat(200) })],
+      [feed, JSON.stringify({ posts: Array.from({ length: 40 }, () => ({ lyricsText: "x".repeat(32768) })) })],
+      [longPlaylist, "#EXTM3U\n" + "#EXTINF:2,\nsegment-1.m4s\n".repeat(30000)],
+    ]);
+    f.setApplicationHandler((req, res) => {
+      res.setHeader("Content-Type", req.url === longPlaylist ? "application/vnd.apple.mpegurl" : "application/json");
+      res.end(bodies.get(req.url!));
+    });
+    for (const [path, body] of bodies) {
+      const result = await read(path);
+      assert.equal(result.status, 200);
+      assert(result.body === body);
+      assert.equal(result.headers["cache-control"], "no-store");
+    }
+  });
+
+  await check("one shared address loads each cover even during video playback", async () => {
+    const ready = Promise.withResolvers<void>(), stop = Promise.withResolvers<void>();
+    let active = 0, peak = 0;
+    f.setApplicationHandler(async (req, res) => {
+      if (req.url === video) {
+        res.writeHead(200, { "Content-Type": "video/mp4" });
+        res.write("playing");
+        ready.resolve();
+        await stop.promise;
+        return void res.end("done");
+      }
+      active++;
+      peak = Math.max(peak, active);
+      await delay(15);
+      active--;
+      res.writeHead(200, { "Content-Type": req.url === feed ? "application/json" : "image/jpeg" });
+      res.end(req.url === feed ? "{}" : req.url);
+    });
+    async function page(number: number) {
+      const paths = [feed, ...Array.from({ length: 30 }, (_, i) =>
+        "/api/public/posts/0x" + (number * 30 + i + 1).toString(16).padStart(64, "0") + "/artwork")];
+      const replies = await Promise.all(paths.map(path => read(path, headers, "GET", ip, "", "127.0.0.2")));
+      for (const [i, reply] of replies.entries()) {
+        assert.equal(reply.status, 200, paths[i]);
+        assert.equal(reply.body, i === 0 ? "{}" : paths[i]);
+      }
+    }
+    await page(0);
+    const playing = read(video, headers, "GET", ip, "", "127.0.0.2");
+    try {
+      await Promise.race([ready.promise, playing.then(() => assert.fail("video did not stay open"))]);
+      await Promise.all([page(1), page(2), page(3)]);
+    } finally { stop.resolve(); }
+    assert.equal((await playing).body, "playingdone");
+    assert(peak > 1 && peak <= 6);
+  });
+
+  await check("media validators stay with their own cache rules", async () => {
+    const media = new Map([
+      [images[0], "image/jpeg"], [images[2], "image/webp"], [video, "video/mp4"],
+      ["/api/public/posts/" + post + "/audio", "audio/mpeg"], [segment, "video/mp4"],
+    ]);
+    const etag = '"same"';
+    f.setApplicationHandler((req, res) => {
+      const type = media.get(req.url!);
+      res.setHeader("Cache-Control", req.url === segment ? "public, max-age=60" : "private, no-cache");
+      res.setHeader("ETag", etag);
+      res.setHeader("Set-Cookie", "fixture=1");
+      if (type && req.headers["if-none-match"] === etag) return void res.writeHead(304).end();
+      res.writeHead(req.url === live ? 410 : 200, {
+        "Content-Type": type ?? (req.url === playlist ? "application/vnd.apple.mpegurl" : "application/json"),
+      }).end(type ? "bytes" : req.url === playlist ? "#EXTM3U\n" : "{}");
+    });
+    for (const path of media.keys()) {
+      const got = await read(path), same = await read(path, { ...headers, "If-None-Match": etag });
+      assert.equal(got.status, 200);
+      assert.equal(same.status, 304);
+      assert.equal(same.body, "");
+      for (const result of [got, same]) {
+        assert.equal(result.headers.etag, etag);
+        assert.equal(result.headers["cache-control"], path === segment ? "public, max-age=60" : "private, no-cache");
+        assert.equal(result.headers["access-control-allow-origin"], origin);
+        assert(!result.headers["set-cookie"]);
+      }
+      const preflight = await read(path, { ...headers, "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": "if-none-match" }, "OPTIONS");
+      assert.equal(preflight.status, 204);
+      assert.match(preflight.headers["access-control-allow-headers"]!, /if-none-match/i);
+    }
+    for (const path of [feed, playlist, live, proof]) {
+      const result = await read(path);
+      assert.equal(result.headers["cache-control"], "no-store");
+      assert.equal(result.headers.etag, undefined);
+    }
+  });
   if (errors.length) throw new AggregateError(errors, "phone read contract");
+}
+
+// The adapted timeout in this launch is 150 ms. Both halves of a named
+// transfer must still be able to pause longer than that.
+export async function namedTransfer(f: Awaited<ReturnType<typeof ingressFixture>>, namedCa: Buffer) {
+  f.setApplicationHandler(async (req, res) => {
+    assert.equal(req.headers.host, name);
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.write(body);
+    await delay(350);
+    res.end(" reply");
+  });
+  const response = await new Promise<import("node:http").IncomingMessage>((resolve, reject) => {
+    const req = request({ host: "127.0.0.1", servername: name, path: "/upload", method: "POST", ca: namedCa,
+      headers: { Host: name, "Content-Length": "6" },
+      signal: AbortSignal.timeout(4000), agent: false }, resolve).once("error", reject);
+    req.write("up");
+    setTimeout(() => req.end("load"), 350);
+  });
+  assert.equal(response.statusCode, 200);
+  let body = "";
+  for await (const chunk of response) body += chunk;
+  assert.equal(body, "upload reply");
 }
