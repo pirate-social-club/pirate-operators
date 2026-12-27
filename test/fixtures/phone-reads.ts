@@ -9,7 +9,7 @@ import type { ingressFixture } from "./linux-web2-installation.ts";
 
 type Reply = { status: number; body: string; headers: IncomingHttpHeaders };
 type Fields = Record<string, string | string[] | undefined>;
-type Read = (path?: string, fields?: Fields, method?: string, host?: string, sni?: string, localAddress?: string) => Promise<Reply>;
+export type Read = (path?: string, fields?: Fields, method?: string, host?: string, sni?: string, localAddress?: string) => Promise<Reply>;
 
 const ip = "192.0.2.1", name = "upstream.test", origin = "https://page.example";
 const post = "0x" + "ab".repeat(32), feed = "/api/feed", live = "/api/public/live/" + post;
@@ -205,11 +205,6 @@ export async function phoneReads(f: Awaited<ReturnType<typeof ingressFixture>>, 
     for (const response of await Promise.all(reads)) assert.equal(response.status, 200);
     assert.equal((await read(feed)).status, 200);
   });
-  await check("ordinary named header budget", async () => {
-    // Stripped at the proxy so this tests the listener, not Node's own limit.
-    const response = await read("/", { Forwarded: "z".repeat(32768) }, "GET", name, name);
-    assert.equal(response.body, "named page");
-  });
   await check("large public representations", async () => {
     const large = await read("/api/media/feed?video=large");
     assert.equal(large.status, 200);
@@ -312,9 +307,27 @@ export async function phoneReads(f: Awaited<ReturnType<typeof ingressFixture>>, 
   if (errors.length) throw new AggregateError(errors, "phone read contract");
 }
 
-// The adapted timeout in this launch is 150 ms. Both halves of a named
-// transfer must still be able to pause longer than that.
-export async function namedTransfer(f: Awaited<ReturnType<typeof ingressFixture>>, namedCa: Buffer) {
+// Start each comparison on a fresh proxy before it has contacted the application.
+// Count upstream TLS handshakes even if Node refuses a header before dispatch.
+export async function namedTransfer(f: Awaited<ReturnType<typeof ingressFixture>>, namedCa: Buffer, read: Read) {
+  const fields = (headers: IncomingHttpHeaders) => {
+    const { date, "alt-svc": protocols, ...rest } = headers;
+    return rest;
+  };
+  f.setApplicationHandler((_req, res) => { res.end("named page"); });
+  const probe = async (kib: number) => {
+    const before = f.handshakes(), calls = f.requests();
+    const reply = await read("/", { Forwarded: "z".repeat(kib * 1024) }, "GET", name, name);
+    return { status: reply.status, body: reply.body, headers: fields(reply.headers),
+      connections: f.handshakes() - before, calls: f.requests() - calls };
+  };
+  const large = await probe(32), small = await probe(12);
+  assert.equal(small.status, 200);
+  assert.equal(small.body, "named page");
+  assert.equal(small.calls, 1);
+  assert(large.connections + small.connections > 0);
+
+  // Both pauses exceed the 150 ms write deadline on the phone route.
   f.setApplicationHandler(async (req, res) => {
     assert.equal(req.headers.host, name);
     let body = "";
@@ -335,4 +348,5 @@ export async function namedTransfer(f: Awaited<ReturnType<typeof ingressFixture>
   let body = "";
   for await (const chunk of response) body += chunk;
   assert.equal(body, "upload reply");
+  return { large, small, transfer: { status: response.statusCode, body, headers: fields(response.headers) } };
 }
