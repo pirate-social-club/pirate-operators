@@ -2568,6 +2568,68 @@ test("registrar Handshake readback requires fresh independent delegation and the
   await verify(reader);
   assert.equal(requests.length, 2);
   assert.equal(requests[0], requests[1]);
+  await t.test("the same IPv6 peer may use expanded notation, a different address cannot", async () => {
+    const expanded = "0:0:0:0:0:0:0:1";
+    ports.set(expanded, ports.get("::1")!);
+    await verify(createHnsInstallationReader({ ...input, ipv6: expanded }));
+    assert.equal(requests.length, 4);
+    put(hostname + ".", types.AAAA, encodeAAAA("::2"));
+    try {
+      // Deliver the same valid certificate from ::1 when ::2 was required.
+      ports.set("::2", ports.get("::1")!);
+      await refused(createHnsInstallationReader({ ...input, ipv6: "::2", connectTls(options) {
+        return input.connectTls({ ...options, host: options.host === "::2" ? "::1" : options.host });
+      } }));
+    } finally {
+      put(hostname + ".", types.AAAA, encodeAAAA("::1"));
+    }
+  });
+
+  for (const failure of ["caller cancellation", "one malformed TCP answer"]) {
+    await t.test(failure + " closes all outstanding DNS sockets", async (t) => {
+      const host = "127.0.0.1";
+      const open = new Set<import("node:net").Socket>();
+      const udpPorts = new Set<number>();
+      const tcp = createTcpServer(socket => {
+        open.add(socket);
+        socket.on("close", () => open.delete(socket));
+        socket.resume();
+      });
+      tcp.listen(0, host);
+      await once(tcp, "listening");
+      const address = tcp.address();
+      assert.ok(address && typeof address !== "string");
+      const udp = dgram.createSocket("udp4");
+      t.after(() => {
+        for (const socket of open) socket.destroy();
+        tcp.close();
+        udp.close();
+      });
+      udp.on("message", (_, peer) => udpPorts.add(peer.port));
+      udp.bind(address.port, host);
+      await once(udp, "listening");
+      const pending = createHnsInstallationReader({ ...input, authorities: [{ ns, host, port: address.port }] });
+      const stop = new AbortController();
+      const result = refused((url, init) => pending(url, { ...init, signal: stop.signal }));
+      const until = Date.now() + 2000;
+      while ((open.size < 6 || udpPorts.size < 6) && Date.now() < until) await delay(10);
+      assert.equal(open.size, 6);
+      assert.equal(udpPorts.size, 6);
+      if (failure === "caller cancellation") stop.abort();
+      else [...open][0]!.write(Buffer.alloc(2));
+      await result;
+      const end = Date.now() + 1000;
+      while (open.size && Date.now() < end) await delay(10);
+      assert.equal(open.size, 0);
+      // A silent UDP peer sees no FIN. Reclaim each query's local port.
+      for (const port of udpPorts) {
+        const probe = dgram.createSocket("udp4");
+        probe.bind(port);
+        await once(probe, "listening");
+        probe.close();
+      }
+    });
+  }
   await refused(createHnsInstallationReader({ ...input, connectTls(options) {
     tip = "b".repeat(64);
     return input.connectTls(options);
