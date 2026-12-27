@@ -490,14 +490,14 @@ export class MediaAttemptController {
       return this.missing(active);
     const settled = settles(command, error.code);
     const hold = !settled && notSignedIn(error);
-    // Only these mounted write checks prove the first PUT was refused
-    // before reading its body. Reconnecting alone must not send it.
-    const refusedBeforeBody = command === "upload" && !priorUnknown && (
+    // These direct guard replies precede upload or retry processing.
+    // They cannot settle an earlier send whose reply was lost.
+    const refusedBeforeDispatch = !priorUnknown && (command === "upload" || command === "retry") && (
       (error.status === 401 && error.code === "session_required") ||
       (error.status === 403 && error.code === "csrf_required") ||
       (error.status === 409 && error.code === "media_account_changed")
     );
-    const uncertain = (priorUnknown && !settled) || (hold && !refusedBeforeBody);
+    const uncertain = (priorUnknown && !settled) || (hold && !refusedBeforeDispatch);
     if (hold || settled || definitive(error))
       await this.update(
         (current) => ({
