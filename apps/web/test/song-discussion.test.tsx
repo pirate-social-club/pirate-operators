@@ -5,6 +5,7 @@ import { createSignal, flush } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
 import type { CommunitySessionView, PublicSongView } from "../src/api-contract.ts";
 import { setSessionRecheck } from "../src/live/session-recheck.ts";
+import { createSongVerification } from "../src/shell/song-verification.tsx";
 import { CommunityPages } from "../src/shell/community-pages.tsx";
 
 const communityId = "0x" + "1".repeat(64);
@@ -224,9 +225,9 @@ test.each([false, true])("verify after a lost comment response before retrying t
   expect(writes).toEqual(refused ? [writes[0], writes[0], writes[0]] : [writes[0], writes[0]]);
 });
 
-// Returning to a reply can require a new proof after its parent has gone.
+// Returning to a reply must not require proof just to recover the text.
 // Switching viewers must hide both drafts, and verification must never post.
-test("a missing parent keeps the same viewer’s unsent reply through verification", async () => {
+test("a missing parent keeps the same viewer’s unsent reply before verification", async () => {
   const authorId = "0x" + "7".repeat(64);
   const account = { authorId, csrf: "first" } as CommunitySessionView;
   const [viewer, setViewer] = createSignal(account);
@@ -271,10 +272,8 @@ test("a missing parent keeps the same viewer’s unsent reply through verificati
   access = "verify";
   setViewer({ ...account, csrf: "returned" });
   flush();
-  await vi.waitFor(() => expect(action("Join to comment")?.disabled).toBe(false));
-  action("Join to comment")!.click();
-  await vi.waitFor(() => expect(verify).toHaveBeenCalledOnce());
   await vi.waitFor(() => expect(input("reply")?.value).toBe("Keep this reply"));
+  expect(verify).not.toHaveBeenCalled();
   expect(host.textContent).toContain("You can copy your reply.");
   expect(host.querySelector<HTMLButtonElement>('button[aria-label="Send reply"]')?.disabled).toBe(true);
   action("Cancel")!.click();
@@ -438,4 +437,239 @@ test("a changed viewer on an obsolete More response leaves the current song alon
   expect(more()?.disabled).toBe(false);
   expect(check).not.toHaveBeenCalled();
   expect(writes).toEqual([]);
+});
+
+// Drive the route, sheet and authenticated requests together. The only proof
+// source here is a held response from the simulated engagement endpoint.
+test.each(["root", "reply", "cancel", "cancel 401", "removed", "revoked", "expired", "new session", "disabled"])(
+  "first song comment with scoped verification: %s", async outcome => {
+    const authorId = "0x" + crypto.randomUUID().replaceAll("-", "").repeat(2);
+    const [viewer, setViewer] = createSignal({ authorId, csrf: "first" } as CommunitySessionView);
+    const parent = { id: "b".repeat(64), parentId: null, authorId, handle: "member", createdAt: 1800000000000,
+      body: "First verse", score: 0, viewerVote: null, voteVersion: 0, moderation: null };
+    const reply = outcome === "reply" || outcome === "removed";
+    const check = vi.fn(async () => {});
+    setSessionRecheck(check);
+    const requests: { path: string; body: Record<string, unknown>; csrf: string | null }[] = [];
+    const events: string[] = [];
+    let access = "verify", removed = false, member = false;
+    let finish!: (response: Response) => void;
+    const proof = new Promise<Response>(resolve => { finish = resolve; });
+    const transport: typeof fetch = async (path, options) => {
+      if (options?.method === "POST") {
+        const body = JSON.parse(String(options.body));
+        requests.push({ path: String(path), body, csrf: new Headers(options.headers).get("x-csrf-token") });
+        events.push(body.verification ?? "send");
+        if (body.verification === "open")
+          return Response.json(member ? { state: "complete" } : { state: "pending", launchUrl: "unused" });
+        if (body.verification === "poll") return proof;
+        if (body.verification === "cancel")
+          return Response.json({ state: "cancelled" }, { status: outcome === "cancel 401" ? 401 : 200 });
+        member = true;
+        return Response.json({ requestId: body.requestId, targetId: "c".repeat(64) });
+      }
+      events.push("read " + access);
+      return Response.json({ communityId, postId, viewer: { authorId, access }, score: 0,
+        viewerVote: null, voteVersion: 0, comments: removed ? [] : [parent], commentCount: removed ? 0 : 1, nextCursor: null });
+    };
+    vi.stubGlobal("fetch", transport);
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => {
+      const verification = outcome === "disabled" ? undefined : createSongVerification({ device: "desktop", transport });
+      return <>
+        <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+          feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+          study karaoke publisher={false} canSignIn rewards={false} offers={null} session={viewer()}
+          integrations={{ version: 1, verifySongEngagement: verification?.verify }}
+          context={() => { throw new Error("unexpected feature"); }}
+          onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+        {verification && <verification.Sheet />}
+      </>;
+    }, host);
+    const input = () => host.querySelector<HTMLInputElement>('input[aria-label^="Add a "]');
+    const button = (label: string) => host.querySelector<HTMLButtonElement>('button[aria-label="' + label + '"]')!;
+    const dialog = () => document.querySelector('[role="dialog"]');
+    const fill = (value: string) => {
+      input()!.value = value;
+      input()!.dispatchEvent(new Event("input", { bubbles: true }));
+      flush();
+    };
+    await vi.waitFor(() => expect(host.textContent).toContain("First verse"));
+    if (outcome === "disabled") {
+      expect(input()).toBeNull();
+      expect(button("Upvote").disabled).toBe(true);
+      expect(requests).toEqual([]);
+      return;
+    }
+    await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
+    fill("  Root draft  ");
+    if (reply) {
+      [...host.querySelectorAll("button")].find(item => item.textContent.trim() === "Reply")!.click();
+      await vi.waitFor(() => expect(input()?.getAttribute("aria-label")).toBe("Add a reply"));
+      fill("  Reply draft  ");
+    }
+    expect(requests).toEqual([]);
+    const send = button(reply ? "Send reply" : "Send comment");
+    send.click();
+    send.click();
+    await vi.waitFor(() => expect(dialog()?.textContent).toContain("Waiting"));
+    await vi.waitFor(() => expect(requests).toHaveLength(2));
+    const command = { kind: "comment", parentId: reply ? parent.id : null, body: reply ? "Reply draft" : "Root draft",
+      communityId, authorId, requestId: requests[0]!.body.requestId };
+    expect(command.requestId).toEqual(expect.any(String));
+    const expected = (body: object) => ({ path: "/api/posts/" + postId + "/engagement", body, csrf: "first" });
+    expect(requests).toEqual(["open", "poll"].map(verification => expected({ ...command, verification })));
+    if (outcome.startsWith("cancel")) {
+      [...dialog()!.querySelectorAll("button")].find(item => item.textContent.trim() === "Cancel")!.click();
+      await vi.waitFor(() => expect(requests[2]).toEqual(expected({ ...command, verification: "cancel" })));
+    }
+    if (outcome === "new session") {
+      setViewer({ authorId, csrf: "second" } as CommunitySessionView);
+      flush();
+    }
+    removed = outcome === "removed";
+    access = outcome === "revoked" ? "blocked" : "verified";
+    finish(Response.json({ state: "complete" }, { status: outcome === "expired" ? 401 : 200 }));
+    await vi.waitFor(() => expect(dialog()).toBeNull());
+    if (outcome === "root" || outcome === "reply") {
+      await vi.waitFor(() => expect(input()?.value).toBe(reply ? "  Root draft  " : ""));
+      expect(events).toEqual(["read verify", "open", "poll", "read verified", "send", "read verified"]);
+      expect(requests[2]).toEqual(expected(command));
+      await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
+      fill("Later comment");
+      button("Send comment").click();
+      await vi.waitFor(() => expect(input()?.value).toBe(""));
+      expect(events.filter(event => event === "poll")).toHaveLength(1);
+      expect(events.filter(event => event === "send")).toHaveLength(2);
+      expect(requests.at(-1)?.body).toMatchObject({ kind: "comment", body: "Later comment" });
+      expect(requests.at(-1)?.body.requestId).not.toBe(command.requestId);
+    } else {
+      const expired = outcome === "expired" || outcome === "cancel 401";
+      if (expired) await vi.waitFor(() => expect(check).toHaveBeenCalledOnce());
+      if (outcome === "revoked") await vi.waitFor(() => expect(host.textContent).toContain("You can’t vote"));
+      if (expired || outcome === "revoked") expect(input()).toBeNull();
+      else {
+        await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
+        expect(input()?.value).toBe(reply ? "  Reply draft  " : "  Root draft  ");
+        if (removed) expect(button("Send reply").disabled).toBe(true);
+      }
+      expect(events).not.toContain("send");
+    }
+  },
+);
+
+// Dispatch the form itself so a disabled button cannot hide a second submit.
+// Hold each response independently, including a poll that ignores dismissal.
+test.each(["active member", "dismiss then edit"])("one comment across concurrent submits: %s", async scenario => {
+  const authorId = "0x" + crypto.randomUUID().replaceAll("-", "").repeat(2);
+  const session = { authorId, csrf: "fixture" } as CommunitySessionView;
+  function hold() {
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    return { pending, release };
+  }
+  const poll = hold(), open = hold(), readback = hold(), write = hold(), refresh = hold();
+  let member = scenario === "active member";
+  const steps: string[] = [];
+  const requests: Record<string, unknown>[] = [];
+  const comments: object[] = [];
+  const transport: typeof fetch = async (_path, options) => {
+    if (options?.method === "POST") {
+      const command = JSON.parse(String(options.body));
+      requests.push(command);
+      steps.push(command.verification ?? "send");
+      if (command.verification === "open") {
+        if (!member) return Response.json({ state: "pending" });
+        await open.pending;
+        return Response.json({ state: "complete" });
+      }
+      if (command.verification === "poll") {
+        await poll.pending;
+        return Response.json({ state: "complete" });
+      }
+      if (command.verification === "cancel") return Response.json({ state: "cancelled" });
+      await write.pending;
+      const id = String(comments.length + 1);
+      comments.push({ id, parentId: null, authorId, handle: null, createdAt: 1800000000000,
+        body: command.body, score: 0, viewerVote: null, voteVersion: 0, moderation: null });
+      return Response.json({ requestId: command.requestId, targetId: id });
+    }
+    if (requests.length) {
+      steps.push(comments.length ? "refresh" : "readback");
+      await (comments.length ? refresh : readback).pending;
+    }
+    return Response.json({ communityId, postId, viewer: { authorId, access: member ? "verified" : "verify" },
+      score: 0, viewerVote: null, voteVersion: 0, comments, commentCount: comments.length, nextCursor: null });
+  };
+  vi.stubGlobal("fetch", transport);
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => {
+    const verification = createSongVerification({ device: "desktop", transport });
+    return <>
+      <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+        feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+        study karaoke publisher={false} canSignIn rewards={false} offers={null} session={session}
+        integrations={{ version: 1, verifySongEngagement: verification.verify }}
+        context={() => { throw new Error("unexpected feature"); }}
+        onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+      <verification.Sheet />
+    </>;
+  }, host);
+  const input = () => host.querySelector<HTMLInputElement>('input[aria-label="Add a comment"]')!;
+  const submit = () => input().form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  const fill = (value: string) => {
+    input().value = value;
+    input().dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+  };
+  const locked = () => {
+    flush();
+    expect(input().readOnly).toBe(true);
+    expect(input().form!.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true);
+  };
+  await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
+  if (!member) {
+    fill("Unsent draft");
+    submit();
+    submit();
+    await vi.waitFor(() => expect(steps).toEqual(["open", "poll"]));
+    locked();
+    const close = () => document.querySelector<HTMLButtonElement>('[role="dialog"] button[aria-label="Close"]');
+    await vi.waitFor(() => expect(close()).not.toBeNull());
+    close()!.click();
+    await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
+    expect(steps).toEqual(["open", "poll", "cancel"]);
+    expect(input().value).toBe("Unsent draft");
+    member = true;
+  }
+  const previous = requests.length;
+  fill("Only this comment");
+  submit();
+  submit();
+  await vi.waitFor(() => expect(steps.slice(previous)).toEqual(["open"]));
+  locked();
+  open.release();
+  await vi.waitFor(() => expect(steps.at(-1)).toBe("readback"));
+  poll.release();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  locked();
+  submit();
+  readback.release();
+  await vi.waitFor(() => expect(steps.at(-1)).toBe("send"));
+  locked();
+  submit();
+  write.release();
+  await vi.waitFor(() => expect(steps.at(-1)).toBe("refresh"));
+  locked();
+  refresh.release();
+  await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
+  expect(input().value).toBe("");
+  expect(steps.slice(previous)).toEqual(["open", "readback", "send", "refresh"]);
+  const command = { kind: "comment", body: "Only this comment", parentId: null,
+    authorId, communityId, requestId: requests[previous]!.requestId };
+  expect(command.requestId).toEqual(expect.any(String));
+  if (previous) expect(command.requestId).not.toBe(requests[0]!.requestId);
+  expect(requests.slice(previous)).toEqual([{ ...command, verification: "open" }, command]);
+  expect(comments).toHaveLength(1);
+  expect(host.textContent).toContain("Only this comment");
 });
