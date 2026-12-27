@@ -12,10 +12,10 @@ import {
 import {
   exactCatalogFile,
   type CatalogFile,
-  type RecognitionCatalog,
   type Recording,
   type VerifiedPublication,
 } from "./model.ts";
+import type { ReplayCatalog } from "./catalog-provider.ts";
 import { definitelyRefused } from "./operator-recovery.ts";
 import { isOfCommunity, markCommunity, ofCommunity, uploadOutcome, type FileFault } from "./provider-answers.ts";
 import { CHECK_REPEATED, RecognitionStore, SERVICE_FAILING, UPLOAD_REPEATED } from "./store.ts";
@@ -56,7 +56,7 @@ export interface EnrollmentAttemptScope {
   verifyFreshAuthority(): Promise<void>;
 }
 export interface EnrollmentDependencies {
-  catalog: RecognitionCatalog;
+  catalog: ReplayCatalog;
   /** Optional attempt-scoped factory reusing one opening configuration read
    * across intermediate host/signature checks and verifying fresh uncached
    * authority before dispatch commit. */
@@ -299,13 +299,44 @@ export async function advanceEnrollment(
         return "deleted" as const;
       };
       const expired = () => store.now() - ended.at >= REMOVAL_GIVEN_UP_AFTER_MS;
-      if (expired()) return await leave();
-
       const history = () => store.cleanupFiles(r!, deps.catalog, enrollment);
-      const { missing, removed, lastTried } = await history();
+      const initial = await history();
+      const { missing, removed, lastTried } = initial;
+      const primary = r.provider_file_id, attempted = new Set<string>();
+      const finish = async (saved: typeof initial, unproven = false) => {
+        const pending = () => expired() ? leave() : "waiting" as const;
+        const { accounted, unresolved } = saved;
+        if (saved.missing.size || unresolved) return pending();
+        const { last, possibleUploads } = await store.uploadHistory(r!);
+        // A definite refusal settles only its own send, whether the service
+        // or the file was at fault. A conflict may still have stored a file.
+        const receipt = last?.receipt;
+        const outcome = receipt && uploadOutcome(receipt);
+        const definite = receipt && (outcome === "refused" || outcome === "rejected") && definitelyRefused(receipt);
+        const refusedRetry = possibleUploads.length > 0 && definite;
+        if (possibleUploads.length > 1 || refusedRetry) {
+          if (possibleUploads.some(attempt => !accounted.has(attempt))) return pending();
+        }
+        // Releasing the gate cannot settle a conflict, even after all
+        // visible files are gone. Preserve the fallback for unclear failures.
+        if ((outcome === "rejected" && !definite) ||
+          (!primary && ended.reason === "catalog_unclear" && !refusedRetry))
+          return await leave();
+        if (unproven || removed.size < possibleUploads.length)
+          return ended.reason === "withdrawn" || removed.size ? pending() : await leave();
+        r = await store.transition(r!, "deleted", { fileId: primary });
+        return "deleted" as const;
+      };
+      if (expired()) {
+        // No provider request at expiry. Replay the same confirmation and
+        // dispatch checks as a live cleanup, including any unanswered files.
+        if (!initial.confirmation || (primary && !removed.has(primary)) ||
+          [...lastTried.keys()].some(fileId => !removed.has(fileId)) ||
+          !deps.catalog.confirmsRemoval?.(r, initial.confirmation, enrollment)) return await leave();
+        return await finish(initial);
+      }
       // A failed response leaves just this ID open. Each additional file
       // still needs its own current marker, authorization and live claim.
-      const primary = r.provider_file_id, attempted = new Set<string>();
       const remove = async (fileId: string) => {
         if (removed.has(fileId) || attempted.has(fileId)) return;
         attempted.add(fileId);
@@ -364,27 +395,7 @@ export async function advanceEnrollment(
       if (rest.outcome !== "none" || missing.size) return "waiting";
       // Replay both fresh pages too. A mixed listing may have shown a
       // matching sibling that disappeared before confirmation.
-      const { accounted, unresolved } = await history();
-      if (unresolved) return "waiting";
-      const { last, possibleUploads } = await store.uploadHistory(r);
-      // A definite refusal settles only its own send, whether the service
-      // or the file was at fault. A conflict may still have stored a file.
-      const receipt = last?.receipt;
-      const outcome = receipt && uploadOutcome(receipt);
-      const definite = receipt && (outcome === "refused" || outcome === "rejected") && definitelyRefused(receipt);
-      const refusedRetry = possibleUploads.length > 0 && definite;
-      if (possibleUploads.length > 1 || refusedRetry) {
-        if (possibleUploads.some(attempt => !accounted.has(attempt))) return "waiting";
-      }
-      // Releasing the gate cannot settle a conflict, even after all
-      // visible files are gone. Preserve the fallback for unclear failures.
-      if ((outcome === "rejected" && !definite) ||
-        (!primary && ended.reason === "catalog_unclear" && !refusedRetry))
-        return await leave();
-      if (rest.unproven || removed.size < possibleUploads.length)
-        return ended.reason === "withdrawn" || removed.size ? "waiting" : await leave();
-      r = await store.transition(r, "deleted", { fileId: primary });
-      return "deleted";
+      return await finish(await history(), rest.unproven);
     }
     if (r.state === "pending" && await store.uploadPaused(r)) return "waiting";
     if (r.state === "pending" || r.state === "upload_unknown") {

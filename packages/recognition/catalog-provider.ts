@@ -9,6 +9,7 @@ import {
   type ProviderTransport,
 } from "../moderation/provider-http.ts";
 import {
+  type CatalogEnrollment,
   type CatalogFile,
   type CatalogLookup,
   type RecognitionCatalog,
@@ -37,10 +38,14 @@ function listedEnrollment(value: unknown): number | null {
   return typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : null;
 }
 
+export interface ReplayCatalog extends RecognitionCatalog {
+  confirmsRemoval?(r: Recording, receipt: ProviderResponse, enrollment: CatalogEnrollment): boolean;
+}
+
 /** Fresh release catalog only. No bucket discovery, provisioning, import or fallback. */
 export function acrCatalog(
   options: CatalogProviderOptions,
-): RecognitionCatalog {
+): ReplayCatalog {
   const namespace = bytes32(options.namespace),
     origin = new URL(options.origin);
   insist(
@@ -90,15 +95,15 @@ export function acrCatalog(
       (receipt) => options.received(kind, r, receipt),
     );
   };
+  const matches = (r: Recording, meta?: Record<string, unknown>) =>
+    meta?.namespace === namespace && meta.recording_id === r.recording_id && meta.audio_sha256 === r.audio_sha256;
   const decode = (r: Recording, input: unknown): CatalogFile => {
     const v = object(input),
       meta = object(v.user_defined);
     insist(
       v.title === title(r) &&
         String(v.bucket_id) === options.bucketId &&
-        meta.namespace === namespace &&
-        meta.recording_id === r.recording_id &&
-        meta.audio_sha256 === r.audio_sha256 &&
+        matches(r, meta) &&
         /^[1-9][0-9]*$/.test(String(v.id)) &&
         typeof v.acr_id === "string" &&
         v.acr_id.length > 0 &&
@@ -137,7 +142,41 @@ export function acrCatalog(
     const meta = row.user_defined as Record<string, unknown> | undefined;
     const foreign = different(meta?.namespace, namespace) || different(meta?.recording_id, r.recording_id) ||
       different(meta?.audio_sha256, r.audio_sha256);
-    return { fileId: String(row.id), foreign };
+    return { fileId: String(row.id), foreign, marker: matches(r, meta) ? meta : undefined };
+  };
+  const lookup = (r: Recording, response: ProviderResponse, { current, earlier }: CatalogEnrollment): CatalogLookup => {
+    if (response.status === 429 || response.status >= 500)
+      return { outcome: "retryable" };
+    const data = providerJson(response),
+      listed = data.data;
+    insist(Array.isArray(listed), "recognition_catalog_listing_invalid", 503);
+    const meta = data.meta === undefined ? null : object(data.meta),
+      links = data.links === undefined ? null : object(data.links),
+      // Other rows can share the title. Only the full marker proves a file ours.
+      marked = markedFiles(r, listed),
+      known = marked.find(({ file }) => file.fileId === r.provider_file_id);
+    if (known) return { outcome: "exact", file: known.file };
+    // Event IDs are global. Only an earlier enrollment of this recording
+    // can rule out a title that otherwise looks like the current upload.
+    const old = new Set(marked.filter((m) => m.enrollment !== null && earlier.has(m.enrollment)).map((m) => m.row)),
+      rows = listed.filter((row) => !old.has(row)),
+      own = marked.filter((m) => m.enrollment === current).map((m) => m.file);
+    if (
+      listed.length >= PER_PAGE ||
+      data.next_page_url ||
+      links?.next ||
+      (typeof meta?.last_page === "number" && meta.last_page > 1) ||
+      (typeof data.last_page === "number" && data.last_page > 1)
+    )
+      return { outcome: "ambiguous", files: own };
+    const exact = rows.filter((v) => object(v).title === title(r) &&
+      (r.state !== "deleting" || !sibling(r, v)?.foreign));
+    if (exact.length === 0) return { outcome: "none" };
+    if (exact.length !== 1)
+      return own.length === 1
+        ? { outcome: "exact", file: own[0]! }
+        : { outcome: "ambiguous", files: own };
+    return own.length === 1 ? { outcome: "exact", file: own[0]! } : { outcome: "none", unproven: true };
   };
   return {
     receiptCopies(kind, r, receipt) {
@@ -149,16 +188,27 @@ export function acrCatalog(
       const marked = markedFiles(r, rows);
       const copies = marked.map(m => ({ fileId: m.file.fileId, enrollment: m.enrollment, uploadAttempt: m.uploadAttempt }));
       if (kind !== "receipt:lookup" || marked.length === rows.length) return copies;
-      // A title can identify a possible sibling, never a dispatch or a
-      // removable file. Never return these IDs as marked files or uploads.
+      // A marker survives missing processing fields. It can prove an
+      // obligation here, but only find() can select a file for removal.
       const decoded = new Set(marked.map(m => m.row));
-      const unmarked = rows.flatMap(row => {
+      const partial = rows.flatMap(row => {
         const match = !decoded.has(row) && sibling(r, row);
-        return match ? [{ ...match, enrollment: null, uploadAttempt: null, unmarked: true }] : [];
+        if (!match) return [];
+        const { fileId, foreign, marker } = match;
+        return [{ fileId, foreign, unmarked: !marker, enrollment: listedEnrollment(marker?.enrollment),
+          uploadAttempt: listedEnrollment(marker?.upload_attempt) }];
       });
-      return [...copies, ...unmarked];
+      return [...copies, ...partial];
     },
-    async find(r, signal, beforeSend, { current, earlier }): Promise<CatalogLookup> {
+    confirmsRemoval(r, receipt, enrollment) {
+      try {
+        const result = lookup({ ...r, provider_file_id: null }, receipt, enrollment);
+        return result.outcome === "none" && !result.unproven;
+      } catch {
+        return false;
+      }
+    },
+    async find(r, signal, beforeSend, enrollment): Promise<CatalogLookup> {
       const url = new URL(base);
       url.search = new URLSearchParams({
         search: title(r),
@@ -175,38 +225,7 @@ export function acrCatalog(
         signal,
         beforeSend,
       );
-      if (response.status === 429 || response.status >= 500)
-        return { outcome: "retryable" };
-      const data = providerJson(response),
-        listed = data.data;
-      insist(Array.isArray(listed), "recognition_catalog_listing_invalid", 503);
-      const meta = data.meta === undefined ? null : object(data.meta),
-        links = data.links === undefined ? null : object(data.links),
-        // Other rows can share the title. Only the full marker proves a file ours.
-        marked = markedFiles(r, listed),
-        known = marked.find(({ file }) => file.fileId === r.provider_file_id);
-      if (known) return { outcome: "exact", file: known.file };
-      // Event IDs are global. Only an earlier enrollment of this recording
-      // can rule out a title that otherwise looks like the current upload.
-      const old = new Set(marked.filter((m) => m.enrollment !== null && earlier.has(m.enrollment)).map((m) => m.row)),
-        rows = listed.filter((row) => !old.has(row)),
-        own = marked.filter((m) => m.enrollment === current).map((m) => m.file);
-      if (
-        listed.length >= PER_PAGE ||
-        data.next_page_url ||
-        links?.next ||
-        (typeof meta?.last_page === "number" && meta.last_page > 1) ||
-        (typeof data.last_page === "number" && data.last_page > 1)
-      )
-        return { outcome: "ambiguous", files: own };
-      const exact = rows.filter((v) => object(v).title === title(r) &&
-        (r.state !== "deleting" || !sibling(r, v)?.foreign));
-      if (exact.length === 0) return { outcome: "none" };
-      if (exact.length !== 1)
-        return own.length === 1
-          ? { outcome: "exact", file: own[0]! }
-          : { outcome: "ambiguous", files: own };
-      return own.length === 1 ? { outcome: "exact", file: own[0]! } : { outcome: "none", unproven: true };
+      return lookup(r, response, enrollment);
     },
     async upload(r, audio, signal, dispatch, enrollment) {
       insist(r.namespace === namespace, "recognition_namespace_mismatch", 403);

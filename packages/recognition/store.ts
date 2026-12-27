@@ -433,8 +433,12 @@ export class RecognitionStore {
     const missing = new Set<string>(), removed = new Set<string>();
     const uncertain = new Set<string>(), earlier = new Set<string>(), unmarked = new Set<string>();
     const lastTried = new Map<string, number>(), dispatch = new Map<string, number | null>();
+    let confirmation: ProviderResponse | undefined;
     for (const row of results) {
       const { attempt, copies, fileId, receipt, trying } = JSON.parse(row.evidence_json);
+      // Only the last listing after an acknowledgement can confirm cleanup.
+      // Another attempt or receipt invalidates the earlier confirmation.
+      confirmation = removed.size && row.kind === "receipt:lookup" ? receipt : undefined;
       if (row.kind === "receipt:lookup" || row.kind === "receipt:upload") {
         // The answer can survive a stop before selection. Its file is still
         // owed even if the marker disagrees with the send or another answer.
@@ -474,7 +478,7 @@ export class RecognitionStore {
     // for unresolved siblings. A lone title retains its usual failure path.
     if (removed.size) for (const id of unmarked) uncertain.add(id);
     const unresolved = [...uncertain].some(id => !earlier.has(id) && !removed.has(id));
-    return { missing, removed, lastTried, accounted, unresolved };
+    return { missing, removed, lastTried, accounted, unresolved, confirmation };
   }
   uploadOver(sentAt: number) {
     return this.now() - sentAt >= LONGEST_PAUSE_MS;
