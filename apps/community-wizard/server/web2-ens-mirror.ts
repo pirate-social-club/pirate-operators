@@ -184,6 +184,8 @@ interface PersistedEnsMirrorJournal {
     startedAt: number;
     unresolved?: { rootCid: string; pin: string; startedAt: number };
     pending: boolean;
+    // Only the target disagreed. Any separate pendingWrite still stands.
+    observedOnly?: true;
   };
   published: {
     ipns: string;
@@ -381,6 +383,7 @@ export function savedEnsMirror(raw: unknown): PersistedEnsMirrorJournal {
     const entry = object(row.transition);
     const { fromPin, toPin, startedAt, pending } = entry;
     exact(entry, ["from", "fromPin", "to", "toPin", "startedAt", "pending",
+      ...(entry.observedOnly === true ? ["observedOnly"] : []),
       ...(entry.unresolved !== undefined ? ["unresolved"] : [])]);
     const from = canonicalBareCid(entry.from, changed);
     const to = canonicalBareCid(entry.to, changed);
@@ -392,6 +395,10 @@ export function savedEnsMirror(raw: unknown): PersistedEnsMirrorJournal {
         (published.rootCid === to && publicationPin === toPin && (!pendingWrite || pendingWrite.rootCid === to))),
       changed, 503);
     transition = { from, fromPin, to, toPin, pending, startedAt: startedAt as number };
+    if (entry.observedOnly === true) {
+      insist(pending && published.rootCid === to, changed, 503);
+      transition.observedOnly = true;
+    }
     if (entry.unresolved !== undefined) {
       const earlier = object(entry.unresolved);
       exact(earlier, ["rootCid", "pin", "startedAt"]);
@@ -732,7 +739,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
 
   // Only a publication made under its verified policy can authorize the
   // two-page path. Never derive the old pin from whatever is installed now.
-  async function verifyPages(switching: boolean, options: { checkArchive?: boolean; confirmKept?: boolean } = {}) {
+  async function verifyPages(switching: boolean, options: { checkArchive?: boolean } = {}) {
     const pages = input.listenerPolicies;
     const pending = state.pendingWrite;
     const first = guardStartingTarget();
@@ -800,8 +807,10 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
       const { receipt: original, ensConfig: previous } = old.admission;
       // Cancelling a return signs the destination that stayed published.
       // The source still has to match the transition's independent fromPin.
-      if (options.confirmKept) {
-        insist(approved?.keepPublished === true && approved.action === "previous" &&
+      const change = installedTransition();
+      if (approved?.keepPublished) {
+        insist(approved.keepPublished === true && approved.action === "previous" &&
+          change && published.rootCid === change.to && approved.from.rootCid === original.rootCid &&
           approved.to.file === installed.admissionFile &&
           approved.to.carSha256 === receipt.carSha256 && approved.to.sourceCommit === receipt.sourceCommit &&
           approved.to.releaseManifestSha256 === receipt.releaseManifestSha256 &&
@@ -810,7 +819,6 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
           approved.publicationPin === current.pin(published.ipns) &&
           approved.publicationPin === state.publicationPin, INVALID_POLICY, 409);
       } else if (approved) insist(old.pin(published.ipns) === approved.publicationPin, INVALID_POLICY, 409);
-      const change = installedTransition();
       const confirmed = original.rootCid === published.rootCid ? original : receipt;
       insist(old.identity === current.identity && old.pin(published.ipns) === (change?.fromPin ?? state.publicationPin) &&
         original.rootCid === (change?.from ?? published.rootCid) &&
@@ -842,8 +850,9 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
   }
 
   function withTargetConflict(): PersistedEnsMirrorJournal {
+    if (state.transition?.pending) return state;
     return state.transition
-      ? { ...state, transition: { ...state.transition, pending: true } }
+      ? { ...state, transition: { ...state.transition, pending: true, observedOnly: true } }
       : { ...state, targetConflict: true };
   }
 
@@ -866,7 +875,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
       const waiting = receipt.rootCid !== destination;
       insist(!waiting || published.rootCid === destination, INVALID_POLICY, 409);
       const samePage = published.rootCid === receipt.rootCid;
-      await verifyPages(confirmCurrent || !samePage, { confirmKept: confirmCurrent && samePage });
+      await verifyPages(confirmCurrent || !samePage);
       const path = await input.ipnsCredential.useIpnsToken(async token => {
         if (confirmCurrent) insist(await holdsPin(published.rootCid, token, input.fetcher ?? fetch) === "held", UNCONFIRMED, 409);
         return readEnsListenerTarget({ token, expectedIpns: published.ipns, keyLabel: ensConfig.keyLabel, fetcher: input.fetcher });
@@ -894,7 +903,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
       if (destinationPin) {
         insist(published && publicationPin && ipns === published.ipns, INVALID_POLICY, 409);
         const transition = installedTransition();
-        next.transition = transition ? { ...transition, pending: true } : {
+        next.transition = transition ? { ...transition, pending: true, observedOnly: undefined } : {
           from: published.rootCid, fromPin: publicationPin, to: rootCid, toPin: destinationPin,
           startedAt: clock(), pending: true,
           unresolved: state.transition?.unresolved ?? (pendingWrite && {
@@ -902,7 +911,10 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
           }),
         };
         if (!transition) next.pendingWrite = undefined;
-      } else {
+      }
+      // A manual refresh of the published destination also reserves a new
+      // write, even when an earlier renewal already succeeded.
+      if (!destinationPin || published?.rootCid === rootCid) {
         insist(!pendingWrite || (pendingWrite.ipns === ipns && pendingWrite.rootCid === rootCid), UNCONFIRMED, 409);
         next.pendingWrite = { ipns, rootCid, startedAt: pendingWrite?.startedAt ?? clock(), first };
         if (first) {
@@ -961,6 +973,9 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     const { published, targetConflict, transition } = state;
     const change = input.listenerPolicies?.installed.policy.body.target?.ensPageChange;
     if (!published || !change || change.to.rootCid !== receipt.rootCid) return;
+    // Older pending transitions can also represent a lost manual reply.
+    // Only a known observation can be cleared without a verified write.
+    if (transition?.pending && !transition.observedOnly) return;
     if (change.keepPublished) {
       if (change.action === "previous" && transition?.pending &&
         transition.from === change.from.rootCid && transition.to === receipt.rootCid &&
@@ -1064,7 +1079,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
           // target. Confirmation neither writes a pointer nor extends its TTL.
           insist(await observeTarget(true), UNCONFIRMED, 409);
           const next = { ...state, revision: state.revision + 1, targetConflict: undefined,
-            transition: transition && { ...transition, pending: false } };
+            transition: transition && { ...transition, pending: false, observedOnly: undefined } };
           await persist(next);
           state = next;
           targetIssue = undefined;
@@ -1285,7 +1300,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
           communityId: verifiedSelection.communityId,
           canonicalOrigin: verifiedSelection.origin,
           pendingWrite: afterRefresh(priorWrite, publishedRootCid, publicationPin),
-          transition: state.transition && { ...state.transition, pending: false },
+          transition: state.transition && { ...state.transition, pending: false, observedOnly: undefined },
           targetConflict: undefined,
           publicationPin,
           published: {
