@@ -147,7 +147,7 @@ ${inventory.styles.map(path => `<link rel="preload" href="${path}" as="style">`)
 <div aria-hidden="true"><i style="width:45%"></i><i style="width:90%"></i><i style="width:70%"></i></div>
 <div aria-hidden="true"><i></i><i></i><i></i><i></i></div>
 </div>
-<div id="member-delay"><p>This page is taking longer than usual.</p><a href="">Reload page</a></div>
+<div id="member-delay"><p>This page is taking longer than usual. Reload it in your browser.</p><a href="/">Open Home</a></div>
 <div hidden role="alert"><p></p><button type="button">Reload page</button></div>
 </main>
 <div id="app"></div>
