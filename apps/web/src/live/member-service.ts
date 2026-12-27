@@ -2,6 +2,12 @@ import { namedHost } from "../../../../packages/community/named-host.ts";
 import type { CommunityClientConfig } from "../api-contract.ts";
 import type { EarlyReads } from "./early-read.ts";
 
+declare global {
+  interface Window {
+    pirateAddressGuard?: (send: typeof fetch, input: RequestInfo | URL, options?: RequestInit) => Promise<Response>;
+  }
+}
+
 function https(value: string) {
   let url: URL;
   try { url = new URL(value); }
@@ -76,6 +82,12 @@ export function forgetNamedSession() {
   attempt++;
   clearTab();
 }
+
+if (publicService && globalThis.window?.pirateAddressGuard)
+  window.addEventListener("pirate-address-lost", () => {
+    scope = "";
+    forgetNamedSession();
+  });
 
 function save(token: string, remaining: number) {
   const until = Date.now() + remaining;
@@ -256,8 +268,9 @@ function sendMemberRequest(path: string, init: RequestInit, transport = fetch) {
   if (communityOrigin !== publicService) {
     // Fetch implementations may include the destination in a failure message.
     const send = transport;
+    const guard = globalThis.window?.pirateAddressGuard;
     transport = async (input, options) => {
-      try { return await send(input, options); }
+      try { return await (guard ? guard(send, input, options) : send(input, options)); }
       catch {
         options?.signal?.throwIfAborted();
         throw new TypeError("Community service unavailable");

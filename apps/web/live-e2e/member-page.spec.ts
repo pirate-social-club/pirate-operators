@@ -56,10 +56,11 @@ test.beforeAll(async ({}, info) => {
   expect(budget.limitGzipBytes).toBe(100_000);
   expect(budget.totalGzipBytes).toBeGreaterThan(0);
   console.log("member initial gzip bytes", budget.totalGzipBytes, "limit", budget.limitGzipBytes, receipt.rootCid);
-  for (const change of [{ version: "wrong" }, { "source-commit": "0".repeat(40) },
+  const invalid: Record<string, string>[] = [{ version: "wrong" }, { "source-commit": "0".repeat(40) },
     { "inventory-sha256": "0".repeat(64) }, { generation: "1" }, { "public-key": publicKey + "=" },
-    { "canonical-origin": origin }, { service: origin + "/path" }, { service: canonicalOrigin }])
-    expect(pack("refused", change as Record<string, string>).status).toBe(1);
+    { "canonical-origin": origin }, { service: origin + "/path" }, { service: canonicalOrigin }];
+  for (const change of invalid)
+    expect(pack("refused", change).status).toBe(1);
   await appendFile(join(bundle, "app/extra.js"), "extra");
   expect(pack("extra").status).toBe(1);
   site = join(root, "A/site");
@@ -72,7 +73,7 @@ async function phone(page: Page, host: string, missing?: RegExp, fallback = fals
   const rules = await readFile(join(site, "_redirects"), "utf8");
   await page.addInitScript(({ fallback }) => {
     const random = crypto.getRandomValues.bind(crypto);
-    Object.defineProperty(crypto, "getRandomValues", { value: (bytes: Uint8Array) =>
+    Object.defineProperty(crypto, "getRandomValues", { value: (bytes: Uint8Array<ArrayBuffer>) =>
       bytes instanceof Uint8Array && bytes.length === 32 ? bytes.fill(0xcd) : random(bytes) });
     if (fallback) Object.defineProperty(crypto.subtle, "importKey", { value: async () => {
       throw new DOMException("unsupported", "NotSupportedError");
