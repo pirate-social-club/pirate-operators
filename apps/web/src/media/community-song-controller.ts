@@ -492,6 +492,7 @@ export class CommunitySongController {
         let head = await this.store.load();
         if (selection && head?.previous) head = await this.findBuriedJobs(head);
         this.list(head);
+        const openingEdit = this.record?.editing ? this.record.requestId : undefined;
         const requestId = selection ? selection.requestId : this.record?.requestId;
         const slot = locate(head, song => !requestId || song.requestId === requestId);
         if (selection && requestId && !slot.draft) throw new SavedCopyGone();
@@ -512,7 +513,10 @@ export class CommunitySongController {
         try {
           return await work();
         } finally {
-          if (decision !== "keep editing" || this.record) {
+          // A refusal leaves the same edit open. A saved replacement has
+          // its own request even if the subsequent upload failed.
+          const sameEdit = this.record?.editing && this.record.requestId === openingEdit;
+          if (!sameEdit && (decision !== "keep editing" || this.record)) {
             this.formRevision = this.store.revision?.();
             this.reviewedRevision = undefined;
           }
