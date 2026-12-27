@@ -290,8 +290,27 @@ export async function practice(page: Page, host: string, origin: string, canonic
       expect(counts.guides).toBeGreaterThan(0);
       expect(counts.clips).toBeGreaterThan(0);
     } else if (activity === "study") {
+      // Renewing the named session changes the expiry checked by the lesson.
+      // Observe both request orders, including a renewal sent before the POST.
+      const sessionUrl = origin + "/api/named/session";
+      const lessonUrl = origin + "/api/named/actions/study/lessons";
+      const pending = new Set<string>();
+      let overlap = false, opened = false, checkedAfterOpen = false;
+      page.on("request", request => {
+        const url = request.url();
+        if (request.method() !== "POST" || (url !== lessonUrl && url !== sessionUrl)) return;
+        if (url === sessionUrl && opened) checkedAfterOpen = true;
+        pending.add(url);
+        if (pending.size > 1) overlap = true;
+      });
+      page.on("response", response => {
+        if (response.request().method() !== "POST") return;
+        pending.delete(response.url());
+        if (response.url() === lessonUrl && response.ok()) opened = true;
+      });
       await page.goto(host + "/?study=" + postId);
       await button("Record").click();
+      expect({ overlap, checkedAfterOpen }).toEqual({ overlap: false, checkedAfterOpen: true });
       await page.waitForTimeout(1500);
       await button("Stop").click();
       await expect(page.locator("[data-activity-results]")).toBeVisible({ timeout: 15000 });
