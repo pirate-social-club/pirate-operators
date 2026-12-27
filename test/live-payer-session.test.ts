@@ -803,7 +803,8 @@ test("a sent report always holds its 30 minutes, whatever else the page sends", 
 // mounted handlers with seeded sessions, offline observations and no wallet.
 for (const history of ["before reservation", "before reservation, late finality", "unpaid", "late receipt",
   "preparing", "outstanding", "confirmed", "missing setup", "expired storage", "fresh invitation",
-  "expired quote, host", "expired quote, payer", "expired quote, interrupted"] as const)
+  "expired quote, host", "expired quote, payer", "expired quote, interrupted",
+  "expired quote, release read error", "expired quote, release invalid JSON", "expired quote, release missing setup"] as const)
 test("return review and reopening after release: " + history, async t => {
   const dir = await mkdtemp(join(tmpdir(), "live-return-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -819,13 +820,17 @@ test("return review and reopening after release: " + history, async t => {
   }
   const expired = history.startsWith("expired quote");
   let objects = new Map<string, string>(), finalized = false, quotes = 0, sends = 0;
+  let unreadableKey: string | undefined;
   const media = {
     async put(key: string, value: string, options?: R2PutOptions) {
       if (options?.onlyIf && objects.has(key)) return null;
       objects.set(key, value);
       return {};
     },
-    async get(key: string) { return objects.has(key) ? new Response(objects.get(key)) : null; },
+    async get(key: string) {
+      if (key === unreadableKey) throw Error("setup unavailable");
+      return objects.has(key) ? new Response(objects.get(key)) : null;
+    },
     async list() { return { delimitedPrefixes: [], truncated: false }; },
   } as unknown as R2Bucket;
   const mount = async (sql: typeof source, returned: boolean, at = now) => {
@@ -937,6 +942,41 @@ test("return review and reopening after release: " + history, async t => {
     const seen = await ownerView(again);
     assert.equal(seen.held!.includes("broadcasts"), history !== "expired quote, host");
     assert.deepEqual(seen.lostLives, expected);
+    if (history.startsWith("expired quote, release")) {
+      // Only the release encounters the fault. A failed response leaves the
+      // controls the owner already saw in force, including for unrelated work.
+      const key = liveSetupKey(communityId, invited.id), setup = objects.get(key);
+      assert.ok(setup);
+      const absent = history === "expired quote, release missing setup";
+      const body = history === "expired quote, release invalid JSON" ? { work: "broadcasts" } : { work: "drawings", offerIds: [] };
+      const submit = (app: typeof back) => app.post(path + "/release", { ...app.owner, body });
+      const fresh = async (at: number) => {
+        const connection = openSqliteD1(file);
+        t.after(() => connection.close());
+        return mount(connection, true, at);
+      };
+      if (absent) objects.delete(key);
+      else {
+        if (history === "expired quote, release read error") unreadableKey = key;
+        else objects.set(key, "{");
+        await again.read(await submit(again), 503);
+        unreadableKey = undefined;
+        objects.set(key, setup);
+        assert.deepEqual(await ownerView(await fresh(settled + 3)), seen);
+      }
+      const success = await again.read(await submit(again));
+      assert.deepEqual(success, { held: body.work === "drawings" ? ["broadcasts", "payouts"] : ["payouts", "drawings"],
+        drawings: [], lostLives: expected });
+      const retry = await fresh(settled + 4);
+      assert.deepEqual(await ownerView(retry), success);
+      const savedRelease = () => retry.db.prepare("SELECT value FROM karaoke_state WHERE key=?")
+        .bind("communityReturn:" + retry.hold.returnId + ":" + body.work).first<string>("value");
+      const first = await savedRelease();
+      assert.ok(first);
+      assert.deepEqual(await retry.read(await submit(retry)), success);
+      assert.equal(await savedRelease(), first);
+      return;
+    }
     assert.deepEqual((await release(again)).lostLives, expected);
     assert.equal((await hostRead(again)).setupId, null);
     const paying = await again.session(payment);
