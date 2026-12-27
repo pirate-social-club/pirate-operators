@@ -1348,7 +1348,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     setEnsFollowing(last === "missing");
     setEnsMirrorOpen(true);
     // Storage or the site can have changed since the last read. This only reads.
-    if (ensPage()?.blocked) void ensMirrorAct("ens-refresh", {});
+    if (ensPage()?.blocked || view()?.ensMirror?.trackingTarget) void ensMirrorAct("ens-refresh", {});
   }
   async function publishEns() {
     const input = ensPage()?.publishInput;
@@ -1361,20 +1361,22 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     const result = await ensMirrorAct("ens-publish", input);
     if (result && "outcome" in result && result.outcome.action === "ens-publish") {
       setEnsPublish(
-        result.outcome.state === "unavailable" ? { state: "failed", code: result.outcome.errorCode } : undefined,
+        result.outcome.state === "unavailable" && view()?.ensMirror?.targetIssue !== "unconfirmed"
+          ? { state: "failed", code: result.outcome.errorCode } : undefined,
       );
       return;
     }
     const refused = result && "code" in result ? ensRefusal(result.code) : undefined;
     setEnsRefused(refused);
     // A page that is no longer due was published, although its reply was lost.
-    setEnsPublish(refused || !result || !ensPage()?.publishInput ? undefined : { state: "unconfirmed" });
+    const needsCheck = ensPage()?.publishInput || view()?.ensMirror?.targetIssue === "unconfirmed";
+    setEnsPublish(refused || !result || !needsCheck ? undefined : { state: "unconfirmed" });
   }
-  /** Reads what the server recorded. It never publishes again by itself. */
+  /** Recheck the target without repeating the write. */
   async function checkEnsPublish() {
     setEnsPublish({ state: "checking" });
-    const read = await readEnsAgain();
-    setEnsPublish(read && !view()?.busy ? undefined : { state: "unconfirmed" });
+    const read = await ensMirrorAct("ens-refresh", {});
+    setEnsPublish(read && "outcome" in read ? undefined : { state: "unconfirmed" });
   }
   /** The record can take a while to be seen: the owner confirms it in another
    * app, and the network settles it. */
@@ -3071,6 +3073,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                     <EnsPage
                       blocked={ensRefused() ?? ens().blocked}
                       check={ensCheckShown()}
+                      targetIssue={view()?.ensMirror?.targetIssue}
                       checking={ensLooking() && ensSeen() !== "missing"}
                       content={ens().content}
                       name={ens().name}

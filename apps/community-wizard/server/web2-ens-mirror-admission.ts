@@ -92,7 +92,7 @@ export const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 export const COMMIT_HEX_RE = /^[0-9a-f]{40}$/;
 const MAX_CLIENT_CONFIG_BYTES = 65_536;
 const CLIENT_CONFIG_TIMEOUT_MS = 10_000;
-const MAX_MIRRORS = 16;
+export const MAX_MIRRORS = 16;
 
 export function canonicalBareCid(
   value: unknown,

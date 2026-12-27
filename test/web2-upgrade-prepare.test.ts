@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
@@ -85,8 +85,14 @@ import {
 import { startHostedAnvil } from "./fixtures/hosted-anvil.ts";
 import { availablePorts } from "./fixtures/linux-web2-installation.ts";
 import { pairBrowser } from "./fixtures/wizard-pairing.ts";
+import { ensPageState } from "../apps/community-wizard/src/setup/ens-mirror-model.ts";
+import { builtPages } from "./fixtures/ens-page-change.ts";
+import { ipns } from "./fixtures/web2-ens-provider.ts";
+import { extractConfiguredMirrors } from "../deploy/linux/web2-state-preserving-upgrade.ts";
+import { firstPublish, installEnsPage } from "./fixtures/web2-upgrade-ens.ts";
 import { shipRelease } from "./fixtures/web2-synthetic-shipment.ts";
 import {
+  QUALIFIED_MIRROR_CID,
   FIRST_RELEASE_SCHEMA,
   GEN1_SOURCE_HEAD,
   GEN2_SOURCE_HEAD,
@@ -475,6 +481,14 @@ interface SyntheticFixtureOptions {
   restartDeadlineAt?: number;
   appendMigration?: boolean | "live";
   includeSpeechInBackend?: boolean;
+  retainedEns?: boolean;
+  pages?: {
+    issuer: ReturnType<typeof makeEd25519Anchor>;
+    listed: string[];
+    current: Awaited<ReturnType<Awaited<ReturnType<typeof builtPages>>["build"]>>;
+    shipped: Awaited<ReturnType<Awaited<ReturnType<typeof builtPages>>["build"]>>;
+    prior?: Web2RuntimeBindingPolicy;
+  };
   ensMirrorAdmissionFile?: unknown;
   gzipArchive?: boolean;
   candidateLegacy17Key?: boolean;
@@ -496,7 +510,7 @@ async function createSyntheticFixture(
   const includeSpeech = opts.includeSpeechInBackend ?? true;
   const gzipArchive = opts.gzipArchive ?? true;
 
-  const hostIssuer = makeEd25519Anchor("host-issuer-1");
+  const hostIssuer = opts.pages?.issuer ?? makeEd25519Anchor("host-issuer-1");
   const approvalAuthority = makeEd25519Anchor("release-approver-1");
   const managedInputsIssuer = makeEd25519Anchor("managed-inputs-1");
 
@@ -531,7 +545,8 @@ async function createSyntheticFixture(
   });
   if (opts.notes?.prior !== undefined)
     priorEntries.set(RELEASE_NOTE, { content: Buffer.from(opts.notes.prior), mode: 0o444 });
-  if (opts.listener?.prior) addListenerPage(priorEntries);
+  if (opts.pages) for (const [path, entry] of opts.pages.current.entries) priorEntries.set(path, entry);
+  else if (opts.listener?.prior) addListenerPage(priorEntries);
   const priorSummary = summarizeReleaseEntries(priorEntries);
 
   const candidateEntries = createReleaseEntries({
@@ -546,7 +561,8 @@ async function createSyntheticFixture(
   }
   if (opts.notes?.candidate !== undefined)
     candidateEntries.set(RELEASE_NOTE, { content: Buffer.from(opts.notes.candidate), mode: 0o444 });
-  if (opts.listener?.candidate && opts.listener.candidate !== "empty") addListenerPage(candidateEntries);
+  if (opts.pages) for (const [path, entry] of opts.pages.shipped.entries) candidateEntries.set(path, entry);
+  else if (opts.listener?.candidate && opts.listener.candidate !== "empty") addListenerPage(candidateEntries);
   const candidateSummary = summarizeReleaseEntries(candidateEntries);
 
   if (opts.candidateLegacy17Key) {
@@ -760,6 +776,17 @@ async function createSyntheticFixture(
       checkPeerSha256: "a".repeat(64), identityManifestSha256: "b".repeat(64),
     };
   }
+  if (opts.pages) {
+    const { current, prior } = opts.pages;
+    priorPolicyBody.ensMirrorAdmissionSha256 = current.sha256;
+    const mirrors = prior ? extractConfiguredMirrors(prior.graph) : opts.pages.listed;
+    priorGraph.applicationBindings.push({ name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify(mirrors) });
+    if (prior) Object.assign(priorTarget, { ensPageChange: Reflect.get(prior.target, "ensPageChange") });
+  }
+  const ensMirrorAdmissionFile = opts.pages ? opts.pages.current.file : opts.retainedEns
+    ? await installEnsPage(root, priorPolicyBody, hostIssuer.trust, hostIssuer.privateKey,
+        COMMUNITY_ID, GEN1_SOURCE_HEAD, QUALIFIED_MIRROR_CID)
+    : opts.ensMirrorAdmissionFile;
   const signedPriorPolicy = signRecord(
     priorPolicyBody,
     hostIssuer.trust,
@@ -1130,8 +1157,7 @@ async function createSyntheticFixture(
     wizardDirectory: wizardDir,
     media: { keyRef: "media-key-1", keyGeneration: 1 },
     ...(includeSpeech ? { speech: { keyRef: "speech-key-1", keyGeneration: 1 } } : {}),
-    ...(Object.hasOwn(opts, "ensMirrorAdmissionFile")
-      ? { ensMirrorAdmissionFile: opts.ensMirrorAdmissionFile } : {}),
+    ...(opts.pages || opts.retainedEns || Object.hasOwn(opts, "ensMirrorAdmissionFile") ? { ensMirrorAdmissionFile } : {}),
     dns: { serverIpv4: "1.1.1.1" },
     canonicalIngress: { port: opts.publicPorts ? 443 : 19443, caFile: upstreamCaFile },
     wizard: {
@@ -1157,7 +1183,7 @@ async function createSyntheticFixture(
     await writePrivateFile(lockWizardPath, candidateLockWizard);
 
     const buildInputs = {
-      sourceHead: GEN2_SOURCE_HEAD,
+      sourceHead: opts.pages?.shipped.body.receipt.sourceCommit ?? GEN2_SOURCE_HEAD,
       sourceTree: CANDIDATE_TREE,
       profile: "web2-first-song/1",
       backendModules: [...candidateEntries.entries()]
@@ -2728,6 +2754,57 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
     await writePrivateFile(fx.pairedBuild.buildInputsFile, origInputs);
   });
 
+  // A site update may advance generation while preserving the signed page.
+  for (const applied of [false, true, "conflict"] as const) it(`retained ENS first Publish before preparation (${applied === "conflict" ? applied : applied ? "A visible" : "not applied"})`, async t => {
+    const fx = await createSyntheticFixture({ retainedEns: true, listener: { prior: true, candidate: "listed" } });
+    t.after(() => fx.cleanup());
+    const prepare = () => prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME });
+    const page = await firstPublish(join(fx.serviceDir, "service-secrets/backend.json"), COMMUNITY_ID, QUALIFIED_MIRROR_CID, applied);
+    const prepared = await prepare();
+    assert.equal(prepared.targetGeneration, 2);
+    const request = await readPrivateJSON<Web2UpgradeSigningRequest>(prepared.outputPaths.signingRequestFile);
+    const successor = signRecord(request.successorPolicyBody, fx.hostIssuer.trust, fx.hostIssuer.privateKey);
+    await page.checkHeld();
+    if (applied === "conflict") {
+      assert.equal(await page.publish(successor), "unavailable");
+      assert.equal(page.writes(), 0);
+      assert.equal(await page.journal(), page.saved);
+    } else {
+      assert.equal(await page.publish(successor), "published");
+      assert.equal(page.writes(), 2);
+    }
+  });
+
+  it("retained ENS first Publish after preparation needs unchanged custody and a readable journal", async t => {
+    const fx = await createSyntheticFixture({ retainedEns: true, listener: { prior: true, candidate: "listed" } });
+    t.after(() => fx.cleanup());
+    const prepare = () => prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME });
+    const fresh = await prepare();
+    await assert.rejects(lstat(join(fx.root, "wizard-data/ens-mirror")), { code: "ENOENT" });
+    const request = await readPrivateJSON<Web2UpgradeSigningRequest>(fresh.outputPaths.signingRequestFile);
+    assert.equal(request.successorPolicyBody.ensMirrorAdmissionSha256, fx.priorPolicyBody.ensMirrorAdmissionSha256);
+    const page = await firstPublish(join(fx.serviceDir, "service-secrets/backend.json"), COMMUNITY_ID, QUALIFIED_MIRROR_CID, true);
+    const body = request.successorPolicyBody;
+    const changed = signRecord({ ...body, publisherCustody: { ...body.publisherCustody!, generation: body.publisherCustody!.generation + 1 } },
+      fx.hostIssuer.trust, fx.hostIssuer.privateKey);
+    await assert.rejects(page.publish(changed), /ens_mirror_verify_published_admission/);
+    await writePrivateFile(fx.configFile, JSON.stringify({ ...fx.config, outputs: { outputDirectory: join(fx.root, "second") } }));
+    const broken = JSON.parse(page.saved);
+    broken.pendingWrite.first.pin = "bad";
+    await writeFile(page.path, JSON.stringify(broken));
+    await assert.rejects(prepare(), /web2_upgrade_ens_journal_invalid/);
+    await rename(page.path, page.path + ".broken");
+    await symlink(page.path + ".missing", page.path);
+    await assert.rejects(prepare(), /web2_upgrade_ens_journal_invalid/);
+    await rename(page.path + ".broken", page.path);
+    await writeFile(page.path, page.saved);
+    await page.resolve();
+    await page.loseRenewal();
+    const renewal = await page.journal();
+    assert.equal((await prepare()).targetGeneration, 2);
+    assert.equal(await page.journal(), renewal);
+  });
+
   it("upgrades a site to its first release with the ENS page and counts every page file", async (t) => {
     const prepare = async (listener: SyntheticFixtureOptions["listener"]) => {
       const fx = await createSyntheticFixture({ listener });
@@ -3374,6 +3451,677 @@ describe("Web2 owner upgrade approval", () => {
     assert.equal(view.approveBeforeMs, restartDeadlineAt);
     await assert.rejects(loadUpgradeReview({ ...cfg, shipmentSha256: "0".repeat(64) }, () => BASE_TIME), /web2_upgrade_approval_release_digest_mismatch/);
     await assert.rejects(loadUpgradeReview(cfg, () => restartDeadlineAt), /web2_upgrade_approval_expired/);
+  });
+
+  // A page proposal is neither an addition nor permission to publish. A stale
+  // journal, changed bytes, an ordinary approval or a replay must not move it.
+  it("reviews an installed ENS page replacement and a separate return through the shipped update", async t => {
+    const issuer = makeEd25519Anchor("host-issuer-1");
+    const pair = await builtPages(t, issuer, INSTALLATION_ID, ORIGIN, COMMUNITY_ID);
+    const a = await pair.build(GEN1_SOURCE_HEAD), b = await pair.build(GEN2_SOURCE_HEAD);
+    assert.notEqual(a.rootCid, b.rootCid);
+    const { act, provider } = pair.session(a.rootCid);
+    const { writes } = provider;
+    const journal = () => readFile(pair.journal, "utf8");
+    const selections = Array.from({ length: 15 }, (_, i) =>
+      CID.createV1(0x70, createDigest(0x12, Buffer.from(sha256("selection-" + i), "hex"))).toString());
+    const almostFull = [a.rootCid, ...selections.slice(0, 14)], full = [...almostFull, b.rootCid];
+    const site = async (current: typeof a, prior?: Web2RuntimeBindingPolicy, listed = almostFull, candidate = b) => {
+      const fx = await createSyntheticFixture({ publicPorts: true, priorGeneration: prior?.generation ?? 2,
+        listener: { prior: true, candidate: "listed" }, pages: { issuer, current, shipped: candidate, prior, listed } });
+      t.after(() => fx.cleanup());
+      const { approval: _approval, primaryBuild, pairedBuild: _paired, signingAdmissionsFile: _admissions, ...rest } = fx.config;
+      const shipped = await shipRelease(join(fx.root, "shipment"), {
+        ...primaryBuild, sourceHead: candidate.body.receipt.sourceCommit, sourceTree: CANDIDATE_TREE, imageId: CANDIDATE_IMAGE_ID,
+        root: fx.candidateReleaseRoot, fileModesDigest: fx.approvalBody.fileModesDigest, lockfiles: fx.approvalBody.lockfiles,
+      });
+      const path = join(fx.root, "wizard-data/ens-mirror/web2-ens-mirror-original.json");
+      const sync = async () => writePrivateFile(path, await journal());
+      let n = 0;
+      const config = (change: object) => ({ ...rest, candidate: { ...rest.candidate, ...change },
+        outputs: { outputDirectory: join(fx.root, "out-" + ++n) }, release: { ...shipped, restartDeadlineAt: BASE_TIME + 600_000 } });
+      const refuse = async (change: object, reason = /web2_.*ens/) => {
+        const row = config(change);
+        await writePrivateFile(fx.configFile, JSON.stringify(row));
+        await assert.rejects(prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME }), reason);
+        await assert.rejects(lstat(row.outputs.outputDirectory), { code: "ENOENT" });
+      };
+      const command = async (option: string, plainPlan?: string) => {
+        const { stdout } = await execFileAsync("/usr/bin/python3", ["-I", "-B", "test/fixtures/ens-page-command.py",
+          process.execPath, JSON.stringify({ current: rest.serviceConfigurationFile, installationId: INSTALLATION_ID,
+            communityId: COMMUNITY_ID, origin: ORIGIN, handoff: !!plainPlan, plainPlan, release: fx.candidateReleaseRoot, file: candidate.file }), option]);
+        return JSON.parse(stdout);
+      };
+      const approve = async (change: object, oldPlan?: string) => {
+        await writePrivateFile(fx.configFile, JSON.stringify(config(change)));
+        const { cfg: { expectedTrustPublicKeySha256: _pin, ...page }, outcome, request } = await open(fx);
+        if (oldPlan) await assert.rejects(loadUpgradeReview({ ...page, planDigest: oldPlan,
+          shipmentSha256: shipped.shipmentSha256 }, () => BASE_TIME), /web2_upgrade_approval_review_changed/);
+        const { view } = await loadUpgradeReview({ ...page, shipmentSha256: shipped.shipmentSha256 }, () => BASE_TIME);
+        const op = await readPrivateJSON<Web2UpgradeOperationConfiguration>(outcome.outputPaths.operationConfigFile);
+        const diff = await readPrivateJSON<Web2UpgradeReviewDiff>(outcome.outputPaths.reviewDiffFile);
+        assert.equal(diff.addedNames, undefined);
+        return { view, request, op };
+      };
+      return { fx, path, sync, refuse, command, approve, config };
+    };
+    const s = await site(a), prior = s.fx.priorPolicyBody;
+    assert.equal(await act({ ...prior, generation: 1 }, a, "publish"), "published");
+    assert.equal(await act(prior, a, "renew"), "renewed");
+    const admission = { file: b.file, sha256: b.sha256 };
+    const replacement = { action: "replace", ...admission };
+    const proposal = { ensPageChange: replacement };
+    // Even with two valid built pages, a normal addition is still refused.
+    await s.sync();
+    await writePrivateFile(s.fx.configFile, JSON.stringify(s.config({ ensMirrorAdmission: admission })));
+    await assert.rejects(execFileAsync(process.execPath, [PREPARE_CLI_SCRIPT, "--config", s.fx.configFile]),
+      { stderr: /web2_prepare_ens_name_installed/ });
+    const ordinary = s.config({});
+    await writePrivateFile(s.fx.configFile, JSON.stringify(ordinary));
+    const plain = await prepareWeb2UpgradeCandidate(s.fx.configFile, { now: () => BASE_TIME });
+    const unchanged = await readPrivateJSON<Web2UpgradeSigningRequest>(plain.outputPaths.signingRequestFile);
+    assert.equal(unchanged.successorPolicyBody.ensMirrorAdmissionSha256, a.sha256);
+    assert.equal(await act(unchanged.successorPolicyBody, a, "renew"), "renewed");
+    await s.sync();
+    const published = JSON.parse(await journal());
+    for (const changed of [{ publicationPin: "0".repeat(64) }, { targetConflict: true },
+      { published: { ...published.published, rootCid: b.rootCid } }, { ens: "different.eth" }]) {
+      await writePrivateFile(s.path, JSON.stringify({ ...published, ...changed }));
+      await s.refuse(proposal);
+    }
+    await rm(s.path);
+    await s.refuse(proposal);
+    await s.sync();
+    for (const change of [{ action: "previous" }, { sha256: "0".repeat(64) }, { file: a.file, sha256: a.sha256 }])
+      await s.refuse({ ensPageChange: { ...replacement, ...change } });
+    for (const path of [a.file, b.file, a.body.carFile, b.body.carFile]) {
+      const saved = await readFile(path);
+      await writeFile(path, Buffer.concat([saved, Buffer.from(" ")]));
+      await s.refuse(proposal);
+      await writeFile(path, saved);
+    }
+    for (const change of [{ installationId: "other" }, { ensConfig: { ...b.body.ensConfig, keyLabel: "another" } },
+      { receipt: { ...b.body.receipt, expectedCommunityId: "0x" + "9".repeat(64) } }]) {
+      const saved = await readFile(b.file);
+      const other = JSON.stringify(signRecord({ ...b.body, ...change }, issuer.trust, issuer.privateKey));
+      await writeFile(b.file, other);
+      await s.refuse({ ensPageChange: { ...replacement, sha256: sha256(other) } });
+      await writeFile(b.file, saved);
+    }
+    // A seventeenth distinct root would displace a selection. Refuse before
+    // review, then reopen and renew the original selection unchanged.
+    const capacity = await site(a, undefined, [a.rootCid, ...selections]);
+    await capacity.sync();
+    const snapshot = await journal();
+    await assert.rejects(capacity.command("--update-ens-page"), { stderr: /web2_upgrade_ens_mirrors_full/ });
+    await capacity.refuse(proposal, /web2_upgrade_ens_mirrors_full/);
+    assert.equal(await journal(), snapshot);
+    assert.equal(await readFile(capacity.path, "utf8"), snapshot);
+    assert.equal(await act(capacity.fx.priorPolicyBody, a, "renew"), "renewed");
+    assert.deepEqual(extractConfiguredMirrors(capacity.fx.priorPolicyBody.graph), [a.rootCid, ...selections]);
+    await s.sync();
+    const chosen = await s.command("--update-ens-page");
+    await t.test("a plain predecessor check hands the same release a fresh page choice", async () => {
+      assert.deepEqual(await s.command("--update-ens-page", plain.planDigest), proposal);
+    });
+    assert.deepEqual(chosen, proposal);
+    const next = await s.approve(chosen, plain.planDigest);
+    assert.notEqual(next.request.targetDigest, unchanged.targetDigest);
+    assert.notDeepEqual(next.request.controllerCommitmentTypedData, unchanged.controllerCommitmentTypedData);
+    assert.equal(next.op.ensMirrorAdmissionFile, b.file);
+    assert.match(next.view.changes.find(row => row.label === "ENS page")!.text, /community-test\.eth.*Publish/);
+    for (const value of [a.sha256, b.sha256, a.rootCid, b.rootCid, ipns])
+      assert(next.view.details.some(row => row.text === value), value);
+    const active = next.request.successorPolicyBody;
+    assert.equal(active.ensMirrorAdmissionSha256, b.sha256);
+    assert.deepEqual(extractConfiguredMirrors(active.graph), full);
+    assert.equal(await act(active, b, "renew"), "renewed");
+    await assert.rejects(act(active, b, "refuse"), /confirmation_required/);
+    await assert.rejects(act(active, b, "publish", [b.rootCid]), /list_both_pages/);
+    assert.deepEqual(writes, Array(5).fill("/ipfs/" + a.rootCid));
+    // An independent decision at the same point. B was installed, never published.
+    await t.test("stay on A with a fresh review before publishing B", async () => {
+      const stay = await site(b, active);
+      await stay.sync();
+      await stay.refuse(proposal);
+      const keep = await stay.command("--previous-ens-page");
+      assert.deepEqual(keep, { ensPageChange: { action: "previous", file: a.file, sha256: a.sha256 } });
+      const review = await stay.approve(keep, next.request.planDigest);
+      assert.match(review.view.changes.find(row => row.label === "ENS page")!.text, /Keep.*published/);
+      const kept = review.request.successorPolicyBody;
+      assert.equal(kept.ensMirrorAdmissionSha256, a.sha256);
+      assert.deepEqual(extractConfiguredMirrors(kept.graph), full);
+      await writePrivateFile(join(dirname(stay.path), "filebase-ipns.token"), "invented-token");
+      const choice = pair.session(a.rootCid, dirname(dirname(stay.path)), provider);
+      assert.equal(await choice.act(kept, a, "renew"), "renewed");
+      assert.deepEqual(choice.provider.writes, Array(6).fill("/ipfs/" + a.rootCid));
+      assert.equal(JSON.parse(await readFile(stay.path, "utf8")).published.ipns, ipns);
+    });
+
+    // A third target before dispatch is a hold, with no reservation for B.
+    provider.importPage(selections[0]!);
+    provider.restore();
+    assert.equal(await act(active, b, "publish"), "unavailable");
+    const held = await journal();
+    assert.equal(JSON.parse(held).targetConflict, true);
+    assert.equal(JSON.parse(held).transition, undefined);
+    const back = await site(b, active);
+    await back.sync();
+    await assert.rejects(back.command("--previous-ens-page"), { stderr: /web2_upgrade_ens_page_changed/ });
+    provider.changeTarget();
+    assert.equal(await act(active, b, "renew"), "skipped");
+    await assert.rejects(act(active, b, "publish"), /unconfirmed/);
+    const selection = { communityId: COMMUNITY_ID, origin: ORIGIN };
+    const confirm = await act(active, b, async setup => {
+      const view = await setup.read(selection);
+      assert.equal(view.targetIssue, "prior-update");
+      const input = ensPageState(view)?.publishInput;
+      assert.equal(input?.expectedRootCid, a.rootCid);
+      assert.equal(input?.expectedCarSha256, a.body.receipt.carSha256);
+      // A stale click after the view was read must check the target again.
+      provider.restore();
+      await assert.rejects(setup.act("ens-publish", { ...input }, selection), /unconfirmed/);
+      provider.changeTarget();
+      return JSON.stringify(input);
+    });
+    const confirmA = (listed = full) => act(active, b, async setup =>
+      (await setup.act("ens-publish", JSON.parse(confirm), selection)).state, listed);
+    await assert.rejects(confirmA([b.rootCid]), /list_both_pages/);
+    await assert.rejects(confirmA([a.rootCid]), /list_both_pages/);
+    provider.fault.unresolved = true;
+    await assert.rejects(confirmA(), /unconfirmed/);
+    provider.fault.unresolved = false;
+    provider.fault.missingKey = true;
+    await assert.rejects(confirmA(), /unconfirmed/);
+    provider.fault.missingKey = false;
+    provider.restore();
+    await assert.rejects(confirmA(), /unconfirmed/);
+    provider.changeTarget();
+    const send = provider.fetcher;
+    provider.fetcher = async (request, init) =>
+      new URL(request instanceof Request ? request.url : request).pathname.endsWith("/pin/ls")
+        ? Response.json({ Keys: {} }) : send(request, init);
+    await assert.rejects(confirmA(), /unconfirmed/);
+    provider.fetcher = send;
+    const original = await readFile(a.body.carFile);
+    await writeFile(a.body.carFile, "changed");
+    await assert.rejects(confirmA(), /unconfirmed|verify_published_admission/);
+    await writeFile(a.body.carFile, original);
+    assert.equal(await journal(), held);
+    assert.equal(await confirmA(), "confirmed");
+    assert.deepEqual(JSON.parse(await journal()).published, JSON.parse(held).published);
+    assert.deepEqual(writes, Array(6).fill("/ipfs/" + a.rootCid));
+    assert.equal(await act(active, b, "renew"), "renewed");
+    assert.deepEqual(writes, Array(7).fill("/ipfs/" + a.rootCid));
+    provider.dropReply();
+    await assert.rejects(act(active, b, "publish"), /ens_mirror_write_unconfirmed_check_provider/);
+    assert.equal(JSON.parse(await journal()).transition.pending, true);
+    assert.equal(provider.target(), "/ipfs/" + b.rootCid);
+    assert.equal(await act(active, b, "renew"), "skipped");
+    await assert.rejects(confirmA(), /unconfirmed/);
+    await back.sync();
+    await assert.rejects(back.command("--previous-ens-page"), { stderr: /web2_upgrade_ens_page_changed/ });
+    assert.equal(writes.length, 8);
+    assert.equal(await act(active, b, "publish"), "published");
+    assert.equal(await act(active, b, "renew"), "renewed");
+    await back.sync();
+    await back.refuse(proposal);
+    const previous = await back.command("--previous-ens-page");
+    assert.deepEqual(previous, { ensPageChange: { action: "previous", file: a.file, sha256: a.sha256 } });
+    const reverse = await back.approve(previous);
+    assert.match(reverse.view.changes.find(row => row.label === "ENS page")!.text, /previous/);
+    const returned = reverse.request.successorPolicyBody;
+    assert.equal(reverse.op.ensMirrorAdmissionFile, a.file);
+    assert.equal(returned.ensMirrorAdmissionSha256, a.sha256);
+    assert.deepEqual(extractConfiguredMirrors(returned.graph), full);
+    assert.equal(await act(returned, a, "renew"), "renewed");
+    assert.equal(provider.target(), "/ipfs/" + b.rootCid);
+    const settings = async (installation: Awaited<ReturnType<typeof site>>, policy: Web2RuntimeBindingPolicy,
+      page: typeof a, transport = provider) => {
+      const folder = dirname(installation.path);
+      await writePrivateFile(join(folder, "filebase-ipns.token"), "invented-token");
+      const { act: openPage } = pair.session(b.rootCid, dirname(folder), transport);
+      const saved = () => readFile(installation.path, "utf8").then(raw => JSON.parse(raw));
+      const point = (root: string) => { transport.importPage(root); transport.restore(); };
+      const click = () => openPage(policy, page, async setup => {
+        const model = ensPageState(await setup.read(selection));
+        assert.equal(model?.blocked, undefined);
+        assert.equal(model?.publishInput?.expectedRootCid, b.rootCid);
+        assert.equal(model?.publishInput?.expectedCarSha256, b.body.receipt.carSha256);
+        return JSON.stringify(model?.publishInput);
+      });
+      const submit = (input: string, listed = extractConfiguredMirrors(policy.graph)) => openPage(policy, page,
+        async setup => (await setup.act("ens-publish", JSON.parse(input), selection)).state, listed);
+      const refuse = () => assert.rejects(installation.command("--previous-ens-page"),
+        { stderr: /web2_upgrade_ens_page_changed/ });
+      const renew = () => openPage(policy, page, "renew");
+      const confirmOnly = async () => {
+        const before = await saved(), count = transport.writes.length;
+        point(selections[0]!);
+        assert.equal(await renew(), "skipped");
+        point(b.rootCid);
+        const confirm = await click();
+        assert.equal(await submit(confirm), "confirmed");
+        assert.deepEqual((await saved()).published, before.published);
+        assert.deepEqual((await saved()).transition, before.transition);
+        assert.deepEqual((await saved()).renewal, before.renewal);
+        assert.equal(transport.writes.length, count);
+        return confirm;
+      };
+      return { openPage, saved, point, click, submit, refuse, renew, confirmOnly };
+    };
+
+    await t.test("retry an older uncertain B while the reviewed return to A still waits", async () => {
+      const waiting = await site(a, returned);
+      await waiting.sync();
+      const { openPage, saved, point, click, submit, refuse, renew, confirmOnly } = await settings(waiting, returned, a);
+      const stale = await confirmOnly();
+      provider.dropReply();
+      assert.equal(await renew(), "failed");
+      assert.equal(await renew(), "renewed");
+      const before = await saved(), count = writes.length;
+      assert.equal(before.pendingWrite.refreshed, true);
+      // An older writer did not say whether this was only an observation.
+      const legacy = { ...before, transition: { ...before.transition, pending: true } };
+      await writePrivateFile(waiting.path, JSON.stringify(legacy));
+      assert.equal(await renew(), "skipped");
+      await refuse();
+      await assert.rejects(submit(stale), /unconfirmed/);
+      assert.deepEqual(await saved(), legacy);
+      const retry = await click();
+      assert.notEqual(retry, stale);
+      await assert.rejects(submit(retry, [a.rootCid]));
+      await assert.rejects(submit(retry, [b.rootCid]));
+      for (const file of [a.file, b.file, a.body.carFile, b.body.carFile]) {
+        const bytes = await readFile(file);
+        await writeFile(file, "changed");
+        try { await assert.rejects(submit(retry)); }
+        finally { await writeFile(file, bytes); }
+      }
+      provider.fetcher = async (request, init) =>
+        new URL(request instanceof Request ? request.url : request).pathname.endsWith("/pin/ls")
+          ? Response.json({ Keys: {} }) : send(request, init);
+      try { await assert.rejects(submit(retry)); }
+      finally { provider.fetcher = send; }
+      point(selections[0]!);
+      try { await assert.rejects(submit(retry)); }
+      finally { point(b.rootCid); }
+      assert.equal(writes.length, count);
+      assert.deepEqual(await saved(), legacy);
+      provider.dropReply(false);
+      await assert.rejects(submit(retry), /unconfirmed/);
+      const lost = await saved();
+      assert.equal(lost.pendingWrite.refreshed, undefined);
+      assert.equal(lost.pendingWrite.startedAt, before.pendingWrite.startedAt);
+      assert.deepEqual(lost.published, before.published);
+      assert.equal(await renew(), "skipped");
+      await refuse();
+      assert.equal(await submit(await click()), "published");
+      const recovered = await saved();
+      assert.deepEqual(recovered.transition, before.transition);
+      assert.equal(recovered.publicationPin, before.publicationPin);
+      assert.equal(recovered.pendingWrite.refreshed, true);
+      assert(recovered.published.publishedAt > before.published.publishedAt);
+      await assert.rejects(submit(retry));
+      await openPage(returned, a, async setup => {
+        const view = await setup.read(selection);
+        assert.equal(view.published?.rootCid, b.rootCid);
+        assert.equal(ensPageState(view)?.publishInput?.expectedRootCid, a.rootCid);
+        return "waiting";
+      });
+      assert.equal((await waiting.command("--previous-ens-page")).ensPageChange.file, b.file);
+      assert.equal(await renew(), "renewed");
+      assert((await saved()).renewal.lastSuccessAt > recovered.published.publishedAt);
+      assert.deepEqual(writes.slice(count), Array(3).fill("/ipfs/" + b.rootCid));
+    });
+
+    const c = await pair.build("37".repeat(20));
+    const flat = join(dirname(dirname(a.file)), "admission.json");
+    const custom = join(dirname(dirname(flat)), "first-page.json");
+    const retryAfterCancellation = async (a: typeof b, layout: string) => {
+      assert.equal(a.body.ensConfig.ens, "community-test.eth");
+      const start = await site(a, undefined, [a.rootCid]);
+      const folder = dirname(start.path);
+      await writePrivateFile(join(folder, "filebase-ipns.token"), "invented-token");
+      const history = pair.session(a.rootCid, dirname(folder));
+      assert.equal(await history.act(start.fx.priorPolicyBody, a, "publish"), "published");
+      const live = (await start.approve(await start.command("--update-ens-page"))).request.successorPolicyBody;
+      assert.equal(await history.act(live, b, "publish"), "published");
+      const propose = await site(b, live, [], c);
+      const publishedB = await readFile(start.path, "utf8");
+      await writePrivateFile(propose.path, publishedB);
+      const proposed = (await propose.approve(await propose.command("--update-ens-page"))).request.successorPolicyBody;
+      const cancel = await site(c, proposed);
+      await writePrivateFile(cancel.path, publishedB);
+      const kept = (await cancel.approve(await cancel.command("--previous-ens-page"))).request.successorPolicyBody;
+      assert.equal(kept.target.ensPageChange?.keepPublished, true);
+      assert.equal(kept.target.ensPageChange?.from.rootCid, c.rootCid);
+      assert.deepEqual(extractConfiguredMirrors(kept.graph), [a.rootCid, b.rootCid, c.rootCid]);
+      const current = await site(b, kept);
+      // The installed Settings directory survives both approvals.
+      await cp(folder, dirname(current.path), { recursive: true });
+      const transport = history.provider;
+      const { openPage, saved, point, click, submit, refuse, renew, confirmOnly } = await settings(current, kept, b, transport);
+      const before = await saved(), count = transport.writes.length;
+      assert.equal(before.transition.from, a.rootCid);
+      pair.advanceDays(2);
+      transport.dropReply(layout !== "generated");
+      await assert.rejects(submit(await click()), /unconfirmed/);
+      assert.equal(await renew(), "skipped");
+      await refuse();
+      const retry = await click();
+      assert.deepEqual(transport.writes.slice(count), ["/ipfs/" + b.rootCid]);
+      const held = await saved();
+      assert.equal(held.transition.pending, true);
+      const original = await readFile(a.file);
+      await rm(a.file);
+      try {
+        await assert.rejects(submit(retry));
+        // Same signed body and root, different file digest.
+        await writePrivateFile(a.file, Buffer.concat([original, Buffer.from(" ")]));
+        await assert.rejects(submit(retry));
+      } finally { await writePrivateFile(a.file, original); }
+      assert.deepEqual(await saved(), held);
+      assert.equal(transport.writes.length, count + 1);
+      assert.equal(await submit(retry), "published");
+      const recovered = await saved();
+      assert.deepEqual(recovered.transition, before.transition);
+      assert.equal(recovered.publicationPin, before.publicationPin);
+      assert.equal(recovered.published.rootCid, b.rootCid);
+      assert(recovered.published.publishedAt > before.published.publishedAt);
+      assert.equal((await current.command("--previous-ens-page")).ensPageChange.file, c.file);
+      await confirmOnly();
+      assert.equal(await renew(), "renewed");
+      assert((await saved()).renewal.lastSuccessAt > recovered.published.publishedAt);
+      point(a.rootCid);
+      assert.equal(await renew(), "skipped");
+      const recover = await click();
+      for (const file of [a.file, b.file, c.file, a.body.carFile, b.body.carFile, c.body.carFile]) {
+        const bytes = await readFile(file);
+        await writeFile(file, "changed");
+        try { await assert.rejects(submit(recover)); }
+        finally { await writeFile(file, bytes); }
+      }
+      for (const absent of [a, b, c]) {
+        await assert.rejects(submit(recover, [a, b, c].filter(p => p !== absent).map(p => p.rootCid)));
+      }
+      point(c.rootCid);
+      await assert.rejects(submit(recover));
+      assert.deepEqual(transport.writes.slice(count), Array(3).fill("/ipfs/" + b.rootCid));
+      point(a.rootCid);
+      assert.equal(await submit(await click()), "published");
+      assert.equal(transport.target(), "/ipfs/" + b.rootCid);
+      assert.deepEqual(transport.writes.slice(count), Array(4).fill("/ipfs/" + b.rootCid));
+      transport.dropReply();
+      assert.equal(await renew(), "failed");
+      assert.equal(await openPage(kept, b, async setup => (await setup.renewIfDue()).outcome), "backoff");
+      assert.equal(transport.writes.length, count + 5);
+      assert.equal(await renew(), "renewed");
+      assert.deepEqual(transport.writes.slice(count), Array(6).fill("/ipfs/" + b.rootCid));
+
+      // A pre-upgrade journal has no retained location. Only exact source bytes suffice.
+      const legacy = await site(b, kept);
+      await writePrivateFile(legacy.path, JSON.stringify(held));
+      const older = await settings(legacy, kept, b, transport);
+      if (layout === "custom") {
+        await assert.rejects(older.submit(await older.click()));
+        assert.deepEqual(await older.saved(), held);
+        assert.equal(transport.writes.length, count + 6);
+        await writePrivateFile(flat, original);
+      }
+      try { assert.equal(await older.submit(await older.click()), "published"); }
+      finally { if (layout === "custom") await rm(flat); }
+      assert.deepEqual(transport.writes.slice(count), Array(7).fill("/ipfs/" + b.rootCid));
+    };
+    for (const [layout, file] of [["generated", a.file], ["flat", flat], ["custom", custom]] as const) {
+      await t.test("retry B after cancelling an unpublished C distinct from historical A, " + layout, async () => {
+        if (file !== a.file) await rename(a.file, file);
+        try { await retryAfterCancellation({ ...a, file }, layout); }
+        finally { if (file !== a.file) await rename(file, a.file); }
+      });
+    }
+    await t.test("confirm and renew B after cancelling the reviewed return to A", async cases => {
+      const cancel = await site(a, returned);
+      await cancel.sync();
+      const keep = await cancel.command("--previous-ens-page");
+      assert.deepEqual(keep, { ensPageChange: { action: "previous", file: b.file, sha256: b.sha256 } });
+      const review = await cancel.approve(keep, reverse.request.planDigest);
+      assert.match(review.view.changes.find(row => row.label === "ENS page")!.text, /Keep.*published/);
+      const kept = review.request.successorPolicyBody;
+      assert.equal(kept.target.ensPageChange?.keepPublished, true);
+      assert.deepEqual(extractConfiguredMirrors(kept.graph), full);
+      await writePrivateFile(join(dirname(cancel.path), "filebase-ipns.token"), "invented-token");
+      const { act: reopen } = pair.session(b.rootCid, dirname(dirname(cancel.path)), provider);
+      const saved = () => readFile(cancel.path, "utf8").then(raw => JSON.parse(raw));
+      const point = (root: string) => { provider.importPage(root); provider.restore(); };
+      const before = await saved(), count = writes.length;
+      assert.equal(before.published.rootCid, b.rootCid);
+      assert.equal(before.transition.pending, false);
+      point(selections[0]!);
+      assert.equal(await reopen(kept, b, "renew"), "skipped");
+      assert.equal((await saved()).transition.pending, true);
+      point(b.rootCid);
+      assert.equal(await reopen(kept, b, "renew"), "skipped");
+      const input = await reopen(kept, b, async setup => {
+        const click = ensPageState(await setup.read(selection))?.publishInput;
+        assert.equal(click?.expectedRootCid, b.rootCid);
+        assert.equal(click?.expectedCarSha256, b.body.receipt.carSha256);
+        return JSON.stringify(click);
+      });
+      assert.equal((await saved()).transition.pending, true);
+      const confirmB = (listed = full) => reopen(kept, b, async setup =>
+        (await setup.act("ens-publish", JSON.parse(input), selection)).state, listed);
+      assert.equal(await confirmB(), "confirmed");
+      const confirmed = await saved();
+      assert.deepEqual(confirmed.transition, before.transition);
+      assert.deepEqual(confirmed.published, before.published);
+      assert.deepEqual(confirmed.renewal, before.renewal);
+      assert.equal(writes.length, count);
+      assert.equal(await reopen(kept, b, "renew"), "renewed");
+      const renewed = await saved();
+      assert.equal(renewed.published.rootCid, b.rootCid);
+      assert(renewed.published.publishedAt > before.published.publishedAt);
+      assert.equal(renewed.renewal.lastSuccessAt, renewed.published.publishedAt);
+      assert.deepEqual(writes.slice(count), ["/ipfs/" + b.rootCid]);
+
+      // Lose a renewal reply before a second discrepancy. A stale Settings
+      // click must recheck every input and cannot settle the reserved write.
+      provider.dropReply();
+      assert.equal(await reopen(kept, b, "renew"), "failed");
+      const lost = await saved();
+      assert.equal(lost.pendingWrite.rootCid, b.rootCid);
+      assert.equal(lost.pendingWrite.refreshed, undefined);
+      assert.equal(writes.length, count + 2);
+      point(selections[0]!);
+      assert.equal(await reopen(kept, b, "renew"), "skipped");
+      const pending = await saved();
+      point(b.rootCid);
+      await reopen(kept, b, async setup => {
+        const click = ensPageState(await setup.read(selection))?.publishInput;
+        assert.deepEqual(click, JSON.parse(input));
+        const attempt = () => setup.act("ens-publish", { ...click }, selection);
+        point(selections[0]!);
+        await assert.rejects(attempt(), /unconfirmed/);
+        point(b.rootCid);
+        for (const path of [a.file, b.file, a.body.carFile, b.body.carFile]) {
+          const bytes = await readFile(path);
+          await writeFile(path, "changed");
+          try { await assert.rejects(attempt(), /unconfirmed/); }
+          finally { await writeFile(path, bytes); }
+        }
+        return "held";
+      });
+      await assert.rejects(confirmB([a.rootCid]), /list_both_pages/);
+      await assert.rejects(confirmB([b.rootCid]), /list_both_pages/);
+      provider.fetcher = async (request, init) =>
+        new URL(request instanceof Request ? request.url : request).pathname.endsWith("/pin/ls")
+          ? Response.json({ Keys: {} }) : send(request, init);
+      try { await assert.rejects(confirmB(), /unconfirmed/); }
+      finally { provider.fetcher = send; }
+      assert.deepEqual(await saved(), pending);
+      const wrong = { ...pending, transition: { ...pending.transition, fromPin: "0".repeat(64) } };
+      await writePrivateFile(cancel.path, JSON.stringify(wrong));
+      await assert.rejects(confirmB(), /unconfirmed/);
+      assert.deepEqual(await saved(), wrong);
+      await writePrivateFile(cancel.path, JSON.stringify(pending));
+      assert.equal(await confirmB(), "confirmed");
+      const heldWrite = await saved();
+      assert.deepEqual(heldWrite.pendingWrite, lost.pendingWrite);
+      assert.deepEqual(heldWrite.renewal, lost.renewal);
+      assert.deepEqual(heldWrite.published, lost.published);
+      assert.equal(writes.length, count + 2);
+      assert.equal(await reopen(kept, b, "renew"), "renewed");
+      assert.deepEqual((await saved()).pendingWrite, { ...lost.pendingWrite, refreshed: true });
+      assert.deepEqual(writes.slice(count), Array(3).fill("/ipfs/" + b.rootCid));
+
+      // Start each history from the same approved cancellation. The command
+      // and Settings must read the same installed journal after each restart.
+      const installed = await site(b, kept);
+      const folder = dirname(installed.path);
+      await writePrivateFile(join(folder, "filebase-ipns.token"), "invented-token");
+      const { act: openB } = pair.session(b.rootCid, dirname(folder), provider);
+      const reset = async () => {
+        point(b.rootCid);
+        await writePrivateFile(installed.path, JSON.stringify(before));
+      };
+      const journalB = () => readFile(installed.path, "utf8").then(raw => JSON.parse(raw));
+      const refuseReturn = () => assert.rejects(installed.command("--previous-ens-page"),
+        { stderr: /web2_upgrade_ens_page_changed/ });
+      const publishB = () => openB(kept, b, async setup => {
+        const view = ensPageState(await setup.read(selection));
+        assert.equal(view?.blocked, undefined);
+        assert.equal(view?.publishInput?.expectedRootCid, b.rootCid);
+        assert.equal(view?.publishInput?.expectedWaitingRootCid, undefined);
+        return (await setup.act("ens-publish", { ...view?.publishInput }, selection)).state;
+      });
+
+      for (const refreshed of [false, true]) {
+        await cases.test("lost manual B reply with " + (refreshed ? "a refreshed" : "no") + " reservation", async () => {
+          await reset();
+          if (refreshed) {
+            provider.dropReply();
+            assert.equal(await openB(kept, b, "renew"), "failed");
+            assert.equal(await openB(kept, b, "renew"), "renewed");
+          }
+          const prior = await journalB(), start = writes.length;
+          if (refreshed) assert.equal(prior.pendingWrite.refreshed, true);
+          else assert.equal(prior.pendingWrite, undefined);
+          pair.advanceDays(2);
+          provider.dropReply(false);
+          await assert.rejects(publishB(), /unconfirmed/);
+          assert.equal(provider.target(), "/ipfs/" + b.rootCid);
+          assert.deepEqual(writes.slice(start), ["/ipfs/" + b.rootCid]);
+          await refuseReturn();
+          const checkHold = async () => {
+            await openB(kept, b, async setup => {
+              const click = ensPageState(await setup.read(selection))?.publishInput;
+              assert.equal(click?.expectedRootCid, b.rootCid);
+              const confirm = () => setup.act("ens-publish", JSON.parse(input), selection);
+              if (click?.expectedWaitingRootCid) assert.equal((await confirm()).state, "confirmed");
+              else await assert.rejects(confirm(), /unconfirmed/);
+              return "checked";
+            });
+            await refuseReturn();
+            assert.deepEqual((await journalB()).published, prior.published);
+            assert.deepEqual((await journalB()).renewal, prior.renewal);
+          };
+          await checkHold();
+          assert.equal(await openB(kept, b, "renew"), "skipped");
+          const lost = await journalB();
+          assert.equal(lost.pendingWrite.rootCid, b.rootCid);
+          assert.equal(lost.pendingWrite.refreshed, undefined);
+          assert.equal(writes.length, start + 1);
+          assert.equal(await publishB(), "published");
+          assert.deepEqual(writes.slice(start), Array(2).fill("/ipfs/" + b.rootCid));
+          assert.deepEqual((await journalB()).pendingWrite, { ...lost.pendingWrite, refreshed: true });
+          assert.deepEqual(await installed.command("--previous-ens-page"), previous);
+
+          // Older writers left only the pending bit, even after dispatch.
+          await writePrivateFile(installed.path, JSON.stringify({
+            ...prior, transition: { ...prior.transition, pending: true },
+          }));
+          await checkHold();
+          assert.equal(writes.length, start + 2);
+          assert.equal(await publishB(), "published");
+          assert.deepEqual(await installed.command("--previous-ens-page"), previous);
+        });
+      }
+
+      await cases.test("recover retained B explicitly when A returns after cancellation", async () => {
+        await reset();
+        const start = writes.length;
+        point(a.rootCid);
+        assert.equal(await openB(kept, b, "renew"), "skipped");
+        const retry = await openB(kept, b, async setup => {
+          const view = await setup.read(selection);
+          assert.equal(view.targetIssue, "previous");
+          const page = ensPageState(view);
+          assert.equal(page?.blocked, undefined);
+          assert.equal(page?.publishInput?.expectedRootCid, b.rootCid);
+          assert.equal(page?.publishInput?.expectedWaitingRootCid, undefined);
+          point(selections[0]!);
+          await assert.rejects(setup.act("ens-publish", { ...page?.publishInput }, selection));
+          assert.equal(provider.target(), "/ipfs/" + selections[0]);
+          point(a.rootCid);
+          return JSON.stringify(page?.publishInput);
+        });
+        const attempt = (listed = full) => openB(kept, b, async setup =>
+          (await setup.act("ens-publish", JSON.parse(retry), selection)).state, listed);
+        await refuseReturn();
+        assert.equal(writes.length, start);
+        assert.equal(await attempt(), "published");
+        const restored = await journalB();
+        assert.equal(provider.target(), "/ipfs/" + b.rootCid);
+        assert.deepEqual(restored.transition, before.transition);
+        assert.equal(restored.publicationPin, before.publicationPin);
+        assert.equal(restored.published.rootCid, b.rootCid);
+        assert(restored.published.publishedAt > before.published.publishedAt);
+        await openB(kept, b, async setup => {
+          const view = await setup.read(selection);
+          assert.equal(view.targetIssue, undefined);
+          assert.equal(view.published?.publishedAt, restored.published.publishedAt);
+          assert.equal(ensPageState(view)?.blocked, undefined);
+          return "reopened";
+        });
+        assert.equal(await openB(kept, b, "renew"), "renewed");
+        assert((await journalB()).renewal.lastSuccessAt > restored.published.publishedAt);
+        assert.deepEqual(writes.slice(start), Array(2).fill("/ipfs/" + b.rootCid));
+
+        point(a.rootCid);
+        assert.equal(await openB(kept, b, "renew"), "skipped");
+        await assert.rejects(attempt([a.rootCid]), /list_both_pages/);
+        await assert.rejects(attempt([b.rootCid]), /list_both_pages/);
+        const held = await journalB();
+        const choice = kept.target.ensPageChange!;
+        for (const change of [
+          { ...choice, keepPublished: undefined },
+          { ...choice, publicationPin: "0".repeat(64) },
+          { ...choice, from: { ...choice.from, rootCid: selections[0]! } },
+          { ...choice, to: { ...choice.to, sourceCommit: a.body.receipt.sourceCommit } },
+        ]) {
+          await assert.rejects(openB({ ...kept, target: { ...kept.target, ensPageChange: change } }, b,
+            async setup => (await setup.act("ens-publish", JSON.parse(retry), selection)).state));
+        }
+        for (const path of [a.file, b.file, a.body.carFile, b.body.carFile]) {
+          const bytes = await readFile(path);
+          await writeFile(path, "changed");
+          try { await assert.rejects(attempt()); }
+          finally { await writeFile(path, bytes); }
+        }
+        assert.deepEqual(await journalB(), held);
+        await writePrivateFile(installed.path, JSON.stringify({
+          ...held, transition: { ...held.transition, fromPin: "0".repeat(64) },
+        }));
+        await assert.rejects(attempt());
+        assert.equal(writes.length, start + 2);
+        point(b.rootCid);
+      });
+    });
+    assert.equal(await act(returned, a, "publish"), "published");
+    assert.equal(await act(returned, a, "renew"), "renewed");
+    assert.equal(provider.target(), "/ipfs/" + a.rootCid);
+    assert.equal(JSON.parse(await journal()).published.ipns, ipns);
+    assert(!provider.calls.includes("key/gen"));
   });
 
   // How adding a name could go wrong:

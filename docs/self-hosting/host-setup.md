@@ -152,6 +152,8 @@ Use `ensName` for a new site. Setup then does all of this itself, as [the guide]
 
 At `awaiting_services` the host issuer exists. [Build and check the archive](#build-and-check-the-archive) first. Put it and its receipt in a private folder of the service account, outside the issuer folder, and sign the admission as that account. `RELEASE` is the installed release and `KEYS` is `/var/lib/pirate-web2-keys/SITE`.
 
+Set `ENS_NAME` to the full `.eth` name before running the command. Without `--ens`, a new installation shows “No ENS name” in Settings.
+
 ```sh
 sudo install -d -m 700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$KEYS/ens"
 sudo install -m 600 -o "$SERVICE_USER" -g "$SERVICE_USER" site.car receipt.json "$KEYS/ens/"
@@ -159,7 +161,7 @@ sudo -u "$SERVICE_USER" "$RELEASE/toolchain/node" --import "$RELEASE/toolchain/n
   "$RELEASE/source/deploy/linux/web2-ens-mirror-admission-issuer.ts" --issuer-dir "$KEYS/issuer" \
   --installation-id "$SITE" --canonical-origin "https://$HOSTNAME" --receipt "$KEYS/ens/receipt.json" \
   --car-file "$KEYS/ens/site.car" --rpc-url "$ENS_RPC" --key-label "$KEY_LABEL" --expected-ipns "$IPNS_KEY" \
-  --allow-create false --out "$KEYS/ens/admission.json"
+  --ens "$ENS_NAME" --allow-create false --out "$KEYS/ens/admission.json"
 ```
 
 Put the `rootCid` of the receipt in `mirrors` in the services file, and the path in the choices:
@@ -171,6 +173,8 @@ Put the `rootCid` of the receipt in `mirrors` in the services file, and the path
 Setup checks the signature, host, origin, community, source commit and archive before anything is signed. It reads the archive again on each run until then. The digest of the exact admission file goes into the signed policy as `ensMirrorAdmissionSha256`, so the commitment covers it. Another file is refused by setup and by provisioning, even with a valid signature of the same host.
 
 Keep the admission and the archive in place and unchanged afterwards. If the admission is missing, exposed, damaged or replaced at a start, or the saved mirror state is unusable, the site still starts and only the mirror is off. Nothing is published then, and the journal has one line with `event: "ens_mirror_disabled"` and a `reason`. The [host inspection](../../deploy/linux/README-web2-host-inspect.md) shows the same under `names.ensMirror`. Restore the approved file with mode `0600`, owned by the service account, and restart the service. The IPNS record expires 7 days after its last renewal. A new admission needs a new signed policy.
+
+Keep earlier admissions and their archives after a page replacement. Settings saves the source path beside the publication journal before switching pages. If a later update is cancelled and a publication reply is lost, Settings may need that earlier admission to verify an explicit retry. Restore the original bytes at the saved path. For a switch made before paths were saved, Settings checks the generated folders and `$KEYS/ens/admission.json`. If the original admission was elsewhere, supply an exact copy at that flat path only if it is unused. Keep the archive at its original path. A matching page CID alone is insufficient.
 
 The line `ens_mirror_state_created` is normal at the first start. Later it means that the saved mirror state was lost. Nothing is renewed until the operator confirms the publication in the Wizard again.
 

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile } from "node:fs/promises";
+import { lstat, mkdir, opendir, readFile } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import {
   createOriginMirrorAdmissionVerifier,
   createWeb2EnsMirrorSetup,
@@ -21,6 +21,7 @@ import type { CommunityMediaStorage } from "./community-media-storage.ts";
 import { filebaseIpnsCredential } from "./filebase-ipns-credential.ts";
 import {
   readPrivateBytes,
+  readPrivateJSON,
   verifyRecord,
   type SignedRecord,
   type TrustAnchor,
@@ -159,6 +160,51 @@ export async function readSignedWeb2EnsMirrorAdmission(input: {
   });
 }
 
+/** A cancelled proposal can replace the signed reference to the last
+ * switch's source. A retained path only locates bytes to check against the
+ * original pin. The caller verifies the signed admission and archive again. */
+export async function findRetainedEnsAdmission(installedFile: string, reference: string, matchesPin: (sha256: string) => boolean) {
+  const invalid = "ens_mirror_verify_published_admission";
+  const generated = /\/ens\/[0-9a-f]{16}\/admission\.json$/;
+  async function candidate(file: string) {
+    const bytes = await readPrivateBytes(file, MAX_ADMISSION_BYTES).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (!bytes) return;
+    const sha256 = hash(bytes);
+    if (matchesPin(sha256)) return { file, sha256 };
+  }
+  const saved = await readPrivateJSON<unknown>(reference, 8192).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (saved !== undefined) {
+    insist(typeof saved === "string" && isAbsolute(saved) && saved.length <= 1024, invalid, 409);
+    if (generated.test(saved)) {
+      await privateDirectory(dirname(dirname(saved)));
+      await privateDirectory(dirname(saved));
+    }
+    const found = await candidate(saved);
+    insist(found, invalid, 409);
+    return found;
+  }
+
+  // Older installations have no reference. Check only the generated layout
+  // and the documented manual admission alongside it.
+  const root = dirname(dirname(installedFile));
+  insist(isAbsolute(root) && generated.test(installedFile), invalid, 409);
+  await privateDirectory(root);
+  for await (const entry of await opendir(root)) {
+    if (!entry.isDirectory() || !/^[0-9a-f]{16}$/.test(entry.name)) continue;
+    const directory = join(root, entry.name);
+    await privateDirectory(directory);
+    const found = await candidate(join(directory, "admission.json"));
+    if (found) return found;
+  }
+  const flat = await candidate(join(root, "admission.json"));
+  insist(flat, invalid, 409);
+  return flat;
+}
+
 /** Reviewed release-binding consumer for COMMUNITY_MIRRORS_JSON. Preserves all
  * existing mirrors from priorPolicy.graph (and any active runtime mirrors if
  * supplied) and appends the checked immutable rootCid through
@@ -273,12 +319,15 @@ function createCanonicalClientBootstrapTransport(input: {
   };
 }
 
-export async function openProductionWeb2EnsMirror(input: {
+type MirrorBinding =
+  | { signedPolicy: SignedRecord<Web2RuntimeBindingPolicy> }
+  | { bindingPolicy: Web2RuntimeBindingPolicy };
+
+export async function openProductionWeb2EnsMirror(input: MirrorBinding & {
   wizardDirectory: string;
   admissionFile?: string;
   trust: TrustAnchor;
   installationId: string;
-  bindingPolicy: Web2RuntimeBindingPolicy;
   canonicalIngress: { port: number; caFile: string };
   lease: OperationLease;
   /** The key from "Connect storage". A projected token file outranks it. */
@@ -290,9 +339,11 @@ export async function openProductionWeb2EnsMirror(input: {
   renewal?: EnsMirrorRenewalSchedulerOptions;
 }): Promise<Web2EnsMirrorSetup | undefined> {
   await input.lease.assertHeld();
+  const bindingPolicy = "signedPolicy" in input
+    ? verifyRecord(input.signedPolicy, input.trust) : input.bindingPolicy;
   // The signed policy outranks the unsigned path. Removing the path does not
   // make a named admission optional.
-  const expectedSha256 = input.bindingPolicy.ensMirrorAdmissionSha256;
+  const expectedSha256 = bindingPolicy.ensMirrorAdmissionSha256;
   const explicit =
     input.admissionFile !== undefined || expectedSha256 !== undefined;
   const admissionFile =
@@ -304,9 +355,35 @@ export async function openProductionWeb2EnsMirror(input: {
     expectedSha256,
     trust: input.trust,
     installationId: input.installationId,
-    canonicalOrigin: input.bindingPolicy.origin,
+    canonicalOrigin: bindingPolicy.origin,
   });
   if (!admission) return undefined;
+
+  // Only an admission that fixes the name can establish a publication pin.
+  // Older admissions with a Wizard-selected name keep their single-page path.
+  const named = admission.ensConfig.ens !== undefined;
+  const listenerPolicies = named && "signedPolicy" in input ? {
+    trust: input.trust,
+    installed: { policy: input.signedPolicy, admissionFile },
+    async verifyFirst() {
+      // Losing the journal must not make a returned key eligible for the
+      // first-Publish rule that accepts an observed starting target.
+      if (!admission?.ensConfig.expectedIpns) return;
+      const returned = join(dirname(input.wizardDirectory), "returned");
+      const placed = await lstat(returned).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      if (!placed) return;
+      const prior = await readPrivateJSON<{ bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy> }>(
+        join(returned, "state/service/service-secrets/backend.json"), 16 * 1024 ** 2);
+      insist(!verifyRecord(prior.bindingPolicy, input.trust).ensMirrorAdmissionSha256,
+        "ens_mirror_verify_published_admission", 409);
+    },
+    async readReturned() {
+      const { returnedEnsSource } = await import("./community-return-names.ts");
+      return returnedEnsSource(dirname(input.wizardDirectory), input.trust, bindingPolicy, admissionFile);
+    },
+  } : undefined;
 
   const stateDirectory = join(input.wizardDirectory, "ens-mirror");
   await privateDirectory(input.wizardDirectory);
@@ -316,22 +393,28 @@ export async function openProductionWeb2EnsMirror(input: {
   const clientTransport =
     input.clientBootstrapTransport ??
     createCanonicalClientBootstrapTransport({
-      expectedOrigin: input.bindingPolicy.origin,
+      expectedOrigin: bindingPolicy.origin,
       ingress: input.canonicalIngress,
     });
 
   const mirrorAdmission = createOriginMirrorAdmissionVerifier({
     transport: clientTransport,
     readConfiguredMirrors: async () =>
-      extractConfiguredMirrors(input.bindingPolicy.graph),
+      extractConfiguredMirrors(bindingPolicy.graph),
   });
 
   return createWeb2EnsMirrorSetup({
     directory: stateDirectory,
+    listenerPolicies,
     lease: input.lease,
     ipnsCredential: filebaseIpnsCredential(stateDirectory, input.lease, input.mediaStorage),
     checkedListener: {
       receipt: admission.receipt,
+      async checkArchive() {
+        await input.lease.assertHeld();
+        const handle = await privateFile(admission.carFile, MAX_CAR_BYTES);
+        await handle.close();
+      },
       async loadCar() {
         await input.lease.assertHeld();
         return readAdmittedCar(admission);
@@ -342,13 +425,14 @@ export async function openProductionWeb2EnsMirror(input: {
     onEmptyState: () => reportEnsMirror("info", "ens_mirror_state_created",
       "web2_ens_mirror_original_missing", "confirm_publication_in_wizard"),
     async verifyAdmission() {
+      insist(!named || listenerPolicies, "ens_mirror_verify_published_admission", 409);
       const current = await readSignedWeb2EnsMirrorAdmission({
         admissionFile,
         optional: false,
         expectedSha256,
         trust: input.trust,
         installationId: input.installationId,
-        canonicalOrigin: input.bindingPolicy.origin,
+        canonicalOrigin: bindingPolicy.origin,
       });
       insist(
         current !== null &&
@@ -446,7 +530,7 @@ export async function openInstalledCommunityEnsMirror(
     ...(options.admissionFile ? { admissionFile: options.admissionFile } : {}),
     trust: binding.trust,
     installationId: policy.installationId,
-    bindingPolicy: policy,
+    signedPolicy: binding.policy,
     canonicalIngress: options.canonicalIngress,
     lease: binding.lease,
     ...(mediaStorage ? { mediaStorage } : {}),
