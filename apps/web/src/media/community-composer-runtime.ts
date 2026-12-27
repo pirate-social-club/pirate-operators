@@ -607,15 +607,17 @@ export function createCommunityComposerRuntime(
             const link = triviaReady() && geniusURL(geniusLink());
             submitting = link || "";
             const view = await c.post(input, () => {
-              // Arm only an explicit Post at its seal boundary. Recovery of
-              // that request in this runtime can still see a late success.
-              const draft = c.current;
-              if (link && draft?.submissionId && triviaReady())
-                links.set(draft.submissionId, { url: link, postRevision: draft.bodyDigest });
               if (active()) setPublishing(true);
             }, unread);
             owner.assert();
-            return adopt(c.current!, view);
+            // Only an explicit successful Post can arm the observer.
+            // Restore, selection and refused attempts never acquire a link.
+            const draft = c.current!;
+            if (draft.submissionId) {
+              links.delete(draft.submissionId);
+              if (link && triviaReady()) links.set(draft.submissionId, { url: link, postRevision: draft.bodyDigest });
+            }
+            return adopt(draft, view);
           } finally {
             submitting = undefined;
             if (active()) {

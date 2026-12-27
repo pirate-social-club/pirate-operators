@@ -94,3 +94,20 @@ test("an interrupted upload and Edit song each retain the optional field without
     expect(published).not.toHaveBeenCalled();
   } finally { third.dispose(); }
 });
+
+test("same-runtime recovery of a lost reply never arms a saved URL", async () => {
+  const { server, open, published, input, f } = fixture();
+  const page = open();
+  try {
+    page.setGeniusLink(f.link);
+    flush();
+    server.fail("seal", "lose");
+    await expect(page.post(input)).rejects.toThrow();
+    server.state.phase = "published";
+    await page.reconcile();
+    flush();
+    await Promise.resolve();
+    expect(server.publishes()).toBe(1);
+    expect(published).not.toHaveBeenCalled();
+  } finally { page.dispose(); }
+});
