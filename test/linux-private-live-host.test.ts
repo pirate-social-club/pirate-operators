@@ -32,7 +32,7 @@ const hostWallet = a("1"), owner = a("2"), payer = a("3");
 
 // Use the same rendered application bindings as linux-private-live-writer.
 // The additional author service below is a proposed input to the entry only.
-async function installation() {
+async function installation(page?: string) {
   const { profile, config } = await web2DirectoryFixture(1, "", undefined, { chainId: 6343, controller: a("4") });
   const { communityId, installationId } = config, origin = config.app.origin;
   const deployment = { schema: "pirate.community-deployment/2", origin, name: config.app.label,
@@ -65,8 +65,35 @@ async function installation() {
     bindings[match[1]!] = JSON.parse(match[2]!);
   assert(application.includes('(name="COMMUNITY_LIVE_WRITER_SERVICE",service="community-live-writer")'));
   const identity = JSON.parse(bindings.NATIVE_LIVE_WRITER_JSON!);
+  const directory = page ? { ...config, configurationRevision: 2,
+    app: { ...config.app, memberOrigins: [page] } } : config;
   const app = await build({
-    entryPoints: ["services/linux-community.ts"], bundle: true, platform: "browser", format: "esm",
+    ...(page ? { stdin: { resolveDir: process.cwd(), contents: `
+      import linux from "./services/linux-community.ts";
+      export default { fetch(request, source) {
+        const env = { ...source };
+        const author = source.COMMUNITY_LIVE_AUTHOR_SERVICE;
+        switch (request.headers.get("x-fixture-mode")) {
+          case "reader-only": delete env.COMMUNITY_LIVE_AUTHOR_SERVICE; break;
+          case "author-only": delete env.COMMUNITY_LIVE_WRITER_SERVICE; break;
+          case "shared": env.COMMUNITY_LIVE_WRITER_SERVICE = author; break;
+          case "injected": env.LIVE_PRIVATE_WRITER = {}; break;
+          case "url": env.LIVE_SWARM_NODE_URL = "${nodeUrl}"; break;
+          case "generation":
+            env.NATIVE_LIVE_WRITER_JSON = JSON.stringify({ ...JSON.parse(env.NATIVE_LIVE_WRITER_JSON), generation: 2 });
+            break;
+          case "owner": env.LIVE_PAID_OWNER = "${a("7")}"; break;
+          case "replace":
+            env.COMMUNITY_LIVE_AUTHOR_SERVICE = { async fetch(req) {
+              const response = await author.fetch(req);
+              env.COMMUNITY_LIVE_AUTHOR_SERVICE = author;
+              return response;
+            } };
+        }
+        return linux.fetch(request, env);
+      } };
+    ` } } : { entryPoints: ["services/linux-community.ts"] }),
+    bundle: true, platform: "browser", format: "esm",
     target: "es2024", external: ["node:*"], write: false,
     plugins: [{ name: "synthetic-installation", setup(builder) {
       // Simulate original signature verification, Directory and unrelated publishing.
@@ -76,7 +103,7 @@ async function installation() {
       ` }));
       builder.onLoad({ filter: /community-web2-configuration-cache\.ts$/ }, () => ({ contents: `
         export const readAndCacheWeb2Configuration = async () => ({ eligibility: {status:"available"},
-          history: [${JSON.stringify(config)}] });
+          history: [${JSON.stringify(directory)}] });
       ` }));
       builder.onResolve({ filter: /first-song-runtime\.ts$/ }, args =>
         args.importer.endsWith("/community-application.ts") ? { path: "publisher", namespace: "fixture" } : undefined);
@@ -86,7 +113,7 @@ async function installation() {
       ` }));
     } }],
   });
-  return { script: app.outputFiles[0]!.text, bindings, origin, communityId, original, identity, endpoints };
+  return { script: app.outputFiles[0]!.text, bindings, origin, communityId, original, identity, endpoints, directory };
 }
 
 // Two synthetic chain endpoints agree on an unpaid order during review and
@@ -278,4 +305,184 @@ test("installed private Live hosting with a separate writer and with playback al
       assert.equal(admitted, null);
     }
   });
+});
+
+// Faults are in the installed inputs and peer, never the Live handlers.
+// Refusing a writer must leave authenticated discovery and the old order intact.
+test("installed author lifetime, session discovery and interrupted start", { timeout: 90_000 }, async t => {
+  const page = "https://site.example";
+  const { script, bindings, origin, communityId, original, identity, endpoints, directory } = await installation(page);
+  const setupId = crypto.randomUUID(), accountId = crypto.randomUUID(), bindingId = crypto.randomUUID();
+  const provider = providers(communityId, setupId);
+  const lifetime = hashJson({ ...identity, role: "author" });
+  let proof = lifetime, probes = 0, loss = "", operations = 0;
+  const unexpected: string[] = [];
+  const worker = new Miniflare({
+    cf: false, modules: true, script, compatibilityDate: "2026-08-06", compatibilityFlags: ["nodejs_compat"],
+    bindings, d1Databases: ["DB"], r2Buckets: ["MEDIA"],
+    serviceBindings: {
+      COMMUNITY_LIVE_WRITER_SERVICE: async () => {
+        unexpected.push("reader");
+        return new LocalResponse(null, { status: 403 });
+      },
+      COMMUNITY_LIVE_AUTHOR_SERVICE: async (req: LocalRequest) => {
+        const path = new URL(req.url).pathname;
+        const headers = { [header]: proof };
+        if (["authorization", "cookie", "origin", "x-live-capture", header].some(h => req.headers.has(h)))
+          unexpected.push("browser inputs");
+        if (req.method === "HEAD" && path === probe) {
+          probes++;
+          if (loss === "slow") await new Promise(resolve => setTimeout(resolve, 1500));
+          if (loss === "after probe") proof = "replaced";
+          return new LocalResponse(null, { status: 204, headers });
+        }
+        operations++;
+        if (req.method === "GET" && Object.hasOwn(provider.replies, path)) {
+          const data = JSON.stringify(provider.replies[path]);
+          if (loss === "body" && path === provider.stamp) {
+            const body = new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode(data));
+                proof = "retired";
+                controller.close();
+              },
+            });
+            return new LocalResponse(body as unknown as ConstructorParameters<typeof LocalResponse>[0], { headers });
+          }
+          return new LocalResponse(data, { headers });
+        }
+        unexpected.push(req.method + " " + path);
+        return new LocalResponse(null, { status: 403 });
+      },
+      COMMUNITY_PIN_SERVICE: async () => new LocalResponse(JSON.stringify({ bytes: LIVE_ROOM })),
+    },
+    outboundService: async (req: LocalRequest) => {
+      if (endpoints.some(endpoint => new URL(req.url).origin === endpoint) && req.method === "POST") {
+        const { id, method, params } = JSON.parse(await req.text());
+        return new LocalResponse(JSON.stringify({ jsonrpc: "2.0", id, result: provider.chain(method, params) }));
+      }
+      unexpected.push("outside");
+      return new LocalResponse(null, { status: 403 });
+    },
+  });
+  t.after(() => worker.dispose());
+  const { db, media } = await communityRuntime({ runtime: worker, profiles: true });
+  const now = Date.now(), end = now + 30 * 86_400_000;
+  const session = hashText("host session").slice(2), named = hashText("named session").slice(2);
+  const csrf = hashText("csrf").slice(2);
+  const namedScope = "named-member:" + hashJson(["a".repeat(64), directory, page]);
+  await db.prepare(await readFile("apps/community-wizard/infra/migrations/0031_live_paid_orders.sql", "utf8")).run();
+  await db.prepare("CREATE TABLE native_application_original(singleton INTEGER PRIMARY KEY, original_digest TEXT, original_json TEXT)").run();
+  await db.batch([
+    db.prepare("INSERT INTO native_application_original VALUES(1,?,?)").bind(nativeDigest(original), canonical(original)),
+    db.prepare("INSERT INTO community_accounts(account_id,author_id,created_at) VALUES(?,?,?)")
+      .bind(accountId, h("c"), now),
+    db.prepare("INSERT INTO credential_bindings(binding_id,account_id,namespace,network,subject,created_at) VALUES(?,?,'moss',6343,?,?)")
+      .bind(bindingId, accountId, hostWallet, now),
+    db.prepare("INSERT INTO community_sessions VALUES(?,?,?,?,?,?,?)")
+      .bind(hashText(session), communityId, origin, accountId, bindingId, csrf, end),
+    db.prepare("INSERT INTO community_sessions VALUES(?,?,?,?,?,?,?)")
+      .bind(hashText(named), communityId, namedScope, accountId, bindingId, "until:" + end + ":" + hostWallet, end),
+  ]);
+  const host = { origin, cookie: "__Host-community_session=" + session, "x-csrf-token": csrf };
+  const member = { origin: page, authorization: "Bearer " + named, "content-type": "application/json" };
+  const input = JSON.stringify({ requestId: crypto.randomUUID(), title: "Set" });
+  const setup = (fault: string) => worker.dispatchFetch(origin + "/api/live/setup", { method: "POST", body: input,
+    headers: { ...host, "content-type": "application/json", "x-fixture-mode": fault } });
+  async function discover(available: boolean, fault = "") {
+    const mode = { "x-fixture-mode": fault };
+    const replies = await Promise.all([
+      worker.dispatchFetch(origin + "/api/session", { headers: { ...host, ...mode } }),
+      worker.dispatchFetch(origin + "/api/named/session", { method: "POST", headers: { ...member, ...mode },
+        body: JSON.stringify({ communityId, generation: 2 }) }),
+    ]);
+    for (const response of replies) {
+      const body = await response.json() as { authenticated: boolean; liveHost?: boolean; livePaid?: boolean; error?: string };
+      assert.equal(response.status, 200, body.error);
+      assert.equal(body.authenticated, true);
+      assert.equal(!!body.liveHost, available);
+      assert.equal(!!body.livePaid, available);
+    }
+  }
+  await t.test("both sessions require independent author approval", async () => {
+    await discover(true);
+    const before = probes;
+    for (const fault of ["reader-only", "author-only", "shared", "injected", "url", "generation", "owner"]) {
+      await discover(false, fault);
+      assert.equal((await setup(fault)).status, 503, fault);
+    }
+    assert.equal(probes, before);
+    await discover(false, "replace");
+    assert.equal((await setup("replace")).status, 503);
+    for (proof of [hashJson(identity), hashJson({ ...identity, role: "author", bootId: "9".repeat(64) })]) {
+      await discover(false);
+      assert.equal((await setup("")).status, 503);
+    }
+    proof = lifetime;
+    loss = "slow";
+    await discover(false);
+    loss = "after probe";
+    await discover(false);
+    loss = "";
+    proof = lifetime;
+    assert.equal(operations, 0);
+    const denied = await worker.dispatchFetch(origin + "/api/named/actions/live/setup", {
+      method: "POST", headers: { ...member, origin: "https://unapproved.invalid" }, body: input });
+    assert.equal(denied.status, 403);
+    const created = await worker.dispatchFetch(origin + "/api/named/actions/live/setup", {
+      method: "POST", headers: member, body: input });
+    assert.equal(created.status, 201, await created.text());
+  });
+
+  const q = provider.order;
+  await db.prepare(`INSERT INTO live_paid_orders
+    (community_id,setup_id,account_id,host_wallet,owner,payer,nonce,price_per_block,per_chunk,first_block,last_block,expires_ms)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).bind(communityId, setupId, accountId, hostWallet, owner, payer,
+      q.order, q.pricePerBlock, q.perChunk, q.first, q.last, now + 300_000).run();
+  await media.put(liveSetupKey(communityId, setupId), JSON.stringify({
+    schema: LIVE_VERSION, id: setupId, communityId, accountId, paidOwner: owner,
+    title: "Evening set", createdAtMs: now, updatedAtMs: now, replayHours: 72,
+  }));
+  provider.mine();
+  const capture = { ...host, "x-live-capture": crypto.randomUUID() };
+  const go = () => worker.dispatchFetch(origin + "/api/live/setup/" + setupId + "/go-live",
+    { method: "POST", headers: capture });
+  await t.test("loss during issuer read refuses admission and preserves the order", async () => {
+    loss = "body";
+    const refused = await go();
+    assert.equal(proof, "retired");
+    assert(!refused.ok);
+    assert.equal(await db.prepare("SELECT count(*) FROM live_broadcasts").first("count(*)"), 0);
+    const before = operations;
+    assert.equal((await go()).status, 503);
+    assert.equal(operations, before);
+    assert.equal(await db.prepare("SELECT nonce FROM live_paid_orders").first("nonce"), q.order);
+  });
+  loss = "";
+  proof = lifetime;
+  await t.test("lost start reply recovers the same capture, interrupted preparation can End", async () => {
+    const first = await go();
+    assert.equal(first.status, 201, await first.clone().text());
+    await first.body?.cancel();
+    const again = await go();
+    assert.equal(again.status, 200, await again.clone().text());
+    const { broadcast } = await again.json() as { broadcast: { id: string } };
+    assert.equal(await db.prepare("SELECT broadcast_id FROM live_broadcasts").first("broadcast_id"), broadcast.id);
+    const post = (action: string, body: object) => worker.dispatchFetch(
+      origin + "/api/live/broadcast/" + broadcast.id + "/" + action,
+      { method: "POST", headers: { ...capture, "content-type": "application/json" }, body: JSON.stringify(body) });
+    assert.equal((await post("heartbeat", { failed: true })).status, 200);
+    proof = "lost";
+    assert.equal((await post("end", {})).status, 503);
+    proof = lifetime;
+    await db.prepare("UPDATE credential_bindings SET subject=? WHERE binding_id=?").bind(a("8"), bindingId).run();
+    assert(!(await post("end", {})).ok);
+    await db.prepare("UPDATE credential_bindings SET subject=? WHERE binding_id=?").bind(hostWallet, bindingId).run();
+    const ended = await post("end", {});
+    assert.equal(ended.status, 200, await ended.text());
+    assert.equal(await db.prepare("SELECT admission_state FROM live_broadcasts").first("admission_state"), "unpublished");
+    assert.equal(await db.prepare("SELECT count(*) FROM live_broadcasts").first("count(*)"), 1);
+    assert.deepEqual((await db.prepare("SELECT nonce,tx FROM live_paid_orders").all()).results, [{ nonce: q.order, tx: h("6") }]);
+  });
+  assert.deepEqual(unexpected, []);
 });

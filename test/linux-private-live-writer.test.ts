@@ -63,13 +63,24 @@ test("private Live native configuration reserves the socket for the application 
   const { graph, render, selected } = await installation(), boot = "1".repeat(64);
   const plain = render(boot, undefined), local = render(boot, selected);
   assert(!plain.includes(service));
+  assert(!local.includes("community-live-author"));
+  assert(!local.includes("COMMUNITY_LIVE_AUTHOR_SERVICE"));
+  const author = "community-live-author";
+  for (const alias of [{ name: "OTHER", service: author },
+    { name: "OTHER", durable: { service: author, className: "Alias" } }]) {
+    assert.throws(() => render(boot, selected, { ...graph, applicationBindings: [alias] }));
+    assert.throws(() => render(boot, selected, { ...graph, actors: [{ service: "other", module: "other.mjs",
+      role: "jobs", namespaces: [], bindings: [alias] }] }));
+  }
+  assert.throws(() => render(boot, selected, { ...graph, actors: [{ service: author, module: "other.mjs",
+    role: "jobs", namespaces: [], bindings: [] }] }));
   assert(local.includes('(name="community-live-writer",external=(address="unix:/run/fixture/private-live/community-live-writer.sock",http=()))'));
   assert.equal(local.split('service="community-live-writer"').length, 2);
   assert.equal(local.slice(local.indexOf("sockets=[")), plain.slice(plain.indexOf("sockets=[")));
   assert(!local.includes('(name="LIVE_SWARM_NODE_URL",'));
   const egress = (text: string) => text.slice(text.indexOf('(name="egress",worker='), text.indexOf('(name="deny",worker='));
   assert.equal(egress(local), egress(plain));
-  for (const name of ["NATIVE_LIVE_WRITER_JSON", "COMMUNITY_LIVE_WRITER_SERVICE", "LIVE_PRIVATE_WRITER"]) {
+  for (const name of ["NATIVE_LIVE_WRITER_JSON", "COMMUNITY_LIVE_WRITER_SERVICE", "COMMUNITY_LIVE_AUTHOR_SERVICE", "LIVE_PRIVATE_WRITER"]) {
     assert.throws(() => render(boot, selected, { ...graph, secretBindings: [...graph.secretBindings, { name, path: "/fixture/shadow" }] }));
     assert.throws(() => render(boot, selected, { ...graph, applicationBindings: [...graph.applicationBindings, { name, text: "shadow" }] }));
   }
