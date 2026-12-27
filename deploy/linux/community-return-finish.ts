@@ -108,7 +108,7 @@ interface ReturnInput {
   /** Asks the chain too, so it fails without a network. */
   assertApproved(plan: Web2NativeOriginal): Promise<void>;
   now?: () => number;
-  look?: Pick<OtherSite, "addresses" | "port" | "timeoutMs">;
+  look?: Pick<OtherSite, "addresses" | "port" | "timeoutMs" | "primaryPins">;
 }
 
 /** The last part of a return, right before the first start: the owner has signed

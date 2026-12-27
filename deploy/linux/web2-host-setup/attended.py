@@ -110,7 +110,7 @@ class AttendedSteps(UnitSteps):
         low = ["--property=AmbientCapabilities=CAP_NET_BIND_SERVICE", "--property=CapabilityBoundingSet=CAP_NET_BIND_SERVICE"]
         return ["/usr/bin/systemd-run", "--service-type=exec", "--unit=" + ATTENDED, "--uid=" + self.c["serviceUser"],
                 f"--property=SupplementaryGroups={self.done['engine']['gid']}", "--property=UMask=0077", "--property=LimitCORE=0",
-                "--property=KillMode=control-group", "--property=SendSIGKILL=yes", "--property=TimeoutStopSec=90",
+                "--property=LimitNOFILE=65536", "--property=KillMode=control-group", "--property=SendSIGKILL=yes", "--property=TimeoutStopSec=90",
                 "--property=StandardInput=null", "--property=StandardOutput=file:" + output, "--property=StandardError=journal",
                 *(low if self.h.low_ports_restricted() else []), f"--setenv=HOME={self.state}", "--setenv=PATH=/usr/bin:/bin",
                 "--setenv=PIRATE_WEB2_ATTENDED=1",  # systemd does not restart this unit, so a slow start retries inside.

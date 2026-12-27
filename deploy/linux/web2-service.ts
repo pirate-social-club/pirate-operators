@@ -264,12 +264,20 @@ export async function waitForFreshWeb2ServiceResume<T>(
   }
 }
 
-/** Binding and preparation both precede approval. Only an absent intent
- * allows setup to reopen without a verified start, even if a file parses as null. */
+/** A return can lose power after creating the containers. The Wizard must
+ * be able to recheck its approval. This never grants access to members. */
 export async function requirePrimaryResume(
-  planDirectory: string, startRequired: boolean, state: LinuxWeb2Observation["state"] | null,
+  planDirectory: string, startRequired: boolean, observed: LinuxWeb2Observation | LinuxWeb2Observation["state"] | null,
 ) {
+  const state = typeof observed === "object" ? observed?.state ?? null : observed;
   if (state === "running") return;
+  if (observed && typeof observed === "object" && observed.state === "unavailable") {
+    const intent = await readPrivateJSON<Pick<LinuxWeb2Observation, "planId" | "planDigest" | "installationId">>(
+      join(planDirectory, "web2-start-intent.json"));
+    assert(intent && intent.planId === observed.planId && intent.planDigest === observed.planDigest &&
+      intent.installationId === observed.installationId, "hns_primary_resume_refused");
+    return;
+  }
   assert(!startRequired && (state === null || state === "prepared"), "hns_primary_resume_refused");
   const saved = await readdir(planDirectory);
   assert(!saved.includes("web2-start-intent.json") &&
@@ -528,8 +536,7 @@ export async function createWeb2BootstrapInstallation(
               }
               const observed = await installation.resumeOriginal(scope);
               if (host.ingress?.tls?.kind === "hns-primary")
-                await requirePrimaryResume(host.planDirectory, Boolean(fence || host.activeUpgrade),
-                  observed === null ? null : observed.state);
+                await requirePrimaryResume(host.planDirectory, Boolean(fence || host.activeUpgrade), observed);
             }
           }),
         {

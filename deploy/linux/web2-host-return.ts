@@ -8,11 +8,13 @@ import { createPublicClient, http, type Address } from "viem";
 import { createJSON, privateDirectory } from "./backend-state.ts";
 import { copiedReleaseNote, placeCommunityReturn, returnedHost } from "./community-return-files.ts";
 import { returnedDatabase, type ReturnedSite } from "./community-return-finish.ts";
-import { copiedLearning, copiedNames, copiedSpeechUnits, returnedRedirect } from "./community-return-names.ts";
+import { copiedLearning, copiedNames, copiedSpeechUnits, returnedRedirect, type CopiedNames } from "./community-return-names.ts";
 import { otherSites, type OtherSite } from "./community-return-other-site.ts";
 import { checkReturnRelease, readReturnedPlan, type CommunityReturn, type ReturnMigrationPlan } from "./community-return-plan.ts";
 import { openSqliteD1, sqliteD1 } from "./d1-sqlite.ts";
 import { canonicalDigest, readPrivateJSON, readPrivateText, signRecord, verifyRecord, type SignedRecord } from "./installed-records.ts";
+import { requireRegistrarPins } from "./primary-admission.ts";
+import { verifiedPrimaryIdentity } from "./shared-ingress.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
 import { readWeb2HostIssuerPublic, withIssuerKey } from "./web2-host-issuer.ts";
 
@@ -74,17 +76,19 @@ export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, 
   assert(host, "community_return_old_server_not_confirmed");
   const identities = await readPrivateJSON<HostIdentities>(join(publicFiles, "identities.json"));
   assert(identities.hostname === input.hostname, "community_return_other_hostname");
-  // Setup can only place redirects. Report the checked identity before any
-  // lookup, placement or key creation and leave the opened copy intact.
+  // An older release or an implicit choice may inspect a copy but cannot place it.
   if (names.hns?.primary) {
     assert(input.hnsHostname === undefined, "hns_primary_not_redirect");
     assert(input.hostname === names.hns.name, "community_return_other_hostname");
-    return { primary: { name: names.hns.name, ...names.hns.primary } };
+    try {
+      assert(input.hostnameMode === "hns-primary");
+      requireRegistrarPins();
+    } catch { return { primary: { name: names.hns.name, ...names.hns.primary } }; }
   }
   const own = [...new Set([input.serverIpv4, ...Object.values(networkInterfaces()).flatMap((rows) => rows ?? [])
     .filter((row) => !row.internal).map((row) => row.address)])];
   const old = [...new Set(hosts.map((row) => row.dns.serverIpv4))];
-  assert(!(await otherSites({ ...look, hostname: input.hostname, own, old })).length, "community_return_old_site_answers");
+  assert(!(await otherSites({ ...look, hostname: input.hostname, own, old, primaryPins: names.hns?.primary?.allowedSpkiSha256 })).length, "community_return_old_site_answers");
 
   const returned = join(input.state, "returned"), file = join(returned, "site.json");
   const saved = await readPrivateJSON<ReturnedSite>(file).catch((error: NodeJS.ErrnoException) => {
@@ -109,11 +113,21 @@ export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, 
   const placed = await placeCommunityReturn(input);
   await privateDirectory(returned);
   if (!saved) await createJSON(returned, "site", site);
-  const hns = names.hns && await returnedRedirect(input.keys, names.hns, input.serverIpv4);
+  const hns = names.hns?.primary ? await returnedPrimary(input.keys, names.hns)
+    : names.hns && await returnedRedirect(input.keys, names.hns, input.serverIpv4);
   return { placed: placed.placed, kept: placed.kept.length, accounts: site.accounts, names: { hns, ens: names.ens },
     ...(Object.keys(speechUnits).length ? { speechUnits } : {}), ...(learning ? { learning } : {}),
     ...(release.warning ? { releaseWarning: release.warning } : {}) };
 }
+async function returnedPrimary(keys: string, hns: Extract<CopiedNames["hns"], { primary: object }>) {
+  const { records, ...pins } = hns.primary;
+  assert(records);
+  const tls = { ...pins, hnsHostname: hns.name, tlsCertFile: join(keys, hns.folder, "leaf.pem"),
+    tlsKeyFile: join(keys, hns.folder, "leaf.key") };
+  await verifiedPrimaryIdentity(tls);
+  return { name: hns.name, newKey: false, primary: { tls, records } };
+}
+
 async function drawingAddress(keys: string) {
   const raw = await readFile(join(keys, "drawing/drawing.hex"), "utf8").catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return undefined;

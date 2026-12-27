@@ -1,3 +1,5 @@
+import { acceptPrimaryApproval, primaryAdmission, requireCanonicalTrust, type PrimaryRefusal } from "../../../deploy/linux/primary-admission.ts";
+import type { PublicIngress } from "../../../deploy/linux/public-ingress.ts";
 import { requireRedirectName } from "../../../deploy/linux/shared-ingress.ts";
 import { supportsOrdinarySignIn } from "../../../packages/community/ordinary-sign-in.ts";
 import type { RenewalConsentView } from "./web2-renewal-consent.ts";
@@ -299,6 +301,8 @@ export interface Web2WizardView {
   dns: DnsView | null;
   /** The host's selection only. It supplies no proof of control. */
   primaryChoice?: PrimaryChoice;
+  primaryApproval?: PrimaryRefusal;
+  primaryDeliveryFailed?: boolean;
   /** Optional additive ENS listener mirror state for verified ordinary Web2
    * communities. Null when no signed ENS mirror admission is configured. */
   ensMirror: Web2EnsMirrorView | null;
@@ -409,6 +413,7 @@ export interface Web2SetupInputs {
   dns?: Web2DnsSetup;
   /** From the installation's verified binding policy. */
   primaryChoice?: Web2WizardView["primaryChoice"];
+  primaryIngress?: PublicIngress;
   /** Trusted host adapters, never supplied by the paired browser. */
   hostedOrigin?: HostedOriginPorts;
   /** Trusted persistent host identity; distinct from the Directory installation ID. */
@@ -537,7 +542,26 @@ export async function createWeb2Setup(
     journal.pending = "redeem";
     await save();
   }
-  const registrar = createHostedEnrollmentClient(policy, input.transport, clock);
+  const ingress = input.primaryIngress;
+  if (ingress) insist(primaryChoice && ingress.tls.kind === "hns-primary" &&
+    ingress.origin === "https://" + primaryChoice.hostname, "web2_original_selection_changed", 409);
+  let primaryApproval: PrimaryRefusal | undefined, deliveryFault: PrimaryRefusal | undefined;
+  async function refreshPrimary() {
+    primaryApproval = ingress && journal.plan && journal.prepared
+      ? await primaryAdmission(ingress, { ...journal.plan.config, enrollmentId: journal.prepared.enrollmentId }) ?? undefined
+      : undefined;
+  }
+  await refreshPrimary();
+  const registrar = createHostedEnrollmentClient(policy, input.transport, clock, ingress && (async (status, approval) => {
+    await acceptPrimaryApproval(ingress, status, approval);
+    deliveryFault = undefined;
+    await refreshPrimary();
+  }), error => {
+    const message = error instanceof Error ? error.message : "";
+    deliveryFault = message === "hns_primary_approval_mismatch" || message === "hns_primary_approval_older"
+      ? message : "hns_primary_approval_damaged";
+    console.warn({ event: "hns_primary_delivery_refused", reason: deliveryFault });
+  });
   const settlement = createRegistrationSettlement(async () => {
     insist(journal.prepared && journal.controllerSignature, "web2_prepare_required", 409);
     return registrar.status(journal.prepared, journal.controllerSignature);
@@ -571,6 +595,27 @@ export async function createWeb2Setup(
     status: async (...args) => observed(await registrar.status(...args)),
   };
   if (unfunded() && ["consumed", "reverted"].includes(registrationOf(journal)?.state ?? "")) settlement.resume();
+  // Settlement can end before name verification, and funded enrollments
+  // need no background settlement. Continue status reads independently.
+  // Once admitted, check only local files so a later refusal resumes intake.
+  let attempts = 0, reading: Promise<void> | undefined;
+  async function checkPrimaryStatus() {
+    await refreshPrimary();
+    if (primaryApproval && journal.prepared && journal.controllerSignature) {
+      try {
+        await registrar.status(journal.prepared, journal.controllerSignature);
+      } finally {
+        if (primaryApproval) primaryWatch.backOff(++attempts);
+      }
+      if (primaryApproval) return;
+    }
+    attempts = 0;
+    primaryWatch.schedule();
+  }
+  const primaryWatch = createBackgroundRead(() => {
+    reading = checkPrimaryStatus();
+    return reading;
+  }, input.settlementReadMs);
   const publishing = await createWeb2PublishingSetup(directoryInput, {
     hostInstallationId: input.hostInstallationId,
     publisher: input.publisherProof,
@@ -1041,6 +1086,7 @@ export async function createWeb2Setup(
   }
   /** Runs before each state read. An action in progress reads it itself. */
   async function refreshRegistrationService() {
+    if (!busy && ingress) await refreshPrimary();
     if (!busy && needsRegistrar()) await registrarOpen();
   }
   const postingWallet = input.publishing
@@ -1105,6 +1151,8 @@ export async function createWeb2Setup(
       ...(publishingView?.live && backupCopy ? { backupCopy } : {}),
       dns: input.dns?.snapshot() ?? null,
       ...(primaryChoice ? { primaryChoice } : {}),
+      ...(primaryApproval ? { primaryApproval: deliveryFault ?? primaryApproval } : {}),
+      ...(deliveryFault && !primaryApproval ? { primaryDeliveryFailed: true } : {}),
       ensMirror:
         input.ensMirror && ensMirrorCache
           ? input.ensMirror.syncView(ensMirrorCache, ensMirrorSelection())
@@ -1276,12 +1324,17 @@ export async function createWeb2Setup(
         "web2_server_publisher_changed",
         409,
       );
-      // Only independent primary proof for this origin and community could
-      // admit preparation. Neither DNS control nor a hosted receipt supplies it.
-      throw new CommunityError("hns_primary_trust_unavailable", 503);
+      insist(ingress && primaryChoice, "hns_primary_trust_unavailable", 503);
+      delete body.hostname;
+      delete body.hostnameMode;
+    } else if (requiresPrimaryChoice(action)) {
+      insist(action === "resume-prepare" && journal.request?.hostnameMode === "hns-primary" && ingress,
+        "web2_original_selection_changed", 409);
     }
-    // An omitted pair must not fall through to DNS or hosted preparation.
-    insist(!requiresPrimaryChoice(action), "web2_original_selection_changed", 409);
+    if (requiresPrimaryChoice(action) && ingress) {
+      try { requireCanonicalTrust(ingress); }
+      catch { throw new CommunityError("hns_primary_trust_unavailable", 503); }
+    }
     if (action === "identity-save") {
       insist(!journal.request && !Object.hasOwn(journal, "hostedOrigin") && journal.phase === "empty",
         "web2_original_selection_changed", 409);
@@ -1374,7 +1427,10 @@ export async function createWeb2Setup(
           insist(!input.dns?.snapshot().verifiedHostname, "web2_verified_domain_selected", 409);
         const communityAddress = named ? hosted.select(body.communityAddress) : null;
         let dnsSelection: Pick<SelectionInput, "name" | "origin"> | undefined;
-        if (!communityAddress) {
+        if (primaryChoice) {
+          insist(!communityAddress && journal.identity && ingress, "web2_original_selection_changed", 409);
+          dnsSelection = { name: journal.identity.name, origin: ingress.origin };
+        } else if (!communityAddress) {
           insist(input.dns, "web2_dns_unavailable", 503);
           const dnsState = input.dns.snapshot();
           insist(
@@ -2020,6 +2076,7 @@ export async function createWeb2Setup(
       storageCache = await readStorage().catch(() => storageCache);
       if (input.telegram)
         telegramCache = await input.telegram.read().catch(() => telegramCache);
+      if (ingress) await refreshPrimary();
       if (needsRegistrar()) await registrarOpen();
       busy = false;
     }
@@ -2366,6 +2423,7 @@ export async function createWeb2Setup(
     active = task.catch(() => {});
     return task;
   };
+  if (ingress) primaryWatch.schedule();
   return {
     snapshot,
     refreshPublishingDelivery,
@@ -2387,8 +2445,10 @@ export async function createWeb2Setup(
       return { view, serverTimeSeconds: snapshotTimes.get(view) ?? clock() };
     },
     async settled() {
+      primaryWatch.stop();
       settlement.stop();
       activationWatch.stop();
+      await reading?.catch(() => {});
       await active;
     },
   };

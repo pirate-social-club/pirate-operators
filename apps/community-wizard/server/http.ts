@@ -533,6 +533,7 @@ const web2Corrections: Record<string,string> = {
   web2_wallet_change_unavailable: "The wallet can’t be changed anymore. Continue with the wallet you connected.",
   web2_handshake_unavailable: "This site has no Handshake name configured.",
   hns_primary_selection_invalid: "Choose a two-label Handshake name in lowercase.",
+  hns_primary_approval_invalid: "The registrar approval could not be verified or saved. Check the registration status.",
   hns_primary_trust_unavailable: "Setup stopped because this server can’t independently verify the primary Handshake name.",
 };
 async function asset(res: ServerResponse, path: string, type: string) {

@@ -9,7 +9,8 @@ import { dirname, join } from "node:path";
 import { parseInstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
 import { checkSavedWeb2Selection } from "../../apps/community-wizard/server/web2-journal.ts";
 import { redirectRecords } from "./web2-host-keys.ts";
-import { policyPrimary, verifiedPrimaryIdentity } from "./shared-ingress.ts";
+import { primaryAdmission } from "./primary-admission.ts";
+import { policyPrimary, primaryLocalEndpoint } from "./shared-ingress.ts";
 import { hash } from "./backend-state.ts";
 import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
@@ -57,6 +58,7 @@ const actions = {
     const original = verifyRecord(await readPrivateJSON<SignedRecord<Web2InstallPlan>>(
       join(policy.bindingDirectory, "web2-original.json"), MAX), boot.trust);
     const primary = policyPrimary(policy);
+    const endpoint = primary && await primaryLocalEndpoint(primary);
     const { frontPort, innerPort, wizardDirectory } = await readPrivateJSON<{
       frontPort: number; innerPort: number; wizardDirectory: string;
     }>(boot.runtimeProfileFile, MAX);
@@ -75,7 +77,9 @@ const actions = {
       ports: [frontPort, innerPort], controlDirectory: backend.controlDirectory, telegram: web2TelegramPolicyIsWizardManaged(policy.telegram) ? await installedTelegram(wizardDirectory) : null,
       communityId: original.draft.enrollment.communityId, serverIpv4: backend.dns.serverIpv4,
       // A missing identity must not turn a primary into an optional redirect.
-      ...(primary && {
+      ...(primary && endpoint && {
+        primaryCertificate: endpoint.certificate,
+        primaryAddress: endpoint.address,
         hostnameMode: "hns-primary",
         primaryPlacement: {
           ingressSha256: canonicalDigest(policy.ingress),
@@ -84,12 +88,25 @@ const actions = {
       }),
       names: {
         hns: primary !== undefined || policy.ingress.hnsRedirect !== undefined,
-        ...(primary && { primary: { name: primary.hnsHostname, ...await verifiedPrimaryIdentity(primary) } }),
+        ...(endpoint && { primary: { name: endpoint.name, ...endpoint.identity } }),
         ens: policy.ensMirrorAdmissionSha256 !== undefined || backend.ensMirrorAdmissionFile !== undefined,
       },
       writer: selectsPaidLive(policy.live) ? (policy.ingress.writer !== undefined ? "here" : "elsewhere") : null,
       containers: policy.target.containers.map(({ key, name, user, argv, network, ports }) => ({ key, name, user, argv, network, ports })),
     };
+  },
+
+  async "primary-approval"(input: { current: string }) {
+    const { boot, backend, policy } = await installed(input.current);
+    const ingress = policy.ingress;
+    assert(policyPrimary(policy) && ingress.tls.kind === "hns-primary" &&
+      ingress.tls.placement?.ipv4 === backend.dns.serverIpv4 && ingress.tls.placement.hostFingerprint === policy.hostFingerprint,
+      "hns_primary_binding_changed");
+    await primaryLocalEndpoint(ingress.tls.entrance);
+    const { draft } = verifyRecord(await readPrivateJSON<SignedRecord<Web2InstallPlan>>(
+      join(policy.bindingDirectory, "web2-original.json"), MAX), boot.trust);
+    return { reason: await primaryAdmission(ingress, { communityId: draft.enrollment.communityId,
+      installationId: draft.configuration.installationId, enrollmentId: draft.enrollment.enrollmentId }, true) };
   },
 
   // The upgrade tool asks this too, but only once the site has stopped. By then
@@ -160,13 +177,14 @@ const actions = {
   // The installed unit can name a release older than the active one, if an
   // earlier upgrade did not replace it. The caller then refuses.
   async "web-unit"(input: {
-    service: string; bootstrap: string; unit: Omit<Parameters<typeof renderSystemdSystemUnit>[0], "execStart">;
+    service: string; bootstrap: string; previous?: boolean;
+    unit: Omit<Parameters<typeof renderSystemdSystemUnit>[0], "execStart" | "previousUnit">;
   }) {
     const { boot, bootstrap } = await installed(input.service);
     const next = verifyRecord(await readPrivateJSON<SignedRecord<Web2BootstrapRelease>>(input.bootstrap, MAX), boot.trust);
-    const digest = (release: Web2BootstrapRelease) => hash(renderSystemdSystemUnit({
-      ...input.unit, execStart: resolveSystemdBootExecStart(release, input.service).execStart }));
-    return { old: digest(bootstrap), new: digest(next) };
+    const digest = (release: Web2BootstrapRelease, previousUnit = false) => hash(renderSystemdSystemUnit({
+      ...input.unit, previousUnit, execStart: resolveSystemdBootExecStart(release, input.service).execStart }));
+    return { old: digest(bootstrap, input.previous), new: digest(next) };
   },
 };
 

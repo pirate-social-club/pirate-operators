@@ -66,6 +66,7 @@ export async function hostedOriginFixture(t: {
     dropAllocation: false,
     reserved: false,
     dropPrepare: false,
+    funded: false,
     origin,
     invalidName: false,
     expired: false,
@@ -204,11 +205,12 @@ export async function hostedOriginFixture(t: {
         3n,
       );
       if (state.dropPrepare) throw Error("lost enrollment reply");
+      const inviteId = state.funded ? h("6") : null;
       const enrollment = {
         schema: "pirate.hosted-enrollment/1" as const,
-        id: hashText("hosted-enrollment:" + plan.commitment),
-        inviteId: null,
-        allowanceId: null,
+        id: hashText("hosted-enrollment:" + (inviteId ?? plan.commitment)),
+        inviteId,
+        allowanceId: state.funded ? h("7") : null,
         expiresAt: state.now + 600,
         policyHash: policyHash(inputs.policy),
         noticeSha256: inputs.policy.noticeSha256,

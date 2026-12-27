@@ -884,7 +884,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
       name: Boolean(communityName()),
       storage: storageReady() && !pending(),
       // A renamed community returns to Domains, which saves the new name.
-      domain: dnsVerified()
+      domain: view()?.primaryChoice ? "verified" : dnsVerified()
         ? dns()?.selection?.name === communityName() ? "verified" : "none"
         : dns()?.selection ? "unverified" : "none",
       speech: speechKey.accepted() && !speechKey.pending(),
@@ -1055,7 +1055,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     // Keep an existing hostname and its proof when the saved name changes.
     const selection = dns()?.selection;
     const next = speechKey.accepted() ? "wallet" : "speech";
-    if (supportedDraft()) return go(next);
+    if (view()?.primaryChoice || supportedDraft()) return go(next);
     if (!dnsVerified()) return;
     if (selection && communityName() !== selection.name)
       if (!(await perform(() => send("dns-select", { name: communityName(), hostname: selection.hostname }))))
@@ -1079,7 +1079,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     } else
       go(
         afterStorage({
-          address: Boolean(supportedDraft()) || (dnsVerified() && dns()?.selection?.name === communityName()),
+          address: Boolean(view()?.primaryChoice || supportedDraft()) || (dnsVerified() && dns()?.selection?.name === communityName()),
           speech: speechKey.accepted(),
         }),
       );
@@ -1698,7 +1698,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     // The key can be declined after its step, by a check in another window.
     if (!storageReady()) return go("storage");
     const draft = supportedDraft();
-    if (addressDraft() ? !draft : !dnsVerified()) {
+    if (addressDraft() ? !draft : !view()?.primaryChoice && !dnsVerified()) {
       const displacedByDomain = Boolean(addressDraft() && dnsVerified());
       go("addresses");
       if (displacedByDomain) setAddressError(addressCorrection("web2_verified_domain_selected"));
@@ -2523,6 +2523,20 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
   return (
     <SessionFrame ended={failure()?.kind === "session-ended"} remainingSeconds={sessionRemaining()}>
       <SetupNav value={nav}>
+        <Show when={view()?.primaryApproval}>{reason => (
+          <p role="status" class="mx-auto max-w-lg p-4 text-center">
+            {reason() !== "hns_primary_approval_unreadable" && "The site is closed. "}{{
+              hns_primary_approval_missing: "Waiting for the registrar to approve this Handshake address.",
+              hns_primary_approval_mismatch: "The approval belongs to another site, server, address or certificate key.",
+              hns_primary_approval_damaged: "The registrar approval could not be verified or saved.",
+              hns_primary_approval_unreadable: "Could not read the approval. Trying again.",
+              hns_primary_approval_older: "A newer registrar approval is required.",
+            }[reason()]}
+          </p>
+        )}</Show>
+        <Show when={view()?.primaryDeliveryFailed}>
+          <p role="status">The latest approval was refused. The saved approval is still valid.</p>
+        </Show>
         <Switch fallback={<WaitPage kind="resuming" />}>
           <Match when={failure()?.kind === "connection-lost"}>
             <StatusPage kind="connection-lost" onAction={() => window.location.reload()} />
@@ -2681,7 +2695,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                 <AddressesPage
                   domain={dnsVerified() ? hostname() : undefined}
                   domainStatus={pointsAway()}
-                  handshakeName={handshake()?.hostname}
+                  handshakeName={view()?.primaryChoice?.hostname ?? handshake()?.hostname}
                   handshakeStatus={handshakeStatus()}
                   onOpenHandshake={handshake() ? () => go("handshake-records") : undefined}
                   onAdd={() => go(dns()?.selection ? "records" : "add-domain")}

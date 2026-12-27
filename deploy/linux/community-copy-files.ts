@@ -56,6 +56,8 @@ export const RENEWED = /^(wizard\/web2-renewal-[a-z0-9-]+\.json|plans\/web2-rene
 export const FILES: Record<CopyRoot, RegExp[]> = {
   state: [
     /^phone\/address-ed25519\.pkcs8\.der$/,
+    /^wizard\/primary-approval(-[1-9][0-9]*)?\.json$/,
+    /^wizard\/primary-approval-[1-9][0-9]*\.done$/,
     /^installation-owner\.json$/,
     // The records of a machine that was lost before. A return keeps them here.
     /^returned\/((placed|site|plan)\.json|(state|keys|setup)\/([\w.-]+\/)*[\w.-]+)$/,

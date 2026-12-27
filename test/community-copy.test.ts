@@ -446,6 +446,46 @@ async function primarySite(t: TestContext, name = "site.hns-test") {
   return { folder, policy, name, entrance, unused, page, copy, backend, sign };
 }
 
+test("primary Handshake return asks for the missing mode before taking credentials or changing the host", async t => {
+  const { copy, folder, name, backend } = await primarySite(t);
+  const { opened } = await copy();
+  const marker = join(folder, "recognition-key.json"), file = join(folder, "choices.json");
+  const copySha256 = "a".repeat(64);
+  await put(opened, { "copy-sha256": copySha256 });
+  await writeFile(marker, "untouched", { mode: 0o600 });
+  const before = await stat(join(opened, backend));
+  const run = async (mode: string | undefined, ...args: string[]) => {
+    await writeFile(file, JSON.stringify({ schema: "pirate.web2-host-setup/1", hostname: name, hostnameMode: mode,
+      serviceUser: "operator", serverIpv4: "192.0.2.10", features: [],
+      shipment: { directory: folder, sha256: "1".repeat(64) }, returning: { directory: opened, copySha256 },
+      services: { file: join(folder, "services"), sha256: "2".repeat(64) },
+      recognition: { binding: join(folder, "binding"), credentials: marker } }));
+    return JSON.parse(execFileSync("/usr/bin/python3", ["-I", "-B", "-c", `
+import contextlib, importlib.util, io, json, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("setup", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+class Machine(m.Host):
+    setup = keys = library = runtime = Path(sys.argv[2]).parent
+    def check(self): raise m.Stop("host_touched")
+    def own(self, path): raise AssertionError("ownership changed")
+with contextlib.redirect_stderr(io.StringIO()) as output:
+    assert m.main(sys.argv[2:], Machine()) == 1
+print(output.getvalue())`, join(root, "deploy/linux/web2-host-setup-cli.py"), file, ...args], { encoding: "utf8" }));
+  };
+  for (const args of [[], ["--names"], ["--approve", "1".repeat(64)], ["--stop-attended"]]) {
+    const refused = await run(undefined, ...args);
+    assert.equal(refused.error, "hns_primary_choice_required");
+    assert.match(refused.next, /hostnameMode.*hns-primary/);
+    assert.equal(await readFile(marker, "utf8"), "untouched");
+  }
+  // The corrected repeat reaches this release's trust check.
+  assert.equal((await run("hns-primary")).error, "hns_primary_trust_unavailable");
+  assert.equal(await readFile(marker, "utf8"), "untouched");
+  assert.equal((await stat(join(opened, backend))).ctimeMs, before.ctimeMs);
+  assert(!existsSync(join(folder, name.replaceAll(".", "-"), "steps.json")));
+});
+
 test("primary Handshake copy refuses an unavailable or substituted identity", async t => {
   const { copy, folder, entrance, unused } = await primarySite(t);
   await writeFile(entrance.tlsCertFile, await readFile(unused.tlsCertFile));

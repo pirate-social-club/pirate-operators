@@ -520,6 +520,7 @@ test("primary Handshake upgrade facts keep the verified name and refuse unsuppor
   assert.deepEqual((await askFacts()).names, { hns: false, ens: false });
   assert.deepEqual((await askFacts(undefined, false, { hnsRedirect: entrance })).names, { hns: true, ens: false });
   const primary = await facts(), { tlsCertSha256, allowedSpkiSha256 } = entrance;
+  assert.equal(primary.primaryCertificate, await readFile(entrance.tlsCertFile, "utf8"));
   assert.deepEqual(primary.names, { hns: true, ens: false, primary: { name, tlsCertSha256, allowedSpkiSha256 } });
   const { stdout } = await run(python, ["-I", "-B", "-c", `
 import json, sys

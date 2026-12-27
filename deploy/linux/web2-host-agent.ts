@@ -478,7 +478,8 @@ export async function resolveWeb2HostAgentConfig(
       ]);
       capturedList.push(dir);
     }
-    if (ingress.tls.kind === "hns-primary") requireCanonicalTrust(ingress);
+    if (ingress.tls.kind === "hns-primary")
+      assert(requireCanonicalTrust(ingress)?.hostFingerprint === policy.hostFingerprint, "hns_primary_binding_changed");
   }
   for (const privatePath of [
     controlDirectory,
