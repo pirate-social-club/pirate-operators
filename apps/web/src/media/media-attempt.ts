@@ -32,7 +32,9 @@ export interface MediaAttempt {
    * Missing on a legacy pending record is conservatively uncertain. */
   readonly commandDispatched?: boolean;
   readonly authenticationHold?: boolean;
-  /** A missing owner row cannot revoke an earlier upload acknowledgement. */
+  /** An old client also wrote posted=false on 404, without this witness. */
+  readonly confirmedUnposted?: true;
+  /** The host's copy is absent or predates a possible upload. */
   readonly missing?: true;
   readonly authorId?: string;
   /** The author stopped the upload. Status reads continue, but only a new
@@ -427,6 +429,7 @@ export class MediaAttemptController {
         rejection: _rejection,
         authenticationHold: _hold,
         missing: _missing,
+        confirmedUnposted: _unposted,
         stopped,
         ...accepted
       } = current!;
@@ -440,6 +443,8 @@ export class MediaAttemptController {
         status,
         pending,
         commandDispatched: pending !== null,
+        ...(status.state === "expired" && status.posted === false
+          ? { confirmedUnposted: true as const } : {}),
         // Bytes that all arrived before the stop are an upload, not a stop.
         ...(stopped && ["uploading", "receiving"].includes(status.state)
           ? { stopped }
@@ -596,34 +601,43 @@ export class MediaAttemptController {
         await this.reconcile(active);
       }
   }
+  private unsent(record: MediaAttempt) {
+    return !this.apart && !record.missing && record.status?.state === "uploading" &&
+      record.commandDispatched === false && record.pending !== "withdraw";
+  }
+  private async hold(active: OperationFence) {
+    const record = this.require();
+    if (!record.missing || record.authenticationHold)
+      await this.update(current => ({
+        ...current!, missing: true, authenticationHold: false,
+      }), active);
+  }
   private async missing(active: OperationFence) {
     const record = this.require();
     const { id, purpose, expiresAt, state } = record.status!;
-    // Older clients persisted a 404 as expired with posted=false. For a
-    // permanent post, trust that answer only when the host still confirms it.
+    // Older clients persisted a 404 as expired with posted=false.
     if (!this.apart && terminal(record.status) && record.status?.posted !== false) return;
     // A stale page can predate another tab's upload. Only the shared copy
     // can prove the bytes never left. Older pending uploads lack a fence.
     const dispatched = record.pending === "upload" || record.pending === "retry";
-    const unsent = state === "uploading" && record.commandDispatched === false &&
-      record.pending !== "withdraw";
-    if (!this.apart && !record.missing && unsent) return "unsent" as const;
+    if (this.unsent(record)) return "unsent" as const;
     // Pre-consent local clips could not enter permanent publication.
     if (this.apart || record.missing ||
       record.intent.publicationConsent === VIDEO_CONSENT || dispatched ||
       (record.pending === null && record.commandDispatched === true) ||
       (state === "uploading" && record.pending === "withdraw")) {
-      if (!record.missing)
-        await this.update(current => ({ ...current!, missing: true }), active);
-      return;
+      return this.hold(active);
     }
     await this.accept(
       { id, purpose, expiresAt, state: "expired", canRetry: false, posted: false },
       active,
     );
   }
-  private async reconcile(active: OperationFence): Promise<void | "unsent"> {
+  private async reconcile(active: OperationFence, submitting = false): Promise<void | "unsent"> {
     const record = this.require();
+    // Another tab may have recovered this request, posted it and released
+    // the copy. Without its ID there is nothing this tab can safely query.
+    if (this.apart && !record.status) return this.hold(active);
     if (record.pending === "reserve") {
       await this.execute("reserve", active);
       return;
@@ -652,10 +666,26 @@ export class MediaAttemptController {
       }
       throw error;
     }
+    // A restored reservation describes the host before the bytes arrived.
+    // Only the shared copy can prove that this upload never left the device.
+    const beforeUpload = status.state === "uploading" || status.state === "receiving" ||
+      (status.state === "expired" && status.posted === false &&
+        status.error !== "publication_configuration_outdated");
+    if (beforeUpload) {
+      if (record.missing) return this.hold(active);
+      if (record.intent.publicationConsent === VIDEO_CONSENT) {
+        if (this.apart) return this.hold(active);
+        // Without a public author port, preserve explicit retries of the
+        // same open upload only. Member posts always have that port.
+        const localReplay = submitting && !this.ports.currentAuthor &&
+          record.authorId === undefined && pending === "upload" &&
+          record.commandDispatched === true && status.state === "uploading";
+        if (!this.unsent(record) && !record.confirmedUnposted && !localReplay)
+          return this.hold(active);
+      }
+    }
     if (record.missing) {
-      // A restored reservation can also predate the original upload.
-      if (status.state === "uploading" || status.state === "receiving" ||
-          (status.state === "ready" && !status.ready)) return;
+      if (status.state === "ready" && !status.ready) return;
       if (pending === "withdraw" && !terminal(status)) {
         active.assert();
         return this.finishWithdrawal(active);
@@ -843,16 +873,18 @@ export class MediaAttemptController {
     const intentDigest = await digestIntent(intent);
     active.assert();
     await this.update((current) => {
-      const { rejection: _rejection, stopped: _stopped, authenticationHold: _hold, ...kept } = current!;
+      const { rejection: _rejection, stopped: _stopped, authenticationHold: _hold,
+        confirmedUnposted: _unposted, ...kept } = current!;
       return { ...kept, intent, intentDigest, status: null, pending: "reserve", commandDispatched: false };
     }, active);
   }
   /** A linked feed item is public evidence only. It is never a ready receipt. */
   private async originalPost(active: OperationFence): Promise<{ id: string; postId: string; state?: never }> {
     const record = this.require();
-    const id = record.status!.id;
-    const author = this.ports.currentAuthor?.();
     const unconfirmed = new ShownError(videoPostText("unconfirmed"));
+    if (!record.status) throw unconfirmed;
+    const id = record.status.id;
+    const author = this.ports.currentAuthor?.();
     if (!author || !/^0x[0-9a-f]{64}$/.test(author) || /^0x0+$/.test(author) ||
         (record.authorId !== undefined && record.authorId !== author))
       throw unconfirmed;
@@ -895,7 +927,7 @@ export class MediaAttemptController {
           const { rejection: _rejection, ...again } = current!;
           return { ...again, pending: "reserve", commandDispatched: false };
         }, active);
-      const outcome = known ? undefined : await this.reconcile(active);
+      const outcome = known ? undefined : await this.reconcile(active, true);
       if (this.require().missing) return this.originalPost(active);
       if (outcome === "unsent" || mediaMaySendAnew(this.record)) {
         await this.renew(active);
