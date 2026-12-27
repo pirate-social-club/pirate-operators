@@ -21,7 +21,7 @@ test("readback and changes require authenticated owner, exact origin and trusted
   const x = await privateFixture(t);
   const { revision } = await x.request();
   const body = { op: "prepare", revision, url: x.f.link };
-  for (const extra of [{ origin: "https://other.invalid" }, { "x-fixture-principal": "poster" }, { "x-fixture-action": "" }])
+  for (const extra of [{ "sec-fetch-site": "" }, { origin: "https://other.invalid" }, { "x-fixture-principal": "poster" }, { "x-fixture-action": "" }])
     assert.equal((await x.request(body, "post", extra)).status, 403);
   for (const extra of [{ price: 1 }, { key: "value" }, { approved: true }, { author: "poster" }, { revision: "0".repeat(64) }])
     assert.notEqual((await x.request({ ...body, ...extra })).status, 200);
@@ -32,6 +32,9 @@ test("readback and changes require authenticated owner, exact origin and trusted
   x.state.invalidHash = true;
   assert.equal((await x.request()).status, 403);
   x.state.invalidHash = false;
+  x.state.emptyTransaction = true;
+  assert.equal((await x.request()).status, 403);
+  x.state.emptyTransaction = false;
   x.state.ordinal = 0;
   assert.equal((await x.request(body)).status, 403);
   x.state.ordinal = 1;
@@ -276,7 +279,92 @@ test("a wake during a pending completion does not lose a later admission", { tim
     assert.equal((await x.request({ op: "admit", ...next }, "second")).state, "running");
     second = x.host().wake();
   } finally { release.resolve(); }
-  await Promise.all([running, second]);
+  assert.deepEqual(await running, { more: true });
+  assert.deepEqual(await second, { more: false });
   assert.equal(x.state.calls, 6);
   assert.deepEqual(x.ledger(), { jobs: 2, cents: 68 });
+});
+
+test("a lost lease cannot release an intent, admit it, or even claim queued work", async t => {
+  const x = await privateFixture(t);
+  const action = await x.prepare();
+  const { request, revision } = action;
+  x.state.held = false;
+  await x.request({ op: "abandon", request, revision });
+  await x.request({ op: "admit", ...action });
+  x.state.held = true;
+  assert.equal((await x.request()).state, "prepared");
+  await x.request({ op: "admit", ...action });
+  x.state.held = false;
+  await assert.rejects(x.host().wake());
+  assert.equal(x.phase(), "queued");
+  assert.equal(x.f.requests.length, 0);
+  x.state.held = true;
+  await x.host().wake();
+  assert.equal(x.phase(), "done");
+});
+
+test("no settings access for receipt lookup, replay or abandoning a prepared intent", async t => {
+  const x = await privateFixture(t);
+  const one = await x.prepare();
+  const other = await x.prepare("second");
+  const admit = { op: "admit", ...one };
+  await x.request(admit);
+  const page = await x.host().settings("genius", () => "operator");
+  await page.act({ op: "disconnect", generation: 1, requestId: "c".repeat(32) });
+  await page.dispose();
+  x.state.channel = false;
+  const reads = x.state.reads;
+  assert.equal((await x.request({ op: "receipt", request: one.request, revision: one.revision })).state, "running");
+  assert.equal((await x.request(admit)).state, "running");
+  assert.equal((await x.request({ op: "abandon", request: other.request, revision: other.revision }, "second")).state, "abandoned");
+  assert.equal(x.state.reads, reads);
+});
+
+for (const boundary of ["source", "writer", "finish"] as const)
+  test("losing the lease at " + boundary + " leaves the committed phase for exclusive startup", async t => {
+    const x = await privateFixture(t);
+    const action = await x.prepare();
+    await x.request({ op: "admit", ...action });
+    const simulation = x.installation.simulation;
+    const send = simulation.provider.send, complete = simulation.complete;
+    simulation.provider.send = async request => {
+      const result = await send(request);
+      if (boundary === "source") x.state.held = false;
+      return result;
+    };
+    simulation.complete = async request => {
+      const result = await complete(request);
+      if (x.state.calls === (boundary === "writer" ? 1 : 3)) x.state.held = false;
+      return result;
+    };
+    await assert.rejects(x.host().wake());
+    assert.equal(x.phase(), boundary === "source" ? "reading" : "dispatched");
+    const before = x.state.calls;
+    x.state.held = true;
+    await x.reopen();
+    assert.equal(x.phase(), boundary === "source" ? "queued" : "uncertain");
+    if (boundary !== "source") await x.host().wake();
+    assert.equal(x.state.calls, before);
+    assert.equal(x.ledger().cents, boundary === "source" ? 0 : 34);
+  });
+
+test("close drains a dispatched wake without announcing a finished batch", { timeout: 30_000 }, async t => {
+  const x = await privateFixture(t);
+  const waiting = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  x.installation.simulation.complete = async () => {
+    waiting.resolve();
+    await release.promise;
+    throw Error("late simulator reply");
+  };
+  const action = await x.prepare();
+  await x.request({ op: "admit", ...action });
+  const wake = assert.rejects(x.host().wake());
+  await waiting.promise;
+  const closed = x.host().close();
+  release.resolve();
+  await Promise.all([closed, wake]);
+  await x.reopen();
+  assert.equal(x.phase(), "uncertain");
+  assert.equal(x.ledger().cents, 34);
 });

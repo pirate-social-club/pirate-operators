@@ -276,7 +276,7 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
       requireJob(!occupied(key), "busy");
       requireJob(!!current(key)?.snapshot === !reference, "invalid");
       const pair = gate.settings(), q = freshQuote(pair);
-      requireJob(q.creditCeiling > reserved(q.day), "budget");
+      requireJob(Math.min(pair.dailyCents, q.creditCeiling) > reserved(q.day), "budget");
       requireJob(positive(pair.geniusGeneration) && positive(pair.routerGeneration) &&
         text(pair.model) && positive(pair.dailyCents), "denied");
       const request = randomUUID().replaceAll("-", "");
@@ -304,7 +304,7 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
       const pair = matchingSettings(intent);
       const q = matchingQuote(intent, pair);
       requireJob(intent.expires > q.now, "denied");
-      requireJob(q.creditCeiling > reserved(q.day), "budget");
+      requireJob(Math.min(pair.dailyCents, q.creditCeiling) > reserved(q.day), "budget");
       requireJob(!!current(key)?.snapshot === !reference, "invalid");
       requireJob(!db.prepare("SELECT 1 FROM trivia_jobs WHERE binding=? AND " + unresolved).get(key), "busy");
       db.prepare(`INSERT INTO trivia_jobs(id,binding,community,digest,owner,reference,phase,model,input,output)

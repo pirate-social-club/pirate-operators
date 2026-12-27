@@ -47,7 +47,7 @@ export async function openPrivateTrivia(installation?: PrivateInstallation) {
       if (!match || target.search || target.hash) return reply({}, 404);
       const write = request.method !== "GET";
       const from = request.headers.get("origin"), site = request.headers.get("sec-fetch-site");
-      requireJob(target.origin === origin && (!site || site === "same-origin") &&
+      requireJob(target.origin === origin && (site === null || site === "same-origin") &&
         (from === origin || (!write && from === null)), "denied");
       const principal = input.authenticate(request, write);
       requireJob(principal && principal === input.owner(), "denied");

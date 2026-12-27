@@ -428,3 +428,20 @@ test("a single rolled-back write leaves the claim for recovery even when the nex
   await run(id);
   assert.equal(store.phase(id), "done");
 });
+
+test("a storage fault inside the recording lookup is not a provider refusal", async t => {
+  const { store, post, f } = setup(t);
+  const id = store.manual(post, "operator", "request", f.link);
+  const authorize = store.authorize;
+  let reads = 0;
+  const interrupted = { ...store, authorize(ticket: Parameters<typeof authorize>[0]) {
+    if (++reads === 2) throw Error("temporary read failure");
+    authorize(ticket);
+  } };
+  const fault = await Effect.runPromise(Effect.flip(triviaStep(interrupted, id, f.host)));
+  assert.equal(fault.code, "storage");
+  assert.equal(store.phase(id), "reading");
+  assert.equal(store.reserved(), 0);
+  store.recover();
+  assert.equal(store.phase(id), "queued");
+});

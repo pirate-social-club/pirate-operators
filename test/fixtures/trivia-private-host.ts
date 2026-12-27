@@ -34,16 +34,21 @@ export async function privateFixture(t: TestContext, connected = true) {
   const audio = await preparePin(new TextEncoder().encode("simulation"), "audio/mpeg");
   const profile = { chainId: 31337, communityId: community, postsContract: "0x" + "1".repeat(40), configurationRevision: 1 };
   const state = {
-    owner, active: true, visible: true, ordinal: 1, title: f.host.post.title, proof: true, credit: 500,
+    owner, held: true, channel: true, reads: 0, emptyTransaction: false, active: true, visible: true, ordinal: 1, title: f.host.post.title, proof: true, credit: 500,
     quarantined: false, invalidHash: false, priorDay: false, expires: Date.UTC(2026, 11, 27, 1), input: 8000, now: Date.UTC(2026, 11, 27), custody: true, verified: true, fail: false, calls: 0,
   };
   let pause: (() => Promise<void>) | undefined;
   const installation: PrivateInstallation = {
     community, origin,
     connections: {
-      root, installationId, lease, keyRef: "community-trivia", keyGeneration: 1,
+      root, installationId, lease: { ...lease, async assertHeld() {
+        if (!state.held) throw Error("lease unavailable");
+        await lease.assertHeld();
+      } }, keyRef: "community-trivia", keyGeneration: 1,
       channel: {
         async withKey<T>(_ref: string, _generation: number, use: (bytes: Uint8Array) => Promise<T>) {
+          state.reads++;
+          if (!state.channel) throw Error("channel unavailable");
           const waiting = pause;
           pause = undefined;
           if (waiting) await waiting();
@@ -76,7 +81,7 @@ export async function privateFixture(t: TestContext, connected = true) {
           requestHash: state.invalidHash ? hashJson(input) : hashJson({ input, profile }) },
         job: { ...identity, id: "publication:" + submissionId, author, inputHash: hashJson({ submissionId }), phase: "published", manifestDigest },
         manifest,
-        receipt: { ...identity, manifestDigest: state.proof ? manifestDigest : hashJson("another"), transaction: hashJson(id), final: true },
+        receipt: { ...identity, manifestDigest: state.proof ? manifestDigest : hashJson("another"), transaction: state.emptyTransaction ? "0x" + "0".repeat(64) : hashJson(id), final: true },
         current: { community, postId: id, visible: state.visible, withdrawn: false, quarantined: state.quarantined, title: state.title, artist: f.host.post.artist, ordinal: state.ordinal },
       };
     },
@@ -131,6 +136,11 @@ export async function privateFixture(t: TestContext, connected = true) {
     assert.equal(result.state, "prepared");
     return { ...action, request: result.request };
   };
+  function phase() {
+    const db = new DatabaseSync(file, { readOnly: true });
+    try { return db.prepare("SELECT phase FROM trivia_jobs LIMIT 1").get()?.phase; }
+    finally { db.close(); }
+  }
   function ledger() {
     const db = new DatabaseSync(file, { readOnly: true });
     try {
@@ -138,5 +148,5 @@ export async function privateFixture(t: TestContext, connected = true) {
       return { ...row };
     } finally { db.close(); }
   }
-  return { installation, state, f, pauseRead(fn: () => Promise<void>) { pause = fn; }, request, save, ledger, prepare, reopen, host: () => opened! };
+  return { installation, state, f, pauseRead(fn: () => Promise<void>) { pause = fn; }, request, save, ledger, phase, prepare, reopen, host: () => opened! };
 }

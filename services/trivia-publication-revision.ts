@@ -18,7 +18,7 @@ export interface PublicationEvidence {
     title: string; artist: string | null; ordinal: number };
 }
 
-const digest = (value: string) => typeof value === "string" && /^0x[0-9a-f]{64}$/.test(value);
+const digest = (value: string) => typeof value === "string" && /^0x[0-9a-f]{64}$/.test(value) && !/^0x0+$/.test(value);
 const present = (value: string | null) => typeof value === "string" && value.length <= 1024 && value.trim().length > 0;
 export function publicationRevision(communityId: string, postId: string, proof?: PublicationEvidence) {
   try {

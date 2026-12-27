@@ -6,8 +6,8 @@ import type { Snapshot, triviaStore } from "./song-trivia-sqlite.ts";
 
 export interface Simulation {
   provider: TriviaProvider;
-  /** A private installation must recheck its lease before each boundary. */
-  checkpoint?(): Promise<void>;
+  /** Reject on lost lease. False means only the settings snapshot was invalidated. */
+  checkpoint?(): Promise<boolean>;
   complete(request: Parameters<Completion>[0] & { model: string }): Promise<unknown>;
 }
 
@@ -37,30 +37,40 @@ export function triviaStep(store: ReturnType<typeof triviaStore>, id: string, po
     try: async (interrupted) => {
       const signal = ports.provider.signal ? AbortSignal.any([interrupted, ports.provider.signal]) : interrupted;
       const active = () => { if (signal.aborted) throw new TriviaFault("denied"); };
+      async function current() {
+        try { return await ports.checkpoint!(); }
+        catch { throw new TriviaFault("fenced"); }
+      }
+      active();
+      if (ports.checkpoint && !await current()) throw new TriviaFault("fenced");
       active();
       const ticket = store.claim(id);
       if (!ticket) return;
-      const source = ports.provider;
-      async function checkpoint() {
-        try { await ports.checkpoint?.(); }
-        catch { throw new TriviaFault("denied"); }
+      const { previous, post, sequence } = ticket;
+      // Recording readers intentionally hide transport errors. Preserve a
+      // failure of the host fence separately from a simulated provider reply.
+      let boundary: TriviaFault | undefined;
+      async function check<T>(run: () => void, proceed: () => T) {
+        try {
+          if (ports.checkpoint && !await current()) throw new TriviaFault("denied");
+          active();
+          run();
+        } catch (error) {
+          boundary = error instanceof TriviaFault ? error : new TriviaFault("storage");
+          throw boundary;
+        }
+        return proceed();
       }
+      const source = ports.provider;
       const provider: TriviaProvider = {
         ...source, signal,
-        async send(request) {
-          if (ports.checkpoint) await checkpoint();
-          active();
-          store.authorize(ticket);
+        send: request => check(() => store.authorize(ticket), () => {
+          request.signal.throwIfAborted();
           return source.send(request);
-        },
-        identify: source.identify && (async reference => {
-          if (ports.checkpoint) await checkpoint();
-          active();
-          store.authorize(ticket);
-          return source.identify!(reference);
         }),
+        identify: source.identify && (reference =>
+          check(() => store.authorize(ticket), () => source.identify!(reference))),
       };
-      const { previous, post, sequence } = ticket;
       let checked: Snapshot | undefined;
       function mismatch() {
         if (previous) checked = { next: checked?.next ?? previous.next };
@@ -68,6 +78,7 @@ export function triviaStep(store: ReturnType<typeof triviaStore>, id: string, po
       try {
         store.authorize(ticket);
         const plan = await checkTriviaSource(post, sequence, provider, previous?.next);
+        if (boundary) throw boundary;
         if (plan.kind !== "complete") {
           if (plan.kind === "mismatch") mismatch();
           throw new TriviaFault("provider");
@@ -77,35 +88,38 @@ export function triviaStep(store: ReturnType<typeof triviaStore>, id: string, po
         active();
         const quote = plan.offer;
         if (!quote) {
-          if (ports.checkpoint) await checkpoint();
+          if (ports.checkpoint && !await current()) throw new TriviaFault("denied");
           active();
           return store.finish(ticket, checked);
         }
         store.authorize(ticket);
-        const result = await confirmTriviaSource(post, sequence + 1, provider, plan.next, quote, async request => {
-          if (ports.checkpoint) await checkpoint();
-          active();
-          store.dispatch(ticket, quote, checked);
-          return bounded(ports, request, ticket.model, signal);
-        });
+        const result = await confirmTriviaSource(post, sequence + 1, provider, plan.next, quote,
+          request => check(() => store.dispatch(ticket, quote, checked),
+            () => bounded(ports, request, ticket.model, signal)));
+        if (boundary) throw boundary;
         if (result.kind !== "applied") {
           if (result.kind === "mismatch") mismatch();
           if (previous && result.kind === "stale" && result.plan)
             checked = { next: result.plan.next, quiz: result.plan.quiz };
           throw new TriviaFault("provider");
         }
-        if (ports.checkpoint) await checkpoint();
-        active();
         // An unchanged fingerprint preserves all retained items, even if
         // the free scan temporarily hid a lone question without artist support.
         const added = result.quiz ? result.next.items.length - plan.next.items.length : 0;
         const snapshot = previous || result.next.items.length ? { next: result.next, quiz: result.quiz } : undefined;
+        if (ports.checkpoint && !await current()) throw new TriviaFault("denied");
+        active();
         store.finish(ticket, snapshot, added);
-      } catch (error) {
+      } catch (cause) {
+        const error = boundary ?? cause;
         // A failed storage transaction leaves its last committed phase for
         // explicit recovery. A second write could incorrectly consume it.
-        if (error instanceof TriviaFault && error.code !== "storage" && error.code !== "fenced")
-          store.stop(ticket, checked);
+        if (error instanceof TriviaFault && !["storage", "corrupt", "fenced"].includes(error.code)) {
+          // A lease failure leaves the last committed phase for recovery.
+          // With a held lease but changed settings, retire without publishing.
+          const publish = !ports.checkpoint || await current();
+          store.stop(ticket, publish ? checked : undefined);
+        }
         throw error;
       }
     },

@@ -48,6 +48,13 @@ export async function openTriviaHost(input: TriviaInstallation) {
   const stop = new AbortController();
 
   function live() { requireJob(!closed, "denied"); }
+  async function held() {
+    try { await connections.lease.assertHeld(); }
+    catch {
+      snapshot = undefined;
+      throw new TriviaFault("fenced");
+    }
+  }
   function track<T>(fn: () => Promise<T>) {
     live();
     const task = fn();
@@ -128,8 +135,16 @@ export async function openTriviaHost(input: TriviaInstallation) {
       catch (error) { await page.dispose(); throw error; }
       pages.add(page);
       return {
-        read: () => track(() => page[kind].read()),
-        act: (body: Record<string, unknown>) => track(() => page[kind].act(body)),
+        read: () => track(async () => {
+          const view = await page[kind].read();
+          authorize();
+          return view;
+        }),
+        act: (body: Record<string, unknown>) => track(async () => {
+          const result = await page[kind].act(body);
+          authorize();
+          return result;
+        }),
         async dispose() { await page.dispose(); pages.delete(page); },
       };
     });
@@ -154,6 +169,7 @@ export async function openTriviaHost(input: TriviaInstallation) {
 
   try {
     reader = await openTriviaConnections(connections);
+    await held();
     db = new DatabaseSync(join(connections.root, "community-trivia", "jobs.db"));
     const store = triviaStore(db, community, () => { throw new TriviaFault("denied"); }, authority);
     const requests = store.privateRequests;
@@ -165,6 +181,10 @@ export async function openTriviaHost(input: TriviaInstallation) {
         const revision = post.postRevision;
         requireJob(action.op === "inspect" || action.revision === revision, "denied");
         async function resolve() {
+          if (action.op === "abandon" || action.op === "release") {
+            await held();
+            principal(session, actor);
+          }
           switch (action.op) {
             case "inspect": return requests.inspect(post, actor);
             case "receipt": return requests.inspect(post, actor, action.request);
@@ -179,6 +199,7 @@ export async function openTriviaHost(input: TriviaInstallation) {
             default: throw new TriviaFault("invalid");
           }
           const version = await refresh();
+          await held();
           principal(session, actor);
           requireJob(version === epoch, "denied");
           return action.op === "admit" ? requests.admit(post, actor, action.request, action.url) :
@@ -200,22 +221,22 @@ export async function openTriviaHost(input: TriviaInstallation) {
         await prior;
         live();
         for (const id of requests.queued()) {
-          let version: number | undefined;
-          try { version = await refresh(); } catch { snapshot = undefined; }
+          // An inconclusive read or lost lease never consumes a queued job.
+          // A confirmed disconnect is different and is settled by the step.
+          const version = await refresh();
           live();
-          if (version !== epoch) snapshot = undefined;
           const { simulation } = input;
           const outcome = await Effect.runPromise(Effect.result(triviaStep(store, id, {
             provider: { ...simulation.provider, signal: stop.signal },
             async checkpoint() {
-              requireJob(version === epoch && !changing, "denied");
-              await connections.lease.assertHeld();
-              requireJob(version === epoch && !changing && !closed, "denied");
+              await held();
+              return version === epoch && !changing && !closed;
             },
             complete: request => simulation.complete(request),
           })));
-          if (outcome._tag === "Failure" && ["storage", "corrupt"].includes(outcome.failure.code)) throw outcome.failure;
+          if (outcome._tag === "Failure" && ["storage", "corrupt", "fenced"].includes(outcome.failure.code)) throw outcome.failure;
         }
+        live();
         return { more: requests.queued().length > 0 };
       });
       tail = task.catch(() => {});
