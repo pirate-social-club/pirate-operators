@@ -2,7 +2,7 @@
 // Only the ENS and storage transports are simulated.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { cp, lchown, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -16,6 +16,7 @@ import { acquireWeb2ServiceControl } from "../../deploy/linux/web2-service-lease
 import { extractConfiguredMirrors } from "../../deploy/linux/web2-state-preserving-upgrade.ts";
 import type { Web2RuntimeBindingPolicy } from "../../deploy/linux/web2-runtime-binding.ts";
 import { ipns, keyLabel, syntheticProvider } from "./web2-ens-provider.ts";
+import { checkoutAccount } from "./web2-shipment-root.ts";
 
 const run = promisify(execFile);
 const ens = "community-test.eth";
@@ -33,10 +34,24 @@ export async function builtPages(t: { after(fn: () => Promise<void>): void },
   await writeFile(join(issuerDir, "issuer-ed25519.pkcs8.der"), privateKey, { mode: 0o600 });
   async function build(sourceHead: string) {
     const release = join(root, sourceHead), bundle = join(release, "listener"), bootstrap = join(release, "bootstrap.json");
-    await run(process.execPath, ["--input-type=module", "-e", `
-      import { buildListenerBundle } from "./scripts/build-listener-bundle.ts";
-      await buildListenerBundle({ sourceCommit: process.argv[1], outDir: process.argv[2] });
-    `, sourceHead, bundle], { cwd: "apps/web" });
+    // Vite shares its temporary config directory with the member and web tests.
+    // Build as the checkout owner, outside the root fixture's private issuer tree.
+    const owner = process.getuid?.() === 0 ? checkoutAccount() : undefined;
+    const scratch = owner && await mkdtemp("/tmp/ens-listener-");
+    try {
+      const target = scratch ? join(scratch, "listener") : bundle;
+      if (owner && scratch) await lchown(scratch, owner.uid, owner.gid);
+      await run(process.execPath, ["--input-type=module", "-e", `
+        import { buildListenerBundle } from "./scripts/build-listener-bundle.ts";
+        await buildListenerBundle({ sourceCommit: process.argv[1], outDir: process.argv[2] });
+      `, sourceHead, target], {
+        cwd: "apps/web",
+        ...(owner && scratch ? { uid: owner.uid, gid: owner.gid, env: { ...process.env, TMPDIR: scratch } } : {}),
+      });
+      if (scratch) await cp(target, bundle, { recursive: true, force: false, errorOnExist: true });
+    } finally {
+      if (scratch) await rm(scratch, { recursive: true, force: true });
+    }
     const entries = new Map<string, { content: Buffer; mode: number }>();
     const files: Record<string, string> = {};
     for (const path of await readdir(bundle, { recursive: true, withFileTypes: true })) {
