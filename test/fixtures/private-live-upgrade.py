@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 import runpy
 import sys
+import time
 from unittest.mock import patch
 
 model = runpy.run_path(str(Path(__file__).with_name("web2-upgrade-host-model.py")))
@@ -55,21 +56,19 @@ private(stage / "receipt.json", {"files": {config.name: host.writer_digest(confi
 private(token, "fixture-" * 5 + "\n")
 
 
-# Only the first pair of files belongs to the retained playback service.
-# Later upgrades have two other intact releases, neither of which can replace it.
+# The original unit keeps its first tree and signed inventory through both upgrades.
+host.KEYS = root / "keys"
+inventory = host.KEYS / prior["installationId"] / "signed/bootstrap.json"
+inventory.parent.mkdir(parents=True)
+private(inventory, json.loads(service.read_text())["release"])
 control = reader.parent / "private-live.sock"
 private(control, "")
 node = Path("toolchain/node")
 program = Path("source/deploy/bee-writer/private-live-service.ts")
+peer = program.with_name("private-live-peer.ts")
+installed = Path("source/deploy/linux/private-live-installed.ts")
 first = Path(prior["priorRoot"])
-for release in (prior, successor, third):
-    folder = Path(release["priorRoot"])
-    (folder / node).parent.mkdir(parents=True)
-    (folder / node).write_bytes(b"model runtime")
-    (folder / node).chmod(0o555)
-    (folder / program).parent.mkdir(parents=True)
-    (folder / program).write_bytes((model["LINUX"].parent / "bee-writer" / program.name).read_bytes())
-    (folder / program).chmod(0o444)
+durations = []
 
 
 def publish(facts):
@@ -97,13 +96,15 @@ class Installed(model["Server"]):
         if action == "private-playback":
             cli = model["LINUX"] / "web2-upgrade-host-facts.ts"
             transport = Path(__file__).with_name("private-live-upgrade-http.mjs")
+            started = time.monotonic()
             result = subprocess.run([sys.argv[3], "--import", transport, cli, action],
                                     input=json.dumps(kwargs), text=True, capture_output=True, check=True,
                                     env=dict(os.environ, FIXTURE_READER=str(reader), FIXTURE_PIECE=self.piece,
                                              FIXTURE_LIFETIME=self.lifetime, FIXTURE_ROOT=str(root),
                                              FIXTURE_FAULT=json.dumps(self.fault)))
+            durations.append(time.monotonic() - started)
             assert "fixture-" not in result.stdout + result.stderr
-            if self.fault[0] in ("missing", "no listener"):
+            if self.fault[0] in ("missing", "no listener", "corrupt", "substitute"):
                 assert "probe HEAD\nprobe GET\nprobe HEAD" in result.stderr, result.stderr
             return json.loads(result.stdout)
         if action == "facts":
@@ -210,15 +211,31 @@ faults += [("missing", str(path)) for path in (control, first / node, first / pr
 faults.append(("no listener", str(control)))
 for current in (prior, successor):
     for checkpoint in ("prepare", "switch"):
-        for fault in faults:
+        # A loaded module can disappear or change without disturbing the reader.
+        # A valid signature from the next generation cannot attest to the first.
+        retained = [("missing", str(first / peer)), ("missing", str(first / installed)),
+                    ("corrupt", str(first / peer)), ("substitute", str(inventory))]
+        for fault in faults + (retained if current is successor else []):
             s = server(current=current)
             if checkpoint == "switch":
                 with patch.object(model["Owner"], "all", prepare):
                     assert command(s, "--check") == 0 and not s.trace, s.said
             s.fault = fault
             path = Path(fault[1])
-            if fault[0] == "missing":
-                path.rename(path.with_suffix(".away"))
+            if fault in retained:
+                for newer in (successor, third):
+                    release = json.loads(Path(newer["service"]).read_text())["release"]["body"]
+                    assert all(host.writer_digest(Path(release["root"]) / name) == pin for name, pin in release["files"].items())
+            if fault[0] in ("missing", "corrupt", "substitute"):
+                mode = path.parent.stat().st_mode & 0o777
+                path.parent.chmod(0o700)
+                path.rename((root / "held-file"))
+                if fault[0] == "corrupt":
+                    path.write_bytes(b"changed module")
+                    path.chmod(0o444)
+                if fault[0] == "substitute":
+                    private(path, json.loads(Path(successor["service"]).read_text())["release"])
+                path.parent.chmod(mode)
             try:
                 if checkpoint == "prepare":
                     with patch.object(model["Owner"], "all", prepare):
@@ -226,10 +243,13 @@ for current in (prior, successor):
                 else:
                     code = command(s)
             finally:
-                if fault[0] == "missing":
-                    path.with_suffix(".away").rename(path)
+                if fault[0] in ("missing", "corrupt", "substitute"):
+                    path.parent.chmod(0o700)
+                    (root / "held-file").rename(path)
+                    path.parent.chmod(mode)
             if not (code == 1 and "private_live_playback_unavailable" in s.said and not s.trace
                     and s.boot == 1 and s.running == model["WHOLE"][0] and s.site_answers()):
                 failures.append((current["generation"], checkpoint, fault[0], Path(fault[1]).name, code, s.trace[:5]))
+print(f"{len(durations)} private playback helpers, slowest {max(durations):.3f}s", file=sys.stderr)
 assert not failures, failures
 print("writer checked before stop, upgrade, restart, rollback and identity change")
