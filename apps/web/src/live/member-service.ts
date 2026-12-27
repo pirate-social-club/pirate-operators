@@ -1,20 +1,39 @@
 import type { CommunityClientConfig } from "../api-contract.ts";
 import type { EarlyReads } from "./early-read.ts";
 
-/** The static publisher may pin one origin on the root element. Snapshot it
- * before any responses arrive. This never changes the identity of the page. */
+function https(value: string) {
+  let url: URL;
+  try { url = new URL(value); }
+  catch { throw new Error("Invalid community service origin"); }
+  if (url.protocol !== "https:" || value !== url.origin)
+    throw new Error("Invalid community service origin");
+  return url;
+}
+
+/** The service address is a fetch destination only. Snapshot it and the
+ * canonical name before any response arrives. Older pages pin them together. */
 function publicOrigin() {
   const reads = (globalThis as { pirateEarlyReads?: EarlyReads }).pirateEarlyReads;
   const value = reads instanceof Map && Object.hasOwn(reads, "publicService")
     ? reads.publicService
     : globalThis.document?.documentElement?.getAttribute("data-community-service");
   if (value == null) return "";
-  const url = new URL(value);
-  if (url.protocol !== "https:" || value !== url.origin)
-    throw new Error("Invalid community service origin");
+  https(value);
   return value === location.origin ? "" : value;
 }
 export const publicService = publicOrigin();
+
+function canonicalOrigin() {
+  if (!publicService) return "";
+  const reads = (globalThis as { pirateEarlyReads?: EarlyReads }).pirateEarlyReads;
+  const value = reads instanceof Map && Object.hasOwn(reads, "publicService")
+    ? reads.communityOrigin : document.documentElement.getAttribute("data-community-origin");
+  if (value == null) return publicService;
+  const url = https(value);
+  if (!/[a-z]$/.test(url.hostname)) throw new Error("Invalid community name");
+  return url.origin;
+}
+export const communityOrigin = canonicalOrigin();
 
 // Both entry points use the first script's pair. A reply from the selected
 // service can never supply the identity that the page expects it to serve.
@@ -50,7 +69,7 @@ export function forgetNamedSession() {
 export function configureNamedMember(boot: CommunityClientConfig) {
   const grant = boot.memberAccess;
   approved = !!(publicService && expectedCommunityId && memberGeneration &&
-    boot.communityId === expectedCommunityId && boot.canonicalOrigin === publicService &&
+    boot.communityId === expectedCommunityId && boot.canonicalOrigin === communityOrigin && /[a-z]$/.test(https(communityOrigin).hostname) &&
     grant?.generation === memberGeneration && Array.isArray(grant.origins) &&
     location.protocol === "https:" && /[a-z]$/.test(location.hostname) && grant.origins.includes(location.origin));
   if (!approved) forgetNamedSession();
@@ -86,6 +105,13 @@ async function namedRequest(path: string, init: RequestInit, transport: typeof f
     referrerPolicy: "no-referrer",
   });
   if (read && session === current && [401, 403, 409].includes(response.status)) session = undefined;
+  if (read && response.ok) {
+    const view = await response.clone().json() as { communityId?: string; generation?: number };
+    if (current !== session || view.communityId !== expectedCommunityId || view.generation !== memberGeneration) {
+      if (current === session) forgetNamedSession();
+      return new Response(null, { status: 401 });
+    }
+  }
   if (action !== "verify" || !response.ok) return response;
   const result = await response.json() as { token?: string };
   if (!approved || request !== attempt || init.signal?.aborted ||
@@ -93,6 +119,27 @@ async function namedRequest(path: string, init: RequestInit, transport: typeof f
     throw new Error("Invalid named member verification");
   session = { token: result.token };
   return Response.json({ authenticated: true });
+}
+
+/** The UI replaces this timer when a read returns the renewed session.
+ * During a brief outage the original deadline still applies. */
+export function keepNamedSession(remaining: number, renew: () => Promise<unknown>, expire: () => void) {
+  let closed = false;
+  const close = () => {
+    closed = true;
+    clearTimeout(deadline);
+    clearTimeout(next);
+  };
+  const deadline = setTimeout(() => {
+    close();
+    expire();
+  }, remaining);
+  const ask = async () => {
+    try { await renew(); } catch { /* Stay signed in until the deadline. */ }
+    if (!closed) next = setTimeout(ask, 30_000);
+  };
+  let next = setTimeout(ask, Math.max(30_000, remaining / 2));
+  return close;
 }
 
 const client = "/.well-known/pirate-client.json";
@@ -132,6 +179,17 @@ function sendMemberRequest(path: string, init: RequestInit, transport = fetch) {
   if (!publicService)
     return transport(path, { ...init, mode: "same-origin" });
 
+  if (communityOrigin !== publicService) {
+    // Fetch implementations may include the destination in a failure message.
+    const send = transport;
+    transport = async (input, options) => {
+      try { return await send(input, options); }
+      catch {
+        options?.signal?.throwIfAborted();
+        throw new TypeError("Community service unavailable");
+      }
+    };
+  }
   if (approved && ["/api/auth/challenge", "/api/auth/verify", "/api/session", "/api/logout"].includes(path))
     return namedRequest(path, init, transport);
 

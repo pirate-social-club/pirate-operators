@@ -78,7 +78,8 @@ export async function namedMember(
     return reply({ signedOut: true });
   }
   return reply({
-    authenticated: true, communityId: context.communityId, authorId: session.author_id,
+    authenticated: true, communityId: context.communityId, generation: context.generation,
+    authorId: session.author_id,
     mossAddress: session.wallet, expiresAt: session.expires_at, expiresInMs: session.expires_at - now(),
     csrf: "", creator: null, pendingConnection: null, publicResults: "unavailable", publisher: false,
   });

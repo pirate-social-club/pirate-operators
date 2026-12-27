@@ -1,4 +1,4 @@
-import { configureNamedMember, expectedCommunityId, forgetNamedSession, memberFetch, publicService } from "./member-service.ts";
+import { communityOrigin, configureNamedMember, expectedCommunityId, forgetNamedSession, keepNamedSession, memberFetch, publicService } from "./member-service.ts";
 import "../abort-signal-any.ts";
 import { askBeforeLeaving, liveHolds } from "./live-hold.ts";
 import { createUnreadNotifications } from "./notifications-seen.ts";
@@ -1338,8 +1338,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     // The member stays as they were, so a draft or a camera is not torn down.
     // The server still checks every request made with the session we hold.
-    if (keep && unread && before && !publicService) return;
-    if (publicService && unread && before) forgetNamedSession();
+    if (keep && unread && before) return;
     appliedRead = request;
     setAccountInDoubt(false);
     const ready = next !== null || confirmedAnonymous;
@@ -1672,7 +1671,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       !config ||
       typeof config !== "object" ||
       config.schema !== "pirate.community-client-config/1" ||
-      config.canonicalOrigin !== (publicService || location.origin) ||
+      config.canonicalOrigin !== (communityOrigin || location.origin) ||
       (publicService && config.communityId !== expectedCommunityId) ||
       config.fixture === true ||
       typeof config.communityId !== "string" ||
@@ -3031,18 +3030,17 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   // The first answer about the session is no older than the page. Asking again
   // before it is there would only make the page wait for the second one.
   if (publicService) {
-    // A named session cannot be renewed. Drop its local view on expiry even
-    // while an idle page has no reason to ask for another private read.
     createEffect(session, current => {
-      if (!current?.expiresInMs) return;
-      const timer = setTimeout(() => {
-        if (session() !== current) return;
-        forgetNamedSession();
-        sessionRead++;
-        setSession(null);
-        sessionLost();
-      }, current.expiresInMs);
-      return () => clearTimeout(timer);
+      if (!current || current.expiresInMs === undefined) return;
+      return keepNamedSession(current.expiresInMs,
+        () => refreshSession({ timeoutMs: SIGN_IN_REQUEST_TIMEOUT_MS }),
+        () => {
+          if (session() !== current) return;
+          forgetNamedSession();
+          sessionRead++;
+          setSession(null);
+          sessionLost();
+        });
     });
     onCleanup(forgetNamedSession);
   }

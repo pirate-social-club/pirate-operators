@@ -89,6 +89,7 @@ export interface SignInChallenge {
 }
 /** A V4 session ends no later than its sign-in can still be relayed. */
 export const SIGN_IN_SESSION_S = 30 * 86400;
+const NAMED_SESSION_MS = 600_000;
 /**
  * Without a V4 configuration the challenge is exactly the SIWE message. With
  * one, an account whose public results are off is also given only that
@@ -263,7 +264,9 @@ async function completeLogin(
     bindingId = crypto.randomUUID();
   const sessionToken = token(),
     sessionHash = hashText(sessionToken),
-    csrf = token();
+    // A named row is unreachable by cookies and has no CSRF secret. Reserve
+    // its unused field for the immutable end of the ordinary login window.
+    csrf = namedClock ? `until:${time + SIGN_IN_SESSION_S * 1000}:${c.subject}` : token();
   const open =
     "EXISTS(SELECT 1 FROM login_challenges WHERE challenge_id=? AND consumed=0 AND expires_at>?)";
   const statements = [
@@ -297,7 +300,7 @@ async function completeLogin(
               time + SIGN_IN_SESSION_S * 1000,
               (Number(signIn.signIn.issuedAt) + SIGN_IN_SESSION_S) * 1000,
             )
-          : time + (namedClock ? 600 : SIGN_IN_SESSION_S) * 1000,
+          : time + (namedClock ? NAMED_SESSION_MS : SIGN_IN_SESSION_S * 1000),
         c.subject,
         id,
         time,
@@ -402,12 +405,31 @@ export async function accountSession(
   return readSession(db, context, value, time, evenBlocked);
 }
 
-export function namedAccountSession(
+export async function namedAccountSession(
   request: Request, db: D1Database, context: AuthContext, time: number, logout: boolean,
 ) {
   const token = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.get("authorization") ?? "");
   insist(token && context.origin.startsWith("named-member:"), "session_required", 401);
-  return readSession(db, context, token[1], time, logout);
+  const session = await readSession(db, context, token[1], time, logout);
+  if (logout) return session;
+  const bound = /^until:([0-9]+):(0x[0-9a-f]{40})$/.exec(session.csrf_token);
+  const end = Number(bound?.[1]);
+  insist(bound?.[2] === session.wallet && Number.isSafeInteger(end) && end > time, "session_required", 401);
+  // Never recreate a row, renew after expiry or shorten a concurrent renewal.
+  // The checked account and binding must still own this exact session.
+  const renewed = await db.prepare(
+    `UPDATE community_sessions SET expires_at=MIN(?, MAX(expires_at, ?))
+     WHERE session_hash=? AND community_id=? AND community_origin=? AND expires_at>?
+       AND account_id=? AND binding_id=? AND csrf_token=?
+       AND EXISTS (SELECT 1 FROM credential_bindings WHERE account_id=? AND binding_id=?
+         AND namespace='moss' AND network=6343 AND subject=?)
+       AND NOT ${isBlocked("community_sessions.account_id")}
+     RETURNING expires_at`,
+  ).bind(end, time + NAMED_SESSION_MS, session.session_hash, context.communityId, context.origin, time,
+    session.account_id, session.binding_id, session.csrf_token, session.account_id,
+    session.binding_id, session.wallet).first<{ expires_at: number }>();
+  insist(renewed, "session_required", 401);
+  return { ...session, expires_at: renewed.expires_at };
 }
 
 async function readSession(
