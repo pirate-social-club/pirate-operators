@@ -95,15 +95,16 @@ async function prepare(path: string) {
 }
 
 for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["primary", "base"], ["closed", "live"],
-  ["member", "live"], ["validFrom", "live"], ["expiresAt", "live"], ["metadata", "live"],
+  ["member", "live"], ["member-pause", "live"], ["member-key", "live"],
+  ["validFrom", "live"], ["expiresAt", "live"], ["metadata", "live"],
   ["closure", "live"], ["freshness", "live"],
   ["services", "live"], ["funding", "live"], ["publisher", "live"], ["plan", "live"],
   ["receipt", "live"], ["before-prepare", "live"], ["after-prepare", "live"], ["saved-commitment", "live"]]) {
-  test(`first install order and recovery with ${mode} ${feature}`, { timeout: mode === "member" ? 150_000 : 30_000 }, async t => {
-    if (mode === "member" && process.getuid!() === 0) {
+  test(`first install order and recovery with ${mode} ${feature}`, { timeout: mode.startsWith("member") ? 150_000 : 30_000 }, async t => {
+    if (mode.startsWith("member") && process.getuid!() === 0) {
       const run = await lowPortNamespace(t, 120000);
       assert(run);
-      const report = await run(80, "--test", "--test-reporter=tap", "--test-name-pattern=with member live", import.meta.filename);
+      const report = await run(80, "--test", "--test-reporter=tap", "--test-name-pattern=with " + mode + " live", import.meta.filename);
       assert.match(report, /# pass 1/);
       t.diagnostic(report);
       return;
@@ -115,8 +116,10 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
     child.stderr.on("data", chunk => { errors += chunk; });
     const lines = createInterface({ input: child.stdout });
     let firstValidation = true;
+    let hasKey = false;
     for await (const line of lines) {
-      const { request, root, hostname, provision, evidence, interruptPlan, validate, ens, action } = JSON.parse(line);
+      const { request, root, hostname, provision, evidence, interruptPlan, validate, ens, action, observedKey } = JSON.parse(line);
+      hasKey = observedKey === true;
       if (interruptPlan) {
         // Fail the first file write after open. Leave the real filesystem in
         // exactly the state the installer must handle on its next invocation.
@@ -133,10 +136,10 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
         child.stdin.write(JSON.stringify({ error: "fixture_plan_write" }) + "\n");
         continue;
       }
-      if (root && mode === "member") {
+      if (root && mode.startsWith("member")) {
         const base = await layout(root, hostname);
         const { memberLayout } = await import("./fixtures/member-launcher.ts");
-        const member = await memberLayout(t, root, hostname, base.services.communityId);
+        const member = await memberLayout(t, root, hostname, base.services.communityId, () => hasKey);
         child.stdin.write(JSON.stringify({ ...base, member }) + "\n");
         continue;
       }

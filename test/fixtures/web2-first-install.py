@@ -44,7 +44,7 @@ class Order(setup.Setup):
         if action in ("ens", "validate-member"):
             assert installed
             self.trace.append(action)
-            print(json.dumps(dict(ens=request, action=action)), file=sys.__stdout__, flush=True)
+            print(json.dumps(dict(ens=request, action=action, observedKey=self.observed_key)), file=sys.__stdout__, flush=True)
             reply = json.loads(input())
             if "error" in reply:
                 raise setup.Stop(reply["error"])
@@ -139,7 +139,7 @@ def witness(root, primary, live, mode):
                    services=dict(file=str(services), sha256=setup.sha256(services)))
     if primary:
         choices["hostnameMode"] = "hns-primary"
-    if mode == "member":
+    if mode.startswith("member"):
         choices["ensName"] = "site.eth"
         member = layout["member"]
         layout["bootstrap"]["files"].update(member["files"])
@@ -194,7 +194,7 @@ def witness(root, primary, live, mode):
         initial.done.update(verify=dict(plans=str(state / "plans"), release=str(root / "release")),
                             issuer=dict(issuerDigest="4" * 64, trust=dict(keyId="host", spki="fixture")),
                             identities=dict(identities=ids, redirect=dict(tls=layout["tls"])))
-    if mode == "member":
+    if mode.startswith("member"):
         shutil.copytree(member["issuer"], initial.keys / "issuer")
         initial.done["issuer"] = json.loads((initial.keys / "issuer/issuer-public.json").read_bytes())
         (state / "phone").mkdir(mode=0o700)
@@ -205,15 +205,17 @@ def witness(root, primary, live, mode):
     journal = initial.root / "steps.json"
     request = initial.root / "requests/compose.json"
 
-    def run(expected, trace, approve=None, interrupt=False, **changes):
+    def run(expected, trace, approve=None, interrupt=False, observed_key=False, **changes):
         current = Order(host, {**setup.load_choices(path), **changes}, approve)
         current.trace, current.interrupt = [], interrupt
+        current.observed_key = observed_key
         result = "returned"
         try:
             current.recorded()
             current.steps()
         except setup.Stop as stop:
             result = str(stop)
+            current.report = stop.report
             if result == "private_live_attempt_incomplete":
                 assert stop.report["ready"] is False and "setup-1" in stop.report["next"]
             if result == "private_live_installation_required":
@@ -222,8 +224,70 @@ def witness(root, primary, live, mode):
         assert (result, current.trace) == (expected, trace), (result, current.trace)
         return current
 
-    if mode == "member":
+    if mode.startswith("member"):
         selection = initial.keys / "ens/member.json"
+        if mode != "member":
+            initial.write(selection, json.dumps(member["selected"]))
+            without_services = {k: v for k, v in choices.items() if k != "services"}
+            path.write_text(json.dumps(without_services))
+            keyed = {**without_services, "ensKey": member["ensKey"]}
+
+            def artifacts():
+                return {file: (file.stat().st_ino, file.stat().st_ctime_ns, setup.sha256(file))
+                        for pattern in ("*/page/car/site.car", "*/admission.json")
+                        for file in selection.parent.glob(pattern)}
+
+            if mode == "member-key":
+                stopped = run("ens_key_not_named", ["validate-member", "ens"], observed_key=True)
+                assert stopped.report["ipns"] == member["ensKey"]["ipns"] and not artifacts()
+                assert "ensKey" in stopped.report["next"] and "remove" not in stopped.report["next"]
+                path.write_text(json.dumps(keyed))
+                paused = run("awaiting_services", ["ens"], observed_key=True)
+                config = json.loads(Path(paused.done["ens"]["admissionFile"]).read_bytes())["body"]["ensConfig"]
+                assert config["expectedIpns"] == member["ensKey"]["ipns"] and config["allowCreate"] is False
+                snapshot = artifacts()
+                assert len(snapshot) == 2 and "attempts" not in paused.done
+                assert run("awaiting_services", ["ens"], observed_key=True).done == paused.done
+                assert artifacts() == snapshot
+                return
+
+            run("fixture_after_archive", ["validate-member", "ens"], interrupt="archive")
+            snapshot = artifacts()
+            assert sorted(file.name for file in snapshot) == ["admission.json", "site.car"]
+            paused = run("awaiting_services", ["ens"])
+            saved = journal.read_bytes()
+            assert "attempts" not in paused.done and "playback_intent" not in paused.done
+            assert run("awaiting_services", ["ens"]).done == paused.done and artifacts() == snapshot
+            stopped = run("ens_key_not_named", ["ens"], observed_key=True)
+            assert stopped.report["ipns"] == member["ensKey"]["ipns"]
+            path.write_text(json.dumps(keyed))
+            try:
+                run("host_setup_ens_member_changed", [], observed_key=True)
+            finally:
+                assert artifacts() == snapshot, (len(snapshot), len(artifacts()))
+            assert "restore" in stopped.report["next"].lower() and "remove" not in stopped.report["next"]
+            path.write_text(json.dumps({k: v for k, v in without_services.items() if k != "ensName"}))
+            run("inputs_changed_after_prepare", [])
+            assert journal.read_bytes() == saved and not (state / "provision").exists()
+            admission = Path(paused.done["ens"]["admissionFile"])
+            admission.rename(root / "held")
+            path.write_text(json.dumps(without_services))
+            run("host_setup_ens_admission_changed", ["ens"])
+            assert not admission.exists() and journal.read_bytes() == saved
+            (root / "held").rename(admission)
+            snapshot = artifacts()
+            path.write_text(json.dumps(choices))
+            first = run("awaiting_recognition_check", ["ens", "compose"])
+            assert first.done["ens"] == paused.done["ens"] and artifacts() == snapshot
+            first.save("recognition", {"checkedSha256": first.saved["files"]["provision.json"]})
+            prepared = run("awaiting_review", ["ens", "compose", "check", "preflight", "setup-1"])
+            assert prepared.done["attempts"] == 1
+            saved = journal.read_bytes()
+            run("inputs_changed_after_prepare", [], ensKey=member["ensKey"])
+            assert run("awaiting_review", ["compose"]).done == prepared.done
+            assert journal.read_bytes() == saved and artifacts() == snapshot
+            return
+
         no_selection = journal.read_bytes()
         run("host_setup_ens_member_required", ["validate-member"])
         assert journal.read_bytes() == no_selection and not list(wizard.iterdir())
